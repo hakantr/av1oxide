@@ -1149,13 +1149,14 @@ impl LfFrame {
         hdr: &FrameHeader,
         frame_no: u32,
         dsp: &LoopFilterDsp,
+        butce: &crate::frame::butce::Butce,
         pool: &crate::thread::WorkerPool,
-    ) {
+    ) -> crate::error::Result<()> {
         if hdr.loopfilter.level_y[0] == 0 && hdr.loopfilter.level_y[1] == 0 {
-            return;
+            return Ok(());
         }
         // `start_of_tile_row` (`decode.c:2769-2775`).
-        let mut start_of_tile_row = vec![0u8; self.sbh];
+        let mut start_of_tile_row = butce.gecici(self.sbh, 0u8)?;
         let mut sby = 0usize;
         for tr in 0..self.n_rows {
             if sby < self.sbh {
@@ -1198,13 +1199,12 @@ impl LfFrame {
                 dsp,
                 pool,
                 has_chroma && uv_lvl,
-            )
+            )?
         {
-            return;
+            return Ok(());
         }
         if pool.is_parallel() && !trace && self.sbh > 0 && (has_chroma && uv_lvl) {
-            self.apply_parallel_planes(pic, hdr, &start_of_tile_row, dsp, pool);
-            return;
+            return self.apply_parallel_planes(pic, hdr, &start_of_tile_row, dsp, pool);
         }
         for sby in 0..self.sbh {
             let y0 = sby * self.sb_step;
@@ -1372,6 +1372,7 @@ impl LfFrame {
                 self.trace_plane(pic, 2, 0, pic.height)
             );
         }
+        Ok(())
     }
 
     /// Karo sütun ve satır sınırlarındaki filtre boyu maske düzeltmelerini uygular.
@@ -1462,23 +1463,23 @@ impl LfFrame {
         dsp: &LoopFilterDsp,
         pool: &crate::thread::WorkerPool,
         do_chroma: bool,
-    ) -> bool {
+    ) -> crate::error::Result<bool> {
         let ch = (self.bh + self.ss_ver) >> self.ss_ver;
         let y_stride = pic.stride[0];
         let uv_stride = pic.stride[1];
         if pic.data[0].len() < self.bh * 4 * y_stride {
-            return false;
+            return Ok(false);
         }
         if do_chroma
             && (pic.data[1].len() < ch * 4 * uv_stride || pic.data[2].len() < ch * 4 * uv_stride)
         {
-            return false;
+            return Ok(false);
         }
 
         let guard = pool.acquire_scope_workers(pool.n_threads().saturating_sub(1));
         let total_threads = guard.total_threads();
         if total_threads <= 1 {
-            return false;
+            return Ok(false);
         }
 
         self.fixup_tile_boundaries(hdr, start_of_tile_row, pic.has_chroma);
@@ -1678,26 +1679,38 @@ impl LfFrame {
         };
 
         let n_spawn = total_threads.min(n_jobs).saturating_sub(1);
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let panicked = core::sync::atomic::AtomicBool::new(false);
+        let panicked_ref = &panicked;
+        let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             std::thread::scope(|s| {
                 for _ in 0..n_spawn {
                     // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi atlanır ve
                     // paylaşılan kuyruğu çağıran iş parçacığı (ve açılabilen işçiler) boşaltır.
                     if std::thread::Builder::new()
                         .spawn_scoped(s, || {
-                            let _ =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker));
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker))
+                                .is_err()
+                            {
+                                panicked_ref.store(true, core::sync::atomic::Ordering::Release);
+                            }
                         })
                         .is_err()
                     {
                         break;
                     }
                 }
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker));
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker)).is_err() {
+                    panicked_ref.store(true, core::sync::atomic::Ordering::Release);
+                }
             });
         }));
         drop(queue);
         drop(guard);
+        if scope_res.is_err() || panicked.load(core::sync::atomic::Ordering::Acquire) {
+            return Err(crate::error::Error::InvalidState(
+                "paralel işçi görevi panikledi",
+            ));
+        }
 
         // Aşama 2: Şerit sınırlarındaki 2 adet 4×4 satırlık yatay kenar dikişleri.
         for &(sy, scount) in &y_seams {
@@ -1740,7 +1753,7 @@ impl LfFrame {
                 }
             }
         }
-        true
+        Ok(true)
     }
 
     /// Karo sınırı maske düzeltmelerini uyguladıktan sonra `Y`, `U` ve `V`
@@ -1753,7 +1766,7 @@ impl LfFrame {
         start_of_tile_row: &[u8],
         dsp: &LoopFilterDsp,
         pool: &crate::thread::WorkerPool,
-    ) {
+    ) -> crate::error::Result<()> {
         use alloc::sync::Arc;
 
         self.fixup_tile_boundaries(hdr, start_of_tile_row, pic.has_chroma);
@@ -1799,7 +1812,7 @@ impl LfFrame {
         let muc_w = Arc::clone(&muc_arc);
         let mur_w = Arc::clone(&mur_arc);
 
-        let _ = pool.execute_tasks(&mut jobs, move |_wid, _idx, job: &mut PlaneLfJob| {
+        let res = pool.execute_tasks(&mut jobs, move |_wid, _idx, job: &mut PlaneLfJob| {
             if job.pl == 0 {
                 for sby in 0..sbh {
                     let y0 = sby * sb_step;
@@ -1889,6 +1902,7 @@ impl LfFrame {
         self.mask_y_row = Arc::try_unwrap(myr_arc).unwrap_or_else(|a| (*a).clone());
         self.mask_uv_col = Arc::try_unwrap(muc_arc).unwrap_or_else(|a| (*a).clone());
         self.mask_uv_row = Arc::try_unwrap(mur_arc).unwrap_or_else(|a| (*a).clone());
+        res
     }
 }
 

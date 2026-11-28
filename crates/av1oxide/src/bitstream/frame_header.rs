@@ -1915,11 +1915,20 @@ pub fn parse_tile_group(payload: &[u8], header: &FrameHeader) -> Result<TileGrou
             "tile group başlığı OBU'yu aştı",
         ));
     }
-    if start > end {
-        return Err(invalid_tile(reader.bit_position(), "tile_start > tile_end"));
+    if start > end || u32::from(end) >= n_tiles {
+        return Err(invalid_tile(
+            reader.bit_position(),
+            "tile_start > tile_end veya tile_end >= n_tiles",
+        ));
     }
     let mut pos = data_start;
+    let tile_count = usize::from(end - start) + 1;
     let mut tile_sizes = Vec::new();
+    tile_sizes.try_reserve_exact(tile_count).map_err(|_| {
+        crate::error::Error::AllocationFailed {
+            requested: tile_count * core::mem::size_of::<u32>(),
+        }
+    })?;
     for tile in start..=end {
         if tile < end {
             let size_bytes = usize::from(header.tiling.n_bytes);

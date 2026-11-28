@@ -1450,8 +1450,8 @@ fn add_compound_extended_candidate(
             }
             if same_count[3] < 2 {
                 if sign1 ^ sign_bias[usize::from(cand_ref as u8) - 1] != 0 {
-                    cand_mv.y = -cand_mv.y;
-                    cand_mv.x = -cand_mv.x;
+                    cand_mv.y = cand_mv.y.wrapping_neg();
+                    cand_mv.x = cand_mv.x.wrapping_neg();
                 }
                 same[2 + same_count[3]].mv[1] = cand_mv;
                 same_count[3] += 1;
@@ -1463,16 +1463,16 @@ fn add_compound_extended_candidate(
             }
             if same_count[2] < 2 {
                 if sign0 ^ sign_bias[usize::from(cand_ref as u8) - 1] != 0 {
-                    cand_mv.y = -cand_mv.y;
-                    cand_mv.x = -cand_mv.x;
+                    cand_mv.y = cand_mv.y.wrapping_neg();
+                    cand_mv.x = cand_mv.x.wrapping_neg();
                 }
                 same[2 + same_count[2]].mv[0] = cand_mv;
                 same_count[2] += 1;
             }
         } else {
             let i_cand_mv = Mv {
-                y: -cand_mv.y,
-                x: -cand_mv.x,
+                y: cand_mv.y.wrapping_neg(),
+                x: cand_mv.x.wrapping_neg(),
             };
             if same_count[2] < 2 {
                 same[2 + same_count[2]].mv[0] =
@@ -1511,8 +1511,8 @@ fn add_single_extended_candidate(
         }
         let mut cand_mv = b.mv[n];
         if sign ^ sign_bias[usize::from(cand_ref as u8) - 1] != 0 {
-            cand_mv.y = -cand_mv.y;
-            cand_mv.x = -cand_mv.x;
+            cand_mv.y = cand_mv.y.wrapping_neg();
+            cand_mv.x = cand_mv.x.wrapping_neg();
         }
         let last = *cnt;
         let mut m = 0usize;
@@ -2087,5 +2087,53 @@ mod tasma_testleri {
                 let _ = (mv.x, mv.y);
             }
         }
+    }
+
+    #[test]
+    fn genisletilmis_aday_negasyonu_i16_min_bileseninde_paniklemez() {
+        use super::{
+            Candidate, Mv, RefBlock, add_compound_extended_candidate, add_single_extended_candidate,
+        };
+
+        let blk = RefBlock {
+            mv: [
+                Mv {
+                    y: i16::MIN,
+                    x: 123,
+                },
+                Mv {
+                    y: -456,
+                    x: i16::MIN,
+                },
+            ],
+            ref_pair: [1, 2],
+            bs: 0,
+            mf: 0,
+        };
+        let sign_bias = [1u8, 1, 0, 0, 0, 0, 0];
+        let mut stack = [Candidate::default(); 8];
+        let mut cnt = 0usize;
+        add_single_extended_candidate(&mut stack, &mut cnt, blk, 0, &sign_bias);
+        assert_eq!(cnt, 2);
+        assert_eq!(
+            stack[0].mv[0],
+            Mv {
+                y: i16::MIN,
+                x: -123
+            }
+        );
+        assert_eq!(
+            stack[1].mv[0],
+            Mv {
+                y: 456,
+                x: i16::MIN
+            }
+        );
+
+        let mut same = [Candidate::default(); 4];
+        let mut same_count = [0usize; 4];
+        add_compound_extended_candidate(&mut same, &mut same_count, blk, 0, 0, [3, 4], &sign_bias);
+        assert_eq!(same_count[2], 2);
+        assert_eq!(same_count[3], 2);
     }
 }

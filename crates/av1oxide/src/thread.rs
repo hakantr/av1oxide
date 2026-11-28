@@ -104,6 +104,13 @@ impl ScratchPool {
         let mut guard = self.slots[idx].lock();
         f(&mut guard)
     }
+
+    /// Tüm işçi geçici tamponlarının bellek kapasitelerini serbest bırakır.
+    pub fn clear(&self) {
+        for slot in &self.slots {
+            slot.lock().bytes = Vec::new();
+        }
+    }
 }
 
 type TaskRunnerFn = Box<dyn Fn(usize, usize, &TaskBatch) + Send + Sync>;
@@ -579,9 +586,11 @@ impl WorkerPool {
         &self.buf_pool
     }
 
-    /// `Decoder::reset()` sırasında kareler arası tampon havuzunu tamamen boşaltır (`F8b-1`).
+    /// `Decoder::reset()` sırasında kareler arası tampon havuzunu ve işçi
+    /// geçici tamponlarını tamamen boşaltır (`F8b-1`).
     pub(crate) fn clear_buf_pool(&self) {
         self.buf_pool.clear();
+        self.scratch.clear();
     }
 
     /// Aynı `SharedQueue` ve `ScratchPool` örneğini paylaşan, yeni işletim

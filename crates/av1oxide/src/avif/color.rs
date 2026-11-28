@@ -1827,9 +1827,9 @@ fn convert_image_strips<S: SampleSource, M: MatrixKernel, O: PixelSink>(
     src: S,
     matrix: M,
     sink: O,
-) {
+) -> Result<()> {
     if w == 0 || h == 0 {
-        return;
+        return Ok(());
     }
 
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -1895,23 +1895,34 @@ fn convert_image_strips<S: SampleSource, M: MatrixKernel, O: PixelSink>(
                         );
                     }
                 };
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let panicked = core::sync::atomic::AtomicBool::new(false);
+                let panicked_ref = &panicked;
+                let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     std::thread::scope(|scope| {
                         for _ in 0..n_workers {
                             if std::thread::Builder::new()
                                 .spawn_scoped(scope, move || {
-                                    let _ =
-                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
+                                        .is_err()
+                                    {
+                                        panicked_ref
+                                            .store(true, core::sync::atomic::Ordering::Release);
+                                    }
                                 })
                                 .is_err()
                             {
                                 break;
                             }
                         }
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                            panicked_ref.store(true, core::sync::atomic::Ordering::Release);
+                        }
                     });
                 }));
-                return;
+                if scope_res.is_err() || panicked.load(core::sync::atomic::Ordering::Acquire) {
+                    return Err(Error::InvalidState("paralel işçi görevi panikledi"));
+                }
+                return Ok(());
             }
             if let Some((ys, ye, strip_buf)) = strips.into_iter().next() {
                 convert_strip(
@@ -1930,7 +1941,7 @@ fn convert_image_strips<S: SampleSource, M: MatrixKernel, O: PixelSink>(
                     matrix,
                     sink,
                 );
-                return;
+                return Ok(());
             }
         }
     }
@@ -1954,6 +1965,7 @@ fn convert_image_strips<S: SampleSource, M: MatrixKernel, O: PixelSink>(
         matrix,
         sink,
     );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1967,7 +1979,7 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
     rgb_max_f: f32,
     src: S,
     sink: O,
-) {
+) -> Result<()> {
     let w = img.width as usize;
     let h = img.height as usize;
     let cw = img.chroma_width as usize;
@@ -2060,7 +2072,7 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
                     max_rgb,
                 },
                 sink,
-            );
+            )
         }
         _ => {
             let (kr, kb) = matrix_kr_kb(mtrx, img.color.color_primaries);
@@ -2078,7 +2090,7 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
                 src,
                 StandardMatrix::new(kr, kb),
                 sink,
-            );
+            )
         }
     }
 }
@@ -2167,7 +2179,7 @@ pub(crate) fn write_rgb16_into(img: &AvifImage, dst: &mut [u16]) -> Result<()> {
                 table_y: &ty,
                 table_uv: &tuv,
             };
-            dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+            dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
         }
         (PlaneStorage::U16(yp), PlaneStorage::U16(up), PlaneStorage::U16(vp)) => {
             let (ty, tuv, _tbl_guard) = build_unorm_tables_budgeted(
@@ -2181,7 +2193,7 @@ pub(crate) fn write_rgb16_into(img: &AvifImage, dst: &mut [u16]) -> Result<()> {
                 table_uv: &tuv,
                 max_val,
             };
-            dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+            dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
         }
         _ => {
             return Err(Error::InvalidState(
@@ -2236,14 +2248,14 @@ pub(crate) fn write_rgba16_into(img: &AvifImage, dst: &mut [u16]) -> Result<()> 
                         alpha: ap,
                         stride: w,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
                 None => {
                     let sink = Rgba16OpaqueSink {
                         max_f,
                         opaque_alpha,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
                 Some(PlaneStorage::U16(_)) => {
                     return Err(Error::InvalidState(
@@ -2272,14 +2284,14 @@ pub(crate) fn write_rgba16_into(img: &AvifImage, dst: &mut [u16]) -> Result<()> 
                         alpha: ap,
                         stride: w,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
                 None => {
                     let sink = Rgba16OpaqueSink {
                         max_f,
                         opaque_alpha,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
                 Some(PlaneStorage::U8(_)) => {
                     return Err(Error::InvalidState(
@@ -2332,7 +2344,7 @@ pub(crate) fn write_rgb8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
                 table_y: &ty,
                 table_uv: &tuv,
             };
-            dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, Rgb8Sink);
+            dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, Rgb8Sink)?;
         }
         (PlaneStorage::U16(yp), PlaneStorage::U16(up), PlaneStorage::U16(vp)) => {
             let (ty, tuv, _tbl_guard) = build_unorm_tables_budgeted(
@@ -2346,7 +2358,7 @@ pub(crate) fn write_rgb8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
                 table_uv: &tuv,
                 max_val,
             };
-            dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, Rgb8Sink);
+            dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, Rgb8Sink)?;
         }
         _ => {
             return Err(Error::InvalidState(
@@ -2397,10 +2409,10 @@ pub(crate) fn write_rgba8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
                         alpha: ap,
                         stride: w,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, sink)?;
                 }
                 None => {
-                    dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, Rgba8OpaqueSink);
+                    dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, Rgba8OpaqueSink)?;
                 }
                 Some(PlaneStorage::U16(_)) => {
                     return Err(Error::InvalidState(
@@ -2431,10 +2443,10 @@ pub(crate) fn write_rgba8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
                         max_val,
                         lut: &lut,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, sink)?;
                 }
                 None => {
-                    dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, Rgba8OpaqueSink);
+                    dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, Rgba8OpaqueSink)?;
                 }
                 Some(PlaneStorage::U8(_)) => {
                     return Err(Error::InvalidState(
@@ -2490,7 +2502,7 @@ pub(crate) fn write_rgb16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Res
                 table_y: &ty,
                 table_uv: &tuv,
             };
-            dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+            dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
         }
         (PlaneStorage::U16(yp), PlaneStorage::U16(up), PlaneStorage::U16(vp)) => {
             let (ty, tuv, _tbl_guard) = build_unorm_tables_budgeted(
@@ -2504,7 +2516,7 @@ pub(crate) fn write_rgb16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Res
                 table_uv: &tuv,
                 max_val,
             };
-            dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+            dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
         }
         _ => {
             return Err(Error::InvalidState(
@@ -2546,14 +2558,14 @@ pub(crate) fn write_rgba16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Re
                         alpha: ap,
                         stride: w,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
                 None => {
                     let sink = Rgba16ScaledNeOpaqueSink {
                         max_f,
                         bit_depth: img.bit_depth,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
                 Some(PlaneStorage::U16(_)) => {
                     return Err(Error::InvalidState(
@@ -2583,14 +2595,14 @@ pub(crate) fn write_rgba16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Re
                         alpha: ap,
                         stride: w,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
                 None => {
                     let sink = Rgba16ScaledNeOpaqueSink {
                         max_f,
                         bit_depth: img.bit_depth,
                     };
-                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink);
+                    dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
                 Some(PlaneStorage::U8(_)) => {
                     return Err(Error::InvalidState(

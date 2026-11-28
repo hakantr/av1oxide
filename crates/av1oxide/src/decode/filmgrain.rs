@@ -430,6 +430,8 @@ pub(crate) fn apply_grain_in_place(
     let cpw = (w + ss_x) >> ss_x;
     let rows = h.div_ceil(FG_BLOCK_SIZE);
     if pool.is_parallel() && rows > 1 && trace.is_none() {
+        drop(src_strip);
+        drop(luma_strip);
         apply_grain_in_place_waves(
             frame,
             data,
@@ -452,6 +454,7 @@ pub(crate) fn apply_grain_in_place(
             luma_save_stride,
             &prep,
             rows,
+            butce,
             pool,
         )?;
         frame.metadata_mut().film_grain_applied = true;
@@ -593,6 +596,7 @@ fn apply_grain_in_place_waves(
     luma_pad_stride: usize,
     prep: &GrainPrep,
     rows: usize,
+    butce: &crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
 ) -> crate::error::Result<()> {
     use crate::frame::butce::dolu_vec;
@@ -608,39 +612,21 @@ fn apply_grain_in_place_waves(
         luma_pad: Vec<u8>,
     }
 
+    struct GrainWaveBudgetGuard<'a> {
+        butce: &'a crate::frame::butce::Butce,
+        bytes: usize,
+    }
+    impl Drop for GrainWaveBudgetGuard<'_> {
+        fn drop(&mut self) {
+            if self.bytes > 0 {
+                self.butce.birak(self.bytes);
+            }
+        }
+    }
+
     let need_y_in_job = do_y || do_u || do_v;
     let bh_alloc = (FG_BLOCK_SIZE + ss_y) >> ss_y;
     let wave_size = pool.n_threads().min(rows).max(1);
-    let mut jobs: Vec<InPlaceWaveJob> = (0..wave_size)
-        .map(|_| {
-            Ok(InPlaceWaveJob {
-                row: 0,
-                band: 0,
-                bh: 0,
-                y_buf: if need_y_in_job {
-                    dolu_vec(FG_BLOCK_SIZE * y_stride, 0u8)?
-                } else {
-                    Vec::new()
-                },
-                u_buf: if do_u {
-                    dolu_vec(bh_alloc * u_stride, 0u8)?
-                } else {
-                    Vec::new()
-                },
-                v_buf: if do_v {
-                    dolu_vec(bh_alloc * v_stride, 0u8)?
-                } else {
-                    Vec::new()
-                },
-                luma_pad: if pad_luma {
-                    dolu_vec(FG_BLOCK_SIZE * luma_pad_stride, 0u8)?
-                } else {
-                    Vec::new()
-                },
-            })
-        })
-        .collect::<crate::error::Result<Vec<_>>>()?;
-
     let mut max_scratch = 0usize;
     if do_y {
         max_scratch = max_scratch.max(FG_BLOCK_SIZE * y_stride);
@@ -650,6 +636,59 @@ fn apply_grain_in_place_waves(
     }
     if do_v {
         max_scratch = max_scratch.max(bh_alloc * v_stride);
+    }
+    let per_job_bytes = (if need_y_in_job {
+        FG_BLOCK_SIZE * y_stride
+    } else {
+        0
+    })
+    .saturating_add(if do_u { bh_alloc * u_stride } else { 0 })
+    .saturating_add(if do_v { bh_alloc * v_stride } else { 0 })
+    .saturating_add(if pad_luma {
+        FG_BLOCK_SIZE * luma_pad_stride
+    } else {
+        0
+    })
+    .saturating_add(max_scratch)
+    .saturating_add(core::mem::size_of::<InPlaceWaveJob>());
+    let total_wave_bytes = wave_size.saturating_mul(per_job_bytes);
+    butce.ayir(total_wave_bytes)?;
+    let _wave_guard = GrainWaveBudgetGuard {
+        butce,
+        bytes: total_wave_bytes,
+    };
+
+    let mut jobs: Vec<InPlaceWaveJob> = Vec::new();
+    jobs.try_reserve_exact(wave_size)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: wave_size * core::mem::size_of::<InPlaceWaveJob>(),
+        })?;
+    for _ in 0..wave_size {
+        jobs.push(InPlaceWaveJob {
+            row: 0,
+            band: 0,
+            bh: 0,
+            y_buf: if need_y_in_job {
+                dolu_vec(FG_BLOCK_SIZE * y_stride, 0u8)?
+            } else {
+                Vec::new()
+            },
+            u_buf: if do_u {
+                dolu_vec(bh_alloc * u_stride, 0u8)?
+            } else {
+                Vec::new()
+            },
+            v_buf: if do_v {
+                dolu_vec(bh_alloc * v_stride, 0u8)?
+            } else {
+                Vec::new()
+            },
+            luma_pad: if pad_luma {
+                dolu_vec(FG_BLOCK_SIZE * luma_pad_stride, 0u8)?
+            } else {
+                Vec::new()
+            },
+        });
     }
 
     let luts_arc = Arc::new(prep.luts);
@@ -874,7 +913,7 @@ pub(crate) fn apply_grain_from_pic_mut(
     if pool.is_parallel() && rows > 1 && trace.is_none() {
         use alloc::sync::Arc;
         let prep = prep_grain(pic.width, pic.height, bd, layout, data, dsp, None);
-        alloc_pic_grain_temp_budget(
+        let _temp_guard = alloc_pic_grain_temp_budget(
             pic.width, pic.height, pic.stride, &out, bd, layout, do_y, do_u, do_v, butce,
         )?;
         let src_arc = Arc::new([
@@ -897,6 +936,7 @@ pub(crate) fn apply_grain_from_pic_mut(
             do_v,
             &prep,
             rows,
+            butce,
             pool,
         );
         let [p0, p1, p2] = Arc::try_unwrap(src_arc).unwrap_or_else(|a| (*a).clone());
@@ -957,7 +997,7 @@ pub(crate) fn apply_grain_from_ref_pic(
     let rows = pic.height.div_ceil(FG_BLOCK_SIZE);
     if pool.is_parallel() && rows > 1 && trace.is_none() {
         let prep = prep_grain(pic.width, pic.height, bd, layout, data, dsp, None);
-        alloc_pic_grain_temp_budget(
+        let _temp_guard = alloc_pic_grain_temp_budget(
             pic.width, pic.height, pic.stride, &out, bd, layout, do_y, do_u, do_v, butce,
         )?;
         apply_grain_parallel_waves_shared(
@@ -974,6 +1014,7 @@ pub(crate) fn apply_grain_from_ref_pic(
             do_v,
             &prep,
             rows,
+            butce,
             pool,
         )?;
         out.metadata_mut().film_grain_applied = true;
@@ -992,8 +1033,21 @@ pub(crate) fn apply_grain_from_ref_pic(
     Ok(out)
 }
 
+struct PicGrainTempBudgetGuard<'a> {
+    butce: &'a crate::frame::butce::Butce,
+    bytes: usize,
+}
+
+impl Drop for PicGrainTempBudgetGuard<'_> {
+    fn drop(&mut self) {
+        if self.bytes > 0 {
+            self.butce.birak(self.bytes);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-fn alloc_pic_grain_temp_budget(
+fn alloc_pic_grain_temp_budget<'a>(
     w: usize,
     h: usize,
     src_stride: [usize; 3],
@@ -1003,8 +1057,8 @@ fn alloc_pic_grain_temp_budget(
     do_y: bool,
     do_u: bool,
     do_v: bool,
-    butce: &crate::frame::butce::Butce,
-) -> crate::error::Result<()> {
+    butce: &'a crate::frame::butce::Butce,
+) -> crate::error::Result<PicGrainTempBudgetGuard<'a>> {
     let bpp = bd.bytes();
     let (ss_x, ss_y) = layout.map_or((0, 0), |l| (l.ss_x(), l.ss_y()));
     let band_max = FG_BLOCK_SIZE.min(h);
@@ -1024,11 +1078,7 @@ fn alloc_pic_grain_temp_budget(
     if do_v && src_stride[2] != out_strides[2] {
         max_mismatch = max_mismatch.max(bh_max * out_strides[2]);
     }
-    let _src_tok = if max_mismatch > 0 {
-        Some(butce.gecici(max_mismatch, 0u8)?)
-    } else {
-        None
-    };
+    let mut total_temp = max_mismatch;
     if (do_u || do_v) && (w & ss_x) != 0 {
         let lstride = w.checked_add(1).and_then(|wp| wp.checked_mul(bpp)).ok_or(
             crate::error::Error::SizeOverflow {
@@ -1044,9 +1094,13 @@ fn alloc_pic_grain_temp_budget(
                 lhs: lstride,
                 rhs: band_max,
             })?;
-        let _luma_tok = butce.gecici(n, 0u8)?;
+        total_temp = total_temp.saturating_add(n);
     }
-    Ok(())
+    butce.ayir(total_temp)?;
+    Ok(PicGrainTempBudgetGuard {
+        butce,
+        bytes: total_temp,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1135,6 +1189,18 @@ fn apply_grain_into_out_slices(
         use alloc::sync::Arc;
         drop(src_strip);
         drop(luma_strip);
+        let shared_bytes = (if do_y || do_u || do_v {
+            src_data[0].len()
+        } else {
+            0
+        })
+        .saturating_add(if do_u { src_data[1].len() } else { 0 })
+        .saturating_add(if do_v { src_data[2].len() } else { 0 });
+        butce.ayir(shared_bytes)?;
+        let _shared_guard = PicGrainTempBudgetGuard {
+            butce,
+            bytes: shared_bytes,
+        };
         let shared = Arc::new([
             if do_y || do_u || do_v {
                 kopya_vec(src_data[0])?
@@ -1166,6 +1232,7 @@ fn apply_grain_into_out_slices(
             do_v,
             &prep,
             rows,
+            butce,
             pool,
         );
     }
@@ -1306,6 +1373,7 @@ fn apply_grain_parallel_waves_shared<P, G>(
     do_v: bool,
     prep: &GrainPrep,
     rows: usize,
+    butce: &crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
 ) -> crate::error::Result<()>
 where
@@ -1352,35 +1420,59 @@ where
     }
 
     let wave_size = pool.n_threads().min(rows).max(1);
-    let mut jobs: Vec<WaveJob> = (0..wave_size)
-        .map(|_| {
-            Ok(WaveJob {
-                row: 0,
-                band: 0,
-                bh: 0,
-                y_dst: if do_y {
-                    dolu_vec(FG_BLOCK_SIZE * y_dst_stride, 0u8)?
-                } else {
-                    Vec::new()
-                },
-                u_dst: if do_u {
-                    dolu_vec(bh_alloc * u_dst_stride, 0u8)?
-                } else {
-                    Vec::new()
-                },
-                v_dst: if do_v {
-                    dolu_vec(bh_alloc * v_dst_stride, 0u8)?
-                } else {
-                    Vec::new()
-                },
-                luma_pad: if pad_luma {
-                    dolu_vec(FG_BLOCK_SIZE * luma_pad_stride, 0u8)?
-                } else {
-                    Vec::new()
-                },
-            })
-        })
-        .collect::<crate::error::Result<Vec<_>>>()?;
+    let per_job_bytes = (if do_y {
+        FG_BLOCK_SIZE * y_dst_stride
+    } else {
+        0
+    })
+    .saturating_add(if do_u { bh_alloc * u_dst_stride } else { 0 })
+    .saturating_add(if do_v { bh_alloc * v_dst_stride } else { 0 })
+    .saturating_add(if pad_luma {
+        FG_BLOCK_SIZE * luma_pad_stride
+    } else {
+        0
+    })
+    .saturating_add(max_mismatch)
+    .saturating_add(core::mem::size_of::<WaveJob>());
+    let total_wave_bytes = wave_size.saturating_mul(per_job_bytes);
+    butce.ayir(total_wave_bytes)?;
+    let _wave_guard = PicGrainTempBudgetGuard {
+        butce,
+        bytes: total_wave_bytes,
+    };
+
+    let mut jobs: Vec<WaveJob> = Vec::new();
+    jobs.try_reserve_exact(wave_size)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: wave_size * core::mem::size_of::<WaveJob>(),
+        })?;
+    for _ in 0..wave_size {
+        jobs.push(WaveJob {
+            row: 0,
+            band: 0,
+            bh: 0,
+            y_dst: if do_y {
+                dolu_vec(FG_BLOCK_SIZE * y_dst_stride, 0u8)?
+            } else {
+                Vec::new()
+            },
+            u_dst: if do_u {
+                dolu_vec(bh_alloc * u_dst_stride, 0u8)?
+            } else {
+                Vec::new()
+            },
+            v_dst: if do_v {
+                dolu_vec(bh_alloc * v_dst_stride, 0u8)?
+            } else {
+                Vec::new()
+            },
+            luma_pad: if pad_luma {
+                dolu_vec(FG_BLOCK_SIZE * luma_pad_stride, 0u8)?
+            } else {
+                Vec::new()
+            },
+        });
+    }
 
     let luts_arc = Arc::new(prep.luts);
     let scaling_arc = Arc::new(prep.scaling);

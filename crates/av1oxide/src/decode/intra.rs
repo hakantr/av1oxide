@@ -183,6 +183,8 @@ pub(crate) struct PicBuf {
     pub(crate) stride: [usize; 3],
     pub(crate) x_base: [usize; 3],
     pub(crate) y_base: [usize; 3],
+    pub(crate) alloc_w: usize,
+    pub(crate) alloc_h: usize,
     pub(crate) width: usize,
     pub(crate) height: usize,
     pub(crate) cw: usize,
@@ -309,6 +311,8 @@ impl PicBuf {
             stride: [y_stride, uv_stride, uv_stride],
             x_base: [0; 3],
             y_base: [0; 3],
+            alloc_w: aligned_w,
+            alloc_h: aligned_h,
             width,
             height,
             cw,
@@ -426,6 +430,8 @@ impl PicBuf {
             stride: [y_stride, uv_stride, uv_stride],
             x_base: [x0_y, x0_uv, x0_uv],
             y_base: [y0_y, y0_uv, y0_uv],
+            alloc_w: col_end_4 * 4,
+            alloc_h: row_end_4 * 4,
             ..*self
         })
     }
@@ -900,6 +906,24 @@ impl Blocks {
         })
     }
 
+    fn new_empty() -> Self {
+        Self {
+            above: Vec::new(),
+            above_pal: Vec::new(),
+            above_pal_uv_sz: Vec::new(),
+            left: BlockContext::default(),
+            left_pal: [[[0u16; 8]; 3]; 32],
+            left_pal_uv_sz: [0u8; 32],
+        }
+    }
+
+    fn tile_byte_len(sb128w: usize) -> usize {
+        let n = sb128w.max(1);
+        n * (core::mem::size_of::<BlockContext>()
+            + core::mem::size_of::<[Palette; 32]>()
+            + core::mem::size_of::<[u8; 32]>())
+    }
+
     fn fork_for_tile(sb128w: usize, keyframe: bool) -> Result<Self> {
         use crate::frame::butce::dolu_vec;
         let mut ctx = BlockContext::default();
@@ -1143,6 +1167,39 @@ impl Scratch {
             interintra: butce.reuse_vec(old_interintra, 64 * 64 * bpp, 0u8)?,
             lap: butce.reuse_vec(old_lap, 128 * 32 * bpp, 0u8)?,
         })
+    }
+
+    fn new_empty() -> Self {
+        Self {
+            edge: Vec::new(),
+            levels: Vec::new(),
+            cf: Vec::new(),
+            ac: Vec::new(),
+            pal_tmp: Vec::new(),
+            pal_idx_y: Vec::new(),
+            pal_idx_uv: Vec::new(),
+            emu_edge: Vec::new(),
+            txtp_map: Vec::new(),
+            compinter: Vec::new(),
+            seg_mask: Vec::new(),
+            interintra: Vec::new(),
+            lap: Vec::new(),
+        }
+    }
+
+    fn tile_byte_len(bd: BitDepth) -> usize {
+        let bpp = bd.bytes_per_sample();
+        257 * bpp
+            + (32 * 34 + 64)
+            + 1024 * core::mem::size_of::<i32>()
+            + 32 * 32 * core::mem::size_of::<i16>()
+            + 64 * 64 * 3
+            + (320 * (256 + 7) * bpp + crate::dsp::mc::MC_KUYRUK)
+            + 32 * 32
+            + 2 * 128 * 128 * core::mem::size_of::<i16>()
+            + 128 * 128
+            + 64 * 64 * bpp
+            + 128 * 32 * bpp
     }
 
     fn fork_for_tile(bd: BitDepth) -> Result<Self> {
@@ -2391,12 +2448,16 @@ impl<'a> Dec<'a> {
             sb_shift,
             sb_step,
             pic,
-            blocks: Blocks::new_with_reuse(
-                sb128w,
-                usize::from(hdr.tiling.rows),
-                work_bufs.blocks.take(),
-                butce,
-            )?,
+            blocks: if parallel_tiles {
+                Blocks::new_empty()
+            } else {
+                Blocks::new_with_reuse(
+                    sb128w,
+                    usize::from(hdr.tiling.rows),
+                    work_bufs.blocks.take(),
+                    butce,
+                )?
+            },
             above_base: 0,
             sb128w,
             bx: 0,
@@ -2426,7 +2487,11 @@ impl<'a> Dec<'a> {
                 butce,
             )?,
             lr_counts: crate::decode::lr::LrSyntaxCounts::default(),
-            scratch: Scratch::new_with_reuse(bd, work_bufs.scratch.take(), butce)?,
+            scratch: if parallel_tiles {
+                Scratch::new_empty()
+            } else {
+                Scratch::new_with_reuse(bd, work_bufs.scratch.take(), butce)?
+            },
             segmap: init_segmap_with_reuse(
                 hdr,
                 segmap_stride,
@@ -5968,8 +6033,8 @@ impl<'a> Dec<'a> {
         let my = i32::from(mv.y) & (15 >> u32::from(ss_ver == 0));
         let dx = bx as i32 * h_mul as i32 + (i32::from(mv.x) >> (3 + ss_hor));
         let dy = by as i32 * v_mul as i32 + (i32::from(mv.y) >> (3 + ss_ver));
-        let w = (self.bw * 4) >> ss_hor;
-        let h = (self.bh * 4) >> ss_ver;
+        let w = self.pic.alloc_w.min(self.bw * 4) >> ss_hor;
+        let h = self.pic.alloc_h.min(self.bh * 4) >> ss_ver;
         let pw = bw4 * h_mul;
         let ph = bh4 * v_mul;
         let mxn = usize::from(mx != 0);
@@ -9815,7 +9880,7 @@ pub(crate) fn decode_frame(
     // SB satırı sırasıyla önce dikey sonra yatay kenarlar. Intra tahmin
     // filtrelenmemiş pikselleri kullandığı için sonuç dav1d ile aynıdır.
     if let Some(lf) = dec.lf.as_mut().filter(|_| run_deblock) {
-        lf.apply(&mut dec.pic, hdr, dec.frame_no, dec.bdsp.lf(), pool);
+        lf.apply(&mut dec.pic, hdr, dec.frame_no, dec.bdsp.lf(), butce, pool)?;
     }
     // LR şerit sınırı satırları deblocking sonrası, CDEF öncesi piksellerdir
     // (`dav1d_copy_lpf`, `lf_apply_tmpl.c:104-`); tam kare yerine yalnız LR
@@ -10008,12 +10073,16 @@ pub(crate) fn decode_frame(
         buf_pool.put_segmap_vec(v, has_limit);
     }
     work_bufs.lf = dec.lf.take();
-    work_bufs.blocks = Some(dec.blocks);
+    if !dec.blocks.above.is_empty() {
+        work_bufs.blocks = Some(dec.blocks);
+    }
     work_bufs.cdef_state = Some(dec.cdef_state);
     if let Some(lr) = dec.lr.take() {
         work_bufs.lr_mask = lr.mask;
     }
-    work_bufs.scratch = Some(dec.scratch);
+    if !dec.scratch.emu_edge.is_empty() {
+        work_bufs.scratch = Some(dec.scratch);
+    }
     if !dec.refmvs.grid.is_empty() {
         work_bufs.refmvs_grid = dec.refmvs.grid;
     }
@@ -10077,6 +10146,7 @@ fn decode_tiles_parallel(
         col_end_sb4: usize,
         col_end: usize,
         tile_segmap_stride: usize,
+        lr_ops_cap: usize,
         data: Vec<u8>,
         cdf: CdfContext,
         pic_data: [Vec<u8>; 3],
@@ -10194,16 +10264,32 @@ fn decode_tiles_parallel(
 
     // Faz 1 işçileri için `(Scratch, Blocks)` yeniden kullanım havuzu (`5.C.1`):
     // tüm dalgalar boyunca paylaşılır; en fazla `n_threads` örnek oluşturulur.
+    let active_tile_workers = pool.n_threads().min(tiles.len()).max(1);
+    let scratch_pool_bytes = active_tile_workers
+        .saturating_mul(Scratch::tile_byte_len(bd).saturating_add(Blocks::tile_byte_len(sb128w)));
+    butce.ayir(scratch_pool_bytes)?;
+    let _scratch_pool_guard = WaveButceGuard {
+        butce,
+        bytes: scratch_pool_bytes,
+    };
+    let mut initial_scratch_vec: Vec<(Scratch, Blocks)> = Vec::new();
+    initial_scratch_vec
+        .try_reserve_exact(active_tile_workers)
+        .map_err(|_| Error::AllocationFailed {
+            requested: active_tile_workers * core::mem::size_of::<(Scratch, Blocks)>(),
+        })?;
     let tile_scratch_pool: Arc<Mutex<Vec<(Scratch, Blocks)>>> =
-        Arc::new(Mutex::new(Vec::with_capacity(pool.n_threads())));
+        Arc::new(Mutex::new(initial_scratch_vec));
 
     let has_lf = dec.lf.is_some();
+    let has_lr = dec.lr.is_some();
     let bpp = bd.bytes_per_sample();
     let mut wave_r_start = 0usize;
     while wave_r_start < n_rows {
         let wave_r_end = (wave_r_start + wave_rows).min(n_rows);
         let wave_r_count = wave_r_end - wave_r_start;
-        let mut wave_bytes = 0usize;
+        let wave_tiles_count = wave_r_count * n_cols;
+        let mut wave_bytes = wave_tiles_count.saturating_mul(core::mem::size_of::<TileWork>());
         for (tile_row, &(row_start, row_end_sb4, row_end)) in row_bounds_sb4
             .iter()
             .enumerate()
@@ -10239,18 +10325,30 @@ fn decode_tiles_parallel(
                 };
                 wave_bytes = wave_bytes.saturating_add(y_len + 2 * uv_len);
                 if has_lf {
-                    let x_base = col_start.min(bw) & !1;
-                    let y_base = row_start.min(bh) & !1;
-                    let stride_y = col_end_sb4.min(bw).saturating_sub(x_base).max(32);
+                    let x_base = col_start.min(w4) & !1;
+                    let y_base = row_start.min(h4) & !1;
+                    let stride_y = col_end_sb4.min(w4).saturating_sub(x_base).max(32);
                     let rows_y =
-                        ((row_end_sb4.min(bh).saturating_sub(y_base).max(32) + 31) & !31).max(32);
+                        ((row_end_sb4.min(h4).saturating_sub(y_base).max(32) + 31) & !31).max(32);
                     let stride_uv = (stride_y + ss_hor) >> ss_hor;
                     let rows_uv = ((rows_y + ss_ver) >> ss_ver).max(16);
-                    let lf_bytes = stride_y * rows_y * 6
-                        + stride_uv * rows_uv * 2
-                        + rows_y
-                        + rows_uv
-                        + sb128w * 64;
+                    let lf_bytes = stride_y
+                        .checked_mul(rows_y)
+                        .and_then(|v| v.checked_mul(6))
+                        .and_then(|v| {
+                            stride_uv
+                                .checked_mul(rows_uv)
+                                .and_then(|u| u.checked_mul(2))
+                                .and_then(|u| v.checked_add(u))
+                        })
+                        .and_then(|v| v.checked_add(rows_y))
+                        .and_then(|v| v.checked_add(rows_uv))
+                        .and_then(|v| sb128w.checked_mul(64).and_then(|s| v.checked_add(s)))
+                        .ok_or(Error::SizeOverflow {
+                            stage: SizeStage::TotalAllocation,
+                            lhs: stride_y,
+                            rhs: rows_y,
+                        })?;
                     wave_bytes = wave_bytes.saturating_add(lf_bytes);
                 }
                 let nx0 = col_start >> 1;
@@ -10265,6 +10363,13 @@ fn decode_tiles_parallel(
                 let idx64_len = sx1.saturating_sub(sx0).max(1) * sy1.saturating_sub(sy0).max(1);
                 wave_bytes =
                     wave_bytes.saturating_add(noskip_len + idx64_len * core::mem::size_of::<i32>());
+                if has_lr {
+                    let lr_ops_cap = idx64_len.saturating_mul(3).saturating_add(3);
+                    wave_bytes = wave_bytes.saturating_add(
+                        lr_ops_cap
+                            .saturating_mul(core::mem::size_of::<crate::decode::lr::LrTileOp>()),
+                    );
+                }
                 if need_segmap {
                     let tile_seg_w = col_end_sb4.saturating_sub(col_start).max(32);
                     let tile_seg_h = row_end_sb4.saturating_sub(row_start).max(32);
@@ -10288,7 +10393,12 @@ fn decode_tiles_parallel(
             butce,
             bytes: wave_bytes,
         };
-        let mut works: Vec<TileWork> = Vec::with_capacity(wave_r_count * n_cols);
+        let mut works: Vec<TileWork> = Vec::new();
+        works
+            .try_reserve_exact(wave_tiles_count)
+            .map_err(|_| Error::AllocationFailed {
+                requested: wave_tiles_count * core::mem::size_of::<TileWork>(),
+            })?;
         for (tile_row, &(row_start, row_end_sb4, row_end)) in row_bounds_sb4
             .iter()
             .enumerate()
@@ -10304,6 +10414,16 @@ fn decode_tiles_parallel(
                 let col_end = col_end_sb4.min(dec.bw);
                 let idx = tile_row * n_cols + tile_col;
                 let tile_segmap_stride = col_end_sb4.saturating_sub(col_start).max(32);
+                let sx0 = col_start >> 4;
+                let sy0 = row_start >> 4;
+                let sx1 = (col_end_sb4 + 15) >> 4;
+                let sy1 = (row_end_sb4 + 15) >> 4;
+                let idx64_len = sx1.saturating_sub(sx0).max(1) * sy1.saturating_sub(sy0).max(1);
+                let lr_ops_cap = if has_lr {
+                    idx64_len.saturating_mul(3).saturating_add(3)
+                } else {
+                    0
+                };
                 works.push(TileWork {
                     tile_row,
                     tile_col,
@@ -10314,6 +10434,7 @@ fn decode_tiles_parallel(
                     col_end_sb4,
                     col_end,
                     tile_segmap_stride,
+                    lr_ops_cap,
                     data: crate::frame::butce::kopya_vec(tiles[idx])?,
                     cdf: cdf_in.clone(),
                     pic_data: [Vec::new(), Vec::new(), Vec::new()],
@@ -10376,7 +10497,8 @@ fn decode_tiles_parallel(
             let lr = lr_meta_w
                 .as_ref()
                 .as_ref()
-                .map(crate::decode::lr::LrState::fork_for_tile);
+                .map(|lr| lr.fork_for_tile_with_cap(w.lr_ops_cap))
+                .transpose()?;
             let segmap = if need_segmap {
                 let tile_seg_h = w.row_end_sb4.saturating_sub(w.row_start).max(32);
                 crate::frame::butce::dolu_vec(w.tile_segmap_stride * tile_seg_h, 0u8)?
@@ -10561,38 +10683,68 @@ fn decode_tiles_parallel(
                     col_end: usize,
                 }
 
+                let alloc_row_buckets =
+                    |count: usize, cols: usize| -> Result<Vec<Vec<PicTileSrc>>> {
+                        let mut rows = Vec::new();
+                        rows.try_reserve_exact(count)
+                            .map_err(|_| Error::AllocationFailed {
+                                requested: count * core::mem::size_of::<Vec<PicTileSrc>>(),
+                            })?;
+                        for _ in 0..count {
+                            let mut v = Vec::new();
+                            v.try_reserve_exact(cols)
+                                .map_err(|_| Error::AllocationFailed {
+                                    requested: cols * core::mem::size_of::<PicTileSrc>(),
+                                })?;
+                            rows.push(v);
+                        }
+                        Ok(rows)
+                    };
                 let mut plane_row_tiles: [Vec<Vec<PicTileSrc>>; 3] = [
-                    (0..wave_r_count)
-                        .map(|_| Vec::with_capacity(n_cols))
-                        .collect(),
+                    alloc_row_buckets(wave_r_count, n_cols)?,
                     if dec.pic.has_chroma {
-                        (0..wave_r_count)
-                            .map(|_| Vec::with_capacity(n_cols))
-                            .collect()
+                        alloc_row_buckets(wave_r_count, n_cols)?
                     } else {
                         Vec::new()
                     },
                     if dec.pic.has_chroma {
-                        (0..wave_r_count)
-                            .map(|_| Vec::with_capacity(n_cols))
-                            .collect()
+                        alloc_row_buckets(wave_r_count, n_cols)?
                     } else {
                         Vec::new()
                     },
                 ];
                 let mut temporal_row_tiles: Vec<Vec<TemporalTileSrc>> = if save_tmvs {
-                    (0..wave_r_count)
-                        .map(|_| Vec::with_capacity(n_cols))
-                        .collect()
+                    let mut rows = Vec::new();
+                    rows.try_reserve_exact(wave_r_count)
+                        .map_err(|_| Error::AllocationFailed {
+                            requested: wave_r_count * core::mem::size_of::<Vec<TemporalTileSrc>>(),
+                        })?;
+                    for _ in 0..wave_r_count {
+                        let mut v = Vec::new();
+                        v.try_reserve_exact(n_cols)
+                            .map_err(|_| Error::AllocationFailed {
+                                requested: n_cols * core::mem::size_of::<TemporalTileSrc>(),
+                            })?;
+                        rows.push(v);
+                    }
+                    rows
                 } else {
                     Vec::new()
                 };
-                let mut lf_tiles: Vec<LfTileSrc> = if dec.lf.is_some() {
-                    Vec::with_capacity(works.len())
-                } else {
-                    Vec::new()
-                };
-                let mut seg_cdef_tiles: Vec<SegCdefTileSrc> = Vec::with_capacity(works.len());
+                let mut lf_tiles: Vec<LfTileSrc> = Vec::new();
+                if dec.lf.is_some() {
+                    lf_tiles.try_reserve_exact(works.len()).map_err(|_| {
+                        Error::AllocationFailed {
+                            requested: works.len() * core::mem::size_of::<LfTileSrc>(),
+                        }
+                    })?;
+                }
+                let mut seg_cdef_tiles: Vec<SegCdefTileSrc> = Vec::new();
+                seg_cdef_tiles.try_reserve_exact(works.len()).map_err(|_| {
+                    Error::AllocationFailed {
+                        requested: works.len() * core::mem::size_of::<SegCdefTileSrc>(),
+                    }
+                })?;
 
                 for w in works.drain(..) {
                     let local_r = w.tile_row - wave_r_start;
@@ -10688,7 +10840,13 @@ fn decode_tiles_parallel(
                     },
                 }
 
-                let mut tasks: Vec<ScopedMergeTask<'_>> = Vec::with_capacity(wave_r_count * 4 + 2);
+                let tasks_cap = wave_r_count * 4 + 2;
+                let mut tasks: Vec<ScopedMergeTask<'_>> = Vec::new();
+                tasks
+                    .try_reserve_exact(tasks_cap)
+                    .map_err(|_| Error::AllocationFailed {
+                        requested: tasks_cap * core::mem::size_of::<ScopedMergeTask<'_>>(),
+                    })?;
 
                 tasks.push(ScopedMergeTask::SegmapAndCdef {
                     segmap: dec.segmap.as_mut_slice(),
@@ -10919,27 +11077,41 @@ fn decode_tiles_parallel(
                 };
 
                 let n_spawn = guard.total_threads().min(n_merge_tasks).saturating_sub(1);
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let panicked = core::sync::atomic::AtomicBool::new(false);
+                let panicked_ref = &panicked;
+                let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     std::thread::scope(|s| {
                         for _ in 0..n_spawn {
                             // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi
                             // atlanır ve paylaşılan kuyruğu çağıran iş parçacığı boşaltır.
                             if std::thread::Builder::new()
                                 .spawn_scoped(s, || {
-                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(
                                         run_merge,
-                                    ));
+                                    ))
+                                    .is_err()
+                                    {
+                                        panicked_ref
+                                            .store(true, core::sync::atomic::Ordering::Release);
+                                    }
                                 })
                                 .is_err()
                             {
                                 break;
                             }
                         }
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_merge));
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_merge))
+                            .is_err()
+                        {
+                            panicked_ref.store(true, core::sync::atomic::Ordering::Release);
+                        }
                     });
                 }));
                 drop(queue);
                 drop(guard);
+                if scope_res.is_err() || panicked.load(core::sync::atomic::Ordering::Acquire) {
+                    return Err(Error::InvalidState("paralel işçi görevi panikledi"));
+                }
             }
         }
 
@@ -10973,9 +11145,21 @@ fn decode_tiles_parallel(
                 },
             }
 
-            let works_arc: Arc<Vec<Mutex<TileWork>>> =
-                Arc::new(works.into_iter().map(Mutex::new).collect());
-            let mut jobs: Vec<MergeComponent> = Vec::with_capacity(6);
+            let mut works_locked: Vec<Mutex<TileWork>> = Vec::new();
+            works_locked
+                .try_reserve_exact(works.len())
+                .map_err(|_| Error::AllocationFailed {
+                    requested: works.len() * core::mem::size_of::<Mutex<TileWork>>(),
+                })?;
+            for w in works {
+                works_locked.push(Mutex::new(w));
+            }
+            let works_arc: Arc<Vec<Mutex<TileWork>>> = Arc::new(works_locked);
+            let mut jobs: Vec<MergeComponent> = Vec::new();
+            jobs.try_reserve_exact(6)
+                .map_err(|_| Error::AllocationFailed {
+                    requested: 6 * core::mem::size_of::<MergeComponent>(),
+                })?;
             jobs.push(MergeComponent::PicPlane {
                 plane: 0,
                 data: core::mem::take(&mut dec.pic.data[0]),
@@ -11508,5 +11692,67 @@ mod tests {
             *p = nokta(i);
         }
         pts
+    }
+
+    #[test]
+    fn cok_karolu_intrabc_ust_sol_karo_sinirinda_paniklemez() {
+        let butce = Butce::sinirsiz();
+        let seq = SequenceHeader::default();
+        let mut hdr = FrameHeader {
+            width: [256, 256],
+            height: 256,
+            allow_intrabc: true,
+            ..FrameHeader::default()
+        };
+        hdr.tiling.cols = 2;
+        hdr.tiling.rows = 2;
+        hdr.tiling.col_start_sb[0] = 0;
+        hdr.tiling.col_start_sb[1] = 2;
+        hdr.tiling.col_start_sb[2] = 4;
+        hdr.tiling.row_start_sb[0] = 0;
+        hdr.tiling.row_start_sb[1] = 2;
+        hdr.tiling.row_start_sb[2] = 4;
+        let dsp = DspDispatch::select(crate::cpu::CpuFlags::NONE);
+        let refs: [Option<Arc<RefFrame>>; 8] = Default::default();
+        let mut work_bufs = WorkFrameBufs::default();
+        let buf_pool = DecodeBufPool::new(1);
+
+        let mut dec = Dec::new(
+            &seq,
+            &hdr,
+            &dsp,
+            &refs,
+            None,
+            &mut work_bufs,
+            &buf_pool,
+            &butce,
+            false,
+            false,
+        )
+        .expect("Dec::new");
+
+        // Üst-sol karo: `[0..32) × [0..32)` 4×4 blok (`128 × 128` luma piksel, tam kare `256 × 256`).
+        let mut tile_pic = dec
+            .pic
+            .fork_for_tile(0, 32, 0, 32, true)
+            .expect("fork_for_tile");
+        for (i, b) in tile_pic.data[0].iter_mut().enumerate() {
+            *b = (i & 0xFF) as u8;
+        }
+        assert_eq!(tile_pic.alloc_w, 128);
+        assert_eq!(tile_pic.alloc_h, 128);
+        dec.pic = tile_pic;
+
+        // Karonun sağ-alt sınırındaki (`bx = 28, by = 28`, `bw4 = 4, bh4 = 4` -> `x = 112..128, y = 112..128`)
+        // bir blokta sol-üst komşudan (`mv = (-64, -64)` -> `(-8, -8)` piksel) IntraBC kopyası:
+        // `alloc_w`/`alloc_h` düzeltmesi olmadan `emu_edge` tam kare boyutunu (`256×256`) varsayıp
+        // `128×128` karo tamponunun dışına çıkarak paniklerdi.
+        dec.bx = 28;
+        dec.by = 28;
+        dec.intrabc_mc_plane(0, 28, 28, 4, 4, Mv { x: -64, y: -64 });
+        if dec.has_chroma {
+            dec.intrabc_mc_plane(1, 28, 28, 4, 4, Mv { x: -64, y: -64 });
+            dec.intrabc_mc_plane(2, 28, 28, 4, 4, Mv { x: -64, y: -64 });
+        }
     }
 }

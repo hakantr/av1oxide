@@ -24,7 +24,6 @@
 //! (`decode.c:2484-2496`, `2681-2699`).
 #![forbid(unsafe_code)]
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::bitstream::frame_header::{FrameHeader, RestorationType};
@@ -186,6 +185,30 @@ impl LrState {
             ss_hor: self.ss_hor,
             ss_ver: self.ss_ver,
         }
+    }
+
+    /// Paralel tile çözümü için `tile_ops` kapasitesi önceden ayrılmış hafif `LrState` kopyası oluşturur.
+    pub(crate) fn fork_for_tile_with_cap(&self, cap: usize) -> crate::error::Result<Self> {
+        let mut ops = Vec::new();
+        ops.try_reserve_exact(cap)
+            .map_err(|_| crate::error::Error::AllocationFailed {
+                requested: cap * core::mem::size_of::<LrTileOp>(),
+            })?;
+        Ok(Self {
+            restore_planes: self.restore_planes,
+            sb128w: self.sb128w,
+            mask: Vec::new(),
+            tile_ops: Some(ops),
+            lr_ref: [LrUnit::default(); 3],
+            kind: self.kind,
+            unit_size: self.unit_size,
+            width: self.width,
+            height: self.height,
+            coded_width: self.coded_width,
+            sr_denom: self.sr_denom,
+            ss_hor: self.ss_hor,
+            ss_ver: self.ss_ver,
+        })
     }
 
     /// Paralel tile çözümünde kaydedilen `other.tile_ops` işlemlerini kare
@@ -915,8 +938,32 @@ fn apply_parallel_sbrows(
                     lpf: Vec<u8>,
                     tools: ToolCounts,
                 }
+                struct LrInplaceBudgetGuard<'a> {
+                    butce: &'a crate::frame::butce::Butce,
+                    bytes: usize,
+                }
+                impl Drop for LrInplaceBudgetGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.bytes > 0 {
+                            self.butce.birak(self.bytes);
+                        }
+                    }
+                }
                 let n_workers = total_threads.min(sbh).max(1);
-                let mut worker_bufs: Vec<LrWorkerScratch> = Vec::with_capacity(n_workers);
+                let extra_lr_bytes = n_workers
+                    .saturating_mul(2 * max_border_len)
+                    .saturating_add(n_workers.saturating_sub(1).saturating_mul(max_lpf_len));
+                butce.ayir(extra_lr_bytes)?;
+                let _lr_inplace_guard = LrInplaceBudgetGuard {
+                    butce,
+                    bytes: extra_lr_bytes,
+                };
+                let mut worker_bufs: Vec<LrWorkerScratch> = Vec::new();
+                worker_bufs.try_reserve_exact(n_workers).map_err(|_| {
+                    crate::error::Error::AllocationFailed {
+                        requested: n_workers * core::mem::size_of::<LrWorkerScratch>(),
+                    }
+                })?;
                 for _ in 0..n_workers {
                     worker_bufs.push(LrWorkerScratch {
                         border: [
@@ -1164,31 +1211,49 @@ fn apply_parallel_sbrows(
                     }
                 };
 
+                let panicked = core::sync::atomic::AtomicBool::new(false);
+                let panicked_ref = &panicked;
+                let mut scope_failed = false;
                 if let Some((first_wb, rest_wbs)) = worker_bufs.split_first_mut() {
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         std::thread::scope(|s| {
                             for wb in rest_wbs {
                                 // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi
                                 // atlanır ve paylaşılan kuyruğu çağıran iş parçacığı boşaltır.
                                 if std::thread::Builder::new()
                                     .spawn_scoped(s, || {
-                                        let _ = std::panic::catch_unwind(
-                                            std::panic::AssertUnwindSafe(|| run_worker(wb)),
-                                        );
+                                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                            || run_worker(wb),
+                                        ))
+                                        .is_err()
+                                        {
+                                            panicked_ref
+                                                .store(true, core::sync::atomic::Ordering::Release);
+                                        }
                                     })
                                     .is_err()
                                 {
                                     break;
                                 }
                             }
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 run_worker(first_wb)
-                            }));
+                            }))
+                            .is_err()
+                            {
+                                panicked_ref.store(true, core::sync::atomic::Ordering::Release);
+                            }
                         });
                     }));
+                    scope_failed = scope_res.is_err();
                 }
                 drop(queue);
                 drop(guard);
+                if scope_failed || panicked.load(core::sync::atomic::Ordering::Acquire) {
+                    return Err(crate::error::Error::InvalidState(
+                        "paralel işçi görevi panikledi",
+                    ));
+                }
 
                 for wb in &worker_bufs {
                     tools.lr_wiener7 += wb.tools.lr_wiener7;
@@ -1209,22 +1274,19 @@ fn apply_parallel_sbrows(
         tools: ToolCounts,
     }
 
+    struct LrWaveBudgetGuard<'a> {
+        butce: &'a crate::frame::butce::Butce,
+        bytes: usize,
+    }
+    impl Drop for LrWaveBudgetGuard<'_> {
+        fn drop(&mut self) {
+            if self.bytes > 0 {
+                self.butce.birak(self.bytes);
+            }
+        }
+    }
+
     let wave_size = pool.n_threads().min(sbh).max(1);
-    let mut jobs: Vec<SbRowJob> = (0..wave_size)
-        .map(|_| SbRowJob {
-            sby: 0,
-            y_range: [(0, 0); 3],
-            dst: [Vec::new(), Vec::new(), Vec::new()],
-            tools: ToolCounts::default(),
-        })
-        .collect();
-
-    let pre0 = Arc::new(core::mem::take(&mut pre_cdef.data[0]));
-    let pre1 = Arc::new(core::mem::take(&mut pre_cdef.data[1]));
-    let pre2 = Arc::new(core::mem::take(&mut pre_cdef.data[2]));
-    let pre_strides = pre_cdef.stride;
-    let mask_arc = Arc::new(st.mask.clone());
-
     let restore_planes = st.restore_planes;
     let sb128w = st.sb128w;
     let unit_size_arr = st.unit_size;
@@ -1237,6 +1299,51 @@ fn apply_parallel_sbrows(
     let hbd = bd != BitDepth::Eight;
     let wiener_fns = kernels.wiener;
     let sgr_fns = kernels.sgr;
+
+    let max_sb_rows_y = (1usize << (6 + sb128)) + 8;
+    let mut per_job_max = 0usize;
+    for (p, &stride_p) in strides.iter().enumerate() {
+        if (restore_planes >> p) & 1 != 0 {
+            let psv = if p == 0 { 0 } else { ss_ver };
+            let rh = (max_sb_rows_y >> psv).max(1);
+            per_job_max = per_job_max
+                .saturating_add(rh * stride_p)
+                .saturating_add(2 * rh * 4 * bpp)
+                .saturating_add(8 * stride_p);
+        }
+    }
+    let mask_bytes = st
+        .mask
+        .len()
+        .saturating_mul(core::mem::size_of::<[[LrUnit; 4]; 3]>());
+    let wave_budget_bytes = mask_bytes
+        .saturating_add(wave_size.saturating_mul(per_job_max))
+        .saturating_sub(8 * max_lpf_stride);
+    butce.ayir(wave_budget_bytes)?;
+    let _lr_wave_guard = LrWaveBudgetGuard {
+        butce,
+        bytes: wave_budget_bytes,
+    };
+
+    let mut jobs: Vec<SbRowJob> = Vec::new();
+    jobs.try_reserve_exact(wave_size)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: wave_size * core::mem::size_of::<SbRowJob>(),
+        })?;
+    for _ in 0..wave_size {
+        jobs.push(SbRowJob {
+            sby: 0,
+            y_range: [(0, 0); 3],
+            dst: [Vec::new(), Vec::new(), Vec::new()],
+            tools: ToolCounts::default(),
+        });
+    }
+
+    let mask_arc = Arc::new(crate::frame::butce::kopya_vec(&st.mask)?);
+    let pre0 = Arc::new(core::mem::take(&mut pre_cdef.data[0]));
+    let pre1 = Arc::new(core::mem::take(&mut pre_cdef.data[1]));
+    let pre2 = Arc::new(core::mem::take(&mut pre_cdef.data[2]));
+    let pre_strides = pre_cdef.stride;
 
     let mut wave_res: crate::error::Result<()> = Ok(());
     for wave_start in (0..sbh).step_by(wave_size) {
@@ -1583,7 +1690,10 @@ impl Apply<'_> {
         let mut bit = 0usize;
         let backup_h = row_h - y;
         // `pre_lr_border[2][128 + 8][4]`: birim başına sol dört sütun.
-        let mut border = [vec![0u8; backup_h * 4 * bpp], vec![0u8; backup_h * 4 * bpp]];
+        let mut border = [
+            self.butce.gecici(backup_h * 4 * bpp, 0u8)?,
+            self.butce.gecici(backup_h * 4 * bpp, 0u8)?,
+        ];
         let stride = pic.stride[p];
         let mut lpf_opt = None;
         while x + max_unit_size <= w {

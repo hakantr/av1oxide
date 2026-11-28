@@ -2172,7 +2172,18 @@ fn decode_grid_wave(
                         .join()
                         .map_err(|_| Error::InvalidState("grid karo iş parçacığı sonlandı"))??,
                     KaroIsi::Seri(tid) => {
-                        decode_item_planar(container, tid, config, 1, is_alpha, depth + 1, butce)?
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            decode_item_planar(
+                                container,
+                                tid,
+                                config,
+                                1,
+                                is_alpha,
+                                depth + 1,
+                                butce,
+                            )
+                        }))
+                        .map_err(|_| Error::InvalidState("grid karo iş parçacığı sonlandı"))??
                     }
                 };
                 wave_tiles.push(tile);
@@ -2288,6 +2299,8 @@ where
                 rhs: core::mem::size_of::<std::thread::ScopedJoinHandle<'_, ()>>(),
             })?;
         let _handles_guard = Butce::tut(butce, handles_bytes)?;
+        let panik_bayragi = core::sync::atomic::AtomicBool::new(false);
+        let panik_ref = &panik_bayragi;
         let panik = std::thread::scope(|s| {
             let mut handles: Vec<std::thread::ScopedJoinHandle<'_, ()>> = Vec::new();
             if handles.try_reserve_exact(worker_count - 1).is_ok() {
@@ -2296,16 +2309,26 @@ where
                     let calis = &calis;
                     // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi atlanır.
                     match std::thread::Builder::new().spawn_scoped(s, move || {
-                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             calis(&butce_w);
-                        }));
+                        }))
+                        .is_err()
+                        {
+                            panik_ref.store(true, Ordering::Release);
+                        }
                     }) {
                         Ok(h) => handles.push(h),
                         Err(_) => break,
                     }
                 }
             }
-            calis(butce);
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                calis(butce);
+            }))
+            .is_err()
+            {
+                panik_ref.store(true, Ordering::Release);
+            }
             let mut panik = false;
             for h in handles {
                 panik |= h.join().is_err();
@@ -2316,7 +2339,7 @@ where
         if let Some((_, err)) = y.hata {
             return Err(err);
         }
-        if panik || y.yazilan < ids.len() {
+        if panik || panik_bayragi.load(Ordering::Acquire) || y.yazilan < ids.len() {
             return Err(Error::InvalidState("grid karo iş parçacığı sonlandı"));
         }
         return Ok(());

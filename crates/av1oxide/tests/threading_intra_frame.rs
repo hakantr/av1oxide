@@ -30,6 +30,16 @@ fn repo_root() -> PathBuf {
 /// `Decoder::send_packet` paketlerine böler.
 fn read_packets(path: &Path) -> Vec<Vec<u8>> {
     let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let packets = read_packets_from_bytes(&data);
+    assert!(
+        !packets.is_empty(),
+        "akıştan paket çıkarılamadı: {}",
+        path.display()
+    );
+    packets
+}
+
+fn read_packets_from_bytes(data: &[u8]) -> Vec<Vec<u8>> {
     if data.len() >= 32 && &data[0..4] == b"DKIF" && &data[8..12] == b"AV01" {
         let mut packets = Vec::new();
         let mut pos = 32usize;
@@ -111,12 +121,12 @@ fn read_packets(path: &Path) -> Vec<Vec<u8>> {
     let mut fu = 0u64;
     while pos < data.len() {
         if tu == 0 {
-            let Some((v, c)) = leb(&data, pos) else { break };
+            let Some((v, c)) = leb(data, pos) else { break };
             pos += c;
             tu = v;
         }
         if fu == 0 {
-            let Some((v, c)) = leb(&data, pos) else { break };
+            let Some((v, c)) = leb(data, pos) else { break };
             if v + c as u64 > tu {
                 break;
             }
@@ -124,27 +134,23 @@ fn read_packets(path: &Path) -> Vec<Vec<u8>> {
             tu -= c as u64;
             fu = v;
         }
-        let Some((len, c)) = leb(&data, pos) else {
-            break;
-        };
-        if len + c as u64 > fu {
+        if let Some((len, c)) = leb(data, pos) {
+            if len + c as u64 > fu {
+                break;
+            }
+            pos += c;
+            let end = pos + len as usize;
+            if end > data.len() {
+                break;
+            }
+            packets.push(data[pos..end].to_vec());
+            pos = end;
+            fu -= len + c as u64;
+            tu = tu.saturating_sub(len + c as u64);
+        } else {
             break;
         }
-        pos += c;
-        let end = pos + len as usize;
-        if end > data.len() {
-            break;
-        }
-        packets.push(data[pos..end].to_vec());
-        pos = end;
-        fu -= len + c as u64;
-        tu = tu.saturating_sub(len + c as u64);
     }
-    assert!(
-        !packets.is_empty(),
-        "akıştan paket çıkarılamadı: {}",
-        path.display()
-    );
     packets
 }
 
@@ -460,5 +466,125 @@ fn paralel_karo_temporal_hits_ve_tmvs_atlama_tutarliligi() {
     assert!(
         peak4 <= peak1.saturating_mul(2),
         "paralel karo tepe bütçesi ({peak4}) 2x tek iş parçacığını ({peak1}) aşmamalı"
+    );
+}
+
+#[test]
+fn cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz() {
+    // 2 karolu `allow_intrabc = true` gömülü AV1 OBU akışları (`test12259.obu` ve `test8810.obu`).
+    const EMBEDDED_MULTI_TILE_INTRABC_1: &[u8] = &[
+        18, 128, 0, 10, 142, 128, 128, 128, 128, 128, 128, 0, 16, 0, 0, 4, 36, 165, 226, 95, 127,
+        129, 1, 1, 16, 0, 26, 148, 128, 128, 128, 0, 23, 179, 131, 222, 71, 179, 246, 95, 17, 235,
+        152, 64, 0, 0, 0, 0, 0, 0, 0, 0, 34, 188, 128, 128, 0, 128, 251, 204, 94, 239, 185, 174,
+        237, 2, 227, 153, 15, 136, 44, 6, 135, 254, 106, 143, 211, 42, 220, 59, 120, 182, 154, 8,
+        184, 26, 79, 174, 7, 110, 70, 100, 241, 107, 140, 17, 175, 42, 212, 48, 163, 156, 18, 23,
+        27, 127, 105, 93, 95, 250, 188, 72, 0, 0, 0, 0, 0, 34, 176, 128, 128, 128, 128, 128, 0,
+        224, 251, 213, 65, 36, 53, 251, 78, 182, 220, 209, 50, 201, 141, 115, 20, 230, 221, 85,
+        126, 126, 100, 52, 164, 84, 121, 163, 49, 97, 67, 49, 57, 173, 179, 170, 52, 197, 96, 113,
+        23, 31, 136, 165, 205, 244, 175, 128, 0,
+    ];
+    const EMBEDDED_MULTI_TILE_INTRABC_2: &[u8] = &[
+        203, 4, 201, 4, 3, 18, 128, 0, 170, 128, 128, 0, 10, 164, 128, 128, 128, 0, 20, 0, 0, 0,
+        200, 0, 4, 124, 113, 168, 0, 0, 9, 151, 150, 0, 0, 2, 8, 139, 128, 9, 196, 6, 167, 241,
+        162, 244, 199, 119, 102, 0, 0, 0, 0, 0, 144, 132, 128, 128, 128, 128, 0, 50, 139, 132, 128,
+        0, 16, 0, 217, 16, 85, 128, 0, 0, 0, 48, 18, 14, 72, 173, 153, 231, 36, 183, 7, 67, 80,
+        140, 149, 255, 101, 177, 236, 219, 71, 114, 31, 234, 173, 200, 84, 42, 137, 1, 181, 67,
+        123, 120, 0, 0, 52, 1, 187, 175, 237, 105, 207, 224, 27, 17, 165, 15, 19, 212, 20, 0, 76,
+        165, 165, 143, 9, 254, 28, 228, 155, 70, 14, 213, 21, 85, 86, 155, 31, 211, 251, 213, 28,
+        78, 94, 103, 182, 39, 130, 95, 218, 18, 127, 109, 122, 51, 44, 189, 101, 58, 47, 5, 50,
+        141, 20, 96, 58, 42, 179, 21, 221, 147, 230, 24, 54, 211, 164, 17, 47, 181, 106, 192, 235,
+        191, 83, 120, 136, 192, 87, 239, 97, 100, 184, 242, 129, 204, 223, 228, 147, 78, 149, 59,
+        194, 25, 47, 78, 216, 238, 14, 41, 94, 23, 142, 186, 11, 173, 143, 60, 171, 28, 158, 44,
+        107, 26, 185, 69, 189, 216, 137, 255, 250, 214, 102, 17, 186, 254, 13, 133, 42, 204, 244,
+        68, 12, 146, 68, 71, 146, 249, 105, 21, 209, 154, 160, 184, 154, 172, 141, 129, 138, 184,
+        48, 34, 87, 74, 6, 85, 196, 192, 8, 148, 10, 81, 157, 191, 254, 87, 215, 78, 7, 218, 179,
+        149, 8, 10, 79, 189, 185, 203, 60, 9, 102, 155, 208, 125, 215, 83, 121, 54, 209, 52, 218,
+        75, 122, 52, 241, 149, 64, 239, 115, 172, 145, 125, 129, 90, 143, 252, 180, 101, 226, 253,
+        127, 186, 249, 92, 253, 101, 113, 254, 42, 254, 2, 104, 164, 21, 9, 144, 41, 113, 113, 146,
+        93, 54, 5, 187, 253, 239, 100, 144, 105, 151, 212, 2, 133, 5, 148, 227, 109, 239, 19, 68,
+        112, 250, 115, 6, 142, 81, 188, 215, 248, 88, 195, 118, 46, 39, 145, 183, 146, 249, 121,
+        186, 169, 204, 132, 160, 114, 101, 225, 15, 242, 79, 48, 189, 254, 153, 64, 218, 8, 17,
+        132, 111, 35, 34, 2, 179, 158, 171, 97, 214, 118, 64, 0, 0, 0, 0, 0, 0, 0, 254, 106, 15,
+        124, 8, 242, 218, 159, 207, 193, 139, 189, 142, 203, 212, 235, 216, 250, 164, 119, 175,
+        119, 128, 24, 58, 54, 203, 197, 23, 20, 95, 234, 144, 219, 198, 16, 125, 201, 243, 196, 60,
+        187, 190, 114, 236, 177, 35, 25, 108, 193, 210, 226, 122, 79, 177, 127, 227, 71, 45, 200,
+        106, 255, 14, 238, 216, 216, 171, 188, 231, 44, 23, 58, 60, 239, 10, 64, 239, 185, 150, 80,
+        9, 43, 151, 2, 48, 88, 172, 208, 213, 165, 185, 255, 178, 249, 163, 252, 238, 87, 11, 62,
+        147, 254, 66, 43, 126, 34, 106, 109, 174, 207, 225, 170, 99, 178, 124, 147, 75, 255, 255,
+        169, 59, 12, 110, 157, 78, 175, 8, 215, 212, 190, 176, 248, 144, 98, 124, 127, 21, 255,
+        164, 28, 64, 139, 247, 254, 127, 7, 50, 82, 80, 116, 38, 163, 245, 75, 25, 97, 1, 56, 46,
+        246, 123, 141, 153, 57, 42, 64, 0, 0,
+    ];
+    let mut packet_sets: Vec<Vec<Vec<u8>>> = vec![
+        vec![EMBEDDED_MULTI_TILE_INTRABC_1.to_vec()],
+        read_packets_from_bytes(EMBEDDED_MULTI_TILE_INTRABC_2),
+    ];
+    let root = repo_root();
+    let argon =
+        root.join(".cache/argon/extracted/argon_coveragetool_av1_base_and_extended_profiles_v2.1");
+    for rel in [
+        "profile0_core/streams/test10440.obu",
+        "profile0_core/streams/test10455.obu",
+        "profile0_core/streams/test1115.obu",
+        "profile0_core/streams/test647.obu",
+        "profile0_core/streams/test7294.obu",
+    ] {
+        let p = argon.join(rel);
+        if p.exists() {
+            packet_sets.push(read_packets(&p));
+        }
+    }
+
+    let mut total_intrabc_blocks = 0u64;
+    let mut total_multi_tile_frames = 0usize;
+    for (idx, packets) in packet_sets.iter().enumerate() {
+        let run_intrabc = |n_threads: usize| {
+            let mut dec = Decoder::new(Config {
+                n_threads,
+                max_frame_delay: 1,
+                apply_grain: true,
+                output_invisible_frames: true,
+                ..Config::default()
+            })
+            .expect("decoder");
+            dec.set_collect_diagnostics(true);
+            let mut digests = Vec::new();
+            for pkt in packets {
+                dec.send_packet(&Packet::new(pkt)).expect("send_packet");
+                while let Some(f) = dec.receive_frame().expect("receive_frame") {
+                    digests.push(frame_digest(&f));
+                }
+            }
+            dec.flush();
+            while let Some(f) = dec.receive_frame().expect("receive_frame") {
+                digests.push(frame_digest(&f));
+            }
+            let intrabc_blocks: u64 = dec.decoded_tool_counts().iter().map(|t| t.intrabc).sum();
+            let multi_tile_frames: usize = dec
+                .decoded_tool_counts()
+                .iter()
+                .filter(|t| t.multi_tile_frame)
+                .count();
+            (digests, intrabc_blocks, multi_tile_frames)
+        };
+        let (d1, ibc1, mt1) = run_intrabc(1);
+        let (d4, ibc4, mt4) = run_intrabc(4);
+        assert!(
+            !d1.is_empty(),
+            "akış #{idx} en az bir kare çözmeli (d1={}, mt1={mt1}, ibc1={ibc1})",
+            d1.len()
+        );
+        assert_eq!(
+            d1, d4,
+            "akış #{idx} çok-karolu IntraBC çıktısı n_threads=1 ve 4 özdeş olmalı"
+        );
+        assert_eq!(ibc1, ibc4);
+        assert_eq!(mt1, mt4);
+        total_intrabc_blocks += ibc1;
+        total_multi_tile_frames += mt1;
+    }
+    assert!(
+        total_intrabc_blocks > 0 && total_multi_tile_frames > 0,
+        "test kümesi hem çok-karolu allow_intrabc hem de IntraBC blokları çözmeli"
     );
 }

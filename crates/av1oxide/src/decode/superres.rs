@@ -191,15 +191,47 @@ pub(crate) fn upscale_planes(
             continue;
         }
         let wave_size = max_wave.min(n_stripes);
-        let mut jobs: Vec<ResizeJob> = (0..wave_size)
-            .map(|_| {
-                Ok(ResizeJob {
-                    y0: 0,
-                    rows: 0,
-                    buf: dolu_vec(stripe_rows * ds, 0u8)?,
-                })
-            })
-            .collect::<crate::error::Result<Vec<_>>>()?;
+        let strip_bytes = stripe_rows
+            .checked_mul(ds)
+            .ok_or(crate::error::Error::SizeOverflow {
+                stage: crate::error::SizeStage::PlaneArea,
+                lhs: stripe_rows,
+                rhs: ds,
+            })?;
+        let wave_bytes =
+            wave_size
+                .checked_mul(strip_bytes)
+                .ok_or(crate::error::Error::SizeOverflow {
+                    stage: crate::error::SizeStage::TotalAllocation,
+                    lhs: wave_size,
+                    rhs: strip_bytes,
+                })?;
+        butce.ayir(wave_bytes)?;
+        struct SuperresWaveGuard<'a> {
+            butce: &'a crate::frame::butce::Butce,
+            bytes: usize,
+        }
+        impl Drop for SuperresWaveGuard<'_> {
+            fn drop(&mut self) {
+                self.butce.birak(self.bytes);
+            }
+        }
+        let _wave_guard = SuperresWaveGuard {
+            butce,
+            bytes: wave_bytes,
+        };
+        let mut jobs: Vec<ResizeJob> = Vec::new();
+        jobs.try_reserve_exact(wave_size)
+            .map_err(|_| crate::error::Error::AllocationFailed {
+                requested: wave_size * core::mem::size_of::<ResizeJob>(),
+            })?;
+        for _ in 0..wave_size {
+            jobs.push(ResizeJob {
+                y0: 0,
+                rows: 0,
+                buf: dolu_vec(strip_bytes, 0u8)?,
+            });
+        }
         let src_arc = Arc::new(core::mem::take(&mut src[p]));
         let mut plane_res: crate::error::Result<()> = Ok(());
         for wave_start in (0..n_stripes).step_by(wave_size) {

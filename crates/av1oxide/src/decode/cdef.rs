@@ -556,6 +556,7 @@ pub(crate) fn apply(
                 n_bands,
                 state,
                 tools,
+                butce,
                 pool,
             );
         }
@@ -583,6 +584,7 @@ pub(crate) fn apply(
             n_bands,
             state,
             tools,
+            butce,
             pool,
         );
     }
@@ -979,6 +981,7 @@ fn apply_parallel_inplace(
     n_bands: usize,
     state: &CdefState,
     tools: &mut ToolCounts,
+    butce: &crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
 ) -> crate::error::Result<()> {
     use crate::frame::butce::dolu_vec;
@@ -1011,6 +1014,7 @@ fn apply_parallel_inplace(
             n_bands,
             state,
             tools,
+            butce,
             pool,
         );
     }
@@ -1052,8 +1056,21 @@ fn apply_parallel_inplace(
                 n_bands,
                 state,
                 tools,
+                butce,
                 pool,
             );
+        }
+    }
+
+    struct CdefTempBudgetGuard<'a> {
+        butce: &'a crate::frame::butce::Butce,
+        bytes: usize,
+    }
+    impl Drop for CdefTempBudgetGuard<'_> {
+        fn drop(&mut self) {
+            if self.bytes > 0 {
+                self.butce.birak(self.bytes);
+            }
         }
     }
 
@@ -1068,9 +1085,13 @@ fn apply_parallel_inplace(
     // 1. Paralel yerinde yazma başlamadan önce şerit sınırlarının 2 üst + 2 alt
     // filtre öncesi satırlarını kaydet (kalıcı thread'de yaşar ve düşer; scoped
     // işçilerde 0 alloc / 0 free).
-    let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(n_chunks);
-    let mut seam_tops: Vec<[Vec<u8>; 3]> = Vec::with_capacity(n_chunks);
-    let mut seam_bots: Vec<[Vec<u8>; 3]> = Vec::with_capacity(n_chunks);
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    ranges
+        .try_reserve_exact(n_chunks)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: n_chunks * core::mem::size_of::<(usize, usize)>(),
+        })?;
+    let mut seam_bytes = 0usize;
     for c in 0..n_chunks {
         let band_start = (c * n_bands) / n_chunks;
         let band_end = ((c + 1) * n_bands) / n_chunks;
@@ -1078,6 +1099,48 @@ fn apply_parallel_inplace(
             continue;
         }
         ranges.push((band_start, band_end));
+        let by0 = band_start * 2;
+        let by1 = band_end * 2;
+        if by0 > 0 {
+            for p in 0..n_planes {
+                seam_bytes = seam_bytes.saturating_add(prefix + 2 * plane_stride(p));
+            }
+        }
+        if by1 < bh {
+            for p in 0..n_planes {
+                seam_bytes = seam_bytes.saturating_add(prefix + 2 * plane_stride(p));
+            }
+        }
+    }
+    let actual_chunks = ranges.len();
+    let n_workers = total_threads.min(actual_chunks).max(1);
+    let one_worker_buf_bytes = 3 * ((prefix + 2 * y_stride) + 2 * (prefix + 2 * uv_stride));
+    // 1 işçinin 9 satır tamponu zaten `cdef::apply` başında `butce.gecici` ile tutulur;
+    // ek `(n_workers - 1)` işçinin tamponlarını ve şerit dikiş yedeklerini deftere işle.
+    let extra_cdef_bytes = seam_bytes.saturating_add(
+        n_workers
+            .saturating_sub(1)
+            .saturating_mul(one_worker_buf_bytes),
+    );
+    butce.ayir(extra_cdef_bytes)?;
+    let _cdef_budget_guard = CdefTempBudgetGuard {
+        butce,
+        bytes: extra_cdef_bytes,
+    };
+
+    let mut seam_tops: Vec<[Vec<u8>; 3]> = Vec::new();
+    seam_tops.try_reserve_exact(actual_chunks).map_err(|_| {
+        crate::error::Error::AllocationFailed {
+            requested: actual_chunks * core::mem::size_of::<[Vec<u8>; 3]>(),
+        }
+    })?;
+    let mut seam_bots: Vec<[Vec<u8>; 3]> = Vec::new();
+    seam_bots.try_reserve_exact(actual_chunks).map_err(|_| {
+        crate::error::Error::AllocationFailed {
+            requested: actual_chunks * core::mem::size_of::<[Vec<u8>; 3]>(),
+        }
+    })?;
+    for &(band_start, band_end) in &ranges {
         let by0 = band_start * 2;
         let by1 = band_end * 2;
         let mut st = [Vec::new(), Vec::new(), Vec::new()];
@@ -1115,7 +1178,6 @@ fn apply_parallel_inplace(
     }
 
     // 2. `pic.data[0..3]` düzlemlerini `split_at_mut` ile ayrık şeritlere böl.
-    let actual_chunks = ranges.len();
     let [y_plane, u_plane, v_plane] = &mut pic.data;
     let mut rem_y = y_plane.as_mut_slice();
     let mut rem_u = u_plane.as_mut_slice();
@@ -1531,30 +1593,46 @@ fn apply_parallel_inplace(
         }
     };
 
+    let panicked = core::sync::atomic::AtomicBool::new(false);
+    let panicked_ref = &panicked;
+    let mut scope_failed = false;
     if let Some((first_wb, rest_wbs)) = worker_bufs.split_first_mut() {
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             std::thread::scope(|s| {
                 for wb in rest_wbs {
                     // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi atlanır ve
                     // paylaşılan kuyruğu çağıran iş parçacığı (ve açılabilen işçiler) boşaltır.
                     if std::thread::Builder::new()
                         .spawn_scoped(s, || {
-                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 run_worker(wb)
-                            }));
+                            }))
+                            .is_err()
+                            {
+                                panicked_ref.store(true, core::sync::atomic::Ordering::Release);
+                            }
                         })
                         .is_err()
                     {
                         break;
                     }
                 }
-                let _ =
-                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker(first_wb)));
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker(first_wb)))
+                    .is_err()
+                {
+                    panicked_ref.store(true, core::sync::atomic::Ordering::Release);
+                }
             });
         }));
+        scope_failed = scope_res.is_err();
     }
     drop(queue);
     drop(guard);
+    if scope_failed || panicked.load(core::sync::atomic::Ordering::Acquire) {
+        return Err(crate::error::Error::InvalidState(
+            "paralel işçi görevi panikledi",
+        ));
+    }
 
     for wb in &worker_bufs {
         tools.cdef_skipped64 += wb.tools.cdef_skipped64;
@@ -1597,9 +1675,10 @@ fn apply_parallel_bands(
     n_bands: usize,
     state: &CdefState,
     tools: &mut ToolCounts,
+    butce: &crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
 ) -> crate::error::Result<()> {
-    use crate::frame::butce::dolu_vec;
+    use crate::frame::butce::{dolu_vec, kopya_vec};
     use alloc::sync::Arc;
 
     struct BandChunk {
@@ -1607,6 +1686,18 @@ fn apply_parallel_bands(
         band_end: usize,
         dst: [Vec<u8>; 3],
         tools: ToolCounts,
+    }
+
+    struct CdefBandsBudgetGuard<'a> {
+        butce: &'a crate::frame::butce::Butce,
+        bytes: usize,
+    }
+    impl Drop for CdefBandsBudgetGuard<'_> {
+        fn drop(&mut self) {
+            if self.bytes > 0 {
+                self.butce.birak(self.bytes);
+            }
+        }
     }
 
     let plane_stride = |p: usize| if p == 0 { y_stride } else { uv_stride };
@@ -1621,10 +1712,23 @@ fn apply_parallel_bands(
     // Her bant dilimi için filtre öncesi satırların yerel kopyasını (+ `2 * bpp` sağ
     // kenar SIMD dolgu payı) oluştur; `pic.data` ise komşu `top`/`bottom`
     // okumaları için salt-okunur kalır.
-    let mut jobs: Vec<BandChunk> = Vec::with_capacity(n_chunks);
+    let mut jobs: Vec<BandChunk> = Vec::new();
+    jobs.try_reserve_exact(n_chunks)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: n_chunks * core::mem::size_of::<BandChunk>(),
+        })?;
+    let mut total_band_bytes = state
+        .noskip
+        .len()
+        .saturating_add(state.idx64.len() * core::mem::size_of::<i32>());
     let mut band_cur = 0usize;
     while band_cur < n_bands {
         let band_end = (band_cur + bands_per_chunk).min(n_bands);
+        let chunk_bands = band_end - band_cur;
+        for p in 0..n_planes {
+            total_band_bytes = total_band_bytes
+                .saturating_add(plane_h(p) * chunk_bands * plane_stride(p) + 2 * bpp);
+        }
         jobs.push(BandChunk {
             band_start: band_cur,
             band_end,
@@ -1633,14 +1737,26 @@ fn apply_parallel_bands(
         });
         band_cur = band_end;
     }
+    let active_workers = pool.n_threads().min(jobs.len()).max(1);
+    let per_worker_line_bytes = 2 * ((2 * bpp + 2 * y_stride) + 2 * (2 * bpp + 2 * uv_stride));
+    total_band_bytes = total_band_bytes.saturating_add(
+        active_workers
+            .saturating_sub(1)
+            .saturating_mul(per_worker_line_bytes),
+    );
+    butce.ayir(total_band_bytes)?;
+    let _bands_guard = CdefBandsBudgetGuard {
+        butce,
+        bytes: total_band_bytes,
+    };
 
     // Salt-okunur pre-CDEF düzlemlerini ve CDEF durumunu sıfır-kopya paylaşmak
     // için geçici olarak `Arc` içine taşı, paralel bantlar bittiğinde geri al.
+    let noskip = Arc::new(kopya_vec(&state.noskip)?);
+    let idx64 = Arc::new(kopya_vec(&state.idx64)?);
     let pre_p0 = Arc::new(core::mem::take(&mut pic.data[0]));
     let pre_p1 = Arc::new(core::mem::take(&mut pic.data[1]));
     let pre_p2 = Arc::new(core::mem::take(&mut pic.data[2]));
-    let noskip = Arc::new(state.noskip.clone());
-    let idx64 = Arc::new(state.idx64.clone());
     let sb64w = state.sb64w;
     let noskip_stride = state.noskip_stride;
     let cdef_hdr = *cdef;
