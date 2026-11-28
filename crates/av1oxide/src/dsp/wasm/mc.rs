@@ -1870,12 +1870,13 @@ fn emu_edge_simd128<const BPC: u32>(
     ss: usize,
 ) {
     let bpp = bpp_of(BPC);
-    let ref_row =
-        y.clamp(0, ih as i32 - 1) as usize * ss + x.clamp(0, iw as i32 - 1) as usize * bpp;
-    let left_ext = (-x).clamp(0, bw as i32 - 1) as usize;
-    let right_ext = (x + bw as i32 - iw as i32).clamp(0, bw as i32 - 1) as usize;
-    let top_ext = (-y).clamp(0, bh as i32 - 1) as usize;
-    let bottom_ext = (y + bh as i32 - ih as i32).clamp(0, bh as i32 - 1) as usize;
+    let [bw_i, bh_i, iw_i, ih_i] = [bw, bh, iw, ih].map(|v| v as i64);
+    let (x64, y64) = (i64::from(x), i64::from(y));
+    let ref_row = y64.clamp(0, ih_i - 1) as usize * ss + x64.clamp(0, iw_i - 1) as usize * bpp;
+    let left_ext = (-x64).clamp(0, bw_i - 1) as usize;
+    let right_ext = (x64 + bw_i - iw_i).clamp(0, bw_i - 1) as usize;
+    let top_ext = (-y64).clamp(0, bh_i - 1) as usize;
+    let bottom_ext = (y64 + bh_i - ih_i).clamp(0, bh_i - 1) as usize;
 
     let center_w = bw - left_ext - right_ext;
     let center_h = bh - top_ext - bottom_ext;

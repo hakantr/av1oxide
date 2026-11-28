@@ -41,7 +41,10 @@ fn kaynak_dosyalari(dir: &Path, out: &mut Vec<PathBuf>) {
         let path = entry.expect("dizin girdisi okunmalı").path();
         if path.is_dir() {
             kaynak_dosyalari(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs") {
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == "rs" || ext == "in")
+        {
             out.push(path);
         }
     }
@@ -49,7 +52,7 @@ fn kaynak_dosyalari(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[inline]
 fn kimlik_karakteri_mi(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
+    b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
 }
 
 #[inline]

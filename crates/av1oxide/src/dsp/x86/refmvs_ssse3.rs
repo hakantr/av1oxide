@@ -155,8 +155,18 @@ fn save_tmvs_ssse3(
 #[target_feature(enable = "ssse3")]
 #[inline]
 pub(crate) fn refblock_to_m128i(b: RefBlock) -> __m128i {
+    let r0 = if (1..=7).contains(&b.ref_pair[0]) {
+        b.ref_pair[0] as u8
+    } else {
+        0
+    };
+    let r1 = if (1..=7).contains(&b.ref_pair[1]) {
+        b.ref_pair[1] as u8
+    } else {
+        0
+    };
     let q0 = (i64::from(b.mv[1].n() as u32) << 32) | i64::from(b.mv[0].n() as u32);
-    let d2 = i32::from_le_bytes([b.ref_pair[0] as u8, b.ref_pair[1] as u8, b.bs, b.mf]);
+    let d2 = i32::from_le_bytes([r0, r1, b.bs, b.mf]);
     _mm_unpacklo_epi64(_mm_cvtsi64_si128(q0), _mm_cvtsi32_si128(d2))
 }
 
@@ -188,16 +198,8 @@ fn save_tmvs_ssse3_giris(
 ) {
     // `src/x86/refmvs.asm:63-68, 160-169`:
     // `m5` = `[0, ref_sign[0..7], 0..0]` (`psllq m5, 8`).
-    let sign_q = i64::from_le_bytes([
-        0,
-        ref_sign[0],
-        ref_sign[1],
-        ref_sign[2],
-        ref_sign[3],
-        ref_sign[4],
-        ref_sign[5],
-        ref_sign[6],
-    ]);
+    let s = ref_sign.map(|v| u8::from(v != 0));
+    let sign_q = i64::from_le_bytes([0, s[0], s[1], s[2], s[3], s[4], s[5], s[6]]);
     let m5 = _mm_set_epi64x(0, sign_q);
     let m4 = _mm_setr_epi8(0, -1, -1, -1, 1, -1, -1, -1, 8, -1, -1, -1, 9, -1, -1, -1);
     let cond0 = i64::from_le_bytes([0x80, 0x81, 0x82, 0x83, 0x89, 0x00, 0x00, 0x00]);

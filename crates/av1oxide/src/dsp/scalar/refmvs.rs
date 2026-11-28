@@ -46,12 +46,14 @@ pub fn save_tmvs(
             } else {
                 RefBlock::default()
             };
-            let bw8 = (usize::from(t::BLOCK_DIMENSIONS[usize::from(cand.bs)][0]) + 1) >> 1;
-            let bw8 = bw8.max(1);
+            let bw4 = t::BLOCK_DIMENSIONS
+                .get(usize::from(cand.bs))
+                .map_or(1, |d| usize::from(d[0]));
+            let bw8 = ((bw4 + 1) >> 1).max(1);
             // `refmvs.c:803-812`: önce `ref[1]` (varsa), sonra `ref[0]`.
             let pick = [1usize, 0].into_iter().find(|&n| {
                 let r = cand.ref_pair[n];
-                r > 0
+                (1..=7).contains(&r)
                     && ref_sign[usize::from(r as u8) - 1] != 0
                     && (i32::from(cand.mv[n].y).abs() | i32::from(cand.mv[n].x).abs()) < 4096
             });
@@ -126,7 +128,7 @@ pub fn load_tmvs(
         if ref2cur == INVALID_REF2CUR {
             continue;
         }
-        let Some(r) = refs[usize::from(plan.mfmv_ref[n])] else {
+        let Some(&Some(r)) = refs.get(usize::from(plan.mfmv_ref[n])) else {
             continue;
         };
         let ref_sign = i32::from(plan.mfmv_ref[n]) - 4; // `ref - 4`
@@ -144,7 +146,7 @@ pub fn load_tmvs(
                     TemporalBlock::default()
                 };
                 let b_ref = rb.ref_;
-                if b_ref == 0 {
+                if b_ref == 0 || b_ref > 7 {
                     x += 1;
                     continue;
                 }

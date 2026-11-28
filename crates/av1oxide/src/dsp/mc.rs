@@ -1827,4 +1827,99 @@ mod tests {
             McBitDepth::B8
         ));
     }
+
+    #[test]
+    fn emu_edge_uc_i32_koordinatlarinda_tasmaz_ve_skalerle_ayni_sonucu_verir() {
+        use crate::cpu::CpuFlags;
+        use crate::dsp::DspDispatch;
+        use crate::frame::BitDepth;
+
+        let scalar_dsp = DspDispatch::select(CpuFlags::NONE);
+        let active_dsp = DspDispatch::select(CpuFlags::detect());
+
+        // 8-bit
+        let src8: [u8; 64] = core::array::from_fn(|i| i as u8);
+        for &(x, y) in &[
+            (i32::MIN, i32::MIN),
+            (i32::MAX, i32::MAX),
+            (i32::MIN, i32::MAX),
+            (i32::MAX, i32::MIN),
+        ] {
+            let mut dst_ref = [0u8; 64];
+            let mut dst_act = [0u8; 64];
+            (scalar_dsp.for_bit_depth(BitDepth::Eight).mc.emu_edge)(
+                8,
+                8,
+                8,
+                8,
+                x,
+                y,
+                &mut dst_ref,
+                8,
+                &src8,
+                8,
+                BitDepth::Eight,
+                255,
+            );
+            (active_dsp.for_bit_depth(BitDepth::Eight).mc.emu_edge)(
+                8,
+                8,
+                8,
+                8,
+                x,
+                y,
+                &mut dst_act,
+                8,
+                &src8,
+                8,
+                BitDepth::Eight,
+                255,
+            );
+            assert_eq!(dst_act, dst_ref, "8bpc x={x} y={y}");
+        }
+
+        // 10-bit
+        let mut src16 = [0u8; 128];
+        for (i, pair) in src16.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            *pair = ((i as u16) * 13 + 7).to_ne_bytes();
+        }
+        for &(x, y) in &[
+            (i32::MIN, i32::MIN),
+            (i32::MAX, i32::MAX),
+            (i32::MIN, i32::MAX),
+            (i32::MAX, i32::MIN),
+        ] {
+            let mut dst_ref = [0u8; 128];
+            let mut dst_act = [0u8; 128];
+            (scalar_dsp.for_bit_depth(BitDepth::Ten).mc.emu_edge)(
+                8,
+                8,
+                8,
+                8,
+                x,
+                y,
+                &mut dst_ref,
+                16,
+                &src16,
+                16,
+                BitDepth::Ten,
+                1023,
+            );
+            (active_dsp.for_bit_depth(BitDepth::Ten).mc.emu_edge)(
+                8,
+                8,
+                8,
+                8,
+                x,
+                y,
+                &mut dst_act,
+                16,
+                &src16,
+                16,
+                BitDepth::Ten,
+                1023,
+            );
+            assert_eq!(dst_act, dst_ref, "10bpc x={x} y={y}");
+        }
+    }
 }

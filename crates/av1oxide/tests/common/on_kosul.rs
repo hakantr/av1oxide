@@ -19,6 +19,8 @@
 //! Beklenen atlama listeleri `docs/beklenen-atlamalar/<hedef>.txt`: satır başına
 //! `<test> <neden>`; `#` yorum. Neden anahtarları sabit kümedir ([`Neden`]).
 
+#![forbid(unsafe_code)]
+
 use std::io::Write as _;
 
 /// Eksik ön koşulu FAIL yapan değişken.

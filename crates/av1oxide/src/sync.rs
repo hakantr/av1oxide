@@ -156,8 +156,12 @@ mod imp {
     use crossbeam_utils::atomic::AtomicCell;
 
     /// `%100 #![forbid(unsafe_code)]`, `Send + Sync` `no_std` karşılıklı dışlama kilidi.
+    ///
+    /// `[usize; 2]` dolgusu `AtomicCell` boyutunu `> size_of::<usize>()` tutarak
+    /// `crossbeam_utils`'in tamsayı `transmute_copy` yolunu devre dışı bırakır ve
+    /// işaretçi/referans türlerinde Strict Provenance bilgisini korur.
     pub(crate) struct Mutex<T> {
-        cell: AtomicCell<Option<T>>,
+        cell: AtomicCell<Option<(T, [usize; 2])>>,
     }
 
     impl<T: Default> Default for Mutex<T> {
@@ -198,7 +202,7 @@ mod imp {
         #[inline]
         fn drop(&mut self) {
             if let Some(val) = self.val.take() {
-                self.mutex.cell.store(Some(val));
+                self.mutex.cell.store(Some((val, [0; 2])));
             }
         }
     }
@@ -208,7 +212,7 @@ mod imp {
         #[inline]
         pub(crate) const fn new(val: T) -> Self {
             Self {
-                cell: AtomicCell::new(Some(val)),
+                cell: AtomicCell::new(Some((val, [0; 2]))),
             }
         }
 
@@ -217,7 +221,7 @@ mod imp {
         pub(crate) fn lock(&self) -> MutexGuard<'_, T> {
             let backoff = Backoff::new();
             loop {
-                if let Some(val) = self.cell.take() {
+                if let Some((val, _)) = self.cell.take() {
                     return MutexGuard {
                         mutex: self,
                         val: Some(val),
@@ -230,7 +234,7 @@ mod imp {
         /// Kilidi tüketerek iç değeri döndürür.
         #[inline]
         pub(crate) fn into_inner(self) -> T {
-            self.cell.into_inner().expect("Mutex invariant")
+            self.cell.into_inner().expect("Mutex invariant").0
         }
     }
 
@@ -262,8 +266,11 @@ mod imp {
     }
 
     /// `%100 #![forbid(unsafe_code)]`, kilitsiz hızlı yollu `no_std` tek seferlik hücre.
+    ///
+    /// `[usize; 2]` dolgusu `AtomicCell` boyutunu `> size_of::<usize>()` tutarak
+    /// `&'static T` referansının Strict Provenance bilgisini korur.
     pub(crate) struct OnceLock<T: 'static> {
-        cell: AtomicCell<Option<&'static T>>,
+        cell: AtomicCell<(Option<&'static T>, [usize; 2])>,
         init_lock: AtomicBool,
     }
 
@@ -272,14 +279,14 @@ mod imp {
         #[inline]
         pub(crate) const fn new() -> Self {
             Self {
-                cell: AtomicCell::new(None),
+                cell: AtomicCell::new((None, [0; 2])),
                 init_lock: AtomicBool::new(false),
             }
         }
 
         /// Hücre boşsa `f` ile tek seferlik başlatır ve `'static` referansını döndürür.
         pub(crate) fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &'static T {
-            if let Some(val) = self.cell.load() {
+            if let Some(val) = self.cell.load().0 {
                 return val;
             }
             let backoff = Backoff::new();
@@ -288,7 +295,7 @@ mod imp {
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
-                if let Some(val) = self.cell.load() {
+                if let Some(val) = self.cell.load().0 {
                     return val;
                 }
                 backoff.snooze();
@@ -300,11 +307,11 @@ mod imp {
                 }
             }
             let _unlock = Unlock(&self.init_lock);
-            if let Some(val) = self.cell.load() {
+            if let Some(val) = self.cell.load().0 {
                 return val;
             }
             let leaked: &'static T = Box::leak(Box::new(f()));
-            self.cell.store(Some(leaked));
+            self.cell.store((Some(leaked), [0; 2]));
             leaked
         }
     }

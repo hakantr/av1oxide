@@ -21,10 +21,11 @@
 #![allow(unsafe_code)]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_cvtsi128_si64, _mm_shuffle_epi8, _mm256_abs_epi16, _mm256_and_si256,
-    _mm256_castsi256_si128, _mm256_cmpgt_epi32, _mm256_extracti128_si256, _mm256_inserti128_si256,
-    _mm256_or_si256, _mm256_set1_epi8, _mm256_set1_epi64x, _mm256_setr_epi32, _mm256_setr_m128i,
-    _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_srli_epi16, _mm256_xor_si256,
+    __m128i, __m256i, _mm_cvtsi128_si64, _mm_set_epi64x, _mm_shuffle_epi8, _mm256_abs_epi16,
+    _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpgt_epi32,
+    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_or_si256, _mm256_set1_epi8,
+    _mm256_set1_epi64x, _mm256_setr_epi32, _mm256_setr_m128i, _mm256_shuffle_epi8,
+    _mm256_shuffle_epi32, _mm256_srli_epi16, _mm256_xor_si256,
 };
 
 use crate::cpu::Avx2Token;
@@ -194,17 +195,9 @@ fn save_tmvs_avx2_giris(
     row_start8: usize,
 ) {
     // `src/x86/refmvs.asm:609-616`:
-    let sign_q = i64::from_le_bytes([
-        0,
-        ref_sign[0],
-        ref_sign[1],
-        ref_sign[2],
-        ref_sign[3],
-        ref_sign[4],
-        ref_sign[5],
-        ref_sign[6],
-    ]);
-    let m4 = _mm256_set1_epi64x(sign_q);
+    let s = ref_sign.map(|v| u8::from(v != 0));
+    let sign_q = i64::from_le_bytes([0, s[0], s[1], s[2], s[3], s[4], s[5], s[6]]);
+    let m4 = _mm256_broadcastsi128_si256(_mm_set_epi64x(0, sign_q));
     let ref_shuf = i64::from_le_bytes([8, 0xff, 0xff, 0xff, 9, 0xff, 0xff, 0xff]);
     let m3 = _mm256_set1_epi64x(ref_shuf);
     let cond0 = i64::from_le_bytes([0x80, 0x81, 0x82, 0x83, 0x89, 0x00, 0x00, 0x00]);

@@ -2054,12 +2054,13 @@ pub(super) fn emu_edge_neon<const BPC: u32>(
             u16::from_ne_bytes([s[o], s[o + 1]])
         }
     };
-    let ref_row =
-        y.clamp(0, ih as i32 - 1) as usize * ss + x.clamp(0, iw as i32 - 1) as usize * bpp;
-    let sol = (-x).clamp(0, bw as i32 - 1) as usize;
-    let sag = (x + bw as i32 - iw as i32).clamp(0, bw as i32 - 1) as usize;
-    let ust = (-y).clamp(0, bh as i32 - 1) as usize;
-    let alt = (y + bh as i32 - ih as i32).clamp(0, bh as i32 - 1) as usize;
+    let [bw_i, bh_i, iw_i, ih_i] = [bw, bh, iw, ih].map(|v| v as i64);
+    let (x64, y64) = (i64::from(x), i64::from(y));
+    let ref_row = y64.clamp(0, ih_i - 1) as usize * ss + x64.clamp(0, iw_i - 1) as usize * bpp;
+    let sol = (-x64).clamp(0, bw_i - 1) as usize;
+    let sag = (x64 + bw_i - iw_i).clamp(0, bw_i - 1) as usize;
+    let ust = (-y64).clamp(0, bh_i - 1) as usize;
+    let alt = (y64 + bh_i - ih_i).clamp(0, bh_i - 1) as usize;
     let cw = bw - sol - sag;
     let ch = bh - ust - alt;
     for row in 0..ch {

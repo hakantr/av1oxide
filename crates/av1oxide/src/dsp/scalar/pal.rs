@@ -66,9 +66,10 @@ pub fn pal_idx_finish(dst: &mut [u8], src: &[u8], bw: usize, bh: usize, w: usize
         if dst_width < dst_bw {
             // `pal.c:53`: `src[w-1] * 0x11`. İndeksler `read_pal_indices`'ten
             // 0..=7 gelir (`decode_symbol_adapt` < `pal_sz ≤ 8`), yani
-            // `7 * 17 = 119 < 256` ⇒ `u8` taşması **oluşamaz**; C'deki `int`
-            // çarpımı da aynı sonucu verir.
-            let fill = src[src_row + w - 1] * 0x11;
+            // `7 * 17 = 119 < 256` ⇒ `u8` taşması **oluşamaz**; doğrudan birim
+            // çağrılarında >15 girdi gelse bile C'deki `(uint8_t)(int * 0x11)`
+            // ile birebir kalması için `wrapping_mul` kullanılır.
+            let fill = src[src_row + w - 1].wrapping_mul(0x11);
             for x in dst_width..dst_bw {
                 dst[dst_row + x] = fill;
             }

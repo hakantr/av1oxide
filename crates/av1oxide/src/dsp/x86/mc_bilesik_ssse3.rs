@@ -262,9 +262,9 @@ fn avg_giris(
     bdmax: u16,
 ) {
     if bd != BitDepth::Eight
-        || !w
-            .checked_mul(h)
-            .is_some_and(|wh| bilesik_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), wh, dst.len(), ds))
+        || !w.checked_mul(h).is_some_and(|wh| {
+            bilesik_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), wh, dst.len(), ds)
+        })
     {
         skaler_devri_say();
         return skaler!(bd, avg(dst, ds, tmp1, tmp2, w, h, bd, bdmax));
@@ -297,9 +297,9 @@ fn w_avg_giris(
 ) {
     if bd != BitDepth::Eight
         || !(0..=16).contains(&weight)
-        || !w
-            .checked_mul(h)
-            .is_some_and(|wh| bilesik_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), wh, dst.len(), ds))
+        || !w.checked_mul(h).is_some_and(|wh| {
+            bilesik_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), wh, dst.len(), ds)
+        })
     {
         skaler_devri_say();
         return skaler!(bd, w_avg(dst, ds, tmp1, tmp2, w, h, weight, bd, bdmax));
@@ -340,7 +340,8 @@ fn mask_giris(
 ) {
     if bd != BitDepth::Eight
         || !w.checked_mul(h).is_some_and(|wh| {
-            mask.len() >= wh && bilesik_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), wh, dst.len(), ds)
+            mask.len() >= wh
+                && bilesik_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), wh, dst.len(), ds)
         })
     {
         skaler_devri_say();

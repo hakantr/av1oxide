@@ -827,11 +827,11 @@ fn apply_parallel_sbrows(
             let sgr_fns = kernels.sgr;
 
             let mut ranges: Vec<[(usize, usize); 3]> = Vec::new();
-            ranges.try_reserve_exact(sbh).map_err(|_| {
-                crate::error::Error::AllocationFailed {
+            ranges
+                .try_reserve_exact(sbh)
+                .map_err(|_| crate::error::Error::AllocationFailed {
                     requested: sbh * core::mem::size_of::<[(usize, usize); 3]>(),
-                }
-            })?;
+                })?;
             let mut valid = true;
             for sby in 0..sbh {
                 let offset_y = if sby != 0 { 8 } else { 0 };
@@ -891,11 +891,10 @@ fn apply_parallel_sbrows(
                 ];
                 let mut cur_y = [0usize; 3];
                 let mut rows: Vec<InplaceSbRow<'_>> = Vec::new();
-                rows.try_reserve_exact(sbh).map_err(|_| {
-                    crate::error::Error::AllocationFailed {
+                rows.try_reserve_exact(sbh)
+                    .map_err(|_| crate::error::Error::AllocationFailed {
                         requested: sbh * core::mem::size_of::<InplaceSbRow<'_>>(),
-                    }
-                })?;
+                    })?;
                 for (sby, yr) in ranges.into_iter().enumerate() {
                     let mut slices: [&mut [u8]; 3] = [&mut [][..], &mut [][..], &mut [][..]];
                     for p in 0..3 {

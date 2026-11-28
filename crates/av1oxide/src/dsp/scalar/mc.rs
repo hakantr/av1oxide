@@ -1181,18 +1181,43 @@ fn emu_edge_bpc<const BPC: u32>(
 ) {
     let bpp = bpp_of(BPC);
     debug_assert!(iw >= 1 && ih >= 1 && bw >= 1 && bh >= 1);
-    // `ref += iclip(y,0,ih-1)*stride + iclip(x,0,iw-1)`.
-    let ref_row =
-        y.clamp(0, ih as i32 - 1) as usize * src_stride + x.clamp(0, iw as i32 - 1) as usize * bpp;
-    let left_ext = (-x).clamp(0, bw as i32 - 1) as usize;
-    let right_ext = (x + bw as i32 - iw as i32).clamp(0, bw as i32 - 1) as usize;
+    let sinir = 1..=65_536usize;
+    if !(sinir.contains(&bw) && sinir.contains(&bh) && sinir.contains(&iw) && sinir.contains(&ih)) {
+        return;
+    }
+    let [bw_i, bh_i, iw_i, ih_i] = [bw, bh, iw, ih].map(|v| v as i64);
+    let (x64, y64) = (i64::from(x), i64::from(y));
+    let left_ext = (-x64).clamp(0, bw_i - 1) as usize;
+    let right_ext = (x64 + bw_i - iw_i).clamp(0, bw_i - 1) as usize;
     debug_assert!(left_ext + right_ext < bw);
-    let top_ext = (-y).clamp(0, bh as i32 - 1) as usize;
-    let bottom_ext = (y + bh as i32 - ih as i32).clamp(0, bh as i32 - 1) as usize;
+    let top_ext = (-y64).clamp(0, bh_i - 1) as usize;
+    let bottom_ext = (y64 + bh_i - ih_i).clamp(0, bh_i - 1) as usize;
     debug_assert!(top_ext + bottom_ext < bh);
+    if left_ext + right_ext >= bw || top_ext + bottom_ext >= bh || dst_stride < bw * bpp {
+        return;
+    }
 
     let center_w = bw - left_ext - right_ext;
     let center_h = bh - top_ext - bottom_ext;
+    let cx = x64.clamp(0, iw_i - 1) as usize;
+    let cy = y64.clamp(0, ih_i - 1) as usize;
+    let Some(dst_need) = (bh - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(bw * bpp))
+    else {
+        return;
+    };
+    let Some(src_need) = (cy + center_h - 1)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add((cx + center_w) * bpp))
+    else {
+        return;
+    };
+    if dst.len() < dst_need || src.len() < src_need {
+        return;
+    }
+    // `ref += iclip(y,0,ih-1)*stride + iclip(x,0,iw-1)`.
+    let ref_row = cy * src_stride + cx * bpp;
     for row in 0..center_h {
         let s = ref_row + row * src_stride;
         let d = (top_ext + row) * dst_stride;

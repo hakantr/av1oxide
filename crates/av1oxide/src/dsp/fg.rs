@@ -292,6 +292,9 @@ pub fn fguv_sozlesmesi(
     sy: usize,
     data: &FilmGrainData,
 ) -> bool {
+    if sx > 1 || sy > 1 {
+        return false;
+    }
     let luma_son = pw
         .checked_sub(1)
         .and_then(|v| v.checked_shl(sx as u32))
@@ -355,6 +358,9 @@ pub fn fguv16_sozlesmesi(
     data: &FilmGrainData,
     bd: FgBitDepth,
 ) -> bool {
+    if sx > 1 || sy > 1 {
+        return false;
+    }
     let luma_son = pw
         .checked_sub(1)
         .and_then(|v| v.checked_shl(sx as u32))
@@ -403,5 +409,72 @@ impl FgDsp {
             FgBitDepth::B10 => Self::scalar::<10>(),
             FgBitDepth::B12 => Self::scalar::<12>(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FgBitDepth, fguv_sozlesmesi, fguv16_sozlesmesi};
+    use crate::bitstream::frame_header::FilmGrainData;
+
+    #[test]
+    fn fguv_sozlesmesi_sx_ve_sy_birden_buyukse_reddeder() {
+        let data = FilmGrainData {
+            scaling_shift: 8,
+            chroma_scaling_from_luma: true,
+            ..FilmGrainData::default()
+        };
+        assert!(fguv_sozlesmesi(
+            1024, 1024, 32, 16, 16, 2048, 32, 0, 1, 1, &data
+        ));
+        assert!(!fguv_sozlesmesi(
+            1024, 1024, 32, 16, 16, 2048, 32, 0, 2, 1, &data
+        ));
+        assert!(!fguv_sozlesmesi(
+            1024, 1024, 32, 16, 16, 2048, 32, 0, 1, 64, &data
+        ));
+
+        assert!(fguv16_sozlesmesi(
+            2048,
+            2048,
+            64,
+            16,
+            16,
+            4096,
+            64,
+            0,
+            1,
+            1,
+            &data,
+            FgBitDepth::B10,
+        ));
+        assert!(!fguv16_sozlesmesi(
+            2048,
+            2048,
+            64,
+            16,
+            16,
+            4096,
+            64,
+            0,
+            2,
+            1,
+            &data,
+            FgBitDepth::B10,
+        ));
+        assert!(!fguv16_sozlesmesi(
+            2048,
+            2048,
+            64,
+            16,
+            16,
+            4096,
+            64,
+            0,
+            1,
+            64,
+            &data,
+            FgBitDepth::B10,
+        ));
     }
 }

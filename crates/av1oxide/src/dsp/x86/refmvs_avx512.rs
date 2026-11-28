@@ -198,17 +198,9 @@ fn save_tmvs_avx512icl_giris(
     row_start8: usize,
 ) {
     // `src/x86/refmvs.asm:771-775`:
-    let sign_q = i64::from_le_bytes([
-        0,
-        ref_sign[0],
-        ref_sign[1],
-        ref_sign[2],
-        ref_sign[3],
-        ref_sign[4],
-        ref_sign[5],
-        ref_sign[6],
-    ]);
-    let m4 = _mm512_set1_epi64(sign_q);
+    let s = ref_sign.map(|v| u8::from(v != 0));
+    let sign_q = i64::from_le_bytes([0, s[0], s[1], s[2], s[3], s[4], s[5], s[6]]);
+    let m4 = _mm512_broadcast_i32x4(_mm_set_epi64x(0, sign_q));
     let ref_shuf = i64::from_le_bytes([8, 0xff, 0xff, 0xff, 9, 0xff, 0xff, 0xff]);
     let m3 = _mm512_set1_epi64(ref_shuf);
     let cond_shuf = _mm_setr_epi8(3, 3, 3, 3, 7, 7, 7, 7, 7, 7, 7, 7, 3, 3, 3, 3);

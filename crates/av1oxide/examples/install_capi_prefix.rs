@@ -30,6 +30,99 @@ const HEADER_NAMES: [&str; 6] = [
     "picture.h",
     "version.h",
 ];
+const DAV1D_CAPI_SYMBOLS: [&str; 19] = [
+    "dav1d_apply_grain",
+    "dav1d_close",
+    "dav1d_data_create",
+    "dav1d_data_props_unref",
+    "dav1d_data_unref",
+    "dav1d_data_wrap",
+    "dav1d_data_wrap_user_data",
+    "dav1d_default_settings",
+    "dav1d_flush",
+    "dav1d_get_decode_error_data_props",
+    "dav1d_get_event_flags",
+    "dav1d_get_frame_delay",
+    "dav1d_get_picture",
+    "dav1d_open",
+    "dav1d_parse_sequence_header",
+    "dav1d_picture_unref",
+    "dav1d_send_data",
+    "dav1d_version",
+    "dav1d_version_api",
+];
+
+fn dav1d_def_contents() -> String {
+    let mut out = String::from("LIBRARY dav1d.dll\nEXPORTS\n");
+    for sym in DAV1D_CAPI_SYMBOLS {
+        out.push_str("    ");
+        out.push_str(sym);
+        out.push('\n');
+    }
+    out
+}
+
+fn windows_msvc_machine(target_triple: Option<&str>) -> &'static str {
+    let t = target_triple.unwrap_or(env::consts::ARCH);
+    if t.contains("aarch64") || t.contains("arm64") {
+        "ARM64"
+    } else if t.contains("i686") || t.contains("i586") || t == "x86" {
+        "X86"
+    } else {
+        "X64"
+    }
+}
+
+fn try_generate_windows_import_lib(
+    platform: TargetPlatform,
+    target_triple: Option<&str>,
+    rel_dir: &Path,
+) -> Option<PathBuf> {
+    let def_path = rel_dir.join("dav1d_exports.def");
+    fs::write(&def_path, dav1d_def_contents()).ok()?;
+    match platform {
+        TargetPlatform::WindowsMsvc => {
+            let out_lib = rel_dir.join("dav1d_generated.dll.lib");
+            let _ = fs::remove_file(&out_lib);
+            let machine_arg = format!("/MACHINE:{}", windows_msvc_machine(target_triple));
+            let def_arg = format!("/DEF:{}", def_path.display());
+            let out_arg = format!("/OUT:{}", out_lib.display());
+            for tool in ["llvm-lib", "lib", "lib.exe"] {
+                if let Ok(st) = Command::new(tool)
+                    .arg("/NOLOGO")
+                    .arg(&machine_arg)
+                    .arg(&def_arg)
+                    .arg(&out_arg)
+                    .status()
+                    && st.success()
+                    && out_lib.is_file()
+                {
+                    return Some(out_lib);
+                }
+            }
+            None
+        }
+        TargetPlatform::WindowsGnu => {
+            let out_lib = rel_dir.join("libdav1d_generated.dll.a");
+            let _ = fs::remove_file(&out_lib);
+            for tool in ["llvm-dlltool", "x86_64-w64-mingw32-dlltool", "dlltool"] {
+                if let Ok(st) = Command::new(tool)
+                    .arg("-d")
+                    .arg(&def_path)
+                    .arg("-l")
+                    .arg(&out_lib)
+                    .status()
+                    && st.success()
+                    && out_lib.is_file()
+                {
+                    return Some(out_lib);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
 
 enum InstallAction {
     CopyFile {
@@ -383,12 +476,7 @@ fn execute_transactional_install(
             }
         };
         staged_paths.push(stage_path.clone());
-        if let Err(err) = stage_action(
-            action,
-            &stage_path,
-            &actions[..idx],
-            &staged_paths[..idx],
-        ) {
+        if let Err(err) = stage_action(action, &stage_path, &actions[..idx], &staged_paths[..idx]) {
             rollback_transaction(&[], &[], &staged_paths, &created_dirs);
             return Err(err);
         }
@@ -592,7 +680,10 @@ fn run() -> Result<(), String> {
         ),
         TargetPlatform::WindowsGnu => (
             "dav1d.dll".to_string(),
-            Vec::new(),
+            vec![
+                "-C".to_string(),
+                "link-arg=-Wl,-soname,dav1d.dll".to_string(),
+            ],
             "av1oxide.dll",
             "libav1oxide.a",
             "-ladvapi32 -lbcrypt -lkernel32 -lntdll -luserenv -lws2_32",
@@ -698,12 +789,14 @@ Cflags: -I${{includedir}}\n"
     });
 
     let windows_import_lib: Option<(PathBuf, PathBuf)> = match platform {
-        TargetPlatform::WindowsMsvc => {
-            Some((rel_dir.join("av1oxide.dll.lib"), lib_dst.join("dav1d.dll.lib")))
-        }
-        TargetPlatform::WindowsGnu => {
-            Some((rel_dir.join("libav1oxide.dll.a"), lib_dst.join("libdav1d.dll.a")))
-        }
+        TargetPlatform::WindowsMsvc => Some((
+            rel_dir.join("av1oxide.dll.lib"),
+            lib_dst.join("dav1d.dll.lib"),
+        )),
+        TargetPlatform::WindowsGnu => Some((
+            rel_dir.join("libav1oxide.dll.a"),
+            lib_dst.join("libdav1d.dll.a"),
+        )),
         _ => None,
     };
 
@@ -716,6 +809,7 @@ Cflags: -I${{includedir}}\n"
     }
     if let Some((_, ref imp_dst)) = windows_import_lib {
         ensure_file_target_not_dir(imp_dst)?;
+        ensure_file_target_not_dir(&lib_dst.join(built_cdylib))?;
     }
 
     let cargo_bin = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
@@ -763,13 +857,27 @@ Cflags: -I${{includedir}}\n"
             static_src.display()
         ));
     }
-    if let Some((imp_src, imp_dst)) = windows_import_lib
-        && imp_src.is_file()
-    {
-        actions.push(InstallAction::CopyFile {
-            src: imp_src,
-            dst: imp_dst,
-        });
+    if let Some((imp_src, imp_dst)) = windows_import_lib {
+        if let Some(gen_imp) =
+            try_generate_windows_import_lib(platform, target_triple_arg.as_deref(), &rel_dir)
+        {
+            actions.push(InstallAction::CopyFile {
+                src: gen_imp,
+                dst: imp_dst,
+            });
+        } else if imp_src.is_file() {
+            actions.push(InstallAction::CopyFile {
+                src: imp_src,
+                dst: imp_dst,
+            });
+            // `lib.exe` / `dlltool` bulunamayan çapraz derleme ortamlarında ham import
+            // kütüphanesinin PE tablosu `av1oxide.dll` adına referans verebileceğinden
+            // çalışma zamanı yükleyicisi için `av1oxide.dll` kopyası da `dav1d.dll` yanına kurulur.
+            actions.push(InstallAction::CopyFile {
+                src: cdylib_src.clone(),
+                dst: lib_dst.join(built_cdylib),
+            });
+        }
     }
 
     execute_transactional_install(&required_dirs, &actions)?;

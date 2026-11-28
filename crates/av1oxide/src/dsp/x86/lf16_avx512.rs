@@ -1059,7 +1059,7 @@ fn lpf_h_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
                 continue;
             }
             let off0 = gy * 4 * stride + gx * 8;
-            if wd0 >= 16 && off0 + 3 * stride + 16 > dst.len() {
+            if wd0 >= 16 && off0 + 3 * stride + 14 > dst.len() {
                 gy += 1;
                 continue;
             }

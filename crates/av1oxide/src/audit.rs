@@ -716,14 +716,20 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    /// `src/` altındaki tüm `.rs` dosyalarını toplar.
+    /// `src/` altındaki tüm kaynak dosyalarını (`.rs` ve `.in`) toplar; beklenmeyen uzantıyı reddeder.
     fn kaynak_dosyalari(dir: &Path, out: &mut Vec<PathBuf>) {
         let entries = fs::read_dir(dir).expect("kaynak dizini okunmalı");
         for entry in entries {
             let path = entry.expect("dizin girdisi okunmalı").path();
             if path.is_dir() {
                 kaynak_dosyalari(&path, out);
-            } else if path.extension().is_some_and(|ext| ext == "rs") {
+            } else {
+                let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+                assert!(
+                    matches!(ext, "rs" | "in"),
+                    "src/ altında beklenmeyen dosya uzantısı: {}",
+                    path.display()
+                );
                 out.push(path);
             }
         }
@@ -888,8 +894,8 @@ mod tests {
     }
 
     #[inline]
-    fn kimlik_karakteri_mi(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b == b'_'
+    fn on_ek_engeli_mi(c: u8) -> bool {
+        c.is_ascii_alphanumeric() || c == b'_' || c == b'\'' || c >= 0x80
     }
 
     /// `//` satır yorumlarını, iç içe `/* … */` blok yorumlarını, normal/bayt/C dizge
@@ -940,11 +946,14 @@ mod tests {
             }
 
             // 3. Ham dizge literali: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+            // `out` üzerinden kontrol edilir: karakter literalleri (`'x'`) `out` içinde
+            // boşluğa çevrilmişken yaşam süreleri (`'r`, `'br`, `'cr`) `'` olarak kalır.
             if b[i] == b'r' {
-                let on_ek_uygun = i == 0
-                    || !kimlik_karakteri_mi(b[i - 1])
-                    || ((b[i - 1] == b'b' || b[i - 1] == b'c')
-                        && (i == 1 || !kimlik_karakteri_mi(b[i - 2])));
+                let tek_r = i == 0 || !on_ek_engeli_mi(out[i - 1]);
+                let cift_br_cr = i >= 1
+                    && (out[i - 1] == b'b' || out[i - 1] == b'c')
+                    && (i == 1 || !on_ek_engeli_mi(out[i - 2]));
+                let on_ek_uygun = tek_r || cift_br_cr;
                 if on_ek_uygun {
                     let mut j = i + 1;
                     while j < b.len() && b[j] == b'#' {
@@ -952,11 +961,7 @@ mod tests {
                     }
                     if j < b.len() && b[j] == b'"' {
                         let diyez_sayisi = j - (i + 1);
-                        if i > 0
-                            && (b[i - 1] == b'b' || b[i - 1] == b'c')
-                            && (i == 1 || !kimlik_karakteri_mi(b[i - 2]))
-                            && let Some(son) = out.last_mut()
-                        {
+                        if cift_br_cr && let Some(son) = out.last_mut() {
                             *son = b' ';
                         }
                         out.resize(out.len() + (j - i + 1), b' ');
@@ -981,8 +986,8 @@ mod tests {
             // 4. Normal / bayt / C dizge literali: `"..."`, `b"..."`, `c"..."`
             if b[i] == b'"' {
                 if i > 0
-                    && (b[i - 1] == b'b' || b[i - 1] == b'c')
-                    && (i == 1 || !kimlik_karakteri_mi(b[i - 2]))
+                    && (out[i - 1] == b'b' || out[i - 1] == b'c')
+                    && (i == 1 || !on_ek_engeli_mi(out[i - 2]))
                     && let Some(son) = out.last_mut()
                 {
                     *son = b' ';
@@ -1072,11 +1077,20 @@ mod tests {
                 continue;
             }
             let text = fs::read_to_string(&file).expect("kaynak okunmalı");
+            let temiz = yorumsuz_kod(&text);
+            let politika_eki = format!("{kelime}_code");
+
+            if file.extension().is_some_and(|ext| ext == "in") {
+                let kod = temiz.replace(&politika_eki, "");
+                assert!(
+                    !kod.contains(&kelime),
+                    "{rel}: include! edilen .in dosyasında `{kelime}` bulunamaz (GUV-02/GUV-04)"
+                );
+                continue;
+            }
 
             // Politikayı `#[forbid(...)]`/`#[deny(...)]` özniteliği (yorum/dizge dışında)
             // bildirir; öznitelik metni aşağıdaki "çıplak kullanım" taramasından ayıklanır.
-            let temiz = yorumsuz_kod(&text);
-            let politika_eki = format!("{kelime}_code");
             let politikali = temiz.contains(&format!("#![forbid({politika_eki})]"))
                 || temiz.contains(&format!("#![deny({politika_eki})]"));
             let kayitli = UNSAFE_EXEMPTIONS.iter().any(|e| e.module == rel);
@@ -1105,6 +1119,24 @@ mod tests {
         assert!(
             temiz.contains(&format!("{k} {{")),
             "çok baytlı UTF-8 karakter literali sonraki bloğu gizlememeli: {temiz:?}"
+        );
+        let kayitlar = super::envanter::metin_envanteri(&girdi);
+        assert_eq!(kayitlar, vec![(super::envanter::Tur::Blok, 2, 1)]);
+    }
+
+    #[test]
+    fn yorumsuz_kod_yasam_suresi_r_br_cr_ardindan_gelen_dizgeyi_ham_dizge_sanmaz() {
+        let k = denetlenen_kelime();
+        let girdi = format!(
+            "fn f<'r, 'br, 'cr>(_: &'r\"\\\"\", _: &'br\"\\\"\", _: &'cr\"\\\"\") {{\n\
+             {k} {{ let _ = 1; }}\n\
+             // \"\n\
+             }}\n"
+        );
+        let temiz = yorumsuz_kod(&girdi);
+        assert!(
+            temiz.contains(&format!("{k} {{")),
+            "yaşam süresi 'r/'br/'cr ardından gelen dizge ham dizge sanılıp bloğu gizlememeli: {temiz:?}"
         );
         let kayitlar = super::envanter::metin_envanteri(&girdi);
         assert_eq!(kayitlar, vec![(super::envanter::Tur::Blok, 2, 1)]);

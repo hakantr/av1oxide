@@ -51,6 +51,7 @@ macro_rules! sozluk_intrinsic_listesi {
 }
 
 /// Derleme testi: içe aktarma lane testlerinin adlarıyla çakışmasın diye ayrı modülde.
+#[forbid(unsafe_code)]
 mod derleme {
     include!("sozluk_liste.in");
 }

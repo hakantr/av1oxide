@@ -11,7 +11,7 @@ exclude = [
 [workspace.package]
 version = "0.5.1"
 edition = "2024"
-rust-version = "1.100.0"
+rust-version = "1.100.1"
 license = "BSD-2-Clause"
 repository = "https://github.com/hakantr/av1oxide"
 

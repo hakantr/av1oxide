@@ -1505,17 +1505,16 @@ impl LfFrame {
 
         let jobs_cap = y_bands + if do_chroma { uv_bands * 2 } else { 0 };
         let mut jobs: Vec<StripJob<'_>> = Vec::new();
-        jobs.try_reserve_exact(jobs_cap).map_err(|_| {
-            crate::error::Error::AllocationFailed {
+        jobs.try_reserve_exact(jobs_cap)
+            .map_err(|_| crate::error::Error::AllocationFailed {
                 requested: jobs_cap * core::mem::size_of::<StripJob<'_>>(),
-            }
-        })?;
+            })?;
         let mut y_seams: Vec<(usize, usize)> = Vec::new();
-        y_seams.try_reserve_exact(y_bands).map_err(|_| {
-            crate::error::Error::AllocationFailed {
+        y_seams
+            .try_reserve_exact(y_bands)
+            .map_err(|_| crate::error::Error::AllocationFailed {
                 requested: y_bands * core::mem::size_of::<(usize, usize)>(),
-            }
-        })?;
+            })?;
         let mut uv_seams: Vec<(usize, usize)> = Vec::new();
         uv_seams.try_reserve_exact(uv_bands).map_err(|_| {
             crate::error::Error::AllocationFailed {

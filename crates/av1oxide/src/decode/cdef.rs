@@ -1243,11 +1243,11 @@ fn apply_parallel_inplace(
     }
     let n_workers = total_threads.min(actual_chunks).max(1);
     let mut worker_bufs: Vec<WorkerScratchBufs> = Vec::new();
-    worker_bufs
-        .try_reserve_exact(n_workers)
-        .map_err(|_| crate::error::Error::AllocationFailed {
+    worker_bufs.try_reserve_exact(n_workers).map_err(|_| {
+        crate::error::Error::AllocationFailed {
             requested: n_workers * core::mem::size_of::<WorkerScratchBufs>(),
-        })?;
+        }
+    })?;
     for _ in 0..n_workers {
         worker_bufs.push(WorkerScratchBufs {
             top_cur: [
