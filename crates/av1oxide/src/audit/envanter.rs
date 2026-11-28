@@ -1,4 +1,6 @@
-//! Kaynak ağacındaki `unsafe` blok ve işlev sayısını denetleyen birim testleri.
+//! Kaynak ağacındaki tüm güvensiz anahtar sözcük kullanım biçimlerini (blok, işlev, extern fn,
+//! extern fn işaretçi tipi, öznitelik, impl, trait ve extern blok) yorum/dizge ayıklamalı olarak
+//! denetleyen birim testleri.
 //!
 //! Anahtar sözcük kendi kaynak taramasını tetiklememek için `["uns", "afe"].concat()`
 //! ile çalışma zamanında oluşturulur.
@@ -9,23 +11,24 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Tur {
+    /// Güvensiz `{ ... }` bloğu.
     Blok,
-    Islev,
-}
-
-impl Tur {
-    fn sonek(self) -> &'static str {
-        match self {
-            Tur::Blok => " {",
-            Tur::Islev => " fn",
-        }
-    }
+    /// C-ABI olmayan güvensiz Rust işlevi.
+    RustIslev,
+    /// FFI `extern "C" fn isim(...)` işlev tanımı.
+    ExternIslev,
+    /// FFI `extern "C" fn(...)` işlev işaretçisi tipi.
+    ExternIslevTipi,
+    /// `#[...(no_mangle)]` veya `#[cfg_attr(..., ...(no_mangle))]` özniteliği.
+    Oznitelik,
+    /// Güvensiz `impl`, `trait` veya `extern { ... }` bloğu.
+    Diger,
 }
 
 fn kelime() -> String {
-    ["uns", "afe"].concat()
+    super::tests::denetlenen_kelime()
 }
 
 fn kaynak_koku() -> PathBuf {
@@ -44,13 +47,82 @@ fn kaynak_dosyalari(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn kaynak_kumesi(tur: Tur) -> BTreeSet<(String, usize)> {
+#[inline]
+fn kimlik_karakteri_mi(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn bosluk_atla(b: &[u8], mut i: usize) -> usize {
+    while i < b.len() && matches!(b[i], b' ' | b'\t' | b'\r' | b'\n') {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn kelime_eslesir_mi(b: &[u8], i: usize, aranan: &[u8]) -> bool {
+    let son = i + aranan.len();
+    if son > b.len() || &b[i..son] != aranan {
+        return false;
+    }
+    son == b.len() || !kimlik_karakteri_mi(b[son])
+}
+
+/// Verilen kaynak metindeki yorum ve dizge literalleri dışındaki tüm bağımsız anahtar
+/// sözcük kullanımlarını `(Tur, satir_no)` olarak döndürür.
+fn metin_envanteri(metin: &str) -> Vec<(Tur, usize)> {
+    let temiz = super::tests::yorumsuz_kod(metin);
+    let b = temiz.as_bytes();
+    let anahtar = kelime();
+    let ab = anahtar.as_bytes();
+    let n = ab.len();
+
+    let mut kayitlar = Vec::new();
+    let mut i = 0usize;
+    while i + n <= b.len() {
+        if &b[i..i + n] == ab
+            && (i == 0 || !kimlik_karakteri_mi(b[i - 1]))
+            && (i + n == b.len() || !kimlik_karakteri_mi(b[i + n]))
+        {
+            let j = bosluk_atla(b, i + n);
+            let tur = if j < b.len() && b[j] == b'{' {
+                Tur::Blok
+            } else if j < b.len() && b[j] == b'(' {
+                Tur::Oznitelik
+            } else if kelime_eslesir_mi(b, j, b"fn") {
+                Tur::RustIslev
+            } else if kelime_eslesir_mi(b, j, b"extern") {
+                let k = bosluk_atla(b, j + 6);
+                if kelime_eslesir_mi(b, k, b"fn") {
+                    let m = bosluk_atla(b, k + 2);
+                    if m < b.len() && b[m] == b'(' {
+                        Tur::ExternIslevTipi
+                    } else {
+                        Tur::ExternIslev
+                    }
+                } else {
+                    Tur::Diger
+                }
+            } else {
+                Tur::Diger
+            };
+            let satir = 1 + b[..i].iter().filter(|&&c| c == b'\n').count();
+            kayitlar.push((tur, satir));
+            i += n;
+        } else {
+            i += 1;
+        }
+    }
+    kayitlar
+}
+
+fn kaynak_kumesi(hedef_tur: Tur) -> BTreeSet<(String, usize)> {
     let src = kaynak_koku();
     let mut dosyalar = Vec::new();
     kaynak_dosyalari(&src, &mut dosyalar);
     assert!(!dosyalar.is_empty(), "kaynak ağacı boş olamaz");
 
-    let aranan = format!("{}{}", kelime(), tur.sonek());
     let mut kayitlar = BTreeSet::new();
     for dosya in dosyalar {
         let rel = dosya
@@ -58,10 +130,13 @@ fn kaynak_kumesi(tur: Tur) -> BTreeSet<(String, usize)> {
             .expect("kaynak kökü altında olmalı")
             .to_string_lossy()
             .replace('\\', "/");
+        if rel == "audit.rs" {
+            continue;
+        }
         let metin = fs::read_to_string(&dosya).expect("kaynak okunmalı");
-        for (index, satir) in metin.lines().enumerate() {
-            if satir.contains(&aranan) {
-                kayitlar.insert((rel.clone(), index + 1));
+        for (tur, satir) in metin_envanteri(&metin) {
+            if tur == hedef_tur {
+                kayitlar.insert((rel.clone(), satir));
             }
         }
     }
@@ -71,6 +146,16 @@ fn kaynak_kumesi(tur: Tur) -> BTreeSet<(String, usize)> {
 #[test]
 fn envanter_bloklari_kaynakla_uyumlu() {
     let bloklar = kaynak_kumesi(Tur::Blok);
+    let dsp_blok = bloklar
+        .iter()
+        .filter(|(rel, _)| rel.starts_with("dsp/"))
+        .count();
+    let capi_blok = bloklar
+        .iter()
+        .filter(|(rel, _)| rel == "capi/ffi.rs")
+        .count();
+    assert_eq!(dsp_blok, 370, "SIMD dsp/ altında 370 blok beklenir");
+    assert_eq!(capi_blok, 33, "capi/ffi.rs altında 33 blok beklenir");
     assert_eq!(
         bloklar.len(),
         403,
@@ -80,9 +165,86 @@ fn envanter_bloklari_kaynakla_uyumlu() {
 
 #[test]
 fn envanter_fnleri_kaynakla_uyumlu() {
-    let islevler = kaynak_kumesi(Tur::Islev);
+    let rust_islevler = kaynak_kumesi(Tur::RustIslev);
     assert!(
-        islevler.is_empty(),
-        "kaynak ağacında güvensiz işlev imzası bulunmamalı: {islevler:?}"
+        rust_islevler.is_empty(),
+        "kaynak ağacında C-ABI dışı güvensiz Rust işlev imzası bulunmamalı: {rust_islevler:?}"
+    );
+
+    let extern_islevler = kaynak_kumesi(Tur::ExternIslev);
+    assert_eq!(
+        extern_islevler.len(),
+        20,
+        "capi/ffi.rs içinde 19 C-ABI giriş noktası + 1 VaList köprüsü olmak üzere 20 extern fn beklenir: {extern_islevler:?}"
+    );
+    assert!(
+        extern_islevler.iter().all(|(rel, _)| rel == "capi/ffi.rs"),
+        "tüm extern C-ABI işlevleri yalnızca capi/ffi.rs içinde olmalıdır: {extern_islevler:?}"
+    );
+
+    let extern_islev_tipleri = kaynak_kumesi(Tur::ExternIslevTipi);
+    assert_eq!(
+        extern_islev_tipleri.len(),
+        1,
+        "capi/ffi.rs içinde yalnız 1 extern fn işaretçi tipi (Dav1dLoggerCallback) beklenir: {extern_islev_tipleri:?}"
+    );
+    assert!(
+        extern_islev_tipleri
+            .iter()
+            .all(|(rel, _)| rel == "capi/ffi.rs"),
+        "extern fn işaretçi tipi yalnızca capi/ffi.rs içinde olmalıdır: {extern_islev_tipleri:?}"
+    );
+
+    let oznitelikler = kaynak_kumesi(Tur::Oznitelik);
+    assert_eq!(
+        oznitelikler.len(),
+        19,
+        "capi/ffi.rs içinde tam 19 adet no_mangle özniteliği beklenir: {oznitelikler:?}"
+    );
+    assert!(
+        oznitelikler.iter().all(|(rel, _)| rel == "capi/ffi.rs"),
+        "tüm no_mangle öznitelikleri yalnızca capi/ffi.rs içinde olmalıdır: {oznitelikler:?}"
+    );
+
+    let diger = kaynak_kumesi(Tur::Diger);
+    assert!(
+        diger.is_empty(),
+        "kaynak ağacında impl/trait/extern blok bulunmamalı: {diger:?}"
+    );
+}
+
+#[test]
+fn envanter_yorum_ve_dizge_ayiklamasi_tum_bicimleri_siniflandirir() {
+    let k = kelime();
+    let ornek = format!(
+        "// {k} fn yorum_satiri() {{}}\n\
+         /* {k} {{ blok_yorum(); }} /* ic ice {k} impl Send for X {{}} */ */\n\
+         let s = \"{k} fn dizge_icinde() {{}}\";\n\
+         let r = r#\"{k} extern \"C\" fn ham_dizge_icinde() {{}}\"#;\n\
+         #[cfg_attr(feature = \"capi\", {k}(no_mangle))]\n\
+         pub {k}\n\
+         extern \"C\" fn ffi_giris() {{\n\
+             {k}\n\
+             {{\n\
+                 let _ = 1;\n\
+             }}\n\
+         }}\n\
+         {k} fn ic_islev() {{}}\n\
+         {k} impl Send for Foo {{}}\n\
+         {k} trait Bar {{}}\n\
+         {k} extern \"C\" {{ fn c_ext(); }}\n"
+    );
+    let bulunan = metin_envanteri(&ornek);
+    assert_eq!(
+        bulunan,
+        vec![
+            (Tur::Oznitelik, 5),
+            (Tur::ExternIslev, 6),
+            (Tur::Blok, 8),
+            (Tur::RustIslev, 13),
+            (Tur::Diger, 14),
+            (Tur::Diger, 15),
+            (Tur::Diger, 16),
+        ]
     );
 }

@@ -1,4 +1,4 @@
-# av1oxide — AV1 video ve AVIF görüntü çözücü kütüphanesi (v0.5.0)
+# av1oxide — AV1 video ve AVIF görüntü çözücü kütüphanesi (v0.5.1)
 # Sıfır üçüncü taraf medya/kodek bağımlılığı; yalnızca çekirdek sistem kütüphaneleri kullanılır.
 
 [package]
@@ -20,7 +20,27 @@ name = "av1oxide"
 path = "src/lib.rs"
 
 [[example]]
+name = "bounded_decoder"
+required-features = ["std"]
+
+[[example]]
 name = "c_abi_decode"
+required-features = ["std"]
+
+[[example]]
+name = "decode_avif"
+required-features = ["std"]
+
+[[example]]
+name = "decode_ivf"
+required-features = ["std"]
+
+[[example]]
+name = "decode_obu"
+required-features = ["std"]
+
+[[example]]
+name = "install_capi_prefix"
 required-features = ["std"]
 
 [[test]]

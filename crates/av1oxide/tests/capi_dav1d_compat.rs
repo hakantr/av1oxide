@@ -702,8 +702,8 @@ int main(void) {
     std::fs::write(&keep_inc, b"keep-inc-sentinel").unwrap();
 
     for pass in 0..2 {
-        let install_status = Command::new("cargo")
-            .current_dir(workspace_root)
+        let mut cmd = Command::new("cargo");
+        cmd.current_dir(workspace_root)
             .arg("run")
             .arg("--locked")
             .arg("--release")
@@ -714,7 +714,13 @@ int main(void) {
             .arg("--")
             .arg(&prefix_dir)
             .arg("--target-dir")
-            .arg(&target_dir)
+            .arg(&target_dir);
+        if pass == 1 {
+            // İkinci geçişte `CARGO_ENCODED_RUSTFLAGS=""` ortam değişkeni varken de
+            // `-Wl,-soname,libdav1d.so.7` / `-install_name` bağlayıcı bayrağının düşmediğini doğrula.
+            cmd.env("CARGO_ENCODED_RUSTFLAGS", "");
+        }
+        let install_status = cmd
             .status()
             .expect("resmî install_capi_prefix örneği çalışmalı");
         assert!(
@@ -738,9 +744,9 @@ int main(void) {
         );
     }
 
-    // Kök dizin `/` güvenlik nedeniyle reddedilmeli.
+    // Kök dizin `/` ve `/tmp/..` güvenlik nedeniyle reddedilmeli.
     #[cfg(unix)]
-    {
+    for bad_root in ["/", "/tmp/.."] {
         let root_reject = Command::new("cargo")
             .current_dir(workspace_root)
             .arg("run")
@@ -751,14 +757,14 @@ int main(void) {
             .arg("--example")
             .arg("install_capi_prefix")
             .arg("--")
-            .arg("/")
+            .arg(bad_root)
             .arg("--target-dir")
             .arg(&target_dir)
             .output()
             .expect("kök yol reddi çalıştırılmalı");
         assert!(
             !root_reject.status.success(),
-            "kök dizin `/` hedef önek olarak reddedilmeli"
+            "kök dizin `{bad_root}` hedef önek olarak reddedilmeli"
         );
     }
 

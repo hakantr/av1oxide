@@ -59,15 +59,111 @@ impl InstallAction {
 
 fn print_usage() {
     eprintln!(
-        "Kullanım: cargo run --locked --release -p av1oxide --example install_capi_prefix -- <prefix> [--target-dir <dir>]"
+        "Kullanım: cargo run --locked --release -p av1oxide --example install_capi_prefix -- <prefix> [--target-dir <dir>] [--target <triple>]"
     );
 }
 
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let can_pop = out
+                    .components()
+                    .next_back()
+                    .is_some_and(|c| matches!(c, Component::Normal(_)));
+                if can_pop {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push("..");
+                }
+            }
+            Component::Normal(c) => out.push(c),
+        }
+    }
+    out
+}
+
 fn absolutize(path: PathBuf) -> std::io::Result<PathBuf> {
-    if path.is_absolute() {
-        Ok(path)
+    let joined = if path.is_absolute() {
+        path
     } else {
-        Ok(env::current_dir()?.join(path))
+        env::current_dir()?.join(path)
+    };
+    Ok(normalize_lexical(&joined))
+}
+
+fn is_root_path(path: &Path) -> bool {
+    if path.parent().is_none() || path == Path::new("/") {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(path)
+        && (canon.parent().is_none() || canon == Path::new("/"))
+    {
+        return true;
+    }
+    false
+}
+
+fn escape_pkg_config_path(raw: &str) -> Result<String, String> {
+    if raw.contains('\n') || raw.contains('\r') {
+        return Err("önek yolu satır sonu karakteri içeremez".to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            ' ' => out.push_str("\\ "),
+            '\t' => out.push_str("\\\t"),
+            '#' => out.push_str("\\#"),
+            '$' => out.push_str("$$"),
+            c => out.push(c),
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetPlatform {
+    AppleMachO,
+    LinuxAndroidElf,
+    OtherUnixElf,
+    WindowsMsvc,
+    WindowsGnu,
+}
+
+fn detect_target_platform(target_triple: Option<&str>) -> TargetPlatform {
+    if let Some(t) = target_triple {
+        if t.contains("apple-darwin")
+            || t.contains("apple-ios")
+            || t.contains("apple-tvos")
+            || t.contains("apple-watchos")
+            || t.contains("apple-visionos")
+        {
+            TargetPlatform::AppleMachO
+        } else if t.contains("windows-msvc") {
+            TargetPlatform::WindowsMsvc
+        } else if t.contains("windows") {
+            TargetPlatform::WindowsGnu
+        } else if t.contains("linux") || t.contains("android") {
+            TargetPlatform::LinuxAndroidElf
+        } else {
+            TargetPlatform::OtherUnixElf
+        }
+    } else if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
+        TargetPlatform::AppleMachO
+    } else if cfg!(all(windows, target_env = "msvc")) {
+        TargetPlatform::WindowsMsvc
+    } else if cfg!(windows) {
+        TargetPlatform::WindowsGnu
+    } else if cfg!(any(target_os = "linux", target_os = "android")) {
+        TargetPlatform::LinuxAndroidElf
+    } else {
+        TargetPlatform::OtherUnixElf
     }
 }
 
@@ -339,6 +435,7 @@ fn execute_transactional_install(
 fn run() -> Result<(), String> {
     let mut prefix_arg: Option<PathBuf> = None;
     let mut target_dir_arg: Option<PathBuf> = None;
+    let mut target_triple_arg: Option<String> = None;
     let mut args = env::args().skip(1);
 
     while let Some(arg) = args.next() {
@@ -353,6 +450,15 @@ fn run() -> Result<(), String> {
                     .ok_or_else(|| "--target-dir bayrağı bir dizin yolu gerektirir".to_string())?;
                 target_dir_arg = Some(PathBuf::from(val));
             }
+            "--target" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--target bayrağı bir hedef üçlüsü gerektirir".to_string())?;
+                if val.trim().is_empty() {
+                    return Err("--target bayrağı boş olamaz".to_string());
+                }
+                target_triple_arg = Some(val);
+            }
             other if other.starts_with('-') => {
                 return Err(format!("bilinmeyen seçenek: {other}"));
             }
@@ -365,12 +471,19 @@ fn run() -> Result<(), String> {
         }
     }
 
+    if target_triple_arg.is_none()
+        && let Ok(env_target) = env::var("CARGO_BUILD_TARGET")
+        && !env_target.trim().is_empty()
+    {
+        target_triple_arg = Some(env_target.trim().to_string());
+    }
+
     let prefix = absolutize(
         prefix_arg
             .ok_or_else(|| "hedef <prefix> dizini zorunludur (yardım için --help)".to_string())?,
     )
     .map_err(|e| format!("önek yolu çözümlenemedi: {e}"))?;
-    if prefix.parent().is_none() || prefix == Path::new("/") {
+    if is_root_path(&prefix) {
         return Err(format!(
             "güvenlik nedeniyle kök dizin (<prefix> = {}) hedef önek olarak kullanılamaz",
             prefix.display()
@@ -390,25 +503,59 @@ fn run() -> Result<(), String> {
         None => workspace_root.join("target").join("capi_prefix"),
     };
 
-    #[cfg(target_os = "macos")]
-    let (soname, link_arg, built_cdylib, libs_private) = (
-        format!("libdav1d.{DAV1D_SOVER}.dylib"),
-        format!("-C link-arg=-Wl,-install_name,@rpath/libdav1d.{DAV1D_SOVER}.dylib"),
-        "libav1oxide.dylib",
-        "-lpthread -ldl -lm",
-    );
-
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let (soname, link_arg, built_cdylib, libs_private) = (
-        format!("libdav1d.so.{DAV1D_SOVER}"),
-        format!("-C link-arg=-Wl,-soname,libdav1d.so.{DAV1D_SOVER}"),
-        "libav1oxide.so",
-        "-lpthread -ldl -lm",
-    );
-
-    #[cfg(not(unix))]
-    let (soname, link_arg, built_cdylib, libs_private) =
-        ("dav1d.dll".to_string(), String::new(), "av1oxide.dll", "");
+    let platform = detect_target_platform(target_triple_arg.as_deref());
+    let (soname, link_args, built_cdylib, built_staticlib, libs_private): (
+        String,
+        Vec<String>,
+        &str,
+        &str,
+        &str,
+    ) = match platform {
+        TargetPlatform::AppleMachO => (
+            format!("libdav1d.{DAV1D_SOVER}.dylib"),
+            vec![
+                "-C".to_string(),
+                format!("link-arg=-Wl,-install_name,@rpath/libdav1d.{DAV1D_SOVER}.dylib"),
+            ],
+            "libav1oxide.dylib",
+            "libav1oxide.a",
+            "-lpthread -lm",
+        ),
+        TargetPlatform::LinuxAndroidElf => (
+            format!("libdav1d.so.{DAV1D_SOVER}"),
+            vec![
+                "-C".to_string(),
+                format!("link-arg=-Wl,-soname,libdav1d.so.{DAV1D_SOVER}"),
+            ],
+            "libav1oxide.so",
+            "libav1oxide.a",
+            "-lpthread -ldl -lm",
+        ),
+        TargetPlatform::OtherUnixElf => (
+            format!("libdav1d.so.{DAV1D_SOVER}"),
+            vec![
+                "-C".to_string(),
+                format!("link-arg=-Wl,-soname,libdav1d.so.{DAV1D_SOVER}"),
+            ],
+            "libav1oxide.so",
+            "libav1oxide.a",
+            "-lpthread -lm",
+        ),
+        TargetPlatform::WindowsMsvc => (
+            "dav1d.dll".to_string(),
+            Vec::new(),
+            "av1oxide.dll",
+            "av1oxide.lib",
+            "",
+        ),
+        TargetPlatform::WindowsGnu => (
+            "dav1d.dll".to_string(),
+            Vec::new(),
+            "av1oxide.dll",
+            "libav1oxide.a",
+            "",
+        ),
+    };
 
     // Derlemeye başlamadan önce hedef yolları hızlıca ön-doğrula.
     let inc_root = prefix.join("include");
@@ -426,8 +573,9 @@ fn run() -> Result<(), String> {
     let prefix_str = prefix
         .to_str()
         .ok_or_else(|| "önek yolu geçerli UTF-8 değil".to_string())?;
+    let escaped_prefix = escape_pkg_config_path(prefix_str)?;
     let pc_content = format!(
-        "prefix={prefix_str}\n\
+        "prefix={escaped_prefix}\n\
 exec_prefix=${{prefix}}\n\
 libdir=${{exec_prefix}}/lib\n\
 includedir=${{prefix}}/include\n\
@@ -440,9 +588,12 @@ Libs.private: {libs_private}\n\
 Cflags: -I${{includedir}}\n"
     );
 
-    let rel_dir = target_dir.join("release");
+    let rel_dir = match target_triple_arg.as_deref() {
+        Some(triple) => target_dir.join(triple).join("release"),
+        None => target_dir.join("release"),
+    };
     let cdylib_src = rel_dir.join(built_cdylib);
-    let static_src = rel_dir.join("libav1oxide.a");
+    let static_src = rel_dir.join(built_staticlib);
 
     let mut actions: Vec<InstallAction> = Vec::new();
     for hdr in HEADER_NAMES {
@@ -456,46 +607,48 @@ Cflags: -I${{includedir}}\n"
         });
     }
 
-    #[cfg(target_os = "macos")]
-    {
-        actions.push(InstallAction::CopyFile {
-            src: cdylib_src.clone(),
-            dst: lib_dst.join(&soname),
-        });
-        actions.push(InstallAction::Symlink {
-            target_rel: soname.clone(),
-            dst: lib_dst.join("libdav1d.dylib"),
-        });
+    match platform {
+        TargetPlatform::AppleMachO => {
+            actions.push(InstallAction::CopyFile {
+                src: cdylib_src.clone(),
+                dst: lib_dst.join(&soname),
+            });
+            actions.push(InstallAction::Symlink {
+                target_rel: soname.clone(),
+                dst: lib_dst.join("libdav1d.dylib"),
+            });
+        }
+        TargetPlatform::LinuxAndroidElf | TargetPlatform::OtherUnixElf => {
+            let full_so = format!("libdav1d.so.{DAV1D_API_VERSION}");
+            actions.push(InstallAction::CopyFile {
+                src: cdylib_src.clone(),
+                dst: lib_dst.join(&full_so),
+            });
+            actions.push(InstallAction::Symlink {
+                target_rel: full_so,
+                dst: lib_dst.join(&soname),
+            });
+            actions.push(InstallAction::Symlink {
+                target_rel: soname.clone(),
+                dst: lib_dst.join("libdav1d.so"),
+            });
+        }
+        TargetPlatform::WindowsMsvc | TargetPlatform::WindowsGnu => {
+            actions.push(InstallAction::CopyFile {
+                src: cdylib_src.clone(),
+                dst: lib_dst.join(&soname),
+            });
+        }
     }
 
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let full_so = format!("libdav1d.so.{DAV1D_API_VERSION}");
-        actions.push(InstallAction::CopyFile {
-            src: cdylib_src.clone(),
-            dst: lib_dst.join(&full_so),
-        });
-        actions.push(InstallAction::Symlink {
-            target_rel: full_so,
-            dst: lib_dst.join(&soname),
-        });
-        actions.push(InstallAction::Symlink {
-            target_rel: soname.clone(),
-            dst: lib_dst.join("libdav1d.so"),
-        });
-    }
-
-    #[cfg(not(unix))]
-    {
-        actions.push(InstallAction::CopyFile {
-            src: cdylib_src.clone(),
-            dst: lib_dst.join(&soname),
-        });
-    }
-
+    let installed_static_name = if platform == TargetPlatform::WindowsMsvc {
+        "dav1d.lib"
+    } else {
+        "libdav1d.a"
+    };
     actions.push(InstallAction::CopyFile {
         src: static_src.clone(),
-        dst: lib_dst.join("libdav1d.a"),
+        dst: lib_dst.join(installed_static_name),
     });
     actions.push(InstallAction::WriteText {
         content: pc_content,
@@ -510,13 +663,25 @@ Cflags: -I${{includedir}}\n"
         ensure_file_target_not_dir(action.dst())?;
     }
 
-    let existing_rustflags = env::var("RUSTFLAGS").unwrap_or_default();
-    let combined_rustflags = match (existing_rustflags.trim().is_empty(), link_arg.is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => link_arg,
-        (false, true) => existing_rustflags,
-        (false, false) => format!("{} {link_arg}", existing_rustflags.trim()),
+    // Cargo, `CARGO_ENCODED_RUSTFLAGS` tanımlıysa (boş olsa bile) `RUSTFLAGS` değişkenini yoksayar.
+    // Bu nedenle mevcut `CARGO_ENCODED_RUSTFLAGS` veya `RUSTFLAGS` bayraklarını tek bir
+    // `\x1f`-ayrımlı `CARGO_ENCODED_RUSTFLAGS` listesinde birleştirip `SONAME` / `install_name`
+    // bağlayıcı bayrağının hiçbir ortamda düşmemesini garanti ediyoruz.
+    let mut encoded_flags: Vec<String> = match env::var("CARGO_ENCODED_RUSTFLAGS") {
+        Ok(enc) => {
+            if enc.is_empty() {
+                Vec::new()
+            } else {
+                enc.split('\x1f').map(String::from).collect()
+            }
+        }
+        Err(_) => env::var("RUSTFLAGS")
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(String::from)
+            .collect(),
     };
+    encoded_flags.extend(link_args);
 
     let cargo_bin = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut cmd = Command::new(&cargo_bin);
@@ -529,13 +694,19 @@ Cflags: -I${{includedir}}\n"
         .arg("--features")
         .arg("capi")
         .arg("--target-dir")
-        .arg(&target_dir)
-        .arg("--crate-type")
+        .arg(&target_dir);
+    if let Some(ref triple) = target_triple_arg {
+        cmd.arg("--target").arg(triple);
+    }
+    cmd.arg("--crate-type")
         .arg("cdylib")
         .arg("--crate-type")
         .arg("staticlib");
-    if !combined_rustflags.is_empty() {
-        cmd.env("RUSTFLAGS", &combined_rustflags);
+    cmd.env_remove("RUSTFLAGS");
+    if encoded_flags.is_empty() {
+        cmd.env_remove("CARGO_ENCODED_RUSTFLAGS");
+    } else {
+        cmd.env("CARGO_ENCODED_RUSTFLAGS", encoded_flags.join("\x1f"));
     }
 
     let status = cmd

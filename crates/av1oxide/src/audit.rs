@@ -60,11 +60,12 @@ pub struct UnsafeExemption {
 pub const UNSAFE_EXEMPTIONS: &[UnsafeExemption] = &[
     UnsafeExemption {
         module: "capi/ffi.rs",
-        reason: "libdav1d (7.0.0) C-ABI uyumluluk katmanı FFI sınır dosyası: 19 `extern \"C\"` giriş noktasında \
-                 C çağıranı tarafından verilen ham işaretçilerin null/boyut doğrulaması sonrası okunması/yazılması ve \
-                 `Arc::into_raw`/`Arc::from_raw` tabanlı `Dav1dRef` referans sayımı; tüm FFI girişleri `catch_unwind` \
-                 ile sarılıdır ve kardeş modüller (`capi.rs`, `capi/types.rs`, `capi/convert.rs`) `%100 #![forbid(unsafe_code)]` \
-                 altındadır.",
+        reason: "libdav1d (7.0.0) C-ABI uyumluluk katmanı FFI sınır dosyası: 19 adet `#[cfg_attr(feature = \"capi\", unsafe(no_mangle))]` \
+                 ile dışa aktarılan `pub unsafe extern \"C\" fn` C giriş noktası + 1 adet `unsafe extern \"C\" fn` VaList köprüsü \
+                 (`20` `unsafe extern \"C\" fn`, `1` `unsafe extern \"C\" fn(...)` geri çağrı tipi) ve `33` adet `// SAFETY:` belgeli \
+                 `unsafe` blokta C çağıranı tarafından verilen ham işaretçilerin null/boyut doğrulaması sonrası okunması/yazılması ve \
+                 `Arc::into_raw`/`Arc::from_raw` tabanlı `Dav1dRef` referans sayımı; tüm FFI girişleri `catch_unwind` ile sarılıdır ve \
+                 kardeş modüller (`capi.rs`, `capi/types.rs`, `capi/convert.rs`) `%100 #![forbid(unsafe_code)]` altındadır.",
         phase: "v0.2.0",
     },
     UnsafeExemption {
@@ -868,48 +869,165 @@ mod tests {
 
     /// Denetlenen anahtar sözcük: parçalardan kurulur, böylece denetim kendi
     /// metnini yakalamaz (`scripts/kabul/channel_check.py` ile aynı teknik).
-    fn denetlenen_kelime() -> String {
+    pub(super) fn denetlenen_kelime() -> String {
         ["uns", "afe"].concat()
     }
 
-    /// `//` ve `/* … */` yorumlarını kabaca temizler (denetim taraması için).
-    fn yorumsuz_kod(text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut chars = text.chars().peekable();
-        let (mut blok, mut satir) = (false, false);
-        while let Some(c) = chars.next() {
-            if satir {
-                if c == '\n' {
-                    satir = false;
-                    out.push(c);
+    #[inline]
+    fn kimlik_karakteri_mi(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
+    /// `//` satır yorumlarını, iç içe `/* … */` blok yorumlarını, normal/bayt/C dizge
+    /// literallerini (`"..."`, `b"..."`, `c"..."`), ham dizge literallerini (`r#"..."#`,
+    /// `br#"..."#`, `cr#"..."#`) ve karakter literallerini (`'x'`, `'\''`) satır
+    /// numaralarını birebir koruyarak boşlukla (`' '`) maskeler.
+    pub(super) fn yorumsuz_kod(text: &str) -> String {
+        let b = text.as_bytes();
+        let mut out = Vec::with_capacity(b.len());
+        let mut i = 0usize;
+
+        while i < b.len() {
+            // 1. Satır yorumu: `// ...`
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'/' {
+                out.push(b' ');
+                out.push(b' ');
+                i += 2;
+                while i < b.len() && b[i] != b'\n' {
+                    out.push(b' ');
+                    i += 1;
                 }
                 continue;
             }
-            if blok {
-                if c == '*' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    blok = false;
+
+            // 2. İç içe blok yorumu: `/* ... */`
+            if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                out.push(b' ');
+                out.push(b' ');
+                i += 2;
+                let mut derinlik = 1usize;
+                while i < b.len() && derinlik > 0 {
+                    if i + 1 < b.len() && b[i] == b'/' && b[i + 1] == b'*' {
+                        derinlik += 1;
+                        out.push(b' ');
+                        out.push(b' ');
+                        i += 2;
+                    } else if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'/' {
+                        derinlik -= 1;
+                        out.push(b' ');
+                        out.push(b' ');
+                        i += 2;
+                    } else {
+                        out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                        i += 1;
+                    }
                 }
                 continue;
             }
-            if c == '/' {
-                match chars.peek() {
-                    Some('/') => {
-                        chars.next();
-                        satir = true;
+
+            // 3. Ham dizge literali: `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+            if b[i] == b'r' {
+                let on_ek_uygun = i == 0
+                    || !kimlik_karakteri_mi(b[i - 1])
+                    || ((b[i - 1] == b'b' || b[i - 1] == b'c')
+                        && (i == 1 || !kimlik_karakteri_mi(b[i - 2])));
+                if on_ek_uygun {
+                    let mut j = i + 1;
+                    while j < b.len() && b[j] == b'#' {
+                        j += 1;
+                    }
+                    if j < b.len() && b[j] == b'"' {
+                        let diyez_sayisi = j - (i + 1);
+                        if i > 0
+                            && (b[i - 1] == b'b' || b[i - 1] == b'c')
+                            && (i == 1 || !kimlik_karakteri_mi(b[i - 2]))
+                            && let Some(son) = out.last_mut()
+                        {
+                            *son = b' ';
+                        }
+                        out.resize(out.len() + (j - i + 1), b' ');
+                        i = j + 1;
+                        while i < b.len() {
+                            if b[i] == b'"'
+                                && i + 1 + diyez_sayisi <= b.len()
+                                && b[i + 1..i + 1 + diyez_sayisi].iter().all(|&c| c == b'#')
+                            {
+                                out.resize(out.len() + 1 + diyez_sayisi, b' ');
+                                i += 1 + diyez_sayisi;
+                                break;
+                            }
+                            out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                            i += 1;
+                        }
                         continue;
                     }
-                    Some('*') => {
-                        chars.next();
-                        blok = true;
-                        continue;
-                    }
-                    _ => {}
                 }
             }
-            out.push(c);
+
+            // 4. Normal / bayt / C dizge literali: `"..."`, `b"..."`, `c"..."`
+            if b[i] == b'"' {
+                if i > 0
+                    && (b[i - 1] == b'b' || b[i - 1] == b'c')
+                    && (i == 1 || !kimlik_karakteri_mi(b[i - 2]))
+                    && let Some(son) = out.last_mut()
+                {
+                    *son = b' ';
+                }
+                out.push(b' ');
+                i += 1;
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        out.push(b' ');
+                        i += 1;
+                        if i < b.len() {
+                            out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                            i += 1;
+                        }
+                    } else if b[i] == b'"' {
+                        out.push(b' ');
+                        i += 1;
+                        break;
+                    } else {
+                        out.push(if b[i] == b'\n' { b'\n' } else { b' ' });
+                        i += 1;
+                    }
+                }
+                continue;
+            }
+
+            // 5. Karakter literali (`'x'`, `'\''`, `'\n'`) vs yaşam süresi (`'a`, `'static`)
+            if b[i] == b'\'' {
+                if i + 2 < b.len()
+                    && b[i + 1] != b'\\'
+                    && b[i + 1] != b'\''
+                    && b[i + 1] != b'\n'
+                    && b[i + 2] == b'\''
+                {
+                    out.extend_from_slice(b"   ");
+                    i += 3;
+                    continue;
+                }
+                if i + 3 < b.len() && b[i + 1] == b'\\' {
+                    let mut k = i + 3;
+                    while k < b.len() && b[k] != b'\n' && b[k] != b'\'' {
+                        k += 1;
+                    }
+                    if k < b.len() && b[k] == b'\'' {
+                        out.resize(out.len() + (k - i + 1), b' ');
+                        i = k + 1;
+                        continue;
+                    }
+                }
+                out.push(b'\'');
+                i += 1;
+                continue;
+            }
+
+            out.push(b[i]);
+            i += 1;
         }
-        out
+
+        String::from_utf8(out).expect("yorumsuz_kod geçerli UTF-8 üretmeli")
     }
 
     #[test]

@@ -67,6 +67,27 @@ jobs:
           readelf -d "${PREFIX}/lib/libdav1d.so.7" | grep -F '(SONAME)' | grep -F '[libdav1d.so.7]'
           SYM_COUNT=$(nm -D --defined-only "${PREFIX}/lib/libdav1d.so.7" | awk '{print $NF}' | grep -E '^dav1d_' | sort -u | wc -l)
           test "${SYM_COUNT}" -eq 19
+          cat << 'EOF' > "${RUNNER_TEMP}/capi_smoke.c"
+          #include <assert.h>
+          #include <string.h>
+          #include <dav1d/dav1d.h>
+          int main(void) {
+            assert(dav1d_version_api() == 0x00070000U);
+            assert(strcmp(dav1d_version(), "0.5.1") == 0);
+            Dav1dSettings s;
+            dav1d_default_settings(&s);
+            Dav1dContext *c = NULL;
+            assert(dav1d_open(&c, &s) == 0 && c != NULL);
+            dav1d_close(&c);
+            assert(c == NULL);
+            return 0;
+          }
+          EOF
+          cc "${RUNNER_TEMP}/capi_smoke.c" \
+            $(PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --cflags --libs dav1d) \
+            "-Wl,-rpath,${PREFIX}/lib" \
+            -o "${RUNNER_TEMP}/capi_smoke"
+          "${RUNNER_TEMP}/capi_smoke"
 
   test-macos-arm64:
     name: macOS ARM64 Tests & C-ABI Prefix
@@ -184,10 +205,10 @@ jobs:
         run: cargo check --locked -p av1oxide --no-default-features --target wasm32-unknown-unknown
       - name: Check secondary architectures (armv7, riscv64gc, loongarch64, powerpc64le)
         run: |
-          cargo check --locked -p av1oxide --target armv7-unknown-linux-gnueabihf
-          cargo check --locked -p av1oxide --target riscv64gc-unknown-linux-gnu
-          cargo check --locked -p av1oxide --target loongarch64-unknown-linux-gnu
-          cargo check --locked -p av1oxide --target powerpc64le-unknown-linux-gnu
+          cargo check --locked --workspace --target armv7-unknown-linux-gnueabihf
+          cargo check --locked --workspace --target riscv64gc-unknown-linux-gnu
+          cargo check --locked --workspace --target loongarch64-unknown-linux-gnu
+          cargo check --locked --workspace --target powerpc64le-unknown-linux-gnu
 
   miri:
     name: Miri Core Safety Audit
@@ -197,7 +218,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@nightly
         with:
           components: miri
-      - name: Run Miri on safe core modules
+      - name: Run Miri on safe core modules and C-ABI boundary
         env:
           MIRIFLAGS: "-Zmiri-strict-provenance"
         run: |
@@ -206,3 +227,6 @@ jobs:
           cargo +nightly miri test --locked -p av1oxide --lib container::
           cargo +nightly miri test --locked -p av1oxide --lib frame::butce::
           cargo +nightly miri test --locked -p av1oxide --lib thread::
+          cargo +nightly miri test --locked -p av1oxide --no-default-features --lib sync::
+          cargo +nightly miri test --locked -p av1oxide --features capi --test capi_dav1d_compat capi_apply_grain_in_place_out_equals_in_has_no_uaf_or_leak
+          cargo +nightly miri test --locked -p av1oxide --features capi --test capi_dav1d_compat capi_uninit_outputs_default_allocator_callbacks_stride_and_grain_validation
