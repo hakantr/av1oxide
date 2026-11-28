@@ -1667,19 +1667,24 @@ impl LfFrame {
         };
 
         let n_spawn = total_threads.min(n_jobs).saturating_sub(1);
-        std::thread::scope(|s| {
-            for _ in 0..n_spawn {
-                // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi atlanır ve
-                // paylaşılan kuyruğu çağıran iş parçacığı (ve açılabilen işçiler) boşaltır.
-                if std::thread::Builder::new()
-                    .spawn_scoped(s, run_worker)
-                    .is_err()
-                {
-                    break;
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            std::thread::scope(|s| {
+                for _ in 0..n_spawn {
+                    // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi atlanır ve
+                    // paylaşılan kuyruğu çağıran iş parçacığı (ve açılabilen işçiler) boşaltır.
+                    if std::thread::Builder::new()
+                        .spawn_scoped(s, || {
+                            let _ =
+                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker));
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-            run_worker();
-        });
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_worker));
+            });
+        }));
         drop(queue);
         drop(guard);
 

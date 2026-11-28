@@ -195,7 +195,12 @@ pub const fn filter_fn(_avx2: Avx2Token) -> CdefFilterFn {
 /// `dir` girişi. Adresi yalnız [`find_dir`]/[`find_dir_fn`] (belirteçli) ile
 /// dışarı verilir.
 fn find_dir_entry(img: &[u8], stride: usize, bit_depth: CdefBitDepth) -> CdefDirResult {
-    if bit_depth != CdefBitDepth::B8 || img.len() < 7 * stride + 8 {
+    if bit_depth != CdefBitDepth::B8
+        || 7usize
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(8))
+            .is_none_or(|need| img.len() < need)
+    {
         // Sözleşme dışı / 16bpc: o bit derinliğinin skaler monomorfu.
         return (CdefDsp::scalar_for(bit_depth).dir)(img, stride, bit_depth);
     }
@@ -227,10 +232,19 @@ fn filter_entry(
         && params.damping <= 6
         && params.dir < 8
         && stride >= w + 4
-        && dst.len() >= (h - 1) * stride + w + 2
+        && (h - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(w + 2))
+            .is_some_and(|need| dst.len() >= need)
         && (!e.contains(CdefEdgeFlags::HAVE_LEFT) || left.len() >= h * 2)
-        && (!e.contains(CdefEdgeFlags::HAVE_TOP) || top.len() >= stride + w + 4)
-        && (!e.contains(CdefEdgeFlags::HAVE_BOTTOM) || bottom.len() >= stride + w + 4);
+        && (!e.contains(CdefEdgeFlags::HAVE_TOP)
+            || stride
+                .checked_add(w + 4)
+                .is_some_and(|need| top.len() >= need))
+        && (!e.contains(CdefEdgeFlags::HAVE_BOTTOM)
+            || stride
+                .checked_add(w + 4)
+                .is_some_and(|need| bottom.len() >= need));
     if !ok {
         let fb = CdefDsp::scalar_for(params.bit_depth).fb[params.size.index()];
         fb(dst, stride, left, top, bottom, params);
@@ -752,7 +766,12 @@ pub const fn filter16_fn(_avx2: Avx2Token) -> CdefFilterFn {
 
 /// 16 bpc `dir` girişi. Adresi yalnız [`find_dir16_fn`] (belirteçli) ile verilir.
 fn find_dir16_entry(img: &[u8], stride: usize, bit_depth: CdefBitDepth) -> CdefDirResult {
-    if bit_depth == CdefBitDepth::B8 || img.len() < 7 * stride + 16 {
+    if bit_depth == CdefBitDepth::B8
+        || 7usize
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(16))
+            .is_none_or(|need| img.len() < need)
+    {
         // Sözleşme dışı: o bit derinliğinin skaler monomorfu.
         return (CdefDsp::scalar_for(bit_depth).dir)(img, stride, bit_depth);
     }
@@ -783,10 +802,19 @@ fn filter16_entry(
         && params.damping <= 6 + params.bit_depth.min_8() as u8
         && params.dir < 8
         && stride >= 2 * (w + 4)
-        && dst.len() >= (h - 1) * stride + 2 * (w + 2)
+        && (h - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(2 * (w + 2)))
+            .is_some_and(|need| dst.len() >= need)
         && (!e.contains(CdefEdgeFlags::HAVE_LEFT) || left.len() >= h * 4)
-        && (!e.contains(CdefEdgeFlags::HAVE_TOP) || top.len() >= stride + 2 * (w + 4))
-        && (!e.contains(CdefEdgeFlags::HAVE_BOTTOM) || bottom.len() >= stride + 2 * (w + 4));
+        && (!e.contains(CdefEdgeFlags::HAVE_TOP)
+            || stride
+                .checked_add(2 * (w + 4))
+                .is_some_and(|need| top.len() >= need))
+        && (!e.contains(CdefEdgeFlags::HAVE_BOTTOM)
+            || stride
+                .checked_add(2 * (w + 4))
+                .is_some_and(|need| bottom.len() >= need));
     if !ok {
         let fb = CdefDsp::scalar_for(params.bit_depth).fb[params.size.index()];
         fb(dst, stride, left, top, bottom, params);

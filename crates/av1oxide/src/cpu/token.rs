@@ -103,15 +103,16 @@ impl Sse2Token {
 pub struct Ssse3Token(());
 
 impl Ssse3Token {
-    /// `allowed` SSSE3 içeriyorsa **ve** bu makinede SSSE3 tespit edildiyse.
+    /// `allowed` SSSE3 içeriyorsa **ve** bu makinede SSE2 + SSSE3 tespit edildiyse.
     #[must_use]
     pub(crate) fn new(allowed: CpuFlags) -> Option<Self> {
-        let ok = allowed.contains(CpuFlags::SSSE3) && CpuFlags::detect().contains(CpuFlags::SSSE3);
+        let donanim = CpuFlags::SSE2.union(CpuFlags::SSSE3);
+        let ok = allowed.contains(CpuFlags::SSSE3) && CpuFlags::detect().contains(donanim);
         ok.then_some(Self(()))
     }
 }
 
-/// SSE4.1 yetki belirteci (P30): dav1d anlamıyla SSE41 (SSSE3 + SSE4.1)
+/// SSE4.1 yetki belirteci (P30): dav1d anlamıyla SSE41 (SSE2 + SSSE3 + SSE4.1)
 /// tespit edildi ve maske izin veriyor. dav1d düzey anlamında SSE41 düzeyi
 /// SSSE3'ü içerir; tespit SSE41 bitini yalnız SSSE3 de varken verir
 /// (`cpu::x86`), maske düzeyleri de SSSE3'ü birlikte açar ([`CpuLevel`]).
@@ -121,42 +122,51 @@ impl Ssse3Token {
 pub struct Sse41Token(());
 
 impl Sse41Token {
-    /// `allowed` SSE4.1 **ve** SSSE3 içeriyorsa ve bu makinede ikisi de
+    /// `allowed` SSSE3 **ve** SSE4.1 içeriyorsa ve bu makinede SSE2 + SSSE3 + SSE4.1
     /// tespit edildiyse.
     #[must_use]
     pub(crate) fn new(allowed: CpuFlags) -> Option<Self> {
-        let gerek = CpuFlags::SSE4_1.union(CpuFlags::SSSE3);
-        let ok = allowed.contains(gerek) && CpuFlags::detect().contains(gerek);
+        let izin = CpuFlags::SSSE3.union(CpuFlags::SSE4_1);
+        let donanim = CpuFlags::SSE2.union(izin);
+        let ok = allowed.contains(izin) && CpuFlags::detect().contains(donanim);
         ok.then_some(Self(()))
     }
 }
 
-/// AVX2 yetki belirteci: dav1d anlamıyla AVX2 (AVX + BMI1 + BMI2 + XCR0 YMM)
+/// AVX2 yetki belirteci: dav1d anlamıyla AVX2 (SSE2 + SSSE3 + SSE4.1 + AVX + BMI1 + BMI2 + XCR0 YMM)
 /// tespit edildi ve maske izin veriyor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Avx2Token(());
 
 impl Avx2Token {
-    /// `allowed` AVX2 içeriyorsa **ve** bu makinede AVX2 tespit edildiyse.
+    /// `allowed` AVX2 içeriyorsa **ve** bu makinede SSE2..=AVX2 zinciri tespit edildiyse.
     #[must_use]
     pub(crate) fn new(allowed: CpuFlags) -> Option<Self> {
-        let ok = allowed.contains(CpuFlags::AVX2) && CpuFlags::detect().contains(CpuFlags::AVX2);
+        let donanim = CpuFlags::SSE2
+            .union(CpuFlags::SSSE3)
+            .union(CpuFlags::SSE4_1)
+            .union(CpuFlags::AVX2);
+        let ok = allowed.contains(CpuFlags::AVX2) && CpuFlags::detect().contains(donanim);
         ok.then_some(Self(()))
     }
 }
 
 /// AVX512ICL yetki belirteci (F4 için yalnız tür; bu turda kullanıcısı yok).
 ///
-/// dav1d anlamıyla AVX512ICL: AVX2 + XCR0 ZMM/OPMASK + 14 alt özellik.
+/// dav1d anlamıyla AVX512ICL: SSE2..=AVX2 + XCR0 ZMM/OPMASK + 14 alt özellik.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Avx512IclToken(());
 
 impl Avx512IclToken {
-    /// `allowed` AVX512ICL içeriyorsa **ve** bu makinede AVX512ICL tespit edildiyse.
+    /// `allowed` AVX512ICL içeriyorsa **ve** bu makinede SSE2..=AVX512ICL zinciri tespit edildiyse.
     #[must_use]
     pub(crate) fn new(allowed: CpuFlags) -> Option<Self> {
-        let ok = allowed.contains(CpuFlags::AVX512ICL)
-            && CpuFlags::detect().contains(CpuFlags::AVX512ICL);
+        let donanim = CpuFlags::SSE2
+            .union(CpuFlags::SSSE3)
+            .union(CpuFlags::SSE4_1)
+            .union(CpuFlags::AVX2)
+            .union(CpuFlags::AVX512ICL);
+        let ok = allowed.contains(CpuFlags::AVX512ICL) && CpuFlags::detect().contains(donanim);
         ok.then_some(Self(()))
     }
 }

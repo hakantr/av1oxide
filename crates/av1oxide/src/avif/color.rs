@@ -1883,17 +1883,22 @@ fn convert_image_strips<S: SampleSource, M: MatrixKernel, O: PixelSink>(
                         );
                     }
                 };
-                std::thread::scope(|scope| {
-                    for _ in 0..n_workers {
-                        if std::thread::Builder::new()
-                            .spawn_scoped(scope, run)
-                            .is_err()
-                        {
-                            break;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    std::thread::scope(|scope| {
+                        for _ in 0..n_workers {
+                            if std::thread::Builder::new()
+                                .spawn_scoped(scope, move || {
+                                    let _ =
+                                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                    run();
-                });
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run));
+                    });
+                }));
                 return;
             }
             if let Some((ys, ye, strip_buf)) = strips.into_iter().next() {

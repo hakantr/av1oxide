@@ -133,8 +133,14 @@ pub fn buyutme_sozlesmesi(
         && (1..=1 << 16).contains(&dx)
         && src_stride >= src_w
         && dst_stride >= dst_w
-        && src_len >= (h - 1) * src_stride + src_w
-        && dst_len >= (h - 1) * dst_stride + dst_w
+        && (h - 1)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(src_w))
+            .is_some_and(|need| src_len >= need)
+        && (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(dst_w))
+            .is_some_and(|need| dst_len >= need)
 }
 
 /// SIMD 16 bpc `resize` girişinin O(1) sözleşme denetimi (10/12 bit, P34):
@@ -155,14 +161,26 @@ pub fn buyutme16_sozlesmesi(
     mx0: i32,
     bd: ResizeBitDepth,
 ) -> bool {
+    let Some(src_row) = src_w.checked_mul(2) else {
+        return false;
+    };
+    let Some(dst_row) = dst_w.checked_mul(2) else {
+        return false;
+    };
     bd != ResizeBitDepth::B8
         && h >= 1
         && dst_w >= 1
         && src_w >= 1
         && (0..=0x3fff).contains(&mx0)
         && (1..=1 << 16).contains(&dx)
-        && src_stride >= 2 * src_w
-        && dst_stride >= 2 * dst_w
-        && src_len >= (h - 1) * src_stride + 2 * src_w
-        && dst_len >= (h - 1) * dst_stride + 2 * dst_w
+        && src_stride >= src_row
+        && dst_stride >= dst_row
+        && (h - 1)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(src_row))
+            .is_some_and(|need| src_len >= need)
+        && (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(dst_row))
+            .is_some_and(|need| dst_len >= need)
 }

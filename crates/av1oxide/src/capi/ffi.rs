@@ -17,8 +17,8 @@ use crate::api::{
 use crate::capi::convert::{
     bpc_to_bit_depth, chroma_to_pixel_layout, decode_frame_type_from_c, error_to_dav1d,
     film_grain_from_c, frame_delay_from_settings, frame_header_to_c, has_grain_c,
-    inloop_filters_from_c, parse_sequence_header_bytes, pixel_layout_to_chroma, seq_header_to_c,
-    settings_to_config,
+    inloop_filters_from_c, is_default_pic_allocator, parse_sequence_header_bytes,
+    pixel_layout_to_chroma, seq_header_to_c, settings_to_config, validate_film_grain_c,
 };
 use crate::capi::types::{
     DAV1D_API_VERSION_MAJOR, DAV1D_API_VERSION_MINOR, DAV1D_API_VERSION_PATCH,
@@ -170,14 +170,12 @@ fn ref_into_raw(payload: RefPayload) -> *mut Dav1dRef {
 #[allow(clippy::arc_with_non_send_sync)]
 fn ref_into_raw_with_field<T>(
     payload: RefPayload,
-    field: fn(&mut RefPayload) -> Option<&mut T>,
+    field: fn(&mut RefPayload) -> *mut T,
 ) -> (*mut Dav1dRef, *mut T) {
     let mut arc = Arc::new(Dav1dRef {
         inner: RefInner(payload),
     });
-    let ptr = Arc::get_mut(&mut arc)
-        .and_then(|r| field(&mut r.inner.0))
-        .map_or(core::ptr::null_mut(), |v| v as *mut T);
+    let ptr = Arc::get_mut(&mut arc).map_or(core::ptr::null_mut(), |r| field(&mut r.inner.0));
     (Arc::into_raw(arc) as *mut Dav1dRef, ptr)
 }
 
@@ -367,6 +365,143 @@ fn aligned64_vec(byte_len: usize) -> Option<Vec<Aligned64>> {
     Some(v)
 }
 
+pub(crate) static DEFAULT_ALLOC_CB: extern "C" fn(*mut Dav1dPicture, *mut c_void) -> c_int =
+    default_picture_allocator;
+pub(crate) static DEFAULT_RELEASE_CB: extern "C" fn(*mut Dav1dPicture, *mut c_void) =
+    default_picture_release;
+
+/// Tek bir statik çift üzerinden varsayılan `Dav1dPicAllocator` geri çağrı işaretçilerini üretir.
+pub(crate) fn default_pic_allocator() -> Dav1dPicAllocator {
+    Dav1dPicAllocator {
+        cookie: core::ptr::null_mut(),
+        alloc_picture_callback: Some(DEFAULT_ALLOC_CB),
+        release_picture_callback: Some(DEFAULT_RELEASE_CB),
+    }
+}
+
+/// Varsayılan `Dav1dPicAllocator.alloc_picture_callback` geri çağrısı (`dav1d_default_picture_alloc` karşılığı).
+pub(crate) extern "C" fn default_picture_allocator(
+    pic: *mut Dav1dPicture,
+    cookie: *mut c_void,
+) -> c_int {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        if pic.is_null() || !cookie.is_null() {
+            return dav1d_err(EINVAL);
+        }
+        // SAFETY: (1) ISA koşulu yoktur (varsayılan C resim ayırıcısı).
+        // (2) sınır: `pic` null değildir ve çağıran tarafından geçerli bir `Dav1dPicture` olarak sağlanmıştır.
+        // (3) hizalama/takma ad: `pic` bu geri çağrı süresince münhasıran doldurulur.
+        let p = unsafe { &mut *pic };
+        if p.p.w <= 0 || p.p.h <= 0 || p.p.w > 65536 || p.p.h > 65536 {
+            return dav1d_err(EINVAL);
+        }
+        let Some(chroma) = pixel_layout_to_chroma(p.p.layout) else {
+            return dav1d_err(EINVAL);
+        };
+        let Some(bd) = bpc_to_bit_depth(p.p.bpc) else {
+            return dav1d_err(EINVAL);
+        };
+        let bps = bd.bytes_per_sample();
+        let w = p.p.w as usize;
+        let h = p.p.h as usize;
+        let h_aligned = (h + 127) & !127;
+        let stride_y = ((w * bps) + (DAV1D_PICTURE_ALIGNMENT - 1)) & !(DAV1D_PICTURE_ALIGNMENT - 1);
+        let Some(total_y) = stride_y.checked_mul(h_aligned) else {
+            return dav1d_err(ENOMEM);
+        };
+        let Some(buf_y) = aligned64_vec(total_y) else {
+            return dav1d_err(ENOMEM);
+        };
+        let (buf_u, buf_v, stride_uv) = if let Ok(Some((cw, ch))) = chroma.chroma_dimensions(w, h) {
+            let ch_aligned = (ch + 127) & !127;
+            let s_uv =
+                ((cw * bps) + (DAV1D_PICTURE_ALIGNMENT - 1)) & !(DAV1D_PICTURE_ALIGNMENT - 1);
+            let Some(total_uv) = s_uv.checked_mul(ch_aligned) else {
+                return dav1d_err(ENOMEM);
+            };
+            let (Some(bu), Some(bv)) = (aligned64_vec(total_uv), aligned64_vec(total_uv)) else {
+                return dav1d_err(ENOMEM);
+            };
+            (bu, bv, s_uv)
+        } else {
+            (Vec::new(), Vec::new(), 0)
+        };
+        let mut boxed = Box::new([buf_y, buf_u, buf_v]);
+        p.data[0] = boxed[0].as_mut_ptr() as *mut c_void;
+        p.data[1] = if boxed[1].is_empty() {
+            core::ptr::null_mut()
+        } else {
+            boxed[1].as_mut_ptr() as *mut c_void
+        };
+        p.data[2] = if boxed[2].is_empty() {
+            core::ptr::null_mut()
+        } else {
+            boxed[2].as_mut_ptr() as *mut c_void
+        };
+        p.stride[0] = stride_y as isize;
+        p.stride[1] = stride_uv as isize;
+        p.allocator_data = Box::into_raw(boxed) as *mut c_void;
+        0
+    }));
+    res.unwrap_or(dav1d_err(ENOMEM))
+}
+
+/// Varsayılan `Dav1dPicAllocator.release_picture_callback` geri çağrısı (`dav1d_default_picture_release` karşılığı).
+pub(crate) extern "C" fn default_picture_release(pic: *mut Dav1dPicture, cookie: *mut c_void) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if pic.is_null() || !cookie.is_null() {
+            return;
+        }
+        // SAFETY: (1) ISA koşulu yoktur (varsayılan C resim serbest bırakıcısı).
+        // (2) sınır: `pic` null değildir; `allocator_data` `default_picture_allocator` tarafından `Box::into_raw` ile üretilmiştir.
+        // (3) hizalama/takma ad: `allocator_data` sıfırlanarak çift serbest bırakma önlenir.
+        unsafe {
+            let p = &mut *pic;
+            if !p.allocator_data.is_null() {
+                let raw = p.allocator_data as *mut [Vec<Aligned64>; 3];
+                p.allocator_data = core::ptr::null_mut();
+                drop(Box::from_raw(raw));
+            }
+        }
+    }));
+}
+
+fn validate_c_plane_ptr_and_stride(
+    base: *const u8,
+    stride: isize,
+    row_bytes: usize,
+    h: usize,
+    bpc: c_int,
+) -> Result<(), c_int> {
+    if base.is_null() || h == 0 || row_bytes == 0 {
+        return Err(dav1d_err(EINVAL));
+    }
+    let Some(abs_stride_isize) = stride.checked_abs() else {
+        return Err(dav1d_err(EINVAL));
+    };
+    let abs_stride = abs_stride_isize as usize;
+    if abs_stride < row_bytes {
+        return Err(dav1d_err(EINVAL));
+    }
+    let base_addr = base as usize;
+    if bpc > 8 && (!base_addr.is_multiple_of(2) || !abs_stride.is_multiple_of(2)) {
+        return Err(dav1d_err(EINVAL));
+    }
+    let max_off = (h - 1).checked_mul(abs_stride).ok_or(dav1d_err(EINVAL))?;
+    let span = max_off.checked_add(row_bytes).ok_or(dav1d_err(EINVAL))?;
+    if span > isize::MAX as usize {
+        return Err(dav1d_err(EINVAL));
+    }
+    if stride < 0 {
+        if base_addr < max_off || base_addr.checked_add(row_bytes).is_none() {
+            return Err(dav1d_err(EINVAL));
+        }
+    } else if base_addr.checked_add(span).is_none() {
+        return Err(dav1d_err(EINVAL));
+    }
+    Ok(())
+}
+
 fn copy_frame_to_custom_pic(frame: &Frame, pic: &mut Dav1dPicture) -> Result<(), c_int> {
     let plane_types = [PlaneType::Y, PlaneType::U, PlaneType::V];
     for (idx, plane_type) in plane_types.iter().copied().enumerate() {
@@ -374,15 +509,10 @@ fn copy_frame_to_custom_pic(frame: &Frame, pic: &mut Dav1dPicture) -> Result<(),
             continue;
         };
         let dst_base = pic.data[idx] as *mut u8;
-        if dst_base.is_null() {
-            return Err(dav1d_err(EINVAL));
-        }
         let dst_stride = pic.stride[usize::from(idx > 0)];
         let row_bytes = src_plane.layout().row_bytes();
         let h = src_plane.height();
-        if dst_stride.unsigned_abs() < row_bytes {
-            return Err(dav1d_err(EINVAL));
-        }
+        validate_c_plane_ptr_and_stride(dst_base, dst_stride, row_bytes, h, pic.p.bpc)?;
         for y in 0..h {
             let Some(src_row) = src_plane.row(y) else {
                 return Err(dav1d_err(EINVAL));
@@ -391,7 +521,7 @@ fn copy_frame_to_custom_pic(frame: &Frame, pic: &mut Dav1dPicture) -> Result<(),
                 .checked_mul(dst_stride)
                 .ok_or(dav1d_err(EINVAL))?;
             // SAFETY: (1) ISA koşulu yoktur (düzlem satır kopyası).
-            // (2) sınır: özel `alloc_picture_callback` sözleşmesiyle `dst_base` en az `h` satır ve `|dst_stride| >= row_bytes` kapasitelidir.
+            // (2) sınır: `validate_c_plane_ptr_and_stride` ile `dst_base` ve `dst_stride` taşma, hizalama ve `isize::MAX` sınırlarından geçmiştir.
             // (3) hizalama/takma ad: `u8` kopyası hizalama gerektirmez ve kaynak/hedef düzlemler ayrıktır.
             unsafe {
                 let dst_row = dst_base.offset(offset);
@@ -402,10 +532,11 @@ fn copy_frame_to_custom_pic(frame: &Frame, pic: &mut Dav1dPicture) -> Result<(),
     Ok(())
 }
 
+#[allow(clippy::arc_with_non_send_sync)]
 fn allocate_default_picture_planes(
     frame: &Frame,
     pic: &mut Dav1dPicture,
-) -> Result<[Vec<Aligned64>; 3], c_int> {
+) -> Result<*mut Dav1dRef, c_int> {
     let mut buffers: [Vec<Aligned64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let plane_types = [PlaneType::Y, PlaneType::U, PlaneType::V];
     for (idx, plane_type) in plane_types.iter().copied().enumerate() {
@@ -432,7 +563,6 @@ fn allocate_default_picture_planes(
                 dst_bytes[start..start + row_bytes].copy_from_slice(src_row);
             }
         }
-        pic.data[idx] = base_ptr as *mut c_void;
         if idx == 0 {
             pic.stride[0] = stride as isize;
         } else if idx == 1 {
@@ -440,7 +570,22 @@ fn allocate_default_picture_planes(
         }
         buffers[idx] = buf;
     }
-    Ok(buffers)
+    let mut arc = Arc::new(Dav1dRef {
+        inner: RefInner(RefPayload::DefaultPicturePlanes(buffers)),
+    });
+    if let Some(Dav1dRef {
+        inner: RefInner(RefPayload::DefaultPicturePlanes(planes)),
+    }) = Arc::get_mut(&mut arc)
+    {
+        for idx in 0..3 {
+            pic.data[idx] = if planes[idx].is_empty() {
+                core::ptr::null_mut()
+            } else {
+                planes[idx].as_mut_ptr() as *mut c_void
+            };
+        }
+    }
+    Ok(Arc::into_raw(arc) as *mut Dav1dRef)
 }
 
 fn attach_picture_metadata_parts(
@@ -454,15 +599,15 @@ fn attach_picture_metadata_parts(
     if let Some(seq) = seq_hdr {
         let payload = RefPayload::SeqHdr(Box::new(seq_header_to_c(seq)));
         (pic.seq_hdr_ref, pic.seq_hdr) = ref_into_raw_with_field(payload, |p| match p {
-            RefPayload::SeqHdr(b) => Some(&mut **b),
-            _ => None,
+            RefPayload::SeqHdr(b) => &raw mut **b,
+            _ => core::ptr::null_mut(),
         });
     }
     if let Some(fh) = frame_hdr {
         let payload = RefPayload::FrameHdr(Box::new(frame_header_to_c(fh)));
         (pic.frame_hdr_ref, pic.frame_hdr) = ref_into_raw_with_field(payload, |p| match p {
-            RefPayload::FrameHdr(b) => Some(&mut **b),
-            _ => None,
+            RefPayload::FrameHdr(b) => &raw mut **b,
+            _ => core::ptr::null_mut(),
         });
     }
     if let Some((max_cll, max_fall)) = content_light {
@@ -472,8 +617,8 @@ fn attach_picture_metadata_parts(
         }));
         (pic.content_light_ref, pic.content_light) =
             ref_into_raw_with_field(payload, |p| match p {
-                RefPayload::ContentLight(b) => Some(&mut **b),
-                _ => None,
+                RefPayload::ContentLight(b) => &raw mut **b,
+                _ => core::ptr::null_mut(),
             });
     }
     if let Some(md) = mastering_display {
@@ -485,8 +630,8 @@ fn attach_picture_metadata_parts(
         }));
         (pic.mastering_display_ref, pic.mastering_display) =
             ref_into_raw_with_field(payload, |p| match p {
-                RefPayload::MasteringDisplay(b) => Some(&mut **b),
-                _ => None,
+                RefPayload::MasteringDisplay(b) => &raw mut **b,
+                _ => core::ptr::null_mut(),
             });
     }
     if !itut_t35.is_empty() {
@@ -505,29 +650,44 @@ fn attach_picture_metadata_parts(
                 return Err(dav1d_err(ENOMEM));
             }
             p.extend_from_slice(&item.payload);
-            let ptr = if p.is_empty() {
-                core::ptr::null_mut()
-            } else {
-                p.as_mut_ptr()
-            };
             let len = p.len();
             payloads.push(p);
             entries.push(Dav1dITUTT35 {
                 country_code: item.country_code,
                 country_code_extension_byte: item.country_code_extension_byte,
                 payload_size: len,
-                payload: ptr,
+                payload: core::ptr::null_mut(),
             });
         }
         let n = entries.len();
-        let entries_ptr = entries.as_mut_ptr();
-        let r = ref_into_raw(RefPayload::ItutT35 {
-            entries,
-            _payloads: payloads,
+        #[allow(clippy::arc_with_non_send_sync)]
+        let mut arc = Arc::new(Dav1dRef {
+            inner: RefInner(RefPayload::ItutT35 {
+                entries,
+                _payloads: payloads,
+            }),
         });
+        let mut entries_ptr = core::ptr::null_mut();
+        if let Some(Dav1dRef {
+            inner:
+                RefInner(RefPayload::ItutT35 {
+                    entries,
+                    _payloads: payloads,
+                }),
+        }) = Arc::get_mut(&mut arc)
+        {
+            for (entry, p) in entries.iter_mut().zip(payloads.iter_mut()) {
+                entry.payload = if p.is_empty() {
+                    core::ptr::null_mut()
+                } else {
+                    p.as_mut_ptr()
+                };
+            }
+            entries_ptr = entries.as_mut_ptr();
+        }
         pic.itut_t35 = entries_ptr;
         pic.n_itut_t35 = n;
-        pic.itut_t35_ref = r;
+        pic.itut_t35_ref = Arc::into_raw(arc) as *mut Dav1dRef;
     }
     Ok(())
 }
@@ -671,10 +831,15 @@ fn fill_output_picture(
         PictureMetaSource::RetainFrom(src) => retain_picture_metadata(out, src),
     }
 
-    if let (Some(alloc_cb), Some(release_cb)) = (
-        ctx.allocator.alloc_picture_callback,
-        ctx.allocator.release_picture_callback,
-    ) {
+    let use_custom_alloc = !is_default_pic_allocator(&ctx.allocator)
+        && ctx.allocator.alloc_picture_callback.is_some()
+        && ctx.allocator.release_picture_callback.is_some();
+    if use_custom_alloc
+        && let (Some(alloc_cb), Some(release_cb)) = (
+            ctx.allocator.alloc_picture_callback,
+            ctx.allocator.release_picture_callback,
+        )
+    {
         let rc = alloc_cb(out as *mut Dav1dPicture, ctx.allocator.cookie);
         if rc < 0 {
             picture_unref_value(out);
@@ -693,8 +858,8 @@ fn fill_output_picture(
         }
     } else {
         match allocate_default_picture_planes(frame, out) {
-            Ok(planes) => {
-                out.r#ref = ref_into_raw(RefPayload::DefaultPicturePlanes(planes));
+            Ok(pic_ref) => {
+                out.r#ref = pic_ref;
             }
             Err(e) => {
                 picture_unref_value(out);
@@ -706,35 +871,36 @@ fn fill_output_picture(
     Ok(())
 }
 
-fn frame_from_c_picture(pic: &Dav1dPicture) -> Result<Frame, c_int> {
-    if pic.p.w <= 0 || pic.p.h <= 0 {
+fn frame_from_c_picture(ctx: &ContextInner, pic: &Dav1dPicture) -> Result<Frame, c_int> {
+    if pic.p.w <= 0 || pic.p.h <= 0 || pic.p.w > 65536 || pic.p.h > 65536 {
         return Err(dav1d_err(EINVAL));
+    }
+    let lim = ctx.decoder.config().frame_size_limit;
+    if lim != 0 && (pic.p.w as u64).saturating_mul(pic.p.h as u64) > lim {
+        return Err(dav1d_err(crate::capi::ERANGE));
     }
     let chroma = pixel_layout_to_chroma(pic.p.layout).ok_or(dav1d_err(EINVAL))?;
     let bd = bpc_to_bit_depth(pic.p.bpc).ok_or(dav1d_err(EINVAL))?;
-    let mut frame = Frame::new(pic.p.w as usize, pic.p.h as usize, chroma, bd)
-        .map_err(|_| dav1d_err(ENOMEM))?;
+    let mut frame = ctx
+        .decoder
+        .alloc_capi_frame(pic.p.w as usize, pic.p.h as usize, chroma, bd)
+        .map_err(|e| error_to_dav1d(&e))?;
     let plane_types = [PlaneType::Y, PlaneType::U, PlaneType::V];
     for (idx, plane_type) in plane_types.iter().copied().enumerate() {
         let Some(dst_plane) = frame.plane_mut(plane_type) else {
             continue;
         };
         let src_base = pic.data[idx] as *const u8;
-        if src_base.is_null() {
-            return Err(dav1d_err(EINVAL));
-        }
         let src_stride = pic.stride[usize::from(idx > 0)];
         let row_bytes = dst_plane.layout().row_bytes();
         let h = dst_plane.height();
-        if src_stride.unsigned_abs() < row_bytes {
-            return Err(dav1d_err(EINVAL));
-        }
+        validate_c_plane_ptr_and_stride(src_base, src_stride, row_bytes, h, pic.p.bpc)?;
         for y in 0..h {
             let offset = (y as isize)
                 .checked_mul(src_stride)
                 .ok_or(dav1d_err(EINVAL))?;
             // SAFETY: (1) ISA koşulu yoktur (`Dav1dPicture` düzlem satırı okuma).
-            // (2) sınır: `pic` geçerli bir `Dav1dPicture` olduğundan her satırda `row_bytes` bayt okunabilir.
+            // (2) sınır: `validate_c_plane_ptr_and_stride` ile `src_base` ve `src_stride` taşma, hizalama ve `isize::MAX` sınırlarından geçmiştir.
             // (3) hizalama/takma ad: `u8` dilimi hizalama gerektirmez ve `dst_plane` ayrı bir tahsistir.
             unsafe {
                 let src_row = core::slice::from_raw_parts(src_base.offset(offset), row_bytes);
@@ -780,9 +946,9 @@ pub unsafe extern "C" fn dav1d_default_settings(s: *mut Dav1dSettings) {
     }
     // SAFETY: (1) ISA koşulu yoktur (C yapı başlatma).
     // (2) sınır: `s` null kontrolünden geçmiştir ve tek bir `Dav1dSettings` nesnesini gösterir.
-    // (3) hizalama/takma ad: `Dav1dSettings` `#[repr(C)]` düzenindedir ve çağrı süresince münhasıran yazılır.
+    // (3) hizalama/takma ad: `s.write` başlatılmamış (`MaybeUninit`) C belleğine eski değeri okumadan yazar.
     unsafe {
-        *s = Dav1dSettings::default();
+        s.write(Dav1dSettings::default());
     }
 }
 
@@ -908,11 +1074,11 @@ pub unsafe extern "C" fn dav1d_parse_sequence_header(
         let slice = unsafe { core::slice::from_raw_parts(buf, sz) };
         match parse_sequence_header_bytes(slice) {
             Ok(seq_c) => {
-                // SAFETY: (1) ISA koşulu yoktur (`*out` yazma).
+                // SAFETY: (1) ISA koşulu yoktur (`out.write` yazma).
                 // (2) sınır: `out` null değildir ve tek bir `Dav1dSequenceHeader` nesnesini gösterir.
-                // (3) hizalama/takma ad: `Dav1dSequenceHeader` `#[repr(C)]` düzenindedir ve `slice` ile örtüşmez.
+                // (3) hizalama/takma ad: `out.write` başlatılmamış C belleğine eski değeri okumadan yazar ve `slice` ile örtüşmez.
                 unsafe {
-                    *out = seq_c;
+                    out.write(seq_c);
                 }
                 0
             }
@@ -1084,7 +1250,8 @@ fn gen_picture(ctx: &mut ContextInner) -> c_int {
         // (2) sınır: `data_ptr` null değildir ve `dav1d_send_data` girişinde `0 < data_sz <= usize::MAX / 2` doğrulanmıştır; `ctx.pending_in` tamponu bu çağrı boyunca canlı tutar.
         // (3) hizalama/takma ad: `u8` dilimi hizalama gerektirmez ve `step_one_obu_capi` süresince salt-okunurdur.
         let payload = unsafe { core::slice::from_raw_parts(data_ptr, data_sz) };
-        let has_custom_alloc = ctx.allocator.alloc_picture_callback.is_some()
+        let has_custom_alloc = !is_default_pic_allocator(&ctx.allocator)
+            && ctx.allocator.alloc_picture_callback.is_some()
             && ctx.allocator.release_picture_callback.is_some();
         let mut prealloc_err: Option<c_int> = None;
         let step_res = {
@@ -1468,9 +1635,15 @@ pub unsafe extern "C" fn dav1d_apply_grain(
         }
         // SAFETY: (1) ISA koşulu yoktur (`Dav1dContext` ve `Dav1dPicture` erişimi).
         // (2) sınır: `c`, `out` ve `in_pic` null değildir.
-        // (3) hizalama/takma ad: `in_pic` önce kopyalanarak `out == in_pic` örtüşmesine karşı korunur.
-        let (ctx, in_snapshot, out_ref) = unsafe { (&mut (*c).inner, *in_pic, &mut *out) };
+        // (3) hizalama/takma ad: `in_pic.read()` ile giriş anlık görüntüsü alınırken `out` için henüz `&mut` oluşturulmaz (`out == in_pic` takma ad ve hata korunumu).
+        let (ctx, in_snapshot) = unsafe { (&mut (*c).inner, in_pic.read()) };
         if in_snapshot.frame_hdr.is_null() || in_snapshot.data[0].is_null() {
+            return dav1d_err(EINVAL);
+        }
+        let Some(chroma) = pixel_layout_to_chroma(in_snapshot.p.layout) else {
+            return dav1d_err(EINVAL);
+        };
+        if bpc_to_bit_depth(in_snapshot.p.bpc).is_none() {
             return dav1d_err(EINVAL);
         }
         // `out == in_pic` veya paylaşımlı `Dav1dRef` durumunda `picture_unref_value(out_ref)`
@@ -1486,12 +1659,22 @@ pub unsafe extern "C" fn dav1d_apply_grain(
         };
 
         if !has_grain_c(&fh_c.film_grain.data) {
-            picture_unref_value(out_ref);
-            *out_ref = in_guard.into_picture();
+            let delivered = in_guard.into_picture();
+            // SAFETY: (1) ISA koşulu yoktur (`*out` devir yazması).
+            // (2) sınır: `out` null değildir ve `in_guard` bırakıldıktan sonra münhasıran erişilir.
+            // (3) hizalama/takma ad: eski `*out` referansları düşürülüp yeni `delivered` yazılır.
+            unsafe {
+                let out_ref = &mut *out;
+                picture_unref_value(out_ref);
+                *out_ref = delivered;
+            }
             return 0;
         }
 
-        let src_frame = match frame_from_c_picture(&in_guard.0) {
+        if let Err(code) = validate_film_grain_c(&fh_c.film_grain.data, chroma) {
+            return code;
+        }
+        let src_frame = match frame_from_c_picture(ctx, &in_guard.0) {
             Ok(f) => f,
             Err(code) => return code,
         };
@@ -1503,16 +1686,27 @@ pub unsafe extern "C" fn dav1d_apply_grain(
             Ok(f) => f,
             Err(err) => return error_to_dav1d(&err),
         };
+        drop(src_frame);
 
         let props = clone_data_props(&in_guard.0.m);
+        let mut staged = Dav1dPicture::default();
         if let Err(code) = fill_output_picture(
             ctx,
-            out_ref,
+            &mut staged,
             &grained_frame,
             PictureMetaSource::RetainFrom(&in_guard.0),
             props,
         ) {
             return code;
+        }
+        drop(in_guard);
+        // SAFETY: (1) ISA koşulu yoktur (`*out` sonuç yazması).
+        // (2) sınır: `out` null değildir; tüm doğrulama ve tahsisler başarılı olduktan sonra yalnız burada yazılır.
+        // (3) hizalama/takma ad: `in_guard` düştükten sonra `&mut *out` oluşturulur; hata yollarında `*out` (`out == in_pic` dahil) hiç değiştirilmemiştir.
+        unsafe {
+            let out_ref = &mut *out;
+            picture_unref_value(out_ref);
+            *out_ref = staged;
         }
         0
     }));
@@ -1591,10 +1785,10 @@ pub unsafe extern "C" fn dav1d_get_event_flags(
     }
     // SAFETY: (1) ISA koşulu yoktur (olay bayraklarını okuma ve temizleme).
     // (2) sınır: `c` ve `flags` null kontrolünden geçmiştir.
-    // (3) hizalama/takma ad: `c` ve `flags` ayrık işaretçilerdir.
+    // (3) hizalama/takma ad: `flags.write` başlatılmamış C belleğine eski değeri okumadan yazar.
     unsafe {
         let ctx = &mut (*c).inner;
-        *flags = ctx.event_flags;
+        flags.write(ctx.event_flags);
         ctx.event_flags = 0;
     }
     0
@@ -1637,17 +1831,18 @@ pub unsafe extern "C" fn dav1d_data_create(data: *mut Dav1dData, sz: usize) -> *
         if data.is_null() || sz > usize::MAX / 2 {
             return core::ptr::null_mut();
         }
-        let Some(mut buf) = aligned64_vec(sz) else {
+        let Some(buf) = aligned64_vec(sz) else {
             return core::ptr::null_mut();
         };
-        let ptr = buf.as_mut_ptr() as *mut u8;
-        let r = ref_into_raw(RefPayload::DataBuffer(buf));
+        let (r, ptr) = ref_into_raw_with_field(RefPayload::DataBuffer(buf), |p| match p {
+            RefPayload::DataBuffer(b) => b.as_mut_ptr() as *mut u8,
+            _ => core::ptr::null_mut(),
+        });
         // SAFETY: (1) ISA koşulu yoktur (`Dav1dData` başlatma).
         // (2) sınır: `data` null kontrolünden geçmiştir.
-        // (3) hizalama/takma ad: `Dav1dData` `#[repr(C)]` düzenindedir ve `ptr` 64-bayt hizalıdır.
+        // (3) hizalama/takma ad: `data.write` başlatılmamış (`MaybeUninit`) C belleğine eski değeri okumadan yazar; `ptr` `Arc` içindeki nihai adresinden türetilmiştir.
         unsafe {
-            let d = &mut *data;
-            *d = Dav1dData {
+            data.write(Dav1dData {
                 data: ptr,
                 sz,
                 r#ref: r,
@@ -1655,7 +1850,7 @@ pub unsafe extern "C" fn dav1d_data_create(data: *mut Dav1dData, sz: usize) -> *
                     size: sz,
                     ..Dav1dDataProps::default()
                 },
-            };
+            });
         }
         ptr
     }));
@@ -1689,10 +1884,9 @@ pub unsafe extern "C" fn dav1d_data_wrap(
         });
         // SAFETY: (1) ISA koşulu yoktur (`Dav1dData` sarma).
         // (2) sınır: `data` ve `buf` null değildir.
-        // (3) hizalama/takma ad: `Dav1dData` `#[repr(C)]` düzenindedir.
+        // (3) hizalama/takma ad: `data.write` başlatılmamış (`MaybeUninit`) C belleğine eski değeri okumadan yazar.
         unsafe {
-            let d = &mut *data;
-            *d = Dav1dData {
+            data.write(Dav1dData {
                 data: buf,
                 sz,
                 r#ref: r,
@@ -1700,7 +1894,7 @@ pub unsafe extern "C" fn dav1d_data_wrap(
                     size: sz,
                     ..Dav1dDataProps::default()
                 },
-            };
+            });
         }
         0
     }));

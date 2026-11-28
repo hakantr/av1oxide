@@ -2847,6 +2847,7 @@ impl<'a> Dec<'a> {
         }
         // dav1d `decode.c:2784-2792`: karo sonu MSAC izleyen bit + sıfır dolgu denetimi.
         if self.strict_std_compliance
+            && row_start_sb < row_end_sb
             && row_end_sb >= usize::from(self.hdr.tiling.row_start_sb[tile_row + 1])
             && !msac.check_trailing_bits()
         {
@@ -10812,19 +10813,25 @@ fn decode_tiles_parallel(
                 };
 
                 let n_spawn = guard.total_threads().min(n_merge_tasks).saturating_sub(1);
-                std::thread::scope(|s| {
-                    for _ in 0..n_spawn {
-                        // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi
-                        // atlanır ve paylaşılan kuyruğu çağıran iş parçacığı boşaltır.
-                        if std::thread::Builder::new()
-                            .spawn_scoped(s, run_merge)
-                            .is_err()
-                        {
-                            break;
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    std::thread::scope(|s| {
+                        for _ in 0..n_spawn {
+                            // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi
+                            // atlanır ve paylaşılan kuyruğu çağıran iş parçacığı boşaltır.
+                            if std::thread::Builder::new()
+                                .spawn_scoped(s, || {
+                                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                        run_merge,
+                                    ));
+                                })
+                                .is_err()
+                            {
+                                break;
+                            }
                         }
-                    }
-                    run_merge();
-                });
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_merge));
+                    });
+                }));
                 drop(queue);
                 drop(guard);
             }

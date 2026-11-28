@@ -275,14 +275,47 @@ fn edge<const BPC: u32>(
     l: u32,
     lut: &LimLut,
 ) {
+    let l_idx = l as usize;
+    if l_idx == 0 || l_idx >= 64 || stride_a <= 0 || stride_b <= 0 {
+        return;
+    }
+    let bpp = if BPC == 8 { 1usize } else { 2usize };
+    let (back_steps, fwd_steps) = if wd >= 16 {
+        (7usize, 6usize)
+    } else if wd > 6 {
+        (4usize, 3usize)
+    } else if wd > 4 {
+        (3usize, 2usize)
+    } else {
+        (2usize, 1usize)
+    };
+    let sa = stride_a as usize;
+    let sb = stride_b as usize;
+    let Some(min_need) = back_steps.checked_mul(sb) else {
+        return;
+    };
+    if off < min_need {
+        return;
+    }
+    let Some(max_need) = 3usize
+        .checked_mul(sa)
+        .and_then(|v| fwd_steps.checked_mul(sb).and_then(|f| v.checked_add(f)))
+        .and_then(|v| off.checked_add(v))
+        .and_then(|v| v.checked_add(bpp))
+    else {
+        return;
+    };
+    if max_need > dst.len() {
+        return;
+    }
     loop_filter::<BPC>(
         dst,
         off as isize,
         stride_a,
         stride_b,
         wd,
-        lut.e[l as usize],
-        lut.i[l as usize],
+        lut.e[l_idx],
+        lut.i[l_idx],
         (l >> 4) as i32,
     );
 }
@@ -306,7 +339,7 @@ pub fn lpf_h_sb_y<const BPC: u32>(
     for gx in 1..w4 {
         for gy in y0..y0 + count {
             let v = mask[gy * mask_stride + gx];
-            if v == 0 {
+            if v == 0 || v > 3 {
                 continue;
             }
             let l = level_or(
@@ -315,7 +348,7 @@ pub fn lpf_h_sb_y<const BPC: u32>(
                 gy * lvl_stride + gx - 1,
                 lvl_idx,
             );
-            if l == 0 {
+            if l == 0 || l >= 64 {
                 continue;
             }
             let off = gy * 4 * stride + gx * 4 * bpp;
@@ -347,7 +380,7 @@ pub fn lpf_v_sb_y<const BPC: u32>(
         }
         for gx in 0..w4 {
             let v = mask[gy * mask_stride + gx];
-            if v == 0 {
+            if v == 0 || v > 3 {
                 continue;
             }
             let l = level_or(
@@ -356,7 +389,7 @@ pub fn lpf_v_sb_y<const BPC: u32>(
                 (gy - 1) * lvl_stride + gx,
                 lvl_idx,
             );
-            if l == 0 {
+            if l == 0 || l >= 64 {
                 continue;
             }
             let off = gy * 4 * stride + gx * 4 * bpp;
@@ -385,7 +418,7 @@ pub fn lpf_h_sb_uv<const BPC: u32>(
     for gx in 1..w4 {
         for gy in y0..y0 + count {
             let v = mask[gy * mask_stride + gx];
-            if v == 0 {
+            if v == 0 || v > 2 {
                 continue;
             }
             let l = level_or(
@@ -394,7 +427,7 @@ pub fn lpf_h_sb_uv<const BPC: u32>(
                 gy * lvl_stride + gx - 1,
                 lvl_idx,
             );
-            if l == 0 {
+            if l == 0 || l >= 64 {
                 continue;
             }
             let off = gy * 4 * stride + gx * 4 * bpp;
@@ -426,7 +459,7 @@ pub fn lpf_v_sb_uv<const BPC: u32>(
         }
         for gx in 0..w4 {
             let v = mask[gy * mask_stride + gx];
-            if v == 0 {
+            if v == 0 || v > 2 {
                 continue;
             }
             let l = level_or(
@@ -435,7 +468,7 @@ pub fn lpf_v_sb_uv<const BPC: u32>(
                 (gy - 1) * lvl_stride + gx,
                 lvl_idx,
             );
-            if l == 0 {
+            if l == 0 || l >= 64 {
                 continue;
             }
             let off = gy * 4 * stride + gx * 4 * bpp;

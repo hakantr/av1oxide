@@ -2540,6 +2540,19 @@ impl Decoder {
                 .any(|slot| slot.capi_pic_id() == id)
     }
 
+    /// C-ABI (`dav1d_apply_grain`) için bütçe sınırı altında kaynak `Frame` ayırır.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(crate) fn alloc_capi_frame(
+        &self,
+        width: usize,
+        height: usize,
+        chroma: ChromaFormat,
+        bd: BitDepth,
+    ) -> Result<Frame> {
+        let butce = self.butce_defteri(0);
+        Frame::new_in(width, height, chroma, bd, &butce)
+    }
+
     /// C-ABI (`dav1d_apply_grain`) için verilen kareye film grain uygular.
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) fn apply_grain_capi(
@@ -2548,7 +2561,7 @@ impl Decoder {
         fg: &crate::bitstream::frame_header::FilmGrainHeader,
         mc_identity: bool,
     ) -> Result<Frame> {
-        let butce = self.butce_defteri(0);
+        let butce = self.butce_defteri(frame.allocation_bytes());
         let mut tools = ToolCounts::default();
         build_output_frame(
             true,

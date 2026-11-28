@@ -1294,6 +1294,7 @@ fn capi_apply_grain_in_place_out_equals_in_has_no_uaf_or_leak() {
         fh.film_grain.data.y_points[0] = [0, 16];
         fh.film_grain.data.y_points[1] = [255, 16];
         fh.film_grain.data.scaling_shift = 8;
+        fh.film_grain.data.ar_coeff_shift = 6;
         fh.film_grain.data.grain_scale_shift = 0;
 
         assert_eq!(dav1d_apply_grain(ctx, pic_ptr, pic_ptr as *const _), 0);
@@ -3923,5 +3924,246 @@ fn capi_frame_size_exceeding_seq_max_and_itut_t35_parity() {
         assert_eq!(got_erange_rc, exp_erange_rc);
         assert_eq!(got_ts, exp_ts);
         assert_eq!(got_logs, exp_logs);
+    }
+}
+
+#[test]
+fn capi_uninit_outputs_default_allocator_callbacks_stride_and_grain_validation() {
+    use core::mem::MaybeUninit;
+
+    struct FailOutAllocState {
+        calls: AtomicUsize,
+    }
+
+    extern "C" fn fail_on_second_alloc(pic: *mut Dav1dPicture, cookie: *mut c_void) -> c_int {
+        // SAFETY: `pic` ve `cookie` test kapsamında geçerlidir.
+        unsafe {
+            let st = &*(cookie as *const FailOutAllocState);
+            let call_idx = st.calls.fetch_add(1, Ordering::SeqCst);
+            if call_idx >= 1 {
+                return dav1d_err(ENOMEM);
+            }
+            av1oxide::capi::dav1d_default_settings(ptr::null_mut());
+            // İlk çağrıda varsayılan geri çağrıyı doğrudan çağır (`cookie = null`).
+            let mut s = MaybeUninit::<Dav1dSettings>::uninit();
+            dav1d_default_settings(s.as_mut_ptr());
+            let s = s.assume_init();
+            let cb = s.allocator.alloc_picture_callback.unwrap();
+            cb(pic, ptr::null_mut())
+        }
+    }
+
+    extern "C" fn release_via_default(pic: *mut Dav1dPicture, _cookie: *mut c_void) {
+        // SAFETY: `pic` varsayılan ayırıcı ile ayrılmıştır.
+        unsafe {
+            let mut s = MaybeUninit::<Dav1dSettings>::uninit();
+            dav1d_default_settings(s.as_mut_ptr());
+            let s = s.assume_init();
+            let cb = s.allocator.release_picture_callback.unwrap();
+            cb(pic, ptr::null_mut());
+        }
+    }
+
+    // SAFETY: Test boyunca tüm FFI yapı işaretçileri ve `MaybeUninit` yuvaları geçerlidir.
+    unsafe {
+        // 1. `[F-02]`: Başlatılmamış (`MaybeUninit::uninit()`) C çıkış yapılarına `ptr.write` ile UB-siz yazma
+        let mut uninit_settings = MaybeUninit::<Dav1dSettings>::uninit();
+        dav1d_default_settings(uninit_settings.as_mut_ptr());
+        let mut s = uninit_settings.assume_init();
+        assert!(
+            s.allocator.alloc_picture_callback.is_some()
+                && s.allocator.release_picture_callback.is_some(),
+            "dav1d_default_settings varsayılan resim ayırıcı geri çağrılarını doldurmalı"
+        );
+        assert!(s.allocator.cookie.is_null());
+
+        // Sıfırlanmış (`dav1d_default_settings` çağrılmamış, geri çağrıları NULL) `Dav1dSettings` reddedilmeli
+        let zeroed_settings = MaybeUninit::<Dav1dSettings>::zeroed().assume_init();
+        let mut bad_ctx: *mut Dav1dContext = ptr::null_mut();
+        assert_eq!(
+            dav1d_open(&mut bad_ctx, &zeroed_settings),
+            dav1d_err(EINVAL),
+            "geri çağrıları NULL olan sıfırlanmış Dav1dSettings reddedilmeli"
+        );
+
+        // Varsayılan geri çağrıların doğrudan çağrılabilirliği ve 64-bayt hizalaması
+        let mut direct_pic = Dav1dPicture {
+            p: Dav1dPictureParameters {
+                w: 32,
+                h: 16,
+                layout: DAV1D_PIXEL_LAYOUT_I420,
+                bpc: 10,
+            },
+            ..Dav1dPicture::default()
+        };
+        let def_alloc = s.allocator.alloc_picture_callback.unwrap();
+        let def_rel = s.allocator.release_picture_callback.unwrap();
+        assert_eq!(def_alloc(&mut direct_pic, ptr::null_mut()), 0);
+        for &plane_ptr in &direct_pic.data {
+            assert!(!plane_ptr.is_null());
+            assert_eq!((plane_ptr as usize) % 64, 0);
+        }
+        def_rel(&mut direct_pic, ptr::null_mut());
+        assert!(direct_pic.allocator_data.is_null());
+
+        let mut uninit_seq = MaybeUninit::<Dav1dSequenceHeader>::uninit();
+        assert_eq!(
+            dav1d_parse_sequence_header(
+                uninit_seq.as_mut_ptr(),
+                SAMPLE_OBU_PACKETS[0].as_ptr(),
+                SAMPLE_OBU_PACKETS[0].len(),
+            ),
+            0
+        );
+        assert_eq!(uninit_seq.assume_init().max_width, 1);
+
+        let mut uninit_data = MaybeUninit::<Dav1dData>::uninit();
+        let created_ptr = dav1d_data_create(uninit_data.as_mut_ptr(), SAMPLE_OBU_PACKETS[0].len());
+        assert!(!created_ptr.is_null());
+        ptr::copy_nonoverlapping(
+            SAMPLE_OBU_PACKETS[0].as_ptr(),
+            created_ptr,
+            SAMPLE_OBU_PACKETS[0].len(),
+        );
+        let mut data_created = uninit_data.assume_init();
+        assert_eq!(data_created.sz, SAMPLE_OBU_PACKETS[0].len());
+        dav1d_data_unref(&mut data_created);
+
+        let wrap_frees = AtomicUsize::new(0);
+        let mut uninit_wrapped = MaybeUninit::<Dav1dData>::uninit();
+        assert_eq!(
+            dav1d_data_wrap(
+                uninit_wrapped.as_mut_ptr(),
+                SAMPLE_OBU_PACKETS[0].as_ptr(),
+                SAMPLE_OBU_PACKETS[0].len(),
+                Some(count_free_cb),
+                (&wrap_frees as *const AtomicUsize) as *mut c_void,
+            ),
+            0
+        );
+        let mut data_wrapped = uninit_wrapped.assume_init();
+        dav1d_data_unref(&mut data_wrapped);
+        assert_eq!(wrap_frees.load(Ordering::SeqCst), 1);
+
+        // 2. `[F-03]` ve `[F-04]`: `dav1d_apply_grain` üzerinde stride/hizalama/grain doğrulaması ve
+        //    `out == in_pic` iken tahsis hatasında (`-ENOMEM`) giriş resminin korunması
+        let fail_st = FailOutAllocState {
+            calls: AtomicUsize::new(0),
+        };
+        s.n_threads = 1;
+        s.max_frame_delay = 1;
+        s.apply_grain = 0;
+        s.frame_size_limit = 64 * 64;
+        s.allocator = Dav1dPicAllocator {
+            cookie: (&fail_st as *const FailOutAllocState) as *mut c_void,
+            alloc_picture_callback: Some(fail_on_second_alloc),
+            release_picture_callback: Some(release_via_default),
+        };
+        let mut ctx: *mut Dav1dContext = ptr::null_mut();
+        assert_eq!(dav1d_open(&mut ctx, &s), 0);
+
+        let user_frees = AtomicUsize::new(0);
+        let user_tag = [9u8, 8, 7, 6];
+        let mut d_in = MaybeUninit::<Dav1dData>::uninit();
+        let p_in = dav1d_data_create(d_in.as_mut_ptr(), SAMPLE_OBU_PACKETS[0].len());
+        ptr::copy_nonoverlapping(
+            SAMPLE_OBU_PACKETS[0].as_ptr(),
+            p_in,
+            SAMPLE_OBU_PACKETS[0].len(),
+        );
+        let mut d_in = d_in.assume_init();
+        assert_eq!(
+            dav1d_data_wrap_user_data(
+                &mut d_in,
+                user_tag.as_ptr(),
+                Some(count_free_cb),
+                (&user_frees as *const AtomicUsize) as *mut c_void,
+            ),
+            0
+        );
+        assert_eq!(dav1d_send_data(ctx, &mut d_in), 0);
+
+        let mut uninit_flags = MaybeUninit::<Dav1dEventFlags>::uninit();
+        assert_eq!(dav1d_get_event_flags(ctx, uninit_flags.as_mut_ptr()), 0);
+        assert_ne!(
+            uninit_flags.assume_init() & DAV1D_EVENT_FLAG_NEW_SEQUENCE,
+            0
+        );
+
+        let mut pic = Dav1dPicture::default();
+        assert_eq!(dav1d_get_picture(ctx, &mut pic), 0);
+        let orig_data0 = pic.data[0];
+        let orig_fh = pic.frame_hdr;
+
+        // Geçerli grain parametrelerini ayarla
+        let fh = &mut *pic.frame_hdr;
+        fh.film_grain.present = 1;
+        fh.film_grain.data.seed = 1234;
+        fh.film_grain.data.num_y_points = 2;
+        fh.film_grain.data.y_points[0] = [10, 32];
+        fh.film_grain.data.y_points[1] = [200, 32];
+        fh.film_grain.data.scaling_shift = 8;
+        fh.film_grain.data.ar_coeff_lag = 0;
+        fh.film_grain.data.ar_coeff_shift = 6;
+        fh.film_grain.data.grain_scale_shift = 0;
+
+        // (a) Bozuk `num_y_points = 15` -> `-EINVAL` ve `out == in_pic` bozulmaz
+        fh.film_grain.data.num_y_points = 15;
+        let p = &raw mut pic;
+        assert_eq!(dav1d_apply_grain(ctx, p, p as *const _), dav1d_err(EINVAL));
+        // (b) Monoton olmayan `y_points` (`[20, 32], [20, 32]`) -> `-EINVAL`
+        (*pic.frame_hdr).film_grain.data.num_y_points = 2;
+        (*pic.frame_hdr).film_grain.data.y_points[0] = [20, 32];
+        (*pic.frame_hdr).film_grain.data.y_points[1] = [20, 32];
+        let p = &raw mut pic;
+        assert_eq!(dav1d_apply_grain(ctx, p, p as *const _), dav1d_err(EINVAL));
+        // (c) Geçersiz `scaling_shift = 7` ve `ar_coeff_shift = 5` -> `-EINVAL`
+        (*pic.frame_hdr).film_grain.data.y_points[1] = [200, 32];
+        (*pic.frame_hdr).film_grain.data.scaling_shift = 7;
+        let p = &raw mut pic;
+        assert_eq!(dav1d_apply_grain(ctx, p, p as *const _), dav1d_err(EINVAL));
+        (*pic.frame_hdr).film_grain.data.scaling_shift = 8;
+        (*pic.frame_hdr).film_grain.data.ar_coeff_shift = 5;
+        let p = &raw mut pic;
+        assert_eq!(dav1d_apply_grain(ctx, p, p as *const _), dav1d_err(EINVAL));
+        (*pic.frame_hdr).film_grain.data.ar_coeff_shift = 6;
+
+        // (d) `[F-03]`: `stride = isize::MIN` -> panik yok, `-EINVAL`
+        let saved_stride0 = pic.stride[0];
+        pic.stride[0] = isize::MIN;
+        let p = &raw mut pic;
+        assert_eq!(dav1d_apply_grain(ctx, p, p as *const _), dav1d_err(EINVAL));
+        pic.stride[0] = saved_stride0;
+
+        // (e) `[F-03]`: 10-bit düzlemde tek (hizasız) işaretçi veya tek stride -> `-EINVAL`
+        let saved_bpc = pic.p.bpc;
+        pic.p.bpc = 10;
+        pic.stride[0] = 65;
+        let p = &raw mut pic;
+        assert_eq!(dav1d_apply_grain(ctx, p, p as *const _), dav1d_err(EINVAL));
+        pic.stride[0] = saved_stride0;
+        pic.p.bpc = saved_bpc;
+
+        // (f) `[F-04]`: `frame_size_limit` (`64*64`) aşan `p.w = 128, p.h = 128` -> `-ERANGE`
+        pic.p.w = 128;
+        pic.p.h = 128;
+        let p = &raw mut pic;
+        assert_eq!(dav1d_apply_grain(ctx, p, p as *const _), dav1d_err(ERANGE));
+        pic.p.w = 1;
+        pic.p.h = 1;
+
+        // (g) `[F-04]`: Geçerli grain ile `out == in_pic`, ancak 2. `alloc_picture_callback` `-ENOMEM` döndürür ->
+        //     `pic` sıfırlanmamalı, işaretçileri ve `user_data` referansı olduğu gibi korunmalı!
+        let p = &raw mut pic;
+        assert_eq!(dav1d_apply_grain(ctx, p, p as *const _), dav1d_err(ENOMEM));
+        assert_eq!(pic.data[0], orig_data0);
+        assert_eq!(pic.frame_hdr, orig_fh);
+        assert_eq!(pic.m.user_data.data, user_tag.as_ptr());
+        dav1d_flush(ctx);
+        assert_eq!(user_frees.load(Ordering::SeqCst), 0);
+
+        dav1d_picture_unref(&mut pic);
+        assert_eq!(user_frees.load(Ordering::SeqCst), 1);
+        dav1d_close(&mut ctx);
     }
 }

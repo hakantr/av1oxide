@@ -120,9 +120,14 @@ pub(super) fn find_dir_8bpc_neon(
     stride: usize,
     bit_depth: CdefBitDepth,
 ) -> CdefDirResult {
-    debug_assert_eq!(bit_depth, CdefBitDepth::B8);
-    if stride == 0 || img.len() < 7usize.saturating_mul(stride).saturating_add(8) {
-        return crate::dsp::scalar::cdef::find_dir::<8>(img, stride, bit_depth);
+    let ok = bit_depth == CdefBitDepth::B8
+        && stride >= 8
+        && 7usize
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(8))
+            .is_some_and(|need| img.len() >= need);
+    if !ok {
+        return (crate::dsp::cdef::CdefDsp::scalar_for(bit_depth).dir)(img, stride, bit_depth);
     }
     cdef_find_dir_8bpc_neon(img, stride)
 }
@@ -136,13 +141,31 @@ pub(super) fn filter_8bpc_dispatch_neon<const W: usize, const H: usize>(
     bottom: &[u8],
     params: CdefFilterParams,
 ) {
-    debug_assert_eq!(params.bit_depth, CdefBitDepth::B8);
-    if params.damping > 13 {
-        crate::dsp::scalar::cdef::filter::<8>(dst, stride, left, top, bottom, params);
-        return;
-    }
     let w = params.size.w();
     let h = params.size.h();
+    let e = params.edges;
+    let ok = params.bit_depth == CdefBitDepth::B8
+        && params.damping <= 6
+        && params.dir < 8
+        && stride >= w + 4
+        && (h - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(w + 2))
+            .is_some_and(|need| dst.len() >= need)
+        && (!e.contains(CdefEdgeFlags::HAVE_LEFT) || left.len() >= h * 2)
+        && (!e.contains(CdefEdgeFlags::HAVE_TOP)
+            || stride
+                .checked_add(w + 4)
+                .is_some_and(|need| top.len() >= need))
+        && (!e.contains(CdefEdgeFlags::HAVE_BOTTOM)
+            || stride
+                .checked_add(w + 4)
+                .is_some_and(|need| bottom.len() >= need));
+    if !ok {
+        let fb = crate::dsp::cdef::CdefDsp::scalar_for(params.bit_depth).fb[params.size.index()];
+        fb(dst, stride, left, top, bottom, params);
+        return;
+    }
     if (w, h) != (W, H) {
         match params.size {
             CdefBlockSize::W8H8 => {

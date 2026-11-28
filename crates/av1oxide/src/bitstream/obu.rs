@@ -290,7 +290,7 @@ pub fn split_next_with<'a>(
 pub fn parse_sequence_header_obus(data: &[u8]) -> Result<Option<SequenceHeader>> {
     let mut offset = 0usize;
     let mut result = None;
-    while let Some(obu) = split_next(data, &mut offset)? {
+    while let Some(obu) = split_next_with(data, &mut offset, false)? {
         if obu.header.obu_type != ObuType::SequenceHeader {
             continue;
         }

@@ -285,8 +285,14 @@ pub fn is_valid_call(
     let dst_row = w * bpp;
     src_stride >= src_row
         && dst_stride >= dst_row
-        && src.len() >= (h + 6) * src_stride + src_row
-        && dst.len() >= (h - 1) * dst_stride + dst_row
+        && (h + 6)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(src_row))
+            .is_some_and(|need| src.len() >= need)
+        && (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(dst_row))
+            .is_some_and(|need| dst.len() >= need)
 }
 
 // ---------------------------------------------------------------------------
@@ -350,7 +356,10 @@ pub fn simd_sozlesmesi(
         && mx < MC_SUBPEL_POSITIONS
         && my < MC_SUBPEL_POSITIONS
         && src_stride >= w + 7
-        && src_len >= (h + 6) * src_stride + w + 7 + MC_KUYRUK
+        && (h + 6)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(w + 7 + MC_KUYRUK))
+            .is_some_and(|need| src_len >= need)
         && dst_len >= dst_gerekli
 }
 
@@ -395,7 +404,10 @@ pub fn simd16_sozlesmesi(
         && mx < MC_SUBPEL_POSITIONS
         && my < MC_SUBPEL_POSITIONS
         && src_stride >= (w + 7) * 2
-        && src_len >= (h + 6) * src_stride + (w + 7) * 2 + MC_KUYRUK
+        && (h + 6)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add((w + 7) * 2 + MC_KUYRUK))
+            .is_some_and(|need| src_len >= need)
         && dst_len >= dst_gerekli
 }
 
@@ -426,7 +438,10 @@ pub fn bilesik_sozlesmesi(
         && tmp1_len >= n
         && tmp2_len >= n
         && dst_stride >= w
-        && dst_len >= (h - 1) * dst_stride + w
+        && (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w))
+            .is_some_and(|need| dst_len >= need)
 }
 
 /// SIMD 16 bpc bileşik (`avg`/`w_avg`/`mask`/`w_mask`) girişinin O(1)
@@ -457,7 +472,10 @@ pub fn bilesik16_sozlesmesi(
         && tmp1_len >= w * h
         && tmp2_len >= w * h
         && dst_stride >= 2 * w
-        && dst_len >= (h - 1) * dst_stride + 2 * w
+        && (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(2 * w))
+            .is_some_and(|need| dst_len >= need)
 }
 
 /// SIMD karışım (`blend`/`blend_v`/`blend_h`) girişinin O(1) sözleşme
@@ -484,9 +502,12 @@ pub fn karisim_sozlesmesi(
         && h.is_power_of_two()
         && (h_aralik.0..=h_aralik.1).contains(&h)
         && yazilan_satir >= 1
-        && tmp_len >= w * h
+        && w.checked_mul(h).is_some_and(|wh| tmp_len >= wh)
         && dst_stride >= w
-        && dst_len >= (yazilan_satir - 1) * dst_stride + w
+        && (yazilan_satir - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w))
+            .is_some_and(|need| dst_len >= need)
 }
 
 /// SIMD 16 bpc karışım (`blend`/`blend_v`/`blend_h`) girişinin O(1)
@@ -510,15 +531,21 @@ pub fn karisim16_sozlesmesi(
     bit_depth: crate::frame::BitDepth,
     bitdepth_max: u16,
 ) -> bool {
+    let Some(w2) = w.checked_mul(2) else {
+        return false;
+    };
     bd16_tutarli(bit_depth, bitdepth_max)
         && w.is_power_of_two()
         && (w_aralik.0..=w_aralik.1).contains(&w)
         && h.is_power_of_two()
         && (h_aralik.0..=h_aralik.1).contains(&h)
         && yazilan_satir >= 1
-        && tmp_len >= 2 * w * h
-        && dst_stride >= 2 * w
-        && dst_len >= (yazilan_satir - 1) * dst_stride + 2 * w
+        && w2.checked_mul(h).is_some_and(|need| tmp_len >= need)
+        && dst_stride >= w2
+        && (yazilan_satir - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w2))
+            .is_some_and(|need| dst_len >= need)
 }
 
 /// SIMD `warp8x8`/`warp8x8t` girişinin O(1) sözleşme denetimi (8 bpc, P33).
@@ -548,9 +575,15 @@ pub fn warp_sozlesmesi(
             .all(|&r| [0, 7].iter().all(|&x| icinde(t0 + r * satir + x * sutun)))
     };
     src_stride >= 15
-        && src_len >= 14 * src_stride + 15 + MC_KUYRUK
+        && 14usize
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(15 + MC_KUYRUK))
+            .is_some_and(|need| src_len >= need)
         && dst_stride >= 8
-        && dst_len >= 7 * dst_stride + 8
+        && 7usize
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(8))
+            .is_some_and(|need| dst_len >= need)
         && koseler(i64::from(mx), b, a, 14)
         && koseler(i64::from(my), d, c, 7)
 }
@@ -595,11 +628,20 @@ pub fn warp16_sozlesmesi(
     bit_depth: crate::frame::BitDepth,
     bitdepth_max: u16,
 ) -> bool {
+    let Some(row_elems) = 8usize.checked_mul(oge_bayt) else {
+        return false;
+    };
     bd16_tutarli(bit_depth, bitdepth_max)
         && src_stride >= 30
-        && src_len >= 14 * src_stride + 30 + MC_KUYRUK
-        && dst_stride >= 8 * oge_bayt
-        && dst_len >= 7 * dst_stride + 8 * oge_bayt
+        && 14usize
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(30 + MC_KUYRUK))
+            .is_some_and(|need| src_len >= need)
+        && dst_stride >= row_elems
+        && 7usize
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(row_elems))
+            .is_some_and(|need| dst_len >= need)
         && warp_indeksleri_icinde(abcd, mx, my)
 }
 
@@ -626,23 +668,35 @@ pub fn kenar_sozlesmesi(
     src_stride: usize,
 ) -> bool {
     let sinir = 1..=65_536usize;
-    if !(sinir.contains(&bw) && sinir.contains(&bh) && sinir.contains(&iw) && sinir.contains(&ih)) {
+    if !(sinir.contains(&bw)
+        && sinir.contains(&bh)
+        && sinir.contains(&iw)
+        && sinir.contains(&ih)
+        && src_stride <= i64::MAX as usize
+        && dst_stride <= i64::MAX as usize)
+    {
         return false;
     }
-    let [bw, bh, iw, ih] = [bw, bh, iw, ih].map(|v| v as i64);
+    let [bw_i, bh_i, iw_i, ih_i] = [bw, bh, iw, ih].map(|v| v as i64);
     let (x, y) = (i64::from(x), i64::from(y));
-    let sol = (-x).clamp(0, bw - 1);
-    let sag = (x + bw - iw).clamp(0, bw - 1);
-    let ust = (-y).clamp(0, bh - 1);
-    let alt = (y + bh - ih).clamp(0, bh - 1);
-    let (mw, mh) = (bw - sol - sag, bh - ust - alt);
-    let (cx, cy) = (x.clamp(0, iw - 1), y.clamp(0, ih - 1));
-    let (ss, ds) = (src_stride as i64, dst_stride as i64);
-    mw >= 1
-        && mh >= 1
-        && ds >= bw
-        && dst_len as i64 >= (bh - 1) * ds + bw
-        && (cy + mh - 1) * ss + cx + mw <= src_len as i64
+    let sol = (-x).clamp(0, bw_i - 1);
+    let sag = (x + bw_i - iw_i).clamp(0, bw_i - 1);
+    let ust = (-y).clamp(0, bh_i - 1);
+    let alt = (y + bh_i - ih_i).clamp(0, bh_i - 1);
+    let (mw, mh) = (bw_i - sol - sag, bh_i - ust - alt);
+    if mw < 1 || mh < 1 || dst_stride < bw {
+        return false;
+    }
+    let (cx, cy) = (x.clamp(0, iw_i - 1) as usize, y.clamp(0, ih_i - 1) as usize);
+    let (mw_u, mh_u) = (mw as usize, mh as usize);
+    (bh - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(bw))
+        .is_some_and(|need| dst_len >= need)
+        && (cy + mh_u - 1)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(cx + mw_u))
+            .is_some_and(|need| src_len >= need)
 }
 
 /// SIMD 16 bpc `emu_edge` girişinin O(1) sözleşme denetimi (10/12 bit, P34):
@@ -669,25 +723,36 @@ pub fn kenar16_sozlesmesi(
     if !bd16_tutarli(bit_depth, bitdepth_max) {
         return false;
     }
-    let bpp = 2i64;
     let sinir = 1..=65_536usize;
-    if !(sinir.contains(&bw) && sinir.contains(&bh) && sinir.contains(&iw) && sinir.contains(&ih)) {
+    if !(sinir.contains(&bw)
+        && sinir.contains(&bh)
+        && sinir.contains(&iw)
+        && sinir.contains(&ih)
+        && src_stride <= i64::MAX as usize
+        && dst_stride <= i64::MAX as usize)
+    {
         return false;
     }
-    let [bw, bh, iw, ih] = [bw, bh, iw, ih].map(|v| v as i64);
+    let [bw_i, bh_i, iw_i, ih_i] = [bw, bh, iw, ih].map(|v| v as i64);
     let (x, y) = (i64::from(x), i64::from(y));
-    let sol = (-x).clamp(0, bw - 1);
-    let sag = (x + bw - iw).clamp(0, bw - 1);
-    let ust = (-y).clamp(0, bh - 1);
-    let alt = (y + bh - ih).clamp(0, bh - 1);
-    let (mw, mh) = (bw - sol - sag, bh - ust - alt);
-    let (cx, cy) = (x.clamp(0, iw - 1), y.clamp(0, ih - 1));
-    let (ss, ds) = (src_stride as i64, dst_stride as i64);
-    mw >= 1
-        && mh >= 1
-        && ds >= bw * bpp
-        && dst_len as i64 >= (bh - 1) * ds + bw * bpp
-        && (cy + mh - 1) * ss + (cx + mw) * bpp <= src_len as i64
+    let sol = (-x).clamp(0, bw_i - 1);
+    let sag = (x + bw_i - iw_i).clamp(0, bw_i - 1);
+    let ust = (-y).clamp(0, bh_i - 1);
+    let alt = (y + bh_i - ih_i).clamp(0, bh_i - 1);
+    let (mw, mh) = (bw_i - sol - sag, bh_i - ust - alt);
+    if mw < 1 || mh < 1 || dst_stride < bw * 2 {
+        return false;
+    }
+    let (cx, cy) = (x.clamp(0, iw_i - 1) as usize, y.clamp(0, ih_i - 1) as usize);
+    let (mw_u, mh_u) = (mw as usize, mh as usize);
+    (bh - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(bw * 2))
+        .is_some_and(|need| dst_len >= need)
+        && (cy + mh_u - 1)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add((cx + mw_u) * 2))
+            .is_some_and(|need| src_len >= need)
 }
 
 /// SIMD ölçekli `put`/`prep` girişinin O(1) sözleşme denetimi (8 bpc, P33).
@@ -724,7 +789,10 @@ pub fn olcekli_sozlesmesi(
     let son_y = ((my + dy * (h as i32 - 1)) >> 10) as usize;
     let son_x = ((mx + dx * (w as i32 - 1)) >> 10) as usize;
     let ek = if bilin { 4 } else { 7 };
-    src_len > (son_y + ek) * src_stride + son_x + ek
+    (son_y + ek)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(son_x + ek))
+        .is_some_and(|last| src_len > last)
 }
 
 /// SIMD 16 bpc ölçekli `put`/`prep` girişinin O(1) sözleşme denetimi (10/12
@@ -761,7 +829,10 @@ pub fn olcekli16_sozlesmesi(
     let son_y = ((my + dy * (h as i32 - 1)) >> 10) as usize;
     let son_x = ((mx + dx * (w as i32 - 1)) >> 10) as usize;
     let ek = if bilin { 4 } else { 7 };
-    src_len >= (son_y + ek) * src_stride + 2 * (son_x + ek) + 2
+    (son_y + ek)
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(2 * (son_x + ek) + 2))
+        .is_some_and(|need| src_len >= need)
 }
 
 // ---------------------------------------------------------------------------

@@ -73,8 +73,8 @@ fn envanter_bloklari_kaynakla_uyumlu() {
     let bloklar = kaynak_kumesi(Tur::Blok);
     assert_eq!(
         bloklar.len(),
-        399,
-        "beklenen SIMD + C-ABI sınır bloğu sayısı 399 olmalı"
+        403,
+        "beklenen SIMD + C-ABI sınır bloğu sayısı 403 olmalı"
     );
 }
 

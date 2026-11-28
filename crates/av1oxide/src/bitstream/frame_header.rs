@@ -1726,7 +1726,8 @@ fn read_global_motion(
         };
         let ref_mat = ref_gmv.matrix;
         let (bits, shift) = if kind.raw() >= WarpedMotionType::RotZoom.raw() {
-            let m2 = (1 << 16) + 2 * reader.read_subexp((ref_mat[2] - (1 << 16)) >> 1, 12)?;
+            let m2 =
+                (1 << 16) + 2 * reader.read_subexp(ref_mat[2].saturating_sub(1 << 16) >> 1, 12)?;
             h.gmv[i].matrix[2] = m2;
             h.gmv[i].matrix[3] = 2 * reader.read_subexp(ref_mat[3] >> 1, 12)?;
             (12u32, 10u32)
@@ -1739,7 +1740,7 @@ fn read_global_motion(
         if kind == WarpedMotionType::Affine {
             h.gmv[i].matrix[4] = 2 * reader.read_subexp(ref_mat[4] >> 1, 12)?;
             h.gmv[i].matrix[5] =
-                (1 << 16) + 2 * reader.read_subexp((ref_mat[5] - (1 << 16)) >> 1, 12)?;
+                (1 << 16) + 2 * reader.read_subexp(ref_mat[5].saturating_sub(1 << 16) >> 1, 12)?;
         } else {
             h.gmv[i].matrix[4] = -h.gmv[i].matrix[3];
             h.gmv[i].matrix[5] = h.gmv[i].matrix[2];

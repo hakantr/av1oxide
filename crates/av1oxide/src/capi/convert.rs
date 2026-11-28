@@ -70,6 +70,22 @@ pub(crate) const fn decode_frame_type_from_c(ft: Dav1dDecodeFrameType) -> Option
     }
 }
 
+/// `Dav1dPicAllocator` yapısının varsayılan iç resim ayırıcı geri çağrı çiftini taşıyıp taşımadığını döndürür.
+pub(crate) fn is_default_pic_allocator(alloc: &crate::capi::types::Dav1dPicAllocator) -> bool {
+    let def = crate::capi::ffi::default_pic_allocator();
+    match (
+        alloc.alloc_picture_callback,
+        alloc.release_picture_callback,
+        def.alloc_picture_callback,
+        def.release_picture_callback,
+    ) {
+        (Some(a), Some(r), Some(da), Some(dr)) => {
+            core::ptr::fn_addr_eq(a, da) && core::ptr::fn_addr_eq(r, dr)
+        }
+        _ => false,
+    }
+}
+
 /// `Dav1dSettings` yapısını doğrular ve `av1oxide::Config`'e dönüştürür.
 pub(crate) fn settings_to_config(s: &Dav1dSettings) -> Result<Config, c_int> {
     if s.n_threads < 0
@@ -83,12 +99,23 @@ pub(crate) fn settings_to_config(s: &Dav1dSettings) -> Result<Config, c_int> {
     {
         return Err(dav1d_err(EINVAL));
     }
-    let has_alloc = s.allocator.alloc_picture_callback.is_some();
-    let has_release = s.allocator.release_picture_callback.is_some();
-    if has_alloc != has_release {
+    let (Some(alloc_cb), Some(release_cb)) = (
+        s.allocator.alloc_picture_callback,
+        s.allocator.release_picture_callback,
+    ) else {
+        return Err(dav1d_err(EINVAL));
+    };
+    let def = crate::capi::ffi::default_pic_allocator();
+    let is_def_alloc = def
+        .alloc_picture_callback
+        .is_some_and(|da| core::ptr::fn_addr_eq(alloc_cb, da));
+    let is_def_release = def
+        .release_picture_callback
+        .is_some_and(|dr| core::ptr::fn_addr_eq(release_cb, dr));
+    if is_def_alloc != is_def_release {
         return Err(dav1d_err(EINVAL));
     }
-    if !has_alloc && !s.allocator.cookie.is_null() {
+    if is_def_alloc && !s.allocator.cookie.is_null() {
         return Err(dav1d_err(EINVAL));
     }
 
@@ -304,6 +331,48 @@ pub(crate) const fn has_grain_c(fg: &Dav1dFilmGrainData) -> bool {
         || fg.num_uv_points[0] != 0
         || fg.num_uv_points[1] != 0
         || (fg.clip_to_restricted_range != 0 && fg.chroma_scaling_from_luma != 0)
+}
+
+/// `dav1d_apply_grain` için C `Dav1dFilmGrainData` parametrelerini AV1规范 sınırlarına göre doğrular.
+pub(crate) fn validate_film_grain_c(
+    fg: &Dav1dFilmGrainData,
+    chroma: ChromaFormat,
+) -> Result<(), c_int> {
+    if !(0..=14).contains(&fg.num_y_points) {
+        return Err(dav1d_err(EINVAL));
+    }
+    let ny = fg.num_y_points as usize;
+    for i in 1..ny {
+        if fg.y_points[i][0] <= fg.y_points[i - 1][0] {
+            return Err(dav1d_err(EINVAL));
+        }
+    }
+    if chroma == ChromaFormat::Monochrome
+        && (fg.chroma_scaling_from_luma != 0
+            || fg.num_uv_points[0] != 0
+            || fg.num_uv_points[1] != 0)
+    {
+        return Err(dav1d_err(EINVAL));
+    }
+    for c in 0..2 {
+        if !(0..=10).contains(&fg.num_uv_points[c]) {
+            return Err(dav1d_err(EINVAL));
+        }
+        let nuv = fg.num_uv_points[c] as usize;
+        for i in 1..nuv {
+            if fg.uv_points[c][i][0] <= fg.uv_points[c][i - 1][0] {
+                return Err(dav1d_err(EINVAL));
+            }
+        }
+    }
+    if !(8..=11).contains(&fg.scaling_shift)
+        || !(0..=3).contains(&fg.ar_coeff_lag)
+        || !(6..=9).contains(&fg.ar_coeff_shift)
+        || !(0..=3).contains(&fg.grain_scale_shift)
+    {
+        return Err(dav1d_err(EINVAL));
+    }
+    Ok(())
 }
 
 /// `FrameHeader` → `Dav1dFrameHeader`.

@@ -923,11 +923,7 @@ pub struct Dav1dPicAllocator {
 
 impl Default for Dav1dPicAllocator {
     fn default() -> Self {
-        Self {
-            cookie: core::ptr::null_mut(),
-            alloc_picture_callback: None,
-            release_picture_callback: None,
-        }
+        crate::capi::ffi::default_pic_allocator()
     }
 }
 

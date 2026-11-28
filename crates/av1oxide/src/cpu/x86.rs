@@ -194,16 +194,35 @@ impl X86CpuId {
             target_feature = "avx512bitalg",
             target_feature = "gfni",
             target_feature = "vaes",
-            target_feature = "vpclmulqdq"
+            target_feature = "vpclmulqdq",
+            target_feature = "avx2",
+            target_feature = "bmi1",
+            target_feature = "bmi2",
+            target_feature = "avx",
+            target_feature = "sse4.1",
+            target_feature = "ssse3",
+            target_feature = "sse2"
         )) {
             CpuFlags::from_dav1d_x86_bits(0x1f)
-        } else if cfg!(target_feature = "avx2") {
+        } else if cfg!(all(
+            target_feature = "avx2",
+            target_feature = "bmi1",
+            target_feature = "bmi2",
+            target_feature = "avx",
+            target_feature = "sse4.1",
+            target_feature = "ssse3",
+            target_feature = "sse2"
+        )) {
             CpuFlags::from_dav1d_x86_bits(0x0f)
-        } else if cfg!(any(target_feature = "sse4.1", target_feature = "avx")) {
+        } else if cfg!(all(
+            any(target_feature = "sse4.1", target_feature = "avx"),
+            target_feature = "ssse3",
+            target_feature = "sse2"
+        )) {
             CpuFlags::from_dav1d_x86_bits(0x07)
-        } else if cfg!(target_feature = "ssse3") {
+        } else if cfg!(all(target_feature = "ssse3", target_feature = "sse2")) {
             CpuFlags::from_dav1d_x86_bits(0x03)
-        } else if cfg!(any(target_arch = "x86_64", target_feature = "sse2")) {
+        } else if cfg!(target_feature = "sse2") {
             CpuFlags::SSE2
         } else {
             CpuFlags::NONE
@@ -230,22 +249,23 @@ impl X86CpuId {
                 flags = flags.union(CpuFlags::SSSE3);
                 if has(self.leaf1_ecx, LEAF1_ECX_SSE41) {
                     flags = flags.union(CpuFlags::SSE4_1);
+                    // dav1d >128-bit SIMD'i yalnız x86-64'te destekler (satır 71-88); bu
+                    // modül yalnız x86_64'te `read` eder ve alt SSE2/SSSE3/SSE4.1 zincirini
+                    // ve BMI1+BMI2 (`LEAF7_EBX_AVX2`) önkoşulunu zorunlu kılar.
+                    if has(self.leaf1_ecx, LEAF1_ECX_OSXSAVE_AVX)
+                        && self.os_xmm_ymm
+                        && self.max_leaf >= 7
+                        && has(self.leaf7_ebx, LEAF7_EBX_AVX2)
+                    {
+                        flags = flags.union(CpuFlags::AVX2);
+                        if self.os_zmm_opmask
+                            && has(self.leaf7_ebx, LEAF7_EBX_AVX512ICL)
+                            && has(self.leaf7_ecx, LEAF7_ECX_AVX512ICL)
+                        {
+                            flags = flags.union(CpuFlags::AVX512ICL);
+                        }
+                    }
                 }
-            }
-        }
-        // dav1d >128-bit SIMD'i yalnız x86-64'te destekler (satır 71-88); bu
-        // modül yalnız x86_64'te `read` eder, saf hesap her hedefte aynıdır.
-        if has(self.leaf1_ecx, LEAF1_ECX_OSXSAVE_AVX)
-            && self.os_xmm_ymm
-            && self.max_leaf >= 7
-            && has(self.leaf7_ebx, LEAF7_EBX_AVX2)
-        {
-            flags = flags.union(CpuFlags::AVX2);
-            if self.os_zmm_opmask
-                && has(self.leaf7_ebx, LEAF7_EBX_AVX512ICL)
-                && has(self.leaf7_ecx, LEAF7_ECX_AVX512ICL)
-            {
-                flags = flags.union(CpuFlags::AVX512ICL);
             }
         }
         quirks::apply(&self.vendor, self.family(), self.model(), flags)
@@ -400,14 +420,14 @@ mod tests {
         assert_eq!(ecx, LEAF7_ECX_AVX512ICL, "ECX maskesi 8 alt özellik");
     }
 
-    /// SSSE3 = SSE3 + SSSE3; SSE4.1 SSSE3'e bağlıdır; hepsi SSE2'ye bağlıdır
-    /// (`src/x86/cpu.c:63-70`). AVX2 bu zincirden bağımsızdır (satır 73).
+    /// SSSE3 = SSE3 + SSSE3; SSE4.1 SSSE3'e, AVX2 SSE4.1'e, AVX512ICL AVX2'ye
+    /// bağlıdır; hepsi SSE2'ye bağlıdır (`src/x86/cpu.c:63-91` + kümülatif ISA zinciri).
     #[test]
     fn sse_zinciri_dav1d_sirasiyla() {
         assert_eq!(LEAF1_ECX_SSSE3, (1 << 0) | (1 << 9));
         assert_eq!(LEAF1_ECX_SSE41, 1 << 19);
         assert_eq!(LEAF1_EDX_SSE2, (1 << 15) | (1 << 25) | (1 << 26));
-        for (name, bit, want) in [("SSE3", 0, 0x09), ("SSSE3", 9, 0x09), ("SSE4.1", 19, 0x0b)] {
+        for (name, bit, want) in [("SSE3", 0, 0x01), ("SSSE3", 9, 0x01), ("SSE4.1", 19, 0x03)] {
             let mut id = without_avx512(ZEN5);
             id.leaf1_ecx &= !(1 << bit);
             assert_eq!(bits(&id), want, "{name}");
@@ -415,7 +435,7 @@ mod tests {
         for (name, bit) in [("CMOV", 15), ("SSE", 25), ("SSE2", 26)] {
             let mut id = without_avx512(ZEN5);
             id.leaf1_edx &= !(1 << bit);
-            assert_eq!(bits(&id), 0x08, "{name}");
+            assert_eq!(bits(&id), 0x00, "{name}");
             // Derleme zamanı varsayılanı (x86_64: SSE2) korunur (`src/x86/cpu.c:56`).
             assert!(id.flags_from(CpuFlags::SSE2).contains(CpuFlags::SSE2));
         }

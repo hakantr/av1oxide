@@ -1165,19 +1165,27 @@ fn apply_parallel_sbrows(
                 };
 
                 if let Some((first_wb, rest_wbs)) = worker_bufs.split_first_mut() {
-                    std::thread::scope(|s| {
-                        for wb in rest_wbs {
-                            // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi
-                            // atlanır ve paylaşılan kuyruğu çağıran iş parçacığı boşaltır.
-                            if std::thread::Builder::new()
-                                .spawn_scoped(s, || run_worker(wb))
-                                .is_err()
-                            {
-                                break;
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        std::thread::scope(|s| {
+                            for wb in rest_wbs {
+                                // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi
+                                // atlanır ve paylaşılan kuyruğu çağıran iş parçacığı boşaltır.
+                                if std::thread::Builder::new()
+                                    .spawn_scoped(s, || {
+                                        let _ = std::panic::catch_unwind(
+                                            std::panic::AssertUnwindSafe(|| run_worker(wb)),
+                                        );
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
                             }
-                        }
-                        run_worker(first_wb);
-                    });
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                run_worker(first_wb)
+                            }));
+                        });
+                    }));
                 }
                 drop(queue);
                 drop(guard);

@@ -66,9 +66,15 @@ pub(super) fn find_dir_16bpc_neon<const BPC: u32>(
     stride: usize,
     bit_depth: CdefBitDepth,
 ) -> CdefDirResult {
-    debug_assert_eq!(bit_depth.bits(), BPC);
-    if stride == 0 || img.len() < 7usize.saturating_mul(stride).saturating_add(16) {
-        return crate::dsp::scalar::cdef::find_dir::<BPC>(img, stride, bit_depth);
+    let ok = bit_depth != CdefBitDepth::B8
+        && bit_depth.bits() == BPC
+        && stride >= 16
+        && 7usize
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(16))
+            .is_some_and(|need| img.len() >= need);
+    if !ok {
+        return (crate::dsp::cdef::CdefDsp::scalar_for(bit_depth).dir)(img, stride, bit_depth);
     }
     cdef_find_dir_16bpc_neon(img, stride, bit_depth)
 }
@@ -82,13 +88,33 @@ pub(super) fn filter_16bpc_dispatch_neon<const BPC: u32, const W: usize, const H
     bottom: &[u8],
     params: CdefFilterParams,
 ) {
-    debug_assert_eq!(params.bit_depth.bits(), BPC);
-    if params.damping > 13 {
-        crate::dsp::scalar::cdef::filter::<BPC>(dst, stride, left, top, bottom, params);
-        return;
-    }
     let w = params.size.w();
     let h = params.size.h();
+    let e = params.edges;
+    let damping_max = 6 + params.bit_depth.min_8() as u8;
+    let ok = params.bit_depth != CdefBitDepth::B8
+        && params.bit_depth.bits() == BPC
+        && params.damping <= damping_max
+        && params.dir < 8
+        && stride >= 2 * (w + 4)
+        && (h - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(2 * (w + 2)))
+            .is_some_and(|need| dst.len() >= need)
+        && (!e.contains(CdefEdgeFlags::HAVE_LEFT) || left.len() >= h * 4)
+        && (!e.contains(CdefEdgeFlags::HAVE_TOP)
+            || stride
+                .checked_add(2 * (w + 4))
+                .is_some_and(|need| top.len() >= need))
+        && (!e.contains(CdefEdgeFlags::HAVE_BOTTOM)
+            || stride
+                .checked_add(2 * (w + 4))
+                .is_some_and(|need| bottom.len() >= need));
+    if !ok {
+        let fb = crate::dsp::cdef::CdefDsp::scalar_for(params.bit_depth).fb[params.size.index()];
+        fb(dst, stride, left, top, bottom, params);
+        return;
+    }
     if (w, h) != (W, H) {
         match params.size {
             CdefBlockSize::W8H8 => {

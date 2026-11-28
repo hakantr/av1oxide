@@ -1221,7 +1221,10 @@ pub(super) fn mc_put_scaled<const BPC: u32, const FI: usize>(
             olcekli16_sozlesmesi(bilin, src.len(), ss, w, h, mx, my, dx, dy, bd, bdmax)
         }
         && ds >= w * bpp
-        && dst.len() >= (h - 1) * ds + w * bpp;
+        && (h - 1)
+            .checked_mul(ds)
+            .and_then(|v| v.checked_add(w * bpp))
+            .is_some_and(|need| dst.len() >= need);
     if !ok {
         skaler_devri_say();
         return (McDsp::scalar_for(bd).mc_scaled[FI])(
