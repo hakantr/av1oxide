@@ -132,7 +132,7 @@ impl<'a> AnnexBDemuxer<'a> {
             .min(tu_size.saturating_mul(6));
         let initial_cap = tu_size.min(max_output_len);
         let mut out = Vec::new();
-        out.try_reserve(initial_cap).map_err(|_| {
+        out.try_reserve_exact(initial_cap).map_err(|_| {
             self.finished = true;
             Error::AllocationFailed {
                 requested: initial_cap,
@@ -256,9 +256,9 @@ fn emit_section5_obu(
             .checked_add(size_len)
             .and_then(|v| v.checked_add(embedded_size as usize))
             .ok_or(Error::InvalidData("Annex B OBU gömülü boyut taşması"))?;
-        if expected > obu.len() {
+        if expected != obu.len() {
             return Err(Error::InvalidData(
-                "Annex B OBU gömülü obu_size değeri obu_length sınırını aşıyor",
+                "Annex B OBU gömülü obu_size değeri obu_length ile uyuşmuyor",
             ));
         }
         ensure_output_capacity(out, obu.len(), max_output_len, allocation_limit)?;
@@ -308,8 +308,11 @@ fn ensure_output_capacity(
             limit: allocation_limit.unwrap_or(max_output_len),
         });
     }
-    out.try_reserve(add)
-        .map_err(|_| Error::AllocationFailed { requested: new_len })?;
+    if out.capacity() < new_len {
+        let extra = new_len - out.len();
+        out.try_reserve_exact(extra)
+            .map_err(|_| Error::AllocationFailed { requested: new_len })?;
+    }
     Ok(())
 }
 

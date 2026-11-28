@@ -367,7 +367,7 @@ impl<'a> AvifSequenceDecoder<'a> {
     pub fn with_config(data: &'a [u8], config: AvifDecodeConfig) -> Result<Self> {
         let butce = Butce::yeni_arc(config.allocation_limit, 0)?;
         let mut state_guard = ButceTutucu::bos(&butce);
-        let movie = parse_movie(data, &butce)?;
+        let mut movie = parse_movie(data, &butce)?;
 
         if movie.prefers_tracks() {
             let (color_idx, alpha_idx) = movie.select_color_and_alpha_tracks()?;
@@ -377,7 +377,7 @@ impl<'a> AvifSequenceDecoder<'a> {
             check_pixel_and_byte_budget(color_track.width, color_track.height, 0, &config)?;
             let color_bundle = extract_track_properties(color_track, data, &butce)?;
             state_guard.birlestir(color_bundle.guard);
-            let (alpha_config_obus, alpha_samples) = if let Some(at) = alpha_track {
+            let alpha_config_obus = if let Some(at) = alpha_track {
                 check_pixel_and_byte_budget(at.width, at.height, 0, &config)?;
                 let alpha_bundle = extract_track_properties(at, data, &butce)?;
                 state_guard.birlestir(alpha_bundle.guard);
@@ -390,9 +390,9 @@ impl<'a> AvifSequenceDecoder<'a> {
                     .len()
                     .saturating_mul(core::mem::size_of::<TrackSample>());
                 state_guard.ekle(sample_bytes)?;
-                (alpha_bundle.av1c_config_obus, Some(at.samples.clone()))
+                alpha_bundle.av1c_config_obus
             } else {
-                (Vec::new(), None)
+                Vec::new()
             };
 
             let (post_w, post_h) = transformed_dimensions(
@@ -460,9 +460,10 @@ impl<'a> AvifSequenceDecoder<'a> {
                 .len()
                 .saturating_mul(core::mem::size_of::<TrackSample>());
             state_guard.ekle(color_sample_bytes)?;
-            let raw_color_samples = color_track.samples.clone();
             let has_alpha = alpha_track.is_some();
             let repetition_count = color_track.repetition_count;
+            let raw_color_samples = core::mem::take(&mut movie.tracks[color_idx].samples);
+            let alpha_samples = alpha_idx.map(|i| core::mem::take(&mut movie.tracks[i].samples));
             drop(movie);
 
             let info = AvifSequenceInfo {
@@ -732,6 +733,18 @@ impl<'a> AvifSequenceDecoder<'a> {
     }
 
     fn decode_next_raw_sample(&mut self, build_output: bool) -> Result<Option<AvifImage>> {
+        let res = self.decode_next_raw_sample_inner(build_output);
+        if res.is_err()
+            && let SequenceBackend::Track(st) = &mut self.backend
+        {
+            st.color_decoder = None;
+            st.alpha_decoder = None;
+            st.decoder_guard = ButceTutucu::bos(&self.butce);
+        }
+        res
+    }
+
+    fn decode_next_raw_sample_inner(&mut self, build_output: bool) -> Result<Option<AvifImage>> {
         let SequenceBackend::Track(st) = &mut self.backend else {
             return Ok(None);
         };
@@ -769,6 +782,12 @@ impl<'a> AvifSequenceDecoder<'a> {
             matrix_coefficients: u16::from(seq.mtrx),
             full_range: seq.color_range != 0,
         });
+        let color_decoded = if build_output {
+            Some((color_frame, _color_frame_guard))
+        } else {
+            drop((color_frame, _color_frame_guard));
+            None
+        };
 
         let alpha_decoded = if let Some(asamp) = alpha_sample {
             let alpha_dec = get_or_init_decoder(
@@ -786,15 +805,20 @@ impl<'a> AvifSequenceDecoder<'a> {
             let a_full_range = alpha_dec
                 .sequence_header()
                 .is_none_or(|seq| seq.color_range != 0);
-            Some((aframe, aframe_guard, a_full_range))
+            if build_output {
+                Some((aframe, aframe_guard, a_full_range))
+            } else {
+                drop((aframe, aframe_guard));
+                None
+            }
         } else {
             None
         };
 
         st.decoder_raw_next = raw_idx + 1;
-        if !build_output {
+        let Some((color_frame, _color_frame_guard)) = color_decoded else {
             return Ok(None);
-        }
+        };
 
         let mut color_buf =
             frame_to_planar_buffer(&color_frame, false, true, color_seq_color, &self.butce)?;

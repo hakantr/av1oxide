@@ -354,31 +354,36 @@ fn build_grid_and_alpha_avif(
     let iinf = make_full_box(b"iinf", 0, 0, &iinf_body);
 
     // ipco:
-    // 1: ispe (out_w, out_h) -> grid & iden & alpha
+    // 1: ispe (out_w, out_h) -> iden & alpha
     // 2: ispe (tile_w, tile_h) -> tiles 2..=5
     // 3: auxC (alpha URN) -> item 6
+    // 4: ispe (grid_w, grid_h) -> grid (ISO/IEC 23008-12 §6.6.2.3.2: (cols-1)*tile_w < grid_w <= cols*tile_w)
+    let grid_w = out_w.max(tile_w * 2);
+    let grid_h = out_h.max(tile_h * 2);
     let ispe_out = make_ispe(out_w, out_h);
     let ispe_tile = make_ispe(tile_w, tile_h);
     let mut auxc_body = b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0".to_vec();
     auxc_body.push(0);
     let auxc = make_full_box(b"auxC", 0, 0, &auxc_body);
+    let ispe_grid = make_ispe(grid_w, grid_h);
 
     let mut ipco_body = Vec::new();
     ipco_body.extend_from_slice(&ispe_out);
     ipco_body.extend_from_slice(&ispe_tile);
     ipco_body.extend_from_slice(&auxc);
+    ipco_body.extend_from_slice(&ispe_grid);
     let ipco = make_box(b"ipco", &ipco_body);
 
     let mut ipma_body = Vec::new();
     ipma_body.extend_from_slice(&7u32.to_be_bytes());
-    // item 10 (iden) -> prop 1
+    // item 10 (iden) -> prop 1 (ispe out_w x out_h)
     ipma_body.extend_from_slice(&10u16.to_be_bytes());
     ipma_body.push(1);
     ipma_body.push(1);
-    // item 1 (grid) -> prop 1
+    // item 1 (grid) -> prop 4 (ispe grid_w x grid_h)
     ipma_body.extend_from_slice(&1u16.to_be_bytes());
     ipma_body.push(1);
-    ipma_body.push(1);
+    ipma_body.push(4);
     // tiles 2..=5 -> prop 2
     for tid in 2u16..=5 {
         ipma_body.extend_from_slice(&tid.to_be_bytes());
@@ -431,10 +436,10 @@ fn build_grid_and_alpha_avif(
     iref_body.extend_from_slice(&make_box(b"prem", &prem_box));
     let iref = make_full_box(b"iref", 0, 0, &iref_body);
 
-    // ImageGrid descriptor (8 bayt: version=0, flags=0, rows_minus_one=1, cols_minus_one=1, out_w, out_h)
+    // ImageGrid descriptor (8 bayt: version=0, flags=0, rows_minus_one=1, cols_minus_one=1, grid_w, grid_h)
     let mut grid_desc = vec![0u8, 0u8, 1u8, 1u8];
-    grid_desc.extend_from_slice(&(out_w as u16).to_be_bytes());
-    grid_desc.extend_from_slice(&(out_h as u16).to_be_bytes());
+    grid_desc.extend_from_slice(&(grid_w as u16).to_be_bytes());
+    grid_desc.extend_from_slice(&(grid_h as u16).to_be_bytes());
 
     let mut idat_payload = Vec::new();
     idat_payload.extend_from_slice(&grid_desc);
@@ -527,12 +532,12 @@ fn build_grid_with_tile_kind(tile_obu: &[u8], karo_turu: &[u8; 4]) -> Vec<u8> {
     }
     let iinf = make_full_box(b"iinf", 0, 0, &iinf_body);
 
-    let ipco = make_box(b"ipco", &make_ispe(1, 1));
+    let ipco = make_box(b"ipco", &[make_ispe(1, 1), make_ispe(2, 2)].concat());
     let mut ipma_body = (items.len() as u32).to_be_bytes().to_vec();
-    for (id, _, _, _) in &items {
+    for (id, _, is_grid, _) in &items {
         ipma_body.extend_from_slice(&id.to_be_bytes());
         ipma_body.push(1);
-        ipma_body.push(1);
+        ipma_body.push(if *is_grid { 2 } else { 1 });
     }
     let ipma = make_full_box(b"ipma", 0, 0, &ipma_body);
     let iprp = make_box(b"iprp", &[ipco, ipma].concat());
@@ -551,8 +556,8 @@ fn build_grid_with_tile_kind(tile_obu: &[u8], karo_turu: &[u8; 4]) -> Vec<u8> {
     }
     let iref = make_full_box(b"iref", 0, 0, &iref_body);
 
-    // ImageGrid: version=0, flags=0, rows_minus_one=1, cols_minus_one=1, 1×1 çıktı.
-    let grid_desc = [0u8, 0, 1, 1, 0, 1, 0, 1];
+    // ImageGrid: version=0, flags=0, rows_minus_one=1, cols_minus_one=1, 2×2 çıktı.
+    let grid_desc = [0u8, 0, 1, 1, 0, 2, 0, 2];
     let mut idat_payload = grid_desc.to_vec();
     let tile_off = idat_payload.len() as u32;
     idat_payload.extend_from_slice(tile_obu);
@@ -594,7 +599,7 @@ fn build_grid_with_tile_kind(tile_obu: &[u8], karo_turu: &[u8; 4]) -> Vec<u8> {
 fn avif_grid_tiles_must_be_coded_items() {
     let duz = build_grid_with_tile_kind(SAMPLE_1X1_AV1_OBU, b"av01");
     let info = parse_info(&duz).expect("av01 karolu grid parse_info başarılı olmalı");
-    assert_eq!((info.width, info.height), (1, 1));
+    assert_eq!((info.width, info.height), (2, 2));
     for n_threads in [1, 4] {
         let img = decode_with(
             &duz,
@@ -604,7 +609,7 @@ fn avif_grid_tiles_must_be_coded_items() {
             },
         )
         .expect("av01 karolu grid çözülmeli");
-        assert_eq!((img.width(), img.height()), (1, 1));
+        assert_eq!((img.width(), img.height()), (2, 2));
     }
 
     for karo_turu in [b"grid", b"iden"] {
@@ -1109,7 +1114,12 @@ fn build_compressed_meta_avif_with_frame(
     let iinf = make_full_box(b"iinf", 0, 0, &iinf_body);
 
     let ispe = make_ispe(width, height);
-    let av1c = make_box(b"av1C", &[0x81, 0x00, 0x0C, 0x00]);
+    let av1c_b2 = if frame_obu == SAMPLE_1X1_AV1_OBU {
+        0x0Cu8
+    } else {
+        0x1Cu8
+    };
+    let av1c = make_box(b"av1C", &[0x81, 0x00, av1c_b2, 0x00]);
     let mut ipco_body = Vec::new();
     ipco_body.extend_from_slice(&ispe);
     ipco_body.extend_from_slice(&av1c);
@@ -1309,7 +1319,18 @@ fn avif_compressed_heif_metadata_cmin_and_security_limits() {
         }
     );
 
-    // 4. Bölüm 10.3: Yüksek oranlı (> 1024:1 ve > 64 KiB) zip-bombası reddi
+    // 4. Bölüm 10.3: Yüksek oranlı (> 1024:1 ve > 64 KiB) zip-bombası reddi ve çoklu sıkıştırma reddi
+    let zip_bomb_single = vec![0u8; 4 * 1024 * 1024];
+    let mut enc_single_bomb = ZlibEncoder::new(Vec::new(), Compression::best());
+    enc_single_bomb.write_all(&zip_bomb_single).unwrap();
+    let comp_single_bomb = enc_single_bomb.finish().unwrap();
+    let avif_single_bomb =
+        build_compressed_meta_avif(orig_xmp, None, &comp_single_bomb, Some(b"zlib"), false);
+    assert!(matches!(
+        parse_info(&avif_single_bomb),
+        Err(Error::BudgetExceeded { .. })
+    ));
+
     let zip_bomb_uncompressed = vec![0u8; 300 * 1024];
     let mut enc_bomb_inner = DeflateEncoder::new(Vec::new(), Compression::best());
     enc_bomb_inner.write_all(&zip_bomb_uncompressed).unwrap();
@@ -1318,8 +1339,7 @@ fn avif_compressed_heif_metadata_cmin_and_security_limits() {
     enc_bomb_outer.write_all(&bomb_stage1).unwrap();
     let comp_bomb = enc_bomb_outer.finish().unwrap();
     let avif_bomb = build_compressed_meta_avif(orig_xmp, None, &comp_bomb, Some(b"zlib"), false);
-    // Aynı Exif öğesine ikinci cmpC ("defl") özelliğini bağlayan veya XMP öğesine
-    // content_encoding="deflate" + cmpC="defl" bağlayan >1024:1 zip-bombası:
+    // Aynı öğeye hem content_encoding="deflate" hem cmpC="defl" bağlayan çift sıkıştırma -> InvalidData:
     let ftyp = make_ftyp(b"avif", &[*b"mif1", *b"miaf"]);
     let hdlr = make_hdlr_pict();
     let pitm = make_full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
@@ -1389,7 +1409,7 @@ fn avif_compressed_heif_metadata_cmin_and_security_limits() {
     let _ = avif_bomb;
     assert!(matches!(
         parse_info(&avif_layered_bomb),
-        Err(Error::BudgetExceeded { .. })
+        Err(Error::InvalidData(_))
     ));
 
     // 5. Bozuk Adler-32 kuyruğu -> Error::InvalidData
@@ -2628,22 +2648,24 @@ fn avif_sequence_ctts_v0_and_signed_v1_pts() {
     };
 
     // 1. ctts v0 (işaretsiz ofsetler): dts=[0, 10, 20] + [20, 0, 5] -> pts=[20, 10, 25]
+    //    `identity_timeline` sunum zamanına göre monoton sıraladığı için [10, 20, 25] döner.
     let avis_v0 = build_avis_with_ctts(0, &[(1, 20), (1, 0), (1, 5)]);
     let mut dec_v0 = AvifSequenceDecoder::new(&avis_v0).expect("ctts v0 açılmalı");
     let mut pts_v0 = Vec::new();
     while let Some(f) = dec_v0.next_frame().expect("ctts v0 kare") {
         pts_v0.push(f.pts_in_timescale);
     }
-    assert_eq!(pts_v0, vec![20, 10, 25]);
+    assert_eq!(pts_v0, vec![10, 20, 25]);
 
     // 2. ctts v1 (işaretli i32 ofsetler): dts=[0, 10, 20] + [10, -5, 0] -> pts=[10, 5, 20]
+    //    `identity_timeline` sunum zamanına göre monoton sıraladığı için [5, 10, 20] döner.
     let avis_v1 = build_avis_with_ctts(1, &[(1, 10), (1, (-5i32) as u32), (1, 0)]);
     let mut dec_v1 = AvifSequenceDecoder::new(&avis_v1).expect("ctts v1 açılmalı");
     let mut pts_v1 = Vec::new();
     while let Some(f) = dec_v1.next_frame().expect("ctts v1 kare") {
         pts_v1.push(f.pts_in_timescale);
     }
-    assert_eq!(pts_v1, vec![10, 5, 20]);
+    assert_eq!(pts_v1, vec![5, 10, 20]);
 
     // 3. ctts v1 negatif PTS (dts=0 + (-1) = -1 < 0) reddedilmeli.
     let avis_neg = build_avis_with_ctts(1, &[(1, (-1i32) as u32), (2, 0)]);

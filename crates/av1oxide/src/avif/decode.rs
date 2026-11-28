@@ -65,13 +65,14 @@ pub(crate) fn resolve_effective_threads(n_threads: usize) -> usize {
     }
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     {
-        if n_threads == 0 {
+        let raw = if n_threads == 0 {
             std::thread::available_parallelism()
                 .map(core::num::NonZeroUsize::get)
                 .unwrap_or(1)
         } else {
             n_threads
-        }
+        };
+        raw.clamp(1, crate::api::MAX_THREADS)
     }
 }
 
@@ -235,6 +236,7 @@ fn inspect_item_dimensions(
     let props = container.item_properties(item_id)?;
 
     let mut ispe_dims: Option<(u32, u32)> = None;
+    let mut seq_max_dims: Option<(u32, u32)> = None;
     let mut bit_depth: Option<BitDepth> = None;
     let mut chroma_format: Option<ChromaFormat> = None;
     let mut seq_color: Option<ColorInfo> = None;
@@ -256,6 +258,8 @@ fn inspect_item_dimensions(
                 if !av1c.config_obus.is_empty()
                     && let Ok(Some(seq)) = parse_sequence_header_obus(&av1c.config_obus)
                 {
+                    seq_max_dims =
+                        Some((seq.max_width.max(1) as u32, seq.max_height.max(1) as u32));
                     seq_color = Some(ColorInfo {
                         color_primaries: u16::from(seq.pri),
                         transfer_characteristics: u16::from(seq.trc),
@@ -283,11 +287,13 @@ fn inspect_item_dimensions(
                 match container.resolve_item_data(item_id, butce) {
                     Ok((payload, _guard)) => {
                         if let Ok(Some(seq)) = parse_sequence_header_obus(&payload) {
+                            let mw = seq.max_width.max(1) as u32;
+                            let mh = seq.max_height.max(1) as u32;
+                            if seq_max_dims.is_none() {
+                                seq_max_dims = Some((mw, mh));
+                            }
                             if ispe_dims.is_none() {
-                                ispe_dims = Some((
-                                    seq.max_width.max(1) as u32,
-                                    seq.max_height.max(1) as u32,
-                                ));
+                                ispe_dims = Some((mw, mh));
                             }
                             if bit_depth.is_none() {
                                 bit_depth = match seq.hbd {
@@ -322,6 +328,14 @@ fn inspect_item_dimensions(
             }
             let (iw, ih) =
                 ispe_dims.ok_or(Error::InvalidData("av01 öğesinde boyut bilgisi eksik"))?;
+            check_pixel_and_byte_budget(iw, ih, 0, config)?;
+            if let Some((mw, mh)) = seq_max_dims
+                && (iw > mw || ih > mh)
+            {
+                return Err(Error::InvalidData(
+                    "ispe boyutları AV1 Sequence Header max_width/max_height sınırını aşıyor",
+                ));
+            }
             let bd = bit_depth.unwrap_or(BitDepth::Eight);
             let cf = chroma_format.unwrap_or(ChromaFormat::C420);
             (iw, ih, bd, cf)
@@ -347,6 +361,34 @@ fn inspect_item_dimensions(
             if seq_color.is_none() {
                 seq_color = tile_info.seq_color;
             }
+            let cols = grid.cols as usize;
+            let rows = grid.rows as usize;
+            let tw = tile_info.width as usize;
+            let th = tile_info.height as usize;
+            let out_w = grid.output_width as usize;
+            let out_h = grid.output_height as usize;
+            if tw == 0
+                || th == 0
+                || cols.checked_mul(tw).is_none_or(|cw| cw < out_w)
+                || rows.checked_mul(th).is_none_or(|ch| ch < out_h)
+                || (cols - 1)
+                    .checked_mul(tw)
+                    .is_none_or(|min_w| min_w >= out_w)
+                || (rows - 1)
+                    .checked_mul(th)
+                    .is_none_or(|min_h| min_h >= out_h)
+            {
+                return Err(Error::InvalidData(
+                    "grid output_width x output_height ISO/IEC 23008-12 karo kaplama aralığı dışında",
+                ));
+            }
+            if let Some((iw, ih)) = ispe_dims
+                && (iw > grid.output_width || ih > grid.output_height)
+            {
+                return Err(Error::InvalidData(
+                    "grid ispe boyutları output_width x output_height değerinden büyük",
+                ));
+            }
             let (gw, gh) = ispe_dims.unwrap_or((grid.output_width, grid.output_height));
             (
                 gw,
@@ -367,12 +409,15 @@ fn inspect_item_dimensions(
             if seq_color.is_none() {
                 seq_color = target_info.seq_color;
             }
-            (
-                target_info.width,
-                target_info.height,
-                target_info.bit_depth,
-                target_info.chroma_format,
-            )
+            if let Some((iw, ih)) = ispe_dims
+                && (iw > target_info.width || ih > target_info.height)
+            {
+                return Err(Error::InvalidData(
+                    "iden ispe boyutları hedef öğe boyutlarından büyük",
+                ));
+            }
+            let (id_w, id_h) = ispe_dims.unwrap_or((target_info.width, target_info.height));
+            (id_w, id_h, target_info.bit_depth, target_info.chroma_format)
         }
         _ => return Err(Error::Unsupported("desteklenmeyen birincil AVIF öğe türü")),
     };
@@ -988,6 +1033,9 @@ pub(crate) fn check_pixel_and_byte_budget(
     bytes_needed: usize,
     config: &AvifDecodeConfig,
 ) -> Result<()> {
+    if config.n_threads > crate::api::MAX_THREADS {
+        return Err(Error::InvalidArgument("n_threads > 256"));
+    }
     let pixels = u64::from(width) * u64::from(height);
     if config.max_pixels > 0 && pixels > config.max_pixels {
         let req = usize::try_from(pixels).unwrap_or(usize::MAX);
@@ -1128,6 +1176,9 @@ fn decode_av01_item(
             ItemProperty::A1lx(sizes) => a1lx_opt = Some(*sizes),
             ItemProperty::Lsel(ls) => layer_sel = Some(*ls),
             ItemProperty::Ispe { width, height } => {
+                if *width == 0 || *height == 0 {
+                    return Err(Error::InvalidData("ispe genişlik veya yüksekliği sıfır"));
+                }
                 has_ispe = true;
                 check_pixel_and_byte_budget(*width, *height, 0, config)?;
             }
@@ -1249,17 +1300,31 @@ fn decode_av01_item(
     } else {
         "AV1 öğesinden görünür kare üretilemedi"
     }))?;
+    if let Some(av1c) = av1c_opt {
+        let (exp_bd, exp_cf) = av1c_to_format(av1c)?;
+        if frame.bit_depth() != exp_bd || (!is_alpha && frame.chroma_format() != exp_cf) {
+            return Err(Error::InvalidData(
+                "çözülen AV1 karesi av1C bit derinliği veya kroma biçimiyle uyuşmuyor",
+            ));
+        }
+    }
     let seq_color = decoder.sequence_header().map(|seq| ColorInfo {
         color_primaries: u16::from(seq.pri),
         transfer_characteristics: u16::from(seq.trc),
         matrix_coefficients: u16::from(seq.mtrx),
         full_range: seq.color_range != 0,
     });
-    // Çözücü ve girdi yükü artık gerekli değil; düzlem kopyalamasından önce bütçeyi iade et.
+    // Çözücü ve girdi yükü bırakılırken `frame` için bütçe tutucusunu aralıksız devret.
+    let frame_bytes = frame.allocation_bytes();
+    let mut _frame_guard = _decoder_guard;
     drop(decoder);
-    drop(_decoder_guard);
     drop((payload, payload_guard));
-    let _frame_guard = Butce::tut(butce, frame.allocation_bytes())?;
+    let held_by_guard = _frame_guard.bayt();
+    if frame_bytes > held_by_guard {
+        _frame_guard.ekle(frame_bytes - held_by_guard)?;
+    } else if held_by_guard > frame_bytes {
+        _frame_guard.dusur(held_by_guard - frame_bytes);
+    }
 
     let bit_depth = frame.bit_depth();
     let (w, h, mut y_plane, mut planar_guard) = extract_plane(&frame, PlaneType::Y, butce)?;
@@ -1744,7 +1809,23 @@ fn decode_grid_tiles_into_canvas(
     }
     ensure_grid_tiles_coded(container, tile_ids.iter().copied())?;
 
-    let has_dups = is_alpha && (1..tile_ids.len()).any(|i| tile_ids[..i].contains(&tile_ids[i]));
+    let has_dups = if !is_alpha || tile_ids.len() <= 1 {
+        false
+    } else if tile_ids.len() <= 64 {
+        (1..tile_ids.len()).any(|i| tile_ids[..i].contains(&tile_ids[i]))
+    } else {
+        let mut seen_guard = ButceTutucu::bos(butce);
+        let mut seen = crate::avif::boxes::FxIndexSet::default();
+        crate::avif::boxes::reserve_indexset_exact(&mut seen, tile_ids.len(), &mut seen_guard)?;
+        let mut dup = false;
+        for &tid in tile_ids {
+            if !seen.insert(tid) {
+                dup = true;
+                break;
+            }
+        }
+        dup
+    };
     let mut grid_plan_guard = ButceTutucu::bos(butce);
     let mut dedup_unique_ids: Vec<u32> = Vec::new();
     let mut cell_head: Vec<u32> = Vec::new();
@@ -1871,9 +1952,15 @@ fn decode_grid_tiles_into_canvas(
     let out_h = grid.output_height as usize;
     if cols.checked_mul(tile_w).is_none_or(|cw| cw < out_w)
         || rows.checked_mul(tile_h).is_none_or(|ch| ch < out_h)
+        || (cols - 1)
+            .checked_mul(tile_w)
+            .is_none_or(|min_w| min_w >= out_w)
+        || (rows - 1)
+            .checked_mul(tile_h)
+            .is_none_or(|min_h| min_h >= out_h)
     {
         return Err(Error::InvalidData(
-            "grid toplam karo alanı output_width x output_height değerinden küçük",
+            "grid output_width x output_height ISO/IEC 23008-12 karo kaplama aralığı dışında",
         ));
     }
 
@@ -2040,22 +2127,43 @@ fn decode_grid_wave(
             Paralel(std::thread::ScopedJoinHandle<'scope, Result<PlanarBuffer>>),
             Seri(u32),
         }
+        let handles_bytes = wave_ids
+            .len()
+            .checked_mul(core::mem::size_of::<KaroIsi<'_>>())
+            .ok_or(Error::SizeOverflow {
+                stage: SizeStage::TotalAllocation,
+                lhs: wave_ids.len(),
+                rhs: core::mem::size_of::<KaroIsi<'_>>(),
+            })?;
+        let _handles_guard = Butce::tut(butce, handles_bytes)?;
         std::thread::scope(|s| {
             let mut handles: Vec<KaroIsi<'_>> = Vec::new();
             handles
                 .try_reserve_exact(wave_ids.len())
                 .map_err(|_| Error::AllocationFailed {
-                    requested: wave_ids.len() * core::mem::size_of::<KaroIsi<'_>>(),
+                    requested: handles_bytes,
                 })?;
+            let mut spawn_failed = false;
             for &tid in wave_ids {
+                if spawn_failed {
+                    handles.push(KaroIsi::Seri(tid));
+                    continue;
+                }
                 let butce_w = Arc::clone(butce);
                 // `Scope::spawn` iş parçacığı açılamazsa panikler; `Builder::spawn_scoped`
-                // hatayı döndürür ve karo seri yola düşer.
-                let is = std::thread::Builder::new()
-                    .spawn_scoped(s, move || {
+                // hatayı döndürür ve kalan karolar seri yola düşer.
+                let is = match std::thread::Builder::new().spawn_scoped(s, move || {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         decode_item_planar(container, tid, config, 1, is_alpha, depth + 1, &butce_w)
-                    })
-                    .map_or(KaroIsi::Seri(tid), KaroIsi::Paralel);
+                    }))
+                    .unwrap_or(Err(Error::InvalidState("grid karo iş parçacığı sonlandı")))
+                }) {
+                    Ok(h) => KaroIsi::Paralel(h),
+                    Err(_) => {
+                        spawn_failed = true;
+                        KaroIsi::Seri(tid)
+                    }
+                };
                 handles.push(is);
             }
             for is in handles {
@@ -2120,33 +2228,34 @@ where
 {
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     if workers > 1 && ids.len() > 1 {
-        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use core::sync::atomic::{AtomicUsize, Ordering};
 
-        /// Tuval yazıcısı ve işçilerin ortak sonucu (ilk hata, yazılan karo sayısı).
+        /// Tuval yazıcısı ve işçilerin ortak sonucu (en küçük indeksli hata, yazılan karo sayısı).
         struct Yazici<'f, F> {
             tuvale_yaz: &'f mut F,
-            hata: Option<Error>,
+            hata: Option<(usize, Error)>,
             yazilan: usize,
         }
 
         let next = AtomicUsize::new(0);
-        let abort = AtomicBool::new(false);
+        let first_err_idx = AtomicUsize::new(usize::MAX);
         let yazici = crate::sync::Mutex::new(Yazici {
             tuvale_yaz: &mut tuvale_yaz,
             hata: None,
             yazilan: 0,
         });
         let calis = |butce: &Arc<Butce>| {
-            while !abort.load(Ordering::Relaxed) {
+            loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(&tid) = ids.get(i) else {
+                if i >= ids.len() || i > first_err_idx.load(Ordering::Relaxed) {
                     break;
-                };
+                }
+                let tid = ids[i];
                 let sonuc =
                     decode_item_planar(container, tid, config, 1, is_alpha, depth + 1, butce);
                 let yazildi = {
                     let mut y = yazici.lock();
-                    if y.hata.is_some() {
+                    if y.hata.as_ref().is_some_and(|(err_i, _)| i > *err_i) {
                         break;
                     }
                     match sonuc.and_then(|tile| {
@@ -2158,20 +2267,27 @@ where
                             Ok(tile)
                         }
                         Err(err) => {
-                            y.hata = Some(err);
+                            if y.hata.as_ref().is_none_or(|(prev_i, _)| i < *prev_i) {
+                                y.hata = Some((i, err));
+                                first_err_idx.store(i, Ordering::Relaxed);
+                            }
                             Err(())
                         }
                     }
                 };
                 // Karo tamponu (ve bütçe payı) kilit dışında bırakılır.
-                if yazildi.is_err() {
-                    abort.store(true, Ordering::Relaxed);
-                    break;
-                }
                 drop(yazildi);
             }
         };
         let worker_count = workers.min(ids.len());
+        let handles_bytes = (worker_count - 1)
+            .checked_mul(core::mem::size_of::<std::thread::ScopedJoinHandle<'_, ()>>())
+            .ok_or(Error::SizeOverflow {
+                stage: SizeStage::TotalAllocation,
+                lhs: worker_count - 1,
+                rhs: core::mem::size_of::<std::thread::ScopedJoinHandle<'_, ()>>(),
+            })?;
+        let _handles_guard = Butce::tut(butce, handles_bytes)?;
         let panik = std::thread::scope(|s| {
             let mut handles: Vec<std::thread::ScopedJoinHandle<'_, ()>> = Vec::new();
             if handles.try_reserve_exact(worker_count - 1).is_ok() {
@@ -2179,7 +2295,11 @@ where
                     let butce_w = Arc::clone(butce);
                     let calis = &calis;
                     // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi atlanır.
-                    match std::thread::Builder::new().spawn_scoped(s, move || calis(&butce_w)) {
+                    match std::thread::Builder::new().spawn_scoped(s, move || {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            calis(&butce_w);
+                        }));
+                    }) {
                         Ok(h) => handles.push(h),
                         Err(_) => break,
                     }
@@ -2193,7 +2313,7 @@ where
             panik
         });
         let y = yazici.into_inner();
-        if let Some(err) = y.hata {
+        if let Some((_, err)) = y.hata {
             return Err(err);
         }
         if panik || y.yazilan < ids.len() {
@@ -2416,12 +2536,15 @@ fn decode_item_planar(
 
     let props = container.item_properties(item_id)?;
     for (p, _) in props {
-        if let ItemProperty::Ispe { width, height } = p
-            && (*width < buf.width || *height < buf.height)
-        {
-            let target_w = (*width).min(buf.width);
-            let target_h = (*height).min(buf.height);
-            crop_planar(&mut buf, 0, 0, target_w, target_h, butce)?;
+        if let ItemProperty::Ispe { width, height } = p {
+            if *width == 0 || *height == 0 || *width > buf.width || *height > buf.height {
+                return Err(Error::InvalidData(
+                    "ispe boyutları sıfır veya çözülen görüntü boyutlarından büyük",
+                ));
+            }
+            if *width < buf.width || *height < buf.height {
+                crop_planar(&mut buf, 0, 0, *width, *height, butce)?;
+            }
         }
     }
 

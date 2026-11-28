@@ -440,6 +440,9 @@ fn parse_moov<'a>(
             _ => {}
         }
     }
+    if !seen_mvhd {
+        return Err(Error::InvalidData("moov kutusu mvhd alt kutusu içermiyor"));
+    }
     if movie_timescale != 0 {
         for track in tracks.iter_mut() {
             track.movie_timescale = movie_timescale;
@@ -477,6 +480,7 @@ fn parse_trak<'a>(
     let mut offset = 0usize;
     let mut tkhd_seen = false;
     let mut edts_seen = false;
+    let mut mdia_seen = false;
     let mut track_id = 0u32;
     let mut track_duration = 0u64;
     let mut width = 0u32;
@@ -539,6 +543,10 @@ fn parse_trak<'a>(
                 )?);
             }
             b"mdia" => {
+                if mdia_seen {
+                    return Err(Error::InvalidData("trak içinde birden fazla mdia kutusu"));
+                }
+                mdia_seen = true;
                 parse_mdia(
                     child.payload,
                     &mut handler_type,
@@ -552,8 +560,10 @@ fn parse_trak<'a>(
         }
     }
 
-    if !tkhd_seen {
-        return Err(Error::InvalidData("trak kutusunda zorunlu tkhd eksik"));
+    if !tkhd_seen || !mdia_seen {
+        return Err(Error::InvalidData(
+            "trak kutusunda zorunlu tkhd veya mdia eksik",
+        ));
     }
 
     let repetition_count = match &edit_list {
@@ -820,6 +830,16 @@ pub(crate) fn build_presented_timeline(
                 raw_index,
                 pts_in_timescale: s.pts_in_timescale,
                 duration_in_timescale: s.duration_in_timescale,
+            });
+        }
+        if out
+            .windows(2)
+            .any(|w| w[0].pts_in_timescale > w[1].pts_in_timescale)
+        {
+            out.sort_unstable_by(|a, b| {
+                a.pts_in_timescale
+                    .cmp(&b.pts_in_timescale)
+                    .then_with(|| a.raw_index.cmp(&b.raw_index))
             });
         }
         Ok((out, track.media_duration, track.media_timescale))
@@ -1252,15 +1272,29 @@ fn parse_mdia(
     butce: &Arc<Butce>,
 ) -> Result<()> {
     let mut offset = 0usize;
+    let mut seen_mdhd = false;
+    let mut seen_hdlr = false;
+    let mut seen_minf = false;
     while let Some(child) = read_box_header(payload, offset)? {
         offset = child.next_offset;
         match &child.box_type {
             b"mdhd" => {
+                if seen_mdhd {
+                    return Err(Error::InvalidData("mdia içinde birden fazla mdhd kutusu"));
+                }
+                seen_mdhd = true;
                 let (ts, dur) = parse_mdhd(child.payload)?;
+                if ts == 0 {
+                    return Err(Error::InvalidData("mdhd timescale sıfır olamaz"));
+                }
                 *media_timescale = ts;
                 *media_duration = dur;
             }
             b"hdlr" => {
+                if seen_hdlr {
+                    return Err(Error::InvalidData("mdia içinde birden fazla hdlr kutusu"));
+                }
+                seen_hdlr = true;
                 let (ver, _flags, body) = read_full_box(child.payload)?;
                 if ver != 0 || body.len() < 8 {
                     return Err(Error::InvalidData("geçersiz mdia hdlr kutusu"));
@@ -1268,10 +1302,19 @@ fn parse_mdia(
                 *handler_type = [body[4], body[5], body[6], body[7]];
             }
             b"minf" => {
+                if seen_minf {
+                    return Err(Error::InvalidData("mdia içinde birden fazla minf kutusu"));
+                }
+                seen_minf = true;
                 parse_minf(child.payload, raw_stbl, butce)?;
             }
             _ => {}
         }
+    }
+    if !seen_mdhd || !seen_hdlr {
+        return Err(Error::InvalidData(
+            "mdia kutusunda zorunlu mdhd veya hdlr eksik",
+        ));
     }
     Ok(())
 }
@@ -1329,18 +1372,77 @@ fn parse_stbl(
     let mut stbl = RawSampleTable::default();
     let mut prop_guard = ButceTutucu::bos(butce);
     let mut table_guard = ButceTutucu::bos(butce);
+    let mut seen_stsd = false;
+    let mut seen_chunks = false;
+    let mut seen_stsc = false;
+    let mut seen_stsz = false;
+    let mut seen_stts = false;
+    let mut seen_ctts = false;
+    let mut seen_stss = false;
     let mut offset = 0usize;
     while let Some(child) = read_box_header(payload, offset)? {
         offset = child.next_offset;
         match &child.box_type {
-            b"stsd" => parse_stsd(child.payload, &mut stbl, &mut prop_guard)?,
-            b"stco" => parse_chunk_offsets(child.payload, false, &mut stbl, &mut table_guard)?,
-            b"co64" => parse_chunk_offsets(child.payload, true, &mut stbl, &mut table_guard)?,
-            b"stsc" => parse_stsc(child.payload, &mut stbl, &mut table_guard)?,
-            b"stsz" => parse_stsz(child.payload, &mut stbl, &mut table_guard)?,
-            b"stts" => parse_stts(child.payload, &mut stbl, &mut table_guard)?,
-            b"ctts" => parse_ctts(child.payload, &mut stbl, &mut table_guard)?,
-            b"stss" => parse_stss(child.payload, &mut stbl, &mut table_guard)?,
+            b"stsd" => {
+                if seen_stsd {
+                    return Err(Error::InvalidData("stbl içinde birden fazla stsd kutusu"));
+                }
+                seen_stsd = true;
+                parse_stsd(child.payload, &mut stbl, &mut prop_guard)?;
+            }
+            b"stco" => {
+                if seen_chunks {
+                    return Err(Error::InvalidData(
+                        "stbl içinde birden fazla stco/co64 kutusu",
+                    ));
+                }
+                seen_chunks = true;
+                parse_chunk_offsets(child.payload, false, &mut stbl, &mut table_guard)?;
+            }
+            b"co64" => {
+                if seen_chunks {
+                    return Err(Error::InvalidData(
+                        "stbl içinde birden fazla stco/co64 kutusu",
+                    ));
+                }
+                seen_chunks = true;
+                parse_chunk_offsets(child.payload, true, &mut stbl, &mut table_guard)?;
+            }
+            b"stsc" => {
+                if seen_stsc {
+                    return Err(Error::InvalidData("stbl içinde birden fazla stsc kutusu"));
+                }
+                seen_stsc = true;
+                parse_stsc(child.payload, &mut stbl, &mut table_guard)?;
+            }
+            b"stsz" => {
+                if seen_stsz {
+                    return Err(Error::InvalidData("stbl içinde birden fazla stsz kutusu"));
+                }
+                seen_stsz = true;
+                parse_stsz(child.payload, &mut stbl, &mut table_guard)?;
+            }
+            b"stts" => {
+                if seen_stts {
+                    return Err(Error::InvalidData("stbl içinde birden fazla stts kutusu"));
+                }
+                seen_stts = true;
+                parse_stts(child.payload, &mut stbl, &mut table_guard)?;
+            }
+            b"ctts" => {
+                if seen_ctts {
+                    return Err(Error::InvalidData("stbl içinde birden fazla ctts kutusu"));
+                }
+                seen_ctts = true;
+                parse_ctts(child.payload, &mut stbl, &mut table_guard)?;
+            }
+            b"stss" => {
+                if seen_stss {
+                    return Err(Error::InvalidData("stbl içinde birden fazla stss kutusu"));
+                }
+                seen_stss = true;
+                parse_stss(child.payload, &mut stbl, &mut table_guard)?;
+            }
             _ => {}
         }
     }

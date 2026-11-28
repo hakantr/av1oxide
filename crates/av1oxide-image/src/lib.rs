@@ -214,11 +214,17 @@ impl<R: Read> ImageDecoder for AvifDecoder<R> {
         let has_alpha = self.prepared.info().has_alpha;
         let raw_cap = self.prepared.raw_capacity();
         let mut cfg = self.config;
-        if let Some(max_w) = self.limits.max_image_width
-            && let Some(max_h) = self.limits.max_image_height
-        {
-            let pixel_limit = u64::from(max_w).saturating_mul(u64::from(max_h));
-            cfg.max_pixels = cfg.max_pixels.min(pixel_limit);
+        let max_w = self.limits.max_image_width;
+        let max_h = self.limits.max_image_height;
+        if max_w.is_some() || max_h.is_some() {
+            let w_bound = u64::from(max_w.unwrap_or(65_536));
+            let h_bound = u64::from(max_h.unwrap_or(65_536));
+            let pixel_limit = w_bound.saturating_mul(h_bound);
+            cfg.max_pixels = if cfg.max_pixels == 0 {
+                pixel_limit
+            } else {
+                cfg.max_pixels.min(pixel_limit)
+            };
         }
 
         // `raw_bytes` tamponunun gerçek kapasitesini toplam bütçeden düşerek tek ayrıştırmalı
@@ -238,22 +244,65 @@ impl<R: Read> ImageDecoder for AvifDecoder<R> {
             .prepared
             .decode_with(&cfg)
             .map_err(map_av1oxide_error)?;
+        let premul = img.premultiplied_alpha();
 
         match (bit_depth, has_alpha) {
             (BitDepth::Eight, false) => img.write_rgb8_into(buf).map_err(map_av1oxide_error)?,
-            (BitDepth::Eight, true) => img.write_rgba8_into(buf).map_err(map_av1oxide_error)?,
+            (BitDepth::Eight, true) => {
+                img.write_rgba8_into(buf).map_err(map_av1oxide_error)?;
+                if premul {
+                    unpremultiply_rgba8(buf);
+                }
+            }
             (BitDepth::Ten | BitDepth::Twelve, false) => img
                 .write_rgb16_scaled_ne_into(buf)
                 .map_err(map_av1oxide_error)?,
-            (BitDepth::Ten | BitDepth::Twelve, true) => img
-                .write_rgba16_scaled_ne_into(buf)
-                .map_err(map_av1oxide_error)?,
+            (BitDepth::Ten | BitDepth::Twelve, true) => {
+                img.write_rgba16_scaled_ne_into(buf)
+                    .map_err(map_av1oxide_error)?;
+                if premul {
+                    unpremultiply_rgba16_ne(buf);
+                }
+            }
         }
         Ok(())
     }
 
     fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
         (*self).read_image(buf)
+    }
+}
+
+fn unpremultiply_rgba8(buf: &mut [u8]) {
+    for px in buf.as_chunks_mut::<4>().0 {
+        let a = u32::from(px[3]);
+        if a == 0 {
+            px[0] = 0;
+            px[1] = 0;
+            px[2] = 0;
+        } else if a < 255 {
+            px[0] = ((u32::from(px[0]) * 255 + (a / 2)) / a).min(255) as u8;
+            px[1] = ((u32::from(px[1]) * 255 + (a / 2)) / a).min(255) as u8;
+            px[2] = ((u32::from(px[2]) * 255 + (a / 2)) / a).min(255) as u8;
+        }
+    }
+}
+
+fn unpremultiply_rgba16_ne(buf: &mut [u8]) {
+    for px in buf.as_chunks_mut::<8>().0 {
+        let a = u64::from(u16::from_ne_bytes([px[6], px[7]]));
+        if a == 0 {
+            px[..6].fill(0);
+        } else if a < 65_535 {
+            for c in 0..3 {
+                let off = c * 2;
+                let v = u64::from(u16::from_ne_bytes([px[off], px[off + 1]]));
+                let unp = ((v * 65_535 + (a / 2)) / a).min(65_535) as u16;
+                let bytes = unp.to_ne_bytes();
+                px[off] = bytes[0];
+                px[off + 1] = bytes[1];
+            }
+        }
     }
 }
 
@@ -393,5 +442,51 @@ mod tests {
             assert_eq!(ct, expected);
         }
         let _ = core::any::type_name::<AvifDecoder<std::io::Empty>>();
+    }
+
+    #[test]
+    fn unpremultiply_rgba8_and_rgba16_ne_restore_straight_alpha() {
+        use super::{unpremultiply_rgba8, unpremultiply_rgba16_ne};
+
+        // RGBA8: a=0 -> 0; a=128, r=64 -> 127/128; a=128, r=200 (taşma) -> 255; a=255 -> değişmez
+        let mut buf8 = [
+            99u8, 88, 77, 0, // a = 0
+            64, 128, 32, 128, // a = 128
+            200, 250, 128, 128, // a = 128, r > a
+            10, 20, 30, 255, // a = 255
+        ];
+        unpremultiply_rgba8(&mut buf8);
+        assert_eq!(&buf8[0..4], &[0, 0, 0, 0]);
+        assert_eq!(&buf8[4..8], &[128, 255, 64, 128]);
+        assert_eq!(&buf8[8..12], &[255, 255, 255, 128]);
+        assert_eq!(&buf8[12..16], &[10, 20, 30, 255]);
+
+        // RGBA16 NE: a=0 -> 0; a=32768, r=16384 -> ~32768
+        let mut buf16 = Vec::new();
+        for &(r, g, b, a) in &[
+            (1234u16, 5678, 9999, 0),
+            (16384, 32768, 40000, 32768),
+            (100, 200, 300, 65535),
+        ] {
+            for ch in [r, g, b, a] {
+                buf16.extend_from_slice(&ch.to_ne_bytes());
+            }
+        }
+        unpremultiply_rgba16_ne(&mut buf16);
+        let read_px = |s: &[u8]| -> [u16; 4] {
+            [
+                u16::from_ne_bytes([s[0], s[1]]),
+                u16::from_ne_bytes([s[2], s[3]]),
+                u16::from_ne_bytes([s[4], s[5]]),
+                u16::from_ne_bytes([s[6], s[7]]),
+            ]
+        };
+        assert_eq!(read_px(&buf16[0..8]), [0, 0, 0, 0]);
+        let p1 = read_px(&buf16[8..16]);
+        assert!((i32::from(p1[0]) - 32768).abs() <= 1);
+        assert_eq!(p1[1], 65535);
+        assert_eq!(p1[2], 65535);
+        assert_eq!(p1[3], 32768);
+        assert_eq!(read_px(&buf16[16..24]), [100, 200, 300, 65535]);
     }
 }

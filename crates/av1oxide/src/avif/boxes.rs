@@ -223,13 +223,21 @@ fn decompress_bounded<R: Read>(
                 Error::InvalidData("sıkıştırılmış HEIF verisi bozuk veya sağlama özeti hatalı")
             })?;
             if extra > 0 {
-                if budget_rem == Some(0) {
-                    guard.ekle(1)?;
+                if cap_rem == 0 {
+                    return Err(Error::BudgetExceeded {
+                        requested: hard_cap.saturating_add(1),
+                        limit: hard_cap,
+                    });
                 }
-                return Err(Error::BudgetExceeded {
-                    requested: hard_cap.saturating_add(1),
-                    limit: hard_cap,
-                });
+                guard.ekle(1)?;
+                out.try_reserve_exact(1).map_err(|_| {
+                    guard.dusur(1);
+                    Error::AllocationFailed {
+                        requested: out.len().saturating_add(1),
+                    }
+                })?;
+                out.push(probe[0]);
+                continue;
             }
             break;
         }
@@ -697,7 +705,13 @@ fn parse_meta_box_cow<'a>(
         FxIndexMap::with_hasher(rustc_hash::FxBuildHasher);
     let mut references: Vec<ItemReference> = Vec::new();
     let mut entity_groups: Vec<EntityToGroup> = Vec::new();
+    let mut seen_pitm = false;
+    let mut seen_iinf = false;
+    let mut seen_iprp = false;
+    let mut seen_iloc = false;
+    let mut seen_iref = false;
     let mut seen_grpl = false;
+    let mut seen_idat = false;
     let mut idat = IdatStorage::Empty;
     let mut idat_owned_bytes = 0usize;
     let mut container_guard = match initial_guard {
@@ -731,6 +745,9 @@ fn parse_meta_box_cow<'a>(
             m_off = child.next_offset;
             match &child.box_type {
                 b"hdlr" => {
+                    if has_hdlr {
+                        return Err(Error::InvalidData("meta içinde birden fazla hdlr kutusu"));
+                    }
                     let (ver, _flags, body) = read_full_box(child.payload)?;
                     if ver != 0 || body.len() < 8 {
                         return Err(Error::InvalidData("geçersiz hdlr kutusu"));
@@ -742,6 +759,10 @@ fn parse_meta_box_cow<'a>(
                     has_hdlr = true;
                 }
                 b"pitm" => {
+                    if seen_pitm {
+                        return Err(Error::InvalidData("meta içinde birden fazla pitm kutusu"));
+                    }
+                    seen_pitm = true;
                     let (ver, _flags, body) = read_full_box(child.payload)?;
                     let id = match ver {
                         0 => u32::from(
@@ -752,12 +773,23 @@ fn parse_meta_box_cow<'a>(
                             .ok_or(Error::InvalidData("kesik pitm v1 kutusu"))?,
                         _ => return Err(Error::Unsupported("desteklenmeyen pitm sürümü")),
                     };
+                    if id == 0 {
+                        return Err(Error::InvalidData("pitm item_id 0 olamaz"));
+                    }
                     primary_item_id = Some(id);
                 }
                 b"iinf" => {
+                    if seen_iinf {
+                        return Err(Error::InvalidData("meta içinde birden fazla iinf kutusu"));
+                    }
+                    seen_iinf = true;
                     parse_iinf(child.payload, &mut items, &mut container_guard)?;
                 }
                 b"iprp" => {
+                    if seen_iprp {
+                        return Err(Error::InvalidData("meta içinde birden fazla iprp kutusu"));
+                    }
+                    seen_iprp = true;
                     parse_iprp(
                         child.payload,
                         &mut properties,
@@ -766,9 +798,17 @@ fn parse_meta_box_cow<'a>(
                     )?;
                 }
                 b"iloc" => {
+                    if seen_iloc {
+                        return Err(Error::InvalidData("meta içinde birden fazla iloc kutusu"));
+                    }
+                    seen_iloc = true;
                     parse_iloc(child.payload, &mut locations, &mut container_guard)?;
                 }
                 b"iref" => {
+                    if seen_iref {
+                        return Err(Error::InvalidData("meta içinde birden fazla iref kutusu"));
+                    }
+                    seen_iref = true;
                     parse_iref(child.payload, &mut references, &mut container_guard)?;
                 }
                 b"grpl" => {
@@ -779,6 +819,10 @@ fn parse_meta_box_cow<'a>(
                     parse_grpl(child.payload, &mut entity_groups, &mut container_guard)?;
                 }
                 b"idat" => {
+                    if seen_idat {
+                        return Err(Error::InvalidData("meta içinde birden fazla idat kutusu"));
+                    }
+                    seen_idat = true;
                     if idat_owned_bytes > 0 {
                         container_guard.dusur(idat_owned_bytes);
                         idat_owned_bytes = 0;
@@ -906,24 +950,48 @@ fn indexmap_table_bytes<K, V>(cap: usize) -> usize {
 
 fn reserve_indexmap_exact<K, V>(
     map: &mut FxIndexMap<K, V>,
-    count: usize,
+    additional: usize,
     guard: &mut ButceTutucu,
 ) -> Result<()> {
-    let needed = count.saturating_sub(map.len());
-    if map.capacity() - map.len() < needed {
-        let old_bytes = indexmap_table_bytes::<K, V>(map.capacity());
-        let new_cap = map.len().saturating_add(needed);
+    if additional == 0 {
+        return Ok(());
+    }
+    if map.capacity() - map.len() < additional {
+        let old_bytes = indexmap_table_bytes::<K, V>(map.len());
+        let new_cap = map.len().saturating_add(additional);
         let new_bytes = indexmap_table_bytes::<K, V>(new_cap);
-        guard.ekle(new_bytes)?;
-        map.try_reserve_exact(needed).map_err(|_| {
-            guard.dusur(new_bytes);
+        let delta = new_bytes.saturating_sub(old_bytes);
+        guard.ekle(delta)?;
+        map.try_reserve_exact(additional).map_err(|_| {
+            guard.dusur(delta);
             Error::AllocationFailed {
                 requested: new_bytes,
             }
         })?;
-        if old_bytes > 0 {
-            guard.dusur(old_bytes);
-        }
+    }
+    Ok(())
+}
+
+pub(crate) fn reserve_indexset_exact<T>(
+    set: &mut FxIndexSet<T>,
+    additional: usize,
+    guard: &mut ButceTutucu,
+) -> Result<()> {
+    if additional == 0 {
+        return Ok(());
+    }
+    if set.capacity() - set.len() < additional {
+        let old_bytes = indexmap_table_bytes::<T, ()>(set.len());
+        let new_cap = set.len().saturating_add(additional);
+        let new_bytes = indexmap_table_bytes::<T, ()>(new_cap);
+        let delta = new_bytes.saturating_sub(old_bytes);
+        guard.ekle(delta)?;
+        set.try_reserve_exact(additional).map_err(|_| {
+            guard.dusur(delta);
+            Error::AllocationFailed {
+                requested: new_bytes,
+            }
+        })?;
     }
     Ok(())
 }
@@ -961,14 +1029,10 @@ fn parse_iinf(
         offset = child.next_offset;
         if &child.box_type == b"infe" {
             let entry = parse_infe(child.payload, guard)?;
-            if let Some(prev) = items.insert(entry.item_id, entry) {
-                let prev_bytes = prev
-                    .item_name
-                    .len()
-                    .saturating_add(prev.content_type.len())
-                    .saturating_add(prev.content_encoding.len());
-                guard.dusur(prev_bytes);
+            if items.contains_key(&entry.item_id) {
+                return Err(Error::InvalidData("iinf içinde yinelenen item_id"));
             }
+            items.insert(entry.item_id, entry);
             parsed += 1;
         }
     }
@@ -997,6 +1061,9 @@ fn parse_infe(payload: &[u8], guard: &mut ButceTutucu) -> Result<ItemInfoEntry> 
             4usize,
         )
     };
+    if item_id == 0 {
+        return Err(Error::InvalidData("infe item_id 0 olamaz"));
+    }
     // item_protection_index (u16) + item_type ([u8; 4])
     if body.len().saturating_sub(pos) < 6 {
         return Err(Error::InvalidData("kesik infe başlığı"));
@@ -1401,6 +1468,9 @@ fn parse_ipma(
             pos += 4;
             id
         };
+        if item_id == 0 {
+            return Err(Error::InvalidData("ipma item_id 0 olamaz"));
+        }
         let assoc_count = *body
             .get(pos)
             .ok_or(Error::InvalidData("kesik ipma association_count"))?
@@ -1535,6 +1605,12 @@ fn parse_iloc(
             pos += 4;
             id
         };
+        if item_id == 0 {
+            return Err(Error::InvalidData("iloc item_id 0 olamaz"));
+        }
+        if locations.contains_key(&item_id) {
+            return Err(Error::InvalidData("iloc içinde yinelenen item_id"));
+        }
 
         let construction_method = if ver == 1 || ver == 2 {
             let tmp = read_u16_be(body, pos)
@@ -1596,7 +1672,7 @@ fn parse_iloc(
             });
         }
 
-        if let Some(prev) = locations.insert(
+        locations.insert(
             item_id,
             IlocItem {
                 item_id,
@@ -1605,13 +1681,7 @@ fn parse_iloc(
                 base_offset,
                 extents,
             },
-        ) {
-            let prev_bytes = prev
-                .extents
-                .len()
-                .saturating_mul(core::mem::size_of::<IlocExtent>());
-            guard.dusur(prev_bytes);
-        }
+        );
     }
     Ok(())
 }
@@ -1659,6 +1729,9 @@ fn parse_iref(
             pos += 4;
             id
         };
+        if from_item_id == 0 {
+            return Err(Error::InvalidData("iref from_item_id 0 olamaz"));
+        }
         let ref_count = read_u16_be(rbody, pos)
             .ok_or(Error::InvalidData("kesik iref reference_count"))?
             as usize;
@@ -1672,23 +1745,41 @@ fn parse_iref(
         }
 
         let is_dimg = &ref_box.box_type == b"dimg";
+        let prev_dimg_count: usize = if is_dimg {
+            references
+                .iter()
+                .filter(|r| r.ref_type == *b"dimg" && r.from_item_id == from_item_id)
+                .map(|r| r.to_item_ids.len())
+                .sum()
+        } else {
+            0
+        };
+        let total_dimg_count = prev_dimg_count.saturating_add(ref_count);
         let to_bytes = ref_count.saturating_mul(core::mem::size_of::<u32>());
-        let seen_bytes = if is_dimg && ref_count > 64 {
-            indexmap_table_bytes::<u32, ()>(ref_count)
+        let seen_bytes = if is_dimg && total_dimg_count > 64 {
+            indexmap_table_bytes::<u32, ()>(total_dimg_count)
         } else {
             0
         };
         let step_bytes = to_bytes.saturating_add(seen_bytes);
         guard.ekle(step_bytes)?;
 
-        let mut seen_dimg = if is_dimg && ref_count > 64 {
+        let mut seen_dimg = if is_dimg && total_dimg_count > 64 {
             let mut set = FxIndexSet::with_hasher(rustc_hash::FxBuildHasher);
-            set.try_reserve_exact(ref_count).map_err(|_| {
+            set.try_reserve_exact(total_dimg_count).map_err(|_| {
                 guard.dusur(step_bytes);
                 Error::AllocationFailed {
                     requested: seen_bytes,
                 }
             })?;
+            for r in references
+                .iter()
+                .filter(|r| r.ref_type == *b"dimg" && r.from_item_id == from_item_id)
+            {
+                for &prev_id in &r.to_item_ids {
+                    set.insert(prev_id);
+                }
+            }
             Some(set)
         } else {
             None
@@ -1712,11 +1803,21 @@ fn parse_iref(
                 pos += 4;
                 id
             };
+            if to_id == 0 {
+                guard.dusur(seen_bytes);
+                return Err(Error::InvalidData("iref to_item_id 0 olamaz"));
+            }
             if is_dimg {
                 let is_dup = if let Some(ref mut set) = seen_dimg {
                     !set.insert(to_id)
                 } else {
                     to_item_ids.contains(&to_id)
+                        || (prev_dimg_count > 0
+                            && references.iter().any(|r| {
+                                r.ref_type == *b"dimg"
+                                    && r.from_item_id == from_item_id
+                                    && r.to_item_ids.contains(&to_id)
+                            }))
                 };
                 if is_dup {
                     guard.dusur(seen_bytes);
@@ -2028,7 +2129,8 @@ impl<'a> AvifContainer<'a> {
         item_id: u32,
         butce: &Arc<Butce>,
     ) -> Result<(Cow<'b, [u8]>, ButceTutucu)> {
-        self.resolve_item_data_inner(item_id, butce, 0)
+        let mut visited = [0u32; 5];
+        self.resolve_item_data_inner(item_id, butce, 0, &mut visited)
     }
 
     fn resolve_item_data_inner<'b>(
@@ -2036,12 +2138,19 @@ impl<'a> AvifContainer<'a> {
         item_id: u32,
         butce: &Arc<Butce>,
         depth: usize,
+        visited: &mut [u32; 5],
     ) -> Result<(Cow<'b, [u8]>, ButceTutucu)> {
         if depth > 4 {
             return Err(Error::InvalidData(
                 "iloc item_offset zinciri derinlik sınırını aştı",
             ));
         }
+        if visited[..depth].contains(&item_id) {
+            return Err(Error::InvalidData(
+                "iloc item_offset zincirinde döngü tespit edildi",
+            ));
+        }
+        visited[depth] = item_id;
         let loc = self
             .locations
             .get(&item_id)
@@ -2082,12 +2191,32 @@ impl<'a> AvifContainer<'a> {
                 } else {
                     let mut total_len = 0usize;
                     for ext in &loc.extents {
+                        let start64 = loc
+                            .base_offset
+                            .checked_add(ext.extent_offset)
+                            .ok_or(Error::InvalidData("iloc ofset taşması"))?;
+                        let start = usize::try_from(start64)
+                            .map_err(|_| Error::InvalidData("iloc ofset usize sınırını aşıyor"))?;
                         let len = usize::try_from(ext.extent_length).map_err(|_| {
                             Error::InvalidData("iloc extent uzunluğu usize sınırını aşıyor")
                         })?;
+                        let end = start
+                            .checked_add(len)
+                            .ok_or(Error::InvalidData("iloc bitiş ofseti taşması"))?;
+                        if end > source.len() {
+                            return Err(Error::InvalidData(
+                                "iloc extent dosya/idat sınırları dışında",
+                            ));
+                        }
                         total_len = total_len
                             .checked_add(len)
                             .ok_or(Error::InvalidData("iloc toplam extent uzunluğu taşması"))?;
+                    }
+                    let max_source_bound = source.len();
+                    if total_len > max_source_bound {
+                        return Err(Error::InvalidData(
+                            "iloc toplam extent boyutu kaynak (dosya/idat) boyutunu aşıyor",
+                        ));
                     }
                     let g = Butce::tut(butce, total_len)?;
                     let mut buf = Vec::new();
@@ -2096,22 +2225,9 @@ impl<'a> AvifContainer<'a> {
                             requested: total_len,
                         })?;
                     for ext in &loc.extents {
-                        let start64 = loc
-                            .base_offset
-                            .checked_add(ext.extent_offset)
-                            .ok_or(Error::InvalidData("iloc ofset taşması"))?;
-                        let start = usize::try_from(start64)
-                            .map_err(|_| Error::InvalidData("iloc ofset usize sınırını aşıyor"))?;
-                        let len = usize::try_from(ext.extent_length).map_err(|_| {
-                            Error::InvalidData("iloc uzunluk usize sınırını aşıyor")
-                        })?;
-                        let end = start
-                            .checked_add(len)
-                            .ok_or(Error::InvalidData("iloc bitiş ofseti taşması"))?;
-                        let slice = source.get(start..end).ok_or(Error::InvalidData(
-                            "iloc extent dosya/idat sınırları dışında",
-                        ))?;
-                        buf.extend_from_slice(slice);
+                        let start = (loc.base_offset + ext.extent_offset) as usize;
+                        let len = ext.extent_length as usize;
+                        buf.extend_from_slice(&source[start..start + len]);
                     }
                     (Cow::Owned(buf), g)
                 }
@@ -2127,12 +2243,24 @@ impl<'a> AvifContainer<'a> {
                         .checked_add(len)
                         .ok_or(Error::InvalidData("iloc toplam extent uzunluğu taşması"))?;
                 }
+                let max_method2_bound = self
+                    .file_data
+                    .len()
+                    .saturating_add(self.owned_bytes)
+                    .max(64 * 1024 * 1024);
+                if total_len > max_method2_bound {
+                    return Err(Error::BudgetExceeded {
+                        requested: total_len,
+                        limit: max_method2_bound,
+                    });
+                }
                 let g = Butce::tut(butce, total_len)?;
                 let mut buf = Vec::new();
                 buf.try_reserve_exact(total_len)
                     .map_err(|_| Error::AllocationFailed {
                         requested: total_len,
                     })?;
+                let mut resolved_cache: Vec<(u32, Cow<'b, [u8]>, ButceTutucu)> = Vec::new();
                 for ext in &loc.extents {
                     let idx = if ext.extent_index > 0 {
                         usize::try_from(ext.extent_index - 1)
@@ -2143,8 +2271,18 @@ impl<'a> AvifContainer<'a> {
                     let target_id = dimg_targets.clone().nth(idx).ok_or(Error::InvalidData(
                         "iloc construction_method=2 hedef öğesi yok",
                     ))?;
-                    let (target_data, _target_guard) =
-                        self.resolve_item_data_inner(target_id, butce, depth + 1)?;
+                    let cache_pos = if let Some(pos) = resolved_cache
+                        .iter()
+                        .position(|(id, _, _)| *id == target_id)
+                    {
+                        pos
+                    } else {
+                        let (td, tg) =
+                            self.resolve_item_data_inner(target_id, butce, depth + 1, visited)?;
+                        resolved_cache.push((target_id, td, tg));
+                        resolved_cache.len() - 1
+                    };
+                    let target_data = &resolved_cache[cache_pos].1;
                     let start64 = loc
                         .base_offset
                         .checked_add(ext.extent_offset)
@@ -2161,6 +2299,7 @@ impl<'a> AvifContainer<'a> {
                     ))?;
                     buf.extend_from_slice(slice);
                 }
+                drop(resolved_cache);
                 (Cow::Owned(buf), g)
             }
             _ => {
@@ -2181,10 +2320,30 @@ impl<'a> AvifContainer<'a> {
         butce: &Arc<Butce>,
     ) -> Result<(Cow<'b, [u8]>, ButceTutucu)> {
         let orig_compressed_len = data.len();
-        if let Some(info) = self.items.get(&item_id)
-            && !info.content_encoding.is_empty()
-            && info.content_encoding != "identity"
-        {
+        let has_content_encoding = self.items.get(&item_id).is_some_and(|info| {
+            !info.content_encoding.is_empty() && info.content_encoding != "identity"
+        });
+        let mut cmpc_type: Option<&[u8; 4]> = None;
+        let mut cmpc_count = 0usize;
+        if let Some(assocs) = self.associations.get(&item_id) {
+            for assoc in assocs {
+                if assoc.property_index == 0 {
+                    continue;
+                }
+                let idx = (assoc.property_index as usize) - 1;
+                if let Some(ItemProperty::CmpC { compression_type }) = self.properties.get(idx) {
+                    cmpc_count += 1;
+                    cmpc_type = Some(compression_type);
+                }
+            }
+        }
+        if usize::from(has_content_encoding) + cmpc_count > 1 {
+            return Err(Error::InvalidData(
+                "AVIF öğesinde birden fazla sıkıştırma dönüşümü (content_encoding/cmpC)",
+            ));
+        }
+
+        if has_content_encoding && let Some(info) = self.items.get(&item_id) {
             let (decoded, new_guard) = match info.content_encoding.as_str() {
                 "deflate" | "zlib" => {
                     decompress_by_fourcc(b"zlib", &data, orig_compressed_len, butce)?
@@ -2200,20 +2359,11 @@ impl<'a> AvifContainer<'a> {
             };
             data = Cow::Owned(decoded);
             guard = new_guard;
-        }
-        if let Some(assocs) = self.associations.get(&item_id) {
-            for assoc in assocs {
-                if assoc.property_index == 0 {
-                    continue;
-                }
-                let idx = (assoc.property_index as usize) - 1;
-                if let Some(ItemProperty::CmpC { compression_type }) = self.properties.get(idx) {
-                    let (decoded, new_guard) =
-                        decompress_by_fourcc(compression_type, &data, orig_compressed_len, butce)?;
-                    data = Cow::Owned(decoded);
-                    guard = new_guard;
-                }
-            }
+        } else if let Some(compression_type) = cmpc_type {
+            let (decoded, new_guard) =
+                decompress_by_fourcc(compression_type, &data, orig_compressed_len, butce)?;
+            data = Cow::Owned(decoded);
+            guard = new_guard;
         }
         Ok((data, guard))
     }

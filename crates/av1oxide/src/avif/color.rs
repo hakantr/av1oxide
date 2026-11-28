@@ -68,6 +68,18 @@ fn validate_matrix_coefficients(matrix_coefficients: u16) -> Result<()> {
     }
 }
 
+#[inline]
+fn validate_image_matrix(img: &AvifImage) -> Result<()> {
+    let mtrx = img.color.matrix_coefficients;
+    validate_matrix_coefficients(mtrx)?;
+    if matches!(mtrx, 16 | 17) && img.bit_depth == BitDepth::Eight {
+        return Err(Error::InvalidData(
+            "YCgCo-Re/Ro (matrix_coefficients 16/17) 8-bit YUV düzlemiyle kullanılamaz",
+        ));
+    }
+    Ok(())
+}
+
 /// `matrix_coefficients` değerine karşılık gelen `(Kr, Kb)` katsayılarını döndürür (`ITU-T H.273`).
 #[inline]
 fn matrix_kr_kb(matrix_coefficients: u16, color_primaries: u16) -> (f32, f32) {
@@ -2025,25 +2037,31 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
             },
             sink,
         ),
-        16 | 17 => convert_image_strips(
-            y_plane,
-            u_plane,
-            v_plane,
-            pixels,
-            w,
-            h,
-            cw,
-            ch,
-            img.chroma_format,
-            img.effective_threads,
-            src,
-            SpecialMatrix::YCgCoR {
-                yuv_max_f,
-                rgb_max_f,
-                max_rgb: rgb_max_f as i32,
-            },
-            sink,
-        ),
+        16 | 17 => {
+            let shift = if mtrx == 16 { 2u32 } else { 1u32 };
+            let rgb_bits = img.bit_depth.bits().saturating_sub(shift).max(1);
+            let max_rgb = (1i32 << rgb_bits) - 1;
+            let _ = rgb_max_f;
+            convert_image_strips(
+                y_plane,
+                u_plane,
+                v_plane,
+                pixels,
+                w,
+                h,
+                cw,
+                ch,
+                img.chroma_format,
+                img.effective_threads,
+                src,
+                SpecialMatrix::YCgCoR {
+                    yuv_max_f,
+                    rgb_max_f: max_rgb as f32,
+                    max_rgb,
+                },
+                sink,
+            );
+        }
         _ => {
             let (kr, kb) = matrix_kr_kb(mtrx, img.color.color_primaries);
             convert_image_strips(
@@ -2130,7 +2148,7 @@ fn expected_output_len(img: &AvifImage, elem_per_pixel: usize) -> Result<usize> 
 
 /// [`AvifImage`] düzlemlerini doğrudan çağıranın sağladığı 16-bit RGB dilimine yazar (`0` çıktı tahsisi).
 pub(crate) fn write_rgb16_into(img: &AvifImage, dst: &mut [u16]) -> Result<()> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let expected = expected_output_len(img, 3)?;
     if dst.len() != expected {
         return Err(Error::InvalidArgument(
@@ -2176,7 +2194,7 @@ pub(crate) fn write_rgb16_into(img: &AvifImage, dst: &mut [u16]) -> Result<()> {
 
 /// [`AvifImage`] düzlemlerini 16-bit RGB tamponuna dönüştürür.
 pub(crate) fn image_to_rgb16(img: &AvifImage) -> Result<Rgb16Image> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let total_samples = expected_output_len(img, 3)?;
     let (mut pixels, _out_guard): (Vec<u16>, _) =
         alloc_output_vec(total_samples, img.butce.as_ref())?;
@@ -2191,7 +2209,7 @@ pub(crate) fn image_to_rgb16(img: &AvifImage) -> Result<Rgb16Image> {
 
 /// [`AvifImage`] düzlemlerini doğrudan çağıranın sağladığı 16-bit RGBA dilimine yazar (`0` çıktı tahsisi).
 pub(crate) fn write_rgba16_into(img: &AvifImage, dst: &mut [u16]) -> Result<()> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let expected = expected_output_len(img, 4)?;
     if dst.len() != expected {
         return Err(Error::InvalidArgument(
@@ -2281,7 +2299,7 @@ pub(crate) fn write_rgba16_into(img: &AvifImage, dst: &mut [u16]) -> Result<()> 
 
 /// [`AvifImage`] düzlemlerini 16-bit RGBA tamponuna dönüştürür.
 pub(crate) fn image_to_rgba16(img: &AvifImage) -> Result<Rgba16Image> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let total_samples = expected_output_len(img, 4)?;
     let (mut pixels, _out_guard): (Vec<u16>, _) =
         alloc_output_vec(total_samples, img.butce.as_ref())?;
@@ -2296,7 +2314,7 @@ pub(crate) fn image_to_rgba16(img: &AvifImage) -> Result<Rgba16Image> {
 
 /// [`AvifImage`] düzlemlerini doğrudan çağıranın sağladığı 8-bit RGB dilimine yazar (`0` çıktı tahsisi).
 pub(crate) fn write_rgb8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let expected = expected_output_len(img, 3)?;
     if dst.len() != expected {
         return Err(Error::InvalidArgument(
@@ -2341,7 +2359,7 @@ pub(crate) fn write_rgb8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
 
 /// [`AvifImage`] düzlemlerini 8-bit RGB tamponuna dönüştürür.
 pub(crate) fn image_to_rgb8(img: &AvifImage) -> Result<RgbImage> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let total_bytes = expected_output_len(img, 3)?;
     let (mut pixels, _out_guard): (Vec<u8>, _) = alloc_output_vec(total_bytes, img.butce.as_ref())?;
     write_rgb8_into(img, &mut pixels)?;
@@ -2354,7 +2372,7 @@ pub(crate) fn image_to_rgb8(img: &AvifImage) -> Result<RgbImage> {
 
 /// [`AvifImage`] düzlemlerini doğrudan çağıranın sağladığı 8-bit RGBA dilimine yazar (`0` çıktı tahsisi).
 pub(crate) fn write_rgba8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let expected = expected_output_len(img, 4)?;
     if dst.len() != expected {
         return Err(Error::InvalidArgument(
@@ -2436,7 +2454,7 @@ pub(crate) fn write_rgba8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
 
 /// [`AvifImage`] düzlemlerini 8-bit RGBA tamponuna dönüştürür.
 pub(crate) fn image_to_rgba8(img: &AvifImage) -> Result<RgbaImage> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let total_bytes = expected_output_len(img, 4)?;
     let (mut pixels, _out_guard): (Vec<u8>, _) = alloc_output_vec(total_bytes, img.butce.as_ref())?;
     write_rgba8_into(img, &mut pixels)?;
@@ -2450,7 +2468,7 @@ pub(crate) fn image_to_rgba8(img: &AvifImage) -> Result<RgbaImage> {
 /// [`AvifImage`] düzlemlerini `[0..=65535]` tam 16-bit aralığına ölçekleyip yerel-endian
 /// bayt çiftleri halinde doğrudan çağıranın RGB16 bayt dilimine yazar (`0` ara vektör tahsisi).
 pub(crate) fn write_rgb16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let expected = expected_output_len(img, 6)?;
     if dst.len() != expected {
         return Err(Error::InvalidArgument(
@@ -2500,7 +2518,7 @@ pub(crate) fn write_rgb16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Res
 /// [`AvifImage`] düzlemlerini `[0..=65535]` tam 16-bit aralığına ölçekleyip yerel-endian
 /// bayt çiftleri halinde doğrudan çağıranın RGBA16 bayt dilimine yazar (`0` ara vektör tahsisi).
 pub(crate) fn write_rgba16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
-    validate_matrix_coefficients(img.color.matrix_coefficients)?;
+    validate_image_matrix(img)?;
     let expected = expected_output_len(img, 8)?;
     if dst.len() != expected {
         return Err(Error::InvalidArgument(
@@ -2989,5 +3007,98 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn ycgco_re_and_ro_reject_8bit_and_scale_full_white_correctly() {
+        use crate::avif::image::{AvifImage, ColorInfo, PlaneStorage};
+        use crate::frame::{BitDepth, ChromaFormat};
+
+        let make_1x1 = |bit_depth: BitDepth, mtrx: u16, y: u16, u: u16, v: u16| AvifImage {
+            width: 1,
+            height: 1,
+            chroma_width: 1,
+            chroma_height: 1,
+            bit_depth,
+            chroma_format: ChromaFormat::C444,
+            y_plane: match bit_depth {
+                BitDepth::Eight => PlaneStorage::U8(alloc::vec![y as u8]),
+                BitDepth::Ten | BitDepth::Twelve => PlaneStorage::U16(alloc::vec![y]),
+            },
+            u_plane: match bit_depth {
+                BitDepth::Eight => PlaneStorage::U8(alloc::vec![u as u8]),
+                BitDepth::Ten | BitDepth::Twelve => PlaneStorage::U16(alloc::vec![u]),
+            },
+            v_plane: match bit_depth {
+                BitDepth::Eight => PlaneStorage::U8(alloc::vec![v as u8]),
+                BitDepth::Ten | BitDepth::Twelve => PlaneStorage::U16(alloc::vec![v]),
+            },
+            alpha_plane: None,
+            premultiplied_alpha: false,
+            color: ColorInfo {
+                color_primaries: 1,
+                transfer_characteristics: 13,
+                matrix_coefficients: mtrx,
+                full_range: true,
+            },
+            icc_profile: None,
+            exif: None,
+            xmp: None,
+            clli: None,
+            mdcv: None,
+            pasp: None,
+            gain_map_metadata: None,
+            gain_map: None,
+            effective_threads: 1,
+            butce: None,
+            _butce_tutucu: None,
+        };
+
+        // 8-bit + YCgCo-Re (16) veya YCgCo-Ro (17) reddedilmeli.
+        for mtrx in [16u16, 17u16] {
+            let img8 = make_1x1(BitDepth::Eight, mtrx, 255, 128, 128);
+            assert!(matches!(img8.to_rgb8(), Err(Error::InvalidData(_))));
+            assert!(matches!(img8.to_rgba8(), Err(Error::InvalidData(_))));
+            assert!(matches!(img8.to_rgb16(), Err(Error::InvalidData(_))));
+            assert!(matches!(img8.to_rgba16(), Err(Error::InvalidData(_))));
+        }
+
+        // 10-bit YCgCo-Re (16): rgb_bits = 8 -> Y=255, Cg=0 (U=512), Co=0 (V=512) tam beyaz üretmeli.
+        let img10_re = make_1x1(BitDepth::Ten, 16, 255, 512, 512);
+        assert_eq!(
+            img10_re.to_rgb8().unwrap().pixels,
+            alloc::vec![255, 255, 255]
+        );
+        assert_eq!(
+            img10_re.to_rgb16().unwrap().pixels,
+            alloc::vec![1023, 1023, 1023]
+        );
+        let mut scaled = [0u8; 6];
+        img10_re.write_rgb16_scaled_ne_into(&mut scaled).unwrap();
+        for chunk in scaled.as_chunks::<2>().0 {
+            assert_eq!(u16::from_ne_bytes(*chunk), 65_535);
+        }
+
+        // 10-bit YCgCo-Ro (17): rgb_bits = 9 -> Y=511, Cg=0 (U=512), Co=0 (V=512) tam beyaz üretmeli.
+        let img10_ro = make_1x1(BitDepth::Ten, 17, 511, 512, 512);
+        assert_eq!(
+            img10_ro.to_rgb8().unwrap().pixels,
+            alloc::vec![255, 255, 255]
+        );
+        assert_eq!(
+            img10_ro.to_rgb16().unwrap().pixels,
+            alloc::vec![1023, 1023, 1023]
+        );
+
+        // 12-bit YCgCo-Re (16): rgb_bits = 10 -> Y=1023, Cg=0 (U=2048), Co=0 (V=2048) tam beyaz üretmeli.
+        let img12_re = make_1x1(BitDepth::Twelve, 16, 1023, 2048, 2048);
+        assert_eq!(
+            img12_re.to_rgb8().unwrap().pixels,
+            alloc::vec![255, 255, 255]
+        );
+        assert_eq!(
+            img12_re.to_rgb16().unwrap().pixels,
+            alloc::vec![4095, 4095, 4095]
+        );
     }
 }

@@ -283,13 +283,13 @@ impl<R: std::io::Read> IvfReader<R> {
         let mut read_so_far = 0usize;
         while read_so_far < frame_size {
             if read_so_far == buf.len() {
-                // Mevcut kapasite kadar bir kerede, ötesinde okunan veriyle orantılı büyü.
+                // Okunan veriyle orantılı büyü; dışarıdan gelen aşırı büyük `buf.capacity()`
+                // değerini `hedef` hesabına katma ki `max_frame_bytes` aşılmasın.
                 let hedef = read_so_far
                     .saturating_mul(2)
                     .max(IVF_READ_CHUNK)
-                    .max(buf.capacity())
                     .min(frame_size);
-                if buf.capacity() < hedef && buf.try_reserve(hedef - buf.len()).is_err() {
+                if buf.capacity() < hedef && buf.try_reserve_exact(hedef - buf.len()).is_err() {
                     // Okuma hatası koluyla aynı: kalan yük sonraki çağrıda atlanır ki akış
                     // kare sınırında hizalı kalsın.
                     self.pending_skip = frame_size - read_so_far;
