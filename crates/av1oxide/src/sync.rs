@@ -312,3 +312,85 @@ mod imp {
 
 #[allow(unused_imports)]
 pub(crate) use imp::{Condvar, Mutex, MutexGuard, OnceLock};
+
+#[cfg(test)]
+mod tests {
+    use super::{Condvar, Mutex, OnceLock};
+    use alloc::format;
+
+    #[test]
+    fn mutex_lock_deref_drop_into_inner_ve_debug() {
+        let m: Mutex<u32> = Mutex::default();
+        assert_eq!(*m.lock(), 0);
+        {
+            let mut g = m.lock();
+            *g = 42;
+            assert_eq!(*g, 42);
+        }
+        {
+            let mut g = m.lock();
+            *g += 8;
+        }
+        let dbg = format!("{m:?}");
+        assert!(dbg.contains("Mutex"));
+        assert_eq!(m.into_inner(), 50);
+    }
+
+    #[test]
+    fn condvar_wait_ve_notify() {
+        let cv = Condvar::new();
+        let dbg = format!("{cv:?}");
+        assert!(dbg.contains("Condvar"));
+
+        #[cfg(feature = "std")]
+        {
+            use alloc::sync::Arc;
+            let pair = Arc::new((Mutex::new(false), Condvar::new()));
+            let pair_w = Arc::clone(&pair);
+            let handle = std::thread::spawn(move || {
+                let (lock, cvar) = &*pair_w;
+                let mut started = lock.lock();
+                *started = true;
+                drop(started);
+                cvar.notify_one();
+                cvar.notify_all();
+            });
+            let (lock, cvar) = &*pair;
+            let mut started = lock.lock();
+            while !*started {
+                started = cvar.wait(started);
+            }
+            assert!(*started);
+            handle.join().unwrap();
+        }
+
+        #[cfg(not(feature = "std"))]
+        {
+            let m = Mutex::new(false);
+            let mut g = m.lock();
+            *g = true;
+            let g = cv.wait(g);
+            assert!(*g);
+            drop(g);
+            cv.notify_one();
+            cv.notify_all();
+        }
+    }
+
+    #[test]
+    fn oncelock_get_or_init_tek_seferlik_kurulum() {
+        static CELL: OnceLock<u64> = OnceLock::new();
+        #[cfg(feature = "std")]
+        {
+            let panic_res = std::panic::catch_unwind(|| {
+                CELL.get_or_init(|| panic!("oncelock test panic"));
+            });
+            assert!(panic_res.is_err());
+        }
+        let v1 = CELL.get_or_init(|| 0xDEAD_BEEF);
+        let v2 = CELL.get_or_init(|| 0x1234_5678);
+        assert_eq!(*v1, 0xDEAD_BEEF);
+        assert_eq!(*v2, 0xDEAD_BEEF);
+        assert!(core::ptr::eq(v1, v2));
+    }
+}

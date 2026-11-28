@@ -1387,9 +1387,6 @@ fn gen_picture(ctx: &mut ContextInner) -> c_int {
                 data_props_unref_value(&mut fb_drop);
                 cleanup_all_unused_packet_props(ctx);
                 if output_picture_ready(ctx, false) {
-                    if ctx.cached_error == 0 {
-                        ctx.cached_error = code;
-                    }
                     break;
                 }
                 return code;

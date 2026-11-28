@@ -413,6 +413,7 @@ impl Clone for Decoder {
             outputs_pushed: self.outputs_pushed,
             allocation_peak: self.allocation_peak(),
         };
+        cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
         for entry in &self.in_flight {
             match entry {
                 InFlightEntry::ShowExisting {
@@ -432,13 +433,16 @@ impl Clone for Decoder {
                     }
                     if let Some(entry) = promise.wait(&self.cancel_flag) {
                         if *refresh_all_key {
-                            for reference in &mut cloned.pixel_refs {
-                                *reference = Some(Arc::clone(&entry));
+                            for (slot, reference) in cloned.pixel_refs.iter_mut().enumerate() {
+                                if self.slot_promises[slot].is_some() {
+                                    *reference = Some(Arc::clone(&entry));
+                                }
                             }
                         }
                         let mut meta = capi_meta.clone();
                         meta.event_flags = entry.event_flags;
                         meta.seq_hdr = entry.seq_hdr.clone();
+                        cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
                         let out_butce = Butce::alt_defter(&cloned.pipeline_butce);
                         let mut tools = ToolCounts::default();
                         let frame_res = if let Some((pre_frame, pre_tools, _)) = prebuilt_output {
@@ -475,6 +479,7 @@ impl Clone for Decoder {
                                 cloned.output_capi_meta.push_back(meta);
                             }
                         }
+                        cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
                     }
                 }
                 InFlightEntry::Decode(task) => {
@@ -498,44 +503,100 @@ impl Clone for Decoder {
                             }
                             if let Some(ref rf) = completed.ref_frame {
                                 for (slot, reference) in cloned.pixel_refs.iter_mut().enumerate() {
-                                    if task.refresh_frame_flags & (1 << slot) != 0 {
+                                    if task.refresh_frame_flags & (1 << slot) != 0
+                                        && self.slot_promises[slot].is_some()
+                                    {
                                         *reference = Some(Arc::clone(rf));
                                     }
                                 }
                             }
                             if let Some((frame, tools, capi_meta)) = &completed.output {
-                                cloned.outputs.push_back(OutputEntry::Frame(frame.clone()));
-                                cloned.output_errors.push_back(None);
-                                cloned.output_tools.push_back(Some(*tools));
-                                cloned.output_capi_meta.push_back(capi_meta.clone());
+                                cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
+                                let out_butce = Butce::alt_defter(&cloned.pipeline_butce);
+                                match frame.try_clone(&out_butce) {
+                                    Ok(cloned_frame) => {
+                                        cloned.outputs.push_back(OutputEntry::Frame(cloned_frame));
+                                        cloned.output_errors.push_back(None);
+                                        cloned.output_tools.push_back(Some(*tools));
+                                        cloned.output_capi_meta.push_back(capi_meta.clone());
+                                    }
+                                    Err(err) => {
+                                        let detail = format!("{err}");
+                                        cloned.last_decode_error = Some(detail.clone());
+                                        cloned.last_error_packet_tag = Some(capi_meta.packet_tag);
+                                        cloned.outputs.push_back(OutputEntry::DelayedError(err));
+                                        cloned.output_errors.push_back(Some(detail));
+                                        cloned.output_tools.push_back(None);
+                                        cloned.output_capi_meta.push_back(capi_meta.clone());
+                                    }
+                                }
                             }
+                            cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
                         }
                         Some(Err(err)) => {
-                            cloned
-                                .parse
-                                .header_state
-                                .clear_slots(task.refresh_frame_flags);
                             for (slot, reference) in cloned.pixel_refs.iter_mut().enumerate() {
                                 if task.refresh_frame_flags & (1 << slot) != 0 {
                                     *reference = None;
                                 }
                             }
+                            let detail = format!("{err}");
                             cloned.unsupported_frames += 1;
-                            cloned.last_decode_error = Some(format!("{err}"));
+                            cloned.last_decode_error = Some(detail.clone());
                             cloned.last_error_packet_tag = Some(task.packet_tag);
+                            cloned
+                                .outputs
+                                .push_back(OutputEntry::DelayedError(err.clone()));
+                            cloned.output_errors.push_back(Some(detail));
+                            cloned.output_tools.push_back(None);
+                            cloned.output_capi_meta.push_back(OutputCapiMeta {
+                                packet_tag: task.packet_tag,
+                                prealloc_id: task.prealloc_id,
+                                ..OutputCapiMeta::default()
+                            });
+                            cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
                         }
                         None => {}
                     }
                 }
             }
         }
-        for (i, r) in cloned.pixel_refs.iter().enumerate() {
-            if let Some(rf) = r {
-                cloned.slot_promises[i] = Some(FrameSlot::ready(Arc::clone(rf)));
+        if self.config.effective_frame_delay() > 1 {
+            for (i, slot_p) in self.slot_promises.iter().enumerate() {
+                match slot_p {
+                    Some(promise) => {
+                        while !promise.is_done_nonblocking() {
+                            if let Some(work) = self.pool.try_pop_async_task() {
+                                work();
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(rf) = promise.wait(&self.cancel_flag) {
+                            cloned.pixel_refs[i] = Some(Arc::clone(&rf));
+                            cloned.slot_promises[i] = Some(FrameSlot::ready(rf));
+                        } else {
+                            cloned.pixel_refs[i] = None;
+                            cloned.slot_promises[i] = Some(Arc::clone(promise));
+                        }
+                    }
+                    None => {
+                        cloned.pixel_refs[i] = None;
+                        cloned.slot_promises[i] = None;
+                    }
+                }
+            }
+        } else {
+            for (i, r) in cloned.pixel_refs.iter().enumerate() {
+                if let Some(rf) = r {
+                    cloned.slot_promises[i] = Some(FrameSlot::ready(Arc::clone(rf)));
+                }
             }
         }
-        cloned.allocation_peak = cloned.allocation_peak.max(self.allocation_peak());
         cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
+        cloned.allocation_peak = cloned
+            .allocation_peak
+            .max(self.allocation_peak())
+            .max(cloned.pipeline_butce.tepe());
         cloned
     }
 }
@@ -721,6 +782,170 @@ impl Decoder {
     /// Defterin tepesini çözücünün tepesine katar.
     fn tepe_kat(&mut self, butce: &Butce) {
         self.allocation_peak = self.allocation_peak.max(butce.tepe());
+    }
+
+    /// Bir `VecDeque<T>` kuyruğunda 1 elemanlık kapasiteyi yanılabilir biçimde hazırlar ve
+    /// `(eski_kapasite, eklenen_bayt)` çiftini döndürür.
+    fn try_grow_deque<T>(q: &mut VecDeque<T>) -> Result<(usize, usize)> {
+        let old_cap = q.capacity();
+        if q.len() < old_cap {
+            return Ok((old_cap, 0));
+        }
+        q.try_reserve(1).map_err(|_| Error::AllocationFailed {
+            requested: old_cap
+                .saturating_add(1)
+                .saturating_mul(core::mem::size_of::<T>()),
+        })?;
+        let new_cap = q.capacity();
+        Ok((
+            old_cap,
+            new_cap
+                .saturating_sub(old_cap)
+                .saturating_mul(core::mem::size_of::<T>()),
+        ))
+    }
+
+    fn rollback_deque<T>(q: &mut VecDeque<T>, old_cap: usize) {
+        if q.capacity() > old_cap {
+            if old_cap == 0 && q.is_empty() {
+                *q = VecDeque::new();
+            } else {
+                q.shrink_to_fit();
+            }
+        }
+    }
+
+    fn try_grow_vec<T>(v: &mut Vec<T>) -> Result<(usize, usize)> {
+        let old_cap = v.capacity();
+        if v.len() < old_cap {
+            return Ok((old_cap, 0));
+        }
+        let grow = old_cap.max(4);
+        v.try_reserve_exact(grow)
+            .map_err(|_| Error::AllocationFailed {
+                requested: old_cap
+                    .saturating_add(grow)
+                    .saturating_mul(core::mem::size_of::<T>()),
+            })?;
+        let new_cap = v.capacity();
+        Ok((
+            old_cap,
+            new_cap
+                .saturating_sub(old_cap)
+                .saturating_mul(core::mem::size_of::<T>()),
+        ))
+    }
+
+    fn rollback_vec<T>(v: &mut Vec<T>, old_cap: usize) {
+        if v.capacity() > old_cap {
+            if old_cap == 0 && v.is_empty() {
+                *v = Vec::new();
+            } else {
+                v.shrink_to_fit();
+            }
+        }
+    }
+
+    /// Çıktı kuyruklarına (`outputs`, `output_errors`, `output_tools`, `output_capi_meta`)
+    /// 1 öğe eklemeden önce kapasite büyümesini ve üstbilgi/hata metni baytlarını `butce`
+    /// üzerinden doğrular; sınır aşımında tüm kapasite büyümelerini geri alır.
+    fn reserve_output_slot(
+        &mut self,
+        butce: &Butce,
+        has_frame_hdr: bool,
+        err_str_cap: usize,
+    ) -> Result<()> {
+        let (c0, b0) = Self::try_grow_deque(&mut self.outputs)?;
+        let (c1, b1) = match Self::try_grow_deque(&mut self.output_errors) {
+            Ok(v) => v,
+            Err(e) => {
+                Self::rollback_deque(&mut self.outputs, c0);
+                return Err(e);
+            }
+        };
+        let (c2, b2) = match Self::try_grow_deque(&mut self.output_tools) {
+            Ok(v) => v,
+            Err(e) => {
+                Self::rollback_deque(&mut self.output_errors, c1);
+                Self::rollback_deque(&mut self.outputs, c0);
+                return Err(e);
+            }
+        };
+        let (c3, b3) = match Self::try_grow_deque(&mut self.output_capi_meta) {
+            Ok(v) => v,
+            Err(e) => {
+                Self::rollback_deque(&mut self.output_tools, c2);
+                Self::rollback_deque(&mut self.output_errors, c1);
+                Self::rollback_deque(&mut self.outputs, c0);
+                return Err(e);
+            }
+        };
+        let hdr_bytes = if has_frame_hdr {
+            core::mem::size_of::<FrameHeader>()
+        } else {
+            0
+        };
+        let total = b0
+            .saturating_add(b1)
+            .saturating_add(b2)
+            .saturating_add(b3)
+            .saturating_add(hdr_bytes)
+            .saturating_add(err_str_cap);
+        if let Err(e) = butce.ayir(total) {
+            Self::rollback_deque(&mut self.output_capi_meta, c3);
+            Self::rollback_deque(&mut self.output_tools, c2);
+            Self::rollback_deque(&mut self.output_errors, c1);
+            Self::rollback_deque(&mut self.outputs, c0);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// `in_flight` kuyruğuna 1 öğe eklemeden önce kapasite büyümesini ve `extra_bytes`
+    /// (`InFlightDecodeTask` veya `FrameHeader`) maliyetini `butce` üzerinden doğrular.
+    fn reserve_in_flight_slot(&mut self, butce: &Butce, extra_bytes: usize) -> Result<()> {
+        let (old_cap, grow_bytes) = Self::try_grow_deque(&mut self.in_flight)?;
+        if let Err(e) = butce.ayir(grow_bytes.saturating_add(extra_bytes)) {
+            Self::rollback_deque(&mut self.in_flight, old_cap);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// `collect_diagnostics == true` iken `frame_outputs` ve `frame_output_flags`
+    /// vektörlerinin kapasite büyümesini `butce` üzerinden doğrular.
+    fn reserve_diagnostics_frame_output(&mut self, butce: &Butce) -> Result<()> {
+        if !self.collect_diagnostics {
+            return Ok(());
+        }
+        let (c0, b0) = Self::try_grow_vec(&mut self.frame_outputs)?;
+        let (c1, b1) = match Self::try_grow_vec(&mut self.frame_output_flags) {
+            Ok(v) => v,
+            Err(e) => {
+                Self::rollback_vec(&mut self.frame_outputs, c0);
+                return Err(e);
+            }
+        };
+        if let Err(e) = butce.ayir(b0.saturating_add(b1)) {
+            Self::rollback_vec(&mut self.frame_output_flags, c1);
+            Self::rollback_vec(&mut self.frame_outputs, c0);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// `collect_diagnostics == true` iken `decoded_tools` vektörünün kapasite
+    /// büyümesini `butce` üzerinden doğrular.
+    fn reserve_diagnostics_decoded_tools(&mut self, butce: &Butce) -> Result<()> {
+        if !self.collect_diagnostics {
+            return Ok(());
+        }
+        let (old_cap, grow_bytes) = Self::try_grow_vec(&mut self.decoded_tools)?;
+        if let Err(e) = butce.ayir(grow_bytes) {
+            Self::rollback_vec(&mut self.decoded_tools, old_cap);
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// Şimdiye kadar bütçe denetiminden geçen en büyük **sayılan canlı bayt**
@@ -1218,30 +1443,36 @@ impl Decoder {
         if !skip_frame {
             // P38: tile verisinin kopyası bütçe defterinden (düşebilir); aşımda
             // grup eklenmez, bekleyen kare tamamlanmaz.
-            let butce = self.butce_defteri(0);
+            let old_cap = self.parse.pending_groups.capacity();
+            let grow_entries = if self.parse.pending_groups.len() == old_cap {
+                old_cap.max(4)
+            } else {
+                0
+            };
             let elem_bytes = core::mem::size_of::<TileGroupRaw>();
             let vec_grow_bytes =
-                if self.parse.pending_groups.len() == self.parse.pending_groups.capacity() {
-                    elem_bytes
-                } else {
-                    0
-                };
+                grow_entries
+                    .checked_mul(elem_bytes)
+                    .ok_or(Error::SizeOverflow {
+                        stage: crate::error::SizeStage::TotalAllocation,
+                        lhs: grow_entries,
+                        rhs: elem_bytes,
+                    })?;
+            let butce = self.butce_defteri(0);
             let res = butce
                 .ayir(vec_grow_bytes)
                 .and_then(|()| butce.kopya(&payload[data_offset..]));
             self.tepe_kat(&butce);
             let data = res?;
-            if self.parse.pending_groups.len() == self.parse.pending_groups.capacity()
-                && self.parse.pending_groups.try_reserve(1).is_err()
-            {
-                return Err(Error::AllocationFailed {
-                    requested: self
-                        .parse
-                        .pending_groups
-                        .capacity()
-                        .saturating_add(1)
-                        .saturating_mul(elem_bytes),
-                });
+            if self.parse.pending_groups.len() == old_cap {
+                self.parse
+                    .pending_groups
+                    .try_reserve_exact(grow_entries)
+                    .map_err(|_| Error::AllocationFailed {
+                        requested: old_cap
+                            .saturating_add(grow_entries)
+                            .saturating_mul(elem_bytes),
+                    })?;
             }
             self.parse
                 .pending_groups
@@ -1281,6 +1512,10 @@ impl Decoder {
             return Ok(());
         }
         if self.collect_diagnostics {
+            let butce = self.butce_defteri(0);
+            let res = self.reserve_diagnostics_frame_output(&butce);
+            self.tepe_kat(&butce);
+            res?;
             self.frame_outputs.push(header.clone());
             self.frame_output_flags.push(header.show_frame);
         }
@@ -1318,6 +1553,11 @@ impl Decoder {
             while !self.in_flight.is_empty() {
                 let _ = self.retire_front_in_flight(true);
             }
+            let err_msg = String::from("yalnız ayrıştırma kipi");
+            let butce = self.butce_defteri(tile_groups_bytes(&groups));
+            let res = self.reserve_output_slot(&butce, false, err_msg.capacity());
+            self.tepe_kat(&butce);
+            res?;
             self.unsupported_frames += 1;
             for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
                 if header.refresh_frame_flags & (1 << slot) != 0 {
@@ -1332,8 +1572,7 @@ impl Decoder {
             self.outputs
                 .push_back(OutputEntry::Unsupported("yalnız ayrıştırma"));
             self.outputs_pushed += 1;
-            self.output_errors
-                .push_back(Some("yalnız ayrıştırma kipi".into()));
+            self.output_errors.push_back(Some(err_msg));
             self.output_tools.push_back(None);
             self.output_capi_meta.push_back(OutputCapiMeta::default());
             return Ok(());
@@ -1414,7 +1653,7 @@ impl Decoder {
         }
         // P38: kare içi ayırmalar bütçe defterinden; taban, kare dışındaki
         // sayılan ayırmalar + bu karenin tile verisi (`groups`).
-        let grup_bayti: usize = groups.iter().map(|g| g.data.len()).sum();
+        let grup_bayti = tile_groups_bytes(&groups);
         let butce = self.butce_defteri(grup_bayti);
         let inloop_filters = self.inloop_filters;
         let strict = self.config.strict_std_compliance;
@@ -1475,7 +1714,12 @@ impl Decoder {
                     self.outputs_pushed,
                     &mut tools,
                     &out_butce,
-                );
+                )
+                .and_then(|frame| {
+                    self.reserve_diagnostics_decoded_tools(&out_butce)?;
+                    self.reserve_output_slot(&out_butce, true, 0)?;
+                    Ok(frame)
+                });
                 self.tepe_kat(&out_butce);
                 match frame_res {
                     Ok(frame) => Some((frame, tools)),
@@ -1487,6 +1731,18 @@ impl Decoder {
                     }
                 }
             } else {
+                if self.collect_diagnostics {
+                    let diag_butce = self.butce_defteri(grup_bayti);
+                    let res = self.reserve_diagnostics_decoded_tools(&diag_butce);
+                    self.tepe_kat(&diag_butce);
+                    if let Err(err) = res {
+                        self.pool.buf_pool().recycle_pic(pic, has_limit);
+                        self.unsupported_frames += 1;
+                        self.last_decode_error = Some(format!("{err}"));
+                        self.last_error_packet_tag = Some(self.parse.current_packet_tag);
+                        return Err(err);
+                    }
+                }
                 self.pool.buf_pool().recycle_pic(pic, has_limit);
                 None
             };
@@ -1539,10 +1795,13 @@ impl Decoder {
         // ayrılır: bütçe/ayırma hatası geç hata gibi işlenir, yarım kare
         // yuvaya ya da çıktıya girmez.
         let decoded = decoded.and_then(|mut decoded| {
+            let out_butce = self.butce_defteri(grup_bayti.saturating_add(decoded.bayt()));
             if !want_output {
+                let res = self.reserve_diagnostics_decoded_tools(&out_butce);
+                self.tepe_kat(&out_butce);
+                res?;
                 return Ok((decoded, None));
             }
-            let out_butce = self.butce_defteri(grup_bayti.saturating_add(decoded.bayt()));
             let mut tools = decoded.tools;
             let frame_res = build_output_frame_from_mut_pic(
                 self.config.apply_grain,
@@ -1556,7 +1815,12 @@ impl Decoder {
                 self.outputs_pushed,
                 &mut tools,
                 &out_butce,
-            );
+            )
+            .and_then(|frame| {
+                self.reserve_diagnostics_decoded_tools(&out_butce)?;
+                self.reserve_output_slot(&out_butce, true, 0)?;
+                Ok(frame)
+            });
             self.tepe_kat(&out_butce);
             Ok((decoded, Some((frame_res?, tools))))
         });
@@ -1764,11 +2028,43 @@ impl Decoder {
         };
         self.pipeline_butce
             .taban_guncelle(self.kalici_bayt().saturating_sub(t35_bayti));
-        let grup_bayti: usize = groups
-            .iter()
-            .map(|g| g.data.len())
-            .sum::<usize>()
-            .saturating_add(t35_bayti);
+        let in_flight_butce = Butce::alt_defter(&self.pipeline_butce);
+        if let Err(err) = self
+            .reserve_diagnostics_decoded_tools(&in_flight_butce)
+            .and_then(|()| {
+                if want_output {
+                    self.reserve_output_slot(&in_flight_butce, false, 0)
+                } else {
+                    Ok(())
+                }
+            })
+            .and_then(|()| {
+                self.reserve_in_flight_slot(
+                    &in_flight_butce,
+                    core::mem::size_of::<InFlightDecodeTask>(),
+                )
+            })
+        {
+            self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
+            self.pipeline_butce.taban_guncelle(self.kalici_bayt());
+            self.clear_slots_late_error(header.refresh_frame_flags);
+            self.unsupported_frames += 1;
+            self.last_decode_error = Some(format!("{err}"));
+            self.last_error_packet_tag = Some(self.parse.current_packet_tag);
+            return Err(err);
+        }
+        drop(in_flight_butce);
+        self.pipeline_butce
+            .taban_guncelle(self.kalici_bayt().saturating_sub(t35_bayti));
+        let hdr_bayti = if want_output {
+            core::mem::size_of::<FrameHeader>()
+        } else {
+            0
+        };
+        let grup_bayti: usize = tile_groups_bytes(&groups)
+            .saturating_add(t35_bayti)
+            .saturating_add(hdr_bayti)
+            .saturating_add(core::mem::size_of::<InFlightDecodeTask>());
         let grup_tutucu = match Butce::tut(&self.pipeline_butce, grup_bayti) {
             Ok(t) => t,
             Err(err) => {
@@ -1850,6 +2146,10 @@ impl Decoder {
         });
         self.in_flight
             .push_back(InFlightEntry::Decode(Arc::clone(&task)));
+        self.pipeline_butce.taban_guncelle(
+            self.kalici_bayt()
+                .saturating_sub(core::mem::size_of::<InFlightDecodeTask>()),
+        );
 
         let task_worker = Arc::clone(&task);
         let seq_w = seq.clone();
@@ -2153,8 +2453,10 @@ impl Decoder {
                         frame.metadata_mut().timestamp = packet_timestamp;
                     }
                     if refresh_all_key {
-                        for reference in &mut self.pixel_refs {
-                            *reference = Some(Arc::clone(&entry_rf));
+                        for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
+                            if self.slot_promises[slot].is_some() {
+                                *reference = Some(Arc::clone(&entry_rf));
+                            }
                         }
                     }
                     self.outputs.push_back(OutputEntry::Frame(frame));
@@ -2180,7 +2482,11 @@ impl Decoder {
                     output_seq,
                     &mut tools,
                     &out_butce,
-                );
+                )
+                .and_then(|frame| {
+                    self.reserve_output_slot(&out_butce, false, 0)?;
+                    Ok(frame)
+                });
                 self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
                 let mut frame = match frame_res {
                     Ok(frame) => frame,
@@ -2206,8 +2512,10 @@ impl Decoder {
                 }
                 drop(out_butce);
                 if refresh_all_key {
-                    for reference in &mut self.pixel_refs {
-                        *reference = Some(Arc::clone(&entry_rf));
+                    for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
+                        if self.slot_promises[slot].is_some() {
+                            *reference = Some(Arc::clone(&entry_rf));
+                        }
                     }
                 }
                 self.outputs.push_back(OutputEntry::Frame(frame));
@@ -2383,6 +2691,13 @@ impl Decoder {
         // yapmaz (`dav1d` `src/obu.c:1551, 1604` — referans yuvasının tamponunu
         // `capi_pic_id` üzerinden paylaşır).
         let cikti = if self.parse_only {
+            let err_msg = String::from("yalnız ayrıştırma kipi");
+            let butce = self.butce_defteri(0);
+            let res = self
+                .reserve_diagnostics_frame_output(&butce)
+                .and_then(|()| self.reserve_output_slot(&butce, false, err_msg.capacity()));
+            self.tepe_kat(&butce);
+            res?;
             None
         } else {
             let Some(entry) = self.pixel_refs.get(slot).and_then(Clone::clone) else {
@@ -2398,7 +2713,12 @@ impl Decoder {
                 self.outputs_pushed,
                 &mut tools,
                 &butce,
-            );
+            )
+            .and_then(|frame| {
+                self.reserve_diagnostics_frame_output(&butce)?;
+                self.reserve_output_slot(&butce, true, 0)?;
+                Ok(frame)
+            });
             self.tepe_kat(&butce);
             Some((entry, frame?, tools))
         };
@@ -2464,6 +2784,29 @@ impl Decoder {
 
     /// `n_fc >= 2` boru hattı için `show_existing_frame` işlemi.
     fn show_existing_pipeline(&mut self, slot: usize, opts: ParseOpts) -> Result<()> {
+        let fail = |what: &'static str| -> Result<()> {
+            Err(BitstreamError::new(BitstreamErrorKind::InvalidFrameHeader(what), 0).into())
+        };
+        let Some(ref_hdr) = self.parse.header_state.reference(slot) else {
+            return fail("show_existing_frame: referans yuva boş (obu.c 1529)");
+        };
+        if self.should_skip_show_existing(ref_hdr.frame_type) {
+            self.parse.dangling_show_existing = None;
+            return Ok(());
+        }
+        if self
+            .slot_promises
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_none()
+        {
+            return fail("show_existing_frame: referans resmi yok (obu.c 1544)");
+        }
+        if opts.strict && !self.parse.header_state.showable(slot) {
+            return fail(
+                "show_existing_frame: gösterilemeyen kare (strict_std_compliance; obu.c 1545-1548)",
+            );
+        }
         let n_fc = self.config.effective_frame_delay();
         if self.capi_strict_frame_delay {
             while self.in_flight.len() >= n_fc {
@@ -2481,24 +2824,9 @@ impl Decoder {
                 self.retire_front_in_flight(true)?;
             }
         }
-        let fail = |what: &'static str| -> Result<()> {
-            Err(BitstreamError::new(BitstreamErrorKind::InvalidFrameHeader(what), 0).into())
-        };
-        let Some(ref_hdr) = self.parse.header_state.reference(slot) else {
-            return fail("show_existing_frame: referans yuva boş (obu.c 1529)");
-        };
-        if self.should_skip_show_existing(ref_hdr.frame_type) {
-            self.parse.dangling_show_existing = None;
-            return Ok(());
-        }
         let Some(promise) = self.slot_promises.get(slot).and_then(Clone::clone) else {
             return fail("show_existing_frame: referans resmi yok (obu.c 1544)");
         };
-        if opts.strict && !self.parse.header_state.showable(slot) {
-            return fail(
-                "show_existing_frame: gösterilemeyen kare (strict_std_compliance; obu.c 1545-1548)",
-            );
-        }
         let prealloc_id = promise.capi_pic_id();
 
         // Bütçe sınırı (`allocation_limit`) açıksa senkron doğrula; aksi halde hem saf Rust
@@ -2531,7 +2859,17 @@ impl Decoder {
                 self.outputs_pushed,
                 &mut tools,
                 &out_butce,
-            );
+            )
+            .and_then(|frame| {
+                self.reserve_diagnostics_frame_output(&out_butce)?;
+                if self.in_flight.is_empty() {
+                    self.reserve_output_slot(&out_butce, true, 0)?;
+                } else {
+                    self.reserve_in_flight_slot(&out_butce, core::mem::size_of::<FrameHeader>())?;
+                    self.reserve_output_slot(&out_butce, false, 0)?;
+                }
+                Ok(frame)
+            });
             self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
             let mut frame = frame_res?;
             if self.parse.current_packet_timestamp.is_some() {
@@ -3193,6 +3531,16 @@ fn itut_t35_vec_bytes(items: &Vec<ItutT35Meta>) -> usize {
         .saturating_mul(core::mem::size_of::<ItutT35Meta>());
     for item in items {
         bytes = bytes.saturating_add(item.payload.capacity());
+    }
+    bytes
+}
+
+fn tile_groups_bytes(groups: &Vec<TileGroupRaw>) -> usize {
+    let mut bytes = groups
+        .capacity()
+        .saturating_mul(core::mem::size_of::<TileGroupRaw>());
+    for group in groups {
+        bytes = bytes.saturating_add(group.data.capacity());
     }
     bytes
 }
@@ -4344,5 +4692,68 @@ mod tests {
         assert_eq!((frame.width(), frame.height()), (1, 1));
         assert_eq!(meta.itut_t35.len(), 1);
         assert_eq!(meta.itut_t35[0].payload.len(), X);
+    }
+
+    #[test]
+    fn coklu_show_existing_frame_kuyruk_ve_baslik_buyumesi_butce_sinirina_uyar() {
+        const SHOW_EXISTING_0: [u8; 3] = [0x1A, 0x01, 0x88];
+        const REPEAT_COUNT: usize = 160;
+        let mut many_show = Vec::with_capacity(REPEAT_COUNT * SHOW_EXISTING_0.len());
+        for _ in 0..REPEAT_COUNT {
+            many_show.extend_from_slice(&SHOW_EXISTING_0);
+        }
+
+        let mut probe = Decoder::new(Config {
+            n_threads: 1,
+            max_frame_delay: 1,
+            ..Config::default()
+        })
+        .unwrap();
+        probe.send_packet(&Packet::new(T35_PKT_1X1)).unwrap();
+        let _ = probe.receive_frame().unwrap().unwrap();
+        let keyframe_peak = probe.allocation_peak();
+        probe.send_packet(&Packet::new(&many_show)).unwrap();
+        let peak = probe.allocation_peak();
+        assert!(peak > keyframe_peak);
+
+        let mut ok_dec = Decoder::new(Config {
+            n_threads: 1,
+            max_frame_delay: 1,
+            allocation_limit: Some(peak),
+            ..Config::default()
+        })
+        .unwrap();
+        ok_dec.send_packet(&Packet::new(T35_PKT_1X1)).unwrap();
+        let _ = ok_dec.receive_frame().unwrap().unwrap();
+        ok_dec
+            .send_packet(&Packet::new(&many_show))
+            .expect("allocation_peak() sınırında çoklu show_existing_frame kabul edilmeli");
+        assert!(ok_dec.allocation_peak() <= peak);
+        for _ in 0..REPEAT_COUNT {
+            assert!(ok_dec.receive_frame().unwrap().is_some());
+        }
+
+        let mut tight_dec = Decoder::new(Config {
+            n_threads: 1,
+            max_frame_delay: 1,
+            allocation_limit: Some(peak - 1),
+            ..Config::default()
+        })
+        .unwrap();
+        tight_dec.send_packet(&Packet::new(T35_PKT_1X1)).unwrap();
+        let _ = tight_dec.receive_frame().unwrap().unwrap();
+        let err = tight_dec.send_packet(&Packet::new(&many_show)).expect_err(
+            "allocation_peak() - 1 sınırında çoklu show_existing_frame BudgetExceeded vermeli",
+        );
+        assert!(
+            matches!(err, Error::BudgetExceeded { .. }),
+            "beklenen BudgetExceeded, gelen: {err:?}"
+        );
+        assert!(
+            tight_dec.allocation_peak() < peak,
+            "tepe ({}) sınırı ({}) aşmamalı",
+            tight_dec.allocation_peak(),
+            peak - 1
+        );
     }
 }
