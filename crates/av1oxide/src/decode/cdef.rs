@@ -505,29 +505,6 @@ pub(crate) fn apply(
     };
     let plane_h = |p: usize| if p == 0 { 8usize } else { 8usize >> ss_ver };
 
-    // Üst iki satır: bir önceki bandın **filtre öncesi** son iki satırı
-    // (dav1d `backup2lines`). Alt iki satır: henüz filtrelenmemiş canlı
-    // satırlar (dav1d `bot = bptrs + h`); bant başında kopyalanır.
-    // P38: satır tamponları (en çok 9 × (2 · bpp + 2 · stride) bayt) bütçe
-    // defterinden geçici ayrılır; işlev dönünce defterden düşer (`n_threads`
-    // değerinden bağımsız olarak aynı tepe bütçeyi üretir).
-    let mk_lines = |stride: usize| butce.gecici(2 * bpp + 2 * stride, 0u8);
-    let mut top_cur = [
-        mk_lines(y_stride)?,
-        mk_lines(uv_stride)?,
-        mk_lines(uv_stride)?,
-    ];
-    let mut top_next = [
-        mk_lines(y_stride)?,
-        mk_lines(uv_stride)?,
-        mk_lines(uv_stride)?,
-    ];
-    let mut bot = [
-        mk_lines(y_stride)?,
-        mk_lines(uv_stride)?,
-        mk_lines(uv_stride)?,
-    ];
-
     let n_bands = (bh + 1) >> 1;
     if pool.is_parallel() && n_bands > 1 && trace.is_none() {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -588,6 +565,29 @@ pub(crate) fn apply(
             pool,
         );
     }
+
+    // Üst iki satır: bir önceki bandın **filtre öncesi** son iki satırı
+    // (dav1d `backup2lines`). Alt iki satır: henüz filtrelenmemiş canlı
+    // satırlar (dav1d `bot = bptrs + h`); bant başında kopyalanır.
+    // P38: satır tamponları (en çok 9 × (2 · bpp + 2 · stride) bayt) bütçe
+    // defterinden geçici ayrılır; işlev dönünce defterden düşer (`n_threads`
+    // değerinden bağımsız olarak aynı tepe bütçeyi üretir).
+    let mk_lines = |stride: usize| butce.gecici(2 * bpp + 2 * stride, 0u8);
+    let mut top_cur = [
+        mk_lines(y_stride)?,
+        mk_lines(uv_stride)?,
+        mk_lines(uv_stride)?,
+    ];
+    let mut top_next = [
+        mk_lines(y_stride)?,
+        mk_lines(uv_stride)?,
+        mk_lines(uv_stride)?,
+    ];
+    let mut bot = [
+        mk_lines(y_stride)?,
+        mk_lines(uv_stride)?,
+        mk_lines(uv_stride)?,
+    ];
 
     // Sol/sağ ikişer sütun (paketli): en çok 8 satır × 2 piksel × 2 bayt.
     let plane_x = |p: usize, bx4: usize| {
@@ -1115,13 +1115,9 @@ fn apply_parallel_inplace(
     let actual_chunks = ranges.len();
     let n_workers = total_threads.min(actual_chunks).max(1);
     let one_worker_buf_bytes = 3 * ((prefix + 2 * y_stride) + 2 * (prefix + 2 * uv_stride));
-    // 1 işçinin 9 satır tamponu zaten `cdef::apply` başında `butce.gecici` ile tutulur;
-    // ek `(n_workers - 1)` işçinin tamponlarını ve şerit dikiş yedeklerini deftere işle.
-    let extra_cdef_bytes = seam_bytes.saturating_add(
-        n_workers
-            .saturating_sub(1)
-            .saturating_mul(one_worker_buf_bytes),
-    );
+    // Tüm `n_workers` işçinin 9'ar satır tamponunu ve şerit dikiş yedeklerini deftere işle.
+    let extra_cdef_bytes =
+        seam_bytes.saturating_add(n_workers.saturating_mul(one_worker_buf_bytes));
     butce.ayir(extra_cdef_bytes)?;
     let _cdef_budget_guard = CdefTempBudgetGuard {
         butce,
@@ -1749,11 +1745,8 @@ fn apply_parallel_bands(
     }
     let active_workers = pool.n_threads().min(jobs.len()).max(1);
     let per_worker_line_bytes = 2 * ((2 * bpp + 2 * y_stride) + 2 * (2 * bpp + 2 * uv_stride));
-    total_band_bytes = total_band_bytes.saturating_add(
-        active_workers
-            .saturating_sub(1)
-            .saturating_mul(per_worker_line_bytes),
-    );
+    total_band_bytes =
+        total_band_bytes.saturating_add(active_workers.saturating_mul(per_worker_line_bytes));
     butce.ayir(total_band_bytes)?;
     let _bands_guard = CdefBandsBudgetGuard {
         butce,

@@ -60,7 +60,6 @@ use alloc::collections::VecDeque;
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
@@ -3861,7 +3860,7 @@ fn split_tile_groups<'g>(
 ) -> Result<Vec<&'g [u8]>> {
     let n = usize::from(header.tiling.cols) * usize::from(header.tiling.rows);
     let n_bytes = usize::from(header.tiling.n_bytes);
-    let mut tiles: Vec<&[u8]> = vec![&[]; n];
+    let mut tiles: Vec<&[u8]> = crate::frame::butce::dolu_vec(n, &[][..])?;
     for group in groups {
         let data = &group.data[..];
         let mut pos = 0usize;
@@ -3881,12 +3880,11 @@ fn split_tile_groups<'g>(
                 }
                 pos += n_bytes;
                 size -= n_bytes;
-                sz += 1;
-                if sz > size {
+                let Some(sz) = sz.checked_add(1).filter(|&s| s <= size) else {
                     return Err(Error::InvalidData(
                         "tile boyutu tile grubunu aşıyor (decode.c 3174)",
                     ));
-                }
+                };
                 sz
             };
             let Some(slot) = tiles.get_mut(usize::from(j)) else {

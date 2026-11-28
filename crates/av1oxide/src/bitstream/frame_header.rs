@@ -1951,9 +1951,13 @@ pub fn parse_tile_group(payload: &[u8], header: &FrameHeader) -> Result<TileGrou
             }
             // Tile verisi çözülmez; yalnız sınırıyla atlanır (F2b).
             pos += size;
-            tile_sizes.push(size as u32);
+            let size_u32 = u32::try_from(size)
+                .map_err(|_| invalid_tile(pos * 8, "tile boyutu u32 sınırını aşıyor"))?;
+            tile_sizes.push(size_u32);
         } else {
-            tile_sizes.push((payload.len() - pos) as u32);
+            let rem_u32 = u32::try_from(payload.len() - pos)
+                .map_err(|_| invalid_tile(pos * 8, "tile boyutu u32 sınırını aşıyor"))?;
+            tile_sizes.push(rem_u32);
         }
     }
     let data_bytes = tile_sizes.iter().map(|&size| size as usize).sum();

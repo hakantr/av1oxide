@@ -60,8 +60,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::vec;
-
 use crate::dsp::mc::{Filter2d, MC_MAX_H, MC_MAX_W, McBitDepth};
 use crate::dsp::mc_tables::{
     MC_SUBPEL_FILTERS, MC_TAPS, MC_WARP_FILTER, N_WARP_FILTERS, OBMC_MASKS,
@@ -662,7 +660,8 @@ fn prep_bilin_bpc<const BPC: u32>(
         let mxv = i32::from(mx);
         if my != 0 {
             let myv = i32::from(my);
-            let mut mid = vec![0i16; (h + 1) * w];
+            assert!(w <= MC_MAX_W && h <= MC_MAX_H);
+            let mut mid = [0i16; (MC_MAX_H + 1) * MC_MAX_W];
             for row in 0..=h {
                 let base = (row + 3) * src_stride + 3 * bpp;
                 for x in 0..w {

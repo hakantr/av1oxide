@@ -1178,11 +1178,11 @@ fn with_buyuk_ara(f: impl FnOnce(&mut BuyukAra)) {
     }
     #[cfg(not(feature = "std"))]
     {
-        let mut ara = alloc::boxed::Box::new(BuyukAra {
+        let mut ara = BuyukAra {
             mat: [0i32; 2048],
             serit: [0i32; 512],
             tek: [0i32; 128],
-        });
+        };
         f(&mut ara);
     }
 }
