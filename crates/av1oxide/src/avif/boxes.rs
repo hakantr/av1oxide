@@ -437,8 +437,21 @@ fn copy_slice_budgeted(src: &[u8], guard: &mut ButceTutucu) -> Result<Vec<u8>> {
     })
 }
 
-/// Verilen dilim içindeki sıradaki ISOBMFF kutusunu okur.
+/// Verilen dilim içindeki sıradaki alt ISOBMFF kutusunu okur (`size == 0` reddedilir).
 pub(crate) fn read_box_header(buf: &[u8], offset: usize) -> Result<Option<RawBox<'_>>> {
+    read_box_header_inner(buf, offset, false)
+}
+
+/// Verilen dilim içindeki sıradaki üst düzey ISOBMFF kutusunu okur (`ftyp` hariç `size == 0` EOF'a uzanır).
+pub(crate) fn read_top_box_header(buf: &[u8], offset: usize) -> Result<Option<RawBox<'_>>> {
+    read_box_header_inner(buf, offset, true)
+}
+
+fn read_box_header_inner(
+    buf: &[u8],
+    offset: usize,
+    allow_eof_size_zero: bool,
+) -> Result<Option<RawBox<'_>>> {
     if offset == buf.len() {
         return Ok(None);
     }
@@ -452,7 +465,14 @@ pub(crate) fn read_box_header(buf: &[u8], offset: usize) -> Result<Option<RawBox
     let box_type = [t_slice[0], t_slice[1], t_slice[2], t_slice[3]];
 
     let (mut header_len, total_size): (usize, usize) = match size32 {
-        0 => (8, buf.len() - offset),
+        0 => {
+            if !allow_eof_size_zero || &box_type == b"ftyp" {
+                return Err(Error::InvalidData(
+                    "ISOBMFF alt kutusunda veya ftyp kutusunda size=0 kullanılamaz",
+                ));
+            }
+            (8, buf.len() - offset)
+        }
         1 => {
             let size64 = read_u64_be(buf, offset + 8)
                 .ok_or(Error::InvalidData("kesik 64-bit largesize kutu başlığı"))?;
@@ -521,10 +541,13 @@ pub(crate) fn is_supported_brand(brand: &[u8; 4]) -> bool {
 /// Verilen bayt diliminin geçerli bir AVIF (`ftyp`) başlığı taşıyıp taşımadığını sınar.
 #[must_use]
 pub fn probe(data: &[u8]) -> bool {
-    let Ok(Some(first)) = read_box_header(data, 0) else {
+    let Ok(Some(first)) = read_top_box_header(data, 0) else {
         return false;
     };
-    if first.box_type != *b"ftyp" || first.payload.len() < 8 {
+    if first.box_type != *b"ftyp"
+        || first.payload.len() < 8
+        || !first.payload.len().is_multiple_of(4)
+    {
         return false;
     }
     let major = [
@@ -574,12 +597,17 @@ fn parse_container_cow<'a>(data: Cow<'a, [u8]>, butce: &Arc<Butce>) -> Result<Av
     {
         let slice: &[u8] = &data;
         let base_ptr = slice.as_ptr() as usize;
-        while let Some(raw_box) = read_box_header(slice, offset)? {
+        while let Some(raw_box) = read_top_box_header(slice, offset)? {
             offset = raw_box.next_offset;
             match &raw_box.box_type {
                 b"ftyp" => {
-                    if raw_box.payload.len() < 8 {
-                        return Err(Error::InvalidData("ftyp kutusu 8 bayttan kısa"));
+                    if major_brand.is_some() {
+                        return Err(Error::InvalidData("birden fazla üst düzey ftyp kutusu"));
+                    }
+                    if raw_box.payload.len() < 8 || !raw_box.payload.len().is_multiple_of(4) {
+                        return Err(Error::InvalidData(
+                            "ftyp kutusu 8 bayttan kısa veya 4'ün katı değil",
+                        ));
                     }
                     let major = [
                         raw_box.payload[0],
@@ -753,7 +781,7 @@ fn parse_meta_box_cow<'a>(
                         return Err(Error::InvalidData("geçersiz hdlr kutusu"));
                     }
                     let handler_type = &body[4..8];
-                    if require_pitm && handler_type != b"pict" {
+                    if handler_type != b"pict" {
                         return Err(Error::InvalidData("meta hdlr türü 'pict' değil"));
                     }
                     has_hdlr = true;
@@ -1137,6 +1165,7 @@ fn parse_iprp(
 ) -> Result<()> {
     let mut offset = 0usize;
     let mut seen_ipco = false;
+    let mut seen_ipma_mask = 0u8;
     while let Some(child) = read_box_header(payload, offset)? {
         offset = child.next_offset;
         match &child.box_type {
@@ -1153,7 +1182,13 @@ fn parse_iprp(
                         "iprp içinde ipma kutusu ipco kutusundan önce gelemez",
                     ));
                 }
-                parse_ipma(child.payload, associations, guard)?;
+                parse_ipma(
+                    child.payload,
+                    properties,
+                    associations,
+                    &mut seen_ipma_mask,
+                    guard,
+                )?;
             }
             _ => {
                 return Err(Error::InvalidData(
@@ -1288,6 +1323,11 @@ pub(crate) fn parse_property_boxes(
                     if prop_box.payload.len() < 11 {
                         return Err(Error::InvalidData("kesik colr nclx kutusu (< 11 bayt)"));
                     }
+                    if (prop_box.payload[10] & 0x7F) != 0 {
+                        return Err(Error::InvalidData(
+                            "colr nclx ayrılmış bitleri sıfır olmalıdır",
+                        ));
+                    }
                     let color_primaries = read_u16_be(prop_box.payload, 4).unwrap_or(2);
                     let transfer_characteristics = read_u16_be(prop_box.payload, 6).unwrap_or(2);
                     let matrix_coefficients = read_u16_be(prop_box.payload, 8).unwrap_or(2);
@@ -1300,6 +1340,9 @@ pub(crate) fn parse_property_boxes(
                     })
                 } else if colour_type == b"rICC" || colour_type == b"prof" {
                     let icc_slice = &prop_box.payload[4..];
+                    if icc_slice.is_empty() {
+                        return Err(Error::InvalidData("colr ICC profili boş olamaz"));
+                    }
                     let icc_len = icc_slice.len();
                     guard.ekle(icc_len)?;
                     let icc_vec = kopya_vec(icc_slice).inspect_err(|_| {
@@ -1337,14 +1380,14 @@ pub(crate) fn parse_property_boxes(
                 })
             }
             b"irot" => {
-                if prop_box.payload.is_empty() {
-                    return Err(Error::InvalidData("kesik irot kutusu"));
+                if prop_box.payload.len() != 1 || (prop_box.payload[0] & 0xFC) != 0 {
+                    return Err(Error::InvalidData("geçersiz irot kutusu"));
                 }
                 ItemProperty::Irot(prop_box.payload[0] & 0x03)
             }
             b"imir" => {
-                if prop_box.payload.is_empty() {
-                    return Err(Error::InvalidData("kesik imir kutusu"));
+                if prop_box.payload.len() != 1 || (prop_box.payload[0] & 0xFE) != 0 {
+                    return Err(Error::InvalidData("geçersiz imir kutusu"));
                 }
                 ItemProperty::Imir(prop_box.payload[0] & 0x01)
             }
@@ -1415,13 +1458,15 @@ pub(crate) fn parse_property_boxes(
                 ItemProperty::A1op(op_index)
             }
             b"a1lx" => {
-                if prop_box.payload.is_empty() {
-                    return Err(Error::InvalidData("kesik a1lx kutusu"));
+                if prop_box.payload.is_empty() || (prop_box.payload[0] & 0xFE) != 0 {
+                    return Err(Error::InvalidData("geçersiz a1lx kutusu"));
                 }
                 let large_size = (prop_box.payload[0] & 1) != 0;
                 let layer_sizes = if large_size {
-                    if prop_box.payload.len() < 13 {
-                        return Err(Error::InvalidData("kesik 32-bit a1lx kutusu (< 13 bayt)"));
+                    if prop_box.payload.len() != 13 {
+                        return Err(Error::InvalidData(
+                            "32-bit a1lx kutusu tam 13 bayt olmalıdır",
+                        ));
                     }
                     [
                         read_u32_be(prop_box.payload, 1).unwrap_or(0) as usize,
@@ -1429,8 +1474,10 @@ pub(crate) fn parse_property_boxes(
                         read_u32_be(prop_box.payload, 9).unwrap_or(0) as usize,
                     ]
                 } else {
-                    if prop_box.payload.len() < 7 {
-                        return Err(Error::InvalidData("kesik 16-bit a1lx kutusu (< 7 bayt)"));
+                    if prop_box.payload.len() != 7 {
+                        return Err(Error::InvalidData(
+                            "16-bit a1lx kutusu tam 7 bayt olmalıdır",
+                        ));
                     }
                     [
                         usize::from(read_u16_be(prop_box.payload, 1).unwrap_or(0)),
@@ -1489,13 +1536,26 @@ pub(crate) fn parse_property_boxes(
 
 fn parse_ipma(
     payload: &[u8],
+    properties: &[ItemProperty],
     associations: &mut FxIndexMap<u32, Vec<PropertyAssoc>>,
+    seen_ipma_mask: &mut u8,
     guard: &mut ButceTutucu,
 ) -> Result<()> {
     let (ver, flags, body) = read_full_box(payload)?;
     if ver > 1 {
         return Err(Error::Unsupported("ipma sürümü > 1 desteklenmiyor"));
     }
+    if (flags & !1) != 0 {
+        return Err(Error::InvalidData("ipma içinde tanımsız flags bitleri"));
+    }
+    let ipma_key_bit = 1u8 << ((ver << 1) | ((flags as u8) & 1));
+    if (*seen_ipma_mask & ipma_key_bit) != 0 {
+        return Err(Error::InvalidData(
+            "iprp içinde aynı (version, flags) kombinasyonuna sahip birden fazla ipma kutusu",
+        ));
+    }
+    *seen_ipma_mask |= ipma_key_bit;
+
     let entry_count = read_u32_be(body, 0).ok_or(Error::InvalidData("kesik ipma entry_count"))?;
     let mut pos = 4usize;
     let min_entry_bytes = if ver == 0 { 3usize } else { 5usize };
@@ -1535,20 +1595,8 @@ fn parse_ipma(
         let assoc_bytes = assoc_count.saturating_mul(core::mem::size_of::<PropertyAssoc>());
 
         let target_list: &mut Vec<PropertyAssoc> = match associations.entry(item_id) {
-            indexmap::map::Entry::Occupied(e) => {
-                let list = e.into_mut();
-                if list.capacity() - list.len() < assoc_count {
-                    let add_cap = assoc_count - (list.capacity() - list.len());
-                    let add_bytes = add_cap.saturating_mul(core::mem::size_of::<PropertyAssoc>());
-                    guard.ekle(add_bytes)?;
-                    list.try_reserve_exact(assoc_count).map_err(|_| {
-                        guard.dusur(add_bytes);
-                        Error::AllocationFailed {
-                            requested: add_bytes,
-                        }
-                    })?;
-                }
-                list
+            indexmap::map::Entry::Occupied(_) => {
+                return Err(Error::InvalidData("ipma içinde yinelenen item_id"));
             }
             indexmap::map::Entry::Vacant(e) => {
                 guard.ekle(assoc_bytes)?;
@@ -1576,10 +1624,36 @@ fn parse_ipma(
                 pos += 1;
                 (u16::from(raw & 0x7F), (raw & 0x80) != 0)
             };
-            if property_index == 0 && essential {
-                return Err(Error::InvalidData(
-                    "ipma içinde property_index=0 olan kayıt essential olarak işaretlenemez",
-                ));
+            if property_index == 0 {
+                if essential {
+                    return Err(Error::InvalidData(
+                        "ipma içinde property_index=0 olan kayıt essential olarak işaretlenemez",
+                    ));
+                }
+            } else {
+                let idx = (property_index as usize) - 1;
+                let prop = properties.get(idx).ok_or(Error::InvalidData(
+                    "ipma özellik indeksi ipco sınırları dışında",
+                ))?;
+                if essential && matches!(prop, ItemProperty::A1lx(_)) {
+                    return Err(Error::InvalidData(
+                        "a1lx özelliği ipma içinde zorunlu (essential) olarak işaretlenemez",
+                    ));
+                }
+                if !essential
+                    && matches!(
+                        prop,
+                        ItemProperty::Clap(_)
+                            | ItemProperty::Irot(_)
+                            | ItemProperty::Imir(_)
+                            | ItemProperty::A1op(_)
+                            | ItemProperty::Lsel(_)
+                    )
+                {
+                    return Err(Error::InvalidData(
+                        "clap, irot, imir, a1op ve lsel özellikleri ipma içinde zorunlu (essential) olmalıdır",
+                    ));
+                }
             }
             target_list.push(PropertyAssoc {
                 property_index,
@@ -1663,6 +1737,11 @@ fn parse_iloc(
         let construction_method = if ver == 1 || ver == 2 {
             let tmp = read_u16_be(body, pos)
                 .ok_or(Error::InvalidData("kesik iloc construction_method"))?;
+            if (tmp & 0xFFF0) != 0 {
+                return Err(Error::InvalidData(
+                    "iloc construction_method ayrılmış bitleri sıfır değil",
+                ));
+            }
             pos += 2;
             (tmp & 0x0F) as u8
         } else {

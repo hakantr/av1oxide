@@ -121,6 +121,7 @@ struct TrackMetadataBundle {
 fn extract_track_properties(
     track: &ParsedTrack<'_>,
     data: &[u8],
+    is_alpha: bool,
     butce: &Arc<Butce>,
 ) -> Result<TrackMetadataBundle> {
     let mut av1c_opt: Option<&Av1CProperty> = None;
@@ -186,14 +187,15 @@ fn extract_track_properties(
 
     let mut av1c_bd: Option<BitDepth> = None;
     let mut seq_bd: Option<BitDepth> = None;
-    let mut chroma_format: Option<ChromaFormat> = None;
+    let mut av1c_cf: Option<ChromaFormat> = None;
+    let mut seq_cf: Option<ChromaFormat> = None;
     let mut av1c_config_obus = Vec::new();
     let mut seq_color: Option<ColorInfo> = None;
 
     if let Some(av1c) = av1c_opt {
         let (bd, cf) = av1c_to_format(av1c)?;
         av1c_bd = Some(bd);
-        chroma_format = Some(cf);
+        av1c_cf = Some(cf);
         let (v, g) = copy_bytes_budgeted(&av1c.config_obus, butce)?;
         guard.birlestir(g);
         av1c_config_obus = v;
@@ -210,7 +212,19 @@ fn extract_track_properties(
                     "av1C bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
                 ));
             }
+            let s_cf = match seq.layout {
+                PixelLayout::I400 => ChromaFormat::Monochrome,
+                PixelLayout::I420 => ChromaFormat::C420,
+                PixelLayout::I422 => ChromaFormat::C422,
+                PixelLayout::I444 => ChromaFormat::C444,
+            };
+            if !is_alpha && s_cf != cf {
+                return Err(Error::InvalidData(
+                    "parça av1C kroma biçimi AV1 Sequence Header kroma biçimi ile uyuşmuyor",
+                ));
+            }
             seq_bd = Some(s_bd);
+            seq_cf = Some(s_cf);
             seq_color = Some(ColorInfo {
                 color_primaries: u16::from(seq.pri),
                 transfer_characteristics: u16::from(seq.trc),
@@ -220,8 +234,12 @@ fn extract_track_properties(
         }
     }
 
-    // `colr nclx` veya `seq_bd` yoksa ilk örneğin AV1 Sequence Header'ından CICP / format bilgisini oku.
-    if (color.is_none() || av1c_bd.is_none() || seq_bd.is_none() || chroma_format.is_none())
+    // `colr nclx` veya `seq_bd`/`seq_cf` yoksa ilk örneğin AV1 Sequence Header'ından CICP / format bilgisini oku.
+    if (color.is_none()
+        || av1c_bd.is_none()
+        || seq_bd.is_none()
+        || av1c_cf.is_none()
+        || seq_cf.is_none())
         && let Some(first) = track.samples.first()
     {
         let sample_bytes = &data[first.offset..first.offset + first.size];
@@ -235,8 +253,8 @@ fn extract_track_properties(
             if seq_bd.is_none() {
                 seq_bd = Some(s_bd);
             }
-            if chroma_format.is_none() {
-                chroma_format = Some(match seq.layout {
+            if seq_cf.is_none() {
+                seq_cf = Some(match seq.layout {
                     PixelLayout::I400 => ChromaFormat::Monochrome,
                     PixelLayout::I420 => ChromaFormat::C420,
                     PixelLayout::I422 => ChromaFormat::C422,
@@ -274,12 +292,25 @@ fn extract_track_properties(
             "parça pixi bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
         ));
     }
+    if !is_alpha
+        && let (Some(a_cf), Some(s_cf)) = (av1c_cf, seq_cf)
+        && a_cf != s_cf
+    {
+        return Err(Error::InvalidData(
+            "parça av1C kroma biçimi AV1 Sequence Header kroma biçimi ile uyuşmuyor",
+        ));
+    }
     let bit_depth = av1c_bd.or(seq_bd).or(pixi_bd);
+    let chroma_format = if is_alpha {
+        ChromaFormat::Monochrome
+    } else {
+        av1c_cf.or(seq_cf).unwrap_or(ChromaFormat::C420)
+    };
 
     Ok(TrackMetadataBundle {
         av1c_config_obus,
         bit_depth: bit_depth.unwrap_or(BitDepth::Eight),
-        chroma_format: chroma_format.unwrap_or(ChromaFormat::C420),
+        chroma_format,
         explicit_colr_nclx: color,
         color: color.or(seq_color),
         icc_profile,
@@ -439,8 +470,15 @@ impl<'a> AvifSequenceDecoder<'a> {
             let alpha_track = alpha_idx.map(|i| &movie.tracks[i]);
 
             check_pixel_and_byte_budget(color_track.width, color_track.height, 0, &config)?;
-            let color_bundle = extract_track_properties(color_track, data, &butce)?;
+            let color_bundle = extract_track_properties(color_track, data, false, &butce)?;
             state_guard.birlestir(color_bundle.guard);
+            let (post_w, post_h) = transformed_dimensions(
+                color_track.width,
+                color_track.height,
+                color_bundle.transforms,
+            )?;
+            check_pixel_and_byte_budget(post_w, post_h, 0, &config)?;
+
             let alpha_config_obus = if let Some(at) = alpha_track {
                 if at.samples.len() != color_track.samples.len() {
                     return Err(Error::InvalidData(
@@ -448,12 +486,24 @@ impl<'a> AvifSequenceDecoder<'a> {
                     ));
                 }
                 check_pixel_and_byte_budget(at.width, at.height, 0, &config)?;
-                let alpha_bundle = extract_track_properties(at, data, &butce)?;
+                let alpha_bundle = extract_track_properties(at, data, true, &butce)?;
                 state_guard.birlestir(alpha_bundle.guard);
+                if alpha_bundle.bit_depth != color_bundle.bit_depth {
+                    return Err(Error::InvalidData(
+                        "alfa parçası bit derinliği renk parçası bit derinliğiyle eşleşmiyor",
+                    ));
+                }
                 check_alpha_track_transform_compat(
                     color_bundle.transforms,
                     alpha_bundle.transforms,
                 )?;
+                let (alpha_post_w, alpha_post_h) =
+                    transformed_dimensions(at.width, at.height, color_bundle.transforms)?;
+                if alpha_post_w != post_w || alpha_post_h != post_h {
+                    return Err(Error::InvalidData(
+                        "alfa parçası boyutları renk parçası boyutlarıyla eşleşmiyor",
+                    ));
+                }
                 let sample_bytes = at
                     .samples
                     .len()
@@ -463,13 +513,6 @@ impl<'a> AvifSequenceDecoder<'a> {
             } else {
                 Vec::new()
             };
-
-            let (post_w, post_h) = transformed_dimensions(
-                color_track.width,
-                color_track.height,
-                color_bundle.transforms,
-            )?;
-            check_pixel_and_byte_budget(post_w, post_h, 0, &config)?;
 
             // Exif/XMP önceliği: önce `trak/meta` (libavif `colorTrack->meta`), yoksa üst düzey `meta`.
             let (mut exif, mut xmp) = if let Some(ref tmeta) = color_track.meta {
@@ -848,6 +891,13 @@ impl<'a> AvifSequenceDecoder<'a> {
             &self.data[color_sample.offset..color_sample.offset + color_sample.size],
             &self.butce,
         )?;
+        if color_frame.bit_depth() != self.info.bit_depth
+            || color_frame.chroma_format() != self.info.chroma_format
+        {
+            return Err(Error::InvalidData(
+                "çözülen AVIS renk karesi parça bit derinliği veya kroma biçimiyle uyuşmuyor",
+            ));
+        }
         let color_seq_color = color_dec.sequence_header().map(|seq| ColorInfo {
             color_primaries: u16::from(seq.pri),
             transfer_characteristics: u16::from(seq.trc),
@@ -874,6 +924,11 @@ impl<'a> AvifSequenceDecoder<'a> {
                 &self.data[asamp.offset..asamp.offset + asamp.size],
                 &self.butce,
             )?;
+            if aframe.bit_depth() != self.info.bit_depth {
+                return Err(Error::InvalidData(
+                    "çözülen AVIS alfa karesi parça bit derinliğiyle uyuşmuyor",
+                ));
+            }
             let a_full_range = alpha_dec
                 .sequence_header()
                 .is_none_or(|seq| seq.color_range != 0);

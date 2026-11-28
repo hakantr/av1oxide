@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use crate::avif::boxes::{
     ALPHA_AUX_URN_CICP, ALPHA_AUX_URN_HEVC, AvifContainer, ItemProperty, decompress_by_fourcc,
     is_supported_brand, parse_meta_box, parse_property_boxes, read_box_header, read_full_box,
-    read_i16_be, read_i32_be, read_i64_be, read_u32_be, read_u64_be,
+    read_i16_be, read_i32_be, read_i64_be, read_top_box_header, read_u32_be, read_u64_be,
 };
 use crate::error::{Error, Result};
 use crate::frame::butce::{Butce, ButceTutucu};
@@ -264,12 +264,17 @@ pub(crate) fn parse_movie<'a>(data: &'a [u8], butce: &Arc<Butce>) -> Result<Pars
     let mut meta_payload: Option<Cow<'a, [u8]>> = None;
     let mut _cmin_guard: Option<ButceTutucu> = None;
 
-    while let Some(raw_box) = read_box_header(data, offset)? {
+    while let Some(raw_box) = read_top_box_header(data, offset)? {
         offset = raw_box.next_offset;
         match &raw_box.box_type {
             b"ftyp" => {
-                if raw_box.payload.len() < 8 {
-                    return Err(Error::InvalidData("ftyp kutusu 8 bayttan kısa"));
+                if major_brand.is_some() {
+                    return Err(Error::InvalidData("birden fazla üst düzey ftyp kutusu"));
+                }
+                if raw_box.payload.len() < 8 || !raw_box.payload.len().is_multiple_of(4) {
+                    return Err(Error::InvalidData(
+                        "ftyp kutusu 8 bayttan kısa veya 4'ün katı değil",
+                    ));
                 }
                 let major = [
                     raw_box.payload[0],
@@ -442,6 +447,11 @@ fn parse_moov<'a>(
     }
     if !seen_mvhd {
         return Err(Error::InvalidData("moov kutusu mvhd alt kutusu içermiyor"));
+    }
+    if tracks.is_empty() {
+        return Err(Error::InvalidData(
+            "moov kutusu hiçbir trak alt kutusu içermiyor",
+        ));
     }
     if movie_timescale != 0 {
         for track in tracks.iter_mut() {
@@ -1464,13 +1474,15 @@ fn parse_stsd(
             if entry.payload.len() < VISUAL_SAMPLE_ENTRY_SIZE {
                 return Err(Error::InvalidData("kesik av01 VisualSampleEntry başlığı"));
             }
-            stbl.is_av01 = true;
-            parse_property_boxes(
-                &entry.payload[VISUAL_SAMPLE_ENTRY_SIZE..],
-                &mut stbl.properties,
-                true,
-                prop_guard,
-            )?;
+            if !stbl.is_av01 {
+                stbl.is_av01 = true;
+                parse_property_boxes(
+                    &entry.payload[VISUAL_SAMPLE_ENTRY_SIZE..],
+                    &mut stbl.properties,
+                    true,
+                    prop_guard,
+                )?;
+            }
         }
     }
     Ok(())

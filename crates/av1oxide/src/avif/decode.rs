@@ -109,15 +109,20 @@ fn parse_grid_descriptor(data: &[u8]) -> Result<GridDescriptor> {
     let rows = u32::from(data[2]) + 1;
     let cols = u32::from(data[3]) + 1;
     let (output_width, output_height) = if (flags & 1) != 0 {
-        if data.len() < 12 {
+        if data.len() != 12 {
             return Err(Error::InvalidData(
-                "kesik 32-bit grid tanımlayıcısı (< 12 bayt)",
+                "32-bit grid tanımlayıcısı tam 12 bayt olmalıdır",
             ));
         }
         let w = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
         let h = u32::from_be_bytes([data[8], data[9], data[10], data[11]]);
         (w, h)
     } else {
+        if data.len() != 8 {
+            return Err(Error::InvalidData(
+                "16-bit grid tanımlayıcısı tam 8 bayt olmalıdır",
+            ));
+        }
         let w = u32::from(u16::from_be_bytes([data[4], data[5]]));
         let h = u32::from(u16::from_be_bytes([data[6], data[7]]));
         (w, h)
@@ -221,6 +226,7 @@ struct InspectedItem {
 fn inspect_item_dimensions(
     container: &AvifContainer<'_>,
     item_id: u32,
+    is_alpha: bool,
     depth: usize,
     butce: &Arc<Butce>,
     config: &AvifDecodeConfig,
@@ -240,7 +246,8 @@ fn inspect_item_dimensions(
     let mut av1c_bd: Option<BitDepth> = None;
     let mut pixi_bd: Option<BitDepth> = None;
     let mut seq_bd: Option<BitDepth> = None;
-    let mut chroma_format: Option<ChromaFormat> = None;
+    let mut av1c_cf: Option<ChromaFormat> = None;
+    let mut seq_cf: Option<ChromaFormat> = None;
     let mut seq_color: Option<ColorInfo> = None;
     let mut clap_opt: Option<&CleanAperture> = None;
     let mut irot_opt: Option<u8> = None;
@@ -256,7 +263,7 @@ fn inspect_item_dimensions(
             ItemProperty::Av1C(av1c) => {
                 let (bd, cf) = av1c_to_format(av1c)?;
                 av1c_bd = Some(bd);
-                chroma_format = Some(cf);
+                av1c_cf = Some(cf);
                 if !av1c.config_obus.is_empty()
                     && let Ok(Some(seq)) = parse_sequence_header_obus(&av1c.config_obus)
                 {
@@ -270,7 +277,19 @@ fn inspect_item_dimensions(
                             "av1C bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
                         ));
                     }
+                    let s_cf = match seq.layout {
+                        PixelLayout::I400 => ChromaFormat::Monochrome,
+                        PixelLayout::I420 => ChromaFormat::C420,
+                        PixelLayout::I422 => ChromaFormat::C422,
+                        PixelLayout::I444 => ChromaFormat::C444,
+                    };
+                    if !is_alpha && s_cf != cf {
+                        return Err(Error::InvalidData(
+                            "av1C kroma biçimi AV1 Sequence Header kroma biçimi ile uyuşmuyor",
+                        ));
+                    }
                     seq_bd = Some(s_bd);
+                    seq_cf = Some(s_cf);
                     seq_max_dims =
                         Some((seq.max_width.max(1) as u32, seq.max_height.max(1) as u32));
                     seq_color = Some(ColorInfo {
@@ -317,7 +336,8 @@ fn inspect_item_dimensions(
             if ispe_dims.is_none()
                 || av1c_bd.is_none()
                 || seq_bd.is_none()
-                || chroma_format.is_none()
+                || av1c_cf.is_none()
+                || seq_cf.is_none()
             {
                 match container.resolve_item_data(item_id, butce) {
                     Ok((payload, _guard)) => {
@@ -338,8 +358,8 @@ fn inspect_item_dimensions(
                             if seq_bd.is_none() {
                                 seq_bd = Some(s_bd);
                             }
-                            if chroma_format.is_none() {
-                                chroma_format = Some(match seq.layout {
+                            if seq_cf.is_none() {
+                                seq_cf = Some(match seq.layout {
                                     PixelLayout::I400 => ChromaFormat::Monochrome,
                                     PixelLayout::I420 => ChromaFormat::C420,
                                     PixelLayout::I422 => ChromaFormat::C422,
@@ -376,6 +396,14 @@ fn inspect_item_dimensions(
                     "pixi bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
                 ));
             }
+            if !is_alpha
+                && let (Some(a_cf), Some(s_cf)) = (av1c_cf, seq_cf)
+                && a_cf != s_cf
+            {
+                return Err(Error::InvalidData(
+                    "av1C kroma biçimi AV1 Sequence Header kroma biçimi ile uyuşmuyor",
+                ));
+            }
             let (iw, ih) =
                 ispe_dims.ok_or(Error::InvalidData("av01 öğesinde boyut bilgisi eksik"))?;
             check_pixel_and_byte_budget(iw, ih, 0, config)?;
@@ -387,15 +415,25 @@ fn inspect_item_dimensions(
                 ));
             }
             let bd = av1c_bd.or(seq_bd).or(pixi_bd).unwrap_or(BitDepth::Eight);
-            let cf = chroma_format.unwrap_or(ChromaFormat::C420);
+            let cf = if is_alpha {
+                ChromaFormat::Monochrome
+            } else {
+                av1c_cf.or(seq_cf).unwrap_or(ChromaFormat::C420)
+            };
             (iw, ih, bd, cf)
         }
         b"grid" => {
+            if config.strict && ispe_dims.is_none() {
+                return Err(Error::InvalidData(
+                    "katı kipte (strict) görüntü öğesinde ispe özelliği zorunludur",
+                ));
+            }
             let (grid_bytes, grid_guard) = container.resolve_item_data(item_id, butce)?;
             let grid = parse_grid_descriptor(&grid_bytes)?;
             drop((grid_bytes, grid_guard));
-            let mut tiles = container.references_from(item_id, b"dimg");
-            let tile_count = tiles.clone().count();
+            let (tile_ids, _tile_ids_guard) =
+                container.references_from_slice(item_id, b"dimg", butce)?;
+            let tile_count = tile_ids.len();
             let expected = (grid.rows as usize)
                 .checked_mul(grid.cols as usize)
                 .ok_or(Error::InvalidData("grid karo sayısı taşması"))?;
@@ -404,10 +442,61 @@ fn inspect_item_dimensions(
                     "grid dimg referans sayısı rows*cols ile uyuşmuyor",
                 ));
             }
-            ensure_grid_tiles_coded(container, tiles.clone())?;
-            let first_tile = tiles.next().unwrap();
+            ensure_grid_tiles_coded(container, tile_ids.iter().copied())?;
+            let first_tile = tile_ids[0];
             let tile_info =
-                inspect_item_dimensions(container, first_tile, depth + 1, butce, config)?;
+                inspect_item_dimensions(container, first_tile, is_alpha, depth + 1, butce, config)?;
+            if tile_count <= 64 {
+                for (idx, &tid) in tile_ids.iter().enumerate().skip(1) {
+                    if tile_ids[..idx].contains(&tid) {
+                        continue;
+                    }
+                    let other = inspect_item_dimensions(
+                        container,
+                        tid,
+                        is_alpha,
+                        depth + 1,
+                        butce,
+                        config,
+                    )?;
+                    if other.width != tile_info.width
+                        || other.height != tile_info.height
+                        || other.bit_depth != tile_info.bit_depth
+                        || (!is_alpha && other.chroma_format != tile_info.chroma_format)
+                    {
+                        return Err(Error::InvalidData(
+                            "grid karolarının boyut veya biçimleri uyumsuz",
+                        ));
+                    }
+                }
+            } else {
+                let mut seen_guard = ButceTutucu::bos(butce);
+                let mut seen = crate::avif::boxes::FxIndexSet::default();
+                crate::avif::boxes::reserve_indexset_exact(&mut seen, tile_count, &mut seen_guard)?;
+                seen.insert(first_tile);
+                for &tid in &tile_ids[1..] {
+                    if !seen.insert(tid) {
+                        continue;
+                    }
+                    let other = inspect_item_dimensions(
+                        container,
+                        tid,
+                        is_alpha,
+                        depth + 1,
+                        butce,
+                        config,
+                    )?;
+                    if other.width != tile_info.width
+                        || other.height != tile_info.height
+                        || other.bit_depth != tile_info.bit_depth
+                        || (!is_alpha && other.chroma_format != tile_info.chroma_format)
+                    {
+                        return Err(Error::InvalidData(
+                            "grid karolarının boyut veya biçimleri uyumsuz",
+                        ));
+                    }
+                }
+            }
             if seq_color.is_none() {
                 seq_color = tile_info.seq_color;
             }
@@ -446,12 +535,31 @@ fn inspect_item_dimensions(
                     "grid pixi bit derinliği karo bit derinliği ile uyuşmuyor",
                 ));
             }
+            if let Some(a_bd) = av1c_bd
+                && a_bd != tile_info.bit_depth
+            {
+                return Err(Error::InvalidData(
+                    "grid av1C bit derinliği karo bit derinliği ile uyuşmuyor",
+                ));
+            }
+            if !is_alpha
+                && let Some(a_cf) = av1c_cf
+                && a_cf != tile_info.chroma_format
+            {
+                return Err(Error::InvalidData(
+                    "grid av1C kroma biçimi karo kroma biçimi ile uyuşmuyor",
+                ));
+            }
             let (gw, gh) = ispe_dims.unwrap_or((grid.output_width, grid.output_height));
             (
                 gw,
                 gh,
-                av1c_bd.or(pixi_bd).unwrap_or(tile_info.bit_depth),
-                chroma_format.unwrap_or(tile_info.chroma_format),
+                tile_info.bit_depth,
+                if is_alpha {
+                    ChromaFormat::Monochrome
+                } else {
+                    tile_info.chroma_format
+                },
             )
         }
         b"iden" => {
@@ -462,7 +570,7 @@ fn inspect_item_dimensions(
                 ));
             };
             let target_info =
-                inspect_item_dimensions(container, target_0, depth + 1, butce, config)?;
+                inspect_item_dimensions(container, target_0, is_alpha, depth + 1, butce, config)?;
             if seq_color.is_none() {
                 seq_color = target_info.seq_color;
             }
@@ -471,6 +579,28 @@ fn inspect_item_dimensions(
             {
                 return Err(Error::InvalidData(
                     "iden ispe boyutları hedef öğe boyutlarından büyük",
+                ));
+            }
+            if let Some(p_bd) = pixi_bd
+                && p_bd != target_info.bit_depth
+            {
+                return Err(Error::InvalidData(
+                    "iden pixi bit derinliği hedef öğe bit derinliği ile uyuşmuyor",
+                ));
+            }
+            if let Some(a_bd) = av1c_bd
+                && a_bd != target_info.bit_depth
+            {
+                return Err(Error::InvalidData(
+                    "iden av1C bit derinliği hedef öğe bit derinliği ile uyuşmuyor",
+                ));
+            }
+            if !is_alpha
+                && let Some(a_cf) = av1c_cf
+                && a_cf != target_info.chroma_format
+            {
+                return Err(Error::InvalidData(
+                    "iden av1C kroma biçimi hedef öğe kroma biçimi ile uyuşmuyor",
                 ));
             }
             let (id_w, id_h) = ispe_dims.unwrap_or((target_info.width, target_info.height));
@@ -758,6 +888,7 @@ fn find_and_validate_tmap(
     base_raw_w: u32,
     base_raw_h: u32,
     butce: &Arc<Butce>,
+    config: &AvifDecodeConfig,
 ) -> Result<Option<(u32, GainMapMetadata, ButceTutucu)>> {
     // ISO/IEC 23008-12:2024/AMD 1 §10.2.6 ve libavif uyumu: `tmap` uyumlu markası yoksa
     // `tmap` öğeleri yoksayılır.
@@ -822,6 +953,11 @@ fn find_and_validate_tmap(
         return Ok(None);
     };
     if !matches!(&gm_info.item_type, b"av01" | b"grid" | b"iden")
+        || (&gm_info.item_type != b"iden" && !container.item_has_data(gain_map_item_id))
+        || container
+            .references_from(gain_map_item_id, b"thmb")
+            .next()
+            .is_some()
         || container.has_unsupported_essential_property(gain_map_item_id)?
     {
         return Ok(None);
@@ -917,6 +1053,7 @@ fn find_and_validate_tmap(
         }
     }
     validate_gain_map_transform_parity(container, primary_id, gain_map_item_id)?;
+    let _ = inspect_item_dimensions(container, gain_map_item_id, false, 0, butce, config)?;
 
     Ok(Some((gain_map_item_id, metadata, tmap_guard)))
 }
@@ -989,13 +1126,50 @@ pub(crate) fn parse_info_with_budget(
     parse_info_from_container(&container, butce, config)
 }
 
+fn extract_item_clap_irot_imir(
+    container: &AvifContainer<'_>,
+    item_id: u32,
+) -> Result<(Option<CleanAperture>, Option<u8>, Option<u8>)> {
+    let mut clap = None;
+    let mut irot = None;
+    let mut imir = None;
+    for (p, _) in container.item_properties(item_id)? {
+        match p {
+            ItemProperty::Clap(c) => clap = Some(*c),
+            ItemProperty::Irot(a) => irot = Some(*a),
+            ItemProperty::Imir(m) => imir = Some(*m),
+            _ => {}
+        }
+    }
+    Ok((clap, irot, imir))
+}
+
+fn apply_clap_and_irot_dimensions(
+    mut w: u32,
+    mut h: u32,
+    clap: Option<&CleanAperture>,
+    irot: Option<u8>,
+) -> Result<(u32, u32)> {
+    if let Some(c) = clap {
+        let (_, _, cw, ch) = compute_clap_rect(w, h, c)?;
+        w = cw;
+        h = ch;
+    }
+    if let Some(angle) = irot
+        && (angle & 1) != 0
+    {
+        core::mem::swap(&mut w, &mut h);
+    }
+    Ok((w, h))
+}
+
 fn parse_info_from_container(
     container: &AvifContainer<'_>,
     butce: &Arc<Butce>,
     config: &AvifDecodeConfig,
 ) -> Result<AvifInfo> {
     let primary_id = container.primary_item_id;
-    let inspected = inspect_item_dimensions(container, primary_id, 0, butce, config)?;
+    let inspected = inspect_item_dimensions(container, primary_id, false, 0, butce, config)?;
 
     let props = container.item_properties(primary_id)?;
     let mut color = inspected.seq_color.unwrap_or_default();
@@ -1041,25 +1215,153 @@ fn parse_info_from_container(
     if let Some(src) = alpha_src {
         match src {
             AlphaSource::Direct(aid) => {
-                let alpha_inspected = inspect_item_dimensions(container, *aid, 0, butce, config)?;
+                let alpha_inspected =
+                    inspect_item_dimensions(container, *aid, true, 0, butce, config)?;
                 if alpha_inspected.bit_depth != inspected.bit_depth {
                     return Err(Error::InvalidData(
                         "alfa düzlemi bit derinliği birincil görüntü bit derinliğiyle eşleşmiyor",
                     ));
                 }
+                let primary_x = extract_item_clap_irot_imir(container, primary_id)?;
+                let alpha_x = extract_item_clap_irot_imir(container, *aid)?;
+                let alpha_has_x = alpha_x.0.is_some() || alpha_x.1.is_some() || alpha_x.2.is_some();
+                if alpha_has_x && alpha_x != primary_x {
+                    return Err(Error::InvalidData(
+                        "alfa öğesi dönüşüm özellikleri birincil görüntü ile eşleşmiyor",
+                    ));
+                }
+                let (eff_aw, eff_ah) = if alpha_has_x {
+                    (alpha_inspected.width, alpha_inspected.height)
+                } else {
+                    apply_clap_and_irot_dimensions(
+                        alpha_inspected.raw_width,
+                        alpha_inspected.raw_height,
+                        primary_x.0.as_ref(),
+                        primary_x.1,
+                    )?
+                };
+                if eff_aw != inspected.width || eff_ah != inspected.height {
+                    return Err(Error::InvalidData(
+                        "alfa düzlemi boyutları birincil görüntü boyutlarıyla eşleşmiyor",
+                    ));
+                }
             }
-            AlphaSource::GridTiles { alpha_tile_ids, .. } => {
+            AlphaSource::GridTiles {
+                grid_item_id,
+                alpha_tile_ids,
+            } => {
+                let (grid_bytes, grid_guard) = container.resolve_item_data(*grid_item_id, butce)?;
+                let grid = parse_grid_descriptor(&grid_bytes)?;
+                drop((grid_bytes, grid_guard));
+                let rows = grid.rows as usize;
+                let cols = grid.cols as usize;
+                let expected = rows
+                    .checked_mul(cols)
+                    .ok_or(Error::InvalidData("grid karo sayısı taşması"))?;
+                if alpha_tile_ids.len() != expected || expected == 0 {
+                    return Err(Error::InvalidData(
+                        "grid dimg referans sayısı rows*cols ile uyuşmuyor",
+                    ));
+                }
                 ensure_grid_tiles_coded(container, alpha_tile_ids.iter().copied())?;
-                for (idx, &aid) in alpha_tile_ids.iter().enumerate() {
-                    if alpha_tile_ids[..idx].contains(&aid) {
-                        continue;
+                let first_tile =
+                    inspect_item_dimensions(container, alpha_tile_ids[0], true, 1, butce, config)?;
+                if first_tile.bit_depth != inspected.bit_depth {
+                    return Err(Error::InvalidData(
+                        "grid alfa karosu bit derinliği birincil görüntü bit derinliğiyle eşleşmiyor",
+                    ));
+                }
+                let tw = first_tile.width as usize;
+                let th = first_tile.height as usize;
+                if alpha_tile_ids.len() <= 64 {
+                    for (idx, &aid) in alpha_tile_ids.iter().enumerate().skip(1) {
+                        if alpha_tile_ids[..idx].contains(&aid) {
+                            continue;
+                        }
+                        let tile_inspected =
+                            inspect_item_dimensions(container, aid, true, 1, butce, config)?;
+                        if tile_inspected.bit_depth != inspected.bit_depth {
+                            return Err(Error::InvalidData(
+                                "grid alfa karosu bit derinliği birincil görüntü bit derinliğiyle eşleşmiyor",
+                            ));
+                        }
+                        if tile_inspected.width as usize != tw
+                            || tile_inspected.height as usize != th
+                        {
+                            return Err(Error::InvalidData(
+                                "grid alfa karolarının boyutları uyumsuz",
+                            ));
+                        }
                     }
-                    let tile_inspected = inspect_item_dimensions(container, aid, 1, butce, config)?;
-                    if tile_inspected.bit_depth != inspected.bit_depth {
-                        return Err(Error::InvalidData(
-                            "grid alfa karosu bit derinliği birincil görüntü bit derinliğiyle eşleşmiyor",
-                        ));
+                } else {
+                    let mut seen_guard = ButceTutucu::bos(butce);
+                    let mut seen = crate::avif::boxes::FxIndexSet::default();
+                    crate::avif::boxes::reserve_indexset_exact(
+                        &mut seen,
+                        alpha_tile_ids.len(),
+                        &mut seen_guard,
+                    )?;
+                    seen.insert(alpha_tile_ids[0]);
+                    for &aid in &alpha_tile_ids[1..] {
+                        if !seen.insert(aid) {
+                            continue;
+                        }
+                        let tile_inspected =
+                            inspect_item_dimensions(container, aid, true, 1, butce, config)?;
+                        if tile_inspected.bit_depth != inspected.bit_depth {
+                            return Err(Error::InvalidData(
+                                "grid alfa karosu bit derinliği birincil görüntü bit derinliğiyle eşleşmiyor",
+                            ));
+                        }
+                        if tile_inspected.width as usize != tw
+                            || tile_inspected.height as usize != th
+                        {
+                            return Err(Error::InvalidData(
+                                "grid alfa karolarının boyutları uyumsuz",
+                            ));
+                        }
                     }
+                }
+                let out_w = grid.output_width as usize;
+                let out_h = grid.output_height as usize;
+                if tw == 0
+                    || th == 0
+                    || cols.checked_mul(tw).is_none_or(|cw| cw < out_w)
+                    || rows.checked_mul(th).is_none_or(|ch| ch < out_h)
+                    || (cols - 1)
+                        .checked_mul(tw)
+                        .is_none_or(|min_w| min_w >= out_w)
+                    || (rows - 1)
+                        .checked_mul(th)
+                        .is_none_or(|min_h| min_h >= out_h)
+                {
+                    return Err(Error::InvalidData(
+                        "grid alfa output_width x output_height ISO/IEC 23008-12 karo kaplama aralığı dışında",
+                    ));
+                }
+                let mut grid_ispe: Option<(u32, u32)> = None;
+                for (p, _) in container.item_properties(*grid_item_id)? {
+                    if let ItemProperty::Ispe { width, height } = p {
+                        if *width == 0
+                            || *height == 0
+                            || *width > grid.output_width
+                            || *height > grid.output_height
+                        {
+                            return Err(Error::InvalidData(
+                                "grid ispe boyutları sıfır veya output_width x output_height değerinden büyük",
+                            ));
+                        }
+                        grid_ispe = Some((*width, *height));
+                    }
+                }
+                let (raw_aw, raw_ah) = grid_ispe.unwrap_or((grid.output_width, grid.output_height));
+                let grid_x = extract_item_clap_irot_imir(container, *grid_item_id)?;
+                let (eff_aw, eff_ah) =
+                    apply_clap_and_irot_dimensions(raw_aw, raw_ah, grid_x.0.as_ref(), grid_x.1)?;
+                if eff_aw != inspected.width || eff_ah != inspected.height {
+                    return Err(Error::InvalidData(
+                        "alfa düzlemi boyutları birincil görüntü boyutlarıyla eşleşmiyor",
+                    ));
                 }
             }
         }
@@ -1075,6 +1377,7 @@ fn parse_info_from_container(
         inspected.raw_width,
         inspected.raw_height,
         butce,
+        config,
     )?
     .map(|(_, meta, gm_guard)| {
         _info_guard.birlestir(gm_guard);
@@ -2758,17 +3061,50 @@ fn decode_item_planar_with_raw_dims(
     };
 
     let props = container.item_properties(item_id)?;
+    let mut has_ispe = false;
+    let mut item_pixi_bd: Option<BitDepth> = None;
     for (p, _) in props {
-        if let ItemProperty::Ispe { width, height } = p {
-            if *width == 0 || *height == 0 || *width > buf.width || *height > buf.height {
-                return Err(Error::InvalidData(
-                    "ispe boyutları sıfır veya çözülen görüntü boyutlarından büyük",
-                ));
+        match p {
+            ItemProperty::Ispe { width, height } => {
+                if *width == 0 || *height == 0 || *width > buf.width || *height > buf.height {
+                    return Err(Error::InvalidData(
+                        "ispe boyutları sıfır veya çözülen görüntü boyutlarından büyük",
+                    ));
+                }
+                has_ispe = true;
+                if *width < buf.width || *height < buf.height {
+                    crop_planar(&mut buf, 0, 0, *width, *height, butce)?;
+                }
             }
-            if *width < buf.width || *height < buf.height {
-                crop_planar(&mut buf, 0, 0, *width, *height, butce)?;
+            ItemProperty::Pixi { bits_per_channel } => {
+                if let Some(&first_bpc) = bits_per_channel.first() {
+                    let bd =
+                        BitDepth::from_bits(u32::from(first_bpc)).ok_or(Error::InvalidData(
+                            "pixi bit derinliği AV1 (8, 10 veya 12 bit) ile uyumsuz",
+                        ))?;
+                    if item_pixi_bd.is_some_and(|prev| prev != bd) || bd != buf.bit_depth {
+                        return Err(Error::InvalidData(
+                            "öğe pixi bit derinliği çözülen görüntü bit derinliğiyle uyuşmuyor",
+                        ));
+                    }
+                    item_pixi_bd = Some(bd);
+                }
             }
+            ItemProperty::Av1C(av1c) => {
+                let (exp_bd, exp_cf) = av1c_to_format(av1c)?;
+                if buf.bit_depth != exp_bd || (!is_alpha && buf.chroma_format != exp_cf) {
+                    return Err(Error::InvalidData(
+                        "öğe av1C bit derinliği veya kroma biçimi çözülen görüntüyle uyuşmuyor",
+                    ));
+                }
+            }
+            _ => {}
         }
+    }
+    if config.strict && !has_ispe && matches!(&info.item_type, b"av01" | b"grid") {
+        return Err(Error::InvalidData(
+            "katı kipte (strict) görüntü öğesinde ispe özelliği zorunludur",
+        ));
     }
     let pre_xform_w = buf.width;
     let pre_xform_h = buf.height;
@@ -2895,15 +3231,17 @@ fn decode_from_container(
             AlphaSource::Direct(aid) => {
                 let mut ab =
                     decode_item_planar(container, *aid, config, config.n_threads, true, 0, &butce)?;
-                // libavif uyumu: alfa öğesinin kendi irot/imir/clap dönüşümleri dikkate alınmaz,
-                // birincil öğenin dönüşümleri birincil görüntü ile birlikte alfa düzlemine de uygulanır.
-                let alpha_has_transforms = container.item_properties(*aid)?.any(|(p, _)| {
-                    matches!(
-                        p,
-                        ItemProperty::Clap(_) | ItemProperty::Irot(_) | ItemProperty::Imir(_)
-                    )
-                });
-                if !alpha_has_transforms {
+                let primary_x = extract_item_clap_irot_imir(container, primary_id)?;
+                let alpha_x = extract_item_clap_irot_imir(container, *aid)?;
+                let alpha_has_transforms =
+                    alpha_x.0.is_some() || alpha_x.1.is_some() || alpha_x.2.is_some();
+                if alpha_has_transforms {
+                    if alpha_x != primary_x {
+                        return Err(Error::InvalidData(
+                            "alfa öğesi dönüşüm özellikleri birincil görüntü ile eşleşmiyor",
+                        ));
+                    }
+                } else {
                     apply_item_transforms(container, primary_id, &mut ab, &butce)?;
                 }
                 ab
@@ -2925,6 +3263,18 @@ fn decode_from_container(
                     0,
                     &butce,
                 )?;
+                for (p, _) in container.item_properties(*grid_item_id)? {
+                    if let ItemProperty::Ispe { width, height } = p {
+                        if *width == 0 || *height == 0 || *width > ab.width || *height > ab.height {
+                            return Err(Error::InvalidData(
+                                "ispe boyutları sıfır veya çözülen görüntü boyutlarından büyük",
+                            ));
+                        }
+                        if *width < ab.width || *height < ab.height {
+                            crop_planar(&mut ab, 0, 0, *width, *height, &butce)?;
+                        }
+                    }
+                }
                 apply_item_transforms(container, *grid_item_id, &mut ab, &butce)?;
                 ab
             }
@@ -2958,9 +3308,11 @@ fn decode_from_container(
     // ISO 21496-1 `tmap` üst veri ayrıştırması ve normatif doğrulaması her zaman yürütülür;
     // kazanç haritası pikselleri yalnızca `config.decode_gain_map == true` olduğunda çözülür.
     let (gain_map_metadata, gain_map) = if !config.decode_gain_map
-        && let Some((ref mut ci, _)) = cached_info
+        && cached_info
+            .as_ref()
+            .is_some_and(|(ci, _)| ci.gain_map_metadata.is_none())
     {
-        (ci.gain_map_metadata.take(), None)
+        (None, None)
     } else {
         if let Some((ref mut ci, ref mut info_carry)) = cached_info
             && let Some(dropped_gm) = ci.gain_map_metadata.take()
@@ -2968,8 +3320,9 @@ fn decode_from_container(
         {
             info_carry.dusur(alt_icc.len());
         }
-        let tmap_opt =
-            find_and_validate_tmap(container, primary_id, base_raw_w, base_raw_h, &butce)?;
+        let tmap_opt = find_and_validate_tmap(
+            container, primary_id, base_raw_w, base_raw_h, &butce, config,
+        )?;
 
         if let Some((gm_item_id, gm_meta, tmap_guard)) = tmap_opt {
             img_guard.birlestir(tmap_guard);

@@ -3426,4 +3426,76 @@ fn avif_box_order_iinf_count_and_essential_property_guards() {
         parse_info(&file_bad_iprp),
         Err(Error::InvalidData(_))
     ));
+
+    // 3. Alt kutuda size == 0, yinelenen üst düzey ftyp ve ipma içinde yinelenen item_id reddedilmeli.
+    let mut zero_child_box = Vec::new();
+    zero_child_box.extend_from_slice(&0u32.to_be_bytes());
+    zero_child_box.extend_from_slice(b"free");
+    let meta_zero_child = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            ok_iinf.as_slice(),
+            iprp_ok.as_slice(),
+            iloc.as_slice(),
+            idat.as_slice(),
+            zero_child_box.as_slice(),
+        ]
+        .concat(),
+    );
+    assert!(matches!(
+        parse_info(&[ftyp.as_slice(), meta_zero_child.as_slice()].concat()),
+        Err(Error::InvalidData(_))
+    ));
+
+    let ok_meta = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            ok_iinf.as_slice(),
+            iprp_ok.as_slice(),
+            iloc.as_slice(),
+            idat.as_slice(),
+        ]
+        .concat(),
+    );
+    let dup_ftyp_file = [ftyp.as_slice(), ftyp.as_slice(), ok_meta.as_slice()].concat();
+    assert!(matches!(
+        parse_info(&dup_ftyp_file),
+        Err(Error::InvalidData(_))
+    ));
+
+    let mut dup_ipma_body = Vec::new();
+    dup_ipma_body.extend_from_slice(&2u32.to_be_bytes());
+    dup_ipma_body.extend_from_slice(&1u16.to_be_bytes());
+    dup_ipma_body.push(1);
+    dup_ipma_body.push(1);
+    dup_ipma_body.extend_from_slice(&1u16.to_be_bytes());
+    dup_ipma_body.push(1);
+    dup_ipma_body.push(2);
+    let dup_ipma = make_full_box(b"ipma", 0, 0, &dup_ipma_body);
+    let meta_dup_ipma = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            ok_iinf.as_slice(),
+            make_box(b"iprp", &[ipco.as_slice(), dup_ipma.as_slice()].concat()).as_slice(),
+            iloc.as_slice(),
+            idat.as_slice(),
+        ]
+        .concat(),
+    );
+    assert!(matches!(
+        parse_info(&[ftyp.as_slice(), meta_dup_ipma.as_slice()].concat()),
+        Err(Error::InvalidData(_))
+    ));
 }
