@@ -64,12 +64,25 @@ fn dav1d_def_contents() -> String {
 
 fn windows_msvc_machine(target_triple: Option<&str>) -> &'static str {
     let t = target_triple.unwrap_or(env::consts::ARCH);
-    if t.contains("aarch64") || t.contains("arm64") {
+    if t.contains("arm64ec") {
+        "ARM64EC"
+    } else if t.contains("aarch64") || t.contains("arm64") {
         "ARM64"
     } else if t.contains("i686") || t.contains("i586") || t == "x86" {
         "X86"
     } else {
         "X64"
+    }
+}
+
+fn windows_gnu_machine(target_triple: Option<&str>) -> &'static str {
+    let t = target_triple.unwrap_or(env::consts::ARCH);
+    if t.contains("aarch64") || t.contains("arm64") {
+        "arm64"
+    } else if t.contains("i686") || t.contains("i586") || t == "x86" {
+        "i386"
+    } else {
+        "i386:x86-64"
     }
 }
 
@@ -80,14 +93,15 @@ fn try_generate_windows_import_lib(
 ) -> Option<PathBuf> {
     let def_path = rel_dir.join("dav1d_exports.def");
     fs::write(&def_path, dav1d_def_contents()).ok()?;
-    match platform {
+    let result = match platform {
         TargetPlatform::WindowsMsvc => {
             let out_lib = rel_dir.join("dav1d_generated.dll.lib");
-            let _ = fs::remove_file(&out_lib);
             let machine_arg = format!("/MACHINE:{}", windows_msvc_machine(target_triple));
             let def_arg = format!("/DEF:{}", def_path.display());
             let out_arg = format!("/OUT:{}", out_lib.display());
+            let mut ok = false;
             for tool in ["llvm-lib", "lib", "lib.exe"] {
+                let _ = fs::remove_file(&out_lib);
                 if let Ok(st) = Command::new(tool)
                     .arg("/NOLOGO")
                     .arg(&machine_arg)
@@ -97,16 +111,31 @@ fn try_generate_windows_import_lib(
                     && st.success()
                     && out_lib.is_file()
                 {
-                    return Some(out_lib);
+                    ok = true;
+                    break;
                 }
             }
-            None
+            if ok {
+                Some(out_lib)
+            } else {
+                let _ = fs::remove_file(&out_lib);
+                None
+            }
         }
         TargetPlatform::WindowsGnu => {
             let out_lib = rel_dir.join("libdav1d_generated.dll.a");
-            let _ = fs::remove_file(&out_lib);
-            for tool in ["llvm-dlltool", "x86_64-w64-mingw32-dlltool", "dlltool"] {
+            let machine = windows_gnu_machine(target_triple);
+            let arch_tool = match machine {
+                "arm64" => "aarch64-w64-mingw32-dlltool",
+                "i386" => "i686-w64-mingw32-dlltool",
+                _ => "x86_64-w64-mingw32-dlltool",
+            };
+            let mut ok = false;
+            for tool in ["llvm-dlltool", arch_tool, "dlltool"] {
+                let _ = fs::remove_file(&out_lib);
                 if let Ok(st) = Command::new(tool)
+                    .arg("-m")
+                    .arg(machine)
                     .arg("-d")
                     .arg(&def_path)
                     .arg("-l")
@@ -115,13 +144,21 @@ fn try_generate_windows_import_lib(
                     && st.success()
                     && out_lib.is_file()
                 {
-                    return Some(out_lib);
+                    ok = true;
+                    break;
                 }
             }
-            None
+            if ok {
+                Some(out_lib)
+            } else {
+                let _ = fs::remove_file(&out_lib);
+                None
+            }
         }
         _ => None,
-    }
+    };
+    let _ = fs::remove_file(&def_path);
+    result
 }
 
 enum InstallAction {
@@ -680,10 +717,7 @@ fn run() -> Result<(), String> {
         ),
         TargetPlatform::WindowsGnu => (
             "dav1d.dll".to_string(),
-            vec![
-                "-C".to_string(),
-                "link-arg=-Wl,-soname,dav1d.dll".to_string(),
-            ],
+            Vec::new(),
             "av1oxide.dll",
             "libav1oxide.a",
             "-ladvapi32 -lbcrypt -lkernel32 -lntdll -luserenv -lws2_32",
@@ -857,10 +891,12 @@ Cflags: -I${{includedir}}\n"
             static_src.display()
         ));
     }
+    let mut temp_gen_imp: Option<PathBuf> = None;
     if let Some((imp_src, imp_dst)) = windows_import_lib {
         if let Some(gen_imp) =
             try_generate_windows_import_lib(platform, target_triple_arg.as_deref(), &rel_dir)
         {
+            temp_gen_imp = Some(gen_imp.clone());
             actions.push(InstallAction::CopyFile {
                 src: gen_imp,
                 dst: imp_dst,
@@ -880,7 +916,11 @@ Cflags: -I${{includedir}}\n"
         }
     }
 
-    execute_transactional_install(&required_dirs, &actions)?;
+    let install_res = execute_transactional_install(&required_dirs, &actions);
+    if let Some(p) = temp_gen_imp {
+        let _ = fs::remove_file(p);
+    }
+    install_res?;
 
     println!(
         "av1oxide v{} drop-in libdav1d ({} / API {}) öneki kuruldu: {}",

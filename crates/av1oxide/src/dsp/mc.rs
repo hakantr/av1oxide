@@ -1921,5 +1921,68 @@ mod tests {
             );
             assert_eq!(dst_act, dst_ref, "10bpc x={x} y={y}");
         }
+
+        // Sözleşme dışı bw=0 ve 10bpc 0xFFFF ham baytları paniksiz işlenmeli.
+        let mut dst_zero = [0u8; 16];
+        (scalar_dsp.for_bit_depth(BitDepth::Eight).mc.emu_edge)(
+            0,
+            8,
+            8,
+            8,
+            0,
+            0,
+            &mut dst_zero,
+            8,
+            &src8,
+            8,
+            BitDepth::Eight,
+            255,
+        );
+        (active_dsp.for_bit_depth(BitDepth::Eight).mc.emu_edge)(
+            0,
+            8,
+            8,
+            8,
+            0,
+            0,
+            &mut dst_zero,
+            8,
+            &src8,
+            8,
+            BitDepth::Eight,
+            255,
+        );
+        let raw_ffff = [0xFFu8; 128];
+        let mut dst_ffff_ref = [0u8; 128];
+        let mut dst_ffff_act = [0u8; 128];
+        (scalar_dsp.for_bit_depth(BitDepth::Ten).mc.emu_edge)(
+            8,
+            8,
+            8,
+            8,
+            -4,
+            -4,
+            &mut dst_ffff_ref,
+            16,
+            &raw_ffff,
+            16,
+            BitDepth::Ten,
+            1023,
+        );
+        (active_dsp.for_bit_depth(BitDepth::Ten).mc.emu_edge)(
+            8,
+            8,
+            8,
+            8,
+            -4,
+            -4,
+            &mut dst_ffff_act,
+            16,
+            &raw_ffff,
+            16,
+            BitDepth::Ten,
+            1023,
+        );
+        assert_eq!(dst_ffff_act, dst_ffff_ref);
     }
 }

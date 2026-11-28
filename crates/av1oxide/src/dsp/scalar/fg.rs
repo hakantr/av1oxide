@@ -295,7 +295,9 @@ pub fn fgy_32x32xn<const BPC: u32>(
     row_num: usize,
     bd: FgBitDepth,
 ) {
-    debug_assert_eq!(bd.bits(), BPC, "yuva bit derinliği ≠ çağrı");
+    if bd.bits() != BPC {
+        return;
+    }
     let bd = bpc_bd::<BPC>();
     let bpp = bd.bytes();
     let max = bd.bitdepth_max();
@@ -309,7 +311,6 @@ pub fn fgy_32x32xn<const BPC: u32>(
         && (8..=11).contains(&data.scaling_shift)
         && scaling.len() > max as usize
         && need.is_some_and(|n| src.len() >= n && dst.len() >= n);
-    debug_assert!(ok, "fgy_32x32xn sözleşme dışı girdi");
     if !ok {
         return;
     }
@@ -419,7 +420,9 @@ fn fguv_32x32xn<const BPC: u32>(
     sy: usize,
     bd: FgBitDepth,
 ) {
-    debug_assert_eq!(bd.bits(), BPC, "yuva bit derinliği ≠ çağrı");
+    if bd.bits() != BPC || sx > 1 || sy > 1 {
+        return;
+    }
     let bd = bpc_bd::<BPC>();
     let bpp = bd.bytes();
     let max = bd.bitdepth_max();
@@ -427,19 +430,17 @@ fn fguv_32x32xn<const BPC: u32>(
         .checked_mul(stride)
         .and_then(|r| pw.checked_mul(bpp).and_then(|w| r.checked_add(w)));
     let luma_need = (bh.saturating_sub(1))
-        .checked_shl(sy as u32)
+        .checked_mul(1usize << sy)
         .and_then(|r| r.checked_mul(luma_stride))
         .and_then(|r| {
             (pw.saturating_sub(1))
-                .checked_shl(sx as u32)
+                .checked_mul(1usize << sx)
                 .and_then(|x| x.checked_add(sx + 1))
                 .and_then(|x| x.checked_mul(bpp))
                 .and_then(|w| r.checked_add(w))
         });
     let ok = pw > 0
         && bh > 0
-        && sx <= 1
-        && sy <= 1
         && bh <= FG_BLOCK_SIZE >> sy
         && stride.is_multiple_of(bpp)
         && luma_stride.is_multiple_of(bpp)
@@ -448,7 +449,6 @@ fn fguv_32x32xn<const BPC: u32>(
         && scaling.len() > max as usize
         && uv_need.is_some_and(|n| src.len() >= n && dst.len() >= n)
         && luma_need.is_some_and(|n| luma.len() >= n);
-    debug_assert!(ok, "fguv_32x32xn sözleşme dışı girdi");
     if !ok {
         return;
     }

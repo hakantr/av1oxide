@@ -374,7 +374,7 @@ fn save_tmvs_neon(
             let Some(&b0) = grid.get(base + x * 2 + 1) else {
                 break;
             };
-            let lg0 = BW8_SHIFT_TAB[usize::from(b0.bs) & 31];
+            let lg0 = BW8_SHIFT_TAB.get(usize::from(b0.bs)).copied().unwrap_or(0);
             let step = 1usize << lg0;
             let cand = select_temporal_candidate_neon(b0, &sign_lut);
             write_temporal_neon(rp, rp_row + x, lg0, cand, shuf0, shuf1, shuf2);

@@ -980,6 +980,18 @@ mod tests {
                         }
                         continue;
                     }
+                    // Ham kimlik (`r#ident`, ör. `r#r`, `r#br`, `r#cr`): `#` baytını `_` ile
+                    // değiştirerek hemen ardından gelen `r`/`br`/`cr` sonekinin yeni bir ham dizge
+                    // öneki sanılmasını önle (`out.len() == i` değişmezi korunur).
+                    if tek_r
+                        && i + 2 < b.len()
+                        && b[i + 1] == b'#'
+                        && (b[i + 2].is_ascii_alphabetic() || b[i + 2] == b'_' || b[i + 2] >= 0x80)
+                    {
+                        out.extend_from_slice(b"r_");
+                        i += 2;
+                        continue;
+                    }
                 }
             }
 
@@ -1040,6 +1052,17 @@ mod tests {
                         i = k + 1;
                         continue;
                     }
+                }
+                // Ham yaşam süresi (`'r#ident`, ör. `'r#r`, `'r#br`, `'r#cr`): `#` baytını `_`
+                // ile değiştirerek `'r#r"\""` içindeki `r` sonekinin ham dizge sanılmasını önle.
+                if i + 3 < b.len()
+                    && b[i + 1] == b'r'
+                    && b[i + 2] == b'#'
+                    && (b[i + 3].is_ascii_alphabetic() || b[i + 3] == b'_' || b[i + 3] >= 0x80)
+                {
+                    out.extend_from_slice(b"'r_");
+                    i += 3;
+                    continue;
                 }
                 out.push(b'\'');
                 i += 1;
@@ -1140,5 +1163,22 @@ mod tests {
         );
         let kayitlar = super::envanter::metin_envanteri(&girdi);
         assert_eq!(kayitlar, vec![(super::envanter::Tur::Blok, 2, 1)]);
+
+        // Ham yaşam süresi ('r#r) ve ham kimlik (r#r, r#br, r#cr) ardından gelen dizge de
+        // ham dizge sanılmamalı.
+        let girdi_ham = format!(
+            "fn g<'r#r>(_: &'r#r\"\\\"\") {{\n\
+             let _ = (r#r\"\\\"\", r#br\"\\\"\", r#cr\"\\\"\");\n\
+             {k} {{ let _ = 1; }}\n\
+             // \"\n\
+             }}\n"
+        );
+        let temiz_ham = yorumsuz_kod(&girdi_ham);
+        assert!(
+            temiz_ham.contains(&format!("{k} {{")),
+            "ham yaşam süresi/kimlik ardından gelen dizge ham dizge sanılıp bloğu gizlememeli: {temiz_ham:?}"
+        );
+        let kayitlar_ham = super::envanter::metin_envanteri(&girdi_ham);
+        assert_eq!(kayitlar_ham, vec![(super::envanter::Tur::Blok, 3, 1)]);
     }
 }

@@ -297,8 +297,8 @@ pub fn fguv_sozlesmesi(
     }
     let luma_son = pw
         .checked_sub(1)
-        .and_then(|v| v.checked_shl(sx as u32))
-        .map(|v| v + sx + 1);
+        .and_then(|v| v.checked_mul(1usize << sx))
+        .and_then(|v| v.checked_add(sx + 1));
     fgy_sozlesmesi(dst_len, src_len, stride, pw, bh, data)
         && bh <= FG_BLOCK_SIZE >> sy
         && uv_katsayi_sozlesmesi(data, uv)
@@ -363,7 +363,7 @@ pub fn fguv16_sozlesmesi(
     }
     let luma_son = pw
         .checked_sub(1)
-        .and_then(|v| v.checked_shl(sx as u32))
+        .and_then(|v| v.checked_mul(1usize << sx))
         .and_then(|v| v.checked_add(sx + 1))
         .and_then(|v| v.checked_mul(2));
     fgy16_sozlesmesi(dst_len, src_len, stride, pw, bh, data, bd)
@@ -473,6 +473,34 @@ mod tests {
             0,
             1,
             64,
+            &data,
+            FgBitDepth::B10,
+        ));
+        let huge_pw = (usize::MAX >> 1) + 2;
+        assert!(!fguv_sozlesmesi(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX,
+            huge_pw,
+            1,
+            usize::MAX,
+            usize::MAX,
+            0,
+            1,
+            0,
+            &data,
+        ));
+        assert!(!fguv16_sozlesmesi(
+            usize::MAX,
+            usize::MAX,
+            usize::MAX - 1,
+            huge_pw,
+            1,
+            usize::MAX,
+            usize::MAX - 1,
+            0,
+            1,
+            0,
             &data,
             FgBitDepth::B10,
         ));

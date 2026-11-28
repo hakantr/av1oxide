@@ -1179,7 +1179,6 @@ fn emu_edge_bpc<const BPC: u32>(
     src_stride: usize,
 ) {
     let bpp = bpp_of(BPC);
-    debug_assert!(iw >= 1 && ih >= 1 && bw >= 1 && bh >= 1);
     let sinir = 1..=65_536usize;
     if !(sinir.contains(&bw) && sinir.contains(&bh) && sinir.contains(&iw) && sinir.contains(&ih)) {
         return;
@@ -1223,33 +1222,32 @@ fn emu_edge_bpc<const BPC: u32>(
         dst[d + left_ext * bpp..d + (left_ext + center_w) * bpp]
             .copy_from_slice(&src[s..s + center_w * bpp]);
         // Sol kenar: `pixel_set(blk, blk[left_ext], left_ext)`.
-        let edge_left = load::<BPC>(dst, d + left_ext * bpp);
+        let mut edge_left = [0u8; 2];
+        edge_left[..bpp].copy_from_slice(&dst[d + left_ext * bpp..d + (left_ext + 1) * bpp]);
         for k in 0..left_ext {
-            store::<BPC>(dst, d + k * bpp, edge_left);
+            dst[d + k * bpp..d + (k + 1) * bpp].copy_from_slice(&edge_left[..bpp]);
         }
         // Sağ kenar: `pixel_set(blk + left_ext + center_w, blk[...−1], right_ext)`.
-        let edge_right = load::<BPC>(dst, d + (left_ext + center_w - 1) * bpp);
+        let mut edge_right = [0u8; 2];
+        let r_src = d + (left_ext + center_w - 1) * bpp;
+        edge_right[..bpp].copy_from_slice(&dst[r_src..r_src + bpp]);
         for k in 0..right_ext {
-            store::<BPC>(dst, d + (left_ext + center_w + k) * bpp, edge_right);
+            let r_dst = d + (left_ext + center_w + k) * bpp;
+            dst[r_dst..r_dst + bpp].copy_from_slice(&edge_right[..bpp]);
         }
     }
+    let row_bytes = bw * bpp;
     // Üst: görünür bloğun ilk satırını `top_ext` kez kopyala.
+    let first_vis = top_ext * dst_stride;
     for row in 0..top_ext {
-        let s = top_ext * dst_stride;
         let d = row * dst_stride;
-        for k in 0..bw {
-            let p = load::<BPC>(dst, s + k * bpp);
-            store::<BPC>(dst, d + k * bpp, p);
-        }
+        dst.copy_within(first_vis..first_vis + row_bytes, d);
     }
     // Alt: son görünür satırı `bottom_ext` kez kopyala.
     let last = (top_ext + center_h - 1) * dst_stride;
     for row in 0..bottom_ext {
         let d = (top_ext + center_h + row) * dst_stride;
-        for k in 0..bw {
-            let p = load::<BPC>(dst, last + k * bpp);
-            store::<BPC>(dst, d + k * bpp, p);
-        }
+        dst.copy_within(last..last + row_bytes, d);
     }
 }
 
@@ -1715,21 +1713,10 @@ pub fn emu_edge<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
-    bpc_dispatch!(
-        bit_depth,
-        emu_edge_bpc,
-        bw,
-        bh,
-        iw,
-        ih,
-        x,
-        y,
-        dst,
-        dst_stride,
-        src,
-        src_stride
-    );
+    if bit_depth.bits() != BPC || u32::from(bitdepth_max) != (1u32 << BPC) - 1 {
+        return;
+    }
+    emu_edge_bpc::<BPC>(bw, bh, iw, ih, x, y, dst, dst_stride, src, src_stride);
 }
 
 /// S15.5 pilotunun giriş noktası — yeni genel skaler çekirdekle **tutarlıdır**.
