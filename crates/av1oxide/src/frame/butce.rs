@@ -319,10 +319,9 @@ impl Butce {
         Self::yeni(None, 0)
     }
 
-    /// Şu an sayılan canlı bayt (birim testleri).
-    #[cfg(test)]
+    /// Şu an sayılan canlı bayt.
     pub(crate) fn canli(&self) -> usize {
-        // ORDERING: Test gözlemi; önceki `ayir`/`birak` atomik yazımlarının
+        // ORDERING: Önceki `ayir`/`birak` atomik yazımlarının
         // en son değerini aynı atomik değişken üzerinde okur.
         self.canli.load(Ordering::Acquire)
     }

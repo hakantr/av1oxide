@@ -271,6 +271,7 @@ mod imp {
     /// `&'static T` referansının Strict Provenance bilgisini korur.
     pub(crate) struct OnceLock<T: 'static> {
         cell: AtomicCell<(Option<&'static T>, [usize; 2])>,
+        ready: AtomicBool,
         init_lock: AtomicBool,
     }
 
@@ -280,13 +281,16 @@ mod imp {
         pub(crate) const fn new() -> Self {
             Self {
                 cell: AtomicCell::new((None, [0; 2])),
+                ready: AtomicBool::new(false),
                 init_lock: AtomicBool::new(false),
             }
         }
 
         /// Hücre boşsa `f` ile tek seferlik başlatır ve `'static` referansını döndürür.
         pub(crate) fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &'static T {
-            if let Some(val) = self.cell.load().0 {
+            if self.ready.load(Ordering::Acquire)
+                && let Some(val) = self.cell.load().0
+            {
                 return val;
             }
             let backoff = Backoff::new();
@@ -295,7 +299,9 @@ mod imp {
                 .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
                 .is_err()
             {
-                if let Some(val) = self.cell.load().0 {
+                if self.ready.load(Ordering::Acquire)
+                    && let Some(val) = self.cell.load().0
+                {
                     return val;
                 }
                 backoff.snooze();
@@ -307,11 +313,14 @@ mod imp {
                 }
             }
             let _unlock = Unlock(&self.init_lock);
-            if let Some(val) = self.cell.load().0 {
+            if self.ready.load(Ordering::Acquire)
+                && let Some(val) = self.cell.load().0
+            {
                 return val;
             }
             let leaked: &'static T = Box::leak(Box::new(f()));
             self.cell.store((Some(leaked), [0; 2]));
+            self.ready.store(true, Ordering::Release);
             leaked
         }
     }

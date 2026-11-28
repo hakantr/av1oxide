@@ -1378,6 +1378,7 @@ fn gen_picture(ctx: &mut ContextInner) -> c_int {
                 ctx.pending_offset = 0;
                 ctx.pending_tag = 0;
                 cleanup_orphaned_preallocs(ctx);
+                let ready = output_picture_ready(ctx, false);
                 // C `dav1d` `src/obu.c:1310-1316`: `frame_size_limit` (`ERANGE`) hatasında
                 // `c->cached_error_props` güncellenmeden doğrudan `DAV1D_ERR(ERANGE)` dönülür.
                 if !(prealloc_err.is_none() && code == dav1d_err(crate::capi::ERANGE)) {
@@ -1386,7 +1387,7 @@ fn gen_picture(ctx: &mut ContextInner) -> c_int {
                 let mut fb_drop = fallback_props;
                 data_props_unref_value(&mut fb_drop);
                 cleanup_all_unused_packet_props(ctx);
-                if output_picture_ready(ctx, false) {
+                if ready {
                     break;
                 }
                 return code;
