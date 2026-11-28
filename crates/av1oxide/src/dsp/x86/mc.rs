@@ -259,16 +259,12 @@ fn put_giris<const FH: usize, const FV: usize>(
     let ok = bit_depth == BitDepth::Eight
         && dst_stride >= w
         && h >= 1
-        && simd_sozlesmesi(
-            src.len(),
-            src_stride,
-            w,
-            h,
-            mx,
-            my,
-            dst.len(),
-            (h - 1) * dst_stride + w,
-        );
+        && (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w))
+            .is_some_and(|son| {
+                simd_sozlesmesi(src.len(), src_stride, w, h, mx, my, dst.len(), son)
+            });
     if !ok {
         skaler_devri_say();
         put_skaler::<FH, FV>(
@@ -334,7 +330,8 @@ fn prep_giris<const FH: usize, const FV: usize>(
     bitdepth_max: u16,
 ) {
     let ok = bit_depth == BitDepth::Eight
-        && simd_sozlesmesi(src.len(), src_stride, w, h, mx, my, tmp.len(), w * h);
+        && w.checked_mul(h)
+            .is_some_and(|wh| simd_sozlesmesi(src.len(), src_stride, w, h, mx, my, tmp.len(), wh));
     if !ok {
         skaler_devri_say();
         prep_skaler::<FH, FV>(tmp, src, src_stride, w, h, mx, my, bit_depth, bitdepth_max);
@@ -395,16 +392,12 @@ pub(super) fn put_giris_icl<const FH: usize, const FV: usize>(
     let ok = bit_depth == BitDepth::Eight
         && dst_stride >= w
         && h >= 1
-        && simd_sozlesmesi(
-            src.len(),
-            src_stride,
-            w,
-            h,
-            mx,
-            my,
-            dst.len(),
-            (h - 1) * dst_stride + w,
-        );
+        && (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w))
+            .is_some_and(|son| {
+                simd_sozlesmesi(src.len(), src_stride, w, h, mx, my, dst.len(), son)
+            });
     if !ok {
         skaler_devri_say();
         put_skaler::<FH, FV>(
@@ -471,7 +464,8 @@ pub(super) fn prep_giris_icl<const FH: usize, const FV: usize>(
     bitdepth_max: u16,
 ) {
     let ok = bit_depth == BitDepth::Eight
-        && simd_sozlesmesi(src.len(), src_stride, w, h, mx, my, tmp.len(), w * h);
+        && w.checked_mul(h)
+            .is_some_and(|wh| simd_sozlesmesi(src.len(), src_stride, w, h, mx, my, tmp.len(), wh));
     if !ok {
         skaler_devri_say();
         prep_skaler::<FH, FV>(tmp, src, src_stride, w, h, mx, my, bit_depth, bitdepth_max);

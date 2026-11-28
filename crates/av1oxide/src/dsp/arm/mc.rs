@@ -938,23 +938,19 @@ pub(super) fn put_kabul<const BPC: u32>(
     let bpp = if BPC == 8 { 1 } else { 2 };
     bd_uyumlu::<BPC>(bd, bdmax)
         && h >= 1
-        && ds >= w * bpp
-        && if BPC == 8 {
-            simd_sozlesmesi(src_len, ss, w, h, mx, my, dst_len, (h - 1) * ds + w)
-        } else {
-            simd16_sozlesmesi(
-                src_len,
-                ss,
-                w,
-                h,
-                mx,
-                my,
-                bd,
-                bdmax,
-                dst_len,
-                (h - 1) * ds + 2 * w,
-            )
-        }
+        && w.checked_mul(bpp).is_some_and(|wb| {
+            ds >= wb
+                && (h - 1)
+                    .checked_mul(ds)
+                    .and_then(|v| v.checked_add(wb))
+                    .is_some_and(|son| {
+                        if BPC == 8 {
+                            simd_sozlesmesi(src_len, ss, w, h, mx, my, dst_len, son)
+                        } else {
+                            simd16_sozlesmesi(src_len, ss, w, h, mx, my, bd, bdmax, dst_len, son)
+                        }
+                    })
+        })
 }
 
 /// `prep` sözleşmesi (8 / 10 / 12 bpc).
@@ -971,11 +967,13 @@ pub(super) fn prep_kabul<const BPC: u32>(
     bdmax: u16,
 ) -> bool {
     bd_uyumlu::<BPC>(bd, bdmax)
-        && if BPC == 8 {
-            simd_sozlesmesi(src_len, ss, w, h, mx, my, tmp_len, w * h)
-        } else {
-            simd16_sozlesmesi(src_len, ss, w, h, mx, my, bd, bdmax, tmp_len, w * h)
-        }
+        && w.checked_mul(h).is_some_and(|wh| {
+            if BPC == 8 {
+                simd_sozlesmesi(src_len, ss, w, h, mx, my, tmp_len, wh)
+            } else {
+                simd16_sozlesmesi(src_len, ss, w, h, mx, my, bd, bdmax, tmp_len, wh)
+            }
+        })
 }
 
 /// Sözleşme dışı `put`: skaler devir.
@@ -1262,17 +1260,19 @@ pub(super) fn bilesik_kabul<const BPC: u32>(
     bd: BitDepth,
     bdmax: u16,
 ) -> bool {
-    let ek = match tur {
-        Bilesik::Avg => true,
-        Bilesik::WAvg => (0..=16).contains(&weight),
-        Bilesik::Mask => mask_len >= w * h,
-    };
-    ek && bd_uyumlu::<BPC>(bd, bdmax)
-        && if BPC == 8 {
-            bilesik_sozlesmesi(w, h, 4, t1, t2, w * h, dst_len, ds)
-        } else {
-            bilesik16_sozlesmesi(w, h, 4, t1, t2, dst_len, ds, bd, bdmax)
-        }
+    bd_uyumlu::<BPC>(bd, bdmax)
+        && w.checked_mul(h).is_some_and(|wh| {
+            let ek = match tur {
+                Bilesik::Avg => true,
+                Bilesik::WAvg => (0..=16).contains(&weight),
+                Bilesik::Mask => mask_len >= wh,
+            };
+            ek && if BPC == 8 {
+                bilesik_sozlesmesi(w, h, 4, t1, t2, wh, dst_len, ds)
+            } else {
+                bilesik16_sozlesmesi(w, h, 4, t1, t2, dst_len, ds, bd, bdmax)
+            }
+        })
 }
 
 /// `w_mask[SUB]` gövdesi (dav1d `w_mask_c`; `SUB` 0 = 4:4:4, 1 = 4:2:2, 2 = 4:2:0).
@@ -1385,13 +1385,15 @@ pub(super) fn w_mask_kabul<const BPC: u32, const SUB: usize>(
 ) -> bool {
     (ss_hor, ss_ver) == (SUB != 0, SUB == 2)
         && (0..=1).contains(&sign)
-        && mask_len >= (w >> usize::from(ss_hor)) * (h >> usize::from(ss_ver))
         && bd_uyumlu::<BPC>(bd, bdmax)
-        && if BPC == 8 {
-            bilesik_sozlesmesi(w, h, 8, t1, t2, w * h, dst_len, ds)
-        } else {
-            bilesik16_sozlesmesi(w, h, 8, t1, t2, dst_len, ds, bd, bdmax)
-        }
+        && w.checked_mul(h).is_some_and(|wh| {
+            let sozlesme_ok = if BPC == 8 {
+                bilesik_sozlesmesi(w, h, 8, t1, t2, wh, dst_len, ds)
+            } else {
+                bilesik16_sozlesmesi(w, h, 8, t1, t2, dst_len, ds, bd, bdmax)
+            };
+            sozlesme_ok && mask_len >= (w >> usize::from(ss_hor)) * (h >> usize::from(ss_ver))
+        })
 }
 
 /// `avg` NEON yuvası; yalnız [`NeonToken`] ile.
@@ -1672,18 +1674,21 @@ pub(super) fn karisim_kabul<const BPC: u32>(
     bd: BitDepth,
     bdmax: u16,
 ) -> bool {
+    let Some(h3) = h.checked_mul(3) else {
+        return false;
+    };
     let (wa, ha, yazilan) = match tur {
         Karisim::Blend => ((4, 32), (4, 32), h),
         Karisim::V => ((2, 32), (2, 128), h),
-        Karisim::H => ((2, 128), (2, 32), (h * 3) >> 2),
+        Karisim::H => ((2, 128), (2, 32), h3 >> 2),
     };
-    let ek = tur != Karisim::Blend || mask_len >= w * h;
-    ek && bd_uyumlu::<BPC>(bd, bdmax)
+    bd_uyumlu::<BPC>(bd, bdmax)
         && if BPC == 8 {
             karisim_sozlesmesi(w, wa, h, ha, yazilan, tmp_len, dst_len, ds)
         } else {
             karisim16_sozlesmesi(w, wa, h, ha, yazilan, tmp_len, dst_len, ds, bd, bdmax)
         }
+        && (tur != Karisim::Blend || mask_len >= w * h)
 }
 
 /// `blend` NEON yuvası; yalnız [`NeonToken`] ile.

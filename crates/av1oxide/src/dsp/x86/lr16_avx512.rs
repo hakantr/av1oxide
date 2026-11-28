@@ -34,7 +34,7 @@ use core::arch::x86_64::{
     _mm512_unpacklo_epi16,
 };
 
-use crate::cpu::{Avx512IclToken, CpuFlags};
+use crate::cpu::Avx512IclToken;
 use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams, sgr_skaler_devret, sgr_sozlesmesi,
     wiener_skaler_devret, wiener_sozlesmesi,
@@ -106,7 +106,7 @@ pub const fn sgr_10bpc_avx512icl_fn(_token: Avx512IclToken, sgr_idx: usize) -> O
 }
 
 /// `dav1d_wiener_filter7_16bpc_avx512icl` (`D02748`, 10-bpc ve 12-bpc).
-pub fn wiener_filter7_16bpc_avx512icl(
+fn wiener_filter7_16bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -125,7 +125,7 @@ pub fn wiener_filter7_16bpc_avx512icl(
 }
 
 /// `dav1d_wiener_filter5_16bpc_avx512icl` (`D02754`, 10-bpc ve 12-bpc).
-pub fn wiener_filter5_16bpc_avx512icl(
+fn wiener_filter5_16bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -172,8 +172,7 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
                 params,
                 edges,
                 bd,
-            ) || Avx512IclToken::new(CpuFlags::AVX512ICL).is_none()
-            {
+            ) {
                 wiener_skaler_devret::<10>(
                     TAP_IDX, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
                 );
@@ -191,7 +190,7 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
                 w,
                 edges,
             };
-            // SAFETY: (1) ISA: `Avx512IclToken::new(CpuFlags::AVX512ICL)` bu makinede AVX512ICL tespitini doğruladı.
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`wiener_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
             // (2) sınır: `wiener_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
             // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
             unsafe { wiener_16bpc_avx512icl_giris::<10, TAP_IDX>(dst, &c, h, filter) }
@@ -210,8 +209,7 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
                 params,
                 edges,
                 bd,
-            ) || Avx512IclToken::new(CpuFlags::AVX512ICL).is_none()
-            {
+            ) {
                 wiener_skaler_devret::<12>(
                     TAP_IDX, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
                 );
@@ -229,7 +227,7 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
                 w,
                 edges,
             };
-            // SAFETY: (1) ISA: `Avx512IclToken::new(CpuFlags::AVX512ICL)` bu makinede AVX512ICL tespitini doğruladı.
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`wiener_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
             // (2) sınır: `wiener_sozlesmesi::<12>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
             // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
             unsafe { wiener_16bpc_avx512icl_giris::<12, TAP_IDX>(dst, &c, h, filter) }
@@ -243,7 +241,7 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
 }
 
 /// `dav1d_sgr_filter_5x5_16bpc_avx512icl` (`D02730`, yalnız 10-bpc).
-pub fn sgr_filter_5x5_16bpc_avx512icl(
+fn sgr_filter_5x5_16bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -269,8 +267,7 @@ pub fn sgr_filter_5x5_16bpc_avx512icl(
         params,
         edges,
         bd,
-    ) || Avx512IclToken::new(CpuFlags::AVX512ICL).is_none()
-    {
+    ) {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 0, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -294,14 +291,14 @@ pub fn sgr_filter_5x5_16bpc_avx512icl(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: `Avx512IclToken::new(CpuFlags::AVX512ICL)` bu makinede AVX512ICL tespitini doğruladı.
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`sgr_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
     // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe { sgr_5x5_10bpc_avx512icl_giris(dst, &c, h, s0, w0) }
 }
 
 /// `dav1d_sgr_filter_3x3_16bpc_avx512icl` (`D02736`, yalnız 10-bpc).
-pub fn sgr_filter_3x3_16bpc_avx512icl(
+fn sgr_filter_3x3_16bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -327,8 +324,7 @@ pub fn sgr_filter_3x3_16bpc_avx512icl(
         params,
         edges,
         bd,
-    ) || Avx512IclToken::new(CpuFlags::AVX512ICL).is_none()
-    {
+    ) {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 1, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -352,14 +348,14 @@ pub fn sgr_filter_3x3_16bpc_avx512icl(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: `Avx512IclToken::new(CpuFlags::AVX512ICL)` bu makinede AVX512ICL tespitini doğruladı.
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`sgr_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
     // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe { sgr_3x3_10bpc_avx512icl_giris(dst, &c, h, s1, w1) }
 }
 
 /// `dav1d_sgr_filter_mix_16bpc_avx512icl` (`D02742`, yalnız 10-bpc).
-pub fn sgr_filter_mix_16bpc_avx512icl(
+fn sgr_filter_mix_16bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -385,8 +381,7 @@ pub fn sgr_filter_mix_16bpc_avx512icl(
         params,
         edges,
         bd,
-    ) || Avx512IclToken::new(CpuFlags::AVX512ICL).is_none()
-    {
+    ) {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 2, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -410,7 +405,7 @@ pub fn sgr_filter_mix_16bpc_avx512icl(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: `Avx512IclToken::new(CpuFlags::AVX512ICL)` bu makinede AVX512ICL tespitini doğruladı.
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`sgr_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
     // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe { sgr_mix_10bpc_avx512icl_giris(dst, &c, h, s0, s1, w0, w1) }

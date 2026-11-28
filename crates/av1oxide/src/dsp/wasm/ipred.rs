@@ -1170,7 +1170,7 @@ fn z2_wasm<const BPC: u32>(
                 &mut buffer[(base + 1) as usize..],
                 w,
                 0,
-                max_width as isize,
+                w.min(max_width) as isize,
                 edge,
                 1,
                 -1,
@@ -1207,7 +1207,7 @@ fn z2_wasm<const BPC: u32>(
             filter_edge_i16::<BPC>(
                 &mut buffer[(base - h as isize) as usize..],
                 h,
-                h as isize - max_height as isize,
+                h.saturating_sub(max_height) as isize,
                 h as isize,
                 edge,
                 -(h as isize),

@@ -1269,7 +1269,7 @@ fn ipred_z2_ssse3_giris(
                 &mut buf[(TMP_BASE + 1) as usize..],
                 width,
                 0,
-                max_width as isize,
+                width.min(max_width) as isize,
                 edge,
                 1,
                 -1,
@@ -1302,7 +1302,7 @@ fn ipred_z2_ssse3_giris(
             filter_edge8(
                 &mut buf[(TMP_BASE - height as isize) as usize..],
                 height,
-                height as isize - max_height as isize,
+                height.saturating_sub(max_height) as isize,
                 height as isize,
                 edge,
                 -(height as isize),

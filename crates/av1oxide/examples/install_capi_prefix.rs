@@ -113,6 +113,9 @@ fn escape_pkg_config_path(raw: &str) -> Result<String, String> {
     if raw.contains('\n') || raw.contains('\r') {
         return Err("önek yolu satır sonu karakteri içeremez".to_string());
     }
+    if raw.contains('"') || raw.contains('\'') {
+        return Err("önek yolu tırnak işareti içeremez".to_string());
+    }
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {
@@ -243,10 +246,17 @@ fn copy_file_streaming(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn stage_action(action: &InstallAction, stage_path: &Path) -> Result<(), String> {
+fn stage_action(
+    action: &InstallAction,
+    stage_path: &Path,
+    prior_actions: &[InstallAction],
+    prior_staged: &[PathBuf],
+) -> Result<(), String> {
     if fs::symlink_metadata(stage_path).is_ok() {
         let _ = fs::remove_file(stage_path);
     }
+    #[cfg(unix)]
+    let _ = (prior_actions, prior_staged);
     let res = match action {
         InstallAction::CopyFile { src, .. } => copy_file_streaming(src, stage_path).map_err(|e| {
             format!(
@@ -267,10 +277,17 @@ fn stage_action(action: &InstallAction, stage_path: &Path) -> Result<(), String>
             }
             #[cfg(not(unix))]
             {
-                let src = dst
+                let target_dst = dst
                     .parent()
                     .unwrap_or_else(|| Path::new("."))
                     .join(target_rel);
+                let src = prior_actions
+                    .iter()
+                    .zip(prior_staged.iter())
+                    .rev()
+                    .find(|(act, _)| act.dst() == target_dst)
+                    .map(|(_, stg)| stg.clone())
+                    .unwrap_or(target_dst);
                 copy_file_streaming(&src, stage_path).map_err(|e| {
                     format!(
                         "{} -> {} kopyalanamadı: {e}",
@@ -366,7 +383,12 @@ fn execute_transactional_install(
             }
         };
         staged_paths.push(stage_path.clone());
-        if let Err(err) = stage_action(action, &stage_path) {
+        if let Err(err) = stage_action(
+            action,
+            &stage_path,
+            &actions[..idx],
+            &staged_paths[..idx],
+        ) {
             rollback_transaction(&[], &[], &staged_paths, &created_dirs);
             return Err(err);
         }
@@ -439,6 +461,20 @@ fn run() -> Result<(), String> {
     let mut args = env::args().skip(1);
 
     while let Some(arg) = args.next() {
+        if let Some(val) = arg.strip_prefix("--target-dir=") {
+            if val.trim().is_empty() {
+                return Err("--target-dir bayrağı boş olamaz".to_string());
+            }
+            target_dir_arg = Some(PathBuf::from(val));
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--target=") {
+            if val.trim().is_empty() {
+                return Err("--target bayrağı boş olamaz".to_string());
+            }
+            target_triple_arg = Some(val.to_string());
+            continue;
+        }
         match arg.as_str() {
             "-h" | "--help" => {
                 print_usage();
@@ -448,6 +484,9 @@ fn run() -> Result<(), String> {
                 let val = args
                     .next()
                     .ok_or_else(|| "--target-dir bayrağı bir dizin yolu gerektirir".to_string())?;
+                if val.trim().is_empty() {
+                    return Err("--target-dir bayrağı boş olamaz".to_string());
+                }
                 target_dir_arg = Some(PathBuf::from(val));
             }
             "--target" => {
@@ -463,6 +502,9 @@ fn run() -> Result<(), String> {
                 return Err(format!("bilinmeyen seçenek: {other}"));
             }
             positional => {
+                if positional.trim().is_empty() {
+                    return Err("hedef <prefix> dizini boş olamaz".to_string());
+                }
                 if prefix_arg.is_some() {
                     return Err(format!("beklenmeyen ek konum argümanı: {positional}"));
                 }
@@ -546,14 +588,14 @@ fn run() -> Result<(), String> {
             Vec::new(),
             "av1oxide.dll",
             "av1oxide.lib",
-            "",
+            "-ladvapi32 -lbcrypt -lkernel32 -lntdll -luserenv -lws2_32",
         ),
         TargetPlatform::WindowsGnu => (
             "dav1d.dll".to_string(),
             Vec::new(),
             "av1oxide.dll",
             "libav1oxide.a",
-            "",
+            "-ladvapi32 -lbcrypt -lkernel32 -lntdll -luserenv -lws2_32",
         ),
     };
 
@@ -655,6 +697,16 @@ Cflags: -I${{includedir}}\n"
         dst: pc_dst.join("dav1d.pc"),
     });
 
+    let windows_import_lib: Option<(PathBuf, PathBuf)> = match platform {
+        TargetPlatform::WindowsMsvc => {
+            Some((rel_dir.join("av1oxide.dll.lib"), lib_dst.join("dav1d.dll.lib")))
+        }
+        TargetPlatform::WindowsGnu => {
+            Some((rel_dir.join("libav1oxide.dll.a"), lib_dst.join("libdav1d.dll.a")))
+        }
+        _ => None,
+    };
+
     // Derleme öncesinde de dizin/çakışma doğrulaması yap ki hatalı önekte boşuna derlenmesin.
     for dir in &required_dirs {
         ensure_dir_candidate_ok(dir)?;
@@ -662,26 +714,9 @@ Cflags: -I${{includedir}}\n"
     for action in &actions {
         ensure_file_target_not_dir(action.dst())?;
     }
-
-    // Cargo, `CARGO_ENCODED_RUSTFLAGS` tanımlıysa (boş olsa bile) `RUSTFLAGS` değişkenini yoksayar.
-    // Bu nedenle mevcut `CARGO_ENCODED_RUSTFLAGS` veya `RUSTFLAGS` bayraklarını tek bir
-    // `\x1f`-ayrımlı `CARGO_ENCODED_RUSTFLAGS` listesinde birleştirip `SONAME` / `install_name`
-    // bağlayıcı bayrağının hiçbir ortamda düşmemesini garanti ediyoruz.
-    let mut encoded_flags: Vec<String> = match env::var("CARGO_ENCODED_RUSTFLAGS") {
-        Ok(enc) => {
-            if enc.is_empty() {
-                Vec::new()
-            } else {
-                enc.split('\x1f').map(String::from).collect()
-            }
-        }
-        Err(_) => env::var("RUSTFLAGS")
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(String::from)
-            .collect(),
-    };
-    encoded_flags.extend(link_args);
+    if let Some((_, ref imp_dst)) = windows_import_lib {
+        ensure_file_target_not_dir(imp_dst)?;
+    }
 
     let cargo_bin = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let mut cmd = Command::new(&cargo_bin);
@@ -702,11 +737,11 @@ Cflags: -I${{includedir}}\n"
         .arg("cdylib")
         .arg("--crate-type")
         .arg("staticlib");
-    cmd.env_remove("RUSTFLAGS");
-    if encoded_flags.is_empty() {
-        cmd.env_remove("CARGO_ENCODED_RUSTFLAGS");
-    } else {
-        cmd.env("CARGO_ENCODED_RUSTFLAGS", encoded_flags.join("\x1f"));
+    if !link_args.is_empty() {
+        cmd.arg("--");
+        for arg in &link_args {
+            cmd.arg(arg);
+        }
     }
 
     let status = cmd
@@ -727,6 +762,14 @@ Cflags: -I${{includedir}}\n"
             "derlenen statik kütüphane bulunamadı: {}",
             static_src.display()
         ));
+    }
+    if let Some((imp_src, imp_dst)) = windows_import_lib
+        && imp_src.is_file()
+    {
+        actions.push(InstallAction::CopyFile {
+            src: imp_src,
+            dst: imp_dst,
+        });
     }
 
     execute_transactional_install(&required_dirs, &actions)?;

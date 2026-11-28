@@ -400,8 +400,8 @@ fn mask16_giris(
     bd: BitDepth,
     bdmax: u16,
 ) {
-    if mask.len() < w * h
-        || !bilesik16_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), dst.len(), ds, bd, bdmax)
+    if !bilesik16_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), dst.len(), ds, bd, bdmax)
+        || mask.len() < w * h
     {
         skaler_devri_say();
         return skaler!(bd, mask(dst, ds, tmp1, tmp2, w, h, mask, bd, bdmax));
@@ -430,8 +430,8 @@ fn w_mask16_giris<const SUB: usize>(
     let alt = (SUB != 0, SUB == 2);
     if (ss_hor, ss_ver) != alt
         || !(0..=1).contains(&sign)
-        || mask.len() < (w >> usize::from(ss_hor)) * (h >> usize::from(ss_ver))
         || !bilesik16_sozlesmesi(w, h, 8, tmp1.len(), tmp2.len(), dst.len(), ds, bd, bdmax)
+        || mask.len() < (w >> usize::from(ss_hor)) * (h >> usize::from(ss_ver))
     {
         skaler_devri_say();
         return skaler!(
@@ -578,8 +578,8 @@ pub(super) fn mask16_giris_icl(
     bd: BitDepth,
     bdmax: u16,
 ) {
-    if mask.len() < w * h
-        || !bilesik16_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), dst.len(), ds, bd, bdmax)
+    if !bilesik16_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), dst.len(), ds, bd, bdmax)
+        || mask.len() < w * h
     {
         skaler_devri_say();
         return skaler!(bd, mask(dst, ds, tmp1, tmp2, w, h, mask, bd, bdmax));
@@ -616,8 +616,8 @@ pub(super) fn w_mask16_giris_icl<const SUB: usize>(
     let alt = (SUB != 0, SUB == 2);
     if (ss_hor, ss_ver) != alt
         || !(0..=1).contains(&sign)
-        || mask.len() < (w >> usize::from(ss_hor)) * (h >> usize::from(ss_ver))
         || !bilesik16_sozlesmesi(w, h, 8, tmp1.len(), tmp2.len(), dst.len(), ds, bd, bdmax)
+        || mask.len() < (w >> usize::from(ss_hor)) * (h >> usize::from(ss_ver))
     {
         skaler_devri_say();
         return skaler!(

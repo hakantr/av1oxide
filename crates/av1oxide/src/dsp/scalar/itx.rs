@@ -139,7 +139,10 @@ fn add_bpc<const BPC: u32>(
     let bpp = if BPC == 8 { 1 } else { 2 };
     assert!(dst_stride >= w * bpp, "dst_stride < w·bpp");
     assert!(
-        dst.len() >= (h - 1) * dst_stride + w * bpp,
+        (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|r| r.checked_add(w * bpp))
+            .is_some_and(|need| dst.len() >= need),
         "dst dilimi kısa: (h−1)·stride + w·bpp gerekir"
     );
     let max_sample = (1i64 << BPC) - 1;

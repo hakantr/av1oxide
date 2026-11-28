@@ -335,6 +335,23 @@ pub fn lpf_h_sb_y<const BPC: u32>(
     y0: usize,
     count: usize,
 ) {
+    if !crate::dsp::lf::lpf_sb_sozlesmesi::<BPC>(
+        0,
+        0,
+        dst.len(),
+        stride,
+        mask.len(),
+        mask_stride,
+        level.len(),
+        lvl_stride,
+        lvl_idx,
+        w4,
+        y0,
+        count,
+    ) {
+        debug_assert!(false, "lpf_h_sb_y sözleşme dışı girdi");
+        return;
+    }
     let bpp = if BPC == 8 { 1 } else { 2 };
     for gx in 1..w4 {
         for gy in y0..y0 + count {
@@ -373,6 +390,23 @@ pub fn lpf_v_sb_y<const BPC: u32>(
     y0: usize,
     count: usize,
 ) {
+    if !crate::dsp::lf::lpf_sb_sozlesmesi::<BPC>(
+        0,
+        1,
+        dst.len(),
+        stride,
+        mask.len(),
+        mask_stride,
+        level.len(),
+        lvl_stride,
+        lvl_idx,
+        w4,
+        y0,
+        count,
+    ) {
+        debug_assert!(false, "lpf_v_sb_y sözleşme dışı girdi");
+        return;
+    }
     let bpp = if BPC == 8 { 1 } else { 2 };
     for gy in y0..y0 + count {
         if gy == 0 {
@@ -414,6 +448,23 @@ pub fn lpf_h_sb_uv<const BPC: u32>(
     y0: usize,
     count: usize,
 ) {
+    if !crate::dsp::lf::lpf_sb_sozlesmesi::<BPC>(
+        1,
+        0,
+        dst.len(),
+        stride,
+        mask.len(),
+        mask_stride,
+        level.len(),
+        lvl_stride,
+        lvl_idx,
+        w4,
+        y0,
+        count,
+    ) {
+        debug_assert!(false, "lpf_h_sb_uv sözleşme dışı girdi");
+        return;
+    }
     let bpp = if BPC == 8 { 1 } else { 2 };
     for gx in 1..w4 {
         for gy in y0..y0 + count {
@@ -452,6 +503,23 @@ pub fn lpf_v_sb_uv<const BPC: u32>(
     y0: usize,
     count: usize,
 ) {
+    if !crate::dsp::lf::lpf_sb_sozlesmesi::<BPC>(
+        1,
+        1,
+        dst.len(),
+        stride,
+        mask.len(),
+        mask_stride,
+        level.len(),
+        lvl_stride,
+        lvl_idx,
+        w4,
+        y0,
+        count,
+    ) {
+        debug_assert!(false, "lpf_v_sb_uv sözleşme dışı girdi");
+        return;
+    }
     let bpp = if BPC == 8 { 1 } else { 2 };
     for gy in y0..y0 + count {
         if gy == 0 {

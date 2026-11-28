@@ -66,49 +66,51 @@ struct IsaKernels {
 #[cfg(target_arch = "x86_64")]
 fn isa_kernels(test: &str) -> Option<[IsaKernels; 3]> {
     let d = DspDispatch::select(CpuFlags::detect());
-    if d.avx512icl_token().is_none() {
+    let (Some(t_ssse3), Some(t_avx2), Some(t_avx512)) =
+        (d.ssse3_token(), d.avx2_token(), d.avx512icl_token())
+    else {
         on_kosul::eksik(
             test,
             Neden::isa(),
             "[P46] 16-bpc looprestoration SSSE3/AVX2/AVX512ICL testleri AVX512ICL ister",
         );
         return None;
-    }
+    };
     Some([
         IsaKernels {
             ad: "ssse3",
             wiener: [
-                lr16_ssse3::wiener_filter7_16bpc_ssse3,
-                lr16_ssse3::wiener_filter5_16bpc_ssse3,
+                lr16_ssse3::wiener_filter7_16bpc_ssse3_fn(t_ssse3),
+                lr16_ssse3::wiener_filter5_16bpc_ssse3_fn(t_ssse3),
             ],
             sgr10: [
-                lr16_ssse3::sgr_filter_5x5_16bpc_ssse3,
-                lr16_ssse3::sgr_filter_3x3_16bpc_ssse3,
-                lr16_ssse3::sgr_filter_mix_16bpc_ssse3,
+                lr16_ssse3::sgr_filter_5x5_16bpc_ssse3_fn(t_ssse3),
+                lr16_ssse3::sgr_filter_3x3_16bpc_ssse3_fn(t_ssse3),
+                lr16_ssse3::sgr_filter_mix_16bpc_ssse3_fn(t_ssse3),
             ],
         },
         IsaKernels {
             ad: "avx2",
             wiener: [
-                lr16::wiener_filter7_16bpc_avx2,
-                lr16::wiener_filter5_16bpc_avx2,
+                lr16::wiener_filter7_16bpc_avx2_fn(t_avx2),
+                lr16::wiener_filter5_16bpc_avx2_fn(t_avx2),
             ],
             sgr10: [
-                lr16::sgr_filter_5x5_16bpc_avx2,
-                lr16::sgr_filter_3x3_16bpc_avx2,
-                lr16::sgr_filter_mix_16bpc_avx2,
+                lr16::sgr_filter_5x5_16bpc_avx2_fn(t_avx2),
+                lr16::sgr_filter_3x3_16bpc_avx2_fn(t_avx2),
+                lr16::sgr_filter_mix_16bpc_avx2_fn(t_avx2),
             ],
         },
         IsaKernels {
             ad: "avx512icl",
             wiener: [
-                lr16_avx512::wiener_filter7_16bpc_avx512icl,
-                lr16_avx512::wiener_filter5_16bpc_avx512icl,
+                lr16_avx512::wiener_filter7_16bpc_avx512icl_fn(t_avx512),
+                lr16_avx512::wiener_filter5_16bpc_avx512icl_fn(t_avx512),
             ],
             sgr10: [
-                lr16_avx512::sgr_filter_5x5_16bpc_avx512icl,
-                lr16_avx512::sgr_filter_3x3_16bpc_avx512icl,
-                lr16_avx512::sgr_filter_mix_16bpc_avx512icl,
+                lr16_avx512::sgr_filter_5x5_16bpc_avx512icl_fn(t_avx512),
+                lr16_avx512::sgr_filter_3x3_16bpc_avx512icl_fn(t_avx512),
+                lr16_avx512::sgr_filter_mix_16bpc_avx512icl_fn(t_avx512),
             ],
         },
     ])

@@ -1059,6 +1059,10 @@ fn lpf_h_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
                 continue;
             }
             let off0 = gy * 4 * stride + gx * 8;
+            if wd0 >= 16 && off0 + 3 * stride + 16 > dst.len() {
+                gy += 1;
+                continue;
+            }
             let e0 = (lut.e[l0] << shift) as i16;
             let i0 = (lut.i[l0] << shift) as i16;
             let h0 = (((l0 >> 4) as i32) << shift) as i16;
@@ -1141,6 +1145,10 @@ fn lpf_v_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
                 continue;
             }
             let off0 = gy * 4 * stride + gx * 8;
+            if wd0 >= 16 && off0 + 6 * stride + 8 > dst.len() {
+                gx += 1;
+                continue;
+            }
             let e0 = (lut.e[l0] << shift) as i16;
             let i0 = (lut.i[l0] << shift) as i16;
             let h0 = (((l0 >> 4) as i32) << shift) as i16;
@@ -1194,7 +1202,10 @@ fn lpf_v_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
                 }
             }
 
-            if gx + 1 < w4 && mask[gy * mask_stride + gx + 1] == v0 {
+            if gx + 1 < w4
+                && mask[gy * mask_stride + gx + 1] == v0
+                && (wd0 < 16 || off0 + 6 * stride + 16 <= dst.len())
+            {
                 let l1 = level_or(
                     level,
                     gy * lvl_stride + gx + 1,

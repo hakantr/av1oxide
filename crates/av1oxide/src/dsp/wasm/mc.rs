@@ -23,9 +23,9 @@ use super::{
     prep_bias_of, store_i16x8, store_low32_u8, store_low64_u8, store_scalar, store_v128_u8,
 };
 use crate::dsp::mc::{
-    Filter2d, McDsp, McPrepFn, McPutFn, bilesik_sozlesmesi, bilesik16_sozlesmesi, kenar_sozlesmesi,
-    kenar16_sozlesmesi, simd_sozlesmesi, simd16_sozlesmesi, skaler_devri_say, warp_sozlesmesi,
-    warp16_sozlesmesi,
+    Filter2d, McDsp, McPrepFn, McPutFn, bilesik_sozlesmesi, bilesik16_sozlesmesi,
+    karisim_sozlesmesi, karisim16_sozlesmesi, kenar_sozlesmesi, kenar16_sozlesmesi,
+    simd_sozlesmesi, simd16_sozlesmesi, skaler_devri_say, warp_sozlesmesi, warp16_sozlesmesi,
 };
 use crate::dsp::mc_tables::{MC_SUBPEL_FILTERS, MC_WARP_FILTER, OBMC_MASKS};
 use crate::frame::BitDepth;
@@ -726,23 +726,19 @@ fn put_kabul<const BPC: u32>(
     let bpp = bpp_of(BPC);
     bd_uyumlu::<BPC>(bd, bdmax)
         && h >= 1
-        && ds >= w * bpp
-        && if BPC == 8 {
-            simd_sozlesmesi(src_len, ss, w, h, mx, my, dst_len, (h - 1) * ds + w)
-        } else {
-            simd16_sozlesmesi(
-                src_len,
-                ss,
-                w,
-                h,
-                mx,
-                my,
-                bd,
-                bdmax,
-                dst_len,
-                (h - 1) * ds + 2 * w,
-            )
-        }
+        && w.checked_mul(bpp).is_some_and(|wb| {
+            ds >= wb
+                && (h - 1)
+                    .checked_mul(ds)
+                    .and_then(|v| v.checked_add(wb))
+                    .is_some_and(|son| {
+                        if BPC == 8 {
+                            simd_sozlesmesi(src_len, ss, w, h, mx, my, dst_len, son)
+                        } else {
+                            simd16_sozlesmesi(src_len, ss, w, h, mx, my, bd, bdmax, dst_len, son)
+                        }
+                    })
+        })
 }
 
 #[inline]
@@ -758,11 +754,13 @@ fn prep_kabul<const BPC: u32>(
     bdmax: u16,
 ) -> bool {
     bd_uyumlu::<BPC>(bd, bdmax)
-        && if BPC == 8 {
-            simd_sozlesmesi(src_len, ss, w, h, mx, my, tmp_len, w * h)
-        } else {
-            simd16_sozlesmesi(src_len, ss, w, h, mx, my, bd, bdmax, tmp_len, w * h)
-        }
+        && w.checked_mul(h).is_some_and(|wh| {
+            if BPC == 8 {
+                simd_sozlesmesi(src_len, ss, w, h, mx, my, tmp_len, wh)
+            } else {
+                simd16_sozlesmesi(src_len, ss, w, h, mx, my, bd, bdmax, tmp_len, wh)
+            }
+        })
 }
 
 #[target_feature(enable = "simd128")]
@@ -956,8 +954,37 @@ pub fn avg<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    debug_assert_eq!(bit_depth.bits(), BPC);
-    debug_assert_eq!(u32::from(bitdepth_max), (1u32 << BPC) - 1);
+    let ok = bd_uyumlu::<BPC>(bit_depth, bitdepth_max)
+        && w.checked_mul(h).is_some_and(|wh| {
+            if BPC == 8 {
+                bilesik_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), wh, dst.len(), dst_stride)
+            } else {
+                bilesik16_sozlesmesi(
+                    w,
+                    h,
+                    4,
+                    tmp1.len(),
+                    tmp2.len(),
+                    dst.len(),
+                    dst_stride,
+                    bit_depth,
+                    bitdepth_max,
+                )
+            }
+        });
+    if !ok {
+        skaler_devri_say();
+        return (McDsp::scalar_for(bit_depth).avg)(
+            dst,
+            dst_stride,
+            tmp1,
+            tmp2,
+            w,
+            h,
+            bit_depth,
+            bitdepth_max,
+        );
+    }
     avg_simd128::<BPC>(dst, dst_stride, tmp1, tmp2, w, h);
 }
 
@@ -1048,8 +1075,39 @@ pub fn w_avg<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    debug_assert_eq!(bit_depth.bits(), BPC);
-    debug_assert_eq!(u32::from(bitdepth_max), (1u32 << BPC) - 1);
+    let ok = (0..=16).contains(&weight)
+        && bd_uyumlu::<BPC>(bit_depth, bitdepth_max)
+        && w.checked_mul(h).is_some_and(|wh| {
+            if BPC == 8 {
+                bilesik_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), wh, dst.len(), dst_stride)
+            } else {
+                bilesik16_sozlesmesi(
+                    w,
+                    h,
+                    4,
+                    tmp1.len(),
+                    tmp2.len(),
+                    dst.len(),
+                    dst_stride,
+                    bit_depth,
+                    bitdepth_max,
+                )
+            }
+        });
+    if !ok {
+        skaler_devri_say();
+        return (McDsp::scalar_for(bit_depth).w_avg)(
+            dst,
+            dst_stride,
+            tmp1,
+            tmp2,
+            w,
+            h,
+            weight,
+            bit_depth,
+            bitdepth_max,
+        );
+    }
     w_avg_simd128::<BPC>(dst, dst_stride, tmp1, tmp2, w, h, weight);
 }
 
@@ -1144,8 +1202,39 @@ pub fn mask<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    debug_assert_eq!(bit_depth.bits(), BPC);
-    debug_assert_eq!(u32::from(bitdepth_max), (1u32 << BPC) - 1);
+    let ok = bd_uyumlu::<BPC>(bit_depth, bitdepth_max)
+        && w.checked_mul(h).is_some_and(|wh| {
+            mask_buf.len() >= wh
+                && if BPC == 8 {
+                    bilesik_sozlesmesi(w, h, 4, tmp1.len(), tmp2.len(), wh, dst.len(), dst_stride)
+                } else {
+                    bilesik16_sozlesmesi(
+                        w,
+                        h,
+                        4,
+                        tmp1.len(),
+                        tmp2.len(),
+                        dst.len(),
+                        dst_stride,
+                        bit_depth,
+                        bitdepth_max,
+                    )
+                }
+        });
+    if !ok {
+        skaler_devri_say();
+        return (McDsp::scalar_for(bit_depth).mask)(
+            dst,
+            dst_stride,
+            tmp1,
+            tmp2,
+            w,
+            h,
+            mask_buf,
+            bit_depth,
+            bitdepth_max,
+        );
+    }
     mask_simd128::<BPC>(dst, dst_stride, tmp1, tmp2, w, h, mask_buf);
 }
 
@@ -1250,13 +1339,15 @@ pub fn w_mask<const BPC: u32, const SUB: usize>(
 ) {
     let ok = (ss_hor, ss_ver) == (SUB != 0, SUB == 2)
         && (0..=1).contains(&sign)
-        && mask_buf.len() >= (w >> usize::from(ss_hor)) * (h >> usize::from(ss_ver))
         && bd_uyumlu::<BPC>(bd, bdmax)
-        && if BPC == 8 {
-            bilesik_sozlesmesi(w, h, 8, tmp1.len(), tmp2.len(), w * h, dst.len(), ds)
-        } else {
-            bilesik16_sozlesmesi(w, h, 8, tmp1.len(), tmp2.len(), dst.len(), ds, bd, bdmax)
-        };
+        && w.checked_mul(h).is_some_and(|wh| {
+            let sozlesme_ok = if BPC == 8 {
+                bilesik_sozlesmesi(w, h, 8, tmp1.len(), tmp2.len(), wh, dst.len(), ds)
+            } else {
+                bilesik16_sozlesmesi(w, h, 8, tmp1.len(), tmp2.len(), dst.len(), ds, bd, bdmax)
+            };
+            sozlesme_ok && mask_buf.len() >= (w >> usize::from(ss_hor)) * (h >> usize::from(ss_ver))
+        });
     if !ok {
         skaler_devri_say();
         return (McDsp::scalar_for(bd).w_mask[SUB])(
@@ -1380,8 +1471,37 @@ pub fn blend<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    debug_assert_eq!(bit_depth.bits(), BPC);
-    debug_assert_eq!(u32::from(bitdepth_max), (1u32 << BPC) - 1);
+    let ok = bd_uyumlu::<BPC>(bit_depth, bitdepth_max)
+        && if BPC == 8 {
+            karisim_sozlesmesi(w, (4, 32), h, (4, 32), h, tmp.len(), dst.len(), dst_stride)
+        } else {
+            karisim16_sozlesmesi(
+                w,
+                (4, 32),
+                h,
+                (4, 32),
+                h,
+                tmp.len(),
+                dst.len(),
+                dst_stride,
+                bit_depth,
+                bitdepth_max,
+            )
+        }
+        && mask_buf.len() >= w * h;
+    if !ok {
+        skaler_devri_say();
+        return (McDsp::scalar_for(bit_depth).blend)(
+            dst,
+            dst_stride,
+            tmp,
+            w,
+            h,
+            mask_buf,
+            bit_depth,
+            bitdepth_max,
+        );
+    }
     blend_simd128::<BPC>(dst, dst_stride, tmp, w, h, mask_buf);
 }
 
@@ -1431,8 +1551,35 @@ pub fn blend_v<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    debug_assert_eq!(bit_depth.bits(), BPC);
-    debug_assert_eq!(u32::from(bitdepth_max), (1u32 << BPC) - 1);
+    let ok = bd_uyumlu::<BPC>(bit_depth, bitdepth_max)
+        && if BPC == 8 {
+            karisim_sozlesmesi(w, (2, 32), h, (2, 128), h, tmp.len(), dst.len(), dst_stride)
+        } else {
+            karisim16_sozlesmesi(
+                w,
+                (2, 32),
+                h,
+                (2, 128),
+                h,
+                tmp.len(),
+                dst.len(),
+                dst_stride,
+                bit_depth,
+                bitdepth_max,
+            )
+        };
+    if !ok {
+        skaler_devri_say();
+        return (McDsp::scalar_for(bit_depth).blend_v)(
+            dst,
+            dst_stride,
+            tmp,
+            w,
+            h,
+            bit_depth,
+            bitdepth_max,
+        );
+    }
     blend_v_simd128::<BPC>(dst, dst_stride, tmp, w, h);
 }
 
@@ -1481,8 +1628,46 @@ pub fn blend_h<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    debug_assert_eq!(bit_depth.bits(), BPC);
-    debug_assert_eq!(u32::from(bitdepth_max), (1u32 << BPC) - 1);
+    let ok = bd_uyumlu::<BPC>(bit_depth, bitdepth_max)
+        && h.checked_mul(3).is_some_and(|h3| {
+            if BPC == 8 {
+                karisim_sozlesmesi(
+                    w,
+                    (2, 128),
+                    h,
+                    (2, 32),
+                    h3 >> 2,
+                    tmp.len(),
+                    dst.len(),
+                    dst_stride,
+                )
+            } else {
+                karisim16_sozlesmesi(
+                    w,
+                    (2, 128),
+                    h,
+                    (2, 32),
+                    h3 >> 2,
+                    tmp.len(),
+                    dst.len(),
+                    dst_stride,
+                    bit_depth,
+                    bitdepth_max,
+                )
+            }
+        });
+    if !ok {
+        skaler_devri_say();
+        return (McDsp::scalar_for(bit_depth).blend_h)(
+            dst,
+            dst_stride,
+            tmp,
+            w,
+            h,
+            bit_depth,
+            bitdepth_max,
+        );
+    }
     blend_h_simd128::<BPC>(dst, dst_stride, tmp, w, h);
 }
 

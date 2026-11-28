@@ -1935,6 +1935,7 @@ impl Apply<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
 
     /// `restore_switchable` sembolü 0/1/2 → NONE/WIENER/SGRPROJ (`decode.c:2529`).
     #[test]

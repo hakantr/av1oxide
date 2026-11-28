@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Tur {
+pub(super) enum Tur {
     /// Güvensiz `{ ... }` bloğu.
     Blok,
     /// C-ABI olmayan güvensiz Rust işlevi.
@@ -70,8 +70,8 @@ fn kelime_eslesir_mi(b: &[u8], i: usize, aranan: &[u8]) -> bool {
 }
 
 /// Verilen kaynak metindeki yorum ve dizge literalleri dışındaki tüm bağımsız anahtar
-/// sözcük kullanımlarını `(Tur, satir_no)` olarak döndürür.
-fn metin_envanteri(metin: &str) -> Vec<(Tur, usize)> {
+/// sözcük kullanımlarını `(Tur, satir_no, sutun_bayt)` olarak döndürür.
+pub(super) fn metin_envanteri(metin: &str) -> Vec<(Tur, usize, usize)> {
     let temiz = super::tests::yorumsuz_kod(metin);
     let b = temiz.as_bytes();
     let anahtar = kelime();
@@ -108,7 +108,12 @@ fn metin_envanteri(metin: &str) -> Vec<(Tur, usize)> {
                 Tur::Diger
             };
             let satir = 1 + b[..i].iter().filter(|&&c| c == b'\n').count();
-            kayitlar.push((tur, satir));
+            let satir_basi = b[..i]
+                .iter()
+                .rposition(|&c| c == b'\n')
+                .map_or(0, |pos| pos + 1);
+            let sutun = i - satir_basi + 1;
+            kayitlar.push((tur, satir, sutun));
             i += n;
         } else {
             i += 1;
@@ -117,7 +122,7 @@ fn metin_envanteri(metin: &str) -> Vec<(Tur, usize)> {
     kayitlar
 }
 
-fn kaynak_kumesi(hedef_tur: Tur) -> BTreeSet<(String, usize)> {
+fn kaynak_kumesi(hedef_tur: Tur) -> BTreeSet<(String, usize, usize)> {
     let src = kaynak_koku();
     let mut dosyalar = Vec::new();
     kaynak_dosyalari(&src, &mut dosyalar);
@@ -134,9 +139,9 @@ fn kaynak_kumesi(hedef_tur: Tur) -> BTreeSet<(String, usize)> {
             continue;
         }
         let metin = fs::read_to_string(&dosya).expect("kaynak okunmalı");
-        for (tur, satir) in metin_envanteri(&metin) {
+        for (tur, satir, sutun) in metin_envanteri(&metin) {
             if tur == hedef_tur {
-                kayitlar.insert((rel.clone(), satir));
+                kayitlar.insert((rel.clone(), satir, sutun));
             }
         }
     }
@@ -148,11 +153,11 @@ fn envanter_bloklari_kaynakla_uyumlu() {
     let bloklar = kaynak_kumesi(Tur::Blok);
     let dsp_blok = bloklar
         .iter()
-        .filter(|(rel, _)| rel.starts_with("dsp/"))
+        .filter(|(rel, _, _)| rel.starts_with("dsp/"))
         .count();
     let capi_blok = bloklar
         .iter()
-        .filter(|(rel, _)| rel == "capi/ffi.rs")
+        .filter(|(rel, _, _)| rel == "capi/ffi.rs")
         .count();
     assert_eq!(dsp_blok, 370, "SIMD dsp/ altında 370 blok beklenir");
     assert_eq!(capi_blok, 33, "capi/ffi.rs altında 33 blok beklenir");
@@ -178,7 +183,9 @@ fn envanter_fnleri_kaynakla_uyumlu() {
         "capi/ffi.rs içinde 19 C-ABI giriş noktası + 1 VaList köprüsü olmak üzere 20 extern fn beklenir: {extern_islevler:?}"
     );
     assert!(
-        extern_islevler.iter().all(|(rel, _)| rel == "capi/ffi.rs"),
+        extern_islevler
+            .iter()
+            .all(|(rel, _, _)| rel == "capi/ffi.rs"),
         "tüm extern C-ABI işlevleri yalnızca capi/ffi.rs içinde olmalıdır: {extern_islevler:?}"
     );
 
@@ -191,7 +198,7 @@ fn envanter_fnleri_kaynakla_uyumlu() {
     assert!(
         extern_islev_tipleri
             .iter()
-            .all(|(rel, _)| rel == "capi/ffi.rs"),
+            .all(|(rel, _, _)| rel == "capi/ffi.rs"),
         "extern fn işaretçi tipi yalnızca capi/ffi.rs içinde olmalıdır: {extern_islev_tipleri:?}"
     );
 
@@ -202,7 +209,7 @@ fn envanter_fnleri_kaynakla_uyumlu() {
         "capi/ffi.rs içinde tam 19 adet no_mangle özniteliği beklenir: {oznitelikler:?}"
     );
     assert!(
-        oznitelikler.iter().all(|(rel, _)| rel == "capi/ffi.rs"),
+        oznitelikler.iter().all(|(rel, _, _)| rel == "capi/ffi.rs"),
         "tüm no_mangle öznitelikleri yalnızca capi/ffi.rs içinde olmalıdır: {oznitelikler:?}"
     );
 
@@ -234,7 +241,10 @@ fn envanter_yorum_ve_dizge_ayiklamasi_tum_bicimleri_siniflandirir() {
          {k} trait Bar {{}}\n\
          {k} extern \"C\" {{ fn c_ext(); }}\n"
     );
-    let bulunan = metin_envanteri(&ornek);
+    let bulunan: Vec<(Tur, usize)> = metin_envanteri(&ornek)
+        .into_iter()
+        .map(|(t, s, _)| (t, s))
+        .collect();
     assert_eq!(
         bulunan,
         vec![

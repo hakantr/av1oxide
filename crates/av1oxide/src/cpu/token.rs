@@ -151,7 +151,7 @@ impl Avx2Token {
     }
 }
 
-/// AVX512ICL yetki belirteci (F4 için yalnız tür; bu turda kullanıcısı yok).
+/// AVX512ICL yetki belirteci (`x86_64` AVX-512 Ice Lake çekirdek yuvalarının ISA kanıtı).
 ///
 /// dav1d anlamıyla AVX512ICL: SSE2..=AVX2 + XCR0 ZMM/OPMASK + 14 alt özellik.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

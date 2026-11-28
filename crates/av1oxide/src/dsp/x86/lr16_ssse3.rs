@@ -32,7 +32,7 @@ use core::arch::x86_64::{
     _mm_slli_epi32, _mm_srai_epi32, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpacklo_epi16,
 };
 
-use crate::cpu::{CpuFlags, Ssse3Token};
+use crate::cpu::Ssse3Token;
 use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams, sgr_skaler_devret, sgr_sozlesmesi,
     wiener_skaler_devret, wiener_sozlesmesi,
@@ -101,7 +101,7 @@ pub const fn sgr_10bpc_ssse3_fn(_token: Ssse3Token, sgr_idx: usize) -> Option<Lr
 }
 
 /// `dav1d_wiener_filter7_16bpc_ssse3` (`D02751`, 10-bpc ve 12-bpc).
-pub fn wiener_filter7_16bpc_ssse3(
+fn wiener_filter7_16bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -120,7 +120,7 @@ pub fn wiener_filter7_16bpc_ssse3(
 }
 
 /// `dav1d_wiener_filter5_16bpc_ssse3` (`D02757`, 10-bpc ve 12-bpc).
-pub fn wiener_filter5_16bpc_ssse3(
+fn wiener_filter5_16bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -167,8 +167,7 @@ fn wiener_dispatch_ssse3<const TAP_IDX: usize>(
                 params,
                 edges,
                 bd,
-            ) || Ssse3Token::new(CpuFlags::SSSE3).is_none()
-            {
+            ) {
                 wiener_skaler_devret::<10>(
                     TAP_IDX, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
                 );
@@ -186,7 +185,7 @@ fn wiener_dispatch_ssse3<const TAP_IDX: usize>(
                 w,
                 edges,
             };
-            // SAFETY: (1) ISA: `Ssse3Token::new(CpuFlags::SSSE3)` bu makinede SSSE3 tespitini doğruladı.
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`wiener_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
             // (2) sınır: `wiener_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
             // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
             unsafe { wiener_16bpc_ssse3_giris::<10, TAP_IDX>(dst, &c, h, filter) }
@@ -205,8 +204,7 @@ fn wiener_dispatch_ssse3<const TAP_IDX: usize>(
                 params,
                 edges,
                 bd,
-            ) || Ssse3Token::new(CpuFlags::SSSE3).is_none()
-            {
+            ) {
                 wiener_skaler_devret::<12>(
                     TAP_IDX, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
                 );
@@ -224,7 +222,7 @@ fn wiener_dispatch_ssse3<const TAP_IDX: usize>(
                 w,
                 edges,
             };
-            // SAFETY: (1) ISA: `Ssse3Token::new(CpuFlags::SSSE3)` bu makinede SSSE3 tespitini doğruladı.
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`wiener_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
             // (2) sınır: `wiener_sozlesmesi::<12>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
             // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
             unsafe { wiener_16bpc_ssse3_giris::<12, TAP_IDX>(dst, &c, h, filter) }
@@ -238,7 +236,7 @@ fn wiener_dispatch_ssse3<const TAP_IDX: usize>(
 }
 
 /// `dav1d_sgr_filter_5x5_16bpc_ssse3` (`D02732`, yalnız 10-bpc).
-pub fn sgr_filter_5x5_16bpc_ssse3(
+fn sgr_filter_5x5_16bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -264,8 +262,7 @@ pub fn sgr_filter_5x5_16bpc_ssse3(
         params,
         edges,
         bd,
-    ) || Ssse3Token::new(CpuFlags::SSSE3).is_none()
-    {
+    ) {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 0, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -289,14 +286,14 @@ pub fn sgr_filter_5x5_16bpc_ssse3(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: `Ssse3Token::new(CpuFlags::SSSE3)` bu makinede SSSE3 tespitini doğruladı.
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
     // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe { sgr_5x5_10bpc_ssse3_giris(dst, &c, h, s0, w0) }
 }
 
 /// `dav1d_sgr_filter_3x3_16bpc_ssse3` (`D02738`, yalnız 10-bpc).
-pub fn sgr_filter_3x3_16bpc_ssse3(
+fn sgr_filter_3x3_16bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -322,8 +319,7 @@ pub fn sgr_filter_3x3_16bpc_ssse3(
         params,
         edges,
         bd,
-    ) || Ssse3Token::new(CpuFlags::SSSE3).is_none()
-    {
+    ) {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 1, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -347,14 +343,14 @@ pub fn sgr_filter_3x3_16bpc_ssse3(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: `Ssse3Token::new(CpuFlags::SSSE3)` bu makinede SSSE3 tespitini doğruladı.
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
     // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe { sgr_3x3_10bpc_ssse3_giris(dst, &c, h, s1, w1) }
 }
 
 /// `dav1d_sgr_filter_mix_16bpc_ssse3` (`D02744`, yalnız 10-bpc).
-pub fn sgr_filter_mix_16bpc_ssse3(
+fn sgr_filter_mix_16bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -380,8 +376,7 @@ pub fn sgr_filter_mix_16bpc_ssse3(
         params,
         edges,
         bd,
-    ) || Ssse3Token::new(CpuFlags::SSSE3).is_none()
-    {
+    ) {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 2, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -405,7 +400,7 @@ pub fn sgr_filter_mix_16bpc_ssse3(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: `Ssse3Token::new(CpuFlags::SSSE3)` bu makinede SSSE3 tespitini doğruladı.
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
     // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe { sgr_mix_10bpc_ssse3_giris(dst, &c, h, s0, s1, w0, w1) }

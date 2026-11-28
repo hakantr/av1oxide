@@ -178,15 +178,23 @@ pub fn lpf_sb_sozlesmesi<const BPC: u32>(
     count: usize,
 ) -> bool {
     let bpp = if BPC == 8 { 1 } else { 2 };
-    if plane >= 2 || dir >= 2 || lvl_idx >= 4 || (BPC > 8 && !stride.is_multiple_of(2)) {
+    if plane >= 2
+        || dir >= 2
+        || lvl_idx >= 4
+        || w4 > 32
+        || (BPC > 8 && !stride.is_multiple_of(2))
+    {
+        return false;
+    }
+    let Some(y_end) = y0.checked_add(count) else {
+        return false;
+    };
+    if y_end > 32 {
         return false;
     }
     if count == 0 || w4 == 0 || (dir == 0 && w4 <= 1) || (dir == 1 && y0 == 0 && count == 1) {
         return true;
     }
-    let Some(y_end) = y0.checked_add(count) else {
-        return false;
-    };
     if mask_stride < w4 || lvl_stride < w4 {
         return false;
     }

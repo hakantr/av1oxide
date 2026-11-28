@@ -781,6 +781,9 @@ fn lpf_h_sb_16bpc_ssse3_giris<const BPC: u32, const PLANE: usize>(
                 continue;
             }
             let off = gy * 4 * stride + gx * 8;
+            if wd >= 16 && off + 3 * stride + 14 > dst.len() {
+                continue;
+            }
             let e = (lut.e[l] << shift) as i16;
             let i = (lut.i[l] << shift) as i16;
             let h = (((l >> 4) as i32) << shift) as i16;
@@ -837,6 +840,9 @@ fn lpf_v_sb_16bpc_ssse3_giris<const BPC: u32, const PLANE: usize>(
                 continue;
             }
             let off = gy * 4 * stride + gx * 8;
+            if wd >= 16 && off + 6 * stride + 8 > dst.len() {
+                continue;
+            }
             let e = (lut.e[l] << shift) as i16;
             let i = (lut.i[l] << shift) as i16;
             let h = (((l >> 4) as i32) << shift) as i16;

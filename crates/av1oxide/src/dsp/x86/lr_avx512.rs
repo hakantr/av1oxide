@@ -37,7 +37,7 @@ use core::arch::x86_64::{
     _mm512_unpacklo_epi16,
 };
 
-use crate::cpu::{Avx512IclToken, CpuFlags};
+use crate::cpu::Avx512IclToken;
 use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams, sgr_skaler_devret, sgr_sozlesmesi,
     wiener_skaler_devret, wiener_sozlesmesi,
@@ -68,7 +68,7 @@ pub const fn sgr_filter_fn(_token: Avx512IclToken, sgr_idx: usize) -> Option<LrF
 }
 
 /// 8 bpc 7-dokunuşlu (ve 5-dokunuşlu) Wiener filtresi — AVX512ICL (`D02747`, `wiener[0..2]`).
-pub fn wiener_filter7_8bpc_avx512icl(
+fn wiener_filter7_8bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -94,8 +94,7 @@ pub fn wiener_filter7_8bpc_avx512icl(
         params,
         edges,
         bd,
-    ) || Avx512IclToken::new(CpuFlags::detect()).is_none()
-    {
+    ) {
         wiener_skaler_devret::<8>(
             0, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
         );
@@ -113,8 +112,8 @@ pub fn wiener_filter7_8bpc_avx512icl(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: yukarıda `Avx512IclToken::new(CpuFlags::detect())` doğrulandı;
-    // AVX512ICL çalışma zamanında mevcuttur. (2) sınır: `wiener_sozlesmesi::<8>` `dst`,
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`wiener_filter_fn`);
+    // belirteç AVX512ICL tespiti + maske izninin kanıtıdır. (2) sınır: `wiener_sozlesmesi::<8>` `dst`,
     // `left` ve `lpf` dilimlerinin sınırlarını O(1) doğruladı; `pad_row_8bpc` yalnız
     // izinli pikselleri yığın tamponuna kopyalar ve çıktı yalnız `[0, w)` aralığına
     // yazılır. (3) hizalama/takma ad: tüm vektör yükleme ve saklamaları `mem`
@@ -125,7 +124,7 @@ pub fn wiener_filter7_8bpc_avx512icl(
 }
 
 /// 8 bpc SGR 5×5 filtresi — AVX512ICL (`D02729`, `sgr[0]`).
-pub fn sgr_filter_5x5_8bpc_avx512icl(
+fn sgr_filter_5x5_8bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -144,7 +143,7 @@ pub fn sgr_filter_5x5_8bpc_avx512icl(
 }
 
 /// 8 bpc SGR 3×3 filtresi — AVX512ICL (`D02735`, `sgr[1]`).
-pub fn sgr_filter_3x3_8bpc_avx512icl(
+fn sgr_filter_3x3_8bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -163,7 +162,7 @@ pub fn sgr_filter_3x3_8bpc_avx512icl(
 }
 
 /// 8 bpc SGR karma (5×5 + 3×3) filtresi — AVX512ICL (`D02741`, `sgr[2]`).
-pub fn sgr_filter_mix_8bpc_avx512icl(
+fn sgr_filter_mix_8bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -208,8 +207,7 @@ fn sgr_8bpc_avx512<const SGR_IDX: usize>(
         params,
         edges,
         bd,
-    ) || Avx512IclToken::new(CpuFlags::detect()).is_none()
-    {
+    ) {
         sgr_skaler_devret::<8>(
             SGR_IDX, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
         );
@@ -227,8 +225,8 @@ fn sgr_8bpc_avx512<const SGR_IDX: usize>(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: yukarıda `Avx512IclToken::new(CpuFlags::detect())` doğrulandı;
-    // AVX512ICL çalışma zamanında mevcuttur. (2) sınır: `sgr_sozlesmesi::<8>` `dst`,
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`sgr_filter_fn`);
+    // belirteç AVX512ICL tespiti + maske izninin kanıtıdır. (2) sınır: `sgr_sozlesmesi::<8>` `dst`,
     // `left` ve `lpf` dilimlerinin sınırlarını O(1) doğruladı; `pad_row_8bpc` yalnız
     // izinli pikselleri yığın tamponuna kopyalar ve çıktı yalnız `[0, w)` aralığına
     // yazılır. (3) hizalama/takma ad: tüm vektör yükleme ve saklamaları `mem`

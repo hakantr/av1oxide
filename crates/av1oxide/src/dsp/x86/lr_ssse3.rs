@@ -33,7 +33,7 @@ use core::arch::x86_64::{
     _mm_sub_epi32, _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
 };
 
-use crate::cpu::{CpuFlags, Ssse3Token};
+use crate::cpu::Ssse3Token;
 use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams, sgr_skaler_devret, sgr_sozlesmesi,
     wiener_skaler_devret, wiener_sozlesmesi,
@@ -87,7 +87,7 @@ pub const fn sgr_filter_fn(_token: Ssse3Token, sgr_idx: usize) -> Option<LrFilte
 }
 
 /// 8 bpc 7-dokunuşlu Wiener filtresi — SSSE3 (`D02750`, `wiener[0]`).
-pub fn wiener_filter7_8bpc_ssse3(
+fn wiener_filter7_8bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -106,7 +106,7 @@ pub fn wiener_filter7_8bpc_ssse3(
 }
 
 /// 8 bpc 5-dokunuşlu Wiener filtresi — SSSE3 (`D02756`, `wiener[1]`).
-pub fn wiener_filter5_8bpc_ssse3(
+fn wiener_filter5_8bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -125,7 +125,7 @@ pub fn wiener_filter5_8bpc_ssse3(
 }
 
 /// 8 bpc SGR 5×5 filtresi — SSSE3 (`D02731`, `sgr[0]`).
-pub fn sgr_filter_5x5_8bpc_ssse3(
+fn sgr_filter_5x5_8bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -144,7 +144,7 @@ pub fn sgr_filter_5x5_8bpc_ssse3(
 }
 
 /// 8 bpc SGR 3×3 filtresi — SSSE3 (`D02737`, `sgr[1]`).
-pub fn sgr_filter_3x3_8bpc_ssse3(
+fn sgr_filter_3x3_8bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -163,7 +163,7 @@ pub fn sgr_filter_3x3_8bpc_ssse3(
 }
 
 /// 8 bpc SGR karma (5×5 + 3×3) filtresi — SSSE3 (`D02743`, `sgr[2]`).
-pub fn sgr_filter_mix_8bpc_ssse3(
+fn sgr_filter_mix_8bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -209,8 +209,7 @@ fn wiener_8bpc_ssse3<const FIVE_TAP: bool>(
         params,
         edges,
         bd,
-    ) || Ssse3Token::new(CpuFlags::detect()).is_none()
-    {
+    ) {
         wiener_skaler_devret::<8>(
             tap_idx, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
         );
@@ -228,8 +227,8 @@ fn wiener_8bpc_ssse3<const FIVE_TAP: bool>(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: yukarıda `Ssse3Token::new(CpuFlags::detect())` doğrulandı;
-    // SSSE3 çalışma zamanında mevcuttur. (2) sınır: `wiener_sozlesmesi::<8>` `dst`,
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`wiener_filter_fn`);
+    // belirteç SSSE3 tespiti + maske izninin kanıtıdır. (2) sınır: `wiener_sozlesmesi::<8>` `dst`,
     // `left` ve `lpf` dilimlerinin sınırlarını O(1) doğruladı; `pad_row_8bpc` yalnız
     // izinli pikselleri yığın tamponuna kopyalar ve çıktı yalnız `[0, w)` aralığına
     // yazılır. (3) hizalama/takma ad: tüm vektör yükleme ve saklamaları `mem`
@@ -266,8 +265,7 @@ fn sgr_8bpc_ssse3<const SGR_IDX: usize>(
         params,
         edges,
         bd,
-    ) || Ssse3Token::new(CpuFlags::detect()).is_none()
-    {
+    ) {
         sgr_skaler_devret::<8>(
             SGR_IDX, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
         );
@@ -285,8 +283,8 @@ fn sgr_8bpc_ssse3<const SGR_IDX: usize>(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: yukarıda `Ssse3Token::new(CpuFlags::detect())` doğrulandı;
-    // SSSE3 çalışma zamanında mevcuttur. (2) sınır: `sgr_sozlesmesi::<8>` `dst`,
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_filter_fn`);
+    // belirteç SSSE3 tespiti + maske izninin kanıtıdır. (2) sınır: `sgr_sozlesmesi::<8>` `dst`,
     // `left` ve `lpf` dilimlerinin sınırlarını O(1) doğruladı; `pad_row_8bpc` yalnız
     // izinli pikselleri yığın tamponuna kopyalar ve çıktı yalnız `[0, w)` aralığına
     // yazılır. (3) hizalama/takma ad: tüm vektör yükleme ve saklamaları `mem`

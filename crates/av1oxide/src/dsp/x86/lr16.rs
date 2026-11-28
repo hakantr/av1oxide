@@ -32,7 +32,7 @@ use core::arch::x86_64::{
     _mm256_unpacklo_epi16,
 };
 
-use crate::cpu::{Avx2Token, CpuFlags};
+use crate::cpu::Avx2Token;
 use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams, sgr_skaler_devret, sgr_sozlesmesi,
     wiener_skaler_devret, wiener_sozlesmesi,
@@ -107,7 +107,7 @@ pub const fn sgr_10bpc_avx2_fn(token: Avx2Token, sgr_idx: usize) -> Option<LrFil
 }
 
 /// `dav1d_wiener_filter7_16bpc_avx2` (`D02746`, 10-bpc ve 12-bpc).
-pub fn wiener_filter7_16bpc_avx2(
+fn wiener_filter7_16bpc_avx2(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -126,7 +126,7 @@ pub fn wiener_filter7_16bpc_avx2(
 }
 
 /// `dav1d_wiener_filter5_16bpc_avx2` (`D02753`, 10-bpc ve 12-bpc).
-pub fn wiener_filter5_16bpc_avx2(
+fn wiener_filter5_16bpc_avx2(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -173,8 +173,7 @@ fn wiener_dispatch_avx2<const TAP_IDX: usize>(
                 params,
                 edges,
                 bd,
-            ) || Avx2Token::new(CpuFlags::AVX2).is_none()
-            {
+            ) {
                 wiener_skaler_devret::<10>(
                     TAP_IDX, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
                 );
@@ -192,7 +191,7 @@ fn wiener_dispatch_avx2<const TAP_IDX: usize>(
                 w,
                 edges,
             };
-            // SAFETY: (1) ISA: `Avx2Token::new(CpuFlags::AVX2)` bu makinede AVX2 tespitini doğruladı.
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir (`wiener_*_fn`); belirteç AVX2 tespitinin kanıtıdır.
             // (2) sınır: `wiener_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
             // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
             unsafe { wiener_16bpc_avx2_giris::<10, TAP_IDX>(dst, &c, h, filter) }
@@ -211,8 +210,7 @@ fn wiener_dispatch_avx2<const TAP_IDX: usize>(
                 params,
                 edges,
                 bd,
-            ) || Avx2Token::new(CpuFlags::AVX2).is_none()
-            {
+            ) {
                 wiener_skaler_devret::<12>(
                     TAP_IDX, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
                 );
@@ -230,7 +228,7 @@ fn wiener_dispatch_avx2<const TAP_IDX: usize>(
                 w,
                 edges,
             };
-            // SAFETY: (1) ISA: `Avx2Token::new(CpuFlags::AVX2)` bu makinede AVX2 tespitini doğruladı.
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir (`wiener_*_fn`); belirteç AVX2 tespitinin kanıtıdır.
             // (2) sınır: `wiener_sozlesmesi::<12>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
             // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
             unsafe { wiener_16bpc_avx2_giris::<12, TAP_IDX>(dst, &c, h, filter) }
@@ -244,7 +242,7 @@ fn wiener_dispatch_avx2<const TAP_IDX: usize>(
 }
 
 /// `dav1d_sgr_filter_5x5_16bpc_avx2` (`D02728`, 10-bpc ve 12-bpc).
-pub fn sgr_filter_5x5_16bpc_avx2(
+fn sgr_filter_5x5_16bpc_avx2(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -288,7 +286,7 @@ pub fn sgr_filter_5x5_16bpc_avx2(
         ),
         LrBitDepth::B8 => false,
     };
-    if !ok || Avx2Token::new(CpuFlags::AVX2).is_none() {
+    if !ok {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 0, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -312,7 +310,7 @@ pub fn sgr_filter_5x5_16bpc_avx2(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: `Avx2Token::new(CpuFlags::AVX2)` bu makinede AVX2 tespitini doğruladı.
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir (`sgr_*_fn`); belirteç AVX2 tespitinin kanıtıdır.
     // (2) sınır: `sgr_sozlesmesi::<10/12>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe {
@@ -325,7 +323,7 @@ pub fn sgr_filter_5x5_16bpc_avx2(
 }
 
 /// `dav1d_sgr_filter_3x3_16bpc_avx2` (`D02734`, 10-bpc ve 12-bpc).
-pub fn sgr_filter_3x3_16bpc_avx2(
+fn sgr_filter_3x3_16bpc_avx2(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -369,7 +367,7 @@ pub fn sgr_filter_3x3_16bpc_avx2(
         ),
         LrBitDepth::B8 => false,
     };
-    if !ok || Avx2Token::new(CpuFlags::AVX2).is_none() {
+    if !ok {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 1, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -393,7 +391,7 @@ pub fn sgr_filter_3x3_16bpc_avx2(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: `Avx2Token::new(CpuFlags::AVX2)` bu makinede AVX2 tespitini doğruladı.
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir (`sgr_*_fn`); belirteç AVX2 tespitinin kanıtıdır.
     // (2) sınır: `sgr_sozlesmesi::<10/12>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe {
@@ -406,7 +404,7 @@ pub fn sgr_filter_3x3_16bpc_avx2(
 }
 
 /// `dav1d_sgr_filter_mix_16bpc_avx2` (`D02740`, 10-bpc ve 12-bpc).
-pub fn sgr_filter_mix_16bpc_avx2(
+fn sgr_filter_mix_16bpc_avx2(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -450,7 +448,7 @@ pub fn sgr_filter_mix_16bpc_avx2(
         ),
         LrBitDepth::B8 => false,
     };
-    if !ok || Avx2Token::new(CpuFlags::AVX2).is_none() {
+    if !ok {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 2, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -474,7 +472,7 @@ pub fn sgr_filter_mix_16bpc_avx2(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: `Avx2Token::new(CpuFlags::AVX2)` bu makinede AVX2 tespitini doğruladı.
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir (`sgr_*_fn`); belirteç AVX2 tespitinin kanıtıdır.
     // (2) sınır: `sgr_sozlesmesi::<10/12>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe {

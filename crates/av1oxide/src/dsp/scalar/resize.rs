@@ -57,10 +57,23 @@ pub fn resize<const BPC: u32>(
     let ok = h > 0
         && dst_w > 0
         && src_w > 0
+        && src_w <= i64::MAX as usize
         && (0..=0x3fff).contains(&mx0)
-        && dx > 0
-        && src.len() >= (h - 1) * src_stride + src_w * bpp
-        && dst.len() >= (h - 1) * dst_stride + dst_w * bpp;
+        && (1..=1 << 16).contains(&dx)
+        && src_w.checked_mul(bpp).is_some_and(|row| {
+            src_stride >= row
+                && (h - 1)
+                    .checked_mul(src_stride)
+                    .and_then(|v| v.checked_add(row))
+                    .is_some_and(|need| src.len() >= need)
+        })
+        && dst_w.checked_mul(bpp).is_some_and(|row| {
+            dst_stride >= row
+                && (h - 1)
+                    .checked_mul(dst_stride)
+                    .and_then(|v| v.checked_add(row))
+                    .is_some_and(|need| dst.len() >= need)
+        });
     debug_assert!(ok, "resize sözleşme dışı girdi");
     if !ok {
         return;

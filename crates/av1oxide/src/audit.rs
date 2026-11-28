@@ -637,10 +637,10 @@ pub const UNSAFE_EXEMPTIONS: &[UnsafeExemption] = &[
     },
     UnsafeExemption {
         module: "dsp/x86/msac_avx2.rs",
-        reason: "AVX2 MSAC 16-simgeli entropi çözücü girişi (decode_symbol_adapt16_avx2): \
-                 güvenli #[target_feature(enable = \"avx2\")] gövdesini AVX2'siz bağlamdan çağırmak \
+        reason: "AVX2 MSAC 16-simgeli entropi çözücü ve hi_tok girişleri (decode_symbol_adapt16_avx2, decode_hi_tok_avx2): \
+                 güvenli #[target_feature(enable = \"avx2,bmi1,bmi2\")] gövdelerini AVX2'siz bağlamdan çağırmak \
                  Rust 1.100.0'da unsafe gerektirir; tek çağrı yalnız Avx2Token ile verilen \
-                 giriştedir, gövde unsafe içermez (P47).",
+                 girişlerdedir, gövdeler unsafe içermez (P47).",
         phase: "P47",
     },
     UnsafeExemption {
@@ -771,8 +771,7 @@ mod tests {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         kaynak_dosyalari(&src, &mut files);
-        let kelime = denetlenen_kelime();
-        let mut bloksuz: Vec<(String, usize)> = Vec::new();
+        let mut bloksuz: Vec<(String, usize, usize)> = Vec::new();
         for file in files {
             let rel = file
                 .strip_prefix(&src)
@@ -783,36 +782,45 @@ mod tests {
             // sözcüğü zorunlu olarak adlandırır; kendi metnini taramak yanlış
             // pozitif üretir. Orada yaptırım `#![forbid(...)]`tir — derleyici
             // kesin kaynaktır.
-            if rel == "audit.rs" {
+            if rel == "audit.rs" || rel.starts_with("audit/") {
                 continue;
             }
             let text = fs::read_to_string(&file).expect("kaynak okunmalı");
-            let blok = format!("{kelime} {{");
+            let kayitlar = super::envanter::metin_envanteri(&text);
+            let blok_satirlari: std::collections::BTreeSet<usize> = kayitlar
+                .iter()
+                .filter(|&&(tur, _, _)| tur == super::envanter::Tur::Blok)
+                .map(|&(_, s, _)| s)
+                .collect();
             let lines: Vec<&str> = text.lines().collect();
-            for (index, line) in lines.iter().enumerate() {
-                if !line.contains(&blok) {
+            for (tur, satir, sutun) in kayitlar {
+                if tur != super::envanter::Tur::Blok {
                     continue;
                 }
-                // Geriye doğru en çok 12 satır: araya **başka bir blok**
-                // girerse arama durur (her blok kendi gerekçesini taşımalı).
-                let mut bulundu = false;
-                for earlier in lines[index.saturating_sub(12)..index].iter().rev() {
-                    if earlier.contains(&blok) {
+                let index = satir - 1;
+                // Aynı satırda veya geriye doğru en çok 12 satırda `// SAFETY:` ara:
+                // araya başka bir `unsafe` bloğu girerse arama durur.
+                let mut bulundu = lines[index].contains("// SAFETY:");
+                for earlier_line_no in (satir.saturating_sub(12)..satir).rev() {
+                    if bulundu || earlier_line_no == 0 {
                         break;
                     }
-                    if earlier.contains("// SAFETY:") {
+                    if blok_satirlari.contains(&earlier_line_no) {
+                        break;
+                    }
+                    if lines[earlier_line_no - 1].contains("// SAFETY:") {
                         bulundu = true;
                         break;
                     }
                 }
                 if !bulundu {
-                    bloksuz.push((rel.clone(), index + 1));
+                    bloksuz.push((rel.clone(), satir, sutun));
                 }
             }
         }
         assert!(
             bloksuz.is_empty(),
-            "// SAFETY: gerekçesi olmayan blok(lar) (dosya, satır): {bloksuz:?}"
+            "// SAFETY: gerekçesi olmayan blok(lar) (dosya, satır, sütun): {bloksuz:?}"
         );
     }
 
@@ -824,8 +832,7 @@ mod tests {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         kaynak_dosyalari(&src, &mut files);
-        let blok = format!("{} {{", denetlenen_kelime());
-        let mut eksik: Vec<(String, usize, &str)> = Vec::new();
+        let mut eksik: Vec<(String, usize, usize, &str)> = Vec::new();
         let mut sayac = 0usize;
         for file in files {
             let rel = file
@@ -833,29 +840,36 @@ mod tests {
                 .expect("src altında olmalı")
                 .to_string_lossy()
                 .replace('\\', "/");
-            if rel == "audit.rs" {
+            if rel == "audit.rs" || rel.starts_with("audit/") {
                 continue;
             }
             let text = fs::read_to_string(&file).expect("kaynak okunmalı");
             let lines: Vec<&str> = text.lines().collect();
-            for (index, line) in lines.iter().enumerate() {
-                if !line.contains(&blok) {
+            for (tur, satir, sutun) in super::envanter::metin_envanteri(&text) {
+                if tur != super::envanter::Tur::Blok {
                     continue;
                 }
+                let index = satir - 1;
                 // Bloğun önündeki kesintisiz `//` yorum satırları.
                 let mut start = index;
                 while start > 0 && lines[start - 1].trim_start().starts_with("//") {
                     start -= 1;
                 }
-                let yorum: String = lines[start..index]
+                let mut yorum: String = lines[start..index]
                     .iter()
                     .map(|l| l.trim_start().trim_start_matches('/').trim())
                     .collect::<Vec<_>>()
                     .join(" ");
+                if let Some((_, inline_comment)) = lines[index].split_once("//") {
+                    if !yorum.is_empty() {
+                        yorum.push(' ');
+                    }
+                    yorum.push_str(inline_comment.trim());
+                }
                 sayac += 1;
                 for parca in ["SAFETY:", "(1) ISA", "(2) sınır", "(3) hizalama/takma ad"] {
                     if !yorum.contains(parca) {
-                        eksik.push((rel.clone(), index + 1, parca));
+                        eksik.push((rel.clone(), satir, sutun, parca));
                     }
                 }
             }
@@ -863,7 +877,7 @@ mod tests {
         assert!(sayac > 0, "denetlenecek blok bulunamadı");
         assert!(
             eksik.is_empty(),
-            "üç cümle şablonu eksik (dosya, satır, eksik parça): {eksik:?}"
+            "üç cümle şablonu eksik (dosya, satır, sütun, eksik parça): {eksik:?}"
         );
     }
 
@@ -995,17 +1009,21 @@ mod tests {
                 continue;
             }
 
-            // 5. Karakter literali (`'x'`, `'\''`, `'\n'`) vs yaşam süresi (`'a`, `'static`)
+            // 5. Karakter literali (`'x'`, `'ğ'`, `'🦀'`, `'\''`, `'\n'`) vs yaşam süresi (`'a`, `'static`)
             if b[i] == b'\'' {
-                if i + 2 < b.len()
-                    && b[i + 1] != b'\\'
-                    && b[i + 1] != b'\''
-                    && b[i + 1] != b'\n'
-                    && b[i + 2] == b'\''
+                if let Some(ch) = text[i + 1..].chars().next()
+                    && ch != '\\'
+                    && ch != '\''
+                    && ch != '\n'
+                    && ch != '\r'
                 {
-                    out.extend_from_slice(b"   ");
-                    i += 3;
-                    continue;
+                    let clen = ch.len_utf8();
+                    if b.get(i + 1 + clen) == Some(&b'\'') {
+                        let span = 1 + clen + 1;
+                        out.resize(out.len() + span, b' ');
+                        i += span;
+                        continue;
+                    }
                 }
                 if i + 3 < b.len() && b[i + 1] == b'\\' {
                     let mut k = i + 3;
@@ -1055,11 +1073,12 @@ mod tests {
             }
             let text = fs::read_to_string(&file).expect("kaynak okunmalı");
 
-            // Politikayı `#[forbid(...)]`/`#[deny(...)]` özniteliği bildirir; öznitelik
-            // metni aşağıdaki "çıplak kullanım" taramasından ayıklanır.
+            // Politikayı `#[forbid(...)]`/`#[deny(...)]` özniteliği (yorum/dizge dışında)
+            // bildirir; öznitelik metni aşağıdaki "çıplak kullanım" taramasından ayıklanır.
+            let temiz = yorumsuz_kod(&text);
             let politika_eki = format!("{kelime}_code");
-            let politikali = text.contains(&format!("#![forbid({politika_eki})]"))
-                || text.contains(&format!("#![deny({politika_eki})]"));
+            let politikali = temiz.contains(&format!("#![forbid({politika_eki})]"))
+                || temiz.contains(&format!("#![deny({politika_eki})]"));
             let kayitli = UNSAFE_EXEMPTIONS.iter().any(|e| e.module == rel);
             assert!(
                 politikali || kayitli,
@@ -1068,7 +1087,7 @@ mod tests {
 
             // Yorumlar ve politika özniteliği ayıklandıktan sonra kalan çıplak kelime
             // gerçek kullanımdır (blok/fn/impl/trait) ve defterde kayıtlı olmalıdır.
-            let kod = yorumsuz_kod(&text).replace(&politika_eki, "");
+            let kod = temiz.replace(&politika_eki, "");
             if kod.contains(&kelime) {
                 assert!(
                     kayitli,
@@ -1076,5 +1095,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn yorumsuz_kod_cok_baytli_utf8_karakter_literalinde_dizge_baslatmaz() {
+        let k = denetlenen_kelime();
+        let girdi = format!("let _ = ['ğ', '\"'];\n{k} {{ let _ = 1; }}\n");
+        let temiz = yorumsuz_kod(&girdi);
+        assert!(
+            temiz.contains(&format!("{k} {{")),
+            "çok baytlı UTF-8 karakter literali sonraki bloğu gizlememeli: {temiz:?}"
+        );
+        let kayitlar = super::envanter::metin_envanteri(&girdi);
+        assert_eq!(kayitlar, vec![(super::envanter::Tur::Blok, 2, 1)]);
     }
 }

@@ -124,20 +124,27 @@ fn put16_giris<const FH: usize, const FV: usize>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    let ok = dst_stride >= 2 * w
-        && h >= 1
-        && simd16_sozlesmesi(
-            src.len(),
-            src_stride,
-            w,
-            h,
-            mx,
-            my,
-            bit_depth,
-            bitdepth_max,
-            dst.len(),
-            (h - 1) * dst_stride + 2 * w,
-        );
+    let ok = h >= 1
+        && w.checked_mul(2).is_some_and(|w2| {
+            dst_stride >= w2
+                && (h - 1)
+                    .checked_mul(dst_stride)
+                    .and_then(|v| v.checked_add(w2))
+                    .is_some_and(|son| {
+                        simd16_sozlesmesi(
+                            src.len(),
+                            src_stride,
+                            w,
+                            h,
+                            mx,
+                            my,
+                            bit_depth,
+                            bitdepth_max,
+                            dst.len(),
+                            son,
+                        )
+                    })
+        });
     if !ok {
         skaler_devri_say();
         put_skaler::<FH, FV>(
@@ -178,18 +185,20 @@ fn prep16_giris<const FH: usize, const FV: usize>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    let ok = simd16_sozlesmesi(
-        src.len(),
-        src_stride,
-        w,
-        h,
-        mx,
-        my,
-        bit_depth,
-        bitdepth_max,
-        tmp.len(),
-        w * h,
-    );
+    let ok = w.checked_mul(h).is_some_and(|wh| {
+        simd16_sozlesmesi(
+            src.len(),
+            src_stride,
+            w,
+            h,
+            mx,
+            my,
+            bit_depth,
+            bitdepth_max,
+            tmp.len(),
+            wh,
+        )
+    });
     if !ok {
         skaler_devri_say();
         prep_skaler::<FH, FV>(tmp, src, src_stride, w, h, mx, my, bit_depth, bitdepth_max);

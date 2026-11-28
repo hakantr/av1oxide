@@ -201,8 +201,11 @@ jobs:
           echo "simd128 output: ${OUT_SIMD}"
           test "${OUT_SCALAR}" = "${OUT_SIMD}"
           test "${OUT_SCALAR}" = "frames=10 dims=432x240 md5=a9249d720bf9a7dcddce9e358e9aa967"
-      - name: Check wasm32-unknown-unknown (no_std + alloc)
-        run: cargo check --locked -p av1oxide --no-default-features --target wasm32-unknown-unknown
+      - name: Check wasm32-unknown-unknown (no_std + alloc & av1oxide-image)
+        run: |
+          cargo check --locked -p av1oxide --no-default-features --target wasm32-unknown-unknown
+          RUSTFLAGS="-C target-feature=+simd128" cargo check --locked -p av1oxide --no-default-features --target wasm32-unknown-unknown
+          cargo check --locked -p av1oxide-image --target wasm32-unknown-unknown
       - name: Check secondary architectures (armv7, riscv64gc, loongarch64, powerpc64le)
         run: |
           cargo check --locked --workspace --target armv7-unknown-linux-gnueabihf

@@ -263,6 +263,17 @@ pub fn fgy_sozlesmesi(
         && bolge_sonu(bh, stride, pw).is_some_and(|n| src_len >= n && dst_len >= n)
 }
 
+/// `fguv` kroma ölçekleme katsayılarının AV1 sözleşmesi (`i16` taşmasızlığı).
+#[inline]
+#[must_use]
+pub(crate) fn uv_katsayi_sozlesmesi(data: &FilmGrainData, uv: usize) -> bool {
+    uv < 2
+        && (data.chroma_scaling_from_luma
+            || ((-128..=127).contains(&data.uv_luma_mult[uv])
+                && (-128..=127).contains(&data.uv_mult[uv])
+                && (-256..=255).contains(&data.uv_offset[uv])))
+}
+
 /// P39: 8 bpc SIMD `fguv_32x32xn` girişinin O(1) sözleşmesi ([`fgy_sozlesmesi`]
 /// koşulları, `bh ≤ 32 >> sy`, `uv < 2`, `luma_stride ≥ ((pw − 1) << sx) + sx + 1`;
 /// luma `((bh − 1) << sy)·luma_stride + ((pw − 1) << sx) + sx + 1` bayt).
@@ -287,7 +298,7 @@ pub fn fguv_sozlesmesi(
         .map(|v| v + sx + 1);
     fgy_sozlesmesi(dst_len, src_len, stride, pw, bh, data)
         && bh <= FG_BLOCK_SIZE >> sy
-        && uv < 2
+        && uv_katsayi_sozlesmesi(data, uv)
         && luma_son.is_some_and(|son| {
             luma_stride >= son
                 && ((bh - 1) << sy)
@@ -351,7 +362,7 @@ pub fn fguv16_sozlesmesi(
         .and_then(|v| v.checked_mul(2));
     fgy16_sozlesmesi(dst_len, src_len, stride, pw, bh, data, bd)
         && bh <= FG_BLOCK_SIZE >> sy
-        && uv < 2
+        && uv_katsayi_sozlesmesi(data, uv)
         && luma_stride.is_multiple_of(2)
         && luma_son.is_some_and(|son| {
             luma_stride >= son

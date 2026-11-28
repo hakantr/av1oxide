@@ -271,9 +271,9 @@ fn blend_giris(
     bdmax: u16,
 ) {
     if bd != BitDepth::Eight
+        || !karisim_sozlesmesi(w, (4, 32), h, (4, 32), h, tmp.len(), dst.len(), ds)
         || mask.len() < w * h
         || w * h < 16
-        || !karisim_sozlesmesi(w, (4, 32), h, (4, 32), h, tmp.len(), dst.len(), ds)
     {
         skaler_devri_say();
         return skaler!(bd, blend(dst, ds, tmp, w, h, mask, bd, bdmax));
@@ -335,16 +335,9 @@ fn blend_h_giris(
     bdmax: u16,
 ) {
     if bd != BitDepth::Eight
-        || !karisim_sozlesmesi(
-            w,
-            (2, 128),
-            h,
-            (2, 32),
-            (h * 3) >> 2,
-            tmp.len(),
-            dst.len(),
-            ds,
-        )
+        || !h.checked_mul(3).is_some_and(|h3| {
+            karisim_sozlesmesi(w, (2, 128), h, (2, 32), h3 >> 2, tmp.len(), dst.len(), ds)
+        })
     {
         skaler_devri_say();
         return skaler!(bd, blend_h(dst, ds, tmp, w, h, bd, bdmax));

@@ -716,12 +716,13 @@ fn lpf_sb_simd128<const BPC: u32, const PLANE: usize, const DIR: usize>(
     y0: usize,
     count: usize,
 ) {
-    let bpp = bpp_of(BPC);
+    let bpp = if BPC == 8 { 1 } else { 2 };
+    let max_v = if PLANE == 0 { 3 } else { 2 };
     if DIR == 0 {
         for gx in 1..w4 {
             for gy in y0..y0 + count {
                 let v = mask[gy * mask_stride + gx];
-                if v == 0 {
+                if v == 0 || v > max_v {
                     continue;
                 }
                 let l = level_or(
@@ -730,7 +731,7 @@ fn lpf_sb_simd128<const BPC: u32, const PLANE: usize, const DIR: usize>(
                     gy * lvl_stride + gx - 1,
                     lvl_idx,
                 );
-                if l == 0 {
+                if l == 0 || l >= 64 {
                     continue;
                 }
                 let off = gy * 4 * stride + gx * 4 * bpp;
@@ -739,6 +740,9 @@ fn lpf_sb_simd128<const BPC: u32, const PLANE: usize, const DIR: usize>(
                 } else {
                     4 + 2 * usize::from(v - 1)
                 };
+                if (gx == 1 && wd > 8) || (wd >= 16 && off + 3 * stride + 7 * bpp > dst.len()) {
+                    continue;
+                }
                 filter_h_edge::<BPC>(dst, off, stride, wd, l, lut);
             }
         }
@@ -749,7 +753,7 @@ fn lpf_sb_simd128<const BPC: u32, const PLANE: usize, const DIR: usize>(
             }
             for gx in 0..w4 {
                 let v = mask[gy * mask_stride + gx];
-                if v == 0 {
+                if v == 0 || v > max_v {
                     continue;
                 }
                 let l = level_or(
@@ -758,7 +762,7 @@ fn lpf_sb_simd128<const BPC: u32, const PLANE: usize, const DIR: usize>(
                     (gy - 1) * lvl_stride + gx,
                     lvl_idx,
                 );
-                if l == 0 {
+                if l == 0 || l >= 64 {
                     continue;
                 }
                 let off = gy * 4 * stride + gx * 4 * bpp;
@@ -767,6 +771,9 @@ fn lpf_sb_simd128<const BPC: u32, const PLANE: usize, const DIR: usize>(
                 } else {
                     4 + 2 * usize::from(v - 1)
                 };
+                if (gy == 1 && wd > 8) || (wd >= 16 && off + 6 * stride + 4 * bpp > dst.len()) {
+                    continue;
+                }
                 filter_v_edge::<BPC>(dst, off, stride, wd, l, lut);
             }
         }

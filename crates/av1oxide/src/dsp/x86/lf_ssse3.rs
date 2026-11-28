@@ -846,13 +846,14 @@ fn lpf_h_sb_ssse3_giris<const PLANE: usize>(
     y0: usize,
     count: usize,
 ) {
+    let max_v = if PLANE == 0 { 3 } else { 2 };
     for gx in 1..w4 {
         let mut batch = [EdgeSlot::default(); 2];
         let mut n = 0usize;
         let mut max_wd = 0usize;
         for gy in y0..y0 + count {
             let v = mask[gy * mask_stride + gx];
-            if v == 0 {
+            if v == 0 || v > max_v {
                 continue;
             }
             let l = level_or(
@@ -861,11 +862,14 @@ fn lpf_h_sb_ssse3_giris<const PLANE: usize>(
                 gy * lvl_stride + gx - 1,
                 lvl_idx,
             );
-            if l == 0 {
+            if l == 0 || l >= 64 {
                 continue;
             }
             let wd = edge_wd::<PLANE>(v);
             let off = gy * 4 * stride + gx * 4;
+            if (gx == 1 && wd > 8) || (wd >= 16 && off + 3 * stride + 7 > dst.len()) {
+                continue;
+            }
             batch[n] = EdgeSlot {
                 off,
                 wd,
@@ -903,6 +907,7 @@ fn lpf_v_sb_ssse3_giris<const PLANE: usize>(
     y0: usize,
     count: usize,
 ) {
+    let max_v = if PLANE == 0 { 3 } else { 2 };
     for gy in y0..y0 + count {
         if gy == 0 {
             continue;
@@ -912,7 +917,7 @@ fn lpf_v_sb_ssse3_giris<const PLANE: usize>(
         let mut max_wd = 0usize;
         for gx in 0..w4 {
             let v = mask[gy * mask_stride + gx];
-            if v == 0 {
+            if v == 0 || v > max_v {
                 continue;
             }
             let l = level_or(
@@ -921,11 +926,14 @@ fn lpf_v_sb_ssse3_giris<const PLANE: usize>(
                 (gy - 1) * lvl_stride + gx,
                 lvl_idx,
             );
-            if l == 0 {
+            if l == 0 || l >= 64 {
                 continue;
             }
             let wd = edge_wd::<PLANE>(v);
             let off = gy * 4 * stride + gx * 4;
+            if (gy == 1 && wd > 8) || (wd >= 16 && off + 6 * stride + 4 > dst.len()) {
+                continue;
+            }
             batch[n] = EdgeSlot {
                 off,
                 wd,

@@ -693,7 +693,6 @@ pub fn cfl_pred_sozlesmesi<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) -> bool {
-    let _ = mode;
     let bpp = if BPC == 8 { 1 } else { 2 };
     let bpc_max = (1u32 << BPC) - 1;
     if bit_depth.bits() != BPC
@@ -705,8 +704,14 @@ pub fn cfl_pred_sozlesmesi<const BPC: u32>(
     {
         return false;
     }
-    let back_bytes = height * bpp;
-    let front_bytes = (width + 1) * bpp;
+    let (back, front) = match mode {
+        CflPredMode::Dc => (height, width + 1),
+        CflPredMode::TopDc => (0, width + 1),
+        CflPredMode::LeftDc => (height, 0),
+        CflPredMode::Dc128 => (0, 0),
+    };
+    let back_bytes = back * bpp;
+    let front_bytes = front * bpp;
     let Some(edge_req) = edge.topleft.checked_add(front_bytes) else {
         return false;
     };

@@ -37,7 +37,7 @@
 
 use super::mem::{chunk, chunk_mut, load_u8x16, load_u8x32, store_u8x8, store_u8x16, store_u8x32};
 use crate::cpu::Avx2Token;
-use crate::dsp::mc::{BlendDirFn, BlendFn, bd16_tutarli, karisim16_sozlesmesi, skaler_devri_say};
+use crate::dsp::mc::{BlendDirFn, BlendFn, karisim16_sozlesmesi, skaler_devri_say};
 use crate::dsp::mc_tables::OBMC_MASKS;
 use crate::dsp::scalar::mc as scalar;
 use crate::frame::BitDepth;
@@ -307,20 +307,19 @@ fn blend16_giris(
     bd: BitDepth,
     bdmax: u16,
 ) {
-    if mask.len() < w * h
+    if !karisim16_sozlesmesi(
+        w,
+        (4, 32),
+        h,
+        (4, 32),
+        h,
+        tmp.len(),
+        dst.len(),
+        ds,
+        bd,
+        bdmax,
+    ) || mask.len() < w * h
         || w * h < 16
-        || !karisim16_sozlesmesi(
-            w,
-            (4, 32),
-            h,
-            (4, 32),
-            h,
-            tmp.len(),
-            dst.len(),
-            ds,
-            bd,
-            bdmax,
-        )
     {
         skaler_devri_say();
         return skaler!(bd, blend(dst, ds, tmp, w, h, mask, bd, bdmax));
@@ -349,11 +348,6 @@ fn blend_v16_giris(
     bd: BitDepth,
     bdmax: u16,
 ) {
-    // `w = 2`: girişte doğrudan tamsayı formülü (güvenli kod; skalerle aynı sırada
-    // aynı erişimler, sözleşme denetimine gerek yok — yalnız bit derinliği).
-    if w == 2 && bd16_tutarli(bd, bdmax) {
-        return blend_v_iki(dst, ds, tmp, h);
-    }
     if !karisim16_sozlesmesi(
         w,
         (2, 32),
@@ -368,6 +362,9 @@ fn blend_v16_giris(
     ) {
         skaler_devri_say();
         return skaler!(bd, blend_v(dst, ds, tmp, w, h, bd, bdmax));
+    }
+    if w == 2 {
+        return blend_v_iki(dst, ds, tmp, h);
     }
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir
     // (`blend_v_fn`); belirteç AVX2 tespitinin kanıtıdır. (2) sınır:
@@ -393,25 +390,25 @@ fn blend_h16_giris(
     bd: BitDepth,
     bdmax: u16,
 ) {
-    // `w = 2`: girişte doğrudan tamsayı formülü (güvenli kod; skalerle aynı sırada
-    // aynı erişimler, sözleşme denetimine gerek yok — yalnız bit derinliği).
-    if w == 2 && bd16_tutarli(bd, bdmax) {
-        return blend_h_iki(dst, ds, tmp, h);
-    }
-    if !karisim16_sozlesmesi(
-        w,
-        (2, 128),
-        h,
-        (2, 32),
-        (h * 3) >> 2,
-        tmp.len(),
-        dst.len(),
-        ds,
-        bd,
-        bdmax,
-    ) {
+    if !h.checked_mul(3).is_some_and(|h3| {
+        karisim16_sozlesmesi(
+            w,
+            (2, 128),
+            h,
+            (2, 32),
+            h3 >> 2,
+            tmp.len(),
+            dst.len(),
+            ds,
+            bd,
+            bdmax,
+        )
+    }) {
         skaler_devri_say();
         return skaler!(bd, blend_h(dst, ds, tmp, w, h, bd, bdmax));
+    }
+    if w == 2 {
+        return blend_h_iki(dst, ds, tmp, h);
     }
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir
     // (`blend_h_fn`); belirteç AVX2 tespitinin kanıtıdır. (2) sınır:
@@ -473,20 +470,19 @@ pub(super) fn blend16_giris_icl(
     bd: BitDepth,
     bdmax: u16,
 ) {
-    if mask.len() < w * h
+    if !karisim16_sozlesmesi(
+        w,
+        (4, 32),
+        h,
+        (4, 32),
+        h,
+        tmp.len(),
+        dst.len(),
+        ds,
+        bd,
+        bdmax,
+    ) || mask.len() < w * h
         || w * h < 16
-        || !karisim16_sozlesmesi(
-            w,
-            (4, 32),
-            h,
-            (4, 32),
-            h,
-            tmp.len(),
-            dst.len(),
-            ds,
-            bd,
-            bdmax,
-        )
     {
         skaler_devri_say();
         return skaler!(bd, blend(dst, ds, tmp, w, h, mask, bd, bdmax));
@@ -517,9 +513,6 @@ pub(super) fn blend_v16_giris_icl(
     bd: BitDepth,
     bdmax: u16,
 ) {
-    if w == 2 && bd16_tutarli(bd, bdmax) {
-        return blend_v_iki(dst, ds, tmp, h);
-    }
     if !karisim16_sozlesmesi(
         w,
         (2, 32),
@@ -534,6 +527,9 @@ pub(super) fn blend_v16_giris_icl(
     ) {
         skaler_devri_say();
         return skaler!(bd, blend_v(dst, ds, tmp, w, h, bd, bdmax));
+    }
+    if w == 2 {
+        return blend_v_iki(dst, ds, tmp, h);
     }
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
     // (`mc16_karisim_avx512::blend_v_fn`); belirteç AVX512ICL (AVX2'yi kapsar) tespitinin kanıtıdır.
@@ -561,23 +557,25 @@ pub(super) fn blend_h16_giris_icl(
     bd: BitDepth,
     bdmax: u16,
 ) {
-    if w == 2 && bd16_tutarli(bd, bdmax) {
-        return blend_h_iki(dst, ds, tmp, h);
-    }
-    if !karisim16_sozlesmesi(
-        w,
-        (2, 128),
-        h,
-        (2, 32),
-        (h * 3) >> 2,
-        tmp.len(),
-        dst.len(),
-        ds,
-        bd,
-        bdmax,
-    ) {
+    if !h.checked_mul(3).is_some_and(|h3| {
+        karisim16_sozlesmesi(
+            w,
+            (2, 128),
+            h,
+            (2, 32),
+            h3 >> 2,
+            tmp.len(),
+            dst.len(),
+            ds,
+            bd,
+            bdmax,
+        )
+    }) {
         skaler_devri_say();
         return skaler!(bd, blend_h(dst, ds, tmp, w, h, bd, bdmax));
+    }
+    if w == 2 {
+        return blend_h_iki(dst, ds, tmp, h);
     }
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
     // (`mc16_karisim_avx512::blend_h_fn`); belirteç AVX512ICL (AVX2'yi kapsar) tespitinin kanıtıdır.

@@ -215,7 +215,7 @@ impl X86CpuId {
         )) {
             CpuFlags::from_dav1d_x86_bits(0x0f)
         } else if cfg!(all(
-            any(target_feature = "sse4.1", target_feature = "avx"),
+            target_feature = "sse4.1",
             target_feature = "ssse3",
             target_feature = "sse2"
         )) {

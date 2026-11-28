@@ -30,7 +30,7 @@ use core::arch::x86_64::{
     _mm_unpacklo_epi8, _mm_unpacklo_epi16,
 };
 
-use crate::cpu::{CpuFlags, Sse2Token};
+use crate::cpu::Sse2Token;
 use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams, wiener_skaler_devret, wiener_sozlesmesi,
 };
@@ -129,7 +129,7 @@ pub const fn wiener_filter_fn(_token: Sse2Token, tap_idx: usize) -> Option<LrFil
 }
 
 /// 8 bpc 7-dokunuşlu Wiener filtresi — SSE2 (`D02749`, `wiener[0]`).
-pub fn wiener_filter7_8bpc_sse2(
+fn wiener_filter7_8bpc_sse2(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -148,7 +148,7 @@ pub fn wiener_filter7_8bpc_sse2(
 }
 
 /// 8 bpc 5-dokunuşlu Wiener filtresi — SSE2 (`D02755`, `wiener[1]`).
-pub fn wiener_filter5_8bpc_sse2(
+fn wiener_filter5_8bpc_sse2(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -194,8 +194,7 @@ fn wiener_8bpc_sse2<const FIVE_TAP: bool>(
         params,
         edges,
         bd,
-    ) || Sse2Token::new(CpuFlags::detect()).is_none()
-    {
+    ) {
         wiener_skaler_devret::<8>(
             tap_idx, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
         );
@@ -213,8 +212,8 @@ fn wiener_8bpc_sse2<const FIVE_TAP: bool>(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: yukarıda `Sse2Token::new(CpuFlags::detect())` doğrulandı;
-    // SSE2 çalışma zamanında mevcuttur. (2) sınır: `wiener_sozlesmesi::<8>` `dst`,
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Sse2Token` ile verilir (`wiener_filter_fn`);
+    // belirteç SSE2 tespiti + maske izninin kanıtıdır. (2) sınır: `wiener_sozlesmesi::<8>` `dst`,
     // `left` ve `lpf` dilimlerinin sınırlarını O(1) doğruladı; `pad_row_8bpc` yalnız
     // izinli pikselleri yığın tamponuna kopyalar ve çıktı yalnız `[0, w)` aralığına
     // yazılır. (3) hizalama/takma ad: tüm vektör yükleme ve saklamaları `mem`

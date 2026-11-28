@@ -878,7 +878,17 @@ pub fn cdef_find_dir<const BPC: u32>(
     stride: usize,
     bit_depth: CdefBitDepth,
 ) -> CdefDirResult {
-    debug_assert_eq!(bit_depth.bits(), BPC);
+    let bpp = bpp_of(BPC);
+    let row_bytes = 8 * bpp;
+    let ok = bit_depth.bits() == BPC
+        && stride >= row_bytes
+        && 7usize
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(row_bytes))
+            .is_some_and(|need| img.len() >= need);
+    if !ok {
+        return (crate::dsp::cdef::CdefDsp::scalar_for(bit_depth).dir)(img, stride, bit_depth);
+    }
     cdef_find_dir_simd128::<BPC>(img, stride)
 }
 
@@ -1067,7 +1077,33 @@ pub fn cdef_filter<const BPC: u32>(
     bottom: &[u8],
     params: CdefFilterParams,
 ) {
-    debug_assert_eq!(params.bit_depth.bits(), BPC);
+    let bpp = bpp_of(BPC);
+    let w = params.size.w();
+    let h = params.size.h();
+    let e = params.edges;
+    let damping_max = 6 + params.bit_depth.min_8() as u8;
+    let ok = params.bit_depth.bits() == BPC
+        && params.damping <= damping_max
+        && params.dir < 8
+        && stride >= (w + 4) * bpp
+        && (h - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add((w + 2) * bpp))
+            .is_some_and(|need| dst.len() >= need)
+        && (!e.contains(CdefEdgeFlags::HAVE_LEFT) || left.len() >= h * 2 * bpp)
+        && (!e.contains(CdefEdgeFlags::HAVE_TOP)
+            || stride
+                .checked_add((w + 4) * bpp)
+                .is_some_and(|need| top.len() >= need))
+        && (!e.contains(CdefEdgeFlags::HAVE_BOTTOM)
+            || stride
+                .checked_add((w + 4) * bpp)
+                .is_some_and(|need| bottom.len() >= need));
+    if !ok {
+        let fb = crate::dsp::cdef::CdefDsp::scalar_for(params.bit_depth).fb[params.size.index()];
+        fb(dst, stride, left, top, bottom, params);
+        return;
+    }
     cdef_filter_simd128::<BPC>(dst, stride, left, top, bottom, params);
 }
 
@@ -1156,5 +1192,8 @@ fn pal_idx_finish_simd128(dst: &mut [u8], src: &[u8], bw: usize, bh: usize, w: u
 
 /// `pal/pal_idx_finish` WASM `simd128` yuva girişi.
 pub fn pal_idx_finish(dst: &mut [u8], src: &[u8], bw: usize, bh: usize, w: usize, h: usize) {
+    if !crate::dsp::pal::pal_idx_finish_sozlesmesi(dst.len(), src.len(), bw, bh, w, h) {
+        return crate::dsp::pal::pal_idx_finish_skaler_devret(dst, src, bw, bh, w, h);
+    }
     pal_idx_finish_simd128(dst, src, bw, bh, w, h);
 }

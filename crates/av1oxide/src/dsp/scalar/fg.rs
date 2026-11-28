@@ -266,10 +266,10 @@ pub(crate) fn sample_lut(
 pub(crate) fn row_seeds(data: &FilmGrainData, row_num: usize, rows: usize) -> [u32; 2] {
     let mut seed = [0u32; 2];
     for (i, s) in seed.iter_mut().enumerate().take(rows) {
-        let r = row_num as i64 - i as i64;
+        let r = (row_num as u64).wrapping_sub(i as u64);
         *s = data.seed;
-        *s ^= (((r * 37 + 178) & 0xFF) as u32) << 8;
-        *s ^= ((r * 173 + 105) & 0xFF) as u32;
+        *s ^= ((r.wrapping_mul(37).wrapping_add(178) & 0xFF) as u32) << 8;
+        *s ^= (r.wrapping_mul(173).wrapping_add(105) & 0xFF) as u32;
     }
     seed
 }
