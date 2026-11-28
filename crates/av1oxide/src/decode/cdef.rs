@@ -1085,12 +1085,7 @@ fn apply_parallel_inplace(
     // 1. Paralel yerinde yazma başlamadan önce şerit sınırlarının 2 üst + 2 alt
     // filtre öncesi satırlarını kaydet (kalıcı thread'de yaşar ve düşer; scoped
     // işçilerde 0 alloc / 0 free).
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    ranges
-        .try_reserve_exact(n_chunks)
-        .map_err(|_| crate::error::Error::AllocationFailed {
-            requested: n_chunks * core::mem::size_of::<(usize, usize)>(),
-        })?;
+    let mut actual_chunks = 0usize;
     let mut seam_bytes = 0usize;
     for c in 0..n_chunks {
         let band_start = (c * n_bands) / n_chunks;
@@ -1098,7 +1093,7 @@ fn apply_parallel_inplace(
         if band_start >= band_end {
             continue;
         }
-        ranges.push((band_start, band_end));
+        actual_chunks += 1;
         let by0 = band_start * 2;
         let by1 = band_end * 2;
         if by0 > 0 {
@@ -1112,17 +1107,37 @@ fn apply_parallel_inplace(
             }
         }
     }
-    let actual_chunks = ranges.len();
     let n_workers = total_threads.min(actual_chunks).max(1);
     let one_worker_buf_bytes = 3 * ((prefix + 2 * y_stride) + 2 * (prefix + 2 * uv_stride));
-    // Tüm `n_workers` işçinin 9'ar satır tamponunu ve şerit dikiş yedeklerini deftere işle.
-    let extra_cdef_bytes =
-        seam_bytes.saturating_add(n_workers.saturating_mul(one_worker_buf_bytes));
+    let vec_meta_bytes = actual_chunks.saturating_mul(
+        core::mem::size_of::<(usize, usize)>()
+            + 2 * core::mem::size_of::<[Vec<u8>; 3]>()
+            + core::mem::size_of::<InplaceChunk<'_>>(),
+    );
+    // Tüm `n_workers` işçinin 9'ar satır tamponunu, şerit dikiş yedeklerini ve görev vektörlerini deftere işle.
+    let extra_cdef_bytes = seam_bytes
+        .saturating_add(n_workers.saturating_mul(one_worker_buf_bytes))
+        .saturating_add(vec_meta_bytes);
     butce.ayir(extra_cdef_bytes)?;
     let _cdef_budget_guard = CdefTempBudgetGuard {
         butce,
         bytes: extra_cdef_bytes,
     };
+
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    ranges
+        .try_reserve_exact(actual_chunks)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: actual_chunks * core::mem::size_of::<(usize, usize)>(),
+        })?;
+    for c in 0..n_chunks {
+        let band_start = (c * n_bands) / n_chunks;
+        let band_end = ((c + 1) * n_bands) / n_chunks;
+        if band_start >= band_end {
+            continue;
+        }
+        ranges.push((band_start, band_end));
+    }
 
     let mut seam_tops: Vec<[Vec<u8>; 3]> = Vec::new();
     seam_tops.try_reserve_exact(actual_chunks).map_err(|_| {
@@ -1718,15 +1733,11 @@ fn apply_parallel_bands(
     // Her bant dilimi için filtre öncesi satırların yerel kopyasını (+ `2 * bpp` sağ
     // kenar SIMD dolgu payı) oluştur; `pic.data` ise komşu `top`/`bottom`
     // okumaları için salt-okunur kalır.
-    let mut jobs: Vec<BandChunk> = Vec::new();
-    jobs.try_reserve_exact(n_chunks)
-        .map_err(|_| crate::error::Error::AllocationFailed {
-            requested: n_chunks * core::mem::size_of::<BandChunk>(),
-        })?;
     let mut total_band_bytes = state
         .noskip
         .len()
         .saturating_add(state.idx64.len() * core::mem::size_of::<i32>());
+    let mut actual_chunks = 0usize;
     let mut band_cur = 0usize;
     while band_cur < n_bands {
         let band_end = (band_cur + bands_per_chunk).min(n_bands);
@@ -1735,6 +1746,32 @@ fn apply_parallel_bands(
             total_band_bytes = total_band_bytes
                 .saturating_add(plane_h(p) * chunk_bands * plane_stride(p) + 2 * bpp);
         }
+        actual_chunks += 1;
+        band_cur = band_end;
+    }
+    let active_workers = pool.n_threads().min(actual_chunks).max(1);
+    let per_worker_line_bytes = 2 * ((2 * bpp + 2 * y_stride) + 2 * (2 * bpp + 2 * uv_stride));
+    let vec_meta_bytes = actual_chunks.saturating_mul(
+        core::mem::size_of::<BandChunk>()
+            + core::mem::size_of::<crate::sync::Mutex<Option<BandChunk>>>(),
+    );
+    total_band_bytes = total_band_bytes
+        .saturating_add(active_workers.saturating_mul(per_worker_line_bytes))
+        .saturating_add(vec_meta_bytes);
+    butce.ayir(total_band_bytes)?;
+    let _bands_guard = CdefBandsBudgetGuard {
+        butce,
+        bytes: total_band_bytes,
+    };
+
+    let mut jobs: Vec<BandChunk> = Vec::new();
+    jobs.try_reserve_exact(actual_chunks)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: actual_chunks * core::mem::size_of::<BandChunk>(),
+        })?;
+    let mut band_cur = 0usize;
+    while band_cur < n_bands {
+        let band_end = (band_cur + bands_per_chunk).min(n_bands);
         jobs.push(BandChunk {
             band_start: band_cur,
             band_end,
@@ -1743,15 +1780,6 @@ fn apply_parallel_bands(
         });
         band_cur = band_end;
     }
-    let active_workers = pool.n_threads().min(jobs.len()).max(1);
-    let per_worker_line_bytes = 2 * ((2 * bpp + 2 * y_stride) + 2 * (2 * bpp + 2 * uv_stride));
-    total_band_bytes =
-        total_band_bytes.saturating_add(active_workers.saturating_mul(per_worker_line_bytes));
-    butce.ayir(total_band_bytes)?;
-    let _bands_guard = CdefBandsBudgetGuard {
-        butce,
-        bytes: total_band_bytes,
-    };
 
     // Salt-okunur pre-CDEF düzlemlerini ve CDEF durumunu sıfır-kopya paylaşmak
     // için geçici olarak `Arc` içine taşı, paralel bantlar bittiğinde geri al.
@@ -2104,9 +2132,15 @@ fn apply_parallel_bands(
     });
 
     // `Arc` sahipliklerini `pic.data` içine geri taşı (kopyasız).
-    pic.data[0] = Arc::try_unwrap(pre_p0).unwrap_or_else(|a| (*a).clone());
-    pic.data[1] = Arc::try_unwrap(pre_p1).unwrap_or_else(|a| (*a).clone());
-    pic.data[2] = Arc::try_unwrap(pre_p2).unwrap_or_else(|a| (*a).clone());
+    pic.data[0] = Arc::try_unwrap(pre_p0).map_err(|_| {
+        crate::error::Error::InvalidState("paralel CDEF p0 referansı serbest bırakılmadı")
+    })?;
+    pic.data[1] = Arc::try_unwrap(pre_p1).map_err(|_| {
+        crate::error::Error::InvalidState("paralel CDEF p1 referansı serbest bırakılmadı")
+    })?;
+    pic.data[2] = Arc::try_unwrap(pre_p2).map_err(|_| {
+        crate::error::Error::InvalidState("paralel CDEF p2 referansı serbest bırakılmadı")
+    })?;
     res?;
 
     // Bant dilimi çıktılarını ve araç sayaçlarını deterministik sırayla birleştir.

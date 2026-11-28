@@ -614,10 +614,14 @@ fn apply_grain_in_place_waves(
 
     struct GrainWaveBudgetGuard<'a> {
         butce: &'a crate::frame::butce::Butce,
+        pool: &'a crate::thread::WorkerPool,
         bytes: usize,
     }
     impl Drop for GrainWaveBudgetGuard<'_> {
         fn drop(&mut self) {
+            if self.butce.has_limit() {
+                self.pool.scratch().clear();
+            }
             if self.bytes > 0 {
                 self.butce.birak(self.bytes);
             }
@@ -650,11 +654,15 @@ fn apply_grain_in_place_waves(
         0
     })
     .saturating_add(max_scratch)
-    .saturating_add(core::mem::size_of::<InPlaceWaveJob>());
+    .saturating_add(core::mem::size_of::<InPlaceWaveJob>())
+    .saturating_add(core::mem::size_of::<
+        crate::sync::Mutex<Option<InPlaceWaveJob>>,
+    >());
     let total_wave_bytes = wave_size.saturating_mul(per_job_bytes);
     butce.ayir(total_wave_bytes)?;
     let _wave_guard = GrainWaveBudgetGuard {
         butce,
+        pool,
         bytes: total_wave_bytes,
     };
 
@@ -731,108 +739,111 @@ fn apply_grain_in_place_waves(
         let luts_w = Arc::clone(&luts_arc);
         let scaling_w = Arc::clone(&scaling_arc);
         let sp_w = Arc::clone(&scratch_pool);
-        pool.execute_tasks(&mut jobs, move |wid, _idx, job: &mut InPlaceWaveJob| {
-            sp_w.scratch().with_scratch(wid, |ws| {
-                let tmp = ws.ensure_bytes(max_scratch)?;
-                // 1) Kroma düzlemlerini grain'siz `job.y_buf` okunurken sentezle.
-                if let Some(l) = layout.filter(|_| do_u || do_v) {
-                    let fguv_fn = fguv_fns[l.index()];
-                    let (luma_ref, lstride): (&[u8], usize) = if pad_luma {
-                        fill_luma_strip(
-                            &mut job.luma_pad,
-                            luma_pad_stride,
-                            &job.y_buf,
-                            y_stride,
-                            0,
-                            job.band,
-                            w,
-                            bpp,
-                            true,
-                        );
-                        (&job.luma_pad, luma_pad_stride)
-                    } else {
-                        (&job.y_buf, y_stride)
-                    };
-                    if do_u && u_stride > 0 {
-                        let len = job.bh * u_stride;
-                        tmp[..len].copy_from_slice(&job.u_buf[..len]);
-                        let si = if fg_data.chroma_scaling_from_luma {
-                            0
-                        } else {
-                            1
-                        };
-                        crate::dsp::profil_olc!(
-                            FgUv,
-                            (fguv_fn)(
-                                &mut job.u_buf[..len],
-                                &tmp[..len],
-                                u_stride,
-                                &fg_data,
-                                cpw,
-                                &scaling_w[si],
-                                &luts_w[1],
-                                job.bh,
-                                job.row,
-                                luma_ref,
-                                lstride,
+        pool.execute_tasks(
+            &mut jobs,
+            move |_wid, local_idx, job: &mut InPlaceWaveJob| {
+                sp_w.scratch().with_scratch(local_idx, |ws| {
+                    let tmp = ws.ensure_bytes(max_scratch)?;
+                    // 1) Kroma düzlemlerini grain'siz `job.y_buf` okunurken sentezle.
+                    if let Some(l) = layout.filter(|_| do_u || do_v) {
+                        let fguv_fn = fguv_fns[l.index()];
+                        let (luma_ref, lstride): (&[u8], usize) = if pad_luma {
+                            fill_luma_strip(
+                                &mut job.luma_pad,
+                                luma_pad_stride,
+                                &job.y_buf,
+                                y_stride,
                                 0,
-                                is_id,
-                                bd,
-                            )
-                        );
-                    }
-                    if do_v && v_stride > 0 {
-                        let len = job.bh * v_stride;
-                        tmp[..len].copy_from_slice(&job.v_buf[..len]);
-                        let si = if fg_data.chroma_scaling_from_luma {
-                            0
+                                job.band,
+                                w,
+                                bpp,
+                                true,
+                            );
+                            (&job.luma_pad, luma_pad_stride)
                         } else {
-                            2
+                            (&job.y_buf, y_stride)
                         };
+                        if do_u && u_stride > 0 {
+                            let len = job.bh * u_stride;
+                            tmp[..len].copy_from_slice(&job.u_buf[..len]);
+                            let si = if fg_data.chroma_scaling_from_luma {
+                                0
+                            } else {
+                                1
+                            };
+                            crate::dsp::profil_olc!(
+                                FgUv,
+                                (fguv_fn)(
+                                    &mut job.u_buf[..len],
+                                    &tmp[..len],
+                                    u_stride,
+                                    &fg_data,
+                                    cpw,
+                                    &scaling_w[si],
+                                    &luts_w[1],
+                                    job.bh,
+                                    job.row,
+                                    luma_ref,
+                                    lstride,
+                                    0,
+                                    is_id,
+                                    bd,
+                                )
+                            );
+                        }
+                        if do_v && v_stride > 0 {
+                            let len = job.bh * v_stride;
+                            tmp[..len].copy_from_slice(&job.v_buf[..len]);
+                            let si = if fg_data.chroma_scaling_from_luma {
+                                0
+                            } else {
+                                2
+                            };
+                            crate::dsp::profil_olc!(
+                                FgUv,
+                                (fguv_fn)(
+                                    &mut job.v_buf[..len],
+                                    &tmp[..len],
+                                    v_stride,
+                                    &fg_data,
+                                    cpw,
+                                    &scaling_w[si],
+                                    &luts_w[2],
+                                    job.bh,
+                                    job.row,
+                                    luma_ref,
+                                    lstride,
+                                    1,
+                                    is_id,
+                                    bd,
+                                )
+                            );
+                        }
+                    }
+                    // 2) Kroma tamamlandıktan sonra Luma şeridini yerinde sentezle.
+                    if do_y && y_stride > 0 {
+                        let len = job.band * y_stride;
+                        tmp[..len].copy_from_slice(&job.y_buf[..len]);
                         crate::dsp::profil_olc!(
-                            FgUv,
-                            (fguv_fn)(
-                                &mut job.v_buf[..len],
+                            FgY,
+                            (fgy_fn)(
+                                &mut job.y_buf[..len],
                                 &tmp[..len],
-                                v_stride,
+                                y_stride,
                                 &fg_data,
-                                cpw,
-                                &scaling_w[si],
-                                &luts_w[2],
-                                job.bh,
+                                w,
+                                &scaling_w[0],
+                                &luts_w[0],
+                                job.band,
                                 job.row,
-                                luma_ref,
-                                lstride,
-                                1,
-                                is_id,
                                 bd,
                             )
                         );
                     }
-                }
-                // 2) Kroma tamamlandıktan sonra Luma şeridini yerinde sentezle.
-                if do_y && y_stride > 0 {
-                    let len = job.band * y_stride;
-                    tmp[..len].copy_from_slice(&job.y_buf[..len]);
-                    crate::dsp::profil_olc!(
-                        FgY,
-                        (fgy_fn)(
-                            &mut job.y_buf[..len],
-                            &tmp[..len],
-                            y_stride,
-                            &fg_data,
-                            w,
-                            &scaling_w[0],
-                            &luts_w[0],
-                            job.band,
-                            job.row,
-                            bd,
-                        )
-                    );
-                }
-                Ok(())
-            })
-        })?;
+                    Ok(())
+                })
+            },
+        )?;
 
         for job in &jobs {
             let y0 = job.row * FG_BLOCK_SIZE;
@@ -936,7 +947,11 @@ pub(crate) fn apply_grain_from_pic_mut(
             butce,
             pool,
         );
-        let [p0, p1, p2] = Arc::try_unwrap(src_arc).unwrap_or_else(|a| (*a).clone());
+        let [p0, p1, p2] = Arc::try_unwrap(src_arc).map_err(|_| {
+            crate::error::Error::InvalidState(
+                "paralel filmgrain kaynak referansı serbest bırakılmadı",
+            )
+        })?;
         pic.data = [p0, p1, p2];
         res?;
         out.metadata_mut().film_grain_applied = true;
@@ -1370,11 +1385,28 @@ where
         0
     })
     .saturating_add(max_mismatch)
-    .saturating_add(core::mem::size_of::<WaveJob>());
+    .saturating_add(core::mem::size_of::<WaveJob>())
+    .saturating_add(core::mem::size_of::<crate::sync::Mutex<Option<WaveJob>>>());
     let total_wave_bytes = wave_size.saturating_mul(per_job_bytes);
+    struct WaveScratchBudgetGuard<'a> {
+        butce: &'a crate::frame::butce::Butce,
+        pool: &'a crate::thread::WorkerPool,
+        bytes: usize,
+    }
+    impl Drop for WaveScratchBudgetGuard<'_> {
+        fn drop(&mut self) {
+            if self.butce.has_limit() {
+                self.pool.scratch().clear();
+            }
+            if self.bytes > 0 {
+                self.butce.birak(self.bytes);
+            }
+        }
+    }
     butce.ayir(total_wave_bytes)?;
-    let _wave_guard = PicGrainTempBudgetGuard {
+    let _wave_guard = WaveScratchBudgetGuard {
         butce,
+        pool,
         bytes: total_wave_bytes,
     };
 
@@ -1435,10 +1467,10 @@ where
         let luts_w = Arc::clone(&luts_arc);
         let scaling_w = Arc::clone(&scaling_arc);
         let sp_w = Arc::clone(&scratch_pool);
-        pool.execute_tasks(&mut jobs, move |wid, _idx, job: &mut WaveJob| {
+        pool.execute_tasks(&mut jobs, move |_wid, local_idx, job: &mut WaveJob| {
             let y0 = job.row * FG_BLOCK_SIZE;
             let (src_y, src_y_stride) = get_plane(&holder_w, 0);
-            sp_w.scratch().with_scratch(wid, |ws| {
+            sp_w.scratch().with_scratch(local_idx, |ws| {
                 let tmp = if max_mismatch > 0 {
                     ws.ensure_bytes(max_mismatch)?
                 } else {

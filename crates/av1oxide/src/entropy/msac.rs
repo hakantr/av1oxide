@@ -842,9 +842,9 @@ pub fn inv_recenter(r: u32, v: u32) -> u32 {
     if v > r.wrapping_shl(1) {
         v
     } else if v & 1 == 0 {
-        (v >> 1) + r
+        (v >> 1).wrapping_add(r)
     } else {
-        r - ((v + 1) >> 1)
+        r.wrapping_sub(v.wrapping_add(1) >> 1)
     }
 }
 
@@ -967,6 +967,8 @@ mod tests {
         assert_eq!(inv_recenter(5, 4), 7); // çift
         assert_eq!(inv_recenter(5, 3), 3); // tek: 5 - 2
         assert_eq!(inv_recenter(0, 0), 0);
+        assert_eq!(inv_recenter(u32::MAX, 2), 0);
+        assert_eq!(inv_recenter((1 << 31) | 2, 3), 1 << 31);
     }
 
     /// `check_trailing_bits` (`dav1d` `check_trailing_bits_after_symbol_coder`, `decode.c:2620-2635`)

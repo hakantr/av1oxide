@@ -276,7 +276,11 @@ pub(crate) fn upscale_planes(
                     .copy_from_slice(&job.buf[..job.rows * ds]);
             }
         }
-        src[p] = Arc::try_unwrap(src_arc).unwrap_or_else(|a| (*a).clone());
+        src[p] = Arc::try_unwrap(src_arc).map_err(|_| {
+            crate::error::Error::InvalidState(
+                "paralel superres kaynak referansı serbest bırakılmadı",
+            )
+        })?;
         plane_res?;
     }
     Ok(dst)

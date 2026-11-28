@@ -57,7 +57,7 @@ impl WorkerScratch {
         if self.bytes.len() < len {
             let add = len - self.bytes.len();
             self.bytes
-                .try_reserve(add)
+                .try_reserve_exact(add)
                 .map_err(|_| Error::AllocationFailed { requested: len })?;
             self.bytes.resize(len, 0);
         }
@@ -175,6 +175,18 @@ impl Drop for ScopeWorkersGuard<'_> {
     }
 }
 
+/// Parti tamamlanma ve etkin işçi referansı (`Arc<TaskBatch>`) bırakma bariyeri.
+struct BatchBarrier {
+    /// Henüz tamamlanmamış görev sayısı.
+    remaining: CachePadded<AtomicUsize>,
+    /// Şu anda `Arc<TaskBatch>` referansı tutmakta olan işçi/yardımcı sayısı.
+    active_holders: CachePadded<AtomicUsize>,
+    /// Parti tamamlanma koşul değişkeni kilidi.
+    done_lock: Mutex<bool>,
+    /// Parti tamamlandığında ve son `Arc<TaskBatch>` bırakıldığında uyandıran koşul değişkeni.
+    done_cv: Condvar,
+}
+
 /// Tek bir `execute_tasks` / `execute_indexed` çağrısına (kuşağına) özel,
 /// diğer kuşaklardan tamamen yalıtılmış görev partisi durumu.
 ///
@@ -186,21 +198,35 @@ struct TaskBatch {
     n_tasks: usize,
     /// Sıradaki görev indeksi (`0..n_tasks`).
     next_task: CachePadded<AtomicUsize>,
-    /// Henüz tamamlanmamış görev sayısı.
-    remaining: CachePadded<AtomicUsize>,
     /// Şimdiye kadar hata veren en küçük görev indeksi (`usize::MAX` = hata yok).
     first_error_idx: CachePadded<AtomicUsize>,
     /// En küçük indeksli hatayı (veya panik hatasını) tutan paylaşılan yuva.
     first_error: FirstErrorSlot,
     /// Görev çalıştırıcısı (`(worker_id, task_idx, &TaskBatch)`).
     runner: TaskRunnerFn,
-    /// Parti tamamlanma koşul değişkeni kilidi.
-    done_lock: Mutex<bool>,
-    /// Parti tamamlandığında çağıran iş parçacığını uyandıran koşul değişkeni.
-    done_cv: Condvar,
+    /// Tamamlanma ve `Arc<TaskBatch>` bırakma bariyeri.
+    barrier: Arc<BatchBarrier>,
 }
 
-/// Görev tamamlandığında (veya panikle unwind ettiğinde) `batch.remaining`
+/// İşçi veya yardımcı iş parçacığının `Arc<TaskBatch>` referansını tuttuğu süreyi
+/// izleyen RAII bekçisi: `Drop` sırasında **önce** `batch = None` ile `Arc<TaskBatch>`
+/// düşürülür, **sonra** `active_holders` azaltılıp `0` olduğunda `done_cv` uyandırılır.
+struct BatchHolderGuard {
+    batch: Option<Arc<TaskBatch>>,
+    barrier: Arc<BatchBarrier>,
+}
+
+impl Drop for BatchHolderGuard {
+    fn drop(&mut self) {
+        self.batch = None;
+        if self.barrier.active_holders.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let _done = self.barrier.done_lock.lock();
+            self.barrier.done_cv.notify_all();
+        }
+    }
+}
+
+/// Görev tamamlandığında (veya panikle unwind ettiğinde) `batch.barrier.remaining`
 /// sayacını düşüren ve son görevse çağıran iş parçacığını uyandıran RAII bekçisi.
 struct TaskDoneGuard<'a> {
     batch: &'a TaskBatch,
@@ -222,10 +248,10 @@ impl Drop for TaskDoneGuard<'_> {
         // bariyer sonrasındaki ana iş parçacığına yayınlar; son görev
         // `Acquire` ile önceki tüm görevlerin tamamlamalarını birleştirir
         // (`AcqRel`, ADR-0004 §4).
-        if self.batch.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let mut done = self.batch.done_lock.lock();
+        if self.batch.barrier.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut done = self.batch.barrier.done_lock.lock();
             *done = true;
-            self.batch.done_cv.notify_all();
+            self.batch.barrier.done_cv.notify_all();
         }
     }
 }
@@ -395,6 +421,15 @@ impl FrameSlot {
     pub(crate) fn is_done_nonblocking(&self) -> bool {
         let st = self.state.lock();
         !matches!(*st, SlotState::Pending)
+    }
+
+    /// Bloklamadan yuvadaki hazır `Arc<RefFrame>` referansını (varsa) döndürür.
+    pub(crate) fn peek_ready(&self) -> Option<Arc<RefFrame>> {
+        let st = self.state.lock();
+        match &*st {
+            SlotState::Ready(rf) => Some(Arc::clone(rf)),
+            _ => None,
+        }
     }
 
     /// Yuvadaki `RefFrame` tamamlanana (veya hata/iptal olana) kadar `Condvar`
@@ -658,15 +693,23 @@ impl WorkerPool {
         let Some(shared) = self.shared.as_ref() else {
             return false;
         };
-        let batch = {
+        let guard = {
             let st = shared.state.lock();
             st.active_batches
                 .iter()
                 .find(|b| b.next_task.load(Ordering::Relaxed) < b.n_tasks)
-                .map(Arc::clone)
+                .map(|b| {
+                    b.barrier.active_holders.fetch_add(1, Ordering::AcqRel);
+                    BatchHolderGuard {
+                        barrier: Arc::clone(&b.barrier),
+                        batch: Some(Arc::clone(b)),
+                    }
+                })
         };
-        if let Some(b) = batch {
-            b.drain_tasks(0);
+        if let Some(g) = guard {
+            if let Some(ref b) = g.batch {
+                b.drain_tasks(0);
+            }
             true
         } else {
             false
@@ -750,16 +793,29 @@ impl WorkerPool {
             return Ok(());
         };
 
-        let slots: TaskSlotList<T> =
-            Arc::new(tasks.drain(..).map(|item| Mutex::new(Some(item))).collect());
+        let mut slots_vec: Vec<Mutex<Option<T>>> = Vec::new();
+        slots_vec
+            .try_reserve_exact(n_tasks)
+            .map_err(|_| Error::AllocationFailed {
+                requested: n_tasks.saturating_mul(core::mem::size_of::<Mutex<Option<T>>>()),
+            })?;
+        for item in tasks.drain(..) {
+            slots_vec.push(Mutex::new(Some(item)));
+        }
+        let slots: TaskSlotList<T> = Arc::new(slots_vec);
         let slots_worker = Arc::clone(&slots);
         let first_error: FirstErrorSlot = Arc::new(Mutex::new(None));
         let first_error_worker = Arc::clone(&first_error);
+        let barrier = Arc::new(BatchBarrier {
+            remaining: CachePadded::new(AtomicUsize::new(n_tasks)),
+            active_holders: CachePadded::new(AtomicUsize::new(0)),
+            done_lock: Mutex::new(false),
+            done_cv: Condvar::new(),
+        });
 
         let batch = Arc::new(TaskBatch {
             n_tasks,
             next_task: CachePadded::new(AtomicUsize::new(0)),
-            remaining: CachePadded::new(AtomicUsize::new(n_tasks)),
             first_error_idx: CachePadded::new(AtomicUsize::new(usize::MAX)),
             first_error: Arc::clone(&first_error),
             runner: Box::new(move |worker_id: usize, idx: usize, batch_ref: &TaskBatch| {
@@ -770,13 +826,11 @@ impl WorkerPool {
                     record_first_error(&first_error_worker, batch_ref, idx, err);
                 }
             }),
-            done_lock: Mutex::new(false),
-            done_cv: Condvar::new(),
+            barrier: Arc::clone(&barrier),
         });
 
-        self.dispatch_and_wait(shared, &batch);
-        let had_error = batch.first_error_idx.load(Ordering::Acquire) != usize::MAX;
-        drop(batch);
+        self.dispatch_and_wait(shared, batch, &barrier);
+        let had_error = first_error.lock().is_some();
 
         // Bariyer tamamlandı: öğeleri orijinal sırada `tasks` vektörüne geri
         // koy; tek sahip isek (`Arc::try_unwrap`) hiç kilit almadan taşı.
@@ -826,11 +880,16 @@ impl WorkerPool {
 
         let first_error: FirstErrorSlot = Arc::new(Mutex::new(None));
         let first_error_worker = Arc::clone(&first_error);
+        let barrier = Arc::new(BatchBarrier {
+            remaining: CachePadded::new(AtomicUsize::new(n_tasks)),
+            active_holders: CachePadded::new(AtomicUsize::new(0)),
+            done_lock: Mutex::new(false),
+            done_cv: Condvar::new(),
+        });
 
         let batch = Arc::new(TaskBatch {
             n_tasks,
             next_task: CachePadded::new(AtomicUsize::new(0)),
-            remaining: CachePadded::new(AtomicUsize::new(n_tasks)),
             first_error_idx: CachePadded::new(AtomicUsize::new(usize::MAX)),
             first_error: Arc::clone(&first_error),
             runner: Box::new(move |worker_id: usize, idx: usize, batch_ref: &TaskBatch| {
@@ -838,25 +897,26 @@ impl WorkerPool {
                     record_first_error(&first_error_worker, batch_ref, idx, err);
                 }
             }),
-            done_lock: Mutex::new(false),
-            done_cv: Condvar::new(),
+            barrier: Arc::clone(&barrier),
         });
 
-        self.dispatch_and_wait(shared, &batch);
-        let had_error = batch.first_error_idx.load(Ordering::Acquire) != usize::MAX;
-        drop(batch);
-
-        if had_error && let Some((_, err)) = first_error.lock().take() {
+        self.dispatch_and_wait(shared, batch, &barrier);
+        if let Some((_, err)) = first_error.lock().take() {
             return Err(err);
         }
         Ok(())
     }
 
-    fn dispatch_and_wait(&self, shared: &Arc<SharedQueue>, batch: &Arc<TaskBatch>) {
+    fn dispatch_and_wait(
+        &self,
+        shared: &Arc<SharedQueue>,
+        batch: Arc<TaskBatch>,
+        barrier: &Arc<BatchBarrier>,
+    ) {
         {
             let mut st = shared.state.lock();
             st.generation = st.generation.wrapping_add(1);
-            st.active_batches.push(Arc::clone(batch));
+            st.active_batches.push(Arc::clone(&batch));
         }
         shared.work_cv.notify_all();
 
@@ -866,22 +926,35 @@ impl WorkerPool {
         batch.drain_tasks(0);
 
         // Bu partideki tüm görevlerin bitmesini bekle.
-        if batch.remaining.load(Ordering::Acquire) != 0 {
-            let mut done = batch.done_lock.lock();
-            while !*done && batch.remaining.load(Ordering::Acquire) != 0 {
-                done = batch.done_cv.wait(done);
+        if barrier.remaining.load(Ordering::Acquire) != 0 {
+            let mut done = barrier.done_lock.lock();
+            while !*done && barrier.remaining.load(Ordering::Acquire) != 0 {
+                done = barrier.done_cv.wait(done);
             }
         }
 
-        let mut st = shared.state.lock();
-        st.active_batches.retain(|b| !Arc::ptr_eq(b, batch));
+        {
+            let mut st = shared.state.lock();
+            st.active_batches.retain(|b| !Arc::ptr_eq(b, &batch));
+        }
+        drop(batch);
+
+        // Tüm işçi/yardımcı iş parçacıklarının kendi `Arc<TaskBatch>` klonlarını
+        // (`BatchHolderGuard`) tamamen düşürmesini bekle; bu nokta geçildiğinde
+        // `runner` kapanışının yakaladığı tüm `Arc` referansları tek-sahiplidir.
+        if barrier.active_holders.load(Ordering::Acquire) != 0 {
+            let mut done = barrier.done_lock.lock();
+            while barrier.active_holders.load(Ordering::Acquire) != 0 {
+                done = barrier.done_cv.wait(done);
+            }
+        }
     }
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn worker_loop(worker_id: usize, shared: &SharedQueue) {
     enum WorkItem {
-        Batch(Arc<TaskBatch>),
+        Batch(BatchHolderGuard),
         Async(AsyncTaskFn),
     }
     let mut seen_gen = 0u64;
@@ -899,7 +972,12 @@ fn worker_loop(worker_id: usize, shared: &SharedQueue) {
                     .map(Arc::clone)
                 {
                     seen_gen = st.generation;
-                    break WorkItem::Batch(batch);
+                    batch.barrier.active_holders.fetch_add(1, Ordering::AcqRel);
+                    let guard = BatchHolderGuard {
+                        barrier: Arc::clone(&batch.barrier),
+                        batch: Some(batch),
+                    };
+                    break WorkItem::Batch(guard);
                 }
                 if let Some(task) = st.async_tasks.pop_front() {
                     seen_gen = st.generation;
@@ -913,10 +991,13 @@ fn worker_loop(worker_id: usize, shared: &SharedQueue) {
             }
         };
         match item {
-            WorkItem::Batch(batch) => {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    batch.drain_tasks(worker_id);
-                }));
+            WorkItem::Batch(guard) => {
+                if let Some(ref batch) = guard.batch {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        batch.drain_tasks(worker_id);
+                    }));
+                }
+                drop(guard);
             }
             WorkItem::Async(task) => {
                 let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));

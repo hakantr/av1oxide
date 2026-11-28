@@ -807,11 +807,11 @@ fn invalid_tile(bit_offset: usize, why: &'static str) -> Error {
 /// `get_poc_diff()` (dav1d `src/env.h` 237–244).
 #[must_use]
 pub fn get_poc_diff(order_hint_n_bits: u8, poc0: i32, poc1: i32) -> i32 {
-    if order_hint_n_bits == 0 {
+    if order_hint_n_bits == 0 || order_hint_n_bits > 31 {
         return 0;
     }
     let mask = 1i32 << (order_hint_n_bits - 1);
-    let diff = poc0 - poc1;
+    let diff = poc0.wrapping_sub(poc1);
     (diff & (mask - 1)) - (diff & mask)
 }
 
@@ -1932,8 +1932,11 @@ pub fn parse_tile_group(payload: &[u8], header: &FrameHeader) -> Result<TileGrou
     for tile in start..=end {
         if tile < end {
             let size_bytes = usize::from(header.tiling.n_bytes);
-            if size_bytes == 0 || pos.saturating_add(size_bytes) > payload.len() {
-                return Err(invalid_tile(pos * 8, "tile boyut alanı OBU'yu aştı"));
+            if size_bytes == 0 || size_bytes > 4 || pos.saturating_add(size_bytes) > payload.len() {
+                return Err(invalid_tile(
+                    pos.saturating_mul(8),
+                    "tile boyut alanı OBU'yu aştı",
+                ));
             }
             // AV1 §5.10.1: `tile_size_minus_1 = le(TileSizeBytes)` — baytlar
             // küçük uçlu (dav1d decode.c 3170–3171: `*data++ << (k * 8)`).
@@ -1945,18 +1948,20 @@ pub fn parse_tile_group(payload: &[u8], header: &FrameHeader) -> Result<TileGrou
             let size = (size_minus_1 as usize).saturating_add(1);
             if size > payload.len() - pos {
                 return Err(invalid_tile(
-                    pos * 8,
+                    pos.saturating_mul(8),
                     "tile boyutu kalan OBU baytını aşıyor",
                 ));
             }
             // Tile verisi çözülmez; yalnız sınırıyla atlanır (F2b).
             pos += size;
-            let size_u32 = u32::try_from(size)
-                .map_err(|_| invalid_tile(pos * 8, "tile boyutu u32 sınırını aşıyor"))?;
+            let size_u32 = u32::try_from(size).map_err(|_| {
+                invalid_tile(pos.saturating_mul(8), "tile boyutu u32 sınırını aşıyor")
+            })?;
             tile_sizes.push(size_u32);
         } else {
-            let rem_u32 = u32::try_from(payload.len() - pos)
-                .map_err(|_| invalid_tile(pos * 8, "tile boyutu u32 sınırını aşıyor"))?;
+            let rem_u32 = u32::try_from(payload.len() - pos).map_err(|_| {
+                invalid_tile(pos.saturating_mul(8), "tile boyutu u32 sınırını aşıyor")
+            })?;
             tile_sizes.push(rem_u32);
         }
     }
@@ -2037,6 +2042,19 @@ mod tests {
         // 8 bit order hint: 255 -> -1, 1 -> -255 (modüler).
         assert_eq!(get_poc_diff(8, 255, 0), -1);
         assert_eq!(get_poc_diff(8, 0, 255), 1);
+        assert_eq!(get_poc_diff(32, 10, 20), 0);
+        assert_eq!(get_poc_diff(255, i32::MIN, 1), 0);
+        let _ = get_poc_diff(8, i32::MIN, 1);
+    }
+
+    #[test]
+    fn parse_tile_group_gecersiz_n_bytes_reddedilir() {
+        let mut header = FrameHeader::default();
+        header.tiling.cols = 2;
+        header.tiling.rows = 1;
+        header.tiling.n_bytes = 5;
+        let payload = [0u8; 16];
+        assert!(parse_tile_group(&payload, &header).is_err());
     }
 
     fn empty_ctx<'a>(

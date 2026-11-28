@@ -826,13 +826,9 @@ fn apply_parallel_sbrows(
             let wiener_fns = kernels.wiener;
             let sgr_fns = kernels.sgr;
 
-            let mut ranges: Vec<[(usize, usize); 3]> = Vec::new();
-            ranges
-                .try_reserve_exact(sbh)
-                .map_err(|_| crate::error::Error::AllocationFailed {
-                    requested: sbh * core::mem::size_of::<[(usize, usize); 3]>(),
-                })?;
             let mut valid = true;
+            let mut prev_yr: Option<[(usize, usize); 3]> = None;
+            let mut max_backup_h = 0usize;
             for sby in 0..sbh {
                 let offset_y = if sby != 0 { 8 } else { 0 };
                 let not_last = usize::from(sby + 1 < sbh);
@@ -843,6 +839,7 @@ fn apply_parallel_sbrows(
                     let row_h = (next_row_y - 8 * not_last).min(h);
                     let y_stripe = (sby << (6 + sb128)) - offset_y;
                     yr[0] = (y_stripe, row_h);
+                    max_backup_h = max_backup_h.max(row_h.saturating_sub(y_stripe));
                 }
                 if restore_planes & 6 != 0 {
                     let h = (height + ss_ver) >> ss_ver;
@@ -853,10 +850,11 @@ fn apply_parallel_sbrows(
                     for (p, slot) in yr.iter_mut().enumerate().skip(1) {
                         if (restore_planes >> p) & 1 != 0 {
                             *slot = (y_stripe, row_h);
+                            max_backup_h = max_backup_h.max(row_h.saturating_sub(y_stripe));
                         }
                     }
                 }
-                if let Some(prev) = ranges.last() {
+                if let Some(prev) = prev_yr {
                     for p in 0..3 {
                         if (restore_planes >> p) & 1 != 0
                             && (yr[p].0 < prev[p].1 || yr[p].1 < yr[p].0)
@@ -865,14 +863,15 @@ fn apply_parallel_sbrows(
                         }
                     }
                 }
-                ranges.push(yr);
+                prev_yr = Some(yr);
             }
-            for p in 0..3 {
-                if (restore_planes >> p) & 1 != 0
-                    && let Some(last) = ranges.last()
-                    && last[p].1.saturating_mul(strides[p]) > pic.data[p].len()
-                {
-                    valid = false;
+            if let Some(last) = prev_yr {
+                for p in 0..3 {
+                    if (restore_planes >> p) & 1 != 0
+                        && last[p].1.saturating_mul(strides[p]) > pic.data[p].len()
+                    {
+                        valid = false;
+                    }
                 }
             }
 
@@ -881,6 +880,75 @@ fn apply_parallel_sbrows(
                     sby: usize,
                     y_range: [(usize, usize); 3],
                     dst: [&'a mut [u8]; 3],
+                }
+                struct LrWorkerScratch {
+                    border: [Vec<u8>; 2],
+                    lpf: Vec<u8>,
+                    tools: ToolCounts,
+                }
+                struct LrInplaceBudgetGuard<'a> {
+                    butce: &'a crate::frame::butce::Butce,
+                    bytes: usize,
+                }
+                impl Drop for LrInplaceBudgetGuard<'_> {
+                    fn drop(&mut self) {
+                        if self.bytes > 0 {
+                            self.butce.birak(self.bytes);
+                        }
+                    }
+                }
+
+                let max_border_len = max_backup_h * 4 * bpp;
+                let max_lpf_len = 8 * max_lpf_stride;
+                let n_workers = total_threads.min(sbh).max(1);
+                let vec_meta_bytes = sbh
+                    .saturating_mul(
+                        core::mem::size_of::<[(usize, usize); 3]>()
+                            + core::mem::size_of::<InplaceSbRow<'_>>(),
+                    )
+                    .saturating_add(
+                        n_workers.saturating_mul(core::mem::size_of::<LrWorkerScratch>()),
+                    );
+                let extra_lr_bytes = n_workers
+                    .saturating_mul(2 * max_border_len)
+                    .saturating_add(n_workers.saturating_mul(max_lpf_len))
+                    .saturating_add(vec_meta_bytes);
+                butce.ayir(extra_lr_bytes)?;
+                let _lr_inplace_guard = LrInplaceBudgetGuard {
+                    butce,
+                    bytes: extra_lr_bytes,
+                };
+
+                let mut ranges: Vec<[(usize, usize); 3]> = Vec::new();
+                ranges.try_reserve_exact(sbh).map_err(|_| {
+                    crate::error::Error::AllocationFailed {
+                        requested: sbh * core::mem::size_of::<[(usize, usize); 3]>(),
+                    }
+                })?;
+                for sby in 0..sbh {
+                    let offset_y = if sby != 0 { 8 } else { 0 };
+                    let not_last = usize::from(sby + 1 < sbh);
+                    let mut yr = [(0usize, 0usize); 3];
+                    if restore_planes & 1 != 0 {
+                        let h = height;
+                        let next_row_y = (sby + 1) << (6 + sb128);
+                        let row_h = (next_row_y - 8 * not_last).min(h);
+                        let y_stripe = (sby << (6 + sb128)) - offset_y;
+                        yr[0] = (y_stripe, row_h);
+                    }
+                    if restore_planes & 6 != 0 {
+                        let h = (height + ss_ver) >> ss_ver;
+                        let next_row_y = (sby + 1) << ((6 - ss_ver) + sb128);
+                        let row_h = (next_row_y - (8 >> ss_ver) * not_last).min(h);
+                        let offset_uv = offset_y >> ss_ver;
+                        let y_stripe = (sby << ((6 - ss_ver) + sb128)) - offset_uv;
+                        for (p, slot) in yr.iter_mut().enumerate().skip(1) {
+                            if (restore_planes >> p) & 1 != 0 {
+                                *slot = (y_stripe, row_h);
+                            }
+                        }
+                    }
+                    ranges.push(yr);
                 }
 
                 let [y_plane, u_plane, v_plane] = &mut pic.data;
@@ -929,41 +997,6 @@ fn apply_parallel_sbrows(
                     pre_cdef.data[2].as_slice(),
                 ];
                 let mask = st.mask.as_slice();
-                let mut max_backup_h = 0usize;
-                for row in &rows {
-                    for (p, &(y0, y1)) in row.y_range.iter().enumerate() {
-                        if (restore_planes >> p) & 1 != 0 {
-                            max_backup_h = max_backup_h.max(y1.saturating_sub(y0));
-                        }
-                    }
-                }
-                let max_border_len = max_backup_h * 4 * bpp;
-                let max_lpf_len = 8 * max_lpf_stride;
-                struct LrWorkerScratch {
-                    border: [Vec<u8>; 2],
-                    lpf: Vec<u8>,
-                    tools: ToolCounts,
-                }
-                struct LrInplaceBudgetGuard<'a> {
-                    butce: &'a crate::frame::butce::Butce,
-                    bytes: usize,
-                }
-                impl Drop for LrInplaceBudgetGuard<'_> {
-                    fn drop(&mut self) {
-                        if self.bytes > 0 {
-                            self.butce.birak(self.bytes);
-                        }
-                    }
-                }
-                let n_workers = total_threads.min(sbh).max(1);
-                let extra_lr_bytes = n_workers
-                    .saturating_mul(2 * max_border_len)
-                    .saturating_add(n_workers.saturating_mul(max_lpf_len));
-                butce.ayir(extra_lr_bytes)?;
-                let _lr_inplace_guard = LrInplaceBudgetGuard {
-                    butce,
-                    bytes: extra_lr_bytes,
-                };
                 let mut worker_bufs: Vec<LrWorkerScratch> = Vec::new();
                 worker_bufs.try_reserve_exact(n_workers).map_err(|_| {
                     crate::error::Error::AllocationFailed {
@@ -1322,7 +1355,13 @@ fn apply_parallel_sbrows(
         .mask
         .len()
         .saturating_mul(core::mem::size_of::<[[LrUnit; 4]; 3]>());
-    let wave_budget_bytes = mask_bytes.saturating_add(wave_size.saturating_mul(per_job_max));
+    let vec_meta_bytes = wave_size.saturating_mul(
+        core::mem::size_of::<SbRowJob>()
+            + core::mem::size_of::<crate::sync::Mutex<Option<SbRowJob>>>(),
+    );
+    let wave_budget_bytes = mask_bytes
+        .saturating_add(wave_size.saturating_mul(per_job_max))
+        .saturating_add(vec_meta_bytes);
     butce.ayir(wave_budget_bytes)?;
     let _lr_wave_guard = LrWaveBudgetGuard {
         butce,
@@ -1647,9 +1686,15 @@ fn apply_parallel_sbrows(
         }
     }
 
-    pre_cdef.data[0] = Arc::try_unwrap(pre0).unwrap_or_else(|a| (*a).clone());
-    pre_cdef.data[1] = Arc::try_unwrap(pre1).unwrap_or_else(|a| (*a).clone());
-    pre_cdef.data[2] = Arc::try_unwrap(pre2).unwrap_or_else(|a| (*a).clone());
+    pre_cdef.data[0] = Arc::try_unwrap(pre0).map_err(|_| {
+        crate::error::Error::InvalidState("paralel LR pre0 referansı serbest bırakılmadı")
+    })?;
+    pre_cdef.data[1] = Arc::try_unwrap(pre1).map_err(|_| {
+        crate::error::Error::InvalidState("paralel LR pre1 referansı serbest bırakılmadı")
+    })?;
+    pre_cdef.data[2] = Arc::try_unwrap(pre2).map_err(|_| {
+        crate::error::Error::InvalidState("paralel LR pre2 referansı serbest bırakılmadı")
+    })?;
     wave_res
 }
 

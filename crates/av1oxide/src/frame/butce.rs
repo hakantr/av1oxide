@@ -613,6 +613,53 @@ pub(crate) fn dolu_vec<T: Clone>(n: usize, deger: T) -> Result<Vec<T>> {
     Ok(v)
 }
 
+/// Tek elemanlı düşebilir (`try_reserve_exact(1)`) yığın kutusu (`8` bayt).
+pub(crate) struct Kutu<T>(alloc::boxed::Box<[T; 1]>);
+
+impl<T> Kutu<T> {
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    #[inline]
+    pub(crate) fn into_inner(self) -> T {
+        let [val] = *self.0;
+        val
+    }
+}
+
+impl<T> core::ops::Deref for Kutu<T> {
+    type Target = T;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0[0]
+    }
+}
+
+impl<T> core::ops::DerefMut for Kutu<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0[0]
+    }
+}
+
+/// `Box::new` yerine düşebilir (`try_reserve_exact(1)`) tek elemanlı kutu tahsisi.
+pub(crate) fn kutu<T>(val: T) -> Result<Kutu<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(1)
+        .map_err(|_| Error::AllocationFailed {
+            requested: core::mem::size_of::<T>(),
+        })?;
+    v.push(val);
+    let boxed = alloc::boxed::Box::<[T; 1]>::try_from(v.into_boxed_slice()).map_err(|_| {
+        Error::AllocationFailed {
+            requested: core::mem::size_of::<T>(),
+        }
+    })?;
+    Ok(Kutu(boxed))
+}
+
 /// Düşebilir `kaynak.to_vec()` (deftere yazmaz).
 pub(crate) fn kopya_vec<T: Clone>(kaynak: &[T]) -> Result<Vec<T>> {
     let mut v = Vec::new();

@@ -1913,11 +1913,31 @@ impl LfFrame {
         for job in jobs {
             pic.data[job.pl] = job.data;
         }
-        self.level = Arc::try_unwrap(level_arc).unwrap_or_else(|a| (*a).clone());
-        self.mask_y_col = Arc::try_unwrap(myc_arc).unwrap_or_else(|a| (*a).clone());
-        self.mask_y_row = Arc::try_unwrap(myr_arc).unwrap_or_else(|a| (*a).clone());
-        self.mask_uv_col = Arc::try_unwrap(muc_arc).unwrap_or_else(|a| (*a).clone());
-        self.mask_uv_row = Arc::try_unwrap(mur_arc).unwrap_or_else(|a| (*a).clone());
+        self.level = Arc::try_unwrap(level_arc).map_err(|_| {
+            crate::error::Error::InvalidState(
+                "paralel loopfilter level referansı serbest bırakılmadı",
+            )
+        })?;
+        self.mask_y_col = Arc::try_unwrap(myc_arc).map_err(|_| {
+            crate::error::Error::InvalidState(
+                "paralel loopfilter myc referansı serbest bırakılmadı",
+            )
+        })?;
+        self.mask_y_row = Arc::try_unwrap(myr_arc).map_err(|_| {
+            crate::error::Error::InvalidState(
+                "paralel loopfilter myr referansı serbest bırakılmadı",
+            )
+        })?;
+        self.mask_uv_col = Arc::try_unwrap(muc_arc).map_err(|_| {
+            crate::error::Error::InvalidState(
+                "paralel loopfilter muc referansı serbest bırakılmadı",
+            )
+        })?;
+        self.mask_uv_row = Arc::try_unwrap(mur_arc).map_err(|_| {
+            crate::error::Error::InvalidState(
+                "paralel loopfilter mur referansı serbest bırakılmadı",
+            )
+        })?;
         res
     }
 }
