@@ -517,6 +517,8 @@ pub(crate) struct RefFrame {
     pub capi_pic_id: u64,
     /// Kare ayrıldığında etkin olan C-ABI olay bayrakları (`dav1d` `src/picture.c:199` `p->flags`).
     pub event_flags: u32,
+    /// Kare çözüldüğünde geçerli olan C-ABI dizi başlığı (`dav1d` `src/picture.c:190` `p->p.seq_hdr`).
+    pub seq_hdr: Option<Arc<SequenceHeader>>,
 }
 
 impl RefFrame {
@@ -529,6 +531,7 @@ impl RefFrame {
         mc_identity: bool,
         capi_pic_id: u64,
         event_flags: u32,
+        seq_hdr: Option<Arc<SequenceHeader>>,
     ) -> Self {
         Self {
             pic: decoded.pic,
@@ -544,6 +547,7 @@ impl RefFrame {
             mc_identity,
             capi_pic_id,
             event_flags,
+            seq_hdr,
         }
     }
 

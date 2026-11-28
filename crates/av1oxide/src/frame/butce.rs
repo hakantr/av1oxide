@@ -230,6 +230,30 @@ impl Butce {
         }
     }
 
+    /// Uçuş görevinden kalıcı referans/çıktı kuyruğuna devredilen [`ButceTutucu`]
+    /// bekçilerini ve yeni kalıcı tabanı (`yeni_taban`) tek bir net fark olarak
+    /// uygular; böylece `canli` sayacında anlık çukur veya çift sayım tepesi oluşmaz.
+    pub(crate) fn taban_guncelle_ve_tutuculari_birak(
+        &self,
+        yeni_taban: usize,
+        mut tutucular: Vec<ButceTutucu>,
+    ) {
+        let mut birakilan = 0usize;
+        for t in &mut tutucular {
+            birakilan = birakilan.saturating_add(t.bayt);
+            t.bayt = 0;
+        }
+        drop(tutucular);
+        let eski = self.taban.swap(yeni_taban, Ordering::AcqRel);
+        let artis = yeni_taban.saturating_sub(eski);
+        let azalis = eski.saturating_sub(yeni_taban).saturating_add(birakilan);
+        if artis > azalis {
+            self.ekle_taban(artis - azalis);
+        } else if azalis > artis {
+            self.birak(azalis - artis);
+        }
+    }
+
     /// Defterin üst sınırı (bayt).
     #[inline]
     pub(crate) fn sinir(&self) -> Option<usize> {

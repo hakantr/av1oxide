@@ -86,6 +86,28 @@ pub(crate) fn is_default_pic_allocator(alloc: &crate::capi::types::Dav1dPicAlloc
     }
 }
 
+/// 32-bit hedeflerde (`sizeof(size_t) < 8`) C `dav1d` (`src/lib.c:208-213`) azami `frame_size_limit` sınırı.
+pub(crate) const MAX_32BIT_FRAME_SIZE_LIMIT: u32 = 8192 * 8192;
+
+/// 32-bit hedeflerde (`ptr_size_bytes < 8`) `frame_size_limit == 0` veya `> 8192 * 8192`
+/// değerlerini `8192 * 8192` (`67_108_864`) sınırına kırpar ve günlük gerekiyorsa `(eski, yeni)` döndürür.
+pub(crate) const fn clamp_capi_frame_size_limit(
+    raw_limit: u32,
+    ptr_size_bytes: usize,
+) -> (u64, Option<(u32, u32)>) {
+    if ptr_size_bytes < 8 && (raw_limit == 0 || raw_limit > MAX_32BIT_FRAME_SIZE_LIMIT) {
+        let clamped = MAX_32BIT_FRAME_SIZE_LIMIT;
+        let reduced_log = if raw_limit != 0 {
+            Some((raw_limit, clamped))
+        } else {
+            None
+        };
+        (clamped as u64, reduced_log)
+    } else {
+        (raw_limit as u64, None)
+    }
+}
+
 /// `Dav1dSettings` yapısını doğrular ve `av1oxide::Config`'e dönüştürür.
 pub(crate) fn settings_to_config(s: &Dav1dSettings) -> Result<Config, c_int> {
     if s.n_threads < 0
@@ -112,19 +134,21 @@ pub(crate) fn settings_to_config(s: &Dav1dSettings) -> Result<Config, c_int> {
     let is_def_release = def
         .release_picture_callback
         .is_some_and(|dr| core::ptr::fn_addr_eq(release_cb, dr));
-    if is_def_alloc != is_def_release {
-        return Err(dav1d_err(EINVAL));
-    }
-    if is_def_alloc && !s.allocator.cookie.is_null() {
-        return Err(dav1d_err(EINVAL));
+    // C `dav1d` (`src/lib.c:192-203, 287`): yarım-varsayılan ayırıcı veya
+    // varsayılan ayırıcı + NULL olmayan `cookie` durumunda `goto error;` ile
+    // `DAV1D_ERR(ENOMEM)` döndürür.
+    if is_def_alloc != is_def_release || (is_def_alloc && !s.allocator.cookie.is_null()) {
+        return Err(dav1d_err(ENOMEM));
     }
 
+    let (frame_size_limit, _) =
+        clamp_capi_frame_size_limit(s.frame_size_limit, core::mem::size_of::<usize>());
     let config = Config {
         n_threads: s.n_threads as usize,
         max_frame_delay: s.max_frame_delay as usize,
         apply_grain: s.apply_grain != 0,
         operating_point: s.operating_point as u8,
-        frame_size_limit: u64::from(s.frame_size_limit),
+        frame_size_limit,
         strict_std_compliance: s.strict_std_compliance != 0,
         output_invisible_frames: s.output_invisible_frames != 0,
         ..Config::default()

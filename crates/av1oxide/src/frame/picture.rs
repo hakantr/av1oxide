@@ -553,13 +553,22 @@ impl Frame {
     /// `butce`'ye yazılır, sonra düzlemler kopyalanır (P38).
     #[allow(dead_code)]
     pub(crate) fn try_clone(&self, butce: &Butce) -> Result<Self> {
-        butce.ayir(self.allocation_bytes())?;
+        let total = self.allocation_bytes();
+        butce.ayir(total)?;
+        let planes = match self
+            .planes
+            .iter()
+            .map(FramePlane::try_clone)
+            .collect::<Result<Vec<_>>>()
+        {
+            Ok(p) => p,
+            Err(err) => {
+                butce.birak(total);
+                return Err(err);
+            }
+        };
         Ok(Self {
-            planes: self
-                .planes
-                .iter()
-                .map(FramePlane::try_clone)
-                .collect::<Result<Vec<_>>>()?,
+            planes,
             chroma_format: self.chroma_format,
             bit_depth: self.bit_depth,
             width: self.width,

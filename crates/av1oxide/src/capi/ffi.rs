@@ -27,7 +27,7 @@ use crate::capi::types::{
     Dav1dPicAllocator, Dav1dPicture, Dav1dPictureParameters, Dav1dRef, Dav1dSequenceHeader,
     Dav1dSettings, EAGAIN, EINVAL, ENOMEM, dav1d_err,
 };
-use crate::frame::{Frame, PlaneType};
+use crate::frame::{ChromaFormat, Frame, PlaneType};
 
 /// 64-bayt hizalı bellek bloğu (`DAV1D_PICTURE_ALIGNMENT = 64`).
 #[repr(C, align(64))]
@@ -389,60 +389,71 @@ pub(crate) extern "C" fn default_picture_allocator(
         if pic.is_null() || !cookie.is_null() {
             return dav1d_err(EINVAL);
         }
-        // SAFETY: (1) ISA koşulu yoktur (varsayılan C resim ayırıcısı).
-        // (2) sınır: `pic` null değildir ve çağıran tarafından geçerli bir `Dav1dPicture` olarak sağlanmıştır.
-        // (3) hizalama/takma ad: `pic` bu geri çağrı süresince münhasıran doldurulur.
-        let p = unsafe { &mut *pic };
-        if p.p.w <= 0 || p.p.h <= 0 || p.p.w > 65536 || p.p.h > 65536 {
-            return dav1d_err(EINVAL);
+        // SAFETY: (1) ISA koşulu yoktur (varsayılan C resim ayırıcısı; yalnız `pic->p` okunur ve yalnız `data`/`stride`/`allocator_data` yazılır).
+        // (2) sınır: `pic` null değildir; C çağıranı `pic->p` alanını başlatmıştır ve `pic` geçerli bir `Dav1dPicture` yuvasını gösterir.
+        // (3) hizalama/takma ad: Kısmen başlatılmamış (`MaybeUninit`) `Dav1dPicture` üzerinde `&mut Dav1dPicture` referansı oluşturulmadan yalnız ilgili alanlara `&raw const`/`&raw mut` ile erişilir.
+        unsafe {
+            let params = (&raw const (*pic).p).read();
+            if params.w <= 0 || params.h <= 0 || params.w > 65536 || params.h > 65536 {
+                return dav1d_err(EINVAL);
+            }
+            let Some(chroma) = pixel_layout_to_chroma(params.layout) else {
+                return dav1d_err(EINVAL);
+            };
+            let Some(bd) = bpc_to_bit_depth(params.bpc) else {
+                return dav1d_err(EINVAL);
+            };
+            let (has_chroma, ss_hor, ss_ver) = match chroma {
+                ChromaFormat::Monochrome => (false, 0usize, 0usize),
+                ChromaFormat::C420 => (true, 1usize, 1usize),
+                ChromaFormat::C422 => (true, 1usize, 0usize),
+                ChromaFormat::C444 => (true, 0usize, 0usize),
+            };
+            let bps = bd.bytes_per_sample();
+            let w = params.w as usize;
+            let h = params.h as usize;
+            // `include/dav1d/picture.h:112-114` ve `src/picture.c:48-68`: genişlik ve yükseklik
+            // 128 piksel katına hizalanır (`aligned_w >> ss_hor` daima >= 64 piksel katıdır).
+            let w_aligned = (w + 127) & !127;
+            let h_aligned = (h + 127) & !127;
+            let stride_y = w_aligned * bps;
+            let Some(total_y) = stride_y.checked_mul(h_aligned) else {
+                return dav1d_err(ENOMEM);
+            };
+            let Some(buf_y) = aligned64_vec(total_y) else {
+                return dav1d_err(ENOMEM);
+            };
+            let (buf_u, buf_v, stride_uv) = if has_chroma {
+                let s_uv = (w_aligned >> ss_hor) * bps;
+                let ch_aligned = h_aligned >> ss_ver;
+                let Some(total_uv) = s_uv.checked_mul(ch_aligned) else {
+                    return dav1d_err(ENOMEM);
+                };
+                let (Some(bu), Some(bv)) = (aligned64_vec(total_uv), aligned64_vec(total_uv))
+                else {
+                    return dav1d_err(ENOMEM);
+                };
+                (bu, bv, s_uv)
+            } else {
+                (Vec::new(), Vec::new(), 0)
+            };
+            let mut boxed = Box::new([buf_y, buf_u, buf_v]);
+            let d0 = boxed[0].as_mut_ptr() as *mut c_void;
+            let d1 = if boxed[1].is_empty() {
+                core::ptr::null_mut()
+            } else {
+                boxed[1].as_mut_ptr() as *mut c_void
+            };
+            let d2 = if boxed[2].is_empty() {
+                core::ptr::null_mut()
+            } else {
+                boxed[2].as_mut_ptr() as *mut c_void
+            };
+            (&raw mut (*pic).data).write([d0, d1, d2]);
+            (&raw mut (*pic).stride).write([stride_y as isize, stride_uv as isize]);
+            (&raw mut (*pic).allocator_data).write(Box::into_raw(boxed) as *mut c_void);
+            0
         }
-        let Some(chroma) = pixel_layout_to_chroma(p.p.layout) else {
-            return dav1d_err(EINVAL);
-        };
-        let Some(bd) = bpc_to_bit_depth(p.p.bpc) else {
-            return dav1d_err(EINVAL);
-        };
-        let bps = bd.bytes_per_sample();
-        let w = p.p.w as usize;
-        let h = p.p.h as usize;
-        let h_aligned = (h + 127) & !127;
-        let stride_y = ((w * bps) + (DAV1D_PICTURE_ALIGNMENT - 1)) & !(DAV1D_PICTURE_ALIGNMENT - 1);
-        let Some(total_y) = stride_y.checked_mul(h_aligned) else {
-            return dav1d_err(ENOMEM);
-        };
-        let Some(buf_y) = aligned64_vec(total_y) else {
-            return dav1d_err(ENOMEM);
-        };
-        let (buf_u, buf_v, stride_uv) = if let Ok(Some((cw, ch))) = chroma.chroma_dimensions(w, h) {
-            let ch_aligned = (ch + 127) & !127;
-            let s_uv =
-                ((cw * bps) + (DAV1D_PICTURE_ALIGNMENT - 1)) & !(DAV1D_PICTURE_ALIGNMENT - 1);
-            let Some(total_uv) = s_uv.checked_mul(ch_aligned) else {
-                return dav1d_err(ENOMEM);
-            };
-            let (Some(bu), Some(bv)) = (aligned64_vec(total_uv), aligned64_vec(total_uv)) else {
-                return dav1d_err(ENOMEM);
-            };
-            (bu, bv, s_uv)
-        } else {
-            (Vec::new(), Vec::new(), 0)
-        };
-        let mut boxed = Box::new([buf_y, buf_u, buf_v]);
-        p.data[0] = boxed[0].as_mut_ptr() as *mut c_void;
-        p.data[1] = if boxed[1].is_empty() {
-            core::ptr::null_mut()
-        } else {
-            boxed[1].as_mut_ptr() as *mut c_void
-        };
-        p.data[2] = if boxed[2].is_empty() {
-            core::ptr::null_mut()
-        } else {
-            boxed[2].as_mut_ptr() as *mut c_void
-        };
-        p.stride[0] = stride_y as isize;
-        p.stride[1] = stride_uv as isize;
-        p.allocator_data = Box::into_raw(boxed) as *mut c_void;
-        0
     }));
     res.unwrap_or(dav1d_err(ENOMEM))
 }
@@ -453,14 +464,14 @@ pub(crate) extern "C" fn default_picture_release(pic: *mut Dav1dPicture, cookie:
         if pic.is_null() || !cookie.is_null() {
             return;
         }
-        // SAFETY: (1) ISA koşulu yoktur (varsayılan C resim serbest bırakıcısı).
+        // SAFETY: (1) ISA koşulu yoktur (varsayılan C resim serbest bırakıcısı; yalnız `pic->allocator_data` okunup sıfırlanır).
         // (2) sınır: `pic` null değildir; `allocator_data` `default_picture_allocator` tarafından `Box::into_raw` ile üretilmiştir.
-        // (3) hizalama/takma ad: `allocator_data` sıfırlanarak çift serbest bırakma önlenir.
+        // (3) hizalama/takma ad: `&mut Dav1dPicture` referansı oluşturulmadan yalnız `&raw mut (*pic).allocator_data` okunup sıfırlanır ve çift serbest bırakma önlenir.
         unsafe {
-            let p = &mut *pic;
-            if !p.allocator_data.is_null() {
-                let raw = p.allocator_data as *mut [Vec<Aligned64>; 3];
-                p.allocator_data = core::ptr::null_mut();
+            let slot = &raw mut (*pic).allocator_data;
+            let raw = slot.read() as *mut [Vec<Aligned64>; 3];
+            if !raw.is_null() {
+                slot.write(core::ptr::null_mut());
                 drop(Box::from_raw(raw));
             }
         }
@@ -540,17 +551,35 @@ fn allocate_default_picture_planes(
 ) -> Result<*mut Dav1dRef, c_int> {
     let mut buffers: [Vec<Aligned64>; 3] = [Vec::new(), Vec::new(), Vec::new()];
     let plane_types = [PlaneType::Y, PlaneType::U, PlaneType::V];
+    let w_aligned = (frame.width() + 127) & !127;
+    let h_aligned = (frame.height() + 127) & !127;
+    let bps = frame.bit_depth().bytes_per_sample();
+    let (ss_hor, ss_ver) = match frame.chroma_format() {
+        ChromaFormat::Monochrome => (0usize, 0usize),
+        ChromaFormat::C420 => (1usize, 1usize),
+        ChromaFormat::C422 => (1usize, 0usize),
+        ChromaFormat::C444 => (0usize, 0usize),
+    };
     for (idx, plane_type) in plane_types.iter().copied().enumerate() {
         let Some(src_plane) = frame.plane(plane_type) else {
             pic.data[idx] = core::ptr::null_mut();
             continue;
         };
         let row_bytes = src_plane.layout().row_bytes();
-        let stride = (row_bytes + (DAV1D_PICTURE_ALIGNMENT - 1)) & !(DAV1D_PICTURE_ALIGNMENT - 1);
+        let stride = if idx == 0 {
+            w_aligned * bps
+        } else {
+            (w_aligned >> ss_hor) * bps
+        };
         let h = src_plane.height();
-        // `dav1d` sözleşmesi: düzlem yüksekliği 128 piksel katına tamamlanabilecek veya en az
-        // `stride * h + 64` bayt dolgulu olacak şekilde 64-bayt hizalı ayrılır.
-        let total = stride.checked_mul(h).ok_or(dav1d_err(ENOMEM))?;
+        let alloc_h = if idx == 0 {
+            h_aligned
+        } else {
+            h_aligned >> ss_ver
+        };
+        // `dav1d` sözleşmesi (`include/dav1d/picture.h:112-114`): düzlem genişliği ve yüksekliği
+        // 128 piksel katına tamamlanacak ve +64 bayt dolgulu olacak şekilde 64-bayt hizalı ayrılır.
+        let total = stride.checked_mul(alloc_h).ok_or(dav1d_err(ENOMEM))?;
         let mut buf = aligned64_vec(total).ok_or(dav1d_err(ENOMEM))?;
         let base_ptr = buf.as_mut_ptr() as *mut u8;
         let total_slice_len = buf.len() * 64;
@@ -1009,6 +1038,15 @@ pub unsafe extern "C" fn dav1d_open(
                 return code;
             }
         };
+        if let (_, Some((from, to))) = crate::capi::convert::clamp_capi_frame_size_limit(
+            settings.frame_size_limit,
+            core::mem::size_of::<usize>(),
+        ) {
+            log_capi_message(
+                &settings.logger,
+                &alloc::format!("Frame size limit reduced from {from} to {to}."),
+            );
+        }
         let mut decoder = match Decoder::new(config) {
             Ok(dec) => dec,
             Err(err) => {

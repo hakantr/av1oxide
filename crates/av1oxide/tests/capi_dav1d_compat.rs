@@ -4,6 +4,7 @@ use core::ffi::{CStr, c_int, c_void};
 use core::mem::{MaybeUninit, offset_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(unix)]
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::process::Command;
@@ -160,11 +161,11 @@ fn capi_data_wrap_user_data_error_props_and_flush() {
         s.n_threads = 1;
         s.max_frame_delay = 1;
 
-        // Tek taraflı özel allocator reddedilmeli
+        // Varsayılan ayırıcı + NULL olmayan cookie reddedilmeli (`src/lib.c:195, 287` -> `-ENOMEM`)
         let mut bad_s = s;
         bad_s.allocator.cookie = ptr::dangling_mut::<c_void>();
         let mut c: *mut Dav1dContext = ptr::null_mut();
-        assert_eq!(dav1d_open(&mut c, &bad_s), dav1d_err(EINVAL));
+        assert_eq!(dav1d_open(&mut c, &bad_s), dav1d_err(ENOMEM));
         assert!(c.is_null());
 
         assert_eq!(dav1d_open(&mut c, &s), 0);
@@ -1146,6 +1147,7 @@ int main(void) {
 "#;
     let c_app_path = scratch_dir.join("c_app.c");
     let c_app_static_bin = scratch_dir.join("c_app_static");
+    #[cfg(unix)]
     let c_app_dynamic_bin = scratch_dir.join("c_app_dynamic");
     std::fs::write(&c_app_path, c_app_src).unwrap();
 
@@ -3474,6 +3476,7 @@ fn capi_frame_size_exceeding_seq_max_and_itut_t35_parity() {
         pkt
     };
 
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     let workspace_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -4126,6 +4129,206 @@ fn capi_frame_size_exceeding_seq_max_and_itut_t35_parity() {
             run_bad_show_existing_log(ref_lib.api)
         );
     }
+
+    // 8. `show_existing_frame` sonrasında aynı kodlanmış dizide yeni `SequenceHeader`
+    //    (`operating_parameter_info[0].decoder_buffer_delay` `1 -> 7`) + `show_existing_frame` +
+    //    yeni çözülen kare geldiğinde:
+    //    - `show_existing_frame` kendi referans karesinin `seq_hdr` (`decoder_buffer_delay = 1`) ve
+    //      `event_flags` (`NEW_SEQUENCE`) değerini korur (`NEW_OP_PARAMS_INFO` bayrağını tüketmez).
+    //    - Sonraki gerçek çözülen kare yeni `seq_hdr` (`decoder_buffer_delay = 7`) ve
+    //      bekleyen `DAV1D_EVENT_FLAG_NEW_OP_PARAMS_INFO` bayrağını alır.
+    //    - Yarım-varsayılan ayırıcı / varsayılan+cookie `dav1d_open` içinde `-ENOMEM` döndürür.
+    let build_seq_with_op_delay = |dec_buf_delay: u32| -> Vec<u8> {
+        let mut sb = MsbBits::new();
+        sb.bits(0, 3); // seq_profile = 0
+        sb.bit(0); // still_picture = 0
+        sb.bit(0); // reduced_still_picture_header = 0
+        sb.bit(1); // timing_info_present_flag = 1
+        sb.bits(1, 32); // num_units_in_display_tick = 1
+        sb.bits(25, 32); // time_scale = 25
+        sb.bit(1); // equal_picture_interval = 1
+        sb.bit(1); // num_ticks_per_picture_minus_1 = 0 (uvlc: 1)
+        sb.bit(1); // decoder_model_info_present_flag = 1
+        sb.bits(4, 5); // buffer_delay_length_minus_1 = 4 (5 bit)
+        sb.bits(25, 32); // num_units_in_decoding_tick = 25
+        sb.bits(4, 5); // buffer_removal_time_length_minus_1 = 4
+        sb.bits(4, 5); // frame_presentation_time_length_minus_1 = 4
+        sb.bit(0); // initial_display_delay_present_flag = 0
+        sb.bits(0, 5); // operating_points_cnt_minus_1 = 0
+        sb.bits(0, 12); // operating_point_idc[0] = 0
+        sb.bits(0, 5); // seq_level_idx[0] = 0
+        sb.bit(1); // decoder_model_present_for_this_op[0] = 1
+        sb.bits(dec_buf_delay, 5); // decoder_buffer_delay
+        sb.bits(2, 5); // encoder_buffer_delay = 2
+        sb.bit(1); // low_delay_mode_flag = 1
+        sb.bits(0, 4); // frame_width_bits_minus_1 = 0 (1 bit)
+        sb.bits(0, 4); // frame_height_bits_minus_1 = 0 (1 bit)
+        sb.bits(0, 1); // max_frame_width_minus_1 = 0 (1 px)
+        sb.bits(0, 1); // max_frame_height_minus_1 = 0 (1 px)
+        sb.bit(0); // frame_id_numbers_present_flag = 0
+        sb.bit(1); // use_128x128_superblock = 1
+        sb.bit(1); // enable_filter_intra = 1
+        sb.bit(1); // enable_intra_edge_filter = 1
+        sb.bit(1); // enable_interintra_compound = 1
+        sb.bit(1); // enable_masked_compound = 1
+        sb.bit(1); // enable_warped_motion = 1
+        sb.bit(1); // enable_dual_filter = 1
+        sb.bit(1); // enable_order_hint = 1
+        sb.bit(1); // enable_jnt_comp = 1
+        sb.bit(1); // enable_ref_frame_mvs = 1
+        sb.bit(1); // seq_choose_screen_content_tools = 1
+        sb.bit(1); // seq_choose_integer_mv = 1
+        sb.bits(6, 3); // order_hint_bits_minus_1 = 6
+        sb.bit(0); // enable_superres = 0
+        sb.bit(1); // enable_cdef = 1
+        sb.bit(1); // enable_restoration = 1
+        sb.bit(0); // high_bitdepth = 0
+        sb.bit(0); // mono_chrome = 0
+        sb.bit(0); // color_description_present_flag = 0
+        sb.bit(0); // color_range = 0
+        sb.bits(0, 2); // chroma_sample_position = 0
+        sb.bit(0); // separate_uv_delta_q = 0
+        sb.bit(0); // film_grain_params_present = 0
+        sb.bit(1); // trailing_one_bit = 1
+        wrap_obu(1, &sb.bytes())
+    };
+    let key_frame_with_op_model_obu = {
+        // `decoder_model_present_for_this_op[0] = 1` olan 1x1 KEY_FRAME:
+        // show_existing_frame=0 (1), frame_type=0 (2), show_frame=1 (1),
+        // frame_presentation_time=0 (5 bit), disable_cdf_update=0 (1),
+        // allow_screen_content_tools=0 (1), frame_size_override_flag=0 (1),
+        // order_hint=0 (7), render_and_frame_size_different=0 (1),
+        // uniform_tile_spacing_flag=1 (1), context_update_tile_id=0 (0 bit),
+        // base_q_idx=0 (8), diff_uv_delta=0 (1), udc=0 (1), uac=0 (1), qmatrix=0 (1),
+        // seg_enabled=0 (1), delta_q=0 (1), lf_level=[0,0] (12), lf_sharp=0 (3), lf_delta=0 (1),
+        // cdef_damping=0 (2), cdef_bits=0 (2), cdef_y=0 (6), cdef_uv=0 (6),
+        // lr=[0,0,0] (6), tx_mode_select=0 (1), reduced_tx_set=0 (1)
+        // + 1 bayt MSAC karo yükü `0x80`.
+        let mut fb = MsbBits::new();
+        fb.bit(0); // show_existing_frame = 0
+        fb.bits(0, 2); // frame_type = KEY_FRAME
+        fb.bit(1); // show_frame = 1
+        fb.bits(0, 5); // frame_presentation_time = 0
+        fb.bit(0); // disable_cdf_update = 0
+        fb.bit(0); // allow_screen_content_tools = 0
+        fb.bit(0); // frame_size_override_flag = 0
+        fb.bits(0, 7); // order_hint = 0
+        fb.bit(0); // render_and_frame_size_different = 0
+        fb.bit(1); // uniform_tile_spacing_flag = 1
+        fb.bits(0, 8); // base_q_idx = 0
+        fb.bit(0); // ydc_delta_present = 0
+        fb.bit(0); // udc_delta_present = 0
+        fb.bit(0); // uac_delta_present = 0
+        fb.bit(0); // using_qmatrix = 0
+        fb.bit(0); // segmentation_enabled = 0
+        fb.bit(0); // delta_q_present = 0
+        fb.bits(0, 6); // loop_filter_level[0] = 0
+        fb.bits(0, 6); // loop_filter_level[1] = 0
+        fb.bits(0, 3); // loop_filter_sharpness = 0
+        fb.bit(0); // loop_filter_delta_enabled = 0
+        fb.bits(0, 2); // cdef_damping_minus_3 = 0
+        fb.bits(0, 2); // cdef_bits = 0
+        fb.bits(0, 6); // cdef_y_strength[0] = 0
+        fb.bits(0, 6); // cdef_uv_strength[0] = 0
+        fb.bits(0, 6); // lr_type[0..3] = RESTORE_NONE
+        fb.bit(0); // tx_mode_select = 0
+        fb.bit(0); // reduced_tx_set = 0
+        let mut body = fb.bytes();
+        // `SAMPLE_OBU_PACKETS[0]` içindeki 1x1 KEY_FRAME karo baytlarını ekle (`&SAMPLE_OBU_PACKETS[0][23..]`)
+        body.extend_from_slice(&SAMPLE_OBU_PACKETS[0][23..]);
+        wrap_obu(6, &body)
+    };
+    let seq_op1_obu = build_seq_with_op_delay(1);
+    let seq_op7_obu = build_seq_with_op_delay(7);
+    let mut seq_update_show_existing_pkt = Vec::new();
+    seq_update_show_existing_pkt.extend_from_slice(&[0x12, 0x00]);
+    seq_update_show_existing_pkt.extend_from_slice(&seq_op1_obu);
+    seq_update_show_existing_pkt.extend_from_slice(&key_frame_with_op_model_obu);
+    seq_update_show_existing_pkt.extend_from_slice(&[0x12, 0x00]);
+    seq_update_show_existing_pkt.extend_from_slice(&seq_op7_obu);
+    seq_update_show_existing_pkt.extend_from_slice(&show_existing_obu);
+    seq_update_show_existing_pkt.extend_from_slice(&[0x12, 0x00]);
+    seq_update_show_existing_pkt.extend_from_slice(&key_frame_with_op_model_obu);
+    let run_show_existing_seq_ef = |api: Dav1dApi, mfd: c_int| -> (Vec<(u32, u32)>, c_int) {
+        // SAFETY: Bağımsız `Dav1dContext` üzerinde `show_existing_frame` `seq_hdr`/`event_flags` ve ayırıcı hata kodu sınanır.
+        unsafe {
+            let mut s = Dav1dSettings::default();
+            (api.default_settings)(&mut s);
+            let mut bad_s = s;
+            bad_s.allocator.cookie = ptr::dangling_mut::<c_void>();
+            let mut bad_c: *mut Dav1dContext = ptr::null_mut();
+            let alloc_cookie_err = (api.open)(&mut bad_c, &bad_s);
+
+            s.n_threads = 2;
+            s.max_frame_delay = mfd;
+            let mut c: *mut Dav1dContext = ptr::null_mut();
+            assert_eq!((api.open)(&mut c, &s), 0);
+            let mut out = Vec::new();
+            let mut d = Dav1dData::default();
+            let dst = (api.data_create)(&mut d, seq_update_show_existing_pkt.len());
+            ptr::copy_nonoverlapping(
+                seq_update_show_existing_pkt.as_ptr(),
+                dst,
+                seq_update_show_existing_pkt.len(),
+            );
+            loop {
+                let sr = (api.send_data)(c, &mut d);
+                assert!(sr == 0 || sr == dav1d_err(EAGAIN));
+                loop {
+                    let mut pic = Dav1dPicture::default();
+                    let gr = (api.get_picture)(c, &mut pic);
+                    if gr == 0 {
+                        let mut ef: u32 = 0;
+                        assert_eq!((api.get_event_flags)(c, &mut ef), 0);
+                        let delay = (*pic.seq_hdr).operating_parameter_info[0].decoder_buffer_delay;
+                        out.push((delay, ef));
+                        (api.picture_unref)(&mut pic);
+                    } else {
+                        assert_eq!(gr, dav1d_err(EAGAIN));
+                        break;
+                    }
+                }
+                if sr == 0 {
+                    break;
+                }
+            }
+            loop {
+                let mut pic = Dav1dPicture::default();
+                let gr = (api.get_picture)(c, &mut pic);
+                if gr == dav1d_err(EAGAIN) {
+                    break;
+                }
+                assert_eq!(gr, 0);
+                let mut ef: u32 = 0;
+                assert_eq!((api.get_event_flags)(c, &mut ef), 0);
+                let delay = (*pic.seq_hdr).operating_parameter_info[0].decoder_buffer_delay;
+                out.push((delay, ef));
+                (api.picture_unref)(&mut pic);
+            }
+            (api.close)(&mut c);
+            (out, alloc_cookie_err)
+        }
+    };
+    for mfd in [1, 2] {
+        let (got_frames, got_cookie_err) = run_show_existing_seq_ef(av1oxide_api, mfd);
+        assert_eq!(got_cookie_err, dav1d_err(ENOMEM));
+        assert_eq!(
+            got_frames,
+            vec![
+                (1, DAV1D_EVENT_FLAG_NEW_SEQUENCE),
+                (1, DAV1D_EVENT_FLAG_NEW_SEQUENCE),
+                (7, DAV1D_EVENT_FLAG_NEW_OP_PARAMS_INFO),
+            ],
+            "mfd={mfd} show_existing_frame yeni seq_hdr ve NEW_OP_PARAMS_INFO bayrağını tüketmemeli, referans karenin seq_hdr (delay=1) ve event_flags değerini korumalı"
+        );
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(ref_lib) = ref_dav1d.as_ref() {
+            assert_eq!(
+                (got_frames, got_cookie_err),
+                run_show_existing_seq_ef(ref_lib.api, mfd)
+            );
+        }
+    }
 }
 
 #[test]
@@ -4187,25 +4390,33 @@ fn capi_uninit_outputs_default_allocator_callbacks_stride_and_grain_validation()
             "geri çağrıları NULL olan sıfırlanmış Dav1dSettings reddedilmeli"
         );
 
-        // Varsayılan geri çağrıların doğrudan çağrılabilirliği ve 64-bayt hizalaması
-        let mut direct_pic = Dav1dPicture {
-            p: Dav1dPictureParameters {
-                w: 32,
-                h: 16,
-                layout: DAV1D_PIXEL_LAYOUT_I420,
-                bpc: 10,
-            },
-            ..Dav1dPicture::default()
-        };
+        // Varsayılan geri çağrıların yalnızca `p` alanı başlatılmış `MaybeUninit<Dav1dPicture>`
+        // üzerinde doğrudan çağrılabilirliği, 64-bayt hizalaması ve 128-piksel stride uyumu
+        let mut uninit_pic = MaybeUninit::<Dav1dPicture>::uninit();
+        let pic_ptr = uninit_pic.as_mut_ptr();
+        (&raw mut (*pic_ptr).p).write(Dav1dPictureParameters {
+            w: 32,
+            h: 16,
+            layout: DAV1D_PIXEL_LAYOUT_I420,
+            bpc: 10,
+        });
         let def_alloc = s.allocator.alloc_picture_callback.unwrap();
         let def_rel = s.allocator.release_picture_callback.unwrap();
-        assert_eq!(def_alloc(&mut direct_pic, ptr::null_mut()), 0);
-        for &plane_ptr in &direct_pic.data {
+        assert_eq!(def_alloc(pic_ptr, ptr::null_mut()), 0);
+        let data_ptrs = (&raw const (*pic_ptr).data).read();
+        let strides = (&raw const (*pic_ptr).stride).read();
+        // `w = 32 -> aligned_w = 128`, `bpc = 10 -> bps = 2` => `stride[0] = 256, stride[1] = 128`
+        assert_eq!(strides, [256, 128]);
+        for &plane_ptr in &data_ptrs {
             assert!(!plane_ptr.is_null());
             assert_eq!((plane_ptr as usize) % 64, 0);
         }
-        def_rel(&mut direct_pic, ptr::null_mut());
-        assert!(direct_pic.allocator_data.is_null());
+        // `aligned_h = 128` luma satırı ve `64` kroma satırı yazılabilir olmalı:
+        ptr::write_bytes(data_ptrs[0] as *mut u8, 0x11, 256 * 128);
+        ptr::write_bytes(data_ptrs[1] as *mut u8, 0x22, 128 * 64);
+        ptr::write_bytes(data_ptrs[2] as *mut u8, 0x33, 128 * 64);
+        def_rel(pic_ptr, ptr::null_mut());
+        assert!((&raw const (*pic_ptr).allocator_data).read().is_null());
 
         let mut uninit_seq = MaybeUninit::<Dav1dSequenceHeader>::uninit();
         assert_eq!(
