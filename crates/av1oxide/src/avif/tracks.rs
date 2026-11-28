@@ -832,16 +832,6 @@ pub(crate) fn build_presented_timeline(
                 duration_in_timescale: s.duration_in_timescale,
             });
         }
-        if out
-            .windows(2)
-            .any(|w| w[0].pts_in_timescale > w[1].pts_in_timescale)
-        {
-            out.sort_unstable_by(|a, b| {
-                a.pts_in_timescale
-                    .cmp(&b.pts_in_timescale)
-                    .then_with(|| a.raw_index.cmp(&b.raw_index))
-            });
-        }
         Ok((out, track.media_duration, track.media_timescale))
     };
 

@@ -305,7 +305,8 @@ fn avif_single_item_metadata_and_color_matrices() {
         })
     );
 
-    // Identity (matrix_coefficients == 0): R = V, G = Y, B = U
+    // ISO/IEC 23091-2 (H.273) §8.3: Identity (matrix_coefficients == 0) 4:2:0 alt örneklemeyle
+    // ham YUV düzlemlerini çözer ancak RGB dönüşümünü reddeder.
     let img = decode(&avif_file).expect("decode başarılı olmalı");
     assert_eq!(img.y_plane(), AvifPlane::U8(&[190]));
     assert_eq!(img.y_plane_u8(), Some(&[190u8][..]));
@@ -313,14 +314,10 @@ fn avif_single_item_metadata_and_color_matrices() {
     let u0 = img.u_plane_u8().unwrap()[0];
     let v0 = img.v_plane_u8().unwrap()[0];
     assert_eq!(u0, 1);
-    let rgb8 = img.to_rgb8().unwrap();
-    assert_eq!(rgb8.pixels, vec![v0, 190, u0]);
-    let rgba8 = img.to_rgba8().unwrap();
-    assert_eq!(rgba8.pixels, vec![v0, 190, u0, 255]);
-    let rgb16 = img.to_rgb16().unwrap();
-    assert_eq!(rgb16.pixels, vec![u16::from(v0), 190, u16::from(u0)]);
-    let rgba16 = img.to_rgba16().unwrap();
-    assert_eq!(rgba16.pixels, vec![u16::from(v0), 190, u16::from(u0), 255]);
+    assert!(matches!(img.to_rgb8(), Err(Error::InvalidData(_))));
+    assert!(matches!(img.to_rgba8(), Err(Error::InvalidData(_))));
+    assert!(matches!(img.to_rgb16(), Err(Error::InvalidData(_))));
+    assert!(matches!(img.to_rgba16(), Err(Error::InvalidData(_))));
     assert_eq!(img.y_row(0), Some(AvifPlane::U8(&[190u8][..])));
     assert_eq!(img.y_row_u8(0), Some(&[190u8][..]));
     assert_eq!(img.y_row_u16(0), None);
@@ -2647,25 +2644,23 @@ fn avif_sequence_ctts_v0_and_signed_v1_pts() {
         file
     };
 
-    // 1. ctts v0 (işaretsiz ofsetler): dts=[0, 10, 20] + [20, 0, 5] -> pts=[20, 10, 25]
-    //    `identity_timeline` sunum zamanına göre monoton sıraladığı için [10, 20, 25] döner.
+    // 1. ctts v0 (işaretsiz ofsetler): dts=[0, 10, 20] + [20, 0, 5] -> çözme sırasında pts=[20, 10, 25]
     let avis_v0 = build_avis_with_ctts(0, &[(1, 20), (1, 0), (1, 5)]);
     let mut dec_v0 = AvifSequenceDecoder::new(&avis_v0).expect("ctts v0 açılmalı");
     let mut pts_v0 = Vec::new();
     while let Some(f) = dec_v0.next_frame().expect("ctts v0 kare") {
         pts_v0.push(f.pts_in_timescale);
     }
-    assert_eq!(pts_v0, vec![10, 20, 25]);
+    assert_eq!(pts_v0, vec![20, 10, 25]);
 
-    // 2. ctts v1 (işaretli i32 ofsetler): dts=[0, 10, 20] + [10, -5, 0] -> pts=[10, 5, 20]
-    //    `identity_timeline` sunum zamanına göre monoton sıraladığı için [5, 10, 20] döner.
+    // 2. ctts v1 (işaretli i32 ofsetler): dts=[0, 10, 20] + [10, -5, 0] -> çözme sırasında pts=[10, 5, 20]
     let avis_v1 = build_avis_with_ctts(1, &[(1, 10), (1, (-5i32) as u32), (1, 0)]);
     let mut dec_v1 = AvifSequenceDecoder::new(&avis_v1).expect("ctts v1 açılmalı");
     let mut pts_v1 = Vec::new();
     while let Some(f) = dec_v1.next_frame().expect("ctts v1 kare") {
         pts_v1.push(f.pts_in_timescale);
     }
-    assert_eq!(pts_v1, vec![5, 10, 20]);
+    assert_eq!(pts_v1, vec![10, 5, 20]);
 
     // 3. ctts v1 negatif PTS (dts=0 + (-1) = -1 < 0) reddedilmeli.
     let avis_neg = build_avis_with_ctts(1, &[(1, (-1i32) as u32), (2, 0)]);
@@ -3350,4 +3345,85 @@ fn avif_sequence_elst_128k_perf_and_sub_media_tick_precision() {
     assert_eq!(f2.pts_in_timescale, u64::from(two_sec_media) * 2);
     assert_eq!(f2.duration_in_timescale, u64::from(media_ts));
     assert!(dec_5s.next_frame().unwrap().is_none());
+}
+
+#[test]
+fn avif_box_order_iinf_count_and_essential_property_guards() {
+    let ftyp = make_ftyp(b"avif", &[*b"mif1", *b"miaf"]);
+    let hdlr = make_hdlr_pict();
+    let pitm = make_full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+    let ispe = make_ispe(1, 1);
+    let av1c = make_box(b"av1C", &[0x81, 0x00, 0x0C, 0x00]);
+    let ipco = make_box(b"ipco", &[ispe.as_slice(), av1c.as_slice()].concat());
+    let mut ipma_body = Vec::new();
+    ipma_body.extend_from_slice(&1u32.to_be_bytes());
+    ipma_body.extend_from_slice(&1u16.to_be_bytes());
+    ipma_body.push(2);
+    ipma_body.push(1);
+    ipma_body.push(2);
+    let ipma = make_full_box(b"ipma", 0, 0, &ipma_body);
+
+    let idat = make_box(b"idat", SAMPLE_1X1_AV1_OBU);
+    let mut iloc_body = vec![0x44, 0x00];
+    iloc_body.extend_from_slice(&1u16.to_be_bytes());
+    iloc_body.extend_from_slice(&1u16.to_be_bytes());
+    iloc_body.extend_from_slice(&1u16.to_be_bytes());
+    iloc_body.extend_from_slice(&0u16.to_be_bytes());
+    iloc_body.extend_from_slice(&1u16.to_be_bytes());
+    iloc_body.extend_from_slice(&0u32.to_be_bytes());
+    iloc_body.extend_from_slice(&(SAMPLE_1X1_AV1_OBU.len() as u32).to_be_bytes());
+    let iloc = make_full_box(b"iloc", 1, 0, &iloc_body);
+
+    // 1. iinf içinde entry_count=1 iken 2 infe kutusu reddedilmeli.
+    let mut bad_iinf_body = Vec::new();
+    bad_iinf_body.extend_from_slice(&1u16.to_be_bytes());
+    bad_iinf_body.extend_from_slice(&make_infe_v2(1, b"av01", None));
+    bad_iinf_body.extend_from_slice(&make_infe_v2(2, b"av01", None));
+    let bad_iinf = make_full_box(b"iinf", 0, 0, &bad_iinf_body);
+    let iprp_ok = make_box(b"iprp", &[ipco.as_slice(), ipma.as_slice()].concat());
+    let meta_bad_iinf = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            bad_iinf.as_slice(),
+            iprp_ok.as_slice(),
+            iloc.as_slice(),
+            idat.as_slice(),
+        ]
+        .concat(),
+    );
+    let file_bad_iinf = [ftyp.as_slice(), meta_bad_iinf.as_slice()].concat();
+    assert!(matches!(
+        parse_info(&file_bad_iinf),
+        Err(Error::InvalidData(_))
+    ));
+
+    // 2. iprp içinde ipma kutusunun ipco'dan önce gelmesi reddedilmeli.
+    let mut ok_iinf_body = Vec::new();
+    ok_iinf_body.extend_from_slice(&1u16.to_be_bytes());
+    ok_iinf_body.extend_from_slice(&make_infe_v2(1, b"av01", None));
+    let ok_iinf = make_full_box(b"iinf", 0, 0, &ok_iinf_body);
+    let iprp_bad_order = make_box(b"iprp", &[ipma.as_slice(), ipco.as_slice()].concat());
+    let meta_bad_iprp = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            ok_iinf.as_slice(),
+            iprp_bad_order.as_slice(),
+            iloc.as_slice(),
+            idat.as_slice(),
+        ]
+        .concat(),
+    );
+    let file_bad_iprp = [ftyp.as_slice(), meta_bad_iprp.as_slice()].concat();
+    assert!(matches!(
+        parse_info(&file_bad_iprp),
+        Err(Error::InvalidData(_))
+    ));
 }

@@ -156,6 +156,12 @@ impl<'a> AnnexBDemuxer<'a> {
         let mut demuxer = AnnexBDemuxer::new(data);
         let mut units = Vec::new();
         while let Some(unit) = demuxer.next_temporal_unit()? {
+            units.try_reserve(1).map_err(|_| Error::AllocationFailed {
+                requested: units
+                    .len()
+                    .saturating_add(1)
+                    .saturating_mul(core::mem::size_of::<Vec<u8>>()),
+            })?;
             units.push(unit);
         }
         Ok(units)
@@ -177,6 +183,7 @@ fn demux_temporal_unit_slice(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let mut tu_pos = 0usize;
+    let mut is_first_obu_in_tu = true;
     while tu_pos < tu_slice.len() {
         let (fu_size_u32, fu_leb_len) = read_leb128(&tu_slice[tu_pos..])?;
         let fu_size = fu_size_u32 as usize;
@@ -215,12 +222,15 @@ fn demux_temporal_unit_slice(
                 ));
             }
 
-            emit_section5_obu(
-                &fu_slice[obu_start..obu_end],
-                max_output_len,
-                allocation_limit,
-                out,
-            )?;
+            let obu_slice = &fu_slice[obu_start..obu_end];
+            let obu_type = (obu_slice[0] >> 3) & 0x0f;
+            if !is_first_obu_in_tu && obu_type == 2 {
+                return Err(Error::InvalidData(
+                    "Annex B temporal_unit içinde ilk OBU dışında OBU_TEMPORAL_DELIMITER bulunamaz",
+                ));
+            }
+            is_first_obu_in_tu = false;
+            emit_section5_obu(obu_slice, max_output_len, allocation_limit, out)?;
             fu_pos = obu_end;
         }
         tu_pos = fu_end;
@@ -399,6 +409,13 @@ mod tests {
         assert!(matches!(
             limited.next_temporal_unit(),
             Err(Error::BudgetExceeded { .. })
+        ));
+
+        // Temporal Unit ortasında ikinci bir OBU_TEMPORAL_DELIMITER reddedilir.
+        let stream_mid_td = wrap_annexb_tu(&[&obu_with_size, &obu_no_size, &obu_with_size]);
+        assert!(matches!(
+            AnnexBDemuxer::demux_all(&stream_mid_td),
+            Err(Error::InvalidData(_))
         ));
     }
 }

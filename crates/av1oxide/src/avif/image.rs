@@ -662,6 +662,13 @@ impl AvifImage {
         color::write_rgba8_into(self, dst)
     }
 
+    /// Düzlemleri H.273 renk matrisine göre doğrudan çağıranın 8-bit RGBA dilimine yazar;
+    /// `premultiplied_alpha == true` ise `f32` aşamasında düz-alfa (`unpremultiply`) uygular.
+    #[doc(hidden)]
+    pub fn write_rgba8_straight_into(&self, dst: &mut [u8]) -> Result<()> {
+        color::write_rgba8_straight_into(self, dst)
+    }
+
     /// Düzlemleri H.273 renk matrisine göre doğrudan çağıranın sağladığı 16-bit RGB dilimine yazar.
     ///
     /// Örnekler görüntünün etkin bit derinliğinde (`8`/`10`/`12`-bit) üretilir. Çıktı tamponu
@@ -693,6 +700,14 @@ impl AvifImage {
     /// Görüntüde alfa düzlemi yoksa `A` kanalı `65535` ile doldurulur; ara `Vec<u16>` ayrılmaz.
     pub fn write_rgba16_scaled_ne_into(&self, dst: &mut [u8]) -> Result<()> {
         color::write_rgba16_scaled_ne_into(self, dst)
+    }
+
+    /// Düzlemleri `[0..=65535]` tam 16-bit aralığına ölçekleyip yerel bayt sırasıyla doğrudan
+    /// çağıranın RGBA16 bayt dilimine yazar; `premultiplied_alpha == true` ise `f32` aşamasında
+    /// düz-alfa (`unpremultiply`) uygular.
+    #[doc(hidden)]
+    pub fn write_rgba16_scaled_ne_straight_into(&self, dst: &mut [u8]) -> Result<()> {
+        color::write_rgba16_scaled_ne_straight_into(self, dst)
     }
 
     /// Düzlemleri H.273 renk matrisine göre 8-bit RGB (`[R, G, B]`) tamponuna dönüştürür.

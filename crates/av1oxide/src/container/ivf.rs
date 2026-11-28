@@ -51,6 +51,11 @@ impl IvfHeader {
             return Err(Error::InvalidData("IVF dosya imzası 'DKIF' değil"));
         }
         let version = u16::from_le_bytes([data[4], data[5]]);
+        if version != 0 {
+            return Err(Error::InvalidData(
+                "desteklenmeyen IVF başlık sürümü (yalnızca sürüm 0 desteklenir)",
+            ));
+        }
         let header_len = u16::from_le_bytes([data[6], data[7]]);
         if usize::from(header_len) < IVF_HEADER_MIN_LEN {
             return Err(Error::InvalidData("IVF başlık uzunluğu 32 bayttan küçük"));
@@ -423,6 +428,12 @@ mod tests {
         bad_fourcc[8..12].copy_from_slice(b"VP90");
         assert!(matches!(
             IvfParser::new(&bad_fourcc),
+            Err(Error::InvalidData(_))
+        ));
+        let mut bad_version = ivf.clone();
+        bad_version[4] = 1;
+        assert!(matches!(
+            IvfParser::new(&bad_version),
             Err(Error::InvalidData(_))
         ));
 

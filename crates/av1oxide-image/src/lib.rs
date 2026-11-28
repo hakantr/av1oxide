@@ -89,8 +89,10 @@ impl<R: Read> AvifDecoder<R> {
                 },
             )
         } else {
-            let mut raw_bytes = Vec::new();
-            reader.read_to_end(&mut raw_bytes)?;
+            let default_cap =
+                usize::try_from(Limits::default().max_alloc.unwrap_or(512 * 1024 * 1024))
+                    .unwrap_or(usize::MAX);
+            let raw_bytes = read_bounded_exact_cap(&mut reader, default_cap)?;
             (raw_bytes, config.clone())
         };
         let prepared =
@@ -177,7 +179,7 @@ impl<R: Read> ImageDecoder for AvifDecoder<R> {
         limits.check_dimensions(width, height)?;
         if let Some(max_alloc) = limits.max_alloc {
             let held = self.held_header_bytes() as u64;
-            if self.total_bytes() > max_alloc || held > max_alloc {
+            if self.total_bytes().saturating_add(held) > max_alloc {
                 return Err(ImageError::Limits(LimitError::from_kind(
                     LimitErrorKind::InsufficientMemory,
                 )));
@@ -202,14 +204,13 @@ impl<R: Read> ImageDecoder for AvifDecoder<R> {
         self.limits.check_dimensions(w, h)?;
         let held_total = self.held_header_bytes() as u64;
         if let Some(max_alloc) = self.limits.max_alloc
-            && (expected_bytes > max_alloc || held_total > max_alloc)
+            && expected_bytes.saturating_add(held_total) > max_alloc
         {
             return Err(ImageError::Limits(LimitError::from_kind(
                 LimitErrorKind::InsufficientMemory,
             )));
         }
 
-        let effective_limit = self.effective_allocation_limit();
         let bit_depth = self.prepared.info().bit_depth;
         let has_alpha = self.prepared.info().has_alpha;
         let raw_cap = self.prepared.raw_capacity();
@@ -228,81 +229,61 @@ impl<R: Read> ImageDecoder for AvifDecoder<R> {
         }
 
         // `raw_bytes` tamponunun gerçek kapasitesini toplam bütçeden düşerek tek ayrıştırmalı
-        // çözücüye geçir; `decode_with(self, ...)` tamamlandığında ham baytlar ve kapsayıcı bırakılır.
-        if let Some(limit) = effective_limit {
-            if raw_cap > limit {
-                return Err(ImageError::Limits(LimitError::from_kind(
-                    LimitErrorKind::InsufficientMemory,
-                )));
+        // çözücüye geçir; `self.limits.max_alloc` için `image 0.25` sözleşmesi uyarınca çıktı
+        // tamponu boyutu (`buf.len()`) da düşülür.
+        let rem_from_cfg = match cfg.allocation_limit {
+            Some(limit) => {
+                if raw_cap > limit {
+                    return Err(ImageError::Limits(LimitError::from_kind(
+                        LimitErrorKind::InsufficientMemory,
+                    )));
+                }
+                Some(limit - raw_cap)
             }
-            cfg.allocation_limit = Some(limit - raw_cap);
-        } else {
-            cfg.allocation_limit = None;
-        }
+            None => None,
+        };
+        let rem_from_limits = match self.limits.max_alloc {
+            Some(max_alloc) => {
+                let lim = usize::try_from(max_alloc).unwrap_or(usize::MAX);
+                let used = raw_cap.saturating_add(buf.len());
+                if used > lim {
+                    return Err(ImageError::Limits(LimitError::from_kind(
+                        LimitErrorKind::InsufficientMemory,
+                    )));
+                }
+                Some(lim - used)
+            }
+            None => None,
+        };
+        cfg.allocation_limit = match (rem_from_cfg, rem_from_limits) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
 
         let img = self
             .prepared
             .decode_with(&cfg)
             .map_err(map_av1oxide_error)?;
-        let premul = img.premultiplied_alpha();
 
         match (bit_depth, has_alpha) {
             (BitDepth::Eight, false) => img.write_rgb8_into(buf).map_err(map_av1oxide_error)?,
-            (BitDepth::Eight, true) => {
-                img.write_rgba8_into(buf).map_err(map_av1oxide_error)?;
-                if premul {
-                    unpremultiply_rgba8(buf);
-                }
-            }
+            (BitDepth::Eight, true) => img
+                .write_rgba8_straight_into(buf)
+                .map_err(map_av1oxide_error)?,
             (BitDepth::Ten | BitDepth::Twelve, false) => img
                 .write_rgb16_scaled_ne_into(buf)
                 .map_err(map_av1oxide_error)?,
-            (BitDepth::Ten | BitDepth::Twelve, true) => {
-                img.write_rgba16_scaled_ne_into(buf)
-                    .map_err(map_av1oxide_error)?;
-                if premul {
-                    unpremultiply_rgba16_ne(buf);
-                }
-            }
+            (BitDepth::Ten | BitDepth::Twelve, true) => img
+                .write_rgba16_scaled_ne_straight_into(buf)
+                .map_err(map_av1oxide_error)?,
         }
         Ok(())
     }
 
     fn read_image_boxed(self: Box<Self>, buf: &mut [u8]) -> ImageResult<()> {
         (*self).read_image(buf)
-    }
-}
-
-fn unpremultiply_rgba8(buf: &mut [u8]) {
-    for px in buf.as_chunks_mut::<4>().0 {
-        let a = u32::from(px[3]);
-        if a == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        } else if a < 255 {
-            px[0] = ((u32::from(px[0]) * 255 + (a / 2)) / a).min(255) as u8;
-            px[1] = ((u32::from(px[1]) * 255 + (a / 2)) / a).min(255) as u8;
-            px[2] = ((u32::from(px[2]) * 255 + (a / 2)) / a).min(255) as u8;
-        }
-    }
-}
-
-fn unpremultiply_rgba16_ne(buf: &mut [u8]) {
-    for px in buf.as_chunks_mut::<8>().0 {
-        let a = u64::from(u16::from_ne_bytes([px[6], px[7]]));
-        if a == 0 {
-            px[..6].fill(0);
-        } else if a < 65_535 {
-            for c in 0..3 {
-                let off = c * 2;
-                let v = u64::from(u16::from_ne_bytes([px[off], px[off + 1]]));
-                let unp = ((v * 65_535 + (a / 2)) / a).min(65_535) as u16;
-                let bytes = unp.to_ne_bytes();
-                px[off] = bytes[0];
-                px[off + 1] = bytes[1];
-            }
-        }
     }
 }
 
@@ -445,48 +426,69 @@ mod tests {
     }
 
     #[test]
-    fn unpremultiply_rgba8_and_rgba16_ne_restore_straight_alpha() {
-        use super::{unpremultiply_rgba8, unpremultiply_rgba16_ne};
+    fn set_limits_enforces_max_alloc_including_held_header_bytes() {
+        use image::error::{ImageError, LimitErrorKind};
+        use image::{ImageDecoder, Limits};
+        use std::io::Cursor;
 
-        // RGBA8: a=0 -> 0; a=128, r=64 -> 127/128; a=128, r=200 (taşma) -> 255; a=255 -> değişmez
-        let mut buf8 = [
-            99u8, 88, 77, 0, // a = 0
-            64, 128, 32, 128, // a = 128
-            200, 250, 128, 128, // a = 128, r > a
-            10, 20, 30, 255, // a = 255
+        // 1x1 geçerli AVIF (ftyp + meta + pitm + iinf + iprp + iloc + idat).
+        const OBU_1X1: &[u8] = &[
+            0x12, 0x00, 0x0a, 0x09, 0x00, 0x00, 0x00, 0x01, 0x9f, 0xfb, 0xff, 0xf3, 0x04, 0x32,
+            0x17, 0x10, 0x01, 0x92, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x40, 0x00, 0x8d, 0x83,
+            0x5d, 0x99, 0x5c, 0x56, 0x2c, 0x22, 0x3f, 0x18, 0x7b, 0x20,
         ];
-        unpremultiply_rgba8(&mut buf8);
-        assert_eq!(&buf8[0..4], &[0, 0, 0, 0]);
-        assert_eq!(&buf8[4..8], &[128, 255, 64, 128]);
-        assert_eq!(&buf8[8..12], &[255, 255, 255, 128]);
-        assert_eq!(&buf8[12..16], &[10, 20, 30, 255]);
-
-        // RGBA16 NE: a=0 -> 0; a=32768, r=16384 -> ~32768
-        let mut buf16 = Vec::new();
-        for &(r, g, b, a) in &[
-            (1234u16, 5678, 9999, 0),
-            (16384, 32768, 40000, 32768),
-            (100, 200, 300, 65535),
-        ] {
-            for ch in [r, g, b, a] {
-                buf16.extend_from_slice(&ch.to_ne_bytes());
-            }
+        fn box_bytes(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(fourcc);
+            v.extend_from_slice(payload);
+            v
         }
-        unpremultiply_rgba16_ne(&mut buf16);
-        let read_px = |s: &[u8]| -> [u16; 4] {
-            [
-                u16::from_ne_bytes([s[0], s[1]]),
-                u16::from_ne_bytes([s[2], s[3]]),
-                u16::from_ne_bytes([s[4], s[5]]),
-                u16::from_ne_bytes([s[6], s[7]]),
-            ]
-        };
-        assert_eq!(read_px(&buf16[0..8]), [0, 0, 0, 0]);
-        let p1 = read_px(&buf16[8..16]);
-        assert!((i32::from(p1[0]) - 32768).abs() <= 1);
-        assert_eq!(p1[1], 65535);
-        assert_eq!(p1[2], 65535);
-        assert_eq!(p1[3], 32768);
-        assert_eq!(read_px(&buf16[16..24]), [100, 200, 300, 65535]);
+        fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+            let mut body = (((version as u32) << 24) | (flags & 0x00ff_ffff))
+                .to_be_bytes()
+                .to_vec();
+            body.extend_from_slice(payload);
+            box_bytes(fourcc, &body)
+        }
+        let ftyp = box_bytes(b"ftyp", b"avif\x00\x00\x00\x00avifmif1miaf");
+        let hdlr = full_box(
+            b"hdlr",
+            0,
+            0,
+            b"\x00\x00\x00\x00pict\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        );
+        let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+        let infe = full_box(b"infe", 2, 0, b"\x00\x01\x00\x00av01\x00");
+        let mut iinf_p = 1u16.to_be_bytes().to_vec();
+        iinf_p.extend_from_slice(&infe);
+        let iinf = full_box(b"iinf", 0, 0, &iinf_p);
+        let ispe = full_box(b"ispe", 0, 0, &[0, 0, 0, 1, 0, 0, 0, 1]);
+        let av1c = box_bytes(b"av1C", &[0x81, 0x00, 0x0C, 0x00]);
+        let ipco = box_bytes(b"ipco", &[ispe, av1c].concat());
+        let ipma = full_box(b"ipma", 0, 0, &[0, 0, 0, 1, 0, 1, 2, 1, 2]);
+        let iprp = box_bytes(b"iprp", &[ipco, ipma].concat());
+        let mut iloc_p = vec![
+            0x44, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        iloc_p.extend_from_slice(&0u32.to_be_bytes());
+        iloc_p.extend_from_slice(&(OBU_1X1.len() as u32).to_be_bytes());
+        let iloc = full_box(b"iloc", 1, 0, &iloc_p);
+        let idat = box_bytes(b"idat", OBU_1X1);
+        let meta = full_box(
+            b"meta",
+            0,
+            0,
+            &[hdlr, pitm, iinf, iprp, iloc, idat].concat(),
+        );
+        let avif = [ftyp, meta].concat();
+
+        let mut dec = AvifDecoder::new(Cursor::new(avif.as_slice())).unwrap();
+        let mut tight_limits = Limits::no_limits();
+        tight_limits.max_alloc = Some(dec.total_bytes());
+        let err = dec.set_limits(tight_limits).unwrap_err();
+        match err {
+            ImageError::Limits(le) => assert_eq!(le.kind(), LimitErrorKind::InsufficientMemory),
+            other => panic!("beklenen InsufficientMemory, gelen: {other:?}"),
+        }
     }
 }

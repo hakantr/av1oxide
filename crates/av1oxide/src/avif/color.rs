@@ -72,6 +72,16 @@ fn validate_matrix_coefficients(matrix_coefficients: u16) -> Result<()> {
 fn validate_image_matrix(img: &AvifImage) -> Result<()> {
     let mtrx = img.color.matrix_coefficients;
     validate_matrix_coefficients(mtrx)?;
+    if !img.color.full_range && matches!(mtrx, 8 | 16 | 17) {
+        return Err(Error::InvalidData(
+            "YCgCo/YCgCo-Re/Ro (matrix_coefficients 8/16/17) yalnızca tam aralıkta (full_range = true) kullanılabilir",
+        ));
+    }
+    if mtrx == 0 && matches!(img.chroma_format, ChromaFormat::C420 | ChromaFormat::C422) {
+        return Err(Error::InvalidData(
+            "Identity (GBR, matrix_coefficients 0) 4:2:0 veya 4:2:2 alt örneklemeyle kullanılamaz",
+        ));
+    }
     if matches!(mtrx, 16 | 17) && img.bit_depth == BitDepth::Eight {
         return Err(Error::InvalidData(
             "YCgCo-Re/Ro (matrix_coefficients 16/17) 8-bit YUV düzlemiyle kullanılamaz",
@@ -246,6 +256,11 @@ impl SampleSource for TablesU16<'_> {
 /// H.273 renk matrisi çekirdeği.
 trait MatrixKernel: Copy + Send + Sync {
     fn to_rgb_f32(&self, unorm_y: u16, y_norm: f32, cb: f32, cr: f32) -> (f32, f32, f32);
+
+    #[inline(always)]
+    fn monochrome_gray(&self, _unorm_y: u16, y_norm: f32) -> f32 {
+        clamp01(y_norm)
+    }
 
     #[inline(always)]
     fn to_rgb_f32x4(&self, y: [(u16, f32); 4], cb: [f32; 4], cr: [f32; 4]) -> [(f32, f32, f32); 4] {
@@ -772,6 +787,15 @@ impl MatrixKernel for SpecialMatrix {
         };
         (clamp01(r), clamp01(g), clamp01(b))
     }
+
+    #[inline(always)]
+    fn monochrome_gray(&self, unorm_y: u16, y_norm: f32) -> f32 {
+        if matches!(self, Self::YCgCoR { .. }) {
+            self.to_rgb_f32(unorm_y, y_norm, 0.0, 0.0).0
+        } else {
+            clamp01(y_norm)
+        }
+    }
 }
 
 /// Paketlenmiş çıktı tamponu piksel yazıcısı (`RGB8`, `RGBA8`, `RGB16`, `RGBA16`).
@@ -860,10 +884,39 @@ impl PixelSink for Rgba8OpaqueSink {
     }
 }
 
+#[inline(always)]
+fn unpremultiply_rgb_f32(r: f32, g: f32, b: f32, a_raw: u16, max_alpha: u16) -> (f32, f32, f32) {
+    if a_raw == 0 {
+        (0.0, 0.0, 0.0)
+    } else if a_raw >= max_alpha {
+        (r, g, b)
+    } else {
+        let a_norm = (a_raw as f32) / (max_alpha as f32);
+        (
+            (r / a_norm).min(1.0),
+            (g / a_norm).min(1.0),
+            (b / a_norm).min(1.0),
+        )
+    }
+}
+
+#[inline(always)]
+fn unpremultiply_gray_f32(gray: f32, a_raw: u16, max_alpha: u16) -> f32 {
+    if a_raw == 0 {
+        0.0
+    } else if a_raw >= max_alpha {
+        gray
+    } else {
+        let a_norm = (a_raw as f32) / (max_alpha as f32);
+        (gray / a_norm).min(1.0)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Rgba8AlphaU8Sink<'a> {
     alpha: &'a [u8],
     stride: usize,
+    unpremultiply: bool,
 }
 
 impl<'a> PixelSink for Rgba8AlphaU8Sink<'a> {
@@ -882,19 +935,31 @@ impl<'a> PixelSink for Rgba8AlphaU8Sink<'a> {
 
     #[inline(always)]
     fn write_rgb(&self, dst: &mut [u8], r: f32, g: f32, b: f32, row_alpha: &'a [u8], x: usize) {
+        let a = row_alpha[x];
+        let (r, g, b) = if self.unpremultiply {
+            unpremultiply_rgb_f32(r, g, b, u16::from(a), 255)
+        } else {
+            (r, g, b)
+        };
         dst[0] = (0.5f32 + (r * 255.0f32)) as u8;
         dst[1] = (0.5f32 + (g * 255.0f32)) as u8;
         dst[2] = (0.5f32 + (b * 255.0f32)) as u8;
-        dst[3] = row_alpha[x];
+        dst[3] = a;
     }
 
     #[inline(always)]
     fn write_gray(&self, dst: &mut [u8], gray: f32, row_alpha: &'a [u8], x: usize) {
+        let a = row_alpha[x];
+        let gray = if self.unpremultiply {
+            unpremultiply_gray_f32(gray, u16::from(a), 255)
+        } else {
+            gray
+        };
         let q = (0.5f32 + (gray * 255.0f32)) as u8;
         dst[0] = q;
         dst[1] = q;
         dst[2] = q;
-        dst[3] = row_alpha[x];
+        dst[3] = a;
     }
 }
 
@@ -904,6 +969,7 @@ struct Rgba8AlphaU16Sink<'a> {
     stride: usize,
     max_val: usize,
     lut: &'a [u8],
+    unpremultiply: bool,
 }
 
 impl<'a> PixelSink for Rgba8AlphaU16Sink<'a> {
@@ -922,19 +988,31 @@ impl<'a> PixelSink for Rgba8AlphaU16Sink<'a> {
 
     #[inline(always)]
     fn write_rgb(&self, dst: &mut [u8], r: f32, g: f32, b: f32, row_alpha: &'a [u16], x: usize) {
+        let a_raw = usize::from(row_alpha[x]).min(self.max_val);
+        let (r, g, b) = if self.unpremultiply {
+            unpremultiply_rgb_f32(r, g, b, a_raw as u16, self.max_val as u16)
+        } else {
+            (r, g, b)
+        };
         dst[0] = (0.5f32 + (r * 255.0f32)) as u8;
         dst[1] = (0.5f32 + (g * 255.0f32)) as u8;
         dst[2] = (0.5f32 + (b * 255.0f32)) as u8;
-        dst[3] = self.lut[usize::from(row_alpha[x]).min(self.max_val)];
+        dst[3] = self.lut[a_raw];
     }
 
     #[inline(always)]
     fn write_gray(&self, dst: &mut [u8], gray: f32, row_alpha: &'a [u16], x: usize) {
+        let a_raw = usize::from(row_alpha[x]).min(self.max_val);
+        let gray = if self.unpremultiply {
+            unpremultiply_gray_f32(gray, a_raw as u16, self.max_val as u16)
+        } else {
+            gray
+        };
         let q = (0.5f32 + (gray * 255.0f32)) as u8;
         dst[0] = q;
         dst[1] = q;
         dst[2] = q;
-        dst[3] = self.lut[usize::from(row_alpha[x]).min(self.max_val)];
+        dst[3] = self.lut[a_raw];
     }
 }
 
@@ -1095,10 +1173,26 @@ const fn scale_sample_to_u16_full(bit_depth: BitDepth, v: u16) -> u16 {
     }
 }
 
+#[inline(always)]
+fn scale_rgb_f32_to_u16_ne(
+    bit_depth: BitDepth,
+    max_f: f32,
+    direct_u16_scale: bool,
+    v: f32,
+) -> [u8; 2] {
+    let u = if direct_u16_scale {
+        (0.5f32 + (v * 65_535.0f32)) as u16
+    } else {
+        scale_sample_to_u16_full(bit_depth, (0.5f32 + (v * max_f)) as u16)
+    };
+    u.to_ne_bytes()
+}
+
 #[derive(Clone, Copy)]
 struct Rgb16ScaledNeSink {
     max_f: f32,
     bit_depth: BitDepth,
+    direct_u16_scale: bool,
 }
 
 impl PixelSink for Rgb16ScaledNeSink {
@@ -1111,12 +1205,9 @@ impl PixelSink for Rgb16ScaledNeSink {
 
     #[inline(always)]
     fn write_rgb(&self, dst: &mut [u8], r: f32, g: f32, b: f32, _row_alpha: (), _x: usize) {
-        let rq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (r * self.max_f)) as u16)
-            .to_ne_bytes();
-        let gq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (g * self.max_f)) as u16)
-            .to_ne_bytes();
-        let bq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (b * self.max_f)) as u16)
-            .to_ne_bytes();
+        let rq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, self.direct_u16_scale, r);
+        let gq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, self.direct_u16_scale, g);
+        let bq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, self.direct_u16_scale, b);
         dst[0] = rq[0];
         dst[1] = rq[1];
         dst[2] = gq[0];
@@ -1127,8 +1218,7 @@ impl PixelSink for Rgb16ScaledNeSink {
 
     #[inline(always)]
     fn write_gray(&self, dst: &mut [u8], gray: f32, _row_alpha: (), _x: usize) {
-        let q = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (gray * self.max_f)) as u16)
-            .to_ne_bytes();
+        let q = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, self.direct_u16_scale, gray);
         dst[0] = q[0];
         dst[1] = q[1];
         dst[2] = q[0];
@@ -1142,6 +1232,7 @@ impl PixelSink for Rgb16ScaledNeSink {
 struct Rgba16ScaledNeOpaqueSink {
     max_f: f32,
     bit_depth: BitDepth,
+    direct_u16_scale: bool,
 }
 
 impl PixelSink for Rgba16ScaledNeOpaqueSink {
@@ -1154,12 +1245,9 @@ impl PixelSink for Rgba16ScaledNeOpaqueSink {
 
     #[inline(always)]
     fn write_rgb(&self, dst: &mut [u8], r: f32, g: f32, b: f32, _row_alpha: (), _x: usize) {
-        let rq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (r * self.max_f)) as u16)
-            .to_ne_bytes();
-        let gq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (g * self.max_f)) as u16)
-            .to_ne_bytes();
-        let bq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (b * self.max_f)) as u16)
-            .to_ne_bytes();
+        let rq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, self.direct_u16_scale, r);
+        let gq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, self.direct_u16_scale, g);
+        let bq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, self.direct_u16_scale, b);
         let aq = 65_535u16.to_ne_bytes();
         dst[0] = rq[0];
         dst[1] = rq[1];
@@ -1173,8 +1261,7 @@ impl PixelSink for Rgba16ScaledNeOpaqueSink {
 
     #[inline(always)]
     fn write_gray(&self, dst: &mut [u8], gray: f32, _row_alpha: (), _x: usize) {
-        let q = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (gray * self.max_f)) as u16)
-            .to_ne_bytes();
+        let q = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, self.direct_u16_scale, gray);
         let aq = 65_535u16.to_ne_bytes();
         dst[0] = q[0];
         dst[1] = q[1];
@@ -1191,6 +1278,8 @@ impl PixelSink for Rgba16ScaledNeOpaqueSink {
 struct Rgba16ScaledNeAlphaU8Sink<'a> {
     max_f: f32,
     bit_depth: BitDepth,
+    direct_u16_scale: bool,
+    unpremultiply: bool,
     alpha: &'a [u8],
     stride: usize,
 }
@@ -1211,13 +1300,17 @@ impl<'a> PixelSink for Rgba16ScaledNeAlphaU8Sink<'a> {
 
     #[inline(always)]
     fn write_rgb(&self, dst: &mut [u8], r: f32, g: f32, b: f32, row_alpha: &'a [u8], x: usize) {
-        let rq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (r * self.max_f)) as u16)
-            .to_ne_bytes();
-        let gq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (g * self.max_f)) as u16)
-            .to_ne_bytes();
-        let bq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (b * self.max_f)) as u16)
-            .to_ne_bytes();
-        let aq = (u16::from(row_alpha[x]) * 257).to_ne_bytes();
+        let a_raw = u16::from(row_alpha[x]);
+        let direct = self.direct_u16_scale || (self.unpremultiply && a_raw > 0 && a_raw < 255);
+        let (r, g, b) = if self.unpremultiply {
+            unpremultiply_rgb_f32(r, g, b, a_raw, 255)
+        } else {
+            (r, g, b)
+        };
+        let rq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, direct, r);
+        let gq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, direct, g);
+        let bq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, direct, b);
+        let aq = (a_raw * 257).to_ne_bytes();
         dst[0] = rq[0];
         dst[1] = rq[1];
         dst[2] = gq[0];
@@ -1230,9 +1323,15 @@ impl<'a> PixelSink for Rgba16ScaledNeAlphaU8Sink<'a> {
 
     #[inline(always)]
     fn write_gray(&self, dst: &mut [u8], gray: f32, row_alpha: &'a [u8], x: usize) {
-        let q = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (gray * self.max_f)) as u16)
-            .to_ne_bytes();
-        let aq = (u16::from(row_alpha[x]) * 257).to_ne_bytes();
+        let a_raw = u16::from(row_alpha[x]);
+        let direct = self.direct_u16_scale || (self.unpremultiply && a_raw > 0 && a_raw < 255);
+        let gray = if self.unpremultiply {
+            unpremultiply_gray_f32(gray, a_raw, 255)
+        } else {
+            gray
+        };
+        let q = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, direct, gray);
+        let aq = (a_raw * 257).to_ne_bytes();
         dst[0] = q[0];
         dst[1] = q[1];
         dst[2] = q[0];
@@ -1248,6 +1347,8 @@ impl<'a> PixelSink for Rgba16ScaledNeAlphaU8Sink<'a> {
 struct Rgba16ScaledNeAlphaU16Sink<'a> {
     max_f: f32,
     bit_depth: BitDepth,
+    direct_u16_scale: bool,
+    unpremultiply: bool,
     opaque_alpha: u16,
     alpha: &'a [u16],
     stride: usize,
@@ -1269,14 +1370,18 @@ impl<'a> PixelSink for Rgba16ScaledNeAlphaU16Sink<'a> {
 
     #[inline(always)]
     fn write_rgb(&self, dst: &mut [u8], r: f32, g: f32, b: f32, row_alpha: &'a [u16], x: usize) {
-        let rq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (r * self.max_f)) as u16)
-            .to_ne_bytes();
-        let gq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (g * self.max_f)) as u16)
-            .to_ne_bytes();
-        let bq = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (b * self.max_f)) as u16)
-            .to_ne_bytes();
-        let aq = scale_sample_to_u16_full(self.bit_depth, row_alpha[x].min(self.opaque_alpha))
-            .to_ne_bytes();
+        let a_raw = row_alpha[x].min(self.opaque_alpha);
+        let direct =
+            self.direct_u16_scale || (self.unpremultiply && a_raw > 0 && a_raw < self.opaque_alpha);
+        let (r, g, b) = if self.unpremultiply {
+            unpremultiply_rgb_f32(r, g, b, a_raw, self.opaque_alpha)
+        } else {
+            (r, g, b)
+        };
+        let rq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, direct, r);
+        let gq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, direct, g);
+        let bq = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, direct, b);
+        let aq = scale_sample_to_u16_full(self.bit_depth, a_raw).to_ne_bytes();
         dst[0] = rq[0];
         dst[1] = rq[1];
         dst[2] = gq[0];
@@ -1289,10 +1394,16 @@ impl<'a> PixelSink for Rgba16ScaledNeAlphaU16Sink<'a> {
 
     #[inline(always)]
     fn write_gray(&self, dst: &mut [u8], gray: f32, row_alpha: &'a [u16], x: usize) {
-        let q = scale_sample_to_u16_full(self.bit_depth, (0.5f32 + (gray * self.max_f)) as u16)
-            .to_ne_bytes();
-        let aq = scale_sample_to_u16_full(self.bit_depth, row_alpha[x].min(self.opaque_alpha))
-            .to_ne_bytes();
+        let a_raw = row_alpha[x].min(self.opaque_alpha);
+        let direct =
+            self.direct_u16_scale || (self.unpremultiply && a_raw > 0 && a_raw < self.opaque_alpha);
+        let gray = if self.unpremultiply {
+            unpremultiply_gray_f32(gray, a_raw, self.opaque_alpha)
+        } else {
+            gray
+        };
+        let q = scale_rgb_f32_to_u16_ne(self.bit_depth, self.max_f, direct, gray);
+        let aq = scale_sample_to_u16_full(self.bit_depth, a_raw).to_ne_bytes();
         dst[0] = q[0];
         dst[1] = q[1];
         dst[2] = q[0];
@@ -1656,8 +1767,9 @@ fn convert_strip<S: SampleSource, M: MatrixKernel, O: PixelSink>(
                 .zip(out_row.chunks_exact_mut(O::CHANNELS))
                 .enumerate()
             {
-                let (_, yn) = src.lookup_y(ys);
-                sink.write_gray(out_px, clamp01(yn), a_row, x);
+                let (uy, yn) = src.lookup_y(ys);
+                let gray = matrix.monochrome_gray(uy, yn);
+                sink.write_gray(out_px, gray, a_row, x);
             }
         }
         return;
@@ -2384,6 +2496,16 @@ pub(crate) fn image_to_rgb8(img: &AvifImage) -> Result<RgbImage> {
 
 /// [`AvifImage`] düzlemlerini doğrudan çağıranın sağladığı 8-bit RGBA dilimine yazar (`0` çıktı tahsisi).
 pub(crate) fn write_rgba8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
+    write_rgba8_into_inner(img, dst, false)
+}
+
+/// [`AvifImage`] düzlemlerini doğrudan çağıranın sağladığı 8-bit RGBA dilimine yazar;
+/// `img.premultiplied_alpha` etkinse `f32` aşamasında düz-alfa (`unpremultiply`) uygular.
+pub(crate) fn write_rgba8_straight_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
+    write_rgba8_into_inner(img, dst, img.premultiplied_alpha)
+}
+
+fn write_rgba8_into_inner(img: &AvifImage, dst: &mut [u8], unpremultiply: bool) -> Result<()> {
     validate_image_matrix(img)?;
     let expected = expected_output_len(img, 4)?;
     if dst.len() != expected {
@@ -2408,6 +2530,7 @@ pub(crate) fn write_rgba8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
                     let sink = Rgba8AlphaU8Sink {
                         alpha: ap,
                         stride: w,
+                        unpremultiply,
                     };
                     dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, sink)?;
                 }
@@ -2442,6 +2565,7 @@ pub(crate) fn write_rgba8_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
                         stride: w,
                         max_val,
                         lut: &lut,
+                        unpremultiply,
                     };
                     dispatch_matrix(yp, up, vp, dst, img, yuv_max_f, 255.0, src, sink)?;
                 }
@@ -2489,9 +2613,11 @@ pub(crate) fn write_rgb16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Res
     }
     let max_val = img.bit_depth.max_sample() as usize;
     let max_f = max_val as f32;
+    let direct_u16_scale = matches!(img.color.matrix_coefficients, 16 | 17);
     let sink = Rgb16ScaledNeSink {
         max_f,
         bit_depth: img.bit_depth,
+        direct_u16_scale,
     };
     let identity = img.color.matrix_coefficients == 0;
 
@@ -2530,6 +2656,21 @@ pub(crate) fn write_rgb16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Res
 /// [`AvifImage`] düzlemlerini `[0..=65535]` tam 16-bit aralığına ölçekleyip yerel-endian
 /// bayt çiftleri halinde doğrudan çağıranın RGBA16 bayt dilimine yazar (`0` ara vektör tahsisi).
 pub(crate) fn write_rgba16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
+    write_rgba16_scaled_ne_into_inner(img, dst, false)
+}
+
+/// [`AvifImage`] düzlemlerini `[0..=65535]` tam 16-bit aralığına ölçekleyip yerel-endian
+/// bayt çiftleri halinde doğrudan çağıranın RGBA16 bayt dilimine yazar;
+/// `img.premultiplied_alpha` etkinse `f32` aşamasında düz-alfa (`unpremultiply`) uygular.
+pub(crate) fn write_rgba16_scaled_ne_straight_into(img: &AvifImage, dst: &mut [u8]) -> Result<()> {
+    write_rgba16_scaled_ne_into_inner(img, dst, img.premultiplied_alpha)
+}
+
+fn write_rgba16_scaled_ne_into_inner(
+    img: &AvifImage,
+    dst: &mut [u8],
+    unpremultiply: bool,
+) -> Result<()> {
     validate_image_matrix(img)?;
     let expected = expected_output_len(img, 8)?;
     if dst.len() != expected {
@@ -2541,6 +2682,7 @@ pub(crate) fn write_rgba16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Re
     let max_val = img.bit_depth.max_sample() as usize;
     let max_f = max_val as f32;
     let opaque_alpha = max_val as u16;
+    let direct_u16_scale = matches!(img.color.matrix_coefficients, 16 | 17);
     let identity = img.color.matrix_coefficients == 0;
 
     match (&img.y_plane, &img.u_plane, &img.v_plane) {
@@ -2555,6 +2697,8 @@ pub(crate) fn write_rgba16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Re
                     let sink = Rgba16ScaledNeAlphaU8Sink {
                         max_f,
                         bit_depth: img.bit_depth,
+                        direct_u16_scale,
+                        unpremultiply,
                         alpha: ap,
                         stride: w,
                     };
@@ -2564,6 +2708,7 @@ pub(crate) fn write_rgba16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Re
                     let sink = Rgba16ScaledNeOpaqueSink {
                         max_f,
                         bit_depth: img.bit_depth,
+                        direct_u16_scale,
                     };
                     dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
@@ -2591,6 +2736,8 @@ pub(crate) fn write_rgba16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Re
                     let sink = Rgba16ScaledNeAlphaU16Sink {
                         max_f,
                         bit_depth: img.bit_depth,
+                        direct_u16_scale,
+                        unpremultiply,
                         opaque_alpha,
                         alpha: ap,
                         stride: w,
@@ -2601,6 +2748,7 @@ pub(crate) fn write_rgba16_scaled_ne_into(img: &AvifImage, dst: &mut [u8]) -> Re
                     let sink = Rgba16ScaledNeOpaqueSink {
                         max_f,
                         bit_depth: img.bit_depth,
+                        direct_u16_scale,
                     };
                     dispatch_matrix(yp, up, vp, dst, img, max_f, max_f, src, sink)?;
                 }
@@ -2838,7 +2986,7 @@ mod tests {
                     color_primaries: 1,
                     transfer_characteristics: 13,
                     matrix_coefficients: mtrx,
-                    full_range: false,
+                    full_range: matches!(mtrx, 0 | 8 | 16 | 17),
                 },
                 icc_profile: None,
                 exif: None,
@@ -3112,5 +3260,56 @@ mod tests {
             img12_re.to_rgb16().unwrap().pixels,
             alloc::vec![4095, 4095, 4095]
         );
+
+        // 10-bit YCgCo-Re (16) ara değer (Y=128 -> 128/255): write_rgb16_scaled_ne_into çift
+        // nicemleme yapmadan doğrudan f32 -> 65535 ölçeklemeli (128 * 257 = 32_896).
+        let img10_mid = make_1x1(BitDepth::Ten, 16, 128, 512, 512);
+        let mut scaled_mid = [0u8; 6];
+        img10_mid
+            .write_rgb16_scaled_ne_into(&mut scaled_mid)
+            .unwrap();
+        assert_eq!(u16::from_ne_bytes([scaled_mid[0], scaled_mid[1]]), 32_896);
+
+        // Monochrome 10-bit YCgCo-Re (16): Y=255 -> 8-bit tam beyaz (255, 255, 255).
+        let mut img10_mono = make_1x1(BitDepth::Ten, 16, 255, 0, 0);
+        img10_mono.chroma_format = ChromaFormat::Monochrome;
+        img10_mono.chroma_width = 0;
+        img10_mono.chroma_height = 0;
+        img10_mono.u_plane = PlaneStorage::U16(alloc::vec::Vec::new());
+        img10_mono.v_plane = PlaneStorage::U16(alloc::vec::Vec::new());
+        assert_eq!(
+            img10_mono.to_rgb8().unwrap().pixels,
+            alloc::vec![255, 255, 255]
+        );
+
+        // YCgCo / YCgCo-Re / YCgCo-Ro limited-range ve Identity (0) 4:2:0 / 4:2:2 reddedilmeli.
+        for mtrx in [8u16, 16, 17] {
+            let mut bad_range = make_1x1(BitDepth::Ten, mtrx, 255, 512, 512);
+            bad_range.color.full_range = false;
+            assert!(matches!(bad_range.to_rgb8(), Err(Error::InvalidData(_))));
+        }
+        for cf in [ChromaFormat::C420, ChromaFormat::C422] {
+            let mut bad_id = make_1x1(BitDepth::Eight, 0, 128, 128, 128);
+            bad_id.chroma_format = cf;
+            assert!(matches!(bad_id.to_rgb8(), Err(Error::InvalidData(_))));
+        }
+
+        // Premultiplied 10-bit Identity (0): Y=G=256 (0.250244), U=B=512 (0.500489), V=R=128 (0.125122),
+        // alpha=512 (0.500489). Straight-alpha unpremultiply f32 aşamasında yapıldığında:
+        // R_straight = 0.25, G_straight = 0.5, B_straight = 1.0 -> 16-bit NE: (16384, 32768, 65535, 32800).
+        let mut img10_prem = make_1x1(BitDepth::Ten, 0, 256, 512, 128);
+        img10_prem.alpha_plane = Some(PlaneStorage::U16(alloc::vec![512]));
+        img10_prem.premultiplied_alpha = true;
+        let mut straight16 = [0u8; 8];
+        img10_prem
+            .write_rgba16_scaled_ne_straight_into(&mut straight16)
+            .unwrap();
+        let px16 = [
+            u16::from_ne_bytes([straight16[0], straight16[1]]),
+            u16::from_ne_bytes([straight16[2], straight16[3]]),
+            u16::from_ne_bytes([straight16[4], straight16[5]]),
+            u16::from_ne_bytes([straight16[6], straight16[7]]),
+        ];
+        assert_eq!(px16, [16_384, 32_768, 65_535, 32_800]);
     }
 }

@@ -108,6 +108,7 @@ struct TrackMetadataBundle {
     av1c_config_obus: Vec<u8>,
     bit_depth: BitDepth,
     chroma_format: ChromaFormat,
+    explicit_colr_nclx: Option<ColorInfo>,
     color: Option<ColorInfo>,
     icc_profile: Option<Vec<u8>>,
     clli: Option<ContentLightLevel>,
@@ -218,6 +219,7 @@ fn extract_track_properties(
         av1c_config_obus,
         bit_depth: bit_depth.unwrap_or(BitDepth::Eight),
         chroma_format: chroma_format.unwrap_or(ChromaFormat::C420),
+        explicit_colr_nclx: color,
         color: color.or(seq_color),
         icc_profile,
         clli,
@@ -287,6 +289,7 @@ struct TrackSequenceState {
     presented: Vec<PresentedSample>,
     color_config_obus: Vec<u8>,
     alpha_config_obus: Vec<u8>,
+    explicit_colr_nclx: Option<ColorInfo>,
     transforms: TrackTransforms,
     color_decoder: Option<Decoder>,
     alpha_decoder: Option<Decoder>,
@@ -378,6 +381,11 @@ impl<'a> AvifSequenceDecoder<'a> {
             let color_bundle = extract_track_properties(color_track, data, &butce)?;
             state_guard.birlestir(color_bundle.guard);
             let alpha_config_obus = if let Some(at) = alpha_track {
+                if at.samples.len() != color_track.samples.len() {
+                    return Err(Error::InvalidData(
+                        "alfa parçası örnek sayısı renk parçası örnek sayısıyla eşleşmiyor",
+                    ));
+                }
                 check_pixel_and_byte_budget(at.width, at.height, 0, &config)?;
                 let alpha_bundle = extract_track_properties(at, data, &butce)?;
                 state_guard.birlestir(alpha_bundle.guard);
@@ -493,6 +501,7 @@ impl<'a> AvifSequenceDecoder<'a> {
                 presented,
                 color_config_obus: color_bundle.av1c_config_obus,
                 alpha_config_obus,
+                explicit_colr_nclx: color_bundle.explicit_colr_nclx,
                 transforms: color_bundle.transforms,
                 color_decoder: None,
                 alpha_decoder: None,
@@ -586,14 +595,16 @@ impl<'a> AvifSequenceDecoder<'a> {
     /// (`libavif` `avifDecoderNearestKeyframe` uyumlu).
     #[must_use]
     pub fn nearest_keyframe(&self, index: usize) -> usize {
-        let mut idx = index.min(self.info.frame_count.saturating_sub(1));
-        while idx > 0 {
-            if self.is_keyframe(idx) {
-                return idx;
-            }
-            idx -= 1;
+        if self.info.frame_count == 0 {
+            return 0;
         }
-        0
+        let idx = index.min(self.info.frame_count - 1);
+        if let Some(found) = (0..=idx).rev().find(|&i| self.is_keyframe(i)) {
+            return found;
+        }
+        (idx + 1..self.info.frame_count)
+            .find(|&i| self.is_keyframe(i))
+            .unwrap_or(0)
     }
 
     /// Çözücüyü başa sarar ve dahili AV1 çözücü durumlarını sıfırlar.
@@ -882,7 +893,10 @@ impl<'a> AvifSequenceDecoder<'a> {
             v_plane: color_buf.v_plane,
             alpha_plane,
             premultiplied_alpha: self.info.premultiplied_alpha,
-            color: self.info.color,
+            color: st
+                .explicit_colr_nclx
+                .or(color_seq_color)
+                .unwrap_or(self.info.color),
             icc_profile,
             exif,
             xmp,
@@ -928,8 +942,8 @@ fn get_or_init_decoder<'d>(
     Ok(slot.as_mut().expect("çözücü başlatılmış olmalıdır"))
 }
 
-/// Tek bir ISOBMFF örneğini (`sample`) kalıcı AV1 çözücüsüne besler, ilk görünür kareyi alır
-/// ve aynı örnekten kalan olası tamponlu kareleri tüketir (`libavif` `codec_dav1d` uyumlu).
+/// Tek bir ISOBMFF örneğini (`sample`) kalıcı AV1 çözücüsüne besler ve (çok-katmanlı SVC
+/// örneklerinde en üst uzamsal katman olan) son görünür kareyi döndürür (`libavif` `codec_dav1d` uyumlu).
 fn decode_single_sample_frame(
     decoder: &mut Decoder,
     sample_bytes: &[u8],
@@ -937,12 +951,13 @@ fn decode_single_sample_frame(
 ) -> Result<(Frame, ButceTutucu)> {
     let _sample_guard = Butce::tut(butce, sample_bytes.len())?;
     decoder.send_packet(&Packet::new(sample_bytes))?;
-    let first = decoder
-        .receive_frame()?
-        .ok_or(Error::InvalidData("AV1 dizi örneği görünür kare üretmedi"))?;
-    let guard = Butce::tut(butce, first.allocation_bytes())?;
-    while decoder.receive_frame()?.is_some() {}
-    Ok((first, guard))
+    let mut last_frame = None;
+    while let Some(frame) = decoder.receive_frame()? {
+        last_frame = Some(frame);
+    }
+    let chosen = last_frame.ok_or(Error::InvalidData("AV1 dizi örneği görünür kare üretmedi"))?;
+    let guard = Butce::tut(butce, chosen.allocation_bytes())?;
+    Ok((chosen, guard))
 }
 
 fn frame_to_planar_buffer(

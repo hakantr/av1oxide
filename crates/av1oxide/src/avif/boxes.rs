@@ -957,7 +957,7 @@ fn reserve_indexmap_exact<K, V>(
         return Ok(());
     }
     if map.capacity() - map.len() < additional {
-        let old_bytes = indexmap_table_bytes::<K, V>(map.len());
+        let old_bytes = indexmap_table_bytes::<K, V>(map.capacity());
         let new_cap = map.len().saturating_add(additional);
         let new_bytes = indexmap_table_bytes::<K, V>(new_cap);
         let delta = new_bytes.saturating_sub(old_bytes);
@@ -968,6 +968,13 @@ fn reserve_indexmap_exact<K, V>(
                 requested: new_bytes,
             }
         })?;
+        let actual_bytes = indexmap_table_bytes::<K, V>(map.capacity());
+        let actual_delta = actual_bytes.saturating_sub(old_bytes);
+        if actual_delta > delta {
+            guard.ekle(actual_delta - delta)?;
+        } else if delta > actual_delta {
+            guard.dusur(delta - actual_delta);
+        }
     }
     Ok(())
 }
@@ -981,7 +988,7 @@ pub(crate) fn reserve_indexset_exact<T>(
         return Ok(());
     }
     if set.capacity() - set.len() < additional {
-        let old_bytes = indexmap_table_bytes::<T, ()>(set.len());
+        let old_bytes = indexmap_table_bytes::<T, ()>(set.capacity());
         let new_cap = set.len().saturating_add(additional);
         let new_bytes = indexmap_table_bytes::<T, ()>(new_cap);
         let delta = new_bytes.saturating_sub(old_bytes);
@@ -992,6 +999,13 @@ pub(crate) fn reserve_indexset_exact<T>(
                 requested: new_bytes,
             }
         })?;
+        let actual_bytes = indexmap_table_bytes::<T, ()>(set.capacity());
+        let actual_delta = actual_bytes.saturating_sub(old_bytes);
+        if actual_delta > delta {
+            guard.ekle(actual_delta - delta)?;
+        } else if delta > actual_delta {
+            guard.dusur(delta - actual_delta);
+        }
     }
     Ok(())
 }
@@ -1027,16 +1041,24 @@ fn parse_iinf(
     let mut parsed = 0u32;
     while let Some(child) = read_box_header(body, offset)? {
         offset = child.next_offset;
-        if &child.box_type == b"infe" {
-            let entry = parse_infe(child.payload, guard)?;
-            if items.contains_key(&entry.item_id) {
-                return Err(Error::InvalidData("iinf içinde yinelenen item_id"));
-            }
-            items.insert(entry.item_id, entry);
-            parsed += 1;
+        if &child.box_type != b"infe" {
+            return Err(Error::InvalidData(
+                "iinf yalnızca infe alt kutuları içerebilir",
+            ));
         }
+        if parsed >= entry_count {
+            return Err(Error::InvalidData(
+                "iinf bildirilen entry_count değerinden fazla infe içeriyor",
+            ));
+        }
+        let entry = parse_infe(child.payload, guard)?;
+        if items.contains_key(&entry.item_id) {
+            return Err(Error::InvalidData("iinf içinde yinelenen item_id"));
+        }
+        items.insert(entry.item_id, entry);
+        parsed += 1;
     }
-    if parsed < entry_count {
+    if parsed != entry_count {
         return Err(Error::InvalidData(
             "iinf içindeki infe sayısı bildirilen değerden az",
         ));
@@ -1126,6 +1148,11 @@ fn parse_iprp(
                 parse_ipco(child.payload, properties, guard)?;
             }
             b"ipma" => {
+                if !seen_ipco {
+                    return Err(Error::InvalidData(
+                        "iprp içinde ipma kutusu ipco kutusundan önce gelemez",
+                    ));
+                }
                 parse_ipma(child.payload, associations, guard)?;
             }
             _ => {}
@@ -1974,6 +2001,29 @@ impl<'a> AvifContainer<'a> {
     /// Belirtilen `item_id` için `infe` kaydını döndürür.
     pub(crate) fn item_info(&self, item_id: u32) -> Option<&ItemInfoEntry> {
         self.items.get(&item_id)
+    }
+
+    /// Belirtilen `item_id` ile ilişkilendirilmiş özellikleri (`ipma` sırasıyla) indeks sınırlarını doğrulayarak (ancak `essential` reddi yapmadan) döndürür.
+    pub(crate) fn item_properties_unchecked(&self, item_id: u32) -> Result<ItemPropertiesIter<'_>> {
+        let Some(assocs) = self.associations.get(&item_id) else {
+            return Ok(ItemPropertiesIter {
+                properties: &self.properties,
+                assocs: [].iter(),
+            });
+        };
+        for assoc in assocs {
+            if assoc.property_index == 0 {
+                continue;
+            }
+            let idx = (assoc.property_index as usize) - 1;
+            let _ = self.properties.get(idx).ok_or(Error::InvalidData(
+                "ipma özellik indeksi ipco sınırları dışında",
+            ))?;
+        }
+        Ok(ItemPropertiesIter {
+            properties: &self.properties,
+            assocs: assocs.iter(),
+        })
     }
 
     /// Belirtilen `item_id` ile ilişkilendirilmiş özellikleri (`ipma` sırasıyla) doğrular ve sıfır-tahsisli yineleyici döndürür.

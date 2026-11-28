@@ -454,18 +454,26 @@ fn find_direct_alpha_item(container: &AvifContainer<'_>, target_id: u32) -> Resu
     let aux_candidates = container.references_to(target_id, b"auxl");
     let mut found: Option<u32> = None;
     for aux_id in aux_candidates {
-        let props = container.item_properties(aux_id)?;
-        for (p, _) in props {
+        let mut is_alpha_aux = false;
+        for (p, _) in container.item_properties_unchecked(aux_id)? {
             if let ItemProperty::AuxC { aux_type, .. } = p
                 && (aux_type == ALPHA_AUX_URN_CICP || aux_type == ALPHA_AUX_URN_HEVC)
             {
-                if found.is_some() {
-                    return Err(Error::InvalidData(
-                        "bir öğeye birden fazla yardımcı alfa öğesi bağlanamaz",
-                    ));
-                }
-                found = Some(aux_id);
+                is_alpha_aux = true;
+                break;
             }
+        }
+        if is_alpha_aux {
+            // Alfa yardımcı öğesi desteklenmeyen zorunlu (`essential`) özellik taşıyorsa reddet;
+            // alfa olmayan yardımcı (`auxl`) öğelerdeki bilinmeyen `essential` özellikler ise
+            // ISO/IEC 23008-12 §10.2.1 / `libavif` uyarınca ana görüntüyü bozmadan atlanır.
+            let _ = container.item_properties(aux_id)?;
+            if found.is_some() {
+                return Err(Error::InvalidData(
+                    "bir öğeye birden fazla yardımcı alfa öğesi bağlanamaz",
+                ));
+            }
+            found = Some(aux_id);
         }
     }
     Ok(found)
@@ -563,6 +571,9 @@ pub(crate) fn extract_metadata_items(
         let Some(info) = container.item_info(mid) else {
             continue;
         };
+        if container.has_unsupported_essential_property(mid)? {
+            continue;
+        }
         if &info.item_type == b"Exif" && exif.is_none() {
             let (raw, raw_guard) = container.resolve_item_data(mid, butce)?;
             if raw.len() < 4 {
@@ -2518,6 +2529,27 @@ fn decode_item_planar(
     depth: usize,
     butce: &Arc<Butce>,
 ) -> Result<PlanarBuffer> {
+    decode_item_planar_with_raw_dims(
+        container,
+        item_id,
+        config,
+        threads_for_item,
+        is_alpha,
+        depth,
+        butce,
+    )
+    .map(|(buf, _, _)| buf)
+}
+
+fn decode_item_planar_with_raw_dims(
+    container: &AvifContainer<'_>,
+    item_id: u32,
+    config: &AvifDecodeConfig,
+    threads_for_item: usize,
+    is_alpha: bool,
+    depth: usize,
+    butce: &Arc<Butce>,
+) -> Result<(PlanarBuffer, u32, u32)> {
     if depth > 8 {
         return Err(Error::InvalidData(
             "AVIF öğe referans zinciri derinlik sınırını aştı",
@@ -2570,9 +2602,11 @@ fn decode_item_planar(
             }
         }
     }
+    let pre_xform_w = buf.width;
+    let pre_xform_h = buf.height;
 
     apply_item_transforms(container, item_id, &mut buf, butce)?;
-    Ok(buf)
+    Ok((buf, pre_xform_w, pre_xform_h))
 }
 
 /// Varsayılan yapılandırma ([`AvifDecodeConfig::default`]) ile bir `.avif` bayt dilimini çözer.
@@ -2606,7 +2640,7 @@ fn decode_from_container(
 ) -> Result<AvifImage> {
     let primary_id = container.primary_item_id;
 
-    let color_buf = decode_item_planar(
+    let (color_buf, base_raw_w, base_raw_h) = decode_item_planar_with_raw_dims(
         container,
         primary_id,
         config,
@@ -2737,21 +2771,13 @@ fn decode_from_container(
         {
             info_carry.dusur(alt_icc.len());
         }
-        let (base_raw_w, base_raw_h) =
-            match inspect_item_dimensions(container, primary_id, 0, &butce, config) {
-                Ok(ins) => (ins.raw_width, ins.raw_height),
-                Err(err @ (Error::BudgetExceeded { .. } | Error::AllocationFailed { .. })) => {
-                    return Err(err);
-                }
-                Err(_) => (color_buf.width, color_buf.height),
-            };
         let tmap_opt =
             find_and_validate_tmap(container, primary_id, base_raw_w, base_raw_h, &butce)?;
 
         if let Some((gm_item_id, gm_meta, tmap_guard)) = tmap_opt {
             img_guard.birlestir(tmap_guard);
+            validate_gain_map_transform_parity(container, primary_id, gm_item_id)?;
             let decoded_gm = if config.decode_gain_map {
-                validate_gain_map_transform_parity(container, primary_id, gm_item_id)?;
                 let gm_buf = decode_item_planar(
                     container,
                     gm_item_id,
