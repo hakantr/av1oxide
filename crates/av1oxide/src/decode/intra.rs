@@ -509,6 +509,8 @@ pub(crate) struct RefFrame {
     pub mc_identity: bool,
     /// C-ABI özel `Dav1dPicAllocator` ön-tahsis kimliği (`0` = yok; `show_existing_frame` paylaşımı).
     pub capi_pic_id: u64,
+    /// Kare ayrıldığında etkin olan C-ABI olay bayrakları (`dav1d` `src/picture.c:199` `p->flags`).
+    pub event_flags: u32,
 }
 
 impl RefFrame {
@@ -520,6 +522,7 @@ impl RefFrame {
         hdr: FrameHeader,
         mc_identity: bool,
         capi_pic_id: u64,
+        event_flags: u32,
     ) -> Self {
         Self {
             pic: decoded.pic,
@@ -534,6 +537,7 @@ impl RefFrame {
             bd: decoded.bd,
             mc_identity,
             capi_pic_id,
+            event_flags,
         }
     }
 
@@ -9790,6 +9794,7 @@ pub(crate) fn decode_frame(
             &mut tile_cdfs,
             &mut tmvs,
             tmvs_stride,
+            butce,
             pool,
         )?;
     } else {
@@ -10044,9 +10049,23 @@ fn decode_tiles_parallel(
     tile_cdfs: &mut Vec<CdfContext>,
     tmvs: &mut Vec<TemporalBlock>,
     tmvs_stride: usize,
+    butce: &Butce,
     pool: &crate::thread::WorkerPool,
 ) -> Result<()> {
     use crate::sync::Mutex;
+
+    struct WaveButceGuard<'a> {
+        butce: &'a Butce,
+        bytes: usize,
+    }
+
+    impl Drop for WaveButceGuard<'_> {
+        fn drop(&mut self) {
+            if self.bytes > 0 {
+                self.butce.birak(self.bytes);
+            }
+        }
+    }
 
     struct TileWork {
         tile_row: usize,
@@ -10178,10 +10197,97 @@ fn decode_tiles_parallel(
     let tile_scratch_pool: Arc<Mutex<Vec<(Scratch, Blocks)>>> =
         Arc::new(Mutex::new(Vec::with_capacity(pool.n_threads())));
 
+    let has_lf = dec.lf.is_some();
+    let bpp = bd.bytes_per_sample();
     let mut wave_r_start = 0usize;
     while wave_r_start < n_rows {
         let wave_r_end = (wave_r_start + wave_rows).min(n_rows);
         let wave_r_count = wave_r_end - wave_r_start;
+        let mut wave_bytes = 0usize;
+        for (tile_row, &(row_start, row_end_sb4, row_end)) in row_bounds_sb4
+            .iter()
+            .enumerate()
+            .take(wave_r_end)
+            .skip(wave_r_start)
+        {
+            for tile_col in 0..n_cols {
+                let col_start_sb = usize::from(hdr.tiling.col_start_sb[tile_col]);
+                let col_end_sb =
+                    usize::from(hdr.tiling.col_start_sb[tile_col + 1]).min(max_sb_cols);
+                let col_start = col_start_sb << dec.sb_shift;
+                let col_end_sb4 = col_end_sb << dec.sb_shift;
+                let col_end = col_end_sb4.min(dec.bw);
+                let idx = tile_row * n_cols + tile_col;
+                wave_bytes = wave_bytes.saturating_add(tiles[idx].len());
+                let pad = if allow_intrabc { 8 } else { 0 };
+                let x0_y = (col_start * 4).saturating_sub(pad);
+                let y0_y = (row_start * 4).saturating_sub(pad);
+                let tile_w_luma = ((col_end_sb4 * 4).saturating_sub(x0_y).max(128) + 127) & !127;
+                let tile_h_luma = ((row_end_sb4 * 4).saturating_sub(y0_y).max(128) + 127) & !127;
+                let y_stride = tile_w_luma * bpp;
+                let uv_stride = if has_chroma {
+                    (tile_w_luma >> ss_hor) * bpp
+                } else {
+                    0
+                };
+                let kuyruk = crate::dsp::mc::MC_KUYRUK;
+                let y_len = y_stride * (tile_h_luma + 1) + kuyruk;
+                let uv_len = if has_chroma {
+                    uv_stride * ((tile_h_luma >> ss_ver) + 1) + kuyruk
+                } else {
+                    0
+                };
+                wave_bytes = wave_bytes.saturating_add(y_len + 2 * uv_len);
+                if has_lf {
+                    let x_base = col_start.min(bw) & !1;
+                    let y_base = row_start.min(bh) & !1;
+                    let stride_y = col_end_sb4.min(bw).saturating_sub(x_base).max(32);
+                    let rows_y =
+                        ((row_end_sb4.min(bh).saturating_sub(y_base).max(32) + 31) & !31).max(32);
+                    let stride_uv = (stride_y + ss_hor) >> ss_hor;
+                    let rows_uv = ((rows_y + ss_ver) >> ss_ver).max(16);
+                    let lf_bytes = stride_y * rows_y * 6
+                        + stride_uv * rows_uv * 2
+                        + rows_y
+                        + rows_uv
+                        + sb128w * 64;
+                    wave_bytes = wave_bytes.saturating_add(lf_bytes);
+                }
+                let nx0 = col_start >> 1;
+                let ny0 = row_start >> 1;
+                let nx1 = (col_end_sb4 + 1) >> 1;
+                let ny1 = (row_end_sb4 + 1) >> 1;
+                let noskip_len = nx1.saturating_sub(nx0).max(1) * ny1.saturating_sub(ny0).max(1);
+                let sx0 = col_start >> 4;
+                let sy0 = row_start >> 4;
+                let sx1 = (col_end_sb4 + 15) >> 4;
+                let sy1 = (row_end_sb4 + 15) >> 4;
+                let idx64_len = sx1.saturating_sub(sx0).max(1) * sy1.saturating_sub(sy0).max(1);
+                wave_bytes =
+                    wave_bytes.saturating_add(noskip_len + idx64_len * core::mem::size_of::<i32>());
+                if need_segmap {
+                    let tile_seg_w = col_end_sb4.saturating_sub(col_start).max(32);
+                    let tile_seg_h = row_end_sb4.saturating_sub(row_start).max(32);
+                    wave_bytes = wave_bytes.saturating_add(tile_seg_w * tile_seg_h);
+                }
+                if need_refmvs {
+                    let rx0 = col_start.min(refmvs_meta.iw4);
+                    let ry0 = row_start.min(refmvs_meta.ih4);
+                    let rx1 = col_end.min(refmvs_meta.iw4);
+                    let ry1 = row_end.min(refmvs_meta.ih4);
+                    let rs = rx1.saturating_sub(rx0).max(32);
+                    let rrows = ry1.saturating_sub(ry0).max(32);
+                    wave_bytes = wave_bytes.saturating_add(
+                        rs * rrows * core::mem::size_of::<crate::decode::refmvs::RefBlock>(),
+                    );
+                }
+            }
+        }
+        butce.ayir(wave_bytes)?;
+        let _wave_guard = WaveButceGuard {
+            butce,
+            bytes: wave_bytes,
+        };
         let mut works: Vec<TileWork> = Vec::with_capacity(wave_r_count * n_cols);
         for (tile_row, &(row_start, row_end_sb4, row_end)) in row_bounds_sb4
             .iter()

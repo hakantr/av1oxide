@@ -254,6 +254,7 @@ fn log_capi_obu_error(
         BitstreamErrorKind::InvalidFrameHeader(msg)
             if !msg.contains("sequence header yok")
                 && !msg.contains("show_existing_frame taşıyamaz")
+                && !msg.contains("show_existing_frame:")
                 && !msg.contains("ITU-T T.35") =>
         {
             log_capi_message(logger, "Error parsing frame header");
@@ -1017,6 +1018,7 @@ pub unsafe extern "C" fn dav1d_open(
         };
         decoder.set_inloop_filters(inloop_filters_from_c(settings.inloop_filters));
         decoder.set_capi_strict_frame_delay(true);
+        decoder.set_capi_log_enabled(!settings.logger.callback.is_null());
         if let Some(ft) = decode_frame_type_from_c(settings.decode_frame_type) {
             decoder.set_decode_frame_type(ft);
         }
@@ -1199,12 +1201,11 @@ fn output_picture_ready(ctx: &mut ContextInner, drain: bool) -> bool {
                 (ctx.ready_pic.as_ref(), ctx.cached_pic.as_ref())
             {
                 let cached_sid = cached_meta.frame_hdr.as_ref().map_or(0, |h| h.spatial_id);
-                let ready_sid = ready_meta.frame_hdr.as_ref().map_or(0, |h| h.spatial_id);
-                // `dav1d` SVC `all_layers == 0`: zamansal birim sınırı paket sınırıyla
-                // değil `OBU_TEMPORAL_DELIMITER` (`new_temporal_unit`) veya azalan/eşit
-                // `spatial_id` ile belirlenir.
-                let is_new_tu = ready_sid <= cached_sid || ready_meta.new_temporal_unit;
-                if cached_sid >= max_spatial_id || is_new_tu {
+                // `dav1d` SVC `all_layers == 0` (`src/lib.c:336-349`): zamansal birim sınırı
+                // `c->max_spatial_id == c->cache.p.frame_hdr->spatial_id` veya
+                // `c->out.flags & PICTURE_FLAG_NEW_TEMPORAL_UNIT` (`OBU_TEMPORAL_DELIMITER`)
+                // ile belirlenir.
+                if cached_sid >= max_spatial_id || ready_meta.new_temporal_unit {
                     return true;
                 }
                 // Aynı zamansal birimde daha yüksek uzamsal katman: eski katmanı at.
@@ -1607,6 +1608,7 @@ pub unsafe extern "C" fn dav1d_get_picture(c: *mut Dav1dContext, out: *mut Dav1d
                             record_error_props_for_tag(ctx, tag, None);
                         }
                         cleanup_orphaned_preallocs(ctx);
+                        cleanup_all_unused_packet_props(ctx);
                         return error_to_dav1d(&err);
                     }
                 }

@@ -221,9 +221,33 @@ impl RefMvs {
         old_grid: Vec<RefBlock>,
         butce: &crate::frame::butce::Butce,
     ) -> crate::error::Result<Self> {
-        let iw4 = ((width + 7) >> 3) << 1;
-        let ih4 = ((height + 7) >> 3) << 1;
-        let grid = butce.reuse_vec(old_grid, iw4 * ih4, INVALID_BLOCK)?;
+        use crate::error::{Error, SizeStage};
+        let w_plus = width.checked_add(7).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: width,
+            rhs: 7,
+        })?;
+        let h_plus = height.checked_add(7).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: height,
+            rhs: 7,
+        })?;
+        let iw4 = (w_plus >> 3).checked_mul(2).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: w_plus >> 3,
+            rhs: 2,
+        })?;
+        let ih4 = (h_plus >> 3).checked_mul(2).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: h_plus >> 3,
+            rhs: 2,
+        })?;
+        let len = iw4.checked_mul(ih4).ok_or(Error::SizeOverflow {
+            stage: SizeStage::PlaneArea,
+            lhs: iw4,
+            rhs: ih4,
+        })?;
+        let grid = butce.reuse_vec(old_grid, len, INVALID_BLOCK)?;
         Ok(Self {
             dsp,
             grid,
@@ -257,6 +281,7 @@ impl RefMvs {
         tile: TileBounds,
         need_grid: bool,
     ) -> crate::error::Result<Self> {
+        use crate::error::{Error, SizeStage};
         let (grid, x_base, y_base, stride) = if need_grid {
             let x0 = tile.col_start.min(self.iw4);
             let y0 = tile.row_start.min(self.ih4);
@@ -264,8 +289,13 @@ impl RefMvs {
             let y1 = tile.row_end.min(self.ih4);
             let s = x1.saturating_sub(x0).max(32);
             let rows = y1.saturating_sub(y0).max(32);
+            let len = s.checked_mul(rows).ok_or(Error::SizeOverflow {
+                stage: SizeStage::PlaneArea,
+                lhs: s,
+                rhs: rows,
+            })?;
             (
-                crate::frame::butce::dolu_vec(s * rows, INVALID_BLOCK)?,
+                crate::frame::butce::dolu_vec(len, INVALID_BLOCK)?,
                 x0,
                 y0,
                 s,

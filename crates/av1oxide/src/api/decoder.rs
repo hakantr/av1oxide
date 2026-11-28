@@ -359,6 +359,8 @@ pub struct Decoder {
     /// kareleri erken emekliye ayrılmaz, tam `n_fc` yuva dolunca veya `block == true` (`drain`)
     /// çağrısında sırayla teslim edilir (`false` = saf Rust düşük gecikmeli kip).
     capi_strict_frame_delay: bool,
+    /// C-ABI `Dav1dLogger.callback` etkin mi? (yalnızca `true` iken `capi_warnings` biriktirilir).
+    capi_log_enabled: bool,
     /// Çıktı kuyruğuna şimdiye kadar eklenen giriş sayısı (kare ya da
     /// desteklenmeyen); film grain izinin resim sırası (tanılama).
     outputs_pushed: u64,
@@ -409,6 +411,7 @@ impl Clone for Decoder {
             decode_frame_type: self.decode_frame_type,
             parse_only: self.parse_only,
             capi_strict_frame_delay: self.capi_strict_frame_delay,
+            capi_log_enabled: self.capi_log_enabled,
             outputs_pushed: self.outputs_pushed,
             allocation_peak: self.allocation_peak(),
         };
@@ -448,10 +451,12 @@ impl Clone for Decoder {
                             if packet_timestamp.is_some() {
                                 frame.metadata_mut().timestamp = *packet_timestamp;
                             }
+                            let mut meta = capi_meta.clone();
+                            meta.event_flags |= entry.event_flags;
                             cloned.outputs.push_back(OutputEntry::Frame(frame));
                             cloned.output_errors.push_back(None);
                             cloned.output_tools.push_back(Some(tools));
-                            cloned.output_capi_meta.push_back(capi_meta.clone());
+                            cloned.output_capi_meta.push_back(meta);
                         }
                     }
                 }
@@ -581,6 +586,7 @@ impl Decoder {
             decode_frame_type: DecodeFrameType::All,
             parse_only: false,
             capi_strict_frame_delay: false,
+            capi_log_enabled: false,
             outputs_pushed: 0,
             allocation_peak: 0,
         })
@@ -602,50 +608,97 @@ impl Decoder {
                 toplam = toplam.saturating_add(r.bayt());
             }
         }
+        toplam = toplam.saturating_add(
+            self.outputs
+                .capacity()
+                .saturating_mul(core::mem::size_of::<OutputEntry>()),
+        );
         for entry in &self.outputs {
             if let OutputEntry::Frame(f) = entry {
                 toplam = toplam.saturating_add(f.allocation_bytes());
             }
         }
+        toplam = toplam.saturating_add(
+            self.output_errors
+                .capacity()
+                .saturating_mul(core::mem::size_of::<Option<String>>()),
+        );
+        for err_str in self.output_errors.iter().flatten() {
+            toplam = toplam.saturating_add(err_str.capacity());
+        }
+        toplam = toplam.saturating_add(
+            self.parse
+                .pending_groups
+                .capacity()
+                .saturating_mul(core::mem::size_of::<TileGroupRaw>()),
+        );
         for group in &self.parse.pending_groups {
-            toplam = toplam.saturating_add(group.data.len());
+            toplam = toplam.saturating_add(group.data.capacity());
         }
         toplam = toplam.saturating_add(itut_t35_vec_bytes(&self.parse.itut_t35));
+        toplam = toplam.saturating_add(
+            self.output_capi_meta
+                .capacity()
+                .saturating_mul(core::mem::size_of::<OutputCapiMeta>()),
+        );
         for meta in &self.output_capi_meta {
             toplam = toplam.saturating_add(itut_t35_vec_bytes(&meta.itut_t35));
+            if meta.frame_hdr.is_some() {
+                toplam = toplam.saturating_add(core::mem::size_of::<FrameHeader>());
+            }
         }
+        toplam = toplam.saturating_add(
+            self.in_flight
+                .capacity()
+                .saturating_mul(core::mem::size_of::<InFlightEntry>()),
+        );
         for entry in &self.in_flight {
-            if let InFlightEntry::ShowExisting { capi_meta, .. } = entry {
-                toplam = toplam.saturating_add(itut_t35_vec_bytes(&capi_meta.itut_t35));
+            match entry {
+                InFlightEntry::Decode(_) => {
+                    toplam = toplam.saturating_add(core::mem::size_of::<InFlightDecodeTask>());
+                }
+                InFlightEntry::ShowExisting { capi_meta, .. } => {
+                    toplam = toplam.saturating_add(itut_t35_vec_bytes(&capi_meta.itut_t35));
+                    if capi_meta.frame_hdr.is_some() {
+                        toplam = toplam.saturating_add(core::mem::size_of::<FrameHeader>());
+                    }
+                }
             }
         }
         toplam
-            .saturating_add(core::mem::size_of_val(self.frame_outputs.as_slice()))
-            .saturating_add(core::mem::size_of_val(self.decoded_tools.as_slice()))
             .saturating_add(
-                self.output_tools.len()
-                    * core::mem::size_of::<Option<crate::decode::intra::ToolCounts>>(),
+                self.frame_outputs
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<FrameHeader>()),
+            )
+            .saturating_add(
+                self.frame_output_flags
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<bool>()),
+            )
+            .saturating_add(
+                self.decoded_tools
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<crate::decode::intra::ToolCounts>()),
+            )
+            .saturating_add(
+                self.output_tools
+                    .capacity()
+                    .saturating_mul(
+                        core::mem::size_of::<Option<crate::decode::intra::ToolCounts>>(),
+                    ),
             )
     }
 
     /// `ek` bayt daha canlıyken yeni bütçe defteri.
     fn butce_defteri(&self, ek: usize) -> Butce {
-        if self.shared_butce.is_some() {
-            self.pipeline_butce.taban_guncelle(self.kalici_bayt());
-            Butce::alt_defter_tabanla(&self.pipeline_butce, ek)
-        } else {
-            Butce::yeni(
-                self.config.allocation_limit,
-                self.kalici_bayt().saturating_add(ek),
-            )
-        }
+        self.pipeline_butce.taban_guncelle(self.kalici_bayt());
+        Butce::alt_defter_tabanla(&self.pipeline_butce, ek)
     }
 
     #[inline]
     fn sync_shared_kalici(&self) {
-        if self.shared_butce.is_some() {
-            self.pipeline_butce.taban_guncelle(self.kalici_bayt());
-        }
+        self.pipeline_butce.taban_guncelle(self.kalici_bayt());
     }
 
     /// Defterin tepesini çözücünün tepesine katar.
@@ -721,6 +774,12 @@ impl Decoder {
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) fn set_capi_strict_frame_delay(&mut self, enable: bool) {
         self.capi_strict_frame_delay = enable;
+    }
+
+    /// C-ABI `Dav1dLogger.callback` uyarı günlüğü biriktirmesini etkinleştirir veya kapatır.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(crate) fn set_capi_log_enabled(&mut self, enable: bool) {
+        self.capi_log_enabled = enable;
     }
 
     /// Geçerli kare türü filtresini döndürür.
@@ -903,7 +962,6 @@ impl Decoder {
                         self.parse.first_tile_packet_tag = 0;
                         self.parse.first_tile_packet_timestamp = None;
                         self.parse.dangling_show_existing = None;
-                        self.parse.pending_new_temporal_unit = true;
                         self.parse.content_light = None;
                         self.parse.mastering_display = None;
                         self.parse.pending_event_flags |= 1;
@@ -956,7 +1014,7 @@ impl Decoder {
                     ObuType::Metadata => self.process_metadata_obu(obu, opts.strict)?,
                     ObuType::Padding => {}
                     other => {
-                        if self.capi_strict_frame_delay {
+                        if self.capi_log_enabled && self.parse.capi_warnings.len() < 64 {
                             self.parse.capi_warnings.push(format!(
                                 "Unknown OBU type {} of size {}",
                                 other.raw(),
@@ -1276,9 +1334,21 @@ impl Decoder {
                 bit_depth: early_bd,
                 seq_hdr: Some(seq),
                 frame_hdr: &header,
-                content_light: self.parse.content_light,
-                mastering_display: self.parse.mastering_display,
-                itut_t35: &self.parse.itut_t35,
+                content_light: if header.show_frame {
+                    self.parse.content_light
+                } else {
+                    None
+                },
+                mastering_display: if header.show_frame {
+                    self.parse.mastering_display
+                } else {
+                    None
+                },
+                itut_t35: if header.show_frame {
+                    &self.parse.itut_t35
+                } else {
+                    &[]
+                },
                 packet_tag: frame_pkt.tag,
             };
             match cb(&req) {
@@ -1354,7 +1424,7 @@ impl Decoder {
                 .buf_pool()
                 .recycle_segmap_tmvs(segmap, tmvs, has_limit);
             let cikti = if want_output {
-                let out_butce = self.butce_defteri(grup_bayti);
+                let out_butce = self.butce_defteri(grup_bayti.saturating_add(pic.bayt()));
                 let mut tools = decoded_tools;
                 let frame_res = build_output_frame_in_place(
                     self.config.apply_grain,
@@ -1388,20 +1458,34 @@ impl Decoder {
             if self.collect_diagnostics {
                 self.decoded_tools.push(decoded_tools);
             }
-            let itut_t35 = core::mem::take(&mut self.parse.itut_t35);
+            let frame_event_flags = self.parse.pending_event_flags;
+            let new_temporal_unit = core::mem::take(&mut self.parse.pending_new_temporal_unit);
+            let itut_t35 = if header.show_frame {
+                core::mem::take(&mut self.parse.itut_t35)
+            } else {
+                Vec::new()
+            };
             if let Some((mut frame, tools)) = cikti {
+                if header.spatial_id == self.parse.max_spatial_id {
+                    self.parse.pending_event_flags = 0;
+                }
                 if frame_pkt.timestamp.is_some() {
                     frame.metadata_mut().timestamp = frame_pkt.timestamp;
                 }
+                let show = header.show_frame;
                 let capi_meta = OutputCapiMeta {
                     seq_hdr: self.parse.sequence_header_arc.clone(),
                     frame_hdr: Some(Arc::new(header)),
-                    content_light: self.parse.content_light,
-                    mastering_display: self.parse.mastering_display,
+                    content_light: if show { self.parse.content_light } else { None },
+                    mastering_display: if show {
+                        self.parse.mastering_display
+                    } else {
+                        None
+                    },
                     itut_t35,
-                    event_flags: core::mem::take(&mut self.parse.pending_event_flags),
+                    event_flags: frame_event_flags,
                     packet_tag: frame_pkt.tag,
-                    new_temporal_unit: core::mem::take(&mut self.parse.pending_new_temporal_unit),
+                    new_temporal_unit,
                     prealloc_id,
                     is_show_existing: false,
                 };
@@ -1461,12 +1545,15 @@ impl Decoder {
         if self.collect_diagnostics {
             self.decoded_tools.push(decoded.tools);
         }
+        let frame_event_flags = self.parse.pending_event_flags;
+        let new_temporal_unit = core::mem::take(&mut self.parse.pending_new_temporal_unit);
         // Referans yuvası grain'siz `PicBuf`'u saklar (`src/lib.c:311-330`).
         let entry = Arc::new(RefFrame::from_decoded(
             decoded,
             header.clone(),
             mc_identity,
             prealloc_id,
+            frame_event_flags,
         ));
         let mut evicted: [Option<Arc<RefFrame>>; 8] = [const { None }; 8];
         for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
@@ -1484,22 +1571,34 @@ impl Decoder {
                 self.pool.buf_pool().recycle_ref_frame(rf, has_limit);
             }
         }
-        let itut_t35 = core::mem::take(&mut self.parse.itut_t35);
+        let itut_t35 = if header.show_frame {
+            core::mem::take(&mut self.parse.itut_t35)
+        } else {
+            Vec::new()
+        };
         // dav1d `src/decode.c:3551`: görünmez kare (`show_frame = 0`) yalnız
         // `output_invisible_frames` ile çıktıdır (çıktı kopyası yukarıda).
         if let Some((mut frame, tools)) = cikti {
+            if header.spatial_id == self.parse.max_spatial_id {
+                self.parse.pending_event_flags = 0;
+            }
             if frame_pkt.timestamp.is_some() {
                 frame.metadata_mut().timestamp = frame_pkt.timestamp;
             }
+            let show = header.show_frame;
             let capi_meta = OutputCapiMeta {
                 seq_hdr: self.parse.sequence_header_arc.clone(),
                 frame_hdr: Some(Arc::new(header)),
-                content_light: self.parse.content_light,
-                mastering_display: self.parse.mastering_display,
+                content_light: if show { self.parse.content_light } else { None },
+                mastering_display: if show {
+                    self.parse.mastering_display
+                } else {
+                    None
+                },
                 itut_t35,
-                event_flags: core::mem::take(&mut self.parse.pending_event_flags),
+                event_flags: frame_event_flags,
                 packet_tag: frame_pkt.tag,
-                new_temporal_unit: core::mem::take(&mut self.parse.pending_new_temporal_unit),
+                new_temporal_unit,
                 prealloc_id,
                 is_show_existing: false,
             };
@@ -1577,9 +1676,21 @@ impl Decoder {
                 bit_depth: bd,
                 seq_hdr: Some(seq),
                 frame_hdr: &header,
-                content_light: self.parse.content_light,
-                mastering_display: self.parse.mastering_display,
-                itut_t35: &self.parse.itut_t35,
+                content_light: if header.show_frame {
+                    self.parse.content_light
+                } else {
+                    None
+                },
+                mastering_display: if header.show_frame {
+                    self.parse.mastering_display
+                } else {
+                    None
+                },
+                itut_t35: if header.show_frame {
+                    &self.parse.itut_t35
+                } else {
+                    &[]
+                },
                 packet_tag: frame_pkt.tag,
             };
             match cb(&req) {
@@ -1604,10 +1715,15 @@ impl Decoder {
         //    böylece `max_frame_delay > 1` kipinde bozuk `tile_size_minus_1` hatası
         //    senkron `send_packet`/`dav1d_send_data` yerine `receive_frame`/`dav1d_get_picture`
         //    aşamasında bildirilir.
-        //    Bekleyen T.35 yükü (`parse.itut_t35`) aşağıda `mem::take` ile bu karenin
-        //    `capi_meta` kaydına geçer ve kare uçuştayken `grup_tutucu` ile tutulur; bu
-        //    yüzden tabandan çıkarılır, aksi halde aynı baytlar iki kez sayılırdı.
-        let t35_bayti = itut_t35_vec_bytes(&self.parse.itut_t35);
+        //    Bekleyen T.35 yükü (`parse.itut_t35`) yalnız `header.show_frame` iken aşağıda
+        //    `mem::take` ile bu karenin `capi_meta` kaydına geçer ve kare uçuştayken
+        //    `grup_tutucu` ile tutulur; bu yüzden tabandan çıkarılır, aksi halde aynı baytlar
+        //    iki kez sayılırdı.
+        let t35_bayti = if header.show_frame {
+            itut_t35_vec_bytes(&self.parse.itut_t35)
+        } else {
+            0
+        };
         self.pipeline_butce
             .taban_guncelle(self.kalici_bayt().saturating_sub(t35_bayti));
         let grup_bayti: usize = groups
@@ -1619,6 +1735,7 @@ impl Decoder {
             Ok(t) => t,
             Err(err) => {
                 self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
+                self.pipeline_butce.taban_guncelle(self.kalici_bayt());
                 self.clear_slots_late_error(header.refresh_frame_flags);
                 self.unsupported_frames += 1;
                 self.last_decode_error = Some(format!("{err}"));
@@ -1650,19 +1767,33 @@ impl Decoder {
         } else {
             0
         };
-        let itut_t35 = core::mem::take(&mut self.parse.itut_t35);
+        let frame_event_flags = self.parse.pending_event_flags;
+        if want_output && header.spatial_id == self.parse.max_spatial_id {
+            self.parse.pending_event_flags = 0;
+        }
+        let new_temporal_unit = core::mem::take(&mut self.parse.pending_new_temporal_unit);
+        let itut_t35 = if header.show_frame {
+            core::mem::take(&mut self.parse.itut_t35)
+        } else {
+            Vec::new()
+        };
         let packet_tag = frame_pkt.tag;
         let packet_timestamp = frame_pkt.timestamp;
         let capi_meta_w = if want_output {
+            let show = header.show_frame;
             Some(OutputCapiMeta {
                 seq_hdr: self.parse.sequence_header_arc.clone(),
                 frame_hdr: Some(Arc::new(header.clone())),
-                content_light: self.parse.content_light,
-                mastering_display: self.parse.mastering_display,
+                content_light: if show { self.parse.content_light } else { None },
+                mastering_display: if show {
+                    self.parse.mastering_display
+                } else {
+                    None
+                },
                 itut_t35,
-                event_flags: core::mem::take(&mut self.parse.pending_event_flags),
+                event_flags: frame_event_flags,
                 packet_tag,
-                new_temporal_unit: core::mem::take(&mut self.parse.pending_new_temporal_unit),
+                new_temporal_unit,
                 prealloc_id,
                 is_show_existing: false,
             })
@@ -1844,6 +1975,7 @@ impl Decoder {
                     hdr_w.clone(),
                     mc_identity,
                     prealloc_id,
+                    frame_event_flags,
                 ));
 
                 // Gecikmeli Film Grain örtüşmesi (`dav1d` `DAV1D_TASK_TYPE_FG_APPLY`):
@@ -1950,7 +2082,7 @@ impl Decoder {
                 promise,
                 output_seq,
                 refresh_all_key,
-                capi_meta,
+                mut capi_meta,
                 packet_timestamp,
             } => {
                 while !promise.is_done_nonblocking() {
@@ -1968,6 +2100,7 @@ impl Decoder {
                     self.pipeline_butce.taban_guncelle(self.kalici_bayt());
                     return Ok(true);
                 };
+                capi_meta.event_flags |= entry_rf.event_flags;
                 self.pipeline_butce.taban_guncelle(self.kalici_bayt());
                 let out_butce = Butce::alt_defter(&self.pipeline_butce);
                 let mut tools = ToolCounts::default();
@@ -1987,6 +2120,12 @@ impl Decoder {
                     Err(err) => {
                         drop(out_butce);
                         let detail = format!("{err}");
+                        if !self.capi_strict_frame_delay {
+                            self.last_decode_error = Some(detail);
+                            self.last_error_packet_tag = Some(capi_meta.packet_tag);
+                            self.pipeline_butce.taban_guncelle(self.kalici_bayt());
+                            return Err(err);
+                        }
                         self.outputs.push_back(OutputEntry::DelayedError(err));
                         self.output_errors.push_back(Some(detail));
                         self.output_tools.push_back(None);
@@ -2233,13 +2372,17 @@ impl Decoder {
                 }
             }
         }
+        let frame_event_flags = entry.event_flags | self.parse.pending_event_flags;
+        if displayed.spatial_id == self.parse.max_spatial_id {
+            self.parse.pending_event_flags = 0;
+        }
         let capi_meta = OutputCapiMeta {
             seq_hdr: self.parse.sequence_header_arc.clone(),
             frame_hdr: Some(Arc::new(displayed)),
             content_light: self.parse.content_light,
             mastering_display: self.parse.mastering_display,
             itut_t35: core::mem::take(&mut self.parse.itut_t35),
-            event_flags: core::mem::take(&mut self.parse.pending_event_flags),
+            event_flags: frame_event_flags,
             packet_tag: self.parse.current_packet_tag,
             new_temporal_unit: core::mem::take(&mut self.parse.pending_new_temporal_unit),
             prealloc_id: entry.capi_pic_id,
@@ -2255,6 +2398,23 @@ impl Decoder {
 
     /// `n_fc >= 2` boru hattı için `show_existing_frame` işlemi.
     fn show_existing_pipeline(&mut self, slot: usize, opts: ParseOpts) -> Result<()> {
+        let n_fc = self.config.effective_frame_delay();
+        if self.capi_strict_frame_delay {
+            while self.in_flight.len() >= n_fc {
+                self.retire_front_in_flight(true)?;
+            }
+        } else {
+            while self
+                .in_flight
+                .front()
+                .is_some_and(InFlightEntry::is_done_nonblocking)
+            {
+                self.retire_front_in_flight(false)?;
+            }
+            while self.in_flight.len() >= n_fc {
+                self.retire_front_in_flight(true)?;
+            }
+        }
         let fail = |what: &'static str| -> Result<()> {
             Err(BitstreamError::new(BitstreamErrorKind::InvalidFrameHeader(what), 0).into())
         };
@@ -2335,13 +2495,17 @@ impl Decoder {
                 }
             }
 
+            let frame_event_flags = entry.event_flags | self.parse.pending_event_flags;
+            if displayed.spatial_id == self.parse.max_spatial_id {
+                self.parse.pending_event_flags = 0;
+            }
             let capi_meta = OutputCapiMeta {
                 seq_hdr: self.parse.sequence_header_arc.clone(),
                 frame_hdr: Some(Arc::new(displayed)),
                 content_light: self.parse.content_light,
                 mastering_display: self.parse.mastering_display,
                 itut_t35: core::mem::take(&mut self.parse.itut_t35),
-                event_flags: core::mem::take(&mut self.parse.pending_event_flags),
+                event_flags: frame_event_flags,
                 packet_tag: self.parse.current_packet_tag,
                 new_temporal_unit: core::mem::take(&mut self.parse.pending_new_temporal_unit),
                 prealloc_id: entry.capi_pic_id,
@@ -2372,12 +2536,6 @@ impl Decoder {
             return Ok(());
         }
 
-        if self.capi_strict_frame_delay {
-            let n_fc = self.config.effective_frame_delay();
-            while self.in_flight.len() >= n_fc {
-                self.retire_front_in_flight(true)?;
-            }
-        }
         self.parse.dangling_show_existing = None;
         let Some(displayed) = self.parse.header_state.show_existing(slot) else {
             return fail("show_existing_frame: referans yuva boş (obu.c 1529)");
@@ -2398,13 +2556,17 @@ impl Decoder {
                 }
             }
         }
+        let pending_ef = self.parse.pending_event_flags;
+        if displayed.spatial_id == self.parse.max_spatial_id {
+            self.parse.pending_event_flags = 0;
+        }
         let capi_meta = OutputCapiMeta {
             seq_hdr: self.parse.sequence_header_arc.clone(),
             frame_hdr: Some(Arc::new(displayed)),
             content_light: self.parse.content_light,
             mastering_display: self.parse.mastering_display,
             itut_t35: core::mem::take(&mut self.parse.itut_t35),
-            event_flags: core::mem::take(&mut self.parse.pending_event_flags),
+            event_flags: pending_ef,
             packet_tag: self.parse.current_packet_tag,
             new_temporal_unit: core::mem::take(&mut self.parse.pending_new_temporal_unit),
             prealloc_id,
@@ -2689,14 +2851,8 @@ impl Decoder {
         self.last_error_packet_tag = None;
         self.last_output_tools = None;
         self.slot_promises = [None, None, None, None, None, None, None, None];
-        let has_limit = self.config.allocation_limit.is_some();
-        for slot in &mut self.pixel_refs {
-            if let Some(arc) = slot.take()
-                && let Ok(rf) = Arc::try_unwrap(arc)
-            {
-                self.pool.buf_pool().recycle_ref_frame(rf, has_limit);
-            }
-        }
+        self.pixel_refs = [const { None }; 8];
+        self.pool.clear_buf_pool();
         self.pipeline_butce = match self.shared_butce {
             Some(ref ust) => Arc::new(Butce::alt_defter(ust)),
             None => Arc::new(Butce::yeni(self.config.allocation_limit, 0)),
@@ -2932,7 +3088,7 @@ impl Decoder {
                         }
                     }
                 }
-                if !valid && self.capi_strict_frame_delay {
+                if !valid && self.capi_log_enabled && self.parse.capi_warnings.len() < 64 {
                     self.parse
                         .capi_warnings
                         .push("Malformed ITU-T T.35 metadata message format".into());
@@ -2941,7 +3097,7 @@ impl Decoder {
             }
             3 | 5 => Ok(()),
             _ => {
-                if meta_type > 31 && self.capi_strict_frame_delay {
+                if meta_type > 31 && self.capi_log_enabled && self.parse.capi_warnings.len() < 64 {
                     self.parse
                         .capi_warnings
                         .push(format!("Unknown Metadata OBU type {meta_type}"));

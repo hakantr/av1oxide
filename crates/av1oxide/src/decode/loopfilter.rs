@@ -468,6 +468,7 @@ impl LfFrame {
         col_start: usize,
         col_end: usize,
     ) -> crate::error::Result<Self> {
+        use crate::error::{Error, SizeStage};
         use crate::frame::butce::dolu_vec;
         let x_base = col_start.min(self.bw) & !1;
         let y_base = row_start.min(self.bh) & !1;
@@ -475,6 +476,16 @@ impl LfFrame {
         let rows_y = ((row_end.min(self.bh).saturating_sub(y_base).max(32) + 31) & !31).max(32);
         let stride_uv = (stride_y + self.ss_hor) >> self.ss_hor;
         let rows_uv = ((rows_y + self.ss_ver) >> self.ss_ver).max(16);
+        let len_y = stride_y.checked_mul(rows_y).ok_or(Error::SizeOverflow {
+            stage: SizeStage::PlaneArea,
+            lhs: stride_y,
+            rhs: rows_y,
+        })?;
+        let len_uv = stride_uv.checked_mul(rows_uv).ok_or(Error::SizeOverflow {
+            stage: SizeStage::PlaneArea,
+            lhs: stride_uv,
+            rhs: rows_uv,
+        })?;
         Ok(Self {
             bw: self.bw,
             bh: self.bh,
@@ -492,11 +503,11 @@ impl LfFrame {
             n_cols: self.n_cols,
             n_rows: self.n_rows,
             tile_local: true,
-            level: dolu_vec(stride_y * rows_y, [0u8; 4])?,
-            mask_y_col: dolu_vec(stride_y * rows_y, 0u8)?,
-            mask_y_row: dolu_vec(stride_y * rows_y, 0u8)?,
-            mask_uv_col: dolu_vec(stride_uv * rows_uv, 0u8)?,
-            mask_uv_row: dolu_vec(stride_uv * rows_uv, 0u8)?,
+            level: dolu_vec(len_y, [0u8; 4])?,
+            mask_y_col: dolu_vec(len_y, 0u8)?,
+            mask_y_row: dolu_vec(len_y, 0u8)?,
+            mask_uv_col: dolu_vec(len_uv, 0u8)?,
+            mask_uv_row: dolu_vec(len_uv, 0u8)?,
             tx_right_y: dolu_vec(rows_y, 0u8)?,
             tx_right_uv: dolu_vec(rows_uv, 0u8)?,
             row_lpf_y: dolu_vec(self.sb128w, [2u8; 32])?,

@@ -167,20 +167,53 @@ impl CdefState {
         old: Option<Self>,
         butce: &crate::frame::butce::Butce,
     ) -> crate::error::Result<Self> {
-        let noskip_stride = ((bw + 1) >> 1).max(1);
-        let noskip_h = ((bh + 1) >> 1).max(1);
-        let sb64w = ((bw + 15) >> 4).max(1);
-        let sb64h = ((bh + 15) >> 4).max(1);
+        use crate::error::{Error, SizeStage};
+        let noskip_stride = (bw.checked_add(1).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: bw,
+            rhs: 1,
+        })? >> 1)
+            .max(1);
+        let noskip_h = (bh.checked_add(1).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: bh,
+            rhs: 1,
+        })? >> 1)
+            .max(1);
+        let noskip_len = noskip_stride
+            .checked_mul(noskip_h)
+            .ok_or(Error::SizeOverflow {
+                stage: SizeStage::PlaneArea,
+                lhs: noskip_stride,
+                rhs: noskip_h,
+            })?;
+        let sb64w = (bw.checked_add(15).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: bw,
+            rhs: 15,
+        })? >> 4)
+            .max(1);
+        let sb64h = (bh.checked_add(15).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: bh,
+            rhs: 15,
+        })? >> 4)
+            .max(1);
+        let idx64_len = sb64w.checked_mul(sb64h).ok_or(Error::SizeOverflow {
+            stage: SizeStage::PlaneArea,
+            lhs: sb64w,
+            rhs: sb64h,
+        })?;
         let (old_noskip, old_idx64) = match old {
             Some(o) => (o.noskip, o.idx64),
             None => (Vec::new(), Vec::new()),
         };
         Ok(Self {
-            noskip: butce.reuse_vec(old_noskip, noskip_stride * noskip_h, 0)?,
+            noskip: butce.reuse_vec(old_noskip, noskip_len, 0)?,
             noskip_stride,
             noskip_x_base: 0,
             noskip_y_base: 0,
-            idx64: butce.reuse_vec(old_idx64, sb64w * sb64h, -1)?,
+            idx64: butce.reuse_vec(old_idx64, idx64_len, -1)?,
             sb64w,
             sb64_x_base: 0,
             sb64_y_base: 0,
@@ -196,28 +229,57 @@ impl CdefState {
         col_start: usize,
         col_end: usize,
     ) -> crate::error::Result<Self> {
+        use crate::error::{Error, SizeStage};
         use crate::frame::butce::dolu_vec;
         let _ = self;
         let noskip_x_base = col_start >> 1;
         let noskip_y_base = row_start >> 1;
-        let nx1 = (col_end + 1) >> 1;
-        let ny1 = (row_end + 1) >> 1;
+        let nx1 = col_end.checked_add(1).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: col_end,
+            rhs: 1,
+        })? >> 1;
+        let ny1 = row_end.checked_add(1).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: row_end,
+            rhs: 1,
+        })? >> 1;
         let noskip_stride = nx1.saturating_sub(noskip_x_base).max(1);
         let noskip_h = ny1.saturating_sub(noskip_y_base).max(1);
+        let noskip_len = noskip_stride
+            .checked_mul(noskip_h)
+            .ok_or(Error::SizeOverflow {
+                stage: SizeStage::PlaneArea,
+                lhs: noskip_stride,
+                rhs: noskip_h,
+            })?;
 
         let sb64_x_base = col_start >> 4;
         let sb64_y_base = row_start >> 4;
-        let sx1 = (col_end + 15) >> 4;
-        let sy1 = (row_end + 15) >> 4;
+        let sx1 = col_end.checked_add(15).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: col_end,
+            rhs: 15,
+        })? >> 4;
+        let sy1 = row_end.checked_add(15).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: row_end,
+            rhs: 15,
+        })? >> 4;
         let sb64w = sx1.saturating_sub(sb64_x_base).max(1);
         let sb64h = sy1.saturating_sub(sb64_y_base).max(1);
+        let idx64_len = sb64w.checked_mul(sb64h).ok_or(Error::SizeOverflow {
+            stage: SizeStage::PlaneArea,
+            lhs: sb64w,
+            rhs: sb64h,
+        })?;
 
         Ok(Self {
-            noskip: dolu_vec(noskip_stride * noskip_h, 0)?,
+            noskip: dolu_vec(noskip_len, 0)?,
             noskip_stride,
             noskip_x_base,
             noskip_y_base,
-            idx64: dolu_vec(sb64w * sb64h, -1)?,
+            idx64: dolu_vec(idx64_len, -1)?,
             sb64w,
             sb64_x_base,
             sb64_y_base,

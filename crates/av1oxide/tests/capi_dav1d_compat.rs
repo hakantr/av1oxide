@@ -3925,6 +3925,201 @@ fn capi_frame_size_exceeding_seq_max_and_itut_t35_parity() {
         assert_eq!(got_ts, exp_ts);
         assert_eq!(got_logs, exp_logs);
     }
+
+    // 7. `[F-05]` Görünmez karede (`show_frame == 0`) ITU-T T.35 / CLL / MDCV korunumu
+    //    (`[SEQ, ITUT_T35, ARF(show_frame=0), show_existing_frame=1]`, `output_invisible_frames = 0` ve `1`)
+    //    + `show_existing_frame` hata günlüğü (`"Error parsing OBU data\n"`, `"Error parsing frame header\n"` yok)
+    //    + çok-katmanlı SVC (`max_spatial_id = 1`) `event_flags` eşliği:
+    let (seq_from_pkt0, arf_invisible_obu) = {
+        let pkt0 = SAMPLE_OBU_PACKETS[0];
+        let seq = av1oxide::bitstream::parse_sequence_header_obus(pkt0)
+            .unwrap()
+            .unwrap();
+        let mut seq_raw = Vec::new();
+        let mut frame_payload = Vec::new();
+        let mut off = 0usize;
+        while off < pkt0.len() {
+            let start = off;
+            let Some(obu) = av1oxide::bitstream::split_next_with(pkt0, &mut off, true).unwrap()
+            else {
+                break;
+            };
+            if obu.header.obu_type == av1oxide::bitstream::ObuType::SequenceHeader {
+                seq_raw = pkt0[start..off].to_vec();
+            } else if obu.header.obu_type == av1oxide::bitstream::ObuType::Frame {
+                frame_payload = obu.payload.to_vec();
+            }
+        }
+        let mut br = av1oxide::bitstream::BitReader::new(&frame_payload);
+        let refs0: [Option<av1oxide::bitstream::FrameHeader>; 8] = Default::default();
+        let ctx_fh = av1oxide::bitstream::FrameHeaderContext {
+            sequence_header: &seq,
+            refs: &refs0,
+            temporal_id: 0,
+            spatial_id: 0,
+            strict_std_compliance: false,
+        };
+        let _ = av1oxide::bitstream::FrameHeader::parse(&mut br, &ctx_fh).unwrap();
+        let fh_bits_len = br.bit_position();
+        br.align_to_byte();
+        let tile_start = br.byte_position();
+        // `SAMPLE_OBU_PACKETS[0]` FrameHeader bitlerini kopyalayıp bit 3 (`show_frame`) = 0 yap,
+        // hemen arkasına `showable_frame = 1`, `error_resilient_mode = 1` (2 bit) ve bit 13
+        // (`order_hint`) sonrasına `refresh_frame_flags = 0xFF` (8 bit) ekle.
+        let mut new_fh = MsbBits::new();
+        for bit_idx in 0..fh_bits_len {
+            let b = (frame_payload[bit_idx / 8] >> (7 - (bit_idx % 8))) & 1;
+            if bit_idx == 3 {
+                new_fh.bit(0); // show_frame = 0
+                new_fh.bit(1); // showable_frame = 1
+                new_fh.bit(1); // error_resilient_mode = 1
+            } else {
+                new_fh.bit(u32::from(b));
+                if bit_idx == 13 {
+                    new_fh.bits(0xFF, 8); // refresh_frame_flags = 0xFF
+                }
+            }
+        }
+        let mut arf_body = new_fh.bytes();
+        arf_body.extend_from_slice(&frame_payload[tile_start..]);
+        (seq_raw, wrap_obu(6, &arf_body))
+    };
+    // `show_existing_frame = 1, existing_frame_idx = 0, trailing_one_bit = 1` -> `0b1_000_1000 = 0x88`
+    let show_existing_obu = wrap_obu(3, &[0x88]);
+    let t35_obu = wrap_obu(5, &[0x04, 0xB5, 0x44, 0x55, 0x66, 0x80]);
+    let cll_obu = wrap_obu(5, &[0x01, 0x03, 0xE8, 0x01, 0x90, 0x80]);
+
+    let mut arf_then_show_pkt = Vec::new();
+    arf_then_show_pkt.extend_from_slice(&[0x12, 0x00]);
+    arf_then_show_pkt.extend_from_slice(&seq_from_pkt0);
+    arf_then_show_pkt.extend_from_slice(&t35_obu);
+    arf_then_show_pkt.extend_from_slice(&cll_obu);
+    arf_then_show_pkt.extend_from_slice(&arf_invisible_obu);
+    arf_then_show_pkt.extend_from_slice(&[0x12, 0x00]);
+    arf_then_show_pkt.extend_from_slice(&show_existing_obu);
+
+    let run_invisible_t35 =
+        |api: Dav1dApi, output_invisible: c_int, mfd: c_int| -> Vec<(usize, bool, u32)> {
+            // SAFETY: Bağımsız `Dav1dContext` üzerinde görünmez kare + `show_existing_frame` metaverisi sınanır.
+            unsafe {
+                let mut s = Dav1dSettings::default();
+                (api.default_settings)(&mut s);
+                s.n_threads = 2;
+                s.max_frame_delay = mfd;
+                s.output_invisible_frames = output_invisible;
+                let mut c: *mut Dav1dContext = ptr::null_mut();
+                assert_eq!((api.open)(&mut c, &s), 0);
+
+                let mut out = Vec::new();
+                let mut d = Dav1dData::default();
+                let dst = (api.data_create)(&mut d, arf_then_show_pkt.len());
+                ptr::copy_nonoverlapping(arf_then_show_pkt.as_ptr(), dst, arf_then_show_pkt.len());
+                loop {
+                    let sr = (api.send_data)(c, &mut d);
+                    assert!(sr == 0 || sr == dav1d_err(EAGAIN));
+                    loop {
+                        let mut pic = Dav1dPicture::default();
+                        let gr = (api.get_picture)(c, &mut pic);
+                        if gr == 0 {
+                            let mut ef: u32 = 0;
+                            assert_eq!((api.get_event_flags)(c, &mut ef), 0);
+                            out.push((pic.n_itut_t35, !pic.content_light.is_null(), ef));
+                            (api.picture_unref)(&mut pic);
+                        } else {
+                            assert_eq!(gr, dav1d_err(EAGAIN));
+                            break;
+                        }
+                    }
+                    if sr == 0 {
+                        break;
+                    }
+                }
+                loop {
+                    let mut pic = Dav1dPicture::default();
+                    let gr = (api.get_picture)(c, &mut pic);
+                    if gr == dav1d_err(EAGAIN) {
+                        break;
+                    }
+                    assert_eq!(gr, 0);
+                    let mut ef: u32 = 0;
+                    assert_eq!((api.get_event_flags)(c, &mut ef), 0);
+                    out.push((pic.n_itut_t35, !pic.content_light.is_null(), ef));
+                    (api.picture_unref)(&mut pic);
+                }
+                (api.close)(&mut c);
+                out
+            }
+        };
+
+    for mfd in [1, 2] {
+        let got_vis_only = run_invisible_t35(av1oxide_api, 0, mfd);
+        let got_with_invis = run_invisible_t35(av1oxide_api, 1, mfd);
+        // `output_invisible_frames == 0`: yalnız `show_existing_frame` çıkar ve T.35 + CLL + NEW_SEQUENCE taşır!
+        assert_eq!(
+            got_vis_only,
+            vec![(1, true, DAV1D_EVENT_FLAG_NEW_SEQUENCE)],
+            "mfd={mfd} output_invisible_frames=0 iken show_existing_frame T.35, CLL ve NEW_SEQUENCE taşımalı"
+        );
+        // `output_invisible_frames == 1`: ilk kare görünmez ARF (`n_itut_t35 == 0`, `cll == false`),
+        // ikinci kare `show_existing_frame` (`n_itut_t35 == 1`, `cll == true`)!
+        assert_eq!(
+            got_with_invis,
+            vec![
+                (0, false, DAV1D_EVENT_FLAG_NEW_SEQUENCE),
+                (1, true, DAV1D_EVENT_FLAG_NEW_SEQUENCE),
+            ],
+            "mfd={mfd} output_invisible_frames=1 iken T.35 ve CLL görünmez ARF'ta tüketilmeyip show_existing_frame'e bağlanmalı"
+        );
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if let Some(ref_lib) = ref_dav1d.as_ref() {
+            assert_eq!(got_vis_only, run_invisible_t35(ref_lib.api, 0, mfd));
+            assert_eq!(got_with_invis, run_invisible_t35(ref_lib.api, 1, mfd));
+        }
+    }
+
+    // Boş referans yuvasına `show_existing_frame` gönderildiğinde günlükte yalnız
+    // `"Error parsing OBU data\n"` yer almalı (`"Error parsing frame header\n"` olmamalı):
+    let mut bad_show_existing_pkt = Vec::new();
+    bad_show_existing_pkt.extend_from_slice(&[0x12, 0x00]);
+    bad_show_existing_pkt.extend_from_slice(&seq_from_pkt0);
+    bad_show_existing_pkt.extend_from_slice(&show_existing_obu);
+    let run_bad_show_existing_log = |api: Dav1dApi| -> (c_int, Vec<String>) {
+        let logs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+        // SAFETY: Bağımsız `Dav1dContext` üzerinde `show_existing_frame` hata günlüğü sınanır.
+        unsafe {
+            let mut s = Dav1dSettings::default();
+            (api.default_settings)(&mut s);
+            s.n_threads = 1;
+            s.max_frame_delay = 1;
+            s.logger.cookie = (&logs as *const Mutex<Vec<String>>) as *mut c_void;
+            s.logger.callback = edge_logger_cb as *const c_void;
+            let mut c: *mut Dav1dContext = ptr::null_mut();
+            assert_eq!((api.open)(&mut c, &s), 0);
+            let mut d = Dav1dData::default();
+            let dst = (api.data_create)(&mut d, bad_show_existing_pkt.len());
+            ptr::copy_nonoverlapping(
+                bad_show_existing_pkt.as_ptr(),
+                dst,
+                bad_show_existing_pkt.len(),
+            );
+            let sr = (api.send_data)(c, &mut d);
+            if d.sz > 0 {
+                (api.data_unref)(&mut d);
+            }
+            (api.close)(&mut c);
+            (sr, logs.lock().unwrap().clone())
+        }
+    };
+    let (got_se_rc, got_se_logs) = run_bad_show_existing_log(av1oxide_api);
+    assert_eq!(got_se_rc, dav1d_err(EINVAL));
+    assert_eq!(got_se_logs, vec!["Error parsing OBU data\n".to_string()]);
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Some(ref_lib) = ref_dav1d.as_ref() {
+        assert_eq!(
+            (got_se_rc, got_se_logs),
+            run_bad_show_existing_log(ref_lib.api)
+        );
+    }
 }
 
 #[test]
