@@ -1155,8 +1155,15 @@ fn parse_iprp(
                 }
                 parse_ipma(child.payload, associations, guard)?;
             }
-            _ => {}
+            _ => {
+                return Err(Error::InvalidData(
+                    "iprp içinde yalnızca tek bir ipco ve ardından ipma kutuları bulunabilir",
+                ));
+            }
         }
+    }
+    if !seen_ipco {
+        return Err(Error::InvalidData("iprp kutusu ipco alt kutusu içermiyor"));
     }
     Ok(())
 }
@@ -1213,10 +1220,25 @@ pub(crate) fn parse_property_boxes(
                     return Err(Error::InvalidData("geçersiz pixi kutusu"));
                 }
                 let num_channels = body[0] as usize;
+                if num_channels == 0 {
+                    return Err(Error::InvalidData("pixi kutusunda kanal sayısı 0 olamaz"));
+                }
                 if body.len() < 1 + num_channels {
                     return Err(Error::InvalidData("kesik pixi kanal listesi"));
                 }
-                let bits_per_channel = copy_slice_budgeted(&body[1..1 + num_channels], guard)?;
+                let ch_slice = &body[1..1 + num_channels];
+                let first_bits = ch_slice[0];
+                if first_bits == 0 || first_bits > 16 {
+                    return Err(Error::InvalidData(
+                        "pixi bit derinliği 1..=16 aralığında olmalıdır",
+                    ));
+                }
+                if ch_slice.iter().any(|&b| b != first_bits) {
+                    return Err(Error::InvalidData(
+                        "pixi kanalları farklı bit derinlikleri taşıyamaz",
+                    ));
+                }
+                let bits_per_channel = copy_slice_budgeted(ch_slice, guard)?;
                 ItemProperty::Pixi { bits_per_channel }
             }
             b"av1C" => {
@@ -1542,28 +1564,27 @@ fn parse_ipma(
         };
 
         for _ in 0..assoc_count {
-            if large_index {
+            let (property_index, essential) = if large_index {
                 let raw =
                     read_u16_be(body, pos).ok_or(Error::InvalidData("kesik ipma 16-bit indeks"))?;
                 pos += 2;
-                let essential = (raw & 0x8000) != 0;
-                let property_index = raw & 0x7FFF;
-                target_list.push(PropertyAssoc {
-                    property_index,
-                    essential,
-                });
+                (raw & 0x7FFF, (raw & 0x8000) != 0)
             } else {
                 let raw = *body
                     .get(pos)
                     .ok_or(Error::InvalidData("kesik ipma 8-bit indeks"))?;
                 pos += 1;
-                let essential = (raw & 0x80) != 0;
-                let property_index = u16::from(raw & 0x7F);
-                target_list.push(PropertyAssoc {
-                    property_index,
-                    essential,
-                });
+                (u16::from(raw & 0x7F), (raw & 0x80) != 0)
+            };
+            if property_index == 0 && essential {
+                return Err(Error::InvalidData(
+                    "ipma içinde property_index=0 olan kayıt essential olarak işaretlenemez",
+                ));
             }
+            target_list.push(PropertyAssoc {
+                property_index,
+                essential,
+            });
         }
     }
     Ok(())
@@ -2055,14 +2076,23 @@ impl<'a> AvifContainer<'a> {
                     "desteklenmeyen zorunlu (essential) cmpC sıkıştırma algoritması",
                 ));
             }
+            if assoc.essential && matches!(prop, ItemProperty::A1lx(_)) {
+                return Err(Error::InvalidData(
+                    "a1lx özelliği ipma içinde zorunlu (essential) olarak işaretlenemez",
+                ));
+            }
             if !assoc.essential
                 && matches!(
                     prop,
-                    ItemProperty::Clap(_) | ItemProperty::Irot(_) | ItemProperty::Imir(_)
+                    ItemProperty::Clap(_)
+                        | ItemProperty::Irot(_)
+                        | ItemProperty::Imir(_)
+                        | ItemProperty::A1op(_)
+                        | ItemProperty::Lsel(_)
                 )
             {
                 return Err(Error::InvalidData(
-                    "dönüşüm özellikleri (clap, irot, imir) ipma içinde zorunlu (essential) olmalıdır",
+                    "clap, irot, imir, a1op ve lsel özellikleri ipma içinde zorunlu (essential) olmalıdır",
                 ));
             }
         }

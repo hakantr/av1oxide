@@ -430,7 +430,7 @@ fn parse_moov<'a>(
                     movie_timescale,
                     butce,
                 )?;
-                if matches!(&track.handler_type, b"pict" | b"vide" | b"auxv")
+                if (track.is_av01 || matches!(&track.handler_type, b"pict" | b"vide" | b"auxv"))
                     && (track.width == 0 || track.height == 0)
                 {
                     return Err(Error::InvalidData("görüntü parçası boyutu sıfır olamaz"));
@@ -521,6 +521,11 @@ fn parse_trak<'a>(
                 parse_tref(child.payload, &mut references, &mut meta_guard)?;
             }
             b"meta" => {
+                if track_meta.is_some() {
+                    return Err(Error::InvalidData(
+                        "trak içinde birden fazla meta kutusu bulunamaz",
+                    ));
+                }
                 let mut brands_copy = Vec::new();
                 let copy_bytes = compatible_brands
                     .len()

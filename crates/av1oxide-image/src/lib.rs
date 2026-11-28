@@ -267,6 +267,16 @@ impl<R: Read> ImageDecoder for AvifDecoder<R> {
             .decode_with(&cfg)
             .map_err(map_av1oxide_error)?;
 
+        if (img.width(), img.height()) != (w, h)
+            || img.bit_depth() != bit_depth
+            || img.has_alpha() != has_alpha
+        {
+            return Err(ImageError::Decoding(DecodingError::new(
+                ImageFormatHint::Exact(ImageFormat::Avif),
+                "decoded AVIF image dimensions, bit depth, or alpha presence do not match header info",
+            )));
+        }
+
         match (bit_depth, has_alpha) {
             (BitDepth::Eight, false) => img.write_rgb8_into(buf).map_err(map_av1oxide_error)?,
             (BitDepth::Eight, true) => img
@@ -312,6 +322,12 @@ fn read_bounded_exact_cap<R: Read>(reader: &mut R, limit: usize) -> ImageResult<
         let to_read = (limit - buf.len()).min(chunk.len());
         let n = match reader.read(&mut chunk[..to_read]) {
             Ok(0) => break,
+            Ok(n) if n > to_read => {
+                return Err(ImageError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Read::read returned more bytes than requested buffer length",
+                )));
+            }
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e.into()),
@@ -490,5 +506,20 @@ mod tests {
             ImageError::Limits(le) => assert_eq!(le.kind(), LimitErrorKind::InsufficientMemory),
             other => panic!("beklenen InsufficientMemory, gelen: {other:?}"),
         }
+    }
+
+    #[test]
+    fn bad_reader_returning_more_than_slice_len_errors_without_panic() {
+        use image::error::ImageError;
+
+        struct OverReportingReader;
+        impl std::io::Read for OverReportingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                Ok(buf.len().saturating_add(1))
+            }
+        }
+
+        let res = AvifDecoder::new(OverReportingReader);
+        assert!(matches!(res, Err(ImageError::IoError(_))));
     }
 }

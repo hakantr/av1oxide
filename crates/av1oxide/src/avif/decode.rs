@@ -237,7 +237,9 @@ fn inspect_item_dimensions(
 
     let mut ispe_dims: Option<(u32, u32)> = None;
     let mut seq_max_dims: Option<(u32, u32)> = None;
-    let mut bit_depth: Option<BitDepth> = None;
+    let mut av1c_bd: Option<BitDepth> = None;
+    let mut pixi_bd: Option<BitDepth> = None;
+    let mut seq_bd: Option<BitDepth> = None;
     let mut chroma_format: Option<ChromaFormat> = None;
     let mut seq_color: Option<ColorInfo> = None;
     let mut clap_opt: Option<&CleanAperture> = None;
@@ -253,11 +255,22 @@ fn inspect_item_dimensions(
             }
             ItemProperty::Av1C(av1c) => {
                 let (bd, cf) = av1c_to_format(av1c)?;
-                bit_depth = Some(bd);
+                av1c_bd = Some(bd);
                 chroma_format = Some(cf);
                 if !av1c.config_obus.is_empty()
                     && let Ok(Some(seq)) = parse_sequence_header_obus(&av1c.config_obus)
                 {
+                    let s_bd = match seq.hbd {
+                        0 => BitDepth::Eight,
+                        1 => BitDepth::Ten,
+                        _ => BitDepth::Twelve,
+                    };
+                    if s_bd != bd {
+                        return Err(Error::InvalidData(
+                            "av1C bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
+                        ));
+                    }
+                    seq_bd = Some(s_bd);
                     seq_max_dims =
                         Some((seq.max_width.max(1) as u32, seq.max_height.max(1) as u32));
                     seq_color = Some(ColorInfo {
@@ -269,10 +282,15 @@ fn inspect_item_dimensions(
                 }
             }
             ItemProperty::Pixi { bits_per_channel } => {
-                if bit_depth.is_none()
-                    && let Some(&first_bpc) = bits_per_channel.first()
-                {
-                    bit_depth = BitDepth::from_bits(u32::from(first_bpc));
+                if let Some(&first_bpc) = bits_per_channel.first() {
+                    let bd =
+                        BitDepth::from_bits(u32::from(first_bpc)).ok_or(Error::InvalidData(
+                            "pixi bit derinliği AV1 (8, 10 veya 12 bit) ile uyumsuz",
+                        ))?;
+                    if pixi_bd.is_some_and(|prev| prev != bd) {
+                        return Err(Error::InvalidData("öğede çelişkili pixi bit derinlikleri"));
+                    }
+                    pixi_bd = Some(bd);
                 }
             }
             ItemProperty::Clap(c) => clap_opt = Some(c),
@@ -281,9 +299,26 @@ fn inspect_item_dimensions(
         }
     }
 
+    if let (Some(a_bd), Some(p_bd)) = (av1c_bd, pixi_bd)
+        && a_bd != p_bd
+    {
+        return Err(Error::InvalidData(
+            "pixi bit derinliği av1C bit derinliği ile uyuşmuyor",
+        ));
+    }
+
     let (mut w, mut h, bd, cf) = match &info.item_type {
         b"av01" => {
-            if ispe_dims.is_none() || bit_depth.is_none() || chroma_format.is_none() {
+            if config.strict && ispe_dims.is_none() {
+                return Err(Error::InvalidData(
+                    "katı kipte (strict) görüntü öğesinde ispe özelliği zorunludur",
+                ));
+            }
+            if ispe_dims.is_none()
+                || av1c_bd.is_none()
+                || seq_bd.is_none()
+                || chroma_format.is_none()
+            {
                 match container.resolve_item_data(item_id, butce) {
                     Ok((payload, _guard)) => {
                         if let Ok(Some(seq)) = parse_sequence_header_obus(&payload) {
@@ -295,12 +330,13 @@ fn inspect_item_dimensions(
                             if ispe_dims.is_none() {
                                 ispe_dims = Some((mw, mh));
                             }
-                            if bit_depth.is_none() {
-                                bit_depth = match seq.hbd {
-                                    0 => Some(BitDepth::Eight),
-                                    1 => Some(BitDepth::Ten),
-                                    _ => Some(BitDepth::Twelve),
-                                };
+                            let s_bd = match seq.hbd {
+                                0 => BitDepth::Eight,
+                                1 => BitDepth::Ten,
+                                _ => BitDepth::Twelve,
+                            };
+                            if seq_bd.is_none() {
+                                seq_bd = Some(s_bd);
                             }
                             if chroma_format.is_none() {
                                 chroma_format = Some(match seq.layout {
@@ -326,6 +362,20 @@ fn inspect_item_dimensions(
                     Err(_) => {}
                 }
             }
+            if let (Some(a_bd), Some(s_bd)) = (av1c_bd, seq_bd)
+                && a_bd != s_bd
+            {
+                return Err(Error::InvalidData(
+                    "av1C bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
+                ));
+            }
+            if let (Some(p_bd), Some(s_bd)) = (pixi_bd, seq_bd)
+                && p_bd != s_bd
+            {
+                return Err(Error::InvalidData(
+                    "pixi bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
+                ));
+            }
             let (iw, ih) =
                 ispe_dims.ok_or(Error::InvalidData("av01 öğesinde boyut bilgisi eksik"))?;
             check_pixel_and_byte_budget(iw, ih, 0, config)?;
@@ -336,7 +386,7 @@ fn inspect_item_dimensions(
                     "ispe boyutları AV1 Sequence Header max_width/max_height sınırını aşıyor",
                 ));
             }
-            let bd = bit_depth.unwrap_or(BitDepth::Eight);
+            let bd = av1c_bd.or(seq_bd).or(pixi_bd).unwrap_or(BitDepth::Eight);
             let cf = chroma_format.unwrap_or(ChromaFormat::C420);
             (iw, ih, bd, cf)
         }
@@ -389,11 +439,18 @@ fn inspect_item_dimensions(
                     "grid ispe boyutları output_width x output_height değerinden büyük",
                 ));
             }
+            if let Some(p_bd) = pixi_bd
+                && p_bd != tile_info.bit_depth
+            {
+                return Err(Error::InvalidData(
+                    "grid pixi bit derinliği karo bit derinliği ile uyuşmuyor",
+                ));
+            }
             let (gw, gh) = ispe_dims.unwrap_or((grid.output_width, grid.output_height));
             (
                 gw,
                 gh,
-                bit_depth.unwrap_or(tile_info.bit_depth),
+                av1c_bd.or(pixi_bd).unwrap_or(tile_info.bit_depth),
                 chroma_format.unwrap_or(tile_info.chroma_format),
             )
         }
@@ -450,10 +507,30 @@ fn inspect_item_dimensions(
     })
 }
 
-fn find_direct_alpha_item(container: &AvifContainer<'_>, target_id: u32) -> Result<Option<u32>> {
+fn find_direct_alpha_item(
+    container: &AvifContainer<'_>,
+    target_id: u32,
+    is_grid_tile: bool,
+) -> Result<Option<u32>> {
     let aux_candidates = container.references_to(target_id, b"auxl");
     let mut found: Option<u32> = None;
     for aux_id in aux_candidates {
+        if !is_grid_tile {
+            // `libavif` (`avifDecoderFindAlphaItem` / `avifDecoderItemShouldBeSkipped`) uyumu:
+            // Birincil öğeye bağlı aday yardımcı öğelerde `infe` kaydı yoksa, desteklenen görüntü
+            // türlerinden (`av01`, `grid`, `iden`) değilse, boş yüklüyse, `thmb` küçük resmiyse
+            // veya bilinmeyen `essential` özellik taşıyorsa aday yoksayılır (`continue`).
+            let Some(info) = container.item_info(aux_id) else {
+                continue;
+            };
+            if !matches!(&info.item_type, b"av01" | b"grid" | b"iden")
+                || (&info.item_type != b"iden" && !container.item_has_data(aux_id))
+                || container.references_from(aux_id, b"thmb").next().is_some()
+                || container.has_unsupported_essential_property(aux_id)?
+            {
+                continue;
+            }
+        }
         let mut is_alpha_aux = false;
         for (p, _) in container.item_properties_unchecked(aux_id)? {
             if let ItemProperty::AuxC { aux_type, .. } = p
@@ -464,10 +541,17 @@ fn find_direct_alpha_item(container: &AvifContainer<'_>, target_id: u32) -> Resu
             }
         }
         if is_alpha_aux {
-            // Alfa yardımcı öğesi desteklenmeyen zorunlu (`essential`) özellik taşıyorsa reddet;
-            // alfa olmayan yardımcı (`auxl`) öğelerdeki bilinmeyen `essential` özellikler ise
-            // ISO/IEC 23008-12 §10.2.1 / `libavif` uyarınca ana görüntüyü bozmadan atlanır.
             let _ = container.item_properties(aux_id)?;
+            if is_grid_tile {
+                let info = container.item_info(aux_id).ok_or(Error::InvalidData(
+                    "grid alfa karosu iinf içinde bulunamadı",
+                ))?;
+                if &info.item_type != b"av01" || !container.item_has_data(aux_id) {
+                    return Err(Error::InvalidData(
+                        "grid alfa karosu geçerli kodlanmış av01 verisi taşımıyor",
+                    ));
+                }
+            }
             if found.is_some() {
                 return Err(Error::InvalidData(
                     "bir öğeye birden fazla yardımcı alfa öğesi bağlanamaz",
@@ -484,7 +568,7 @@ fn find_alpha_source(
     primary_id: u32,
     butce: &Arc<Butce>,
 ) -> Result<Option<(AlphaSource, ButceTutucu)>> {
-    if let Some(aid) = find_direct_alpha_item(container, primary_id)? {
+    if let Some(aid) = find_direct_alpha_item(container, primary_id, false)? {
         return Ok(Some((AlphaSource::Direct(aid), ButceTutucu::bos(butce))));
     }
     let Some(info) = container.item_info(primary_id) else {
@@ -510,7 +594,7 @@ fn find_alpha_source(
             .try_reserve_exact(tile_count)
             .map_err(|_| Error::AllocationFailed { requested: bytes })?;
         for tid in tile_ids {
-            if let Some(aid) = find_direct_alpha_item(container, tid)? {
+            if let Some(aid) = find_direct_alpha_item(container, tid, true)? {
                 alpha_tiles.push(aid);
             } else {
                 return Ok(None);
@@ -535,24 +619,36 @@ fn is_premultiplied_alpha(
     let Some(alpha_src) = alpha_src else {
         return false;
     };
-    let alpha_id = match alpha_src {
-        AlphaSource::Direct(id) => *id,
-        AlphaSource::GridTiles { alpha_tile_ids, .. } => {
-            let Some(&first) = alpha_tile_ids.first() else {
+    let has_prem_link = |color_id: u32, alpha_id: u32| -> bool {
+        container
+            .references_from(color_id, b"prem")
+            .any(|id| id == alpha_id)
+            || container
+                .references_to(color_id, b"prem")
+                .any(|id| id == alpha_id)
+    };
+    match alpha_src {
+        AlphaSource::Direct(alpha_id) => has_prem_link(primary_id, *alpha_id),
+        AlphaSource::GridTiles {
+            grid_item_id,
+            alpha_tile_ids,
+        } => {
+            let Some(&first_alpha) = alpha_tile_ids.first() else {
                 return false;
             };
-            first
+            if has_prem_link(primary_id, first_alpha)
+                || (*grid_item_id != primary_id && has_prem_link(*grid_item_id, first_alpha))
+            {
+                return true;
+            }
+            if let Some(first_color_tile) = container.references_from(*grid_item_id, b"dimg").next()
+            {
+                has_prem_link(first_color_tile, first_alpha)
+            } else {
+                false
+            }
         }
-    };
-    if container
-        .references_from(primary_id, b"prem")
-        .any(|id| id == alpha_id)
-    {
-        return true;
     }
-    container
-        .references_to(primary_id, b"prem")
-        .any(|id| id == alpha_id)
 }
 
 pub(crate) type MetadataBundle = (Option<Vec<u8>>, Option<Vec<u8>>, ButceTutucu);
@@ -795,19 +891,32 @@ fn find_and_validate_tmap(
         ));
     }
 
-    // Kazanç haritası öğesinde birden fazla `colr nclx` olmamalı (`libavif` `avifReadColorNclxProperty`).
+    // Kazanç haritası öğesinde birden fazla `colr nclx` veya `colr ICC` olmamalı (`libavif` `avifReadColorNclxProperty`).
     let gm_props = container.item_properties(gain_map_item_id)?;
     let mut seen_gm_nclx = false;
+    let mut seen_gm_icc = false;
     for (p, _) in gm_props {
-        if matches!(p, ItemProperty::ColrNclx(_)) {
-            if seen_gm_nclx {
-                return Err(Error::InvalidData(
-                    "kazanç haritası öğesinde birden fazla colr nclx özelliği",
-                ));
+        match p {
+            ItemProperty::ColrNclx(_) => {
+                if seen_gm_nclx {
+                    return Err(Error::InvalidData(
+                        "kazanç haritası öğesinde birden fazla colr nclx özelliği",
+                    ));
+                }
+                seen_gm_nclx = true;
             }
-            seen_gm_nclx = true;
+            ItemProperty::ColrIcc(_) => {
+                if seen_gm_icc {
+                    return Err(Error::InvalidData(
+                        "kazanç haritası öğesinde birden fazla colr ICC özelliği",
+                    ));
+                }
+                seen_gm_icc = true;
+            }
+            _ => {}
         }
     }
+    validate_gain_map_transform_parity(container, primary_id, gain_map_item_id)?;
 
     Ok(Some((gain_map_item_id, metadata, tmap_guard)))
 }
@@ -896,13 +1005,26 @@ fn parse_info_from_container(
     let mut mdcv = None;
     let mut pasp = None;
 
+    let mut seen_nclx = false;
+    let mut seen_icc = false;
     for (p, _) in props {
         match p {
-            ItemProperty::ColrNclx(c) => color = *c,
-            ItemProperty::ColrIcc(icc) => {
-                if let Some(ref prev) = icc_profile {
-                    _info_guard.dusur(prev.len());
+            ItemProperty::ColrNclx(c) => {
+                if seen_nclx {
+                    return Err(Error::InvalidData(
+                        "birincil öğede birden fazla colr nclx özelliği",
+                    ));
                 }
+                seen_nclx = true;
+                color = *c;
+            }
+            ItemProperty::ColrIcc(icc) => {
+                if seen_icc {
+                    return Err(Error::InvalidData(
+                        "birincil öğede birden fazla colr ICC özelliği",
+                    ));
+                }
+                seen_icc = true;
                 let (v, g) = copy_bytes_budgeted(icc, butce)?;
                 _info_guard.birlestir(g);
                 icc_profile = Some(v);
@@ -916,6 +1038,32 @@ fn parse_info_from_container(
 
     let alpha_src_opt = find_alpha_source(container, primary_id, butce)?;
     let alpha_src = alpha_src_opt.as_ref().map(|(s, _)| s);
+    if let Some(src) = alpha_src {
+        match src {
+            AlphaSource::Direct(aid) => {
+                let alpha_inspected = inspect_item_dimensions(container, *aid, 0, butce, config)?;
+                if alpha_inspected.bit_depth != inspected.bit_depth {
+                    return Err(Error::InvalidData(
+                        "alfa düzlemi bit derinliği birincil görüntü bit derinliğiyle eşleşmiyor",
+                    ));
+                }
+            }
+            AlphaSource::GridTiles { alpha_tile_ids, .. } => {
+                ensure_grid_tiles_coded(container, alpha_tile_ids.iter().copied())?;
+                for (idx, &aid) in alpha_tile_ids.iter().enumerate() {
+                    if alpha_tile_ids[..idx].contains(&aid) {
+                        continue;
+                    }
+                    let tile_inspected = inspect_item_dimensions(container, aid, 1, butce, config)?;
+                    if tile_inspected.bit_depth != inspected.bit_depth {
+                        return Err(Error::InvalidData(
+                            "grid alfa karosu bit derinliği birincil görüntü bit derinliğiyle eşleşmiyor",
+                        ));
+                    }
+                }
+            }
+        }
+    }
     let has_alpha = alpha_src.is_some();
     let premultiplied_alpha = is_premultiplied_alpha(container, primary_id, alpha_src);
     drop(alpha_src_opt);
@@ -1175,6 +1323,7 @@ fn decode_av01_item(
 ) -> Result<PlanarBuffer> {
     let props = container.item_properties(item_id)?;
     let mut av1c_opt: Option<&Av1CProperty> = None;
+    let mut pixi_bd: Option<BitDepth> = None;
     let mut operating_point: u8 = 0;
     let mut layer_sel: Option<u16> = None;
     let mut a1lx_opt: Option<[usize; 3]> = None;
@@ -1183,6 +1332,18 @@ fn decode_av01_item(
     for (p, _) in props {
         match p {
             ItemProperty::Av1C(av1c) => av1c_opt = Some(av1c),
+            ItemProperty::Pixi { bits_per_channel } => {
+                if let Some(&first_bpc) = bits_per_channel.first() {
+                    let bd =
+                        BitDepth::from_bits(u32::from(first_bpc)).ok_or(Error::InvalidData(
+                            "pixi bit derinliği AV1 (8, 10 veya 12 bit) ile uyumsuz",
+                        ))?;
+                    if pixi_bd.is_some_and(|prev| prev != bd) {
+                        return Err(Error::InvalidData("öğede çelişkili pixi bit derinlikleri"));
+                    }
+                    pixi_bd = Some(bd);
+                }
+            }
             ItemProperty::A1op(op) => operating_point = *op,
             ItemProperty::A1lx(sizes) => a1lx_opt = Some(*sizes),
             ItemProperty::Lsel(ls) => layer_sel = Some(*ls),
@@ -1318,6 +1479,13 @@ fn decode_av01_item(
                 "çözülen AV1 karesi av1C bit derinliği veya kroma biçimiyle uyuşmuyor",
             ));
         }
+    }
+    if let Some(p_bd) = pixi_bd
+        && frame.bit_depth() != p_bd
+    {
+        return Err(Error::InvalidData(
+            "çözülen AV1 karesi pixi bit derinliğiyle uyuşmuyor",
+        ));
     }
     let seq_color = decoder.sequence_header().map(|seq| ColorInfo {
         color_primaries: u16::from(seq.pri),
@@ -2658,10 +2826,28 @@ fn decode_from_container(
     let mut mdcv = None;
     let mut pasp = None;
 
+    let mut seen_nclx = false;
+    let mut seen_icc = false;
     if let Some((ref mut ci, _)) = cached_info {
         for (p, _) in props {
             match p {
-                ItemProperty::ColrNclx(c) => color = *c,
+                ItemProperty::ColrNclx(c) => {
+                    if seen_nclx {
+                        return Err(Error::InvalidData(
+                            "birincil öğede birden fazla colr nclx özelliği",
+                        ));
+                    }
+                    seen_nclx = true;
+                    color = *c;
+                }
+                ItemProperty::ColrIcc(_) => {
+                    if seen_icc {
+                        return Err(Error::InvalidData(
+                            "birincil öğede birden fazla colr ICC özelliği",
+                        ));
+                    }
+                    seen_icc = true;
+                }
                 ItemProperty::Clli(c) => clli = Some(*c),
                 ItemProperty::Mdcv(m) => mdcv = Some(*m),
                 ItemProperty::Pasp(pa) => pasp = Some(*pa),
@@ -2672,11 +2858,22 @@ fn decode_from_container(
     } else {
         for (p, _) in props {
             match p {
-                ItemProperty::ColrNclx(c) => color = *c,
-                ItemProperty::ColrIcc(icc) => {
-                    if let Some(ref prev) = icc_profile {
-                        img_guard.dusur(prev.len());
+                ItemProperty::ColrNclx(c) => {
+                    if seen_nclx {
+                        return Err(Error::InvalidData(
+                            "birincil öğede birden fazla colr nclx özelliği",
+                        ));
                     }
+                    seen_nclx = true;
+                    color = *c;
+                }
+                ItemProperty::ColrIcc(icc) => {
+                    if seen_icc {
+                        return Err(Error::InvalidData(
+                            "birincil öğede birden fazla colr ICC özelliği",
+                        ));
+                    }
+                    seen_icc = true;
                     let (v, g) = copy_bytes_budgeted(icc, &butce)?;
                     img_guard.birlestir(g);
                     icc_profile = Some(v);
@@ -2776,7 +2973,6 @@ fn decode_from_container(
 
         if let Some((gm_item_id, gm_meta, tmap_guard)) = tmap_opt {
             img_guard.birlestir(tmap_guard);
-            validate_gain_map_transform_parity(container, primary_id, gm_item_id)?;
             let decoded_gm = if config.decode_gain_map {
                 let gm_buf = decode_item_planar(
                     container,

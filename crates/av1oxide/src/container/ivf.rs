@@ -242,6 +242,7 @@ impl<R: std::io::Read> IvfReader<R> {
         }
 
         while self.hdr_filled < IVF_FRAME_HEADER_LEN {
+            let rem = IVF_FRAME_HEADER_LEN - self.hdr_filled;
             match self.reader.read(&mut self.hdr_buf[self.hdr_filled..]) {
                 Ok(0) => {
                     if self.hdr_filled == 0 {
@@ -252,7 +253,16 @@ impl<R: std::io::Read> IvfReader<R> {
                     buf.clear();
                     return Err(Error::InvalidData("kesik IVF kare başlığı (< 12 bayt)"));
                 }
-                Ok(n) => self.hdr_filled += n,
+                Ok(n) => {
+                    if n > rem {
+                        self.hdr_filled = 0;
+                        buf.clear();
+                        return Err(Error::InvalidData(
+                            "Read::read tampon boyutundan fazla bayt döndürdü",
+                        ));
+                    }
+                    self.hdr_filled += n;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
                     buf.clear();
@@ -303,12 +313,22 @@ impl<R: std::io::Read> IvfReader<R> {
                 }
                 buf.resize(hedef, 0);
             }
+            let rem = buf.len() - read_so_far;
             match self.reader.read(&mut buf[read_so_far..]) {
                 Ok(0) => {
                     buf.clear();
                     return Err(Error::InvalidData("kesik IVF kare yükü"));
                 }
-                Ok(n) => read_so_far += n,
+                Ok(n) => {
+                    if n > rem {
+                        self.pending_skip = frame_size - read_so_far;
+                        buf.clear();
+                        return Err(Error::InvalidData(
+                            "Read::read tampon boyutundan fazla bayt döndürdü",
+                        ));
+                    }
+                    read_so_far += n;
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(_) => {
                     self.pending_skip = frame_size - read_so_far;
@@ -334,7 +354,12 @@ fn drain_pending_skip<R: std::io::Read>(reader: &mut R, pending_skip: &mut usize
                 *pending_skip = 0;
                 return true;
             }
-            Ok(n) => *pending_skip -= n,
+            Ok(n) => {
+                if n > to_read {
+                    return false;
+                }
+                *pending_skip -= n;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return false,
         }
@@ -351,7 +376,14 @@ fn read_exact_mapped<R: std::io::Read>(
     while !buf.is_empty() {
         match reader.read(buf) {
             Ok(0) => return Err(Error::InvalidData(eof_msg)),
-            Ok(n) => buf = &mut buf[n..],
+            Ok(n) => {
+                if n > buf.len() {
+                    return Err(Error::InvalidData(
+                        "Read::read tampon boyutundan fazla bayt döndürdü",
+                    ));
+                }
+                buf = &mut buf[n..];
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => return Err(Error::InvalidData(eof_msg)),
         }
@@ -500,5 +532,64 @@ mod tests {
         assert_eq!(reader.read_packet_into(&mut buf).unwrap(), Some(5));
         assert_eq!(buf, payload);
         assert_eq!(reader.read_packet_into(&mut buf).unwrap(), None);
+    }
+
+    #[cfg(feature = "std")]
+    #[test]
+    fn ivf_reader_hatali_read_uygulamasinda_panik_yapmadan_hata_dondurur() {
+        use super::IvfReader;
+
+        struct BadReader {
+            prefix: Vec<u8>,
+            pos: usize,
+        }
+        impl std::io::Read for BadReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.pos < self.prefix.len() {
+                    let take = (self.prefix.len() - self.pos).min(buf.len());
+                    buf[..take].copy_from_slice(&self.prefix[self.pos..self.pos + take]);
+                    self.pos += take;
+                    return Ok(take);
+                }
+                Ok(buf.len().saturating_add(1))
+            }
+        }
+
+        // 1. Başlık okumasında `n > buf.len()`
+        let bad_hdr = BadReader {
+            prefix: Vec::new(),
+            pos: 0,
+        };
+        assert!(matches!(
+            IvfReader::new(bad_hdr),
+            Err(Error::InvalidData(_))
+        ));
+
+        // 2. Kare başlığı okumasında `n > buf.len()`
+        let ivf_hdr = make_ivf(&[]);
+        let mut reader = IvfReader::new(BadReader {
+            prefix: ivf_hdr,
+            pos: 0,
+        })
+        .unwrap();
+        let mut buf = Vec::new();
+        assert!(matches!(
+            reader.read_packet_into(&mut buf),
+            Err(Error::InvalidData(_))
+        ));
+
+        // 3. Kare yükü okumasında `n > buf.len()`
+        let mut ivf_with_frame_hdr = make_ivf(&[]);
+        ivf_with_frame_hdr.extend_from_slice(&4u32.to_le_bytes());
+        ivf_with_frame_hdr.extend_from_slice(&0i64.to_le_bytes());
+        let mut reader2 = IvfReader::new(BadReader {
+            prefix: ivf_with_frame_hdr,
+            pos: 0,
+        })
+        .unwrap();
+        assert!(matches!(
+            reader2.read_packet_into(&mut buf),
+            Err(Error::InvalidData(_))
+        ));
     }
 }

@@ -124,6 +124,9 @@ fn extract_track_properties(
     butce: &Arc<Butce>,
 ) -> Result<TrackMetadataBundle> {
     let mut av1c_opt: Option<&Av1CProperty> = None;
+    let mut pixi_bd: Option<BitDepth> = None;
+    let mut seen_nclx = false;
+    let mut seen_icc = false;
     let mut color: Option<ColorInfo> = None;
     let mut icc_profile: Option<Vec<u8>> = None;
     let mut guard = ButceTutucu::bos(butce);
@@ -135,11 +138,34 @@ fn extract_track_properties(
     for prop in &track.properties {
         match prop {
             ItemProperty::Av1C(av1c) => av1c_opt = Some(av1c),
-            ItemProperty::ColrNclx(c) => color = Some(*c),
-            ItemProperty::ColrIcc(icc) => {
-                if let Some(ref prev) = icc_profile {
-                    guard.dusur(prev.len());
+            ItemProperty::Pixi { bits_per_channel } => {
+                if let Some(&first_bpc) = bits_per_channel.first() {
+                    let bd =
+                        BitDepth::from_bits(u32::from(first_bpc)).ok_or(Error::InvalidData(
+                            "pixi bit derinliği AV1 (8, 10 veya 12 bit) ile uyumsuz",
+                        ))?;
+                    if pixi_bd.is_some_and(|prev| prev != bd) {
+                        return Err(Error::InvalidData(
+                            "parçada çelişkili pixi bit derinlikleri",
+                        ));
+                    }
+                    pixi_bd = Some(bd);
                 }
+            }
+            ItemProperty::ColrNclx(c) => {
+                if seen_nclx {
+                    return Err(Error::InvalidData(
+                        "parçada birden fazla colr nclx özelliği",
+                    ));
+                }
+                seen_nclx = true;
+                color = Some(*c);
+            }
+            ItemProperty::ColrIcc(icc) => {
+                if seen_icc {
+                    return Err(Error::InvalidData("parçada birden fazla colr ICC özelliği"));
+                }
+                seen_icc = true;
                 let (v, g) = copy_bytes_budgeted(icc, butce)?;
                 guard.birlestir(g);
                 icc_profile = Some(v);
@@ -158,14 +184,15 @@ fn extract_track_properties(
     transforms.irot = eff_irot;
     transforms.imir = eff_imir;
 
-    let mut bit_depth: Option<BitDepth> = None;
+    let mut av1c_bd: Option<BitDepth> = None;
+    let mut seq_bd: Option<BitDepth> = None;
     let mut chroma_format: Option<ChromaFormat> = None;
     let mut av1c_config_obus = Vec::new();
     let mut seq_color: Option<ColorInfo> = None;
 
     if let Some(av1c) = av1c_opt {
         let (bd, cf) = av1c_to_format(av1c)?;
-        bit_depth = Some(bd);
+        av1c_bd = Some(bd);
         chroma_format = Some(cf);
         let (v, g) = copy_bytes_budgeted(&av1c.config_obus, butce)?;
         guard.birlestir(g);
@@ -173,6 +200,17 @@ fn extract_track_properties(
         if !av1c.config_obus.is_empty()
             && let Ok(Some(seq)) = parse_sequence_header_obus(&av1c.config_obus)
         {
+            let s_bd = match seq.hbd {
+                0 => BitDepth::Eight,
+                1 => BitDepth::Ten,
+                _ => BitDepth::Twelve,
+            };
+            if s_bd != bd {
+                return Err(Error::InvalidData(
+                    "av1C bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
+                ));
+            }
+            seq_bd = Some(s_bd);
             seq_color = Some(ColorInfo {
                 color_primaries: u16::from(seq.pri),
                 transfer_characteristics: u16::from(seq.trc),
@@ -182,19 +220,20 @@ fn extract_track_properties(
         }
     }
 
-    // `colr nclx` yoksa ilk örneğin AV1 Sequence Header'ından CICP / format bilgisini oku.
-    if (color.is_none() || bit_depth.is_none() || chroma_format.is_none())
+    // `colr nclx` veya `seq_bd` yoksa ilk örneğin AV1 Sequence Header'ından CICP / format bilgisini oku.
+    if (color.is_none() || av1c_bd.is_none() || seq_bd.is_none() || chroma_format.is_none())
         && let Some(first) = track.samples.first()
     {
         let sample_bytes = &data[first.offset..first.offset + first.size];
         let search_len = sample_bytes.len().min(4096);
         if let Ok(Some(seq)) = parse_sequence_header_obus(&sample_bytes[..search_len]) {
-            if bit_depth.is_none() {
-                bit_depth = Some(match seq.hbd {
-                    0 => BitDepth::Eight,
-                    1 => BitDepth::Ten,
-                    _ => BitDepth::Twelve,
-                });
+            let s_bd = match seq.hbd {
+                0 => BitDepth::Eight,
+                1 => BitDepth::Ten,
+                _ => BitDepth::Twelve,
+            };
+            if seq_bd.is_none() {
+                seq_bd = Some(s_bd);
             }
             if chroma_format.is_none() {
                 chroma_format = Some(match seq.layout {
@@ -214,6 +253,28 @@ fn extract_track_properties(
             }
         }
     }
+    if let (Some(a_bd), Some(p_bd)) = (av1c_bd, pixi_bd)
+        && a_bd != p_bd
+    {
+        return Err(Error::InvalidData(
+            "parça pixi bit derinliği av1C bit derinliği ile uyuşmuyor",
+        ));
+    }
+    if let (Some(a_bd), Some(s_bd)) = (av1c_bd, seq_bd)
+        && a_bd != s_bd
+    {
+        return Err(Error::InvalidData(
+            "parça av1C bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
+        ));
+    }
+    if let (Some(p_bd), Some(s_bd)) = (pixi_bd, seq_bd)
+        && p_bd != s_bd
+    {
+        return Err(Error::InvalidData(
+            "parça pixi bit derinliği AV1 Sequence Header bit derinliği ile uyuşmuyor",
+        ));
+    }
+    let bit_depth = av1c_bd.or(seq_bd).or(pixi_bd);
 
     Ok(TrackMetadataBundle {
         av1c_config_obus,
