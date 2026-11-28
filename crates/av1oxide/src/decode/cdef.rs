@@ -1183,7 +1183,12 @@ fn apply_parallel_inplace(
     let mut rem_u = u_plane.as_mut_slice();
     let mut rem_v = v_plane.as_mut_slice();
 
-    let mut chunks: Vec<InplaceChunk<'_>> = Vec::with_capacity(actual_chunks);
+    let mut chunks: Vec<InplaceChunk<'_>> = Vec::new();
+    chunks
+        .try_reserve_exact(actual_chunks)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: actual_chunks * core::mem::size_of::<InplaceChunk<'_>>(),
+        })?;
     for (ci, ((band_start, band_end), (st, sb))) in ranges
         .into_iter()
         .zip(seam_tops.iter().zip(seam_bots.iter()))
@@ -1237,7 +1242,12 @@ fn apply_parallel_inplace(
         tools: ToolCounts,
     }
     let n_workers = total_threads.min(actual_chunks).max(1);
-    let mut worker_bufs: Vec<WorkerScratchBufs> = Vec::with_capacity(n_workers);
+    let mut worker_bufs: Vec<WorkerScratchBufs> = Vec::new();
+    worker_bufs
+        .try_reserve_exact(n_workers)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: n_workers * core::mem::size_of::<WorkerScratchBufs>(),
+        })?;
     for _ in 0..n_workers {
         worker_bufs.push(WorkerScratchBufs {
             top_cur: [

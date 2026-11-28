@@ -181,7 +181,7 @@ pub fn lpf_sb_sozlesmesi<const BPC: u32>(
     if plane >= 2
         || dir >= 2
         || lvl_idx >= 4
-        || w4 > 32
+        || stride > isize::MAX as usize
         || (BPC > 8 && !stride.is_multiple_of(2))
     {
         return false;
@@ -189,9 +189,6 @@ pub fn lpf_sb_sozlesmesi<const BPC: u32>(
     let Some(y_end) = y0.checked_add(count) else {
         return false;
     };
-    if y_end > 32 {
-        return false;
-    }
     if count == 0 || w4 == 0 || (dir == 0 && w4 <= 1) || (dir == 1 && y0 == 0 && count == 1) {
         return true;
     }
@@ -303,6 +300,60 @@ mod tests {
             0,
             16
         ));
+        // >128x128 karelerde (ör. 256x256: w4 = 64, y0 = 32, count = 16) sözleşme geçerlidir.
+        assert!(lpf_sb_sozlesmesi::<8>(
+            0,
+            0,
+            256 * 256,
+            256,
+            64 * 64,
+            64,
+            64 * 64,
+            64,
+            0,
+            64,
+            32,
+            16
+        ));
+        assert!(lpf_sb_sozlesmesi::<10>(
+            0,
+            1,
+            256 * 512,
+            512,
+            64 * 64,
+            64,
+            64 * 64,
+            64,
+            1,
+            64,
+            32,
+            16
+        ));
+        let once_buyuk = lf_skaler_devir_sayisi();
+        let mut buyuk_dst = alloc::vec![128u8; 256 * 256];
+        let buyuk_mask = alloc::vec![0u8; 64 * 64];
+        let buyuk_level = alloc::vec![[16u8; 4]; 64 * 64];
+        let buyuk_lut = LimLut::default();
+        let dsp = crate::dsp::DspDispatch::select(crate::cpu::CpuFlags::detect());
+        let lf_dsp = dsp.for_bit_depth(crate::frame::BitDepth::Eight).lf();
+        for dirs in &lf_dsp.loop_filter_sb {
+            for (dir, &lpf_fn) in dirs.iter().enumerate() {
+                lpf_fn(
+                    &mut buyuk_dst,
+                    256,
+                    &buyuk_mask,
+                    64,
+                    &buyuk_level,
+                    64,
+                    dir,
+                    &buyuk_lut,
+                    64,
+                    32,
+                    16,
+                );
+            }
+        }
+        assert_eq!(lf_skaler_devir_sayisi(), once_buyuk);
         // Kısa dst / kısa mask / kısa level / tek stride (16bpc) reddedilir.
         assert!(!lpf_sb_sozlesmesi::<8>(
             0,

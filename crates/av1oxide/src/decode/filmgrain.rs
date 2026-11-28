@@ -913,9 +913,6 @@ pub(crate) fn apply_grain_from_pic_mut(
     if pool.is_parallel() && rows > 1 && trace.is_none() {
         use alloc::sync::Arc;
         let prep = prep_grain(pic.width, pic.height, bd, layout, data, dsp, None);
-        let _temp_guard = alloc_pic_grain_temp_budget(
-            pic.width, pic.height, pic.stride, &out, bd, layout, do_y, do_u, do_v, butce,
-        )?;
         let src_arc = Arc::new([
             core::mem::take(&mut pic.data[0]),
             core::mem::take(&mut pic.data[1]),
@@ -997,9 +994,6 @@ pub(crate) fn apply_grain_from_ref_pic(
     let rows = pic.height.div_ceil(FG_BLOCK_SIZE);
     if pool.is_parallel() && rows > 1 && trace.is_none() {
         let prep = prep_grain(pic.width, pic.height, bd, layout, data, dsp, None);
-        let _temp_guard = alloc_pic_grain_temp_budget(
-            pic.width, pic.height, pic.stride, &out, bd, layout, do_y, do_u, do_v, butce,
-        )?;
         apply_grain_parallel_waves_shared(
             rf,
             |r, idx| (r.pic.data[idx].as_slice(), r.pic.stride[idx]),
@@ -1044,63 +1038,6 @@ impl Drop for PicGrainTempBudgetGuard<'_> {
             self.butce.birak(self.bytes);
         }
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn alloc_pic_grain_temp_budget<'a>(
-    w: usize,
-    h: usize,
-    src_stride: [usize; 3],
-    out: &Frame,
-    bd: FgBitDepth,
-    layout: Option<FgLayout>,
-    do_y: bool,
-    do_u: bool,
-    do_v: bool,
-    butce: &'a crate::frame::butce::Butce,
-) -> crate::error::Result<PicGrainTempBudgetGuard<'a>> {
-    let bpp = bd.bytes();
-    let (ss_x, ss_y) = layout.map_or((0, 0), |l| (l.ss_x(), l.ss_y()));
-    let band_max = FG_BLOCK_SIZE.min(h);
-    let bh_max = (band_max + ss_y) >> ss_y;
-    let out_strides = [
-        out.plane(PlaneType::Y).map_or(0, |p| p.stride()),
-        out.plane(PlaneType::U).map_or(0, |p| p.stride()),
-        out.plane(PlaneType::V).map_or(0, |p| p.stride()),
-    ];
-    let mut max_mismatch = 0usize;
-    if do_y && src_stride[0] != out_strides[0] {
-        max_mismatch = max_mismatch.max(band_max * out_strides[0]);
-    }
-    if do_u && src_stride[1] != out_strides[1] {
-        max_mismatch = max_mismatch.max(bh_max * out_strides[1]);
-    }
-    if do_v && src_stride[2] != out_strides[2] {
-        max_mismatch = max_mismatch.max(bh_max * out_strides[2]);
-    }
-    let mut total_temp = max_mismatch;
-    if (do_u || do_v) && (w & ss_x) != 0 {
-        let lstride = w.checked_add(1).and_then(|wp| wp.checked_mul(bpp)).ok_or(
-            crate::error::Error::SizeOverflow {
-                stage: crate::error::SizeStage::RowBytes,
-                lhs: w,
-                rhs: bpp,
-            },
-        )?;
-        let n = lstride
-            .checked_mul(band_max)
-            .ok_or(crate::error::Error::SizeOverflow {
-                stage: crate::error::SizeStage::PlaneArea,
-                lhs: lstride,
-                rhs: band_max,
-            })?;
-        total_temp = total_temp.saturating_add(n);
-    }
-    butce.ayir(total_temp)?;
-    Ok(PicGrainTempBudgetGuard {
-        butce,
-        bytes: total_temp,
-    })
 }
 
 #[allow(clippy::too_many_arguments)]

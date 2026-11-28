@@ -803,9 +803,6 @@ fn apply_parallel_sbrows(
             max_lpf_stride = max_lpf_stride.max(stride);
         }
     }
-    if max_lpf_stride > 0 {
-        let _lpf_budget_token = butce.gecici(8 * max_lpf_stride, 0u8)?;
-    }
 
     // Büyük karelerde (`std` + non-wasm32) `pic.data` şeritlerini doğrudan
     // `split_at_mut` ile yerinde (`in-place`) paralel süz (`5.C.1`): sıfır
@@ -829,7 +826,12 @@ fn apply_parallel_sbrows(
             let wiener_fns = kernels.wiener;
             let sgr_fns = kernels.sgr;
 
-            let mut ranges: Vec<[(usize, usize); 3]> = Vec::with_capacity(sbh);
+            let mut ranges: Vec<[(usize, usize); 3]> = Vec::new();
+            ranges.try_reserve_exact(sbh).map_err(|_| {
+                crate::error::Error::AllocationFailed {
+                    requested: sbh * core::mem::size_of::<[(usize, usize); 3]>(),
+                }
+            })?;
             let mut valid = true;
             for sby in 0..sbh {
                 let offset_y = if sby != 0 { 8 } else { 0 };
@@ -888,7 +890,12 @@ fn apply_parallel_sbrows(
                     v_plane.as_mut_slice(),
                 ];
                 let mut cur_y = [0usize; 3];
-                let mut rows: Vec<InplaceSbRow<'_>> = Vec::with_capacity(sbh);
+                let mut rows: Vec<InplaceSbRow<'_>> = Vec::new();
+                rows.try_reserve_exact(sbh).map_err(|_| {
+                    crate::error::Error::AllocationFailed {
+                        requested: sbh * core::mem::size_of::<InplaceSbRow<'_>>(),
+                    }
+                })?;
                 for (sby, yr) in ranges.into_iter().enumerate() {
                     let mut slices: [&mut [u8]; 3] = [&mut [][..], &mut [][..], &mut [][..]];
                     for p in 0..3 {
@@ -952,7 +959,7 @@ fn apply_parallel_sbrows(
                 let n_workers = total_threads.min(sbh).max(1);
                 let extra_lr_bytes = n_workers
                     .saturating_mul(2 * max_border_len)
-                    .saturating_add(n_workers.saturating_sub(1).saturating_mul(max_lpf_len));
+                    .saturating_add(n_workers.saturating_mul(max_lpf_len));
                 butce.ayir(extra_lr_bytes)?;
                 let _lr_inplace_guard = LrInplaceBudgetGuard {
                     butce,
@@ -1316,9 +1323,7 @@ fn apply_parallel_sbrows(
         .mask
         .len()
         .saturating_mul(core::mem::size_of::<[[LrUnit; 4]; 3]>());
-    let wave_budget_bytes = mask_bytes
-        .saturating_add(wave_size.saturating_mul(per_job_max))
-        .saturating_sub(8 * max_lpf_stride);
+    let wave_budget_bytes = mask_bytes.saturating_add(wave_size.saturating_mul(per_job_max));
     butce.ayir(wave_budget_bytes)?;
     let _lr_wave_guard = LrWaveBudgetGuard {
         butce,

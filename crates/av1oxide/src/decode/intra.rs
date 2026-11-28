@@ -8512,7 +8512,7 @@ impl Dec<'_> {
                     let f2d = t::FILTER_2D[usize::from(
                         self.blocks.above[self.above_base + ai].filter[1][bx4 + x + 1],
                     )][usize::from(self.blocks.above[self.above_base + ai].filter[0][bx4 + x + 1])];
-                    self.mc_block(
+                    if let Err(e) = self.mc_block(
                         plane,
                         usize::from(a_r.ref_pair[0] as u8 - 1),
                         self.bx + x,
@@ -8526,7 +8526,10 @@ impl Dec<'_> {
                             stride: ow4 * h_mul * bpp,
                             off: 0,
                         },
-                    )?;
+                    ) {
+                        self.scratch.lap = lap;
+                        return Err(e);
+                    }
                     crate::dsp::profil_olc!(
                         McBlendH,
                         (self.bdsp.mc().blend_h)(
@@ -8579,7 +8582,7 @@ impl Dec<'_> {
                     let oh4 = step4.min(usize::from(b_dim[1]));
                     let f2d = t::FILTER_2D[usize::from(self.blocks.left.filter[1][by4 + y + 1])]
                         [usize::from(self.blocks.left.filter[0][by4 + y + 1])];
-                    self.mc_block(
+                    if let Err(e) = self.mc_block(
                         plane,
                         usize::from(l_r.ref_pair[0] as u8 - 1),
                         self.bx,
@@ -8593,7 +8596,10 @@ impl Dec<'_> {
                             stride: h_mul * ow4 * bpp,
                             off: 0,
                         },
-                    )?;
+                    ) {
+                        self.scratch.lap = lap;
+                        return Err(e);
+                    }
                     crate::dsp::profil_olc!(
                         McBlendV,
                         (self.bdsp.mc().blend_v)(
@@ -8822,7 +8828,7 @@ impl Dec<'_> {
             let ref_idx = if i == 0 { b.ref0 } else { b.ref1 };
             let slot = usize::from(self.hdr.refidx[usize::from(ref_idx as u8)] as u8);
             let use_warp = b.inter_mode == 6 && self.gmv_warp_allowed[usize::from(ref_idx as u8)];
-            if use_warp {
+            let step_res = if use_warp {
                 let wp = WarpParams {
                     matrix: self.hdr.gmv[usize::from(ref_idx as u8)].matrix,
                     abcd: self.gmv_warp[usize::from(ref_idx as u8)],
@@ -8838,7 +8844,7 @@ impl Dec<'_> {
                     McOut::Prep {
                         tmp: &mut tmp[i * n..(i + 1) * n],
                     },
-                )?;
+                )
             } else {
                 self.mc_block(
                     0,
@@ -8852,7 +8858,11 @@ impl Dec<'_> {
                     McOut::Prep {
                         tmp: &mut tmp[i * n..(i + 1) * n],
                     },
-                )?;
+                )
+            };
+            if let Err(e) = step_res {
+                self.scratch.compinter = tmp;
+                return Err(e);
             }
         }
         let dst_x = self.bx * 4;
@@ -9043,7 +9053,7 @@ impl Dec<'_> {
                     let use_warp = b.inter_mode == 6
                         && self.gmv_warp_allowed[usize::from(ref_idx as u8)]
                         && (cw / 4).min(ch / 4) > 1;
-                    if use_warp {
+                    let step_res = if use_warp {
                         let wp = WarpParams {
                             matrix: self.hdr.gmv[usize::from(ref_idx as u8)].matrix,
                             abcd: self.gmv_warp[usize::from(ref_idx as u8)],
@@ -9059,7 +9069,7 @@ impl Dec<'_> {
                             McOut::Prep {
                                 tmp: &mut tmp[i * cn..(i + 1) * cn],
                             },
-                        )?;
+                        )
                     } else {
                         self.mc_block(
                             pl,
@@ -9073,7 +9083,14 @@ impl Dec<'_> {
                             McOut::Prep {
                                 tmp: &mut tmp[i * cn..(i + 1) * cn],
                             },
-                        )?;
+                        )
+                    };
+                    if let Err(e) = step_res {
+                        if let Some(m) = seg_mask {
+                            self.scratch.seg_mask = m;
+                        }
+                        self.scratch.compinter = tmp;
+                        return Err(e);
                     }
                 }
                 let dst_x = (self.bx >> ss_hor) * 4;
@@ -9187,9 +9204,10 @@ impl Dec<'_> {
                         }
                     }
                     COMP_INTER_SEG => {
-                        let mask = seg_mask
-                            .as_deref()
-                            .ok_or(Error::InvalidData("fark ağırlıklı compound maskesi yok"))?;
+                        let Some(mask) = seg_mask.as_deref() else {
+                            self.scratch.compinter = tmp;
+                            return Err(Error::InvalidData("fark ağırlıklı compound maskesi yok"));
+                        };
                         let (t1, t2) = if b.mask_sign != 0 {
                             (&tmp[cn..2 * cn], &tmp[..cn])
                         } else {
@@ -10177,7 +10195,12 @@ fn decode_tiles_parallel(
     let max_sb_rows = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
     let max_sb_cols = (dec.bw + dec.sb_step - 1) >> dec.sb_shift;
 
-    let mut row_bounds_sb4: Vec<(usize, usize, usize)> = Vec::with_capacity(n_rows);
+    let mut row_bounds_sb4: Vec<(usize, usize, usize)> = Vec::new();
+    row_bounds_sb4
+        .try_reserve_exact(n_rows)
+        .map_err(|_| Error::AllocationFailed {
+            requested: n_rows * core::mem::size_of::<(usize, usize, usize)>(),
+        })?;
     for tile_row in 0..n_rows {
         let row_start_sb = usize::from(hdr.tiling.row_start_sb[tile_row]);
         let row_end_sb = usize::from(hdr.tiling.row_start_sb[tile_row + 1]).min(max_sb_rows);
@@ -10365,10 +10388,13 @@ fn decode_tiles_parallel(
                 let sx1 = (col_end_sb4 + 15) >> 4;
                 let sy1 = (row_end_sb4 + 15) >> 4;
                 let idx64_len = sx1.saturating_sub(sx0).max(1) * sy1.saturating_sub(sy0).max(1);
+                let sr_mul = if hdr.width[0] != hdr.width[1] { 2 } else { 1 };
+                let lr_ux_cols = sx1.saturating_sub(sx0).max(1).saturating_mul(sr_mul);
+                let lr_units_len = lr_ux_cols.saturating_mul(sy1.saturating_sub(sy0).max(1));
                 wave_bytes =
                     wave_bytes.saturating_add(noskip_len + idx64_len * core::mem::size_of::<i32>());
                 if has_lr {
-                    let lr_ops_cap = idx64_len.saturating_mul(3).saturating_add(3);
+                    let lr_ops_cap = lr_units_len.saturating_mul(3).saturating_add(3);
                     wave_bytes = wave_bytes.saturating_add(
                         lr_ops_cap
                             .saturating_mul(core::mem::size_of::<crate::decode::lr::LrTileOp>()),
@@ -10422,9 +10448,11 @@ fn decode_tiles_parallel(
                 let sy0 = row_start >> 4;
                 let sx1 = (col_end_sb4 + 15) >> 4;
                 let sy1 = (row_end_sb4 + 15) >> 4;
-                let idx64_len = sx1.saturating_sub(sx0).max(1) * sy1.saturating_sub(sy0).max(1);
+                let sr_mul = if hdr.width[0] != hdr.width[1] { 2 } else { 1 };
+                let lr_ux_cols = sx1.saturating_sub(sx0).max(1).saturating_mul(sr_mul);
+                let lr_units_len = lr_ux_cols.saturating_mul(sy1.saturating_sub(sy0).max(1));
                 let lr_ops_cap = if has_lr {
-                    idx64_len.saturating_mul(3).saturating_add(3)
+                    lr_units_len.saturating_mul(3).saturating_add(3)
                 } else {
                     0
                 };
@@ -10596,7 +10624,9 @@ fn decode_tiles_parallel(
                 tools,
                 ..
             } = tdec;
-            tile_scratch_pool_w.lock().push((scratch, blocks));
+            if res.is_ok() {
+                tile_scratch_pool_w.lock().push((scratch, blocks));
+            }
             let [py, pu, pv] = pic.data;
             w.pic_stride = pic.stride;
             w.pic_x_base = pic.x_base;

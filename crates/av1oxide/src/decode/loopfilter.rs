@@ -33,7 +33,6 @@
 use crate::bitstream::frame_header::{FrameHeader, MAX_SEGMENTS};
 use crate::tables::decode as t;
 use alloc::format;
-use alloc::vec;
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
@@ -1504,10 +1503,25 @@ impl LfFrame {
         let y_bands = (sbh / 2).clamp(2, (total_threads * 2).min(sbh));
         let uv_bands = (sbh / 4).clamp(2, total_threads.min(sbh));
 
-        let mut jobs: Vec<StripJob<'_>> =
-            Vec::with_capacity(y_bands + if do_chroma { uv_bands * 2 } else { 0 });
-        let mut y_seams: Vec<(usize, usize)> = Vec::with_capacity(y_bands);
-        let mut uv_seams: Vec<(usize, usize)> = Vec::with_capacity(uv_bands);
+        let jobs_cap = y_bands + if do_chroma { uv_bands * 2 } else { 0 };
+        let mut jobs: Vec<StripJob<'_>> = Vec::new();
+        jobs.try_reserve_exact(jobs_cap).map_err(|_| {
+            crate::error::Error::AllocationFailed {
+                requested: jobs_cap * core::mem::size_of::<StripJob<'_>>(),
+            }
+        })?;
+        let mut y_seams: Vec<(usize, usize)> = Vec::new();
+        y_seams.try_reserve_exact(y_bands).map_err(|_| {
+            crate::error::Error::AllocationFailed {
+                requested: y_bands * core::mem::size_of::<(usize, usize)>(),
+            }
+        })?;
+        let mut uv_seams: Vec<(usize, usize)> = Vec::new();
+        uv_seams.try_reserve_exact(uv_bands).map_err(|_| {
+            crate::error::Error::AllocationFailed {
+                requested: uv_bands * core::mem::size_of::<(usize, usize)>(),
+            }
+        })?;
 
         let [y_plane, u_plane, v_plane] = &mut pic.data;
 
@@ -1777,23 +1791,26 @@ impl LfFrame {
             data: Vec<u8>,
         }
 
-        let mut jobs = vec![
-            PlaneLfJob {
-                pl: 0,
-                stride: pic.stride[0],
-                data: core::mem::take(&mut pic.data[0]),
-            },
-            PlaneLfJob {
-                pl: 1,
-                stride: pic.stride[1],
-                data: core::mem::take(&mut pic.data[1]),
-            },
-            PlaneLfJob {
-                pl: 2,
-                stride: pic.stride[1],
-                data: core::mem::take(&mut pic.data[2]),
-            },
-        ];
+        let mut jobs: Vec<PlaneLfJob> = Vec::new();
+        jobs.try_reserve_exact(3)
+            .map_err(|_| crate::error::Error::AllocationFailed {
+                requested: 3 * core::mem::size_of::<PlaneLfJob>(),
+            })?;
+        jobs.push(PlaneLfJob {
+            pl: 0,
+            stride: pic.stride[0],
+            data: core::mem::take(&mut pic.data[0]),
+        });
+        jobs.push(PlaneLfJob {
+            pl: 1,
+            stride: pic.stride[1],
+            data: core::mem::take(&mut pic.data[1]),
+        });
+        jobs.push(PlaneLfJob {
+            pl: 2,
+            stride: pic.stride[1],
+            data: core::mem::take(&mut pic.data[2]),
+        });
 
         let level_arc = Arc::new(core::mem::take(&mut self.level));
         let myc_arc = Arc::new(core::mem::take(&mut self.mask_y_col));

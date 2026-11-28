@@ -93,8 +93,8 @@ pub(crate) fn get_shear_params(wm: &WarpedMotionParams) -> Option<[i16; 4]> {
     );
 
     // Geçersizlik koşulu (`src/warpmv.c:104-107`).
-    let bad = 4 * i32::from(alpha.abs()) + 7 * i32::from(beta.abs()) >= 0x10000
-        || 4 * i32::from(gamma.abs()) + 4 * i32::from(delta.abs()) >= 0x10000;
+    let bad = 4 * i32::from(alpha).abs() + 7 * i32::from(beta).abs() >= 0x10000
+        || 4 * i32::from(gamma).abs() + 4 * i32::from(delta).abs() >= 0x10000;
     if bad {
         None
     } else {
