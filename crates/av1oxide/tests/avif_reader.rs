@@ -7,9 +7,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use av1oxide::avif::{
-    AvifDecodeConfig, AvifPlane, AvifPrepared, AvifSequenceDecoder, CleanAperture, ColorInfo,
-    ContentLightLevel, LoopCount, MasteringDisplay, PixelAspectRatio, decode, decode_rgb8,
-    decode_rgba8, decode_with, parse_info, parse_info_with, parse_sequence_info,
+    AvifDecodeConfig, AvifImage, AvifPlane, AvifPrepared, AvifSequenceDecoder, CleanAperture,
+    ColorInfo, ContentLightLevel, LoopCount, MasteringDisplay, PixelAspectRatio, decode,
+    decode_rgb8, decode_rgba8, decode_with, parse_info, parse_info_with, parse_sequence_info,
     parse_sequence_info_with, probe,
 };
 use av1oxide::{BitDepth, ChromaFormat, Error};
@@ -1933,6 +1933,23 @@ fn avif_sequence_avis_streaming_alpha_loop_and_seek() {
 /// `5.A.1`: Ortak uçtan uca `Arc<Butce>` denetiminin `cmin`, çoklu karo `grid` + `alpha`
 /// (`t=1` ve `t=4`), `tmap` kazanç haritası, `AvifImage::to_rgba8` renk dönüşümü ve
 /// `parse_sequence_info_with` / `AvifSequenceDecoder::with_config` üzerinde işlediğini doğrular.
+fn decode_with_image_guard_budget(
+    data: &[u8],
+    live_without_image_guard: usize,
+) -> (AvifImage, usize) {
+    let mut config = AvifDecodeConfig {
+        allocation_limit: Some(live_without_image_guard),
+        ..AvifDecodeConfig::default()
+    };
+    let Err(Error::BudgetExceeded { requested, .. }) = decode_with(data, &config) else {
+        panic!("görüntü bütçe tutucusunun maliyeti de sayılmalı");
+    };
+    assert!(requested > live_without_image_guard);
+    config.allocation_limit = Some(requested);
+    let image = decode_with(data, &config).expect("tam canlı sınırda çözülmeli");
+    (image, requested)
+}
+
 #[test]
 fn avif_shared_budget_cmin_grid_alpha_gainmap_color_and_sequence() {
     // 1. `cmin` sıkıştırılmış meta kutusu: hem `parse_info_with` hem `decode_with` dar bütçede reddetmeli.
@@ -2058,16 +2075,23 @@ fn avif_shared_budget_cmin_grid_alpha_gainmap_color_and_sequence() {
             - avif_color_budget.len()
             - color_xmp.len()
             - (exif_block.len() - 4);
-    let decode_exact_limit = live_img_bytes + container_overhead;
-
-    let img_exact_only = decode_with(
+    let (img_exact_only, decode_exact_limit) =
+        decode_with_image_guard_budget(&avif_color_budget, live_img_bytes + container_overhead);
+    let image_guard_bytes = decode_exact_limit - live_img_bytes - container_overhead;
+    let Err(Error::BudgetExceeded {
+        requested: root_bytes,
+        limit: 0,
+    }) = parse_info_with(
         &avif_color_budget,
         &AvifDecodeConfig {
-            allocation_limit: Some(decode_exact_limit),
+            allocation_limit: Some(0),
             ..AvifDecodeConfig::default()
         },
     )
-    .expect("tam canlı görüntü + kapsayıcı tablosu bütçesinde decode_with geçmeli");
+    else {
+        panic!("bütçe defterinin kendi tahsisi bütçeye dâhil olmalı");
+    };
+    let live_img_bytes = live_img_bytes + root_bytes + image_guard_bytes;
     assert_eq!(
         img_exact_only.to_rgb8().unwrap_err(),
         Error::BudgetExceeded {
@@ -2280,14 +2304,7 @@ fn avif_direct_slice_writers_and_prepared_single_parse() {
             - (exif_block.len() - 4);
     let live_plus_container =
         yuv_bytes + (exif_block.len() - 4) + xmp_pad.len() + container_overhead;
-    let img_tight = decode_with(
-        &avif_tight,
-        &AvifDecodeConfig {
-            allocation_limit: Some(live_plus_container),
-            ..AvifDecodeConfig::default()
-        },
-    )
-    .expect("tam canlı sınırda çözülmeli");
+    let (img_tight, _) = decode_with_image_guard_budget(&avif_tight, live_plus_container);
     assert!(matches!(
         img_tight.to_rgb8(),
         Err(Error::BudgetExceeded { .. })

@@ -46,8 +46,9 @@ fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
         v = 0;
     }
 
-    let new_dif = s.dif.wrapping_sub(u64::from(v) << 48);
-    let new_rng = u.wrapping_sub(v);
+    let Some((new_dif, new_rng)) = s.symbol_interval(u, v) else {
+        return 0;
+    };
     ctx_norm_fast(
         s.buf, &mut s.pos, &mut s.dif, &mut s.rng, &mut s.cnt, new_dif, new_rng,
     );

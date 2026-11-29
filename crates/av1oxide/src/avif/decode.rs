@@ -1578,8 +1578,7 @@ impl AvifPrepared {
             Arc::clone(&butce),
             Some((self.info, info_carry)),
         )?;
-        drop((_container_carry, self.container));
-        butce.taban_guncelle(0);
+        drop((self.container, _container_carry));
         Ok(img)
     }
 }
@@ -3281,7 +3280,6 @@ pub(crate) fn decode_with_budget(
     let container = parse_container(data, &butce)?;
     let img = decode_from_container(&container, config, Arc::clone(&butce), None)?;
     drop(container);
-    butce.taban_guncelle(0);
     Ok(img)
 }
 
@@ -3528,6 +3526,7 @@ fn decode_from_container(
                     .map_or(0, Vec::len)
                     .saturating_add(core::mem::size_of::<AvifImage>());
                 gm_guard.ekle(extra_gm_bytes)?;
+                let gm_guard = gm_guard.into_arc()?;
                 let gm_meta_copy = gm_meta.clone();
                 let gm_image = AvifImage {
                     width: gm_buf.width,
@@ -3552,7 +3551,7 @@ fn decode_from_container(
                     gain_map: None,
                     effective_threads,
                     butce: Some(Arc::clone(&butce)),
-                    _butce_tutucu: Some(Arc::new(gm_guard)),
+                    _butce_tutucu: Some(gm_guard),
                 };
                 Some(GainMap {
                     metadata: gm_meta_copy,
@@ -3570,6 +3569,7 @@ fn decode_from_container(
     if let Some((_, info_carry)) = cached_info {
         img_guard.birlestir(info_carry);
     }
+    let img_guard = img_guard.into_arc()?;
 
     Ok(AvifImage {
         width: color_buf.width,
@@ -3594,7 +3594,7 @@ fn decode_from_container(
         gain_map,
         effective_threads,
         butce: Some(butce),
-        _butce_tutucu: Some(Arc::new(img_guard)),
+        _butce_tutucu: Some(img_guard),
     })
 }
 

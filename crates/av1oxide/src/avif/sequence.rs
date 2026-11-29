@@ -1083,6 +1083,7 @@ impl<'a> AvifSequenceDecoder<'a> {
             None
         };
 
+        let frame_img_guard = frame_img_guard.into_arc()?;
         let effective_threads = resolve_effective_threads(self.config.n_threads);
         Ok(Some(AvifImage {
             width: color_buf.width,
@@ -1110,7 +1111,7 @@ impl<'a> AvifSequenceDecoder<'a> {
             gain_map: None,
             effective_threads,
             butce: Some(Arc::clone(&self.butce)),
-            _butce_tutucu: Some(Arc::new(frame_img_guard)),
+            _butce_tutucu: Some(frame_img_guard),
         }))
     }
 }

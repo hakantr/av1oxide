@@ -55,8 +55,9 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
         (pair & 0xffff, pair >> 16)
     };
 
-    let new_dif = s.dif.wrapping_sub(u64::from(v_val) << 48);
-    let new_rng = u_val.wrapping_sub(v_val);
+    let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
+        return 0;
+    };
     let update = s.allow_update_cdf;
     ctx_norm_ctx(s, new_dif, new_rng);
 
@@ -103,8 +104,9 @@ fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
         u32::from(v_arr[val - 1])
     };
 
-    let new_dif = s.dif.wrapping_sub(u64::from(v_val) << 48);
-    let new_rng = u_val.wrapping_sub(v_val);
+    let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
+        return 0;
+    };
     let update = s.allow_update_cdf;
     ctx_norm_ctx(s, new_dif, new_rng);
 
@@ -151,8 +153,9 @@ fn adapt16_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
         u32::from(v_arr[val - 1])
     };
 
-    let new_dif = s.dif.wrapping_sub(u64::from(v_val) << 48);
-    let new_rng = u_val.wrapping_sub(v_val);
+    let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
+        return 0;
+    };
     let update = s.allow_update_cdf;
     ctx_norm_ctx(s, new_dif, new_rng);
 
@@ -202,8 +205,10 @@ fn hi_tok_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
             (pair & 0xffff, pair >> 16)
         };
 
-        let new_dif = s.dif.wrapping_sub(u64::from(v_val) << 48);
-        let new_rng = u_val.wrapping_sub(v_val);
+        let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
+            tok = 3 * (round + 1);
+            break;
+        };
         ctx_norm_ctx(s, new_dif, new_rng);
 
         if update {

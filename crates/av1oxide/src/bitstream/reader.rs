@@ -182,11 +182,12 @@ impl<'a> BitReader<'a> {
     /// - [`BitstreamErrorKind::Leb128TooLong`]: 8 bayttan sonra devam biti 1.
     pub fn read_uleb128(&mut self) -> Result<u32> {
         let start = self.pos;
+        let mut cursor = *self;
         let mut value: u64 = 0;
         let mut shift: u32 = 0;
         let mut more: u32;
         loop {
-            let byte = u64::from(self.read_bits(8)?);
+            let byte = u64::from(cursor.read_bits(8)?);
             more = (byte & 0x80) as u32;
             value |= (byte & 0x7f) << shift;
             shift += 7;
@@ -200,6 +201,7 @@ impl<'a> BitReader<'a> {
         if value > u64::from(u32::MAX) {
             return Err(self.error(BitstreamErrorKind::Leb128Overflow, start).into());
         }
+        self.pos = cursor.pos;
         Ok(value as u32)
     }
 
@@ -214,7 +216,9 @@ impl<'a> BitReader<'a> {
     /// - [`BitstreamErrorKind::UnexpectedEnd`]: bit kalmadı.
     pub fn read_uvlc(&mut self) -> Result<u32> {
         let start = self.pos;
-        if self.read_bit()? != 0 {
+        let mut cursor = *self;
+        if cursor.read_bit()? != 0 {
+            self.pos = cursor.pos;
             return Ok(0);
         }
         let mut n_bits: u32 = 0;
@@ -223,11 +227,12 @@ impl<'a> BitReader<'a> {
             if n_bits == 32 {
                 return Err(self.error(BitstreamErrorKind::UvlcOverflow, start).into());
             }
-            if self.read_bit()? != 0 {
+            if cursor.read_bit()? != 0 {
                 break;
             }
         }
-        let rest = self.read_bits(n_bits)?;
+        let rest = cursor.read_bits(n_bits)?;
+        self.pos = cursor.pos;
         Ok(((1u32 << n_bits) - 1) + rest)
     }
 
@@ -246,12 +251,14 @@ impl<'a> BitReader<'a> {
         // l = floor(log2(max)) + 1; u64 ara değerler taşmayı önler.
         let l = 32 - max.leading_zeros();
         let m = (1u64 << l) - u64::from(max);
-        let v = u64::from(self.read_bits(l - 1)?);
+        let mut cursor = *self;
+        let v = u64::from(cursor.read_bits(l - 1)?);
         let value = if v < m {
             v
         } else {
-            (v << 1) - m + u64::from(self.read_bit()?)
+            (v << 1) - m + u64::from(cursor.read_bit()?)
         };
+        self.pos = cursor.pos;
         // 0 <= value < max <= u32::MAX olduğundan dönüşüm kayıpsızdır.
         Ok(value as u32)
     }
@@ -278,7 +285,9 @@ impl<'a> BitReader<'a> {
         if ref_u < 0 || ref_u > range || range > i64::from(u32::MAX) {
             return Err(self.error(BitstreamErrorKind::InvalidSubexp, start).into());
         }
-        let value = self.read_subexp_u(ref_u as u32, range as u32, start)?;
+        let mut cursor = *self;
+        let value = cursor.read_subexp_u(ref_u as u32, range as u32, start)?;
+        self.pos = cursor.pos;
         Ok((i64::from(value) - shift) as i32)
     }
 
@@ -340,19 +349,21 @@ impl<'a> BitReader<'a> {
     /// - [`BitstreamErrorKind::TrailingBits`]: katı kipte kural ihlali.
     pub fn read_trailing_bits(&mut self, strict: bool) -> Result<()> {
         let start = self.pos;
-        let trailing_one_bit = self.read_bit()?;
+        let mut cursor = *self;
+        let trailing_one_bit = cursor.read_bit()?;
         if !strict {
+            self.pos = cursor.pos;
             return Ok(());
         }
         if trailing_one_bit != 1 {
             return Err(self.error(BitstreamErrorKind::TrailingBits, start).into());
         }
-        while !self.is_byte_aligned() {
-            if self.read_bit()? != 0 {
+        while !cursor.is_byte_aligned() {
+            if cursor.read_bit()? != 0 {
                 return Err(self.error(BitstreamErrorKind::TrailingBits, start).into());
             }
         }
-        if self.data[self.byte_position()..].iter().any(|&b| b != 0) {
+        if self.data[cursor.byte_position()..].iter().any(|&b| b != 0) {
             return Err(self.error(BitstreamErrorKind::TrailingBits, start).into());
         }
         self.pos = self.data.len().saturating_mul(8);
@@ -386,6 +397,36 @@ mod tests {
             Error::Bitstream(err) => err.kind,
             other => panic!("bit akışı hatası bekleniyordu: {other:?}"),
         }
+    }
+
+    #[test]
+    fn bilesik_okuma_hatasinda_konum_degismez() {
+        let mut br = BitReader::new(&[0, 0x80]);
+        br.read_bits(8).unwrap();
+        assert!(matches!(
+            br.read_uleb128(),
+            Err(Error::Bitstream(e))
+                if e.kind == BitstreamErrorKind::UnexpectedEnd && e.bit_offset == 16
+        ));
+        assert_eq!(br.bit_position(), 8);
+
+        let mut br = BitReader::new(&[0x01]);
+        assert!(br.read_uvlc().is_err());
+        assert_eq!(br.bit_position(), 0);
+
+        let mut br = BitReader::new(&[0x03]);
+        br.read_bits(6).unwrap();
+        assert!(br.read_uniform(5).is_err());
+        assert_eq!(br.bit_position(), 6);
+
+        let mut br = BitReader::new(&[0]);
+        br.read_bits(7).unwrap();
+        assert!(br.read_subexp(0, 4).is_err());
+        assert_eq!(br.bit_position(), 7);
+
+        let mut br = BitReader::new(&[0xc0]);
+        assert!(br.read_trailing_bits(true).is_err());
+        assert_eq!(br.bit_position(), 0);
     }
 
     #[test]

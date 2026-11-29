@@ -82,6 +82,9 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
         (pair & 0xffff, pair >> 16)
     };
 
+    let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
+        return 0;
+    };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
         let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
@@ -96,8 +99,6 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
         cdf[nsym] = (count + u32::from(count < 32)) as u16;
     }
 
-    let new_dif = s.dif.wrapping_sub(u64::from(v_val) << 48);
-    let new_rng = u_val.wrapping_sub(v_val);
     ctx_norm_ctx(s, new_dif, new_rng);
     val
 }
@@ -128,6 +129,9 @@ fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
         u32::from(v_arr[val - 1])
     };
 
+    let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
+        return 0;
+    };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
         let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
@@ -142,8 +146,6 @@ fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
         cdf[nsym] = (count + u32::from(count < 32)) as u16;
     }
 
-    let new_dif = s.dif.wrapping_sub(u64::from(v_val) << 48);
-    let new_rng = u_val.wrapping_sub(v_val);
     ctx_norm_ctx(s, new_dif, new_rng);
     val
 }
@@ -182,6 +184,9 @@ fn adapt16_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
         u32::from(v_arr[val - 1])
     };
 
+    let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
+        return 0;
+    };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
         let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
@@ -202,8 +207,6 @@ fn adapt16_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
         cdf[nsym] = (count + u32::from(count < 32)) as u16;
     }
 
-    let new_dif = s.dif.wrapping_sub(u64::from(v_val) << 48);
-    let new_rng = u_val.wrapping_sub(v_val);
     ctx_norm_ctx(s, new_dif, new_rng);
     val
 }
@@ -239,6 +242,10 @@ fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
             ((v_u64 >> ((val - 1) * 16)) & 0xffff) as u32
         };
 
+        let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
+            tok = 3 * (round + 1);
+            break;
+        };
         if update {
             let rate = 5 + (count >> 4);
             let rate_v = _mm_cvtsi32_si128(rate as i32);
@@ -249,8 +256,6 @@ fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
             count += u32::from(count < 32);
         }
 
-        let new_dif = s.dif.wrapping_sub(u64::from(v_val) << 48);
-        let new_rng = u_val.wrapping_sub(v_val);
         ctx_norm_ctx(s, new_dif, new_rng);
 
         tok = 3 * (round + 1) + val;

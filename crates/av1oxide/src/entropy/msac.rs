@@ -44,12 +44,12 @@
 //!
 //! - `decode_symbol_adapt(cdf, n_symbols)`: `1 <= n_symbols <= 15` ve
 //!   `cdf.len() >= n_symbols + 1`; `cdf[n_symbols]` sayaç hücresidir ve
-//!   `<= 32` olmalıdır. Bu ön koşullar sağlanmazsa sonuç tanımsızdır
-//!   (dav1d'de `assert`; burada `debug_assert`). Bozuk **bit akışı** ise
-//!   panik üretmez: veri sonu dolgusu ve `val <= n_symbols` sınırı bunu
-//!   garanti eder (bkz. `scripts/oracle/run_msac_robustness.sh`).
+//!   `<= 32` olmalıdır. Boyut veya seçilen aralık geçersizse bu adım
+//!   çözücüyü değiştirmeden `0` döndürür. Bozuk bit akışında veri sonu
+//!   dolgusu ve `val <= n_symbols` sınırı uygulanır.
 //! - `decode_bool_adapt(cdf)`: `cdf.len() >= 2`.
-//! - `decode_uniform(n)`: `n >= 2`; `decode_subexp(r, n, k)`: `n >> k == 8`.
+//! - `decode_uniform(n)`: `n >= 2`; `decode_subexp(r, n, k)`:
+//!   `0 <= r < n` ve `n >> k == 8`.
 
 #![forbid(unsafe_code)]
 
@@ -102,9 +102,8 @@ pub(crate) fn ctx_refill_fast(buf: &[u8], pos: &mut usize, dif: &mut u64, cnt: &
     let c: i32 = EC_WIN_BITS - *cnt - 24;
     debug_assert!((0..=55).contains(&c), "ctx_refill kaydırması: {c}");
     let p = *pos;
-    if p <= buf.len().saturating_sub(8) {
-        let c8: [u8; 8] = buf[p..p + 8].try_into().unwrap();
-        let raw = u64::from_be_bytes(c8);
+    if let Some(window) = buf.get(p..).and_then(<[u8]>::first_chunk::<8>) {
+        let raw = u64::from_be_bytes(*window);
         let cu = c as u32;
         let num_bytes = (cu >> 3) + 1;
         let shift_r = 56 - (cu & !7);
@@ -317,6 +316,14 @@ impl<'a> MsacContext<'a> {
         if (cnt as u32) < d {
             self.ctx_refill();
         }
+    }
+
+    /// Çağıranın CDF'sinden seçilen aralık normalizasyondan önce geçerli olmalı.
+    #[inline(always)]
+    pub(crate) fn symbol_interval(&self, upper: u32, lower: u32) -> Option<(u64, u32)> {
+        let dif = self.dif.wrapping_sub(u64::from(lower) << EC_CODE_SHIFT);
+        let range = upper.wrapping_sub(lower);
+        (range <= self.rng && (dif >> EC_CODE_SHIFT) < u64::from(range)).then_some((dif, range))
     }
 
     /// `dav1d_msac_decode_bool_equi` (`msac.c:99`, `msac.asm:406`): `f = 1/2`.
@@ -639,10 +646,10 @@ impl<'a> MsacContext<'a> {
             v = 0;
         }
 
-        self.ctx_norm(
-            self.dif.wrapping_sub((v as u64) << EC_CODE_SHIFT),
-            u.wrapping_sub(v),
-        );
+        let Some((dif, range)) = self.symbol_interval(u, v) else {
+            return 0;
+        };
+        self.ctx_norm(dif, range);
 
         if self.allow_update_cdf {
             let count = cdf[n_symbols] as u32;
@@ -793,7 +800,7 @@ impl<'a> MsacContext<'a> {
     /// `dav1d_msac_decode_subexp` (`msac.c:60`): `n >> k == 8` ön koşuluyla
     /// alt-üssel (subexp) değer; `inv_recenter` ile işaretlenir.
     pub fn decode_subexp(&mut self, r: i32, n: i32, mut k: u32) -> i32 {
-        if n <= 0 || k >= 31 || (n >> k) != 8 {
+        if !(0..n).contains(&r) || k >= 31 || (n >> k) != 8 {
             return 0;
         }
         let out = {
@@ -829,8 +836,12 @@ impl<'a> MsacContext<'a> {
         out
     }
 
-    /// `dav1d_msac_decode_bools` (`msac.h:94`): `n` bit, MSB önce.
+    /// `dav1d_msac_decode_bools` (`msac.h:94`): `0..=32` bit, MSB önce.
+    /// Daha büyük bir genişlik bit tüketmeden `0` döndürür.
     pub fn decode_bools(&mut self, n: u32) -> u32 {
+        if n > u32::BITS {
+            return 0;
+        }
         let mut v = 0u32;
         for _ in 0..n {
             v = v.wrapping_shl(1) | self.decode_bool_equi();
@@ -888,6 +899,40 @@ mod tests {
         assert_eq!(s.cnt(), -15);
         assert_eq!(s.buf_pos(), 0);
         assert!(s.allow_update_cdf());
+    }
+
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[test]
+    fn hizli_dolgu_kisa_tamponda_skalerle_ayni() {
+        let data = [0x5a; 9];
+        for len in 0..=data.len() {
+            let buf = &data[..len];
+            let scalar = MsacContext::init(buf, false);
+            let (mut pos, mut dif, mut cnt) = (0, 0, -15);
+            ctx_refill_fast(buf, &mut pos, &mut dif, &mut cnt);
+            assert_eq!((pos, dif, cnt), (scalar.pos, scalar.dif, scalar.cnt));
+        }
+    }
+
+    #[test]
+    fn gecersiz_aralik_ve_genislik_durumu_degistirmez() {
+        use crate::{cpu::CpuFlags, dsp::DspDispatch};
+
+        let detected = if cfg!(miri) {
+            MsacIsa::Scalar
+        } else {
+            DspDispatch::select(CpuFlags::detect()).msac_isa()
+        };
+        for isa in [MsacIsa::Scalar, detected] {
+            let mut s = MsacContext::init_with_isa(&[0xff; 8], false, isa);
+            let before = (s.dif, s.rng, s.cnt, s.pos);
+            let mut cdf = [u16::MAX; 4];
+            assert_eq!(s.decode_symbol_adapt4(&mut cdf, 3), 0);
+            assert_eq!(cdf, [u16::MAX; 4]);
+            assert_eq!(s.decode_bools(33), 0);
+            assert_eq!(s.decode_subexp(16, 16, 1), 0);
+            assert_eq!((s.dif, s.rng, s.cnt, s.pos), before);
+        }
     }
 
     /// Tek baytlık tampon: ilk bayt tümleyeniyle 55. yuvaya, sonra veri sonu
