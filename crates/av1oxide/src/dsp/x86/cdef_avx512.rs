@@ -1,4 +1,4 @@
-//! CDEF AVX-512 (AVX512ICL) `fb` çekirdekleri — 8 ve 16 bpc, F4-CDEF c (P30).
+//! CDEF AVX-512 (AVX512ICL) filtre ve yön çekirdekleri, 8 ve 16 bpc.
 //!
 //! Yöntem AVX2 ve SSE gövdeleriyle aynıdır (dolgu tamponu yok, satırlar
 //! dilimlerden, tap komşusu satır yazmacından `pshufb`, eksik kenar = merkez
@@ -16,16 +16,14 @@
 //! [`super::mem::store_u8_k`], [`super::mem::store_u16_k`]) ile yazılır —
 //! yalnız bloğun `w` sütunu açılır.
 //!
-//! dav1d'de AVX512ICL CDEF `dir` gövdesi yoktur (`src/x86/cdef.h`); yuvaya
-//! atama yalnız ölçümle (iki CCD'de AVX2'den hızlıysa ve çözme hattında
-//! gerileme yoksa).
+//! Yön araması dav1d `f5e4faa` düzenini izler. Bir 8×8 bloktaki pikselleri
+//! çizgilere göre dizer ve VNNI ile dörder pikseli toplar.
 //!
 //! ## Yetki ve `unsafe`
 //!
 //! Gövdeler güvenli `#[target_feature(enable = "avx512f,avx512bw,avx512vl")]`
-//! işlevleridir; yuva işaretçileri yalnız [`Avx512IclToken`] ile verilir (dav1d
-//! AVX512ICL bayrağı bu üç özelliği ve fazlasını içerir). `unsafe` yalnız iki
-//! girişteki tek çağrıdır; dosya `audit::UNSAFE_EXEMPTIONS` defterindedir.
+//! işlevleridir. Yön gövdesi ek olarak VBMI ve VNNI kullanır. Yuva
+//! işaretçileri yalnız bu özellikleri doğrulayan [`Avx512IclToken`] ile verilir.
 //!
 //! ```compile_fail,E0061
 //! // Belirteçsiz yuva işaretçisi alınamaz.
@@ -37,11 +35,14 @@
 
 use super::cdef::{MAX_ROWS, N16, TAPS16, Tap, ilog2};
 use super::cdef_sse::{
-    SEL4, SEL8, SEL16_4A, SEL16_4B, SEL16_8A, SEL16_8B, VSEL4, VSEL8, filter_ok, filter_skaler,
+    SEL4, SEL8, SEL16_4A, SEL16_4B, SEL16_8A, SEL16_8B, VSEL4, VSEL8, dir_ok, filter_ok,
+    filter_skaler,
 };
-use super::mem::{chunk, chunk_mut, load_u8x16, store_u8_k, store_u16_k};
+use super::mem::{chunk, chunk_mut, load_i32x16, load_u8x16, load_u8x64, store_u8_k, store_u16_k};
 use crate::cpu::Avx512IclToken;
-use crate::dsp::cdef::{CdefEdgeFlags, CdefFilterFn, CdefFilterParams};
+use crate::dsp::cdef::{
+    CdefBitDepth, CdefDirFn, CdefDirResult, CdefDsp, CdefEdgeFlags, CdefFilterFn, CdefFilterParams,
+};
 use core::arch::x86_64::{
     __m128i, __m512i, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_insert_epi16, _mm_insert_epi32,
     _mm_setzero_si128, _mm_slli_si128, _mm_srli_si128, _mm_unpacklo_epi64, _mm256_castsi256_si128,
@@ -52,12 +53,168 @@ use core::arch::x86_64::{
     _mm512_or_si512, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_shuffle_epi8,
     _mm512_slli_epi16, _mm512_srai_epi16, _mm512_srl_epi16, _mm512_sub_epi16, _mm512_subs_epu16,
 };
+use core::arch::x86_64::{
+    _mm_cvtsi128_si32, _mm_loadu_si128, _mm256_add_epi32, _mm256_cmpeq_epi32_mask,
+    _mm256_maskz_compress_epi32, _mm256_max_epi32, _mm256_permute2x128_si256, _mm256_shuffle_epi32,
+    _mm256_sub_epi32, _mm512_add_epi32, _mm512_castps_si512, _mm512_castsi512_ps,
+    _mm512_castsi512_si256, _mm512_cmpgt_epu16_mask, _mm512_dpbusd_epi32,
+    _mm512_extracti64x4_epi64, _mm512_madd_epi16, _mm512_mask_blend_epi32, _mm512_mullo_epi32,
+    _mm512_packs_epi32, _mm512_packus_epi16, _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
+    _mm512_set1_epi8, _mm512_set1_epi32, _mm512_shuffle_ps, _mm512_xor_si512,
+};
 
 /// `s[off..off+N]` küçük sonlu tamsayısı (denetimli dizi referansıyla).
 macro_rules! le {
     ($t:ty, $n:literal, $s:expr, $off:expr) => {
         <$t>::from_le_bytes(*chunk::<u8, $n>($s, $off))
     };
+}
+
+/// AVX512ICL yön yuvası (`HBD`: 10 ve 12 bit piksel deposu).
+#[must_use]
+pub const fn find_dir_avx512_fn<const HBD: bool>(_t: Avx512IclToken) -> CdefDirFn {
+    find_dir_entry::<HBD>
+}
+
+fn find_dir_entry<const HBD: bool>(img: &[u8], stride: usize, bd: CdefBitDepth) -> CdefDirResult {
+    // SAFETY: ISA: yuva yalnız AVX512ICL belirteciyle alınır (VBMI ve VNNI dahil).
+    // Sınır: gövde okumadan önce sekizinci satırın sonunu doğrular.
+    // Hizalama/takma ad: girdi salt okunur bir dilimdir.
+    unsafe { find_dir::<HBD>(img, stride, bd) }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn find_dir<const HBD: bool>(img: &[u8], stride: usize, bd: CdefBitDepth) -> CdefDirResult {
+    if !dir_ok(img, stride, bd, HBD) {
+        return (CdefDsp::scalar_for(bd).dir)(img, stride, bd);
+    }
+    let base = img.as_ptr();
+    let pixels = if HBD {
+        let row = |y: usize| {
+            // SAFETY: SSE2 bağlamında hizasız yükleme. dir_ok 7*stride + 16
+            // baytı doğruladı, y 0..8 içinde ve kaynak salt okunur.
+            unsafe { _mm_loadu_si128(base.add(y * stride).cast()) }
+        };
+        let shift = _mm_cvtsi32_si128(bd.min_8() as i32);
+        let even = _mm512_srl_epi16(z4(row(0), row(2), row(4), row(6)), shift);
+        let odd = _mm512_srl_epi16(z4(row(1), row(3), row(5), row(7)), shift);
+        if _mm512_cmpgt_epu16_mask(_mm512_or_si512(even, odd), _mm512_set1_epi16(255)) != 0 {
+            return (CdefDsp::scalar_for(bd).dir)(img, stride, bd);
+        }
+        _mm512_packus_epi16(even, odd)
+    } else {
+        let row = |y: usize| {
+            // SAFETY: ISA koşulu yok. dir_ok 7*stride + 8 baytı doğruladı,
+            // y 0..8 içinde; hizasız okuma salt okunur dilimden yapılır.
+            unsafe { base.add(y * stride).cast::<i64>().read_unaligned() }
+        };
+        let row_pair =
+            |y: usize| _mm_unpacklo_epi64(_mm_cvtsi64_si128(row(y)), _mm_cvtsi64_si128(row(y + 1)));
+        z4(row_pair(0), row_pair(2), row_pair(4), row_pair(6))
+    };
+    dir_costs(pixels)
+}
+
+const NO_LINE: usize = 15;
+
+/// Her 32 bit şeride ait çizginin en çok sekiz pikselini iki permütasyona diz.
+/// İkinci ve dördüncü 128 bit şerit, yönün 90° karşılığını taşır.
+const fn dir_permutations(dirs: [usize; 4], lines: [usize; 8]) -> [[u8; 64]; 2] {
+    let mut order = [[64u8; 64]; 2];
+    let mut i = 0;
+    while i < 16 {
+        let dir = dirs[i % 4] + 4 * (i / 4 % 2);
+        let line = lines[i / 8 * 4 + i % 4];
+        let mut n = 0;
+        let mut pixel = 0;
+        while pixel < 64 {
+            let (y, x) = (pixel / 8, pixel % 8);
+            let segment = match dir {
+                0 => y + x,
+                1 => y + x / 2,
+                2 => y,
+                3 => 3 + y - x / 2,
+                4 => 7 + y - x,
+                5 => 3 + x - y / 2,
+                6 => x,
+                _ => y / 2 + x,
+            };
+            if segment == line {
+                order[n / 4][4 * i + n % 4] = pixel as u8;
+                n += 1;
+            }
+            pixel += 1;
+        }
+        i += 1;
+    }
+    order
+}
+
+// Çizgiler uzunluğa göre eşlenir. İlk iki grup merkez, son iki grup kenar
+// çaprazlarını taşır. Ortadaki gruplar eksenleri ve eğik yönlerin merkezini taşır.
+const DIR_GATHERS: [[[u8; 64]; 2]; 6] = [
+    dir_permutations([0; 4], [4, 10, 6, 8, 5, 9, 7, NO_LINE]),
+    dir_permutations([1, 1, 3, 3], [7, NO_LINE, 2, 8, 2, 8, 7, NO_LINE]),
+    dir_permutations([2, 2, 1, 1], [0, 1, 3, 4, 4, 5, 5, 6]),
+    dir_permutations([2, 2, 3, 3], [2, 3, 3, 4, 6, 7, 5, 6]),
+    dir_permutations([0; 4], [0, 14, 2, 12, 1, 13, 3, 11]),
+    dir_permutations([1, 1, 3, 3], [1, 9, 0, 10, 0, 10, 1, 9]),
+];
+const DIR_CENTER: [i32; 16] = [
+    168, 120, 105, 140, 168, 120, 105, 140, 140, 105, 140, 105, 140, 105, 140, 105,
+];
+const DIR_EDGES: [i32; 16] = [
+    840, 280, 210, 420, 840, 280, 210, 420, 420, 210, 420, 210, 420, 210, 420, 210,
+];
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn dir_costs(pixels: __m512i) -> CdefDirResult {
+    let pixels = _mm512_xor_si512(pixels, _mm512_set1_epi8(-128));
+    let ones = _mm512_set1_epi8(1);
+    let zero = _mm512_setzero_si512();
+    let gather = |group: usize, half| load_u8x64(&DIR_GATHERS[group][half]);
+    let padded = |group, half| _mm512_permutex2var_epi8(pixels, gather(group, half), zero);
+    let full = |group, half| _mm512_permutexvar_epi8(gather(group, half), pixels);
+    let sum = |a, b| _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(zero, ones, a), ones, b);
+    let square_pair = |a, b| {
+        let packed = _mm512_packs_epi32(a, b);
+        _mm512_madd_epi16(packed, packed)
+    };
+
+    let d0 = sum(padded(0, 0), padded(0, 1));
+    let d1 = sum(padded(1, 0), padded(1, 1));
+    let d2 = sum(full(2, 0), full(2, 1));
+    let d3 = sum(full(3, 0), full(3, 1));
+    let d4 = _mm512_dpbusd_epi32(zero, ones, padded(4, 0));
+    let d5 = _mm512_dpbusd_epi32(zero, ones, padded(5, 0));
+
+    // Her çizginin toplamının karesi 840 / çizgi uzunluğu ile çarpılır.
+    let diagonal = _mm512_add_epi32(
+        _mm512_mullo_epi32(square_pair(d0, d1), load_i32x16(&DIR_CENTER)),
+        _mm512_mullo_epi32(square_pair(d4, d5), load_i32x16(&DIR_EDGES)),
+    );
+    let axis = _mm512_mullo_epi32(square_pair(d2, d3), _mm512_set1_epi32(105));
+    let first = _mm512_castps_si512(_mm512_shuffle_ps::<0xc9>(
+        _mm512_castsi512_ps(diagonal),
+        _mm512_castsi512_ps(axis),
+    ));
+    let lanes = _mm512_add_epi32(first, _mm512_mask_blend_epi32(0x6666, diagonal, axis));
+    let cost = _mm256_add_epi32(
+        _mm512_castsi512_si256(lanes),
+        _mm512_extracti64x4_epi64::<1>(lanes),
+    );
+
+    let opposite = _mm256_permute2x128_si256::<0x01>(cost, cost);
+    let best = _mm256_max_epi32(cost, opposite);
+    let best = _mm256_max_epi32(best, _mm256_shuffle_epi32::<0x4e>(best));
+    let best = _mm256_max_epi32(best, _mm256_shuffle_epi32::<0xb1>(best));
+    let winners = _mm256_cmpeq_epi32_mask(best, cost);
+    let variance = _mm256_maskz_compress_epi32(winners, _mm256_sub_epi32(best, opposite));
+    CdefDirResult {
+        dir: winners.trailing_zeros() as u8,
+        var: (_mm_cvtsi128_si32(_mm256_castsi256_si128(variance)) as u32) >> 10,
+    }
 }
 
 /// 8 bpc `fb` (AVX512ICL): yalnız [`Avx512IclToken`] ile.

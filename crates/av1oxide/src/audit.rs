@@ -123,11 +123,10 @@ pub const UNSAFE_EXEMPTIONS: &[UnsafeExemption] = &[
     },
     UnsafeExemption {
         module: "dsp/x86/cdef_avx512.rs",
-        reason: "AVX512ICL CDEF girişleri (filter_avx512_entry, filter16_avx512_entry): \
-                 güvenli #[target_feature(enable = \"avx512f,avx512bw,avx512vl\")] çekirdeğini \
-                 o özellikler olmadan çağırmak Rust 1.99.1'de unsafe gerektirir; tek çağrı \
-                 yalnız Avx512IclToken ile verilen girişlerdedir, gövdeler unsafe içermez \
-                 (F4-CDEF c).",
+        reason: "AVX512ICL CDEF yön ve filtre girişleri: hedef özellikli güvenli \
+                 çekirdekler yalnız Avx512IclToken ile verilen girişlerden çağrılır. \
+                 Yön aramasında hizasız satır okumalarından önce sekiz satırın \
+                 okuma aralığı denetlenir.",
         phase: "P30",
     },
     UnsafeExemption {

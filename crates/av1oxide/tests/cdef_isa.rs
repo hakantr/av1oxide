@@ -5,7 +5,7 @@
 //! `DspDispatch::candidate_entry`); varsayılan atanmayan (ölçümle yuvaya
 //! girmeyen) gövde de sınanır. Düzeyler: SSSE3, SSE4.1 (`sse4`), AVX2,
 //! AVX512ICL; her düzey yalnız dav1d'de kaydı olan işlevleri taşır (16 bpc
-//! SSE4.1 yalnız `dir`, AVX512ICL yalnız `fb`).
+//! SSE4.1 yalnız `dir`).
 //!
 //! - oracle: küçük fixture (8, 10, 12 bit; dav1d C, `asm=OFF`);
 //! - rastgele: her (işlev, bit derinliği, blok boyutu) hücresinde 10 000 blok;
@@ -212,6 +212,36 @@ fn p30_isa_dir_uc_girdiler_skaler_ile_ayni() {
         }
     }
     println!("[P30 dir uç] {n} uç blok ISA == skaler");
+}
+
+#[test]
+fn avx512_dir_kisa_tampon_ve_tasan_adimda_skalere_duser() {
+    use av1oxide::dsp::cdef::CdefDsp;
+
+    for bd in [8, 10, 12] {
+        let Some(dir) = govdeler("avx512_dir_sinir", bd)
+            .into_iter()
+            .find(|g| g.ad == "avx512icl")
+            .and_then(|g| g.dir)
+        else {
+            continue;
+        };
+        let depth = cdef_bd(bd);
+        let row_bytes = depth.bytes() * 8;
+        let mut image = [0u8; 128];
+        let scalar = CdefDsp::scalar_for(depth).dir;
+        let short = &image[..8 * row_bytes - 1];
+        for stride in [row_bytes, usize::MAX] {
+            assert_eq!(dir(short, stride, depth), scalar(short, stride, depth));
+        }
+        if depth != CdefBitDepth::B8 {
+            image[14..16].fill(u8::MAX);
+            assert_eq!(
+                dir(&image, row_bytes, depth),
+                scalar(&image, row_bytes, depth)
+            );
+        }
+    }
 }
 
 /// `fb` kenar yolu (8 bpc): 3 boyut × 16 kenar birleşimi × 400 rastgele blok;

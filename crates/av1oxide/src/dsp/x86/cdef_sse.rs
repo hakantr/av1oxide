@@ -153,7 +153,7 @@ pub const fn filter_sse41_fn(_t: Sse41Token) -> CdefFilterFn {
 
 /// `dir` sözleşmesi: bit derinliği sınıfı ve `img` boyu (8 bpc: en büyük okuma
 /// `img[7*stride .. 7*stride + 8]`, 16 bpc: `.. + 16`).
-fn dir_ok(img: &[u8], stride: usize, bit_depth: CdefBitDepth, hbd: bool) -> bool {
+pub(super) fn dir_ok(img: &[u8], stride: usize, bit_depth: CdefBitDepth, hbd: bool) -> bool {
     (bit_depth != CdefBitDepth::B8) == hbd
         && 7usize
             .checked_mul(stride)

@@ -689,6 +689,13 @@ impl DspDispatch {
                 ("sse4", "cdef", _) if !hbd => self
                     .sse41
                     .and_then(|t| fb(x86::cdef_sse::filter_sse41_fn(t))),
+                ("avx512icl", "cdef", "dir") => self.avx512icl.map(|t| {
+                    IsaEntry::CdefDir(if hbd {
+                        x86::cdef_avx512::find_dir_avx512_fn::<true>(t)
+                    } else {
+                        x86::cdef_avx512::find_dir_avx512_fn::<false>(t)
+                    })
+                }),
                 ("avx512icl", "cdef", _) => self.avx512icl.and_then(|t| {
                     fb(if hbd {
                         x86::cdef_avx512::filter16_avx512_fn(t)
@@ -1984,6 +1991,18 @@ impl IsaCandidate {
     }
 }
 
+const fn cdef_dir_avx512_aday(bit_depth: u8) -> IsaCandidate {
+    IsaCandidate {
+        family: "cdef",
+        field: "dir",
+        bit_depth,
+        implementation: "avx512icl",
+        requires: CpuFlags::AVX512ICL,
+        default: true,
+        decision: "dav1d f5e4faa: Zen 5'in iki CCD'sinde 8/10/12 bit yön araması AVX2'den hızlı",
+    }
+}
+
 /// P43 Adım 2: 8 bpc WHT-dışı SSSE3 ITX aday kurucusu (`X86_ISA_CANDIDATES` derleme zamanı sabiti).
 const fn itx8_ssse3_aday(field: &'static str, decision: &'static str) -> IsaCandidate {
     IsaCandidate {
@@ -2520,6 +2539,9 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         default: true,
         decision: "P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 12 bit dir 8x8: SSE4 18,76/18,62 ns, SSSE3 22,56/22,32 ns (eşli oran 0,83/0,84), dav1d-sse4 12,98/13,41 ns (1,45×/1,39×); varsayılan (çözme hattı f4-cdef-kapisi.md)",
     },
+    cdef_dir_avx512_aday(8),
+    cdef_dir_avx512_aday(10),
+    cdef_dir_avx512_aday(12),
     IsaCandidate {
         family: "cdef",
         field: "fb[0]",
