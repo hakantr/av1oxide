@@ -646,7 +646,10 @@ fn put_giris<const F: usize>(
         && ds >= w
         && olcekli_sozlesmesi(F == BILIN, src.len(), ss, w, h, mx, my, dx, dy)
         && h >= 1
-        && dst.len() >= (h - 1) * ds + w;
+        && (h - 1)
+            .checked_mul(ds)
+            .and_then(|v| v.checked_add(w))
+            .is_some_and(|need| dst.len() >= need);
     if !ok {
         skaler_devri_say();
         return put_skaler::<F>(dst, ds, src, ss, w, h, mx, my, dx, dy, bd, bdmax);

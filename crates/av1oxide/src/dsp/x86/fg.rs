@@ -832,7 +832,7 @@ fn ar_suz(
 pub(super) fn grain_sozlesmesi(data: &FilmGrainData) -> bool {
     (0..=3).contains(&data.ar_coeff_lag)
         && (0..=3).contains(&data.grain_scale_shift)
-        && data.ar_coeff_shift <= 16
+        && (6..=9).contains(&data.ar_coeff_shift)
         && data.seed < 0x1_0000
 }
 

@@ -512,7 +512,10 @@ fn put16_giris<const F: usize>(
 ) {
     let ok = olcekli16_sozlesmesi(F == BILIN, src.len(), ss, w, h, mx, my, dx, dy, bd, bdmax)
         && ds >= 2 * w
-        && dst.len() >= (h - 1) * ds + 2 * w;
+        && (h - 1)
+            .checked_mul(ds)
+            .and_then(|v| v.checked_add(2 * w))
+            .is_some_and(|need| dst.len() >= need);
     if !ok {
         skaler_devri_say();
         return put_skaler::<F>(dst, ds, src, ss, w, h, mx, my, dx, dy, bd, bdmax);

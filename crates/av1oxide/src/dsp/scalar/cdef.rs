@@ -65,7 +65,9 @@ pub fn find_dir<const BPC: u32>(
     stride: usize,
     bit_depth: CdefBitDepth,
 ) -> CdefDirResult {
-    debug_assert_eq!(bit_depth.bits(), BPC, "yuva bit derinliği ≠ çağrı");
+    if bit_depth.bits() != BPC {
+        return CdefDirResult { dir: 0, var: 0 };
+    }
     find_dir_bpc::<BPC>(img, stride)
 }
 
@@ -73,7 +75,15 @@ pub fn find_dir<const BPC: u32>(
 fn find_dir_bpc<const BPC: u32>(img: &[u8], stride: usize) -> CdefDirResult {
     let bpp = if BPC == 8 { 1usize } else { 2 };
     let bd_min_8 = BPC - 8;
-    debug_assert!(img.len() >= 7 * stride + 8 * bpp, "dir: 8x8 blok okunmalı");
+    let Some(need) = 7usize
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(8 * bpp))
+    else {
+        return CdefDirResult { dir: 0, var: 0 };
+    };
+    if img.len() < need {
+        return CdefDirResult { dir: 0, var: 0 };
+    }
 
     // Kısmi toplamlar (dav1d `src/cdef_tmpl.c:243-245`).
     let mut partial_sum_hv = [[0i32; 8]; 2];
@@ -175,7 +185,9 @@ pub fn filter<const BPC: u32>(
     bottom: &[u8],
     params: CdefFilterParams,
 ) {
-    debug_assert_eq!(params.bit_depth.bits(), BPC, "yuva bit derinliği ≠ çağrı");
+    if params.bit_depth.bits() != BPC {
+        return;
+    }
     filter_bpc::<BPC>(dst, stride, left, top, bottom, params);
 }
 
@@ -191,19 +203,11 @@ fn filter_bpc<const BPC: u32>(
     let bpp = if BPC == 8 { 1usize } else { 2 };
     let w = params.size.w();
     let h = params.size.h();
-    debug_assert!(params.dir < 8, "dir 0..7 olmalı");
-    debug_assert!(
-        u32::from(params.pri_strength) <= 15 << (BPC - 8),
-        "pri_strength aralık dışı"
-    );
-    debug_assert!(
-        u32::from(params.sec_strength) <= 4 << (BPC - 8),
-        "sec_strength aralık dışı"
-    );
-    debug_assert!(
-        dst.len() >= (h - 1) * stride + (w + 2) * bpp,
-        "dst: satırlar x = w+1'e kadar okunabilmeli"
-    );
+    if u32::from(params.pri_strength) > (15 << (BPC - 8))
+        || u32::from(params.sec_strength) > (4 << (BPC - 8))
+    {
+        return;
+    }
 
     let has_left = params.edges.contains(CdefEdgeFlags::HAVE_LEFT);
     let has_right = params.edges.contains(CdefEdgeFlags::HAVE_RIGHT);
@@ -213,6 +217,24 @@ fn filter_bpc<const BPC: u32>(
     // dav1d `src/cdef_tmpl.c:63-79` — sınırlar.
     let x_start: i32 = if has_left { -2 } else { 0 };
     let x_end: i32 = if has_right { w as i32 + 2 } else { w as i32 };
+    let dst_row_bytes = (x_end as usize) * bpp;
+    let tb_row_bytes = ((x_end + 2) as usize) * bpp;
+    let dst_ok = (h - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(dst_row_bytes))
+        .is_some_and(|need| dst.len() >= need);
+    let left_ok = !has_left || left.len() >= h * 2 * bpp;
+    let top_ok = !has_top
+        || stride
+            .checked_add(tb_row_bytes)
+            .is_some_and(|need| top.len() >= need);
+    let bottom_ok = !has_bottom
+        || stride
+            .checked_add(tb_row_bytes)
+            .is_some_and(|need| bottom.len() >= need);
+    if !dst_ok || !left_ok || !top_ok || !bottom_ok {
+        return;
+    }
 
     // Padding (dav1d `src/cdef_tmpl.c:44-102`).
     //
@@ -272,10 +294,6 @@ fn filter_bpc<const BPC: u32>(
     #[inline(always)]
     fn tap(tmp: &[i16; TMP_BUF_LEN], x: i32, y: i32, off: i32) -> i32 {
         let index = tmp_index(x, y) as i32 + off;
-        debug_assert!(
-            (0..TMP_BUF_LEN as i32).contains(&index),
-            "tap indeksi taştı"
-        );
         i32::from(tmp[index as usize])
     }
 

@@ -970,10 +970,8 @@ fn fguv_blok_tam_512<
     let bstep = FG_BLOCK_SIZE >> SX;
     let bh = FG_BLOCK_SIZE >> SY;
     assert!(bx + bstep <= (1 << 16));
-    assert!(stride >= (bx + bstep) * 2 && stride <= 0xFFFFF);
-    assert!(luma_stride >= ((bx + bstep) << SX) * 2 && luma_stride <= 0xFFFFF);
-    let stride = stride & 0xFFFFF;
-    let luma_stride = luma_stride & 0xFFFFF;
+    assert!(stride >= (bx + bstep) * 2 && stride <= (1 << 20));
+    assert!(luma_stride >= ((bx + bstep) << SX) * 2 && luma_stride <= (1 << 20));
     let s_span = stride + bstep * 2;
     let lstep = luma_stride << SY;
     let l_span = lstep + (bstep << SX) * 2;

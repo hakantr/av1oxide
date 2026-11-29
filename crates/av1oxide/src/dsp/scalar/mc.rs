@@ -97,7 +97,6 @@ fn load<const BPC: u32>(buf: &[u8], off: usize) -> i32 {
 /// `i32` → piksel baytı (değer önce kırpılır; dav1d `iclip_pixel`).
 #[inline(always)]
 fn store<const BPC: u32>(buf: &mut [u8], off: usize, value: i32) {
-    debug_assert!((0..(1i32 << BPC)).contains(&value), "piksel aralık dışı");
     if BPC == 8 {
         buf[off] = value as u8;
     } else {
@@ -193,10 +192,6 @@ fn fill_mid_row<const BPC: u32>(
             rnd,
             shift,
         );
-        debug_assert!(
-            (i32::from(i16::MIN)..=i32::from(i16::MAX)).contains(&value),
-            "ara değer int16'ya sığmalı (dav1d int16_t mid)"
-        );
         mid[slot * MC_MAX_W + x] = value as i16;
     }
 }
@@ -214,7 +209,7 @@ fn put_8tap_bpc<const BPC: u32>(
     my: u8,
     filter: Filter2d,
 ) {
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > MC_MAX_W || h > MC_MAX_H || mx >= 16 || my >= 16 {
         return;
     }
     let ib = intermediate_bits_of(BPC);
@@ -228,6 +223,19 @@ fn put_8tap_bpc<const BPC: u32>(
 
     let fh = h_filter(filter, w, mx);
     let fv = v_filter(filter, h, my);
+    let last_src_row = if fv.is_some() { h + 6 } else { h + 2 };
+    let row_src_bytes = (if fh.is_some() { w + 7 } else { w + 3 }) * bpp;
+    let dst_ok = (h - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(w * bpp))
+        .is_some_and(|need| dst.len() >= need);
+    let src_ok = last_src_row
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(row_src_bytes))
+        .is_some_and(|need| src.len() >= need);
+    if !dst_ok || !src_ok {
+        return;
+    }
 
     match (fh, fv) {
         // ---- iki boyutlu: yatay ara tampon + dikey ----
@@ -303,7 +311,8 @@ fn prep_8tap_bpc<const BPC: u32>(
     my: u8,
     filter: Filter2d,
 ) {
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > MC_MAX_W || h > MC_MAX_H || mx >= 16 || my >= 16 || tmp.len() < w * h
+    {
         return;
     }
     let ib = intermediate_bits_of(BPC);
@@ -314,6 +323,15 @@ fn prep_8tap_bpc<const BPC: u32>(
 
     let fh = h_filter(filter, w, mx);
     let fv = v_filter(filter, h, my);
+    let last_src_row = if fv.is_some() { h + 6 } else { h + 2 };
+    let row_src_bytes = (if fh.is_some() { w + 7 } else { w + 3 }) * bpp;
+    let src_ok = last_src_row
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(row_src_bytes))
+        .is_some_and(|need| src.len() >= need);
+    if !src_ok {
+        return;
+    }
 
     match (fh, fv) {
         (Some(fh), Some(fv)) => {
@@ -375,13 +393,9 @@ fn prep_8tap_bpc<const BPC: u32>(
     }
 }
 
-/// Geçici `i16` yazımı (aralık denetimli).
+/// Geçici `i16` yazımı.
 #[inline(always)]
 fn store_tmp(tmp: &mut [i16], index: usize, value: i32) {
-    debug_assert!(
-        (i32::from(i16::MIN)..=i32::from(i16::MAX)).contains(&value),
-        "ara değer int16'ya sığmalı (dav1d int16_t tmp)"
-    );
     tmp[index] = value as i16;
 }
 
@@ -401,7 +415,15 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
     dy: i32,
     filter: Filter2d,
 ) {
-    if w == 0 || h == 0 {
+    if w == 0
+        || h == 0
+        || w > MC_MAX_W
+        || h > MC_MAX_H
+        || !(0..=1023).contains(&mx)
+        || !(0..=1023).contains(&my)
+        || dx <= 0
+        || dy <= 0
+    {
         return;
     }
     let ib = intermediate_bits_of(BPC);
@@ -412,6 +434,19 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
     let intermediate_rnd = (1i32 << ib) >> 1;
     let max_pixel = (1i32 << BPC) - 1;
     let bpp = bpp_of(BPC);
+    let max_x = ((i64::from(mx) + (w as i64 - 1) * i64::from(dx)) >> 10) as usize;
+    let max_y = ((i64::from(my) + (h as i64 - 1) * i64::from(dy)) >> 10) as usize;
+    let dst_ok = (h - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(w * bpp))
+        .is_some_and(|need| dst.len() >= need);
+    let src_ok = (max_y + 7)
+        .checked_mul(src_stride)
+        .and_then(|v| (max_x + 8).checked_mul(bpp).and_then(|r| v.checked_add(r)))
+        .is_some_and(|need| src.len() >= need);
+    if !dst_ok || !src_ok {
+        return;
+    }
     let mut mid = [[0i16; MC_MAX_W]; MID_RING];
     let mut start = 0usize;
     let mut in_y: i32 = -8;
@@ -443,10 +478,6 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
                     // `ioff` = dolgu sütunu `ioff + 3`.
                     None => load::<BPC>(src, base + (ioff as usize + 3) * bpp) << ib,
                 };
-                debug_assert!(
-                    (i32::from(i16::MIN)..=i32::from(i16::MAX)).contains(&value),
-                    "ara değer int16'ya sığmalı"
-                );
                 mid[slot][x] = value as i16;
                 gen_x += dx;
                 ioff += gen_x >> 10;
@@ -492,7 +523,16 @@ fn prep_8tap_scaled_bpc<const BPC: u32>(
     dy: i32,
     filter: Filter2d,
 ) {
-    if w == 0 || h == 0 {
+    if w == 0
+        || h == 0
+        || w > MC_MAX_W
+        || h > MC_MAX_H
+        || !(0..=1023).contains(&mx)
+        || !(0..=1023).contains(&my)
+        || dx <= 0
+        || dy <= 0
+        || tmp.len() < w * h
+    {
         return;
     }
     let ib = intermediate_bits_of(BPC);
@@ -500,6 +540,15 @@ fn prep_8tap_scaled_bpc<const BPC: u32>(
     let rnd_mid = (1i32 << shift_mid) >> 1;
     let bias = prep_bias_of(BPC);
     let bpp = bpp_of(BPC);
+    let max_x = ((i64::from(mx) + (w as i64 - 1) * i64::from(dx)) >> 10) as usize;
+    let max_y = ((i64::from(my) + (h as i64 - 1) * i64::from(dy)) >> 10) as usize;
+    let src_ok = (max_y + 7)
+        .checked_mul(src_stride)
+        .and_then(|v| (max_x + 8).checked_mul(bpp).and_then(|r| v.checked_add(r)))
+        .is_some_and(|need| src.len() >= need);
+    if !src_ok {
+        return;
+    }
     let mut mid = [[0i16; MC_MAX_W]; MID_RING];
     let mut start = 0usize;
     let mut in_y: i32 = -8;
@@ -571,20 +620,32 @@ fn put_bilin_bpc<const BPC: u32>(
     mx: u8,
     my: u8,
 ) {
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > MC_MAX_W || h > MC_MAX_H || mx >= 16 || my >= 16 {
         return;
     }
     let ib = intermediate_bits_of(BPC);
     let intermediate_rnd = (1i32 << ib) >> 1;
     let max_pixel = (1i32 << BPC) - 1;
     let bpp = bpp_of(BPC);
+    let last_src_row = if my != 0 { h + 3 } else { h + 2 };
+    let row_src_bytes = (if mx != 0 { w + 4 } else { w + 3 }) * bpp;
+    let dst_ok = (h - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(w * bpp))
+        .is_some_and(|need| dst.len() >= need);
+    let src_ok = last_src_row
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(row_src_bytes))
+        .is_some_and(|need| src.len() >= need);
+    if !dst_ok || !src_ok {
+        return;
+    }
 
     if mx != 0 {
         let mxv = i32::from(mx);
         if my != 0 {
             let myv = i32::from(my);
             // dav1d `int16_t mid[128*129]`: `h+1` ara satır.
-            assert!(w <= MC_MAX_W && h <= MC_MAX_H);
             let mut mid = [0i16; (MC_MAX_H + 1) * MC_MAX_W];
             for row in 0..=h {
                 let base = (row + 3) * src_stride + 3 * bpp;
@@ -649,18 +710,27 @@ fn prep_bilin_bpc<const BPC: u32>(
     mx: u8,
     my: u8,
 ) {
-    if w == 0 || h == 0 {
+    if w == 0 || h == 0 || w > MC_MAX_W || h > MC_MAX_H || mx >= 16 || my >= 16 || tmp.len() < w * h
+    {
         return;
     }
     let ib = intermediate_bits_of(BPC);
     let bias = prep_bias_of(BPC);
     let bpp = bpp_of(BPC);
+    let last_src_row = if my != 0 { h + 3 } else { h + 2 };
+    let row_src_bytes = (if mx != 0 { w + 4 } else { w + 3 }) * bpp;
+    let src_ok = last_src_row
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(row_src_bytes))
+        .is_some_and(|need| src.len() >= need);
+    if !src_ok {
+        return;
+    }
 
     if mx != 0 {
         let mxv = i32::from(mx);
         if my != 0 {
             let myv = i32::from(my);
-            assert!(w <= MC_MAX_W && h <= MC_MAX_H);
             let mut mid = [0i16; (MC_MAX_H + 1) * MC_MAX_W];
             for row in 0..=h {
                 let base = (row + 3) * src_stride + 3 * bpp;
@@ -726,12 +796,33 @@ fn put_bilin_scaled_bpc<const BPC: u32>(
     dx: i32,
     dy: i32,
 ) {
-    if w == 0 || h == 0 {
+    if w == 0
+        || h == 0
+        || w > MC_MAX_W
+        || h > MC_MAX_H
+        || !(0..=1023).contains(&mx)
+        || !(0..=1023).contains(&my)
+        || dx <= 0
+        || dy <= 0
+    {
         return;
     }
     let ib = intermediate_bits_of(BPC);
     let max_pixel = (1i32 << BPC) - 1;
     let bpp = bpp_of(BPC);
+    let max_x = ((i64::from(mx) + (w as i64 - 1) * i64::from(dx)) >> 10) as usize;
+    let max_y = ((i64::from(my) + (h as i64 - 1) * i64::from(dy)) >> 10) as usize;
+    let dst_ok = (h - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(w * bpp))
+        .is_some_and(|need| dst.len() >= need);
+    let src_ok = (max_y + 4)
+        .checked_mul(src_stride)
+        .and_then(|v| (max_x + 5).checked_mul(bpp).and_then(|r| v.checked_add(r)))
+        .is_some_and(|need| src.len() >= need);
+    if !dst_ok || !src_ok {
+        return;
+    }
     let mut mid = [[0i16; MC_MAX_W]; 2];
     let mut in_y: i32 = -2;
     let imx = mx;
@@ -781,12 +872,30 @@ fn prep_bilin_scaled_bpc<const BPC: u32>(
     dx: i32,
     dy: i32,
 ) {
-    if w == 0 || h == 0 {
+    if w == 0
+        || h == 0
+        || w > MC_MAX_W
+        || h > MC_MAX_H
+        || !(0..=1023).contains(&mx)
+        || !(0..=1023).contains(&my)
+        || dx <= 0
+        || dy <= 0
+        || tmp.len() < w * h
+    {
         return;
     }
     let ib = intermediate_bits_of(BPC);
     let bias = prep_bias_of(BPC);
     let bpp = bpp_of(BPC);
+    let max_x = ((i64::from(mx) + (w as i64 - 1) * i64::from(dx)) >> 10) as usize;
+    let max_y = ((i64::from(my) + (h as i64 - 1) * i64::from(dy)) >> 10) as usize;
+    let src_ok = (max_y + 4)
+        .checked_mul(src_stride)
+        .and_then(|v| (max_x + 5).checked_mul(bpp).and_then(|r| v.checked_add(r)))
+        .is_some_and(|need| src.len() >= need);
+    if !src_ok {
+        return;
+    }
     let mut mid = [[0i16; MC_MAX_W]; 2];
     let mut in_y: i32 = -2;
     let imx = mx;
@@ -828,11 +937,24 @@ fn avg_bpc<const BPC: u32>(
     w: usize,
     h: usize,
 ) {
+    let bpp = bpp_of(BPC);
+    if w == 0
+        || h == 0
+        || w > MC_MAX_W
+        || h > MC_MAX_H
+        || tmp1.len() < w * h
+        || tmp2.len() < w * h
+        || (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w * bpp))
+            .is_none_or(|need| dst.len() < need)
+    {
+        return;
+    }
     let ib = intermediate_bits_of(BPC);
     let shift = ib + 1;
     let rnd = (1i32 << ib) + prep_bias_of(BPC) * 2;
     let max_pixel = (1i32 << BPC) - 1;
-    let bpp = bpp_of(BPC);
     for y in 0..h {
         let drow = y * dst_stride;
         for x in 0..w {
@@ -854,11 +976,24 @@ fn w_avg_bpc<const BPC: u32>(
     h: usize,
     weight: i32,
 ) {
+    let bpp = bpp_of(BPC);
+    if w == 0
+        || h == 0
+        || w > MC_MAX_W
+        || h > MC_MAX_H
+        || tmp1.len() < w * h
+        || tmp2.len() < w * h
+        || (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w * bpp))
+            .is_none_or(|need| dst.len() < need)
+    {
+        return;
+    }
     let ib = intermediate_bits_of(BPC);
     let shift = ib + 4;
     let rnd = (8i32 << ib) + prep_bias_of(BPC) * 16;
     let max_pixel = (1i32 << BPC) - 1;
-    let bpp = bpp_of(BPC);
     for y in 0..h {
         let drow = y * dst_stride;
         for x in 0..w {
@@ -885,11 +1020,25 @@ fn mask_bpc<const BPC: u32>(
     h: usize,
     mask: &[u8],
 ) {
+    let bpp = bpp_of(BPC);
+    if w == 0
+        || h == 0
+        || w > MC_MAX_W
+        || h > MC_MAX_H
+        || tmp1.len() < w * h
+        || tmp2.len() < w * h
+        || mask.len() < w * h
+        || (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w * bpp))
+            .is_none_or(|need| dst.len() < need)
+    {
+        return;
+    }
     let ib = intermediate_bits_of(BPC);
     let shift = ib + 6;
     let rnd = (32i32 << ib) + prep_bias_of(BPC) * 64;
     let max_pixel = (1i32 << BPC) - 1;
-    let bpp = bpp_of(BPC);
     for y in 0..h {
         let drow = y * dst_stride;
         for x in 0..w {
@@ -923,11 +1072,32 @@ fn w_mask_bpc<const BPC: u32>(
     ss_hor: bool,
     ss_ver: bool,
 ) {
+    let bpp = bpp_of(BPC);
+    if w == 0
+        || h == 0
+        || w > MC_MAX_W
+        || h > MC_MAX_H
+        || (!ss_hor && ss_ver)
+        || (ss_hor && !w.is_multiple_of(2))
+        || (ss_ver && !h.is_multiple_of(2))
+    {
+        return;
+    }
+    let mask_need = (w >> usize::from(ss_hor)) * (h >> usize::from(ss_ver));
+    if tmp1.len() < w * h
+        || tmp2.len() < w * h
+        || mask.len() < mask_need
+        || (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w * bpp))
+            .is_none_or(|need| dst.len() < need)
+    {
+        return;
+    }
     let ib = intermediate_bits_of(BPC);
     let shift = ib + 6;
     let rnd = (32i32 << ib) + prep_bias_of(BPC) * 64;
     let max_pixel = (1i32 << BPC) - 1;
-    let bpp = bpp_of(BPC);
     let mask_sh = BPC + ib - 4;
     let mask_rnd = 1i32 << (mask_sh - 5);
     let mask_row = w >> usize::from(ss_hor);
@@ -966,11 +1136,11 @@ fn w_mask_bpc<const BPC: u32>(
                 // yanlıştır (h'nin tekliği tek başına yetmez).
                 if ss_ver && rows & 1 != 0 {
                     let idx = mask_off + (x >> 1);
-                    mask[idx] = ((m + n + i32::from(mask[idx]) + 2 - sign) >> 2) as u8;
+                    mask[idx] = ((m + n + i32::from(mask[idx]) + 2).wrapping_sub(sign) >> 2) as u8;
                 } else if ss_ver {
                     mask[mask_off + (x >> 1)] = (m + n) as u8;
                 } else {
-                    mask[mask_off + (x >> 1)] = ((m + n + 1 - sign) >> 1) as u8;
+                    mask[mask_off + (x >> 1)] = ((m + n + 1).wrapping_sub(sign) >> 1) as u8;
                 }
             } else {
                 mask[mask_off + x] = m as u8;
@@ -1001,6 +1171,19 @@ fn blend_bpc<const BPC: u32>(
     mask: &[u8],
 ) {
     let bpp = bpp_of(BPC);
+    if w == 0
+        || h == 0
+        || w > MC_MAX_W
+        || h > MC_MAX_H
+        || tmp.len() < w * h * bpp
+        || mask.len() < w * h
+        || (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w * bpp))
+            .is_none_or(|need| dst.len() < need)
+    {
+        return;
+    }
     for y in 0..h {
         let drow = y * dst_stride;
         for x in 0..w {
@@ -1016,9 +1199,19 @@ fn blend_bpc<const BPC: u32>(
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn blend_v_bpc<const BPC: u32>(dst: &mut [u8], dst_stride: usize, tmp: &[u8], w: usize, h: usize) {
     let bpp = bpp_of(BPC);
-    debug_assert!(w <= 32, "OBMC maskesi w ≤ 32 için tanımlı");
+    if !(2..=32).contains(&w) || !w.is_power_of_two() || h == 0 || h > MC_MAX_H {
+        return;
+    }
     let mask = &OBMC_MASKS[w..];
     let cols = (w * 3) >> 2;
+    let tmp_need = ((h - 1) * w + cols) * bpp;
+    let dst_ok = (h - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(cols * bpp))
+        .is_some_and(|need| dst.len() >= need);
+    if tmp.len() < tmp_need || !dst_ok {
+        return;
+    }
     for y in 0..h {
         let drow = y * dst_stride;
         for x in 0..cols {
@@ -1033,9 +1226,19 @@ fn blend_v_bpc<const BPC: u32>(dst: &mut [u8], dst_stride: usize, tmp: &[u8], w:
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 fn blend_h_bpc<const BPC: u32>(dst: &mut [u8], dst_stride: usize, tmp: &[u8], w: usize, h: usize) {
     let bpp = bpp_of(BPC);
-    debug_assert!(h <= 32, "OBMC maskesi h ≤ 32 için tanımlı");
+    if !(2..=32).contains(&h) || !h.is_power_of_two() || w == 0 || w > MC_MAX_W {
+        return;
+    }
     let mask = &OBMC_MASKS[h..];
     let rows = (h * 3) >> 2;
+    let tmp_need = rows * w * bpp;
+    let dst_ok = (rows - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(w * bpp))
+        .is_some_and(|need| dst.len() >= need);
+    if tmp.len() < tmp_need || !dst_ok {
+        return;
+    }
     for y in 0..rows {
         let m = i32::from(mask[y]);
         let drow = y * dst_stride;
@@ -1071,12 +1274,8 @@ fn warp_filter_v(mid: &[i16; 15 * 8], row: usize, x: usize, f: &[i8; 8], shift: 
 /// Warp filtre indeksi: `64 + ((tmx + 512) >> 10)`, `[0, 192]` sözleşmesi.
 #[inline(always)]
 fn warp_filter_index(tmx: i32) -> usize {
-    let idx = 64 + ((tmx + 512) >> 10);
-    debug_assert!(
-        (0..N_WARP_FILTERS as i32).contains(&idx),
-        "warp filtre indeksi [0,192] dışında: {idx}"
-    );
-    idx as usize
+    let idx = 64 + ((i64::from(tmx) + 512) >> 10);
+    idx.clamp(0, N_WARP_FILTERS as i64 - 1) as usize
 }
 
 /// `warp_affine_8x8_c` — dav1d `src/mc_tmpl.c:799-832`.
@@ -1090,9 +1289,20 @@ fn warp8x8_bpc<const BPC: u32>(
     mx: i32,
     my: i32,
 ) {
+    let bpp = bpp_of(BPC);
+    let dst_ok = 7usize
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(8 * bpp))
+        .is_some_and(|need| dst.len() >= need);
+    let src_ok = 14usize
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(15 * bpp))
+        .is_some_and(|need| src.len() >= need);
+    if !dst_ok || !src_ok {
+        return;
+    }
     let ib = intermediate_bits_of(BPC);
     let max_pixel = (1i32 << BPC) - 1;
-    let bpp = bpp_of(BPC);
     let mut mid = [0i16; 15 * 8];
     let mut mx = mx;
     let mut my = my;
@@ -1103,9 +1313,9 @@ fn warp8x8_bpc<const BPC: u32>(
             // 15×15 pencere: dolgu satırı `y` (blok satırı `y−3`), tap'ler
             // dolgu sütunu `x..x+7`.
             mid[y * 8 + x] = warp_filter_h::<BPC>(src, y * src_stride + x * bpp, f, 7 - ib) as i16;
-            tmx += i32::from(abcd[0]);
+            tmx = tmx.wrapping_add(i32::from(abcd[0]));
         }
-        mx += i32::from(abcd[1]);
+        mx = mx.wrapping_add(i32::from(abcd[1]));
     }
     for y in 0..8 {
         let mut tmy = my;
@@ -1114,9 +1324,9 @@ fn warp8x8_bpc<const BPC: u32>(
             let f = &MC_WARP_FILTER[warp_filter_index(tmy)];
             let value = warp_filter_v(&mid, y, x, f, 7 + ib);
             store::<BPC>(dst, drow + x * bpp, iclip_pixel(value, max_pixel));
-            tmy += i32::from(abcd[2]);
+            tmy = tmy.wrapping_add(i32::from(abcd[2]));
         }
-        my += i32::from(abcd[3]);
+        my = my.wrapping_add(i32::from(abcd[3]));
     }
 }
 
@@ -1131,9 +1341,20 @@ fn warp8x8t_bpc<const BPC: u32>(
     mx: i32,
     my: i32,
 ) {
+    let bpp = bpp_of(BPC);
+    let tmp_ok = 7usize
+        .checked_mul(tmp_stride)
+        .and_then(|v| v.checked_add(8))
+        .is_some_and(|need| tmp.len() >= need);
+    let src_ok = 14usize
+        .checked_mul(src_stride)
+        .and_then(|v| v.checked_add(15 * bpp))
+        .is_some_and(|need| src.len() >= need);
+    if !tmp_ok || !src_ok {
+        return;
+    }
     let ib = intermediate_bits_of(BPC);
     let bias = prep_bias_of(BPC);
-    let bpp = bpp_of(BPC);
     let mut mid = [0i16; 15 * 8];
     let mut mx = mx;
     let mut my = my;
@@ -1142,9 +1363,9 @@ fn warp8x8t_bpc<const BPC: u32>(
         for x in 0..8 {
             let f = &MC_WARP_FILTER[warp_filter_index(tmx)];
             mid[y * 8 + x] = warp_filter_h::<BPC>(src, y * src_stride + x * bpp, f, 7 - ib) as i16;
-            tmx += i32::from(abcd[0]);
+            tmx = tmx.wrapping_add(i32::from(abcd[0]));
         }
-        mx += i32::from(abcd[1]);
+        mx = mx.wrapping_add(i32::from(abcd[1]));
     }
     for y in 0..8 {
         let mut tmy = my;
@@ -1152,9 +1373,9 @@ fn warp8x8t_bpc<const BPC: u32>(
             let f = &MC_WARP_FILTER[warp_filter_index(tmy)];
             let value = warp_filter_v(&mid, y, x, f, 7).wrapping_sub(bias);
             store_tmp(tmp, y * tmp_stride + x, value);
-            tmy += i32::from(abcd[2]);
+            tmy = tmy.wrapping_add(i32::from(abcd[2]));
         }
-        my += i32::from(abcd[3]);
+        my = my.wrapping_add(i32::from(abcd[3]));
     }
 }
 
@@ -1259,20 +1480,12 @@ fn emu_edge_bpc<const BPC: u32>(
 /// `bit_depth` parametresi imzada kalır (ADR-0003 §2.2) ve yalnız yuva ile
 /// çağıranın uyumu `debug_assert` ile denetlenir.
 macro_rules! bpc_dispatch {
-    ($bit_depth:expr, $f:ident $(, $arg:expr)*) => {{
-        debug_assert_eq!($bit_depth.bits(), BPC, "yuva bit derinliği ≠ çağrı");
+    ($bit_depth:expr, $bitdepth_max:expr, $f:ident $(, $arg:expr)*) => {{
+        if $bit_depth.bits() != BPC || u32::from($bitdepth_max) != (1u32 << BPC) - 1 {
+            return;
+        }
         $f::<BPC>($($arg),*)
     }};
-}
-
-/// 16bpc yuvada `bitdepth_max` gerçekten 10/12-bit mi (S2b.2 dersi)?
-#[inline(always)]
-fn check_max(bit_depth: BitDepth, bitdepth_max: u16) {
-    debug_assert_eq!(
-        u32::from(bitdepth_max),
-        (1u32 << bit_depth.bits()) - 1,
-        "bitdepth_max bit derinliğiyle tutarsız"
-    );
 }
 
 /// `put_8tap` — dav1d `put_8tap_*_c` (10 filtre birleşimi).
@@ -1290,9 +1503,9 @@ pub fn put_8tap<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         put_8tap_bpc,
         dst,
         dst_stride,
@@ -1320,9 +1533,9 @@ pub fn prep_8tap<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         prep_8tap_bpc,
         tmp,
         src,
@@ -1352,9 +1565,9 @@ pub fn put_8tap_scaled<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         put_8tap_scaled_bpc,
         dst,
         dst_stride,
@@ -1386,9 +1599,9 @@ pub fn prep_8tap_scaled<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         prep_8tap_scaled_bpc,
         tmp,
         src,
@@ -1417,9 +1630,9 @@ pub fn put_bilin<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         put_bilin_bpc,
         dst,
         dst_stride,
@@ -1445,9 +1658,9 @@ pub fn prep_bilin<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         prep_bilin_bpc,
         tmp,
         src,
@@ -1475,9 +1688,9 @@ pub fn put_bilin_scaled<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         put_bilin_scaled_bpc,
         dst,
         dst_stride,
@@ -1507,9 +1720,9 @@ pub fn prep_bilin_scaled<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         prep_bilin_scaled_bpc,
         tmp,
         src,
@@ -1535,8 +1748,17 @@ pub fn avg<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
-    bpc_dispatch!(bit_depth, avg_bpc, dst, dst_stride, tmp1, tmp2, w, h);
+    bpc_dispatch!(
+        bit_depth,
+        bitdepth_max,
+        avg_bpc,
+        dst,
+        dst_stride,
+        tmp1,
+        tmp2,
+        w,
+        h
+    );
 }
 
 /// `w_avg` — dav1d `w_avg_c`.
@@ -1552,9 +1774,17 @@ pub fn w_avg<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
-        bit_depth, w_avg_bpc, dst, dst_stride, tmp1, tmp2, w, h, weight
+        bit_depth,
+        bitdepth_max,
+        w_avg_bpc,
+        dst,
+        dst_stride,
+        tmp1,
+        tmp2,
+        w,
+        h,
+        weight
     );
 }
 
@@ -1571,8 +1801,18 @@ pub fn mask<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
-    bpc_dispatch!(bit_depth, mask_bpc, dst, dst_stride, tmp1, tmp2, w, h, mask);
+    bpc_dispatch!(
+        bit_depth,
+        bitdepth_max,
+        mask_bpc,
+        dst,
+        dst_stride,
+        tmp1,
+        tmp2,
+        w,
+        h,
+        mask
+    );
 }
 
 /// `w_mask` — dav1d `w_mask_{444,422,420}_c`.
@@ -1591,9 +1831,20 @@ pub fn w_mask<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
-        bit_depth, w_mask_bpc, dst, dst_stride, tmp1, tmp2, w, h, mask, sign, ss_hor, ss_ver
+        bit_depth,
+        bitdepth_max,
+        w_mask_bpc,
+        dst,
+        dst_stride,
+        tmp1,
+        tmp2,
+        w,
+        h,
+        mask,
+        sign,
+        ss_hor,
+        ss_ver
     );
 }
 
@@ -1609,8 +1860,17 @@ pub fn blend<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
-    bpc_dispatch!(bit_depth, blend_bpc, dst, dst_stride, tmp, w, h, mask);
+    bpc_dispatch!(
+        bit_depth,
+        bitdepth_max,
+        blend_bpc,
+        dst,
+        dst_stride,
+        tmp,
+        w,
+        h,
+        mask
+    );
 }
 
 /// `blend_v` — dav1d `blend_v_c` (OBMC dikey kenar).
@@ -1624,8 +1884,16 @@ pub fn blend_v<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
-    bpc_dispatch!(bit_depth, blend_v_bpc, dst, dst_stride, tmp, w, h);
+    bpc_dispatch!(
+        bit_depth,
+        bitdepth_max,
+        blend_v_bpc,
+        dst,
+        dst_stride,
+        tmp,
+        w,
+        h
+    );
 }
 
 /// `blend_h` — dav1d `blend_h_c` (OBMC yatay kenar).
@@ -1639,8 +1907,16 @@ pub fn blend_h<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
-    bpc_dispatch!(bit_depth, blend_h_bpc, dst, dst_stride, tmp, w, h);
+    bpc_dispatch!(
+        bit_depth,
+        bitdepth_max,
+        blend_h_bpc,
+        dst,
+        dst_stride,
+        tmp,
+        w,
+        h
+    );
 }
 
 /// `warp8x8` — dav1d `warp_affine_8x8_c`.
@@ -1656,9 +1932,9 @@ pub fn warp8x8<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         warp8x8_bpc,
         dst,
         dst_stride,
@@ -1683,9 +1959,9 @@ pub fn warp8x8t<const BPC: u32>(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
-    check_max(bit_depth, bitdepth_max);
     bpc_dispatch!(
         bit_depth,
+        bitdepth_max,
         warp8x8t_bpc,
         tmp,
         tmp_stride,

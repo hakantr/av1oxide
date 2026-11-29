@@ -1334,7 +1334,26 @@ fn cfl_pred_impl<const HIGHBD: bool>(
         "cfl_pred alpha q3 [-16,16] dışında: {alpha}"
     );
     validate_dst::<HIGHBD>(dst, dst_stride, width, height);
-    validate_edge::<HIGHBD>(edge, height, width);
+    match mode {
+        CflPredMode::Dc => validate_edge::<HIGHBD>(edge, height, width),
+        CflPredMode::TopDc => validate_edge::<HIGHBD>(edge, 0, width),
+        CflPredMode::LeftDc => {
+            let bytes = pixel_bytes::<HIGHBD>();
+            assert!(
+                edge.topleft >= height * bytes
+                    && edge.topleft.is_multiple_of(bytes)
+                    && edge.bytes.len() >= edge.topleft,
+                "cfl_pred LeftDc kenar dilimi sol komşuları kapsamıyor"
+            );
+        }
+        CflPredMode::Dc128 => {
+            let bytes = pixel_bytes::<HIGHBD>();
+            assert!(
+                edge.topleft.is_multiple_of(bytes) && edge.bytes.len() >= edge.topleft,
+                "cfl_pred Dc128 kenar dilimi topleft sınırını sağlamıyor"
+            );
+        }
+    }
     assert!(ac.len() >= width * height, "cfl_pred ac dilimi kısa");
     let max = if HIGHBD {
         assert!(bitdepth_max <= 4095, "16bpc bitdepth_max 4095'i aşamaz");
@@ -1589,5 +1608,26 @@ mod tests {
             );
         }));
         assert!(result.is_err(), "kısa kenar dilimi panik üretmeliydi");
+    }
+
+    #[test]
+    fn cfl_pred_dc128_ve_tek_kenar_kipleri_gereksiz_komsu_istemez() {
+        use crate::dsp::ipred::Edge;
+        use crate::frame::BitDepth;
+
+        let mut dst = [0u8; 16];
+        let ac = [0i16; 16];
+        super::cfl_pred_dc_128::<8>(
+            &mut dst,
+            4,
+            Edge::new(&[], 0),
+            4,
+            4,
+            &ac,
+            0,
+            BitDepth::Eight,
+            255,
+        );
+        assert_eq!(dst, [128u8; 16]);
     }
 }

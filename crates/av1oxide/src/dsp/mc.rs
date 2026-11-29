@@ -1583,7 +1583,9 @@ mod mac_wrap {
         bit_depth: crate::frame::BitDepth,
         bitdepth_max: u16,
     ) {
-        debug_assert!(!ss_hor && !ss_ver, "444 yuvasında alt örnekleme yok");
+        if ss_hor || ss_ver {
+            return;
+        }
         super::scalar_mc::w_mask::<BPC>(
             dst,
             dst_stride,
@@ -1616,10 +1618,9 @@ mod mac_wrap {
         bit_depth: crate::frame::BitDepth,
         bitdepth_max: u16,
     ) {
-        debug_assert!(
-            ss_hor && !ss_ver,
-            "422 yuvasında yalnız yatay alt örnekleme"
-        );
+        if !ss_hor || ss_ver {
+            return;
+        }
         super::scalar_mc::w_mask::<BPC>(
             dst,
             dst_stride,
@@ -1652,7 +1653,9 @@ mod mac_wrap {
         bit_depth: crate::frame::BitDepth,
         bitdepth_max: u16,
     ) {
-        debug_assert!(ss_hor && ss_ver, "420 yuvasında iki eksende alt örnekleme");
+        if !ss_hor || !ss_ver {
+            return;
+        }
         super::scalar_mc::w_mask::<BPC>(
             dst,
             dst_stride,

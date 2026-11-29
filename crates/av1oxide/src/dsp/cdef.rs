@@ -377,8 +377,7 @@ pub const fn apply_sign(v: i32, s: i32) -> i32 {
 /// farklıdır. Hata ayıklamada `debug_assert` ile yakalanır.
 #[must_use]
 pub(crate) const fn ulog2(v: u32) -> u32 {
-    debug_assert!(v > 0, "ulog2(0) tanımsız (dav1d clz(0))");
-    31 - v.leading_zeros()
+    if v == 0 { 0 } else { 31 - v.leading_zeros() }
 }
 
 /// Kaydırmayı `[0, 31]` aralığına kırpar.

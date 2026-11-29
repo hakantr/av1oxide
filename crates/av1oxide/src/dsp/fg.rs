@@ -256,9 +256,10 @@ pub fn fgy_sozlesmesi(
     bh: usize,
     data: &FilmGrainData,
 ) -> bool {
-    pw > 0
+    (1..=(1 << 16)).contains(&pw)
         && (1..=FG_BLOCK_SIZE).contains(&bh)
         && stride >= pw
+        && stride <= (1 << 20)
         && (8..=11).contains(&data.scaling_shift)
         && bolge_sonu(bh, stride, pw).is_some_and(|n| src_len >= n && dst_len >= n)
 }
@@ -302,6 +303,7 @@ pub fn fguv_sozlesmesi(
     fgy_sozlesmesi(dst_len, src_len, stride, pw, bh, data)
         && bh <= FG_BLOCK_SIZE >> sy
         && uv_katsayi_sozlesmesi(data, uv)
+        && luma_stride <= (1 << 20)
         && luma_son.is_some_and(|son| {
             luma_stride >= son
                 && ((bh - 1) << sy)
@@ -328,9 +330,10 @@ pub fn fgy16_sozlesmesi(
 ) -> bool {
     let son_bayt = pw.checked_mul(2);
     matches!(bd, FgBitDepth::B10 | FgBitDepth::B12)
-        && pw > 0
+        && (1..=(1 << 16)).contains(&pw)
         && (1..=FG_BLOCK_SIZE).contains(&bh)
         && stride.is_multiple_of(2)
+        && stride <= (1 << 20)
         && (8..=11).contains(&data.scaling_shift)
         && son_bayt.is_some_and(|son| {
             stride >= son
@@ -370,6 +373,7 @@ pub fn fguv16_sozlesmesi(
         && bh <= FG_BLOCK_SIZE >> sy
         && uv_katsayi_sozlesmesi(data, uv)
         && luma_stride.is_multiple_of(2)
+        && luma_stride <= (1 << 20)
         && luma_son.is_some_and(|son| {
             luma_stride >= son
                 && ((bh - 1) << sy)
