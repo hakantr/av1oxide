@@ -3498,4 +3498,72 @@ fn avif_box_order_iinf_count_and_essential_property_guards() {
         parse_info(&[ftyp.as_slice(), meta_dup_ipma.as_slice()].concat()),
         Err(Error::InvalidData(_))
     ));
+
+    // 4. Aynı öğeye birden fazla ispe veya birden fazla av1C bağlanması reddedilmeli.
+    let ipco_two_ispe = make_box(
+        b"ipco",
+        &[ispe.as_slice(), ispe.as_slice(), av1c.as_slice()].concat(),
+    );
+    let mut ipma_two_ispe_body = Vec::new();
+    ipma_two_ispe_body.extend_from_slice(&1u32.to_be_bytes());
+    ipma_two_ispe_body.extend_from_slice(&1u16.to_be_bytes());
+    ipma_two_ispe_body.push(3);
+    ipma_two_ispe_body.push(1);
+    ipma_two_ispe_body.push(2);
+    ipma_two_ispe_body.push(0x83);
+    let ipma_two_ispe = make_full_box(b"ipma", 0, 0, &ipma_two_ispe_body);
+    let meta_two_ispe = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            ok_iinf.as_slice(),
+            make_box(
+                b"iprp",
+                &[ipco_two_ispe.as_slice(), ipma_two_ispe.as_slice()].concat(),
+            )
+            .as_slice(),
+            iloc.as_slice(),
+            idat.as_slice(),
+        ]
+        .concat(),
+    );
+    let file_two_ispe = [ftyp.as_slice(), meta_two_ispe.as_slice()].concat();
+    assert!(matches!(
+        parse_info(&file_two_ispe),
+        Err(Error::InvalidData(_))
+    ));
+    assert!(matches!(decode(&file_two_ispe), Err(Error::InvalidData(_))));
+
+    // 5. iloc construction_method=2 ve index_size=4 iken extent_index=0 reddedilmeli.
+    let mut bad_m2_iloc_body = vec![0x44, 0x04]; // offset=4, length=4, base=0, index=4
+    bad_m2_iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_count = 1
+    bad_m2_iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_id = 1
+    bad_m2_iloc_body.extend_from_slice(&2u16.to_be_bytes()); // construction_method = 2
+    bad_m2_iloc_body.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index = 0
+    bad_m2_iloc_body.extend_from_slice(&1u16.to_be_bytes()); // extent_count = 1
+    bad_m2_iloc_body.extend_from_slice(&0u32.to_be_bytes()); // extent_index = 0 (geçersiz!)
+    bad_m2_iloc_body.extend_from_slice(&0u32.to_be_bytes()); // extent_offset = 0
+    bad_m2_iloc_body.extend_from_slice(&10u32.to_be_bytes()); // extent_length = 10
+    let bad_m2_iloc = make_full_box(b"iloc", 1, 0, &bad_m2_iloc_body);
+    let meta_bad_m2 = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            ok_iinf.as_slice(),
+            iprp_ok.as_slice(),
+            bad_m2_iloc.as_slice(),
+            idat.as_slice(),
+        ]
+        .concat(),
+    );
+    assert!(matches!(
+        parse_info(&[ftyp.as_slice(), meta_bad_m2.as_slice()].concat()),
+        Err(Error::InvalidData(_))
+    ));
 }

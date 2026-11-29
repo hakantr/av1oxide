@@ -255,12 +255,22 @@ fn inspect_item_dimensions(
     for (p, _) in props {
         match p {
             ItemProperty::Ispe { width, height } => {
+                if ispe_dims.is_some() {
+                    return Err(Error::InvalidData(
+                        "öğede birden fazla ispe özelliği bulunamaz",
+                    ));
+                }
                 if *width == 0 || *height == 0 {
                     return Err(Error::InvalidData("ispe genişlik veya yüksekliği sıfır"));
                 }
                 ispe_dims = Some((*width, *height));
             }
             ItemProperty::Av1C(av1c) => {
+                if av1c_bd.is_some() {
+                    return Err(Error::InvalidData(
+                        "öğede birden fazla av1C özelliği bulunamaz",
+                    ));
+                }
                 let (bd, cf) = av1c_to_format(av1c)?;
                 av1c_bd = Some(bd);
                 av1c_cf = Some(cf);
@@ -326,7 +336,7 @@ fn inspect_item_dimensions(
         ));
     }
 
-    let (mut w, mut h, bd, cf) = match &info.item_type {
+    let (mut w, mut h, bd, mut cf) = match &info.item_type {
         b"av01" => {
             if config.strict && ispe_dims.is_none() {
                 return Err(Error::InvalidData(
@@ -431,6 +441,7 @@ fn inspect_item_dimensions(
             let (grid_bytes, grid_guard) = container.resolve_item_data(item_id, butce)?;
             let grid = parse_grid_descriptor(&grid_bytes)?;
             drop((grid_bytes, grid_guard));
+            check_pixel_and_byte_budget(grid.output_width, grid.output_height, 0, config)?;
             let (tile_ids, _tile_ids_guard) =
                 container.references_from_slice(item_id, b"dimg", butce)?;
             let tile_count = tile_ids.len();
@@ -623,6 +634,9 @@ fn inspect_item_dimensions(
         && (angle & 1) != 0
     {
         core::mem::swap(&mut w, &mut h);
+        if !is_alpha && cf == ChromaFormat::C422 {
+            cf = ChromaFormat::C444;
+        }
     }
     check_pixel_and_byte_budget(w, h, 0, config)?;
 
@@ -1222,6 +1236,13 @@ fn parse_info_from_container(
                         "alfa düzlemi bit derinliği birincil görüntü bit derinliğiyle eşleşmiyor",
                     ));
                 }
+                if alpha_inspected.raw_width != inspected.raw_width
+                    || alpha_inspected.raw_height != inspected.raw_height
+                {
+                    return Err(Error::InvalidData(
+                        "alfa düzlemi dönüşüm öncesi ham boyutları birincil görüntüyle eşleşmiyor",
+                    ));
+                }
                 let primary_x = extract_item_clap_irot_imir(container, primary_id)?;
                 let alpha_x = extract_item_clap_irot_imir(container, *aid)?;
                 let alpha_has_x = alpha_x.0.is_some() || alpha_x.1.is_some() || alpha_x.2.is_some();
@@ -1253,6 +1274,7 @@ fn parse_info_from_container(
                 let (grid_bytes, grid_guard) = container.resolve_item_data(*grid_item_id, butce)?;
                 let grid = parse_grid_descriptor(&grid_bytes)?;
                 drop((grid_bytes, grid_guard));
+                check_pixel_and_byte_budget(grid.output_width, grid.output_height, 0, config)?;
                 let rows = grid.rows as usize;
                 let cols = grid.cols as usize;
                 let expected = rows
@@ -1342,6 +1364,11 @@ fn parse_info_from_container(
                 let mut grid_ispe: Option<(u32, u32)> = None;
                 for (p, _) in container.item_properties(*grid_item_id)? {
                     if let ItemProperty::Ispe { width, height } = p {
+                        if grid_ispe.is_some() {
+                            return Err(Error::InvalidData(
+                                "öğede birden fazla ispe özelliği bulunamaz",
+                            ));
+                        }
                         if *width == 0
                             || *height == 0
                             || *width > grid.output_width
@@ -1634,7 +1661,14 @@ fn decode_av01_item(
 
     for (p, _) in props {
         match p {
-            ItemProperty::Av1C(av1c) => av1c_opt = Some(av1c),
+            ItemProperty::Av1C(av1c) => {
+                if av1c_opt.is_some() {
+                    return Err(Error::InvalidData(
+                        "öğede birden fazla av1C özelliği bulunamaz",
+                    ));
+                }
+                av1c_opt = Some(av1c);
+            }
             ItemProperty::Pixi { bits_per_channel } => {
                 if let Some(&first_bpc) = bits_per_channel.first() {
                     let bd =
@@ -1651,6 +1685,11 @@ fn decode_av01_item(
             ItemProperty::A1lx(sizes) => a1lx_opt = Some(*sizes),
             ItemProperty::Lsel(ls) => layer_sel = Some(*ls),
             ItemProperty::Ispe { width, height } => {
+                if has_ispe {
+                    return Err(Error::InvalidData(
+                        "öğede birden fazla ispe özelliği bulunamaz",
+                    ));
+                }
                 if *width == 0 || *height == 0 {
                     return Err(Error::InvalidData("ispe genişlik veya yüksekliği sıfır"));
                 }
@@ -3062,10 +3101,16 @@ fn decode_item_planar_with_raw_dims(
 
     let props = container.item_properties(item_id)?;
     let mut has_ispe = false;
+    let mut seen_av1c = false;
     let mut item_pixi_bd: Option<BitDepth> = None;
     for (p, _) in props {
         match p {
             ItemProperty::Ispe { width, height } => {
+                if has_ispe {
+                    return Err(Error::InvalidData(
+                        "öğede birden fazla ispe özelliği bulunamaz",
+                    ));
+                }
                 if *width == 0 || *height == 0 || *width > buf.width || *height > buf.height {
                     return Err(Error::InvalidData(
                         "ispe boyutları sıfır veya çözülen görüntü boyutlarından büyük",
@@ -3091,6 +3136,12 @@ fn decode_item_planar_with_raw_dims(
                 }
             }
             ItemProperty::Av1C(av1c) => {
+                if seen_av1c {
+                    return Err(Error::InvalidData(
+                        "öğede birden fazla av1C özelliği bulunamaz",
+                    ));
+                }
+                seen_av1c = true;
                 let (exp_bd, exp_cf) = av1c_to_format(av1c)?;
                 if buf.bit_depth != exp_bd || (!is_alpha && buf.chroma_format != exp_cf) {
                     return Err(Error::InvalidData(
@@ -3229,8 +3280,20 @@ fn decode_from_container(
     let alpha_plane = if let Some(src) = alpha_src {
         let alpha_buf = match src {
             AlphaSource::Direct(aid) => {
-                let mut ab =
-                    decode_item_planar(container, *aid, config, config.n_threads, true, 0, &butce)?;
+                let (mut ab, alpha_raw_w, alpha_raw_h) = decode_item_planar_with_raw_dims(
+                    container,
+                    *aid,
+                    config,
+                    config.n_threads,
+                    true,
+                    0,
+                    &butce,
+                )?;
+                if alpha_raw_w != base_raw_w || alpha_raw_h != base_raw_h {
+                    return Err(Error::InvalidData(
+                        "alfa düzlemi dönüşüm öncesi ham boyutları birincil görüntüyle eşleşmiyor",
+                    ));
+                }
                 let primary_x = extract_item_clap_irot_imir(container, primary_id)?;
                 let alpha_x = extract_item_clap_irot_imir(container, *aid)?;
                 let alpha_has_transforms =
@@ -3263,8 +3326,15 @@ fn decode_from_container(
                     0,
                     &butce,
                 )?;
+                let mut seen_grid_ispe = false;
                 for (p, _) in container.item_properties(*grid_item_id)? {
                     if let ItemProperty::Ispe { width, height } = p {
+                        if seen_grid_ispe {
+                            return Err(Error::InvalidData(
+                                "öğede birden fazla ispe özelliği bulunamaz",
+                            ));
+                        }
+                        seen_grid_ispe = true;
                         if *width == 0 || *height == 0 || *width > ab.width || *height > ab.height {
                             return Err(Error::InvalidData(
                                 "ispe boyutları sıfır veya çözülen görüntü boyutlarından büyük",

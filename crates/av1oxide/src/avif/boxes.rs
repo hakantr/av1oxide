@@ -1782,6 +1782,11 @@ fn parse_iloc(
                 let idx = read_uint_n(body, pos, index_size)
                     .ok_or(Error::InvalidData("kesik iloc extent_index"))?;
                 pos += index_size;
+                if construction_method == 2 && idx == 0 {
+                    return Err(Error::InvalidData(
+                        "iloc construction_method=2 için extent_index 0 olamaz",
+                    ));
+                }
                 idx
             } else {
                 0
@@ -2392,7 +2397,8 @@ impl<'a> AvifContainer<'a> {
                 }
             }
             2 => {
-                let dimg_targets = self.references_from(item_id, b"iloc");
+                let (dimg_targets, _targets_guard) =
+                    self.references_from_slice(item_id, b"iloc", butce)?;
                 let mut total_len = 0usize;
                 for ext in &loc.extents {
                     let len = usize::try_from(ext.extent_length).map_err(|_| {
@@ -2419,7 +2425,17 @@ impl<'a> AvifContainer<'a> {
                     .map_err(|_| Error::AllocationFailed {
                         requested: total_len,
                     })?;
-                let mut resolved_cache: Vec<(u32, Cow<'b, [u8]>, ButceTutucu)> = Vec::new();
+                type ResolvedCacheEntry<'a> = (u32, Cow<'a, [u8]>, ButceTutucu);
+                let cache_cap = loc.extents.len().min(dimg_targets.len());
+                let cache_vec_bytes =
+                    cache_cap.saturating_mul(core::mem::size_of::<ResolvedCacheEntry<'b>>());
+                let _cache_guard = Butce::tut(butce, cache_vec_bytes)?;
+                let mut resolved_cache: Vec<ResolvedCacheEntry<'b>> = Vec::new();
+                resolved_cache.try_reserve_exact(cache_cap).map_err(|_| {
+                    Error::AllocationFailed {
+                        requested: cache_vec_bytes,
+                    }
+                })?;
                 for ext in &loc.extents {
                     let idx = if ext.extent_index > 0 {
                         usize::try_from(ext.extent_index - 1)
@@ -2427,7 +2443,7 @@ impl<'a> AvifContainer<'a> {
                     } else {
                         0
                     };
-                    let target_id = dimg_targets.clone().nth(idx).ok_or(Error::InvalidData(
+                    let target_id = *dimg_targets.get(idx).ok_or(Error::InvalidData(
                         "iloc construction_method=2 hedef öğesi yok",
                     ))?;
                     let cache_pos = if let Some(pos) = resolved_cache
@@ -2458,7 +2474,7 @@ impl<'a> AvifContainer<'a> {
                     ))?;
                     buf.extend_from_slice(slice);
                 }
-                drop(resolved_cache);
+                drop((resolved_cache, _cache_guard, dimg_targets, _targets_guard));
                 (Cow::Owned(buf), g)
             }
             _ => {
