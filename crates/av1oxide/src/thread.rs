@@ -187,6 +187,18 @@ struct BatchBarrier {
     done_cv: Condvar,
 }
 
+impl BatchBarrier {
+    fn finish_tasks(&self, count: usize) {
+        // ORDERING: Son görev önceki tüm tamamlamaları Acquire ile birleştirir
+        // ve çıktı yazımlarını Release ile çağıran iş parçacığına yayınlar.
+        if count != 0 && self.remaining.fetch_sub(count, Ordering::AcqRel) == count {
+            let mut done = self.done_lock.lock();
+            *done = true;
+            self.done_cv.notify_all();
+        }
+    }
+}
+
 /// Tek bir `execute_tasks` / `execute_indexed` çağrısına (kuşağına) özel,
 /// diğer kuşaklardan tamamen yalıtılmış görev partisi durumu.
 ///
@@ -244,27 +256,21 @@ impl Drop for TaskDoneGuard<'_> {
                 Error::InvalidState("paralel işçi görevi panikledi"),
             );
         }
-        // ORDERING: Görevin çıktı dilimine yaptığı tüm yazımları (`Release`)
-        // bariyer sonrasındaki ana iş parçacığına yayınlar; son görev
-        // `Acquire` ile önceki tüm görevlerin tamamlamalarını birleştirir
-        // (`AcqRel`, ADR-0004 §4).
-        if self.batch.barrier.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
-            let mut done = self.batch.barrier.done_lock.lock();
-            *done = true;
-            self.batch.barrier.done_cv.notify_all();
-        }
+        self.batch.barrier.finish_tasks(1);
     }
 }
 
 impl TaskBatch {
     /// Bu partideki görevleri atomik sayaçtan çekerek çalıştırır.
     fn drain_tasks(&self, worker_id: usize) {
-        loop {
-            // ORDERING: Bu partideki her görevi tam bir işçiye atomik olarak atar.
-            let idx = self.next_task.fetch_add(1, Ordering::Relaxed);
-            if idx >= self.n_tasks {
-                break;
-            }
+        // ORDERING: Her görevi bir işçiye atar ve sayaç parti sınırına
+        // ulaştığında artışı durdurur.
+        while let Ok(idx) = self
+            .next_task
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |idx| {
+                (idx < self.n_tasks).then(|| idx + 1)
+            })
+        {
             let mut done_guard = TaskDoneGuard {
                 batch: self,
                 idx,
@@ -272,10 +278,12 @@ impl TaskBatch {
             };
             // ORDERING: Daha küçük indeksli bir görev zaten hata verdiyse,
             // deterministik ilk-hata sonucu (`first_error_idx`) değişmeyeceği
-            // için bu görevi erken atla (ADR-0004 §4-5).
+            // için bu görevi ve henüz alınmamış kuyruğu atla (ADR-0004 §4-5).
             if idx > self.first_error_idx.load(Ordering::Acquire) {
+                let next = self.next_task.swap(self.n_tasks, Ordering::Relaxed);
+                self.barrier.finish_tasks(self.n_tasks - next);
                 done_guard.completed = true;
-                continue;
+                break;
             }
             #[cfg(feature = "std")]
             {
@@ -385,6 +393,12 @@ impl FrameSlot {
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) const fn capi_pic_id(&self) -> u64 {
         self.capi_pic_id
+    }
+
+    /// Bekleyen veya hazır vaat, aynı kimlikteki C-ABI tamponunu canlı tutar.
+    #[cfg_attr(not(feature = "std"), allow(dead_code))]
+    pub(crate) fn has_live_capi_pic_id(&self, id: u64) -> bool {
+        self.capi_pic_id == id && !matches!(*self.state.lock(), SlotState::Failed)
     }
 
     /// `Loop Restoration` biter bitmez (gecikmeli Film Grain'den **önce**)
@@ -1029,6 +1043,39 @@ mod tests {
         })
         .expect("tek thread çalışmalı");
         assert_eq!(items, vec![1, 12, 23, 34]);
+    }
+
+    #[test]
+    fn gorev_sayaci_son_indekste_tasmaz() {
+        use super::{BatchBarrier, Condvar, Mutex, TaskBatch};
+        use alloc::{boxed::Box, sync::Arc};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        use crossbeam_utils::CachePadded;
+
+        for (first_error_idx, expected_calls) in [(usize::MAX, 2), (0, 0)] {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let worker_calls = Arc::clone(&calls);
+            let batch = TaskBatch {
+                n_tasks: usize::MAX,
+                next_task: CachePadded::new(AtomicUsize::new(usize::MAX - 2)),
+                first_error_idx: CachePadded::new(AtomicUsize::new(first_error_idx)),
+                first_error: Arc::new(Mutex::new(None)),
+                runner: Box::new(move |_, idx, _| {
+                    assert!(idx >= usize::MAX - 2);
+                    worker_calls.fetch_add(1, Ordering::Relaxed);
+                }),
+                barrier: Arc::new(BatchBarrier {
+                    remaining: CachePadded::new(AtomicUsize::new(2)),
+                    active_holders: CachePadded::new(AtomicUsize::new(0)),
+                    done_lock: Mutex::new(false),
+                    done_cv: Condvar::new(),
+                }),
+            };
+            batch.drain_tasks(0);
+            assert_eq!(batch.next_task.load(Ordering::Relaxed), usize::MAX);
+            assert_eq!(batch.barrier.remaining.load(Ordering::Relaxed), 0);
+            assert_eq!(calls.load(Ordering::Relaxed), expected_calls);
+        }
     }
 
     #[cfg(feature = "std")]
