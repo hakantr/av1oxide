@@ -1,6 +1,6 @@
 //! Skaler `pal_idx_finish` çekirdeği — S2b.2.
 //!
-//! dav1d `src/pal.c:37-57` gövdesinin birebir portu. Sözleşme ve kaynak
+//! dav1d `src/pal.c:37-57` ile aynı paketleme ve dolgu. Sözleşme ve kaynak
 //! eşlemesi [`crate::dsp::pal`] belgesindedir.
 //!
 //! ## Yuvarlama / aritmetik
@@ -21,8 +21,8 @@
 ///
 /// # Panikler
 ///
-/// `bw`/`bh` 4..64 ve 2'nin kuvveti değilse, `w`/`h` 4'ün katı değilse ya da
-/// dilimler kısaşa panikler.
+/// Blok boyutları 4..=64 içinde ikinin kuvveti, görünür boyutlar blok içinde
+/// dördün katı olmalıdır. Geçersiz boyutlar veya kısa dilimler panik üretir.
 pub fn pal_idx_finish(dst: &mut [u8], src: &[u8], bw: usize, bh: usize, w: usize, h: usize) {
     assert!(
         (4..=64).contains(&bw) && bw.is_power_of_two(),
@@ -33,11 +33,11 @@ pub fn pal_idx_finish(dst: &mut [u8], src: &[u8], bw: usize, bh: usize, w: usize
         "pal_idx_finish bh 4..=64 ve 2'nin kuvveti olmalı: {bh}"
     );
     assert!(
-        (4..=w).contains(&w) && w <= bw && w.is_multiple_of(4),
+        w >= 4 && w <= bw && w.is_multiple_of(4),
         "pal_idx_finish w 4..=bw ve 4'ün katı olmalı: {w}"
     );
     assert!(
-        (4..=h).contains(&h) && h <= bh && h.is_multiple_of(4),
+        h >= 4 && h <= bh && h.is_multiple_of(4),
         "pal_idx_finish h 4..=bh ve 4'ün katı olmalı: {h}"
     );
     assert!(
@@ -55,35 +55,53 @@ pub fn pal_idx_finish(dst: &mut [u8], src: &[u8], bw: usize, bh: usize, w: usize
         dst_bw * bh
     );
 
-    for y in 0..h {
-        let src_row = y * bw;
-        let dst_row = y * dst_bw;
-        for x in 0..dst_width {
-            // `pal.c:51`: C'de `int` OR + `uint8_t` daraltma; Rust'ta `u8`
-            // işlemleri aynı alt 8 biti verir (`<< 4` üst bitleri atar).
-            dst[dst_row + x] = src[src_row + x * 2] | (src[src_row + x * 2 + 1] << 4);
+    let (visible_rows, bottom_rows) = dst[..dst_bw * bh].split_at_mut(dst_bw * h);
+    if dst_width == dst_bw {
+        let (groups, dst_tail) = visible_rows.as_chunks_mut::<16>();
+        let (indices, src_tail) = src[..bw * h].as_chunks::<32>();
+        for (out, input) in groups.iter_mut().zip(indices) {
+            let pairs = input.as_chunks::<2>().0;
+            // Sabit sayıda çift derleyicinin bu döngüyü vektörlemesini sağlar.
+            *out = core::array::from_fn(|i| pairs[i][0] | (pairs[i][1] << 4));
         }
-        if dst_width < dst_bw {
-            // `pal.c:53`: `src[w-1] * 0x11`. İndeksler `read_pal_indices`'ten
-            // 0..=7 gelir (`decode_symbol_adapt` < `pal_sz ≤ 8`), yani
-            // `7 * 17 = 119 < 256` ⇒ `u8` taşması **oluşamaz**; doğrudan birim
-            // çağrılarında >15 girdi gelse bile C'deki `(uint8_t)(int * 0x11)`
-            // ile birebir kalması için `wrapping_mul` kullanılır.
-            let fill = src[src_row + w - 1].wrapping_mul(0x11);
-            for x in dst_width..dst_bw {
-                dst[dst_row + x] = fill;
-            }
+        pack_indices(dst_tail, src_tail);
+    } else {
+        for (src_row, dst_row) in src[..bw * h]
+            .chunks_exact(bw)
+            .zip(visible_rows.chunks_exact_mut(dst_bw))
+        {
+            let (packed, right) = dst_row.split_at_mut(dst_width);
+            pack_indices(packed, &src_row[..w]);
+            // C ile aynı u8 daraltması, çağıranın verdiği her indeks için korunur.
+            right.fill(src_row[w - 1].wrapping_mul(0x11));
         }
     }
 
-    if h < bh {
-        let last_row = (h - 1) * dst_bw;
-        for y in h..bh {
-            let dst_row = y * dst_bw;
-            for x in 0..dst_bw {
-                dst[dst_row + x] = dst[last_row + x];
-            }
-        }
+    let last_row = &visible_rows[(h - 1) * dst_bw..];
+    for dst_row in bottom_rows.chunks_exact_mut(dst_bw) {
+        dst_row.copy_from_slice(last_row);
+    }
+}
+
+#[inline]
+fn pack_indices(dst: &mut [u8], src: &[u8]) {
+    let (wide_groups, dst) = dst.as_chunks_mut::<16>();
+    let (wide_indices, src) = src.as_chunks::<32>();
+    for (out, input) in wide_groups.iter_mut().zip(wide_indices) {
+        let pairs = input.as_chunks::<2>().0;
+        *out = core::array::from_fn(|i| pairs[i][0] | (pairs[i][1] << 4));
+    }
+    let (groups, tail) = dst.as_chunks_mut::<4>();
+    let (indices, remaining) = src.as_chunks::<8>();
+    for (out, input) in groups.iter_mut().zip(indices) {
+        let word = u64::from_le_bytes(*input);
+        // Her 16 bitlik çiftin alt baytında paketlenmiş iki indeksi oluştur.
+        let pairs = (word & 0x00ff_00ff_00ff_00ff) | ((word >> 4) & 0x00f0_00f0_00f0_00f0);
+        let packed = (pairs | (pairs >> 8)) & 0x0000_ffff_0000_ffff;
+        *out = ((packed | (packed >> 16)) as u32).to_le_bytes();
+    }
+    for (byte, &[lo, hi]) in tail.iter_mut().zip(remaining.as_chunks::<2>().0) {
+        *byte = lo | (hi << 4);
     }
 }
 
@@ -125,6 +143,32 @@ mod tests {
         for y in 8..16 {
             for x in 0..8 {
                 assert_eq!(dst[y * 8 + x], dst[7 * 8 + x]);
+            }
+        }
+    }
+
+    #[test]
+    fn tum_bloklarda_cift_paketlemesi_ve_dolgu() {
+        let src: [u8; 64 * 64] = core::array::from_fn(|i| ((i * 37) ^ (i >> 5)) as u8);
+        let mut dst = [0u8; 64 * 64 / 2];
+        for bw in [4, 8, 16, 32, 64] {
+            for bh in [4, 8, 16, 32, 64] {
+                for w in (4..=bw).step_by(4) {
+                    for h in [4, bh] {
+                        pal_idx_finish(&mut dst, &src, bw, bh, w, h);
+                        for (y, row) in dst[..bw * bh / 2].chunks_exact(bw / 2).enumerate() {
+                            let src_row = &src[y.min(h - 1) * bw..];
+                            for (x, &packed) in row.iter().enumerate() {
+                                let expected = if x < w / 2 {
+                                    src_row[2 * x] | (src_row[2 * x + 1] << 4)
+                                } else {
+                                    src_row[w - 1].wrapping_mul(0x11)
+                                };
+                                assert_eq!(packed, expected, "{bw}x{bh}/{w}x{h} ({x}, {y})");
+                            }
+                        }
+                    }
+                }
             }
         }
     }
