@@ -927,8 +927,16 @@ pub(crate) fn apply_grain_from_pic_mut(
 
     let rows = pic.height.div_ceil(FG_BLOCK_SIZE);
     if pool.is_parallel() && rows > 1 && trace.is_none() {
+        use crate::frame::butce::arc_alloc_bytes;
         use alloc::sync::Arc;
+
         let prep = prep_grain(pic.width, pic.height, bd, layout, data, dsp, None);
+        let source_bytes = arc_alloc_bytes::<[Vec<u8>; 3]>();
+        butce.ayir(source_bytes)?;
+        let _source_guard = PicGrainTempBudgetGuard {
+            butce,
+            bytes: source_bytes,
+        };
         let src_arc = Arc::new([
             core::mem::take(&mut pic.data[0]),
             core::mem::take(&mut pic.data[1]),
@@ -1142,7 +1150,7 @@ fn apply_grain_into_out_slices(
     let cpw = (w + ss_x) >> ss_x;
     let rows = h.div_ceil(FG_BLOCK_SIZE);
     if pool.is_parallel() && rows > 1 && trace.is_none() {
-        use crate::frame::butce::kopya_vec;
+        use crate::frame::butce::{arc_alloc_bytes, kopya_vec};
         use alloc::sync::Arc;
         drop(src_strip);
         drop(luma_strip);
@@ -1152,7 +1160,8 @@ fn apply_grain_into_out_slices(
             0
         })
         .saturating_add(if do_u { src_data[1].len() } else { 0 })
-        .saturating_add(if do_v { src_data[2].len() } else { 0 });
+        .saturating_add(if do_v { src_data[2].len() } else { 0 })
+        .saturating_add(arc_alloc_bytes::<[Vec<u8>; 3]>());
         butce.ayir(shared_bytes)?;
         let _shared_guard = PicGrainTempBudgetGuard {
             butce,
