@@ -986,7 +986,17 @@ fn find_and_validate_tmap(
     for (p, _) in tmap_props {
         match p {
             ItemProperty::Ispe { width, height } => {
+                if tmap_ispe.is_some() || *width == 0 || *height == 0 {
+                    return Err(Error::InvalidData(
+                        "tmap öğesinde geçersiz veya birden fazla ispe özelliği",
+                    ));
+                }
                 tmap_ispe = Some((*width, *height));
+            }
+            ItemProperty::Av1C(_) => {
+                return Err(Error::InvalidData(
+                    "tmap türetilmiş öğesine av1C özelliği bağlanamaz",
+                ));
             }
             ItemProperty::ColrNclx(c) => {
                 if seen_alt_nclx {

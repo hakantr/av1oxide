@@ -1611,6 +1611,7 @@ fn parse_ipma(
             }
         };
 
+        let mut seen_singletons = 0u8;
         for _ in 0..assoc_count {
             let (property_index, essential) = if large_index {
                 let raw =
@@ -1635,6 +1636,25 @@ fn parse_ipma(
                 let prop = properties.get(idx).ok_or(Error::InvalidData(
                     "ipma özellik indeksi ipco sınırları dışında",
                 ))?;
+                let singleton_bit = match prop {
+                    ItemProperty::Ispe { .. } => 1u8 << 0,
+                    ItemProperty::Av1C(_) => 1u8 << 1,
+                    ItemProperty::Clap(_) => 1u8 << 2,
+                    ItemProperty::Irot(_) => 1u8 << 3,
+                    ItemProperty::Imir(_) => 1u8 << 4,
+                    ItemProperty::A1op(_) => 1u8 << 5,
+                    ItemProperty::Lsel(_) => 1u8 << 6,
+                    ItemProperty::A1lx(_) => 1u8 << 7,
+                    _ => 0,
+                };
+                if singleton_bit != 0 {
+                    if (seen_singletons & singleton_bit) != 0 {
+                        return Err(Error::InvalidData(
+                            "ipma içinde aynı öğeye aynı tekil özellikten birden fazla bağlanamaz",
+                        ));
+                    }
+                    seen_singletons |= singleton_bit;
+                }
                 if essential && matches!(prop, ItemProperty::A1lx(_)) {
                     return Err(Error::InvalidData(
                         "a1lx özelliği ipma içinde zorunlu (essential) olarak işaretlenemez",
@@ -1759,6 +1779,11 @@ fn parse_iloc(
             read_u16_be(body, pos).ok_or(Error::InvalidData("kesik iloc extent_count"))? as usize;
         pos += 2;
 
+        if (ext_stride == 0 || length_size == 0) && extent_count > 1 {
+            return Err(Error::InvalidData(
+                "iloc length_size=0 veya sıfır adımlı extent için extent_count > 1 geçersiz",
+            ));
+        }
         if ext_stride > 0 {
             let needed = extent_count
                 .checked_mul(ext_stride)

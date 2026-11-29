@@ -3566,4 +3566,74 @@ fn avif_box_order_iinf_count_and_essential_property_guards() {
         parse_info(&[ftyp.as_slice(), meta_bad_m2.as_slice()].concat()),
         Err(Error::InvalidData(_))
     ));
+
+    // 6. iloc length_size=0 (veya sıfır adımlı extent) iken extent_count > 1 reddedilmeli.
+    let mut bad_zero_stride_iloc_body = vec![0x00, 0x00]; // offset=0, length=0, base=0, index=0
+    bad_zero_stride_iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_count = 1
+    bad_zero_stride_iloc_body.extend_from_slice(&1u16.to_be_bytes()); // item_id = 1
+    bad_zero_stride_iloc_body.extend_from_slice(&0u16.to_be_bytes()); // data_reference_index = 0
+    bad_zero_stride_iloc_body.extend_from_slice(&2u16.to_be_bytes()); // extent_count = 2 (geçersiz!)
+    let bad_zero_stride_iloc = make_full_box(b"iloc", 0, 0, &bad_zero_stride_iloc_body);
+    let meta_bad_zero_stride = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            ok_iinf.as_slice(),
+            iprp_ok.as_slice(),
+            bad_zero_stride_iloc.as_slice(),
+            idat.as_slice(),
+        ]
+        .concat(),
+    );
+    assert!(matches!(
+        parse_info(&[ftyp.as_slice(), meta_bad_zero_stride.as_slice()].concat()),
+        Err(Error::InvalidData(_))
+    ));
+
+    // 7. Aynı öğeye iki adet irot (tekil özellik) bağlanması ipma ayrıştırmasında reddedilmeli.
+    let irot1 = make_box(b"irot", &[1]);
+    let ipco_two_irot = make_box(
+        b"ipco",
+        &[
+            ispe.as_slice(),
+            av1c.as_slice(),
+            irot1.as_slice(),
+            irot1.as_slice(),
+        ]
+        .concat(),
+    );
+    let mut ipma_two_irot_body = Vec::new();
+    ipma_two_irot_body.extend_from_slice(&1u32.to_be_bytes());
+    ipma_two_irot_body.extend_from_slice(&1u16.to_be_bytes());
+    ipma_two_irot_body.push(4);
+    ipma_two_irot_body.push(1);
+    ipma_two_irot_body.push(0x82);
+    ipma_two_irot_body.push(0x83);
+    ipma_two_irot_body.push(0x84);
+    let ipma_two_irot = make_full_box(b"ipma", 0, 0, &ipma_two_irot_body);
+    let meta_two_irot = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            ok_iinf.as_slice(),
+            make_box(
+                b"iprp",
+                &[ipco_two_irot.as_slice(), ipma_two_irot.as_slice()].concat(),
+            )
+            .as_slice(),
+            iloc.as_slice(),
+            idat.as_slice(),
+        ]
+        .concat(),
+    );
+    assert!(matches!(
+        parse_info(&[ftyp.as_slice(), meta_two_irot.as_slice()].concat()),
+        Err(Error::InvalidData(_))
+    ));
 }

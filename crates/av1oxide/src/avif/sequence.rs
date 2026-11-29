@@ -137,6 +137,9 @@ fn extract_track_properties(
     let mut mdcv: Option<MasteringDisplay> = None;
     let mut pasp: Option<PixelAspectRatio> = None;
     let mut transforms = TrackTransforms::default();
+    let mut seen_a1op = false;
+    let mut seen_lsel = false;
+    let mut seen_a1lx = false;
 
     for prop in &track.properties {
         match prop {
@@ -191,9 +194,54 @@ fn extract_track_properties(
             ItemProperty::Clli(c) => clli = Some(*c),
             ItemProperty::Mdcv(m) => mdcv = Some(*m),
             ItemProperty::Pasp(pa) => pasp = Some(*pa),
-            ItemProperty::Clap(c) => transforms.clap = Some(*c),
-            ItemProperty::Irot(a) => transforms.irot = Some(*a),
-            ItemProperty::Imir(m) => transforms.imir = Some(*m),
+            ItemProperty::Clap(c) => {
+                if transforms.clap.is_some() {
+                    return Err(Error::InvalidData(
+                        "parçada birden fazla clap özelliği bulunamaz",
+                    ));
+                }
+                transforms.clap = Some(*c);
+            }
+            ItemProperty::Irot(a) => {
+                if transforms.irot.is_some() {
+                    return Err(Error::InvalidData(
+                        "parçada birden fazla irot özelliği bulunamaz",
+                    ));
+                }
+                transforms.irot = Some(*a);
+            }
+            ItemProperty::Imir(m) => {
+                if transforms.imir.is_some() {
+                    return Err(Error::InvalidData(
+                        "parçada birden fazla imir özelliği bulunamaz",
+                    ));
+                }
+                transforms.imir = Some(*m);
+            }
+            ItemProperty::A1op(_) => {
+                if seen_a1op {
+                    return Err(Error::InvalidData(
+                        "parçada birden fazla a1op özelliği bulunamaz",
+                    ));
+                }
+                seen_a1op = true;
+            }
+            ItemProperty::Lsel(_) => {
+                if seen_lsel {
+                    return Err(Error::InvalidData(
+                        "parçada birden fazla lsel özelliği bulunamaz",
+                    ));
+                }
+                seen_lsel = true;
+            }
+            ItemProperty::A1lx(_) => {
+                if seen_a1lx {
+                    return Err(Error::InvalidData(
+                        "parçada birden fazla a1lx özelliği bulunamaz",
+                    ));
+                }
+                seen_a1lx = true;
+            }
             _ => {}
         }
     }
