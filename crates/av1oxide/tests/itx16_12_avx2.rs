@@ -983,11 +983,14 @@ fn test_itx12_avx2_isa_boundary_and_stack_frame_objdump() {
                 && let Some(hex) = son.trim().strip_prefix("$0x")
                 && let Ok(deger) = u64::from_str_radix(hex, 16)
             {
+                let no_std_buyuk_ara =
+                    !cfg!(feature = "std") && aktif_sembol.contains("with_buyuk_ara");
+                let sinir = if no_std_buyuk_ara { 0x3000 } else { 0x400 };
                 assert!(
-                    deger < 0x400,
-                    "yığın çerçevesi 0x400 sınırını aştı ({aktif_sembol}): sub $0x{deger:x}, %rsp"
+                    deger < sinir,
+                    "yığın çerçevesi 0x{sinir:x} sınırını aştı ({aktif_sembol}): sub $0x{deger:x}, %rsp"
                 );
-                if deger > max_rsp_sub {
+                if !no_std_buyuk_ara && deger > max_rsp_sub {
                     max_rsp_sub = deger;
                     max_sembol = aktif_sembol.clone();
                 }

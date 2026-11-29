@@ -1170,11 +1170,12 @@ std::thread_local! {
     };
 }
 
-#[inline]
-fn with_buyuk_ara(f: impl FnOnce(&mut BuyukAra)) {
+#[cfg_attr(feature = "std", inline)]
+#[cfg_attr(not(feature = "std"), inline(never))]
+fn with_buyuk_ara(f: impl FnOnce(Option<&mut BuyukAra>)) {
     #[cfg(feature = "std")]
     {
-        BUYUK_ARA.with_borrow_mut(f);
+        BUYUK_ARA.with_borrow_mut(|ara| f(Some(ara)));
     }
     #[cfg(not(feature = "std"))]
     {
@@ -1183,7 +1184,16 @@ fn with_buyuk_ara(f: impl FnOnce(&mut BuyukAra)) {
             serit: [0i32; 512],
             tek: [0i32; 128],
         };
-        f(&mut ara);
+        f(Some(&mut ara));
+    }
+}
+
+#[inline]
+fn with_buyuk_ara_kosullu(gerekiyor: bool, f: impl FnOnce(Option<&mut BuyukAra>)) {
+    if gerekiyor {
+        with_buyuk_ara(f);
+    } else {
+        f(None);
     }
 }
 
@@ -2263,7 +2273,7 @@ fn dct_buyuk_2d<
     const RECT2: bool,
     const TX_IDX: usize,
 >(
-    ara: &mut BuyukAra,
+    ara: Option<&mut BuyukAra>,
     dst: &mut [u8],
     stride: usize,
     coeff: &mut [i32],
@@ -2273,6 +2283,9 @@ fn dct_buyuk_2d<
         dc_yalniz::<W, H, SHIFT, RECT2>(dst, stride, coeff);
         return;
     }
+    let Some(ara) = ara else {
+        return;
+    };
     const { assert!(W == 16 || W == 32 || W == 64) };
     const { assert!(H == 16 || H == 32 || H == 64) };
     let sw = if W > 32 { 32 } else { W };
@@ -2299,7 +2312,7 @@ fn dct_buyuk_2d<
 #[target_feature(enable = "avx2")]
 #[inline(never)]
 fn itx12_buyuk_avx2_cekirdek<const TX: u8, const TXTP: u8>(
-    ara: &mut BuyukAra,
+    ara: Option<&mut BuyukAra>,
     dst: &mut [u8],
     dst_stride: usize,
     coeff: &mut [i32],
@@ -2381,7 +2394,11 @@ fn itx12_buyuk_avx2_giris<const TX: u8, const TXTP: u8>(
         }
         return;
     }
-    with_buyuk_ara(|ara| {
+    let ara_gerekiyor = eob > 0
+        && TXTP == (TxType::DctDct as u8)
+        && TX != (TxSize::Rtx8x32 as u8)
+        && TX != (TxSize::Rtx32x8 as u8);
+    with_buyuk_ara_kosullu(ara_gerekiyor, |ara| {
         // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir (`itx12_buyuk_avx2_fn` /
         // `itx12_buyuk_avx2_lookup`); belirteç AVX2 tespiti ve maske izninin kanıtıdır. (2) sınır:
         // `itx16_sozlesmesi` `dst_stride`'ın çift ve `≥ w·2` olduğunu, `dst`'nin `(h − 1)·dst_stride + w·2`

@@ -46,7 +46,9 @@ pub fn resize<const BPC: u32>(
     mx0: i32,
     bd: ResizeBitDepth,
 ) {
-    debug_assert_eq!(bd.bits(), BPC, "yuva bit derinliği ≠ çağrı");
+    if bd.bits() != BPC {
+        return;
+    }
     let bd = match BPC {
         8 => ResizeBitDepth::B8,
         10 => ResizeBitDepth::B10,
@@ -74,7 +76,6 @@ pub fn resize<const BPC: u32>(
                     .and_then(|v| v.checked_add(row))
                     .is_some_and(|need| dst.len() >= need)
         });
-    debug_assert!(ok, "resize sözleşme dışı girdi");
     if !ok {
         return;
     }
@@ -185,5 +186,37 @@ mod tests {
         for c in dst.chunks(2) {
             assert!(u16::from_le_bytes([c[0], c[1]]) <= max);
         }
+    }
+
+    #[test]
+    fn yanlis_bd_ve_sozlesme_disi_sessiz_donus() {
+        let src = [42u8; 16];
+        let mut dst = [0xAAu8; 16];
+        super::resize::<8>(
+            &mut dst,
+            16,
+            &src,
+            16,
+            16,
+            1,
+            16,
+            1 << 14,
+            0,
+            ResizeBitDepth::B10,
+        );
+        assert_eq!(dst, [0xAAu8; 16]);
+        super::resize::<8>(
+            &mut dst,
+            16,
+            &src,
+            16,
+            0,
+            1,
+            16,
+            1 << 14,
+            0,
+            ResizeBitDepth::B8,
+        );
+        assert_eq!(dst, [0xAAu8; 16]);
     }
 }

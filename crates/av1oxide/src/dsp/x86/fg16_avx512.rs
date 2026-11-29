@@ -1220,7 +1220,11 @@ fn fguv_kismi_blok_16<const BPC: u32, const N: usize, const SX: usize, const SY:
     let csfl = data.chroma_scaling_from_luma;
     let uv_luma_mult = data.uv_luma_mult[uv];
     let uv_mult = data.uv_mult[uv];
-    let uv_offset = data.uv_offset[uv] * (1 << min_8);
+    let uv_offset = if csfl {
+        0
+    } else {
+        data.uv_offset[uv] * (1 << min_8)
+    };
     let mask = N - 1;
 
     let mut uygula = |x: usize, y: usize, grain: i32| {
@@ -1330,7 +1334,11 @@ fn fguv_govde<
     let mut offsets = [[0i32; 2]; 2];
     let lm = data.uv_luma_mult[uv];
     let m = data.uv_mult[uv];
-    let ofs = (data.uv_offset[uv] * (1 << min_8)) as i16;
+    let ofs = if CSFL {
+        0
+    } else {
+        (data.uv_offset[uv] * (1 << min_8)) as i16
+    };
     let carpan = _mm512_set1_epi16(1 << (15 - shift));
     let vmin = _mm512_set1_epi16(min_value as i16);
     let vmax = _mm512_set1_epi16(max_value as i16);

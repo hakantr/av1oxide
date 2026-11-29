@@ -397,7 +397,11 @@ fn fguv_simd128<const BPC: u32, const SX: usize, const SY: usize, const SCALE_N:
     let csfl = data.chroma_scaling_from_luma;
     let uv_luma_mult = data.uv_luma_mult[uv];
     let uv_mult = data.uv_mult[uv];
-    let uv_offset = data.uv_offset[uv] * (1 << min_8);
+    let uv_offset = if csfl {
+        0
+    } else {
+        data.uv_offset[uv] * (1 << min_8)
+    };
     let lm_v = i16x8_splat(uv_luma_mult as i16);
     let um_v = i16x8_splat(uv_mult as i16);
     let off_v = i32x4_splat(uv_offset);

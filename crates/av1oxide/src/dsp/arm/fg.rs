@@ -1106,7 +1106,11 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
     let csfl = data.chroma_scaling_from_luma;
     let uv_luma_mult = data.uv_luma_mult[uv];
     let uv_mult = data.uv_mult[uv];
-    let uv_offset = data.uv_offset[uv] * (1 << min_8);
+    let uv_offset = if csfl {
+        0
+    } else {
+        data.uv_offset[uv] * (1 << min_8)
+    };
     let lm_v = vdupq_n_s16(uv_luma_mult as i16);
     let um_v = vdupq_n_s16(uv_mult as i16);
     let off_v = vdupq_n_s32(uv_offset);

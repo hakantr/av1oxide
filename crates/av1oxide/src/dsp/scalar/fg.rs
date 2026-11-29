@@ -78,12 +78,13 @@ pub(crate) fn round2(x: i32, shift: u32) -> i32 {
 /// (`y ≥ 3`, `3 ≤ x < 79`), `[−128 << bd_min_8, (128 << bd_min_8) − 1]`'e
 /// kırpılır.
 pub fn generate_grain_y<const BPC: u32>(buf: &mut GrainLut, data: &FilmGrainData, bd: FgBitDepth) {
-    debug_assert_eq!(bd.bits(), BPC, "yuva bit derinliği ≠ çağrı");
+    if bd.bits() != BPC {
+        return;
+    }
     let bd = bpc_bd::<BPC>();
     let ok = (0..=3).contains(&data.ar_coeff_lag)
         && (0..=3).contains(&data.grain_scale_shift)
         && data.ar_coeff_shift <= 16;
-    debug_assert!(ok, "generate_grain_y sözleşme dışı girdi");
     if !ok {
         return;
     }
@@ -136,13 +137,14 @@ fn generate_grain_uv<const BPC: u32>(
     suby: usize,
     bd: FgBitDepth,
 ) {
-    debug_assert_eq!(bd.bits(), BPC, "yuva bit derinliği ≠ çağrı");
+    if bd.bits() != BPC {
+        return;
+    }
     let bd = bpc_bd::<BPC>();
     let ok = uv < 2
         && (0..=3).contains(&data.ar_coeff_lag)
         && (0..=3).contains(&data.grain_scale_shift)
         && data.ar_coeff_shift <= 16;
-    debug_assert!(ok, "generate_grain_uv sözleşme dışı girdi");
     if !ok {
         return;
     }
@@ -467,9 +469,13 @@ fn fguv_32x32xn<const BPC: u32>(
     let mut offsets = [[0i32; 2]; 2];
     const W: [[[i32; 2]; 2]; 2] = [[[27, 17], [17, 27]], [[23, 22], [0, 0]]];
     let csfl = data.chroma_scaling_from_luma;
-    let uv_luma_mult = data.uv_luma_mult[uv];
-    let uv_mult = data.uv_mult[uv];
-    let uv_offset = data.uv_offset[uv] * (1 << min_8);
+    let uv_luma_mult = i64::from(data.uv_luma_mult[uv]);
+    let uv_mult = i64::from(data.uv_mult[uv]);
+    let uv_offset = if csfl {
+        0i64
+    } else {
+        i64::from(data.uv_offset[uv]) * (1i64 << min_8)
+    };
 
     let mut add_noise = |x: usize, y: usize, bx: usize, grain: i32| {
         let lx = (bx + x) << sx;
@@ -483,8 +489,8 @@ fn fguv_32x32xn<const BPC: u32>(
         let s = load::<BPC>(src, idx);
         let mut val = avg;
         if !csfl {
-            let combined = avg * uv_luma_mult + s * uv_mult;
-            val = ((combined >> 6) + uv_offset).clamp(0, max);
+            let combined = i64::from(avg) * uv_luma_mult + i64::from(s) * uv_mult;
+            val = ((combined >> 6) + uv_offset).clamp(0, i64::from(max)) as i32;
         }
         let noise = round2(i32::from(scaling[(val & max) as usize]) * grain, shift);
         store::<BPC>(dst, idx, (s + noise).clamp(min_value, max_value));
@@ -652,5 +658,84 @@ mod tests {
             (dsp.generate_grain_uv[0])(&mut u, &y, &data, 0, bd);
             assert!(u.iter().flatten().all(|&v| (-lim..lim).contains(&v)));
         }
+    }
+
+    #[test]
+    fn fguv_csfl_ve_uc_carpan_tasma_savunmasi_ve_yanlis_bd_sessiz_donus() {
+        let mut y = EMPTY_LUT;
+        let data_ok = FilmGrainData {
+            seed: 0x1234,
+            num_y_points: 1,
+            ar_coeff_lag: 1,
+            ar_coeff_shift: 6,
+            scaling_shift: 8,
+            ..FilmGrainData::default()
+        };
+        // Yanlış `bd` ve sözleşme dışı parametrelerde debug_assert paniklemez.
+        generate_grain_y::<8>(&mut y, &data_ok, FgBitDepth::B10);
+        assert!(y.iter().flatten().all(|&v| v == 0));
+        let mut u = EMPTY_LUT;
+        generate_grain_uv_420::<8>(&mut u, &y, &data_ok, 0, FgBitDepth::B10);
+        assert!(u.iter().flatten().all(|&v| v == 0));
+
+        let scaling = [64u8; 4096];
+        let luma = [0xFFu8; 64 * 2 * 4];
+        let src = [0xFFu8; 32 * 2 * 2];
+        let mut dst = [0u8; 32 * 2 * 2];
+
+        // 1) csfl = true iken uv_offset = i32::MAX (10/12bpc min_8 > 0) taşmaz.
+        let data_csfl = FilmGrainData {
+            seed: 0x1234,
+            scaling_shift: 8,
+            chroma_scaling_from_luma: true,
+            uv_offset: [i32::MAX; 2],
+            ..FilmGrainData::default()
+        };
+        for bd in [FgBitDepth::B10, FgBitDepth::B12] {
+            let dsp = crate::dsp::fg::FgDsp::scalar_for(bd);
+            (dsp.fguv_32x32xn[0])(
+                &mut dst,
+                &src,
+                64,
+                &data_csfl,
+                16,
+                &scaling[..(1usize << bd.bits())],
+                &y,
+                2,
+                0,
+                &luma,
+                128,
+                0,
+                false,
+                bd,
+            );
+        }
+
+        // 2) csfl = false iken uç uv_luma_mult / uv_mult / uv_offset i64 ile taşmaz.
+        let data_extreme = FilmGrainData {
+            seed: 0x1234,
+            scaling_shift: 8,
+            chroma_scaling_from_luma: false,
+            uv_luma_mult: [i32::MAX; 2],
+            uv_mult: [i32::MAX; 2],
+            uv_offset: [i32::MAX; 2],
+            ..FilmGrainData::default()
+        };
+        fguv_32x32xn_420::<12>(
+            &mut dst,
+            &src,
+            64,
+            &data_extreme,
+            16,
+            &scaling,
+            &y,
+            2,
+            0,
+            &luma,
+            128,
+            0,
+            false,
+            FgBitDepth::B12,
+        );
     }
 }
