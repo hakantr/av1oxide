@@ -444,21 +444,29 @@ impl Clone for Decoder {
                         let meta_t35_bytes = itut_t35_vec_bytes(&meta.itut_t35);
                         let meta_has_hdr = meta.frame_hdr.is_some();
                         cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
-                        let out_butce = Butce::alt_defter(&cloned.pipeline_butce);
+                        let extra_rf_bytes = if entry.retired_to_kalici.load(Ordering::Acquire)
+                            && !cloned.is_ref_in_kalici(&entry)
+                        {
+                            entry.bayt()
+                        } else {
+                            0
+                        };
+                        let out_butce =
+                            Butce::alt_defter_tabanla(&cloned.pipeline_butce, extra_rf_bytes);
                         let mut tools = ToolCounts::default();
-                        let frame_res = build_output_frame_from_ref(
-                            cloned.config.apply_grain,
-                            &cloned.dsp,
-                            &cloned.pool,
-                            &entry,
-                            *output_seq,
-                            &mut tools,
-                            &out_butce,
-                        )
-                        .and_then(|frame| {
-                            cloned.reserve_output_slot(&out_butce, meta_has_hdr, meta_t35_bytes)?;
-                            Ok(frame)
-                        });
+                        let frame_res = cloned
+                            .reserve_output_slot(&out_butce, meta_has_hdr, meta_t35_bytes)
+                            .and_then(|()| {
+                                build_output_frame_from_ref(
+                                    cloned.config.apply_grain,
+                                    &cloned.dsp,
+                                    &cloned.pool,
+                                    &entry,
+                                    *output_seq,
+                                    &mut tools,
+                                    &out_butce,
+                                )
+                            });
                         match frame_res {
                             Ok(mut frame) => {
                                 if packet_timestamp.is_some() {
@@ -851,6 +859,74 @@ impl Decoder {
                         core::mem::size_of::<Option<crate::decode::intra::ToolCounts>>(),
                     ),
             )
+    }
+
+    /// Verilen `Arc<RefFrame>` işaretçisinin o anda `kalici_bayt()` hesabındaki
+    /// (`pixel_refs`, `slot_promises` veya `in_flight`) kümelerden birinde yer alıp
+    /// almadığını döndürür.
+    fn is_ref_in_kalici(&self, target: &Arc<RefFrame>) -> bool {
+        let target_ptr = Arc::as_ptr(target);
+        if self
+            .pixel_refs
+            .iter()
+            .flatten()
+            .any(|r| Arc::as_ptr(r) == target_ptr)
+        {
+            return true;
+        }
+        if !target.retired_to_kalici.load(Ordering::Acquire) {
+            return false;
+        }
+        if self
+            .slot_promises
+            .iter()
+            .flatten()
+            .filter_map(|p| p.peek_ready())
+            .any(|r| Arc::as_ptr(&r) == target_ptr)
+        {
+            return true;
+        }
+        for entry in &self.in_flight {
+            match entry {
+                InFlightEntry::Decode(task) => {
+                    if task
+                        .active_refs
+                        .lock()
+                        .iter()
+                        .flatten()
+                        .any(|r| Arc::as_ptr(r) == target_ptr)
+                    {
+                        return true;
+                    }
+                    if task
+                        .in_slots
+                        .lock()
+                        .iter()
+                        .flatten()
+                        .filter_map(|p| p.peek_ready())
+                        .any(|r| Arc::as_ptr(&r) == target_ptr)
+                    {
+                        return true;
+                    }
+                    if task
+                        .out_slot
+                        .peek_ready()
+                        .is_some_and(|r| Arc::as_ptr(&r) == target_ptr)
+                    {
+                        return true;
+                    }
+                }
+                InFlightEntry::ShowExisting { promise, .. } => {
+                    if promise
+                        .peek_ready()
+                        .is_some_and(|r| Arc::as_ptr(&r) == target_ptr)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     }
 
     /// `ek` bayt daha canlıyken yeni bütçe defteri.
@@ -2558,24 +2634,31 @@ impl Decoder {
                 capi_meta.event_flags = entry_rf.event_flags;
                 capi_meta.seq_hdr = entry_rf.seq_hdr.clone();
                 self.pipeline_butce.taban_guncelle(self.kalici_bayt());
-                let out_butce = Butce::alt_defter(&self.pipeline_butce);
+                let extra_rf_bytes = if entry_rf.retired_to_kalici.load(Ordering::Acquire)
+                    && !self.is_ref_in_kalici(&entry_rf)
+                {
+                    entry_rf.bayt()
+                } else {
+                    0
+                };
+                let out_butce = Butce::alt_defter_tabanla(&self.pipeline_butce, extra_rf_bytes);
                 let mut tools = ToolCounts::default();
                 let fg_pool = self.pool.single_thread_handle();
                 let meta_has_hdr = capi_meta.frame_hdr.is_some();
                 let meta_t35_bytes = itut_t35_vec_bytes(&capi_meta.itut_t35);
-                let frame_res = build_output_frame_from_ref(
-                    self.config.apply_grain,
-                    &self.dsp,
-                    &fg_pool,
-                    &entry_rf,
-                    output_seq,
-                    &mut tools,
-                    &out_butce,
-                )
-                .and_then(|frame| {
-                    self.reserve_output_slot(&out_butce, meta_has_hdr, meta_t35_bytes)?;
-                    Ok(frame)
-                });
+                let frame_res = self
+                    .reserve_output_slot(&out_butce, meta_has_hdr, meta_t35_bytes)
+                    .and_then(|()| {
+                        build_output_frame_from_ref(
+                            self.config.apply_grain,
+                            &self.dsp,
+                            &fg_pool,
+                            &entry_rf,
+                            output_seq,
+                            &mut tools,
+                            &out_butce,
+                        )
+                    });
                 self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
                 let mut frame = match frame_res {
                     Ok(frame) => frame,
@@ -2666,7 +2749,7 @@ impl Decoder {
                                     }
                                 }
                             }
-                            if !placed_any {
+                            if !placed_any && Arc::strong_count(&task.out_slot) == 1 {
                                 task.out_slot.clear_ready();
                             }
                             if let Ok(rf) = Arc::try_unwrap(rf_arc) {
@@ -4852,5 +4935,97 @@ mod tests {
             .send_packet_capi(&Packet::new(T35_PKT_1X1), 99)
             .unwrap();
         assert_eq!(tag_dec.last_error_packet_tag(), None);
+    }
+
+    #[test]
+    fn boru_hatti_paylasilan_out_slot_atlanan_kare_sonrasi_show_existing_korur() {
+        const SHOW_EXISTING_0: [u8; 3] = [0x1A, 0x01, 0x88];
+
+        // `T35_PKT_1X1` sequence header'ı altında `FrameType::Intra` (`refresh_frame_flags = 0xFF`)
+        // 1x1 lossless OBU_FRAME paketi oluşturur (`DecodeFrameType::Key` kipinde atlanır ve
+        // `slot_promises[0..8]` yuvalarını temizler).
+        fn make_skipped_intra_refresh_all(seq: &crate::bitstream::SequenceHeader) -> Vec<u8> {
+            use crate::bitstream::AdaptiveBoolean;
+            let mut bits: Vec<u8> = Vec::new();
+            let mut push_bits = |val: u32, n: u32| {
+                for i in (0..n).rev() {
+                    bits.push(((val >> i) & 1) as u8);
+                }
+            };
+            push_bits(0, 1); // show_existing_frame = 0
+            push_bits(2, 2); // frame_type = Intra (2)
+            push_bits(1, 1); // show_frame = 1
+            push_bits(1, 1); // error_resilient_mode = 1
+            push_bits(1, 1); // disable_cdf_update = 1
+            if seq.screen_content_tools == AdaptiveBoolean::Adaptive {
+                push_bits(0, 1); // allow_screen_content_tools = 0
+            }
+            if seq.frame_id_numbers_present {
+                push_bits(0, u32::from(seq.frame_id_n_bits));
+            }
+            push_bits(0, 1); // frame_size_override = 0
+            if seq.order_hint {
+                push_bits(0, u32::from(seq.order_hint_n_bits));
+            }
+            push_bits(0xFF, 8); // refresh_frame_flags = 0xFF
+            if seq.super_res {
+                push_bits(0, 1); // super_res.enabled = 0
+            }
+            push_bits(0, 1); // have_render_size = 0
+            push_bits(1, 1); // uniform_tile_spacing = 1 (1x1 -> log2_cols=0, log2_rows=0)
+            push_bits(0, 8); // yac = 0 (all_lossless)
+            push_bits(0, 1); // ydc_delta_present = 0
+            if !seq.monochrome {
+                push_bits(0, 1); // udc_delta_present = 0
+                push_bits(0, 1); // uac_delta_present = 0
+            }
+            push_bits(0, 1); // using_qmatrix = 0
+            push_bits(0, 1); // segmentation.enabled = 0
+            push_bits(0, 1); // reduced_txtp_set = 0
+            if seq.film_grain_present {
+                push_bits(0, 1); // film_grain.present = 0
+            }
+            while !bits.len().is_multiple_of(8) {
+                bits.push(0);
+            }
+            let mut payload = vec![0u8; bits.len() / 8];
+            for (i, &b) in bits.iter().enumerate() {
+                if b != 0 {
+                    payload[i / 8] |= 1 << (7 - (i % 8));
+                }
+            }
+            payload.push(0x80); // 1-karolu kukla tile yükü
+            let mut obu = vec![0x32, payload.len() as u8];
+            obu.extend_from_slice(&payload);
+            obu
+        }
+
+        let mut dec = Decoder::new(Config {
+            n_threads: 2,
+            max_frame_delay: 2,
+            ..Config::default()
+        })
+        .unwrap();
+        dec.set_decode_frame_type(super::DecodeFrameType::Key);
+
+        // Paket 1: Keyframe (uçuşa alınır, `out_slot` -> `slot_promises[0..8]`).
+        dec.send_packet(&Packet::new(T35_PKT_1X1)).unwrap();
+        let seq = dec.sequence_header().unwrap().clone();
+        // Paket 2: `show_existing_frame(0)` (`in_flight` içinde `out_slot` vaadini paylaşır).
+        dec.send_packet(&Packet::new(&SHOW_EXISTING_0)).unwrap();
+        // Paket 3: `DecodeFrameType::Key` nedeniyle atlanan `Intra` (`refresh_frame_flags = 0xFF`)
+        // `slot_promises[0..8]` yuvalarını `None` yapar; ancak Paket 2 halen `out_slot`'u tutmaktadır!
+        let pkt3 = make_skipped_intra_refresh_all(&seq);
+        dec.send_packet(&Packet::new(&pkt3)).unwrap();
+
+        dec.flush();
+        let mut frames = 0usize;
+        while dec.receive_frame().unwrap().is_some() {
+            frames += 1;
+        }
+        assert_eq!(
+            frames, 2,
+            "hem Paket 1 (Keyframe) hem Paket 2 (show_existing_frame) kayıpsız üretilmeli"
+        );
     }
 }
