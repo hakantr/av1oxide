@@ -1729,26 +1729,25 @@ pub unsafe extern "C" fn dav1d_apply_grain(
         if let Err(code) = validate_film_grain_c(&fh_c.film_grain.data, chroma) {
             return code;
         }
-        let src_frame = match frame_from_c_picture(ctx, &in_guard.0) {
+        let mut frame = match frame_from_c_picture(ctx, &in_guard.0) {
             Ok(f) => f,
             Err(code) => return code,
         };
         let fg_rust = film_grain_from_c(&fh_c.film_grain);
-        let grained_frame = match ctx
+        // C girişinden alınan kopya bu çağrıya aittir ve yerinde işlenebilir.
+        if let Err(err) = ctx
             .decoder
-            .apply_grain_capi(&src_frame, &fg_rust, mc_identity)
+            .apply_grain_capi(&mut frame, &fg_rust, mc_identity)
         {
-            Ok(f) => f,
-            Err(err) => return error_to_dav1d(&err),
-        };
-        drop(src_frame);
+            return error_to_dav1d(&err);
+        }
 
         let props = clone_data_props(&in_guard.0.m);
         let mut staged = Dav1dPicture::default();
         if let Err(code) = fill_output_picture(
             ctx,
             &mut staged,
-            &grained_frame,
+            &frame,
             PictureMetaSource::RetainFrom(&in_guard.0),
             props,
         ) {

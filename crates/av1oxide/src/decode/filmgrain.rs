@@ -283,68 +283,8 @@ fn copy_rows_to_frame(
     }
 }
 
-/// Grain uygulanmış çıktı kopyası (`dav1d_apply_grain`, C-ABI ve birim testi yolu).
-///
-/// `trace` verilirse (çıktı resmi sırası) dav1d iz aracıyla aynı biçimde
-/// çağrı satırları standart hataya yazılır (bkz. [`trace_picture`]).
-///
-/// P38 / `4.A.1`: çıktı düzlemleri ön-kopyasız hazırlanır; tek genişlik luma
-/// dolgusu tam-kare yerine 32 satırlık şerit tamponuyla yapılır; paralel modda
-/// dalga tamponları (`wave_size = n_threads.min(rows)`) yeniden kullanılır.
-#[cfg_attr(not(feature = "std"), allow(dead_code))]
-pub(crate) fn apply_grain(
-    input: &Frame,
-    data: &FilmGrainData,
-    is_id: bool,
-    dsp: &FgDsp,
-    trace: Option<u64>,
-    butce: &crate::frame::butce::Butce,
-    pool: &crate::thread::WorkerPool,
-) -> crate::error::Result<Frame> {
-    let bd = fg_bd(input.bit_depth());
-    let layout = fg_layout(input.chroma_format());
-    let lens = [
-        input
-            .plane(PlaneType::Y)
-            .map_or(0, |p| p.allocation_bytes()),
-        input
-            .plane(PlaneType::U)
-            .map_or(0, |p| p.allocation_bytes()),
-        input
-            .plane(PlaneType::V)
-            .map_or(0, |p| p.allocation_bytes()),
-    ];
-    let bufs = pool.buf_pool().take_u8_triple(lens, butce.has_limit());
-    let mut out = input.try_clone_with_bufs(bufs, butce)?;
-
-    let w = input.width();
-    let h = input.height();
-    if w == 0 || h == 0 {
-        return Ok(out);
-    }
-    let Some(y_in) = input.plane(PlaneType::Y) else {
-        return Ok(out);
-    };
-    let src_data = [
-        y_in.data(),
-        input.plane(PlaneType::U).map_or(&[][..], |p| p.data()),
-        input.plane(PlaneType::V).map_or(&[][..], |p| p.data()),
-    ];
-    let src_stride = [
-        y_in.stride(),
-        input.plane(PlaneType::U).map_or(0, |p| p.stride()),
-        input.plane(PlaneType::V).map_or(0, |p| p.stride()),
-    ];
-    apply_grain_into_out_slices(
-        src_data, src_stride, &mut out, data, is_id, dsp, bd, layout, trace, butce, pool,
-    )?;
-    out.metadata_mut().film_grain_applied = true;
-    Ok(out)
-}
-
-/// Referans olarak saklanmayan (`refresh_frame_flags == 0`) görünür karelerde
-/// tam-kare ikincil [`Frame`] kopyası ayırmadan, 32 satırlık kayan şerit tamponları
-/// üzerinden doğrudan yerinde (`in-place`) Film Grain uygular (`4.A.1`).
+/// Referans olarak saklanmayan bir kareye veya C girişinden alınmış bir kopyaya
+/// 32 satırlık şerit tamponları üzerinden yerinde Film Grain uygular (`4.A.1`).
 ///
 /// Kroma sentezinin (`fguv_32x32xn`) grain'siz `luma` satırlarına bağımlılığı,
 /// her 32 satırlık şeritte `Y` düzlemi üzerine yazılmadan önce grain'siz `Y`
@@ -386,20 +326,6 @@ pub(crate) fn apply_grain_in_place(
     let u_stride = frame.plane(PlaneType::U).map_or(0, |p| p.stride());
     let v_stride = frame.plane(PlaneType::V).map_or(0, |p| p.stride());
     let pad_luma = (do_u || do_v) && (w & ss_x) != 0;
-    let need_luma_save = pad_luma;
-
-    let band_max = FG_BLOCK_SIZE.min(h);
-    let bh_max = (band_max + ss_y) >> ss_y;
-    let mut max_src_bytes = 0usize;
-    if do_y {
-        max_src_bytes = max_src_bytes.max(band_max * y_stride);
-    }
-    if do_u {
-        max_src_bytes = max_src_bytes.max(bh_max * u_stride);
-    }
-    if do_v {
-        max_src_bytes = max_src_bytes.max(bh_max * v_stride);
-    }
     let luma_save_stride = if pad_luma {
         w.checked_add(1).and_then(|wp| wp.checked_mul(bpp)).ok_or(
             crate::error::Error::SizeOverflow {
@@ -411,26 +337,9 @@ pub(crate) fn apply_grain_in_place(
     } else {
         y_stride
     };
-    let mut src_strip = butce.gecici(max_src_bytes, 0u8)?;
-    let mut luma_strip = if need_luma_save {
-        let n =
-            luma_save_stride
-                .checked_mul(band_max)
-                .ok_or(crate::error::Error::SizeOverflow {
-                    stage: crate::error::SizeStage::PlaneArea,
-                    lhs: luma_save_stride,
-                    rhs: band_max,
-                })?;
-        Some(butce.gecici(n, 0u8)?)
-    } else {
-        None
-    };
-
     let cpw = (w + ss_x) >> ss_x;
     let rows = h.div_ceil(FG_BLOCK_SIZE);
     if pool.is_parallel() && rows > 1 && trace.is_none() {
-        drop(src_strip);
-        drop(luma_strip);
         apply_grain_in_place_waves(
             frame,
             data,
@@ -459,6 +368,33 @@ pub(crate) fn apply_grain_in_place(
         frame.metadata_mut().film_grain_applied = true;
         return Ok(());
     }
+
+    let band_max = FG_BLOCK_SIZE.min(h);
+    let bh_max = (band_max + ss_y) >> ss_y;
+    let mut max_src_bytes = 0usize;
+    if do_y {
+        max_src_bytes = max_src_bytes.max(band_max * y_stride);
+    }
+    if do_u {
+        max_src_bytes = max_src_bytes.max(bh_max * u_stride);
+    }
+    if do_v {
+        max_src_bytes = max_src_bytes.max(bh_max * v_stride);
+    }
+    let mut src_strip = butce.gecici(max_src_bytes, 0u8)?;
+    let mut luma_strip = if pad_luma {
+        let n =
+            luma_save_stride
+                .checked_mul(band_max)
+                .ok_or(crate::error::Error::SizeOverflow {
+                    stage: crate::error::SizeStage::PlaneArea,
+                    lhs: luma_save_stride,
+                    rhs: band_max,
+                })?;
+        Some(butce.gecici(n, 0u8)?)
+    } else {
+        None
+    };
 
     for row in 0..rows {
         let y0 = row * FG_BLOCK_SIZE;
@@ -977,7 +913,7 @@ pub(crate) fn apply_grain_from_pic_mut(
         pic.data[2].as_slice(),
     ];
     apply_grain_into_out_slices(
-        src_data, pic.stride, &mut out, data, is_id, dsp, bd, layout, trace, butce, pool,
+        src_data, pic.stride, &mut out, data, is_id, dsp, bd, layout, trace, butce,
     )?;
     out.metadata_mut().film_grain_applied = true;
     Ok(out)
@@ -1049,7 +985,7 @@ pub(crate) fn apply_grain_from_ref_pic(
         pic.data[2].as_slice(),
     ];
     apply_grain_into_out_slices(
-        src_data, pic.stride, &mut out, data, is_id, dsp, bd, layout, trace, butce, pool,
+        src_data, pic.stride, &mut out, data, is_id, dsp, bd, layout, trace, butce,
     )?;
     out.metadata_mut().film_grain_applied = true;
     Ok(out)
@@ -1080,7 +1016,6 @@ fn apply_grain_into_out_slices(
     layout: Option<FgLayout>,
     trace: Option<u64>,
     butce: &crate::frame::butce::Butce,
-    pool: &crate::thread::WorkerPool,
 ) -> crate::error::Result<()> {
     let w = out.width();
     let h = out.height();
@@ -1149,60 +1084,6 @@ fn apply_grain_into_out_slices(
 
     let cpw = (w + ss_x) >> ss_x;
     let rows = h.div_ceil(FG_BLOCK_SIZE);
-    if pool.is_parallel() && rows > 1 && trace.is_none() {
-        use crate::frame::butce::{arc_alloc_bytes, kopya_vec};
-        use alloc::sync::Arc;
-        drop(src_strip);
-        drop(luma_strip);
-        let shared_bytes = (if do_y || do_u || do_v {
-            src_data[0].len()
-        } else {
-            0
-        })
-        .saturating_add(if do_u { src_data[1].len() } else { 0 })
-        .saturating_add(if do_v { src_data[2].len() } else { 0 })
-        .saturating_add(arc_alloc_bytes::<[Vec<u8>; 3]>());
-        butce.ayir(shared_bytes)?;
-        let _shared_guard = PicGrainTempBudgetGuard {
-            butce,
-            bytes: shared_bytes,
-        };
-        let shared = Arc::new([
-            if do_y || do_u || do_v {
-                kopya_vec(src_data[0])?
-            } else {
-                Vec::new()
-            },
-            if do_u {
-                kopya_vec(src_data[1])?
-            } else {
-                Vec::new()
-            },
-            if do_v {
-                kopya_vec(src_data[2])?
-            } else {
-                Vec::new()
-            },
-        ]);
-        return apply_grain_parallel_waves_shared(
-            &shared,
-            move |arr, idx| (arr[idx].as_slice(), src_stride[idx]),
-            out,
-            data,
-            is_id,
-            dsp,
-            bd,
-            layout,
-            do_y,
-            do_u,
-            do_v,
-            &prep,
-            rows,
-            butce,
-            pool,
-        );
-    }
-
     for row in 0..rows {
         let y0 = row * FG_BLOCK_SIZE;
         let band = (h - y0).min(FG_BLOCK_SIZE);
@@ -1740,42 +1621,14 @@ mod tests {
                     }
                 }
             }
-            let before = f.clone();
             let fg_bd = match bd {
                 BitDepth::Eight => FgBitDepth::B8,
                 BitDepth::Ten => FgBitDepth::B10,
                 BitDepth::Twelve => FgBitDepth::B12,
             };
-            let out = apply_grain(
-                &f,
-                &data(),
-                false,
-                &FgDsp::scalar_for(fg_bd),
-                None,
-                &crate::frame::butce::Butce::sinirsiz(),
-                &crate::thread::WorkerPool::new(1),
-            )
-            .expect("grain");
-            assert_eq!(f, before);
-            assert_ne!(out.plane(PlaneType::Y), f.plane(PlaneType::Y));
-            assert!(out.metadata().film_grain_applied);
-            let out_mt = apply_grain(
-                &f,
-                &data(),
-                false,
-                &FgDsp::scalar_for(fg_bd),
-                None,
-                &crate::frame::butce::Butce::sinirsiz(),
-                &crate::thread::WorkerPool::new(4),
-            )
-            .expect("grain mt");
-            assert_eq!(out, out_mt);
-
-            // Yerinde (`apply_grain_in_place`) tek ve çok iş parçacıklı şerit
-            // sentezi `apply_grain` ile bit-birebir özdeş olmalıdır.
-            let mut f_in_place_st = f.clone();
+            let mut out = f.clone();
             apply_grain_in_place(
-                &mut f_in_place_st,
+                &mut out,
                 &data(),
                 false,
                 &FgDsp::scalar_for(fg_bd),
@@ -1784,7 +1637,8 @@ mod tests {
                 &crate::thread::WorkerPool::new(1),
             )
             .expect("in_place st");
-            assert_eq!(f_in_place_st, out);
+            assert_ne!(out.plane(PlaneType::Y), f.plane(PlaneType::Y));
+            assert!(out.metadata().film_grain_applied);
 
             let mut f_in_place_mt = f.clone();
             apply_grain_in_place(

@@ -3279,22 +3279,23 @@ impl Decoder {
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) fn apply_grain_capi(
         &self,
-        frame: &Frame,
+        frame: &mut Frame,
         fg: &crate::bitstream::frame_header::FilmGrainHeader,
         mc_identity: bool,
-    ) -> Result<Frame> {
+    ) -> Result<()> {
+        use crate::decode::filmgrain;
+
         let butce = self.butce_defteri(frame.allocation_bytes());
-        let mut tools = ToolCounts::default();
-        build_output_frame(
-            true,
-            &self.dsp,
-            &self.pool,
+        let bd = frame.bit_depth();
+        crate::dsp::profil_bd!(bd);
+        filmgrain::apply_grain_in_place(
             frame,
-            fg,
+            &fg.data,
             mc_identity,
-            self.outputs_pushed,
-            &mut tools,
+            self.dsp.for_bit_depth(bd).fg(),
+            filmgrain::trace_picture(self.outputs_pushed),
             &butce,
+            &self.pool,
         )
     }
 
@@ -3889,50 +3890,6 @@ fn build_output_frame_from_ref(
         dsp.for_bit_depth(rf.bd).fg(),
         filmgrain::trace_picture(output_seq),
         bufs,
-        butce,
-        pool,
-    )
-}
-
-/// Çıktı karesini (varsa Film Grain uygulayarak) üretir (`dav1d_apply_grain` C-ABI yolu).
-#[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(feature = "std"), allow(dead_code))]
-fn build_output_frame(
-    apply_grain_cfg: bool,
-    dsp: &DspDispatch,
-    pool: &WorkerPool,
-    frame: &Frame,
-    fg: &crate::bitstream::frame_header::FilmGrainHeader,
-    mc_identity: bool,
-    output_seq: u64,
-    tools: &mut ToolCounts,
-    butce: &Butce,
-) -> Result<Frame> {
-    use crate::decode::filmgrain;
-    let d = &fg.data;
-    if !apply_grain_cfg || !filmgrain::has_grain(d) {
-        let lens = [
-            frame
-                .plane(crate::frame::PlaneType::Y)
-                .map_or(0, |p| p.allocation_bytes()),
-            frame
-                .plane(crate::frame::PlaneType::U)
-                .map_or(0, |p| p.allocation_bytes()),
-            frame
-                .plane(crate::frame::PlaneType::V)
-                .map_or(0, |p| p.allocation_bytes()),
-        ];
-        let bufs = pool.buf_pool().take_u8_triple(lens, butce.has_limit());
-        return frame.try_clone_with_bufs(bufs, butce);
-    }
-    fill_fg_tools(fg, tools);
-    crate::dsp::profil_bd!(frame.bit_depth());
-    filmgrain::apply_grain(
-        frame,
-        d,
-        mc_identity,
-        dsp.for_bit_depth(frame.bit_depth()).fg(),
-        filmgrain::trace_picture(output_seq),
         butce,
         pool,
     )

@@ -443,32 +443,6 @@ impl FramePlane {
         })
     }
 
-    /// Havuzdan geri dönüştürülmüş `buf` kapasitesi `[n, 2*n]` aralığındaysa yeniden
-    /// tahsis yapmadan düzlemi kopyalar (`F8b-1`). Bütçe denetimi çağıranındır.
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    pub(crate) fn try_clone_with_buf(&self, mut buf: Vec<u8>, allow_reuse: bool) -> Result<Self> {
-        let n = self.data.len();
-        let data =
-            if allow_reuse && n > 0 && buf.capacity() >= n && buf.capacity() <= n.saturating_mul(2)
-            {
-                if buf.len() == n {
-                    buf.copy_from_slice(&self.data);
-                } else {
-                    buf.clear();
-                    buf.extend_from_slice(&self.data);
-                }
-                buf
-            } else {
-                drop(buf);
-                crate::frame::butce::kopya_vec(&self.data)?
-            };
-        Ok(Self {
-            plane: self.plane,
-            layout: self.layout,
-            data,
-        })
-    }
-
     /// Bu düzlemin kimliği (Y/U/V).
     #[must_use]
     pub const fn plane(&self) -> PlaneType {

@@ -576,38 +576,6 @@ impl Frame {
             metadata: self.metadata,
         })
     }
-
-    /// Havuzdan geri dönüştürülmüş düzlem tamponlarıyla (`recycled`) düşebilir
-    /// kare kopyası (`F8b-1`).
-    #[cfg_attr(not(feature = "std"), allow(dead_code))]
-    pub(crate) fn try_clone_with_bufs(
-        &self,
-        mut recycled: [Vec<u8>; 3],
-        butce: &Butce,
-    ) -> Result<Self> {
-        let total = self.allocation_bytes();
-        butce.ayir(total)?;
-        let allow_reuse = !butce.has_limit();
-        let mut planes = Vec::with_capacity(self.planes.len());
-        for (i, plane) in self.planes.iter().enumerate() {
-            let buf = recycled.get_mut(i).map(core::mem::take).unwrap_or_default();
-            match plane.try_clone_with_buf(buf, allow_reuse) {
-                Ok(p) => planes.push(p),
-                Err(err) => {
-                    butce.birak(total);
-                    return Err(err);
-                }
-            }
-        }
-        Ok(Self {
-            planes,
-            chroma_format: self.chroma_format,
-            bit_depth: self.bit_depth,
-            width: self.width,
-            height: self.height,
-            metadata: self.metadata,
-        })
-    }
 }
 
 #[cfg(test)]
