@@ -875,14 +875,24 @@ impl FrameHeader {
         }
         if seq.frame_id_numbers_present
             && (seq.delta_frame_id_n_bits == 0
-                || seq.delta_frame_id_n_bits > 15
-                || seq.frame_id_n_bits == 0
-                || seq.frame_id_n_bits > 16
-                || seq.delta_frame_id_n_bits + 1 > seq.frame_id_n_bits)
+                || seq.delta_frame_id_n_bits > 17
+                || seq.frame_id_n_bits < 2
+                || seq.frame_id_n_bits > 25
+                || seq.delta_frame_id_n_bits >= seq.frame_id_n_bits)
         {
             return Err(invalid(
                 reader,
                 "sequence_header: geçersiz frame_id_n_bits veya delta_frame_id_n_bits",
+            ));
+        }
+        if seq.decoder_model_info_present
+            && (!(1..=32).contains(&seq.buffer_removal_delay_length)
+                || !(1..=32).contains(&seq.frame_presentation_delay_length)
+                || !(1..=32).contains(&seq.encoder_decoder_buffer_delay_length))
+        {
+            return Err(invalid(
+                reader,
+                "sequence_header: geçersiz decoder_model_info gecikme bit uzunlukları",
             ));
         }
         if seq.order_hint_n_bits > 8 || (seq.order_hint && seq.order_hint_n_bits == 0) {
@@ -1144,7 +1154,11 @@ fn read_frame_size(
                 };
                 h.width[1] = ref_hdr.width[1];
                 h.height = ref_hdr.height;
-                if h.width[1] > seq.max_width || h.height > seq.max_height {
+                if h.width[1] <= 0
+                    || h.height <= 0
+                    || h.width[1] > seq.max_width
+                    || h.height > seq.max_height
+                {
                     return Err(invalid(
                         reader,
                         "frame_size_with_refs: kare boyutu sequence max_width/max_height sınırını aşıyor",
@@ -2640,6 +2654,32 @@ mod tests {
                 ..base_seq
             },
             SequenceHeader {
+                frame_id_numbers_present: true,
+                delta_frame_id_n_bits: 18,
+                frame_id_n_bits: 25,
+                ..base_seq
+            },
+            SequenceHeader {
+                frame_id_numbers_present: true,
+                delta_frame_id_n_bits: 17,
+                frame_id_n_bits: 26,
+                ..base_seq
+            },
+            SequenceHeader {
+                decoder_model_info_present: true,
+                buffer_removal_delay_length: 0,
+                frame_presentation_delay_length: 4,
+                encoder_decoder_buffer_delay_length: 4,
+                ..base_seq
+            },
+            SequenceHeader {
+                decoder_model_info_present: true,
+                buffer_removal_delay_length: 4,
+                frame_presentation_delay_length: 33,
+                encoder_decoder_buffer_delay_length: 4,
+                ..base_seq
+            },
+            SequenceHeader {
                 order_hint_n_bits: 9,
                 ..base_seq
             },
@@ -2648,6 +2688,32 @@ mod tests {
             let mut br = BitReader::new(&payload);
             assert!(FrameHeader::parse(&mut br, &ctx).is_err());
         }
+
+        // Geçerli AV1 üst sınırlarına yakın (`delta_frame_id_n_bits = 16, frame_id_n_bits = 24`)
+        // `show_existing_frame` başlığı reddedilmemelidir.
+        let valid_large_fid_seq = SequenceHeader {
+            frame_id_numbers_present: true,
+            delta_frame_id_n_bits: 16,
+            frame_id_n_bits: 24,
+            ..base_seq
+        };
+        let valid_ref = FrameHeader {
+            width: [64, 64],
+            height: 64,
+            render_width: 64,
+            render_height: 64,
+            showable_frame: true,
+            ..FrameHeader::default()
+        };
+        let mut refs_with_slot0 = [const { None }; NUM_REF_FRAMES];
+        refs_with_slot0[0] = Some(valid_ref);
+        let ctx_ok = empty_ctx(&valid_large_fid_seq, &refs_with_slot0);
+        // `show_existing_frame = 1`, `existing_frame_idx = 000`, `frame_id` (24 bit = 0).
+        let show_existing_payload = [0b1000_0000u8, 0, 0, 0];
+        let mut br = BitReader::new(&show_existing_payload);
+        let parsed = FrameHeader::parse(&mut br, &ctx_ok).expect("24-bit frame_id geçerli olmalı");
+        assert!(parsed.show_existing_frame);
+        assert_eq!(parsed.existing_frame_idx, 0);
 
         let bad_ctx = FrameHeaderContext {
             temporal_id: 8,

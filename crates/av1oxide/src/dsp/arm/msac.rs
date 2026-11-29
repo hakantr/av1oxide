@@ -54,7 +54,7 @@ fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
 
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
+        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let mut i = 0usize;
         while i < val {
             let m = i32::from(cdf[i]);
@@ -73,11 +73,17 @@ fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
 
 #[inline(always)]
 pub(super) fn adapt4_neon(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) -> usize {
+    if n_symbols == 0 {
+        return 0;
+    }
     adapt_symbol_fixed::<4, 3>(s, cdf, n_symbols)
 }
 
 #[inline(always)]
 pub(super) fn adapt8_neon(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) -> usize {
+    if n_symbols == 0 {
+        return 0;
+    }
     adapt_symbol_fixed::<8, 7>(s, cdf, n_symbols)
 }
 
@@ -87,6 +93,9 @@ pub(super) fn adapt16_neon(
     cdf: &mut [u16; 16],
     n_symbols: usize,
 ) -> usize {
+    if n_symbols == 0 {
+        return 0;
+    }
     adapt_symbol_fixed::<16, 15>(s, cdf, n_symbols)
 }
 
@@ -112,7 +121,7 @@ pub(super) fn hi_tok_neon(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize 
 pub(super) fn bool_adapt_neon(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u32 {
     let r = s.rng;
     let dif = s.dif;
-    let c0 = u32::from(cdf[0]);
+    let c0 = u32::from(cdf[0]) & 0x7fff;
     let v = (((r >> 8).wrapping_mul(c0 >> 6)) >> 1) + 4;
     let vw = u64::from(v) << 48;
     let ge = dif >= vw;
@@ -122,7 +131,7 @@ pub(super) fn bool_adapt_neon(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u3
 
     if s.allow_update_cdf {
         let count = u32::from(cdf[1]);
-        let rate = 4 + (count >> 4);
+        let rate = (4 + (count >> 4)).min(31);
         let c0_i = c0 as i32;
         cdf[0] = if bit != 0 {
             (c0_i + ((32768 - c0_i) >> rate)) as u16
@@ -163,6 +172,7 @@ pub(super) fn bool_equi_neon(s: &mut MsacContext<'_>) -> u32 {
 
 #[inline(always)]
 pub(super) fn bool_neon(s: &mut MsacContext<'_>, f: u32) -> u32 {
+    let f = f & 0x7fff;
     let r = s.rng;
     let dif = s.dif;
     let v = (((r >> 8).wrapping_mul(f >> 6)) >> 1) + 4;

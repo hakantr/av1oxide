@@ -60,6 +60,9 @@ pub(crate) const MASK_LT: [[u16; 16]; 16] = {
 #[target_feature(enable = "sse2")]
 #[inline]
 fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) -> usize {
+    if n_symbols == 0 {
+        return 0;
+    }
     let nsym = n_symbols.min(3);
     let m0 = load_u16x4(cdf);
     let r_vec = _mm_set1_epi16((s.rng & 0xff00) as i16);
@@ -81,7 +84,7 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
 
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
+        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target = _mm_avg_epu16(ones, eq);
@@ -102,6 +105,9 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
 #[target_feature(enable = "sse2")]
 #[inline]
 fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) -> usize {
+    if n_symbols == 0 {
+        return 0;
+    }
     let nsym = n_symbols.min(7);
     let m0 = load_u16x8(cdf);
     let r_vec = _mm_set1_epi16((s.rng & 0xff00) as i16);
@@ -124,7 +130,7 @@ fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
 
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
+        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target = _mm_avg_epu16(ones, eq);
@@ -145,6 +151,9 @@ fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
 #[target_feature(enable = "sse2")]
 #[inline]
 fn adapt16_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) -> usize {
+    if n_symbols == 0 {
+        return 0;
+    }
     let nsym = n_symbols.min(15);
     let m0 = load_u16x8(chunk::<u16, 8>(cdf, 0));
     let m1 = load_u16x8(chunk::<u16, 8>(cdf, 8));
@@ -175,7 +184,7 @@ fn adapt16_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
 
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
+        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target0 = _mm_avg_epu16(ones, eq0);
@@ -263,7 +272,7 @@ fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
 fn bool_adapt_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u32 {
     let r = s.rng;
     let dif = s.dif;
-    let c0 = u32::from(cdf[0]);
+    let c0 = u32::from(cdf[0]) & 0x7fff;
     let v = (((r >> 8).wrapping_mul(c0 >> 6)) >> 1) + 4;
     let vw = u64::from(v) << 48;
     let ge = dif >= vw;
@@ -275,7 +284,7 @@ fn bool_adapt_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u32 {
 
     if update {
         let count = u32::from(cdf[1]);
-        let rate = 4 + (count >> 4);
+        let rate = (4 + (count >> 4)).min(31);
         let c0_i = c0 as i32;
         cdf[0] = if bit != 0 {
             (c0_i + ((32768 - c0_i) >> rate)) as u16
@@ -316,6 +325,7 @@ fn bool_equi_sse2(s: &mut MsacContext<'_>) -> u32 {
 #[target_feature(enable = "sse2")]
 #[inline]
 fn bool_sse2(s: &mut MsacContext<'_>, f: u32) -> u32 {
+    let f = f & 0x7fff;
     let r = s.rng;
     let dif = s.dif;
     let v = (((r >> 8).wrapping_mul(f >> 6)) >> 1) + 4;

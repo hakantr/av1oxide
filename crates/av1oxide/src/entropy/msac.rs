@@ -371,6 +371,7 @@ impl<'a> MsacContext<'a> {
     /// `dav1d_msac_decode_bool` (`msac.c:117`, `msac.asm:433`): `f` olasılığıyla tek bit.
     #[inline(always)]
     pub fn decode_bool(&mut self, f: u32) -> u32 {
+        let f = f & 0x7fff;
         #[cfg(target_arch = "x86_64")]
         let out = match self.isa {
             MsacIsa::Scalar => self.decode_bool_scalar(f),
@@ -419,7 +420,9 @@ impl<'a> MsacContext<'a> {
     /// `1 <= n_symbols <= 3` ve `cdf.len() >= 4` için 4-şeritli hızlı yol.
     #[inline(always)]
     pub fn decode_symbol_adapt4(&mut self, cdf: &mut [u16], n_symbols: usize) -> usize {
-        debug_assert!((1..=3).contains(&n_symbols));
+        if !(1..=3).contains(&n_symbols) || cdf.len() <= n_symbols {
+            return 0;
+        }
         #[cfg(feature = "msac-trace")]
         let (trace_c0, trace_cn) = (u32::from(cdf[0]), u32::from(cdf[n_symbols]));
         #[cfg(target_arch = "x86_64")]
@@ -452,7 +455,9 @@ impl<'a> MsacContext<'a> {
     /// `1 <= n_symbols <= 7` ve `cdf.len() >= 8` için 8-şeritli hızlı yol.
     #[inline(always)]
     pub fn decode_symbol_adapt8(&mut self, cdf: &mut [u16], n_symbols: usize) -> usize {
-        debug_assert!((1..=7).contains(&n_symbols));
+        if !(1..=7).contains(&n_symbols) || cdf.len() <= n_symbols {
+            return 0;
+        }
         #[cfg(feature = "msac-trace")]
         let (trace_c0, trace_cn) = (u32::from(cdf[0]), u32::from(cdf[n_symbols]));
         #[cfg(target_arch = "x86_64")]
@@ -485,7 +490,9 @@ impl<'a> MsacContext<'a> {
     /// `1 <= n_symbols <= 15` ve `cdf.len() >= 16` için 16-şeritli SSE2/AVX2/NEON hızlı yolu.
     #[inline(always)]
     pub fn decode_symbol_adapt16(&mut self, cdf: &mut [u16], n_symbols: usize) -> usize {
-        debug_assert!((1..=15).contains(&n_symbols));
+        if !(1..=15).contains(&n_symbols) || cdf.len() <= n_symbols {
+            return 0;
+        }
         #[cfg(feature = "msac-trace")]
         let (trace_c0, trace_cn) = (u32::from(cdf[0]), u32::from(cdf[n_symbols]));
         #[cfg(target_arch = "x86_64")]
@@ -521,11 +528,11 @@ impl<'a> MsacContext<'a> {
     /// dönen değer `n_symbols` olabilir (dav1d ile aynı davranış).
     #[inline(always)]
     pub fn decode_symbol_adapt(&mut self, cdf: &mut [u16], n_symbols: usize) -> usize {
+        if !(1..=15).contains(&n_symbols) || cdf.len() <= n_symbols {
+            return 0;
+        }
         #[cfg(feature = "msac-trace")]
         let (trace_c0, trace_cn) = (u32::from(cdf[0]), u32::from(cdf[n_symbols]));
-        debug_assert!((1..=15).contains(&n_symbols));
-        debug_assert!(cdf.len() > n_symbols);
-        debug_assert!(cdf[n_symbols] <= 32);
 
         #[cfg(target_arch = "x86_64")]
         let val = match self.isa {
@@ -610,12 +617,15 @@ impl<'a> MsacContext<'a> {
         cdf: &mut [u16],
         n_symbols: usize,
     ) -> usize {
+        if !(1..=15).contains(&n_symbols) || cdf.len() <= n_symbols {
+            return 0;
+        }
         let c = (self.dif >> EC_CODE_SHIFT) as u32;
         let r = self.rng >> 8;
         let mut v = self.rng;
-        let mut u;
+        let mut u = v;
         let mut val = 0usize;
-        loop {
+        while val < n_symbols {
             u = v;
             v = (r.wrapping_mul((cdf[val] >> EC_PROB_SHIFT) as u32) >> (7 - EC_PROB_SHIFT))
                 .wrapping_add(EC_MIN_PROB * (n_symbols - val) as u32);
@@ -623,6 +633,10 @@ impl<'a> MsacContext<'a> {
                 break;
             }
             val += 1;
+        }
+        if val == n_symbols {
+            u = v;
+            v = 0;
         }
 
         self.ctx_norm(
@@ -632,7 +646,7 @@ impl<'a> MsacContext<'a> {
 
         if self.allow_update_cdf {
             let count = cdf[n_symbols] as u32;
-            let rate = 4 + (count >> 4) + u32::from(n_symbols > 2);
+            let rate = (4 + (count >> 4) + u32::from(n_symbols > 2)).min(31);
             let mut i = 0;
             while i < val {
                 cdf[i] = (cdf[i] as i32 + ((32768 - cdf[i] as i32) >> rate)) as u16;
@@ -650,10 +664,11 @@ impl<'a> MsacContext<'a> {
     /// `dav1d_msac_decode_bool_adapt` (`msac.c:168`, `msac.asm:340`): uyarlanan boolean.
     #[inline(always)]
     pub fn decode_bool_adapt(&mut self, cdf: &mut [u16]) -> u32 {
+        if cdf.len() < 2 {
+            return 0;
+        }
         #[cfg(feature = "msac-trace")]
         let (trace_c0, trace_cn) = (u32::from(cdf[0]), u32::from(cdf[1]));
-        debug_assert!(cdf.len() >= 2);
-        debug_assert!(cdf[1] <= 32);
         #[cfg(target_arch = "x86_64")]
         let bit = match (self.isa, cdf.first_chunk_mut::<2>()) {
             (MsacIsa::Sse2(t) | MsacIsa::Avx2(t, _), Some(c2)) => {
@@ -694,10 +709,13 @@ impl<'a> MsacContext<'a> {
         inline(always)
     )]
     fn decode_bool_adapt_scalar(&mut self, cdf: &mut [u16]) -> u32 {
-        let bit = self.decode_bool_scalar(cdf[0] as u32);
+        if cdf.len() < 2 {
+            return 0;
+        }
+        let bit = self.decode_bool_scalar(u32::from(cdf[0]) & 0x7fff);
         if self.allow_update_cdf {
             let count = cdf[1] as u32;
-            let rate = 4 + (count >> 4);
+            let rate = (4 + (count >> 4)).min(31);
             if bit != 0 {
                 cdf[0] = (cdf[0] as i32 + ((32768 - cdf[0] as i32) >> rate)) as u16;
             } else {
@@ -714,6 +732,9 @@ impl<'a> MsacContext<'a> {
     /// CDF dizisini kullanır.
     #[inline(always)]
     pub fn decode_hi_tok(&mut self, cdf: &mut [u16]) -> usize {
+        if cdf.len() < 4 {
+            return 0;
+        }
         #[cfg(feature = "msac-trace")]
         let (trace_c0, trace_cn) = (u32::from(cdf[0]), u32::from(cdf[3]));
         #[cfg(target_arch = "x86_64")]
@@ -820,9 +841,11 @@ impl<'a> MsacContext<'a> {
     /// `dav1d_msac_decode_uniform` (`msac.h:101`): `[0, n)` aralığında düzgün
     /// değer. Sonlu kod (sonlu ağaç) yöntemi.
     pub fn decode_uniform(&mut self, n: u32) -> u32 {
-        debug_assert!(n > 1);
+        if n <= 1 {
+            return 0;
+        }
         let l = ulog2(n) + 1;
-        let m = (1u32 << l) - n;
+        let m = ((1u64 << l) - u64::from(n)) as u32;
         let v = self.decode_bools(l - 1);
         if v < m {
             v
@@ -903,9 +926,21 @@ mod tests {
             assert!(s.decode_bools(n) < (1u32 << n));
         }
         let mut s = MsacContext::init(&[0x11, 0x22, 0x33, 0x44], false);
+        assert_eq!(s.decode_uniform(0), 0);
+        assert_eq!(s.decode_uniform(1), 0);
         for n in 2..=64 {
             assert!(s.decode_uniform(n) < n);
         }
+        let _ = s.decode_uniform(0x8000_0000);
+        let _ = s.decode_uniform(u32::MAX);
+        assert!(s.decode_bool(u32::MAX) <= 1);
+        let mut empty_cdf: [u16; 0] = [];
+        assert_eq!(s.decode_symbol_adapt(&mut empty_cdf, 0), 0);
+        assert_eq!(s.decode_symbol_adapt4(&mut empty_cdf, 4), 0);
+        assert_eq!(s.decode_symbol_adapt8(&mut empty_cdf, 8), 0);
+        assert_eq!(s.decode_symbol_adapt16(&mut empty_cdf, 16), 0);
+        assert_eq!(s.decode_bool_adapt(&mut empty_cdf), 0);
+        assert_eq!(s.decode_hi_tok(&mut empty_cdf), 0);
     }
 
     /// `decode_symbol_adapt` bütün sembolleri kapsar; adaptasyon sayacı artar.

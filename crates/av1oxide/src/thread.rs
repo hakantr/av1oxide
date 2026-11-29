@@ -75,7 +75,7 @@ impl ScratchPool {
     /// `n_workers` işçi için boş `ScratchPool` oluşturur.
     #[must_use]
     pub fn new(n_workers: usize) -> Self {
-        let count = n_workers.max(1);
+        let count = n_workers.clamp(1, crate::api::MAX_THREADS);
         let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
             slots.push(CachePadded::new(Mutex::new(WorkerScratch::default())));
@@ -530,7 +530,7 @@ impl WorkerPool {
         }
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         {
-            let n_threads = n_threads.max(1);
+            let n_threads = n_threads.clamp(1, crate::api::MAX_THREADS);
             let scratch = Arc::new(ScratchPool::new(n_threads));
             let buf_pool = Arc::new(DecodeBufPool::new(n_threads));
             if n_threads == 1 {

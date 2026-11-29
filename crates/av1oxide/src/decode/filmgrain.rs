@@ -657,7 +657,12 @@ fn apply_grain_in_place_waves(
     .saturating_add(core::mem::size_of::<
         crate::sync::Mutex<Option<InPlaceWaveJob>>,
     >());
-    let total_wave_bytes = wave_size.saturating_mul(per_job_bytes);
+    let shared_fg_bytes = core::mem::size_of::<[GrainLut; 3]>()
+        + core::mem::size_of::<[[u8; SCALING_SIZE_MAX]; 3]>()
+        + 3 * 64;
+    let total_wave_bytes = wave_size
+        .saturating_mul(per_job_bytes)
+        .saturating_add(shared_fg_bytes);
     butce.ayir(total_wave_bytes)?;
     let _wave_guard = GrainWaveBudgetGuard {
         butce,
@@ -698,8 +703,8 @@ fn apply_grain_in_place_waves(
         });
     }
 
-    let luts_arc = Arc::new(prep.luts);
-    let scaling_arc = Arc::new(prep.scaling);
+    let luts_arc = Arc::new(crate::frame::butce::kutu(prep.luts)?);
+    let scaling_arc = Arc::new(crate::frame::butce::kutu(prep.scaling)?);
     let fg_data = *data;
     let fgy_fn = dsp.fgy_32x32xn;
     let fguv_fns = dsp.fguv_32x32xn;
@@ -878,6 +883,7 @@ fn apply_grain_in_place_waves(
             }
         }
     }
+    drop((jobs, luts_arc, scaling_arc, scratch_pool));
     Ok(())
 }
 
@@ -1386,7 +1392,12 @@ where
     .saturating_add(max_mismatch)
     .saturating_add(core::mem::size_of::<WaveJob>())
     .saturating_add(core::mem::size_of::<crate::sync::Mutex<Option<WaveJob>>>());
-    let total_wave_bytes = wave_size.saturating_mul(per_job_bytes);
+    let shared_fg_bytes = core::mem::size_of::<[GrainLut; 3]>()
+        + core::mem::size_of::<[[u8; SCALING_SIZE_MAX]; 3]>()
+        + 3 * 64;
+    let total_wave_bytes = wave_size
+        .saturating_mul(per_job_bytes)
+        .saturating_add(shared_fg_bytes);
     struct WaveScratchBudgetGuard<'a> {
         butce: &'a crate::frame::butce::Butce,
         pool: &'a crate::thread::WorkerPool,
@@ -1442,8 +1453,8 @@ where
         });
     }
 
-    let luts_arc = Arc::new(prep.luts);
-    let scaling_arc = Arc::new(prep.scaling);
+    let luts_arc = Arc::new(crate::frame::butce::kutu(prep.luts)?);
+    let scaling_arc = Arc::new(crate::frame::butce::kutu(prep.scaling)?);
     let fg_data = *data;
     let fgy_fn = dsp.fgy_32x32xn;
     let fguv_fns = dsp.fguv_32x32xn;
@@ -1609,6 +1620,7 @@ where
             }
         }
     }
+    drop((jobs, luts_arc, scaling_arc, scratch_pool));
     Ok(())
 }
 

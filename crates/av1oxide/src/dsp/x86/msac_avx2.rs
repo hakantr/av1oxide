@@ -33,6 +33,9 @@ use core::arch::x86_64::{
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 #[inline]
 fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) -> usize {
+    if n_symbols == 0 {
+        return 0;
+    }
     let nsym = n_symbols.min(3);
     let m0 = load_u16x4(cdf);
     let r_vec = _mm_set1_epi16((s.rng & 0xff00) as i16);
@@ -59,7 +62,7 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
 
     if update {
         let count = u32::from(cdf[nsym]);
-        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
+        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target = _mm_avg_epu16(ones, eq);
@@ -77,6 +80,9 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 #[inline]
 fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) -> usize {
+    if n_symbols == 0 {
+        return 0;
+    }
     let nsym = n_symbols.min(7);
     let m0 = load_u16x8(cdf);
     let r_vec = _mm_set1_epi16((s.rng & 0xff00) as i16);
@@ -104,7 +110,7 @@ fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
 
     if update {
         let count = u32::from(cdf[nsym]);
-        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
+        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target = _mm_avg_epu16(ones, eq);
@@ -122,6 +128,9 @@ fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 #[inline]
 fn adapt16_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) -> usize {
+    if n_symbols == 0 {
+        return 0;
+    }
     let nsym = n_symbols.min(15);
     let m0 = load_u16x16(cdf);
     let r_vec = _mm256_set1_epi16((s.rng & 0xff00) as i16);
@@ -149,7 +158,7 @@ fn adapt16_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
 
     if update {
         let count = u32::from(cdf[nsym]);
-        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
+        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm256_set1_epi16(-1);
         let target = _mm256_avg_epu16(ones, eq);

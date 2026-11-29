@@ -646,7 +646,8 @@ impl SequenceHeader {
     /// (dav1d obu.c 1224–1226).
     #[must_use]
     pub fn operating_point_index(&self, requested: u8) -> usize {
-        if usize::from(requested) < usize::from(self.num_operating_points) {
+        let limit = usize::from(self.num_operating_points).min(self.operating_points.len());
+        if usize::from(requested) < limit {
             usize::from(requested)
         } else {
             0

@@ -10198,6 +10198,80 @@ fn decode_tiles_parallel(
     let max_sb_rows = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
     let max_sb_cols = (dec.bw + dec.sb_step - 1) >> dec.sb_shift;
 
+    let row_bound_at = |tile_row: usize| -> (usize, usize, usize) {
+        let row_start_sb = usize::from(hdr.tiling.row_start_sb[tile_row]);
+        let row_end_sb = usize::from(hdr.tiling.row_start_sb[tile_row + 1]).min(max_sb_rows);
+        let row_start = row_start_sb << dec.sb_shift;
+        let row_end_sb4 = row_end_sb << dec.sb_shift;
+        let row_end = row_end_sb4.min(dec.bh);
+        (row_start, row_end_sb4, row_end)
+    };
+
+    // Çok-satırlı karelerde (`n_rows >= 2`) karoları `tile_row` dalgaları hâlinde
+    // çözüp anında birleştir (`5.C.1`): geçici karo tamponlarının tamamını aynı
+    // anda tutmak yerine dalga başına sınırlı sayıda karo tutarak tepe bellek/RSS
+    // tüketimini belirgin biçimde düşürür.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    let monotonic_rows = n_rows >= 2
+        && (0..n_rows - 1).all(|r| {
+            let a = row_bound_at(r);
+            let b = row_bound_at(r + 1);
+            a.1 == b.0 && a.0 <= a.1 && a.2 == b.0
+        });
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    let wave_rows = if monotonic_rows {
+        if dec.pic.data[0].len() >= 4 * 1024 * 1024 {
+            let target_tiles = (pool.n_threads() * 3 / 2).max(16);
+            target_tiles.div_ceil(n_cols.max(1)).clamp(1, n_rows)
+        } else {
+            1
+        }
+    } else {
+        n_rows
+    };
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let wave_rows = n_rows;
+
+    // Faz 1 işçileri için `(Scratch, Blocks)` yeniden kullanım havuzu (`5.C.1`):
+    // tüm dalgalar boyunca paylaşılır; küçük karelerde (`Y < 4 MiB`) işçi başına
+    // ~170-300 KiB yığın/scratch tepe bütçesinin kare boyutunu 2x aşmaması için
+    // eşzamanlı karo işçisi sayısı en çok 4 ile sınırlanır.
+    let max_wave_tiles = wave_rows.saturating_mul(n_cols).max(1);
+    let worker_cap = if dec.pic.data[0].len() >= 4 * 1024 * 1024 {
+        pool.n_threads()
+    } else {
+        pool.n_threads().min(4)
+    };
+    let active_tile_workers = worker_cap.min(max_wave_tiles).min(tiles.len()).max(1);
+    let shared_meta_bytes = n_rows
+        .saturating_mul(core::mem::size_of::<(usize, usize, usize)>())
+        .saturating_add(core::mem::size_of::<SequenceHeader>())
+        .saturating_add(core::mem::size_of::<FrameHeader>())
+        .saturating_add(core::mem::size_of::<DspDispatch>())
+        .saturating_add(core::mem::size_of::<[Option<Arc<RefFrame>>; 8]>())
+        .saturating_add(core::mem::size_of::<PicBuf>())
+        .saturating_add(core::mem::size_of::<
+            Option<crate::decode::loopfilter::LfFrame>,
+        >())
+        .saturating_add(core::mem::size_of::<crate::decode::cdef::CdefState>())
+        .saturating_add(core::mem::size_of::<Option<crate::decode::lr::LrState>>())
+        .saturating_add(core::mem::size_of::<RefMvs>())
+        .saturating_add(
+            active_tile_workers.saturating_mul(core::mem::size_of::<(Scratch, Blocks)>()),
+        )
+        .saturating_add(core::mem::size_of::<Mutex<Vec<(Scratch, Blocks)>>>())
+        .saturating_add(10 * 64);
+    let scratch_pool_bytes = active_tile_workers
+        .saturating_mul(
+            Scratch::tile_byte_len(dec.bd).saturating_add(Blocks::tile_byte_len(dec.sb128w)),
+        )
+        .saturating_add(shared_meta_bytes);
+    butce.ayir(scratch_pool_bytes)?;
+    let _scratch_pool_guard = WaveButceGuard {
+        butce,
+        bytes: scratch_pool_bytes,
+    };
+
     let mut row_bounds_sb4: Vec<(usize, usize, usize)> = Vec::new();
     row_bounds_sb4
         .try_reserve_exact(n_rows)
@@ -10205,12 +10279,7 @@ fn decode_tiles_parallel(
             requested: n_rows * core::mem::size_of::<(usize, usize, usize)>(),
         })?;
     for tile_row in 0..n_rows {
-        let row_start_sb = usize::from(hdr.tiling.row_start_sb[tile_row]);
-        let row_end_sb = usize::from(hdr.tiling.row_start_sb[tile_row + 1]).min(max_sb_rows);
-        let row_start = row_start_sb << dec.sb_shift;
-        let row_end_sb4 = row_end_sb << dec.sb_shift;
-        let row_end = row_end_sb4.min(dec.bh);
-        row_bounds_sb4.push((row_start, row_end_sb4, row_end));
+        row_bounds_sb4.push(row_bound_at(tile_row));
     }
 
     let seq_owned = Arc::new(dec.seq.clone());
@@ -10271,48 +10340,6 @@ fn decode_tiles_parallel(
     let segmentation_frame = dec.segmentation_frame;
     let qmatrix_frame = dec.qmatrix_frame;
     let strict_std_compliance = dec.strict_std_compliance;
-
-    // Çok-satırlı karelerde (`n_rows >= 2`) karoları `tile_row` dalgaları hâlinde
-    // çözüp anında birleştir (`5.C.1`): geçici karo tamponlarının tamamını aynı
-    // anda tutmak yerine dalga başına sınırlı sayıda karo tutarak tepe bellek/RSS
-    // tüketimini belirgin biçimde düşürür.
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    let monotonic_rows = n_rows >= 2
-        && row_bounds_sb4
-            .windows(2)
-            .all(|ab| ab[0].1 == ab[1].0 && ab[0].0 <= ab[0].1 && ab[0].2 == ab[1].0);
-    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    let wave_rows = if monotonic_rows {
-        if dec.pic.data[0].len() >= 4 * 1024 * 1024 {
-            let target_tiles = (pool.n_threads() * 3 / 2).max(16);
-            target_tiles.div_ceil(n_cols.max(1)).clamp(1, n_rows)
-        } else {
-            1
-        }
-    } else {
-        n_rows
-    };
-    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-    let wave_rows = n_rows;
-
-    // Faz 1 işçileri için `(Scratch, Blocks)` yeniden kullanım havuzu (`5.C.1`):
-    // tüm dalgalar boyunca paylaşılır; küçük karelerde (`Y < 4 MiB`) işçi başına
-    // ~170-300 KiB yığın/scratch tepe bütçesinin kare boyutunu 2x aşmaması için
-    // eşzamanlı karo işçisi sayısı en çok 4 ile sınırlanır.
-    let max_wave_tiles = wave_rows.saturating_mul(n_cols).max(1);
-    let worker_cap = if dec.pic.data[0].len() >= 4 * 1024 * 1024 {
-        pool.n_threads()
-    } else {
-        pool.n_threads().min(4)
-    };
-    let active_tile_workers = worker_cap.min(max_wave_tiles).min(tiles.len()).max(1);
-    let scratch_pool_bytes = active_tile_workers
-        .saturating_mul(Scratch::tile_byte_len(bd).saturating_add(Blocks::tile_byte_len(sb128w)));
-    butce.ayir(scratch_pool_bytes)?;
-    let _scratch_pool_guard = WaveButceGuard {
-        butce,
-        bytes: scratch_pool_bytes,
-    };
     let mut initial_scratch_vec: Vec<(Scratch, Blocks)> = Vec::new();
     initial_scratch_vec
         .try_reserve_exact(active_tile_workers)
@@ -10389,6 +10416,31 @@ fn decode_tiles_parallel(
             tiles: Vec<SegCdefTileSrc>,
         },
     }
+    #[allow(clippy::large_enum_variant)]
+    enum MergeComponent {
+        PicPlane {
+            plane: usize,
+            data: Vec<u8>,
+            dst_stride: usize,
+            bpp: usize,
+            sh: usize,
+            sv: usize,
+        },
+        TemporalMvs {
+            data: Vec<TemporalBlock>,
+        },
+        Lf {
+            lf: crate::decode::loopfilter::LfFrame,
+            w4: usize,
+            h4: usize,
+        },
+        SegmapAndCdef {
+            segmap: Vec<u8>,
+            segmap_stride: usize,
+            bh: usize,
+            cdef_state: crate::decode::cdef::CdefState,
+        },
+    }
 
     let has_lf = dec.lf.is_some();
     let has_lr = dec.lr.is_some();
@@ -10439,7 +10491,10 @@ fn decode_tiles_parallel(
                     .saturating_mul(core::mem::size_of::<crate::frame::butce::Kutu<TileWork>>()),
             )
             .saturating_add(wave_r_count.saturating_mul(merge_row_bytes))
-            .saturating_add(2 * core::mem::size_of::<ScopedMergeTask<'_>>())
+            .saturating_add((2 * core::mem::size_of::<ScopedMergeTask<'_>>()).max(
+                6 * (core::mem::size_of::<MergeComponent>()
+                    + core::mem::size_of::<crate::sync::Mutex<Option<MergeComponent>>>()),
+            ))
             .saturating_add(512);
         for (tile_row, &(row_start, row_end_sb4, row_end)) in row_bounds_sb4
             .iter()
@@ -11246,32 +11301,6 @@ fn decode_tiles_parallel(
             // Geri-düşüş yolu (küçük kareler, tek satırlı tile ızgaraları veya `no_std`/`wasm32`):
             // 6 bağımsız hedef bileşeni (`Pic Y`, `Pic U`, `Pic V`, `tmvs`, `LfFrame`,
             // `segmap + CdefState`) `WorkerPool` üzerinde paralel birleştir.
-            #[allow(clippy::large_enum_variant)]
-            enum MergeComponent {
-                PicPlane {
-                    plane: usize,
-                    data: Vec<u8>,
-                    dst_stride: usize,
-                    bpp: usize,
-                    sh: usize,
-                    sv: usize,
-                },
-                TemporalMvs {
-                    data: Vec<TemporalBlock>,
-                },
-                Lf {
-                    lf: crate::decode::loopfilter::LfFrame,
-                    w4: usize,
-                    h4: usize,
-                },
-                SegmapAndCdef {
-                    segmap: Vec<u8>,
-                    segmap_stride: usize,
-                    bh: usize,
-                    cdef_state: crate::decode::cdef::CdefState,
-                },
-            }
-
             let mut works_locked: Vec<Mutex<crate::frame::butce::Kutu<TileWork>>> = Vec::new();
             works_locked
                 .try_reserve_exact(works.len())
@@ -11547,7 +11576,20 @@ fn decode_tiles_parallel(
 
         wave_r_start = wave_r_end;
     }
-    drop(tile_scratch_pool);
+    drop((
+        tile_scratch_pool,
+        row_bounds_sb4,
+        seq_owned,
+        hdr_owned,
+        dsp_owned,
+        refs_owned,
+        prev_segmap,
+        pic_meta,
+        lf_meta,
+        cdef_meta,
+        lr_meta,
+        refmvs_meta,
+    ));
     Ok(())
 }
 

@@ -99,8 +99,9 @@ pub fn mv_projection(mv: Mv, num: i32, den: i32) -> Mv {
         0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170,
         1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
     ];
-    debug_assert!((1..32).contains(&den));
-    debug_assert!((-32..32).contains(&num));
+    if !(1..=31).contains(&den) || !(-31..=31).contains(&num) {
+        return Mv { y: 0, x: 0 };
+    }
     let frac = num.wrapping_mul(DIV_MULT[den as usize]);
     let y = i32::from(mv.y).wrapping_mul(frac);
     let x = i32::from(mv.x).wrapping_mul(frac);
