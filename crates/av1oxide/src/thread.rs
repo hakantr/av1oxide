@@ -313,8 +313,6 @@ struct SharedQueue {
 }
 
 struct QueueState {
-    /// Her yeni iş eklendiğinde (`execute_tasks` veya `spawn_async`) artan kuşak sayacı.
-    generation: u64,
     /// Havuz kapanıyor mu (`Drop`).
     #[cfg(feature = "std")]
     shutdown: bool,
@@ -558,7 +556,6 @@ impl WorkerPool {
             }
             let shared = Arc::new(SharedQueue {
                 state: Mutex::new(QueueState {
-                    generation: 0,
                     shutdown: false,
                     active_batches: Vec::new(),
                     async_tasks: VecDeque::new(),
@@ -682,12 +679,8 @@ impl WorkerPool {
         F: FnOnce() + Send + 'static,
     {
         if let Some(shared) = &self.shared {
-            {
-                let mut st = shared.state.lock();
-                st.generation = st.generation.wrapping_add(1);
-                st.async_tasks.push_back(Box::new(task));
-            }
-            shared.work_cv.notify_all();
+            shared.state.lock().async_tasks.push_back(Box::new(task));
+            shared.work_cv.notify_one();
         } else {
             task();
         }
@@ -927,11 +920,7 @@ impl WorkerPool {
         batch: Arc<TaskBatch>,
         barrier: &Arc<BatchBarrier>,
     ) {
-        {
-            let mut st = shared.state.lock();
-            st.generation = st.generation.wrapping_add(1);
-            st.active_batches.push(Arc::clone(&batch));
-        }
+        shared.state.lock().active_batches.push(Arc::clone(&batch));
         shared.work_cv.notify_all();
 
         // Çağıran iş parçacığı (`worker_id = 0`) kendi partisinin görevlerine
@@ -971,7 +960,6 @@ fn worker_loop(worker_id: usize, shared: &SharedQueue) {
         Batch(BatchHolderGuard),
         Async(AsyncTaskFn),
     }
-    let mut seen_gen = 0u64;
     loop {
         let item = {
             let mut st = shared.state.lock();
@@ -985,7 +973,6 @@ fn worker_loop(worker_id: usize, shared: &SharedQueue) {
                     .find(|b| b.next_task.load(Ordering::Relaxed) < b.n_tasks)
                     .map(Arc::clone)
                 {
-                    seen_gen = st.generation;
                     batch.barrier.active_holders.fetch_add(1, Ordering::AcqRel);
                     let guard = BatchHolderGuard {
                         barrier: Arc::clone(&batch.barrier),
@@ -994,12 +981,7 @@ fn worker_loop(worker_id: usize, shared: &SharedQueue) {
                     break WorkItem::Batch(guard);
                 }
                 if let Some(task) = st.async_tasks.pop_front() {
-                    seen_gen = st.generation;
                     break WorkItem::Async(task);
-                }
-                if st.generation != seen_gen {
-                    seen_gen = st.generation;
-                    continue;
                 }
                 st = shared.work_cv.wait(st);
             }
