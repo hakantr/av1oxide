@@ -10322,9 +10322,103 @@ fn decode_tiles_parallel(
     let tile_scratch_pool: Arc<Mutex<Vec<(Scratch, Blocks)>>> =
         Arc::new(Mutex::new(initial_scratch_vec));
 
+    #[allow(dead_code)]
+    struct PicTileSrc {
+        data: Vec<u8>,
+        src_stride: usize,
+        x_base: usize,
+        y_base: usize,
+        row_start: usize,
+        row_end_sb4: usize,
+        col_start: usize,
+        col_end_sb4: usize,
+    }
+    #[allow(dead_code)]
+    struct TemporalTileSrc {
+        rmv: RefMvs,
+        row_end: usize,
+        col_end: usize,
+    }
+    #[allow(dead_code)]
+    struct LfTileSrc {
+        lf: crate::decode::loopfilter::LfFrame,
+        tile_row: usize,
+        tile_col: usize,
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+    }
+    #[allow(dead_code)]
+    struct SegCdefTileSrc {
+        segmap: Vec<u8>,
+        tile_segmap_stride: usize,
+        cdef_state: Option<crate::decode::cdef::CdefState>,
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+    }
+    #[allow(dead_code)]
+    enum ScopedMergeTask<'a> {
+        PicStrip {
+            dst: &'a mut [u8],
+            dst_y0: usize,
+            dst_stride: usize,
+            bpp: usize,
+            sh: usize,
+            sv: usize,
+            tiles: Vec<PicTileSrc>,
+        },
+        TemporalMvStrip {
+            dst: &'a mut [TemporalBlock],
+            dst_y0: usize,
+            tiles: Vec<TemporalTileSrc>,
+        },
+        Lf {
+            lf: &'a mut crate::decode::loopfilter::LfFrame,
+            w4: usize,
+            h4: usize,
+            tiles: Vec<LfTileSrc>,
+        },
+        SegmapAndCdef {
+            segmap: &'a mut [u8],
+            segmap_stride: usize,
+            bh: usize,
+            cdef_state: &'a mut crate::decode::cdef::CdefState,
+            tiles: Vec<SegCdefTileSrc>,
+        },
+    }
+
     let has_lf = dec.lf.is_some();
     let has_lr = dec.lr.is_some();
     let bpp = bd.bytes_per_sample();
+    let plane_buckets = if has_chroma { 3usize } else { 1usize };
+    let merge_tile_bytes = plane_buckets
+        .saturating_mul(core::mem::size_of::<PicTileSrc>())
+        .saturating_add(if save_tmvs {
+            core::mem::size_of::<TemporalTileSrc>()
+        } else {
+            0
+        })
+        .saturating_add(if has_lf {
+            core::mem::size_of::<LfTileSrc>()
+        } else {
+            0
+        })
+        .saturating_add(core::mem::size_of::<SegCdefTileSrc>())
+        .saturating_add(core::mem::size_of::<
+            Mutex<crate::frame::butce::Kutu<TileWork>>,
+        >());
+    let merge_row_bytes = plane_buckets
+        .saturating_mul(core::mem::size_of::<Vec<PicTileSrc>>())
+        .saturating_add(if save_tmvs {
+            core::mem::size_of::<Vec<TemporalTileSrc>>()
+        } else {
+            0
+        })
+        .saturating_add(4 * core::mem::size_of::<ScopedMergeTask<'_>>())
+        .saturating_add(256);
     let mut wave_r_start = 0usize;
     while wave_r_start < n_rows {
         let wave_r_end = (wave_r_start + wave_rows).min(n_rows);
@@ -10333,13 +10427,19 @@ fn decode_tiles_parallel(
         let mut wave_bytes = wave_tiles_count
             .saturating_mul(
                 core::mem::size_of::<TileWork>()
-                    + core::mem::size_of::<crate::frame::butce::Kutu<TileWork>>()
+                    + 2 * core::mem::size_of::<crate::frame::butce::Kutu<TileWork>>()
                     + core::mem::size_of::<
                         crate::sync::Mutex<Option<crate::frame::butce::Kutu<TileWork>>>,
                     >()
+                    + merge_tile_bytes
                     + 256,
             )
-            .saturating_add(wave_r_count.saturating_mul(256))
+            .saturating_add(
+                active_tile_workers
+                    .saturating_mul(core::mem::size_of::<crate::frame::butce::Kutu<TileWork>>()),
+            )
+            .saturating_add(wave_r_count.saturating_mul(merge_row_bytes))
+            .saturating_add(2 * core::mem::size_of::<ScopedMergeTask<'_>>())
             .saturating_add(512);
         for (tile_row, &(row_start, row_end_sb4, row_end)) in row_bounds_sb4
             .iter()
@@ -10738,39 +10838,6 @@ fn decode_tiles_parallel(
             let guard = pool.acquire_scope_workers(pool.n_threads().saturating_sub(1));
             if guard.total_threads() > 1 {
                 merged_scoped = true;
-                struct PicTileSrc {
-                    data: Vec<u8>,
-                    src_stride: usize,
-                    x_base: usize,
-                    y_base: usize,
-                    row_start: usize,
-                    row_end_sb4: usize,
-                    col_start: usize,
-                    col_end_sb4: usize,
-                }
-                struct TemporalTileSrc {
-                    rmv: RefMvs,
-                    row_end: usize,
-                    col_end: usize,
-                }
-                struct LfTileSrc {
-                    lf: crate::decode::loopfilter::LfFrame,
-                    tile_row: usize,
-                    tile_col: usize,
-                    row_start: usize,
-                    row_end: usize,
-                    col_start: usize,
-                    col_end: usize,
-                }
-                struct SegCdefTileSrc {
-                    segmap: Vec<u8>,
-                    tile_segmap_stride: usize,
-                    cdef_state: Option<crate::decode::cdef::CdefState>,
-                    row_start: usize,
-                    row_end: usize,
-                    col_start: usize,
-                    col_end: usize,
-                }
 
                 let alloc_row_buckets =
                     |count: usize, cols: usize| -> Result<Vec<Vec<PicTileSrc>>> {
@@ -10835,7 +10902,7 @@ fn decode_tiles_parallel(
                     }
                 })?;
 
-                for w in works.drain(..) {
+                for w in core::mem::take(&mut works) {
                     let w = w.into_inner();
                     let local_r = w.tile_row - wave_r_start;
                     let [py, pu, pv] = w.pic_data;
@@ -10898,36 +10965,6 @@ fn decode_tiles_parallel(
                         col_start: w.col_start,
                         col_end: w.col_end,
                     });
-                }
-
-                enum ScopedMergeTask<'a> {
-                    PicStrip {
-                        dst: &'a mut [u8],
-                        dst_y0: usize,
-                        dst_stride: usize,
-                        bpp: usize,
-                        sh: usize,
-                        sv: usize,
-                        tiles: Vec<PicTileSrc>,
-                    },
-                    TemporalMvStrip {
-                        dst: &'a mut [TemporalBlock],
-                        dst_y0: usize,
-                        tiles: Vec<TemporalTileSrc>,
-                    },
-                    Lf {
-                        lf: &'a mut crate::decode::loopfilter::LfFrame,
-                        w4: usize,
-                        h4: usize,
-                        tiles: Vec<LfTileSrc>,
-                    },
-                    SegmapAndCdef {
-                        segmap: &'a mut [u8],
-                        segmap_stride: usize,
-                        bh: usize,
-                        cdef_state: &'a mut crate::decode::cdef::CdefState,
-                        tiles: Vec<SegCdefTileSrc>,
-                    },
                 }
 
                 let tasks_cap = wave_r_count * 4 + 2;

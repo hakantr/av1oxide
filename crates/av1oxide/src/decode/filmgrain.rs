@@ -41,7 +41,6 @@ pub fn generate_scaling(bd: FgBitDepth, points: &[[u8; 2]], scaling: &mut [u8]) 
     let shift_x = bd.min_8();
     let scaling_size = bd.scaling_size();
     let ok = scaling.len() >= scaling_size && points.windows(2).all(|p| p[0][0] < p[1][0]);
-    debug_assert!(ok, "generate_scaling sözleşme dışı girdi");
     if !ok {
         return;
     }

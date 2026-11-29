@@ -164,18 +164,28 @@ pub fn frame_start(width: u32, height: u32, bpc: u8, layout: u8) -> u32 {
             c.set(v.wrapping_add(1));
             CURRENT.with(|cur| cur.set(v));
             if enabled() {
+                let mut b = BUF.with(|buf| {
+                    buf.try_borrow_mut()
+                        .map(|mut slot| core::mem::take(&mut *slot))
+                        .unwrap_or_default()
+                });
+                b.clear();
+                b.extend_from_slice(b"RPL0");
+                push_u32(&mut b, v);
+                push_u32(&mut b, width);
+                push_u32(&mut b, height);
+                b.push(bpc);
+                b.push(layout);
+                b.extend_from_slice(&[0, 0]);
+                if let Some(sink) = SINK.get() {
+                    sink(&b);
+                }
                 BUF.with(|buf| {
-                    let mut b = buf.borrow_mut();
-                    b.clear();
-                    b.extend_from_slice(b"RPL0");
-                    push_u32(&mut b, v);
-                    push_u32(&mut b, width);
-                    push_u32(&mut b, height);
-                    b.push(bpc);
-                    b.push(layout);
-                    b.extend_from_slice(&[0, 0]);
-                    if let Some(sink) = SINK.get() {
-                        sink(&b);
+                    if let Ok(mut slot) = buf.try_borrow_mut()
+                        && slot.capacity() < b.capacity()
+                    {
+                        b.clear();
+                        *slot = b;
                     }
                 });
             }
@@ -200,15 +210,25 @@ pub fn frame_end(hash: u64, bytes: u64) {
             return;
         }
         let frame = CURRENT.with(Cell::get);
+        let mut b = BUF.with(|buf| {
+            buf.try_borrow_mut()
+                .map(|mut slot| core::mem::take(&mut *slot))
+                .unwrap_or_default()
+        });
+        b.clear();
+        b.extend_from_slice(b"RPL3");
+        push_u32(&mut b, frame);
+        b.extend_from_slice(&hash.to_le_bytes());
+        b.extend_from_slice(&bytes.to_le_bytes());
+        if let Some(sink) = SINK.get() {
+            sink(&b);
+        }
         BUF.with(|buf| {
-            let mut b = buf.borrow_mut();
-            b.clear();
-            b.extend_from_slice(b"RPL3");
-            push_u32(&mut b, frame);
-            b.extend_from_slice(&hash.to_le_bytes());
-            b.extend_from_slice(&bytes.to_le_bytes());
-            if let Some(sink) = SINK.get() {
-                sink(&b);
+            if let Ok(mut slot) = buf.try_borrow_mut()
+                && slot.capacity() < b.capacity()
+            {
+                b.clear();
+                *slot = b;
             }
         });
     }
@@ -227,7 +247,11 @@ fn frame_matches(target: Target, frame: u32) -> bool {
 /// Hedefle kesişim var mı?
 #[cfg(feature = "std")]
 fn hits(target: Target, plane: u8, x: u32, y: u32, w: u32, h: u32) -> bool {
-    target.plane == plane && target.x >= x && target.x < x + w && target.y >= y && target.y < y + h
+    target.plane == plane
+        && target.x >= x
+        && u64::from(target.x) < u64::from(x) + u64::from(w)
+        && target.y >= y
+        && u64::from(target.y) < u64::from(y) + u64::from(h)
 }
 
 #[cfg(feature = "std")]
@@ -280,7 +304,7 @@ pub fn pred_record(
 ) {
     #[cfg(feature = "std")]
     {
-        if !enabled() {
+        if usize::from(plane) >= 3 || !enabled() {
             return;
         }
         let Some(target) = TARGET.get().copied().flatten() else {
@@ -290,43 +314,57 @@ pub fn pred_record(
         if !frame_matches(target, frame) || !hits(target, plane, p.x, p.y, p.w, p.h) {
             return;
         }
+        let mut b = BUF.with(|buf| {
+            buf.try_borrow_mut()
+                .map(|mut slot| core::mem::take(&mut *slot))
+                .unwrap_or_default()
+        });
+        b.clear();
+        b.extend_from_slice(b"RPL1");
+        b.push(p.kind);
+        b.push(bpc);
+        b.push(layout);
+        b.push(0);
+        push_u32(&mut b, frame);
+        b.push(plane);
+        b.extend_from_slice(&[0, 0, 0]);
+        push_u32(&mut b, p.x);
+        push_u32(&mut b, p.y);
+        push_u32(&mut b, p.w);
+        push_u32(&mut b, p.h);
+        push_i32(&mut b, p.mode);
+        push_i32(&mut b, p.angle);
+        push_i32(&mut b, p.flags);
+        push_i32(&mut b, p.max_width);
+        push_i32(&mut b, p.max_height);
+        push_i32(&mut b, p.alpha);
+        push_i32(&mut b, p.bitdepth_max);
+        push_u32(&mut b, u32::from(p.tx));
+        push_u32(&mut b, u32::from(p.txtp));
+        push_i32(&mut b, p.eob);
+        push_blob(&mut b, edge);
+        push_i16_blob(&mut b, ac);
+        push_blob(&mut b, idx);
+        push_u32(&mut b, (pal.len() * 2) as u32);
+        for v in pal {
+            b.extend_from_slice(&v.to_le_bytes());
+        }
+        push_blob(&mut b, pred);
+        if let Some(sink) = SINK.get() {
+            sink(&b);
+        }
+        PENDING.with(|slot| {
+            if let Ok(mut s) = slot.try_borrow_mut() {
+                s[usize::from(plane)] = Some(p);
+            }
+        });
         BUF.with(|buf| {
-            let mut b = buf.borrow_mut();
-            b.clear();
-            b.extend_from_slice(b"RPL1");
-            b.push(p.kind);
-            b.push(bpc);
-            b.push(layout);
-            b.push(0);
-            push_u32(&mut b, frame);
-            b.push(plane);
-            b.extend_from_slice(&[0, 0, 0]);
-            push_u32(&mut b, p.x);
-            push_u32(&mut b, p.y);
-            push_u32(&mut b, p.w);
-            push_u32(&mut b, p.h);
-            push_i32(&mut b, p.mode);
-            push_i32(&mut b, p.angle);
-            push_i32(&mut b, p.flags);
-            push_i32(&mut b, p.max_width);
-            push_i32(&mut b, p.max_height);
-            push_i32(&mut b, p.alpha);
-            push_i32(&mut b, p.bitdepth_max);
-            push_u32(&mut b, u32::from(p.tx));
-            push_u32(&mut b, u32::from(p.txtp));
-            push_i32(&mut b, p.eob);
-            push_blob(&mut b, edge);
-            push_i16_blob(&mut b, ac);
-            push_blob(&mut b, idx);
-            push_u32(&mut b, (pal.len() * 2) as u32);
-            for v in pal {
-                b.extend_from_slice(&v.to_le_bytes());
+            if let Ok(mut slot) = buf.try_borrow_mut()
+                && slot.capacity() < b.capacity()
+            {
+                b.clear();
+                *slot = b;
             }
-            push_blob(&mut b, pred);
-            if let Some(sink) = SINK.get() {
-                sink(&b);
-            }
-            PENDING.with(|slot| slot.borrow_mut()[usize::from(plane)] = Some(p));
         });
     }
     #[cfg(not(feature = "std"))]
@@ -359,7 +397,7 @@ pub fn tx_record(
 ) {
     #[cfg(feature = "std")]
     {
-        if !enabled() {
+        if usize::from(plane) >= 3 || !enabled() {
             return;
         }
         let Some(target) = TARGET.get().copied().flatten() else {
@@ -369,53 +407,64 @@ pub fn tx_record(
         if !frame_matches(target, frame) || !hits(target, plane, x, y, w, h) {
             return;
         }
-        let pending = PENDING.with(|slot| slot.borrow()[usize::from(plane)]);
-        BUF.with(|buf| {
-            let mut b = buf.borrow_mut();
-            b.clear();
-            b.extend_from_slice(b"RPL2");
-            b.push(plane);
-            b.push(bpc);
-            b.push(layout);
-            b.push(tx);
-            b.push(txtp);
-            b.extend_from_slice(&[0, 0, 0]);
-            push_u32(&mut b, frame);
-            push_u32(&mut b, x);
-            push_u32(&mut b, y);
-            push_u32(&mut b, w);
-            push_u32(&mut b, h);
-            push_i32(&mut b, eob);
-            push_u32(&mut b, dst_x);
-            push_u32(&mut b, dst_y);
-            match pending {
-                Some(p) => {
-                    b.push(1);
-                    b.push(p.kind);
-                    b.extend_from_slice(&[0, 0]);
-                    push_i32(&mut b, p.mode);
-                    push_i32(&mut b, p.angle);
-                    push_i32(&mut b, p.flags);
-                    push_i32(&mut b, p.max_width);
-                    push_i32(&mut b, p.max_height);
-                    push_i32(&mut b, p.alpha);
-                    push_i32(&mut b, p.bitdepth_max);
-                    push_u32(&mut b, p.x);
-                    push_u32(&mut b, p.y);
-                    push_u32(&mut b, p.w);
-                    push_u32(&mut b, p.h);
-                }
-                None => {
-                    // 1 (has_pred) + 1 (kind) + 2 (pad) + 7 i32 + 4 u32 = 48 bayt.
-                    b.push(0);
-                    b.extend_from_slice(&[0; 47]);
-                }
+        let pending =
+            PENDING.with(|slot| slot.try_borrow().ok().and_then(|s| s[usize::from(plane)]));
+        let mut b = BUF.with(|buf| {
+            buf.try_borrow_mut()
+                .map(|mut slot| core::mem::take(&mut *slot))
+                .unwrap_or_default()
+        });
+        b.clear();
+        b.extend_from_slice(b"RPL2");
+        b.push(plane);
+        b.push(bpc);
+        b.push(layout);
+        b.push(tx);
+        b.push(txtp);
+        b.extend_from_slice(&[0, 0, 0]);
+        push_u32(&mut b, frame);
+        push_u32(&mut b, x);
+        push_u32(&mut b, y);
+        push_u32(&mut b, w);
+        push_u32(&mut b, h);
+        push_i32(&mut b, eob);
+        push_u32(&mut b, dst_x);
+        push_u32(&mut b, dst_y);
+        match pending {
+            Some(p) => {
+                b.push(1);
+                b.push(p.kind);
+                b.extend_from_slice(&[0, 0]);
+                push_i32(&mut b, p.mode);
+                push_i32(&mut b, p.angle);
+                push_i32(&mut b, p.flags);
+                push_i32(&mut b, p.max_width);
+                push_i32(&mut b, p.max_height);
+                push_i32(&mut b, p.alpha);
+                push_i32(&mut b, p.bitdepth_max);
+                push_u32(&mut b, p.x);
+                push_u32(&mut b, p.y);
+                push_u32(&mut b, p.w);
+                push_u32(&mut b, p.h);
             }
-            push_blob(&mut b, before);
-            push_i32_blob(&mut b, coeffs);
-            push_blob(&mut b, after);
-            if let Some(sink) = SINK.get() {
-                sink(&b);
+            None => {
+                // 1 (has_pred) + 1 (kind) + 2 (pad) + 7 i32 + 4 u32 = 48 bayt.
+                b.push(0);
+                b.extend_from_slice(&[0; 47]);
+            }
+        }
+        push_blob(&mut b, before);
+        push_i32_blob(&mut b, coeffs);
+        push_blob(&mut b, after);
+        if let Some(sink) = SINK.get() {
+            sink(&b);
+        }
+        BUF.with(|buf| {
+            if let Ok(mut slot) = buf.try_borrow_mut()
+                && slot.capacity() < b.capacity()
+            {
+                b.clear();
+                *slot = b;
             }
         });
     }
@@ -475,5 +524,38 @@ mod tests {
         assert_eq!(data[5], 10, "bpc");
         assert_eq!(&data[36..40], &6u32.to_le_bytes(), "dst_x");
         assert_eq!(&data[40..44], &7u32.to_le_bytes(), "dst_y");
+
+        // `plane >= 3` ve `x = u32::MAX, w = 4` taşmasız/paniksiz dönmeli.
+        assert!(!hits(
+            Target {
+                frame: u32::MAX,
+                plane: 0,
+                x: 1,
+                y: 1,
+            },
+            0,
+            u32::MAX,
+            u32::MAX,
+            4,
+            4
+        ));
+        pred_record(Pred::default(), 3, 8, 0, &[], &[], &[], &[], &[]);
+        tx_record(
+            3,
+            8,
+            0,
+            u32::MAX,
+            u32::MAX,
+            4,
+            4,
+            0,
+            0,
+            0,
+            0,
+            0,
+            &before,
+            &coeffs,
+            &after,
+        );
     }
 }

@@ -845,6 +845,52 @@ impl FrameHeader {
     /// değeri ([`BitstreamErrorKind::InvalidFrameHeader`]).
     pub fn parse(reader: &mut BitReader<'_>, ctx: &FrameHeaderContext<'_>) -> Result<Self> {
         let seq = ctx.sequence_header;
+        if seq.num_operating_points == 0
+            || usize::from(seq.num_operating_points) > seq.operating_points.len()
+        {
+            return Err(invalid(
+                reader,
+                "sequence_header: geçersiz num_operating_points",
+            ));
+        }
+        if ctx.temporal_id >= 8 || ctx.spatial_id >= 4 {
+            return Err(invalid(
+                reader,
+                "frame_header_context: geçersiz temporal_id veya spatial_id",
+            ));
+        }
+        if seq.max_width <= 0
+            || seq.max_width > 65_536
+            || seq.max_height <= 0
+            || seq.max_height > 65_536
+            || seq.width_n_bits == 0
+            || seq.width_n_bits > 16
+            || seq.height_n_bits == 0
+            || seq.height_n_bits > 16
+        {
+            return Err(invalid(
+                reader,
+                "sequence_header: geçersiz max_width/max_height veya width_n_bits/height_n_bits",
+            ));
+        }
+        if seq.frame_id_numbers_present
+            && (seq.delta_frame_id_n_bits == 0
+                || seq.delta_frame_id_n_bits > 15
+                || seq.frame_id_n_bits == 0
+                || seq.frame_id_n_bits > 16
+                || seq.delta_frame_id_n_bits + 1 > seq.frame_id_n_bits)
+        {
+            return Err(invalid(
+                reader,
+                "sequence_header: geçersiz frame_id_n_bits veya delta_frame_id_n_bits",
+            ));
+        }
+        if seq.order_hint_n_bits > 8 || (seq.order_hint && seq.order_hint_n_bits == 0) {
+            return Err(invalid(
+                reader,
+                "sequence_header: geçersiz order_hint_n_bits",
+            ));
+        }
         let mut h = Self {
             temporal_id: ctx.temporal_id,
             spatial_id: ctx.spatial_id,
@@ -1322,7 +1368,12 @@ fn read_tile_info(
         }
         h.tiling.log2_cols = tile_log2(1, i32::from(h.tiling.cols));
         if min_log2_tiles != 0 {
-            max_tile_area_sb >>= min_log2_tiles + 1;
+            let shift = u32::from(min_log2_tiles).saturating_add(1);
+            max_tile_area_sb = if shift < 32 {
+                max_tile_area_sb >> shift
+            } else {
+                0
+            };
         }
         let max_tile_height_sb = (max_tile_area_sb / widest_tile.max(1)).max(1);
 
@@ -2080,6 +2131,7 @@ mod tests {
             width_n_bits: 1,
             height_n_bits: 1,
             frame_id_numbers_present: true,
+            delta_frame_id_n_bits: 1,
             frame_id_n_bits: 8,
             ..SequenceHeader::default()
         };
@@ -2541,5 +2593,67 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn parse_el_yapimi_gecersiz_seq_ve_ctx_alanlarini_reddeder() {
+        let base_seq = SequenceHeader {
+            num_operating_points: 1,
+            max_width: 64,
+            max_height: 64,
+            width_n_bits: 6,
+            height_n_bits: 6,
+            ..SequenceHeader::default()
+        };
+        let refs = [const { None }; NUM_REF_FRAMES];
+        let payload = [0u8; 8];
+
+        for bad_seq in [
+            SequenceHeader {
+                num_operating_points: 0,
+                ..base_seq
+            },
+            SequenceHeader {
+                num_operating_points: 33,
+                ..base_seq
+            },
+            SequenceHeader {
+                max_width: 0,
+                ..base_seq
+            },
+            SequenceHeader {
+                max_height: 70_000,
+                ..base_seq
+            },
+            SequenceHeader {
+                width_n_bits: 0,
+                ..base_seq
+            },
+            SequenceHeader {
+                height_n_bits: 17,
+                ..base_seq
+            },
+            SequenceHeader {
+                frame_id_numbers_present: true,
+                delta_frame_id_n_bits: 8,
+                frame_id_n_bits: 8,
+                ..base_seq
+            },
+            SequenceHeader {
+                order_hint_n_bits: 9,
+                ..base_seq
+            },
+        ] {
+            let ctx = empty_ctx(&bad_seq, &refs);
+            let mut br = BitReader::new(&payload);
+            assert!(FrameHeader::parse(&mut br, &ctx).is_err());
+        }
+
+        let bad_ctx = FrameHeaderContext {
+            temporal_id: 8,
+            ..empty_ctx(&base_seq, &refs)
+        };
+        let mut br = BitReader::new(&payload);
+        assert!(FrameHeader::parse(&mut br, &bad_ctx).is_err());
     }
 }

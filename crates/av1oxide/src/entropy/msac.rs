@@ -772,7 +772,9 @@ impl<'a> MsacContext<'a> {
     /// `dav1d_msac_decode_subexp` (`msac.c:60`): `n >> k == 8` ön koşuluyla
     /// alt-üssel (subexp) değer; `inv_recenter` ile işaretlenir.
     pub fn decode_subexp(&mut self, r: i32, n: i32, mut k: u32) -> i32 {
-        debug_assert_eq!(n >> k, 8);
+        if n <= 0 || k >= 31 || (n >> k) != 8 {
+            return 0;
+        }
         let out = {
             #[cfg(feature = "msac-trace")]
             let _suppress = trace::suppress();
@@ -781,13 +783,15 @@ impl<'a> MsacContext<'a> {
                 if self.decode_bool_equi() != 0 {
                     k += self.decode_bool_equi() + 1;
                 }
-                a = 1 << k;
+                a = 1u32.checked_shl(k).unwrap_or(0);
             }
-            let v = self.decode_bools(k) + a;
-            if r * 2 <= n {
+            let v = self.decode_bools(k).wrapping_add(a);
+            if i64::from(r) * 2 <= i64::from(n) {
                 inv_recenter(r as u32, v) as i32
             } else {
-                n - 1 - inv_recenter((n - 1 - r) as u32, v) as i32
+                let nm1 = i64::from(n) - 1;
+                let rem = (nm1 - i64::from(r)) as u32;
+                (nm1 - i64::from(inv_recenter(rem, v) as i32)) as i32
             }
         };
         #[cfg(feature = "msac-trace")]
@@ -958,6 +962,10 @@ mod tests {
                 assert!((-8 * n..=8 * n).contains(&v), "v={v}");
             }
         }
+        // Büyük `r = 0x4000_0000` ve sözleşme dışı `n >> k != 8` girdilerde taşma veya panik olmaz.
+        let _ = s.decode_subexp(0x4000_0000, 0x47ff_ffff, 27);
+        assert_eq!(s.decode_subexp(0, 0, 0), 0);
+        assert_eq!(s.decode_subexp(0, 16, 32), 0);
     }
 
     /// `inv_recenter` dav1d `intops.h` ile aynı dal yapısı.

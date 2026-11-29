@@ -198,14 +198,20 @@ pub(crate) fn upscale_planes(
                 lhs: stripe_rows,
                 rhs: ds,
             })?;
-        let wave_bytes =
-            wave_size
-                .checked_mul(strip_bytes)
-                .ok_or(crate::error::Error::SizeOverflow {
-                    stage: crate::error::SizeStage::TotalAllocation,
-                    lhs: wave_size,
-                    rhs: strip_bytes,
-                })?;
+        let wave_meta_bytes = wave_size
+            .saturating_mul(
+                core::mem::size_of::<ResizeJob>()
+                    + core::mem::size_of::<crate::sync::Mutex<Option<ResizeJob>>>(),
+            )
+            .saturating_add(64);
+        let wave_bytes = wave_size
+            .checked_mul(strip_bytes)
+            .and_then(|v| v.checked_add(wave_meta_bytes))
+            .ok_or(crate::error::Error::SizeOverflow {
+                stage: crate::error::SizeStage::TotalAllocation,
+                lhs: wave_size,
+                rhs: strip_bytes,
+            })?;
         butce.ayir(wave_bytes)?;
         struct SuperresWaveGuard<'a> {
             butce: &'a crate::frame::butce::Butce,

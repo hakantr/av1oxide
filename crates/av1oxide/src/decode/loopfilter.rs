@@ -1196,6 +1196,7 @@ impl LfFrame {
                 hdr,
                 &start_of_tile_row,
                 dsp,
+                butce,
                 pool,
                 has_chroma && uv_lvl,
             )?
@@ -1203,7 +1204,7 @@ impl LfFrame {
             return Ok(());
         }
         if pool.is_parallel() && !trace && self.sbh > 0 && (has_chroma && uv_lvl) {
-            return self.apply_parallel_planes(pic, hdr, &start_of_tile_row, dsp, pool);
+            return self.apply_parallel_planes(pic, hdr, &start_of_tile_row, dsp, butce, pool);
         }
         for sby in 0..self.sbh {
             let y0 = sby * self.sb_step;
@@ -1454,12 +1455,14 @@ impl LfFrame {
     /// bölme kısıtı gereği iki farklı yatay kenarın destek pikselleri çakışmaz;
     /// çıktı tek-iş-parçacıklı sıralamayla bit-birebir özdeştir.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[allow(clippy::too_many_arguments)]
     fn apply_parallel_striped(
         &mut self,
         pic: &mut crate::decode::intra::PicBuf,
         hdr: &FrameHeader,
         start_of_tile_row: &[u8],
         dsp: &LoopFilterDsp,
+        butce: &crate::frame::butce::Butce,
         pool: &crate::thread::WorkerPool,
         do_chroma: bool,
     ) -> crate::error::Result<bool> {
@@ -1503,7 +1506,26 @@ impl LfFrame {
         let y_bands = (sbh / 2).clamp(2, (total_threads * 2).min(sbh));
         let uv_bands = (sbh / 4).clamp(2, total_threads.min(sbh));
 
+        struct LfStripedBudgetGuard<'a> {
+            butce: &'a crate::frame::butce::Butce,
+            bytes: usize,
+        }
+        impl Drop for LfStripedBudgetGuard<'_> {
+            fn drop(&mut self) {
+                self.butce.birak(self.bytes);
+            }
+        }
         let jobs_cap = y_bands + if do_chroma { uv_bands * 2 } else { 0 };
+        let striped_meta_bytes = jobs_cap
+            .saturating_mul(core::mem::size_of::<StripJob<'_>>())
+            .saturating_add(
+                (y_bands + uv_bands).saturating_mul(core::mem::size_of::<(usize, usize)>()),
+            );
+        butce.ayir(striped_meta_bytes)?;
+        let _striped_guard = LfStripedBudgetGuard {
+            butce,
+            bytes: striped_meta_bytes,
+        };
         let mut jobs: Vec<StripJob<'_>> = Vec::new();
         jobs.try_reserve_exact(jobs_cap)
             .map_err(|_| crate::error::Error::AllocationFailed {
@@ -1778,6 +1800,7 @@ impl LfFrame {
         hdr: &FrameHeader,
         start_of_tile_row: &[u8],
         dsp: &LoopFilterDsp,
+        butce: &crate::frame::butce::Butce,
         pool: &crate::thread::WorkerPool,
     ) -> crate::error::Result<()> {
         use alloc::sync::Arc;
@@ -1789,6 +1812,25 @@ impl LfFrame {
             stride: usize,
             data: Vec<u8>,
         }
+        struct LfPlanesBudgetGuard<'a> {
+            butce: &'a crate::frame::butce::Butce,
+            bytes: usize,
+        }
+        impl Drop for LfPlanesBudgetGuard<'_> {
+            fn drop(&mut self) {
+                self.butce.birak(self.bytes);
+            }
+        }
+
+        let planes_meta_bytes = 3
+            * (core::mem::size_of::<PlaneLfJob>()
+                + core::mem::size_of::<crate::sync::Mutex<Option<PlaneLfJob>>>())
+            + 5 * 64;
+        butce.ayir(planes_meta_bytes)?;
+        let _planes_guard = LfPlanesBudgetGuard {
+            butce,
+            bytes: planes_meta_bytes,
+        };
 
         let mut jobs: Vec<PlaneLfJob> = Vec::new();
         jobs.try_reserve_exact(3)
