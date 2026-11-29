@@ -29,12 +29,6 @@ const fn bpc_bd<const BPC: u32>() -> FgBitDepth {
     }
 }
 
-/// Piksel başına bayt — `BPC` derleme zamanı sabiti (kapanışlarda da katlanır).
-#[inline(always)]
-const fn bpp_of<const BPC: u32>() -> usize {
-    if BPC == 8 { 1 } else { 2 }
-}
-
 /// Piksel okuma — `BPC` ile monomorf (F3c): genişlik derleme zamanı sabitidir;
 /// kapanışlardan çağrıldığında da çalışma zamanı `bpp` dalı oluşmaz.
 #[inline(always)]
@@ -256,10 +250,15 @@ pub(crate) fn sample_lut(
     x: usize,
     y: usize,
 ) -> i32 {
-    let randval = offsets[bx][by];
-    let offx = 3 + (2 >> subx) * (3 + (randval >> 4)) as usize;
-    let offy = 3 + (2 >> suby) * (3 + (randval & 0xF)) as usize;
+    let (offx, offy) = lut_origin(offsets[bx][by], subx, suby);
     i32::from(lut[offy + y + (FG_BLOCK_SIZE >> suby) * by][offx + x + (FG_BLOCK_SIZE >> subx) * bx])
+}
+
+#[inline]
+fn lut_origin(randval: i32, subx: usize, suby: usize) -> (usize, usize) {
+    let x = 3 + (2 >> subx) * (3 + (randval >> 4)) as usize;
+    let y = 3 + (2 >> suby) * (3 + (randval & 0xF)) as usize;
+    (x, y)
 }
 
 /// Satır başı tohumları (`src/filmgrain_tmpl.c:190-196`, `301-307`):
@@ -331,8 +330,8 @@ pub fn fgy_32x32xn<const BPC: u32>(
     let mut offsets = [[0i32; 2]; 2];
     const W: [[i32; 2]; 2] = [[27, 17], [17, 27]];
 
-    let mut add_noise = |x: usize, y: usize, bx: usize, grain: i32| {
-        let idx = y * stride / bpp_of::<BPC>() + x + bx;
+    let stride_samples = stride / bpp;
+    let mut add_noise = |idx: usize, grain: i32| {
         let s = load::<BPC>(src, idx);
         let noise = round2(i32::from(scaling[(s & max) as usize]) * grain, shift);
         store::<BPC>(dst, idx, (s + noise).clamp(min_value, max_value));
@@ -355,28 +354,31 @@ pub fn fgy_32x32xn<const BPC: u32>(
             0
         };
         let xstart = if overlap && bx != 0 { bw.min(2) } else { 0 };
+        let (grain_x, grain_y) = lut_origin(offsets[0][0], 0, 0);
 
         for y in ystart..bh {
+            let row = y * stride_samples + bx;
+            let grains = &grain_lut[grain_y + y][grain_x..grain_x + bw];
             // Örtüşmesiz bölge.
-            for x in xstart..bw {
-                let grain = sample_lut(grain_lut, &offsets, 0, 0, 0, 0, x, y);
-                add_noise(x, y, bx, grain);
+            for (x, &grain) in grains.iter().enumerate().skip(xstart) {
+                add_noise(row + x, i32::from(grain));
             }
             // Örtüşen sütun.
             for x in 0..xstart {
                 let grain = sample_lut(grain_lut, &offsets, 0, 0, 0, 0, x, y);
                 let old = sample_lut(grain_lut, &offsets, 0, 0, 1, 0, x, y);
                 let grain = round2(old * W[x][0] + grain * W[x][1], 5);
-                add_noise(x, y, bx, grain.clamp(grain_min, grain_max));
+                add_noise(row + x, grain.clamp(grain_min, grain_max));
             }
         }
         for y in 0..ystart {
+            let row = y * stride_samples + bx;
             // Örtüşen satır (köşe hariç).
             for x in xstart..bw {
                 let grain = sample_lut(grain_lut, &offsets, 0, 0, 0, 0, x, y);
                 let old = sample_lut(grain_lut, &offsets, 0, 0, 0, 1, x, y);
                 let grain = round2(old * W[y][0] + grain * W[y][1], 5);
-                add_noise(x, y, bx, grain.clamp(grain_min, grain_max));
+                add_noise(row + x, grain.clamp(grain_min, grain_max));
             }
             // Çift örtüşen köşe.
             for x in 0..xstart {
@@ -389,7 +391,7 @@ pub fn fgy_32x32xn<const BPC: u32>(
                 let grain = round2(old * W[x][0] + grain * W[x][1], 5).clamp(grain_min, grain_max);
 
                 let grain = round2(top * W[y][0] + grain * W[y][1], 5);
-                add_noise(x, y, bx, grain.clamp(grain_min, grain_max));
+                add_noise(row + x, grain.clamp(grain_min, grain_max));
             }
         }
         bx += FG_BLOCK_SIZE;
@@ -477,15 +479,13 @@ fn fguv_32x32xn<const BPC: u32>(
         i64::from(data.uv_offset[uv]) * (1i64 << min_8)
     };
 
-    let mut add_noise = |x: usize, y: usize, bx: usize, grain: i32| {
-        let lx = (bx + x) << sx;
-        let ly = y << sy;
-        let lrow = ly * luma_stride / bpp_of::<BPC>();
-        let mut avg = load::<BPC>(luma, lrow + lx);
+    let stride_samples = stride / bpp;
+    let luma_stride_samples = luma_stride / bpp;
+    let mut add_noise = |idx: usize, luma_idx: usize, grain: i32| {
+        let mut avg = load::<BPC>(luma, luma_idx);
         if sx != 0 {
-            avg = (avg + load::<BPC>(luma, lrow + lx + 1) + 1) >> 1;
+            avg = (avg + load::<BPC>(luma, luma_idx + 1) + 1) >> 1;
         }
-        let idx = y * stride / bpp_of::<BPC>() + bx + x;
         let s = load::<BPC>(src, idx);
         let mut val = avg;
         if !csfl {
@@ -518,25 +518,38 @@ fn fguv_32x32xn<const BPC: u32>(
         } else {
             0
         };
+        let (grain_x, grain_y) = lut_origin(offsets[0][0], sx, sy);
 
         for y in ystart..bh {
-            for x in xstart..bw {
-                let grain = sample_lut(grain_lut, &offsets, sx, sy, 0, 0, x, y);
-                add_noise(x, y, bx, grain);
+            let row = y * stride_samples + bx;
+            let luma_row = (y << sy) * luma_stride_samples + (bx << sx);
+            let grains = &grain_lut[grain_y + y][grain_x..grain_x + bw];
+            for (x, &grain) in grains.iter().enumerate().skip(xstart) {
+                add_noise(row + x, luma_row + (x << sx), i32::from(grain));
             }
             for x in 0..xstart {
                 let grain = sample_lut(grain_lut, &offsets, sx, sy, 0, 0, x, y);
                 let old = sample_lut(grain_lut, &offsets, sx, sy, 1, 0, x, y);
                 let grain = round2(old * W[sx][x][0] + grain * W[sx][x][1], 5);
-                add_noise(x, y, bx, grain.clamp(grain_min, grain_max));
+                add_noise(
+                    row + x,
+                    luma_row + (x << sx),
+                    grain.clamp(grain_min, grain_max),
+                );
             }
         }
         for y in 0..ystart {
+            let row = y * stride_samples + bx;
+            let luma_row = (y << sy) * luma_stride_samples + (bx << sx);
             for x in xstart..bw {
                 let grain = sample_lut(grain_lut, &offsets, sx, sy, 0, 0, x, y);
                 let old = sample_lut(grain_lut, &offsets, sx, sy, 0, 1, x, y);
                 let grain = round2(old * W[sy][y][0] + grain * W[sy][y][1], 5);
-                add_noise(x, y, bx, grain.clamp(grain_min, grain_max));
+                add_noise(
+                    row + x,
+                    luma_row + (x << sx),
+                    grain.clamp(grain_min, grain_max),
+                );
             }
             for x in 0..xstart {
                 let top = sample_lut(grain_lut, &offsets, sx, sy, 0, 1, x, y);
@@ -550,7 +563,11 @@ fn fguv_32x32xn<const BPC: u32>(
                     round2(old * W[sx][x][0] + grain * W[sx][x][1], 5).clamp(grain_min, grain_max);
 
                 let grain = round2(top * W[sy][y][0] + grain * W[sy][y][1], 5);
-                add_noise(x, y, bx, grain.clamp(grain_min, grain_max));
+                add_noise(
+                    row + x,
+                    luma_row + (x << sx),
+                    grain.clamp(grain_min, grain_max),
+                );
             }
         }
         bx += bstep;
