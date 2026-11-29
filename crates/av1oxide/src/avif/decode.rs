@@ -23,6 +23,23 @@ use crate::error::{Error, Result, SizeStage};
 use crate::frame::butce::{Butce, ButceTutucu, dolu_vec, kopya_vec};
 use crate::frame::{BitDepth, ChromaFormat, Frame, PlaneType};
 
+pub(crate) type Av1CKey = [u8; 9];
+
+#[inline]
+fn av1c_header_key(av1c: &Av1CProperty) -> Av1CKey {
+    [
+        av1c.seq_profile,
+        av1c.seq_level_idx_0,
+        av1c.seq_tier_0,
+        u8::from(av1c.high_bitdepth),
+        u8::from(av1c.twelve_bit),
+        u8::from(av1c.monochrome),
+        av1c.chroma_subsampling_x,
+        av1c.chroma_subsampling_y,
+        av1c.chroma_sample_position,
+    ]
+}
+
 /// İç düzlemsel çalışma tamponu.
 #[derive(Debug)]
 pub(crate) struct PlanarBuffer {
@@ -32,6 +49,8 @@ pub(crate) struct PlanarBuffer {
     pub(crate) chroma_height: u32,
     pub(crate) bit_depth: BitDepth,
     pub(crate) chroma_format: ChromaFormat,
+    pub(crate) raw_chroma_format: ChromaFormat,
+    pub(crate) av1c_key: Option<Av1CKey>,
     pub(crate) y_plane: PlaneStorage,
     pub(crate) u_plane: PlaneStorage,
     pub(crate) v_plane: PlaneStorage,
@@ -220,6 +239,8 @@ struct InspectedItem {
     raw_height: u32,
     bit_depth: BitDepth,
     chroma_format: ChromaFormat,
+    raw_chroma_format: ChromaFormat,
+    av1c_key: Option<Av1CKey>,
     seq_color: Option<ColorInfo>,
 }
 
@@ -247,6 +268,7 @@ fn inspect_item_dimensions(
     let mut pixi_bd: Option<BitDepth> = None;
     let mut seq_bd: Option<BitDepth> = None;
     let mut av1c_cf: Option<ChromaFormat> = None;
+    let mut av1c_key: Option<Av1CKey> = None;
     let mut seq_cf: Option<ChromaFormat> = None;
     let mut seq_color: Option<ColorInfo> = None;
     let mut clap_opt: Option<&CleanAperture> = None;
@@ -274,6 +296,7 @@ fn inspect_item_dimensions(
                 let (bd, cf) = av1c_to_format(av1c)?;
                 av1c_bd = Some(bd);
                 av1c_cf = Some(cf);
+                av1c_key = Some(av1c_header_key(av1c));
                 if !av1c.config_obus.is_empty()
                     && let Ok(Some(seq)) = parse_sequence_header_obus(&av1c.config_obus)
                 {
@@ -336,7 +359,7 @@ fn inspect_item_dimensions(
         ));
     }
 
-    let (mut w, mut h, bd, mut cf) = match &info.item_type {
+    let (mut w, mut h, bd, mut cf, raw_cf, resolved_av1c_key) = match &info.item_type {
         b"av01" => {
             if config.strict && ispe_dims.is_none() {
                 return Err(Error::InvalidData(
@@ -425,12 +448,13 @@ fn inspect_item_dimensions(
                 ));
             }
             let bd = av1c_bd.or(seq_bd).or(pixi_bd).unwrap_or(BitDepth::Eight);
+            let raw_cf = seq_cf.or(av1c_cf).unwrap_or(ChromaFormat::C420);
             let cf = if is_alpha {
                 ChromaFormat::Monochrome
             } else {
-                av1c_cf.or(seq_cf).unwrap_or(ChromaFormat::C420)
+                raw_cf
             };
-            (iw, ih, bd, cf)
+            (iw, ih, bd, cf, raw_cf, av1c_key)
         }
         b"grid" => {
             if config.strict && ispe_dims.is_none() {
@@ -473,7 +497,9 @@ fn inspect_item_dimensions(
                     if other.width != tile_info.width
                         || other.height != tile_info.height
                         || other.bit_depth != tile_info.bit_depth
-                        || (!is_alpha && other.chroma_format != tile_info.chroma_format)
+                        || other.chroma_format != tile_info.chroma_format
+                        || other.raw_chroma_format != tile_info.raw_chroma_format
+                        || other.av1c_key != tile_info.av1c_key
                     {
                         return Err(Error::InvalidData(
                             "grid karolarının boyut veya biçimleri uyumsuz",
@@ -500,7 +526,9 @@ fn inspect_item_dimensions(
                     if other.width != tile_info.width
                         || other.height != tile_info.height
                         || other.bit_depth != tile_info.bit_depth
-                        || (!is_alpha && other.chroma_format != tile_info.chroma_format)
+                        || other.chroma_format != tile_info.chroma_format
+                        || other.raw_chroma_format != tile_info.raw_chroma_format
+                        || other.av1c_key != tile_info.av1c_key
                     {
                         return Err(Error::InvalidData(
                             "grid karolarının boyut veya biçimleri uyumsuz",
@@ -571,6 +599,8 @@ fn inspect_item_dimensions(
                 } else {
                     tile_info.chroma_format
                 },
+                tile_info.raw_chroma_format,
+                av1c_key.or(tile_info.av1c_key),
             )
         }
         b"iden" => {
@@ -615,7 +645,14 @@ fn inspect_item_dimensions(
                 ));
             }
             let (id_w, id_h) = ispe_dims.unwrap_or((target_info.width, target_info.height));
-            (id_w, id_h, target_info.bit_depth, target_info.chroma_format)
+            (
+                id_w,
+                id_h,
+                target_info.bit_depth,
+                target_info.chroma_format,
+                target_info.raw_chroma_format,
+                av1c_key.or(target_info.av1c_key),
+            )
         }
         _ => return Err(Error::Unsupported("desteklenmeyen birincil AVIF öğe türü")),
     };
@@ -647,6 +684,8 @@ fn inspect_item_dimensions(
         raw_height,
         bit_depth: bd,
         chroma_format: cf,
+        raw_chroma_format: raw_cf,
+        av1c_key: resolved_av1c_key,
         seq_color,
     })
 }
@@ -962,10 +1001,14 @@ fn find_and_validate_tmap(
     };
     drop((tmap_data, _tmap_data_guard));
 
-    // Kazanç haritası öğesi temel geçerlilik kontrolü (desteklenmeyen tür/özellik -> yoksay).
-    let Some(gm_info) = container.item_info(gain_map_item_id) else {
-        return Ok(None);
-    };
+    // Kazanç haritası öğesi temel geçerlilik kontrolü (`libavif` `read.c:2182-2189` uyumu:
+    // tercih edilen bir `tmap` öğesinin işaret ettiği kazanç haritası öğesi atlanabilir/bozuksa
+    // sessizce yoksayılmaz, hata döndürülür).
+    let gm_info = container
+        .item_info(gain_map_item_id)
+        .ok_or(Error::InvalidData(
+            "kazanç haritası öğesi iinf içinde bulunamadı",
+        ))?;
     if !matches!(&gm_info.item_type, b"av01" | b"grid" | b"iden")
         || (&gm_info.item_type != b"iden" && !container.item_has_data(gain_map_item_id))
         || container
@@ -974,7 +1017,7 @@ fn find_and_validate_tmap(
             .is_some()
         || container.has_unsupported_essential_property(gain_map_item_id)?
     {
-        return Ok(None);
+        return Err(Error::Unsupported("desteklenmeyen kazanç haritası öğesi"));
     }
 
     // `tmap` öğesinin özelliklerini (`ispe`, `colr`, `clli`, `mdcv`, `pixi` ve yasak dönüşümler) doğrula.
@@ -1077,7 +1120,18 @@ fn find_and_validate_tmap(
         }
     }
     validate_gain_map_transform_parity(container, primary_id, gain_map_item_id)?;
-    let _ = inspect_item_dimensions(container, gain_map_item_id, false, 0, butce, config)?;
+    let mut gm_inspect_cfg = config.clone();
+    if !config.decode_gain_map {
+        gm_inspect_cfg.max_pixels = 0;
+    }
+    let _ = inspect_item_dimensions(
+        container,
+        gain_map_item_id,
+        false,
+        0,
+        butce,
+        &gm_inspect_cfg,
+    )?;
 
     Ok(Some((gain_map_item_id, metadata, tmap_guard)))
 }
@@ -1319,9 +1373,11 @@ fn parse_info_from_container(
                         }
                         if tile_inspected.width as usize != tw
                             || tile_inspected.height as usize != th
+                            || tile_inspected.raw_chroma_format != first_tile.raw_chroma_format
+                            || tile_inspected.av1c_key != first_tile.av1c_key
                         {
                             return Err(Error::InvalidData(
-                                "grid alfa karolarının boyutları uyumsuz",
+                                "grid alfa karolarının boyut veya biçimleri uyumsuz",
                             ));
                         }
                     }
@@ -1347,9 +1403,11 @@ fn parse_info_from_container(
                         }
                         if tile_inspected.width as usize != tw
                             || tile_inspected.height as usize != th
+                            || tile_inspected.raw_chroma_format != first_tile.raw_chroma_format
+                            || tile_inspected.av1c_key != first_tile.av1c_key
                         {
                             return Err(Error::InvalidData(
-                                "grid alfa karolarının boyutları uyumsuz",
+                                "grid alfa karolarının boyut veya biçimleri uyumsuz",
                             ));
                         }
                     }
@@ -1858,6 +1916,8 @@ fn decode_av01_item(
     }
 
     let bit_depth = frame.bit_depth();
+    let raw_chroma_format = frame.chroma_format();
+    let av1c_key = av1c_opt.map(av1c_header_key);
     let (w, h, mut y_plane, mut planar_guard) = extract_plane(&frame, PlaneType::Y, butce)?;
     let (cw, ch, u_plane, v_plane, chroma_format) = if is_alpha {
         (
@@ -1872,7 +1932,7 @@ fn decode_av01_item(
         planar_guard.birlestir(ug);
         let (_, _, v, vg) = extract_plane(&frame, PlaneType::V, butce)?;
         planar_guard.birlestir(vg);
-        (cw, ch, u, v, frame.chroma_format())
+        (cw, ch, u, v, raw_chroma_format)
     };
 
     // AVIF v1.0.0 geriye dönük uyumluluğu (`libavif` `avifImageLimitedToFullAlpha`):
@@ -1899,6 +1959,8 @@ fn decode_av01_item(
         chroma_height: ch,
         bit_depth,
         chroma_format,
+        raw_chroma_format,
+        av1c_key,
         y_plane,
         u_plane,
         v_plane,
@@ -2470,13 +2532,23 @@ fn decode_grid_tiles_into_canvas(
     let tile_ch = first_tile.chroma_height as usize;
     let bit_depth = first_tile.bit_depth;
     let chroma_format = first_tile.chroma_format;
+    let raw_chroma_format = first_tile.raw_chroma_format;
+    let av1c_key = first_tile.av1c_key;
     let seq_color = first_tile.seq_color;
 
     if tile_w == 0 || tile_h == 0 {
         return Err(Error::InvalidData("grid karo boyutu sıfır olamaz"));
     }
     for tile in &first_wave[1..] {
-        validate_grid_tile(tile, tile_w, tile_h, bit_depth, chroma_format, is_alpha)?;
+        validate_grid_tile(
+            tile,
+            tile_w,
+            tile_h,
+            bit_depth,
+            chroma_format,
+            raw_chroma_format,
+            av1c_key,
+        )?;
     }
 
     let out_w = grid.output_width as usize;
@@ -2588,7 +2660,15 @@ fn decode_grid_tiles_into_canvas(
         depth,
         butce,
         |u_idx, tile| {
-            validate_grid_tile(tile, tile_w, tile_h, bit_depth, chroma_format, is_alpha)?;
+            validate_grid_tile(
+                tile,
+                tile_w,
+                tile_h,
+                bit_depth,
+                chroma_format,
+                raw_chroma_format,
+                av1c_key,
+            )?;
             copy_tile_for_unique_index(
                 tile,
                 u_idx,
@@ -2617,6 +2697,8 @@ fn decode_grid_tiles_into_canvas(
         } else {
             chroma_format
         },
+        raw_chroma_format,
+        av1c_key,
         y_plane: y_canvas,
         u_plane: u_canvas,
         v_plane: v_canvas,
@@ -2904,12 +2986,15 @@ fn validate_grid_tile(
     tile_h: usize,
     bit_depth: BitDepth,
     chroma_format: ChromaFormat,
-    is_alpha: bool,
+    raw_chroma_format: ChromaFormat,
+    av1c_key: Option<Av1CKey>,
 ) -> Result<()> {
     if tile.width as usize != tile_w
         || tile.height as usize != tile_h
         || tile.bit_depth != bit_depth
-        || (!is_alpha && tile.chroma_format != chroma_format)
+        || tile.chroma_format != chroma_format
+        || tile.raw_chroma_format != raw_chroma_format
+        || tile.av1c_key != av1c_key
     {
         return Err(Error::InvalidData(
             "grid karolarının boyut veya biçimleri uyumsuz",
@@ -3157,6 +3242,9 @@ fn decode_item_planar_with_raw_dims(
                     return Err(Error::InvalidData(
                         "öğe av1C bit derinliği veya kroma biçimi çözülen görüntüyle uyuşmuyor",
                     ));
+                }
+                if buf.av1c_key.is_none() {
+                    buf.av1c_key = Some(av1c_header_key(av1c));
                 }
             }
             _ => {}
@@ -3555,6 +3643,8 @@ mod tests {
             chroma_height: 16,
             bit_depth: BitDepth::Eight,
             chroma_format: ChromaFormat::C420,
+            raw_chroma_format: ChromaFormat::C420,
+            av1c_key: None,
             y_plane: PlaneStorage::U8(vec![128u8; 32 * 32]),
             u_plane: PlaneStorage::U8(vec![128u8; 16 * 16]),
             v_plane: PlaneStorage::U8(vec![128u8; 16 * 16]),
@@ -3586,6 +3676,8 @@ mod tests {
             chroma_height: 16,
             bit_depth: BitDepth::Ten,
             chroma_format: ChromaFormat::C420,
+            raw_chroma_format: ChromaFormat::C420,
+            av1c_key: None,
             y_plane: PlaneStorage::U16(vec![512u16; 32 * 32]),
             u_plane: PlaneStorage::U16(vec![512u16; 16 * 16]),
             v_plane: PlaneStorage::U16(vec![512u16; 16 * 16]),

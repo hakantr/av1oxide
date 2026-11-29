@@ -837,7 +837,7 @@ fn parse_meta_box_cow<'a>(
                         return Err(Error::InvalidData("meta içinde birden fazla iref kutusu"));
                     }
                     seen_iref = true;
-                    parse_iref(child.payload, &mut references, &mut container_guard)?;
+                    parse_iref(child.payload, &mut references, &mut container_guard, butce)?;
                 }
                 b"grpl" => {
                     if seen_grpl {
@@ -878,6 +878,13 @@ fn parse_meta_box_cow<'a>(
         return Err(Error::InvalidData("meta kutusunda hdlr alt kutusu eksik"));
     }
     let primary_item_id = if require_pitm {
+        if (major_brand == *b"tmap" || compatible_brands.contains(b"tmap"))
+            && !items.values().any(|it| &it.item_type == b"tmap")
+        {
+            return Err(Error::InvalidData(
+                "tmap markalı dosyada tmap öğesi bulunamadı",
+            ));
+        }
         primary_item_id.ok_or(Error::InvalidData("meta kutusunda pitm alt kutusu eksik"))?
     } else {
         primary_item_id.unwrap_or(0)
@@ -1847,16 +1854,21 @@ fn parse_iref(
     payload: &[u8],
     references: &mut Vec<ItemReference>,
     guard: &mut ButceTutucu,
+    butce: &Arc<Butce>,
 ) -> Result<()> {
     let (ver, _flags, body) = read_full_box(payload)?;
     if ver > 1 {
         return Err(Error::Unsupported("iref sürümü > 1 desteklenmiyor"));
     }
     let mut box_count = 0usize;
+    let mut dimg_box_count = 0usize;
     let mut scan_off = 0usize;
     while let Some(ref_box) = read_box_header(body, scan_off)? {
         scan_off = ref_box.next_offset;
         box_count += 1;
+        if &ref_box.box_type == b"dimg" {
+            dimg_box_count += 1;
+        }
     }
     if box_count > 0 {
         let vec_bytes = box_count.saturating_mul(core::mem::size_of::<ItemReference>());
@@ -1868,6 +1880,17 @@ fn parse_iref(
             }
         })?;
     }
+
+    let mut seen_dimg_from_stack = [0u32; 64];
+    let mut seen_dimg_from_len = 0usize;
+    let mut _seen_dimg_from_guard = ButceTutucu::bos(butce);
+    let mut seen_dimg_from_set = if dimg_box_count > 64 {
+        let mut set = FxIndexSet::with_hasher(rustc_hash::FxBuildHasher);
+        reserve_indexset_exact(&mut set, dimg_box_count, &mut _seen_dimg_from_guard)?;
+        Some(set)
+    } else {
+        None
+    };
 
     let id_size = if ver == 0 { 2usize } else { 4usize };
     let mut offset = 0usize;
@@ -1902,48 +1925,36 @@ fn parse_iref(
         }
 
         let is_dimg = &ref_box.box_type == b"dimg";
-        let prev_dimg_count: usize = if is_dimg {
-            references
-                .iter()
-                .filter(|r| r.ref_type == *b"dimg" && r.from_item_id == from_item_id)
-                .map(|r| r.to_item_ids.len())
-                .sum()
-        } else {
-            0
-        };
-        let total_dimg_count = prev_dimg_count.saturating_add(ref_count);
-        let to_bytes = ref_count.saturating_mul(core::mem::size_of::<u32>());
-        let seen_bytes = if is_dimg && total_dimg_count > 64 {
-            indexmap_table_bytes::<u32, ()>(total_dimg_count)
-        } else {
-            0
-        };
-        let step_bytes = to_bytes.saturating_add(seen_bytes);
-        guard.ekle(step_bytes)?;
-
-        let mut seen_dimg = if is_dimg && total_dimg_count > 64 {
-            let mut set = FxIndexSet::with_hasher(rustc_hash::FxBuildHasher);
-            set.try_reserve_exact(total_dimg_count).map_err(|_| {
-                guard.dusur(step_bytes);
-                Error::AllocationFailed {
-                    requested: seen_bytes,
-                }
-            })?;
-            for r in references
-                .iter()
-                .filter(|r| r.ref_type == *b"dimg" && r.from_item_id == from_item_id)
-            {
-                for &prev_id in &r.to_item_ids {
-                    set.insert(prev_id);
-                }
+        if is_dimg {
+            let dup_from = if let Some(ref mut from_set) = seen_dimg_from_set {
+                !from_set.insert(from_item_id)
+            } else if seen_dimg_from_stack[..seen_dimg_from_len].contains(&from_item_id) {
+                true
+            } else {
+                seen_dimg_from_stack[seen_dimg_from_len] = from_item_id;
+                seen_dimg_from_len += 1;
+                false
+            };
+            if dup_from {
+                return Err(Error::InvalidData(
+                    "iref içinde aynı kaynak öğe için birden fazla dimg kutusu bulunamaz",
+                ));
             }
+        }
+
+        let mut _seen_to_guard = ButceTutucu::bos(butce);
+        let mut seen_dimg = if is_dimg && ref_count > 64 {
+            let mut set = FxIndexSet::with_hasher(rustc_hash::FxBuildHasher);
+            reserve_indexset_exact(&mut set, ref_count, &mut _seen_to_guard)?;
             Some(set)
         } else {
             None
         };
+        let to_bytes = ref_count.saturating_mul(core::mem::size_of::<u32>());
+        guard.ekle(to_bytes)?;
         let mut to_item_ids: Vec<u32> = Vec::new();
         to_item_ids.try_reserve_exact(ref_count).map_err(|_| {
-            guard.dusur(step_bytes);
+            guard.dusur(to_bytes);
             Error::AllocationFailed {
                 requested: to_bytes,
             }
@@ -1961,7 +1972,6 @@ fn parse_iref(
                 id
             };
             if to_id == 0 {
-                guard.dusur(seen_bytes);
                 return Err(Error::InvalidData("iref to_item_id 0 olamaz"));
             }
             if is_dimg {
@@ -1969,15 +1979,8 @@ fn parse_iref(
                     !set.insert(to_id)
                 } else {
                     to_item_ids.contains(&to_id)
-                        || (prev_dimg_count > 0
-                            && references.iter().any(|r| {
-                                r.ref_type == *b"dimg"
-                                    && r.from_item_id == from_item_id
-                                    && r.to_item_ids.contains(&to_id)
-                            }))
                 };
                 if is_dup {
-                    guard.dusur(seen_bytes);
                     return Err(Error::InvalidData(
                         "dimg referans dizisinde yinelenen hedef öğe kimliği",
                     ));
@@ -1985,10 +1988,7 @@ fn parse_iref(
             }
             to_item_ids.push(to_id);
         }
-        drop(seen_dimg);
-        if seen_bytes > 0 {
-            guard.dusur(seen_bytes);
-        }
+        drop((seen_dimg, _seen_to_guard));
         references.push(ItemReference {
             ref_type: ref_box.box_type,
             from_item_id,

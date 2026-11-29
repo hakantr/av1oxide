@@ -215,18 +215,6 @@ impl<R: Read> ImageDecoder for AvifDecoder<R> {
         let has_alpha = self.prepared.info().has_alpha;
         let raw_cap = self.prepared.raw_capacity();
         let mut cfg = self.config;
-        let max_w = self.limits.max_image_width;
-        let max_h = self.limits.max_image_height;
-        if max_w.is_some() || max_h.is_some() {
-            let w_bound = u64::from(max_w.unwrap_or(65_536));
-            let h_bound = u64::from(max_h.unwrap_or(65_536));
-            let pixel_limit = w_bound.saturating_mul(h_bound);
-            cfg.max_pixels = if cfg.max_pixels == 0 {
-                pixel_limit
-            } else {
-                cfg.max_pixels.min(pixel_limit)
-            };
-        }
 
         // `raw_bytes` tamponunun gerçek kapasitesini toplam bütçeden düşerek tek ayrıştırmalı
         // çözücüye geçir; `self.limits.max_alloc` için `image 0.25` sözleşmesi uyarınca çıktı
@@ -521,5 +509,76 @@ mod tests {
 
         let res = AvifDecoder::new(OverReportingReader);
         assert!(matches!(res, Err(ImageError::IoError(_))));
+    }
+
+    #[test]
+    fn dimension_limits_allow_clap_cropped_image_with_larger_raw_frame() {
+        use image::{ImageDecoder, Limits};
+        use std::io::Cursor;
+
+        // libaom ile kodlanmış 64×64 sabit renkli AV1 karesi, `clap = 32×32`.
+        const OBU_64X64: &[u8] = &[
+            0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x02, 0xaf, 0xff, 0xbf, 0xff, 0x10, 0x08,
+            0x32, 0x0b, 0x10, 0x00, 0x94, 0x00, 0x00, 0x02, 0x00, 0x00, 0xeb, 0xcb, 0xa7,
+        ];
+        fn box_bytes(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+            let mut v = ((8 + payload.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(fourcc);
+            v.extend_from_slice(payload);
+            v
+        }
+        fn full_box(fourcc: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
+            let mut body = (((version as u32) << 24) | (flags & 0x00ff_ffff))
+                .to_be_bytes()
+                .to_vec();
+            body.extend_from_slice(payload);
+            box_bytes(fourcc, &body)
+        }
+        let ftyp = box_bytes(b"ftyp", b"avif\x00\x00\x00\x00avifmif1miaf");
+        let hdlr = full_box(
+            b"hdlr",
+            0,
+            0,
+            b"\x00\x00\x00\x00pict\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00",
+        );
+        let pitm = full_box(b"pitm", 0, 0, &1u16.to_be_bytes());
+        let infe = full_box(b"infe", 2, 0, b"\x00\x01\x00\x00av01\x00");
+        let mut iinf_p = 1u16.to_be_bytes().to_vec();
+        iinf_p.extend_from_slice(&infe);
+        let iinf = full_box(b"iinf", 0, 0, &iinf_p);
+        let ispe = full_box(b"ispe", 0, 0, &[0, 0, 0, 64, 0, 0, 0, 64]);
+        let av1c = box_bytes(b"av1C", &[0x81, 0x00, 0x0C, 0x00]);
+        let mut clap_body = Vec::with_capacity(32);
+        for v in [32u32, 1, 32, 1, 0, 1, 0, 1] {
+            clap_body.extend_from_slice(&v.to_be_bytes());
+        }
+        let clap = box_bytes(b"clap", &clap_body);
+        let ipco = box_bytes(b"ipco", &[ispe, av1c, clap].concat());
+        let ipma = full_box(b"ipma", 0, 0, &[0, 0, 0, 1, 0, 1, 3, 1, 0x82, 0x83]);
+        let iprp = box_bytes(b"iprp", &[ipco, ipma].concat());
+        let mut iloc_p = vec![
+            0x44, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        ];
+        iloc_p.extend_from_slice(&0u32.to_be_bytes());
+        iloc_p.extend_from_slice(&(OBU_64X64.len() as u32).to_be_bytes());
+        let iloc = full_box(b"iloc", 1, 0, &iloc_p);
+        let idat = box_bytes(b"idat", OBU_64X64);
+        let meta = full_box(
+            b"meta",
+            0,
+            0,
+            &[hdlr, pitm, iinf, iprp, iloc, idat].concat(),
+        );
+        let avif = [ftyp, meta].concat();
+
+        let mut dec = AvifDecoder::new(Cursor::new(avif.as_slice())).unwrap();
+        assert_eq!(dec.dimensions(), (32, 32));
+        let mut limits = Limits::no_limits();
+        limits.max_image_width = Some(32);
+        limits.max_image_height = Some(32);
+        dec.set_limits(limits).unwrap();
+        let mut out = vec![0u8; dec.total_bytes() as usize];
+        dec.read_image(&mut out)
+            .expect("32x32 clap kırpmalı görüntü 32x32 max_image_width/height sınırından geçmeli");
     }
 }

@@ -1171,6 +1171,7 @@ fn frame_to_planar_buffer(
     butce: &Arc<Butce>,
 ) -> Result<PlanarBuffer> {
     let bit_depth = frame.bit_depth();
+    let raw_chroma_format = frame.chroma_format();
     let (w, h, mut y_plane, mut budget_guard) = extract_plane(frame, PlaneType::Y, butce)?;
     let (cw, ch, u_plane, v_plane, chroma_format) = if is_alpha {
         (
@@ -1185,7 +1186,7 @@ fn frame_to_planar_buffer(
         budget_guard.birlestir(ug);
         let (_, _, v, vg) = extract_plane(frame, PlaneType::V, butce)?;
         budget_guard.birlestir(vg);
-        (cw, ch, u, v, frame.chroma_format())
+        (cw, ch, u, v, raw_chroma_format)
     };
 
     if is_alpha && !alpha_full_range {
@@ -1210,6 +1211,8 @@ fn frame_to_planar_buffer(
         chroma_height: ch,
         bit_depth,
         chroma_format,
+        raw_chroma_format,
+        av1c_key: None,
         y_plane,
         u_plane,
         v_plane,

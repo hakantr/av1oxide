@@ -361,6 +361,17 @@ pub(crate) fn parse_movie<'a>(data: &'a [u8], butce: &Arc<Butce>) -> Result<Pars
         None
     };
 
+    if major_brand == *b"tmap" || compatible_brands.contains(b"tmap") {
+        let has_tmap_item = top_meta
+            .as_ref()
+            .is_some_and(|m| m.items.values().any(|it| &it.item_type == b"tmap"));
+        if !has_tmap_item {
+            return Err(Error::InvalidData(
+                "tmap markalı dosyada tmap öğesi bulunamadı",
+            ));
+        }
+    }
+
     let mut tracks = Vec::new();
     let mut tracks_guard = ButceTutucu::bos(butce);
     if let Some(moov) = moov_payload {

@@ -3636,4 +3636,165 @@ fn avif_box_order_iinf_count_and_essential_property_guards() {
         parse_info(&[ftyp.as_slice(), meta_two_irot.as_slice()].concat()),
         Err(Error::InvalidData(_))
     ));
+
+    // 8. iref içinde aynı kaynak için birden fazla dimg kutusu reddedilmeli.
+    let mut dimg_sub = Vec::new();
+    dimg_sub.extend_from_slice(&1u16.to_be_bytes()); // from_item_id = 1
+    dimg_sub.extend_from_slice(&1u16.to_be_bytes()); // ref_count = 1
+    dimg_sub.extend_from_slice(&2u16.to_be_bytes()); // to_item_id = 2
+    let dimg_box_a = make_box(b"dimg", &dimg_sub);
+    let mut dimg_sub_b = Vec::new();
+    dimg_sub_b.extend_from_slice(&1u16.to_be_bytes()); // from_item_id = 1 (yinelenen dimg kutusu!)
+    dimg_sub_b.extend_from_slice(&1u16.to_be_bytes());
+    dimg_sub_b.extend_from_slice(&3u16.to_be_bytes());
+    let dimg_box_b = make_box(b"dimg", &dimg_sub_b);
+    let iref_two_dimg = make_full_box(
+        b"iref",
+        0,
+        0,
+        &[dimg_box_a.as_slice(), dimg_box_b.as_slice()].concat(),
+    );
+    let meta_two_dimg = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            ok_iinf.as_slice(),
+            iprp_ok.as_slice(),
+            iloc.as_slice(),
+            iref_two_dimg.as_slice(),
+            idat.as_slice(),
+        ]
+        .concat(),
+    );
+    assert!(matches!(
+        parse_info(&[ftyp.as_slice(), meta_two_dimg.as_slice()].concat()),
+        Err(Error::InvalidData(
+            "iref içinde aynı kaynak öğe için birden fazla dimg kutusu bulunamaz"
+        ))
+    ));
+
+    // 9. tmap markası olup tmap öğesi içermeyen kapsayıcı reddedilmeli.
+    for ftyp_tmap in [
+        make_ftyp(b"avif", &[*b"mif1", *b"miaf", *b"tmap"]),
+        make_ftyp(b"tmap", &[*b"avif", *b"mif1", *b"miaf"]),
+    ] {
+        let file = [ftyp_tmap.as_slice(), ok_meta.as_slice()].concat();
+        assert!(matches!(
+            parse_info(&file),
+            Err(Error::InvalidData(
+                "tmap markalı dosyada tmap öğesi bulunamadı"
+            ))
+        ));
+        assert!(matches!(
+            AvifSequenceDecoder::new(&file),
+            Err(Error::InvalidData(
+                "tmap markalı dosyada tmap öğesi bulunamadı"
+            ))
+        ));
+    }
+
+    // 10. Grid karolarının av1C başlıkları birbiriyle uyuşmalı.
+    let infe_grid = make_infe_v2(1, b"grid", None);
+    let infe_t1 = make_infe_v2(2, b"av01", None);
+    let infe_t2 = make_infe_v2(3, b"av01", None);
+    let mut iinf_grid_body = 3u16.to_be_bytes().to_vec();
+    iinf_grid_body.extend_from_slice(&infe_grid);
+    iinf_grid_body.extend_from_slice(&infe_t1);
+    iinf_grid_body.extend_from_slice(&infe_t2);
+    let iinf_grid = make_full_box(b"iinf", 0, 0, &iinf_grid_body);
+    let ispe_grid = make_ispe(2, 1);
+    let av1c_lvl1 = make_box(b"av1C", &[0x81, 0x01, 0x0C, 0x00]); // seq_level_idx_0 = 1
+    let ipco_grid = make_box(
+        b"ipco",
+        &[
+            ispe_grid.as_slice(),
+            ispe.as_slice(),
+            av1c.as_slice(),
+            av1c_lvl1.as_slice(),
+        ]
+        .concat(),
+    );
+    let mut ipma_grid_body = Vec::new();
+    ipma_grid_body.extend_from_slice(&3u32.to_be_bytes());
+    ipma_grid_body.extend_from_slice(&1u16.to_be_bytes());
+    ipma_grid_body.push(1);
+    ipma_grid_body.push(1); // grid -> ispe_grid
+    ipma_grid_body.extend_from_slice(&2u16.to_be_bytes());
+    ipma_grid_body.push(2);
+    ipma_grid_body.push(2);
+    ipma_grid_body.push(0x83); // tile 1 -> ispe, av1c (lvl 0)
+    ipma_grid_body.extend_from_slice(&3u16.to_be_bytes());
+    ipma_grid_body.push(2);
+    ipma_grid_body.push(2);
+    ipma_grid_body.push(0x84); // tile 2 -> ispe, av1c_lvl1 (lvl 1)
+    let ipma_grid = make_full_box(b"ipma", 0, 0, &ipma_grid_body);
+    let mut dimg_grid_sub = Vec::new();
+    dimg_grid_sub.extend_from_slice(&1u16.to_be_bytes()); // from = 1
+    dimg_grid_sub.extend_from_slice(&2u16.to_be_bytes()); // count = 2
+    dimg_grid_sub.extend_from_slice(&2u16.to_be_bytes());
+    dimg_grid_sub.extend_from_slice(&3u16.to_be_bytes());
+    let iref_grid = make_full_box(b"iref", 0, 0, &make_box(b"dimg", &dimg_grid_sub));
+    let grid_desc = [0u8, 0, 0, 1, 0, 2, 0, 1]; // 1 satır, 2 sütun, 2x1 çıktı
+    let mut idat_grid_payload = Vec::new();
+    idat_grid_payload.extend_from_slice(&grid_desc);
+    idat_grid_payload.extend_from_slice(SAMPLE_1X1_AV1_OBU);
+    let idat_grid = make_box(b"idat", &idat_grid_payload);
+    let mut iloc_grid_body = vec![0x44, 0x00];
+    iloc_grid_body.extend_from_slice(&3u16.to_be_bytes());
+    for (id, off, len) in [
+        (1u16, 0u32, grid_desc.len() as u32),
+        (
+            2u16,
+            grid_desc.len() as u32,
+            SAMPLE_1X1_AV1_OBU.len() as u32,
+        ),
+        (
+            3u16,
+            grid_desc.len() as u32,
+            SAMPLE_1X1_AV1_OBU.len() as u32,
+        ),
+    ] {
+        iloc_grid_body.extend_from_slice(&id.to_be_bytes());
+        iloc_grid_body.extend_from_slice(&1u16.to_be_bytes()); // construction_method = 1 (idat)
+        iloc_grid_body.extend_from_slice(&0u16.to_be_bytes());
+        iloc_grid_body.extend_from_slice(&1u16.to_be_bytes());
+        iloc_grid_body.extend_from_slice(&off.to_be_bytes());
+        iloc_grid_body.extend_from_slice(&len.to_be_bytes());
+    }
+    let iloc_grid = make_full_box(b"iloc", 1, 0, &iloc_grid_body);
+    let meta_grid_mismatch = make_full_box(
+        b"meta",
+        0,
+        0,
+        &[
+            hdlr.as_slice(),
+            pitm.as_slice(),
+            iinf_grid.as_slice(),
+            make_box(
+                b"iprp",
+                &[ipco_grid.as_slice(), ipma_grid.as_slice()].concat(),
+            )
+            .as_slice(),
+            iref_grid.as_slice(),
+            iloc_grid.as_slice(),
+            idat_grid.as_slice(),
+        ]
+        .concat(),
+    );
+    let file_grid_mismatch = [ftyp.as_slice(), meta_grid_mismatch.as_slice()].concat();
+    assert!(matches!(
+        parse_info(&file_grid_mismatch),
+        Err(Error::InvalidData(
+            "grid karolarının boyut veya biçimleri uyumsuz"
+        ))
+    ));
+    assert!(matches!(
+        decode(&file_grid_mismatch),
+        Err(Error::InvalidData(
+            "grid karolarının boyut veya biçimleri uyumsuz"
+        ))
+    ));
 }

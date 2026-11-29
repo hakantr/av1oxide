@@ -1936,6 +1936,7 @@ fn convert_image_strips<S: SampleSource, M: MatrixKernel, O: PixelSink>(
     ch: usize,
     chroma_format: ChromaFormat,
     effective_threads: usize,
+    butce: Option<&Arc<Butce>>,
     src: S,
     matrix: M,
     sink: O,
@@ -1945,7 +1946,7 @@ fn convert_image_strips<S: SampleSource, M: MatrixKernel, O: PixelSink>(
     }
 
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-    let _ = effective_threads;
+    let _ = (effective_threads, butce);
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     {
@@ -1954,106 +1955,121 @@ fn convert_image_strips<S: SampleSource, M: MatrixKernel, O: PixelSink>(
         if threads > 1 && num_pixels >= PARALLEL_PIXEL_THRESHOLD && h >= 4 {
             let num_strips = threads.min(h / 2);
             let row_stride = w * O::CHANNELS;
+            let strips_bytes =
+                num_strips
+                    .saturating_mul(core::mem::size_of::<(usize, usize, &mut [O::Channel])>());
+            let _strips_guard = match butce {
+                Some(b) => Butce::tut(b, strips_bytes).ok(),
+                None => None,
+            };
             // İç şerit sınırlarını tek satır indeksine (2k + 1) hizalayarak 4:2:0 satır çifti
-            // hizalamasını koru.
-            let mut strips: Vec<(usize, usize, &mut [O::Channel])> = Vec::with_capacity(num_strips);
-            let mut rem: &mut [O::Channel] = pixels;
-            let mut cur_y = 0usize;
-            for s_idx in 0..num_strips {
-                let next_y = if s_idx + 1 == num_strips {
-                    h
-                } else {
-                    let raw = ((s_idx + 1) * h) / num_strips;
-                    let aligned = if (raw & 1) == 0 { raw + 1 } else { raw };
-                    aligned.min(h)
-                };
-                if next_y <= cur_y {
-                    continue;
-                }
-                let rows = next_y - cur_y;
-                let (head, tail) = rem.split_at_mut(rows * row_stride);
-                strips.push((cur_y, next_y, head));
-                rem = tail;
-                cur_y = next_y;
-            }
-
-            if strips.len() > 1 {
-                // Şeritler paylaşılan bir kuyruktan çekilir: `Scope::spawn` iş parçacığı
-                // açılamazsa panikler; burada açılamayan işçi atlanır ve kalan şeritleri
-                // çağıran iş parçacığı (ve açılabilen işçiler) dönüştürür.
-                let n_workers = strips.len() - 1;
-                let queue = crate::sync::Mutex::new(strips);
-                let queue = &queue;
-                let run = move || {
-                    loop {
-                        let Some((ys, ye, strip_buf)) = queue.lock().pop() else {
-                            break;
-                        };
-                        convert_strip(
-                            y_plane,
-                            u_plane,
-                            v_plane,
-                            strip_buf,
-                            ys,
-                            ye,
-                            w,
-                            h,
-                            cw,
-                            ch,
-                            chroma_format,
-                            src,
-                            matrix,
-                            sink,
-                        );
+            // hizalamasını koru. Bütçe veya tahsis yetersizse tek iş parçacıklı `convert_strip`
+            // yoluna düş.
+            let mut strips: Vec<(usize, usize, &mut [O::Channel])> = Vec::new();
+            if (butce.is_none() || _strips_guard.is_some())
+                && strips.try_reserve_exact(num_strips).is_ok()
+            {
+                let mut rem: &mut [O::Channel] = pixels;
+                let mut cur_y = 0usize;
+                for s_idx in 0..num_strips {
+                    let next_y = if s_idx + 1 == num_strips {
+                        h
+                    } else {
+                        let raw = ((s_idx + 1) * h) / num_strips;
+                        let aligned = if (raw & 1) == 0 { raw + 1 } else { raw };
+                        aligned.min(h)
+                    };
+                    if next_y <= cur_y {
+                        continue;
                     }
-                };
-                let panicked = core::sync::atomic::AtomicBool::new(false);
-                let panicked_ref = &panicked;
-                let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    std::thread::scope(|scope| {
-                        for _ in 0..n_workers {
-                            if std::thread::Builder::new()
-                                .spawn_scoped(scope, move || {
-                                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
-                                        .is_err()
-                                    {
-                                        panicked_ref
-                                            .store(true, core::sync::atomic::Ordering::Release);
-                                    }
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
-                            panicked_ref.store(true, core::sync::atomic::Ordering::Release);
-                        }
-                    });
-                }));
-                if scope_res.is_err() || panicked.load(core::sync::atomic::Ordering::Acquire) {
-                    return Err(Error::InvalidState("paralel işçi görevi panikledi"));
+                    let rows = next_y - cur_y;
+                    let (head, tail) = rem.split_at_mut(rows * row_stride);
+                    strips.push((cur_y, next_y, head));
+                    rem = tail;
+                    cur_y = next_y;
                 }
-                return Ok(());
-            }
-            if let Some((ys, ye, strip_buf)) = strips.into_iter().next() {
-                convert_strip(
-                    y_plane,
-                    u_plane,
-                    v_plane,
-                    strip_buf,
-                    ys,
-                    ye,
-                    w,
-                    h,
-                    cw,
-                    ch,
-                    chroma_format,
-                    src,
-                    matrix,
-                    sink,
-                );
-                return Ok(());
+
+                if strips.len() > 1 {
+                    // Şeritler paylaşılan bir kuyruktan çekilir: `Scope::spawn` iş parçacığı
+                    // açılamazsa panikler; burada açılamayan işçi atlanır ve kalan şeritleri
+                    // çağıran iş parçacığı (ve açılabilen işçiler) dönüştürür.
+                    let n_workers = strips.len() - 1;
+                    let queue = crate::sync::Mutex::new(strips);
+                    let queue = &queue;
+                    let run = move || {
+                        loop {
+                            let Some((ys, ye, strip_buf)) = queue.lock().pop() else {
+                                break;
+                            };
+                            convert_strip(
+                                y_plane,
+                                u_plane,
+                                v_plane,
+                                strip_buf,
+                                ys,
+                                ye,
+                                w,
+                                h,
+                                cw,
+                                ch,
+                                chroma_format,
+                                src,
+                                matrix,
+                                sink,
+                            );
+                        }
+                    };
+                    let panicked = core::sync::atomic::AtomicBool::new(false);
+                    let panicked_ref = &panicked;
+                    let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        std::thread::scope(|scope| {
+                            for _ in 0..n_workers {
+                                if std::thread::Builder::new()
+                                    .spawn_scoped(scope, move || {
+                                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                            run,
+                                        ))
+                                        .is_err()
+                                        {
+                                            panicked_ref
+                                                .store(true, core::sync::atomic::Ordering::Release);
+                                        }
+                                    })
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err()
+                            {
+                                panicked_ref.store(true, core::sync::atomic::Ordering::Release);
+                            }
+                        });
+                    }));
+                    if scope_res.is_err() || panicked.load(core::sync::atomic::Ordering::Acquire) {
+                        return Err(Error::InvalidState("paralel işçi görevi panikledi"));
+                    }
+                    return Ok(());
+                }
+                if let Some((ys, ye, strip_buf)) = strips.into_iter().next() {
+                    convert_strip(
+                        y_plane,
+                        u_plane,
+                        v_plane,
+                        strip_buf,
+                        ys,
+                        ye,
+                        w,
+                        h,
+                        cw,
+                        ch,
+                        chroma_format,
+                        src,
+                        matrix,
+                        sink,
+                    );
+                    return Ok(());
+                }
             }
         }
     }
@@ -2098,6 +2114,8 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
     let ch = img.chroma_height as usize;
     let mtrx = img.color.matrix_coefficients;
 
+    let butce = img.butce.as_ref();
+
     match mtrx {
         0 => convert_image_strips(
             y_plane,
@@ -2110,6 +2128,7 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
             ch,
             img.chroma_format,
             img.effective_threads,
+            butce,
             src,
             SpecialMatrix::Identity,
             sink,
@@ -2125,6 +2144,7 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
             ch,
             img.chroma_format,
             img.effective_threads,
+            butce,
             src,
             SpecialMatrix::YCgCo,
             sink,
@@ -2140,6 +2160,7 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
             ch,
             img.chroma_format,
             img.effective_threads,
+            butce,
             src,
             SpecialMatrix::bt2020_cl(img.color.transfer_characteristics),
             sink,
@@ -2155,6 +2176,7 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
             ch,
             img.chroma_format,
             img.effective_threads,
+            butce,
             src,
             SpecialMatrix::ICtCp {
                 is_hlg: img.color.transfer_characteristics == 18,
@@ -2177,6 +2199,7 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
                 ch,
                 img.chroma_format,
                 img.effective_threads,
+                butce,
                 src,
                 SpecialMatrix::YCgCoR {
                     yuv_max_f,
@@ -2199,6 +2222,7 @@ fn dispatch_matrix<S: SampleSource, O: PixelSink>(
                 ch,
                 img.chroma_format,
                 img.effective_threads,
+                butce,
                 src,
                 StandardMatrix::new(kr, kb),
                 sink,
@@ -3037,6 +3061,19 @@ mod tests {
             assert_eq!(img_t1.to_rgba8().unwrap(), img_t4.to_rgba8().unwrap());
             assert_eq!(img_t1.to_rgb16().unwrap(), img_t4.to_rgb16().unwrap());
             assert_eq!(img_t1.to_rgba16().unwrap(), img_t4.to_rgba16().unwrap());
+        }
+
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        {
+            use crate::frame::butce::{Butce, arc_alloc_bytes};
+
+            let mut img = make_image(515, 513, BitDepth::Eight, ChromaFormat::C420, 1, false, 4);
+            let reference = img.to_rgb8().unwrap();
+            let budget_bytes = arc_alloc_bytes::<Butce>();
+            img.butce = Some(Butce::yeni_arc(Some(budget_bytes), 0).unwrap());
+            let mut pixels = vec![0; reference.pixels.len()];
+            img.write_rgb8_into(&mut pixels).unwrap();
+            assert_eq!(pixels, reference.pixels);
         }
     }
 
