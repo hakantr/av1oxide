@@ -399,6 +399,8 @@ fn store_tmp(tmp: &mut [i16], index: usize, value: i32) {
     tmp[index] = value as i16;
 }
 
+const SCALED_STEP_MAX: i32 = 1 << 16;
+
 /// `put_8tap_scaled_c` — dav1d `src/mc_tmpl.c:189-244`.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_range_loop)] // x = piksel sütunu (dav1d döngüsü birebir)
@@ -410,7 +412,7 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
     w: usize,
     h: usize,
     mx: i32,
-    mut my: i32,
+    my: i32,
     dx: i32,
     dy: i32,
     filter: Filter2d,
@@ -421,8 +423,8 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
         || h > MC_MAX_H
         || !(0..=1023).contains(&mx)
         || !(0..=1023).contains(&my)
-        || dx <= 0
-        || dy <= 0
+        || !(1..=SCALED_STEP_MAX).contains(&dx)
+        || !(1..=SCALED_STEP_MAX).contains(&dy)
     {
         return;
     }
@@ -434,8 +436,10 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
     let intermediate_rnd = (1i32 << ib) >> 1;
     let max_pixel = (1i32 << BPC) - 1;
     let bpp = bpp_of(BPC);
-    let max_x = ((i64::from(mx) + (w as i64 - 1) * i64::from(dx)) >> 10) as usize;
-    let max_y = ((i64::from(my) + (h as i64 - 1) * i64::from(dy)) >> 10) as usize;
+    let (mx, mut my) = (i64::from(mx), i64::from(my));
+    let (dx, dy) = (i64::from(dx), i64::from(dy));
+    let max_x = ((mx + (w as i64 - 1) * dx) >> 10) as usize;
+    let max_y = ((my + (h as i64 - 1) * dy) >> 10) as usize;
     let dst_ok = (h - 1)
         .checked_mul(dst_stride)
         .and_then(|v| v.checked_add(w * bpp))
@@ -449,15 +453,14 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
     }
     let mut mid = [[0i16; MC_MAX_W]; MID_RING];
     let mut start = 0usize;
-    let mut in_y: i32 = -8;
-    let imx = mx;
+    let mut in_y = -8i64;
 
     for y in 0..h {
         let src_y = my >> 10;
         let fv = v_filter(filter, h, ((my & 0x3ff) >> 6) as u8);
         while in_y < src_y {
-            let mut gen_x = imx;
-            let mut ioff: i32 = 0;
+            let mut gen_x = mx;
+            let mut ioff = 0i64;
             // Yeni satır, eski mantıksal 0'ın (en eski) yerine yazılır
             // (dav1d `mid_ptrs[7] = mid_ptr` döndürmesi).
             let slot = start;
@@ -518,7 +521,7 @@ fn prep_8tap_scaled_bpc<const BPC: u32>(
     w: usize,
     h: usize,
     mx: i32,
-    mut my: i32,
+    my: i32,
     dx: i32,
     dy: i32,
     filter: Filter2d,
@@ -529,8 +532,8 @@ fn prep_8tap_scaled_bpc<const BPC: u32>(
         || h > MC_MAX_H
         || !(0..=1023).contains(&mx)
         || !(0..=1023).contains(&my)
-        || dx <= 0
-        || dy <= 0
+        || !(1..=SCALED_STEP_MAX).contains(&dx)
+        || !(1..=SCALED_STEP_MAX).contains(&dy)
         || tmp.len() < w * h
     {
         return;
@@ -540,8 +543,10 @@ fn prep_8tap_scaled_bpc<const BPC: u32>(
     let rnd_mid = (1i32 << shift_mid) >> 1;
     let bias = prep_bias_of(BPC);
     let bpp = bpp_of(BPC);
-    let max_x = ((i64::from(mx) + (w as i64 - 1) * i64::from(dx)) >> 10) as usize;
-    let max_y = ((i64::from(my) + (h as i64 - 1) * i64::from(dy)) >> 10) as usize;
+    let (mx, mut my) = (i64::from(mx), i64::from(my));
+    let (dx, dy) = (i64::from(dx), i64::from(dy));
+    let max_x = ((mx + (w as i64 - 1) * dx) >> 10) as usize;
+    let max_y = ((my + (h as i64 - 1) * dy) >> 10) as usize;
     let src_ok = (max_y + 7)
         .checked_mul(src_stride)
         .and_then(|v| (max_x + 8).checked_mul(bpp).and_then(|r| v.checked_add(r)))
@@ -551,15 +556,14 @@ fn prep_8tap_scaled_bpc<const BPC: u32>(
     }
     let mut mid = [[0i16; MC_MAX_W]; MID_RING];
     let mut start = 0usize;
-    let mut in_y: i32 = -8;
-    let imx = mx;
+    let mut in_y = -8i64;
 
     for y in 0..h {
         let src_y = my >> 10;
         let fv = v_filter(filter, h, ((my & 0x3ff) >> 6) as u8);
         while in_y < src_y {
-            let mut gen_x = imx;
-            let mut ioff: i32 = 0;
+            let mut gen_x = mx;
+            let mut ioff = 0i64;
             let slot = start;
             let base = (in_y + 8) as usize * src_stride;
             for x in 0..w {
@@ -792,7 +796,7 @@ fn put_bilin_scaled_bpc<const BPC: u32>(
     w: usize,
     h: usize,
     mx: i32,
-    mut my: i32,
+    my: i32,
     dx: i32,
     dy: i32,
 ) {
@@ -802,16 +806,18 @@ fn put_bilin_scaled_bpc<const BPC: u32>(
         || h > MC_MAX_H
         || !(0..=1023).contains(&mx)
         || !(0..=1023).contains(&my)
-        || dx <= 0
-        || dy <= 0
+        || !(1..=SCALED_STEP_MAX).contains(&dx)
+        || !(1..=SCALED_STEP_MAX).contains(&dy)
     {
         return;
     }
     let ib = intermediate_bits_of(BPC);
     let max_pixel = (1i32 << BPC) - 1;
     let bpp = bpp_of(BPC);
-    let max_x = ((i64::from(mx) + (w as i64 - 1) * i64::from(dx)) >> 10) as usize;
-    let max_y = ((i64::from(my) + (h as i64 - 1) * i64::from(dy)) >> 10) as usize;
+    let (mx, mut my) = (i64::from(mx), i64::from(my));
+    let (dx, dy) = (i64::from(dx), i64::from(dy));
+    let max_x = ((mx + (w as i64 - 1) * dx) >> 10) as usize;
+    let max_y = ((my + (h as i64 - 1) * dy) >> 10) as usize;
     let dst_ok = (h - 1)
         .checked_mul(dst_stride)
         .and_then(|v| v.checked_add(w * bpp))
@@ -824,23 +830,22 @@ fn put_bilin_scaled_bpc<const BPC: u32>(
         return;
     }
     let mut mid = [[0i16; MC_MAX_W]; 2];
-    let mut in_y: i32 = -2;
-    let imx = mx;
+    let mut in_y = -2i64;
 
     for y in 0..h {
         let src_y = my >> 10;
-        let dmy = my & 0x3ff;
+        let dmy = (my & 0x3ff) as i32;
         while in_y < src_y {
             let slot = (in_y & 1) as usize;
-            let mut gen_x = imx;
-            let mut ioff: i32 = 0;
+            let mut gen_x = mx;
+            let mut ioff = 0i64;
             // Üretim satırı `in_y` → dolgu satırı `in_y + 5` (dav1d bu yolda
             // `src`'yi geri almaz; blok satırı `in_y + 2`).
             let base = (in_y + 5) as usize * src_stride + 3 * bpp;
             for x in 0..w {
                 let p0 = load::<BPC>(src, base + ioff as usize * bpp);
                 let p1 = load::<BPC>(src, base + (ioff as usize + 1) * bpp);
-                mid[slot][x] = bilin_rnd(p0, p1, gen_x >> 6, 4 - ib) as i16;
+                mid[slot][x] = bilin_rnd(p0, p1, (gen_x >> 6) as i32, 4 - ib) as i16;
                 gen_x += dx;
                 ioff += gen_x >> 10;
                 gen_x &= 0x3ff;
@@ -868,7 +873,7 @@ fn prep_bilin_scaled_bpc<const BPC: u32>(
     w: usize,
     h: usize,
     mx: i32,
-    mut my: i32,
+    my: i32,
     dx: i32,
     dy: i32,
 ) {
@@ -878,8 +883,8 @@ fn prep_bilin_scaled_bpc<const BPC: u32>(
         || h > MC_MAX_H
         || !(0..=1023).contains(&mx)
         || !(0..=1023).contains(&my)
-        || dx <= 0
-        || dy <= 0
+        || !(1..=SCALED_STEP_MAX).contains(&dx)
+        || !(1..=SCALED_STEP_MAX).contains(&dy)
         || tmp.len() < w * h
     {
         return;
@@ -887,8 +892,10 @@ fn prep_bilin_scaled_bpc<const BPC: u32>(
     let ib = intermediate_bits_of(BPC);
     let bias = prep_bias_of(BPC);
     let bpp = bpp_of(BPC);
-    let max_x = ((i64::from(mx) + (w as i64 - 1) * i64::from(dx)) >> 10) as usize;
-    let max_y = ((i64::from(my) + (h as i64 - 1) * i64::from(dy)) >> 10) as usize;
+    let (mx, mut my) = (i64::from(mx), i64::from(my));
+    let (dx, dy) = (i64::from(dx), i64::from(dy));
+    let max_x = ((mx + (w as i64 - 1) * dx) >> 10) as usize;
+    let max_y = ((my + (h as i64 - 1) * dy) >> 10) as usize;
     let src_ok = (max_y + 4)
         .checked_mul(src_stride)
         .and_then(|v| (max_x + 5).checked_mul(bpp).and_then(|r| v.checked_add(r)))
@@ -897,21 +904,20 @@ fn prep_bilin_scaled_bpc<const BPC: u32>(
         return;
     }
     let mut mid = [[0i16; MC_MAX_W]; 2];
-    let mut in_y: i32 = -2;
-    let imx = mx;
+    let mut in_y = -2i64;
 
     for y in 0..h {
         let src_y = my >> 10;
-        let dmy = my & 0x3ff;
+        let dmy = (my & 0x3ff) as i32;
         while in_y < src_y {
             let slot = (in_y & 1) as usize;
-            let mut gen_x = imx;
-            let mut ioff: i32 = 0;
+            let mut gen_x = mx;
+            let mut ioff = 0i64;
             let base = (in_y + 5) as usize * src_stride + 3 * bpp;
             for x in 0..w {
                 let p0 = load::<BPC>(src, base + ioff as usize * bpp);
                 let p1 = load::<BPC>(src, base + (ioff as usize + 1) * bpp);
-                mid[slot][x] = bilin_rnd(p0, p1, gen_x >> 6, 4 - ib) as i16;
+                mid[slot][x] = bilin_rnd(p0, p1, (gen_x >> 6) as i32, 4 - ib) as i16;
                 gen_x += dx;
                 ioff += gen_x >> 10;
                 gen_x &= 0x3ff;
@@ -994,6 +1000,7 @@ fn w_avg_bpc<const BPC: u32>(
     let shift = ib + 4;
     let rnd = (8i32 << ib) + prep_bias_of(BPC) * 16;
     let max_pixel = (1i32 << BPC) - 1;
+    let inverse_weight = 16i32.wrapping_sub(weight);
     for y in 0..h {
         let drow = y * dst_stride;
         for x in 0..w {
@@ -1001,7 +1008,7 @@ fn w_avg_bpc<const BPC: u32>(
             let b = i32::from(tmp2[y * w + x]);
             let value = (a
                 .wrapping_mul(weight)
-                .wrapping_add(b.wrapping_mul(16 - weight))
+                .wrapping_add(b.wrapping_mul(inverse_weight))
                 .wrapping_add(rnd))
                 >> shift;
             store::<BPC>(dst, drow + x * bpp, iclip_pixel(value, max_pixel));
@@ -2023,5 +2030,52 @@ pub fn put_8tap_regular(
         McBitDepth::B12 => {
             put_8tap::<12>(dst, dst_stride, src, src_stride, w, h, mx, my, f, bd, max)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::dsp::mc::{Filter2d, McDsp};
+    use crate::frame::BitDepth;
+
+    #[test]
+    fn olcekli_mc_adim_ust_siniri() {
+        let src = [5u8; 72 * 72];
+        let depth = BitDepth::Eight;
+        let dsp = McDsp::scalar_for(depth);
+        for filter in [Filter2d::Regular, Filter2d::Bilinear] {
+            let slot = filter as usize;
+            for (dx, dy, expected_dst, expected_tmp) in [
+                (65_536, 65_536, [5; 4], [80; 4]),
+                (65_537, 65_536, [9; 4], [99; 4]),
+                (65_536, 65_537, [9; 4], [99; 4]),
+            ] {
+                let mut dst = [9u8; 4];
+                let mut tmp = [99i16; 4];
+                (dsp.mc_scaled[slot])(&mut dst, 2, &src, 72, 2, 2, 0, 0, dx, dy, depth, 255);
+                (dsp.mct_scaled[slot])(&mut tmp, &src, 72, 2, 2, 0, 0, dx, dy, depth, 255);
+                assert_eq!(dst, expected_dst, "{filter:?}: {dx}x{dy}");
+                assert_eq!(tmp, expected_tmp, "{filter:?}: {dx}x{dy}");
+            }
+        }
+    }
+
+    #[test]
+    fn w_avg_en_kucuk_agirlikla_sarmali_hesaplanir() {
+        let depth = BitDepth::Eight;
+        let dsp = McDsp::scalar_for(depth);
+        let mut dst = [99u8; 2];
+        (dsp.w_avg)(
+            &mut dst,
+            2,
+            &[320, 320],
+            &[640, 641],
+            2,
+            1,
+            i32::MIN,
+            depth,
+            255,
+        );
+        assert_eq!(dst, [40, 0]);
     }
 }

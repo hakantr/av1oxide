@@ -239,7 +239,7 @@ impl<'l> Ctx<'l> {
 // ---------------------------------------------------------------------------
 
 /// Bağlamı kurar ve sözleşmeyi denetler; geçersizse `None`.
-fn kur<'l>(
+fn kur<'l, const BPC: u32>(
     dst_len: usize,
     stride: usize,
     left: &'l [u8],
@@ -261,7 +261,7 @@ fn kur<'l>(
         w,
         edges,
     };
-    if sozlesme(c.gecerli(dst_len, h, reach, bd.bytes()), "dilim/boyut") {
+    if bd.bits() == BPC && sozlesme(c.gecerli(dst_len, h, reach, bpp_of(BPC)), "dilim/boyut") {
         Some(c)
     } else {
         None
@@ -286,7 +286,7 @@ pub fn wiener_7tap<const BPC: u32>(
         sozlesme(false, "wiener: LrParams::Wiener bekleniyor");
         return;
     };
-    let Some(c) = kur(
+    let Some(c) = kur::<BPC>(
         dst.len(),
         stride,
         left,
@@ -301,7 +301,6 @@ pub fn wiener_7tap<const BPC: u32>(
     ) else {
         return;
     };
-    debug_assert_eq!(bd.bits(), BPC, "yuva bit derinliği ≠ çağrı");
     wiener::<BPC>(dst, &c, h, filter);
 }
 
@@ -353,7 +352,7 @@ pub fn sgr_5x5<const BPC: u32>(
         sozlesme(false, "sgr: LrParams::Sgr bekleniyor");
         return;
     };
-    let Some(c) = kur(
+    let Some(c) = kur::<BPC>(
         dst.len(),
         stride,
         left,
@@ -368,7 +367,6 @@ pub fn sgr_5x5<const BPC: u32>(
     ) else {
         return;
     };
-    debug_assert_eq!(bd.bits(), BPC, "yuva bit derinliği ≠ çağrı");
     sgr_5x5_bpc::<BPC>(dst, &c, h, s0, w0);
 }
 
@@ -391,7 +389,7 @@ pub fn sgr_3x3<const BPC: u32>(
         sozlesme(false, "sgr: LrParams::Sgr bekleniyor");
         return;
     };
-    let Some(c) = kur(
+    let Some(c) = kur::<BPC>(
         dst.len(),
         stride,
         left,
@@ -406,7 +404,6 @@ pub fn sgr_3x3<const BPC: u32>(
     ) else {
         return;
     };
-    debug_assert_eq!(bd.bits(), BPC, "yuva bit derinliği ≠ çağrı");
     sgr_3x3_bpc::<BPC>(dst, &c, h, s1, w1);
 }
 
@@ -429,7 +426,7 @@ pub fn sgr_mix<const BPC: u32>(
         sozlesme(false, "sgr: LrParams::Sgr bekleniyor");
         return;
     };
-    let Some(c) = kur(
+    let Some(c) = kur::<BPC>(
         dst.len(),
         stride,
         left,
@@ -444,7 +441,6 @@ pub fn sgr_mix<const BPC: u32>(
     ) else {
         return;
     };
-    debug_assert_eq!(bd.bits(), BPC, "yuva bit derinliği ≠ çağrı");
     sgr_mix_bpc::<BPC>(dst, &c, h, s0, s1, w0, w1);
 }
 
@@ -1994,6 +1990,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn bit_derinligi_yuvayla_uyusmadiginda_dst_degismez() {
+        let wiener = LrParams::Wiener {
+            filter: [[0, 0, 0, 128, 0, 0, 0, 0], [0, 0, 0, 128, 0, 0, 0, 0]],
+        };
+        let sgr = LrParams::Sgr {
+            s0: 140,
+            s1: 3236,
+            w0: 10,
+            w1: 50,
+        };
+        let before = [11u8, 22, 33, 44];
+        for (name, kernel, _, _, is_sgr) in kernels(LrBitDepth::B10) {
+            let mut dst = before;
+            let params = if is_sgr { &sgr } else { &wiener };
+            kernel(
+                &mut dst,
+                4,
+                &[],
+                &[],
+                0,
+                0,
+                4,
+                1,
+                params,
+                LrEdgeFlags::NONE,
+                LrBitDepth::B8,
+            );
+            assert_eq!(dst, before, "{name}");
         }
     }
 

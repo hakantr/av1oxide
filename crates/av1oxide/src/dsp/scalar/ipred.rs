@@ -1222,10 +1222,16 @@ fn cfl_ac_impl<const HIGHBD: bool>(
     let bytes = pixel_bytes::<HIGHBD>();
     let luma_width = cw << usize::from(ss_hor);
     let luma_height = ch << usize::from(ss_ver);
-    if y_stride < luma_width * bytes {
+    let row_bytes = luma_width * bytes;
+    if y_stride < row_bytes {
         return;
     }
-    let required = (luma_height - 1) * y_stride + luma_width * bytes;
+    let Some(required) = (luma_height - 1)
+        .checked_mul(y_stride)
+        .and_then(|v| v.checked_add(row_bytes))
+    else {
+        return;
+    };
     if y.len() < required {
         return;
     }
@@ -1629,5 +1635,14 @@ mod tests {
             255,
         );
         assert_eq!(dst, [128u8; 16]);
+    }
+
+    #[test]
+    fn cfl_ac_tasan_luma_uzunluguyla_ciktiyi_degistirmez() {
+        use crate::frame::BitDepth;
+
+        let mut ac = [9i16; 16];
+        super::cfl_ac_444::<8>(&mut ac, &[7u8; 16], usize::MAX, 0, 0, 4, 4, BitDepth::Eight);
+        assert_eq!(ac, [9; 16]);
     }
 }
