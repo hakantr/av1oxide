@@ -2699,6 +2699,120 @@ fn capi_custom_allocator_show_existing_reuses_buffer_and_no_leak() {
             }
         }
     }
+
+    // 3-tamponlu sabit `Dav1dPicAllocator` havuzu ile `n_threads = 2, max_frame_delay = 2` (`n_fc = 2`)
+    // altında ardışık 4 Keyframe (`refresh_frame_flags = 0xFF`) çözümü `-ENOMEM` almadan 4/4 geçmelidir.
+    const KEYFRAME_1X1_PKT: &[u8] = &[
+        0x12, 0x00, 0x0a, 0x0a, 0x00, 0x00, 0x00, 0x01, 0x9f, 0xfb, 0xff, 0xf3, 0x00, 0x80, 0x32,
+        0x07, 0x10, 0x00, 0x00, 0x40, 0x00, 0x76, 0x9c,
+    ];
+    struct Pool3State {
+        live_allocs: AtomicUsize,
+        total_allocs: AtomicUsize,
+    }
+    extern "C" fn pool3_alloc_cb(pic: *mut Dav1dPicture, cookie: *mut c_void) -> c_int {
+        // SAFETY: `cookie` canlı `Pool3State` ve `pic` geçerli `Dav1dPicture` işaretçisidir.
+        unsafe {
+            let st = &*(cookie as *const Pool3State);
+            let prev = st.live_allocs.load(Ordering::SeqCst);
+            if prev >= 3 {
+                return dav1d_err(ENOMEM);
+            }
+            let p = &mut *pic;
+            let w = (p.p.w as usize).max(1);
+            let h = (p.p.h as usize).max(1);
+            let stride_y = (w + 63) & !63;
+            let stride_uv = (w.div_ceil(2) + 63) & !63;
+            let ch = h.div_ceil(2);
+            let mut y = vec![0u8; stride_y * h + 64];
+            let mut u = vec![0u8; stride_uv * ch + 64];
+            let mut v = vec![0u8; stride_uv * ch + 64];
+            p.data[0] = y.as_mut_ptr() as *mut c_void;
+            p.data[1] = u.as_mut_ptr() as *mut c_void;
+            p.data[2] = v.as_mut_ptr() as *mut c_void;
+            p.stride[0] = stride_y as isize;
+            p.stride[1] = stride_uv as isize;
+            p.allocator_data = Box::into_raw(Box::new(RawBuf {
+                _y: y,
+                _u: u,
+                _v: v,
+            })) as *mut c_void;
+            st.live_allocs.fetch_add(1, Ordering::SeqCst);
+            st.total_allocs.fetch_add(1, Ordering::SeqCst);
+            0
+        }
+    }
+    extern "C" fn pool3_release_cb(pic: *mut Dav1dPicture, cookie: *mut c_void) {
+        // SAFETY: `cookie` canlı `Pool3State` ve `pic.allocator_data` `Box::into_raw(RawBuf)`'tır.
+        unsafe {
+            let st = &*(cookie as *const Pool3State);
+            let p = &mut *pic;
+            if !p.allocator_data.is_null() {
+                drop(Box::from_raw(p.allocator_data as *mut RawBuf));
+                p.allocator_data = ptr::null_mut();
+                st.live_allocs.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    }
+    let st3 = Pool3State {
+        live_allocs: AtomicUsize::new(0),
+        total_allocs: AtomicUsize::new(0),
+    };
+    // SAFETY: Özel ayırıcı ömrü `dav1d_close` sonuna kadar geçerlidir.
+    unsafe {
+        let mut s = Dav1dSettings::default();
+        dav1d_default_settings(&mut s);
+        s.n_threads = 2;
+        s.max_frame_delay = 2;
+        s.apply_grain = 0;
+        s.allocator = Dav1dPicAllocator {
+            cookie: (&st3 as *const Pool3State) as *mut c_void,
+            alloc_picture_callback: Some(pool3_alloc_cb),
+            release_picture_callback: Some(pool3_release_cb),
+        };
+        let mut c: *mut Dav1dContext = ptr::null_mut();
+        assert_eq!(dav1d_open(&mut c, &s), 0);
+        let mut decoded_count = 0usize;
+        let mut pic = Dav1dPicture::default();
+        for i in 0..4 {
+            let mut data = Dav1dData::default();
+            let dst = dav1d_data_create(&mut data, KEYFRAME_1X1_PKT.len());
+            ptr::copy_nonoverlapping(KEYFRAME_1X1_PKT.as_ptr(), dst, KEYFRAME_1X1_PKT.len());
+            loop {
+                let s_rc = dav1d_send_data(c, &mut data);
+                assert!(
+                    s_rc == 0 || s_rc == dav1d_err(EAGAIN),
+                    "3-tamponlu havuzda {i}. keyframe send_data={s_rc} (-ENOMEM olmamalı)"
+                );
+                loop {
+                    let g_rc = dav1d_get_picture(c, &mut pic);
+                    if g_rc == 0 {
+                        decoded_count += 1;
+                        dav1d_picture_unref(&mut pic);
+                    } else {
+                        assert_eq!(g_rc, dav1d_err(EAGAIN));
+                        break;
+                    }
+                }
+                if s_rc == 0 {
+                    break;
+                }
+            }
+        }
+        loop {
+            let g_rc = dav1d_get_picture(c, &mut pic);
+            if g_rc == dav1d_err(EAGAIN) {
+                break;
+            }
+            assert_eq!(g_rc, 0);
+            decoded_count += 1;
+            dav1d_picture_unref(&mut pic);
+        }
+        dav1d_close(&mut c);
+        assert_eq!(decoded_count, 4, "4 Keyframe eksiksiz çözülmeli");
+        assert_eq!(st3.total_allocs.load(Ordering::SeqCst), 4);
+        assert_eq!(st3.live_allocs.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[test]

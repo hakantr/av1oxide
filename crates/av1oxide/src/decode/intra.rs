@@ -519,8 +519,8 @@ pub(crate) struct RefFrame {
     pub event_flags: u32,
     /// Kare çözüldüğünde geçerli olan C-ABI dizi başlığı (`dav1d` `src/picture.c:190` `p->p.seq_hdr`).
     pub seq_hdr: Option<Arc<SequenceHeader>>,
-    /// Kare uçuş (`in_flight`) görevinden emekliye ayrılıp `kalici_bayt()` sorumluluğuna geçti mi?
-    pub retired_to_kalici: core::sync::atomic::AtomicBool,
+    /// Bu `RefFrame`'i üreten uçuş görevinin kimliği (`0` = `n_fc == 1` senkron yol).
+    pub origin_task_id: u64,
 }
 
 impl RefFrame {
@@ -534,6 +534,7 @@ impl RefFrame {
         capi_pic_id: u64,
         event_flags: u32,
         seq_hdr: Option<Arc<SequenceHeader>>,
+        origin_task_id: u64,
     ) -> Self {
         Self {
             pic: decoded.pic,
@@ -550,7 +551,7 @@ impl RefFrame {
             capi_pic_id,
             event_flags,
             seq_hdr,
-            retired_to_kalici: core::sync::atomic::AtomicBool::new(false),
+            origin_task_id,
         }
     }
 

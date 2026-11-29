@@ -129,6 +129,8 @@ pub(crate) struct PreallocRequest<'a> {
     pub itut_t35: &'a [ItutT35Meta],
     /// İlk karo grubunun (`tile[0].data.m`) C-ABI paket etiketi.
     pub packet_tag: u64,
+    /// Verilen ön-tahsis kimliğinin (`prealloc_id`) çözücü içinde halen canlı referansı olup olmadığını döndürür.
+    pub is_prealloc_id_alive: &'a dyn Fn(u64) -> bool,
 }
 
 /// İlk karo grubundan (`tile[0].data.m`) yakalanan kare paket etiketi ve zaman damgası.
@@ -235,6 +237,7 @@ struct CompletedFrame {
 
 /// Uçuşta (`in_flight`) çözülen tek bir karenin eşzamanlı görev durumu (`F7b`).
 struct InFlightDecodeTask {
+    task_id: u64,
     refresh_frame_flags: u8,
     packet_tag: u64,
     prealloc_id: u64,
@@ -245,6 +248,9 @@ struct InFlightDecodeTask {
     result: Mutex<Option<Result<CompletedFrame>>>,
     done_cv: Condvar,
 }
+
+static NEXT_IN_FLIGHT_TASK_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
 
 impl InFlightDecodeTask {
     fn is_done_nonblocking(&self) -> bool {
@@ -433,7 +439,10 @@ impl Clone for Decoder {
                     if let Some(entry) = promise.wait(&self.cancel_flag) {
                         if *refresh_all_key {
                             for (slot, reference) in cloned.pixel_refs.iter_mut().enumerate() {
-                                if self.slot_promises[slot].is_some() {
+                                if self.slot_promises[slot]
+                                    .as_ref()
+                                    .is_some_and(|p| Arc::ptr_eq(p, promise))
+                                {
                                     *reference = Some(Arc::clone(&entry));
                                 }
                             }
@@ -444,18 +453,19 @@ impl Clone for Decoder {
                         let meta_t35_bytes = itut_t35_vec_bytes(&meta.itut_t35);
                         let meta_has_hdr = meta.frame_hdr.is_some();
                         cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
-                        let extra_rf_bytes = if entry.retired_to_kalici.load(Ordering::Acquire)
-                            && !cloned.is_ref_in_kalici(&entry)
-                        {
-                            entry.bayt()
-                        } else {
-                            0
-                        };
-                        let out_butce =
-                            Butce::alt_defter_tabanla(&cloned.pipeline_butce, extra_rf_bytes);
+                        let extra_rf_bytes =
+                            if cloned.is_ref_retired(&entry) && !cloned.is_ref_in_kalici(&entry) {
+                                entry.bayt()
+                            } else {
+                                0
+                            };
+                        let out_butce = Butce::alt_defter(&cloned.pipeline_butce);
                         let mut tools = ToolCounts::default();
-                        let frame_res = cloned
-                            .reserve_output_slot(&out_butce, meta_has_hdr, meta_t35_bytes)
+                        let frame_res = out_butce
+                            .ayir(extra_rf_bytes)
+                            .and_then(|()| {
+                                cloned.reserve_output_slot(&out_butce, meta_has_hdr, meta_t35_bytes)
+                            })
                             .and_then(|()| {
                                 build_output_frame_from_ref(
                                     cloned.config.apply_grain,
@@ -467,6 +477,8 @@ impl Clone for Decoder {
                                     &out_butce,
                                 )
                             });
+                        cloned.allocation_peak =
+                            cloned.allocation_peak.max(cloned.pipeline_butce.tepe());
                         match frame_res {
                             Ok(mut frame) => {
                                 if packet_timestamp.is_some() {
@@ -482,6 +494,8 @@ impl Clone for Decoder {
                                     cloned.kalici_bayt(),
                                     tutucu.into_iter().collect(),
                                 );
+                                cloned.allocation_peak =
+                                    cloned.allocation_peak.max(cloned.pipeline_butce.tepe());
                             }
                             Err(err) => {
                                 drop(out_butce);
@@ -529,7 +543,9 @@ impl Clone for Decoder {
                             if let Some(ref rf) = completed.ref_frame {
                                 for (slot, reference) in cloned.pixel_refs.iter_mut().enumerate() {
                                     if task.refresh_frame_flags & (1 << slot) != 0
-                                        && self.slot_promises[slot].is_some()
+                                        && self.slot_promises[slot]
+                                            .as_ref()
+                                            .is_some_and(|p| Arc::ptr_eq(p, &task.out_slot))
                                     {
                                         *reference = Some(Arc::clone(rf));
                                     }
@@ -540,14 +556,11 @@ impl Clone for Decoder {
                                 let meta_t35_bytes = itut_t35_vec_bytes(&capi_meta.itut_t35);
                                 cloned.pipeline_butce.taban_guncelle(cloned.kalici_bayt());
                                 let out_butce = Butce::alt_defter(&cloned.pipeline_butce);
-                                let clone_res = frame.try_clone(&out_butce).and_then(|cf| {
-                                    cloned.reserve_output_slot(
-                                        &out_butce,
-                                        meta_has_hdr,
-                                        meta_t35_bytes,
-                                    )?;
-                                    Ok(cf)
-                                });
+                                let clone_res = cloned
+                                    .reserve_output_slot(&out_butce, meta_has_hdr, meta_t35_bytes)
+                                    .and_then(|()| frame.try_clone(&out_butce));
+                                cloned.allocation_peak =
+                                    cloned.allocation_peak.max(cloned.pipeline_butce.tepe());
                                 match clone_res {
                                     Ok(cloned_frame) => {
                                         let tutucu = out_butce.devret(out_butce.canli());
@@ -560,6 +573,9 @@ impl Clone for Decoder {
                                             cloned.kalici_bayt(),
                                             tutucu.into_iter().collect(),
                                         );
+                                        cloned.allocation_peak = cloned
+                                            .allocation_peak
+                                            .max(cloned.pipeline_butce.tepe());
                                     }
                                     Err(err) => {
                                         drop(out_butce);
@@ -725,6 +741,16 @@ impl Decoder {
         })
     }
 
+    /// Verilen `RefFrame`'in onu üreten uçuş görevinden emekliye ayrılıp ayrılmadığını
+    /// (`kalici_bayt()` sorumluluğunda olup olmadığını) döndürür.
+    fn is_ref_retired(&self, r: &RefFrame) -> bool {
+        r.origin_task_id == 0
+            || !self
+                .in_flight
+                .iter()
+                .any(|e| matches!(e, InFlightEntry::Decode(t) if t.task_id == r.origin_task_id))
+    }
+
     /// Bütçe defterinin tabanı (P38, `Config::allocation_limit`): kare dışında
     /// yaşayan sayılan ayırmalar — benzersiz referans kareleri
     /// ([`RefFrame::bayt`]), çıktı kuyruğundaki kareler, bekleyen tile verisi
@@ -734,7 +760,7 @@ impl Decoder {
         let mut seen_refs: [*const RefFrame; 64] = [core::ptr::null(); 64];
         let mut seen_len = 0usize;
         let mut count_ref = |r: &Arc<RefFrame>, require_retired: bool| {
-            if require_retired && !r.retired_to_kalici.load(Ordering::Acquire) {
+            if require_retired && !self.is_ref_retired(r) {
                 return;
             }
             let ptr = Arc::as_ptr(r);
@@ -874,7 +900,7 @@ impl Decoder {
         {
             return true;
         }
-        if !target.retired_to_kalici.load(Ordering::Acquire) {
+        if !self.is_ref_retired(target) {
             return false;
         }
         if self
@@ -1749,6 +1775,8 @@ impl Decoder {
         let want_output = header.show_frame || self.config.output_invisible_frames;
         let need_capi_pic = want_output || header.refresh_frame_flags != 0;
         let prealloc_id = if need_capi_pic && let Some(cb) = prealloc {
+            let is_alive =
+                |id: u64| self.has_pending_prealloc_id(id) || self.has_ref_slot_prealloc_id(id);
             let req = PreallocRequest {
                 width: header.width[1] as usize,
                 height: header.height as usize,
@@ -1772,6 +1800,7 @@ impl Decoder {
                     &[]
                 },
                 packet_tag: frame_pkt.tag,
+                is_prealloc_id_alive: &is_alive,
             };
             match cb(&req) {
                 Ok(id) => id,
@@ -2005,6 +2034,7 @@ impl Decoder {
             prealloc_id,
             frame_event_flags,
             self.parse.sequence_header_arc.clone(),
+            0,
         ));
         let mut evicted: [Option<Arc<RefFrame>>; 8] = [const { None }; 8];
         for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
@@ -2117,6 +2147,8 @@ impl Decoder {
         let want_output = header.show_frame || self.config.output_invisible_frames;
         let need_capi_pic = want_output || header.refresh_frame_flags != 0;
         let prealloc_id = if need_capi_pic && let Some(cb) = prealloc {
+            let is_alive =
+                |id: u64| self.has_pending_prealloc_id(id) || self.has_ref_slot_prealloc_id(id);
             let req = PreallocRequest {
                 width: header.width[1] as usize,
                 height: header.height as usize,
@@ -2140,6 +2172,7 @@ impl Decoder {
                     &[]
                 },
                 packet_tag: frame_pkt.tag,
+                is_prealloc_id_alive: &is_alive,
             };
             match cb(&req) {
                 Ok(id) => id,
@@ -2236,9 +2269,15 @@ impl Decoder {
             bd,
             prealloc_id,
         );
+        let has_limit = self.config.allocation_limit.is_some();
         for (slot, promise) in self.slot_promises.iter_mut().enumerate() {
             if header.refresh_frame_flags & (1 << slot) != 0 {
                 *promise = Some(Arc::clone(&out_slot));
+                if let Some(old_rf) = self.pixel_refs[slot].take()
+                    && let Ok(rf) = Arc::try_unwrap(old_rf)
+                {
+                    self.pool.buf_pool().recycle_ref_frame(rf, has_limit);
+                }
             }
         }
 
@@ -2283,7 +2322,9 @@ impl Decoder {
             None
         };
 
+        let task_id = NEXT_IN_FLIGHT_TASK_ID.fetch_add(1, Ordering::Relaxed);
         let task = Arc::new(InFlightDecodeTask {
+            task_id,
             refresh_frame_flags: header.refresh_frame_flags,
             packet_tag,
             prealloc_id,
@@ -2507,6 +2548,7 @@ impl Decoder {
                     prealloc_id,
                     frame_event_flags,
                     seq_arc_w,
+                    task_worker.task_id,
                 ));
 
                 // Gecikmeli Film Grain örtüşmesi (`dav1d` `DAV1D_TASK_TYPE_FG_APPLY`):
@@ -2633,21 +2675,30 @@ impl Decoder {
                 };
                 capi_meta.event_flags = entry_rf.event_flags;
                 capi_meta.seq_hdr = entry_rf.seq_hdr.clone();
-                self.pipeline_butce.taban_guncelle(self.kalici_bayt());
-                let extra_rf_bytes = if entry_rf.retired_to_kalici.load(Ordering::Acquire)
-                    && !self.is_ref_in_kalici(&entry_rf)
-                {
-                    entry_rf.bayt()
+                let meta_has_hdr = capi_meta.frame_hdr.is_some();
+                let hdr_bytes = if meta_has_hdr {
+                    core::mem::size_of::<FrameHeader>()
                 } else {
                     0
                 };
-                let out_butce = Butce::alt_defter_tabanla(&self.pipeline_butce, extra_rf_bytes);
+                let meta_t35_bytes = itut_t35_vec_bytes(&capi_meta.itut_t35);
+                let extra_rf_bytes =
+                    if self.is_ref_retired(&entry_rf) && !self.is_ref_in_kalici(&entry_rf) {
+                        entry_rf.bayt()
+                    } else {
+                        0
+                    };
+                self.pipeline_butce.taban_guncelle(
+                    self.kalici_bayt()
+                        .saturating_add(extra_rf_bytes)
+                        .saturating_add(hdr_bytes)
+                        .saturating_add(meta_t35_bytes),
+                );
+                let out_butce = Butce::alt_defter(&self.pipeline_butce);
                 let mut tools = ToolCounts::default();
                 let fg_pool = self.pool.single_thread_handle();
-                let meta_has_hdr = capi_meta.frame_hdr.is_some();
-                let meta_t35_bytes = itut_t35_vec_bytes(&capi_meta.itut_t35);
                 let frame_res = self
-                    .reserve_output_slot(&out_butce, meta_has_hdr, meta_t35_bytes)
+                    .reserve_output_slot(&out_butce, false, 0)
                     .and_then(|()| {
                         build_output_frame_from_ref(
                             self.config.apply_grain,
@@ -2685,7 +2736,10 @@ impl Decoder {
                 drop(out_butce);
                 if refresh_all_key {
                     for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
-                        if self.slot_promises[slot].is_some() {
+                        if self.slot_promises[slot]
+                            .as_ref()
+                            .is_some_and(|p| Arc::ptr_eq(p, &promise))
+                        {
                             *reference = Some(Arc::clone(&entry_rf));
                         }
                     }
@@ -2737,11 +2791,12 @@ impl Decoder {
                         }
                         let mut evicted: [Option<Arc<RefFrame>>; 8] = [const { None }; 8];
                         if let Some(rf_arc) = completed.ref_frame {
-                            rf_arc.retired_to_kalici.store(true, Ordering::Release);
                             let mut placed_any = false;
                             for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
                                 if task.refresh_frame_flags & (1 << slot) != 0
-                                    && self.slot_promises[slot].is_some()
+                                    && self.slot_promises[slot]
+                                        .as_ref()
+                                        .is_some_and(|p| Arc::ptr_eq(p, &task.out_slot))
                                 {
                                     placed_any = true;
                                     if let Some(old) = reference.replace(Arc::clone(&rf_arc)) {
@@ -3063,9 +3118,15 @@ impl Decoder {
 
         let refresh_all_key = displayed.frame_type == FrameType::Key;
         if refresh_all_key {
+            let has_limit = self.config.allocation_limit.is_some();
             for (i, slot_promise) in self.slot_promises.iter_mut().enumerate() {
                 if i != slot {
                     *slot_promise = Some(Arc::clone(&promise));
+                    if let Some(old_rf) = self.pixel_refs[i].take()
+                        && let Ok(rf) = Arc::try_unwrap(old_rf)
+                    {
+                        self.pool.buf_pool().recycle_ref_frame(rf, has_limit);
+                    }
                 }
             }
         }
@@ -3204,7 +3265,19 @@ impl Decoder {
         }
         self.output_capi_meta.iter().any(|m| m.prealloc_id == id)
             || self.in_flight.iter().any(|e| match e {
-                InFlightEntry::Decode(t) => t.prealloc_id == id,
+                InFlightEntry::Decode(t) => {
+                    t.prealloc_id == id
+                        || t.active_refs
+                            .lock()
+                            .iter()
+                            .flatten()
+                            .any(|rf| rf.capi_pic_id == id)
+                        || t.in_slots
+                            .lock()
+                            .iter()
+                            .flatten()
+                            .any(|s| s.capi_pic_id() == id)
+                }
                 InFlightEntry::ShowExisting {
                     promise, capi_meta, ..
                 } => capi_meta.prealloc_id == id || promise.capi_pic_id() == id,
@@ -5026,6 +5099,38 @@ mod tests {
         assert_eq!(
             frames, 2,
             "hem Paket 1 (Keyframe) hem Paket 2 (show_existing_frame) kayıpsız üretilmeli"
+        );
+    }
+
+    #[test]
+    fn boru_hatti_klonlama_ucus_karesi_butce_ve_referans_tutarliligi() {
+        const SHOW_EXISTING_0: [u8; 3] = [0x1A, 0x01, 0b1000_0000];
+        let mut dec = Decoder::new(Config {
+            n_threads: 2,
+            max_frame_delay: 2,
+            ..Config::default()
+        })
+        .unwrap();
+        dec.send_packet(&Packet::new(T35_PKT_1X1)).unwrap();
+        dec.send_packet(&Packet::new(&SHOW_EXISTING_0)).unwrap();
+
+        let mut cloned = dec.clone();
+        dec.flush();
+        cloned.flush();
+
+        let mut orig_frames = Vec::new();
+        while let Some(f) = dec.receive_frame().unwrap() {
+            orig_frames.push(f);
+        }
+        let mut cloned_frames = Vec::new();
+        while let Some(f) = cloned.receive_frame().unwrap() {
+            cloned_frames.push(f);
+        }
+        assert_eq!(orig_frames.len(), 2);
+        assert_eq!(cloned_frames.len(), 2);
+        assert!(
+            cloned.allocation_peak() >= cloned_frames[0].allocation_bytes(),
+            "klonlanmış çözücünün tepe bütçesi çözülen kareleri eksiksiz yansıtmalı"
         );
     }
 }

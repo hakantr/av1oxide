@@ -1301,9 +1301,26 @@ fn gen_picture(ctx: &mut ContextInner) -> c_int {
                 packet_props,
                 preallocated_pics,
                 next_prealloc_id,
+                ready_pic,
+                cached_pic,
                 ..
             } = ctx;
             let mut prealloc_cb = |req: &PreallocRequest<'_>| -> crate::Result<u64> {
+                let mut i = 0;
+                while i < preallocated_pics.len() {
+                    let id = preallocated_pics[i].0;
+                    let referenced = id != 0
+                        && ((req.is_prealloc_id_alive)(id)
+                            || ready_pic.as_ref().is_some_and(|(_, m)| m.prealloc_id == id)
+                            || cached_pic
+                                .as_ref()
+                                .is_some_and(|(_, m)| m.prealloc_id == id));
+                    if referenced {
+                        i += 1;
+                    } else if let Some((_, mut entry)) = preallocated_pics.remove(i) {
+                        picture_unref_value(&mut entry.pic);
+                    }
+                }
                 let props = if req.packet_tag != 0
                     && let Some((_, p)) = packet_props.iter().find(|(t, _)| *t == req.packet_tag)
                 {
