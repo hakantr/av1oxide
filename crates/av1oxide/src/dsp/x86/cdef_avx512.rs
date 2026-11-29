@@ -77,9 +77,9 @@ pub const fn find_dir_avx512_fn<const HBD: bool>(_t: Avx512IclToken) -> CdefDirF
 }
 
 fn find_dir_entry<const HBD: bool>(img: &[u8], stride: usize, bd: CdefBitDepth) -> CdefDirResult {
-    // SAFETY: ISA: yuva yalnız AVX512ICL belirteciyle alınır (VBMI ve VNNI dahil).
-    // Sınır: gövde okumadan önce sekizinci satırın sonunu doğrular.
-    // Hizalama/takma ad: girdi salt okunur bir dilimdir.
+    // SAFETY: (1) ISA: yuva yalnız AVX512ICL belirteciyle alınır (VBMI ve VNNI dahil).
+    // (2) sınır: gövde okumadan önce sekizinci satırın sonunu doğrular.
+    // (3) hizalama/takma ad: girdi salt okunur bir dilimdir.
     unsafe { find_dir::<HBD>(img, stride, bd) }
 }
 
@@ -91,8 +91,9 @@ fn find_dir<const HBD: bool>(img: &[u8], stride: usize, bd: CdefBitDepth) -> Cde
     let base = img.as_ptr();
     let pixels = if HBD {
         let row = |y: usize| {
-            // SAFETY: SSE2 bağlamında hizasız yükleme. dir_ok 7*stride + 16
-            // baytı doğruladı, y 0..8 içinde ve kaynak salt okunur.
+            // SAFETY: (1) ISA: `_mm_loadu_si128` SSE2 gerektirir ve x86_64 bunu sağlar.
+            // (2) sınır: `dir_ok` 7*stride + 16 baytı doğruladı, y 0..8 içindedir.
+            // (3) hizalama/takma ad: yükleme hizasızdır ve kaynak salt okunurdur.
             unsafe { _mm_loadu_si128(base.add(y * stride).cast()) }
         };
         let shift = _mm_cvtsi32_si128(bd.min_8() as i32);
@@ -104,8 +105,9 @@ fn find_dir<const HBD: bool>(img: &[u8], stride: usize, bd: CdefBitDepth) -> Cde
         _mm512_packus_epi16(even, odd)
     } else {
         let row = |y: usize| {
-            // SAFETY: ISA koşulu yok. dir_ok 7*stride + 8 baytı doğruladı,
-            // y 0..8 içinde; hizasız okuma salt okunur dilimden yapılır.
+            // SAFETY: (1) ISA: `read_unaligned` ek işlemci özelliği gerektirmez.
+            // (2) sınır: `dir_ok` 7*stride + 8 baytı doğruladı, y 0..8 içindedir.
+            // (3) hizalama/takma ad: okuma hizasızdır ve kaynak salt okunurdur.
             unsafe { base.add(y * stride).cast::<i64>().read_unaligned() }
         };
         let row_pair =
