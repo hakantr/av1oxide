@@ -62,6 +62,11 @@ pub struct Frame {
 }
 
 impl Frame {
+    #[cfg(feature = "std")]
+    pub(crate) fn into_plane_data(self) -> impl Iterator<Item = Vec<u8>> {
+        self.planes.into_iter().map(FramePlane::into_data)
+    }
+
     /// Kareyi varsayılan hizalama/padding ile ayırır (bütçe sınırsız).
     ///
     /// # Hatalar

@@ -1567,6 +1567,7 @@ fn deliver_ready_picture(ctx: &mut ContextInner, out_ref: &mut Dav1dPicture) -> 
         props,
     ) {
         Ok(()) => {
+            ctx.decoder.recycle_capi_frame(frame);
             let mut drop_backup = err_props_backup;
             data_props_unref_value(&mut drop_backup);
             cleanup_orphaned_preallocs(ctx);

@@ -3293,6 +3293,22 @@ impl Decoder {
         Frame::new_in(width, height, chroma, bd, &butce)
     }
 
+    /// C resim tamponuna kopyalanan 8K 4:2:0 çıktının Rust düzlemlerini havuza döndürür.
+    #[cfg(feature = "std")]
+    pub(crate) fn recycle_capi_frame(&self, frame: Frame) {
+        let pixels = frame.width().saturating_mul(frame.height());
+        if self.config.allocation_limit.is_some()
+            || frame.chroma_format() != ChromaFormat::C420
+            || !(7680 * 4320..=8192 * 4320).contains(&pixels)
+        {
+            return;
+        }
+        let pool = self.pool.buf_pool();
+        for data in frame.into_plane_data() {
+            pool.put_u8_vec(data, false);
+        }
+    }
+
     /// C-ABI (`dav1d_apply_grain`) için verilen kareye film grain uygular.
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     pub(crate) fn apply_grain_capi(

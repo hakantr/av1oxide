@@ -493,6 +493,11 @@ impl FramePlane {
         &self.data
     }
 
+    #[cfg(feature = "std")]
+    pub(crate) fn into_data(self) -> Vec<u8> {
+        self.data
+    }
+
     /// Ham depo (değiştirilebilir).
     #[must_use]
     pub fn data_mut(&mut self) -> &mut [u8] {

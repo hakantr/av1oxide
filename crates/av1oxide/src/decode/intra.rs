@@ -1385,7 +1385,7 @@ impl DecodeBufPool {
             return;
         }
         let mut g = self.inner.lock();
-        if g.u8_vecs.len() < self.max_u8_vecs {
+        if g.u8_vecs.len() < self.max_u8_vecs && g.u8_vecs.try_reserve(1).is_ok() {
             g.u8_vecs.push(v);
         }
     }
