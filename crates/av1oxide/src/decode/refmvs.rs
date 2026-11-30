@@ -273,13 +273,13 @@ impl RefMvs {
         })
     }
 
-    /// Paralel tile çözümü için salt-okunur temporal projeksiyonu (`Arc::clone(&self.rp_proj)`)
-    /// paylaşan, `grid`'i yalnız tile dikdörtgeni (`tile`) boyutunda sıfır-doldurulmuş
-    /// bağımsız tile `RefMvs` örneği oluşturur (`need_grid == false` ise 0 bayt).
+    /// Salt okunur temporal projeksiyonu paylaşır ve karo ızgarasını geçersiz
+    /// bloklarla başlatır. Kapasitesi uygunsa geri dönen ızgarayı kullanır.
     pub(crate) fn fork_for_tile(
         &self,
         tile: TileBounds,
         need_grid: bool,
+        mut grid: Vec<RefBlock>,
     ) -> crate::error::Result<Self> {
         use crate::error::{Error, SizeStage};
         let (grid, x_base, y_base, stride) = if need_grid {
@@ -294,12 +294,14 @@ impl RefMvs {
                 lhs: s,
                 rhs: rows,
             })?;
-            (
-                crate::frame::butce::dolu_vec(len, INVALID_BLOCK)?,
-                x0,
-                y0,
-                s,
-            )
+            if (len..=len.saturating_mul(2)).contains(&grid.capacity()) {
+                grid.clear();
+                grid.resize(len, INVALID_BLOCK);
+            } else {
+                drop(grid);
+                grid = crate::frame::butce::dolu_vec(len, INVALID_BLOCK)?;
+            }
+            (grid, x0, y0, s)
         } else {
             (Vec::new(), 0, 0, 0)
         };
@@ -2039,7 +2041,10 @@ mod tests {
         };
         let mut base = RefMvs::new_empty(32, 32, crate::dsp::refmvs::RefmvsDsp::SCALAR);
         base.mfmv_sign = [1; 7];
-        let mut tile_rmv = base.fork_for_tile(tile, true).expect("tile refmvs");
+        let mut reused = alloc::vec![INVALID_BLOCK; 32 * 32];
+        reused[0].mv[0] = Mv::ZERO;
+        let mut tile_rmv = base.fork_for_tile(tile, true, reused).expect("tile refmvs");
+        assert!(tile_rmv.grid.iter().all(|&block| block == INVALID_BLOCK));
         tile_rmv.splat_inter(0, 0, 2, 2, 17, Mv { y: 16, x: 24 }, 0, false, 3);
         tile_rmv.splat_intra(2, 0, 2, 2, 17);
 

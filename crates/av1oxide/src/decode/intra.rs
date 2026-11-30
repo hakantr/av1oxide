@@ -49,7 +49,7 @@ use crate::decode::ipred_prepare::{
     EdgeCtx, chroma_edge_masks, prepare_intra_edges, prepare_intra_edges_ctx,
 };
 use crate::decode::probe;
-use crate::decode::refmvs::{Candidate, Mv, RefMvs, TileBounds, get_gmv_2d};
+use crate::decode::refmvs::{Candidate, Mv, RefBlock, RefMvs, TileBounds, get_gmv_2d};
 use crate::decode::refmvs_tmvs::TemporalBlock;
 use crate::decode::warpv;
 use crate::dsp::ipred::Edge;
@@ -1235,7 +1235,7 @@ struct WorkFrameBufs {
     cdef_state: Option<crate::decode::cdef::CdefState>,
     lr_mask: Vec<[[crate::decode::lr::LrUnit; 4]; 3]>,
     scratch: Option<Scratch>,
-    refmvs_grid: Vec<crate::decode::refmvs::RefBlock>,
+    refmvs_grid: Vec<RefBlock>,
     refmvs_rp_proj: Vec<TemporalBlock>,
     lr_cdef_backup: Option<[Vec<u8>; 3]>,
 }
@@ -1245,6 +1245,7 @@ struct BufPoolInner {
     u8_vecs: Vec<Vec<u8>>,
     segmap_vecs: Vec<Vec<u8>>,
     tmvs_vecs: Vec<Vec<TemporalBlock>>,
+    tile_mv_grids: Vec<Vec<RefBlock>>,
 }
 
 /// Kareler arası sınırlı tampon geri dönüşüm havuzu (`F8b-1` / `4.A.1`, `%100 #![forbid(unsafe_code)]`).
@@ -1298,6 +1299,7 @@ impl DecodeBufPool {
                 u8_vecs: Vec::new(),
                 segmap_vecs: Vec::new(),
                 tmvs_vecs: Vec::new(),
+                tile_mv_grids: Vec::new(),
             }),
         }
     }
@@ -1308,6 +1310,27 @@ impl DecodeBufPool {
         g.u8_vecs.clear();
         g.segmap_vecs.clear();
         g.tmvs_vecs.clear();
+        g.tile_mv_grids.clear();
+    }
+
+    fn take_tile_mv_grid(&self) -> Vec<RefBlock> {
+        self.inner.lock().tile_mv_grids.pop().unwrap_or_default()
+    }
+
+    fn put_tile_mv_grid(&self, grid: Vec<RefBlock>) {
+        if grid.is_empty() {
+            return;
+        }
+        // En çok dört boş karo ızgarası, toplamda bir 8K kare kadar 4×4 hücre.
+        const MAX_CACHED_CELLS: usize = (8192 / 4) * (4352 / 4);
+        let mut g = self.inner.lock();
+        let cached_cells = g.tile_mv_grids.iter().map(Vec::capacity).sum::<usize>();
+        if g.tile_mv_grids.len() < 4
+            && grid.capacity() <= MAX_CACHED_CELLS.saturating_sub(cached_cells)
+            && g.tile_mv_grids.try_reserve(1).is_ok()
+        {
+            g.tile_mv_grids.push(grid);
+        }
     }
 
     fn take_work_bufs(&self, has_limit: bool) -> WorkFrameBufs {
@@ -10200,6 +10223,12 @@ fn decode_tiles_parallel(
     let keyframe = matches!(hdr.frame_type, FrameType::Key | FrameType::Intra);
     let allow_intrabc = hdr.allow_intrabc;
     let need_refmvs = !keyframe || allow_intrabc;
+    let pixels = dec.pic.width.saturating_mul(dec.pic.height);
+    let reuse_mv_grids = !butce.has_limit()
+        && !keyframe
+        && n_rows == 2
+        && n_cols == 2
+        && (7680 * 4320..=8192 * 4320).contains(&pixels);
     let save_tmvs = !tmvs.is_empty();
     let need_segmap = hdr.segmentation.enabled && hdr.segmentation.update_map;
     let max_sb_rows = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
@@ -10316,7 +10345,11 @@ fn decode_tiles_parallel(
             .as_ref()
             .map(crate::decode::lr::LrState::fork_for_tile),
     );
-    let refmvs_meta = Arc::new(dec.refmvs.fork_for_tile(TileBounds::default(), false)?);
+    let refmvs_meta = Arc::new(dec.refmvs.fork_for_tile(
+        TileBounds::default(),
+        false,
+        Vec::new(),
+    )?);
     let bd = dec.bd;
     let chroma = dec.chroma;
     let ss_hor = dec.ss_hor;
@@ -10684,6 +10717,7 @@ fn decode_tiles_parallel(
         let lr_meta_w = Arc::clone(&lr_meta);
         let refmvs_meta_w = Arc::clone(&refmvs_meta);
         let tile_scratch_pool_w = Arc::clone(&tile_scratch_pool);
+        let mv_pool = reuse_mv_grids.then(|| pool.handle());
 
         let decode_tile = move |_wid, _idx, w: &mut crate::frame::butce::Kutu<TileWork>| {
             let w: &mut TileWork = w;
@@ -10726,6 +10760,9 @@ fn decode_tiles_parallel(
             } else {
                 Vec::new()
             };
+            let old_grid = mv_pool
+                .as_ref()
+                .map_or_else(Vec::new, |p| p.buf_pool().take_tile_mv_grid());
             let refmvs = refmvs_meta_w.fork_for_tile(
                 TileBounds {
                     row_start: w.row_start,
@@ -10734,6 +10771,7 @@ fn decode_tiles_parallel(
                     col_end: w.col_end,
                 },
                 need_refmvs,
+                old_grid,
             )?;
             let mut tdec = Dec {
                 seq: &seq_w,
@@ -10835,6 +10873,10 @@ fn decode_tiles_parallel(
                 .load(core::sync::atomic::Ordering::Relaxed);
             if save_tmvs {
                 w.refmvs = Some(refmvs);
+            } else if res.is_ok()
+                && let Some(pool) = &mv_pool
+            {
+                pool.buf_pool().put_tile_mv_grid(refmvs.grid);
             }
             w.tools = tools;
             res
@@ -11205,6 +11247,9 @@ fn decode_tiles_parallel(
                                     t.row_end,
                                     t.col_end,
                                 );
+                                if reuse_mv_grids {
+                                    pool.buf_pool().put_tile_mv_grid(t.rmv.grid);
+                                }
                             }
                         }
                         ScopedMergeTask::Lf { lf, w4, h4, tiles } => {
@@ -11381,6 +11426,7 @@ fn decode_tiles_parallel(
             });
 
             let works_for_workers = Arc::clone(&works_arc);
+            let mv_pool = reuse_mv_grids.then(|| pool.handle());
             pool.execute_tasks(&mut jobs, move |_wid, _jidx, job: &mut MergeComponent| {
                 match job {
                     MergeComponent::PicPlane {
@@ -11453,6 +11499,9 @@ fn decode_tiles_parallel(
                                 (r, w.row_end, w.col_end)
                             };
                             other_rmv.save_tile_temporal(data, tmvs_stride, 0, row_end, col_end);
+                            if let Some(pool) = &mv_pool {
+                                pool.buf_pool().put_tile_mv_grid(other_rmv.grid);
+                            }
                         }
                     }
                     MergeComponent::Lf { lf, w4, h4 } => {
