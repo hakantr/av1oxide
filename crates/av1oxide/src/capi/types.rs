@@ -1,4 +1,4 @@
-//! `libdav1d` (`1.5.4`, API `7.0.0`) C-ABI veri yapıları, sabitler ve hata kodları.
+//! `libdav1d` (`1.5.5`, API `7.0.0`) C-ABI veri yapıları, sabitler ve hata kodları.
 //!
 //! Bu modül `include/dav1d/{common,version,headers,picture,data,dav1d}.h` başlıklarındaki
 //! tüm C yapılarını (`#[repr(C)]`), sabitleri ve geri çağrı imzalarını sıfır dış
@@ -85,7 +85,7 @@ pub struct Dav1dContext {
 
 /// Opak referans sayımlı bellek nesnesi (`typedef struct Dav1dRef Dav1dRef`).
 pub struct Dav1dRef {
-    #[allow(dead_code)]
+    pub(crate) strong: core::sync::atomic::AtomicUsize,
     pub(crate) inner: crate::capi::ffi::RefInner,
 }
 

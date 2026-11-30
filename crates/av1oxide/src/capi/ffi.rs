@@ -1,4 +1,4 @@
-//! `libdav1d` (`1.5.4`, API `7.0.0`) 19 C-ABI giriş noktası ve FFI bellek yönetimi.
+//! `libdav1d` (`1.5.5`, API `7.0.0`) 19 C-ABI giriş noktası ve FFI bellek yönetimi.
 //!
 //! Ham işaretçi işlemleri yalnızca bu sınır dosyasında toplanmıştır; tip tanımları
 //! (`capi::types`) ve başlık/ayar dönüşümleri (`capi::convert`) `%100 #![forbid(unsafe_code)]`
@@ -7,9 +7,11 @@
 #![allow(unsafe_code)]
 
 use core::ffi::{c_char, c_int, c_uint, c_void};
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicUsize, Ordering, fence};
+use std::alloc::{Layout, alloc};
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 
 use crate::api::{
     Decoder, ItutT35Meta, MasteringDisplayMeta, OutputCapiMeta, PreallocCb, PreallocRequest,
@@ -151,39 +153,66 @@ impl Drop for ContextInner {
     }
 }
 
-#[allow(clippy::arc_with_non_send_sync)]
-fn ref_into_raw(payload: RefPayload) -> *mut Dav1dRef {
-    let arc = Arc::new(Dav1dRef {
-        inner: RefInner(payload),
-    });
-    Arc::into_raw(arc) as *mut Dav1dRef
+fn try_box_uninit<T>() -> Result<Box<MaybeUninit<T>>, c_int> {
+    let layout = Layout::new::<T>();
+    if layout.size() == 0 {
+        return Ok(Box::new_uninit());
+    }
+    // SAFETY: (1) ISA koşulu yoktur (global ayırıcı).
+    // (2) sınır: layout sıfır olmayan bir T yuvası ayırır, null sonuç ENOMEM'dir.
+    // (3) hizalama/takma ad: MaybeUninit<T> ile T aynı düzene sahiptir. Box taze
+    // tahsisin tek sahibidir ve serbest bırakırken aynı düzene sahip global ayırıcıyı kullanır.
+    unsafe {
+        let ptr = alloc(layout).cast::<MaybeUninit<T>>();
+        if ptr.is_null() {
+            return Err(dav1d_err(ENOMEM));
+        }
+        Ok(Box::from_raw(ptr))
+    }
+}
+
+fn try_box<T>(value: T) -> Result<Box<T>, c_int> {
+    Ok(Box::write(try_box_uninit()?, value))
+}
+
+fn init_ref(storage: Box<MaybeUninit<Dav1dRef>>, payload: RefPayload) -> *mut Dav1dRef {
+    Box::into_raw(Box::write(
+        storage,
+        Dav1dRef {
+            strong: AtomicUsize::new(1),
+            inner: RefInner(payload),
+        },
+    ))
+}
+
+fn ref_into_raw(payload: RefPayload) -> Result<*mut Dav1dRef, c_int> {
+    // Kaynağın sahipliği, tahsis başarıyla bitip RefInner kurulduğunda devralınır.
+    Ok(init_ref(try_box_uninit()?, payload))
 }
 
 /// `payload`'ı yeni bir `Dav1dRef` içine yerleştirir ve C'ye verilecek alan işaretçisini
 /// (`Dav1dPicture.seq_hdr` gibi) yük son yerine konduktan **sonra** türetir.
-///
-/// `Box` taşındığında Rust'ın takma ad kuralları o kutudan daha önce türetilmiş işaretçileri
-/// geçersiz kılar. İşaretçi burada `Arc` tek sahipken (`Arc::get_mut`) alınır; kutu bundan
-/// sonra hiç taşınmaz ve son referans düşene kadar aynı yerde kalır.
-#[allow(clippy::arc_with_non_send_sync)]
 fn ref_into_raw_with_field<T>(
     payload: RefPayload,
-    field: fn(&mut RefPayload) -> *mut T,
-) -> (*mut Dav1dRef, *mut T) {
-    let mut arc = Arc::new(Dav1dRef {
-        inner: RefInner(payload),
-    });
-    let ptr = Arc::get_mut(&mut arc).map_or(core::ptr::null_mut(), |r| field(&mut r.inner.0));
-    (Arc::into_raw(arc) as *mut Dav1dRef, ptr)
+    field: impl FnOnce(&mut RefPayload) -> T,
+) -> Result<(*mut Dav1dRef, T), c_int> {
+    let owner = ref_into_raw(payload)?;
+    // SAFETY: (1) ISA koşulu yoktur (alan işaretçisi türetme).
+    // (2) sınır: owner yeni başlatılmış, tek sahipli bir Dav1dRef'tir.
+    // (3) hizalama/takma ad: yük nihai adresindedir ve alan işaretçisi yayınlanmadan
+    // önce yükü yalnız bu çağrı görür.
+    let value = field(unsafe { &mut (*owner).inner.0 });
+    Ok((owner, value))
 }
 
 fn ref_inc(ptr: *mut Dav1dRef) -> *mut Dav1dRef {
     if !ptr.is_null() {
         // SAFETY: (1) ISA koşulu yoktur (platformdan bağımsız C-ABI referans sayımı).
-        // (2) sınır: `ptr` null değildir ve `ref_into_raw` (`Arc::into_raw`) tarafından üretilmiştir.
-        // (3) hizalama/takma ad: `Arc::increment_strong_count` atomik referans sayacını güvenle artırır.
-        unsafe {
-            Arc::increment_strong_count(ptr as *const Dav1dRef);
+        // (2) sınır: ptr, init_ref ile üretilmiştir ve çağıran canlı bir referans tutar.
+        // (3) hizalama/takma ad: paylaşılan tek değişiklik atomik sayaçtadır.
+        let previous = unsafe { (*ptr).strong.fetch_add(1, Ordering::Relaxed) };
+        if previous > isize::MAX as usize {
+            std::process::abort();
         }
     }
     ptr
@@ -209,7 +238,16 @@ fn log_capi_message(logger: &Dav1dLogger, msg: &str) {
     if logger.callback.is_null() {
         return;
     }
-    let Ok(cmsg) = std::ffi::CString::new(msg) else {
+    let mut bytes = Vec::new();
+    if bytes
+        .try_reserve_exact(msg.len().saturating_add(1))
+        .is_err()
+    {
+        return;
+    }
+    bytes.extend_from_slice(msg.as_bytes());
+    bytes.push(0);
+    let Ok(cmsg) = std::ffi::CStr::from_bytes_with_nul(&bytes) else {
         return;
     };
     let cookie = logger.cookie;
@@ -272,10 +310,15 @@ fn ref_dec(slot: &mut *mut Dav1dRef) {
     *slot = core::ptr::null_mut();
     if !ptr.is_null() {
         // SAFETY: (1) ISA koşulu yoktur (platformdan bağımsız C-ABI referans sayımı).
-        // (2) sınır: `ptr` null değildir ve `ref_into_raw` / `ref_inc` ile eşleşen canlı bir `Arc` referansıdır.
-        // (3) hizalama/takma ad: `*slot` sıfırlanarak çift serbest bırakma önlenmiştir.
+        // (2) sınır: ptr canlı bir referansı temsil eder. Son referans, init_ref'in
+        // Box::into_raw ile yayınladığı tahsisi geri alır.
+        // (3) hizalama/takma ad: Release ve Acquire önceki sahiplerin erişimlerini
+        // son Drop'tan önce tamamlar. Sayaç 1'den 0'a yalnız bir kez iner.
         unsafe {
-            drop(Arc::from_raw(ptr as *const Dav1dRef));
+            if (*ptr).strong.fetch_sub(1, Ordering::Release) == 1 {
+                fence(Ordering::Acquire);
+                drop(Box::from_raw(ptr));
+            }
         }
     }
 }
@@ -435,7 +478,10 @@ pub(crate) extern "C" fn default_picture_allocator(
             } else {
                 (Vec::new(), Vec::new(), 0)
             };
-            let mut boxed = Box::new([buf_y, buf_u, buf_v]);
+            let mut boxed = match try_box([buf_y, buf_u, buf_v]) {
+                Ok(boxed) => boxed,
+                Err(code) => return code,
+            };
             let d0 = boxed[0].as_mut_ptr() as *mut c_void;
             let d1 = if boxed[1].is_empty() {
                 core::ptr::null_mut()
@@ -598,22 +644,21 @@ fn allocate_default_picture_planes(
         }
         buffers[idx] = buf;
     }
-    let mut arc = Arc::new(Dav1dRef {
-        inner: RefInner(RefPayload::DefaultPicturePlanes(buffers)),
-    });
-    if let Some(Dav1dRef {
-        inner: RefInner(RefPayload::DefaultPicturePlanes(planes)),
-    }) = Arc::get_mut(&mut arc)
-    {
-        for idx in 0..3 {
-            pic.data[idx] = if planes[idx].is_empty() {
-                core::ptr::null_mut()
-            } else {
-                planes[idx].as_mut_ptr() as *mut c_void
+    let (reference, data) =
+        ref_into_raw_with_field(RefPayload::DefaultPicturePlanes(buffers), |payload| {
+            let RefPayload::DefaultPicturePlanes(planes) = payload else {
+                unreachable!();
             };
-        }
-    }
-    Ok(Arc::into_raw(arc) as *mut Dav1dRef)
+            planes.each_mut().map(|plane| {
+                if plane.is_empty() {
+                    core::ptr::null_mut()
+                } else {
+                    plane.as_mut_ptr().cast::<c_void>()
+                }
+            })
+        })?;
+    pic.data = data;
+    Ok(reference)
 }
 
 fn attach_picture_metadata_parts(
@@ -625,42 +670,42 @@ fn attach_picture_metadata_parts(
     itut_t35: &[ItutT35Meta],
 ) -> Result<(), c_int> {
     if let Some(seq) = seq_hdr {
-        let payload = RefPayload::SeqHdr(Box::new(seq_header_to_c(seq)));
+        let payload = RefPayload::SeqHdr(try_box(seq_header_to_c(seq))?);
         (pic.seq_hdr_ref, pic.seq_hdr) = ref_into_raw_with_field(payload, |p| match p {
             RefPayload::SeqHdr(b) => &raw mut **b,
             _ => core::ptr::null_mut(),
-        });
+        })?;
     }
     if let Some(fh) = frame_hdr {
-        let payload = RefPayload::FrameHdr(Box::new(frame_header_to_c(fh)));
+        let payload = RefPayload::FrameHdr(try_box(frame_header_to_c(fh))?);
         (pic.frame_hdr_ref, pic.frame_hdr) = ref_into_raw_with_field(payload, |p| match p {
             RefPayload::FrameHdr(b) => &raw mut **b,
             _ => core::ptr::null_mut(),
-        });
+        })?;
     }
     if let Some((max_cll, max_fall)) = content_light {
-        let payload = RefPayload::ContentLight(Box::new(Dav1dContentLightLevel {
+        let payload = RefPayload::ContentLight(try_box(Dav1dContentLightLevel {
             max_content_light_level: max_cll,
             max_frame_average_light_level: max_fall,
-        }));
+        })?);
         (pic.content_light_ref, pic.content_light) =
             ref_into_raw_with_field(payload, |p| match p {
                 RefPayload::ContentLight(b) => &raw mut **b,
                 _ => core::ptr::null_mut(),
-            });
+            })?;
     }
     if let Some(md) = mastering_display {
-        let payload = RefPayload::MasteringDisplay(Box::new(Dav1dMasteringDisplay {
+        let payload = RefPayload::MasteringDisplay(try_box(Dav1dMasteringDisplay {
             primaries: md.primaries,
             white_point: md.white_point,
             max_luminance: md.max_luminance,
             min_luminance: md.min_luminance,
-        }));
+        })?);
         (pic.mastering_display_ref, pic.mastering_display) =
             ref_into_raw_with_field(payload, |p| match p {
                 RefPayload::MasteringDisplay(b) => &raw mut **b,
                 _ => core::ptr::null_mut(),
-            });
+            })?;
     }
     if !itut_t35.is_empty() {
         let mut payloads: Vec<Vec<u8>> = Vec::new();
@@ -668,13 +713,11 @@ fn attach_picture_metadata_parts(
         if payloads.try_reserve_exact(itut_t35.len()).is_err()
             || entries.try_reserve_exact(itut_t35.len()).is_err()
         {
-            clear_picture_metadata_refs(pic);
             return Err(dav1d_err(ENOMEM));
         }
         for item in itut_t35 {
             let mut p: Vec<u8> = Vec::new();
             if p.try_reserve_exact(item.payload.len()).is_err() {
-                clear_picture_metadata_refs(pic);
                 return Err(dav1d_err(ENOMEM));
             }
             p.extend_from_slice(&item.payload);
@@ -688,34 +731,30 @@ fn attach_picture_metadata_parts(
             });
         }
         let n = entries.len();
-        #[allow(clippy::arc_with_non_send_sync)]
-        let mut arc = Arc::new(Dav1dRef {
-            inner: RefInner(RefPayload::ItutT35 {
+        (pic.itut_t35_ref, pic.itut_t35) = ref_into_raw_with_field(
+            RefPayload::ItutT35 {
                 entries,
                 _payloads: payloads,
-            }),
-        });
-        let mut entries_ptr = core::ptr::null_mut();
-        if let Some(Dav1dRef {
-            inner:
-                RefInner(RefPayload::ItutT35 {
+            },
+            |payload| {
+                let RefPayload::ItutT35 {
                     entries,
                     _payloads: payloads,
-                }),
-        }) = Arc::get_mut(&mut arc)
-        {
-            for (entry, p) in entries.iter_mut().zip(payloads.iter_mut()) {
-                entry.payload = if p.is_empty() {
-                    core::ptr::null_mut()
-                } else {
-                    p.as_mut_ptr()
+                } = payload
+                else {
+                    unreachable!();
                 };
-            }
-            entries_ptr = entries.as_mut_ptr();
-        }
-        pic.itut_t35 = entries_ptr;
+                for (entry, p) in entries.iter_mut().zip(payloads.iter_mut()) {
+                    entry.payload = if p.is_empty() {
+                        core::ptr::null_mut()
+                    } else {
+                        p.as_mut_ptr()
+                    };
+                }
+                entries.as_mut_ptr()
+            },
+        )?;
         pic.n_itut_t35 = n;
-        pic.itut_t35_ref = Arc::into_raw(arc) as *mut Dav1dRef;
     }
     Ok(())
 }
@@ -766,17 +805,36 @@ fn custom_picture_release_snapshot(pic: &Dav1dPicture) -> Dav1dPicture {
     }
 }
 
-fn preallocate_custom_picture(
+fn allocate_custom_picture(
+    pic: &mut Dav1dPicture,
     allocator: &Dav1dPicAllocator,
-    props: Dav1dDataProps,
-    req: &PreallocRequest<'_>,
-) -> Result<Dav1dPicture, c_int> {
+) -> Result<(), c_int> {
     let (Some(alloc_cb), Some(_)) = (
         allocator.alloc_picture_callback,
         allocator.release_picture_callback,
     ) else {
         return Err(dav1d_err(EINVAL));
     };
+    let storage = try_box_uninit()?;
+    let rc = alloc_cb(pic, allocator.cookie);
+    if rc < 0 {
+        return Err(rc);
+    }
+    pic.r#ref = init_ref(
+        storage,
+        RefPayload::CustomPicture {
+            pic_snapshot: custom_picture_release_snapshot(pic),
+            allocator: *allocator,
+        },
+    );
+    Ok(())
+}
+
+fn preallocate_custom_picture(
+    allocator: &Dav1dPicAllocator,
+    props: Dav1dDataProps,
+    req: &PreallocRequest<'_>,
+) -> Result<Dav1dPicture, c_int> {
     let mut pic = Dav1dPicture {
         p: Dav1dPictureParameters {
             w: req.width as c_int,
@@ -798,16 +856,10 @@ fn preallocate_custom_picture(
         picture_unref_value(&mut pic);
         return Err(e);
     }
-    let rc = alloc_cb(&mut pic as *mut Dav1dPicture, allocator.cookie);
-    if rc < 0 {
+    if let Err(e) = allocate_custom_picture(&mut pic, allocator) {
         picture_unref_value(&mut pic);
-        return Err(rc);
+        return Err(e);
     }
-    let snapshot = custom_picture_release_snapshot(&pic);
-    pic.r#ref = ref_into_raw(RefPayload::CustomPicture {
-        pic_snapshot: snapshot,
-        allocator: *allocator,
-    });
     Ok(pic)
 }
 
@@ -858,24 +910,10 @@ fn fill_output_picture(
         PictureMetaSource::RetainFrom(src) => retain_picture_metadata(out, src),
     }
 
-    if !is_default_pic_allocator(allocator)
-        && let (Some(alloc_cb), Some(_)) = (
-            allocator.alloc_picture_callback,
-            allocator.release_picture_callback,
-        )
-    {
-        let rc = alloc_cb(out as *mut Dav1dPicture, allocator.cookie);
-        if rc < 0 {
-            picture_unref_value(out);
-            return Err(rc);
-        }
-        let snapshot = custom_picture_release_snapshot(out);
-        let pic_ref = ref_into_raw(RefPayload::CustomPicture {
-            pic_snapshot: snapshot,
-            allocator: *allocator,
-        });
-        out.r#ref = pic_ref;
-        if let Err(e) = copy_frame_to_custom_pic(frame, out) {
+    if !is_default_pic_allocator(allocator) {
+        if let Err(e) = allocate_custom_picture(out, allocator)
+            .and_then(|()| copy_frame_to_custom_pic(frame, out))
+        {
             picture_unref_value(out);
             return Err(e);
         }
@@ -1031,6 +1069,10 @@ pub unsafe extern "C" fn dav1d_open(
                 return code;
             }
         };
+        let storage = match try_box_uninit() {
+            Ok(storage) => storage,
+            Err(code) => return code,
+        };
         if let (_, Some((from, to))) = crate::capi::convert::clamp_capi_frame_size_limit(
             settings.frame_size_limit,
             core::mem::size_of::<usize>(),
@@ -1053,27 +1095,30 @@ pub unsafe extern "C" fn dav1d_open(
         if let Some(ft) = decode_frame_type_from_c(settings.decode_frame_type) {
             decoder.set_decode_frame_type(ft);
         }
-        let ctx = Box::new(Dav1dContext {
-            inner: ContextInner {
-                decoder,
-                allocator: settings.allocator,
-                logger: settings.logger,
-                all_layers: settings.all_layers != 0,
-                ready_pic: None,
-                cached_pic: None,
-                pending_in: Dav1dData::default(),
-                pending_offset: 0,
-                pending_tag: 0,
-                cached_error: 0,
-                drain: false,
-                event_flags: 0,
-                cached_error_props: Dav1dDataProps::default(),
-                next_packet_tag: 1,
-                packet_props: VecDeque::new(),
-                next_prealloc_id: 1,
-                preallocated_pics: VecDeque::new(),
+        let ctx = Box::write(
+            storage,
+            Dav1dContext {
+                inner: ContextInner {
+                    decoder,
+                    allocator: settings.allocator,
+                    logger: settings.logger,
+                    all_layers: settings.all_layers != 0,
+                    ready_pic: None,
+                    cached_pic: None,
+                    pending_in: Dav1dData::default(),
+                    pending_offset: 0,
+                    pending_tag: 0,
+                    cached_error: 0,
+                    drain: false,
+                    event_flags: 0,
+                    cached_error_props: Dav1dDataProps::default(),
+                    next_packet_tag: 1,
+                    packet_props: VecDeque::new(),
+                    next_prealloc_id: 1,
+                    preallocated_pics: VecDeque::new(),
+                },
             },
-        });
+        );
         // SAFETY: (1) ISA koşulu yoktur (`*c_out` ataması).
         // (2) sınır: `c_out` null kontrolünden geçmiştir.
         // (3) hizalama/takma ad: `Box::into_raw(ctx)` geçerli bir `Dav1dContext` işaretçisidir.
@@ -1314,6 +1359,12 @@ fn gen_picture(ctx: &mut ContextInner) -> c_int {
                         picture_unref_value(&mut entry.pic);
                     }
                 }
+                preallocated_pics
+                    .try_reserve(1)
+                    .map_err(|_| crate::Error::AllocationFailed {
+                        requested: (preallocated_pics.len() + 1)
+                            .saturating_mul(core::mem::size_of::<(u64, PreallocatedPicture)>()),
+                    })?;
                 let props = if req.packet_tag != 0
                     && let Some((_, p)) = packet_props.iter().find(|(t, _)| *t == req.packet_tag)
                 {
@@ -1565,6 +1616,9 @@ pub unsafe extern "C" fn dav1d_send_data(c: *mut Dav1dContext, in_data: *mut Dav
             return 0;
         }
 
+        if ctx.packet_props.len() < 1024 && ctx.packet_props.try_reserve(1).is_err() {
+            return dav1d_err(ENOMEM);
+        }
         let packet_tag = ctx.next_packet_tag;
         ctx.next_packet_tag = ctx.next_packet_tag.wrapping_add(1).max(1);
 
@@ -1895,13 +1949,15 @@ pub unsafe extern "C" fn dav1d_data_create(data: *mut Dav1dData, sz: usize) -> *
         let Some(buf) = aligned64_vec(sz) else {
             return core::ptr::null_mut();
         };
-        let (r, ptr) = ref_into_raw_with_field(RefPayload::DataBuffer(buf), |p| match p {
+        let Ok((r, ptr)) = ref_into_raw_with_field(RefPayload::DataBuffer(buf), |p| match p {
             RefPayload::DataBuffer(b) => b.as_mut_ptr() as *mut u8,
             _ => core::ptr::null_mut(),
-        });
+        }) else {
+            return core::ptr::null_mut();
+        };
         // SAFETY: (1) ISA koşulu yoktur (`Dav1dData` başlatma).
         // (2) sınır: `data` null kontrolünden geçmiştir.
-        // (3) hizalama/takma ad: `data.write` başlatılmamış (`MaybeUninit`) C belleğine eski değeri okumadan yazar; `ptr` `Arc` içindeki nihai adresinden türetilmiştir.
+        // (3) hizalama/takma ad: `data.write` başlatılmamış (`MaybeUninit`) C belleğine eski değeri okumadan yazar; `ptr` nihai depolama adresinden türetilmiştir.
         unsafe {
             data.write(Dav1dData {
                 data: ptr,
@@ -1938,11 +1994,13 @@ pub unsafe extern "C" fn dav1d_data_wrap(
         let Some(free_cb) = free_callback else {
             return dav1d_err(EINVAL);
         };
-        let r = ref_into_raw(RefPayload::WrappedData {
+        let Ok(r) = ref_into_raw(RefPayload::WrappedData {
             ptr: buf,
             free_cb,
             cookie,
-        });
+        }) else {
+            return dav1d_err(ENOMEM);
+        };
         // SAFETY: (1) ISA koşulu yoktur (`Dav1dData` sarma).
         // (2) sınır: `data` ve `buf` null değildir.
         // (3) hizalama/takma ad: `data.write` başlatılmamış (`MaybeUninit`) C belleğine eski değeri okumadan yazar.
@@ -1981,11 +2039,13 @@ pub unsafe extern "C" fn dav1d_data_wrap_user_data(
         let Some(free_cb) = free_callback else {
             return dav1d_err(EINVAL);
         };
-        let r = ref_into_raw(RefPayload::WrappedData {
+        let Ok(r) = ref_into_raw(RefPayload::WrappedData {
             ptr: user_data,
             free_cb,
             cookie,
-        });
+        }) else {
+            return dav1d_err(ENOMEM);
+        };
         // SAFETY: (1) ISA koşulu yoktur (`user_data` sarma).
         // (2) sınır: `data` null değildir.
         // (3) hizalama/takma ad: önceki `user_data.ref` varsa düşürülüp yeni referans atanır.

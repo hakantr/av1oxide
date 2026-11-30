@@ -55,6 +55,7 @@ required-features = ["std"]
 workspace = true
 
 [dependencies]
+bytemuck.workspace = true
 crossbeam-utils.workspace = true
 flate2 = { workspace = true, optional = true }
 indexmap.workspace = true
@@ -72,7 +73,7 @@ capi = ["std"]
 msac-trace = ["std"]
 profil = ["std"]
 
-# `libdav1d` (1.5.4 / API 7.0.0) uyumlu drop-in C-ABI sistem paketleme üst verisi (`cargo-c` şeması).
+# `libdav1d` (1.5.5 / API 7.0.0) uyumlu drop-in C-ABI sistem paketleme üst verisi (`cargo-c` şeması).
 [package.metadata.capi.header]
 name = "dav1d"
 subdirectory = "dav1d"
@@ -86,5 +87,5 @@ versioning = true
 [package.metadata.capi.pkg_config]
 name = "dav1d"
 filename = "dav1d"
-version = "1.5.4"
-description = "AV1 decoding library (libdav1d 1.5.4 / API 7.0.0 compatible drop-in implemented in av1oxide)"
+version = "1.5.5"
+description = "AV1 decoding library (libdav1d 1.5.5 / API 7.0.0 compatible drop-in implemented in av1oxide)"

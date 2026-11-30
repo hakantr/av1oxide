@@ -273,7 +273,7 @@ impl PicBuf {
         };
         let uv_len = if has_chroma { uv_len } else { 0 };
         let [old_y, old_u, old_v] = old_data;
-        let (mut y_buf, y_dirty) = butce.reuse_vec_dirty(old_y, y_len, 0u8)?;
+        let (mut y_buf, y_dirty) = butce.reuse_vec_dirty(old_y, y_len)?;
         if y_dirty {
             let active_row_bytes = width * bpp;
             if active_row_bytes < y_stride {
@@ -287,8 +287,8 @@ impl PicBuf {
                 y_buf[tail_off..y_len].fill(0);
             }
         }
-        let (mut u_buf, u_dirty) = butce.reuse_vec_dirty(old_u, uv_len, 0u8)?;
-        let (mut v_buf, v_dirty) = butce.reuse_vec_dirty(old_v, uv_len, 0u8)?;
+        let (mut u_buf, u_dirty) = butce.reuse_vec_dirty(old_u, uv_len)?;
+        let (mut v_buf, v_dirty) = butce.reuse_vec_dirty(old_v, uv_len)?;
         if has_chroma {
             let active_uv_bytes = cw * bpp;
             let uv_tail_off = ch * uv_stride;
@@ -400,7 +400,7 @@ impl PicBuf {
         col_end_4: usize,
         allow_intrabc: bool,
     ) -> Result<Self> {
-        use crate::frame::butce::dolu_vec;
+        use crate::frame::butce::zeroed_vec;
         let pad = if allow_intrabc { 8 } else { 0 };
         let x0_y = (col_start_4 * 4).saturating_sub(pad);
         let y0_y = (row_start_4 * 4).saturating_sub(pad);
@@ -422,11 +422,7 @@ impl PicBuf {
             0
         };
         Ok(Self {
-            data: [
-                dolu_vec(y_len, 0u8)?,
-                dolu_vec(uv_len, 0u8)?,
-                dolu_vec(uv_len, 0u8)?,
-            ],
+            data: [zeroed_vec(y_len)?, zeroed_vec(uv_len)?, zeroed_vec(uv_len)?],
             stride: [y_stride, uv_stride, uv_stride],
             x_base: [x0_y, x0_uv, x0_uv],
             y_base: [y0_y, y0_uv, y0_uv],

@@ -1,6 +1,6 @@
 **English** | **[Türkçe](README.tr.md)**
 
-# `av1oxide-image` (`v0.2.0`)
+# `av1oxide-image` (`v0.2.1`)
 
 `av1oxide-image` is a standalone, 100% `#![forbid(unsafe_code)]` adapter crate that integrates the [`av1oxide::avif`](https://crates.io/crates/av1oxide) AVIF image decoder with the Rust [`image`](https://crates.io/crates/image) (`0.25`) `ImageDecoder` trait.
 
@@ -25,7 +25,7 @@ av1oxide-image = "0.2"
 image = { version = "0.25", default-features = false }
 ```
 
-Use `av1oxide = "0.6"` when passing an `AvifDecodeConfig` to `AvifDecoder::with_config` or naming the `AvifInfo` returned by `AvifDecoder::info`.
+Version 0.2.1 requires av1oxide 0.6.1 or later in the 0.6 series. Use `av1oxide = "0.6"` when passing an `AvifDecodeConfig` to `AvifDecoder::with_config` or naming the `AvifInfo` returned by `AvifDecoder::info`.
 
 ## Usage
 

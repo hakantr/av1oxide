@@ -62,9 +62,9 @@ pub const UNSAFE_EXEMPTIONS: &[UnsafeExemption] = &[
         module: "capi/ffi.rs",
         reason: "libdav1d (7.0.0) C-ABI uyumluluk katmanı FFI sınır dosyası: 19 adet `#[cfg_attr(feature = \"capi\", unsafe(no_mangle))]` \
                  ile dışa aktarılan `pub unsafe extern \"C\" fn` C giriş noktası + 1 adet `unsafe extern \"C\" fn` VaList köprüsü \
-                 (`20` `unsafe extern \"C\" fn`, `1` `unsafe extern \"C\" fn(...)` geri çağrı tipi) ve `33` adet `// SAFETY:` belgeli \
+                 (`20` `unsafe extern \"C\" fn`, `1` `unsafe extern \"C\" fn(...)` geri çağrı tipi) ve `35` adet `// SAFETY:` belgeli \
                  `unsafe` blokta C çağıranı tarafından verilen ham işaretçilerin null/boyut doğrulaması sonrası okunması/yazılması ve \
-                 `Arc::into_raw`/`Arc::from_raw` tabanlı `Dav1dRef` referans sayımı; tüm FFI girişleri `catch_unwind` ile sarılıdır ve \
+                 düşebilir tahsis ile `Box::into_raw`/`Box::from_raw` tabanlı atomik `Dav1dRef` referans sayımı; \
                  kardeş modüller (`capi.rs`, `capi/types.rs`, `capi/convert.rs`) `%100 #![forbid(unsafe_code)]` altındadır.",
         phase: "v0.2.0",
     },

@@ -76,7 +76,7 @@ jobs:
           PREFIX="${RUNNER_TEMP}/dav1d-prefix"
           cargo run --locked --release -p av1oxide --example install_capi_prefix -- "${PREFIX}"
           PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --modversion --cflags --libs dav1d
-          test "$(PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --modversion dav1d)" = "1.5.4"
+          test "$(PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --modversion dav1d)" = "1.5.5"
           readelf -d "${PREFIX}/lib/libdav1d.so.7" | grep -F '(SONAME)' | grep -F '[libdav1d.so.7]'
           SYM_COUNT=$(nm -D --defined-only "${PREFIX}/lib/libdav1d.so.7" | awk '{print $NF}' | grep -E '^dav1d_' | sort -u | wc -l)
           test "${SYM_COUNT}" -eq 19

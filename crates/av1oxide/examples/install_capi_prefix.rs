@@ -1,4 +1,4 @@
-//! Resmî drop-in `libdav1d` (`1.5.4` / API `7.0.0`) C-ABI sistem öneki (`prefix/`) kurucusu.
+//! Resmî drop-in `libdav1d` (`1.5.5` / API `7.0.0`) C-ABI sistem öneki (`prefix/`) kurucusu.
 //!
 //! Kullanım:
 //!   cargo run --locked --release -p av1oxide --example install_capi_prefix -- <prefix> [--target-dir <dir>]
@@ -10,7 +10,7 @@
 //!   `lib/libdav1d.so` -> `libdav1d.so.7` (`DT_SONAME = libdav1d.so.7`) ve `lib/libdav1d.a`
 //! - macOS: `lib/libdav1d.7.dylib`, `lib/libdav1d.dylib` -> `libdav1d.7.dylib`
 //!   (`install_name = @rpath/libdav1d.7.dylib`) ve `lib/libdav1d.a`
-//! - `lib/pkgconfig/dav1d.pc` (`Version: 1.5.4`)
+//! - `lib/pkgconfig/dav1d.pc` (`Version: 1.5.5`)
 
 #![forbid(unsafe_code)]
 
@@ -19,7 +19,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-const DAV1D_PC_VERSION: &str = "1.5.4";
+const DAV1D_PC_VERSION: &str = "1.5.5";
 const DAV1D_API_VERSION: &str = "7.0.0";
 const DAV1D_SOVER: &str = "7";
 const HEADER_NAMES: [&str; 6] = [

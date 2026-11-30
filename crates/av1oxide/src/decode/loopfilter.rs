@@ -380,27 +380,27 @@ impl LfFrame {
             n_rows,
             tile_local: false,
             level: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_level, bw * bh, [0u8; 4])?.0
+                butce.reuse_vec_dirty(old_level, bw * bh)?.0
             } else {
                 butce.reuse_vec(old_level, bw * bh, [0u8; 4])?
             },
             mask_y_col: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_myc, bw * bh, 0u8)?.0
+                butce.reuse_vec_dirty(old_myc, bw * bh)?.0
             } else {
                 butce.reuse_vec(old_myc, bw * bh, 0u8)?
             },
             mask_y_row: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_myr, bw * bh, 0u8)?.0
+                butce.reuse_vec_dirty(old_myr, bw * bh)?.0
             } else {
                 butce.reuse_vec(old_myr, bw * bh, 0u8)?
             },
             mask_uv_col: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_muc, cw * ch, 0u8)?.0
+                butce.reuse_vec_dirty(old_muc, cw * ch)?.0
             } else {
                 butce.reuse_vec(old_muc, cw * ch, 0u8)?
             },
             mask_uv_row: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_mur, cw * ch, 0u8)?.0
+                butce.reuse_vec_dirty(old_mur, cw * ch)?.0
             } else {
                 butce.reuse_vec(old_mur, cw * ch, 0u8)?
             },

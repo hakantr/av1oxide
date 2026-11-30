@@ -1,9 +1,11 @@
-//! `libdav1d` (`1.5.4`, API `7.0.0`) C-ABI uyumluluk, yaşam döngüsü ve C derleyicisi (`cc`) ikili düzen testleri.
+//! `libdav1d` (`1.5.5`, API `7.0.0`) C-ABI uyumluluk, yaşam döngüsü ve C derleyicisi (`cc`) ikili düzen testleri.
 
 use core::ffi::{CStr, c_int, c_void};
 use core::mem::{MaybeUninit, offset_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 #[cfg(unix)]
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -11,6 +13,51 @@ use std::process::Command;
 
 use av1oxide::capi::*;
 use av1oxide::{Config, Decoder, Packet, PlaneType};
+
+struct TestAllocator;
+
+thread_local! {
+    static FAIL_NEXT_LAYOUT: Cell<Option<Layout>> = const { Cell::new(None) };
+}
+
+// SAFETY: Başarısız olması istenen tek tahsis için null döner. Diğer
+// tahsisleri ve bunların serbest bırakılmasını aynı sistem ayırıcısına devreder.
+unsafe impl GlobalAlloc for TestAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let fail = FAIL_NEXT_LAYOUT
+            .try_with(|target| {
+                if target.get() == Some(layout) {
+                    target.set(None);
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+        if fail {
+            return ptr::null_mut();
+        }
+        // SAFETY: GlobalAlloc çağıranı geçerli, sıfır olmayan bir düzen verdi.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: Bu ayırıcı bütün başarılı tahsisleri System üzerinden yapar.
+        unsafe { System.dealloc(ptr, layout) };
+    }
+}
+
+#[global_allocator]
+static TEST_ALLOCATOR: TestAllocator = TestAllocator;
+
+fn fail_next_allocation<T>(layout: Layout, operation: impl FnOnce() -> T) -> T {
+    FAIL_NEXT_LAYOUT.set(Some(layout));
+    let result = operation();
+    assert!(
+        FAIL_NEXT_LAYOUT.replace(None).is_none(),
+        "tahsis noktasına ulaşılmalı"
+    );
+    result
+}
 
 /// Gömülü 2 paketlik (1×1, 8-bit, 4:2:0) örnek AV1 OBU akışı.
 const SAMPLE_OBU_PACKETS: &[&[u8]] = &[
@@ -25,6 +72,120 @@ const SAMPLE_OBU_PACKETS: &[&[u8]] = &[
         0xC0,
     ],
 ];
+
+#[test]
+fn capi_tahsis_hatasi_cagiranda_sahipligi_korur() {
+    extern "C" fn count_release(_data: *const u8, cookie: *mut c_void) {
+        // SAFETY: Her cookie, test boyunca canlı bir AtomicUsize gösterir.
+        unsafe { &*cookie.cast::<AtomicUsize>() }.fetch_add(1, Ordering::Relaxed);
+    }
+
+    let source = SAMPLE_OBU_PACKETS[0];
+    let replacement = [7u8];
+    let source_frees = AtomicUsize::new(0);
+    let old_user_frees = AtomicUsize::new(0);
+    let new_user_frees = AtomicUsize::new(0);
+    let source_cookie = ptr::from_ref(&source_frees).cast_mut().cast();
+    let old_cookie = ptr::from_ref(&old_user_frees).cast_mut().cast();
+    let new_cookie = ptr::from_ref(&new_user_frees).cast_mut().cast();
+    let settings = Dav1dSettings {
+        n_threads: 1,
+        ..Dav1dSettings::default()
+    };
+    let mut ctx = ptr::dangling_mut::<Dav1dContext>();
+    let mut data = Dav1dData::default();
+    let ref_layout = Layout::new::<Dav1dRef>();
+
+    // SAFETY: Yapıların hepsi başlatılmıştır ve tamponlar kullanılmaları
+    // boyunca canlıdır. ctx yalnız dav1d_open başarılı olduktan sonra kullanılır.
+    unsafe {
+        assert_eq!(
+            fail_next_allocation(Layout::new::<Dav1dContext>(), || dav1d_open(
+                &mut ctx, &settings
+            )),
+            dav1d_err(ENOMEM)
+        );
+        assert!(ctx.is_null());
+        assert_eq!(dav1d_open(&mut ctx, &settings), 0);
+
+        assert!(fail_next_allocation(ref_layout, || dav1d_data_create(&mut data, 1)).is_null());
+        assert_eq!(
+            fail_next_allocation(ref_layout, || dav1d_data_wrap(
+                &mut data,
+                source.as_ptr(),
+                source.len(),
+                Some(count_release),
+                source_cookie,
+            )),
+            dav1d_err(ENOMEM)
+        );
+        assert!(data.data.is_null() && data.r#ref.is_null());
+        assert_eq!(source_frees.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            dav1d_data_wrap(
+                &mut data,
+                source.as_ptr(),
+                source.len(),
+                Some(count_release),
+                source_cookie
+            ),
+            0
+        );
+        assert_eq!(
+            dav1d_data_wrap_user_data(&mut data, source.as_ptr(), Some(count_release), old_cookie),
+            0
+        );
+        let old = data.m.user_data;
+        assert_eq!(
+            fail_next_allocation(ref_layout, || dav1d_data_wrap_user_data(
+                &mut data,
+                replacement.as_ptr(),
+                Some(count_release),
+                new_cookie,
+            )),
+            dav1d_err(ENOMEM)
+        );
+        assert_eq!(data.m.user_data.data, old.data);
+        assert_eq!(data.m.user_data.r#ref, old.r#ref);
+        assert_eq!(old_user_frees.load(Ordering::Relaxed), 0);
+        assert_eq!(new_user_frees.load(Ordering::Relaxed), 0);
+
+        data.m.timestamp = 42;
+        assert_eq!(dav1d_send_data(ctx, &mut data), 0);
+        let mut out = Dav1dPicture::default();
+        assert_eq!(
+            fail_next_allocation(Layout::new::<Dav1dFrameHeader>(), || dav1d_get_picture(
+                ctx, &mut out
+            )),
+            dav1d_err(ENOMEM)
+        );
+        assert!(out.data[0].is_null() && out.seq_hdr_ref.is_null() && out.frame_hdr_ref.is_null());
+        let mut error_props = Dav1dDataProps::default();
+        assert_eq!(dav1d_get_decode_error_data_props(ctx, &mut error_props), 0);
+        assert_eq!(error_props.timestamp, 42);
+        assert_eq!(error_props.user_data.r#ref, old.r#ref);
+        dav1d_data_props_unref(&mut error_props);
+
+        dav1d_flush(ctx);
+        assert_eq!(
+            dav1d_data_wrap(
+                &mut data,
+                source.as_ptr(),
+                source.len(),
+                Some(count_release),
+                source_cookie
+            ),
+            0
+        );
+        assert_eq!(dav1d_send_data(ctx, &mut data), 0);
+        assert_eq!(dav1d_get_picture(ctx, &mut out), 0);
+        dav1d_picture_unref(&mut out);
+        dav1d_close(&mut ctx);
+    }
+    assert_eq!(source_frees.load(Ordering::Relaxed), 2);
+    assert_eq!(old_user_frees.load(Ordering::Relaxed), 1);
+    assert_eq!(new_user_frees.load(Ordering::Relaxed), 0);
+}
 
 fn parse_ivf(data: &[u8]) -> Vec<(i64, &[u8])> {
     assert!(data.len() >= 32 && &data[0..4] == b"DKIF");
@@ -857,7 +1018,7 @@ int main(void) {
     let pc_dir = prefix_lib.join("pkgconfig");
     let pc_path = pc_dir.join("dav1d.pc");
     let pc_text = std::fs::read_to_string(&pc_path).expect("dav1d.pc okunmalı");
-    assert!(pc_text.contains("Version: 1.5.4"));
+    assert!(pc_text.contains("Version: 1.5.5"));
     assert!(pc_text.contains("Libs: -L${libdir} -ldav1d"));
     assert!(pc_text.contains("Cflags: -I${includedir}"));
     if let Ok(pc_ver) = Command::new("pkg-config")
@@ -869,7 +1030,7 @@ int main(void) {
             pc_ver.status.success(),
             "pkg-config --modversion dav1d başarısız"
         );
-        assert_eq!(String::from_utf8_lossy(&pc_ver.stdout).trim(), "1.5.4");
+        assert_eq!(String::from_utf8_lossy(&pc_ver.stdout).trim(), "1.5.5");
         let pc_cflags = Command::new("pkg-config")
             .env("PKG_CONFIG_PATH", &pc_dir)
             .args(["--cflags", "dav1d"])

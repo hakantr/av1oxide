@@ -1,6 +1,6 @@
 **[English](README.md)** | **Türkçe**
 
-# `av1oxide-image` (`v0.2.0`)
+# `av1oxide-image` (`v0.2.1`)
 
 `av1oxide-image`, [`av1oxide::avif`](https://crates.io/crates/av1oxide) AVIF görüntü çözücüsünü Rust [`image`](https://crates.io/crates/image) (`0.25`) ekosisteminin `ImageDecoder` arayüzüne bağlayan bağımsız ve `%100 #![forbid(unsafe_code)]` bir adaptör paketidir.
 
@@ -25,7 +25,7 @@ av1oxide-image = "0.2"
 image = { version = "0.25", default-features = false }
 ```
 
-`AvifDecoder::with_config` metoduna `AvifDecodeConfig` geçirirken veya `AvifDecoder::info` metodunun döndürdüğü `AvifInfo` tipini kullanırken `av1oxide = "0.6"` ekleyin.
+0.2.1 sürümü av1oxide 0.6 serisinden en az 0.6.1 sürümünü gerektirir. `AvifDecoder::with_config` metoduna `AvifDecodeConfig` geçirirken veya `AvifDecoder::info` metodunun döndürdüğü `AvifInfo` tipini kullanırken `av1oxide = "0.6"` ekleyin.
 
 ## Kullanım
 

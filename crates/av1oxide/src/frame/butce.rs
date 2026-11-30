@@ -475,16 +475,15 @@ impl Butce {
 
     /// `old` vektörünün kapasitesi `[n, 2*n]` aralığındaysa ve `old.len() >= n`
     /// ise (`allocation_limit` kapalıyken) içeriği sıfırlamadan `truncate(n)` ile
-    /// geri döndürür (`(_, true)`). Aksi hâlde `deger` ile dolu taze vektör döner
+    /// geri döndürür (`(_, true)`). Aksi hâlde sıfır dolu taze vektör döner
     /// (`(_, false)`).
     ///
     /// Yalnızca çağıranın etkin alanın tamamını üzerine yazacağı ve hizalama/kuyruk
     /// dolgusunu ayrıca temizleyeceği durumlar içindir (`5.C.1`).
-    pub(crate) fn reuse_vec_dirty<T: Clone>(
+    pub(crate) fn reuse_vec_dirty<T: bytemuck::Zeroable>(
         &self,
         mut old: Vec<T>,
         n: usize,
-        deger: T,
     ) -> Result<(Vec<T>, bool)> {
         let bayt = dizi_bayti::<T>(n)?;
         self.ayir(bayt)?;
@@ -501,7 +500,7 @@ impl Butce {
             Ok((old, true))
         } else {
             drop(old);
-            let v = dolu_vec(n, deger).inspect_err(|_| self.birak(bayt))?;
+            let v = zeroed_vec(n).inspect_err(|_| self.birak(bayt))?;
             Ok((v, false))
         }
     }
@@ -599,6 +598,13 @@ pub(crate) fn dizi_bayti<T>(n: usize) -> Result<usize> {
             lhs: n,
             rhs: core::mem::size_of::<T>(),
         })
+}
+
+/// Sıfır dolu vektörü doğrudan ayırıcıdan alır. Büyük tamponları ayırdıktan
+/// hemen sonra ayrı bir sıfırlama geçişi yapmayı önler.
+pub(crate) fn zeroed_vec<T: bytemuck::Zeroable>(n: usize) -> Result<Vec<T>> {
+    let requested = dizi_bayti::<T>(n)?;
+    bytemuck::allocation::try_zeroed_vec(n).map_err(|_| Error::AllocationFailed { requested })
 }
 
 /// Düşebilir `vec![deger; n]` (deftere yazmaz; bütçesi önceden denetlenen

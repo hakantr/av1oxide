@@ -1,4 +1,4 @@
-//! `libdav1d` (`1.5.4`, API `7.0.0`) uyumlu C-ABI katmanı.
+//! `libdav1d` (`1.5.5`, API `7.0.0`) uyumlu C-ABI katmanı.
 //!
 //! Bu modül, C/C++ veya FFI tabanlı uygulamaların `include/dav1d/dav1d.h` başlığıyla
 //! `av1oxide` çözücüsünü `libdav1d` arayüzü üzerinden kullanabilmesini sağlayan

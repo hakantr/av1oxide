@@ -288,7 +288,8 @@ impl FramePlane {
 
     /// Havuzdan geri dönüştürülmüş `buf` kapasitesi `[total, 2*total]` aralığındaysa
     /// yeniden tahsis yapmadan `src` (`src_stride`) satırlarını kopyalayıp satır/kuyruk
-    /// dolgusunu sıfırlayarak düzlem üretir (`F8b-1`). Bütçe denetimi çağıranındır.
+    /// dolgusunu sıfırlayarak düzlem üretir (`F8b-1`). Satırlar bitişikse görünür alan
+    /// tek seferde kopyalanır. Bütçe denetimi çağıranındır.
     pub(crate) fn from_layout_with_pic(
         plane: PlaneType,
         layout: PlaneLayout,
@@ -301,38 +302,30 @@ impl FramePlane {
         let row_bytes = layout.row_bytes();
         let dst_stride = layout.stride();
         let height = layout.height();
-        let data = if allow_reuse
+        let mut data = if allow_reuse
             && total > 0
             && buf.capacity() >= total
             && buf.capacity() <= total.saturating_mul(2)
         {
-            if buf.len() != total {
-                buf.resize(total, 0);
-            }
-            for y in 0..height {
-                let dst_off = y * dst_stride;
-                let src_off = y * src_stride;
-                buf[dst_off..dst_off + row_bytes]
-                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
-                if dst_stride > row_bytes {
-                    buf[dst_off + row_bytes..dst_off + dst_stride].fill(0);
-                }
-            }
-            let area = layout.area();
-            if total > area {
-                buf[area..total].fill(0);
-            }
+            buf.resize(total, 0);
             buf
         } else {
             drop(buf);
-            let mut v = crate::frame::butce::dolu_vec(total, 0u8)?;
+            crate::frame::butce::zeroed_vec(total)?
+        };
+        let area = layout.area();
+        if src_stride == row_bytes && dst_stride == row_bytes {
+            data[..area].copy_from_slice(&src[..area]);
+        } else {
             for y in 0..height {
                 let dst_off = y * dst_stride;
                 let src_off = y * src_stride;
-                v[dst_off..dst_off + row_bytes].copy_from_slice(&src[src_off..src_off + row_bytes]);
+                data[dst_off..dst_off + row_bytes]
+                    .copy_from_slice(&src[src_off..src_off + row_bytes]);
+                data[dst_off + row_bytes..dst_off + dst_stride].fill(0);
             }
-            v
-        };
+        }
+        data[area..].fill(0);
         Ok(Self {
             plane,
             layout,
@@ -374,7 +367,7 @@ impl FramePlane {
             buf
         } else {
             drop(buf);
-            crate::frame::butce::dolu_vec(total, 0u8)?
+            crate::frame::butce::zeroed_vec(total)?
         };
         Ok(Self {
             plane,
@@ -662,6 +655,35 @@ mod tests {
         }
         assert_eq!(plane.row(1), Some(&[9u8; 4][..]));
         assert_eq!(plane.row(0), Some(&[0u8; 4][..]));
+    }
+
+    #[test]
+    fn cikti_duzlemi_gorunur_pikselleri_kopyalar_ve_dolguyu_sifirlar() {
+        let cases: [(usize, usize, &[u8], &[u8]); 2] = [
+            (2, 2, &[1, 2, 3, 4, 255], &[1, 2, 3, 4, 0, 0]),
+            (
+                4,
+                3,
+                &[1, 2, 255, 3, 4, 255],
+                &[1, 2, 0, 0, 3, 4, 0, 0, 0, 0],
+            ),
+        ];
+        for (align, stride, src, expected) in cases {
+            for reuse in [false, true] {
+                let layout = PlaneLayout::compute(2, 2, BitDepth::Eight, align, 2).unwrap();
+                let dirty = alloc::vec![255; layout.total()];
+                let plane = FramePlane::from_layout_with_pic(
+                    PlaneType::Y,
+                    layout,
+                    dirty,
+                    src,
+                    stride,
+                    reuse,
+                )
+                .unwrap();
+                assert_eq!(plane.data(), expected);
+            }
+        }
     }
 
     #[test]

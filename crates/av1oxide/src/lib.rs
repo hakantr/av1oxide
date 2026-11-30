@@ -1,6 +1,6 @@
 //! # av1oxide — %100 Kararlı Rust AV1 Video ve AVIF Görüntü Çözücüsü
 //!
-//! `av1oxide`, VideoLAN [`dav1d`](https://code.videolan.org/videolan/dav1d) (`1.5.4`)
+//! `av1oxide`, VideoLAN [`dav1d`](https://code.videolan.org/videolan/dav1d) (`1.5.5`)
 //! AV1 video çözücüsünün **%100 kararlı Rust** (`rustc 1.100.1`, Edition 2024) ve
 //! **sıfır üçüncü taraf medya veya kodek bağımlılığı** ile yeniden gerçekleştirimidir.
 //!
@@ -31,7 +31,7 @@
 //! - **Kapsayıcı Yardımcıları ([`container`]):** `%100 #![forbid(unsafe_code)]` sıfır kopyalı
 //!   IVF (`container::ivf::IvfParser`, `std` altında `IvfReader`) ve AV1 Annex-B
 //!   (`container::annexb::AnnexBDemuxer`, `read_leb128`) ayrıştırıcıları.
-//! - **`libdav1d` (`1.5.4` / API `7.0.0`) Uyumlu C-ABI Katmanı (`capi`):** `include/dav1d/dav1d.h`
+//! - **`libdav1d` (`1.5.5` / API `7.0.0`) Uyumlu C-ABI Katmanı (`capi`):** `include/dav1d/dav1d.h`
 //!   ile ikili uyumlu 19 C fonksiyonu (`dav1d_open`, `dav1d_send_data`, `dav1d_get_picture`,
 //!   `dav1d_apply_grain`, `dav1d_parse_sequence_header`, vb.) ve `[package.metadata.capi]` /
 //!   `dav1d.pc` drop-in sistem paketlemesi (değiştirilmemiş C `libavif 1.4.2` ile `162 / 162` parite).
@@ -88,7 +88,7 @@
 //! |---|---|
 //! | [`api`] | [`Config`], [`Packet`], [`Decoder`] ve [`DecoderState`] durum makinesi |
 //! | [`avif`] | `.avif` / `.avis` (ISOBMFF/HEIF/MIAF) okuyucu, `grid`, `tmap` Gain-Map, [`avif::AvifSequenceDecoder`] ve H.273 RGB/RGBA dönüşümleri |
-//! | `capi` | (`std`) `libdav1d` (`1.5.4` / API `7.0.0`) uyumlu C-ABI fonksiyonları ve `#[repr(C)]` yapıları |
+//! | `capi` | (`std`) `libdav1d` (`1.5.5` / API `7.0.0`) uyumlu C-ABI fonksiyonları ve `#[repr(C)]` yapıları |
 //! | [`container`] | Sıfır kopyalı IVF (`container::ivf`) ve AV1 Annex-B (`container::annexb`) ayrıştırıcıları |
 //! | [`frame`] | [`Frame`], [`FramePlane`], [`PlaneLayout`], [`PlaneType`], [`BitDepth`], [`ChromaFormat`] |
 //! | [`error`] | [`Error`], [`Result`], [`SizeStage`] |
@@ -113,8 +113,8 @@
 //!   taşır (kalan `5` üst modül kökü `0` `unsafe` bloğu içerir); yalnız [`audit::UNSAFE_EXEMPTIONS`]
 //!   içindeki `88` `x86_64`/`aarch64` SIMD dosyası (`0` `unsafe fn`, `373` `// SAFETY:` belgeli
 //!   `unsafe` blok) ve `1` C-ABI sınır dosyası (`capi/ffi.rs`: `19` `#[cfg_attr(feature = "capi", unsafe(no_mangle))]`
-//!   C giriş noktası + `1` `VaList` köprüsü olmak üzere `20` `unsafe extern "C" fn` ve `33` `// SAFETY:`
-//!   belgeli `unsafe` blok; toplam `406` blok) dar kapsamlı işlemler için muaf tutulur.
+//!   C giriş noktası + `1` `VaList` köprüsü olmak üzere `20` `unsafe extern "C" fn` ve `35` `// SAFETY:`
+//!   belgeli `unsafe` blok; toplam `408` blok) dar kapsamlı işlemler için muaf tutulur.
 //!
 //! ## Bağımlılık Politikası
 //!
@@ -124,6 +124,7 @@
 //!
 //! | Crate | Sürüm | Lisans | Kaynak | Özellikler (`default-features = false`) | Görev | Unsafe / Yerel Kod |
 //! |---|---|---|---|---|---|---|
+//! | `bytemuck` | `1.25` | `Zlib OR Apache-2.0 OR MIT` | `Lokathor/bytemuck` | `["extern_crate_alloc"]` | Sıfır dolu, düşebilir düzlem ve ızgara tahsisleri (`frame::butce`) | Pure Rust (ayırıcı sarmalayıcısında `unsafe`, `0` C kodu) |
 //! | `crossbeam-utils` | `0.8` | `MIT OR Apache-2.0` | `crossbeam-rs/crossbeam` | `[]` (`std` özelliği `av1oxide/std` ile açılır) | `CachePadded` önbellek satırı izolasyonu, `AtomicCell` ve CAS `Backoff` (`sync`, `thread`, `frame::butce`) | Pure Rust (iç atomik/hizalama `unsafe`, `0` C kodu) |
 //! | `parking_lot` | `0.12` | `MIT OR Apache-2.0` | `Amanieu/parking_lot` | `[]` (isteğe bağlı: `std` & `not(wasm32)`) | Zehirlenmesiz kompakt kullanıcı uzayı `Mutex` ve `Condvar` (`sync`) | Pure Rust + işletim sistemi futex / `libc` bağlaması (`0` C dosyası) |
 //! | `memchr` | `2` | `Unlicense OR MIT` | `BurntSushi/memchr` | `[]` | SIMD/SWAR NUL-dize ve OBU kuyruk baytı taraması (`avif::boxes`, `api::Decoder`) | Pure Rust (iç SIMD/işaretçi `unsafe`, `0` C kodu) |
