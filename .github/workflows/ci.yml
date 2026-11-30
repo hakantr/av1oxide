@@ -84,9 +84,10 @@ jobs:
           #include <assert.h>
           #include <string.h>
           #include <dav1d/dav1d.h>
-          int main(void) {
+          int main(int argc, char *argv[]) {
+            assert(argc == 2);
             assert(dav1d_version_api() == 0x00070000U);
-            assert(strcmp(dav1d_version(), "0.5.1") == 0);
+            assert(strcmp(dav1d_version(), argv[1]) == 0);
             Dav1dSettings s;
             dav1d_default_settings(&s);
             Dav1dContext *c = NULL;
@@ -100,7 +101,8 @@ jobs:
             $(PKG_CONFIG_PATH="${PREFIX}/lib/pkgconfig" pkg-config --cflags --libs dav1d) \
             "-Wl,-rpath,${PREFIX}/lib" \
             -o "${RUNNER_TEMP}/capi_smoke"
-          "${RUNNER_TEMP}/capi_smoke"
+          AV1OXIDE_PKG_ID=$(cargo pkgid --locked -p av1oxide)
+          "${RUNNER_TEMP}/capi_smoke" "${AV1OXIDE_PKG_ID##*#}"
 
   test-macos-arm64:
     name: macOS ARM64 Tests & C-ABI Prefix

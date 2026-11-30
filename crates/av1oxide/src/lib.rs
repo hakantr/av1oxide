@@ -1,4 +1,4 @@
-//! # av1oxide — %100 Kararlı Rust AV1 Video ve AVIF Görüntü Çözücüsü (`v0.5.1`)
+//! # av1oxide — %100 Kararlı Rust AV1 Video ve AVIF Görüntü Çözücüsü
 //!
 //! `av1oxide`, VideoLAN [`dav1d`](https://code.videolan.org/videolan/dav1d) (`1.5.4`)
 //! AV1 video çözücüsünün **%100 kararlı Rust** (`rustc 1.100.1`, Edition 2024) ve
@@ -11,10 +11,9 @@
 //!   OBU katmanı, Sequence/Frame Header, MSAC entropi, ters dönüşüm (`ITX`), intra tahmin
 //!   (`IPRED`, CfL, Palette), hareket telafisi (`MC`, Warp, Superres/Resize, IntraBC, `REFMVS`),
 //!   halka içi filtreler (`LF`, `CDEF`, `LR` Wiener/SGR) ve şerit bazlı Film Grain (`FG`) sentezi.
-//! - **Bit-Birebir Doğruluk:** `dav1d-test-data` (`19/19` akış, `964` kare) ve
-//!   Argon Streams `v2.1.1` (`2 762/2 762` akış, `36 700` kare) olmak üzere toplam
-//!   **`2 781 / 2 781` akış (`37 664 / 37 664` kare)** üzerinde tüm CPU maskeleri ve
-//!   çok-thread kiplerinde `dav1d` ile `%100` MD5 bit-birebir eşitlik.
+//! - **Bit-Birebir Doğruluk:** Argon Streams `v2.1.1` ve `dav1d-test-data` kümelerinde
+//!   **`2 781 / 2 781` akış (`30 010` görünür çıktı karesi)**. Linux `x86_64` üzerinde
+//!   tek ve dört iş parçacıklı çözümlerin MD5 değerleri referansla eşleşti.
 //! - **Donanım Yetenek Jetonlu SIMD (`DspDispatch`, `767` Yuva):**
 //!   - `x86_64` (`SSE2`, `SSSE3`, `SSE4.1`, `AVX2`, `AVX-512ICL`): `767 / 767` (`%100`) SIMD yuvası,
 //!   - `aarch64` (`NEON`, `DOTPROD`): `767 / 767` (`%100`) SIMD yuvası,

@@ -1,4 +1,4 @@
-# av1oxide (`v0.5.1`)
+# av1oxide (`v0.6.0`)
 
 [English](README.md) | **Türkçe**
 
@@ -6,7 +6,7 @@
 
 - **Profiller ve Bit Derinlikleri:** Main (`0`), High (`1`), Professional (`2`); `8-bit`, `10-bit`, `12-bit`; `4:2:0`, `4:2:2`, `4:4:4` ve `Monochrome` (`4:0:0`).
 - **AV1 Hattı:** OBU ayrıştırma, Sequence/Frame Header, MSAC aritmetik entropi çözücü, ters dönüşümler (`ITX`), intra tahmin (`IPRED`, CfL, Palette), hareket telafisi (`MC`, Warp, Superres/Resize, IntraBC, `REFMVS`), halka içi filtreler (`LF`, `CDEF`, `4` satırlık `LrCdefBackup` ile `LR` Wiener/SGR) ve şerit bazlı (`32` satır) Film Grain (`FG`) sentezi.
-- **Bit-Birebir Doğruluk:** `dav1d-test-data` (`19/19` akış, `964` kare) ve Argon Streams `v2.1.1` (`2 762/2 762` akış, `36 700` kare) olmak üzere toplam **`2 781 / 2 781` akış (`37 664 / 37 664` kare)** üzerinde tüm CPU yetenek düzeylerinde ve çok-thread kiplerinde `dav1d 1.5.4` ile `%100` MD5 bit-birebir eşitlik.
+- **Bit-Birebir Doğruluk:** Argon Streams v2.1.1 ve `dav1d-test-data` kümelerindeki **2.781 akışın** tamamı Linux `x86_64` üzerinde tek ve dört iş parçacığıyla referans MD5 değerlerine eşleşti. Her koşu **30.010 görünür çıktı karesi** üretti.
 - **Donanım Yetenek Jetonlu SIMD (`767` DSP Yuvası):**
   - `x86_64` (`SSE2`, `SSSE3`, `SSE4.1`, `AVX2`, `AVX-512ICL`): `767 / 767` (`%100`) SIMD yuvası
   - `aarch64` (`NEON`, `DOTPROD`): `767 / 767` (`%100`) SIMD yuvası
@@ -16,10 +16,16 @@
 - **İsteğe Bağlı `#![no_std] + alloc` (`default = ["std"]`):** `--no-default-features` ile tam tek-thread AV1 + AVIF çekirdeği sıfır `std` bağımlılığıyla `core + alloc` üzerinde derlenir (`wasm32-unknown-unknown`, `aarch64`, `armv7` ve `riscv64gc` hedeflerinde doğrulandı).
 - **Kapsayıcı Yardımcıları (`container`):** `%100 #![forbid(unsafe_code)]` sıfır kopyalı IVF (`container::ivf::{IvfParser, IvfReader}`) ve AV1 Annex-B (`container::annexb::{AnnexBDemuxer, read_leb128}`) ayrıştırıcıları.
 - **`libdav1d` (`1.5.4` / API `7.0.0`) Drop-In C-ABI (`capi`):** 19 resmî `DAV1D_API` fonksiyonunun tamamını (`dav1d_open`, `dav1d_send_data`, `dav1d_get_picture`, `dav1d_apply_grain`, `dav1d_parse_sequence_header`, vb.), resmî `include/dav1d/*.h` C başlıklarını ve `[package.metadata.capi]` / `dav1d.pc` sistem paketleme üst verisini içerir — değiştirilmemiş C `libavif 1.4.2` ikilisinin dinamik olarak `libdav1d.so.7` (Linux `x86_64`) ve `libdav1d.7.dylib` (macOS `arm64`) kütüphanelerine bağlanması (`162 / 162` korpus paritesi) ve bağımsız çok-thread C IVF istemcisi ile doğrulanmıştır.
-- **Saf Rust `.avif` / `.avis` Görüntü Okuyucu (`avif`):** `%100 #![forbid(unsafe_code)]` ISOBMFF/HEIF/MIAF/AVIF ayrıştırıcısı; doğal `u8` 8-bit düzlem temsili (`AvifPlane::U8`/`U16`) ve şerit-paralel YUVA→RGB dönüşümü, tekil `av01`, çok-thread `grid` karo birleştirme, `iden` türetilmiş görüntüler, yardımcı alfa (`auxl`/`auxC`), `clap`/`irot`/`imir` dönüşümleri, ISO 21496-1 / Ultra HDR `tmap` Gain-Map (`9 / 9` parite), akışlı animasyonlu `.avis` çözme (`AvifSequenceDecoder`, `6 / 6` animasyonlu akış + `nth_frame` rastgele erişim), `ICC`/`Exif`/`XMP` metaverisi (`std` altında bütçe korumalı `defl`/`zlib`/`gzip` sıkıştırılmış HEIF metaveri öğeleri ve `cmin` kutuları dahil) ve doğrusal/doğrusal olmayan ITU-T H.273 dönüşümleri (`ICtCp` `mc = 14` PQ/HLG ve `BT.2020 CL` `mc = 10` dahil; `RGB8`/`RGBA8`/`RGB16`/`RGBA16`) — lisans denetimli `AOMediaCodec/av1-avif` ve `AOMediaCodec/libavif` test korpusundaki `162 / 162` durağan (`156` geçerli + `6` negatif, `9 / 9` Gain-Map) ve `6 / 6` animasyonlu `.avif` dosyasında referans C `libavif 1.4.2` ile `%100` MD5 bit-birebir eşitlik.
-- **Ayrı `image` Ekosistem Köprüsü (`av1oxide-image`):** Çalışma alanı içindeki bağımsız [`crates/av1oxide-image`](crates/av1oxide-image/README.tr.md) (`v0.1.1`, `%100 #![forbid(unsafe_code)]`) paketi, ana `av1oxide` bağımlılık ağacına `image` eklemeden `image::ImageDecoder` (`Rgb8`/`Rgba8`/`Rgb16`/`Rgba16`, `icc_profile`, `exif_metadata`, `xmp_metadata`, `Limits`) ve `register_decoding_hook` uyumluluğu sunar.
+- **Saf Rust `.avif` / `.avis` Görüntü Okuyucu (`avif`):** `%100 #![forbid(unsafe_code)]` ISOBMFF/HEIF/MIAF/AVIF ayrıştırıcısı; doğal `u8` 8-bit düzlem temsili (`AvifPlane::U8`/`U16`) ve şerit-paralel YUVA→RGB dönüşümü, tekil `av01`, çok-thread `grid` karo birleştirme, `iden` türetilmiş görüntüler, yardımcı alfa (`auxl`/`auxC`), `clap`/`irot`/`imir` dönüşümleri, ISO 21496-1 / Ultra HDR `tmap` Gain-Map (`9 / 9` parite), akışlı animasyonlu `.avis` çözme (`AvifSequenceDecoder`, `6 / 6` animasyonlu akış + `nth_frame` rastgele erişim), `ICC`/`Exif`/`XMP` metaverisi (`std` altında bütçe korumalı `defl`/`zlib`/`gzip` sıkıştırılmış HEIF metaveri öğeleri ve `cmin` kutuları dahil) ve doğrusal/doğrusal olmayan ITU-T H.273 dönüşümleri (`ICtCp` `mc = 14` PQ/HLG ve `BT.2020 CL` `mc = 10` dahil; `RGB8`/`RGBA8`/`RGB16`/`RGBA16`). C `libavif 1.4.2` referansıyla 156 durağan görüntü ve 6 animasyonlu dizi bit birebir eşleşti. Her iki çözücü aynı altı durağan dosyayı reddetti. Dokuz kazanç haritasının tamamı eşleşti.
+- **Ayrı `image` Ekosistem Köprüsü (`av1oxide-image`):** Çalışma alanı içindeki bağımsız [`crates/av1oxide-image`](crates/av1oxide-image/README.tr.md) (`v0.2.0`, `%100 #![forbid(unsafe_code)]`) paketi, ana `av1oxide` bağımlılık ağacına `image` eklemeden `image::ImageDecoder` (`Rgb8`/`Rgba8`/`Rgb16`/`Rgba16`, `icc_profile`, `exif_metadata`, `xmp_metadata`, `Limits`) ve `register_decoding_hook` uyumluluğu sunar.
 
 ---
+
+## 0.6.0 sürümündeki değişiklikler
+
+- Karo planlaması, paralel çözme ve tepe bellek kullanımını dengelemek için kare geometrisini ve işçi başına geçici tampon boyutunu kullanır. AVIS, geçici tahsis hatasından sonra anahtar kareden başlayarak referans karelerini yeniden kurar.
+- `dav1d_apply_grain` kaynak resme bağlı bellek ayırıcısını kullanır. `dav1d_version()` Cargo paket sürümünü, `dav1d_version_api()` ise 7.0.0 API sürümünü bildirir.
+- `msac-trace` kullanırken `trace::SuppressGuard` değerini oluşturulduğu iş parçacığında tutun. `av1oxide-image 0.2` ile `AvifDecodeConfig` veya `AvifInfo` kullanan uygulamalar bu tipleri `av1oxide 0.6` üzerinden almalıdır.
 
 ## Bağımlılık Politikası
 
@@ -44,14 +50,14 @@ Düşük seviyeli eşzamanlılık, bellek yerleşimi ve sıkıştırma açma ilk
 
 ```toml
 [dependencies]
-av1oxide = "0.5"
+av1oxide = "0.6"
 ```
 
 `#![no_std] + alloc` ortamları için (`std`, `parking_lot` ve `flate2` olmadan tek-thread AV1 + AVIF):
 
 ```toml
 [dependencies]
-av1oxide = { version = "0.5", default-features = false }
+av1oxide = { version = "0.6", default-features = false }
 ```
 
 `av1oxide` bağımlılık ağacını değiştirmeden `image` (`0.25`) ekosistemiyle bütünleşmek için ayrı `av1oxide-image` paketini ([`crates/av1oxide-image/README.md`](crates/av1oxide-image/README.md)) kullanabilirsiniz.
@@ -310,7 +316,40 @@ Depoda doğrudan çalıştırılabilen beş kullanım örneği bulunur:
 
 ---
 
-## `dav1d 1.5.4` ve `libavif 1.4.2` ile Süre ve Bellek (RAM) Karşılaştırması
+## 0.6.0 performans ölçümleri
+
+AMD Ryzen 9 9950X3D üzerinde Linux `x86_64` ve Rust `1.100.1` ile ölçüldü. Ölçülen çözücü kodu `c3cec51`, denetim öncesi sürüm `04272aa`. Karşılaştırma [dav1d GitHub `master` revizyonu `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810) ile yapıldı. Tek iş parçacığında yedi, diğer iş yüklerinde beş dönüşümlü koşunun ortancası kullanıldı. Tek iş parçacığı toplamları akış başına ortancaların toplamıdır. Kare sayıları ve MD5 değerleri eşleşti.
+
+### Tek iş parçacığı, `mfd=1`
+
+| İş yükü | `0.5.1` (ms) | `0.6.0` (ms) | dav1d (ms) |
+| --- | ---: | ---: | ---: |
+| 19 akışlık korpus | 627,3 | 631,5 | 405,7 |
+| 8 temsilci akış | 1.800,3 | 1.814,8 | 1.020,4 |
+
+### Çok iş parçacıklı AV1
+
+| İş yükü | `0.5.1` (ms) | Denetim öncesi (ms) | `0.6.0` (ms) | dav1d (ms) | `0.6.0` tepe RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10 bit, 16 karo, `t=16`, `mfd=0` | 211,4 | 288,3 | 208,1 | 127,4 | 164,0 |
+| 10 bit, 16 karo, `t=16`, `mfd=4` | 211,0 | 291,3 | 196,8 | 124,8 | 161,0 |
+| 8K 4:4:4 film grain, `t=4` | 618,9 | 692,1 | 660,9 | 268,5 | 754,7 |
+| 8K 4:4:4 film grain, `t=8` | 344,4 | 468,7 | 417,6 | 189,6 | 948,0 |
+| 8K 12 bit, 120 karo, `t=16` | 387,0 | 497,1 | 468,4 | 161,8 | 662,6 |
+
+16 karolu 10 bit akış `mfd=4` ile denetim öncesine göre %32,4 daha kısa sürdü. 120 karolu 8K akışta tepe RSS, `v0.5.1` için 841,2 MiB ve `v0.6.0` için 662,6 MiB ölçüldü. dav1d tablodaki AV1 iş yüklerini daha kısa sürede tamamladı.
+
+### AVIF çözme ve RGBA8 dönüşümü
+
+| İş yükü | `0.5.1` (ms) | `0.6.0` (ms) | `0.6.0` tepe RSS (MiB) |
+| --- | ---: | ---: | ---: |
+| 156 AVIF, `t=4` | 2.180,1 | 2.159,4 | 127,6 |
+| 4K AVIF, `t=8`, beş tekrar | 87,4 | 84,9 | 63,8 |
+
+## Önceki sürümlerin performans ölçümleri
+
+<details>
+<summary>`v0.5.1` ve `v0.5.0` ayrıntılı tabloları, Apple M4 Pro dahil</summary>
 
 Tüm ölçümler `%100` MD5 bit-birebir eşitlik altında `av1oxide` (`rustc 1.100.0 --release`, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`), referans C/ASM `dav1d 1.5.4` (`99f3354ed0b9b4bf3c7c9347318dbcc522c94af5`) ve referans C `libavif 1.4.2` (`b8551fe61aaf92733234efc5e11cdfac5a5f54b3` + `dav1d 1.5.4`) arasında gerçekleştirilmiştir. `.avif` için hem bit-birebir referans yapılandırması (`-DAVIF_LIBYUV=OFF`, `avoidLibYUV = AVIF_TRUE`, `BILINEAR`, `%100` MD5 paritesi) hem de varsayılan üretim yapılandırması (`libyuv` etkin, `avoidLibYUV = AVIF_FALSE`, `AUTOMATIC`) 3-aşamalı kırılımla (`parse`, `AV1 → YUV`, `YUVA → RGBA8`) birlikte raporlanmıştır. Dosya okuma, kapsayıcı ayrıştırma ve MD5 doğrulaması zamanlama penceresinin dışındadır; her iş yükü ve çözücü izole alt süreçlerde `5–7` dönüşümlü koşu ile yürütülüp ortanca (`p50`) duvar süresi, işletim sistemi Tepe RSS (`MiB`) ve `av1oxide` canlı yığın tepesi (`MiB`) raporlanmıştır. `x86_64` (`AMD Ryzen 9 9950X3D`) tabloları birleşik **`v0.5.1`** ölçümlerini; `aarch64` (`Apple M4 Pro`) bölümü ise doğrulanan **`v0.5.1` ARM64 NEON / P4** tek-thread, çekirdek paketi ve `libyuv 1913` 3-aşamalı AVIF ölçümlerini `v0.5.0` tam çok-thread referans tabanıyla birlikte içerir.
 
@@ -452,6 +491,8 @@ Bit-birebir referans karşılaştırması (`v0.5.0`, `-DAVIF_LIBYUV=OFF`, `%100`
 - **`.avif` Doğal `u8` Düzlemler, `libyuv=OFF` vs. `libyuv=ON` ve Aşama Kırılımı:** `8-bit` AVIF kanallarının doğal `u8` (`AvifPlane::U8`) olarak saklanması ve özelleştirilmiş `(9, 3, 3, 1)/16` satır-çifti YUVA→RGB dönüşümünün `std::thread::scope` şeritleriyle paralelleştirilmesi sonucunda `x86_64` üzerinde `avif_corpus_156_t4` süresi `2 171,8 ms` (`libyuv=OFF` C `libavif` karşısında `0,876×`, Tepe RSS `125,5 MiB` / `1,21×`, canlı yığın `51,7 MiB`) ve `avif_bbb_4k_t8` süresi `87,3 ms` (`libyuv=OFF` karşısında `0,318×`, Tepe RSS `63,4 MiB` / `1,23×`) olmuştur. C `libavif` tarafında el yazısı `libyuv` SIMD Assembly (`x86_64`'te `1960`, Apple M4 Pro'da `1913`) etkinleştirildiğinde `YUVA → RGBA8` aşaması `x86_64` korpusta `600,93 ms` → `59,47 ms`, M4 Pro korpusta `673,17 ms` → `49,34 ms` değerine düşer; bu üretim referansına karşı `%100 #![forbid(unsafe_code)]` `av1oxide::avif` toplamda `avif_corpus_156_t4` üzerinde `1,146×` (`x86_64`) ve `1,220×` (M4 Pro), `avif_bbb_4k_t8` üzerinde ise `1,665×` (`x86_64`) ve `1,880×` (M4 Pro) oranındadır.
 
 ---
+
+</details>
 
 ## Lisans
 

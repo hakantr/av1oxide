@@ -84,7 +84,7 @@ fn capi_version_settings_and_sequence_header() {
     // OBU dilimlerini geçerli yaşam süreleriyle kullanır.
     unsafe {
         let v = CStr::from_ptr(dav1d_version()).to_str().unwrap();
-        assert_eq!(v, "0.5.1");
+        assert_eq!(v, env!("CARGO_PKG_VERSION"));
         assert_eq!(dav1d_version_api(), 0x0007_0000);
 
         dav1d_default_settings(ptr::null_mut());
@@ -1093,9 +1093,10 @@ static void test_c_release_picture(Dav1dPicture *p, void *cookie) {
     st->release_calls += 1;
 }
 
-int main(void) {
+int main(int argc, char *argv[]) {
+    assert(argc == 2);
     assert(dav1d_version_api() == 0x00070000U);
-    assert(strcmp(dav1d_version(), "0.5.1") == 0);
+    assert(strcmp(dav1d_version(), argv[1]) == 0);
 
     Dav1dSequenceHeader seq = { 0 };
     assert(dav1d_parse_sequence_header(&seq, PKT0, sizeof(PKT0)) == 0);
@@ -1233,7 +1234,10 @@ int main(void) {
         link_static.success(),
         "C programı libdav1d.a ile bağlanamadı"
     );
-    let run_static = Command::new(&c_app_static_bin).status().unwrap();
+    let run_static = Command::new(&c_app_static_bin)
+        .arg(env!("CARGO_PKG_VERSION"))
+        .status()
+        .unwrap();
     assert!(
         run_static.success(),
         "statik bağlı C programı çalışma zamanı doğrulaması başarısız"
@@ -1259,7 +1263,10 @@ int main(void) {
             link_dynamic.success(),
             "C programı -ldav1d ile dinamik bağlanamadı"
         );
-        let run_dynamic = Command::new(&c_app_dynamic_bin).status().unwrap();
+        let run_dynamic = Command::new(&c_app_dynamic_bin)
+            .arg(env!("CARGO_PKG_VERSION"))
+            .status()
+            .unwrap();
         assert!(
             run_dynamic.success(),
             "dinamik bağlı C programı çalışma zamanı doğrulaması başarısız"

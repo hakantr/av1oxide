@@ -1,4 +1,4 @@
-# av1oxide (`v0.5.1`)
+# av1oxide (`v0.6.0`)
 
 **English** | [Türkçe](README.tr.md)
 
@@ -6,7 +6,7 @@
 
 - **Profiles & Bit Depths:** Main (`0`), High (`1`), Professional (`2`); `8-bit`, `10-bit`, `12-bit`; `4:2:0`, `4:2:2`, `4:4:4`, and `Monochrome` (`4:0:0`).
 - **AV1 Pipeline:** OBU parsing, Sequence/Frame Headers, MSAC arithmetic entropy decoder, inverse transforms (`ITX`), intra prediction (`IPRED`, CfL, Palette), motion compensation (`MC`, Warp, Superres/Resize, IntraBC, `REFMVS`), in-loop filters (`LF`, `CDEF`, `LR` Wiener/SGR with `4`-row `LrCdefBackup`), and strip-based (`32`-row) Film Grain (`FG`) synthesis.
-- **Bit-Exact Conformance:** Verified 100% MD5 bit-exact parity against `dav1d 1.5.4` across **`2,781 / 2,781` streams (`37,664 / 37,664` frames)** — covering `dav1d-test-data` (`19/19` streams, `964` frames) and Argon Streams `v2.1.1` (`2,762/2,762` streams, `36,700` frames) across all CPU capability masks and multithreaded configurations.
+- **Bit-Exact Conformance:** All **2,781 streams** from Argon Streams v2.1.1 and `dav1d-test-data` matched the reference MD5 digests on Linux `x86_64` with one and four threads. Each run produced **30,010 visible output frames**.
 - **Capability-Token SIMD (`767` DSP Slots):**
   - `x86_64` (`SSE2`, `SSSE3`, `SSE4.1`, `AVX2`, `AVX-512ICL`): `767 / 767` (`100%`) SIMD slots
   - `aarch64` (`NEON`, `DOTPROD`): `767 / 767` (`100%`) SIMD slots
@@ -16,10 +16,16 @@
 - **Optional `#![no_std] + alloc` (`default = ["std"]`):** Compiling with `--no-default-features` builds the complete single-thread AV1 + AVIF decoder against `core + alloc` with zero `std` dependencies (verified on `wasm32-unknown-unknown`, `aarch64`, `armv7`, and `riscv64gc`).
 - **Container Helpers (`container`):** `100% #![forbid(unsafe_code)]` zero-copy IVF (`container::ivf::{IvfParser, IvfReader}`) and AV1 Annex-B (`container::annexb::{AnnexBDemuxer, read_leb128}`) demuxers.
 - **`libdav1d` (`1.5.4` / API `7.0.0`) Drop-In C-ABI (`capi`):** Implements all 19 official `DAV1D_API` functions (`dav1d_open`, `dav1d_send_data`, `dav1d_get_picture`, `dav1d_apply_grain`, `dav1d_parse_sequence_header`, etc.), ships the official `include/dav1d/*.h` headers, and declares `[package.metadata.capi]` / `dav1d.pc` metadata — verified by dynamically linking unmodified C `libavif 1.4.2` against `libdav1d.so.7` (Linux `x86_64`) and `libdav1d.7.dylib` (macOS `arm64`) (`162 / 162` corpus parity) and an independent multithreaded C IVF client.
-- **Pure-Rust `.avif` / `.avis` Reader (`avif`):** `100% #![forbid(unsafe_code)]` ISOBMFF/HEIF/MIAF/AVIF parser with native `u8` 8-bit plane storage (`AvifPlane::U8`/`U16`) and strip-parallel YUVA→RGB conversion, single `av01` items, multithreaded `grid` tile stitching, `iden` chains, auxiliary alpha (`auxl`/`auxC`), `clap`/`irot`/`imir` transforms, ISO 21496-1 / Ultra HDR `tmap` Gain-Map (`9 / 9` parity), streaming animated `.avis` decoding (`AvifSequenceDecoder`, `6 / 6` animated streams + `nth_frame` seeking), `ICC`/`Exif`/`XMP` metadata (including bounded `defl`/`zlib`/`gzip` compressed HEIF metadata and `cmin` boxes under `std`), and linear + nonlinear ITU-T H.273 conversions (`ICtCp` `mc = 14` PQ/HLG and `BT.2020 CL` `mc = 10`, alongside `RGB8`/`RGBA8`/`RGB16`/`RGBA16`) — verified `100%` MD5 bit-exact parity against reference C `libavif 1.4.2` across `162 / 162` still files (`156` valid + `6` negative, `9 / 9` Gain-Map) and `6 / 6` animated `.avif` sequences.
-- **Separate `image` Ecosystem Adapter (`av1oxide-image`):** Workspace crate [`crates/av1oxide-image`](crates/av1oxide-image/README.md) (`v0.1.1`, `100% #![forbid(unsafe_code)]`) provides `image::ImageDecoder` (`Rgb8`/`Rgba8`/`Rgb16`/`Rgba16`, `icc_profile`, `exif_metadata`, `xmp_metadata`, `Limits`) and `register_decoding_hook` without adding `image` to `av1oxide`'s dependency graph.
+- **Pure-Rust `.avif` / `.avis` Reader (`avif`):** `100% #![forbid(unsafe_code)]` ISOBMFF/HEIF/MIAF/AVIF parser with native `u8` 8-bit plane storage (`AvifPlane::U8`/`U16`) and strip-parallel YUVA→RGB conversion, single `av01` items, multithreaded `grid` tile stitching, `iden` chains, auxiliary alpha (`auxl`/`auxC`), `clap`/`irot`/`imir` transforms, ISO 21496-1 / Ultra HDR `tmap` Gain-Map (`9 / 9` parity), streaming animated `.avis` decoding (`AvifSequenceDecoder`, `6 / 6` animated streams + `nth_frame` seeking), `ICC`/`Exif`/`XMP` metadata (including bounded `defl`/`zlib`/`gzip` compressed HEIF metadata and `cmin` boxes under `std`), and linear + nonlinear ITU-T H.273 conversions (`ICtCp` `mc = 14` PQ/HLG and `BT.2020 CL` `mc = 10`, alongside `RGB8`/`RGBA8`/`RGB16`/`RGBA16`). Across the reference C `libavif 1.4.2` corpus, 156 still images and 6 animated sequences matched bit for bit. Both decoders rejected the same six still files. All nine gain maps matched.
+- **Separate `image` Ecosystem Adapter (`av1oxide-image`):** Workspace crate [`crates/av1oxide-image`](crates/av1oxide-image/README.md) (`v0.2.0`, `100% #![forbid(unsafe_code)]`) provides `image::ImageDecoder` (`Rgb8`/`Rgba8`/`Rgb16`/`Rgba16`, `icc_profile`, `exif_metadata`, `xmp_metadata`, `Limits`) and `register_decoding_hook` without adding `image` to `av1oxide`'s dependency graph.
 
 ---
+
+## What's new in 0.6.0
+
+- Tile scheduling uses frame geometry and per-worker scratch size to balance parallel decoding with peak memory. AVIS retries rebuild reference frames from the keyframe after a temporary allocation error.
+- `dav1d_apply_grain` uses the allocator attached to the source picture. `dav1d_version()` reports the Cargo package version and `dav1d_version_api()` reports API 7.0.0.
+- When using `msac-trace`, keep `trace::SuppressGuard` on the thread that creates it. Applications using `av1oxide-image 0.2` with `AvifDecodeConfig` or `AvifInfo` should use `av1oxide 0.6` for those types.
 
 ## Dependency Policy
 
@@ -44,14 +50,14 @@ Add `av1oxide` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-av1oxide = "0.5"
+av1oxide = "0.6"
 ```
 
 For `#![no_std] + alloc` environments (single-thread AV1 + AVIF without `std`, `parking_lot`, or `flate2`):
 
 ```toml
 [dependencies]
-av1oxide = { version = "0.5", default-features = false }
+av1oxide = { version = "0.6", default-features = false }
 ```
 
 To integrate `av1oxide::avif` with the `image` (`0.25`) crate without altering `av1oxide`'s dependency tree, use the separate `av1oxide-image` crate ([`crates/av1oxide-image/README.md`](crates/av1oxide-image/README.md)).
@@ -310,7 +316,40 @@ Five standalone examples are included in the crate:
 
 ---
 
-## Performance & Memory Comparison vs. `dav1d 1.5.4` and `libavif 1.4.2`
+## Performance in 0.6.0
+
+Measured on an AMD Ryzen 9 9950X3D running Linux `x86_64` with Rust `1.100.1`. The measured decoder code is `c3cec51` and the pre-audit revision is `04272aa`. The C reference is [dav1d GitHub `master` at `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810). Results are medians of seven interleaved single-thread runs and five interleaved runs for other workloads. Single-thread totals sum the per-stream medians. Frame counts and MD5 digests matched.
+
+### Single-thread AV1, `mfd=1`
+
+| Workload | `0.5.1` (ms) | `0.6.0` (ms) | dav1d (ms) |
+| --- | ---: | ---: | ---: |
+| 19-stream corpus | 627.3 | 631.5 | 405.7 |
+| 8 representative streams | 1,800.3 | 1,814.8 | 1,020.4 |
+
+### Multithreaded AV1
+
+| Workload | `0.5.1` (ms) | Pre-audit (ms) | `0.6.0` (ms) | dav1d (ms) | `0.6.0` peak RSS (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 10-bit, 16 tiles, `t=16`, `mfd=0` | 211.4 | 288.3 | 208.1 | 127.4 | 164.0 |
+| 10-bit, 16 tiles, `t=16`, `mfd=4` | 211.0 | 291.3 | 196.8 | 124.8 | 161.0 |
+| 8K 4:4:4 film grain, `t=4` | 618.9 | 692.1 | 660.9 | 268.5 | 754.7 |
+| 8K 4:4:4 film grain, `t=8` | 344.4 | 468.7 | 417.6 | 189.6 | 948.0 |
+| 8K 12-bit, 120 tiles, `t=16` | 387.0 | 497.1 | 468.4 | 161.8 | 662.6 |
+
+The 16-tile 10-bit stream with `mfd=4` took 32.4% less time than the pre-audit build. The 120-tile 8K stream used 841.2 MiB peak RSS in `v0.5.1` and 662.6 MiB in `v0.6.0`. dav1d completed the listed AV1 workloads faster.
+
+### AVIF decoding and RGBA8 conversion
+
+| Workload | `0.5.1` (ms) | `0.6.0` (ms) | `0.6.0` peak RSS (MiB) |
+| --- | ---: | ---: | ---: |
+| 156 AVIF images, `t=4` | 2,180.1 | 2,159.4 | 127.6 |
+| 4K AVIF, `t=8`, five repetitions | 87.4 | 84.9 | 63.8 |
+
+## Historical performance measurements
+
+<details>
+<summary>Detailed `v0.5.1` and `v0.5.0` tables, including Apple M4 Pro</summary>
 
 All benchmarks were measured under `100%` MD5 bit-exact output parity between `av1oxide` (`rustc 1.100.0 --release`, `opt-level = 3`, `lto = "thin"`, `strip = "symbols"`), reference C/ASM `dav1d 1.5.4` (`99f3354ed0b9b4bf3c7c9347318dbcc522c94af5`), and reference C `libavif 1.4.2` (`b8551fe61aaf92733234efc5e11cdfac5a5f54b3` over `dav1d 1.5.4`). For `.avif`, both the bit-exact reference configuration (`-DAVIF_LIBYUV=OFF`, `avoidLibYUV = AVIF_TRUE`, `BILINEAR`, `100%` MD5 parity) and the default production configuration (`libyuv` enabled, `avoidLibYUV = AVIF_FALSE`, `AUTOMATIC`) are reported alongside a 3-stage pipeline breakdown (`parse`, `AV1 → YUV`, `YUVA → RGBA8`). File I/O, container demuxing, and MD5 verification execute outside the timed decode window; each workload and decoder runs in an isolated subprocess across `5–7` interleaved runs, reporting median (`p50`) wall time, OS Peak RSS (`MiB`), and `av1oxide` live heap peak (`MiB`). The `x86_64` (`AMD Ryzen 9 9950X3D`) tables report unified **`v0.5.1`** measurements; the `aarch64` (`Apple M4 Pro`) section includes the verified **`v0.5.1` ARM64 NEON / P4** single-thread, core suite, and `libyuv 1913` 3-stage AVIF measurements alongside the `v0.5.0` full multi-thread reference baseline.
 
@@ -452,6 +491,8 @@ Production (`libyuv = ON`, system `libyuv 1913` NEON, `AUTOMATIC`) comparison an
 - **`.avif` Native `u8` Planes, `libyuv=OFF` vs. `libyuv=ON`, and Stage Breakdown:** Storing `8-bit` AVIF channels natively as `u8` (`AvifPlane::U8`) and executing specialized `(9, 3, 3, 1)/16` row-pair YUVA→RGB conversion across `std::thread::scope` strips reduced `x86_64` `avif_corpus_156_t4` time to `2,171.8 ms` (`0.876×` vs. C `libavif` `libyuv=OFF`, Peak RSS `125.5 MiB` / `1.21×`, live heap `51.7 MiB`) and `avif_bbb_4k_t8` time to `87.3 ms` (`0.318×` vs. `libyuv=OFF`, Peak RSS `63.4 MiB` / `1.23×`). When C `libavif` enables hand-written `libyuv` SIMD assembly (`1960` on `x86_64`, `1913` on Apple M4 Pro), its `YUVA → RGBA8` stage drops from `600.93 ms` to `59.47 ms` (`x86_64` corpus) and from `673.17 ms` to `49.34 ms` (M4 Pro corpus); against that production reference, `100% #![forbid(unsafe_code)]` `av1oxide::avif` measures `1.146×` (`x86_64`) and `1.220×` (M4 Pro) total on `avif_corpus_156_t4`, and `1.665×` (`x86_64`) and `1.880×` (M4 Pro) total on `avif_bbb_4k_t8`.
 
 ---
+
+</details>
 
 ## License
 

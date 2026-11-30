@@ -1,4 +1,4 @@
-//! `av1oxide` güvenilmeyen girdi için kaynak bütçesi, hata yakalama ve `reset()` örneği (`v0.5.1`).
+//! `av1oxide` güvenilmeyen girdi için kaynak bütçesi, hata yakalama ve `reset()` örneği.
 //!
 //! Çalıştırma:
 //!   cargo run --release -p av1oxide --example bounded_decoder

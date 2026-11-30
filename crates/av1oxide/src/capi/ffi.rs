@@ -936,7 +936,7 @@ fn frame_from_c_picture(ctx: &ContextInner, pic: &Dav1dPicture) -> Result<Frame,
     Ok(frame)
 }
 
-/// Kütüphane sürüm dizesini döndürür (`"0.5.1"`).
+/// Cargo paketinin sürüm dizesini döndürür.
 ///
 /// # Safety
 ///
@@ -944,7 +944,7 @@ fn frame_from_c_picture(ctx: &ContextInner, pic: &Dav1dPicture) -> Result<Frame,
 /// geçerli bir C karakter dizesi işaretçisi döndürür.
 #[cfg_attr(feature = "capi", unsafe(no_mangle))]
 pub unsafe extern "C" fn dav1d_version() -> *const c_char {
-    c"0.5.1".as_ptr()
+    concat!(env!("CARGO_PKG_VERSION"), "\0").as_ptr().cast()
 }
 
 /// `libdav1d` C-ABI sürüm numarasını (`0x0007_0000`) döndürür.
