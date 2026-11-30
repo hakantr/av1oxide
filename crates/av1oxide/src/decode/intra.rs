@@ -4812,14 +4812,16 @@ fn order_palette(
     pal_idx: &[u8],
     stride: usize,
     i: usize,
-    first: usize,
-    last: usize,
+    columns: core::ops::RangeInclusive<usize>,
+    pal_sz: usize,
     order: &mut [[u8; 8]; 64],
     ctx: &mut [u8; 64],
 ) {
+    let first = *columns.end();
+    let palette_mask = (1u16 << pal_sz) - 1;
     let mut have_top = i > first;
     let mut base = first + (i - first) * stride;
-    for (n, j) in (last..=first).rev().enumerate() {
+    for (n, j) in columns.rev().enumerate() {
         let have_left = j > 0;
         let mut mask = 0u16;
         let mut o_idx = 0usize;
@@ -4860,16 +4862,16 @@ fn order_palette(
                 add(tl);
             }
         }
-        for (bit, m) in (0u16..8).map(|b| (b, 1u16 << b)) {
-            if mask & m == 0 {
-                order[n][o_idx] = bit as u8;
-                o_idx += 1;
-            }
+        // Renk sembolü yalnız `0..pal_sz` aralığını kullanır.
+        let mut remaining = palette_mask & !mask;
+        while remaining != 0 {
+            order[n][o_idx] = remaining.trailing_zeros() as u8;
+            o_idx += 1;
+            remaining &= remaining - 1;
         }
-        debug_assert_eq!(o_idx, 8);
+        debug_assert_eq!(o_idx, pal_sz);
         have_top = true;
         base = base + stride - 1;
-        let _ = j;
     }
 }
 
@@ -5595,7 +5597,15 @@ impl<'a> Dec<'a> {
         for i in 1..4 * (w4 + h4) - 1 {
             let first = i.min(w4 * 4 - 1);
             let last = i.saturating_sub(h4 * 4 - 1);
-            order_palette(&pal_tmp, stride, i, first, last, &mut order, &mut ctxs);
+            order_palette(
+                &pal_tmp,
+                stride,
+                i,
+                last..=first,
+                pal_sz,
+                &mut order,
+                &mut ctxs,
+            );
             let mut j = first;
             let mut m = 0usize;
             while j >= last {
@@ -11597,6 +11607,40 @@ impl Dec<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palet_siralama_yalniz_gecerli_renkleri_yazar() {
+        for pal_sz in 2..=8 {
+            let colors = 0..pal_sz as u8;
+            for left in colors.clone() {
+                for top in colors.clone() {
+                    for top_left in colors.clone() {
+                        let mut order = [[u8::MAX; 8]; 64];
+                        let mut contexts = [0; 64];
+                        order_palette(
+                            &[top_left, top, left, 0],
+                            2,
+                            2,
+                            1..=1,
+                            pal_sz,
+                            &mut order,
+                            &mut contexts,
+                        );
+
+                        let mut expected = [0, 1, 2, 3, 4, 5, 6, 7];
+                        expected[..pal_sz].sort_unstable_by_key(|&color| {
+                            let score = 2 * u8::from(color == left)
+                                + 2 * u8::from(color == top)
+                                + u8::from(color == top_left);
+                            (core::cmp::Reverse(score), color)
+                        });
+                        assert_eq!(order[0][..pal_sz], expected[..pal_sz]);
+                        assert!(order[0][pal_sz..].iter().all(|&color| color == u8::MAX));
+                    }
+                }
+            }
+        }
+    }
 
     /// dav1d `recon_tmpl.c:831`: kroma bağlamı kroma 4x4 birimindedir.
     #[test]
