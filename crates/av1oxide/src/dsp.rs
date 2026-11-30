@@ -347,7 +347,7 @@ pub const fn isa_rank(implementation: &str) -> u8 {
 /// Kurulum sırası (P35): varsayılan adaylar `(düzey, indeks, yuva)` olarak,
 /// düzey azalan ve aynı düzeyde indeks azalan sırada; `yuva` adayın yuvasının
 /// temsilcisidir (aynı aile, alan ve bit derinliğindeki ilk adayın indeksi).
-/// Süreçte bir kez hesaplanır ([`DspDispatch::select`] çözücü başına çağrılır).
+/// Süreçte bir kez hesaplanır.
 ///
 /// `unnecessary_sort_by`: sıralama `(düzey, indeks)` azalan karşılaştırmayla
 /// açıkça yazılı kalır; `sort_unstable_by_key(Reverse)` önerisi ikilinin
@@ -530,6 +530,34 @@ impl DspDispatch {
         }
         table.install_isa();
         table
+    }
+
+    /// Çözücü kurulumu için etkin CPU bayraklarına ait tabloyu alır.
+    pub(crate) fn select_for_decoder(flags: CpuFlags) -> Self {
+        #[cfg(feature = "std")]
+        {
+            use crate::sync::OnceLock;
+
+            // Varsayılan seçime özel yer ayır. Maskeli tabloların anahtarı
+            // SLOW_GATHER dahil etkin bayrakların tamamıdır.
+            static DEFAULT: OnceLock<DspDispatch> = OnceLock::new();
+            static MASKED: [OnceLock<(CpuFlags, DspDispatch)>; 8] = [const { OnceLock::new() }; 8];
+
+            if flags.is_empty() {
+                return Self::SKALER;
+            }
+            if flags == CpuFlags::detect() {
+                return *DEFAULT.get_or_init(|| Self::select(flags));
+            }
+            for slot in &MASKED {
+                // İlk kullanım yarışında bu hücreye başka bir maske yerleşebilir.
+                let (key, table) = slot.get_or_init(|| (flags, Self::select(flags)));
+                if *key == flags {
+                    return *table;
+                }
+            }
+        }
+        Self::select(flags)
     }
 
     /// Varsayılan ISA adaylarını adayın bit derinliği tablosuna yazar: her

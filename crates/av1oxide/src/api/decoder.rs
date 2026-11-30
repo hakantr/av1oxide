@@ -690,8 +690,8 @@ impl Clone for Decoder {
 impl Decoder {
     /// Yapılandırmayı doğrulayıp çözücüyü kurar.
     ///
-    /// Kurulumda: (1) [`Config::validate`], (2) [`CpuFlags::detect`] **bir kez**,
-    /// (3) kullanıcı maskesi düşülerek [`DspDispatch::select`] **bir kez**.
+    /// [`Config::validate`] sonrasında kullanıcı maskesi [`CpuFlags::detect`]
+    /// çıktısından düşülür ve etkin bayrakların DSP tablosu alınır.
     ///
     /// # Hatalar
     ///
@@ -723,7 +723,7 @@ impl Decoder {
             config,
             state: DecoderState::Ready,
             cpu_flags: effective,
-            dsp: DspDispatch::select(effective),
+            dsp: DspDispatch::select_for_decoder(effective),
             pool,
             parse: ParseState::default(),
             frame_outputs: Vec::new(),

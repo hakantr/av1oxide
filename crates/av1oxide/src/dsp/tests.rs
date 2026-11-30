@@ -32,6 +32,40 @@ fn skaler_kipte_butun_yuvalar_skaler() {
     }
 }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[test]
+fn dsp_onbellegi_eszamanli_secimlerde_etkin_maskeye_uyar() {
+    let bits = CpuFlags::detect().union(CpuFlags::SLOW_GATHER).bits();
+    let mut expected = Vec::new();
+    let mut mask = bits;
+    loop {
+        let flags = CpuFlags::from_bits(mask).unwrap();
+        expected.push((flags, DspDispatch::select(flags)));
+        if mask == 0 {
+            break;
+        }
+        mask = (mask - 1) & bits;
+    }
+
+    let start = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for offset in 0..4 {
+            let expected = &expected;
+            let start = &start;
+            scope.spawn(move || {
+                start.wait();
+                for index in 0..expected.len() {
+                    let (flags, reference) = &expected[(index + offset) % expected.len()];
+                    let actual = DspDispatch::select_for_decoder(*flags);
+                    assert_eq!(actual, *reference, "{flags}");
+                    assert_eq!(actual.msac_isa(), reference.msac_isa(), "{flags}");
+                    assert_eq!(actual.yavas_toplama, reference.yavas_toplama, "{flags}");
+                }
+            });
+        }
+    });
+}
+
 /// P43/P46/P47: `sse2` düzeyinde (`0x01`) yalnız `3` `WHT_WHT` yuvası (`8, 10, 12` bpc),
 /// `refmvs/splat_mv`, `looprestoration/wiener[0..2]@8` ve `7` `msac/*` yuvası (`13` yuva)
 /// `sse2` olarak atanır; diğer bütün yuvalar skalerdir.
