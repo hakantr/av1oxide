@@ -65,11 +65,12 @@ rustc-hash.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 parking_lot = { workspace = true, optional = true }
+rayon-core = { workspace = true, optional = true }
 
 # Özellik yapılandırması: varsayılan `std` açıktır; `--no-default-features` ile `#![no_std] + alloc` derlenir.
 [features]
 default = ["std"]
-std = ["crossbeam-utils/std", "dep:flate2", "dep:parking_lot"]
+std = ["crossbeam-utils/std", "dep:flate2", "dep:parking_lot", "dep:rayon-core"]
 capi = ["std"]
 msac-trace = ["std"]
 profil = ["std"]

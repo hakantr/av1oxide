@@ -21,6 +21,8 @@ pub mod gainmap;
 pub mod image;
 pub mod sequence;
 pub(crate) mod tracks;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+mod workers;
 
 pub use boxes::probe;
 pub use decode::{

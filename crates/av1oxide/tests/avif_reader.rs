@@ -700,6 +700,43 @@ fn avif_shared_color_alpha_grid_preserves_crop_rotation_and_limited_range() {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn avif_grid_concurrent_decodes_keep_outputs_separate() {
+    let tiles = [SAMPLE_1X1_AV1_OBU; 4];
+    let files = [
+        build_grid_with_tile_kind(tiles, b"av01", None),
+        build_grid_with_tile_kind(tiles, b"av01", Some([1, 2, 3, 4])),
+    ];
+    let rgba = |bytes: &[u8], n_threads| {
+        decode_with(
+            bytes,
+            &AvifDecodeConfig {
+                n_threads,
+                ..AvifDecodeConfig::default()
+            },
+        )
+        .unwrap()
+        .to_rgba8()
+        .unwrap()
+    };
+    let expected = files.each_ref().map(|file| rgba(file, 1));
+    let start = std::sync::Barrier::new(3);
+    std::thread::scope(|scope| {
+        for n_threads in [2, 4, 8] {
+            let (start, files, expected) = (&start, &files, &expected);
+            scope.spawn(move || {
+                start.wait();
+                for _ in 0..8 {
+                    for (file, reference) in files.iter().zip(expected) {
+                        assert_eq!(rgba(file, n_threads), *reference);
+                    }
+                }
+            });
+        }
+    });
+}
+
 #[test]
 fn avif_grid_2x2_single_and_multithread_parity_and_alpha() {
     // 1x1 karolardan oluşan 2x2 grid -> 1x1 ispe kırpmasıyla alfa (1x1) ile eşleşir;

@@ -2530,11 +2530,19 @@ fn decode_grid_tiles_into_canvas(
     //    durumunda seri ilk-karo darboğazı oluşmaz.
     let first_end = wave_size.min(num_unique);
     let first_wave_threads = if num_unique == 1 { total_threads } else { 1 };
+    // İşçi açma maliyeti küçük grid'lerde belirgin. Büyük grid'lerin işçilerini
+    // çağrının kendi kapsamı başlatır; sınırlı bütçeli çağrılar da bu yolu kullanır.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    let prefer_pool = butce.sinir().is_none()
+        && u64::from(grid.output_width) * u64::from(grid.output_height)
+            <= super::workers::MAX_GRID_PIXELS;
     let mut first_wave = decode_grid_wave(
         container,
         &unique_ids[..first_end],
         config,
         first_wave_threads,
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        prefer_pool,
         is_alpha,
         depth,
         butce,
@@ -2731,11 +2739,13 @@ fn decode_grid_tiles_into_canvas(
     Ok((planar, grid_luma))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_grid_wave(
     container: &AvifContainer<'_>,
     wave_ids: &[u32],
     config: &AvifDecodeConfig,
     single_item_threads: usize,
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))] prefer_pool: bool,
     is_alpha: bool,
     depth: usize,
     butce: &Arc<Butce>,
@@ -2758,6 +2768,32 @@ fn decode_grid_wave(
             .map_err(|_| Error::AllocationFailed {
                 requested: wave_vec_bytes,
             })?;
+        if prefer_pool && let Some(pool) = super::workers::get_pool(wave_ids.len() - 1) {
+            let mut results = Vec::new();
+            if results.try_reserve_exact(wave_ids.len()).is_ok() {
+                results.resize_with(wave_ids.len(), || {
+                    Err(Error::InvalidState("grid karo iş parçacığı sonlandı"))
+                });
+                let decode = |tid| {
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        decode_item_planar(container, tid, config, 1, is_alpha, depth + 1, butce)
+                    }))
+                    .unwrap_or(Err(Error::InvalidState("grid karo iş parçacığı sonlandı")))
+                };
+                pool.in_place_scope(|scope| {
+                    let (first, remaining) = results.split_first_mut().expect("en az iki karo");
+                    for (&tid, slot) in wave_ids[1..].iter().zip(remaining) {
+                        let decode = &decode;
+                        scope.spawn(move |_| *slot = decode(tid));
+                    }
+                    *first = decode(wave_ids[0]);
+                });
+                for tile in results {
+                    wave_tiles.push(tile?);
+                }
+                return Ok(wave_tiles);
+            }
+        }
         /// Dalgadaki bir karonun çözüleceği yer: açılabilen iş parçacığı ya da (iş parçacığı
         /// açılamadıysa) çağıran iş parçacığında seri çözüm.
         enum KaroIsi<'scope> {
