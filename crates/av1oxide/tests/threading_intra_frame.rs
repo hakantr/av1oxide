@@ -515,7 +515,11 @@ fn cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz() {
         164, 28, 64, 139, 247, 254, 127, 7, 50, 82, 80, 116, 38, 163, 245, 75, 25, 97, 1, 56, 46,
         246, 123, 141, 153, 57, 42, 64, 0, 0,
     ];
+    // aomenc ile kodlanmış özgün, tekrarlı desen (512×256, 2 karo,
+    // screen content, CQ 28). Aynı çok karolu karede IntraBC blokları içerir.
+    let fixture = include_bytes!("fixtures/streams/multitile_intrabc.ivf");
     let mut packet_sets: Vec<Vec<Vec<u8>>> = vec![
+        read_packets_from_bytes(fixture),
         vec![EMBEDDED_MULTI_TILE_INTRABC_1.to_vec()],
         read_packets_from_bytes(EMBEDDED_MULTI_TILE_INTRABC_2),
     ];
@@ -535,8 +539,6 @@ fn cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz() {
         }
     }
 
-    let mut total_intrabc_blocks = 0u64;
-    let mut total_multi_tile_frames = 0usize;
     for (idx, packets) in packet_sets.iter().enumerate() {
         let run_intrabc = |n_threads: usize| {
             let mut dec = Decoder::new(Config {
@@ -559,16 +561,25 @@ fn cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz() {
             while let Some(f) = dec.receive_frame().expect("receive_frame") {
                 digests.push(frame_digest(&f));
             }
-            let intrabc_blocks: u64 = dec.decoded_tool_counts().iter().map(|t| t.intrabc).sum();
-            let multi_tile_frames: usize = dec
-                .decoded_tool_counts()
-                .iter()
-                .filter(|t| t.multi_tile_frame)
-                .count();
-            (digests, intrabc_blocks, multi_tile_frames)
+            let mut intrabc_blocks = 0u64;
+            let mut multi_tile_frames = 0usize;
+            let mut multi_tile_intrabc_blocks = 0u64;
+            for counts in dec.decoded_tool_counts() {
+                intrabc_blocks += counts.intrabc;
+                if counts.multi_tile_frame {
+                    multi_tile_frames += 1;
+                    multi_tile_intrabc_blocks += counts.intrabc;
+                }
+            }
+            (
+                digests,
+                intrabc_blocks,
+                multi_tile_frames,
+                multi_tile_intrabc_blocks,
+            )
         };
-        let (d1, ibc1, mt1) = run_intrabc(1);
-        let (d4, ibc4, mt4) = run_intrabc(4);
+        let (d1, ibc1, mt1, mt_ibc1) = run_intrabc(1);
+        let (d4, ibc4, mt4, mt_ibc4) = run_intrabc(4);
         assert!(
             !d1.is_empty(),
             "akış #{idx} en az bir kare çözmeli (d1={}, mt1={mt1}, ibc1={ibc1})",
@@ -580,11 +591,12 @@ fn cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz() {
         );
         assert_eq!(ibc1, ibc4);
         assert_eq!(mt1, mt4);
-        total_intrabc_blocks += ibc1;
-        total_multi_tile_frames += mt1;
+        assert_eq!(mt_ibc1, mt_ibc4);
+        if idx == 0 {
+            assert!(
+                mt_ibc1 > 0,
+                "depo fikstürünün çok karolu karesinde IntraBC blokları çözülmeli"
+            );
+        }
     }
-    assert!(
-        total_intrabc_blocks > 0 && total_multi_tile_frames > 0,
-        "test kümesi hem çok-karolu allow_intrabc hem de IntraBC blokları çözmeli"
-    );
 }
