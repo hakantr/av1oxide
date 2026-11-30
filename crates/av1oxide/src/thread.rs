@@ -307,6 +307,8 @@ impl TaskBatch {
 struct SharedQueue {
     state: Mutex<QueueState>,
     work_cv: Condvar,
+    /// Bekleyen çözücülere hazır parti veya kare durumu değişikliğini bildirir.
+    progress_cv: Condvar,
     /// Etkin `std::thread::scope` şerit aşamalarının tuttuğu ek iş parçacığı sayısı.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     scoped_active: CachePadded<AtomicUsize>,
@@ -320,6 +322,20 @@ struct QueueState {
     active_batches: Vec<Arc<TaskBatch>>,
     /// Kareler arası boru hattının (`FramePipeline`) FIFO asenkron kare görev kuyruğu.
     async_tasks: VecDeque<AsyncTaskFn>,
+}
+
+impl QueueState {
+    fn acquire_active_batch(&self) -> Option<BatchHolderGuard> {
+        let batch = self
+            .active_batches
+            .iter()
+            .find(|b| b.next_task.load(Ordering::Relaxed) < b.n_tasks)?;
+        batch.barrier.active_holders.fetch_add(1, Ordering::AcqRel);
+        Some(BatchHolderGuard {
+            barrier: Arc::clone(&batch.barrier),
+            batch: Some(Arc::clone(batch)),
+        })
+    }
 }
 
 /// Kareler arası boru hattında (`F7b`, `max_frame_delay > 1`) bir referans
@@ -444,6 +460,20 @@ impl FrameSlot {
         }
     }
 
+    /// 4:4:4 referansı beklerken hazır işleri çalıştırır.
+    pub(crate) fn wait_with_help(
+        &self,
+        cancelled: &AtomicBool,
+        pool: &WorkerPool,
+    ) -> Option<Arc<RefFrame>> {
+        if self.chroma == ChromaFormat::C444 && !self.is_done_nonblocking() {
+            pool.help_batches_until(|| {
+                cancelled.load(Ordering::Acquire) || self.is_done_nonblocking()
+            });
+        }
+        self.wait(cancelled)
+    }
+
     /// Yuvadaki `RefFrame` tamamlanana (veya hata/iptal olana) kadar `Condvar`
     /// üzerinde bekler (`spin-wait = 0`).
     pub(crate) fn wait(&self, cancelled: &AtomicBool) -> Option<Arc<RefFrame>> {
@@ -561,6 +591,7 @@ impl WorkerPool {
                     async_tasks: VecDeque::new(),
                 }),
                 work_cv: Condvar::new(),
+                progress_cv: Condvar::new(),
                 scoped_active: CachePadded::new(AtomicUsize::new(0)),
             });
             let mut workers = Vec::with_capacity(n_threads - 1);
@@ -694,25 +725,12 @@ impl WorkerPool {
         st.async_tasks.pop_front()
     }
 
-    /// Etkin alt-görev partilerinden (`active_batches`) birine bir görevlik
-    /// yardım eder; yardım edilecek parti varsa `true` döner.
+    /// Etkin bir alt partinin hazır görevlerini yürütür ve parti bulduysa `true` döner.
     pub(crate) fn help_active_batch(&self) -> bool {
         let Some(shared) = self.shared.as_ref() else {
             return false;
         };
-        let guard = {
-            let st = shared.state.lock();
-            st.active_batches
-                .iter()
-                .find(|b| b.next_task.load(Ordering::Relaxed) < b.n_tasks)
-                .map(|b| {
-                    b.barrier.active_holders.fetch_add(1, Ordering::AcqRel);
-                    BatchHolderGuard {
-                        barrier: Arc::clone(&b.barrier),
-                        batch: Some(Arc::clone(b)),
-                    }
-                })
-        };
+        let guard = shared.state.lock().acquire_active_batch();
         if let Some(g) = guard {
             if let Some(ref b) = g.batch {
                 b.drain_tasks(0);
@@ -720,6 +738,39 @@ impl WorkerPool {
             true
         } else {
             false
+        }
+    }
+
+    /// Kare durumu beklenirken hazır olan kare içi partileri çalıştırır.
+    pub(crate) fn help_batches_until(&self, is_done: impl Fn() -> bool) {
+        let Some(shared) = &self.shared else {
+            return;
+        };
+        loop {
+            let guard = {
+                let mut state = shared.state.lock();
+                loop {
+                    if is_done() {
+                        return;
+                    }
+                    if let Some(guard) = state.acquire_active_batch() {
+                        break guard;
+                    }
+                    state = shared.progress_cv.wait(state);
+                }
+            };
+            if let Some(batch) = &guard.batch {
+                batch.drain_tasks(0);
+            }
+        }
+    }
+
+    /// Kare durumu güncellendikten ve ilgili kilit bırakıldıktan sonra çağrılır.
+    /// Kuyruk kilidi, bildirimle `help_batches_until` içindeki durum denetimini eşler.
+    pub(crate) fn notify_frame_progress(&self) {
+        if let Some(shared) = &self.shared {
+            let _state = shared.state.lock();
+            shared.progress_cv.notify_all();
         }
     }
 
@@ -922,6 +973,7 @@ impl WorkerPool {
     ) {
         shared.state.lock().active_batches.push(Arc::clone(&batch));
         shared.work_cv.notify_all();
+        shared.progress_cv.notify_all();
 
         // Çağıran iş parçacığı (`worker_id = 0`) kendi partisinin görevlerine
         // doğrudan katılır; böylece havuzdaki diğer tüm işçiler başka karelerle
@@ -967,17 +1019,7 @@ fn worker_loop(worker_id: usize, shared: &SharedQueue) {
                 if st.shutdown {
                     return;
                 }
-                if let Some(batch) = st
-                    .active_batches
-                    .iter()
-                    .find(|b| b.next_task.load(Ordering::Relaxed) < b.n_tasks)
-                    .map(Arc::clone)
-                {
-                    batch.barrier.active_holders.fetch_add(1, Ordering::AcqRel);
-                    let guard = BatchHolderGuard {
-                        barrier: Arc::clone(&batch.barrier),
-                        batch: Some(batch),
-                    };
+                if let Some(guard) = st.acquire_active_batch() {
                     break WorkItem::Batch(guard);
                 }
                 if let Some(task) = st.async_tasks.pop_front() {
@@ -1160,6 +1202,52 @@ mod tests {
                 assert_eq!(total, expected);
             }
         }
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn kare_bekleyeni_sonradan_hazir_olan_partiye_katilir() {
+        use core::cell::Cell;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex, mpsc};
+        use std::time::Duration;
+
+        let pool = WorkerPool::new(2);
+        assert_eq!(pool.spawned_workers(), 1);
+        let (start_tx, start_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let done = Arc::new(AtomicBool::new(false));
+        let worker_done = Arc::clone(&done);
+        let worker_pool = pool.handle();
+        pool.spawn_async(move || {
+            start_rx.recv().expect("kare bekleyeni başlamalı");
+            let barrier = (Mutex::new(0), Condvar::new());
+            let result = worker_pool.execute_indexed(2, move |_, _| {
+                let (entered, ready) = &barrier;
+                let mut entered = entered.lock().unwrap();
+                *entered += 1;
+                ready.notify_all();
+                let (entered, _) = ready
+                    .wait_timeout_while(entered, Duration::from_secs(5), |n| *n < 2)
+                    .unwrap();
+                if *entered < 2 {
+                    return Err(Error::InvalidState("kare bekleyeni partiye katılmadı"));
+                }
+                Ok(())
+            });
+            result_tx.send(result).unwrap();
+            worker_done.store(true, Ordering::Release);
+            worker_pool.notify_frame_progress();
+        });
+
+        let start = Cell::new(Some(start_tx));
+        pool.help_batches_until(|| {
+            if let Some(tx) = start.take() {
+                tx.send(()).unwrap();
+            }
+            done.load(Ordering::Acquire)
+        });
+        assert_eq!(result_rx.recv().unwrap(), Ok(()));
     }
 
     #[cfg(feature = "std")]

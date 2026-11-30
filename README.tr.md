@@ -44,10 +44,30 @@
 | `bytemuck` | `1.25` (`1.25.2`) | `Zlib OR Apache-2.0 OR MIT` | [Lokathor/bytemuck](https://github.com/Lokathor/bytemuck) | `["extern_crate_alloc"]` | Çözücü düzlemleri ve ızgaraları için hata döndürebilen sıfır dolu tahsis | Pure Rust (ayırıcı sarmalayıcısı `unsafe` kullanır, 0 C dosyası) |
 | `crossbeam-utils` | `0.8` (`0.8.23`) | `MIT OR Apache-2.0` | [crossbeam-rs/crossbeam](https://github.com/crossbeam-rs/crossbeam) | `[]` (`std` özelliği `av1oxide/std` ile açılır) | Paylaşılan atomik sayaç/işçi yuvalarının (`thread::TaskBatch`, `thread::ScratchPool`, `frame::butce::Butce`) `CachePadded` önbellek satırı izolasyonu, `no_std` `AtomicCell` ve kilitsiz CAS döngülerinde `Backoff` | Pure Rust (iç atomik/hizalama `unsafe`, `0` C kodu) |
 | `parking_lot` | `0.12` (`0.12.5`) | `MIT OR Apache-2.0` | [Amanieu/parking_lot](https://github.com/Amanieu/parking_lot) | `[]` (isteğe bağlı: `std` & `not(target_arch = "wasm32")`) | `thread::WorkerPool`, `thread::FrameSlot`, `api::Decoder` ve `decode::intra` içinde zehirlenmesiz (`non-poisoning`) kompakt kullanıcı uzayı `Mutex` ve `Condvar` (`sync`) | Pure Rust + Wasm dışı hedeflerde işletim sistemi futex / `libc` sistem çağrısı (`0` derlenen C dosyası) |
-| `memchr` | `2` (`2.8.3`) | `Unlicense OR MIT` | [BurntSushi/memchr](https://github.com/BurntSushi/memchr) | `[]` | ISOBMFF NUL-sonlu dize ayrıştırma (`avif::boxes`) ve OBU metaveri kuyruk baytı taramasında (`api::Decoder`) SIMD/SWAR hızlandırmalı bayt arama (`memchr`, `memrchr`) | Pure Rust (iç SIMD/işaretçi `unsafe`, `0` C kodu) |
-| `rustc-hash` | `2` (`2.1.3`) | `Apache-2.0 OR MIT` | [rust-lang/rustc-hash](https://github.com/rust-lang/rustc-hash) | `[]` | ISOBMFF `item_id` tabloları (`avif`) ve DSP tablo kurulumunda (`dsp`) hızlı deterministik tamsayı karması (`FxBuildHasher`) | Safe Rust (`0` `unsafe` blok, `0` C kodu) |
+| `memchr` | `2` (`2.8.3`) | `Unlicense OR MIT` | [BurntSushi/memchr](https://github.com/BurntSushi/memchr) | `[]` | ISOBMFF NUL-sonlu dizeleri SIMD/SWAR ile arama (`avif::boxes`) | Pure Rust (iç SIMD/işaretçi `unsafe`, `0` C kodu) |
+| `rustc-hash` | `2` (`2.1.3`) | `Apache-2.0 OR MIT` | [rust-lang/rustc-hash](https://github.com/rust-lang/rustc-hash) | `[]` | DSP dağıtımı ve `no_std` kipindeki AVIF öğe kimlikleri | Safe Rust (`0` `unsafe` blok, `0` C kodu) |
 | `indexmap` | `2` (`2.14.2`) | `Apache-2.0 OR MIT` | [indexmap-rs/indexmap](https://github.com/indexmap-rs/indexmap) | `[]` | ISOBMFF `iinf`, `ipma`, `iloc` ve `iref` öğe tablolarında (`avif::boxes`, `avif::decode`, `dsp`) ekleme sırasını koruyan $O(1)$ tekil tablo ve küme motoru (`IndexMap`, `IndexSet`) | Pure Rust (`indexmap` `#![forbid(unsafe_code)]` + Miri onaylı `hashbrown`, `0` C kodu) |
-| `flate2` | `1.1` (`1.1.11`) | `MIT OR Apache-2.0` | [rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs) | `["rust_backend"]` (isteğe bağlı: `std`) | Sıkıştırılmış HEIF metaveri öğeleri (`infe` `content_encoding`, `cmpC`) ve `cmin` kutuları (`avif::boxes`) için sınırlı `deflate`/`zlib`/`gzip` açıcısı | Safe Rust (`miniz_oxide` `#![forbid(unsafe_code)]` arka ucu + `crc32fast`, `0` C/`libz-sys` kodu) |
+| `libm` | `0.2.16` | `MIT` | [rust-lang/compiler-builtins](https://github.com/rust-lang/compiler-builtins) | `[]` | `no_std` AVIF renk dönüşümünde HDR aktarım eğrileri ve yuvarlama | Pure Rust (0 C dosyası) |
+| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | [rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs) | `["zlib-rs", "runtime_detection"]` (isteğe bağlı: `std`) | Sıkıştırılmış HEIF metaverisi ve `cmin` için sınırlı DEFLATE, zlib ve gzip açma | Pure Rust (Rust ayırıcısıyla `zlib-rs`, 0 C dosyası) |
+
+### İş yüküne göre seçimler
+
+Ölçümler Linux x86_64 üzerinde (Ryzen 9 9950X3D) `release` derlemeleriyle alınan ortanca sürelerdir.
+
+| Çağrı yeri | Uygulama | Ölçüm sonucu |
+|---|---|---|
+| Sıkıştırılmış HEIF metaverisi | `flate2` ile `zlib-rs` 0.6.9 | Gzip, zlib veya ham DEFLATE `cmin` içeren AVIF dosyalarının ayrıştırma süresi, `miniz_oxide`’a göre XMP boyutu 64 B–1 KiB iken %28–56, 4 KiB–1 MiB iken %18–27 azaldı. |
+| ISOBMFF NUL-sonlu dizeler | `memchr` | 16 bayttan kısa dilimlerde standart yineleyici kullanımı 55 AVIF dosyasında ayrıştırmayı hızlandırmadı. Her boyutta yineleyici kullanımı 4 KiB öğe adında süreyi iki katına çıkardı. |
+| AV1 ITU-T T.35 metaverisi | Standart Rust dilimleri | Dolgusuz metaveride son bayt doğrudan denetlenir. Uzun dolgu 32 baytlık gruplarla, son dolu grup 8 baytlık dilimlerle taranır. Paket işleme süresi dolgusuz örneklerde %2’den az değişti. 512 B, 4 KiB ve 64 KiB sıfır dolgulu örneklerde süre %48–94 azaldı. |
+| AVIF HDR renk dönüşümü | `no_std` kipinde `libm`, `std` kipinde standart matematik işlevleri | `no_std` kipinde PQ, HLG ve BT.2020 sabit parlaklık RGB16 dönüşüm süreleri %30–36 azaldı. Piksel çıktıları birebir eşleşti. |
+| İşçi iş parçacıklarının eşzamanlaması | `parking_lot` 0.12.5 | Standart kütüphane kilitleri ölçülen 8K iş yüklerinde kazanç sağlamadı. `parking_lot` 0.13, kare başına 1–32 karolu 10 bit monokrom iş yükünde %3,9 daha yavaştı. |
+
+Doğrudan bağlı AVIF renk ve alfa ızgaralarında karo sırası ve geometri aynı, dönüşümler uyumlu ve luma aralığı tek tip olduğunda çözücü alfayı birleştirilmiş renk lumasından üretebilir. `color_grid_alpha_grid_shared_tiles.avif` örneğinde AV1 karo çözümü sayısı sekizden dörde indi. Ortanca çözme ve RGBA8 dönüşüm süresi tek iş parçacığında 393’ten 208 µs’ye, sekiz iş parçacığında 308’den 167 µs’ye düştü. Paylaşımlı 8K ızgara örneğinde süre %12–18 azaldı ve iki derlemede de canlı tepe bellek yaklaşık 206 MiB olarak ölçüldü. Diğer ızgara düzenlerinde renk ve alfa ayrı çözülür.
+
+### Güvenlik nedeniyle elenen seçenekler
+
+- `std` kipinde dosyadan gelen AVIF öğe kimlikleri `std::hash::RandomState` ile özetlenir ve `IndexMap` ekleme sırasını korur. Öngörülebilir özet çakışmaları hizmet reddine yol açabileceğinden `rustc-hash` ve `hashbrown`’ın varsayılan `foldhash` seçeneği bu kimlikler için elendi. Koruma platformun rastgelelik kaynağına bağlıdır. Bu değişiklik 55 dosyalık kümede ayrıştırma süresini dosya başına yaklaşık 0,09 µs artırdı. Çözücü içinde üretilen DSP anahtarları `rustc-hash` kullanır. Mevcut `no_std` AVIF yolu da deterministik `rustc-hash` kullanır ve özet çakışmalarına açıktır. [Rust özet tohumlama belgeleri](https://doc.rust-lang.org/std/collections/struct.HashMap.html), [hashbrown HashDoS notları](https://docs.rs/hashbrown/latest/hashbrown/struct.HashMap.html#hashdos-resistance), [rustc-hash belgeleri](https://docs.rs/rustc-hash/2.1.3/rustc_hash/struct.FxHasher.html).
+- `zlib-rs` için seçilen 0.6.9 sürümü, 0.4.0’da yayımlanan güvenlik düzeltmesini içerir. Yığın taşmasına bağlı hizmet reddinden etkilenen eski sürümler kapsam dışıdır. [RUSTSEC-2024-0401](https://rustsec.org/advisories/RUSTSEC-2024-0401.html).
 
 ---
 
@@ -338,13 +358,13 @@ AMD Ryzen 9 9950X3D üzerinde Linux `x86_64` ve Rust `1.100.1` ile ölçüldü. 
 
 | İş yükü | `0.5.1` (ms) | Denetim öncesi (ms) | `0.6.0` (ms) | dav1d (ms) | `0.6.0` tepe RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 10 bit, 16 karo, `t=16`, `mfd=0` | 211,4 | 288,3 | 208,1 | 127,4 | 164,0 |
-| 10 bit, 16 karo, `t=16`, `mfd=4` | 211,0 | 291,3 | 196,8 | 124,8 | 161,0 |
-| 8K 4:4:4 film grain, `t=4` | 618,9 | 692,1 | 660,9 | 268,5 | 754,7 |
-| 8K 4:4:4 film grain, `t=8` | 344,4 | 468,7 | 417,6 | 189,6 | 948,0 |
-| 8K 12 bit, 120 karo, `t=16` | 387,0 | 497,1 | 468,4 | 161,8 | 662,6 |
+| 10 bit monokrom, kare başına 1–32 karo, `t=16`, `mfd=0` | 211,4 | 288,3 | 208,1 | 127,4 | 164,0 |
+| 10 bit monokrom, kare başına 1–32 karo, `t=16`, `mfd=4` | 211,0 | 291,3 | 196,8 | 124,8 | 161,0 |
+| 8K 8 bit 4:4:4 film grain, kare başına 8–120 karo, `t=4` | 618,9 | 692,1 | 660,9 | 268,5 | 754,7 |
+| 8K 8 bit 4:4:4 film grain, kare başına 8–120 karo, `t=8` | 344,4 | 468,7 | 417,6 | 189,6 | 948,0 |
+| 8K 12 bit monokrom, kare başına 80–120 karo, `t=16` | 387,0 | 497,1 | 468,4 | 161,8 | 662,6 |
 
-16 karolu 10 bit akış `mfd=4` ile denetim öncesine göre %32,4 daha kısa sürdü. 120 karolu 8K akışta tepe RSS, `v0.5.1` için 841,2 MiB ve `v0.6.0` için 662,6 MiB ölçüldü. dav1d tablodaki AV1 iş yüklerini daha kısa sürede tamamladı.
+10 bit `test10103` akışında boyutları `1902×90` ile `6144×384` arasında değişen sekiz görünür kare var. `mfd=4` ile çözüm süresi denetim öncesine göre %32,4 azaldı. 12 bit monokrom 8K akışta tepe RSS, `v0.5.1` için 841,2 MiB ve `v0.6.0` için 662,6 MiB ölçüldü. dav1d tablodaki AV1 iş yüklerini daha kısa sürede tamamladı.
 
 ### AVIF çözme ve RGBA8 dönüşümü
 
@@ -389,10 +409,10 @@ Tüm ölçümler `%100` MD5 bit-birebir eşitlik altında `av1oxide` (`rustc 1.1
 | `vq002_inter_gop` (`432×240`, `8b`, `10×10=100` kare) | `mfd=1, t=8` | `267,9 ms` | `255,9 ms` | `1,05×` | `246,2 ms` | **`1,04×`** | `10,49` / `2,23` | `6,72` | `1,56×` | `%100` |
 | `fg10_film_grain_50` (`352×288`, `10b`, `10×15=150` kare) | `mfd=1, t=8` | `116,4 ms` | `123,1 ms` | `0,95×` | `73,6 ms` | **`1,67×`** | `13,25` / `4,69` | `6,97` | `1,90×` | `%100` |
 | `ccvb_film_grain` (`640×480`, `8b`, `100×3=300` kare) | `mfd=1, t=8` | `379,2 ms` | `326,9 ms` | `1,16×` | `201,8 ms` | **`1,62×`** | `15,16` / `6,86` | `9,98` | `1,52×` | `%100` |
-| `test10103_coklu_tile` (`1024×1024`, `10b`, `16` tile, `8×15=120` kare) | `mfd=0, t=16` | `1 145,9 ms` | `213,6 ms` | **`5,37×`** | `145,6 ms` | **`1,47×`** | `172,60` / `77,42` | `275,86` | **`0,63×`** | `%100` |
-| `test10103_coklu_tile` (`1024×1024`, `10b`, `16` tile, `8×15=120` kare) | `mfd=4, t=16` | `1 145,9 ms` | `209,1 ms` | **`5,48×`** | `139,7 ms` | **`1,50×`** | `181,05` / `77,42` | `298,96` | **`0,61×`** | `%100` |
-| `test25_8k_444_fg` (`7680×4320`, `8b` `4:4:4`, `120` tile + FG, `6` kare) | `mfd=0, t=8` | `1 296,8 ms` | `345,1 ms` | **`3,76×`** | `193,3 ms` | **`1,78×`** (`t=4`: `2,19×`) | `1 063,56` / `912,74` | `1 417,71` | **`0,75×`** (`t=4`: `0,86×`) | `%100` |
-| `test25_8k_120_tile` (`7680×4320`, `12b`, `120` tile, `10×2=20` kare) | `mfd=0, t=16` | `1 379,1 ms` | `385,6 ms` | **`3,58×`** | `161,6 ms` | **`2,39×`** | `855,05` / `550,19` | `1 021,40` | **`0,84×`** | `%100` |
+| `test10103_coklu_tile` (değişken boyut, `10b` monokrom, kare başına 1–32 karo, `8×15=120` kare) | `mfd=0, t=16` | `1 145,9 ms` | `213,6 ms` | **`5,37×`** | `145,6 ms` | **`1,47×`** | `172,60` / `77,42` | `275,86` | **`0,63×`** | `%100` |
+| `test10103_coklu_tile` (değişken boyut, `10b` monokrom, kare başına 1–32 karo, `8×15=120` kare) | `mfd=4, t=16` | `1 145,9 ms` | `209,1 ms` | **`5,48×`** | `139,7 ms` | **`1,50×`** | `181,05` / `77,42` | `298,96` | **`0,61×`** | `%100` |
+| `test25_8k_444_fg` (`7680×4320`, `8b` `4:4:4`, kare başına 8–120 karo + FG, `6` kare) | `mfd=0, t=8` | `1 296,8 ms` | `345,1 ms` | **`3,76×`** | `193,3 ms` | **`1,78×`** (`t=4`: `2,19×`) | `1 063,56` / `912,74` | `1 417,71` | **`0,75×`** (`t=4`: `0,86×`) | `%100` |
+| `test25_8k_120_tile` (`7680×4320`, `12b` monokrom, kare başına 80–120 karo, `10×2=20` kare) | `mfd=0, t=16` | `1 379,1 ms` | `385,6 ms` | **`3,58×`** | `161,6 ms` | **`2,39×`** | `855,05` / `550,19` | `1 021,40` | **`0,84×`** | `%100` |
 
 #### `.avif` Görüntü Çözme + `RGBA8` Dönüşümü (`av1oxide::avif` vs C `libavif 1.4.2 + dav1d 1.5.4`)
 
@@ -451,10 +471,10 @@ Apple M4 Pro çekirdek paketi ilerlemesi (`run_bench.py`, Mach-O `3 569 KiB`, `v
 | `vq002_inter_gop` (`432×240`, `8b`, `10×10=100` kare) | `mfd=1, t=4` | `317,4 ms` | `289,4 ms` | `1,10×` | `240,4 ms` | **`1,20×`** | `8,44` / `2,25` | `5,97` | `1,41×` | `%100` |
 | `fg10_film_grain_50` (`352×288`, `10b`, `10×15=150` kare) | `mfd=1, t=8` | `144,1 ms` | `130,7 ms` | `1,10×` | `75,0 ms` | **`1,74×`** | `13,44` / `4,71` | `7,97` | `1,69×` | `%100` |
 | `ccvb_film_grain` (`640×480`, `8b`, `100×3=300` kare) | `mfd=1, t=8` | `584,6 ms` | `440,9 ms` | `1,33×` | `205,7 ms` | **`2,14×`** | `16,83` / `7,00` | `11,02` | `1,53×` | `%100` |
-| `test10103_coklu_tile` (`1024×1024`, `10b`, `16` tile, `8×15=120` kare) | `mfd=0, t=14` | `1 344,8 ms` | `205,6 ms` | **`6,54×`** | `136,9 ms` | **`1,50×`** | `103,72` / `67,50` | `104,89` | **`0,99×`** | `%100` |
-| `test10103_coklu_tile` (`1024×1024`, `10b`, `16` tile, `8×15=120` kare) | `mfd=4, t=14` | `1 344,8 ms` | `205,5 ms` | **`6,54×`** | `137,8 ms` | **`1,49×`** | `103,16` / `67,19` | `104,73` | **`0,98×`** | `%100` |
-| `test25_8k_444_fg` (`7680×4320`, `8b` `4:4:4`, `120` tile + FG, `6` kare) | `mfd=0, t=14` | `1 383,0 ms` | `140,2 ms` | **`9,87×`** | `69,3 ms` | **`2,02×`** | `1 413,62` / `1 140,47` | `1 398,67` | **`1,01×`** (`t=8`: `0,90×`) | `%100` |
-| `test25_8k_120_tile` (`7680×4320`, `12b`, `120` tile, `10×2=20` kare) | `mfd=0, t=14` | `1 347,1 ms` | `213,5 ms` | **`6,31×`** | `98,2 ms` | **`2,17×`** | `1 031,45` / `810,51` | `1 097,81` | **`0,94×`** | `%100` |
+| `test10103_coklu_tile` (değişken boyut, `10b` monokrom, kare başına 1–32 karo, `8×15=120` kare) | `mfd=0, t=14` | `1 344,8 ms` | `205,6 ms` | **`6,54×`** | `136,9 ms` | **`1,50×`** | `103,72` / `67,50` | `104,89` | **`0,99×`** | `%100` |
+| `test10103_coklu_tile` (değişken boyut, `10b` monokrom, kare başına 1–32 karo, `8×15=120` kare) | `mfd=4, t=14` | `1 344,8 ms` | `205,5 ms` | **`6,54×`** | `137,8 ms` | **`1,49×`** | `103,16` / `67,19` | `104,73` | **`0,98×`** | `%100` |
+| `test25_8k_444_fg` (`7680×4320`, `8b` `4:4:4`, kare başına 8–120 karo + FG, `6` kare) | `mfd=0, t=14` | `1 383,0 ms` | `140,2 ms` | **`9,87×`** | `69,3 ms` | **`2,02×`** | `1 413,62` / `1 140,47` | `1 398,67` | **`1,01×`** (`t=8`: `0,90×`) | `%100` |
+| `test25_8k_120_tile` (`7680×4320`, `12b` monokrom, kare başına 80–120 karo, `10×2=20` kare) | `mfd=0, t=14` | `1 347,1 ms` | `213,5 ms` | **`6,31×`** | `98,2 ms` | **`2,17×`** | `1 031,45` / `810,51` | `1 097,81` | **`0,94×`** | `%100` |
 
 #### `.avif` Görüntü Çözme + `RGBA8` Dönüşümü (`Apple M4 Pro`)
 
@@ -494,7 +514,7 @@ Bit-birebir referans karşılaştırması (`v0.5.0`, `-DAVIF_LIBYUV=OFF`, `%100`
 
 - **Tek-Thread Taban İzi ve İkili Kod Sayfaları (Küçük akışlarda `1,33×–2,04×` RSS):** Küçük ve orta çözünürlüklü akışlarda (`16×16` – `640×480`) `av1oxide` canlı yığın kullanımı her iki mimaride `0,28–8,25 MiB` iken işletim sistemi süreç yerleşik küme boyutu (`x86_64` Linux üzerinde `7,5–16,9 MiB`, macOS `aarch64` üzerinde `4,2–15,4 MiB`), C `dav1d` ikilisine kıyasla statik bağlanan Rust çalışma zamanı ile SIMD dağıtım kod sayfalarını (`x86_64` ELF: `10,3 MiB`, `aarch64` Mach-O: `3,5 MiB`) içerir.
 - **8K Şerit Bazlı Film Grain, Dalgalı Karo Çözümü ve Anahtar Kare `RefMvs`/`tmvs` Atlaması (Tek-thread `1,08×–1,09×`, çok-thread `0,75×–1,01×` RSS):** `Key`/`Intra` karelerde kullanılmayan `RefMvs::grid` ve `tmvs` tahsislerinin atlanması, tam kare `pre_cdef` kopyası yerine `4` satırlık `LrCdefBackup` şerit sınır tamponu, paralel şeritli yerinde `LoopFilter`/`CDEF`/`LR` süzmesi ve dalgalı karo planlaması sayesinde `test25_8k_444_fg` (`7680×4320`, `4:4:4` + FG) çok-thread Tepe RSS değeri `x86_64` `t=8` üzerinde `1 063,6 MiB` (`0,75×`, `345,1 ms` / `dav1d` karşısında `1,78×`), `test25_8k_120_tile` (`t=16` `x86_64`) çözme süresi ise `v0.5.0`'daki `477,7 ms` (`2,83×`) düzeyinden `385,6 ms` (`2,39×`, canlı yığın `550,2 MiB`, Tepe RSS `855,1 MiB` / `dav1d` karşısında `0,84×`) düzeyine inmiştir.
-- **Çok-Karolu Akışlarda Paylaşımlı Geçici Havuz (`x86_64` Üzerinde `0,61×–0,63×`, `Apple M4 Pro` Üzerinde `0,98×–0,99×` RSS):** `1024×1024` `16` karolu `10-bit` akışta (`test10103_coklu_tile`), `av1oxide` Linux `x86_64` (`t=16`) üzerinde `172,6–181,1 MiB` (`77,4 MiB` canlı yığın; `dav1d`: `275,9–299,0 MiB`, `0,61×–0,63×`) ve `Apple M4 Pro` (`t=14`) üzerinde `103,2–103,7 MiB` (`67,2–67,5 MiB` canlı yığın; `dav1d`: `104,7–104,9 MiB`, `0,98×–0,99×`) Tepe RSS kullanır; bunun nedeni her kare bağlamı için tam karo/katsayı arenalarını peşin tahsis etmek yerine sınırlı `ScratchPool` işçi yuvalarının ve `DecodeBufPool` düzlemlerinin talep üzerine paylaşılmasıdır.
+- **Çok-Karolu Akışlarda Paylaşımlı Geçici Havuz (`x86_64` Üzerinde `0,61×–0,63×`, `Apple M4 Pro` Üzerinde `0,98×–0,99×` RSS):** `test10103_coklu_tile` akışında (10 bit monokrom, kare başına 1–32 karo) `av1oxide` Linux `x86_64` (`t=16`) üzerinde `172,6–181,1 MiB` (`77,4 MiB` canlı yığın; `dav1d`: `275,9–299,0 MiB`, `0,61×–0,63×`) ve `Apple M4 Pro` (`t=14`) üzerinde `103,2–103,7 MiB` (`67,2–67,5 MiB` canlı yığın; `dav1d`: `104,7–104,9 MiB`, `0,98×–0,99×`) Tepe RSS kullanır; bunun nedeni her kare bağlamı için tam karo/katsayı arenalarını peşin tahsis etmek yerine sınırlı `ScratchPool` işçi yuvalarının ve `DecodeBufPool` düzlemlerinin talep üzerine paylaşılmasıdır.
 - **`.avif` Doğal `u8` Düzlemler, `libyuv=OFF` vs. `libyuv=ON` ve Aşama Kırılımı:** `8-bit` AVIF kanallarının doğal `u8` (`AvifPlane::U8`) olarak saklanması ve özelleştirilmiş `(9, 3, 3, 1)/16` satır-çifti YUVA→RGB dönüşümünün `std::thread::scope` şeritleriyle paralelleştirilmesi sonucunda `x86_64` üzerinde `avif_corpus_156_t4` süresi `2 171,8 ms` (`libyuv=OFF` C `libavif` karşısında `0,876×`, Tepe RSS `125,5 MiB` / `1,21×`, canlı yığın `51,7 MiB`) ve `avif_bbb_4k_t8` süresi `87,3 ms` (`libyuv=OFF` karşısında `0,318×`, Tepe RSS `63,4 MiB` / `1,23×`) olmuştur. C `libavif` tarafında el yazısı `libyuv` SIMD Assembly (`x86_64`'te `1960`, Apple M4 Pro'da `1913`) etkinleştirildiğinde `YUVA → RGBA8` aşaması `x86_64` korpusta `600,93 ms` → `59,47 ms`, M4 Pro korpusta `673,17 ms` → `49,34 ms` değerine düşer; bu üretim referansına karşı `%100 #![forbid(unsafe_code)]` `av1oxide::avif` toplamda `avif_corpus_156_t4` üzerinde `1,146×` (`x86_64`) ve `1,220×` (M4 Pro), `avif_bbb_4k_t8` üzerinde ise `1,665×` (`x86_64`) ve `1,880×` (M4 Pro) oranındadır.
 
 ---

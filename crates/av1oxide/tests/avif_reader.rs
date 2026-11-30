@@ -482,7 +482,11 @@ fn build_grid_and_alpha_avif(
 /// Birincil öğesi `2×2` grid olan `.avif` oluşturur; karoların türü `karo_turu` ile seçilir:
 /// `av01` doğrudan kodlanmış karo, `grid` her karosu yine `2×2` av01 grid'i olan iç içe grid,
 /// `iden` her biri tek bir av01 öğesine bakan türetilmiş karo. Tüm öğeler `1×1`'dir.
-fn build_grid_with_tile_kind(tile_obu: &[u8], karo_turu: &[u8; 4]) -> Vec<u8> {
+fn build_grid_with_tile_kind(
+    tile_obus: [&[u8]; 4],
+    karo_turu: &[u8; 4],
+    alpha_tiles: Option<[u16; 4]>,
+) -> Vec<u8> {
     // (öğe kimliği, tür, idat verisi grid tanımı mı, dimg referansları)
     let mut items: Vec<(u16, [u8; 4], bool, Vec<u16>)> = Vec::new();
     let mut next_id = 1u16;
@@ -518,6 +522,11 @@ fn build_grid_with_tile_kind(tile_obu: &[u8], karo_turu: &[u8; 4]) -> Vec<u8> {
     };
     let primary = leaf();
     items.push((primary, *b"grid", true, tiles));
+    let alpha = alpha_tiles.map(|tiles| {
+        let id = leaf();
+        items.push((id, *b"grid", true, tiles.to_vec()));
+        id
+    });
 
     let ftyp = make_ftyp(b"avif", &[*b"mif1", *b"miaf"]);
     let hdlr = make_hdlr_pict();
@@ -529,12 +538,28 @@ fn build_grid_with_tile_kind(tile_obu: &[u8], karo_turu: &[u8; 4]) -> Vec<u8> {
     }
     let iinf = make_full_box(b"iinf", 0, 0, &iinf_body);
 
-    let ipco = make_box(b"ipco", &[make_ispe(1, 1), make_ispe(2, 2)].concat());
+    let mut properties = vec![make_ispe(1, 1), make_ispe(2, 2)];
+    if alpha.is_some() {
+        properties[1] = make_ispe(1, 2);
+        properties.push(make_full_box(
+            b"auxC",
+            0,
+            0,
+            b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0",
+        ));
+        properties.push(make_box(b"irot", &[1]));
+    }
+    let ipco = make_box(b"ipco", &properties.concat());
     let mut ipma_body = (items.len() as u32).to_be_bytes().to_vec();
     for (id, _, is_grid, _) in &items {
         ipma_body.extend_from_slice(&id.to_be_bytes());
-        ipma_body.push(1);
-        ipma_body.push(if *is_grid { 2 } else { 1 });
+        if Some(*id) == alpha {
+            ipma_body.extend([2, 2, 0x83]);
+        } else if *id == primary && alpha.is_some() {
+            ipma_body.extend([2, 2, 0x84]);
+        } else {
+            ipma_body.extend([1, if *is_grid { 2 } else { 1 }]);
+        }
     }
     let ipma = make_full_box(b"ipma", 0, 0, &ipma_body);
     let iprp = make_box(b"iprp", &[ipco, ipma].concat());
@@ -551,13 +576,20 @@ fn build_grid_with_tile_kind(tile_obu: &[u8], karo_turu: &[u8; 4]) -> Vec<u8> {
         }
         iref_body.extend_from_slice(&make_box(b"dimg", &dimg));
     }
+    if let Some(id) = alpha {
+        let auxl = [id.to_be_bytes(), 1u16.to_be_bytes(), primary.to_be_bytes()].concat();
+        iref_body.extend_from_slice(&make_box(b"auxl", &auxl));
+    }
     let iref = make_full_box(b"iref", 0, 0, &iref_body);
 
     // ImageGrid: version=0, flags=0, rows_minus_one=1, cols_minus_one=1, 2×2 çıktı.
     let grid_desc = [0u8, 0, 1, 1, 0, 2, 0, 2];
     let mut idat_payload = grid_desc.to_vec();
-    let tile_off = idat_payload.len() as u32;
-    idat_payload.extend_from_slice(tile_obu);
+    let tile_extents = tile_obus.map(|obu| {
+        let offset = idat_payload.len() as u32;
+        idat_payload.extend_from_slice(obu);
+        (offset, obu.len() as u32)
+    });
     let idat = make_box(b"idat", &idat_payload);
 
     // iloc v1, construction_method=1 (idat); `iden` öğelerinin verisi yoktur.
@@ -568,7 +600,7 @@ fn build_grid_with_tile_kind(tile_obu: &[u8], karo_turu: &[u8; 4]) -> Vec<u8> {
         let (off, len) = if *is_grid {
             (0u32, grid_desc.len() as u32)
         } else {
-            (tile_off, tile_obu.len() as u32)
+            tile_extents[usize::from(*id - 1)]
         };
         iloc_body.extend_from_slice(&id.to_be_bytes());
         iloc_body.extend_from_slice(&1u16.to_be_bytes());
@@ -594,7 +626,7 @@ fn build_grid_with_tile_kind(tile_obu: &[u8], karo_turu: &[u8; 4]) -> Vec<u8> {
 /// vermelidir.
 #[test]
 fn avif_grid_tiles_must_be_coded_items() {
-    let duz = build_grid_with_tile_kind(SAMPLE_1X1_AV1_OBU, b"av01");
+    let duz = build_grid_with_tile_kind([SAMPLE_1X1_AV1_OBU; 4], b"av01", None);
     let info = parse_info(&duz).expect("av01 karolu grid parse_info başarılı olmalı");
     assert_eq!((info.width, info.height), (2, 2));
     for n_threads in [1, 4] {
@@ -610,7 +642,7 @@ fn avif_grid_tiles_must_be_coded_items() {
     }
 
     for karo_turu in [b"grid", b"iden"] {
-        let avif = build_grid_with_tile_kind(SAMPLE_1X1_AV1_OBU, karo_turu);
+        let avif = build_grid_with_tile_kind([SAMPLE_1X1_AV1_OBU; 4], karo_turu, None);
         assert!(
             matches!(parse_info(&avif), Err(Error::InvalidData(_))),
             "{} karolu grid parse_info tarafından reddedilmeli",
@@ -630,6 +662,41 @@ fn avif_grid_tiles_must_be_coded_items() {
                 String::from_utf8_lossy(karo_turu)
             );
         }
+    }
+}
+
+#[test]
+fn avif_shared_color_alpha_grid_preserves_crop_rotation_and_limited_range() {
+    let limited = [SAMPLE_1X1_AV1_OBU; 4];
+    let mut full_range_obu = SAMPLE_1X1_AV1_OBU.to_vec();
+    full_range_obu[11] |= 0x04; // Dizi başlığının color_range biti.
+    let mut mixed_range = limited;
+    mixed_range[2] = &full_range_obu;
+    let shared = build_grid_with_tile_kind(limited, b"av01", Some([1, 2, 3, 4]));
+    let mixed = build_grid_with_tile_kind(mixed_range, b"av01", Some([1, 2, 3, 4]));
+    let reordered = build_grid_with_tile_kind(mixed_range, b"av01", Some([4, 3, 2, 1]));
+    for n_threads in [1, 8] {
+        let mut config = AvifDecodeConfig {
+            n_threads,
+            strict: true,
+            ..AvifDecodeConfig::default()
+        };
+        let image = decode_with(&shared, &config).unwrap();
+        assert_eq!((image.width(), image.height()), (2, 1));
+        assert_eq!(image.alpha_plane_u8(), Some(&[203, 203][..]));
+
+        let mixed_image = decode_with(&mixed, &config).unwrap();
+        let mut samples = <[u8; 2]>::try_from(mixed_image.alpha_plane_u8().unwrap()).unwrap();
+        samples.sort_unstable();
+        assert_eq!(samples, [190, 203]);
+        let reordered_image = decode_with(&reordered, &config).unwrap();
+        assert_eq!(reordered_image.alpha_plane_u8(), Some(&[203, 203][..]));
+
+        config.allocation_limit = Some(4096);
+        assert!(matches!(
+            decode_with(&shared, &config),
+            Err(Error::BudgetExceeded { .. })
+        ));
     }
 }
 

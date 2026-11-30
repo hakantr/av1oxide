@@ -2324,6 +2324,7 @@ impl Decoder {
 
         self.pool.spawn_async(move || {
             task_worker.started.store(true, Ordering::Release);
+            let help_while_waiting = task_worker.out_slot.chroma == ChromaFormat::C444;
             struct TaskRefsCleanupGuard<'a> {
                 task: &'a InFlightDecodeTask,
                 pool: &'a WorkerPool,
@@ -2373,7 +2374,7 @@ impl Decoder {
                                     "referans çözülmedi: inter referans",
                                 ));
                             };
-                            let Some(rf) = promise.wait(&cancel_worker) else {
+                            let Some(rf) = promise.wait_with_help(&cancel_worker, &pool_w) else {
                                 return Err(Error::Unsupported(
                                     "referans çözülmedi: inter referans",
                                 ));
@@ -2395,7 +2396,7 @@ impl Decoder {
                                 "referans çözülmedi: primary_ref_frame",
                             ));
                         };
-                        let Some(rf) = promise.wait(&cancel_worker) else {
+                        let Some(rf) = promise.wait_with_help(&cancel_worker, &pool_w) else {
                             return Err(Error::Unsupported(
                                 "referans çözülmedi: primary_ref_frame",
                             ));
@@ -2515,6 +2516,9 @@ impl Decoder {
                 // eşzamanlı olarak çözmeye başlar.
                 if !has_allocation_limit {
                     task_worker.out_slot.publish_ready(Arc::clone(&ref_frame));
+                    if help_while_waiting {
+                        pool_w.notify_frame_progress();
+                    }
                 }
 
                 if let Some(t) = ref_tutucu {
@@ -2524,15 +2528,16 @@ impl Decoder {
                 let output = if let Some(capi_meta) = capi_meta_w {
                     let out_butce = Butce::alt_defter(&pipeline_butce_w);
                     let mut tools = decoded_tools;
-                    // `n_fc >= 2` boru hattında `out_slot.publish_ready` sonrası
-                    // sonraki kareler diğer işçilerde eşzamanlı çözülmeye başladığından,
-                    // bu karenin gecikmeli Film Grain adımı işçi üzerinde doğrudan
-                    // `single_thread_handle` ile çekişmesiz yürütülür.
-                    let fg_pool = pool_w.single_thread_handle();
+                    let output_pool = pipeline_output_pool(
+                        &pool_w,
+                        &ref_frame,
+                        apply_grain_flag,
+                        has_allocation_limit,
+                    );
                     let mut frame = build_output_frame_from_ref(
                         apply_grain_flag,
                         &dsp_w,
-                        &fg_pool,
+                        &output_pool,
                         &ref_frame,
                         output_seq,
                         &mut tools,
@@ -2552,6 +2557,9 @@ impl Decoder {
 
                 if has_allocation_limit {
                     task_worker.out_slot.publish_ready(Arc::clone(&ref_frame));
+                    if help_while_waiting {
+                        pool_w.notify_frame_progress();
+                    }
                 }
 
                 Ok(CompletedFrame {
@@ -2575,9 +2583,14 @@ impl Decoder {
             if run_res.is_err() {
                 task_worker.out_slot.mark_failed();
             }
-            let mut guard = task_worker.result.lock();
-            *guard = Some(run_res);
-            task_worker.done_cv.notify_all();
+            {
+                let mut guard = task_worker.result.lock();
+                *guard = Some(run_res);
+                task_worker.done_cv.notify_all();
+            }
+            if help_while_waiting {
+                pool_w.notify_frame_progress();
+            }
         });
 
         Ok(())
@@ -2649,14 +2662,19 @@ impl Decoder {
                 );
                 let out_butce = Butce::alt_defter(&self.pipeline_butce);
                 let mut tools = ToolCounts::default();
-                let fg_pool = self.pool.single_thread_handle();
+                let output_pool = pipeline_output_pool(
+                    &self.pool,
+                    &entry_rf,
+                    self.config.apply_grain,
+                    out_butce.has_limit(),
+                );
                 let frame_res = self
                     .reserve_output_slot(&out_butce, false, 0)
                     .and_then(|()| {
                         build_output_frame_from_ref(
                             self.config.apply_grain,
                             &self.dsp,
-                            &fg_pool,
+                            &output_pool,
                             &entry_rf,
                             output_seq,
                             &mut tools,
@@ -2721,21 +2739,20 @@ impl Decoder {
                         break;
                     }
                 }
-                // Görev çalışıyorsa varsa alt-partilere yardım et, ardından `done_cv` üzerinde bekle.
-                while !task.is_done_nonblocking() {
-                    if !self.pool.help_active_batch() {
-                        let mut guard = task.result.lock();
-                        while guard.is_none() {
-                            guard = task.done_cv.wait(guard);
-                        }
-                        break;
-                    }
+                if task.out_slot.chroma == ChromaFormat::C444 {
+                    self.pool.help_batches_until(|| task.is_done_nonblocking());
+                } else {
+                    while !task.is_done_nonblocking() && self.pool.help_active_batch() {}
                 }
-                let res = task
-                    .result
-                    .lock()
-                    .take()
-                    .unwrap_or(Err(Error::InvalidState("uçuş görevi sonuç üretmedi")));
+                let res = {
+                    let mut guard = task.result.lock();
+                    while guard.is_none() {
+                        guard = task.done_cv.wait(guard);
+                    }
+                    guard
+                        .take()
+                        .unwrap_or(Err(Error::InvalidState("uçuş görevi sonuç üretmedi")))
+                };
                 self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
                 match res {
                     Ok(completed) => {
@@ -2830,6 +2847,7 @@ impl Decoder {
                 task.out_slot.mark_failed();
             }
         }
+        self.pool.notify_frame_progress();
         while let Some(work) = self.pool.try_pop_async_task() {
             work();
         }
@@ -3592,9 +3610,8 @@ impl Decoder {
                 let start = reader.byte_position();
                 let mut valid = false;
                 if let Some(rest) = obu.payload.get(start..)
-                    && let Some(end) = memchr::memrchr(0x80, rest)
+                    && let Some(end) = itut_t35_payload_end(rest)
                     && end > 0
-                    && rest[end + 1..].iter().all(|&b| b == 0)
                 {
                     let country_code = rest[0];
                     if country_code != 0xFF || end >= 2 {
@@ -3683,6 +3700,34 @@ impl Decoder {
         core::mem::take(&mut self.parse.capi_warnings)
     }
 }
+
+fn itut_t35_payload_end(rest: &[u8]) -> Option<usize> {
+    let last = *rest.last()?;
+    if last != 0 {
+        return (last == 0x80).then_some(rest.len() - 1);
+    }
+
+    // Sondaki sıfır dolgusunu atla. Son sıfır olmayan bayt 0x80 olmalı.
+    const BLOCK_BYTES: usize = 32;
+    let (offset, tail) = if rest.len() < BLOCK_BYTES {
+        (0, rest)
+    } else {
+        let (block_offset, block) = last_nonzero_chunk::<BLOCK_BYTES>(rest);
+        let (word_offset, tail) = last_nonzero_chunk::<8>(block);
+        (block_offset + word_offset, tail)
+    };
+    let end = tail.iter().rposition(|&byte| byte != 0)?;
+    (tail[end] == 0x80).then_some(offset + end)
+}
+
+fn last_nonzero_chunk<const N: usize>(bytes: &[u8]) -> (usize, &[u8]) {
+    let (prefix, chunks) = bytes.as_rchunks::<N>();
+    match chunks.iter().rposition(|chunk| *chunk != [0; N]) {
+        Some(index) => (prefix.len() + index * N, chunks[index].as_slice()),
+        None => (0, prefix),
+    }
+}
+
 fn itut_t35_vec_bytes(items: &Vec<ItutT35Meta>) -> usize {
     let mut bytes = items
         .capacity()
@@ -3849,6 +3894,24 @@ fn build_output_frame_from_mut_pic(
         butce,
         pool,
     )
+}
+
+/// Büyük işçi havuzlarında 4:4:4 düzlem kopyasını kare içi işçilere dağıtır.
+fn pipeline_output_pool(
+    pool: &WorkerPool,
+    rf: &RefFrame,
+    apply_grain_cfg: bool,
+    has_allocation_limit: bool,
+) -> WorkerPool {
+    if pool.n_threads() >= 8
+        && rf.chroma == ChromaFormat::C444
+        && !has_allocation_limit
+        && (!apply_grain_cfg || !crate::decode::filmgrain::has_grain(&rf.hdr.film_grain.data))
+    {
+        pool.handle()
+    } else {
+        pool.single_thread_handle()
+    }
 }
 
 /// Paylaşılan `Arc<RefFrame>` içindeki `PicBuf` düzlemlerinden tek geçişte çıktı

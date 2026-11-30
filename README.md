@@ -44,10 +44,30 @@ The decoder uses these crates for low-level concurrency, allocation, data struct
 | `bytemuck` | `1.25` (`1.25.2`) | `Zlib OR Apache-2.0 OR MIT` | [Lokathor/bytemuck](https://github.com/Lokathor/bytemuck) | `["extern_crate_alloc"]` | Fallible zeroed allocation for decoder planes and grids | Pure Rust (allocator wrapper uses `unsafe`, 0 C files) |
 | `crossbeam-utils` | `0.8` (`0.8.23`) | `MIT OR Apache-2.0` | [crossbeam-rs/crossbeam](https://github.com/crossbeam-rs/crossbeam) | `[]` (`std` enabled via `av1oxide/std`) | `CachePadded` cache-line isolation (`thread::TaskBatch`, `thread::ScratchPool`, `frame::butce::Butce`), `AtomicCell` (`no_std` sync), and `Backoff` in lock-free CAS loops | Pure Rust (internal atomic/alignment `unsafe`, `0` C code) |
 | `parking_lot` | `0.12` (`0.12.5`) | `MIT OR Apache-2.0` | [Amanieu/parking_lot](https://github.com/Amanieu/parking_lot) | `[]` (optional: `std` & `not(target_arch = "wasm32")`) | Non-poisoning compact userspace `Mutex` and `Condvar` (`sync`) across `thread::WorkerPool`, `thread::FrameSlot`, `api::Decoder`, and `decode::intra` | Pure Rust + OS futex / `libc` syscall binding on non-Wasm (`0` compiled C files) |
-| `memchr` | `2` (`2.8.3`) | `Unlicense OR MIT` | [BurntSushi/memchr](https://github.com/BurntSushi/memchr) | `[]` | SIMD/SWAR byte scanning (`memchr`, `memrchr`) for ISOBMFF NUL-terminated string parsing (`avif::boxes`) and OBU metadata trailing-byte locating (`api::Decoder`) | Pure Rust (internal SIMD/pointer `unsafe`, `0` C code) |
-| `rustc-hash` | `2` (`2.1.3`) | `Apache-2.0 OR MIT` | [rust-lang/rustc-hash](https://github.com/rust-lang/rustc-hash) | `[]` | Fast deterministic integer/tuple hashing (`FxBuildHasher`) for ISOBMFF `item_id` tables (`avif`) and DSP dispatch setup (`dsp`) | Safe Rust (`0` `unsafe` blocks, `0` C code) |
+| `memchr` | `2` (`2.8.3`) | `Unlicense OR MIT` | [BurntSushi/memchr](https://github.com/BurntSushi/memchr) | `[]` | SIMD/SWAR search for NUL-terminated ISOBMFF strings (`avif::boxes`) | Pure Rust (internal SIMD/pointer `unsafe`, `0` C code) |
+| `rustc-hash` | `2` (`2.1.3`) | `Apache-2.0 OR MIT` | [rust-lang/rustc-hash](https://github.com/rust-lang/rustc-hash) | `[]` | DSP dispatch setup and AVIF item IDs in `no_std` builds | Safe Rust (`0` `unsafe` blocks, `0` C code) |
 | `indexmap` | `2` (`2.14.2`) | `Apache-2.0 OR MIT` | [indexmap-rs/indexmap](https://github.com/indexmap-rs/indexmap) | `[]` | Order-preserving $O(1)$ hash tables and sets (`IndexMap`, `IndexSet` over Miri-verified `hashbrown`) as the single hash table engine (`avif::boxes`, `avif::decode`, `dsp`) | Pure Rust (`indexmap` `#![forbid(unsafe_code)]` over Miri-verified `hashbrown`, `0` C code) |
-| `flate2` | `1.1` (`1.1.11`) | `MIT OR Apache-2.0` | [rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs) | `["rust_backend"]` (optional: `std`) | Pure-Rust bounded `deflate`/`zlib`/`gzip` decompression for HEIF compressed metadata items (`infe` `content_encoding`, `cmpC`) and `cmin` boxes (`avif::boxes`) | Safe Rust (`miniz_oxide` `#![forbid(unsafe_code)]` backend + `crc32fast`, `0` C/`libz-sys` code) |
+| `libm` | `0.2.16` | `MIT` | [rust-lang/compiler-builtins](https://github.com/rust-lang/compiler-builtins) | `[]` | HDR transfer curves and rounding in `no_std` AVIF color conversion | Pure Rust (0 C files) |
+| `flate2` | `1.1.11` | `MIT OR Apache-2.0` | [rust-lang/flate2-rs](https://github.com/rust-lang/flate2-rs) | `["zlib-rs", "runtime_detection"]` (optional: `std`) | Bounded DEFLATE, zlib, and gzip decoding for compressed HEIF metadata and `cmin` | Pure Rust (`zlib-rs` with the Rust allocator, 0 C files) |
+
+### Choices by workload
+
+The measurements below use median release-build times on Linux x86_64 (Ryzen 9 9950X3D).
+
+| Call site | Implementation | Measured result |
+|---|---|---|
+| Compressed HEIF metadata | `flate2` with `zlib-rs` 0.6.9 | AVIF parsing with gzip, zlib, or a raw DEFLATE `cmin` took 28–56% less time with 64 B–1 KiB of XMP and 18–27% less with 4 KiB–1 MiB than with `miniz_oxide`. |
+| ISOBMFF NUL-terminated strings | `memchr` | Switching to a byte iterator on slices under 16 bytes gave no gain across 55 AVIF files. Using an iterator for all sizes doubled parse time with a 4 KiB item name. |
+| AV1 ITU-T T.35 metadata | Standard Rust slices | Unpadded metadata takes a single trailing-byte check. Long padding is scanned in 32-byte groups, then in 8-byte groups within the last occupied block. Packet processing differed by under 2% without padding and took 48–94% less time at 512 B, 4 KiB, and 64 KiB of zero padding. |
+| AVIF HDR color conversion | `libm` with `no_std`, native `std` math with `std` | PQ, HLG, and BT.2020 constant-luminance RGB16 conversion took 30–36% less time with `no_std` and produced identical pixel output. |
+| Native worker synchronization | `parking_lot` 0.12.5 | Standard-library locks showed no gain in the tested 8K workloads. `parking_lot` 0.13 was 3.9% slower on the 10-bit monochrome workload with 1–32 tiles per frame. |
+
+When direct AVIF color and alpha grids have matching tile order and geometry, compatible transforms, and a uniform luma range, the decoder can derive alpha from the assembled color luma. This reduces AV1 tile decodes from eight to four on `color_grid_alpha_grid_shared_tiles.avif`. Median decode and RGBA8 conversion time fell from 393 to 208 µs with one thread and from 308 to 167 µs with eight threads. An 8K shared-grid fixture took 12–18% less time with about 206 MiB of peak live heap in both builds. Other grid layouts use the separate decode path.
+
+### Security exclusions
+
+- Under `std`, AVIF tables use `std::hash::RandomState` for file-controlled item IDs while preserving insertion order with `IndexMap`. `rustc-hash` and `hashbrown`'s default `foldhash` were excluded for these IDs because predictable hashing can enable collision-based denial of service. The protection depends on platform entropy. Parsing the 55-file corpus took about 0.09 µs more per file with this change. Internally generated DSP keys use `rustc-hash`. The existing `no_std` AVIF path also uses deterministic `rustc-hash` and remains exposed to hash collisions. [Rust hash-map seeding](https://doc.rust-lang.org/std/collections/struct.HashMap.html), [hashbrown's HashDoS notes](https://docs.rs/hashbrown/latest/hashbrown/struct.HashMap.html#hashdos-resistance), [rustc-hash documentation](https://docs.rs/rustc-hash/2.1.3/rustc_hash/struct.FxHasher.html).
+- The selected `zlib-rs` 0.6.9 is above the security fix in 0.4.0. Versions affected by the stack-overflow denial of service are excluded. [RUSTSEC-2024-0401](https://rustsec.org/advisories/RUSTSEC-2024-0401.html).
 
 ---
 
@@ -338,13 +358,13 @@ Measured on an AMD Ryzen 9 9950X3D running Linux `x86_64` with Rust `1.100.1`. T
 
 | Workload | `0.5.1` (ms) | Pre-audit (ms) | `0.6.0` (ms) | dav1d (ms) | `0.6.0` peak RSS (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 10-bit, 16 tiles, `t=16`, `mfd=0` | 211.4 | 288.3 | 208.1 | 127.4 | 164.0 |
-| 10-bit, 16 tiles, `t=16`, `mfd=4` | 211.0 | 291.3 | 196.8 | 124.8 | 161.0 |
-| 8K 4:4:4 film grain, `t=4` | 618.9 | 692.1 | 660.9 | 268.5 | 754.7 |
-| 8K 4:4:4 film grain, `t=8` | 344.4 | 468.7 | 417.6 | 189.6 | 948.0 |
-| 8K 12-bit, 120 tiles, `t=16` | 387.0 | 497.1 | 468.4 | 161.8 | 662.6 |
+| 10-bit monochrome, 1–32 tiles/frame, `t=16`, `mfd=0` | 211.4 | 288.3 | 208.1 | 127.4 | 164.0 |
+| 10-bit monochrome, 1–32 tiles/frame, `t=16`, `mfd=4` | 211.0 | 291.3 | 196.8 | 124.8 | 161.0 |
+| 8K 8-bit 4:4:4 film grain, 8–120 tiles/frame, `t=4` | 618.9 | 692.1 | 660.9 | 268.5 | 754.7 |
+| 8K 8-bit 4:4:4 film grain, 8–120 tiles/frame, `t=8` | 344.4 | 468.7 | 417.6 | 189.6 | 948.0 |
+| 8K 12-bit monochrome, 80–120 tiles/frame, `t=16` | 387.0 | 497.1 | 468.4 | 161.8 | 662.6 |
 
-The 16-tile 10-bit stream with `mfd=4` took 32.4% less time than the pre-audit build. The 120-tile 8K stream used 841.2 MiB peak RSS in `v0.5.1` and 662.6 MiB in `v0.6.0`. dav1d completed the listed AV1 workloads faster.
+The 10-bit `test10103` stream has eight visible frames with dimensions ranging from `1902×90` to `6144×384`. With `mfd=4`, it took 32.4% less time than the pre-audit build. The 12-bit monochrome 8K stream used 841.2 MiB peak RSS in `v0.5.1` and 662.6 MiB in `v0.6.0`. dav1d completed the listed AV1 workloads faster.
 
 ### AVIF decoding and RGBA8 conversion
 
@@ -389,10 +409,10 @@ All benchmarks were measured under `100%` MD5 bit-exact output parity between `a
 | `vq002_inter_gop` (`432×240`, `8b`, `10×10=100` frames) | `mfd=1, t=8` | `267.9 ms` | `255.9 ms` | `1.05×` | `246.2 ms` | **`1.04×`** | `10.49` / `2.23` | `6.72` | `1.56×` | `100%` |
 | `fg10_film_grain_50` (`352×288`, `10b`, `10×15=150` frames) | `mfd=1, t=8` | `116.4 ms` | `123.1 ms` | `0.95×` | `73.6 ms` | **`1.67×`** | `13.25` / `4.69` | `6.97` | `1.90×` | `100%` |
 | `ccvb_film_grain` (`640×480`, `8b`, `100×3=300` frames) | `mfd=1, t=8` | `379.2 ms` | `326.9 ms` | `1.16×` | `201.8 ms` | **`1.62×`** | `15.16` / `6.86` | `9.98` | `1.52×` | `100%` |
-| `test10103_coklu_tile` (`1024×1024`, `10b`, `16` tiles, `8×15=120` frames) | `mfd=0, t=16` | `1,145.9 ms` | `213.6 ms` | **`5.37×`** | `145.6 ms` | **`1.47×`** | `172.60` / `77.42` | `275.86` | **`0.63×`** | `100%` |
-| `test10103_coklu_tile` (`1024×1024`, `10b`, `16` tiles, `8×15=120` frames) | `mfd=4, t=16` | `1,145.9 ms` | `209.1 ms` | **`5.48×`** | `139.7 ms` | **`1.50×`** | `181.05` / `77.42` | `298.96` | **`0.61×`** | `100%` |
-| `test25_8k_444_fg` (`7680×4320`, `8b` `4:4:4`, `120` tiles + FG, `6` frames) | `mfd=0, t=8` | `1,296.8 ms` | `345.1 ms` | **`3.76×`** | `193.3 ms` | **`1.78×`** (`t=4`: `2.19×`) | `1,063.56` / `912.74` | `1,417.71` | **`0.75×`** (`t=4`: `0.86×`) | `100%` |
-| `test25_8k_120_tile` (`7680×4320`, `12b`, `120` tiles, `10×2=20` frames) | `mfd=0, t=16` | `1,379.1 ms` | `385.6 ms` | **`3.58×`** | `161.6 ms` | **`2.39×`** | `855.05` / `550.19` | `1,021.40` | **`0.84×`** | `100%` |
+| `test10103_coklu_tile` (variable dimensions, `10b` monochrome, 1–32 tiles/frame, `8×15=120` frames) | `mfd=0, t=16` | `1,145.9 ms` | `213.6 ms` | **`5.37×`** | `145.6 ms` | **`1.47×`** | `172.60` / `77.42` | `275.86` | **`0.63×`** | `100%` |
+| `test10103_coklu_tile` (variable dimensions, `10b` monochrome, 1–32 tiles/frame, `8×15=120` frames) | `mfd=4, t=16` | `1,145.9 ms` | `209.1 ms` | **`5.48×`** | `139.7 ms` | **`1.50×`** | `181.05` / `77.42` | `298.96` | **`0.61×`** | `100%` |
+| `test25_8k_444_fg` (`7680×4320`, `8b` `4:4:4`, 8–120 tiles/frame + FG, `6` frames) | `mfd=0, t=8` | `1,296.8 ms` | `345.1 ms` | **`3.76×`** | `193.3 ms` | **`1.78×`** (`t=4`: `2.19×`) | `1,063.56` / `912.74` | `1,417.71` | **`0.75×`** (`t=4`: `0.86×`) | `100%` |
+| `test25_8k_120_tile` (`7680×4320`, `12b` monochrome, 80–120 tiles/frame, `10×2=20` frames) | `mfd=0, t=16` | `1,379.1 ms` | `385.6 ms` | **`3.58×`** | `161.6 ms` | **`2.39×`** | `855.05` / `550.19` | `1,021.40` | **`0.84×`** | `100%` |
 
 #### `.avif` Image Decoding + `RGBA8` Conversion (`av1oxide::avif` vs. C `libavif 1.4.2 + dav1d 1.5.4`)
 
@@ -451,10 +471,10 @@ Core suite progression on Apple M4 Pro (`run_bench.py`, Mach-O `3,569 KiB`, `v0.
 | `vq002_inter_gop` (`432×240`, `8b`, `10×10=100` frames) | `mfd=1, t=4` | `317.4 ms` | `289.4 ms` | `1.10×` | `240.4 ms` | **`1.20×`** | `8.44` / `2.25` | `5.97` | `1.41×` | `100%` |
 | `fg10_film_grain_50` (`352×288`, `10b`, `10×15=150` frames) | `mfd=1, t=8` | `144.1 ms` | `130.7 ms` | `1.10×` | `75.0 ms` | **`1.74×`** | `13.44` / `4.71` | `7.97` | `1.69×` | `100%` |
 | `ccvb_film_grain` (`640×480`, `8b`, `100×3=300` frames) | `mfd=1, t=8` | `584.6 ms` | `440.9 ms` | `1.33×` | `205.7 ms` | **`2.14×`** | `16.83` / `7.00` | `11.02` | `1.53×` | `100%` |
-| `test10103_coklu_tile` (`1024×1024`, `10b`, `16` tiles, `8×15=120` frames) | `mfd=0, t=14` | `1,344.8 ms` | `205.6 ms` | **`6.54×`** | `136.9 ms` | **`1.50×`** | `103.72` / `67.50` | `104.89` | **`0.99×`** | `100%` |
-| `test10103_coklu_tile` (`1024×1024`, `10b`, `16` tiles, `8×15=120` frames) | `mfd=4, t=14` | `1,344.8 ms` | `205.5 ms` | **`6.54×`** | `137.8 ms` | **`1.49×`** | `103.16` / `67.19` | `104.73` | **`0.98×`** | `100%` |
-| `test25_8k_444_fg` (`7680×4320`, `8b` `4:4:4`, `120` tiles + FG, `6` frames) | `mfd=0, t=14` | `1,383.0 ms` | `140.2 ms` | **`9.87×`** | `69.3 ms` | **`2.02×`** | `1,413.62` / `1,140.47` | `1,398.67` | **`1.01×`** (`t=8`: `0.90×`) | `100%` |
-| `test25_8k_120_tile` (`7680×4320`, `12b`, `120` tiles, `10×2=20` frames) | `mfd=0, t=14` | `1,347.1 ms` | `213.5 ms` | **`6.31×`** | `98.2 ms` | **`2.17×`** | `1,031.45` / `810.51` | `1,097.81` | **`0.94×`** | `100%` |
+| `test10103_coklu_tile` (variable dimensions, `10b` monochrome, 1–32 tiles/frame, `8×15=120` frames) | `mfd=0, t=14` | `1,344.8 ms` | `205.6 ms` | **`6.54×`** | `136.9 ms` | **`1.50×`** | `103.72` / `67.50` | `104.89` | **`0.99×`** | `100%` |
+| `test10103_coklu_tile` (variable dimensions, `10b` monochrome, 1–32 tiles/frame, `8×15=120` frames) | `mfd=4, t=14` | `1,344.8 ms` | `205.5 ms` | **`6.54×`** | `137.8 ms` | **`1.49×`** | `103.16` / `67.19` | `104.73` | **`0.98×`** | `100%` |
+| `test25_8k_444_fg` (`7680×4320`, `8b` `4:4:4`, 8–120 tiles/frame + FG, `6` frames) | `mfd=0, t=14` | `1,383.0 ms` | `140.2 ms` | **`9.87×`** | `69.3 ms` | **`2.02×`** | `1,413.62` / `1,140.47` | `1,398.67` | **`1.01×`** (`t=8`: `0.90×`) | `100%` |
+| `test25_8k_120_tile` (`7680×4320`, `12b` monochrome, 80–120 tiles/frame, `10×2=20` frames) | `mfd=0, t=14` | `1,347.1 ms` | `213.5 ms` | **`6.31×`** | `98.2 ms` | **`2.17×`** | `1,031.45` / `810.51` | `1,097.81` | **`0.94×`** | `100%` |
 
 #### `.avif` Image Decoding + `RGBA8` Conversion (`Apple M4 Pro`)
 
@@ -494,7 +514,7 @@ Production (`libyuv = ON`, system `libyuv 1913` NEON, `AUTOMATIC`) comparison an
 
 - **Single-Thread Baseline and Binary Code Pages (`1.33×–2.04×` RSS on small streams):** On low- and medium-resolution streams (`16×16` to `640×480`), `av1oxide` live heap usage is `0.28–8.25 MiB` across both architectures, while process resident set size (`7.5–16.9 MiB` on Linux `x86_64`, `4.2–15.4 MiB` on macOS `aarch64`) reflects the statically linked Rust runtime and SIMD dispatch code pages (`10.3 MiB` ELF on `x86_64`, `3.5 MiB` Mach-O on `aarch64`) compared to `dav1d`'s smaller C binary mapping.
 - **8K Strip-Based Film Grain, Wavefront Tiles, and Keyframe `RefMvs`/`tmvs` Skipping (`1.08×–1.09×` single-thread, `0.75×–1.01×` multi-thread RSS):** Skipping unused `RefMvs::grid` and `tmvs` allocations on `Key`/`Intra` frames, replacing full-frame `pre_cdef` copies with a `4`-row `LrCdefBackup` boundary buffer, executing `LoopFilter`/`CDEF`/`LR` in-place across parallel strips, and scheduling tile decoding in wavefronts reduced `test25_8k_444_fg` (`7680×4320`, `4:4:4` + FG) multi-thread Peak RSS to `1,063.6 MiB` (`0.75×` at `t=8` on `x86_64`, `345.1 ms` / `1.78×` vs. `dav1d`) and `test25_8k_120_tile` (`t=16` on `x86_64`) decode time from `477.7 ms` (`2.83×`) in `v0.5.0` to `385.6 ms` (`2.39×`, live heap `550.2 MiB`, Peak RSS `855.1 MiB` / `0.84×` vs. `dav1d`).
-- **Multi-Tile Scratch Reuse (`0.61×–0.63×` RSS on `x86_64`, `0.98×–0.99×` on Apple M4 Pro):** On `1024×1024` `16`-tile `10-bit` streams (`test10103_coklu_tile`), `av1oxide` records `172.6–181.1 MiB` Peak RSS (`77.4 MiB` live heap) vs. `275.9–299.0 MiB` for `dav1d` (`0.61×–0.63×`) at `t=16` on Linux `x86_64`, and `103.2–103.7 MiB` Peak RSS (`67.2–67.5 MiB` live heap) vs. `104.7–104.9 MiB` for `dav1d` (`0.98×–0.99×`) at `t=14` on Apple M4 Pro, by reusing bounded worker scratch slots (`ScratchPool`) and recycled plane buffers (`DecodeBufPool`) on demand.
+- **Multi-Tile Scratch Reuse (`0.61×–0.63×` RSS on `x86_64`, `0.98×–0.99×` on Apple M4 Pro):** On `test10103_coklu_tile` (10-bit monochrome, 1–32 tiles per frame), `av1oxide` records `172.6–181.1 MiB` Peak RSS (`77.4 MiB` live heap) vs. `275.9–299.0 MiB` for `dav1d` (`0.61×–0.63×`) at `t=16` on Linux `x86_64`, and `103.2–103.7 MiB` Peak RSS (`67.2–67.5 MiB` live heap) vs. `104.7–104.9 MiB` for `dav1d` (`0.98×–0.99×`) at `t=14` on Apple M4 Pro, by reusing bounded worker scratch slots (`ScratchPool`) and recycled plane buffers (`DecodeBufPool`) on demand.
 - **`.avif` Native `u8` Planes, `libyuv=OFF` vs. `libyuv=ON`, and Stage Breakdown:** Storing `8-bit` AVIF channels natively as `u8` (`AvifPlane::U8`) and executing specialized `(9, 3, 3, 1)/16` row-pair YUVA→RGB conversion across `std::thread::scope` strips reduced `x86_64` `avif_corpus_156_t4` time to `2,171.8 ms` (`0.876×` vs. C `libavif` `libyuv=OFF`, Peak RSS `125.5 MiB` / `1.21×`, live heap `51.7 MiB`) and `avif_bbb_4k_t8` time to `87.3 ms` (`0.318×` vs. `libyuv=OFF`, Peak RSS `63.4 MiB` / `1.23×`). When C `libavif` enables hand-written `libyuv` SIMD assembly (`1960` on `x86_64`, `1913` on Apple M4 Pro), its `YUVA → RGBA8` stage drops from `600.93 ms` to `59.47 ms` (`x86_64` corpus) and from `673.17 ms` to `49.34 ms` (M4 Pro corpus); against that production reference, `100% #![forbid(unsafe_code)]` `av1oxide::avif` measures `1.146×` (`x86_64`) and `1.220×` (M4 Pro) total on `avif_corpus_156_t4`, and `1.665×` (`x86_64`) and `1.880×` (M4 Pro) total on `avif_bbb_4k_t8`.
 
 ---

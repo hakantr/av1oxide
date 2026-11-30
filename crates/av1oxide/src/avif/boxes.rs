@@ -147,11 +147,20 @@ pub(crate) struct EntityToGroup {
     pub(crate) entity_ids: Vec<u32>,
 }
 
-/// Ekleme sırasını koruyan deterministik `FxBuildHasher` tabanlı harita.
-pub(crate) type FxIndexMap<K, V> = indexmap::IndexMap<K, V, rustc_hash::FxBuildHasher>;
+// Dosyadan gelen kimlikler için std kipinde rastgele anahtar kullanılır.
+// IndexMap ve IndexSet yineleme sırasını hash değerlerinden bağımsız tutar.
+#[cfg(feature = "std")]
+type ItemIdHasher = std::hash::RandomState;
 
-/// Ekleme sırasını koruyan deterministik `FxBuildHasher` tabanlı küme.
-pub(crate) type FxIndexSet<T> = indexmap::IndexSet<T, rustc_hash::FxBuildHasher>;
+// no_std kipinde platform rastgelelik kaynağı gerektirmeyen hasher kullanılır.
+#[cfg(not(feature = "std"))]
+type ItemIdHasher = rustc_hash::FxBuildHasher;
+
+/// Dosyadaki öğe kimlikleri için ekleme sırasını koruyan harita.
+pub(crate) type ItemIndexMap<K, V> = indexmap::IndexMap<K, V, ItemIdHasher>;
+
+/// Dosyadaki öğe kimlikleri için ekleme sırasını koruyan küme.
+pub(crate) type ItemIndexSet<T> = indexmap::IndexSet<T, ItemIdHasher>;
 
 /// `idat` kutusu depolaması: normal `meta` kutusunda dosya içi ofset aralığı (`0` kopya,
 /// öz-referanssız), `cmin` sıkıştırılmış `meta` kutusunda sahipli bayt vektörü.
@@ -170,10 +179,10 @@ pub(crate) struct AvifContainer<'a> {
     pub(crate) major_brand: [u8; 4],
     pub(crate) compatible_brands: Vec<[u8; 4]>,
     pub(crate) primary_item_id: u32,
-    pub(crate) items: FxIndexMap<u32, ItemInfoEntry>,
+    pub(crate) items: ItemIndexMap<u32, ItemInfoEntry>,
     pub(crate) properties: Vec<ItemProperty>,
-    pub(crate) associations: FxIndexMap<u32, Vec<PropertyAssoc>>,
-    pub(crate) locations: FxIndexMap<u32, IlocItem>,
+    pub(crate) associations: ItemIndexMap<u32, Vec<PropertyAssoc>>,
+    pub(crate) locations: ItemIndexMap<u32, IlocItem>,
     pub(crate) references: Vec<ItemReference>,
     pub(crate) entity_groups: Vec<EntityToGroup>,
     pub(crate) idat: IdatStorage,
@@ -191,8 +200,9 @@ const ZIP_BOMB_THRESHOLD_BYTES: usize = 64 * 1024;
 #[cfg(feature = "std")]
 const MAX_EXPANSION_RATIO: usize = 1024;
 
-/// `flate2::bufread` açıcılarının (`ZlibDecoder` / `DeflateDecoder` / `GzDecoder`) iç `InflateState`
-/// (`~43,3 KiB`) ve başlık durumu için ayırdığı yığın belleği üst sınırı (`48 KiB`).
+/// `flate2::bufread` açıcılarının zlib-rs durumu ve DEFLATE penceresi için
+/// ayırdığı bellek karşılığı (`48 KiB` toplam bütçe). zlib-rs 0.6.9 bu durum
+/// ve pencereyi hizalama payıyla birlikte tek ayırmada kurar.
 #[cfg(feature = "std")]
 pub(crate) const FLATE2_DECOMPRESS_STATE_BYTES: usize = 48 * 1024;
 
@@ -724,13 +734,10 @@ fn parse_meta_box_cow<'a>(
     butce: &Arc<Butce>,
 ) -> Result<AvifContainer<'a>> {
     let mut primary_item_id: Option<u32> = None;
-    let mut items: FxIndexMap<u32, ItemInfoEntry> =
-        FxIndexMap::with_hasher(rustc_hash::FxBuildHasher);
+    let mut items: ItemIndexMap<u32, ItemInfoEntry> = ItemIndexMap::default();
     let mut properties: Vec<ItemProperty> = Vec::new();
-    let mut associations: FxIndexMap<u32, Vec<PropertyAssoc>> =
-        FxIndexMap::with_hasher(rustc_hash::FxBuildHasher);
-    let mut locations: FxIndexMap<u32, IlocItem> =
-        FxIndexMap::with_hasher(rustc_hash::FxBuildHasher);
+    let mut associations: ItemIndexMap<u32, Vec<PropertyAssoc>> = ItemIndexMap::default();
+    let mut locations: ItemIndexMap<u32, IlocItem> = ItemIndexMap::default();
     let mut references: Vec<ItemReference> = Vec::new();
     let mut entity_groups: Vec<EntityToGroup> = Vec::new();
     let mut seen_pitm = false;
@@ -968,7 +975,7 @@ fn parse_grpl(
     Ok(())
 }
 
-/// `FxIndexMap<K, V>` (`indexmap 2.x`: `Vec<Bucket<K, V>>` + `hashbrown::RawTable<usize>`)
+/// `ItemIndexMap<K, V>` (`indexmap 2.x`: `Vec<Bucket<K, V>>` + `hashbrown::RawTable<usize>`)
 /// için `cap` girdilik rezervasyonun gerçek yığın bayt tahminini döndürür.
 fn indexmap_table_bytes<K, V>(cap: usize) -> usize {
     if cap == 0 {
@@ -984,7 +991,7 @@ fn indexmap_table_bytes<K, V>(cap: usize) -> usize {
 }
 
 fn reserve_indexmap_exact<K, V>(
-    map: &mut FxIndexMap<K, V>,
+    map: &mut ItemIndexMap<K, V>,
     additional: usize,
     guard: &mut ButceTutucu,
 ) -> Result<()> {
@@ -1015,7 +1022,7 @@ fn reserve_indexmap_exact<K, V>(
 }
 
 pub(crate) fn reserve_indexset_exact<T>(
-    set: &mut FxIndexSet<T>,
+    set: &mut ItemIndexSet<T>,
     additional: usize,
     guard: &mut ButceTutucu,
 ) -> Result<()> {
@@ -1047,7 +1054,7 @@ pub(crate) fn reserve_indexset_exact<T>(
 
 fn parse_iinf(
     payload: &[u8],
-    items: &mut FxIndexMap<u32, ItemInfoEntry>,
+    items: &mut ItemIndexMap<u32, ItemInfoEntry>,
     guard: &mut ButceTutucu,
 ) -> Result<()> {
     let (ver, _flags, body) = read_full_box(payload)?;
@@ -1167,7 +1174,7 @@ fn parse_infe(payload: &[u8], guard: &mut ButceTutucu) -> Result<ItemInfoEntry> 
 fn parse_iprp(
     payload: &[u8],
     properties: &mut Vec<ItemProperty>,
-    associations: &mut FxIndexMap<u32, Vec<PropertyAssoc>>,
+    associations: &mut ItemIndexMap<u32, Vec<PropertyAssoc>>,
     guard: &mut ButceTutucu,
 ) -> Result<()> {
     let mut offset = 0usize;
@@ -1544,7 +1551,7 @@ pub(crate) fn parse_property_boxes(
 fn parse_ipma(
     payload: &[u8],
     properties: &[ItemProperty],
-    associations: &mut FxIndexMap<u32, Vec<PropertyAssoc>>,
+    associations: &mut ItemIndexMap<u32, Vec<PropertyAssoc>>,
     seen_ipma_mask: &mut u8,
     guard: &mut ButceTutucu,
 ) -> Result<()> {
@@ -1693,7 +1700,7 @@ fn parse_ipma(
 
 fn parse_iloc(
     payload: &[u8],
-    locations: &mut FxIndexMap<u32, IlocItem>,
+    locations: &mut ItemIndexMap<u32, IlocItem>,
     guard: &mut ButceTutucu,
 ) -> Result<()> {
     let (ver, _flags, body) = read_full_box(payload)?;
@@ -1885,7 +1892,7 @@ fn parse_iref(
     let mut seen_dimg_from_len = 0usize;
     let mut _seen_dimg_from_guard = ButceTutucu::bos(butce);
     let mut seen_dimg_from_set = if dimg_box_count > 64 {
-        let mut set = FxIndexSet::with_hasher(rustc_hash::FxBuildHasher);
+        let mut set = ItemIndexSet::default();
         reserve_indexset_exact(&mut set, dimg_box_count, &mut _seen_dimg_from_guard)?;
         Some(set)
     } else {
@@ -1944,7 +1951,7 @@ fn parse_iref(
 
         let mut _seen_to_guard = ButceTutucu::bos(butce);
         let mut seen_dimg = if is_dimg && ref_count > 64 {
-            let mut set = FxIndexSet::with_hasher(rustc_hash::FxBuildHasher);
+            let mut set = ItemIndexSet::default();
             reserve_indexset_exact(&mut set, ref_count, &mut _seen_to_guard)?;
             Some(set)
         } else {

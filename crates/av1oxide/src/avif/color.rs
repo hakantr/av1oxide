@@ -184,7 +184,7 @@ fn build_alpha_u8_lut(bit_depth: BitDepth) -> Vec<u8> {
     lut
 }
 
-/// NaN içermeyen sonlu `f32` değerlerini dallanmasız `[0.0, 1.0]` aralığına kırpar.
+/// NaN değerini koruyarak `f32` değerini `[0.0, 1.0]` aralığına kırpar.
 #[inline(always)]
 #[allow(clippy::manual_clamp)]
 fn clamp01(v: f32) -> f32 {
@@ -263,7 +263,13 @@ trait MatrixKernel: Copy + Send + Sync {
     }
 
     #[inline(always)]
-    fn to_rgb_f32x4(&self, y: [(u16, f32); 4], cb: [f32; 4], cr: [f32; 4]) -> [(f32, f32, f32); 4] {
+    fn to_rgb_f32x4(
+        &self,
+        y: [(u16, f32); 4],
+        cb: [f32; 4],
+        cr: [f32; 4],
+        _clamp_rgb: bool,
+    ) -> [(f32, f32, f32); 4] {
         core::array::from_fn(|i| self.to_rgb_f32(y[i].0, y[i].1, cb[i], cr[i]))
     }
 }
@@ -300,7 +306,13 @@ impl MatrixKernel for StandardMatrix {
     }
 
     #[inline(always)]
-    fn to_rgb_f32x4(&self, y: [(u16, f32); 4], cb: [f32; 4], cr: [f32; 4]) -> [(f32, f32, f32); 4] {
+    fn to_rgb_f32x4(
+        &self,
+        y: [(u16, f32); 4],
+        cb: [f32; 4],
+        cr: [f32; 4],
+        clamp_rgb: bool,
+    ) -> [(f32, f32, f32); 4] {
         let y = y.map(|(_, normalized)| normalized);
         // Aynı IEEE-754 işlem sırasını her piksel için koruyarak kanalları ayrı hesapla.
         let red: [f32; 4] = core::array::from_fn(|i| y[i] + self.c_r * cr[i]);
@@ -308,128 +320,25 @@ impl MatrixKernel for StandardMatrix {
             y[i] - ((2.0 * ((self.k_kr * cr[i]) + (self.k_kb * cb[i]))) / self.kg)
         });
         let blue: [f32; 4] = core::array::from_fn(|i| y[i] + self.c_b * cb[i]);
-        core::array::from_fn(|i| (clamp01(red[i]), clamp01(green[i]), clamp01(blue[i])))
+        if clamp_rgb {
+            core::array::from_fn(|i| (clamp01(red[i]), clamp01(green[i]), clamp01(blue[i])))
+        } else {
+            core::array::from_fn(|i| (red[i], green[i], blue[i]))
+        }
     }
 }
 
-/// `no_std` + `alloc` kipinde `%100 #![forbid(unsafe_code)]` IEEE-754 `f64` matematik yardımcıları.
-///
-/// `std` açıkken doğrudan standart kütüphane (`f64::sqrt`, `f64::ln`, `f64::exp`, `f64::powf`,
-/// `f32::round`) çağrılır; `no_std` kipinde `< 1 ULP` hassasiyetli saf polinom + Newton-Raphson
-/// yaklaşımları kullanılır.
+/// Standart kütüphane yöntemleri ve `no_std` için libm renk matematiği.
 mod math {
+    // Cargo bağımlılığı iki kipte de derler. std üretim yolu kendi matematik yöntemlerini kullanır.
+    #[cfg(all(feature = "std", not(test)))]
+    use libm as _;
+
     #[cfg(any(not(feature = "std"), test))]
     pub(super) mod nostd {
-        const LN2_HI: f64 = core::f64::consts::LN_2;
-        const LN2_LO: f64 = 2.319_046_813_846_299_6e-17;
-        const INV_LN2: f64 = core::f64::consts::LOG2_E;
-        const SQRT_2: f64 = core::f64::consts::SQRT_2;
+        pub(crate) use libm::{exp, log as ln, roundf as round_f32, sqrt};
 
-        /// `x >= 0` için 6 adımlı Newton-Raphson IEEE-754 `f64` karekök (`< 0.5 ULP`).
-        #[inline]
-        pub(crate) fn sqrt(x: f64) -> f64 {
-            if x <= 0.0 || x.is_nan() || !x.is_finite() {
-                return if x == 0.0 { x } else { f64::NAN };
-            }
-            let bits = x.to_bits();
-            let mut g = f64::from_bits((bits >> 1) + (0x3ff0_0000_0000_0000u64 >> 1));
-            for _ in 0..6 {
-                g = 0.5 * (g + x / g);
-            }
-            g
-        }
-
-        /// `x > 0` için doğal logaritma (`ln(x)`, `< 1 ULP`).
-        #[inline]
-        pub(crate) fn ln(x: f64) -> f64 {
-            if x <= 0.0 || x.is_nan() || !x.is_finite() {
-                return if x == 0.0 {
-                    f64::NEG_INFINITY
-                } else if x.is_infinite() && x > 0.0 {
-                    f64::INFINITY
-                } else {
-                    f64::NAN
-                };
-            }
-            let mut bits = x.to_bits();
-            let mut exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
-            // Alt-normal (subnormal) normalize etme.
-            if exp == -1023 {
-                let scaled = x * f64::from_bits((1023 + 54) << 52);
-                bits = scaled.to_bits();
-                exp = ((bits >> 52) & 0x7ff) as i32 - 1023 - 54;
-            }
-            let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
-            if m > SQRT_2 {
-                m *= 0.5;
-                exp += 1;
-            }
-            // m ∈ [sqrt(0.5), sqrt(2)] ⇒ |u| <= 0.1716, u^2 <= 0.02945
-            let u = (m - 1.0) / (m + 1.0);
-            let u2 = u * u;
-            // 2u * (1 + u^2/3 + u^4/5 + ... + u^18/19)
-            let poly = 1.0 / 19.0;
-            let poly = 1.0 / 17.0 + u2 * poly;
-            let poly = 1.0 / 15.0 + u2 * poly;
-            let poly = 1.0 / 13.0 + u2 * poly;
-            let poly = 1.0 / 11.0 + u2 * poly;
-            let poly = 1.0 / 9.0 + u2 * poly;
-            let poly = 1.0 / 7.0 + u2 * poly;
-            let poly = 1.0 / 5.0 + u2 * poly;
-            let poly = 1.0 / 3.0 + u2 * poly;
-            let poly = 1.0 + u2 * poly;
-            let ln_m = 2.0 * u * poly;
-            let ef = f64::from(exp);
-            (ef * LN2_HI) + (ln_m + ef * LN2_LO)
-        }
-
-        /// `x` için üstel fonksiyon (`exp(x)`, `< 1 ULP`).
-        #[inline]
-        pub(crate) fn exp(x: f64) -> f64 {
-            if x.is_nan() {
-                return f64::NAN;
-            }
-            if x > 709.782_712_893_384 {
-                return f64::INFINITY;
-            }
-            if x < -745.133_219_101_941_2 {
-                return 0.0;
-            }
-            let kf = x * INV_LN2;
-            let k = if kf >= 0.0 {
-                (kf + 0.5) as i32
-            } else {
-                (kf - 0.5) as i32
-            };
-            let kd = f64::from(k);
-            let r = (x - kd * LN2_HI) - kd * LN2_LO;
-            // |r| <= ln(2)/2 ≈ 0.3466 ⇒ 13. derece Taylor < 4e-18
-            let mut p = 1.0 / 6_227_020_800.0; // 1/13!
-            p = 1.0 / 479_001_600.0 + r * p; // 1/12!
-            p = 1.0 / 39_916_800.0 + r * p; // 1/11!
-            p = 1.0 / 3_628_800.0 + r * p; // 1/10!
-            p = 1.0 / 362_880.0 + r * p; // 1/9!
-            p = 1.0 / 40_320.0 + r * p; // 1/8!
-            p = 1.0 / 5_040.0 + r * p; // 1/7!
-            p = 1.0 / 720.0 + r * p; // 1/6!
-            p = 1.0 / 120.0 + r * p; // 1/5!
-            p = 1.0 / 24.0 + r * p; // 1/4!
-            p = 1.0 / 6.0 + r * p; // 1/3!
-            p = 0.5 + r * p; // 1/2!
-            p = 1.0 + r * p;
-            let er = 1.0 + r * p;
-            // 2^k ile çarp (alt-normal aralığı için iki aşamalı ölçekleme).
-            if k >= -1022 {
-                er * f64::from_bits(((k + 1023) as u64) << 52)
-            } else {
-                let half = k / 2;
-                let rem = k - half;
-                er * f64::from_bits(((half + 1023) as u64) << 52)
-                    * f64::from_bits(((rem + 1023) as u64) << 52)
-            }
-        }
-
-        /// `x >= 0` için kuvvet (`x^y`, `< 1 ULP` tipik hassasiyet).
+        /// Negatif olmayan AVIF aktarım eğrisi girdileri için kuvvet.
         #[inline]
         pub(crate) fn powf(x: f64, y: f64) -> f64 {
             if y == 0.0 || x == 1.0 {
@@ -442,19 +351,6 @@ mod math {
                 return f64::NAN;
             }
             exp(y * ln(x))
-        }
-
-        /// Sıfırdan uzağa yarı-yuvarlama (`f32::round` karşılığı).
-        #[inline]
-        pub(crate) fn round_f32(x: f32) -> f32 {
-            if !x.is_finite() || x.abs() >= 8_388_608.0 {
-                return x;
-            }
-            if x >= 0.0 {
-                ((x + 0.5) as i64) as f32
-            } else {
-                ((x - 0.5) as i64) as f32
-            }
         }
     }
 
@@ -806,6 +702,9 @@ trait PixelSink: Copy + Send + Sync {
         Self: 'r;
 
     const CHANNELS: usize;
+    // Doğrudan 8-bit RGB yazarken (0.5 + v * 255.0) as u8, [0, 1] dışındaki
+    // değerler için de önceden kırpılan değerle aynı baytı verir.
+    const CLAMP_RGB: bool = true;
 
     fn row_alpha(&self, row: usize) -> Self::RowAlpha<'_>;
 
@@ -835,6 +734,7 @@ impl PixelSink for Rgb8Sink {
     type Channel = u8;
     type RowAlpha<'r> = ();
     const CHANNELS: usize = 3;
+    const CLAMP_RGB: bool = false;
 
     #[inline(always)]
     fn row_alpha(&self, _row: usize) {}
@@ -862,6 +762,7 @@ impl PixelSink for Rgba8OpaqueSink {
     type Channel = u8;
     type RowAlpha<'r> = ();
     const CHANNELS: usize = 4;
+    const CLAMP_RGB: bool = false;
 
     #[inline(always)]
     fn row_alpha(&self, _row: usize) {}
@@ -1696,7 +1597,7 @@ fn convert_c420_row_pair<S: SampleSource, M: MatrixKernel, O: PixelSink>(
                 (rtr, gtr, btr),
                 (rbl, gbl, bbl),
                 (rbr, gbr, bbr),
-            ] = matrix.to_rgb_f32x4(y, cb, cr);
+            ] = matrix.to_rgb_f32x4(y, cb, cr, O::CLAMP_RGB);
             sink.write_rgb(ot_l, rtl, gtl, btl, a_top, x_l);
             sink.write_rgb(ot_r, rtr, gtr, btr, a_top, x_r);
             sink.write_rgb(ob_l, rbl, gbl, bbl, a_bot, x_l);
@@ -2806,6 +2707,13 @@ mod tests {
     fn nostd_math_matches_std_accuracy() {
         use super::math::nostd;
 
+        let below_half = f32::from_bits(0.5_f32.to_bits() - 1);
+        assert_eq!(nostd::round_f32(below_half).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(
+            nostd::round_f32(-below_half).to_bits(),
+            (-0.0_f32).to_bits()
+        );
+
         for i in 1..=200 {
             let x = (i as f64) / 200.0;
             let sq = nostd::sqrt(x);
@@ -2881,6 +2789,8 @@ mod tests {
 
     #[test]
     fn standard_matrix_four_pixel_matches_scalar_bits() {
+        use super::{PixelSink, Rgba8OpaqueSink};
+
         // Sınırlı aralık uçları ve kroma, işaretli sıfır, 8-bit yuvarlama eşikleri.
         let cases = core::hint::black_box([
             (
@@ -2910,17 +2820,33 @@ mod tests {
             ),
         ]);
         let bits = |(r, g, b): (f32, f32, f32)| [r.to_bits(), g.to_bits(), b.to_bits()];
+        let rgba8 = |(r, g, b)| {
+            let mut pixel = [0; 4];
+            Rgba8OpaqueSink.write_rgb(&mut pixel, r, g, b, (), 0);
+            pixel
+        };
 
         for (coefficients, primaries) in [(1, 1), (6, 6), (9, 9), (12, 12)] {
             let (kr, kb) = matrix_kr_kb(coefficients, primaries);
             let matrix = StandardMatrix::new(kr, kb);
             for (y, cb, cr) in cases {
-                let actual = matrix.to_rgb_f32x4(y, cb, cr).map(bits);
-                let expected: [[u32; 3]; 4] = core::array::from_fn(|i| {
+                let actual = matrix.to_rgb_f32x4(y, cb, cr, true);
+                let expected = core::array::from_fn(|i| {
                     let (sample, normalized) = y[i];
-                    bits(matrix.to_rgb_f32(sample, normalized, cb[i], cr[i]))
+                    matrix.to_rgb_f32(sample, normalized, cb[i], cr[i])
                 });
-                assert_eq!(actual, expected, "matrix={coefficients}, y={y:?}");
+                assert_eq!(
+                    actual.map(bits),
+                    expected.map(bits),
+                    "matrix={coefficients}, y={y:?}"
+                );
+                assert_eq!(
+                    matrix
+                        .to_rgb_f32x4(y, cb, cr, Rgba8OpaqueSink::CLAMP_RGB)
+                        .map(rgba8),
+                    expected.map(rgba8),
+                    "matrix={coefficients}, y={y:?}"
+                );
             }
         }
     }

@@ -59,6 +59,7 @@ bytemuck.workspace = true
 crossbeam-utils.workspace = true
 flate2 = { workspace = true, optional = true }
 indexmap.workspace = true
+libm.workspace = true
 memchr.workspace = true
 rustc-hash.workspace = true
 

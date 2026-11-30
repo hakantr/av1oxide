@@ -96,12 +96,24 @@ pub(crate) fn resolve_effective_threads(n_threads: usize) -> usize {
 }
 
 /// `grid` (`ImageGrid`) tanımlayıcısı.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct GridDescriptor {
     rows: u32,
     cols: u32,
     output_width: u32,
     output_height: u32,
+}
+
+#[derive(Clone, Copy)]
+struct GridLuma {
+    descriptor: GridDescriptor,
+    expand_alpha_range: bool,
+}
+
+struct DecodedItem {
+    planar: PlanarBuffer,
+    raw_dimensions: (u32, u32),
+    grid_luma: Option<GridLuma>,
 }
 
 /// Yardımcı alfa kanalının kapsayıcı içindeki temsil biçimi.
@@ -508,7 +520,7 @@ fn inspect_item_dimensions(
                 }
             } else {
                 let mut seen_guard = ButceTutucu::bos(butce);
-                let mut seen = crate::avif::boxes::FxIndexSet::default();
+                let mut seen = crate::avif::boxes::ItemIndexSet::default();
                 crate::avif::boxes::reserve_indexset_exact(&mut seen, tile_count, &mut seen_guard)?;
                 seen.insert(first_tile);
                 for &tid in &tile_ids[1..] {
@@ -1383,7 +1395,7 @@ fn parse_info_from_container(
                     }
                 } else {
                     let mut seen_guard = ButceTutucu::bos(butce);
-                    let mut seen = crate::avif::boxes::FxIndexSet::default();
+                    let mut seen = crate::avif::boxes::ItemIndexSet::default();
                     crate::avif::boxes::reserve_indexset_exact(
                         &mut seen,
                         alpha_tile_ids.len(),
@@ -1640,6 +1652,21 @@ pub(crate) fn limited_to_full_y_u16(bit_depth: BitDepth, v: u16) -> u16 {
     let span = max_y - min_y;
     let expanded = (((i32::from(v) - min_y) * full_y) + (span / 2)) / span;
     expanded.clamp(0, full_y) as u16
+}
+
+fn expand_alpha_range(plane: &mut PlaneStorage, bit_depth: BitDepth) {
+    match plane {
+        PlaneStorage::U8(samples) => {
+            for sample in samples {
+                *sample = LIMITED_TO_FULL_Y_8BIT[usize::from(*sample)];
+            }
+        }
+        PlaneStorage::U16(samples) => {
+            for sample in samples {
+                *sample = limited_to_full_y_u16(bit_depth, *sample);
+            }
+        }
+    }
 }
 
 pub(crate) fn extract_plane(
@@ -1937,18 +1964,7 @@ fn decode_av01_item(
     // AVIF v1.0.0 geriye dönük uyumluluğu (`libavif` `avifImageLimitedToFullAlpha`):
     // Alfa düzlemi sınırlı aralıkta (`color_range == 0`) kodlanmışsa tam aralığa genişletilir.
     if is_alpha && seq_color.is_some_and(|c| !c.full_range) {
-        match &mut y_plane {
-            PlaneStorage::U8(samples) => {
-                for sample in samples {
-                    *sample = LIMITED_TO_FULL_Y_8BIT[usize::from(*sample)];
-                }
-            }
-            PlaneStorage::U16(samples) => {
-                for sample in samples {
-                    *sample = limited_to_full_y_u16(bit_depth, *sample);
-                }
-            }
-        }
+        expand_alpha_range(&mut y_plane, bit_depth);
     }
 
     Ok(PlanarBuffer {
@@ -2387,7 +2403,7 @@ fn decode_grid_tiles_into_canvas(
     is_alpha: bool,
     depth: usize,
     butce: &Arc<Butce>,
-) -> Result<PlanarBuffer> {
+) -> Result<(PlanarBuffer, Option<GridLuma>)> {
     check_pixel_and_byte_budget(grid.output_width, grid.output_height, 0, config)?;
     let rows = grid.rows as usize;
     let cols = grid.cols as usize;
@@ -2407,7 +2423,7 @@ fn decode_grid_tiles_into_canvas(
         (1..tile_ids.len()).any(|i| tile_ids[..i].contains(&tile_ids[i]))
     } else {
         let mut seen_guard = ButceTutucu::bos(butce);
-        let mut seen = crate::avif::boxes::FxIndexSet::default();
+        let mut seen = crate::avif::boxes::ItemIndexSet::default();
         crate::avif::boxes::reserve_indexset_exact(&mut seen, tile_ids.len(), &mut seen_guard)?;
         let mut dup = false;
         for &tid in tile_ids {
@@ -2534,6 +2550,8 @@ fn decode_grid_tiles_into_canvas(
     let raw_chroma_format = first_tile.raw_chroma_format;
     let av1c_key = first_tile.av1c_key;
     let seq_color = first_tile.seq_color;
+    let expand_alpha_range = seq_color.is_some_and(|c| !c.full_range);
+    let mut uniform_range = !is_alpha;
 
     if tile_w == 0 || tile_h == 0 {
         return Err(Error::InvalidData("grid karo boyutu sıfır olamaz"));
@@ -2548,6 +2566,7 @@ fn decode_grid_tiles_into_canvas(
             raw_chroma_format,
             av1c_key,
         )?;
+        uniform_range &= tile.seq_color.is_some_and(|c| !c.full_range) == expand_alpha_range;
     }
 
     let out_w = grid.output_width as usize;
@@ -2668,6 +2687,7 @@ fn decode_grid_tiles_into_canvas(
                 raw_chroma_format,
                 av1c_key,
             )?;
+            uniform_range &= tile.seq_color.is_some_and(|c| !c.full_range) == expand_alpha_range;
             copy_tile_for_unique_index(
                 tile,
                 u_idx,
@@ -2685,7 +2705,7 @@ fn decode_grid_tiles_into_canvas(
     )?;
     drop((dedup_unique_ids, cell_head, cell_next, grid_plan_guard));
 
-    Ok(PlanarBuffer {
+    let planar = PlanarBuffer {
         width: grid.output_width,
         height: grid.output_height,
         chroma_width: out_cw as u32,
@@ -2703,7 +2723,12 @@ fn decode_grid_tiles_into_canvas(
         v_plane: v_canvas,
         seq_color,
         budget_guard: canvas_guard,
-    })
+    };
+    let grid_luma = uniform_range.then_some(GridLuma {
+        descriptor: grid,
+        expand_alpha_range,
+    });
+    Ok((planar, grid_luma))
 }
 
 fn decode_grid_wave(
@@ -3113,7 +3138,7 @@ fn decode_grid_item(
     is_alpha: bool,
     depth: usize,
     butce: &Arc<Butce>,
-) -> Result<PlanarBuffer> {
+) -> Result<(PlanarBuffer, Option<GridLuma>)> {
     let (grid_bytes, grid_guard) = container.resolve_item_data(item_id, butce)?;
     let grid = parse_grid_descriptor(&grid_bytes)?;
     drop((grid_bytes, grid_guard));
@@ -3142,7 +3167,7 @@ fn decode_item_planar(
         depth,
         butce,
     )
-    .map(|(buf, _, _)| buf)
+    .map(|item| item.planar)
 }
 
 fn decode_item_planar_with_raw_dims(
@@ -3153,7 +3178,7 @@ fn decode_item_planar_with_raw_dims(
     is_alpha: bool,
     depth: usize,
     butce: &Arc<Butce>,
-) -> Result<(PlanarBuffer, u32, u32)> {
+) -> Result<DecodedItem> {
     if depth > 8 {
         return Err(Error::InvalidData(
             "AVIF öğe referans zinciri derinlik sınırını aştı",
@@ -3163,15 +3188,18 @@ fn decode_item_planar_with_raw_dims(
         .item_info(item_id)
         .ok_or(Error::InvalidData("AVIF öğesi iinf içinde bulunamadı"))?;
 
-    let mut buf = match &info.item_type {
-        b"av01" => decode_av01_item(
-            container,
-            item_id,
-            config,
-            threads_for_item,
-            is_alpha,
-            butce,
-        )?,
+    let (mut buf, grid_luma) = match &info.item_type {
+        b"av01" => (
+            decode_av01_item(
+                container,
+                item_id,
+                config,
+                threads_for_item,
+                is_alpha,
+                butce,
+            )?,
+            None,
+        ),
         b"grid" => decode_grid_item(container, item_id, config, is_alpha, depth, butce)?,
         b"iden" => {
             let mut targets = container.references_from(item_id, b"dimg");
@@ -3180,15 +3208,18 @@ fn decode_item_planar_with_raw_dims(
                     "iden öğesi tek bir dimg referansı içermelidir",
                 ));
             };
-            decode_item_planar(
-                container,
-                target_0,
-                config,
-                threads_for_item,
-                is_alpha,
-                depth + 1,
-                butce,
-            )?
+            (
+                decode_item_planar(
+                    container,
+                    target_0,
+                    config,
+                    threads_for_item,
+                    is_alpha,
+                    depth + 1,
+                    butce,
+                )?,
+                None,
+            )
         }
         _ => return Err(Error::Unsupported("desteklenmeyen AVIF görüntü öğesi türü")),
     };
@@ -3254,11 +3285,102 @@ fn decode_item_planar_with_raw_dims(
             "katı kipte (strict) görüntü öğesinde ispe özelliği zorunludur",
         ));
     }
-    let pre_xform_w = buf.width;
-    let pre_xform_h = buf.height;
+    let raw_dimensions = (buf.width, buf.height);
 
     apply_item_transforms(container, item_id, &mut buf, butce)?;
-    Ok((buf, pre_xform_w, pre_xform_h))
+    Ok(DecodedItem {
+        planar: buf,
+        raw_dimensions,
+        grid_luma,
+    })
+}
+
+fn reuse_alpha_grid_luma(
+    container: &AvifContainer<'_>,
+    alpha_id: u32,
+    primary: &DecodedItem,
+    config: &AvifDecodeConfig,
+    butce: &Arc<Butce>,
+) -> Result<Option<PlanarBuffer>> {
+    let Some(luma) = primary.grid_luma else {
+        return Ok(None);
+    };
+    let primary_id = container.primary_item_id;
+    if !container
+        .item_info(alpha_id)
+        .is_some_and(|item| &item.item_type == b"grid")
+        || !container
+            .references_from(primary_id, b"dimg")
+            .eq(container.references_from(alpha_id, b"dimg"))
+    {
+        return Ok(None);
+    }
+
+    let (grid_bytes, grid_guard) = container.resolve_item_data(alpha_id, butce)?;
+    let descriptor = parse_grid_descriptor(&grid_bytes)?;
+    drop((grid_bytes, grid_guard));
+    if descriptor != luma.descriptor {
+        return Ok(None);
+    }
+
+    let color = &primary.planar;
+    let mut raw_dimensions = (descriptor.output_width, descriptor.output_height);
+    let mut has_ispe = false;
+    for (property, _) in container.item_properties(alpha_id)? {
+        match property {
+            ItemProperty::Ispe { width, height } => {
+                if has_ispe || *width == 0 || *height == 0 {
+                    return Ok(None);
+                }
+                has_ispe = true;
+                raw_dimensions = (*width, *height);
+            }
+            ItemProperty::Pixi { bits_per_channel }
+                if bits_per_channel.first().is_some_and(|&bits| {
+                    BitDepth::from_bits(u32::from(bits)) != Some(color.bit_depth)
+                }) =>
+            {
+                return Ok(None);
+            }
+            ItemProperty::Av1C(_) => return Ok(None),
+            _ => {}
+        }
+    }
+    if raw_dimensions != primary.raw_dimensions || (config.strict && !has_ispe) {
+        return Ok(None);
+    }
+    let alpha_transform = extract_item_clap_irot_imir(container, alpha_id)?;
+    if alpha_transform != (None, None, None)
+        && alpha_transform != extract_item_clap_irot_imir(container, primary_id)?
+    {
+        return Ok(None);
+    }
+
+    // Karo sırası ile kırpma, döndürme ve yansıtma aynı luma örneklerini seçer.
+    // Alfa aralığını birleştirilmiş düzlemde genişletmek karo tamponlarını elde tutmaz.
+    let budget_guard = Butce::tut(butce, plane_storage_bytes(&color.y_plane))?;
+    let mut y_plane = match &color.y_plane {
+        PlaneStorage::U8(samples) => PlaneStorage::U8(kopya_vec(samples)?),
+        PlaneStorage::U16(samples) => PlaneStorage::U16(kopya_vec(samples)?),
+    };
+    if luma.expand_alpha_range {
+        expand_alpha_range(&mut y_plane, color.bit_depth);
+    }
+    Ok(Some(PlanarBuffer {
+        width: color.width,
+        height: color.height,
+        chroma_width: 0,
+        chroma_height: 0,
+        bit_depth: color.bit_depth,
+        chroma_format: ChromaFormat::Monochrome,
+        raw_chroma_format: color.raw_chroma_format,
+        av1c_key: color.av1c_key,
+        y_plane,
+        u_plane: PlaneStorage::empty_for(color.bit_depth),
+        v_plane: PlaneStorage::empty_for(color.bit_depth),
+        seq_color: color.seq_color,
+        budget_guard,
+    }))
 }
 
 /// Varsayılan yapılandırma ([`AvifDecodeConfig::default`]) ile bir `.avif` bayt dilimini çözer.
@@ -3291,7 +3413,7 @@ fn decode_from_container(
 ) -> Result<AvifImage> {
     let primary_id = container.primary_item_id;
 
-    let (color_buf, base_raw_w, base_raw_h) = decode_item_planar_with_raw_dims(
+    let mut primary = decode_item_planar_with_raw_dims(
         container,
         primary_id,
         config,
@@ -3300,10 +3422,10 @@ fn decode_from_container(
         0,
         &butce,
     )?;
-    let mut img_guard = color_buf.budget_guard;
+    let (base_raw_w, base_raw_h) = primary.raw_dimensions;
 
     let props = container.item_properties(primary_id)?;
-    let mut color = color_buf.seq_color.unwrap_or_default();
+    let mut color = primary.planar.seq_color.unwrap_or_default();
     let mut icc_profile: Option<Vec<u8>> = None;
     let mut clli = None;
     let mut mdcv = None;
@@ -3358,7 +3480,7 @@ fn decode_from_container(
                     }
                     seen_icc = true;
                     let (v, g) = copy_bytes_budgeted(icc, &butce)?;
-                    img_guard.birlestir(g);
+                    primary.planar.budget_guard.birlestir(g);
                     icc_profile = Some(v);
                 }
                 ItemProperty::Clli(c) => clli = Some(*c),
@@ -3375,8 +3497,14 @@ fn decode_from_container(
 
     let alpha_plane = if let Some(src) = alpha_src {
         let alpha_buf = match src {
+            AlphaSource::Direct(aid)
+                if let Some(alpha) =
+                    reuse_alpha_grid_luma(container, *aid, &primary, config, &butce)? =>
+            {
+                alpha
+            }
             AlphaSource::Direct(aid) => {
-                let (mut ab, alpha_raw_w, alpha_raw_h) = decode_item_planar_with_raw_dims(
+                let alpha = decode_item_planar_with_raw_dims(
                     container,
                     *aid,
                     config,
@@ -3385,7 +3513,7 @@ fn decode_from_container(
                     0,
                     &butce,
                 )?;
-                if alpha_raw_w != base_raw_w || alpha_raw_h != base_raw_h {
+                if alpha.raw_dimensions != primary.raw_dimensions {
                     return Err(Error::InvalidData(
                         "alfa düzlemi dönüşüm öncesi ham boyutları birincil görüntüyle eşleşmiyor",
                     ));
@@ -3394,6 +3522,7 @@ fn decode_from_container(
                 let alpha_x = extract_item_clap_irot_imir(container, *aid)?;
                 let alpha_has_transforms =
                     alpha_x.0.is_some() || alpha_x.1.is_some() || alpha_x.2.is_some();
+                let mut ab = alpha.planar;
                 if alpha_has_transforms {
                     if alpha_x != primary_x {
                         return Err(Error::InvalidData(
@@ -3413,7 +3542,7 @@ fn decode_from_container(
                     container.resolve_item_data(*grid_item_id, &butce)?;
                 let grid = parse_grid_descriptor(&grid_bytes)?;
                 drop((grid_bytes, grid_guard));
-                let mut ab = decode_grid_tiles_into_canvas(
+                let (mut ab, _) = decode_grid_tiles_into_canvas(
                     container,
                     grid,
                     alpha_tile_ids,
@@ -3445,22 +3574,27 @@ fn decode_from_container(
                 ab
             }
         };
-        if alpha_buf.width != color_buf.width || alpha_buf.height != color_buf.height {
+        if alpha_buf.width != primary.planar.width || alpha_buf.height != primary.planar.height {
             return Err(Error::InvalidData(
                 "alfa düzlemi boyutları birincil görüntü boyutlarıyla eşleşmiyor",
             ));
         }
-        if alpha_buf.bit_depth != color_buf.bit_depth {
+        if alpha_buf.bit_depth != primary.planar.bit_depth {
             return Err(Error::InvalidData(
                 "alfa düzlemi bit derinliği birincil görüntü bit derinliğiyle eşleşmiyor",
             ));
         }
-        img_guard.birlestir(alpha_buf.budget_guard);
+        primary
+            .planar
+            .budget_guard
+            .birlestir(alpha_buf.budget_guard);
         Some(alpha_buf.y_plane)
     } else {
         None
     };
     drop(alpha_src_opt);
+    let color_buf = primary.planar;
+    let mut img_guard = color_buf.budget_guard;
 
     let (exif, xmp) = if let Some((ref mut ci, _)) = cached_info {
         (ci.exif.take(), ci.xmp.take())

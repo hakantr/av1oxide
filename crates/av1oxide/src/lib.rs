@@ -127,10 +127,11 @@
 //! | `bytemuck` | `1.25` | `Zlib OR Apache-2.0 OR MIT` | `Lokathor/bytemuck` | `["extern_crate_alloc"]` | Sıfır dolu, düşebilir düzlem ve ızgara tahsisleri (`frame::butce`) | Pure Rust (ayırıcı sarmalayıcısında `unsafe`, `0` C kodu) |
 //! | `crossbeam-utils` | `0.8` | `MIT OR Apache-2.0` | `crossbeam-rs/crossbeam` | `[]` (`std` özelliği `av1oxide/std` ile açılır) | `CachePadded` önbellek satırı izolasyonu, `AtomicCell` ve CAS `Backoff` (`sync`, `thread`, `frame::butce`) | Pure Rust (iç atomik/hizalama `unsafe`, `0` C kodu) |
 //! | `parking_lot` | `0.12` | `MIT OR Apache-2.0` | `Amanieu/parking_lot` | `[]` (isteğe bağlı: `std` & `not(wasm32)`) | Zehirlenmesiz kompakt kullanıcı uzayı `Mutex` ve `Condvar` (`sync`) | Pure Rust + işletim sistemi futex / `libc` bağlaması (`0` C dosyası) |
-//! | `memchr` | `2` | `Unlicense OR MIT` | `BurntSushi/memchr` | `[]` | SIMD/SWAR NUL-dize ve OBU kuyruk baytı taraması (`avif::boxes`, `api::Decoder`) | Pure Rust (iç SIMD/işaretçi `unsafe`, `0` C kodu) |
-//! | `rustc-hash` | `2` | `Apache-2.0 OR MIT` | `rust-lang/rustc-hash` | `[]` | Deterministik tamsayı karması (`FxBuildHasher`, `avif`, `dsp`) | Safe Rust (`0` `unsafe` blok, `0` C kodu) |
+//! | `memchr` | `2` | `Unlicense OR MIT` | `BurntSushi/memchr` | `[]` | ISOBMFF NUL-sonlu dize ayrıştırmada SIMD/SWAR bayt araması (`avif::boxes`) | Pure Rust (iç SIMD/işaretçi `unsafe`, `0` C kodu) |
+//! | `rustc-hash` | `2` | `Apache-2.0 OR MIT` | `rust-lang/rustc-hash` | `[]` | DSP dağıtımı ve `no_std` kipindeki AVIF öğe kimlikleri | Safe Rust (`0` `unsafe` blok, `0` C kodu) |
 //! | `indexmap` | `2` | `Apache-2.0 OR MIT` | `indexmap-rs/indexmap` | `[]` | Ekleme sırasını koruyan $O(1)$ tekil tablo/küme motoru (`avif::boxes`, `avif::decode`, `dsp`) | Pure Rust (`indexmap` `#![forbid(unsafe_code)]` + Miri onaylı `hashbrown`, `0` C kodu) |
-//! | `flate2` | `1.1` | `MIT OR Apache-2.0` | `rust-lang/flate2-rs` | `["rust_backend"]` (isteğe bağlı: `std`) | Sınırlı `deflate`/`zlib`/`gzip` HEIF metaveri ve `cmin` açıcısı (`avif::boxes`) | Safe Rust (`miniz_oxide` `#![forbid(unsafe_code)]` arka ucu, `0` C kodu) |
+//! | `libm` | `0.2.16` | `MIT` | `rust-lang/compiler-builtins` | `[]` | `no_std` AVIF renk dönüşümünde HDR aktarım eğrileri ve yuvarlama | Pure Rust (0 C dosyası) |
+//! | `flate2` | `1.1.11` | `MIT OR Apache-2.0` | `rust-lang/flate2-rs` | `["zlib-rs", "runtime_detection"]` (isteğe bağlı: `std`) | Sınırlı DEFLATE, zlib ve gzip HEIF metaveri ve `cmin` açıcısı | Pure Rust (Rust ayırıcısıyla `zlib-rs`, 0 C dosyası) |
 
 #![cfg_attr(not(feature = "std"), no_std)]
 #![deny(unsafe_code)]

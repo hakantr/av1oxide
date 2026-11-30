@@ -3902,6 +3902,16 @@ fn capi_frame_size_exceeding_seq_max_and_itut_t35_parity() {
     let mut t35_pkt = Vec::new();
     t35_pkt.extend_from_slice(&wrap_obu(5, &[0x04, 0xB5, 0x11, 0x22, 0x33, 0x80]));
     t35_pkt.extend_from_slice(&wrap_obu(5, &[0x04, 0xFF, 0x07, 0xAA, 0xBB, 0x80]));
+    let padding_lengths = [31, 32, 33, 4096];
+    for padding in padding_lengths {
+        let mut payload = vec![0x04, 0xB5, 0x11, 0x80, 0x33, 0x80];
+        payload.resize(payload.len() + padding, 0);
+        t35_pkt.extend_from_slice(&wrap_obu(5, &payload));
+    }
+    // Yükten sonraki son sıfır olmayan bayt 0x80 olmadığında kayıt atlanır.
+    let mut bad_tail = vec![0x04, 0xB5, 0x11, 0x80, 0x01];
+    bad_tail.resize(bad_tail.len() + 64, 0);
+    t35_pkt.extend_from_slice(&wrap_obu(5, &bad_tail));
     t35_pkt.extend_from_slice(SAMPLE_OBU_PACKETS[0]);
 
     let inspect_t35 = |api: Dav1dApi| -> Vec<(u8, u8, Vec<u8>)> {
@@ -3937,13 +3947,12 @@ fn capi_frame_size_exceeding_seq_max_and_itut_t35_parity() {
     };
 
     let got_t35 = inspect_t35(av1oxide_api);
-    assert_eq!(
-        got_t35,
-        vec![
-            (0xB5, 0x00, vec![0x11, 0x22, 0x33]),
-            (0xFF, 0x07, vec![0xAA, 0xBB]),
-        ]
-    );
+    let mut expected_t35 = vec![
+        (0xB5, 0x00, vec![0x11, 0x22, 0x33]),
+        (0xFF, 0x07, vec![0xAA, 0xBB]),
+    ];
+    expected_t35.extend(padding_lengths.map(|_| (0xB5, 0x00, vec![0x11, 0x80, 0x33])));
+    assert_eq!(got_t35, expected_t35);
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     if let Some(ref_lib) = ref_dav1d.as_ref() {
         let exp_t35 = inspect_t35(ref_lib.api);
