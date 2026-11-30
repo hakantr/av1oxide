@@ -309,8 +309,7 @@ extern "C" fn custom_alloc_pic(pic: *mut Dav1dPicture, cookie: *mut c_void) -> c
         let chroma_bytes = chroma_stride * (h / 2) + 64;
 
         let total = luma_bytes + 2 * chroma_bytes + 64;
-        let mut raw = vec![0u8; total].into_boxed_slice();
-        let base = raw.as_mut_ptr();
+        let base = Box::into_raw(vec![0u8; total].into_boxed_slice()).cast::<u8>();
         let aligned_offset = base.align_offset(64);
         let y_ptr = base.add(aligned_offset);
         let u_ptr = y_ptr.add(luma_bytes);
@@ -321,7 +320,7 @@ extern "C" fn custom_alloc_pic(pic: *mut Dav1dPicture, cookie: *mut c_void) -> c
         p.data[2] = v_ptr as *mut c_void;
         p.stride[0] = luma_stride as isize;
         p.stride[1] = chroma_stride as isize;
-        p.allocator_data = Box::into_raw(raw) as *mut u8 as *mut c_void;
+        p.allocator_data = base.cast();
         0
     }
 }
@@ -345,6 +344,72 @@ extern "C" fn custom_release_pic(pic: *mut Dav1dPicture, cookie: *mut c_void) {
             p.allocator_data = ptr::null_mut();
         }
     }
+}
+
+#[test]
+fn capi_apply_grain_uses_the_source_picture_allocator() {
+    let source_tracker = CustomAllocTracker {
+        allocs: AtomicUsize::new(0),
+        releases: AtomicUsize::new(0),
+    };
+    let grain_tracker = CustomAllocTracker {
+        allocs: AtomicUsize::new(0),
+        releases: AtomicUsize::new(0),
+    };
+    let allocator = |tracker: &CustomAllocTracker| Dav1dPicAllocator {
+        cookie: ptr::from_ref(tracker).cast_mut().cast(),
+        alloc_picture_callback: Some(custom_alloc_pic),
+        release_picture_callback: Some(custom_release_pic),
+    };
+    // SAFETY: İki ayırıcı durumu da bağlamlardan ve dönen resimlerden uzun yaşar.
+    unsafe {
+        let settings = Dav1dSettings {
+            n_threads: 1,
+            apply_grain: 0,
+            allocator: allocator(&grain_tracker),
+            ..Dav1dSettings::default()
+        };
+        let mut grain_context = ptr::null_mut();
+        assert_eq!(dav1d_open(&mut grain_context, &settings), 0);
+
+        for source_allocator in [Dav1dPicAllocator::default(), allocator(&source_tracker)] {
+            let mut source_context = ptr::null_mut();
+            let source_settings = Dav1dSettings {
+                allocator: source_allocator,
+                ..settings
+            };
+            assert_eq!(dav1d_open(&mut source_context, &source_settings), 0);
+
+            let payload = SAMPLE_OBU_PACKETS[0];
+            let mut data = Dav1dData::default();
+            let dst = dav1d_data_create(&mut data, payload.len());
+            assert!(!dst.is_null());
+            ptr::copy_nonoverlapping(payload.as_ptr(), dst, payload.len());
+            assert_eq!(dav1d_send_data(source_context, &mut data), 0);
+
+            let mut pic = Dav1dPicture::default();
+            assert_eq!(dav1d_get_picture(source_context, &mut pic), 0);
+            let grain = &mut (*pic.frame_hdr).film_grain;
+            grain.present = 1;
+            grain.update = 1;
+            grain.data.seed = 7391;
+            grain.data.num_y_points = 2;
+            grain.data.y_points[..2].copy_from_slice(&[[0, 64], [255, 64]]);
+            grain.data.scaling_shift = 11;
+            grain.data.ar_coeff_shift = 6;
+
+            let mut grained = Dav1dPicture::default();
+            assert_eq!(dav1d_apply_grain(grain_context, &mut grained, &pic), 0);
+            assert_ne!(pic.data[0], grained.data[0]);
+            dav1d_picture_unref(&mut grained);
+            dav1d_picture_unref(&mut pic);
+            dav1d_close(&mut source_context);
+        }
+        dav1d_close(&mut grain_context);
+    }
+    assert_eq!(grain_tracker.allocs.load(Ordering::SeqCst), 0);
+    assert_eq!(source_tracker.allocs.load(Ordering::SeqCst), 2);
+    assert_eq!(source_tracker.releases.load(Ordering::SeqCst), 2);
 }
 
 #[test]

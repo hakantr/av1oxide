@@ -877,7 +877,11 @@ impl<'a> AvifSequenceDecoder<'a> {
         let target_raw = pres.raw_index;
         if let SequenceBackend::Track(st) = &mut self.backend {
             let nearest_raw_kf = st.nearest_raw_keyframe(target_raw);
-            if target_raw < st.decoder_raw_next || nearest_raw_kf > st.decoder_raw_next {
+            // Hata sonrası düşürülen çözücüde referans kareler de silinmiştir.
+            if st.color_decoder.is_none()
+                || target_raw < st.decoder_raw_next
+                || nearest_raw_kf > st.decoder_raw_next
+            {
                 st.color_decoder = None;
                 st.alpha_decoder = None;
                 st.decoder_guard = ButceTutucu::bos(&self.butce);

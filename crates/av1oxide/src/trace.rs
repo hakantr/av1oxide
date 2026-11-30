@@ -15,8 +15,10 @@
 
 #![forbid(unsafe_code)]
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::fmt;
+use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::OnceLock;
 
 type Sink = fn(&str);
@@ -24,7 +26,7 @@ type Sink = fn(&str);
 static SINK: OnceLock<Sink> = OnceLock::new();
 
 thread_local! {
-    static BUF: RefCell<String> = const { RefCell::new(String::new()) };
+    static BUF: Cell<String> = const { Cell::new(String::new()) };
     static TILE_NO: Cell<u32> = const { Cell::new(0) };
     static SEQ: Cell<u32> = const { Cell::new(0) };
     static SUPPRESS: Cell<u32> = const { Cell::new(0) };
@@ -33,7 +35,14 @@ thread_local! {
 
 /// İç içe çağrı bastırma koruması (dav1d'de aynı derleme birimindeki iç
 /// çağrılar `--wrap` ile görünmez; Rust tarafı da onları yazmamalıdır).
-pub struct SuppressGuard(());
+///
+/// Korumayı oluşturan iş parçacığı kendi bastırma sayacını tutar.
+///
+/// ```compile_fail
+/// let guard = av1oxide::trace::suppress();
+/// std::thread::spawn(move || drop(guard)).join().unwrap();
+/// ```
+pub struct SuppressGuard(PhantomData<Rc<()>>);
 
 impl Drop for SuppressGuard {
     fn drop(&mut self) {
@@ -45,7 +54,7 @@ impl Drop for SuppressGuard {
 /// `hi_tok -> adapt`, `subexp -> bool_equi` iç çağrıları).
 pub fn suppress() -> SuppressGuard {
     SUPPRESS.with(|c| c.set(c.get().saturating_add(1)));
-    SuppressGuard(())
+    SuppressGuard(PhantomData)
 }
 
 /// İz alıcısını bir kez kurar (ikinci çağrı yok sayılır).
@@ -61,15 +70,30 @@ pub fn enabled() -> bool {
 }
 
 /// Biçimlendirilmiş tek iz satırı yazar (satır sonu eklenir).
+///
+/// ```
+/// use av1oxide::trace::{line, set_sink};
+///
+/// assert!(set_sink(|message| {
+///     if message == "dış\n" {
+///         line(format_args!("iç"));
+///     } else {
+///         assert_eq!(message, "iç\n");
+///     }
+/// }));
+/// line(format_args!("dış"));
+/// ```
 pub fn line(args: fmt::Arguments<'_>) {
     let Some(sink) = SINK.get() else { return };
     BUF.with(|buf| {
-        let mut s = buf.borrow_mut();
+        // Alıcı iç içe iz satırı ürettiğinde aynı tampona yeniden erişebilir.
+        let mut s = buf.take();
         s.clear();
         use std::fmt::Write as _;
         let _ = s.write_fmt(args);
         s.push('\n');
         sink(&s);
+        buf.set(s);
     });
 }
 

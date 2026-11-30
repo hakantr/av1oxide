@@ -2939,6 +2939,55 @@ fn avif_sequence_tkhd_orientation_and_elst_timeline() {
     assert_eq!(ref_frames.len(), 3);
     assert_eq!((ref_frames[0].width(), ref_frames[0].height()), (432, 240));
 
+    // Her çıktı bırakıldığında üç kareyi de çözmeye yeten en düşük bütçeyi bul.
+    let limited = |allocation_limit| {
+        AvifSequenceDecoder::with_config(
+            &base_avis,
+            AvifDecodeConfig {
+                n_threads: 1,
+                allocation_limit: Some(allocation_limit),
+                ..AvifDecodeConfig::default()
+            },
+        )
+    };
+    let mut low = 0;
+    let mut high = 16 * 1024 * 1024;
+    while low < high {
+        let mid = low + (high - low) / 2;
+        let result = limited(mid).and_then(|mut seq| {
+            while seq.next_frame()?.is_some() {}
+            Ok(())
+        });
+        match result {
+            Ok(()) => high = mid,
+            Err(Error::BudgetExceeded { .. }) => low = mid + 1,
+            Err(err) => panic!("geçerli AVIS dizisinde beklenmeyen hata: {err}"),
+        }
+    }
+
+    // Çıktılar tutulduğunda aynı bütçe tükenebilir. Çıktılar bırakılınca
+    // next_frame aynı inter kareyi gerekli referansları kurarak çözmeli.
+    let mut seq = limited(low).unwrap();
+    let mut held_frames = Vec::new();
+    let mut retried = false;
+    for (idx, expected) in ref_frames.iter().enumerate() {
+        let frame = match seq.next_frame() {
+            Err(Error::BudgetExceeded { .. }) => {
+                assert!(!held_frames.is_empty());
+                held_frames.clear();
+                retried = true;
+                seq.next_frame().unwrap().unwrap()
+            }
+            result => result.unwrap().unwrap(),
+        };
+        assert_eq!(frame.index, idx);
+        assert_eq!(frame.image.y_plane_u8(), expected.y_plane_u8());
+        assert_eq!(frame.image.u_plane_u8(), expected.u_plane_u8());
+        assert_eq!(frame.image.v_plane_u8(), expected.v_plane_u8());
+        held_frames.push(frame);
+    }
+    assert!(retried);
+
     // 1. `tkhd` 90° CCW (`[0, -P, P, 0]`, ötelemeli `x=100, y=200`): boyut 432x240 -> 240x432
     //    ve piksel (x=0, y=0) == eski (x=431, y=0).
     let rot90_ccw = [0, N, 0, P, 0, 0, 100, 200, W];

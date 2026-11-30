@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: [master]
+    branches: [main, master]
   pull_request:
-    branches: [master]
+    branches: [main, master]
 
 env:
   CARGO_TERM_COLOR: always
@@ -67,6 +67,8 @@ jobs:
           fi
       - name: Release unit tests (av1oxide no_std + alloc)
         run: cargo test --locked --release -p av1oxide --no-default-features --lib
+      - name: Release threading tests (default features)
+        run: cargo test --locked --release -p av1oxide --test threading_frame_delay --test threading_intra_frame
       - name: Verify documented C-ABI prefix install, SONAME, 19 symbols, and dynamic C link
         shell: bash
         run: |
@@ -243,4 +245,5 @@ jobs:
           cargo +nightly miri test --locked -p av1oxide --lib thread::
           cargo +nightly miri test --locked -p av1oxide --no-default-features --lib sync::
           cargo +nightly miri test --locked -p av1oxide --features capi --test capi_dav1d_compat capi_apply_grain_in_place_out_equals_in_has_no_uaf_or_leak
+          cargo +nightly miri test --locked -p av1oxide --features capi --test capi_dav1d_compat capi_apply_grain_uses_the_source_picture_allocator
           cargo +nightly miri test --locked -p av1oxide --features capi --test capi_dav1d_compat capi_uninit_outputs_default_allocator_callbacks_stride_and_grain_validation

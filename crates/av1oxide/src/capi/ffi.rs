@@ -56,8 +56,7 @@ pub(crate) enum RefPayload {
     /// Özel `Dav1dPicAllocator` tarafından ayrılan resim tamponu.
     CustomPicture {
         pic_snapshot: Dav1dPicture,
-        release_cb: extern "C" fn(*mut Dav1dPicture, *mut c_void),
-        cookie: *mut c_void,
+        allocator: Dav1dPicAllocator,
     },
     /// `Dav1dPicture.seq_hdr` sahibi.
     SeqHdr(Box<Dav1dSequenceHeader>),
@@ -91,15 +90,14 @@ impl Drop for RefInner {
             }
             RefPayload::CustomPicture {
                 pic_snapshot,
-                release_cb,
-                cookie,
+                allocator,
             } => {
-                let pic_ptr = pic_snapshot as *mut Dav1dPicture;
-                let cookie_val = *cookie;
-                let cb = *release_cb;
-                let _ = catch_unwind(AssertUnwindSafe(|| {
-                    cb(pic_ptr, cookie_val);
-                }));
+                if let Some(release) = allocator.release_picture_callback {
+                    let pic_ptr = pic_snapshot as *mut Dav1dPicture;
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        release(pic_ptr, allocator.cookie);
+                    }));
+                }
             }
             RefPayload::DataBuffer(_)
             | RefPayload::DefaultPicturePlanes(_)
@@ -773,7 +771,7 @@ fn preallocate_custom_picture(
     props: Dav1dDataProps,
     req: &PreallocRequest<'_>,
 ) -> Result<Dav1dPicture, c_int> {
-    let (Some(alloc_cb), Some(release_cb)) = (
+    let (Some(alloc_cb), Some(_)) = (
         allocator.alloc_picture_callback,
         allocator.release_picture_callback,
     ) else {
@@ -808,8 +806,7 @@ fn preallocate_custom_picture(
     let snapshot = custom_picture_release_snapshot(&pic);
     pic.r#ref = ref_into_raw(RefPayload::CustomPicture {
         pic_snapshot: snapshot,
-        release_cb,
-        cookie: allocator.cookie,
+        allocator: *allocator,
     });
     Ok(pic)
 }
@@ -834,7 +831,7 @@ fn retain_picture_metadata(dst: &mut Dav1dPicture, src: &Dav1dPicture) {
 }
 
 fn fill_output_picture(
-    ctx: &ContextInner,
+    allocator: &Dav1dPicAllocator,
     out: &mut Dav1dPicture,
     frame: &Frame,
     meta_src: PictureMetaSource<'_>,
@@ -861,16 +858,13 @@ fn fill_output_picture(
         PictureMetaSource::RetainFrom(src) => retain_picture_metadata(out, src),
     }
 
-    let use_custom_alloc = !is_default_pic_allocator(&ctx.allocator)
-        && ctx.allocator.alloc_picture_callback.is_some()
-        && ctx.allocator.release_picture_callback.is_some();
-    if use_custom_alloc
-        && let (Some(alloc_cb), Some(release_cb)) = (
-            ctx.allocator.alloc_picture_callback,
-            ctx.allocator.release_picture_callback,
+    if !is_default_pic_allocator(allocator)
+        && let (Some(alloc_cb), Some(_)) = (
+            allocator.alloc_picture_callback,
+            allocator.release_picture_callback,
         )
     {
-        let rc = alloc_cb(out as *mut Dav1dPicture, ctx.allocator.cookie);
+        let rc = alloc_cb(out as *mut Dav1dPicture, allocator.cookie);
         if rc < 0 {
             picture_unref_value(out);
             return Err(rc);
@@ -878,8 +872,7 @@ fn fill_output_picture(
         let snapshot = custom_picture_release_snapshot(out);
         let pic_ref = ref_into_raw(RefPayload::CustomPicture {
             pic_snapshot: snapshot,
-            release_cb,
-            cookie: ctx.allocator.cookie,
+            allocator: *allocator,
         });
         out.r#ref = pic_ref;
         if let Err(e) = copy_frame_to_custom_pic(frame, out) {
@@ -1515,7 +1508,13 @@ fn deliver_ready_picture(ctx: &mut ContextInner, out_ref: &mut Dav1dPicture) -> 
     }
     let props = take_or_clone_packet_props(ctx, meta.packet_tag, frame.metadata().timestamp);
     let err_props_backup = clone_data_props(&props);
-    match fill_output_picture(ctx, out_ref, &frame, PictureMetaSource::Owned(&meta), props) {
+    match fill_output_picture(
+        &ctx.allocator,
+        out_ref,
+        &frame,
+        PictureMetaSource::Owned(&meta),
+        props,
+    ) {
         Ok(()) => {
             let mut drop_backup = err_props_backup;
             data_props_unref_value(&mut drop_backup);
@@ -1678,6 +1677,7 @@ pub unsafe extern "C" fn dav1d_get_picture(c: *mut Dav1dContext, out: *mut Dav1d
 /// # Safety
 ///
 /// `c`, `out` ve `in_pic` geçerli işaretçiler (veya `NULL`) olmalıdır.
+/// `out` boş başlatılmış veya geçerli bir resim içermelidir. `in_pic` ile aynı resme işaret edebilir.
 #[cfg_attr(feature = "capi", unsafe(no_mangle))]
 pub unsafe extern "C" fn dav1d_apply_grain(
     c: *mut Dav1dContext,
@@ -1704,13 +1704,20 @@ pub unsafe extern "C" fn dav1d_apply_grain(
         // `out == in_pic` veya paylaşımlı `Dav1dRef` durumunda `picture_unref_value(out_ref)`
         // çağrısının son referansı düşürüp UAF üretmesini önlemek için tüm 7 referansı önceden tut.
         let in_guard = OwnedPictureRefs::retain(&in_snapshot);
-        // SAFETY: (1) ISA koşulu yoktur (`frame_hdr` ve `seq_hdr` okuma).
-        // (2) sınır: `in_snapshot.frame_hdr` null değildir ve `in_guard` tarafından canlı tutulur.
-        // (3) hizalama/takma ad: başlık yapıları `#[repr(C)]` düzenindedir ve salt-okunur erişilir.
-        let (fh_c, mc_identity) = unsafe {
+        // SAFETY: (1) ISA koşulu yoktur (başlık ve resim referansı okuma).
+        // (2) sınır: `frame_hdr` null değildir. Diğer işaretçiler null denetiminden sonra
+        // okunur. Başlıklar ve `Dav1dRef` işlem boyunca `in_guard` ile canlı tutulur.
+        // (3) hizalama/takma ad: geçerli başlıklara ve resim referansına salt okunur erişilir.
+        let (fh_c, mc_identity, allocator) = unsafe {
             let fh = &*in_guard.0.frame_hdr;
             let mc_id = !in_guard.0.seq_hdr.is_null() && (*in_guard.0.seq_hdr).mtrx == 0;
-            (*fh, mc_id)
+            // dav1d_picture_alloc_copy kaynak resme bağlı ayırıcıyı kullanır.
+            let allocator = match in_guard.0.r#ref.as_ref().map(|r| &r.inner.0) {
+                Some(RefPayload::CustomPicture { allocator, .. }) => *allocator,
+                Some(RefPayload::DefaultPicturePlanes(_)) => default_pic_allocator(),
+                _ => ctx.allocator,
+            };
+            (*fh, mc_id, allocator)
         };
 
         if !has_grain_c(&fh_c.film_grain.data) {
@@ -1745,7 +1752,7 @@ pub unsafe extern "C" fn dav1d_apply_grain(
         let props = clone_data_props(&in_guard.0.m);
         let mut staged = Dav1dPicture::default();
         if let Err(code) = fill_output_picture(
-            ctx,
+            &allocator,
             &mut staged,
             &frame,
             PictureMetaSource::RetainFrom(&in_guard.0),
