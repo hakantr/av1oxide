@@ -340,7 +340,7 @@ fn hv4_vnni<const NP: usize, const PREP: bool>(
     let mut y = 0;
     loop {
         let mut acc = baslangic;
-        for k in 0..NP {
+        for (k, ck) in cv.iter().enumerate() {
             let sh = 2 * k;
             let (q0, q1) = (sh / 4, (sh + 1) / 4);
             let a = kay(g[q0], g[q0 + 1], sh % 4);
@@ -350,7 +350,7 @@ fn hv4_vnni<const NP: usize, const PREP: bool>(
                 idx,
                 _mm512_castsi256_si512(b),
             );
-            acc = _mm512_dpwssd_epi32(acc, p, cv[k]);
+            acc = _mm512_dpwssd_epi32(acc, p, *ck);
         }
         if PREP {
             let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(acc));
