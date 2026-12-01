@@ -789,6 +789,10 @@ impl DspDispatch {
                         (true, true) => IsaEntry::Mct(f.index(), x86::mc16_avx512::prep16_fn(t, f)),
                     })
                 }
+                // 8 bpc `emu_edge`: maskeli yükleme + `vpermb` satır gövdesi.
+                ("avx512icl", "mc", "emu_edge") if !hbd => self
+                    .avx512icl
+                    .map(|t| IsaEntry::EmuEdge(x86::mc_kenar::emu_edge_icl_fn(t))),
                 ("avx512icl", "mc", "avg") => self.avx512icl.map(|t| {
                     IsaEntry::Avg(if hbd {
                         x86::mc16_bilesik_avx512::avg_fn(t)
@@ -5752,6 +5756,15 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         requires: CpuFlags::AVX512ICL,
         default: true,
         decision: "P36: hücre ölçümü (aynı girdi, 7 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) Rust AVX512ICL / AVX2 6 hücre: geometrik ortalama 0,834/0,846, ortanca 0,856/0,863, en büyük 1,016/1,010; varsayılan (çözme hattı f4-mc-avx512.md §10)",
+    },
+    IsaCandidate {
+        family: "mc",
+        field: "emu_edge",
+        bit_depth: 8,
+        implementation: "avx512icl",
+        requires: CpuFlags::AVX512ICL,
+        default: true,
+        decision: "Adım 2b: emu_edge satır gövdesi blok başına kurulan dizinle maskeli yükleme + vpermb + maskeli saklama (bw <= 192; AVX2 gövdesi satır başına kenar dolgusu ve sınıf dallarıyla çağrı başına ~1500 komut); varsayılan",
     },
     IsaCandidate {
         family: "mc",

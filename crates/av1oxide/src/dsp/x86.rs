@@ -116,6 +116,7 @@ pub mod mc_karisim;
 pub mod mc_karisim_avx512;
 pub mod mc_karisim_ssse3;
 pub mod mc_kenar;
+pub mod mc_kenar_avx512;
 pub mod mc_kenar_ssse3;
 pub mod mc_olcekli;
 pub mod mc_olcekli_ssse3;

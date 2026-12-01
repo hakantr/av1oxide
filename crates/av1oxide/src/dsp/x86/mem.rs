@@ -25,7 +25,8 @@ use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_mask_storeu_epi8, _mm_storel_epi64,
     _mm_storeu_si32, _mm_storeu_si128, _mm256_cmpge_epu32_mask, _mm256_loadu_si256,
     _mm256_mask_storeu_epi8, _mm256_set1_epi32, _mm256_storeu_si256, _mm512_i32gather_epi64,
-    _mm512_loadu_si512, _mm512_mask_storeu_epi16, _mm512_maskz_loadu_epi8, _mm512_storeu_si512,
+    _mm512_loadu_si512, _mm512_mask_storeu_epi8, _mm512_mask_storeu_epi16, _mm512_maskz_loadu_epi8,
+    _mm512_storeu_si512,
 };
 use core::arch::x86_64::{
     __m128i as M128, _mm_setr_epi32, _mm256_and_si256, _mm256_blend_epi16, _mm256_cvtepu8_epi16,
@@ -376,6 +377,20 @@ pub fn store_u8x32_kn(dst: &mut [u8], v: __m256i, n: usize) {
     // seçer (yukarıdaki denetim); maskesiz bayta yazılmaz. (3) hizalama/takma
     // ad: hizasız maskeli saklamadır; `&mut` tek erişim yoludur.
     unsafe { _mm256_mask_storeu_epi8(dst.as_mut_ptr().cast::<i8>(), k, v) }
+}
+
+/// [`store_u8x32_kn`]'nin 64 baytlık (`zmm`) karşılığı (`n ≤ 64`): `v`'nin
+/// ilk `n` baytı `dst`'nin başına yazılır, öbür baytlar değişmez.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+pub fn store_u8x64_kn(dst: &mut [u8], v: __m512i, n: usize) {
+    assert!(n <= 64 && n <= dst.len(), "maskeli saklama dilim dışında");
+    let k = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    // SAFETY: (1) ISA: `_mm512_mask_storeu_epi8` AVX512BW'dir; işlev bu
+    // özelliği taşır. (2) sınır: maske yalnız `i < n ≤ dst.len()` baytlarını
+    // seçer (yukarıdaki denetim); maskesiz bayta yazılmaz. (3) hizalama/takma
+    // ad: hizasız maskeli saklamadır; `&mut` tek erişim yoludur.
+    unsafe { _mm512_mask_storeu_epi8(dst.as_mut_ptr().cast::<i8>(), k, v) }
 }
 
 /// `v`'nin ilk `n` kelimesini (`n ≤ 32`) `dst`'nin başına yazar (maskeli
