@@ -3513,8 +3513,17 @@ impl Decoder {
         self.last_error_packet_tag = None;
         self.last_output_tools = None;
         self.slot_promises = [None, None, None, None, None, None, None, None];
-        self.pixel_refs = [const { None }; 8];
-        self.pool.clear_buf_pool();
+        // dav1d `dav1d_flush` gibi tampon havuzu korunur: referans karelerin
+        // düzlemleri havuza döner, sonraki akış (aynı boyutta) yeniden
+        // sıfırlanmış tahsis yapmaz. Dizi başlığı değişince havuz boşaltılır.
+        let has_limit = self.config.allocation_limit.is_some();
+        for slot in &mut self.pixel_refs {
+            if let Some(rf) = slot.take()
+                && let Ok(rf) = Arc::try_unwrap(rf)
+            {
+                self.pool.buf_pool().recycle_ref_frame(rf, has_limit);
+            }
+        }
         self.pipeline_butce = match self.shared_butce {
             Some(ref ust) => Arc::new(Butce::alt_defter(ust)),
             None => Arc::new(Butce::yeni(self.config.allocation_limit, 0)),
