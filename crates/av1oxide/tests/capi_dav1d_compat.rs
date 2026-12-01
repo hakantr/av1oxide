@@ -262,6 +262,9 @@ fn capi_version_settings_and_sequence_header() {
         assert_eq!(s.all_layers, 1);
         assert_eq!(s.inloop_filters, DAV1D_INLOOPFILTER_ALL);
         assert_eq!(s.decode_frame_type, DAV1D_DECODEFRAMETYPE_ALL);
+        // dav1d `src/lib.c:78-79`: varsayılan günlük geri çağrısı kurulu (stderr).
+        assert!(s.logger.cookie.is_null());
+        assert!(!s.logger.callback.is_null());
 
         s.n_threads = 4;
         s.max_frame_delay = 0;

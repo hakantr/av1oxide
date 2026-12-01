@@ -234,6 +234,39 @@ unsafe extern "C" fn invoke_dav1d_logger_va(
     }
 }
 
+/// dav1d `dav1d_log_default_callback` (`src/log.c:40-44`) karşılığı: iletiyi
+/// stderr'e yazar. `dav1d_default_settings` bu geri çağrıyı kurar (dav1d
+/// `src/lib.c:78-79`); kitaplığın kendi iletileri `"%s\n"` biçimiyle gelir.
+unsafe extern "C" fn varsayilan_gunluk(
+    _cookie: *mut c_void,
+    fmt: *const c_char,
+    mut ap: core::ffi::VaList<'_>,
+) {
+    use std::io::Write as _;
+    if fmt.is_null() {
+        return;
+    }
+    // SAFETY: (1) ISA koşulu yoktur (C dize okuma).
+    // (2) sınır: `fmt` null değildir ve `Dav1dLogger` sözleşmesi gereği NUL sonlu bir C dizesidir.
+    // (3) hizalama/takma ad: çağrı süresince salt-okunur kullanılır.
+    let f = unsafe { std::ffi::CStr::from_ptr(fmt) };
+    let mut err = std::io::stderr().lock();
+    if f.to_bytes() == b"%s\n" {
+        // SAFETY: (1) ISA koşulu yoktur (C `va_list` okuma).
+        // (2) sınır: `"%s\n"` biçimi tek bir `const char *` bağımsız değişken taşır; değer null değilse NUL sonlu bir C dizesidir.
+        // (3) hizalama/takma ad: `ap` çağıranın ürettiği geçerli `va_list`'tir; dize çağrı süresince salt-okunur kullanılır.
+        unsafe {
+            let p: *const c_char = ap.next_arg::<*const c_char>();
+            if !p.is_null() {
+                let _ = err.write_all(std::ffi::CStr::from_ptr(p).to_bytes());
+            }
+        }
+        let _ = err.write_all(b"\n");
+    } else {
+        let _ = err.write_all(f.to_bytes());
+    }
+}
+
 fn log_capi_message(logger: &Dav1dLogger, msg: &str) {
     if logger.callback.is_null() {
         return;
@@ -290,7 +323,7 @@ fn log_capi_obu_error(
         BitstreamErrorKind::InvalidFrameHeader(msg)
             if !msg.contains("sequence header yok")
                 && !msg.contains("show_existing_frame taşıyamaz")
-                && !msg.contains("show_existing_frame:")
+                && !(msg.contains("show_existing_frame:") && msg.contains("(obu.c 15"))
                 && !msg.contains("ITU-T T.35") =>
         {
             log_capi_message(logger, "Error parsing frame header");
@@ -1009,7 +1042,10 @@ pub unsafe extern "C" fn dav1d_default_settings(s: *mut Dav1dSettings) {
     // (2) sınır: `s` null kontrolünden geçmiştir ve tek bir `Dav1dSettings` nesnesini gösterir.
     // (3) hizalama/takma ad: `s.write` başlatılmamış (`MaybeUninit`) C belleğine eski değeri okumadan yazar.
     unsafe {
-        s.write(Dav1dSettings::default());
+        let mut d = Dav1dSettings::default();
+        // dav1d `src/lib.c:78-79`: varsayılan günlük geri çağrısı stderr'e yazar.
+        d.logger.callback = varsayilan_gunluk as *const c_void;
+        s.write(d);
     }
 }
 
