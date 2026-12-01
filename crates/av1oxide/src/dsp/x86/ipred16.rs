@@ -1107,7 +1107,7 @@ fn ipred_z1_16bpc_avx2_giris(
 ) {
     let mut top_buf = [0i16; 320];
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16::<Skaler16>(&mut top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16::<Skaler16, 320>(&mut top_buf, edge, width, height, angle, bitdepth_max);
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
 

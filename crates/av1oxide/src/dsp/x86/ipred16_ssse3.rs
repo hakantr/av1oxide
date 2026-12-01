@@ -339,7 +339,7 @@ pub(super) fn read_px_16(buf: &[u8], offset: usize) -> i16 {
 }
 
 #[inline(always)]
-fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
+pub(super) fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
     if is_sm {
         if wh <= 8 {
             if angle >= 64 {
@@ -395,7 +395,7 @@ fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
 }
 
 #[inline(always)]
-const fn get_upsample(wh: usize, angle: usize, is_sm: bool) -> bool {
+pub(super) const fn get_upsample(wh: usize, angle: usize, is_sm: bool) -> bool {
     angle < 40 && wh <= if is_sm { 8 } else { 16 }
 }
 
@@ -1227,8 +1227,8 @@ fn ipred_smooth_16bpc_ssse3_giris(
 // Z1 / Z2 / Z3
 // ---------------------------------------------------------------------------
 
-pub(super) fn z1_hazirla_16<K: Kenar16>(
-    top_buf: &mut [i16; 320],
+pub(super) fn z1_hazirla_16<K: Kenar16, const N: usize>(
+    top_buf: &mut [i16; N],
     edge: Edge<'_>,
     width: usize,
     height: usize,
@@ -1280,7 +1280,9 @@ pub(super) fn z1_hazirla_16<K: Kenar16>(
         }
     };
     let fill = top_buf[max_base_x];
-    for slot in &mut top_buf[max_base_x + 1..max_base_x + 1 + 132] {
+    // Okuma en çok `max_base_x + 2·width + 8`'e uzanır (yatay 64 genişlikte 132).
+    let fill_len = (2 * width + 16).min(132);
+    for slot in &mut top_buf[max_base_x + 1..max_base_x + 1 + fill_len] {
         *slot = fill;
     }
     (dx, base_inc, max_base_x)
@@ -1331,7 +1333,7 @@ fn ipred_z1_16bpc_ssse3_giris(
 ) {
     let mut top_buf = [0i16; 320];
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16::<Skaler16>(&mut top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16::<Skaler16, 320>(&mut top_buf, edge, width, height, angle, bitdepth_max);
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
 
