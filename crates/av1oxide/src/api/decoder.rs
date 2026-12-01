@@ -3910,7 +3910,7 @@ fn build_output_frame_in_place(
     .inspect_err(|_| butce.birak(total))?;
     let d = &fg.data;
     if !apply_grain_cfg || !filmgrain::has_grain(d) {
-        return Ok(frame);
+        return Ok(pool_output_frame(pool, frame, butce.has_limit()));
     }
     fill_fg_tools(fg, tools);
     crate::dsp::profil_bd!(bd);
@@ -3924,7 +3924,7 @@ fn build_output_frame_in_place(
         pool,
     )
     .inspect_err(|_| butce.birak(total))?;
-    Ok(frame)
+    Ok(pool_output_frame(pool, frame, butce.has_limit()))
 }
 
 /// Referans olarak saklanacak (`refresh_frame_flags != 0`, `n_fc == 1`) karenin
@@ -3974,6 +3974,7 @@ fn build_output_frame_from_mut_pic(
         butce,
         pool,
     )
+    .map(|frame| pool_output_frame(pool, frame, butce.has_limit()))
 }
 
 /// Büyük işçi havuzlarında 4:4:4 düzlem kopyasını kare içi işçilere dağıtır.
@@ -4020,6 +4021,40 @@ impl Drop for SharedRefPlanes {
             pool.recycle_ref_frame(rf, false);
         }
     }
+}
+
+/// Sahipli çıktı karesinin tamponlarını tutan sahip; son paylaşan bırakınca
+/// tamponlar çözücü havuzuna döner (dav1d resim havuzu gibi).
+struct PooledPlanes {
+    data: [Vec<u8>; 3],
+    pool: alloc::sync::Weak<crate::decode::intra::DecodeBufPool>,
+}
+
+impl crate::frame::SharedPlanes for PooledPlanes {
+    #[inline]
+    fn plane_bytes(&self, idx: usize) -> &[u8] {
+        self.data.get(idx).map_or(&[], Vec::as_slice)
+    }
+}
+
+impl Drop for PooledPlanes {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            for v in core::mem::take(&mut self.data) {
+                pool.put_u8_vec(v, false);
+            }
+        }
+    }
+}
+
+/// Bütçe sınırı yokken sahipli çıktı karesinin tamponlarını havuza dönecek
+/// biçimde devreder; sınırlı kipte kare olduğu gibi kalır.
+fn pool_output_frame(pool: &WorkerPool, frame: Frame, has_limit: bool) -> Frame {
+    if has_limit {
+        return frame;
+    }
+    let weak = pool.buf_pool_weak();
+    frame.into_shared_owner(move |data| Arc::new(PooledPlanes { data, pool: weak }))
 }
 
 /// Bütçe sınırı yokken ve film grain uygulanmayacakken referans karesini
@@ -4091,6 +4126,7 @@ fn build_output_frame_from_ref(
         butce,
         pool,
     )
+    .map(|frame| pool_output_frame(pool, frame, butce.has_limit()))
 }
 
 /// Sequence header hatasını OBU yükü tabanından paket tabanına taşır.

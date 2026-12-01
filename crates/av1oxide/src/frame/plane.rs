@@ -560,6 +560,30 @@ impl FramePlane {
         })
     }
 
+    /// Sahipli ve paylaşılan sahibe devredilebilir mi? (Depo yerleşimin
+    /// tamamını taşır ve muhasebe yerleşimi hesaplanabilir.)
+    pub(crate) fn can_share_owned(&self) -> bool {
+        matches!(&self.data, PlaneStore::Owned(v) if v.len() >= self.layout.total())
+            && PlaneLayout::compute(
+                self.layout.width(),
+                self.layout.height(),
+                self.layout.bit_depth(),
+                PlaneLayout::DEFAULT_ALIGN,
+                PlaneLayout::DEFAULT_PADDING,
+            )
+            .is_ok()
+    }
+
+    /// Sahipli düzlemi parçalarına ayırır; paylaşılan düzlemi geri verir.
+    pub(crate) fn into_owned_parts(
+        self,
+    ) -> core::result::Result<(PlaneType, PlaneLayout, Vec<u8>), Self> {
+        match self.data {
+            PlaneStore::Owned(v) => Ok((self.plane, self.layout, v)),
+            PlaneStore::Shared { .. } => Err(self),
+        }
+    }
+
     /// Paylaşılan depoyu sahipli kopyaya çevirir (yazmadan önce).
     fn make_owned(&mut self) {
         if let PlaneStore::Shared { .. } = self.data {

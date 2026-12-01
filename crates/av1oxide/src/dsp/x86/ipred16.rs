@@ -454,6 +454,35 @@ fn ipred_v_16bpc_avx2_giris(
         for y in 0..height {
             mem::store_u8x16(mem::chunk_mut(dst, y * dst_stride), v);
         }
+    } else if width == 16 {
+        // Üst satır yazmaçta tutulur: satır başına kopya döngüsü derleyicide
+        // `memcpy` çağrısına dönüşmez.
+        let v = mem::load_u8x32(mem::chunk::<u8, 32>(top, 0));
+        for y in 0..height {
+            mem::store_u8x32(mem::chunk_mut(dst, y * dst_stride), v);
+        }
+    } else if width == 32 {
+        let v0 = mem::load_u8x32(mem::chunk::<u8, 32>(top, 0));
+        let v1 = mem::load_u8x32(mem::chunk::<u8, 32>(top, 32));
+        for y in 0..height {
+            let o = y * dst_stride;
+            mem::store_u8x32(mem::chunk_mut(dst, o), v0);
+            mem::store_u8x32(mem::chunk_mut(dst, o + 32), v1);
+        }
+    } else if width == 64 {
+        let v = [
+            mem::load_u8x32(mem::chunk::<u8, 32>(top, 0)),
+            mem::load_u8x32(mem::chunk::<u8, 32>(top, 32)),
+            mem::load_u8x32(mem::chunk::<u8, 32>(top, 64)),
+            mem::load_u8x32(mem::chunk::<u8, 32>(top, 96)),
+        ];
+        let n = width / 16;
+        for y in 0..height {
+            let o = y * dst_stride;
+            for (i, vi) in v.iter().enumerate().take(n) {
+                mem::store_u8x32(mem::chunk_mut(dst, o + 32 * i), *vi);
+            }
+        }
     } else {
         let row_bytes = width * 2;
         for y in 0..height {

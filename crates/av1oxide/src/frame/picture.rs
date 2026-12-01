@@ -197,6 +197,42 @@ impl Frame {
         })
     }
 
+    /// Sahipli düzlem tamponlarını `wrap`'ın kurduğu ortak sahibe devreder
+    /// (ör. son paylaşan bırakınca tamponları havuza döndüren sahip). Düzenler
+    /// ve içerik değişmez. Bir düzlem zaten paylaşılıyorsa ya da devir
+    /// koşulları sağlanmıyorsa kare olduğu gibi döner.
+    pub(crate) fn into_shared_owner(
+        mut self,
+        wrap: impl FnOnce([Vec<u8>; 3]) -> Arc<dyn SharedPlanes>,
+    ) -> Self {
+        let n = self.planes.len();
+        if n == 0 || n > 3 || !self.planes.iter().all(FramePlane::can_share_owned) {
+            return self;
+        }
+        let mut out = Vec::new();
+        if out.try_reserve_exact(n).is_err() {
+            return self;
+        }
+        let mut metas: [Option<(PlaneType, PlaneLayout)>; 3] = [None; 3];
+        let mut data: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+        for (i, plane) in core::mem::take(&mut self.planes).into_iter().enumerate() {
+            if let Ok((pt, layout, v)) = plane.into_owned_parts() {
+                metas[i] = Some((pt, layout));
+                data[i] = v;
+            }
+        }
+        let src = wrap(data);
+        for (i, meta) in metas.iter().enumerate().take(n) {
+            if let Some((pt, layout)) = *meta
+                && let Some(p) = FramePlane::from_shared(pt, layout, Arc::clone(&src), i)
+            {
+                out.push(p);
+            }
+        }
+        self.planes = out;
+        self
+    }
+
     /// Referans karesinin düzlemlerini kopyasız paylaşan çıktı karesi kurar.
     ///
     /// Satır adımları kaynağınkidir; kaynak düzlemi görünür alanın ve
