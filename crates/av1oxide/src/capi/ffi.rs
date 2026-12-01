@@ -323,14 +323,24 @@ fn log_capi_obu_error(
         BitstreamErrorKind::InvalidFrameHeader(msg)
             if !msg.contains("sequence header yok")
                 && !msg.contains("show_existing_frame taşıyamaz")
-                && !(msg.contains("show_existing_frame:") && msg.contains("(obu.c 15"))
+                && !(msg.contains("show_existing_frame:") && msg.contains("obu.c 15"))
                 && !msg.contains("ITU-T T.35") =>
         {
             log_capi_message(logger, "Error parsing frame header");
             log_capi_message(logger, "Error parsing OBU data");
         }
-        BitstreamErrorKind::UnexpectedEnd => {
+        // dav1d `dav1d_get_uleb128` taşmada bit okuyucunun hata bayrağını kurar;
+        // `dav1d_parse_obus` hata etiketi bunu "Overrun" olarak bildirir.
+        BitstreamErrorKind::UnexpectedEnd
+        | BitstreamErrorKind::Leb128Overflow
+        | BitstreamErrorKind::Leb128TooLong => {
             log_capi_message(logger, "Overrun in OBU bit buffer");
+        }
+        // uvlc yalnız dizi başlığının zamanlama bilgisinde okunur; dav1d taşmada
+        // bayrak kurmaz, dizi başlığı denetimi başarısız olur.
+        BitstreamErrorKind::UvlcOverflow => {
+            log_capi_message(logger, "Error parsing sequence header");
+            log_capi_message(logger, "Error parsing OBU data");
         }
         _ => {
             log_capi_message(logger, "Error parsing OBU data");
