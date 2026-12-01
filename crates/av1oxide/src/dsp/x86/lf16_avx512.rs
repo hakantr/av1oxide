@@ -1133,10 +1133,99 @@ fn lpf_h_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
     }
 }
 
+/// Ortak 16 bpc süzgeç gövdesi: çağrı yerinde açılır ki 14 sütun
+/// yazmaçlarda kalsın. `BPC` ve `PLANE` çağrı yerinin genel parametreleridir.
+macro_rules! genis16_suz_govde {
+    ($o:expr, $e:expr, $iv:expr, $h:expr, $act:expr, $wide:expr, $w16:expr) => {{
+        let o: &mut [__m512i; 14] = $o;
+        let (e, iv, h, act, wide, w16): (__m512i, __m512i, __m512i, u32, u32, u32) =
+            ($e, $iv, $h, $act, $wide, $w16);
+        'genis16: {
+            let r = &*o;
+            let (p3, p2, p1, p0) = (r[3], r[4], r[5], r[6]);
+            let (q0, q1, q2, q3) = (r[7], r[8], r[9], r[10]);
+            let (p6, p5, p4, q4, q5, q6) = (r[0], r[1], r[2], r[11], r[12], r[13]);
+            let f = _mm512_set1_epi16(1 << (BPC - 8));
+            let le = |a: __m512i, b: __m512i| _mm512_cmple_epi16_mask(a, b);
+            let ap1p0 = fark16(p1, p0);
+            let aq1q0 = fark16(q1, q0);
+            let ap0q0 = fark16(p0, q0);
+            let half = _mm512_srli_epi16::<1>(fark16(p1, q1));
+            let mut fm = le(ap1p0, iv)
+                & le(aq1q0, iv)
+                & le(_mm512_add_epi16(_mm512_add_epi16(ap0q0, ap0q0), half), e)
+                & act;
+            let mut flat8in = 0u32;
+            if wide != 0 {
+                let c6 = le(fark16(p2, p1), iv) & le(fark16(q2, q1), iv);
+                let mut f_in =
+                    le(fark16(p2, p0), f) & le(ap1p0, f) & le(aq1q0, f) & le(fark16(q2, q0), f);
+                let c = if PLANE == 0 {
+                    f_in &= le(fark16(p3, p0), f) & le(fark16(q3, q0), f);
+                    c6 & le(fark16(p3, p2), iv) & le(fark16(q3, q2), iv)
+                } else {
+                    c6
+                };
+                fm &= !wide | c;
+                flat8in = f_in & wide;
+            }
+            if fm == 0 {
+                break 'genis16 (0, 0);
+            }
+            let mut use16 = 0u32;
+            if w16 != 0 {
+                let f_out = le(fark16(p6, p0), f)
+                    & le(fark16(p5, p0), f)
+                    & le(fark16(p4, p0), f)
+                    & le(fark16(q4, q0), f)
+                    & le(fark16(q5, q0), f)
+                    & le(fark16(q6, q0), f);
+                use16 = fm & w16 & flat8in & f_out;
+            }
+            let use_flat = fm & wide & flat8in & !use16;
+            let use4 = fm & !use16 & !use_flat;
+            if use4 != 0 {
+                genis16_dar::<BPC>(o, h, use4);
+            }
+            if use_flat != 0 {
+                if PLANE == 0 {
+                    genis16_duz8(o, use_flat);
+                } else {
+                    genis16_duz6(o, use_flat);
+                }
+            }
+            if use16 != 0 {
+                genis16_duz16(o, use16);
+                (1, 13)
+            } else if use_flat != 0 {
+                if PLANE == 0 { (4, 10) } else { (5, 9) }
+            } else {
+                (5, 9)
+            }
+        }
+    }};
+}
+
+/// [`genis16_suz_govde`]'in işlev hâli: v yolunda iç içe açılım daha
+/// yavaştır (yazmaç baskısı), satır dışı tutulur.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn genis16_suz<const BPC: u32, const PLANE: usize>(
+    o: &mut [__m512i; 14],
+    e: __m512i,
+    iv: __m512i,
+    h: __m512i,
+    act: u32,
+    wide: u32,
+    w16: u32,
+) -> (usize, usize) {
+    genis16_suz_govde!(o, e, iv, h, act, wide, w16)
+}
+
 /// Dört 128 bit şeritte aynı anda 8×8 `u16` devrik (şerit içi; iki kez
 /// uygulanınca kimlik).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn devrik8x16(a: &mut [__m512i; 8]) {
     let mut t = *a;
     for i in 0..4 {
@@ -1274,7 +1363,7 @@ fn lpf_h_genis16<const BPC: u32, const PLANE: usize>(
         lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], hi[0], hi[1], hi[2], hi[3], hi[4], hi[5],
         hi[6],
     ];
-    let (w0, w1) = genis16_suz::<BPC, PLANE>(&mut col, e, iv, h, act, wide, w16m);
+    let (w0, w1) = genis16_suz_govde!(&mut col, e, iv, h, act, wide, w16m);
     if w0 >= w1 {
         return true;
     }
@@ -1654,84 +1743,9 @@ fn lpf_v_genis16<const BPC: u32, const PLANE: usize>(
     true
 }
 
-/// 16 bit ortak süzgeç gövdesi (yerinde; bkz. 8 bpc `genis_suz`).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn genis16_suz<const BPC: u32, const PLANE: usize>(
-    o: &mut [__m512i; 14],
-    e: __m512i,
-    iv: __m512i,
-    h: __m512i,
-    act: u32,
-    wide: u32,
-    w16: u32,
-) -> (usize, usize) {
-    let r = &*o;
-    let (p3, p2, p1, p0) = (r[3], r[4], r[5], r[6]);
-    let (q0, q1, q2, q3) = (r[7], r[8], r[9], r[10]);
-    let (p6, p5, p4, q4, q5, q6) = (r[0], r[1], r[2], r[11], r[12], r[13]);
-    let f = _mm512_set1_epi16(1 << (BPC - 8));
-    let le = |a: __m512i, b: __m512i| _mm512_cmple_epi16_mask(a, b);
-    let ap1p0 = fark16(p1, p0);
-    let aq1q0 = fark16(q1, q0);
-    let ap0q0 = fark16(p0, q0);
-    let half = _mm512_srli_epi16::<1>(fark16(p1, q1));
-    let mut fm = le(ap1p0, iv)
-        & le(aq1q0, iv)
-        & le(_mm512_add_epi16(_mm512_add_epi16(ap0q0, ap0q0), half), e)
-        & act;
-    let mut flat8in = 0u32;
-    if wide != 0 {
-        let c6 = le(fark16(p2, p1), iv) & le(fark16(q2, q1), iv);
-        let mut f_in = le(fark16(p2, p0), f) & le(ap1p0, f) & le(aq1q0, f) & le(fark16(q2, q0), f);
-        let c = if PLANE == 0 {
-            f_in &= le(fark16(p3, p0), f) & le(fark16(q3, q0), f);
-            c6 & le(fark16(p3, p2), iv) & le(fark16(q3, q2), iv)
-        } else {
-            c6
-        };
-        fm &= !wide | c;
-        flat8in = f_in & wide;
-    }
-    if fm == 0 {
-        return (0, 0);
-    }
-    let mut use16 = 0u32;
-    if w16 != 0 {
-        let f_out = le(fark16(p6, p0), f)
-            & le(fark16(p5, p0), f)
-            & le(fark16(p4, p0), f)
-            & le(fark16(q4, q0), f)
-            & le(fark16(q5, q0), f)
-            & le(fark16(q6, q0), f);
-        use16 = fm & w16 & flat8in & f_out;
-    }
-    let use_flat = fm & wide & flat8in & !use16;
-    let use4 = fm & !use16 & !use_flat;
-    if use4 != 0 {
-        genis16_dar::<BPC>(o, h, use4);
-    }
-    if use_flat != 0 {
-        if PLANE == 0 {
-            genis16_duz8(o, use_flat);
-        } else {
-            genis16_duz6(o, use_flat);
-        }
-    }
-    if use16 != 0 {
-        genis16_duz16(o, use16);
-        (1, 13)
-    } else if use_flat != 0 {
-        if PLANE == 0 { (4, 10) } else { (5, 9) }
-    } else {
-        (5, 9)
-    }
-}
-
 /// 16 bit dar süzgeç (dav1d `loop_filter` wd4 dalı).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn genis16_dar<const BPC: u32>(o: &mut [__m512i; 14], h: __m512i, use4: u32) {
     let (p1, p0, q0, q1) = (o[5], o[6], o[7], o[8]);
     let hev =
@@ -1788,7 +1802,7 @@ fn yuv3_16(v: __m512i) -> __m512i {
 
 /// Luma wd8 (`p2..q2`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn genis16_duz8(o: &mut [__m512i; 14], m: u32) {
     let (p3, p2, p1, p0, q0, q1, q2, q3) = (o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10]);
     let v = [
@@ -1806,7 +1820,7 @@ fn genis16_duz8(o: &mut [__m512i; 14], m: u32) {
 
 /// Kroma wd6 (`p1..q1`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn genis16_duz6(o: &mut [__m512i; 14], m: u32) {
     let (p2, p1, p0, q0, q1, q2) = (o[4], o[5], o[6], o[7], o[8], o[9]);
     let v = [
@@ -1833,7 +1847,7 @@ fn kaydir16b(s: __m512i, a: __m512i, b: __m512i, c: __m512i, d: __m512i) -> __m5
 /// Luma wd16 (`p5..q5`), kayan toplam; ara değerler 16 bit modüler, gerçek
 /// toplam her adımda `16·(2^BPC − 1) + 8 < 65536`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn genis16_duz16(o: &mut [__m512i; 14], m: u32) {
     let (p6, p5, p4, p3, p2, p1, p0) = (o[0], o[1], o[2], o[3], o[4], o[5], o[6]);
     let (q0, q1, q2, q3, q4, q5, q6) = (o[7], o[8], o[9], o[10], o[11], o[12], o[13]);
