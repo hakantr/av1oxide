@@ -1834,6 +1834,27 @@ fn neg_deinterleave(diff: i32, reference: i32, max: i32) -> i32 {
     }
 }
 
+/// Okunan `diff` sembolünden segment kimliği (`decode.c:897-902`,
+/// `969-975`), dav1d'nin C tür dönüşümleriyle birebir.
+///
+/// `last_active_segid` `int8_t`'dir; dav1d onu `unsigned`'a çevirir. Hiçbir
+/// segment özelliği etkin değilken (−1) üst sınır `0xFFFF_FFFF + 1 = 0`'a
+/// sarar, `seg_id > last` karşılaştırması işaretsiz yapılır ve hiç tutmaz.
+/// Sonuç `uint8_t`'ye kesilir ve yalnız `>= 8` sıfırlanır. Böylece tahmin 0
+/// iken okunan değer korunur. İşaretli karşılaştırma her kimliği 0'a çeker,
+/// segment haritası ve sonraki bağlamlar kayar.
+fn segid_from_diff(diff: i32, pred: i32, last_active_segid: i8) -> u8 {
+    let last = i32::from(last_active_segid) as u32;
+    let mut id = neg_deinterleave(diff, pred, last.wrapping_add(1) as i32) as u8;
+    if u32::from(id) > last {
+        id = 0;
+    }
+    if id >= 8 {
+        id = 0;
+    }
+    id
+}
+
 /// `get_cur_frame_segid` (`env.h:439-460`).
 fn get_cur_frame_segid(
     segmap: &[u8],
@@ -3439,15 +3460,11 @@ impl<'a> Dec<'a> {
                             [layout::CDF_m + layout::MODE_seg_id + usize::from(ctx) * 8..],
                         7,
                     ) as i32;
-                    let last = i32::from(self.hdr.segmentation.seg_data.last_active_segid);
-                    let mut id = neg_deinterleave(diff, pred, last + 1);
-                    if id > last {
-                        id = 0;
-                    }
-                    if !(0..8).contains(&id) {
-                        id = 0;
-                    }
-                    b.seg_id = id as u8;
+                    b.seg_id = segid_from_diff(
+                        diff,
+                        pred,
+                        self.hdr.segmentation.seg_data.last_active_segid,
+                    );
                 }
                 // dav1d `decode.c:869-871`: preskip yolunda da `seg` işaretçisi
                 // seçilen segmente bağlanır. Bu olmadan aşağıdaki `seg->skip`
@@ -3517,15 +3534,11 @@ impl<'a> Dec<'a> {
                             [layout::CDF_m + layout::MODE_seg_id + usize::from(ctx) * 8..],
                         7,
                     ) as i32;
-                    let last = i32::from(self.hdr.segmentation.seg_data.last_active_segid);
-                    let mut id = neg_deinterleave(diff, pred, last + 1);
-                    if id > last {
-                        id = 0;
-                    }
-                    if !(0..8).contains(&id) {
-                        id = 0;
-                    }
-                    b.seg_id = id as u8;
+                    b.seg_id = segid_from_diff(
+                        diff,
+                        pred,
+                        self.hdr.segmentation.seg_data.last_active_segid,
+                    );
                 }
             }
             if b.seg_id >= 8 {
@@ -11726,6 +11739,24 @@ impl Dec<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn segid_etkin_segment_yokken_dav1d_isaretsiz_karsilastirmasini_izler() {
+        // last_active_segid = -1: tahmin 0 iken okunan değer korunur, tahmin
+        // sıfırdan farklıyken `max - diff - 1 < 0` `uint8_t`'de >= 8 olur ve 0.
+        for diff in 0..8 {
+            assert_eq!(segid_from_diff(diff, 0, -1), diff as u8);
+            for pred in 1..8 {
+                assert_eq!(segid_from_diff(diff, pred, -1), 0);
+            }
+        }
+        // Olağan durum: üst sınır aşılırsa 0, sınır içinde neg_deinterleave.
+        assert_eq!(segid_from_diff(3, 0, 2), 0);
+        assert_eq!(segid_from_diff(2, 0, 2), 2);
+        assert_eq!(segid_from_diff(1, 2, 7), 3);
+        assert_eq!(segid_from_diff(7, 7, 7), 0);
+        assert_eq!(segid_from_diff(0, 7, 7), 7);
+    }
 
     #[test]
     fn palet_siralama_yalniz_gecerli_renkleri_yazar() {
