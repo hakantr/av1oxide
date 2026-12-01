@@ -15,7 +15,7 @@ use crate::dsp::x86::mem::store_u8x32;
 use crate::dsp::x86::mem::{
     chunk, chunk_mut, load_u16x4, load_u16x8, load_u16x16, store_u16x4, store_u16x8, store_u16x16,
 };
-use crate::dsp::x86::msac::{MASK_LT, MIN_PROB};
+use crate::dsp::x86::msac::{MASK_LT, MIN_PROB, uv4};
 #[cfg(not(feature = "msac-trace"))]
 use crate::entropy::msac::ctx_refill_fast;
 use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
@@ -29,17 +29,6 @@ use core::arch::x86_64::{
     _mm256_mulhi_epu16, _mm256_set1_epi16, _mm256_slli_epi16, _mm256_sra_epi16, _mm256_srli_epi16,
     _mm256_sub_epi16,
 };
-
-/// 4 şeritli aralık uçları (dalsız): `val == 0` → `(rng, v[0])`, aksi hâlde
-/// `(v[val − 1], v[val])`. `w = v ‖ rng` (rng en alt 16 bitte); `val`
-/// veriye bağlı ve tahmin edilemez olduğundan dal yerine değişken kaydırma.
-#[inline(always)]
-fn uv4(v64: u64, rng: u32, val: usize) -> (u32, u32) {
-    debug_assert!(rng <= 0xffff && val <= 3);
-    let w = (u128::from(v64) << 16) | u128::from(rng & 0xffff);
-    let pair = (w >> (val * 16)) as u32;
-    (pair & 0xffff, pair >> 16)
-}
 
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 #[inline]

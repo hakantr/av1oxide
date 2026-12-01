@@ -57,6 +57,17 @@ pub(crate) const MASK_LT: [[u16; 16]; 16] = {
     t
 };
 
+/// 4 şeritli aralık uçları (dalsız): `val == 0` → `(rng, v[0])`, aksi hâlde
+/// `(v[val − 1], v[val])`. `w = v ‖ rng` (rng en alt 16 bitte); `val`
+/// veriye bağlı ve tahmin edilemez olduğundan dal yerine değişken kaydırma.
+#[inline(always)]
+pub(super) fn uv4(v64: u64, rng: u32, val: usize) -> (u32, u32) {
+    debug_assert!(rng <= 0xffff && val <= 3);
+    let w = (u128::from(v64) << 16) | u128::from(rng & 0xffff);
+    let pair = (w >> (val * 16)) as u32;
+    (pair & 0xffff, pair >> 16)
+}
+
 #[target_feature(enable = "sse2")]
 #[inline]
 fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) -> usize {
@@ -75,12 +86,7 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
     let val = ((mask.trailing_zeros() >> 1) as usize).min(nsym);
 
     let v64 = _mm_cvtsi128_si64(v) as u64;
-    let (u_val, v_val) = if val == 0 {
-        (s.rng, (v64 & 0xffff) as u32)
-    } else {
-        let pair = (v64 >> ((val - 1) * 16)) as u32;
-        (pair & 0xffff, pair >> 16)
-    };
+    let (u_val, v_val) = uv4(v64, s.rng, val);
 
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
@@ -120,14 +126,12 @@ fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
     let mask = _mm_movemask_epi8(eq) as u32;
     let val = ((mask.trailing_zeros() >> 1) as usize).min(nsym);
 
-    let mut v_arr = [0u16; 8];
-    store_u16x8(&mut v_arr, v);
-    let v_val = u32::from(v_arr[val]);
-    let u_val = if val == 0 {
-        s.rng
-    } else {
-        u32::from(v_arr[val - 1])
-    };
+    // Dalsız aralık uçları: `a[0] = rng`, `a[1..] = v`.
+    let mut v_arr = [0u16; 9];
+    store_u16x8(chunk_mut::<u16, 8>(&mut v_arr, 1), v);
+    v_arr[0] = s.rng as u16;
+    let u_val = u32::from(v_arr[val]);
+    let v_val = u32::from(v_arr[val + 1]);
 
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
@@ -174,15 +178,13 @@ fn adapt16_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
     let mask = _mm_movemask_epi8(packed) as u32;
     let val = (mask.trailing_zeros() as usize).min(nsym);
 
-    let mut v_arr = [0u16; 16];
-    store_u16x8(chunk_mut::<u16, 8>(&mut v_arr, 0), v0);
-    store_u16x8(chunk_mut::<u16, 8>(&mut v_arr, 8), v1);
-    let v_val = u32::from(v_arr[val]);
-    let u_val = if val == 0 {
-        s.rng
-    } else {
-        u32::from(v_arr[val - 1])
-    };
+    // Dalsız aralık uçları: `a[0] = rng`, `a[1..] = v`.
+    let mut v_arr = [0u16; 17];
+    store_u16x8(chunk_mut::<u16, 8>(&mut v_arr, 1), v0);
+    store_u16x8(chunk_mut::<u16, 8>(&mut v_arr, 9), v1);
+    v_arr[0] = s.rng as u16;
+    let u_val = u32::from(v_arr[val]);
+    let v_val = u32::from(v_arr[val + 1]);
 
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
@@ -235,12 +237,10 @@ fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
 
         // GPR üzerinden 4×u16 şerit çekimi (store-to-load stall önlemi).
         let v_u64 = _mm_cvtsi128_si64(v) as u64;
-        let v_val = ((v_u64 >> (val * 16)) & 0xffff) as u32;
-        let u_val = if val == 0 {
-            s.rng
-        } else {
-            ((v_u64 >> ((val - 1) * 16)) & 0xffff) as u32
-        };
+        // Dalsız aralık uçları ([`uv4`]): `v_val = v[val]`, `u_val = val ? v[val − 1] : rng`.
+        let w = (u128::from(v_u64) << 16) | u128::from(s.rng & 0xffff);
+        let pair = (w >> (val * 16)) as u32;
+        let (u_val, v_val) = (pair & 0xffff, pair >> 16);
 
         let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
             tok = 3 * (round + 1);
