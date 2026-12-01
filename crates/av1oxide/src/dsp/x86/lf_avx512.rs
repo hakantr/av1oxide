@@ -29,8 +29,8 @@
 
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_extract_epi32, _mm_setr_epi8,
-    _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
-    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi16,
+    _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_test_all_zeros, _mm_unpackhi_epi32,
+    _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi16,
     _mm256_cmpeq_epi16_mask, _mm256_cmpgt_epi16_mask, _mm256_cvtepu8_epi16, _mm256_cvtusepi16_epi8,
     _mm256_mask_mov_epi16, _mm256_maskz_mov_epi16, _mm256_max_epi16, _mm256_min_epi16,
     _mm256_mullo_epi16, _mm256_set1_epi16, _mm256_set1_epi64x, _mm256_setr_epi8,
@@ -48,6 +48,7 @@ use core::arch::x86_64::{
     _mm512_srli_epi16, _mm512_sub_epi16, _mm512_subs_epi8, _mm512_subs_epu8, _mm512_unpackhi_epi8,
     _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi8,
     _mm512_unpacklo_epi16, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64, _mm512_xor_si512,
+    _mm512_zextsi128_si512,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -1214,29 +1215,10 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
     let mut max_wd = 0usize;
     let max_v = if PLANE == 0 { 3 } else { 2 };
     let tabs = (count >= 4).then(|| GenisTablo::yeni(lut));
-    for gx in 1..w4 {
-        let mut gy0 = y0;
-        while gy0 < y0 + count {
-            let n_units = (y0 + count - gy0).min(16);
-            if let Some(tabs) = tabs.as_ref()
-                && n_units >= 4
-                && lpf_h_genis_avx512::<PLANE>(
-                    dst,
-                    stride,
-                    mask,
-                    mask_stride,
-                    level,
-                    lvl_stride,
-                    lvl_idx,
-                    tabs,
-                    gx,
-                    gy0,
-                    n_units,
-                )
-            {
-                gy0 += n_units;
-                continue;
-            }
+    // Tek sütundaki `gy0..gy0 + n_units` birimlerinin eski (kenar başına) yolu.
+    macro_rules! eski_sutun {
+        ($gx:expr, $gy0:expr, $n_units:expr) => {{
+            let (gx, gy0, n_units) = ($gx, $gy0, $n_units);
             for gy in gy0..gy0 + n_units {
                 let v = mask[gy * mask_stride + gx];
                 if v == 0 || v > max_v {
@@ -1274,8 +1256,82 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
                     max_wd = 0;
                 }
             }
+        }};
+    }
+    if let Some(tabs) = tabs.as_ref() {
+        // Satır parçaları (16 birim) birbirinden bağımsızdır (dikey kenarlar
+        // yalnız kendi 4 satırını değiştirir); her parçada sütunlar soldan
+        // sağa işlenir (komşu kenarların bağımlılığı korunur). 16 sütunluk
+        // karonun maske/seviye değerleri tek devrikle toplanır.
+        let mut gy0 = y0;
+        while gy0 < y0 + count {
+            let n_units = (y0 + count - gy0).min(16);
+            let mut gx0 = 1;
+            while gx0 < w4 {
+                let ncols = (w4 - gx0).min(16);
+                let tile = if n_units >= 4 {
+                    h_tile_topla(
+                        mask,
+                        mask_stride,
+                        level,
+                        lvl_stride,
+                        lvl_idx,
+                        gx0,
+                        gy0,
+                        n_units,
+                    )
+                } else {
+                    None
+                };
+                for c in 0..ncols {
+                    let gx = gx0 + c;
+                    let ok = if let Some(zr) = tile.as_ref() {
+                        let z = zr[c];
+                        lpf_h_genis_govde::<PLANE>(
+                            dst,
+                            stride,
+                            tabs,
+                            gx,
+                            gy0,
+                            n_units,
+                            _mm512_castsi512_si128(z),
+                            _mm512_extracti32x4_epi32::<1>(z),
+                            _mm512_extracti32x4_epi32::<2>(z),
+                        )
+                    } else {
+                        n_units >= 4
+                            && lpf_h_genis_avx512::<PLANE>(
+                                dst,
+                                stride,
+                                mask,
+                                mask_stride,
+                                level,
+                                lvl_stride,
+                                lvl_idx,
+                                tabs,
+                                gx,
+                                gy0,
+                                n_units,
+                            )
+                    };
+                    if !ok {
+                        eski_sutun!(gx, gy0, n_units);
+                    }
+                    if n > 0 {
+                        flush_h_batch_avx512::<PLANE>(dst, stride, &batch, n, max_wd);
+                        batch.reset();
+                        n = 0;
+                        max_wd = 0;
+                    }
+                }
+                gx0 += 16;
+            }
             gy0 += n_units;
         }
+        return;
+    }
+    for gx in 1..w4 {
+        eski_sutun!(gx, y0, count);
         if count > 1 && n > 0 {
             flush_h_batch_avx512::<PLANE>(dst, stride, &batch, n, max_wd);
             batch.reset();
@@ -1679,12 +1735,77 @@ fn devrik16(z: &mut [__m512i; 16]) {
     }
 }
 
-/// Bir sütundaki en çok 16 birimi (64 satır) dikey kenarda süzer (dav1d
-/// `lpf_h_sb_*` yöntemi): satırlar 16 bayt okunur, şerit içi devrikle
-/// sütun vektörlerine çevrilir, ortak gövdeyle süzülür ve geri yazılır.
-/// Erişim sınırın dışına taşacaksa `false` döner.
+/// `[0, 4, 8, …, 60]`: 16 hücrenin (4 bayt) `lvl_idx`'inci baytlarını seçen
+/// `vpermb` dizin tablosu (`lvl_idx` çalışma zamanında eklenir).
+const fn seviye_dizin() -> [u8; 64] {
+    let mut v = [0u8; 64];
+    let mut i = 0;
+    while i < 16 {
+        v[i] = (4 * i) as u8;
+        i += 1;
+    }
+    v
+}
+
+static SEVIYE_DIZIN: [u8; 64] = seviye_dizin();
+
+/// 16 ardışık hücreyi (`[u8; 4]`) 64 baytlık vektör olarak yükler.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
+fn hucre16_yukle(level: &[[u8; 4]], at: usize) -> __m512i {
+    let c: &[[u8; 4]; 16] = mem::chunk::<[u8; 4], 16>(level, at);
+    mem::load_u8x64(bytemuck::cast_ref(c))
+}
+
+/// 16 sütun × en çok 16 birimlik karonun (`gx0..gx0 + 16`, `gy0..gy0 +
+/// n_units`) maske kodlarını, mevcut ve önceki sütun seviyelerini tek devrikle
+/// sütun vektörlerine çevirir: dönen `zr[c]`'nin 128 bitlik şeritleri sütun
+/// `gx0 + c` için `[maske, mevcut seviye, önceki seviye]`dir (birim sırasıyla,
+/// `n_units` sonrası sıfır). Okuma sınırın dışına taşacaksa `None`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+pub(super) fn h_tile_topla(
+    mask: &[u8],
+    mask_stride: usize,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    gx0: usize,
+    gy0: usize,
+    n_units: usize,
+) -> Option<[__m512i; 16]> {
+    let gl = gy0 + n_units - 1;
+    if gx0 == 0
+        || mask.len() < gl * mask_stride + gx0 + 16
+        || level.len() < gl * lvl_stride + gx0 + 16
+    {
+        return None;
+    }
+    let idx = _mm512_add_epi8(
+        mem::load_u8x64(&SEVIYE_DIZIN),
+        _mm512_set1_epi8(lvl_idx as i8),
+    );
+    let z = _mm512_setzero_si512();
+    let mut zr = [z; 16];
+    for k in 0..n_units {
+        let gy = gy0 + k;
+        let m = mem::load_u8x16(mem::chunk::<u8, 16>(mask, gy * mask_stride + gx0));
+        let cur = _mm512_permutexvar_epi8(idx, hucre16_yukle(level, gy * lvl_stride + gx0));
+        let prv = _mm512_permutexvar_epi8(idx, hucre16_yukle(level, gy * lvl_stride + gx0 - 1));
+        let v = _mm512_zextsi128_si512(m);
+        let v = _mm512_inserti32x4::<1>(v, _mm512_castsi512_si128(cur));
+        zr[k] = _mm512_inserti32x4::<2>(v, _mm512_castsi512_si128(prv));
+    }
+    devrik16(&mut zr);
+    Some(zr)
+}
+
+/// Bir sütundaki en çok 16 birimin maske/seviye değerlerini birim başına
+/// toplar (eski yol: tek tek bayt okuma) ve [`lpf_h_genis_govde`]'yi çağırır.
+/// Karo yolu ([`lpf_h_tile_avx512`]) toplamayı 16 sütun için tek devrikle yapar;
+/// bu işlev karo sınır denetimini geçemeyen parçalar içindir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn lpf_h_genis_avx512<const PLANE: usize>(
     dst: &mut [u8],
@@ -1699,34 +1820,65 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
     gy0: usize,
     n_units: usize,
 ) -> bool {
-    let x = 4 * gx;
-    let n_rows = 4 * n_units;
-    let row0 = 4 * gy0;
-    if x < 8 || (row0 + n_rows - 1) * stride + x + 8 > dst.len() {
-        return false;
-    }
-    let max_v: i8 = if PLANE == 0 { 3 } else { 2 };
-    // Dalsız toplama: etkinlik vektör karşılaştırmalarıyla belirlenir.
-    let mut mb = [0u8; 64];
-    let mut cb = [0u8; 64];
-    let mut pb = [0u8; 64];
-    let mut or_m = 0u8;
+    let mut mb = [0u8; 16];
+    let mut cb = [0u8; 16];
+    let mut pb = [0u8; 16];
     for k in 0..n_units {
         let gy = gy0 + k;
-        let v = mask[gy * mask_stride + gx];
-        or_m |= v;
-        mb[k] = v;
+        mb[k] = mask[gy * mask_stride + gx];
         let lv = &level[gy * lvl_stride + gx - 1..gy * lvl_stride + gx + 1];
         pb[k] = lv[0][lvl_idx];
         cb[k] = lv[1][lvl_idx];
     }
-    if or_m == 0 {
+    lpf_h_genis_govde::<PLANE>(
+        dst,
+        stride,
+        tabs,
+        gx,
+        gy0,
+        n_units,
+        mem::load_u8x16(&mb),
+        mem::load_u8x16(&cb),
+        mem::load_u8x16(&pb),
+    )
+}
+
+/// Bir sütundaki en çok 16 birimi (64 satır) dikey kenarda süzer (dav1d
+/// `lpf_h_sb_*` yöntemi): satırlar 16 bayt okunur, şerit içi devrikle
+/// sütun vektörlerine çevrilir, ortak gövdeyle süzülür ve geri yazılır.
+/// `mv16`/`lc16`/`lp16`: birim başına maske kodu, mevcut ve önceki sütun
+/// seviyesi (ilk `n_units` bayt; sonrası sıfır). Erişim sınırın dışına
+/// taşacaksa `false` döner.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn lpf_h_genis_govde<const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    tabs: &GenisTablo,
+    gx: usize,
+    gy0: usize,
+    n_units: usize,
+    mv16: __m128i,
+    lc16: __m128i,
+    lp16: __m128i,
+) -> bool {
+    let x = 4 * gx;
+    let n_rows = 4 * n_units;
+    let row0 = 4 * gy0;
+    // `stride` sınırı: satır ofsetlerinin taşmadığını derleyiciye bildirir
+    // (satır başına sınır denetimleri tek denetime iner).
+    if stride > (1 << 40) || x < 8 || (row0 + n_rows - 1) * stride + x + 8 > dst.len() {
+        return false;
+    }
+    let max_v: i8 = if PLANE == 0 { 3 } else { 2 };
+    if _mm_test_all_zeros(mv16, mv16) != 0 {
         return true;
     }
     let z = _mm512_setzero_si512();
-    let mv = mem::load_u8x64(&mb);
-    let lc = mem::load_u8x64(&cb);
-    let lp = mem::load_u8x64(&pb);
+    let mv = _mm512_zextsi128_si512(mv16);
+    let lc = _mm512_zextsi128_si512(lc16);
+    let lp = _mm512_zextsi128_si512(lp16);
     let lv = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(lc, z), lc, lp);
     let active = _mm512_cmpneq_epi8_mask(mv, z)
         & _mm512_cmple_epu8_mask(mv, _mm512_set1_epi8(max_v))
@@ -1760,61 +1912,83 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
     let mut zr = [z0; 16];
     let base = row0 * stride + x - 8;
     let row_at = |j: usize| mem::load_u8x16(mem::chunk::<u8, 16>(dst, base + j * stride));
-    let tam = n_rows == 64;
-    if tam {
-        // Tam parça (64 satır): tek dilim, satır başına dal yok. Dizi açık
-        // ifadeyle kurulur; döngüyle kurulunca yığına yazılıp `memcpy` ile
-        // taşınıyor ve satır başına sınır dalları ölçülebilir süre alıyordu.
-        // Kapanış yerine makro: kapanış satır dışı kalınca her çağrı bütün
-        // zmm'leri yığına taşırıyordu.
-        let blk = &dst[base..base + 63 * stride + 16];
-        macro_rules! ld {
-            ($j:expr) => {
-                mem::load_u8x16(mem::chunk::<u8, 16>(blk, $j * stride))
-            };
-        }
-        macro_rules! dort {
-            ($r:expr) => {{
-                let v = _mm512_castsi128_si512(ld!($r));
-                let v = _mm512_inserti32x4::<1>(v, ld!(16 + $r));
-                let v = _mm512_inserti32x4::<2>(v, ld!(32 + $r));
-                _mm512_inserti32x4::<3>(v, ld!(48 + $r))
-            }};
-        }
-        zr = [
-            dort!(0),
-            dort!(1),
-            dort!(2),
-            dort!(3),
-            dort!(4),
-            dort!(5),
-            dort!(6),
-            dort!(7),
-            dort!(8),
-            dort!(9),
-            dort!(10),
-            dort!(11),
-            dort!(12),
-            dort!(13),
-            dort!(14),
-            dort!(15),
-        ];
-    } else {
-        for (r, zv) in zr.iter_mut().enumerate() {
-            let mut v = z0;
-            if r < n_rows {
-                v = _mm512_castsi128_si512(row_at(r));
+    // 16 satırın katı olan parçalar (16/32/48/64 satır: 4/8/12/16 birim) tek
+    // dilim ve satır başına dalsız yüklenir/saklanır (`NL` = 128 bitlik şerit
+    // sayısı); diğer uzunluklar satır başına dallı genel yoldan geçer. Dizi
+    // açık ifadeyle kurulur; döngüyle kurulunca yığına yazılıp `memcpy` ile
+    // taşınıyor ve satır başına sınır dalları ölçülebilir süre alıyordu.
+    // Kapanış yerine makro: kapanış satır dışı kalınca her çağrı bütün
+    // zmm'leri yığına taşırıyordu.
+    macro_rules! yukle_nl {
+        ($nl:literal) => {{
+            let blk = &dst[base..base + (16 * $nl - 1) * stride + 16];
+            macro_rules! ld {
+                ($j:expr) => {
+                    mem::load_u8x16(mem::chunk::<u8, 16>(blk, $j * stride))
+                };
             }
-            if 16 + r < n_rows {
-                v = _mm512_inserti32x4::<1>(v, row_at(16 + r));
+            macro_rules! dort {
+                ($r:expr) => {{
+                    let v = _mm512_castsi128_si512(ld!($r));
+                    let v = if $nl > 1 {
+                        _mm512_inserti32x4::<1>(v, ld!(16 + $r))
+                    } else {
+                        v
+                    };
+                    let v = if $nl > 2 {
+                        _mm512_inserti32x4::<2>(v, ld!(32 + $r))
+                    } else {
+                        v
+                    };
+                    if $nl > 3 {
+                        _mm512_inserti32x4::<3>(v, ld!(48 + $r))
+                    } else {
+                        v
+                    }
+                }};
             }
-            if 32 + r < n_rows {
-                v = _mm512_inserti32x4::<2>(v, row_at(32 + r));
+            zr = [
+                dort!(0),
+                dort!(1),
+                dort!(2),
+                dort!(3),
+                dort!(4),
+                dort!(5),
+                dort!(6),
+                dort!(7),
+                dort!(8),
+                dort!(9),
+                dort!(10),
+                dort!(11),
+                dort!(12),
+                dort!(13),
+                dort!(14),
+                dort!(15),
+            ];
+        }};
+    }
+    match n_rows {
+        16 => yukle_nl!(1),
+        32 => yukle_nl!(2),
+        48 => yukle_nl!(3),
+        64 => yukle_nl!(4),
+        _ => {
+            for (r, zv) in zr.iter_mut().enumerate() {
+                let mut v = z0;
+                if r < n_rows {
+                    v = _mm512_castsi128_si512(row_at(r));
+                }
+                if 16 + r < n_rows {
+                    v = _mm512_inserti32x4::<1>(v, row_at(16 + r));
+                }
+                if 32 + r < n_rows {
+                    v = _mm512_inserti32x4::<2>(v, row_at(32 + r));
+                }
+                if 48 + r < n_rows {
+                    v = _mm512_inserti32x4::<3>(v, row_at(48 + r));
+                }
+                *zv = v;
             }
-            if 48 + r < n_rows {
-                v = _mm512_inserti32x4::<3>(v, row_at(48 + r));
-            }
-            *zv = v;
         }
     }
     devrik16(&mut zr);
@@ -1826,74 +2000,89 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
         return true;
     }
     devrik16(&mut zr);
-    if tam {
-        let blk = &mut dst[base..base + 63 * stride + 16];
-        macro_rules! put {
-            ($j:expr, $x:expr) => {
-                mem::store_u8x16(mem::chunk_mut::<u8, 16>(blk, $j * stride), $x)
-            };
-        }
-        macro_rules! yaz {
-            ($r:expr, $v:expr) => {{
-                let v = $v;
-                put!($r, _mm512_castsi512_si128(v));
-                put!(16 + $r, _mm512_extracti32x4_epi32::<1>(v));
-                put!(32 + $r, _mm512_extracti32x4_epi32::<2>(v));
-                put!(48 + $r, _mm512_extracti32x4_epi32::<3>(v));
-            }};
-        }
-        let [
-            z00,
-            z01,
-            z02,
-            z03,
-            z04,
-            z05,
-            z06,
-            z07,
-            z08,
-            z09,
-            z10,
-            z11,
-            z12,
-            z13,
-            z14,
-            z15,
-        ] = zr;
-        yaz!(0, z00);
-        yaz!(1, z01);
-        yaz!(2, z02);
-        yaz!(3, z03);
-        yaz!(4, z04);
-        yaz!(5, z05);
-        yaz!(6, z06);
-        yaz!(7, z07);
-        yaz!(8, z08);
-        yaz!(9, z09);
-        yaz!(10, z10);
-        yaz!(11, z11);
-        yaz!(12, z12);
-        yaz!(13, z13);
-        yaz!(14, z14);
-        yaz!(15, z15);
-        return true;
+    macro_rules! sakla_nl {
+        ($nl:literal) => {{
+            let blk = &mut dst[base..base + (16 * $nl - 1) * stride + 16];
+            macro_rules! put {
+                ($j:expr, $x:expr) => {
+                    mem::store_u8x16(mem::chunk_mut::<u8, 16>(blk, $j * stride), $x)
+                };
+            }
+            macro_rules! yaz {
+                ($r:expr, $v:expr) => {{
+                    let v = $v;
+                    put!($r, _mm512_castsi512_si128(v));
+                    if $nl > 1 {
+                        put!(16 + $r, _mm512_extracti32x4_epi32::<1>(v));
+                    }
+                    if $nl > 2 {
+                        put!(32 + $r, _mm512_extracti32x4_epi32::<2>(v));
+                    }
+                    if $nl > 3 {
+                        put!(48 + $r, _mm512_extracti32x4_epi32::<3>(v));
+                    }
+                }};
+            }
+            let [
+                z00,
+                z01,
+                z02,
+                z03,
+                z04,
+                z05,
+                z06,
+                z07,
+                z08,
+                z09,
+                z10,
+                z11,
+                z12,
+                z13,
+                z14,
+                z15,
+            ] = zr;
+            yaz!(0, z00);
+            yaz!(1, z01);
+            yaz!(2, z02);
+            yaz!(3, z03);
+            yaz!(4, z04);
+            yaz!(5, z05);
+            yaz!(6, z06);
+            yaz!(7, z07);
+            yaz!(8, z08);
+            yaz!(9, z09);
+            yaz!(10, z10);
+            yaz!(11, z11);
+            yaz!(12, z12);
+            yaz!(13, z13);
+            yaz!(14, z14);
+            yaz!(15, z15);
+        }};
     }
-    for (r, zv) in zr.iter().enumerate() {
-        let v = *zv;
-        let mut put = |j: usize, x: __m128i| {
-            mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, base + j * stride), x);
-        };
-        if r < n_rows {
-            put(r, _mm512_castsi512_si128(v));
-        }
-        if 16 + r < n_rows {
-            put(16 + r, _mm512_extracti32x4_epi32::<1>(v));
-        }
-        if 32 + r < n_rows {
-            put(32 + r, _mm512_extracti32x4_epi32::<2>(v));
-        }
-        if 48 + r < n_rows {
-            put(48 + r, _mm512_extracti32x4_epi32::<3>(v));
+    match n_rows {
+        16 => sakla_nl!(1),
+        32 => sakla_nl!(2),
+        48 => sakla_nl!(3),
+        64 => sakla_nl!(4),
+        _ => {
+            for (r, zv) in zr.iter().enumerate() {
+                let v = *zv;
+                let mut put = |j: usize, x: __m128i| {
+                    mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, base + j * stride), x);
+                };
+                if r < n_rows {
+                    put(r, _mm512_castsi512_si128(v));
+                }
+                if 16 + r < n_rows {
+                    put(16 + r, _mm512_extracti32x4_epi32::<1>(v));
+                }
+                if 32 + r < n_rows {
+                    put(32 + r, _mm512_extracti32x4_epi32::<2>(v));
+                }
+                if 48 + r < n_rows {
+                    put(48 + r, _mm512_extracti32x4_epi32::<3>(v));
+                }
+            }
         }
     }
     true
