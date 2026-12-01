@@ -714,3 +714,72 @@ fn rust_decoder_delayed_error_preserves_superframe_and_recovery_keyframe() {
         }
     }
 }
+
+/// Çıktı kareleri referans tamponlarını kopyasız paylaşır: kullanıcı kareleri
+/// tutarken çözme sürse de (yuvadan çıkan referanslar ve havuz geri dönüşü)
+/// tutulan karelerin pikselleri değişmemeli ve hemen özetlenen çıktıyla aynı
+/// kalmalı. Sınırlı bütçede (kopya yolu) de aynı özetler beklenir.
+#[test]
+fn paylasilan_cikti_kareleri_tutulurken_degismez() {
+    let root = repo_root();
+    for name in [
+        "Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf",
+        "00001105.ivf",
+    ] {
+        let packets = read_packets(
+            &root
+                .join("crates/av1oxide/tests/fixtures/streams")
+                .join(name),
+        );
+        for (n_threads, delay) in [(1usize, 1usize), (4, 2), (8, 0)] {
+            let expected = run_stream(&packets, n_threads, delay, FeedMode::Each, true, None)
+                .expect("referans çözüm");
+            let mut decoder = Decoder::new(Config {
+                n_threads,
+                max_frame_delay: delay,
+                apply_grain: true,
+                output_invisible_frames: true,
+                ..Config::default()
+            })
+            .expect("çözücü");
+            let mut held = Vec::new();
+            for pkt in &packets {
+                decoder.send_packet(&Packet::new(pkt)).expect("paket");
+                while let Some(frame) = decoder.receive_frame().expect("kare") {
+                    held.push(frame);
+                }
+            }
+            decoder.flush();
+            while let Some(frame) = decoder.receive_frame().expect("kare") {
+                held.push(frame);
+            }
+            drop(decoder);
+            let got: Vec<[u64; 3]> = held.iter().map(frame_digest).collect();
+            assert_eq!(got, expected.digests, "{name} t={n_threads} d={delay}");
+
+            // Kopya üzerinde yazma kaynağı ve diğer kopyaları etkilememeli.
+            if let Some(first) = held.first() {
+                let mut copy = first.clone();
+                assert_eq!(&copy, first);
+                if let Some(plane) = copy.plane_mut(PlaneType::Y)
+                    && let Some(row) = plane.row_mut(0)
+                {
+                    row[0] ^= 0xff;
+                }
+                assert_ne!(&copy, first);
+                assert_eq!(frame_digest(first), expected.digests[0]);
+            }
+
+            let limited = run_stream(
+                &packets,
+                n_threads,
+                delay,
+                FeedMode::Each,
+                true,
+                Some(512 << 20),
+            )
+            .expect("sınırlı bütçe");
+            assert_eq!(limited.digests, expected.digests, "{name} sınırlı");
+        }
+    }
+}

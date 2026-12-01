@@ -25,6 +25,7 @@ use alloc::vec::Vec;
 
 use crate::error::{Error, Result, SizeStage};
 use crate::frame::butce::Butce;
+use crate::frame::plane::SharedPlanes;
 use crate::frame::{BitDepth, ChromaFormat, FramePlane, PlaneLayout, PlaneType};
 
 /// Çerçeve metaverisi (BLK-03: kayıpsız iletilen yan bilgi).
@@ -64,7 +65,7 @@ pub struct Frame {
 impl Frame {
     #[cfg(feature = "std")]
     pub(crate) fn into_plane_data(self) -> impl Iterator<Item = Vec<u8>> {
-        self.planes.into_iter().map(FramePlane::into_data)
+        self.planes.into_iter().filter_map(FramePlane::into_data)
     }
 
     /// Kareyi varsayılan hizalama/padding ile ayırır (bütçe sınırsız).
@@ -187,6 +188,48 @@ impl Frame {
             .inspect_err(|_| butce.birak(total))?;
 
         Ok(Self {
+            planes,
+            chroma_format,
+            bit_depth,
+            width,
+            height,
+            metadata: FrameMetadata::new(),
+        })
+    }
+
+    /// Referans karesinin düzlemlerini kopyasız paylaşan çıktı karesi kurar.
+    ///
+    /// Satır adımları kaynağınkidir; kaynak düzlemi görünür alanın ve
+    /// [`PlaneLayout::DEFAULT_PADDING`] payının tamamını taşımıyorsa ya da
+    /// adım hizası yetersizse `None` döner (çağıran kopya yoluna düşer).
+    pub(crate) fn from_shared(
+        width: usize,
+        height: usize,
+        chroma_format: ChromaFormat,
+        bit_depth: BitDepth,
+        src: &Arc<dyn SharedPlanes>,
+        strides: [usize; 3],
+    ) -> Option<Self> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let mut planes = Vec::new();
+        planes.try_reserve_exact(chroma_format.num_planes()).ok()?;
+        let pad = PlaneLayout::DEFAULT_PADDING;
+        let y = PlaneLayout::with_stride(width, height, bit_depth, strides[0], pad)?;
+        planes.push(FramePlane::from_shared(
+            PlaneType::Y,
+            y,
+            Arc::clone(src),
+            0,
+        )?);
+        if let Some((cw, ch)) = chroma_format.chroma_dimensions(width, height).ok()? {
+            for (i, plane) in [(1usize, PlaneType::U), (2, PlaneType::V)] {
+                let l = PlaneLayout::with_stride(cw, ch, bit_depth, strides[i], pad)?;
+                planes.push(FramePlane::from_shared(plane, l, Arc::clone(src), i)?);
+            }
+        }
+        Some(Self {
             planes,
             chroma_format,
             bit_depth,

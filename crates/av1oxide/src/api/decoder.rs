@@ -1931,6 +1931,12 @@ impl Decoder {
         // Çıktı kopyası (grain'li ya da düz) yuvalar değişmeden **önce**
         // ayrılır: bütçe/ayırma hatası geç hata gibi işlenir, yarım kare
         // yuvaya ya da çıktıya girmez.
+        // Bütçe sınırı yokken grain'siz çıktı referans karesini kopyasız
+        // paylaşır; kare `RefFrame` kurulduktan sonra (yuvalardan önce) üretilir.
+        let share_out = want_output
+            && !has_limit
+            && !(self.config.apply_grain
+                && crate::decode::filmgrain::has_grain(&header.film_grain.data));
         let decoded = decoded.and_then(|mut decoded| {
             let out_butce = self.butce_defteri(grup_bayti.saturating_add(decoded.bayt()));
             if !want_output {
@@ -1938,6 +1944,21 @@ impl Decoder {
                 self.tepe_kat(&out_butce);
                 res?;
                 return Ok((decoded, None));
+            }
+            if share_out {
+                let tools = decoded.tools;
+                let res = Frame::plane_byte_lens_and_total(
+                    decoded.pic.width,
+                    decoded.pic.height,
+                    decoded.chroma,
+                    decoded.bd,
+                )
+                .and_then(|(_, total)| out_butce.ayir(total))
+                .and_then(|()| self.reserve_diagnostics_decoded_tools(&out_butce))
+                .and_then(|()| self.reserve_output_slot(&out_butce, true, 0));
+                self.tepe_kat(&out_butce);
+                res?;
+                return Ok((decoded, Some((None, tools))));
             }
             let mut tools = decoded.tools;
             let frame_res = build_output_frame_from_mut_pic(
@@ -1959,7 +1980,7 @@ impl Decoder {
                 Ok(frame)
             });
             self.tepe_kat(&out_butce);
-            Ok((decoded, Some((frame_res?, tools))))
+            Ok((decoded, Some((Some(frame_res?), tools))))
         });
         let (decoded, cikti) = match decoded {
             Ok(decoded) => decoded,
@@ -1998,6 +2019,49 @@ impl Decoder {
             self.parse.sequence_header_arc.clone(),
             0,
         ));
+        let cikti = match cikti {
+            Some((Some(frame), tools)) => Some((frame, tools)),
+            Some((None, mut tools)) => {
+                let frame_res = match shared_output_frame(&self.pool, &entry) {
+                    Some(frame) => Ok(frame),
+                    None => {
+                        let out_butce = self.butce_defteri(grup_bayti.saturating_add(entry.bayt()));
+                        let res = build_output_frame_from_ref(
+                            false,
+                            &self.dsp,
+                            &self.pool,
+                            &entry,
+                            self.outputs_pushed,
+                            &mut tools,
+                            &out_butce,
+                        );
+                        self.tepe_kat(&out_butce);
+                        res
+                    }
+                };
+                match frame_res {
+                    Ok(frame) => Some((frame, tools)),
+                    Err(err) => {
+                        self.parse
+                            .header_state
+                            .clear_slots(header.refresh_frame_flags);
+                        for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
+                            if header.refresh_frame_flags & (1 << slot) != 0 {
+                                *reference = None;
+                            }
+                        }
+                        if let Ok(rf) = Arc::try_unwrap(entry) {
+                            self.pool.buf_pool().recycle_ref_frame(rf, has_limit);
+                        }
+                        self.unsupported_frames += 1;
+                        self.last_decode_error = Some(format!("{err}"));
+                        self.last_error_packet_tag = Some(self.parse.current_packet_tag);
+                        return Err(err);
+                    }
+                }
+            }
+            None => None,
+        };
         let mut evicted: [Option<Arc<RefFrame>>; 8] = [const { None }; 8];
         for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
             if header.refresh_frame_flags & (1 << slot) != 0
@@ -3930,6 +3994,52 @@ fn pipeline_output_pool(
     }
 }
 
+/// Çıktı karesinin paylaştığı referans karesi. Son paylaşan bıraktığında
+/// kare başka yerde tutulmuyorsa düzlem tamponları havuza döner.
+struct SharedRefPlanes {
+    rf: Option<Arc<RefFrame>>,
+    pool: alloc::sync::Weak<crate::decode::intra::DecodeBufPool>,
+}
+
+impl crate::frame::SharedPlanes for SharedRefPlanes {
+    #[inline]
+    fn plane_bytes(&self, idx: usize) -> &[u8] {
+        self.rf
+            .as_ref()
+            .and_then(|r| r.pic.data.get(idx))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+impl Drop for SharedRefPlanes {
+    fn drop(&mut self) {
+        if let Some(rf) = self.rf.take()
+            && let Ok(rf) = Arc::try_unwrap(rf)
+            && let Some(pool) = self.pool.upgrade()
+        {
+            pool.recycle_ref_frame(rf, false);
+        }
+    }
+}
+
+/// Bütçe sınırı yokken ve film grain uygulanmayacakken referans karesini
+/// kopyasız paylaşan çıktı karesi kurar (dav1d'nin referans sayımlı çıktısı).
+/// Yerleşim paylaşıma uygun değilse `None` döner.
+fn shared_output_frame(pool: &WorkerPool, rf: &Arc<RefFrame>) -> Option<Frame> {
+    let src: Arc<dyn crate::frame::SharedPlanes> = Arc::new(SharedRefPlanes {
+        rf: Some(Arc::clone(rf)),
+        pool: pool.buf_pool_weak(),
+    });
+    Frame::from_shared(
+        rf.pic.width,
+        rf.pic.height,
+        rf.chroma,
+        rf.bd,
+        &src,
+        rf.pic.stride,
+    )
+}
+
 /// Paylaşılan `Arc<RefFrame>` içindeki `PicBuf` düzlemlerinden tek geçişte çıktı
 /// [`Frame`]'ini üretir (`show_existing_frame` ve boru hattı referans yolu; `4.A.1`).
 fn build_output_frame_from_ref(
@@ -3942,12 +4052,21 @@ fn build_output_frame_from_ref(
     butce: &Butce,
 ) -> Result<Frame> {
     use crate::decode::filmgrain;
-    let (lens, _) =
-        Frame::plane_byte_lens_and_total(rf.pic.width, rf.pic.height, rf.chroma, rf.bd)?;
-    let bufs = pool.buf_pool().take_u8_triple(lens, butce.has_limit());
     let fg = &rf.hdr.film_grain;
     let d = &fg.data;
-    if !apply_grain_cfg || !filmgrain::has_grain(d) {
+    let grain = apply_grain_cfg && filmgrain::has_grain(d);
+    let (lens, total) =
+        Frame::plane_byte_lens_and_total(rf.pic.width, rf.pic.height, rf.chroma, rf.bd)?;
+    if !grain
+        && !butce.has_limit()
+        && let Some(frame) = shared_output_frame(pool, rf)
+    {
+        // Muhasebe kopya yoluyla aynı kalır (`allocation_peak` sınır olarak kullanılabilir).
+        butce.ayir(total)?;
+        return Ok(frame);
+    }
+    let bufs = pool.buf_pool().take_u8_triple(lens, butce.has_limit());
+    if !grain {
         return Frame::new_from_shared_pic_in(
             rf.pic.width,
             rf.pic.height,

@@ -663,6 +663,11 @@ impl WorkerPool {
         &self.buf_pool
     }
 
+    /// Havuzun zayıf tutamağı (paylaşılan çıktı karelerinin geri dönüşü için).
+    pub(crate) fn buf_pool_weak(&self) -> alloc::sync::Weak<DecodeBufPool> {
+        Arc::downgrade(&self.buf_pool)
+    }
+
     /// `Decoder::reset()` sırasında kareler arası tampon havuzunu ve işçi
     /// geçici tamponlarını tamamen boşaltır (`F8b-1`).
     pub(crate) fn clear_buf_pool(&self) {

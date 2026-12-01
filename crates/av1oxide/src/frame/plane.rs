@@ -33,6 +33,7 @@
 
 #![forbid(unsafe_code)]
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::error::{Error, Result, SizeStage};
@@ -166,6 +167,43 @@ impl PlaneLayout {
         })
     }
 
+    /// Önceden belirlenmiş satır adımıyla yerleşim kurar (paylaşılan çözme
+    /// tamponları için). `stride` satır baytından küçük olamaz; hizalama
+    /// adımın böldüğü en büyük ikinin kuvvetidir (`DEFAULT_ALIGN` ile sınırlı
+    /// değildir, ondan küçük olamaz).
+    pub(crate) fn with_stride(
+        width: usize,
+        height: usize,
+        bit_depth: BitDepth,
+        stride: usize,
+        padding: usize,
+    ) -> Option<Self> {
+        if width == 0 || height == 0 || stride == 0 {
+            return None;
+        }
+        let row_bytes = width.checked_mul(bit_depth.bytes_per_sample())?;
+        if stride < row_bytes {
+            return None;
+        }
+        let align = 1usize << stride.trailing_zeros();
+        if align < Self::DEFAULT_ALIGN {
+            return None;
+        }
+        let area = stride.checked_mul(height)?;
+        let total = area.checked_add(padding)?;
+        Some(Self {
+            row_bytes,
+            stride,
+            area,
+            total,
+            width,
+            height,
+            bit_depth,
+            align,
+            padding,
+        })
+    }
+
     /// Bir satırın **anlamlı** bayt sayısı: `genişlik × bayt/örnek`.
     #[must_use]
     pub const fn row_bytes(&self) -> usize {
@@ -227,17 +265,81 @@ impl PlaneLayout {
     }
 }
 
-/// Tek bir görüntü düzlemi: hizalı, padding'li, sahiplenilmiş bayt deposu.
+/// Çözücünün referans tamponunu salt-okunur paylaşan kaynak.
+///
+/// Çıktı karesi referans karesiyle aynı belleği gösterebilir; kaynak
+/// değişmezdir ve son paylaşan bırakınca kendi temizliğini yapar.
+pub(crate) trait SharedPlanes: Send + Sync {
+    /// `idx` düzleminin (`0 = Y`, `1 = U`, `2 = V`) ham deposu.
+    fn plane_bytes(&self, idx: usize) -> &[u8];
+}
+
+/// Düzlem deposu: sahipli ya da referans karesiyle paylaşılan.
+#[derive(Clone)]
+enum PlaneStore {
+    Owned(Vec<u8>),
+    Shared {
+        src: Arc<dyn SharedPlanes>,
+        idx: u8,
+        len: usize,
+        /// Bütçe muhasebesinde sayılan bayt: aynı düzlemin varsayılan
+        /// yerleşimli sahipli kopyasının boyu (sınırlı kipteki ihtiyaçla aynı).
+        acct: usize,
+    },
+}
+
+impl PlaneStore {
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Shared { src, idx, len, .. } => &src.plane_bytes(usize::from(*idx))[..*len],
+        }
+    }
+}
+
+/// Tek bir görüntü düzlemi: hizalı, padding'li bayt deposu.
 ///
 /// Depo **bayt** (`Vec<u8>`) cinsindendir. 10/12-bit örnekler `u16` hücrelerde
 /// **küçük-endian** olarak durur; `u16` depolama 16-bit görüntü anlamına gelmez
 /// (BLK-04, bkz. [`BitDepth`]).
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// Çözücü çıktısında depo referans karesiyle paylaşılabilir; değiştirilebilir
+/// erişim ([`FramePlane::data_mut`], [`FramePlane::row_mut`]) ilk yazmada
+/// kopyalar. Paylaşılan depoda satır ve kuyruk dolgusunun içeriği
+/// belirtilmemiştir; eşitlik karşılaştırması yalnız görünür örneklere bakar.
+#[derive(Clone)]
 pub struct FramePlane {
     plane: PlaneType,
     layout: PlaneLayout,
-    data: Vec<u8>,
+    data: PlaneStore,
 }
+
+impl core::fmt::Debug for FramePlane {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("FramePlane")
+            .field("plane", &self.plane)
+            .field("layout", &self.layout)
+            .field("shared", &matches!(self.data, PlaneStore::Shared { .. }))
+            .field("len", &self.data.bytes().len())
+            .finish()
+    }
+}
+
+impl PartialEq for FramePlane {
+    fn eq(&self, other: &Self) -> bool {
+        if self.plane != other.plane
+            || self.layout.width() != other.layout.width()
+            || self.layout.height() != other.layout.height()
+            || self.layout.bit_depth() != other.layout.bit_depth()
+        {
+            return false;
+        }
+        (0..self.height()).all(|y| self.row(y) == other.row(y))
+    }
+}
+
+impl Eq for FramePlane {}
 
 impl FramePlane {
     /// Düzlemi varsayılan hizalama ve over-read payıyla ayırır.
@@ -282,7 +384,7 @@ impl FramePlane {
         Ok(Self {
             plane,
             layout,
-            data: crate::frame::butce::dolu_vec(layout.total(), 0u8)?,
+            data: PlaneStore::Owned(crate::frame::butce::dolu_vec(layout.total(), 0u8)?),
         })
     }
 
@@ -329,7 +431,7 @@ impl FramePlane {
         Ok(Self {
             plane,
             layout,
-            data,
+            data: PlaneStore::Owned(data),
         })
     }
 
@@ -372,7 +474,7 @@ impl FramePlane {
         Ok(Self {
             plane,
             layout,
-            data,
+            data: PlaneStore::Owned(data),
         })
     }
 
@@ -419,10 +521,51 @@ impl FramePlane {
             return Ok(Self {
                 plane,
                 layout,
-                data: buf,
+                data: PlaneStore::Owned(buf),
             });
         }
         Self::from_layout_with_pic(plane, layout, Vec::new(), &buf, src_stride, false)
+    }
+
+    /// Paylaşılan referans tamponunun `idx` düzlemini kopyasız gösterir.
+    /// Kaynak `layout.total()` bayttan kısaysa `None` döner.
+    pub(crate) fn from_shared(
+        plane: PlaneType,
+        layout: PlaneLayout,
+        src: Arc<dyn SharedPlanes>,
+        idx: usize,
+    ) -> Option<Self> {
+        let len = layout.total();
+        if src.plane_bytes(idx).len() < len {
+            return None;
+        }
+        let acct = PlaneLayout::compute(
+            layout.width(),
+            layout.height(),
+            layout.bit_depth(),
+            PlaneLayout::DEFAULT_ALIGN,
+            PlaneLayout::DEFAULT_PADDING,
+        )
+        .ok()?
+        .total();
+        Some(Self {
+            plane,
+            layout,
+            data: PlaneStore::Shared {
+                src,
+                idx: u8::try_from(idx).ok()?,
+                len,
+                acct,
+            },
+        })
+    }
+
+    /// Paylaşılan depoyu sahipli kopyaya çevirir (yazmadan önce).
+    fn make_owned(&mut self) {
+        if let PlaneStore::Shared { .. } = self.data {
+            let v = self.data.bytes().to_vec();
+            self.data = PlaneStore::Owned(v);
+        }
     }
 
     /// Düzlemin düşebilir kopyası (`clone` eşdeğeri; bütçe denetimi
@@ -432,7 +575,7 @@ impl FramePlane {
         Ok(Self {
             plane: self.plane,
             layout: self.layout,
-            data: crate::frame::butce::kopya_vec(&self.data)?,
+            data: PlaneStore::Owned(crate::frame::butce::kopya_vec(self.data.bytes())?),
         })
     }
 
@@ -480,8 +623,14 @@ impl FramePlane {
 
     /// Tahsis edilen toplam bayt (`stride × yükseklik + padding`).
     #[must_use]
+    ///
+    /// Referans karesiyle paylaşılan depoda, sahipli kopyanın alacağı bayt
+    /// sayılır (bütçe sınırlı kipte kare kopyalanır).
     pub fn allocation_bytes(&self) -> usize {
-        self.data.len()
+        match &self.data {
+            PlaneStore::Owned(v) => v.len(),
+            PlaneStore::Shared { acct, .. } => *acct,
+        }
     }
 
     /// Ham depo: `stride × yükseklik` satır baytı + son padding.
@@ -490,18 +639,27 @@ impl FramePlane {
     /// çekirdeklerin (SMD-05) taşan okumasına izin veren tam aralıktır.
     #[must_use]
     pub fn data(&self) -> &[u8] {
-        &self.data
+        self.data.bytes()
     }
 
+    /// Sahipli depoyu döndürür; paylaşılan depoda `None` (kaynak kendi
+    /// temizliğini yapar).
     #[cfg(feature = "std")]
-    pub(crate) fn into_data(self) -> Vec<u8> {
-        self.data
+    pub(crate) fn into_data(self) -> Option<Vec<u8>> {
+        match self.data {
+            PlaneStore::Owned(v) => Some(v),
+            PlaneStore::Shared { .. } => None,
+        }
     }
 
-    /// Ham depo (değiştirilebilir).
+    /// Ham depo (değiştirilebilir). Paylaşılan depo önce kopyalanır.
     #[must_use]
     pub fn data_mut(&mut self) -> &mut [u8] {
-        &mut self.data
+        self.make_owned();
+        match &mut self.data {
+            PlaneStore::Owned(v) => v,
+            PlaneStore::Shared { .. } => &mut [],
+        }
     }
 
     /// Tek bir satırın **anlamlı** baytları (`row_bytes`), satır dolgusu hariç.
@@ -513,7 +671,7 @@ impl FramePlane {
             return None;
         }
         let start = y * self.stride();
-        Some(&self.data[start..start + self.layout.row_bytes()])
+        Some(&self.data.bytes()[start..start + self.layout.row_bytes()])
     }
 
     /// Tek bir satırın anlamlı baytları (değiştirilebilir).
@@ -527,13 +685,70 @@ impl FramePlane {
             return None;
         }
         let start = y * stride;
-        Some(&mut self.data[start..start + row_bytes])
+        Some(&mut self.data_mut()[start..start + row_bytes])
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{FramePlane, PlaneLayout, PlaneType};
+    use super::{FramePlane, PlaneLayout, PlaneType, SharedPlanes};
+    use alloc::sync::Arc;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    struct Kaynak(Vec<u8>);
+
+    impl SharedPlanes for Kaynak {
+        fn plane_bytes(&self, _idx: usize) -> &[u8] {
+            &self.0
+        }
+    }
+
+    #[test]
+    fn paylasilan_duzlem_yazmada_kopyalar_ve_gorunur_ornekleri_karsilastirir() {
+        // 3×2 düzlem, adım 128: satır dolguları sıfırdan farklı.
+        let mut ham = vec![0xAAu8; 128 * 2 + 64];
+        ham[..3].copy_from_slice(&[1, 2, 3]);
+        ham[128..131].copy_from_slice(&[4, 5, 6]);
+        let kaynak: Arc<dyn SharedPlanes> = Arc::new(Kaynak(ham));
+        let layout = PlaneLayout::with_stride(3, 2, BitDepth::Eight, 128, 64).expect("yerleşim");
+        assert_eq!(layout.align(), 128);
+        let paylasilan =
+            FramePlane::from_shared(PlaneType::Y, layout, Arc::clone(&kaynak), 0).expect("düzlem");
+        assert_eq!(paylasilan.row(0), Some(&[1u8, 2, 3][..]));
+        assert_eq!(paylasilan.row(1), Some(&[4u8, 5, 6][..]));
+        assert_eq!(paylasilan.data().len(), 128 * 2 + 64);
+        // Muhasebe: varsayılan yerleşimli sahipli kopyanın boyu.
+        assert_eq!(paylasilan.allocation_bytes(), 64 * 2 + 64);
+
+        let mut sahipli = FramePlane::new(PlaneType::Y, 3, 2, BitDepth::Eight).expect("düzlem");
+        sahipli
+            .row_mut(0)
+            .expect("satır")
+            .copy_from_slice(&[1, 2, 3]);
+        sahipli
+            .row_mut(1)
+            .expect("satır")
+            .copy_from_slice(&[4, 5, 6]);
+        assert_eq!(paylasilan, sahipli, "dolgu farkı eşitliği bozmamalı");
+
+        let mut yazilan = paylasilan.clone();
+        yazilan.row_mut(1).expect("satır")[2] = 9;
+        assert_eq!(yazilan.row(1), Some(&[4u8, 5, 9][..]));
+        assert_eq!(
+            paylasilan.row(1),
+            Some(&[4u8, 5, 6][..]),
+            "kaynak değişmemeli"
+        );
+        assert_ne!(yazilan, paylasilan);
+        assert_eq!(kaynak.plane_bytes(0)[130], 6);
+
+        // Kısa kaynak ve yetersiz hizalı adım reddedilir.
+        let kisa = PlaneLayout::with_stride(3, 4, BitDepth::Eight, 128, 64).expect("yerleşim");
+        assert!(FramePlane::from_shared(PlaneType::Y, kisa, kaynak, 0).is_none());
+        assert!(PlaneLayout::with_stride(3, 2, BitDepth::Eight, 96, 64).is_none());
+        assert!(PlaneLayout::with_stride(70, 2, BitDepth::Eight, 64, 64).is_none());
+    }
     use crate::error::{Error, SizeStage};
     use crate::frame::BitDepth;
 
