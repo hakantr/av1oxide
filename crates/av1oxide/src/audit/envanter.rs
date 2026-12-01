@@ -163,11 +163,11 @@ fn envanter_bloklari_kaynakla_uyumlu() {
         .filter(|(rel, _, _)| rel == "capi/ffi.rs")
         .count();
     assert_eq!(dsp_blok, 373, "SIMD dsp/ altında 373 blok beklenir");
-    assert_eq!(capi_blok, 35, "capi/ffi.rs altında 35 blok beklenir");
+    assert_eq!(capi_blok, 37, "capi/ffi.rs altında 37 blok beklenir");
     assert_eq!(
         bloklar.len(),
-        408,
-        "beklenen SIMD + C-ABI sınır bloğu sayısı 408 olmalı"
+        410,
+        "beklenen SIMD + C-ABI sınır bloğu sayısı 410 olmalı"
     );
 }
 
@@ -182,8 +182,8 @@ fn envanter_fnleri_kaynakla_uyumlu() {
     let extern_islevler = kaynak_kumesi(Tur::ExternIslev);
     assert_eq!(
         extern_islevler.len(),
-        20,
-        "capi/ffi.rs içinde 19 C-ABI giriş noktası + 1 VaList köprüsü olmak üzere 20 extern fn beklenir: {extern_islevler:?}"
+        21,
+        "capi/ffi.rs içinde 19 C-ABI giriş noktası + 1 VaList köprüsü + 1 varsayılan günlük geri çağrısı olmak üzere 21 extern fn beklenir: {extern_islevler:?}"
     );
     assert!(
         extern_islevler
