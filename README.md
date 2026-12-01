@@ -346,6 +346,97 @@ Five standalone examples are included in the crate:
 
 ---
 
+## Performance and dav1d parity on `main`
+
+These measurements cover the unreleased `main` branch at decoder commit `f4db376`, the `0.6.1` release (`38809d9`) and [dav1d GitHub `master` at `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810). They were taken on an AMD Ryzen 9 9950X3D (Zen 5, AVX-512) running Linux `x86_64` with Rust `1.100.1`. All three decoders ran in the same harness, which times only the decode calls (packet submission and picture retrieval) and excludes file I/O, demuxing and hashing. Single-thread workloads were pinned to one core with `max_frame_delay = 1`, and the decoders ran in alternating order. Each value is the median of seven runs (five for multithreaded workloads); totals add the per-workload medians. Peak RSS is the process maximum reported by `/usr/bin/time`. Every run produced the same output MD5 as dav1d.
+
+### Output, warning and error parity with dav1d
+
+All 4,704 streams of the Argon coverage suite v2.1 (3,921) and `dav1d-test-data` (783) were decoded twice with the dav1d `1.5.5` command-line tool: once linked against libdav1d and once against the av1oxide C ABI installed as a drop-in `libdav1d.so.7`. For every stream, the comparison covered the exit code, the MD5 of all decoded frames and each line written to stderr (warnings, informational messages and errors, with only timing figures removed). With `--threads 1` and with `--threads 4`, all 4,704 streams matched one to one. That covers 84,119 decoded frames, 96 streams that both decoders reject with the same exit status, and 824 streams that print the same warnings and errors (about 9,100 lines).
+
+Two differences found by this comparison were fixed on `main`. When segmentation is enabled but no segment feature is active, segment IDs are now derived with dav1d's unsigned bound (Argon `profile2_error/test286`). The default logger and the OBU error messages now use dav1d's wording.
+
+### Single-thread AV1, `t=1`, `mfd=1`
+
+| Workload | `0.6.1` (ms) | `main` (ms) | dav1d (ms) | `main` / dav1d | `main` / `0.6.1` | Peak RSS `main` / dav1d (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `422_oddheight` 64×63, 8-bit 4:2:2, film grain, 1 frame × 80 | 22.45 | 20.70 | 16.99 | 1.218× | 0.922× | 8.1 / 3.7 |
+| `422_oddheight` 64×63, 10-bit 4:2:2, film grain, 1 frame × 80 | 22.76 | 20.86 | 18.17 | 1.148× | 0.917× | 8.2 / 4.0 |
+| `vq002` 432×240, 8-bit 4:2:0, 10 frames × 5 | 138.99 | 128.49 | 101.60 | 1.265× | 0.924× | 10.6 / 5.5 |
+| Argon `test10755` 1024×512, 10-bit 4:2:0, 8 frames × 3 | 62.07 | 54.08 | 36.54 | 1.480× | 0.871× | 15.3 / 11.5 |
+| `film_grain-50` 352×288, 10-bit 4:2:0, 10 frames × 10 | 84.78 | 75.71 | 45.65 | 1.658× | 0.893× | 12.6 / 6.5 |
+| Argon `test25` 7680×4320, 8-bit 4:4:4, film grain, 6 frames | 1,325.09 | 1,102.02 | 731.62 | 1.506× | 0.832× | 654.0 / 609.0 |
+| Argon `test1472` 306×255, 8-bit 4:4:4, 9 frames × 5 | 14.51 | 11.71 | 6.73 | 1.740× | 0.807× | 10.1 / 5.2 |
+| `ccvb_film_grain` 640×480, 8-bit 4:2:0, 100 frames | 135.68 | 111.04 | 63.90 | 1.738× | 0.818× | 14.9 / 9.2 |
+| **Total** | **1,806.33** | **1,524.61** | **1,021.20** | **1.493×** | **0.844×** | |
+
+The 19-stream corpus (`dav1d-test-data`, the Syntax VQ streams and a truncated stream) took 937.4 ms on `main`, 1,085.9 ms on `0.6.1` and 592.6 ms with dav1d (`main` / dav1d = 1.582×, `main` / `0.6.1` = 0.863×).
+
+### Multithreaded AV1
+
+| Workload | `0.6.1` (ms) | `main` (ms) | dav1d (ms) | `main` / dav1d | `main` / `0.6.1` | Peak RSS `main` / dav1d (MiB) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `vq002`, `t=8`, `mfd=1`, 10 passes | 254.96 | 245.57 | 241.44 | 1.017× | 0.963× | 11.3 / 6.7 |
+| `film_grain-50` 10-bit, `t=8`, `mfd=1`, 15 passes | 126.08 | 120.56 | 65.10 | 1.852× | 0.956× | 13.3 / 7.5 |
+| `ccvb_film_grain`, `t=8`, `mfd=1`, 3 passes | 338.70 | 313.08 | 188.65 | 1.660× | 0.924× | 15.3 / 10.2 |
+| 10-bit monochrome, 1–32 tiles/frame, `t=16`, `mfd=0`, 15 passes | 198.46 | 191.95 | 132.23 | 1.452× | 0.967× | 151.7 / 294.7 |
+| 10-bit monochrome, 1–32 tiles/frame, `t=16`, `mfd=4`, 15 passes | 212.64 | 188.14 | 127.37 | 1.477× | 0.885× | 151.8 / 273.8 |
+| 8K 8-bit 4:4:4 film grain, 8–120 tiles/frame, `t=4` | 615.67 | 358.56 | 277.38 | 1.293× | 0.582× | 776.8 / 1,156.8 |
+| 8K 8-bit 4:4:4 film grain, 8–120 tiles/frame, `t=8` | 361.82 | 226.67 | 190.37 | 1.191× | 0.626× | 777.4 / 1,417.2 |
+| 8K 12-bit monochrome, 80–120 tiles/frame, `t=16`, 2 passes | 415.10 | 203.81 | 168.73 | 1.208× | 0.491× | 538.1 / 1,007.3 |
+
+### Memory
+
+- On small and medium streams, av1oxide's peak RSS (7.7–15.3 MiB) is higher than dav1d's (3.7–11.5 MiB). Most of the difference is the larger statically linked binary with its SIMD dispatch tables; the decoder's live heap is a small part of it.
+- For the single-thread 8K 4:4:4 stream, peak RSS is 654.0 MiB against 609.0 MiB for dav1d.
+- On multithreaded large-frame and many-tile workloads, av1oxide uses 0.51–0.67× of dav1d's peak RSS (776.8 MiB against 1,156.8 MiB at `t=4`, 538.1 MiB against 1,007.3 MiB for the 12-bit stream).
+
+### Where the remaining time goes
+
+Sampling profiles (10 kHz, frame-pointer builds, averaged over repeated decodes and reported in milliseconds per decode) attribute each sample to the innermost function that belongs to a decoder stage. Sampling adds a little time, so the totals differ slightly from the timing table:
+
+| `ccvb_film_grain` 8-bit stage | av1oxide (ms) | dav1d (ms) | Difference (ms) | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| CDEF | 19.56 | 8.01 | +11.54 | 2.44× |
+| Motion compensation | 18.38 | 9.30 | +9.08 | 1.98× |
+| Deblocking filter | 9.07 | 4.25 | +4.82 | 2.13× |
+| Reference MV search | 15.87 | 11.30 | +4.57 | 1.40× |
+| Entropy decoding (msac) | 12.84 | 8.51 | +4.32 | 1.51× |
+| Inverse transforms | 3.74 | 1.13 | +2.61 | 3.31× |
+| Loop restoration | 3.90 | 1.61 | +2.30 | 2.43× |
+| memcpy/memset/alloc | 2.36 | 0.41 | +1.95 | 5.75× |
+| Block parsing | 6.68 | 5.20 | +1.49 | 1.29× |
+| Frame setup and output | 1.40 | 0.11 | +1.28 | 12.24× |
+| Film grain | 7.78 | 6.73 | +1.05 | 1.16× |
+| Deblocking masks | 3.16 | 2.33 | +0.83 | 1.36× |
+| Intra prediction | 1.39 | 0.61 | +0.78 | 2.27× |
+| **Whole decode** | **111.17** | **65.48** | **+45.69** | **1.70×** |
+
+| Argon `test10755` 10-bit stage | av1oxide (ms) | dav1d (ms) | Difference (ms) | Ratio |
+| --- | ---: | ---: | ---: | ---: |
+| Intra prediction | 3.02 | 1.16 | +1.86 | 2.61× |
+| Entropy decoding (msac) | 5.95 | 4.87 | +1.09 | 1.22× |
+| Reconstruction glue | 1.87 | 1.16 | +0.71 | 1.61× |
+| Deblocking filter | 0.90 | 0.37 | +0.53 | 2.44× |
+| memcpy/memset/alloc | 0.65 | 0.14 | +0.51 | 4.65× |
+| CDEF | 1.46 | 1.01 | +0.45 | 1.45× |
+| Motion compensation | 0.56 | 0.21 | +0.36 | 2.72× |
+| Block parsing | 1.27 | 0.96 | +0.32 | 1.33× |
+| Inverse transforms | 0.45 | 0.18 | +0.27 | 2.48× |
+| **Whole decode** | **18.15** | **12.27** | **+5.88** | **1.48×** |
+
+Entropy decoding together with coefficient parsing is within 1.1–1.4× of dav1d. The largest remaining gaps are in SIMD kernels and in the code around them: CDEF and its per-block setup, motion compensation for blocks narrower than 32 pixels (which still use AVX2 kernels), deblocking (strided gathering of masks and levels), large inverse transforms, loop restoration and directional intra prediction. dav1d's hand-written assembly keeps whole blocks in registers and specializes each block size; av1oxide's kernels use bounds-checked loads and a shared calling layer.
+
+### Changes since `0.6.1`
+
+- Output pictures share the reference frame buffer without a copy until the caller writes to them, and owned output buffers return to the decoder's pool. Resetting the decoder keeps the pool.
+- CDEF reads the two rows below each block in place instead of copying them. The 8-bit AVX-512 kernel sets up its constants once per 8×8 block. 10- and 12-bit blocks of every size and edge layout use a two-register neighborhood table per 4×4 quadrant (`vpermi2w` and `vpdpwssd`).
+- Deblocking filters edges in place, with 64-lane (8-bit) and 32-lane (10- and 12-bit) AVX-512 kernels in both directions.
+- Directional intra prediction runs the edge filter and edge upsampling with AVX-512 for all bit depths, and builds z2 rows with byte permutes.
+- Self-guided loop restoration computes its a/b coefficients with AVX-512.
+- CDEF parameters are packed outside the block loop, which removes a store-forwarding stall on every block. Tile CDF contexts are copied only for the tile that updates them.
+- Earlier commits on `main` filter interior motion-compensation blocks directly from the reference frame, cache DSP tables per active CPU mask, reduce CDEF row packing for 4×4 and 8×8 blocks, generate only valid palette colors during sorting, reuse 8K tile motion-vector grids, 8K C ABI output buffers and worker pools for small AVIF grids, and improve AVIF conversion and 8K frame parallelism.
+
 ## Performance in 0.6.0
 
 Measured on an AMD Ryzen 9 9950X3D running Linux `x86_64` with Rust `1.100.1`. The measured decoder code is `c3cec51` and the pre-audit revision is `04272aa`. The C reference is [dav1d GitHub `master` at `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810). Results are medians of seven interleaved single-thread runs and five interleaved runs for other workloads. Single-thread totals sum the per-stream medians. Frame counts and MD5 digests matched.
