@@ -477,6 +477,130 @@ const fn gecerli_blok_boyutu(width: usize, height: usize, max_dim: usize) -> boo
         && height <= 4 * width
 }
 
+/// 8 bpc yönlü tahmin kenar süzgeci (dav1d `filter_edge`).
+///
+/// Giriş `in[k] = edge.bytes[topleft + in_base + k]`, okuma `k`'yi
+/// `[from, to - 1]`'e keser. Kesmenin gerekmediği orta bölge eşit boylu
+/// kaydırılmış dilimlerle (sınır denetimsiz, vektörlenebilir) süzülür;
+/// yalnız uçtaki birkaç örnek kesmeli okunur. Çağıranın SIMD özellikleriyle
+/// derlenmesi için satır içine alınır.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn filter_edge_u8(
+    out: &mut [u8],
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    strength: usize,
+) {
+    const KERNEL: [[u16; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+    let base = edge.topleft as isize + in_base;
+    let rd = |k: isize| u16::from(edge.bytes[(base + k.max(from).min(to - 1)) as usize]);
+    let k = KERNEL[strength - 1];
+    let filt = |i: isize| {
+        let s = rd(i - 2) * k[0]
+            + rd(i - 1) * k[1]
+            + rd(i) * k[2]
+            + rd(i + 1) * k[3]
+            + rd(i + 2) * k[4];
+        ((s + 8) >> 4) as u8
+    };
+    let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
+    let filter_end = usize::try_from(lim_to)
+        .map_or(0, |v| v.min(sz))
+        .max(copy_end);
+    for (i, o) in out[..copy_end].iter_mut().enumerate() {
+        *o = rd(i as isize) as u8;
+    }
+    // Orta bölge: `i - 2 >= from` ve `i + 2 <= to - 1`.
+    let fs = usize::try_from(from + 2)
+        .map_or(0, |v| v.max(copy_end))
+        .min(filter_end);
+    let fe = usize::try_from(to - 2)
+        .map_or(0, |v| v.min(filter_end))
+        .max(fs);
+    for (i, o) in out.iter_mut().enumerate().take(fs).skip(copy_end) {
+        *o = filt(i as isize);
+    }
+    if fe > fs {
+        let m = fe - fs;
+        let s0 = (base + fs as isize - 2) as usize;
+        let src = &edge.bytes[s0..s0 + m + 4];
+        let (a, b, c, d, e) = (
+            &src[..m],
+            &src[1..m + 1],
+            &src[2..m + 2],
+            &src[3..m + 3],
+            &src[4..m + 4],
+        );
+        for (o, ((((a, b), c), d), e)) in out[fs..fe]
+            .iter_mut()
+            .zip(a.iter().zip(b).zip(c).zip(d).zip(e))
+        {
+            let s = u16::from(*a) * k[0]
+                + u16::from(*b) * k[1]
+                + u16::from(*c) * k[2]
+                + u16::from(*d) * k[3]
+                + u16::from(*e) * k[4];
+            *o = ((s + 8) >> 4) as u8;
+        }
+    }
+    for (i, o) in out.iter_mut().enumerate().take(filter_end).skip(fe) {
+        *o = filt(i as isize);
+    }
+    for (i, o) in out[filter_end..sz].iter_mut().enumerate() {
+        *o = rd((filter_end + i) as isize) as u8;
+    }
+}
+
+/// 8 bpc yönlü tahmin kenar yukarı örneklemesi (dav1d `upsample_edge`).
+#[inline(always)]
+pub(crate) fn upsample_edge_u8(
+    out: &mut [u8],
+    hsz: usize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+) {
+    let base = edge.topleft as isize + in_base;
+    let rd = |k: isize| i32::from(edge.bytes[(base + k.max(from).min(to - 1)) as usize]);
+    let up = |a: i32, b: i32, c: i32, d: i32| ((9 * (b + c) - a - d + 8) >> 4).clamp(0, 255) as u8;
+    let n = hsz - 1;
+    // Orta bölge: `i - 1 >= from` ve `i + 2 <= to - 1`.
+    let fs = usize::try_from(from + 1).map_or(0, |v| v.min(n));
+    let fe = usize::try_from(to - 2).map_or(0, |v| v.min(n)).max(fs);
+    for i in 0..fs {
+        let x = i as isize;
+        out[i * 2] = rd(x) as u8;
+        out[i * 2 + 1] = up(rd(x - 1), rd(x), rd(x + 1), rd(x + 2));
+    }
+    if fe > fs {
+        let s0 = (base + fs as isize - 1) as usize;
+        let src = &edge.bytes[s0..s0 + (fe - fs) + 3];
+        for (j, w) in src.windows(4).enumerate() {
+            let i = fs + j;
+            out[i * 2] = w[1];
+            out[i * 2 + 1] = up(
+                i32::from(w[0]),
+                i32::from(w[1]),
+                i32::from(w[2]),
+                i32::from(w[3]),
+            );
+        }
+    }
+    for i in fe..n {
+        let x = i as isize;
+        out[i * 2] = rd(x) as u8;
+        out[i * 2 + 1] = up(rd(x - 1), rd(x), rd(x + 1), rd(x + 2));
+    }
+    out[n * 2] = rd(n as isize) as u8;
+}
+
 /// Paniksiz kenar okuma aralığı `(geri, ileri)` piksel; geçersiz açı veya
 /// `FILTER_PRED` parametresinde `None`.
 #[must_use]

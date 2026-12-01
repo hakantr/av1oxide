@@ -43,9 +43,14 @@ use core::arch::x86_64::{
     _mm256_permute4x64_epi64, _mm256_sad_epu8, _mm256_set1_epi8, _mm256_set1_epi16,
     _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
     _mm256_srli_epi16, _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
-    _mm512_abs_epi16, _mm512_add_epi16, _mm512_avg_epu16, _mm512_cmpgt_epi16_mask,
-    _mm512_cvtepu8_epi16, _mm512_cvtusepi16_epi8, _mm512_mask_blend_epi16, _mm512_mullo_epi16,
-    _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_srli_epi16, _mm512_sub_epi16,
+    _mm512_abs_epi16, _mm512_add_epi8, _mm512_add_epi16, _mm512_avg_epu16, _mm512_castsi512_si256,
+    _mm512_cmpgt_epi16_mask, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_cvtusepi16_epi8,
+    _mm512_extracti64x4_epi64, _mm512_maddubs_epi16, _mm512_mask_blend_epi8,
+    _mm512_mask_blend_epi16, _mm512_max_epi8, _mm512_min_epi8, _mm512_mulhrs_epi16,
+    _mm512_mullo_epi16, _mm512_packus_epi16, _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
+    _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_srai_epi16,
+    _mm512_srli_epi16, _mm512_sub_epi8, _mm512_sub_epi16, _mm512_unpackhi_epi8,
+    _mm512_unpacklo_epi8,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -1040,16 +1045,6 @@ fn ipred_filter_avx512_giris(
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-fn clip_isize(value: isize, low: isize, high: isize) -> isize {
-    value.max(low).min(high)
-}
-
-#[inline(always)]
-fn read_edge8(edge: Edge<'_>, relative: isize) -> i32 {
-    i32::from(edge.bytes[(edge.topleft as isize + relative) as usize])
-}
-
-#[inline(always)]
 fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
     if is_sm {
         if wh <= 8 {
@@ -1110,6 +1105,68 @@ fn get_upsample(wh: usize, angle: usize, is_sm: bool) -> bool {
     angle < 40 && wh <= (16 >> usize::from(is_sm))
 }
 
+use crate::dsp::ipred::{filter_edge_u8, upsample_edge_u8};
+
+/// `0, 1, …, 63` (bayt dizin rampası).
+const fn rampa64() -> [u8; 64] {
+    let mut v = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        v[i] = i as u8;
+        i += 1;
+    }
+    v
+}
+
+/// `[0, 64, 1, 65, …]`: iki yazmacın ilk 32 baytını sırayla dizer.
+const fn serpistir64() -> [u8; 64] {
+    let mut v = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        v[2 * i] = i as u8;
+        v[2 * i + 1] = (64 + i) as u8;
+        i += 1;
+    }
+    v
+}
+
+static RAMPA64: [u8; 64] = rampa64();
+static SERPISTIR64: [u8; 64] = serpistir64();
+
+/// `in[clip(i + d, 0, len − 1)]` (`i` lane), kaynak `v`'nin ilk `len` baytı.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn kenar_dokunus(v: __m512i, ramp: __m512i, d: isize, len: isize) -> __m512i {
+    let idx = _mm512_add_epi8(ramp, _mm512_set1_epi8(d as i8));
+    let idx = _mm512_min_epi8(
+        _mm512_max_epi8(idx, _mm512_setzero_si512()),
+        _mm512_set1_epi8((len - 1) as i8),
+    );
+    _mm512_permutexvar_epi8(idx, v)
+}
+
+/// `v`'nin ilk `n` baytını (`n ≤ 64`) `out`'a yazar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn kenar_sakla(out: &mut [u8], v: __m512i, n: usize) {
+    let lo = n.min(32);
+    mem::store_u8x32_kn(out, _mm512_castsi512_si256(v), lo);
+    if n > 32 {
+        mem::store_u8x32_kn(&mut out[32..], _mm512_extracti64x4_epi64::<1>(v), n - 32);
+    }
+}
+
+/// Kesme dizinleri `i8` aralığında kalır mı? (`i + d`, `i ∈ [0, 64)`)
+#[inline(always)]
+fn kenar_vektorlenir(sz: usize, len: isize, d_min: isize, d_max: isize) -> bool {
+    sz <= 64 && len > 0 && len <= 64 && d_min >= -100 && 63 + d_max <= 120
+}
+
+/// 8 bpc kenar süzgeci (dav1d `filter_edge`), AVX512ICL: giriş tek maskeli
+/// yüklemeyle okunur, beş dokunuşun kesilmiş dizinleri `vpermb` ile toplanır
+/// ve `maddubs` ile süzülür. 64'ten büyük boyutlar ortak yola düşer.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[allow(clippy::too_many_arguments)]
 fn filter_edge8(
     out: &mut [u8],
     sz: usize,
@@ -1121,37 +1178,53 @@ fn filter_edge8(
     to: isize,
     strength: usize,
 ) {
-    const KERNEL: [[i32; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
-    let copy_end = if lim_from < 0 {
-        0
-    } else {
-        sz.min(lim_from as usize)
+    let len = to - from;
+    if !kenar_vektorlenir(sz, len, -2 - from, 2 - from) || !(1..=3).contains(&strength) {
+        return filter_edge_u8(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+    }
+    const KERNEL: [[i8; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+    let s0 = (edge.topleft as isize + in_base + from) as usize;
+    let v = mem::load_u8_kn(&edge.bytes[s0..], len as usize);
+    let ramp = mem::load_u8x64(&RAMPA64);
+    let p0 = kenar_dokunus(v, ramp, -2 - from, len);
+    let p1 = kenar_dokunus(v, ramp, -1 - from, len);
+    let p2 = kenar_dokunus(v, ramp, -from, len);
+    let p3 = kenar_dokunus(v, ramp, 1 - from, len);
+    let p4 = kenar_dokunus(v, ramp, 2 - from, len);
+    let k = KERNEL[strength - 1];
+    let w01 = _mm512_set1_epi16(i16::from_le_bytes([k[0] as u8, k[1] as u8]));
+    let w23 = _mm512_set1_epi16(i16::from_le_bytes([k[2] as u8, k[3] as u8]));
+    let w4 = _mm512_set1_epi16(i16::from(k[4]));
+    let z = _mm512_setzero_si512();
+    let r8 = _mm512_set1_epi16(8);
+    let sum = |a: __m512i, b: __m512i, c: __m512i| {
+        _mm512_srli_epi16::<4>(_mm512_add_epi16(
+            _mm512_add_epi16(_mm512_maddubs_epi16(a, w01), _mm512_maddubs_epi16(b, w23)),
+            _mm512_add_epi16(_mm512_maddubs_epi16(c, w4), r8),
+        ))
     };
-    let mut i = 0;
-    while i < copy_end {
-        out[i] = read_edge8(edge, in_base + clip_isize(i as isize, from, to - 1)) as u8;
-        i += 1;
-    }
-    let filter_end = if lim_to < 0 {
-        0
-    } else {
-        sz.min(lim_to as usize)
-    };
-    while i < filter_end {
-        let mut sum = 0;
-        for (j, weight) in KERNEL[strength - 1].iter().enumerate() {
-            let position = clip_isize(i as isize - 2 + j as isize, from, to - 1);
-            sum += read_edge8(edge, in_base + position) * weight;
-        }
-        out[i] = ((sum + 8) >> 4) as u8;
-        i += 1;
-    }
-    while i < sz {
-        out[i] = read_edge8(edge, in_base + clip_isize(i as isize, from, to - 1)) as u8;
-        i += 1;
-    }
+    let lo = sum(
+        _mm512_unpacklo_epi8(p0, p1),
+        _mm512_unpacklo_epi8(p2, p3),
+        _mm512_unpacklo_epi8(p4, z),
+    );
+    let hi = sum(
+        _mm512_unpackhi_epi8(p0, p1),
+        _mm512_unpackhi_epi8(p2, p3),
+        _mm512_unpackhi_epi8(p4, z),
+    );
+    let filt = _mm512_packus_epi16(lo, hi);
+    let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
+    let filter_end = usize::try_from(lim_to)
+        .map_or(0, |v| v.min(sz))
+        .max(copy_end);
+    let bits = |n: usize| if n >= 64 { u64::MAX } else { (1u64 << n) - 1 };
+    let fmask = bits(filter_end) & !bits(copy_end);
+    kenar_sakla(out, _mm512_mask_blend_epi8(fmask, p2, filt), sz);
 }
 
+/// 8 bpc kenar yukarı örneklemesi (dav1d `upsample_edge`), AVX512ICL.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 fn upsample_edge8(
     out: &mut [u8],
     hsz: usize,
@@ -1160,20 +1233,31 @@ fn upsample_edge8(
     from: isize,
     to: isize,
 ) {
-    const KERNEL: [i32; 4] = [-1, 9, 9, -1];
-    let mut i = 0;
-    while i < hsz - 1 {
-        out[i * 2] = read_edge8(edge, in_base + clip_isize(i as isize, from, to - 1)) as u8;
-        let mut sum = 0;
-        for (j, weight) in KERNEL.iter().enumerate() {
-            let position = clip_isize(i as isize + j as isize - 1, from, to - 1);
-            sum += read_edge8(edge, in_base + position) * weight;
-        }
-        out[i * 2 + 1] = ((sum + 8) >> 4).clamp(0, 255) as u8;
-        i += 1;
+    let len = to - from;
+    if hsz == 0 || hsz > 32 || !kenar_vektorlenir(hsz, len, -1 - from, 2 - from) {
+        return upsample_edge_u8(out, hsz, edge, in_base, from, to);
     }
-    out[(hsz - 1) * 2] =
-        read_edge8(edge, in_base + clip_isize(hsz as isize - 1, from, to - 1)) as u8;
+    let s0 = (edge.topleft as isize + in_base + from) as usize;
+    let v = mem::load_u8_kn(&edge.bytes[s0..], len as usize);
+    let ramp = mem::load_u8x64(&RAMPA64);
+    let p0 = kenar_dokunus(v, ramp, -1 - from, len);
+    let p1 = kenar_dokunus(v, ramp, -from, len);
+    let p2 = kenar_dokunus(v, ramp, 1 - from, len);
+    let p3 = kenar_dokunus(v, ramp, 2 - from, len);
+    let wa = _mm512_set1_epi16(i16::from_le_bytes([(-1i8) as u8, 9]));
+    let wb = _mm512_set1_epi16(i16::from_le_bytes([9, (-1i8) as u8]));
+    let r8 = _mm512_set1_epi16(8);
+    let f = |a: __m512i, b: __m512i| {
+        _mm512_srai_epi16::<4>(_mm512_add_epi16(
+            _mm512_add_epi16(_mm512_maddubs_epi16(a, wa), _mm512_maddubs_epi16(b, wb)),
+            r8,
+        ))
+    };
+    let lo = f(_mm512_unpacklo_epi8(p0, p1), _mm512_unpacklo_epi8(p2, p3));
+    let hi = f(_mm512_unpackhi_epi8(p0, p1), _mm512_unpackhi_epi8(p2, p3));
+    let filt = _mm512_packus_epi16(lo, hi);
+    let mixed = _mm512_permutex2var_epi8(p1, mem::load_u8x64(&SERPISTIR64), filt);
+    kenar_sakla(out, mixed, 2 * hsz - 1);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -1429,154 +1513,142 @@ fn ipred_z2_avx512_giris(
         }
     }
     buf[base as usize] = edge.bytes[edge.topleft];
+    z2_rows_avx512(
+        dst,
+        stride,
+        &buf,
+        width,
+        height,
+        dx,
+        dy,
+        upsample_above,
+        upsample_left,
+    );
+}
 
-    let shuf_inc1 = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
-    let mul512 = _mm_set1_epi16(512);
+/// Üst çift dizini: sütun `x` için `(x, x + 1)`.
+const fn z2_pair_inc1() -> [u8; 64] {
+    let mut v = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        v[2 * i] = i as u8;
+        v[2 * i + 1] = (i + 1) as u8;
+        i += 1;
+    }
+    v
+}
+
+/// Yukarı örneklenmiş üst kenar: sütun `x` için `(2x, 2x + 1)`.
+const fn z2_pair_inc2() -> [u8; 64] {
+    let mut v = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        v[i] = i as u8;
+        i += 1;
+    }
+    v
+}
+
+static Z2_PAIR_INC1: [u8; 64] = z2_pair_inc1();
+static Z2_PAIR_INC2: [u8; 64] = z2_pair_inc2();
+
+/// Z2 satır çekirdeği (8 bpc): 32 sütunluk her parçada üst ve sol kenar
+/// çiftleri tek `vpermb`/`vpermt2b` ile toplanır, maske ile harmanlanır ve
+/// tek `maddubs` ile süzülür (dav1d `ipred_z2_8bpc_avx512icl` yöntemi).
+///
+/// `buf`: `TMP_BASE` sol-üst; üst kenar `TMP_BASE + 1..`, sol kenar
+/// `TMP_BASE − 1` aşağı doğru (`dav1d` `ipred_z2_c` düzeni).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[allow(clippy::too_many_arguments)]
+fn z2_rows_avx512(
+    dst: &mut [u8],
+    stride: usize,
+    buf: &[u8; TMP_LEN + 64],
+    width: usize,
+    height: usize,
+    dx: i32,
+    dy: i32,
+    upsample_above: bool,
+    upsample_left: bool,
+) {
+    let base = TMP_BASE;
     let base_inc_x = 1 + isize::from(upsample_above);
     let left = base - (1 + isize::from(upsample_left));
-    let mut xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
-
-    if width == 4 {
-        for y in 0..height {
-            let mut base_x = xpos >> 6;
-            let frac_x = (xpos & 0x3E) as i32;
-            let mut ypos = ((y as isize) << (6 + u32::from(upsample_left))) - dy as isize;
-            let row = y * stride;
-            let mut p_bytes = [0u8; 16];
-            let mut w_bytes = [0u8; 16];
-            for k in 0..4 {
-                if base_x >= 0 {
-                    let t_idx = (base + base_x) as usize;
-                    p_bytes[2 * k] = buf[t_idx];
-                    p_bytes[2 * k + 1] = buf[t_idx + 1];
-                    w_bytes[2 * k] = (64 - frac_x) as u8;
-                    w_bytes[2 * k + 1] = frac_x as u8;
-                } else {
-                    let by = ypos >> 6;
-                    let fy = (ypos & 0x3E) as u8;
-                    let l_idx = (left - by) as usize;
-                    p_bytes[2 * k] = buf[l_idx];
-                    p_bytes[2 * k + 1] = buf[l_idx - 1];
-                    w_bytes[2 * k] = 64 - fy;
-                    w_bytes[2 * k + 1] = fy;
-                }
-                base_x += base_inc_x;
-                ypos -= dy as isize;
-            }
-            let pv = mem::load_u8x16(&p_bytes);
-            let wv = mem::load_u8x16(&w_bytes);
-            let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pv, wv), mul512);
-            mem::store_u8x4(
-                mem::chunk_mut::<u8, 4>(dst, row),
-                _mm_packus_epi16(prod, prod),
-            );
-            xpos -= dx as isize;
-        }
-        return;
-    }
-
-    let shuf256 = _mm256_setr_epi8(
-        0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7,
-        7, 8,
-    );
-    let mul512_256 = _mm256_set1_epi16(512);
     let y_step = 1usize << u32::from(upsample_left);
+    // Sol kenar tablosu: `buf[1..129]` (dizin = `buf` dizini − 1).
+    let t_lo = mem::load_u8x64(mem::chunk::<u8, 64>(buf, 1));
+    let t_hi = mem::load_u8x64(mem::chunk::<u8, 64>(buf, 65));
+    let top_pattern = mem::load_u8x64(if upsample_above {
+        &Z2_PAIR_INC2
+    } else {
+        &Z2_PAIR_INC1
+    });
+    let mul512 = _mm512_set1_epi16(512);
+    let n_chunks = width.div_ceil(32);
 
-    // Sol kenar için y'den bağımsız ağırlıkları ve taban indekslerini önceden hesapla.
-    let mut left_idx0 = [0u8; 64];
-    let mut left_w_bytes = [0u8; 128];
+    // Satırdan bağımsız sol çift dizinleri ve ağırlıkları (parça başına).
+    let mut left_idx = [[0u8; 64]; 2];
+    let mut left_w = [[0u8; 64]; 2];
     let mut ypos0 = -(dy as isize);
     for col in 0..width {
         let by = ypos0 >> 6;
         let fy = (ypos0 & 0x3E) as u8;
-        left_idx0[col] = (left - by) as u8;
-        left_w_bytes[2 * col] = 64 - fy;
-        left_w_bytes[2 * col + 1] = fy;
+        let rel = (left - by - 1) as u8;
+        let (c, x) = (col / 32, col % 32);
+        left_idx[c][2 * x] = rel;
+        left_idx[c][2 * x + 1] = rel.wrapping_sub(1);
+        left_w[c][2 * x] = 64 - fy;
+        left_w[c][2 * x + 1] = fy;
         ypos0 -= dy as isize;
     }
+    let left_idx_v = [mem::load_u8x64(&left_idx[0]), mem::load_u8x64(&left_idx[1])];
+    let left_w_v = [mem::load_u8x64(&left_w[0]), mem::load_u8x64(&left_w[1])];
 
+    let mut xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
     for y in 0..height {
-        let mut base_x = xpos >> 6;
+        let base_x0 = xpos >> 6;
         let frac_x = (xpos & 0x3E) as i32;
-        let w16_x = u16::from_le_bytes([(64 - frac_x) as u8, frac_x as u8]) as i16;
-        let wpair_x = _mm_set1_epi16(w16_x);
-        let wpair_x256 = _mm256_set1_epi16(w16_x);
-        let y_off = y * y_step;
+        let w_top = _mm512_set1_epi16(i16::from_le_bytes([(64 - frac_x) as u8, frac_x as u8]));
+        let y_off = _mm512_set1_epi8((y * y_step) as i8);
         let row = y * stride;
-
-        let mut x = 0;
-        while x + 16 <= width && base_x >= 0 && base_inc_x == 1 {
-            let idx = (base + base_x) as usize;
-            let s0 =
-                _mm256_permute4x64_epi64::<0x94>(mem::load_u8x32(mem::chunk::<u8, 32>(&buf, idx)));
-            let pairs = _mm256_shuffle_epi8(s0, shuf256);
-            let prod = _mm256_mulhrs_epi16(_mm256_maddubs_epi16(pairs, wpair_x256), mul512_256);
-            let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(prod, prod));
-            mem::store_u8x16(
-                mem::chunk_mut::<u8, 16>(dst, row + x),
-                _mm256_castsi256_si128(packed),
-            );
-            base_x += 16;
-            x += 16;
-        }
-        while x + 8 <= width {
-            if base_x >= 0 {
-                let idx = (base + base_x) as usize;
-                let pairs = if base_inc_x == 1 {
-                    _mm_shuffle_epi8(mem::load_u8x16(mem::chunk::<u8, 16>(&buf, idx)), shuf_inc1)
-                } else {
-                    mem::load_u8x16(mem::chunk::<u8, 16>(&buf, idx))
-                };
-                let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pairs, wpair_x), mul512);
-                mem::store_u8x8(
-                    mem::chunk_mut::<u8, 8>(dst, row + x),
-                    _mm_packus_epi16(prod, prod),
-                );
-                base_x += 8 * base_inc_x;
-                x += 8;
-            } else if base_x + 7 * base_inc_x < 0 {
-                let mut p_bytes = [0u8; 16];
-                for k in 0..8 {
-                    let l_idx = usize::from(left_idx0[x + k]) - y_off;
-                    p_bytes[2 * k] = buf[l_idx];
-                    p_bytes[2 * k + 1] = buf[l_idx - 1];
-                }
-                let pv = mem::load_u8x16(&p_bytes);
-                let wv = mem::load_u8x16(mem::chunk::<u8, 16>(&left_w_bytes, 2 * x));
-                let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pv, wv), mul512);
-                mem::store_u8x8(
-                    mem::chunk_mut::<u8, 8>(dst, row + x),
-                    _mm_packus_epi16(prod, prod),
-                );
-                base_x += 8 * base_inc_x;
-                x += 8;
+        for c in 0..n_chunks {
+            let off = base_x0 + (32 * c) as isize * base_inc_x;
+            // Sol bölgedeki sütun sayısı: `off + x·inc < 0`.
+            let n_left = if off >= 0 {
+                0
             } else {
-                let mut p_bytes = [0u8; 16];
-                let mut w_bytes = [0u8; 16];
-                for k in 0..8 {
-                    if base_x >= 0 {
-                        let t_idx = (base + base_x) as usize;
-                        p_bytes[2 * k] = buf[t_idx];
-                        p_bytes[2 * k + 1] = buf[t_idx + 1];
-                        w_bytes[2 * k] = (64 - frac_x) as u8;
-                        w_bytes[2 * k + 1] = frac_x as u8;
-                    } else {
-                        let l_idx = usize::from(left_idx0[x + k]) - y_off;
-                        p_bytes[2 * k] = buf[l_idx];
-                        p_bytes[2 * k + 1] = buf[l_idx - 1];
-                        w_bytes[2 * k] = left_w_bytes[2 * (x + k)];
-                        w_bytes[2 * k + 1] = left_w_bytes[2 * (x + k) + 1];
-                    }
-                    base_x += base_inc_x;
+                ((-off + base_inc_x - 1) / base_inc_x).min(32) as u32
+            };
+            let top_mask: u32 = if n_left >= 32 { 0 } else { !0u32 << n_left };
+            let top_pairs = if top_mask != 0 {
+                let m = off.max(0);
+                let w = mem::load_u8x64(mem::chunk::<u8, 64>(buf, (base + m) as usize));
+                let idx = _mm512_add_epi8(top_pattern, _mm512_set1_epi8((off - m) as i8));
+                _mm512_permutexvar_epi8(idx, w)
+            } else {
+                _mm512_setzero_si512()
+            };
+            let pairs = if top_mask != !0u32 {
+                let idx = _mm512_sub_epi8(left_idx_v[c], y_off);
+                let left_pairs = _mm512_permutex2var_epi8(t_lo, idx, t_hi);
+                _mm512_mask_blend_epi16(top_mask, left_pairs, top_pairs)
+            } else {
+                top_pairs
+            };
+            let wts = _mm512_mask_blend_epi16(top_mask, left_w_v[c], w_top);
+            let res = _mm512_mulhrs_epi16(_mm512_maddubs_epi16(pairs, wts), mul512);
+            let out = _mm512_cvtepi16_epi8(res);
+            let o = row + 32 * c;
+            match width - 32 * c {
+                4 => mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, o), _mm256_castsi256_si128(out)),
+                8 => mem::store_u8x8(mem::chunk_mut::<u8, 8>(dst, o), _mm256_castsi256_si128(out)),
+                16 => {
+                    mem::store_u8x16(
+                        mem::chunk_mut::<u8, 16>(dst, o),
+                        _mm256_castsi256_si128(out),
+                    );
                 }
-                let pv = mem::load_u8x16(&p_bytes);
-                let wv = mem::load_u8x16(&w_bytes);
-                let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pv, wv), mul512);
-                mem::store_u8x8(
-                    mem::chunk_mut::<u8, 8>(dst, row + x),
-                    _mm_packus_epi16(prod, prod),
-                );
-                x += 8;
+                _ => mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, o), out),
             }
         }
         xpos -= dx as isize;
