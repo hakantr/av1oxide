@@ -247,7 +247,10 @@ impl RefMvs {
             lhs: iw4,
             rhs: ih4,
         })?;
-        let grid = butce.reuse_vec(old_grid, len, INVALID_BLOCK)?;
+        // Kare ızgarası her karede baştan doldurulmaz (dav1d halkası da
+        // temizlenmez): okunan her hücre bu karede, okunmadan önce `splat` ile
+        // yazılır; ızgara dışı erişim `block_at`'te geçersiz bloktur.
+        let grid = butce.reuse_vec_kirli(old_grid, len, INVALID_BLOCK)?;
         Ok(Self {
             dsp,
             grid,

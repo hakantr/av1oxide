@@ -473,6 +473,34 @@ impl Butce {
         }
     }
 
+    /// [`Self::reuse_vec`] gibi, ama kapasite uygunsa eski içerik **korunur**:
+    /// yalnız eksik kuyruk `deger` ile doldurulur (taze ayırma tümüyle
+    /// `deger`'dir). Çağıran, okuduğu her öğeyi bu kullanımda önce yazmalıdır.
+    pub(crate) fn reuse_vec_kirli<T: Clone>(
+        &self,
+        mut old: Vec<T>,
+        n: usize,
+        deger: T,
+    ) -> Result<Vec<T>> {
+        let bayt = dizi_bayti::<T>(n)?;
+        self.ayir(bayt)?;
+        if n == 0 {
+            drop(old);
+            return Ok(Vec::new());
+        }
+        if !self.has_limit() && old.capacity() >= n && old.capacity() <= n.saturating_mul(2) {
+            if old.len() >= n {
+                old.truncate(n);
+            } else {
+                old.resize(n, deger);
+            }
+            Ok(old)
+        } else {
+            drop(old);
+            dolu_vec(n, deger).inspect_err(|_| self.birak(bayt))
+        }
+    }
+
     /// `old` vektörünün kapasitesi `[n, 2*n]` aralığındaysa (`allocation_limit`
     /// kapalıyken) içeriği sıfırlamadan `n` uzunluğa getirip geri döndürür
     /// (`(_, true)`; kısa tamponda yalnız eksik kuyruk sıfırlanır). Aksi hâlde sıfır dolu taze vektör döner
