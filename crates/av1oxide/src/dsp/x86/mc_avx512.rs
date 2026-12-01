@@ -34,8 +34,8 @@
 use super::mc as avx2;
 use super::mc::{BILIN, Hedef, filtre_satiri};
 use super::mem::{
-    chunk, chunk_mut, load_u8_kz, load_u8x32, load_u8x64, store_i16x32, store_u8x16, store_u8x32,
-    store_u8x64,
+    chunk, chunk_mut, load_u8_kz, load_u8x16, load_u8x32, load_u8x64, store_i16x16, store_i16x32,
+    store_u8x16, store_u8x32, store_u8x64,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Filter2d, McPrepFn, McPutFn};
@@ -52,6 +52,11 @@ use core::arch::x86_64::{
     _mm512_setzero_si512, _mm512_slli_epi16, _mm512_srai_epi16, _mm512_srai_epi32,
     _mm512_srli_epi16, _mm512_unpackhi_epi8, _mm512_unpackhi_epi16, _mm512_unpacklo_epi8,
     _mm512_unpacklo_epi16,
+};
+use core::arch::x86_64::{
+    _mm_extract_epi64, _mm256_srai_epi16, _mm512_broadcast_i32x4, _mm512_cvtepi32_epi16,
+    _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
+    _mm512_mask_broadcast_i32x4, _mm512_max_epi32, _mm512_permutex2var_epi16, _mm512_shuffle_epi8,
 };
 
 // ---------------------------------------------------------------------------
@@ -359,7 +364,7 @@ fn iki16<const NH: usize, const NV: usize, const PREP: bool, const BIL: bool>(
 /// (lane `L` = satır `j + L`, 8'er sütun). Ara konumlu dörtlükler `valignq`
 /// ile komşu dörtlüklerden kurulur, her ara satır bir kez süzülür; dikey geçiş
 /// dört çıkış satırını birlikte üretir.
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
 pub(super) fn yol_hv8<const FH: usize, const FV: usize, const PREP: bool>(
     hd: &mut Hedef<'_>,
     src: &[u8],
@@ -369,22 +374,140 @@ pub(super) fn yol_hv8<const FH: usize, const FV: usize, const PREP: bool>(
     my: u8,
 ) {
     if FH == BILIN {
-        return iki8::<2, 2, PREP, true>(hd, src, ss, h, &kat_bilin(mx), &kat_bilin_w(my));
+        if h.is_multiple_of(4) {
+            return iki8::<2, 2, PREP, true>(hd, src, ss, h, &kat_bilin(mx), &kat_bilin_w(my));
+        }
+        return avx2::yol_hv::<FH, FV, PREP>(hd, src, ss, 8, h, mx, my);
     }
     let fh = filtre_satiri(FH, 8, mx);
     let fv = filtre_satiri(FV, h, my);
-    macro_rules! hv {
-        ($nh:literal, $nv:literal) => {
-            iki8::<$nh, $nv, PREP, false>(hd, src, ss, h, &kat_b::<$nh>(fh), &kat_w::<$nv>(fv))
-        };
+    match tap(FV, h) {
+        8 => hv8_vnni::<4, PREP>(hd, src, ss, h, fh, fv),
+        6 => hv8_vnni::<3, PREP>(hd, src, ss, h, fh, fv),
+        _ => hv8_vnni::<2, PREP>(hd, src, ss, h, fh, fv),
     }
-    match (tap(FH, 8), tap(FV, h)) {
-        (8, 8) => hv!(8, 8),
-        (8, 6) => hv!(8, 6),
-        (8, _) => hv!(8, 4),
-        (_, 8) => hv!(6, 8),
-        (_, 6) => hv!(6, 6),
-        _ => hv!(6, 4),
+}
+
+/// dav1d `put_8tap`/`prep_8tap` `.hv_w8` yöntemi: yatay süzgeç iki satırı bir
+/// zmm'de (`[a, a, b, b]` lane'leri) 4'lü dokunuş gruplarıyla `vpdpbusd`'ler,
+/// ara değer `m = mid + 8` (`+34`, `>> 2`; dav1d ölçeği). Dikeyde satır
+/// çiftleri `vpermt2w` ile `(m_j, m_j+1)` kelime ikililerine dizilir; her
+/// döngü iki çıkış satırı üretir ve yalnız bir yeni ikili kaydı kurar.
+static HV8_KARISTIR: [[u8; 64]; 2] = [hv8_karistir(0), hv8_karistir(1)];
+static HV8_CIFT: [i16; 32] = hv8_cift();
+
+const fn hv8_karistir(k: usize) -> [u8; 64] {
+    let mut m = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        let (l, j) = (i / 16, i % 16);
+        m[i] = (4 * ((l % 2) + k) + j / 4 + j % 4) as u8;
+        i += 1;
+    }
+    m
+}
+
+const fn hv8_cift() -> [i16; 32] {
+    let mut m = [0i16; 32];
+    let mut c = 0;
+    while c < 8 {
+        m[2 * c] = c as i16;
+        m[2 * c + 1] = (8 + c) as i16;
+        m[16 + 2 * c] = (8 + c) as i16;
+        m[16 + 2 * c + 1] = (32 + c) as i16;
+        c += 1;
+    }
+    m
+}
+
+/// Kaynak satırları `r0`, `r1`'in (dolgu hücresinden) ara değerleri:
+/// `[m(r0) | m(r1)]`, 16 kelime.
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[inline]
+fn hv8_yatay(
+    src: &[u8],
+    ss: usize,
+    r0: usize,
+    r1: usize,
+    kar: &[__m512i; 2],
+    c: &[__m512i; 2],
+) -> __m256i {
+    let a = load_u8x16(chunk(src, r0 * ss));
+    let b = load_u8x16(chunk(src, r1 * ss));
+    let v = _mm512_mask_broadcast_i32x4(_mm512_broadcast_i32x4(a), 0xff00, b);
+    let acc = _mm512_dpbusd_epi32(_mm512_set1_epi32(34), _mm512_shuffle_epi8(v, kar[0]), c[0]);
+    let acc = _mm512_dpbusd_epi32(acc, _mm512_shuffle_epi8(v, kar[1]), c[1]);
+    _mm256_srai_epi16::<2>(_mm512_cvtsepi32_epi16(acc))
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
+fn hv8_vnni<const NP: usize, const PREP: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    fh: &[i8; 8],
+    fv: &[i8; 8],
+) {
+    let nv = 2 * NP;
+    let s0 = (8 - nv) / 2;
+    let son = h + 6;
+    let b4 = |k: usize| {
+        i32::from_le_bytes([
+            fh[k] as u8,
+            fh[k + 1] as u8,
+            fh[k + 2] as u8,
+            fh[k + 3] as u8,
+        ])
+    };
+    let c = [_mm512_set1_epi32(b4(0)), _mm512_set1_epi32(b4(4))];
+    let kar = [load_u8x64(&HV8_KARISTIR[0]), load_u8x64(&HV8_KARISTIR[1])];
+    let olcek = if PREP { 1 } else { 64 };
+    let cv: [__m512i; NP] = core::array::from_fn(|k| {
+        let lo = (i32::from(fv[s0 + 2 * k]) * olcek) as u16;
+        let hi = (i32::from(fv[s0 + 2 * k + 1]) * olcek) as u16;
+        _mm512_set1_epi32((u32::from(lo) | (u32::from(hi) << 16)) as i32)
+    });
+    let idx = super::mem::load_i16x32(&HV8_CIFT);
+    let yatay = |i: usize| {
+        let r0 = s0 + 2 * i;
+        hv8_yatay(src, ss, r0, (r0 + 1).min(son), &kar, &c)
+    };
+    let cift = |a: __m256i, b: __m256i| {
+        _mm512_permutex2var_epi16(_mm512_castsi256_si512(a), idx, _mm512_castsi256_si512(b))
+    };
+    let mut t = yatay(0);
+    let mut p: [__m512i; NP] = [_mm512_setzero_si512(); NP];
+    for (k, pk) in p.iter_mut().enumerate() {
+        let yeni = yatay(k + 1);
+        *pk = cift(t, yeni);
+        t = yeni;
+    }
+    let baslangic = _mm512_set1_epi32(if PREP { -480 } else { 0 });
+    let mut y = 0;
+    loop {
+        let mut acc = baslangic;
+        for k in 0..NP {
+            acc = _mm512_dpwssd_epi32(acc, p[k], cv[k]);
+        }
+        if PREP {
+            let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(acc));
+            store_i16x16(chunk_mut(hd.tmp, y * 8), r);
+        } else {
+            let r = _mm512_max_epi32(_mm512_srai_epi32::<16>(acc), _mm512_setzero_si512());
+            let b = _mm512_cvtusepi32_epi8(r);
+            let ds = hd.ds;
+            *chunk_mut::<u8, 8>(hd.dst, y * ds) = _mm_cvtsi128_si64(b).to_le_bytes();
+            *chunk_mut::<u8, 8>(hd.dst, (y + 1) * ds) = _mm_extract_epi64::<1>(b).to_le_bytes();
+        }
+        y += 2;
+        if y >= h {
+            break;
+        }
+        let yeni = yatay(y / 2 + NP);
+        let son_cift = cift(t, yeni);
+        p = core::array::from_fn(|k| if k + 1 < NP { p[k + 1] } else { son_cift });
+        t = yeni;
     }
 }
 

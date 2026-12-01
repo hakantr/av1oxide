@@ -448,7 +448,7 @@ pub(super) fn put_giris_icl<const FH: usize, const FV: usize>(
             (true, true) if w == 16 && h.is_multiple_of(2) => {
                 super::mc_avx512::yol_hv16::<FH, FV, false>(hd, src, ss, h, mx, my)
             }
-            (true, true) if w == 8 && h.is_multiple_of(4) => {
+            (true, true) if w == 8 => {
                 super::mc_avx512::yol_hv8::<FH, FV, false>(hd, src, ss, h, mx, my)
             }
             (true, true) => yol_hv::<FH, FV, false>(hd, src, ss, w, h, mx, my),
@@ -508,7 +508,7 @@ pub(super) fn prep_giris_icl<const FH: usize, const FV: usize>(
             (true, true) if w == 16 && h.is_multiple_of(2) => {
                 super::mc_avx512::yol_hv16::<FH, FV, true>(hd, src, ss, h, mx, my)
             }
-            (true, true) if w == 8 && h.is_multiple_of(4) => {
+            (true, true) if w == 8 => {
                 super::mc_avx512::yol_hv8::<FH, FV, true>(hd, src, ss, h, mx, my)
             }
             (true, true) => yol_hv::<FH, FV, true>(hd, src, ss, w, h, mx, my),
@@ -693,7 +693,7 @@ fn yol_v<const FV: usize, const PREP: bool>(
 
 /// İki boyutlu yol: iki eksenin filtre satırı ve tap sayısı seçimi.
 #[target_feature(enable = "avx2")]
-fn yol_hv<const FH: usize, const FV: usize, const PREP: bool>(
+pub(super) fn yol_hv<const FH: usize, const FV: usize, const PREP: bool>(
     hd: &mut Hedef<'_>,
     src: &[u8],
     ss: usize,
