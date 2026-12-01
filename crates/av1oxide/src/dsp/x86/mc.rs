@@ -445,6 +445,12 @@ pub(super) fn put_giris_icl<const FH: usize, const FV: usize>(
             (false, false) => kopya_genis::<false>(hd, src, ss, w, h),
             (true, false) => yol_h::<FH, false>(hd, src, ss, w, h, mx),
             (false, true) => yol_v::<FV, false>(hd, src, ss, w, h, my),
+            (true, true) if w == 16 && h.is_multiple_of(2) => {
+                super::mc_avx512::yol_hv16::<FH, FV, false>(hd, src, ss, h, mx, my)
+            }
+            (true, true) if w == 8 && h.is_multiple_of(4) => {
+                super::mc_avx512::yol_hv8::<FH, FV, false>(hd, src, ss, h, mx, my)
+            }
             (true, true) => yol_hv::<FH, FV, false>(hd, src, ss, w, h, mx, my),
         }
     }
@@ -499,6 +505,12 @@ pub(super) fn prep_giris_icl<const FH: usize, const FV: usize>(
             (false, false) => kopya_genis::<true>(hd, src, ss, w, h),
             (true, false) => yol_h::<FH, true>(hd, src, ss, w, h, mx),
             (false, true) => yol_v::<FV, true>(hd, src, ss, w, h, my),
+            (true, true) if w == 16 && h.is_multiple_of(2) => {
+                super::mc_avx512::yol_hv16::<FH, FV, true>(hd, src, ss, h, mx, my)
+            }
+            (true, true) if w == 8 && h.is_multiple_of(4) => {
+                super::mc_avx512::yol_hv8::<FH, FV, true>(hd, src, ss, h, mx, my)
+            }
             (true, true) => yol_hv::<FH, FV, true>(hd, src, ss, w, h, mx, my),
         }
     }
