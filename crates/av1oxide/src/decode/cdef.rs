@@ -419,15 +419,7 @@ fn filter_plane(
     let h = size.h();
     let left = if have_left { &left[..h * 2 * bpp] } else { &[] };
     let top = if have_top { &top[x * bpp..] } else { &[] };
-    let params = CdefFilterParams {
-        bit_depth,
-        size,
-        pri_strength: pri,
-        sec_strength: sec,
-        dir: dir & 7,
-        damping,
-        edges,
-    };
+    let params = cdef_paket(bit_depth, size, pri, sec, dir & 7, damping, edges);
     // Alt iki satır henüz süzülmemiş canlı satırlardır (dav1d `bot = bptrs +
     // 8 * stride`): düzlem blok satırlarının sonunda ikiye bölünür, kopya yok.
     // Dilimlerde 0. indeks `x − 2` sütunudur; sol kenardaki blokta (`x = 0`)
@@ -474,6 +466,31 @@ fn filter_plane(
             params.dir,
             edges.bits()
         );
+    }
+}
+
+/// Çekirdek parametrelerini satır dışında kurar: değer çağırana tek yazmaçta
+/// döner. Satır içinde kurulunca alanlar yığına bayt bayt yazılıp çağrı
+/// için tek parça okunuyor, bu da blok başına bir store-forwarding takılması
+/// yaratıyordu.
+#[inline(never)]
+fn cdef_paket(
+    bit_depth: CdefBitDepth,
+    size: CdefBlockSize,
+    pri: u8,
+    sec: u8,
+    dir: u8,
+    damping: u8,
+    edges: CdefEdgeFlags,
+) -> CdefFilterParams {
+    CdefFilterParams {
+        bit_depth,
+        size,
+        pri_strength: pri,
+        sec_strength: sec,
+        dir,
+        damping,
+        edges,
     }
 }
 
