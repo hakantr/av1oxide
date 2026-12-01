@@ -51,14 +51,13 @@ use crate::dsp::cdef::{
 use core::arch::x86_64::_mm512_setr_epi64;
 use core::arch::x86_64::{
     __m128i, __m512i, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_insert_epi16, _mm_insert_epi32,
-    _mm_setzero_si128, _mm_slli_si128, _mm_srli_si128, _mm_unpackhi_epi32, _mm_unpacklo_epi32,
-    _mm_unpacklo_epi64, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm512_abs_epi16,
-    _mm512_add_epi16, _mm512_broadcast_i32x4, _mm512_castsi128_si512, _mm512_cvtepi16_epi8,
-    _mm512_extracti32x4_epi32, _mm512_inserti32x4, _mm512_mask_blend_epi16, _mm512_mask_sub_epi16,
-    _mm512_max_epi16, _mm512_min_epi16, _mm512_min_epu16, _mm512_movepi16_mask,
-    _mm512_mulhrs_epi16, _mm512_mullo_epi16, _mm512_or_si512, _mm512_set1_epi16,
-    _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_slli_epi16, _mm512_srai_epi16,
-    _mm512_srl_epi16, _mm512_sub_epi16, _mm512_subs_epu16,
+    _mm_setzero_si128, _mm_slli_si128, _mm_srli_si128, _mm_unpacklo_epi64, _mm256_castsi256_si128,
+    _mm256_extracti128_si256, _mm512_abs_epi16, _mm512_add_epi16, _mm512_broadcast_i32x4,
+    _mm512_castsi128_si512, _mm512_cvtepi16_epi8, _mm512_extracti32x4_epi32, _mm512_inserti32x4,
+    _mm512_mask_blend_epi16, _mm512_mask_sub_epi16, _mm512_max_epi16, _mm512_min_epi16,
+    _mm512_min_epu16, _mm512_movepi16_mask, _mm512_mulhrs_epi16, _mm512_mullo_epi16,
+    _mm512_or_si512, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_shuffle_epi8,
+    _mm512_slli_epi16, _mm512_srai_epi16, _mm512_srl_epi16, _mm512_sub_epi16, _mm512_subs_epu16,
 };
 use core::arch::x86_64::{
     _mm_cvtsi128_si32, _mm_loadu_si128, _mm256_add_epi32, _mm256_cmpeq_epi32_mask,
@@ -261,13 +260,28 @@ fn filter_avx512_entry(
     if !filter_ok(stride, dst, left, top, bottom, &params, false) {
         return filter_skaler(dst, stride, left, top, bottom, params);
     }
+    // Sıcak yol (dört kenar mevcut, bayt aritmetiği aralığı) doğrudan paketli
+    // çekirdeğe gider: genel `filter8`'in büyük yığın çerçevesi ve ek çağrı
+    // katmanı blok başına ödenmez.
+    let (pri, sec) = (params.pri_strength, params.sec_strength);
+    let paketli = params.edges.bits() == 0b1111 && pri <= 15 && sec <= 4 && (pri | sec) != 0;
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
     // (`filter_avx512_fn`); belirteç VBMI, VNNI ve GFNI dahil AVX512ICL
     // tespiti + maske izninin kanıtıdır. (2) sınır: `filter_ok` dst
     // satırlarında `0..w+2`, mevcut kenarlarda top/bottom satırlarında
     // `w+4`, left'te `2h` baytı kapsar. Geniş yüklemeler ayrıca dilim
     // boyunu denetler. (3) hizalama/takma ad: `dst` tek `&mut`, kaynaklar `&`.
-    unsafe { filter8(dst, stride, left, top, bottom, params) }
+    unsafe {
+        match params.size {
+            CdefBlockSize::W8H8 if paketli => {
+                packed_filter8(dst, stride, left, top, bottom, params);
+            }
+            CdefBlockSize::W4H4 if paketli => {
+                packed_filter4(dst, stride, left, top, bottom, params);
+            }
+            _ => filter8(dst, stride, left, top, bottom, params),
+        }
+    }
 }
 
 /// 16 bpc `fb` (AVX512ICL) girişi.
@@ -677,65 +691,106 @@ fn packed_signed_taps(
     _mm512_dpbusd_epi32(sum, limited, signed)
 }
 
+/// Bir blok boyunca değişmeyen paketli süzgeç sabitleri. dav1d gibi blok
+/// başına bir kez kurulur; 8×8'in dört dörtlüğü aynı yazmaçları kullanır
+/// (dörtlük başına `ilog2`, yayım ve tablo yüklemesi yok).
+#[derive(Clone, Copy)]
+struct PackedSabit {
+    center: __m512i,
+    taps: [__m512i; 3],
+    pri_strength: __m512i,
+    pri_shift: __m512i,
+    pri_weights: __m512i,
+    sec_strength: __m512i,
+    sec_shift: __m512i,
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni")]
 #[inline]
-fn packed_filter_group(block: __m512i, taps: &[[u8; 64]; 3], params: CdefFilterParams) -> __m128i {
-    let gather = |idx: &[u8; 64]| _mm512_permutexvar_epi8(load_u8x64(idx), block);
-    let center = gather(&PACKED_CENTERS);
+fn packed_sabit(params: CdefFilterParams) -> PackedSabit {
+    let taps = &PACKED_TAPS[usize::from(params.dir & 7)];
+    let shift = |strength: u8| {
+        if strength == 0 {
+            return _mm512_setzero_si512();
+        }
+        let s = (i32::from(params.damping) - ilog2(i32::from(strength))).max(0);
+        _mm512_set1_epi64(PACKED_SHIFTS[(s as usize).min(PACKED_SHIFTS.len() - 1)])
+    };
+    let pri = params.pri_strength;
+    let k0 = 4 - (pri & 1);
+    let k1 = (k0 & 3) | 2;
+    PackedSabit {
+        center: load_u8x64(&PACKED_CENTERS),
+        taps: [
+            load_u8x64(&taps[0]),
+            load_u8x64(&taps[1]),
+            load_u8x64(&taps[2]),
+        ],
+        pri_strength: _mm512_set1_epi8(pri as i8),
+        pri_shift: shift(pri),
+        pri_weights: _mm512_set1_epi32(i32::from_le_bytes([k0, k0, k1, k1])),
+        sec_strength: _mm512_set1_epi8(params.sec_strength as i8),
+        sec_shift: shift(params.sec_strength),
+    }
+}
+
+/// Bir 4×4 dörtlüğün 16 pikseli: sonuç her `i32` şeridinin alt baytında
+/// (üst baytlar sıfır). `PRI`/`SEC` blok başına bir kez seçilir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni")]
+#[inline]
+fn packed_dortluk<const PRI: bool, const SEC: bool>(block: __m512i, k: &PackedSabit) -> __m512i {
+    let center = _mm512_permutexvar_epi8(k.center, block);
     let mut lo = center;
     let mut hi = center;
     let mut sum = _mm512_setzero_si512();
-    let pri = params.pri_strength;
-    let sec = params.sec_strength;
-    let shift = |strength: u8| {
-        let s = (i32::from(params.damping) - ilog2(i32::from(strength))).max(0);
-        _mm512_set1_epi64(PACKED_SHIFTS[s as usize])
-    };
-    if pri != 0 {
-        let p = gather(&taps[0]);
-        let k0 = 4 - (pri & 1);
-        let k1 = (k0 & 3) | 2;
-        let weights = _mm512_set1_epi32(i32::from_le_bytes([k0, k0, k1, k1]));
-        sum = packed_signed_taps(
-            p,
-            center,
-            _mm512_set1_epi8(pri as i8),
-            shift(pri),
-            weights,
-            sum,
-        );
+    if PRI {
+        let p = _mm512_permutexvar_epi8(k.taps[0], block);
+        sum = packed_signed_taps(p, center, k.pri_strength, k.pri_shift, k.pri_weights, sum);
         lo = _mm512_min_epu8(lo, p);
         hi = _mm512_max_epu8(hi, p);
     }
-    if sec != 0 {
-        let p0 = gather(&taps[1]);
-        let p1 = gather(&taps[2]);
-        let matrix = shift(sec);
-        let strength = _mm512_set1_epi8(sec as i8);
-        sum = packed_signed_taps(p0, center, strength, matrix, _mm512_set1_epi8(2), sum);
-        sum = packed_signed_taps(p1, center, strength, matrix, _mm512_set1_epi8(1), sum);
+    if SEC {
+        let p0 = _mm512_permutexvar_epi8(k.taps[1], block);
+        let p1 = _mm512_permutexvar_epi8(k.taps[2], block);
+        sum = packed_signed_taps(
+            p0,
+            center,
+            k.sec_strength,
+            k.sec_shift,
+            _mm512_set1_epi8(2),
+            sum,
+        );
+        sum = packed_signed_taps(
+            p1,
+            center,
+            k.sec_strength,
+            k.sec_shift,
+            _mm512_set1_epi8(1),
+            sum,
+        );
         lo = _mm512_min_epu8(lo, _mm512_min_epu8(p0, p1));
         hi = _mm512_max_epu8(hi, _mm512_max_epu8(p0, p1));
     }
     // `(sum + 8 - (sum < 0)) >> 4` ve ardından merkez pikseli ekle.
     let rounding = _mm512_add_epi32(_mm512_srai_epi32::<31>(sum), _mm512_set1_epi32(8));
     let mask = _mm512_set1_epi32(255);
-    let mut result = _mm512_add_epi32(
+    let result = _mm512_add_epi32(
         _mm512_srai_epi32::<4>(_mm512_add_epi32(sum, rounding)),
         _mm512_and_si512(center, mask),
     );
-    if pri != 0 && sec != 0 {
+    if PRI && SEC {
         // Dört komşu baytının en küçük ve en büyük değerini alt bayta indir.
         let lo = _mm512_min_epu8(lo, _mm512_srli_epi32::<16>(lo));
         let lo = _mm512_min_epu8(lo, _mm512_srli_epi32::<8>(lo));
         let hi = _mm512_max_epu8(hi, _mm512_srli_epi32::<16>(hi));
         let hi = _mm512_max_epu8(hi, _mm512_srli_epi32::<8>(hi));
-        result = _mm512_min_epi32(
+        _mm512_min_epi32(
             _mm512_max_epi32(result, _mm512_and_si512(lo, mask)),
             _mm512_and_si512(hi, mask),
-        );
+        )
+    } else {
+        result
     }
-    _mm512_cvtepi32_epi8(result)
 }
 
 // Gövde satırları x=0'dan başlar. Sol komşuları ikinci yazmaçtan ekleriz.
@@ -819,7 +874,13 @@ fn packed_filter4(
             le!(i64, 8, bottom, stride),
         )
     };
-    let out = packed_filter_group(src, &PACKED_TAPS[params.dir as usize], params);
+    let k = packed_sabit(params);
+    let r = match (params.pri_strength != 0, params.sec_strength != 0) {
+        (true, true) => packed_dortluk::<true, true>(src, &k),
+        (true, false) => packed_dortluk::<true, false>(src, &k),
+        _ => packed_dortluk::<false, true>(src, &k),
+    };
+    let out = _mm512_cvtepi32_epi8(r);
     *chunk_mut::<u8, 4>(dst, 0) = _mm_cvtsi128_si32(out).to_le_bytes();
     *chunk_mut::<u8, 4>(dst, stride) = _mm_extract_epi32::<1>(out).to_le_bytes();
     *chunk_mut::<u8, 4>(dst, 2 * stride) = _mm_extract_epi32::<2>(out).to_le_bytes();
@@ -890,23 +951,60 @@ fn packed_filter8(
         );
         (a, b, c)
     };
-    let taps = &PACKED_TAPS[params.dir as usize];
+    let k = packed_sabit(params);
+    match (params.pri_strength != 0, params.sec_strength != 0) {
+        (true, true) => packed_filter8_yaz::<true, true>(dst, stride, a, b, c, &k),
+        (true, false) => packed_filter8_yaz::<true, false>(dst, stride, a, b, c, &k),
+        _ => packed_filter8_yaz::<false, true>(dst, stride, a, b, c, &k),
+    }
+}
+
+// İki dörtlüğün (sol, sağ) `i32` şerit sonuçlarından dört 8 piksellik satır:
+// bayt `8y + x` = satır `y`, sütun `x` (alt 32 bayt).
+const fn packed_birlestir() -> [u8; 64] {
+    let mut perm = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        let y = i / 8;
+        let x = i % 8;
+        perm[i] = if x < 4 {
+            (4 * (4 * y + x)) as u8
+        } else {
+            (64 + 4 * (4 * y + x - 4)) as u8
+        };
+        i += 1;
+    }
+    perm
+}
+
+static PACKED_BIRLESTIR: [u8; 64] = packed_birlestir();
+
+/// 8×8 bloğun dört dörtlüğünü aynı sabitlerle süzer ve yazar. Dört bağımsız
+/// zincir iç içe yürür (dav1d `cdef_filter_8x8`); bütün girişler yazmaçta
+/// olduğundan yazım sırası komşuları etkilemez.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni")]
+#[inline]
+fn packed_filter8_yaz<const PRI: bool, const SEC: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    a: __m512i,
+    b: __m512i,
+    c: __m512i,
+    k: &PackedSabit,
+) {
     let left_idx = load_u8x64(&PACKED_QUAD_LEFT);
     let right_idx = load_u8x64(&PACKED_QUAD_RIGHT);
-    for (half, (upper, lower)) in [(a, b), (b, c)].into_iter().enumerate() {
-        let lo = packed_filter_group(
-            _mm512_permutex2var_epi8(upper, left_idx, lower),
-            taps,
-            params,
-        );
-        let hi = packed_filter_group(
-            _mm512_permutex2var_epi8(upper, right_idx, lower),
-            taps,
-            params,
-        );
+    let tl = packed_dortluk::<PRI, SEC>(_mm512_permutex2var_epi8(a, left_idx, b), k);
+    let tr = packed_dortluk::<PRI, SEC>(_mm512_permutex2var_epi8(a, right_idx, b), k);
+    let bl = packed_dortluk::<PRI, SEC>(_mm512_permutex2var_epi8(b, left_idx, c), k);
+    let br = packed_dortluk::<PRI, SEC>(_mm512_permutex2var_epi8(b, right_idx, c), k);
+    let birlestir = load_u8x64(&PACKED_BIRLESTIR);
+    let ust = _mm512_castsi512_si256(_mm512_permutex2var_epi8(tl, birlestir, tr));
+    let alt = _mm512_castsi512_si256(_mm512_permutex2var_epi8(bl, birlestir, br));
+    for (half, v) in [ust, alt].into_iter().enumerate() {
         let row = half * 4;
-        let first = _mm_unpacklo_epi32(lo, hi);
-        let second = _mm_unpackhi_epi32(lo, hi);
+        let first = _mm256_castsi256_si128(v);
+        let second = _mm256_extracti128_si256::<1>(v);
         *chunk_mut::<u8, 8>(dst, row * stride) = _mm_cvtsi128_si64(first).to_le_bytes();
         *chunk_mut::<u8, 8>(dst, (row + 1) * stride) =
             _mm_cvtsi128_si64(_mm_srli_si128::<8>(first)).to_le_bytes();

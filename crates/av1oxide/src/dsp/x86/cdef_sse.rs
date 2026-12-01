@@ -175,23 +175,17 @@ pub(super) fn filter_ok(
     let (w, h, e) = (p.size.w(), p.size.h(), p.edges);
     let bpp = if hbd { 2 } else { 1 };
     let damping_max = 6 + p.bit_depth.min_8() as u8;
+    // `stride` üst sınırı aşağıdaki çarpım ve toplamları taşmasız kılar
+    // (`h, w <= 8`, `bpp <= 2`); blok başına taşma denetimli çarpma yok.
     (p.bit_depth != CdefBitDepth::B8) == hbd
         && p.damping <= damping_max
         && p.dir < 8
+        && stride <= usize::MAX >> 4
         && stride >= bpp * (w + 4)
-        && (h - 1)
-            .checked_mul(stride)
-            .and_then(|v| v.checked_add(bpp * (w + 2)))
-            .is_some_and(|need| dst.len() >= need)
+        && dst.len() >= (h - 1) * stride + bpp * (w + 2)
         && (!e.contains(CdefEdgeFlags::HAVE_LEFT) || left.len() >= h * 2 * bpp)
-        && (!e.contains(CdefEdgeFlags::HAVE_TOP)
-            || stride
-                .checked_add(bpp * (w + 4))
-                .is_some_and(|need| top.len() >= need))
-        && (!e.contains(CdefEdgeFlags::HAVE_BOTTOM)
-            || stride
-                .checked_add(bpp * (w + 4))
-                .is_some_and(|need| bottom.len() >= need))
+        && (!e.contains(CdefEdgeFlags::HAVE_TOP) || top.len() >= stride + bpp * (w + 4))
+        && (!e.contains(CdefEdgeFlags::HAVE_BOTTOM) || bottom.len() >= stride + bpp * (w + 4))
 }
 
 /// Sözleşme dışı `fb` girdisi: o bit derinliğinin skaler monomorfu.
