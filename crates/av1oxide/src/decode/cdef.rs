@@ -587,12 +587,6 @@ pub(crate) fn apply(
     let y_stride = pic.stride[0];
     let uv_stride = pic.stride[1];
 
-    let plane_stride = |p: usize| if p == 0 { y_stride } else { uv_stride };
-    let plane_y = |p: usize, by4: usize| {
-        if p == 0 { by4 * 4 } else { (by4 * 4) >> ss_ver }
-    };
-    let plane_h = |p: usize| if p == 0 { 8usize } else { 8usize >> ss_ver };
-
     let n_bands = (bh + 1) >> 1;
     if pool.is_parallel() && n_bands > 1 && trace.is_none() {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -654,6 +648,107 @@ pub(crate) fn apply(
         );
     }
 
+    let ortak = SiraliOrtak {
+        cdef,
+        chroma,
+        bit_depth,
+        bitdepth_min_8,
+        damping,
+        has_chroma,
+        uv_size,
+        uv_dir,
+        dir_fn,
+        fb_y,
+        fb_uv,
+        bw,
+        bh,
+        n_planes,
+        y_stride,
+        uv_stride,
+        n_bands,
+    };
+    match (bpp, ss_hor, ss_ver) {
+        (1, 1, 1) => {
+            apply_sirali::<1, 1, 1>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (1, 1, 0) => {
+            apply_sirali::<1, 1, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (1, 0, 0) => {
+            apply_sirali::<1, 0, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (2, 1, 1) => {
+            apply_sirali::<2, 1, 1>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (2, 1, 0) => {
+            apply_sirali::<2, 1, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (2, 0, 0) => {
+            apply_sirali::<2, 0, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (b, h, v) => unreachable!("CDEF: desteklenmeyen düzen bpp={b} ss=({h},{v})"),
+    }
+}
+
+/// Sıralı yolun kare sabitleri ([`apply`] kurar).
+struct SiraliOrtak<'a> {
+    cdef: &'a crate::bitstream::frame_header::CdefParams,
+    chroma: ChromaFormat,
+    bit_depth: CdefBitDepth,
+    bitdepth_min_8: u32,
+    damping: u32,
+    has_chroma: bool,
+    uv_size: CdefBlockSize,
+    uv_dir: &'a [u8; 8],
+    dir_fn: crate::dsp::cdef::CdefDirFn,
+    fb_y: CdefFilterFn,
+    fb_uv: CdefFilterFn,
+    bw: usize,
+    bh: usize,
+    n_planes: usize,
+    y_stride: usize,
+    uv_stride: usize,
+    n_bands: usize,
+}
+
+/// Sıralı CDEF (`dav1d_cdef_brow`): bayt/piksel ve kroma alt örnekleme
+/// sabit (`BPP`, `SSH`, `SSV`) olduğundan düzlem boyları ve yedek kopyaları
+/// derleme zamanında bilinir.
+#[allow(clippy::too_many_lines)]
+fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
+    o: &SiraliOrtak<'_>,
+    pic: &mut PicBuf,
+    state: &CdefState,
+    tools: &mut ToolCounts,
+    frame_no: u32,
+    butce: &crate::frame::butce::Butce,
+    trace: Option<&TraceCfg>,
+) -> crate::error::Result<()> {
+    let SiraliOrtak {
+        cdef,
+        chroma,
+        bit_depth,
+        bitdepth_min_8,
+        damping,
+        has_chroma,
+        uv_size,
+        uv_dir,
+        dir_fn,
+        fb_y,
+        fb_uv,
+        bw,
+        bh,
+        n_planes,
+        y_stride,
+        uv_stride,
+        n_bands,
+    } = *o;
+    let (bpp, ss_hor, ss_ver) = (BPP, SSH, SSV);
+    let plane_stride = |p: usize| if p == 0 { y_stride } else { uv_stride };
+    let plane_y = |p: usize, by4: usize| {
+        if p == 0 { by4 * 4 } else { (by4 * 4) >> ss_ver }
+    };
+    let plane_h = |p: usize| if p == 0 { 8usize } else { 8usize >> ss_ver };
     // Üst iki satır: bir önceki bandın **filtre öncesi** son iki satırı
     // (dav1d `backup2lines`). Alt iki satır: henüz filtrelenmemiş canlı
     // satırlar (dav1d `bot = bptrs + h`); bant başında kopyalanır.
@@ -841,7 +936,7 @@ pub(crate) fn apply(
                 if y_pri_lvl != 0 || uv_pri_lvl != 0 {
                     (dir, variance) = yonler[(bx - (sbx << 4)) >> 1];
                     tools.cdef_dir_hist[usize::from(dir & 7)] += 1;
-                    if let Some(t) = trace.as_ref()
+                    if let Some(t) = trace
                         && t.on(frame_no, 0)
                     {
                         crate::trace_eprintln!(
@@ -886,7 +981,7 @@ pub(crate) fn apply(
                             have_left,
                             have_top,
                             have_bottom,
-                            trace.as_ref(),
+                            trace,
                             frame_no,
                         );
                         tools.cdef_luma_blocks += 1;
@@ -916,7 +1011,7 @@ pub(crate) fn apply(
                         have_left,
                         have_top,
                         have_bottom,
-                        trace.as_ref(),
+                        trace,
                         frame_no,
                     );
                     tools.cdef_luma_blocks += 1;
@@ -955,7 +1050,7 @@ pub(crate) fn apply(
                             have_left,
                             have_top,
                             have_bottom,
-                            trace.as_ref(),
+                            trace,
                             frame_no,
                         );
                         tools.cdef_chroma_blocks += 1;
