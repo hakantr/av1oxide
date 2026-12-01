@@ -39,13 +39,15 @@ use core::arch::x86_64::{
 };
 use core::arch::x86_64::{
     __m512i, _mm512_add_epi8, _mm512_add_epi16, _mm512_adds_epi8, _mm512_adds_epu8,
-    _mm512_and_si512, _mm512_castsi512_si256, _mm512_cmpeq_epi8_mask, _mm512_cmpge_epu8_mask,
-    _mm512_cmpgt_epu8_mask, _mm512_cmple_epu8_mask, _mm512_cmplt_epu8_mask,
-    _mm512_cmpneq_epi8_mask, _mm512_extracti64x4_epi64, _mm512_mask_blend_epi8,
-    _mm512_maskz_mov_epi8, _mm512_or_si512, _mm512_packus_epi16, _mm512_permutexvar_epi8,
-    _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_slli_epi16,
-    _mm512_srai_epi16, _mm512_srli_epi16, _mm512_sub_epi16, _mm512_subs_epi8, _mm512_subs_epu8,
-    _mm512_unpackhi_epi8, _mm512_unpacklo_epi8, _mm512_xor_si512,
+    _mm512_and_si512, _mm512_castsi128_si512, _mm512_castsi512_si128, _mm512_castsi512_si256,
+    _mm512_cmpeq_epi8_mask, _mm512_cmpge_epu8_mask, _mm512_cmpgt_epu8_mask, _mm512_cmple_epu8_mask,
+    _mm512_cmplt_epu8_mask, _mm512_cmpneq_epi8_mask, _mm512_extracti32x4_epi32,
+    _mm512_extracti64x4_epi64, _mm512_inserti32x4, _mm512_mask_blend_epi8, _mm512_maskz_mov_epi8,
+    _mm512_or_si512, _mm512_packus_epi16, _mm512_permutexvar_epi8, _mm512_set1_epi8,
+    _mm512_set1_epi16, _mm512_setzero_si512, _mm512_slli_epi16, _mm512_srai_epi16,
+    _mm512_srli_epi16, _mm512_sub_epi16, _mm512_subs_epi8, _mm512_subs_epu8, _mm512_unpackhi_epi8,
+    _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi8,
+    _mm512_unpacklo_epi16, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64, _mm512_xor_si512,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -1211,43 +1213,68 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
     let mut n = 0usize;
     let mut max_wd = 0usize;
     let max_v = if PLANE == 0 { 3 } else { 2 };
+    let tabs = (count >= 4).then(|| GenisTablo::yeni(lut));
     for gx in 1..w4 {
-        for gy in y0..y0 + count {
-            let v = mask[gy * mask_stride + gx];
-            if v == 0 || v > max_v {
+        let mut gy0 = y0;
+        while gy0 < y0 + count {
+            let n_units = (y0 + count - gy0).min(16);
+            if let Some(tabs) = tabs.as_ref()
+                && n_units >= 4
+                && lpf_h_genis_avx512::<PLANE>(
+                    dst,
+                    stride,
+                    mask,
+                    mask_stride,
+                    level,
+                    lvl_stride,
+                    lvl_idx,
+                    tabs,
+                    gx,
+                    gy0,
+                    n_units,
+                )
+            {
+                gy0 += n_units;
                 continue;
             }
-            let l = level_or(
-                level,
-                gy * lvl_stride + gx,
-                gy * lvl_stride + gx - 1,
-                lvl_idx,
-            );
-            if l == 0 || l >= 64 {
-                continue;
+            for gy in gy0..gy0 + n_units {
+                let v = mask[gy * mask_stride + gx];
+                if v == 0 || v > max_v {
+                    continue;
+                }
+                let l = level_or(
+                    level,
+                    gy * lvl_stride + gx,
+                    gy * lvl_stride + gx - 1,
+                    lvl_idx,
+                );
+                if l == 0 || l >= 64 {
+                    continue;
+                }
+                let wd = edge_wd::<PLANE>(v);
+                let off = gy * 4 * stride + gx * 4;
+                if (gx == 1 && wd > 8) || (wd >= 16 && off + 3 * stride + 7 > dst.len()) {
+                    continue;
+                }
+                if count == 1 && n > 0 && (max_wd > 4 || wd > 4) {
+                    flush_h_batch_avx512::<PLANE>(dst, stride, &batch, n, max_wd);
+                    batch.reset();
+                    n = 0;
+                    max_wd = 0;
+                }
+                batch.push(n, off, wd, lut.e[l], lut.i[l], l >> 4);
+                if wd > max_wd {
+                    max_wd = wd;
+                }
+                n += 1;
+                if n == 4 {
+                    flush_h_batch_avx512::<PLANE>(dst, stride, &batch, 4, max_wd);
+                    batch.reset();
+                    n = 0;
+                    max_wd = 0;
+                }
             }
-            let wd = edge_wd::<PLANE>(v);
-            let off = gy * 4 * stride + gx * 4;
-            if (gx == 1 && wd > 8) || (wd >= 16 && off + 3 * stride + 7 > dst.len()) {
-                continue;
-            }
-            if count == 1 && n > 0 && (max_wd > 4 || wd > 4) {
-                flush_h_batch_avx512::<PLANE>(dst, stride, &batch, n, max_wd);
-                batch.reset();
-                n = 0;
-                max_wd = 0;
-            }
-            batch.push(n, off, wd, lut.e[l], lut.i[l], l >> 4);
-            if wd > max_wd {
-                max_wd = wd;
-            }
-            n += 1;
-            if n == 4 {
-                flush_h_batch_avx512::<PLANE>(dst, stride, &batch, 4, max_wd);
-                batch.reset();
-                n = 0;
-                max_wd = 0;
-            }
+            gy0 += n_units;
         }
         if count > 1 && n > 0 {
             flush_h_batch_avx512::<PLANE>(dst, stride, &batch, n, max_wd);
@@ -1530,9 +1557,33 @@ fn lpf_v_genis_avx512<const PLANE: usize>(
         let o = (row + k - 7) * stride + x0;
         *rv = mem::load_u8_kn(&dst[o..], n_px);
     }
+    let mut o = r;
+    let (w0, w1) = genis_suz::<PLANE>(&r, &mut o, e, iv, h, act, wide, w16);
+    for k in w0..w1 {
+        let off = (row + k - 7) * stride + x0;
+        genis_sakla(&mut dst[off..], o[k], n_px);
+    }
+    true
+}
+
+/// Ortak süzgeç gövdesi: `r` (`0 = p6 … 13 = q6`) satır/sütun vektörlerinden
+/// süzülmüş değerleri `o`'ya yazar; değişen aralığı `(w0, w1)` döndürür
+/// (hiçbir şerit süzülmediyse boş aralık).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn genis_suz<const PLANE: usize>(
+    r: &[__m512i; 14],
+    o: &mut [__m512i; 14],
+    e: __m512i,
+    iv: __m512i,
+    h: __m512i,
+    act: u64,
+    wide: u64,
+    w16: u64,
+) -> (usize, usize) {
     let (p3, p2, p1, p0) = (r[3], r[4], r[5], r[6]);
     let (q0, q1, q2, q3) = (r[7], r[8], r[9], r[10]);
-    // --- maskeler ------------------------------------------------------------
     let one = _mm512_set1_epi8(1);
     let le = |a: __m512i, b: __m512i| _mm512_cmple_epu8_mask(a, b);
     let ap1p0 = fark_u8(p1, p0);
@@ -1559,7 +1610,7 @@ fn lpf_v_genis_avx512<const PLANE: usize>(
         flat8in = f_in & wide;
     }
     if fm == 0 {
-        return true;
+        return (0, 0);
     }
     let mut use16 = 0u64;
     if w16 != 0 {
@@ -1575,31 +1626,183 @@ fn lpf_v_genis_avx512<const PLANE: usize>(
     }
     let use_flat = fm & wide & flat8in & !use16;
     let use4 = fm & !use16 & !use_flat;
-    let mut o = r;
     if use4 != 0 {
-        genis_dar(&r, &mut o, h, use4);
+        genis_dar(r, o, h, use4);
     }
     if use_flat != 0 {
         if PLANE == 0 {
-            genis_duz8(&r, &mut o, use_flat);
+            genis_duz8(r, o, use_flat);
         } else {
-            genis_duz6(&r, &mut o, use_flat);
+            genis_duz6(r, o, use_flat);
         }
     }
     if use16 != 0 {
-        genis_duz16(&r, &mut o, use16);
-    }
-    // --- yaz ---------------------------------------------------------------
-    let (w0, w1) = if use16 != 0 {
-        (1usize, 13usize)
+        genis_duz16(r, o, use16);
+        (1, 13)
     } else if use_flat != 0 {
         if PLANE == 0 { (4, 10) } else { (5, 9) }
     } else {
         (5, 9)
+    }
+}
+
+/// Dört 128 bit şeritte aynı anda 16×16 bayt devrik (şerit içi; iki kez
+/// uygulanınca kimlik).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn devrik16(z: &mut [__m512i; 16]) {
+    let mut s1 = *z;
+    for i in 0..8 {
+        s1[i] = _mm512_unpacklo_epi8(z[2 * i], z[2 * i + 1]);
+        s1[i + 8] = _mm512_unpackhi_epi8(z[2 * i], z[2 * i + 1]);
+    }
+    let mut s2 = s1;
+    for g in 0..2 {
+        for j in 0..4 {
+            let (a, b) = (s1[8 * g + 2 * j], s1[8 * g + 2 * j + 1]);
+            s2[8 * g + j] = _mm512_unpacklo_epi16(a, b);
+            s2[8 * g + 4 + j] = _mm512_unpackhi_epi16(a, b);
+        }
+    }
+    let mut s3 = s2;
+    for q in 0..4 {
+        for k in 0..2 {
+            let (a, b) = (s2[4 * q + 2 * k], s2[4 * q + 2 * k + 1]);
+            s3[4 * q + k] = _mm512_unpacklo_epi32(a, b);
+            s3[4 * q + 2 + k] = _mm512_unpackhi_epi32(a, b);
+        }
+    }
+    for p in 0..8 {
+        let (a, b) = (s3[2 * p], s3[2 * p + 1]);
+        z[2 * p] = _mm512_unpacklo_epi64(a, b);
+        z[2 * p + 1] = _mm512_unpackhi_epi64(a, b);
+    }
+}
+
+/// Bir sütundaki en çok 16 birimi (64 satır) dikey kenarda süzer (dav1d
+/// `lpf_h_sb_*` yöntemi): satırlar 16 bayt okunur, şerit içi devrikle
+/// sütun vektörlerine çevrilir, ortak gövdeyle süzülür ve geri yazılır.
+/// Erişim sınırın dışına taşacaksa `false` döner.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn lpf_h_genis_avx512<const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: &[u8],
+    mask_stride: usize,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    tabs: &GenisTablo,
+    gx: usize,
+    gy0: usize,
+    n_units: usize,
+) -> bool {
+    let x = 4 * gx;
+    let n_rows = 4 * n_units;
+    let row0 = 4 * gy0;
+    if x < 8 || (row0 + n_rows - 1) * stride + x + 8 > dst.len() {
+        return false;
+    }
+    let max_v: i8 = if PLANE == 0 { 3 } else { 2 };
+    // Dalsız toplama: etkinlik vektör karşılaştırmalarıyla belirlenir.
+    let mut mb = [0u8; 64];
+    let mut cb = [0u8; 64];
+    let mut pb = [0u8; 64];
+    let mut or_m = 0u8;
+    for k in 0..n_units {
+        let gy = gy0 + k;
+        let v = mask[gy * mask_stride + gx];
+        or_m |= v;
+        mb[k] = v;
+        let lv = &level[gy * lvl_stride + gx - 1..gy * lvl_stride + gx + 1];
+        pb[k] = lv[0][lvl_idx];
+        cb[k] = lv[1][lvl_idx];
+    }
+    if or_m == 0 {
+        return true;
+    }
+    let z = _mm512_setzero_si512();
+    let mv = mem::load_u8x64(&mb);
+    let lc = mem::load_u8x64(&cb);
+    let lp = mem::load_u8x64(&pb);
+    let lv = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(lc, z), lc, lp);
+    let active = _mm512_cmpneq_epi8_mask(mv, z)
+        & _mm512_cmple_epu8_mask(mv, _mm512_set1_epi8(max_v))
+        & _mm512_cmpneq_epi8_mask(lv, z)
+        & _mm512_cmplt_epu8_mask(lv, _mm512_set1_epi8(64));
+    if active == 0 {
+        return true;
+    }
+    let m = _mm512_maskz_mov_epi8(active, mv);
+    let l = _mm512_maskz_mov_epi8(active, lv);
+    let yay = mem::load_u8x64(&BIRIM_YAY);
+    let spread = |v: __m512i| _mm512_permutexvar_epi8(yay, v);
+    let e = spread(_mm512_permutexvar_epi8(l, mem::load_u8x64(&tabs.e)));
+    let iv = spread(_mm512_permutexvar_epi8(l, mem::load_u8x64(&tabs.i)));
+    let h = spread(_mm512_permutexvar_epi8(l, mem::load_u8x64(&tabs.h)));
+    let code = spread(m);
+    let px_mask: u64 = if n_rows == 64 {
+        u64::MAX
+    } else {
+        (1u64 << n_rows) - 1
     };
-    for k in w0..w1 {
-        let off = (row + k - 7) * stride + x0;
-        genis_sakla(&mut dst[off..], o[k], n_px);
+    let act = _mm512_cmpneq_epi8_mask(code, _mm512_setzero_si512()) & px_mask;
+    let wide = _mm512_cmpge_epu8_mask(code, _mm512_set1_epi8(2)) & px_mask;
+    let w16 = if PLANE == 0 {
+        _mm512_cmpeq_epi8_mask(code, _mm512_set1_epi8(3)) & px_mask
+    } else {
+        0
+    };
+    // --- satırları yükle ve devir --------------------------------------------
+    let z0 = _mm512_setzero_si512();
+    let mut zr = [z0; 16];
+    let base = row0 * stride + x - 8;
+    let row_at = |j: usize| mem::load_u8x16(mem::chunk::<u8, 16>(dst, base + j * stride));
+    for (r, zv) in zr.iter_mut().enumerate() {
+        let mut v = z0;
+        if r < n_rows {
+            v = _mm512_castsi128_si512(row_at(r));
+        }
+        if 16 + r < n_rows {
+            v = _mm512_inserti32x4::<1>(v, row_at(16 + r));
+        }
+        if 32 + r < n_rows {
+            v = _mm512_inserti32x4::<2>(v, row_at(32 + r));
+        }
+        if 48 + r < n_rows {
+            v = _mm512_inserti32x4::<3>(v, row_at(48 + r));
+        }
+        *zv = v;
+    }
+    devrik16(&mut zr);
+    let mut r = [z0; 14];
+    r.copy_from_slice(&zr[1..15]);
+    let mut o = r;
+    let (w0, w1) = genis_suz::<PLANE>(&r, &mut o, e, iv, h, act, wide, w16);
+    if w0 >= w1 {
+        return true;
+    }
+    zr[1..15].copy_from_slice(&o);
+    devrik16(&mut zr);
+    for (r, zv) in zr.iter().enumerate() {
+        let v = *zv;
+        let mut put = |j: usize, x: __m128i| {
+            mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, base + j * stride), x);
+        };
+        if r < n_rows {
+            put(r, _mm512_castsi512_si128(v));
+        }
+        if 16 + r < n_rows {
+            put(16 + r, _mm512_extracti32x4_epi32::<1>(v));
+        }
+        if 32 + r < n_rows {
+            put(32 + r, _mm512_extracti32x4_epi32::<2>(v));
+        }
+        if 48 + r < n_rows {
+            put(48 + r, _mm512_extracti32x4_epi32::<3>(v));
+        }
     }
     true
 }
