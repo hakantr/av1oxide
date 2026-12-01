@@ -228,9 +228,40 @@ pub(super) fn yol_hv16<const FH: usize, const FV: usize, const PREP: bool>(
     let fh = filtre_satiri(FH, 16, mx);
     let fv = filtre_satiri(FV, h, my);
     match tap(FV, h) {
-        8 => hv16_vnni::<4, PREP>(hd, src, ss, h, fh, fv),
-        6 => hv16_vnni::<3, PREP>(hd, src, ss, h, fh, fv),
-        _ => hv16_vnni::<2, PREP>(hd, src, ss, h, fh, fv),
+        8 => hv16_vnni::<4, PREP>(hd, src, ss, h, 16, fh, fv),
+        6 => hv16_vnni::<3, PREP>(hd, src, ss, h, 16, fh, fv),
+        _ => hv16_vnni::<2, PREP>(hd, src, ss, h, 16, fh, fv),
+    }
+}
+
+/// `w ≥ 32` hv (`h` çift, bilinear değil): dav1d `.hv_w16` yöntemi gibi
+/// 16 sütunluk şeritler; her şerit [`hv16_vnni`] ile süzülür (`prep` çıkışı
+/// `w` adımlı `tmp`'ye şerit ofsetiyle yazılır).
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
+pub(super) fn yol_hv_serit<const FH: usize, const FV: usize, const PREP: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    let fh = filtre_satiri(FH, w, mx);
+    let fv = filtre_satiri(FV, h, my);
+    let ds = hd.ds;
+    for x in (0..w).step_by(16) {
+        let mut sh = Hedef {
+            dst: if PREP { &mut [] } else { &mut hd.dst[x..] },
+            ds,
+            tmp: if PREP { &mut hd.tmp[x..] } else { &mut [] },
+        };
+        let sr = &src[x..];
+        match tap(FV, h) {
+            8 => hv16_vnni::<4, PREP>(&mut sh, sr, ss, h, w, fh, fv),
+            6 => hv16_vnni::<3, PREP>(&mut sh, sr, ss, h, w, fh, fv),
+            _ => hv16_vnni::<2, PREP>(&mut sh, sr, ss, h, w, fh, fv),
+        }
     }
 }
 
@@ -417,6 +448,7 @@ fn hv16_vnni<const NP: usize, const PREP: bool>(
     src: &[u8],
     ss: usize,
     h: usize,
+    ts: usize,
     fh: &[i8; 8],
     fv: &[i8; 8],
 ) {
@@ -473,7 +505,7 @@ fn hv16_vnni<const NP: usize, const PREP: bool>(
         for (j, u) in [ua, ub].into_iter().enumerate() {
             if PREP {
                 let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(u));
-                store_i16x16(chunk_mut(hd.tmp, (y + j) * 16), r);
+                store_i16x16(chunk_mut(hd.tmp, (y + j) * ts), r);
             } else {
                 let r = _mm512_max_epi32(_mm512_srai_epi32::<16>(u), _mm512_setzero_si512());
                 let ds = hd.ds;

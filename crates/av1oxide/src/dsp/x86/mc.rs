@@ -430,6 +430,11 @@ pub(super) fn put_giris_icl<const FH: usize, const FV: usize>(
                 ds: dst_stride,
                 tmp: &mut [],
             };
+            if mx != 0 && my != 0 && FH != BILIN && h.is_multiple_of(2) {
+                return super::mc_avx512::yol_hv_serit::<FH, FV, false>(
+                    &mut hd, src, src_stride, w, h, mx, my,
+                );
+            }
             return super::mc_avx512::genis::<FH, FV, false>(
                 &mut hd, src, src_stride, w, h, mx, my,
             );
@@ -495,6 +500,11 @@ pub(super) fn prep_giris_icl<const FH: usize, const FV: usize>(
                 ds: 0,
                 tmp,
             };
+            if mx != 0 && my != 0 && FH != BILIN && h.is_multiple_of(2) {
+                return super::mc_avx512::yol_hv_serit::<FH, FV, true>(
+                    &mut hd, src, src_stride, w, h, mx, my,
+                );
+            }
             return super::mc_avx512::genis::<FH, FV, true>(&mut hd, src, src_stride, w, h, mx, my);
         }
         let mut hd = Hedef {
