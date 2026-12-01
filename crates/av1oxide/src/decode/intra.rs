@@ -7889,6 +7889,7 @@ impl Dec<'_> {
         let Some(f2d) = crate::dsp::mc::Filter2d::from_index(usize::from(filter2d)) else {
             return Err(Error::InvalidData("geçersiz interp filtresi"));
         };
+        let trace_on = dsp_trace().frame_ok(self.frame_no);
         let scaled = self.svc[ref_idx][0].scale != 0 || self.svc[ref_idx][1].scale != 0;
 
         // `src` = filtre penceresinin sol-üstü (blok kaynağı − 3).
@@ -7929,6 +7930,58 @@ impl Dec<'_> {
             let h = ((refp.height + ss_ver) >> ss_ver) as i32;
             mx_put = (mx << u32::from(ss_hor == 0)) as u8;
             my_put = (my << u32::from(ss_ver == 0)) as u8;
+            let interior = dx >= 3 && dy >= 3 && dx + pw as i32 + 4 <= w && dy + ph as i32 + 4 <= h;
+            // Filtre penceresi referansın içindeyse ve iz kapalıysa
+            // doğrudan aynı DSP yuvasına geç.
+            if interior && !trace_on {
+                let ss = refp.stride[plane];
+                let src = &refp.data[plane][(dy as usize - 3) * ss + (dx as usize - 3) * bpp..];
+                match out {
+                    McOut::Pic { plane, x, y } => {
+                        let off = self.pic.off(plane, x, y);
+                        let ds = self.pic.stride[plane];
+                        crate::dsp::profil_olc!(
+                            McMc,
+                            (mc.mc[f2d.index()])(
+                                &mut self.pic.data[plane][off..],
+                                ds,
+                                src,
+                                ss,
+                                pw,
+                                ph,
+                                mx_put,
+                                my_put,
+                                bd,
+                                bmax
+                            )
+                        );
+                    }
+                    McOut::Bytes { dst, stride, off } => {
+                        crate::dsp::profil_olc!(
+                            McMc,
+                            (mc.mc[f2d.index()])(
+                                &mut dst[off..],
+                                stride,
+                                src,
+                                ss,
+                                pw,
+                                ph,
+                                mx_put,
+                                my_put,
+                                bd,
+                                bmax
+                            )
+                        );
+                    }
+                    McOut::Prep { tmp } => {
+                        crate::dsp::profil_olc!(
+                            McMct,
+                            (mc.mct[f2d.index()])(tmp, src, ss, pw, ph, mx_put, my_put, bd, bmax)
+                        );
+                    }
+                }
+                return Ok(());
+            }
             trace_sx_c = dx;
             trace_sy_c = dy;
             let mxn = i32::from(mx_put != 0);
@@ -7946,7 +7999,7 @@ impl Dec<'_> {
             emu_hoff = (3 - 3 * mxn) as usize;
             emu_voff = (3 - 3 * myn) as usize;
             emu_cstride = 192 * bpp;
-            if dx < 3 || dy < 3 || dx + pw as i32 + 4 > w || dy + ph as i32 + 4 > h {
+            if !interior {
                 let mut buf = core::mem::take(&mut self.scratch.emu_edge);
                 crate::dsp::profil_olc!(
                     McEmuEdge,
@@ -8038,7 +8091,6 @@ impl Dec<'_> {
             Some(buf) => buf,
             None => &refp.data[plane][src_off..],
         };
-        let trace_on = dsp_trace().frame_ok(self.frame_no);
         // `scripts/oracle/dsp_trace.c` `D` satırıyla aynı alanlar: kare,
         // işlev, filtre, blok (4x4), w, h, subpel/ölçek parametreleri,
         // kaynak yuvası (255 = `emu_edge`), kaynak (x,y).
