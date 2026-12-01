@@ -1569,7 +1569,7 @@ fn lpf_v_genis_avx512<const PLANE: usize>(
 /// süzülmüş değerleri `o`'ya yazar; değişen aralığı `(w0, w1)` döndürür
 /// (hiçbir şerit süzülmediyse boş aralık).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn genis_suz<const PLANE: usize>(
     o: &mut [__m512i; 14],
@@ -1765,31 +1765,39 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
         // Tam parça (64 satır): tek dilim, satır başına dal yok. Dizi açık
         // ifadeyle kurulur; döngüyle kurulunca yığına yazılıp `memcpy` ile
         // taşınıyor ve satır başına sınır dalları ölçülebilir süre alıyordu.
+        // Kapanış yerine makro: kapanış satır dışı kalınca her çağrı bütün
+        // zmm'leri yığına taşırıyordu.
         let blk = &dst[base..base + 63 * stride + 16];
-        let ld = |j: usize| mem::load_u8x16(mem::chunk::<u8, 16>(blk, j * stride));
-        let dort = |r: usize| {
-            let v = _mm512_castsi128_si512(ld(r));
-            let v = _mm512_inserti32x4::<1>(v, ld(16 + r));
-            let v = _mm512_inserti32x4::<2>(v, ld(32 + r));
-            _mm512_inserti32x4::<3>(v, ld(48 + r))
-        };
+        macro_rules! ld {
+            ($j:expr) => {
+                mem::load_u8x16(mem::chunk::<u8, 16>(blk, $j * stride))
+            };
+        }
+        macro_rules! dort {
+            ($r:expr) => {{
+                let v = _mm512_castsi128_si512(ld!($r));
+                let v = _mm512_inserti32x4::<1>(v, ld!(16 + $r));
+                let v = _mm512_inserti32x4::<2>(v, ld!(32 + $r));
+                _mm512_inserti32x4::<3>(v, ld!(48 + $r))
+            }};
+        }
         zr = [
-            dort(0),
-            dort(1),
-            dort(2),
-            dort(3),
-            dort(4),
-            dort(5),
-            dort(6),
-            dort(7),
-            dort(8),
-            dort(9),
-            dort(10),
-            dort(11),
-            dort(12),
-            dort(13),
-            dort(14),
-            dort(15),
+            dort!(0),
+            dort!(1),
+            dort!(2),
+            dort!(3),
+            dort!(4),
+            dort!(5),
+            dort!(6),
+            dort!(7),
+            dort!(8),
+            dort!(9),
+            dort!(10),
+            dort!(11),
+            dort!(12),
+            dort!(13),
+            dort!(14),
+            dort!(15),
         ];
     } else {
         for (r, zv) in zr.iter_mut().enumerate() {
@@ -1820,15 +1828,20 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
     devrik16(&mut zr);
     if tam {
         let blk = &mut dst[base..base + 63 * stride + 16];
-        let mut yaz = |r: usize, v: __m512i| {
-            let mut put = |j: usize, x: __m128i| {
-                mem::store_u8x16(mem::chunk_mut::<u8, 16>(blk, j * stride), x);
+        macro_rules! put {
+            ($j:expr, $x:expr) => {
+                mem::store_u8x16(mem::chunk_mut::<u8, 16>(blk, $j * stride), $x)
             };
-            put(r, _mm512_castsi512_si128(v));
-            put(16 + r, _mm512_extracti32x4_epi32::<1>(v));
-            put(32 + r, _mm512_extracti32x4_epi32::<2>(v));
-            put(48 + r, _mm512_extracti32x4_epi32::<3>(v));
-        };
+        }
+        macro_rules! yaz {
+            ($r:expr, $v:expr) => {{
+                let v = $v;
+                put!($r, _mm512_castsi512_si128(v));
+                put!(16 + $r, _mm512_extracti32x4_epi32::<1>(v));
+                put!(32 + $r, _mm512_extracti32x4_epi32::<2>(v));
+                put!(48 + $r, _mm512_extracti32x4_epi32::<3>(v));
+            }};
+        }
         let [
             z00,
             z01,
@@ -1847,22 +1860,22 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
             z14,
             z15,
         ] = zr;
-        yaz(0, z00);
-        yaz(1, z01);
-        yaz(2, z02);
-        yaz(3, z03);
-        yaz(4, z04);
-        yaz(5, z05);
-        yaz(6, z06);
-        yaz(7, z07);
-        yaz(8, z08);
-        yaz(9, z09);
-        yaz(10, z10);
-        yaz(11, z11);
-        yaz(12, z12);
-        yaz(13, z13);
-        yaz(14, z14);
-        yaz(15, z15);
+        yaz!(0, z00);
+        yaz!(1, z01);
+        yaz!(2, z02);
+        yaz!(3, z03);
+        yaz!(4, z04);
+        yaz!(5, z05);
+        yaz!(6, z06);
+        yaz!(7, z07);
+        yaz!(8, z08);
+        yaz!(9, z09);
+        yaz!(10, z10);
+        yaz!(11, z11);
+        yaz!(12, z12);
+        yaz!(13, z13);
+        yaz!(14, z14);
+        yaz!(15, z15);
         return true;
     }
     for (r, zv) in zr.iter().enumerate() {
@@ -1888,7 +1901,7 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
 
 /// Dar süzgeç (dav1d `loop_filter` wd4 dalı): `use4` şeritlerinde `p1..q1`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn genis_dar(o: &mut [__m512i; 14], h: __m512i, use4: u64) {
     let (p1, p0, q0, q1) = (o[5], o[6], o[7], o[8]);
     let hev =
@@ -1938,7 +1951,7 @@ fn yuv3(v: __m512i) -> __m512i {
 
 /// Bir yarıda wd8 çıktıları (`p2..q2`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn duz8_yari(x: &[__m512i; 14]) -> [__m512i; 6] {
     let (p3, p2, p1, p0, q0, q1, q2, q3) = (x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10]);
     [
@@ -1953,7 +1966,7 @@ fn duz8_yari(x: &[__m512i; 14]) -> [__m512i; 6] {
 
 /// Bir yarıda wd6 çıktıları (`p1..q1`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn duz6_yari(x: &[__m512i; 14]) -> [__m512i; 4] {
     let (p2, p1, p0, q0, q1, q2) = (x[4], x[5], x[6], x[7], x[8], x[9]);
     [
@@ -1977,7 +1990,7 @@ fn kaydir16(s: __m512i, a: __m512i, b: __m512i, c: __m512i, d: __m512i) -> __m51
 /// Bir yarıda wd16 çıktıları (`p5..q5`): dav1d gibi kayan toplamla; her
 /// çıktı bir öncekinden dört terimlik farkla elde edilir.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn duz16_yari(x: &[__m512i; 14]) -> [__m512i; 12] {
     let (p6, p5, p4, p3, p2, p1, p0) = (x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
     let (q0, q1, q2, q3, q4, q5, q6) = (x[7], x[8], x[9], x[10], x[11], x[12], x[13]);
@@ -2017,7 +2030,7 @@ fn duz16_yari(x: &[__m512i; 14]) -> [__m512i; 12] {
 
 /// Satırları 16 bit yarılara ayırır.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn genis_yarilar(r: &[__m512i; 14], lo: &mut [__m512i; 14], hi: &mut [__m512i; 14]) {
     let z = _mm512_setzero_si512();
     for k in 0..14 {
@@ -2028,7 +2041,7 @@ fn genis_yarilar(r: &[__m512i; 14], lo: &mut [__m512i; 14], hi: &mut [__m512i; 1
 
 /// Luma wd8 düz süzgeci: `use_flat` şeritlerinde `p2..q2`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn genis_duz8(o: &mut [__m512i; 14], m: u64) {
     let z = _mm512_setzero_si512();
     let (mut lo, mut hi) = ([z; 14], [z; 14]);
@@ -2042,7 +2055,7 @@ fn genis_duz8(o: &mut [__m512i; 14], m: u64) {
 
 /// Kroma wd6 düz süzgeci: `use_flat` şeritlerinde `p1..q1`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn genis_duz6(o: &mut [__m512i; 14], m: u64) {
     let z = _mm512_setzero_si512();
     let (mut lo, mut hi) = ([z; 14], [z; 14]);
@@ -2056,7 +2069,7 @@ fn genis_duz6(o: &mut [__m512i; 14], m: u64) {
 
 /// Luma wd16 düz süzgeci: `use16` şeritlerinde `p5..q5`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn genis_duz16(o: &mut [__m512i; 14], m: u64) {
     let z = _mm512_setzero_si512();
     let (mut lo, mut hi) = ([z; 14], [z; 14]);
