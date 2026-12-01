@@ -38,6 +38,11 @@ use core::arch::x86_64::{
     _mm512_set1_epi32, _mm512_setr_epi64, _mm512_setzero_si512, _mm512_srai_epi32,
     _mm512_srli_epi32, _mm512_sub_epi32, _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
 };
+use core::arch::x86_64::{
+    _mm_cvtsi32_si128, _mm512_add_epi16, _mm512_castsi512_si256, _mm512_dpbusd_epi32,
+    _mm512_dpwssd_epi32, _mm512_max_epi16, _mm512_min_epi16, _mm512_packus_epi16,
+    _mm512_permutexvar_epi8,
+};
 
 use crate::cpu::Avx512IclToken;
 use crate::dsp::lr::{
@@ -252,9 +257,155 @@ fn perm_interleave_idx() -> __m512i {
     _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7)
 }
 
+/// Yatay geçişin `vpdpbusd` dizinleri: grup `g`, 128 bitlik lane `L`, dword
+/// `j` → piksel `q = 8L + 4g + j` (`packssdw` lane içi birleşince doğal
+/// sıra çıkar); `A`: `[q, q+1, q+2, q+3]`, `B`: `[q+4, q+5, q+6, q+3]`.
+static WIENER_H_IDX: [[u8; 64]; 4] = {
+    let mut t = [[0u8; 64]; 4];
+    let mut g = 0;
+    while g < 2 {
+        let mut i = 0;
+        while i < 16 {
+            let q = 8 * (i / 4) + 4 * g + i % 4;
+            t[2 * g][4 * i] = q as u8;
+            t[2 * g][4 * i + 1] = (q + 1) as u8;
+            t[2 * g][4 * i + 2] = (q + 2) as u8;
+            t[2 * g][4 * i + 3] = (q + 3) as u8;
+            t[2 * g + 1][4 * i] = (q + 4) as u8;
+            t[2 * g + 1][4 * i + 1] = (q + 5) as u8;
+            t[2 * g + 1][4 * i + 2] = (q + 6) as u8;
+            t[2 * g + 1][4 * i + 3] = (q + 3) as u8;
+            i += 1;
+        }
+        g += 1;
+    }
+    t
+};
+
+/// `vpermt2b` dizini: bayt `j < 3` ← ikinci kaynağın `j`. baytı (sol
+/// sütunlar), aksi hâlde birinci kaynağın `j − 3`. baytı.
+static KAYDIR3: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut j = 0;
+    while j < 64 {
+        t[j] = if j < 3 { (64 + j) as u8 } else { (j - 3) as u8 };
+        j += 1;
+    }
+    t
+};
+
+/// Yatay geçiş (dav1d `wiener_filter7` `.h` yöntemi): 64 baytlık pencereden
+/// `vpermb` ile her `i32` şeridine dört komşu bayt dizilir, `vpdpbusd` dört
+/// dokunuşu birden uygular. Merkez ağırlığı `f3 + 128` i8'e sığmadığından
+/// iki dörtlüğe `127` ve `f3 + 1` olarak bölünür (AV1'de `f3 ∈ [−128, 90]`).
+/// Dokunuşlar i8 aralığında değilse genel (`pmaddwd`) yola düşer.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn wiener_filter_h_avx512(
+    out: &mut [i16; HOR_STRIDE],
+    c: &LrCtx<'_>,
+    dst: &[u8],
+    row: RowRef,
+    fh: &[i16; 8],
+) {
+    let i8e = |v: i16| i8::try_from(v).ok();
+    let (Some(t0), Some(t1), Some(t2), Some(t4), Some(t5), Some(t6), Some(t3)) = (
+        i8e(fh[0]),
+        i8e(fh[1]),
+        i8e(fh[2]),
+        i8e(fh[4]),
+        i8e(fh[5]),
+        i8e(fh[6]),
+        i8e(fh[3].wrapping_add(1)),
+    ) else {
+        return wiener_filter_h_avx512_genel(out, c, dst, row, fh);
+    };
+    let w = c.w;
+    let have_left = c.edges.contains(LrEdgeFlags::HAVE_LEFT);
+    let rreach = if c.edges.contains(LrEdgeFlags::HAVE_RIGHT) {
+        3
+    } else {
+        0
+    };
+    // Pencere `x` = sütun `x − 3 .. x + 61` (dolgu tamponu yok: tampona
+    // yazıp kaymış 64 baytlık pencerelerle geri okumak store-forwarding
+    // takılmasıydı). `sol_icinde`: satır dilimi sütun −3'ten başlar.
+    let (satir, sol_icinde, sol): (&[u8], bool, [u8; 3]) = match row {
+        RowRef::Main(r) => {
+            let base = r * c.stride;
+            let satir = &dst[base..base + w + rreach];
+            let sol = if have_left {
+                let l = r * 4;
+                [c.left[l + 1], c.left[l + 2], c.left[l + 3]]
+            } else {
+                [satir[0]; 3]
+            };
+            (satir, false, sol)
+        }
+        RowRef::Lpf(k) => {
+            let base = k * c.lpf_stride + c.lpf_x;
+            if have_left {
+                (&c.lpf[base - 3..base + w + rreach], true, [0; 3])
+            } else {
+                let satir = &c.lpf[base..base + w + rreach];
+                (satir, false, [satir[0]; 3])
+            }
+        }
+    };
+    let p_last = if sol_icinde {
+        satir[3 + w - 1]
+    } else {
+        satir[w - 1]
+    };
+    let son = _mm512_set1_epi8(p_last as i8);
+    let sol_v = _mm512_castsi128_si512(_mm_cvtsi32_si128(i32::from_le_bytes([
+        sol[0], sol[1], sol[2], 0,
+    ])));
+    let kaydir3 = mem::load_u8x64(&KAYDIR3);
+    let pencere = |x: usize| -> __m512i {
+        let v = if sol_icinde {
+            mem::load_u8_kn(&satir[x..], (satir.len() - x).min(64))
+        } else if x == 0 {
+            let v0 = mem::load_u8_kn(satir, satir.len().min(61));
+            _mm512_permutex2var_epi8(v0, kaydir3, sol_v)
+        } else {
+            mem::load_u8_kn(&satir[x - 3..], (satir.len() + 3 - x).min(64))
+        };
+        // Sütun `w + rreach` ve ötesi son piksel (özgün dolgu kuyruğu).
+        let sinir = w + rreach + 3 - x;
+        if sinir < 64 {
+            _mm512_mask_blend_epi8(!0u64 << sinir, v, son)
+        } else {
+            v
+        }
+    };
+    let ka = _mm512_set1_epi32(i32::from_le_bytes([t0 as u8, t1 as u8, t2 as u8, 127]));
+    let kb = _mm512_set1_epi32(i32::from_le_bytes([t4 as u8, t5 as u8, t6 as u8, t3 as u8]));
+    let bias = _mm512_set1_epi32(16388);
+    let z = _mm512_setzero_si512();
+    let max_h = _mm512_set1_epi16(8191);
+    let idx: [__m512i; 4] = core::array::from_fn(|k| mem::load_u8x64(&WIENER_H_IDX[k]));
+    let grup = |v: __m512i, g: usize| {
+        let a = _mm512_permutexvar_epi8(idx[2 * g], v);
+        let b = _mm512_permutexvar_epi8(idx[2 * g + 1], v);
+        _mm512_srai_epi32::<3>(_mm512_dpbusd_epi32(_mm512_dpbusd_epi32(bias, a, ka), b, kb))
+    };
+    let mut x = 0usize;
+    while x < c.w {
+        let v = pencere(x);
+        // `packssdw` doğal sırayı kurar; doygunluk sonrası [0, 8191] kırpması
+        // doğrudan kırpmayla aynıdır.
+        let r = _mm512_packs_epi32(grup(v, 0), grup(v, 1));
+        let r = _mm512_min_epi16(_mm512_max_epi16(r, z), max_h);
+        mem::store_i16x32(mem::chunk_mut::<i16, 32>(out, x), r);
+        x += 32;
+    }
+}
+
+/// Genel yatay geçiş (`pmaddwd`, dokunuş aralığı sınırsız).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn wiener_filter_h_avx512_genel(
     out: &mut [i16; HOR_STRIDE],
     c: &LrCtx<'_>,
     dst: &[u8],
@@ -326,6 +477,9 @@ fn wiener_filter_v_row_avx512(
     r6: &[i16; HOR_STRIDE],
     fv: &[i16; 8],
 ) {
+    if fv[0] == fv[6] && fv[1] == fv[5] && fv[2] == fv[4] {
+        return wiener_filter_v_row_simetrik(dst, c, p_row, [r0, r1, r2, r3, r4, r5, r6], fv);
+    }
     let z = _mm512_setzero_si512();
     let c06 = _mm512_set1_epi32((i32::from(fv[0]) & 0xffff) | ((i32::from(fv[6]) & 0xffff) << 16));
     let c15 = _mm512_set1_epi32((i32::from(fv[1]) & 0xffff) | ((i32::from(fv[5]) & 0xffff) << 16));
@@ -333,7 +487,8 @@ fn wiener_filter_v_row_avx512(
     let c3 = _mm512_set1_epi32(i32::from(fv[3]) & 0xffff);
     let bias = _mm512_set1_epi32(-261120);
 
-    let mut out_row = [0u8; HOR_STRIDE];
+    let p = p_row * c.stride;
+    let satir = &mut dst[p..p + c.w];
     let mut x = 0usize;
     while x < c.w {
         let v0 = mem::load_i16x32(mem::chunk::<i16, 32>(r0, x));
@@ -376,17 +531,71 @@ fn wiener_filter_v_row_avx512(
         let s_hi = _mm512_min_epi32(_mm512_max_epi32(s_hi, z), max_v);
         let packed16 = _mm512_packs_epi32(s_lo, s_hi);
         let bytes = _mm512_cvtusepi16_epi8(packed16);
-        mem::store_u8x32(mem::chunk_mut::<u8, 32>(&mut out_row, x), bytes);
+        // Doğrudan hedef satıra; kuyrukta yalnız `w − x` bayt yazılır (ara
+        // satır tamponu ve satır başına kopya yok).
+        if x + 32 <= c.w {
+            mem::store_u8x32(mem::chunk_mut::<u8, 32>(satir, x), bytes);
+        } else {
+            mem::store_u8x32_kn(&mut satir[x..], bytes, c.w - x);
+        }
         x += 32;
     }
+}
 
+/// Simetrik dikey süzgeç (AV1'de her zaman; dav1d `.hv` yöntemi): simetrik
+/// satır çiftleri önce toplanır (`r0 + r6`, `r1 + r5`, `r2 + r4`; ara değerler
+/// `[0, 8191]` olduğundan i16'ya sığar), her iki dokunuş tek `vpdpwssd`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn wiener_filter_v_row_simetrik(
+    dst: &mut [u8],
+    c: &LrCtx<'_>,
+    p_row: usize,
+    r: [&[i16; HOR_STRIDE]; 7],
+    fv: &[i16; 8],
+) {
+    let k01 = _mm512_set1_epi32((i32::from(fv[0]) & 0xffff) | ((i32::from(fv[1]) & 0xffff) << 16));
+    let k23 = _mm512_set1_epi32((i32::from(fv[2]) & 0xffff) | ((i32::from(fv[3]) & 0xffff) << 16));
+    let bias = _mm512_set1_epi32(-261120);
     let p = p_row * c.stride;
-    dst[p..p + c.w].copy_from_slice(&out_row[..c.w]);
+    let satir = &mut dst[p..p + c.w];
+    let mut x = 0usize;
+    while x < c.w {
+        let ld = |k: usize| mem::load_i16x32(mem::chunk::<i16, 32>(r[k], x));
+        let s06 = _mm512_add_epi16(ld(0), ld(6));
+        let s15 = _mm512_add_epi16(ld(1), ld(5));
+        let s24 = _mm512_add_epi16(ld(2), ld(4));
+        let v3 = ld(3);
+        let lo = _mm512_dpwssd_epi32(
+            _mm512_dpwssd_epi32(bias, _mm512_unpacklo_epi16(s06, s15), k01),
+            _mm512_unpacklo_epi16(s24, v3),
+            k23,
+        );
+        let hi = _mm512_dpwssd_epi32(
+            _mm512_dpwssd_epi32(bias, _mm512_unpackhi_epi16(s06, s15), k01),
+            _mm512_unpackhi_epi16(s24, v3),
+            k23,
+        );
+        // i32 → i16 → u8 doygun paketleme [0, 255] kırpmasıdır; `packuswb`
+        // lane içi olduğundan qword'ler sıraya dizilir.
+        let w16 = _mm512_packs_epi32(_mm512_srai_epi32::<11>(lo), _mm512_srai_epi32::<11>(hi));
+        let b8 = _mm512_packus_epi16(w16, w16);
+        let bytes = _mm512_castsi512_si256(_mm512_permutexvar_epi64(
+            _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7),
+            b8,
+        ));
+        if x + 32 <= c.w {
+            mem::store_u8x32(mem::chunk_mut::<u8, 32>(satir, x), bytes);
+        } else {
+            mem::store_u8x32_kn(&mut satir[x..], bytes, c.w - x);
+        }
+        x += 32;
+    }
 }
 
 struct WienerAvx512State {
-    hor: [[i16; HOR_STRIDE]; 6],
-    tmp: [i16; HOR_STRIDE],
+    /// Altı canlı halka satırı ve yeni yatay satır için bir boş yuva.
+    hor: [[i16; HOR_STRIDE]; 7],
     ptrs: [usize; 7],
 }
 
@@ -426,7 +635,12 @@ impl WienerAvx512State {
         row: RowRef,
         filter: &[[i16; 8]; 2],
     ) {
-        wiener_filter_h_avx512(&mut self.tmp, c, dst, row, &filter[0]);
+        // Yatay sonuç, dikey geçişin okuduğu altı canlı satırın dışındaki bir
+        // yuvaya yazılır (yedi yuvadan en az biri boştur) ve yeni satır olarak
+        // halkaya girer: satır başına 2·w baytlık geçici kopya yok.
+        let canli = self.ptrs[..6].iter().fold(0u8, |m, &p| m | (1 << p));
+        let dst_row = (!canli).trailing_zeros() as usize;
+        wiener_filter_h_avx512(&mut self.hor[dst_row], c, dst, row, &filter[0]);
         wiener_filter_v_row_avx512(
             dst,
             c,
@@ -437,12 +651,10 @@ impl WienerAvx512State {
             &self.hor[self.ptrs[3]],
             &self.hor[self.ptrs[4]],
             &self.hor[self.ptrs[5]],
-            &self.tmp,
+            &self.hor[dst_row],
             &filter[1],
         );
-        let dst_row = self.ptrs[6];
-        let n = (c.w + 31) & !31;
-        self.hor[dst_row][..n].copy_from_slice(&self.tmp[..n]);
+        self.ptrs[6] = dst_row;
         self.ptrs.copy_within(1..7, 0);
         self.ptrs[6] = self.ptrs[0];
     }
@@ -453,8 +665,7 @@ fn wiener_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, filter: &[[i16; 
     let fh = &filter[0];
     let fv = &filter[1];
     let mut st = WienerAvx512State {
-        hor: [[0; HOR_STRIDE]; 6],
-        tmp: [0; HOR_STRIDE],
+        hor: [[0; HOR_STRIDE]; 7],
         ptrs: [0; 7],
     };
     let mut h = h;
