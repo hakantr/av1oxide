@@ -83,9 +83,11 @@ impl<'a, const R: usize, const W: usize> Satirlar<'a, R, W> {
     pub fn satir<const N: usize>(&self, y: usize) -> &'a [u8; N] {
         const { assert!(N <= W) };
         assert!(y < R, "Satirlar: satır aralık dışı");
-        // SAFETY: `yeni` `(R - 1) * stride + W <= s.len()` olduğunu taşmasız
-        // doğruladı; `y < R` ve `N <= W` iken `y * stride + N` bu sınırın
-        // içindedir. Paylaşılan referanstan `[u8; N]` (hizalama 1) okunur.
+        // SAFETY: (1) ISA: işaretçi aritmetiği ve okuma ek işlemci özelliği
+        // gerektirmez. (2) sınır: `yeni` `(R - 1) * stride + W <= s.len()`
+        // olduğunu taşmasız doğruladı; `y < R` ve `N <= W` iken `y * stride + N`
+        // bu sınırın içindedir. (3) hizalama/takma ad: `[u8; N]`'nin hizası 1'dir;
+        // paylaşılan referanstan salt okuma.
         unsafe { &*self.s.as_ptr().add(y * self.stride).cast::<[u8; N]>() }
     }
 }
@@ -117,8 +119,12 @@ impl<'a, const R: usize, const W: usize> SatirlarMut<'a, R, W> {
     pub fn satir_mut<const N: usize>(&mut self, y: usize) -> &mut [u8; N] {
         const { assert!(N <= W) };
         assert!(y < R, "SatirlarMut: satır aralık dışı");
-        // SAFETY: bkz. [`Satirlar::satir`]; `&mut self` tek yazarı garanti eder
-        // ve dönen referans `self`'in ödüncüne bağlıdır.
+        // SAFETY: (1) ISA: işaretçi aritmetiği ve yazma ek işlemci özelliği
+        // gerektirmez. (2) sınır: `yeni` `(R - 1) * stride + W <= s.len()`
+        // olduğunu taşmasız doğruladı; `y < R` ve `N <= W` iken `y * stride + N`
+        // bu sınırın içindedir. (3) hizalama/takma ad: `[u8; N]`'nin hizası 1'dir;
+        // `&mut self` tek yazarı garanti eder, dönen referans `self`'in ödüncüne
+        // bağlıdır.
         unsafe { &mut *self.s.as_mut_ptr().add(y * self.stride).cast::<[u8; N]>() }
     }
 }
