@@ -82,14 +82,41 @@ pub(super) fn emu_govde_icl<const NCH: usize>(
         n_in[j] = (mw - b).min(64) as usize;
         n_out[j] = (bw - 64 * j).min(64);
     }
-    for i in 0..bh {
-        let c = (i as i64 - ust).clamp(0, mh - 1) as usize;
-        let satir = ref_row + c * ss;
-        let dsatir = i * ds;
-        for j in 0..NCH {
-            let w = load_u8_kn(&src[satir + taban[j]..], n_in[j]);
-            let v = _mm512_permutexvar_epi8(idx[j], w);
-            store_u8x64_kn(&mut dst[dsatir + 64 * j..], v, n_out[j]);
-        }
+    // Satır parçaları: `v` = bir kaynak satırından üretilen çıkış satırı.
+    macro_rules! uret {
+        ($satir:expr) => {{
+            let satir: &[u8] = $satir;
+            let mut v = [z; NCH];
+            for j in 0..NCH {
+                let w = load_u8_kn(&satir[taban[j]..], n_in[j]);
+                v[j] = _mm512_permutexvar_epi8(idx[j], w);
+            }
+            v
+        }};
+    }
+    macro_rules! yaz {
+        ($drow:expr, $v:expr) => {{
+            let drow: &mut [u8] = $drow;
+            for j in 0..NCH {
+                store_u8x64_kn(&mut drow[64 * j..], $v[j], n_out[j]);
+            }
+        }};
+    }
+    let mut dsat = dst.chunks_mut(ds);
+    let mut ksat = src[ref_row..].chunks(ss);
+    let (ust, mh, alt) = (ust as usize, mh as usize, alt as usize);
+    // Üst satırlar: ilk merkez satırın kopyası (bir kez üretilir).
+    let mut son = uret!(ksat.next().expect("kaynak satırı"));
+    for _ in 0..ust {
+        yaz!(dsat.next().expect("hedef satırı"), son);
+    }
+    yaz!(dsat.next().expect("hedef satırı"), son);
+    for _ in 1..mh {
+        son = uret!(ksat.next().expect("kaynak satırı"));
+        yaz!(dsat.next().expect("hedef satırı"), son);
+    }
+    // Alt satırlar: son merkez satırın kopyası.
+    for _ in 0..alt {
+        yaz!(dsat.next().expect("hedef satırı"), son);
     }
 }
