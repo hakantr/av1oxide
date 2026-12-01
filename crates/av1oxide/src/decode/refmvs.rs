@@ -724,7 +724,7 @@ impl RefMvs {
 
     /// `scan_row` (`refmvs.c:88-135`).
     #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
+    #[inline(never)]
     fn scan_row(
         &self,
         stack: &mut [Candidate; 8],
@@ -786,7 +786,7 @@ impl RefMvs {
 
     /// `scan_col` (`refmvs.c:138-176`).
     #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
+    #[inline(never)]
     fn scan_col(
         &self,
         stack: &mut [Candidate; 8],
