@@ -969,6 +969,64 @@ struct ScalableMotionParams {
     step: i32,
 }
 
+/// `mc.mc[f]` çağrısı; 8 bpc AVX512ICL'de işlev işaretçisi yerine doğrudan
+/// `x86::mc::put_dogrudan_icl`.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_put_cagir(
+    mc: &crate::dsp::mc::McDsp,
+    dogrudan: Option<crate::cpu::Avx512IclToken>,
+    f: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+    bd: BitDepth,
+    bmax: u16,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = dogrudan {
+        return crate::dsp::x86::mc_avx512::put_dogrudan_icl(
+            t, f, dst, dst_stride, src, src_stride, w, h, mx, my,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = dogrudan;
+    (mc.mc[f])(dst, dst_stride, src, src_stride, w, h, mx, my, bd, bmax);
+}
+
+/// `mc.mct[f]` çağrısı ([`mc_put_cagir`]'in `prep` karşılığı).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_prep_cagir(
+    mc: &crate::dsp::mc::McDsp,
+    dogrudan: Option<crate::cpu::Avx512IclToken>,
+    f: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+    bd: BitDepth,
+    bmax: u16,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = dogrudan {
+        return crate::dsp::x86::mc_avx512::prep_dogrudan_icl(
+            t, f, tmp, src, src_stride, w, h, mx, my,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = dogrudan;
+    (mc.mct[f])(tmp, src, src_stride, w, h, mx, my, bd, bmax);
+}
+
 /// MC çıktı hedefi (`mc()` C imzasındaki `dst8`/`dst16` ayrımı).
 enum McOut<'a> {
     /// Geçerli kare düzlemine yaz (`x`, `y` piksel).
@@ -7930,6 +7988,7 @@ impl Dec<'_> {
         let bmax = self.bd.max_sample() as u16;
         let bd = self.bd;
         let mc = self.bdsp.mc();
+        let mc_dogrudan = self.bdsp.mc_paketli8();
         let Some(f2d) = crate::dsp::mc::Filter2d::from_index(usize::from(filter2d)) else {
             return Err(Error::InvalidData("geçersiz interp filtresi"));
         };
@@ -8006,7 +8065,10 @@ impl Dec<'_> {
                         let ds = self.pic.stride[plane];
                         crate::dsp::profil_olc!(
                             McMc,
-                            (mc.mc[f2d.index()])(
+                            mc_put_cagir(
+                                mc,
+                                mc_dogrudan,
+                                f2d.index(),
                                 &mut self.pic.data[plane][off..],
                                 ds,
                                 src,
@@ -8023,7 +8085,10 @@ impl Dec<'_> {
                     McOut::Bytes { dst, stride, off } => {
                         crate::dsp::profil_olc!(
                             McMc,
-                            (mc.mc[f2d.index()])(
+                            mc_put_cagir(
+                                mc,
+                                mc_dogrudan,
+                                f2d.index(),
                                 &mut dst[off..],
                                 stride,
                                 src,
@@ -8040,7 +8105,20 @@ impl Dec<'_> {
                     McOut::Prep { tmp } => {
                         crate::dsp::profil_olc!(
                             McMct,
-                            (mc.mct[f2d.index()])(tmp, src, ss, pw, ph, mx_put, my_put, bd, bmax)
+                            mc_prep_cagir(
+                                mc,
+                                mc_dogrudan,
+                                f2d.index(),
+                                tmp,
+                                src,
+                                ss,
+                                pw,
+                                ph,
+                                mx_put,
+                                my_put,
+                                bd,
+                                bmax
+                            )
                         );
                     }
                 }
@@ -8198,8 +8276,20 @@ impl Dec<'_> {
                 } else {
                     crate::dsp::profil_olc!(
                         McMc,
-                        (mc.mc[f2d.index()])(
-                            dst, stride, src, src_stride, pw, ph, mx_put, my_put, bd, bmax,
+                        mc_put_cagir(
+                            mc,
+                            mc_dogrudan,
+                            f2d.index(),
+                            dst,
+                            stride,
+                            src,
+                            src_stride,
+                            pw,
+                            ph,
+                            mx_put,
+                            my_put,
+                            bd,
+                            bmax,
                         )
                     );
                 }
@@ -8246,7 +8336,10 @@ impl Dec<'_> {
                 } else {
                     crate::dsp::profil_olc!(
                         McMc,
-                        (mc.mc[f2d.index()])(
+                        mc_put_cagir(
+                            mc,
+                            mc_dogrudan,
+                            f2d.index(),
                             &mut dst[off..],
                             stride,
                             src,
@@ -8292,8 +8385,19 @@ impl Dec<'_> {
                 } else {
                     crate::dsp::profil_olc!(
                         McMct,
-                        (mc.mct[f2d.index()])(
-                            tmp, src, src_stride, pw, ph, mx_put, my_put, bd, bmax
+                        mc_prep_cagir(
+                            mc,
+                            mc_dogrudan,
+                            f2d.index(),
+                            tmp,
+                            src,
+                            src_stride,
+                            pw,
+                            ph,
+                            mx_put,
+                            my_put,
+                            bd,
+                            bmax
                         )
                     );
                 }

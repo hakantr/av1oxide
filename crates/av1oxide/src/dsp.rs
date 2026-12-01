@@ -197,6 +197,11 @@ pub struct BitDepthDsp {
     /// katmanı olmadan doğrudan çağırır (`decode::cdef`). Yuvaları değiştiren
     /// test erişimi ([`DspDispatch::test_cdef_mut`]) bunu temizler.
     cdef_paketli8: Option<Avx512IclToken>,
+    /// 8 bpc `mc[0..10]` ve `mct[0..10]` yuvalarının hepsi AVX512ICL
+    /// gövdesiyle kurulduysa belirteci: `mc_block` işlev işaretçisi yerine
+    /// `x86::mc::put_dogrudan_icl`/`prep_dogrudan_icl`'i çağırır. Yuvaları
+    /// değiştiren test erişimi bunu temizler.
+    mc_paketli8: Option<Avx512IclToken>,
 }
 
 impl BitDepthDsp {
@@ -220,6 +225,7 @@ impl BitDepthDsp {
             lf: LoopFilterDsp::scalar::<BPC>(),
             cdef: CdefDsp::scalar::<BPC>(),
             cdef_paketli8: None,
+            mc_paketli8: None,
             lr: LrDsp::scalar::<BPC>(),
             fg: FgDsp::scalar::<BPC>(),
         }
@@ -278,6 +284,12 @@ impl BitDepthDsp {
     #[must_use]
     pub(crate) const fn cdef_paketli8(&self) -> Option<Avx512IclToken> {
         self.cdef_paketli8
+    }
+
+    /// 8 bpc MC `put`/`prep` doğrudan çağrı belirteci (bkz. alan belgesi).
+    #[must_use]
+    pub(crate) const fn mc_paketli8(&self) -> Option<Avx512IclToken> {
+        self.mc_paketli8
     }
 
     /// Loop restoration ailesi (`Dav1dLoopRestorationDSPContext`).
@@ -583,6 +595,8 @@ impl DspDispatch {
     /// tarıyordu (aday sayısının karesi; 359 adayda çözücü başına ~0,16 ms).
     fn install_isa(&mut self) {
         let mut dolu = [0u64; KURULU_KELIME];
+        // 8 bpc AVX512ICL ile kurulan `mc`/`mct` yuvası sayısı (20 = hepsi).
+        let mut mc_icl8 = 0u32;
         for &(rank, index, yuva) in kurulum_sirasi() {
             let (index, yuva) = (usize::from(index), usize::from(yuva));
             if !self.duzey_belirteci(rank) || dolu[yuva / 64] & (1u64 << (yuva % 64)) != 0 {
@@ -612,8 +626,18 @@ impl DspDispatch {
                                 t.cdef_paketli8 = self.avx512icl;
                             }
                         }
-                        IsaEntry::Mc(i, f) => t.mc.mc[i] = f,
-                        IsaEntry::Mct(i, f) => t.mc.mct[i] = f,
+                        IsaEntry::Mc(i, f) => {
+                            t.mc.mc[i] = f;
+                            mc_icl8 += u32::from(
+                                candidate.bit_depth == 8 && candidate.implementation == "avx512icl",
+                            );
+                        }
+                        IsaEntry::Mct(i, f) => {
+                            t.mc.mct[i] = f;
+                            mc_icl8 += u32::from(
+                                candidate.bit_depth == 8 && candidate.implementation == "avx512icl",
+                            );
+                        }
                         IsaEntry::Avg(f) => t.mc.avg = f,
                         IsaEntry::WAvg(f) => t.mc.w_avg = f,
                         IsaEntry::Mask(f) => t.mc.mask = f,
@@ -650,6 +674,7 @@ impl DspDispatch {
             dolu[yuva / 64] |= 1u64 << (yuva % 64);
             self.installed[index / 64] |= 1u64 << (index % 64);
         }
+        self.tables[0].mc_paketli8 = if mc_icl8 == 20 { self.avx512icl } else { None };
     }
 
     /// Düzeyin ([`isa_rank`]) belirteci bu kurulumda üretildi mi; bilinmeyen

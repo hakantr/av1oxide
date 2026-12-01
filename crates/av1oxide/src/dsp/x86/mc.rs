@@ -60,7 +60,7 @@
 use super::mem::{
     chunk, chunk_mut, load_u8x16, store_i16x8, store_i16x16, store_u8x8, store_u8x16, store_u8x32,
 };
-use crate::cpu::Avx2Token;
+use crate::cpu::{Avx2Token, Avx512IclToken};
 use crate::dsp::mc::{
     Filter2d, MC_KUYRUK, McBitDepth, McFn, McPrepFn, McPutFn, simd_sozlesmesi, skaler_devri_say,
 };
@@ -519,6 +519,193 @@ pub(super) fn prep_giris_icl<const FH: usize, const FV: usize>(
             }
             (true, true) => yol_hv::<FH, FV, true>(hd, src, ss, w, h, mx, my),
         }
+    }
+}
+
+/// Filtre indeksi (`Filter2d` sırası) → `(FH, FV)` genel parametreleri;
+/// `$m!(FH, FV)` ifadesini her birleşim için monomorf açar.
+macro_rules! filtre_ac {
+    ($f:expr, $m:ident) => {
+        match $f {
+            0 => $m!(0, 0),
+            1 => $m!(0, 1),
+            2 => $m!(0, 2),
+            3 => $m!(2, 0),
+            4 => $m!(2, 1),
+            5 => $m!(2, 2),
+            6 => $m!(1, 0),
+            7 => $m!(1, 1),
+            8 => $m!(1, 2),
+            _ => $m!(BILIN, BILIN),
+        }
+    };
+}
+
+/// Çözücünün 8 bpc doğrudan `put` çağrısı (`decode::intra::mc_block`):
+/// `mc[f]` yuvasının AVX512ICL girişiyle aynı denetim ve aynı gövdeler; fark
+/// işlev işaretçisi, bit derinliği/`bitdepth_max` bağımsız değişkenleri ve
+/// birleşim başına ayrı giriş kopyasının olmamasıdır (kopya yolları `f`'ten
+/// bağımsız seçilir). `f` ≤ 9 (`Filter2d` indeksi).
+#[inline(never)]
+pub(crate) fn put_dogrudan_icl(
+    t: Avx512IclToken,
+    f: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    let ok = dst_stride >= w
+        && h >= 1
+        && (h - 1)
+            .checked_mul(dst_stride)
+            .and_then(|v| v.checked_add(w))
+            .is_some_and(|son| {
+                simd_sozlesmesi(src.len(), src_stride, w, h, mx, my, dst.len(), son)
+            });
+    if !ok {
+        let f2d = Filter2d::ALL[f.min(9)];
+        return super::mc_avx512::put_fn(t, f2d)(
+            dst,
+            dst_stride,
+            src,
+            src_stride,
+            w,
+            h,
+            mx,
+            my,
+            BitDepth::Eight,
+            255,
+        );
+    }
+    let mut hd = Hedef {
+        dst,
+        ds: dst_stride,
+        tmp: &mut [],
+    };
+    let (ss, hd) = (src_stride, &mut hd);
+    // SAFETY: (1) ISA: `t` (`Avx512IclToken`) AVX512ICL (VBMI, VNNI dahil;
+    // AVX2'yi kapsar) tespiti + maske izninin kanıtıdır. (2) sınır:
+    // `simd_sozlesmesi` kaynak bölgesini + `MC_KUYRUK`'u ve hedefte `h` satır ×
+    // `w` baytı kapsar (`put_giris_icl` ile aynı denetim); erişimler dilim/dizi
+    // denetimlidir. (3) hizalama/takma ad: hizasız erişim; `dst` tek `&mut`,
+    // `src` `&`.
+    unsafe {
+        if w < 32 && mx == 0 && my == 0 {
+            return if w < 16 {
+                kopya_put(hd, src, ss, w, h)
+            } else {
+                kopya_genis::<false>(hd, src, ss, w, h)
+            };
+        }
+        macro_rules! yol {
+            ($fh:expr, $fv:expr) => {{
+                const FH: usize = $fh;
+                const FV: usize = $fv;
+                if w >= 32 {
+                    super::mc_avx512::genis::<FH, FV, false>(hd, src, ss, w, h, mx, my)
+                } else {
+                    match (mx != 0, my != 0) {
+                        (false, false) => unreachable!(),
+                        (true, false) => yol_h::<FH, false>(hd, src, ss, w, h, mx),
+                        (false, true) => yol_v::<FV, false>(hd, src, ss, w, h, my),
+                        (true, true) if w == 16 && h.is_multiple_of(2) => {
+                            super::mc_avx512::yol_hv16::<FH, FV, false>(hd, src, ss, h, mx, my)
+                        }
+                        (true, true) if w == 8 => {
+                            super::mc_avx512::yol_hv8::<FH, FV, false>(hd, src, ss, h, mx, my)
+                        }
+                        (true, true) if w == 4 && h.is_multiple_of(4) && FH != BILIN => {
+                            super::mc_avx512::yol_hv4::<FH, FV, false>(hd, src, ss, h, mx, my)
+                        }
+                        (true, true) => yol_hv::<FH, FV, false>(hd, src, ss, w, h, mx, my),
+                    }
+                }
+            }};
+        }
+        filtre_ac!(f, yol)
+    }
+}
+
+/// [`put_dogrudan_icl`]'in `prep` karşılığı (`mct[f]` yuvası).
+#[inline(never)]
+pub(crate) fn prep_dogrudan_icl(
+    t: Avx512IclToken,
+    f: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    let ok = w
+        .checked_mul(h)
+        .is_some_and(|wh| simd_sozlesmesi(src.len(), src_stride, w, h, mx, my, tmp.len(), wh));
+    if !ok {
+        let f2d = Filter2d::ALL[f.min(9)];
+        return super::mc_avx512::prep_fn(t, f2d)(
+            tmp,
+            src,
+            src_stride,
+            w,
+            h,
+            mx,
+            my,
+            BitDepth::Eight,
+            255,
+        );
+    }
+    let mut hd = Hedef {
+        dst: &mut [],
+        ds: 0,
+        tmp,
+    };
+    let (ss, hd) = (src_stride, &mut hd);
+    // SAFETY: (1) ISA: `t` (`Avx512IclToken`) AVX512ICL tespiti + maske izninin
+    // kanıtıdır. (2) sınır: `simd_sozlesmesi` kaynak bölgesini + `MC_KUYRUK`'u
+    // ve `tmp`'de `w·h` öğeyi kapsar (`prep_giris_icl` ile aynı denetim);
+    // erişimler denetimlidir. (3) hizalama/takma ad: hizasız erişim; `tmp` tek
+    // `&mut`, `src` `&`.
+    unsafe {
+        if w < 32 && mx == 0 && my == 0 {
+            return if w < 16 {
+                kopya_prep(hd, src, ss, w, h)
+            } else {
+                kopya_genis::<true>(hd, src, ss, w, h)
+            };
+        }
+        macro_rules! yol {
+            ($fh:expr, $fv:expr) => {{
+                const FH: usize = $fh;
+                const FV: usize = $fv;
+                if w >= 32 {
+                    super::mc_avx512::genis::<FH, FV, true>(hd, src, ss, w, h, mx, my)
+                } else {
+                    match (mx != 0, my != 0) {
+                        (false, false) => unreachable!(),
+                        (true, false) => yol_h::<FH, true>(hd, src, ss, w, h, mx),
+                        (false, true) => yol_v::<FV, true>(hd, src, ss, w, h, my),
+                        (true, true) if w == 16 && h.is_multiple_of(2) => {
+                            super::mc_avx512::yol_hv16::<FH, FV, true>(hd, src, ss, h, mx, my)
+                        }
+                        (true, true) if w == 8 => {
+                            super::mc_avx512::yol_hv8::<FH, FV, true>(hd, src, ss, h, mx, my)
+                        }
+                        (true, true) if w == 4 && h.is_multiple_of(4) && FH != BILIN => {
+                            super::mc_avx512::yol_hv4::<FH, FV, true>(hd, src, ss, h, mx, my)
+                        }
+                        (true, true) => yol_hv::<FH, FV, true>(hd, src, ss, w, h, mx, my),
+                    }
+                }
+            }};
+        }
+        filtre_ac!(f, yol)
     }
 }
 

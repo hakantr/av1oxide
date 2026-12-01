@@ -33,6 +33,8 @@
 
 use super::mc as avx2;
 use super::mc::{BILIN, Hedef, filtre_satiri};
+/// Çözücünün doğrudan çağrıları (`decode::intra`): gövde AVX2 modülündedir.
+pub(crate) use super::mc::{prep_dogrudan_icl, put_dogrudan_icl};
 use super::mem::{
     chunk, chunk_mut, load_u8_kz, load_u8x16, load_u8x32, load_u8x64, store_i16x16, store_i16x32,
     store_u8x16, store_u8x32, store_u8x64,
