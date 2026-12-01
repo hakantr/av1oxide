@@ -9953,7 +9953,9 @@ pub(crate) fn decode_frame(
         butce.reuse_vec(old_tmvs, tmvs_len, TemporalBlock::default())
     };
     let mut tmvs = Vec::new();
-    let mut tile_cdfs: Vec<CdfContext> = butce.kapasite(n_tiles)?;
+    // Kare sonu bağlamı yalnız `tiling.update` karosundan türetilir; diğer
+    // karoların bağlamı saklanmaz (dav1d `decode.c:3317-3320`).
+    let mut tile_cdfs: Vec<CdfContext> = butce.kapasite(1)?;
     if parallel_tiles {
         if save_tmvs {
             tmvs = allocate_tmvs()?;
@@ -9970,12 +9972,21 @@ pub(crate) fn decode_frame(
             pool,
         )?;
     } else {
-        for tile_row in 0..usize::from(hdr.tiling.rows) {
-            for tile_col in 0..usize::from(hdr.tiling.cols) {
-                let idx = tile_row * usize::from(hdr.tiling.cols) + tile_col;
-                let mut cdf = cdf_in.clone();
+        let n_cols = usize::from(hdr.tiling.cols);
+        let n_rows = usize::from(hdr.tiling.rows);
+        let upd = usize::from(hdr.tiling.update).min((n_rows * n_cols).saturating_sub(1));
+        // Tek çalışma bağlamı karo başına bir kez giriş bağlamından tazelenir.
+        let mut cdf = cdf_in.clone();
+        for tile_row in 0..n_rows {
+            for tile_col in 0..n_cols {
+                let idx = tile_row * n_cols + tile_col;
+                if idx > 0 {
+                    cdf.copy_from(&cdf_in);
+                }
                 dec.decode_tile(tile_row, tile_col, tiles[idx], &mut cdf)?;
-                tile_cdfs.push(cdf);
+                if idx == upd {
+                    tile_cdfs.push(cdf.clone());
+                }
             }
         }
     }
@@ -10120,9 +10131,11 @@ pub(crate) fn decode_frame(
     // --- kare sonu CDF (dav1d `decode.c:3317-3320`) -----------------------
     let cdf_out = if hdr.refresh_context {
         let mut out = cdf_in.clone();
-        let idx = usize::from(hdr.tiling.update).min(tile_cdfs.len() - 1);
+        let Some(upd_cdf) = tile_cdfs.last() else {
+            return Err(Error::InvalidData("karo bağlamı eksik"));
+        };
         out.update(
-            &tile_cdfs[idx],
+            upd_cdf,
             crate::entropy::cdf::FrameKind::from_frame_type(hdr.frame_type.raw()),
         );
         out
@@ -10229,6 +10242,9 @@ fn decode_tiles_parallel(
     pool: &crate::thread::WorkerPool,
 ) -> Result<()> {
     use crate::sync::Mutex;
+
+    let upd_tile = usize::from(hdr.tiling.update)
+        .min((usize::from(hdr.tiling.rows) * usize::from(hdr.tiling.cols)).saturating_sub(1));
 
     struct WaveButceGuard<'a> {
         butce: &'a Butce,
@@ -10972,7 +10988,9 @@ fn decode_tiles_parallel(
             dec.lr_counts.sgr_units += w.lr_counts.sgr_units;
             dec.tools.merge_from(&w.tools);
             temporal_hits += w.temporal_hits;
-            tile_cdfs.push(w.cdf.clone());
+            if w.tile_row * usize::from(hdr.tiling.cols) + w.tile_col == upd_tile {
+                tile_cdfs.push(w.cdf.clone());
+            }
         }
         if temporal_hits != 0 {
             dec.refmvs

@@ -389,7 +389,7 @@ impl CdefState {
 /// 2 satır × `stride`; dilim `[x*bpp..]`'den başlar, böylece filtre
 /// sözleşmesindeki "indeks 0 = x−2" sağlanır (`bx == 0` iken önek okunmaz).
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(always)]
 fn filter_plane(
     pic: &mut PicBuf,
     filter_fn: CdefFilterFn,
@@ -407,18 +407,18 @@ fn filter_plane(
     edges: CdefEdgeFlags,
     left: &[u8],
     top: &[u8],
-    bottom: &[u8],
+    bottom: &mut [u8],
     have_left: bool,
     have_top: bool,
     have_bottom: bool,
     trace: Option<&TraceCfg>,
     frame_no: u32,
 ) {
-    let off = y * stride + x * bpp;
+    let row0 = y * stride;
+    let off = row0 + x * bpp;
     let h = size.h();
     let left = if have_left { &left[..h * 2 * bpp] } else { &[] };
     let top = if have_top { &top[x * bpp..] } else { &[] };
-    let bottom = if have_bottom { &bottom[x * bpp..] } else { &[] };
     let params = CdefFilterParams {
         bit_depth,
         size,
@@ -428,9 +428,40 @@ fn filter_plane(
         damping,
         edges,
     };
-    crate::dsp::profil_olc!(
-        CdefFb,
-        filter_fn(&mut pic.data[p][off..], stride, left, top, bottom, params)
+    // Alt iki satır henüz süzülmemiş canlı satırlardır (dav1d `bot = bptrs +
+    // 8 * stride`): düzlem blok satırlarının sonunda ikiye bölünür, kopya yok.
+    // Dilimlerde 0. indeks `x − 2` sütunudur; sol kenardaki blokta (`x = 0`)
+    // önek düzlemde olmadığından iki satırın `w + 2` sütunu önekli tampona
+    // kopyalanır.
+    let data = &mut pic.data[p];
+    let (dst, bottom): (&mut [u8], &[u8]) = if have_bottom {
+        let (upper, lower) = data.split_at_mut(row0 + h * stride);
+        let lower: &[u8] = lower;
+        if x >= 2 {
+            (&mut upper[off..], &lower[(x - 2) * bpp..])
+        } else {
+            let n = (size.w() + 2) * bpp;
+            let prefix = 2 * bpp;
+            for r in 0..2 {
+                let d = prefix + r * stride;
+                bottom[d..d + n].copy_from_slice(&lower[r * stride..r * stride + n]);
+            }
+            (&mut upper[off..], &bottom[x * bpp..])
+        }
+    } else {
+        (&mut data[off..], &[])
+    };
+    filter_block_inplace(
+        filter_fn,
+        dst,
+        stride,
+        left,
+        top,
+        bottom,
+        have_top,
+        have_bottom,
+        bpp,
+        params,
     );
     if let Some(t) = trace
         && t.on(frame_no, p)
@@ -445,6 +476,22 @@ fn filter_plane(
         );
     }
 }
+
+/// İki piksellik sütun yedeği: sabit boylu kopya (değişken boylu
+/// `copy_from_slice` her satırda `memcpy` çağrısına dönüşüyordu).
+#[inline(always)]
+fn copy_2px(dst: &mut [u8], src: &[u8], bpp: usize) {
+    if bpp == 1 {
+        dst[..2].copy_from_slice(&src[..2]);
+    } else {
+        dst[..4].copy_from_slice(&src[..4]);
+    }
+}
+
+/// Satır yedek tamponlarının sağ payı: en sağ blok, sağ komşusu olmasa da
+/// çekirdek sözleşmesinin istediği `w + 4` sütunu okuyabilir (skaler yola
+/// düşmez).
+const LINE_SUFFIX: usize = 32;
 
 /// Kare üzerine CDEF uygular (`dav1d_cdef_brow`).
 ///
@@ -572,7 +619,7 @@ pub(crate) fn apply(
     // P38: satır tamponları (en çok 9 × (2 · bpp + 2 · stride) bayt) bütçe
     // defterinden geçici ayrılır; işlev dönünce defterden düşer (`n_threads`
     // değerinden bağımsız olarak aynı tepe bütçeyi üretir).
-    let mk_lines = |stride: usize| butce.gecici(2 * bpp + 2 * stride, 0u8);
+    let mk_lines = |stride: usize| butce.gecici(2 * bpp + 2 * stride + LINE_SUFFIX, 0u8);
     let mut top_cur = [
         mk_lines(y_stride)?,
         mk_lines(uv_stride)?,
@@ -601,27 +648,18 @@ pub(crate) fn apply(
         let by = band * 2;
         let have_top = by > 0;
         let have_bottom = by + 2 < bh;
-        // Bant başı: son iki satırı (filtre öncesi) ve alt iki canlı satırı
-        // kopyala. `top_cur` bir önceki bandın yedeğidir.
-        for p in 0..n_planes {
-            let stride = plane_stride(p);
-            let y0 = plane_y(p, by);
-            let h = plane_h(p);
-            let src = &pic.data[p];
-            let prefix = 2 * bpp;
-            for r in 0..2 {
-                let srow = y0 + h - 2 + r;
-                let so = srow * stride;
-                let dof = prefix + r * stride;
-                top_next[p][dof..dof + stride].copy_from_slice(&src[so..so + stride]);
-            }
-            if have_bottom {
-                for r in 0..2 {
-                    let srow = y0 + h + r;
-                    let so = srow * stride;
-                    let dof = prefix + r * stride;
-                    bot[p][dof..dof + stride].copy_from_slice(&src[so..so + stride]);
-                }
+        // Bant başı: sonraki bant için bu bandın son iki satırını (filtre
+        // öncesi) yedekle (dav1d `backup2lines`; yalnız alt komşu varken).
+        // `top_cur` bir önceki bandın yedeğidir; alt satırlar canlı okunur.
+        if have_bottom {
+            for p in 0..n_planes {
+                let stride = plane_stride(p);
+                let y0 = plane_y(p, by);
+                let h = plane_h(p);
+                let src = &pic.data[p];
+                let so = (y0 + h - 2) * stride;
+                let prefix = 2 * bpp;
+                top_next[p][prefix..prefix + 2 * stride].copy_from_slice(&src[so..so + 2 * stride]);
             }
         }
 
@@ -692,8 +730,7 @@ pub(crate) fn apply(
                         let group = usize::from(p != 0);
                         let h = plane_h(p);
                         if prev_saved[group] {
-                            left_bak[p][..h * 2 * bpp]
-                                .copy_from_slice(&right_save[p][..h * 2 * bpp]);
+                            left_bak[p] = right_save[p];
                         } else {
                             let stride = plane_stride(p);
                             let x0 = plane_x(p, bx) - 2;
@@ -702,8 +739,7 @@ pub(crate) fn apply(
                             for r in 0..h {
                                 let so = (y0 + r) * stride + x0 * bpp;
                                 let dof = r * 2 * bpp;
-                                left_bak[p][dof..dof + 2 * bpp]
-                                    .copy_from_slice(&src[so..so + 2 * bpp]);
+                                copy_2px(&mut left_bak[p][dof..], &src[so..], bpp);
                             }
                         }
                     }
@@ -726,8 +762,7 @@ pub(crate) fn apply(
                         for r in 0..h {
                             let so = (y0 + r) * stride + x0 * bpp;
                             let dof = r * 2 * bpp;
-                            right_save[p][dof..dof + 2 * bpp]
-                                .copy_from_slice(&src[so..so + 2 * bpp]);
+                            copy_2px(&mut right_save[p][dof..], &src[so..], bpp);
                         }
                         new_saved[group] = true;
                     }
@@ -786,7 +821,7 @@ pub(crate) fn apply(
                             edges,
                             &left_bak[0],
                             &top_cur[0],
-                            &bot[0],
+                            &mut bot[0],
                             have_left,
                             have_top,
                             have_bottom,
@@ -816,7 +851,7 @@ pub(crate) fn apply(
                         edges,
                         &left_bak[0],
                         &top_cur[0],
-                        &bot[0],
+                        &mut bot[0],
                         have_left,
                         have_top,
                         have_bottom,
@@ -855,7 +890,7 @@ pub(crate) fn apply(
                             edges,
                             &left_bak[p],
                             &top_cur[p],
-                            &bot[p],
+                            &mut bot[p],
                             have_left,
                             have_top,
                             have_bottom,
@@ -883,7 +918,6 @@ pub(crate) fn apply(
 /// Dilim sonundaki sağ-alt köşe bloğunda (`dst_slice.len() < (h - 1) * stride + (w + 2) * bpp`)
 /// CDEF SIMD sözleşmesini bozmadan küçük yığın tamponu üzerinden filtreler;
 /// diğer tüm bloklarda doğrudan `fb(dst_slice, stride, ...)` çağırır (`5.C.1`).
-#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn filter_block_inplace(
@@ -1403,16 +1437,14 @@ fn apply_parallel_inplace(
                                 let group = usize::from(p != 0);
                                 let h = if p == 0 { 8usize } else { 8usize >> ss_ver };
                                 if prev_saved[group] {
-                                    left_bak[p][..h * 2 * bpp]
-                                        .copy_from_slice(&right_save[p][..h * 2 * bpp]);
+                                    left_bak[p] = right_save[p];
                                 } else {
                                     let stride = if p == 0 { y_stride } else { uv_stride };
                                     let x0 = (if p == 0 { bx * 4 } else { (bx * 4) >> ss_hor }) - 2;
                                     for r in 0..h {
                                         let so = band_y_off[p] + r * stride + x0 * bpp;
                                         let dof = r * 2 * bpp;
-                                        left_bak[p][dof..dof + 2 * bpp]
-                                            .copy_from_slice(&chunk.dst[p][so..so + 2 * bpp]);
+                                        copy_2px(&mut left_bak[p][dof..], &chunk.dst[p][so..], bpp);
                                     }
                                 }
                             }
@@ -1433,8 +1465,7 @@ fn apply_parallel_inplace(
                                 for r in 0..h {
                                     let so = band_y_off[p] + r * stride + x0 * bpp;
                                     let dof = r * 2 * bpp;
-                                    right_save[p][dof..dof + 2 * bpp]
-                                        .copy_from_slice(&chunk.dst[p][so..so + 2 * bpp]);
+                                    copy_2px(&mut right_save[p][dof..], &chunk.dst[p][so..], bpp);
                                 }
                                 new_saved[group] = true;
                             }
@@ -1926,16 +1957,14 @@ fn apply_parallel_bands(
                             let group = usize::from(p != 0);
                             let h = if p == 0 { 8usize } else { 8usize >> ss_ver };
                             if prev_saved[group] {
-                                left_bak[p][..h * 2 * bpp]
-                                    .copy_from_slice(&right_save[p][..h * 2 * bpp]);
+                                left_bak[p] = right_save[p];
                             } else {
                                 let stride = if p == 0 { y_stride } else { uv_stride };
                                 let x0 = (if p == 0 { bx * 4 } else { (bx * 4) >> ss_hor }) - 2;
                                 for r in 0..h {
                                     let so = band_y_off[p] + r * stride + x0 * bpp;
                                     let dof = r * 2 * bpp;
-                                    left_bak[p][dof..dof + 2 * bpp]
-                                        .copy_from_slice(&job.dst[p][so..so + 2 * bpp]);
+                                    copy_2px(&mut left_bak[p][dof..], &job.dst[p][so..], bpp);
                                 }
                             }
                         }
@@ -1956,8 +1985,7 @@ fn apply_parallel_bands(
                             for r in 0..h {
                                 let so = band_y_off[p] + r * stride + x0 * bpp;
                                 let dof = r * 2 * bpp;
-                                right_save[p][dof..dof + 2 * bpp]
-                                    .copy_from_slice(&job.dst[p][so..so + 2 * bpp]);
+                                copy_2px(&mut right_save[p][dof..], &job.dst[p][so..], bpp);
                             }
                             new_saved[group] = true;
                         }

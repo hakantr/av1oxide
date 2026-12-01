@@ -157,6 +157,12 @@ impl Default for CdfContext {
 }
 
 impl CdfContext {
+    /// Bağlamı `src`'den yerinde kopyalar (tek `memcpy`, ara değer yok).
+    #[inline]
+    pub(crate) fn copy_from(&mut self, src: &Self) {
+        self.cells.copy_from_slice(&src.cells);
+    }
+
     /// Kategori `qcat` (0..=3) için varsayılan bağlam — `dav1d_cdf_thread_copy`
     /// ile aynı sonuç.
     ///
