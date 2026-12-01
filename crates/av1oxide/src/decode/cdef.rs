@@ -748,16 +748,39 @@ pub(crate) fn apply(
             uv_sec_lvl <<= bitdepth_min_8;
 
             let bx_end = ((sbx + 1) << 4).min(bw);
-            let mut bx = sbx << 4;
-            while bx < bx_end {
-                let have_left = bx > 0;
-                let have_right = bx + 2 < bw;
-                let noskip_ok = state
+            let noskip_at = |bx: usize| {
+                state
                     .noskip
                     .get((by >> 1) * state.noskip_stride + (bx >> 1))
                     .copied()
                     .unwrap_or(0)
-                    != 0;
+                    != 0
+            };
+            // Yön + varyans (`cdef_apply_tmpl.c:210-212`) süper bloğun bütün
+            // 8×8'leri için önceden: yön araması yalnız bloğun kendi 8×8
+            // pikselini okur ve bir bloğu süzmek diğerlerininkini değiştirmez,
+            // bu yüzden sonuç aynıdır. Bağımsız aramalar birbirinin gecikmesini
+            // örter (süzgeç sonucu beklemez).
+            let mut yonler = [(0u8, 0u32); 8];
+            if y_pri_lvl != 0 || uv_pri_lvl != 0 {
+                let mut b = sbx << 4;
+                while b < bx_end {
+                    if noskip_at(b) {
+                        let off = plane_y(0, by) * y_stride + plane_x(0, b) * bpp;
+                        let res = crate::dsp::profil_olc!(
+                            CdefDir,
+                            dir_fn(&pic.data[0][off..], y_stride, bit_depth)
+                        );
+                        yonler[(b - (sbx << 4)) >> 1] = (res.dir, res.var);
+                    }
+                    b += 2;
+                }
+            }
+            let mut bx = sbx << 4;
+            while bx < bx_end {
+                let have_left = bx > 0;
+                let have_right = bx + 2 < bw;
+                let noskip_ok = noskip_at(bx);
                 if !noskip_ok {
                     tools.cdef_skipped8 += 1;
                     prev_saved = [false; 2];
@@ -812,17 +835,11 @@ pub(crate) fn apply(
                     }
                 }
                 // Yön + varyans yalnız luma ya da kroma birincil gücü sıfırdan
-                // farklıysa hesaplanır (`cdef_apply_tmpl.c:210-212`).
+                // farklıysa vardır (yukarıda önceden hesaplandı).
                 let mut dir = 0u8;
                 let mut variance = 0u32;
                 if y_pri_lvl != 0 || uv_pri_lvl != 0 {
-                    let off = plane_y(0, by) * y_stride + plane_x(0, bx) * bpp;
-                    let res = crate::dsp::profil_olc!(
-                        CdefDir,
-                        dir_fn(&pic.data[0][off..], y_stride, bit_depth)
-                    );
-                    dir = res.dir;
-                    variance = res.var;
+                    (dir, variance) = yonler[(bx - (sbx << 4)) >> 1];
                     tools.cdef_dir_hist[usize::from(dir & 7)] += 1;
                     if let Some(t) = trace.as_ref()
                         && t.on(frame_no, 0)
@@ -1493,15 +1510,34 @@ fn apply_parallel_inplace(
                     uv_sec_lvl <<= bitdepth_min_8;
 
                     let bx_end = ((sbx + 1) << 4).min(bw);
+                    let noskip_at = |bx: usize| {
+                        noskip
+                            .get((by >> 1) * noskip_stride + (bx >> 1))
+                            .copied()
+                            .unwrap_or(0)
+                            != 0
+                    };
+                    // Yönler süper blok başına önceden (bkz. sıralı yol).
+                    let mut yonler = [(0u8, 0u32); 8];
+                    if y_pri_lvl != 0 || uv_pri_lvl != 0 {
+                        let mut b = sbx << 4;
+                        while b < bx_end {
+                            if noskip_at(b) {
+                                let off = band_y_off[0] + (b * 4) * bpp;
+                                let res = crate::dsp::profil_olc!(
+                                    CdefDir,
+                                    dir_fn(&chunk.dst[0][off..], y_stride, bit_depth)
+                                );
+                                yonler[(b - (sbx << 4)) >> 1] = (res.dir, res.var);
+                            }
+                            b += 2;
+                        }
+                    }
                     let mut bx = sbx << 4;
                     while bx < bx_end {
                         let have_left = bx > 0;
                         let have_right = bx + 2 < bw;
-                        let noskip_ok = noskip
-                            .get((by >> 1) * noskip_stride + (bx >> 1))
-                            .copied()
-                            .unwrap_or(0)
-                            != 0;
+                        let noskip_ok = noskip_at(bx);
                         if !noskip_ok {
                             local_tools.cdef_skipped8 += 1;
                             prev_saved = [false; 2];
@@ -1552,13 +1588,7 @@ fn apply_parallel_inplace(
                         let mut dir = 0u8;
                         let mut variance = 0u32;
                         if y_pri_lvl != 0 || uv_pri_lvl != 0 {
-                            let off = band_y_off[0] + (bx * 4) * bpp;
-                            let res = crate::dsp::profil_olc!(
-                                CdefDir,
-                                dir_fn(&chunk.dst[0][off..], y_stride, bit_depth)
-                            );
-                            dir = res.dir;
-                            variance = res.var;
+                            (dir, variance) = yonler[(bx - (sbx << 4)) >> 1];
                             local_tools.cdef_dir_hist[usize::from(dir & 7)] += 1;
                         }
 
@@ -2013,15 +2043,34 @@ fn apply_parallel_bands(
                 uv_sec_lvl <<= bitdepth_min_8;
 
                 let bx_end = ((sbx + 1) << 4).min(bw);
+                let noskip_at = |bx: usize| {
+                    noskip
+                        .get((by >> 1) * noskip_stride + (bx >> 1))
+                        .copied()
+                        .unwrap_or(0)
+                        != 0
+                };
+                // Yönler süper blok başına önceden (bkz. sıralı yol).
+                let mut yonler = [(0u8, 0u32); 8];
+                if y_pri_lvl != 0 || uv_pri_lvl != 0 {
+                    let mut b = sbx << 4;
+                    while b < bx_end {
+                        if noskip_at(b) {
+                            let off = band_y_off[0] + (b * 4) * bpp;
+                            let res = crate::dsp::profil_olc!(
+                                CdefDir,
+                                dir_fn(&job.dst[0][off..], y_stride, bit_depth)
+                            );
+                            yonler[(b - (sbx << 4)) >> 1] = (res.dir, res.var);
+                        }
+                        b += 2;
+                    }
+                }
                 let mut bx = sbx << 4;
                 while bx < bx_end {
                     let have_left = bx > 0;
                     let have_right = bx + 2 < bw;
-                    let noskip_ok = noskip
-                        .get((by >> 1) * noskip_stride + (bx >> 1))
-                        .copied()
-                        .unwrap_or(0)
-                        != 0;
+                    let noskip_ok = noskip_at(bx);
                     if !noskip_ok {
                         job.tools.cdef_skipped8 += 1;
                         prev_saved = [false; 2];
@@ -2072,13 +2121,7 @@ fn apply_parallel_bands(
                     let mut dir = 0u8;
                     let mut variance = 0u32;
                     if y_pri_lvl != 0 || uv_pri_lvl != 0 {
-                        let off = band_y_off[0] + (bx * 4) * bpp;
-                        let res = crate::dsp::profil_olc!(
-                            CdefDir,
-                            dir_fn(&job.dst[0][off..], y_stride, bit_depth)
-                        );
-                        dir = res.dir;
-                        variance = res.var;
+                        (dir, variance) = yonler[(bx - (sbx << 4)) >> 1];
                         job.tools.cdef_dir_hist[usize::from(dir & 7)] += 1;
                     }
 
