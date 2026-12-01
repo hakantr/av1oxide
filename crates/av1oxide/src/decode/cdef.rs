@@ -393,6 +393,7 @@ impl CdefState {
 fn filter_plane(
     pic: &mut PicBuf,
     filter_fn: CdefFilterFn,
+    paketli8: Option<crate::cpu::Avx512IclToken>,
     p: usize,
     bpp: usize,
     bit_depth: CdefBitDepth,
@@ -445,6 +446,7 @@ fn filter_plane(
     };
     filter_block_inplace(
         filter_fn,
+        paketli8,
         dst,
         stride,
         left,
@@ -544,6 +546,7 @@ pub(crate) fn apply(
     chroma: ChromaFormat,
     bd: BitDepth,
     dsp: &CdefDsp,
+    paketli8: Option<crate::cpu::Avx512IclToken>,
     state: &CdefState,
     tools: &mut ToolCounts,
     frame_no: u32,
@@ -607,6 +610,7 @@ pub(crate) fn apply(
                 dir_fn,
                 fb_y,
                 fb_uv,
+                paketli8,
                 bw,
                 bh,
                 n_planes,
@@ -635,6 +639,7 @@ pub(crate) fn apply(
             dir_fn,
             fb_y,
             fb_uv,
+            paketli8,
             bw,
             bh,
             n_planes,
@@ -660,6 +665,7 @@ pub(crate) fn apply(
         dir_fn,
         fb_y,
         fb_uv,
+        paketli8,
         bw,
         bh,
         n_planes,
@@ -703,6 +709,7 @@ struct SiraliOrtak<'a> {
     dir_fn: crate::dsp::cdef::CdefDirFn,
     fb_y: CdefFilterFn,
     fb_uv: CdefFilterFn,
+    paketli8: Option<crate::cpu::Avx512IclToken>,
     bw: usize,
     bh: usize,
     n_planes: usize,
@@ -736,6 +743,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
         dir_fn,
         fb_y,
         fb_uv,
+        paketli8,
         bw,
         bh,
         n_planes,
@@ -963,6 +971,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                         filter_plane(
                             pic,
                             fb_y,
+                            paketli8,
                             0,
                             bpp,
                             bit_depth,
@@ -993,6 +1002,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                     filter_plane(
                         pic,
                         fb_y,
+                        paketli8,
                         0,
                         bpp,
                         bit_depth,
@@ -1032,6 +1042,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                         filter_plane(
                             pic,
                             fb_uv,
+                            paketli8,
                             p,
                             bpp,
                             bit_depth,
@@ -1072,6 +1083,31 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
     Ok(())
 }
 
+/// `fb` çağrısı; 8 bpc AVX512ICL'de paketli çekirdeğe doğrudan
+/// (bkz. [`filter_block_inplace`]).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn fb_cagir(
+    fb: CdefFilterFn,
+    paketli8: Option<crate::cpu::Avx512IclToken>,
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    params: CdefFilterParams,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = paketli8 {
+        return crate::dsp::x86::cdef_avx512::suz_dogrudan(
+            t, dst, stride, left, top, bottom, params,
+        );
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = paketli8;
+    fb(dst, stride, left, top, bottom, params);
+}
+
 /// Dilim sonundaki sağ-alt köşe bloğunda (`dst_slice.len() < (h - 1) * stride + (w + 2) * bpp`)
 /// CDEF SIMD sözleşmesini bozmadan küçük yığın tamponu üzerinden filtreler;
 /// diğer tüm bloklarda doğrudan `fb(dst_slice, stride, ...)` çağırır (`5.C.1`).
@@ -1079,6 +1115,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
 #[allow(clippy::too_many_arguments)]
 fn filter_block_inplace(
     fb: CdefFilterFn,
+    paketli8: Option<crate::cpu::Avx512IclToken>,
     dst_slice: &mut [u8],
     stride: usize,
     left_s: &[u8],
@@ -1093,6 +1130,20 @@ fn filter_block_inplace(
     let h = params.size.h();
     let need = (h - 1) * stride + (w + 2) * bpp;
     if dst_slice.len() >= need {
+        // 8 bpc AVX512ICL: paketli çekirdeğe doğrudan (işlev işaretçisi ve
+        // sözleşme katmanı yok; bkz. `cdef_avx512::suz_dogrudan`).
+        #[cfg(target_arch = "x86_64")]
+        if let Some(t) = paketli8 {
+            crate::dsp::profil_olc!(
+                CdefFb,
+                crate::dsp::x86::cdef_avx512::suz_dogrudan(
+                    t, dst_slice, stride, left_s, top_s, bot_s, params
+                )
+            );
+            return;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = paketli8;
         crate::dsp::profil_olc!(CdefFb, fb(dst_slice, stride, left_s, top_s, bot_s, params));
         return;
     }
@@ -1197,6 +1248,7 @@ fn apply_parallel_inplace(
     dir_fn: crate::dsp::cdef::CdefDirFn,
     fb_y: CdefFilterFn,
     fb_uv: CdefFilterFn,
+    paketli8: Option<crate::cpu::Avx512IclToken>,
     bw: usize,
     bh: usize,
     n_planes: usize,
@@ -1230,6 +1282,7 @@ fn apply_parallel_inplace(
             dir_fn,
             fb_y,
             fb_uv,
+            paketli8,
             bw,
             bh,
             n_planes,
@@ -1272,6 +1325,7 @@ fn apply_parallel_inplace(
                 dir_fn,
                 fb_y,
                 fb_uv,
+                paketli8,
                 bw,
                 bh,
                 n_planes,
@@ -1726,6 +1780,7 @@ fn apply_parallel_inplace(
                                 };
                                 filter_block_inplace(
                                     fb_y,
+                                    paketli8,
                                     &mut chunk.dst[0][band_y_off[0] + x_y * bpp..],
                                     y_stride,
                                     left_s,
@@ -1768,6 +1823,7 @@ fn apply_parallel_inplace(
                             };
                             filter_block_inplace(
                                 fb_y,
+                                paketli8,
                                 &mut chunk.dst[0][band_y_off[0] + x_y * bpp..],
                                 y_stride,
                                 left_s,
@@ -1820,6 +1876,7 @@ fn apply_parallel_inplace(
                                 };
                                 filter_block_inplace(
                                     fb_uv,
+                                    paketli8,
                                     &mut chunk.dst[p][band_y_off[p] + x_uv * bpp..],
                                     uv_stride,
                                     left_s,
@@ -1922,6 +1979,7 @@ fn apply_parallel_bands(
     dir_fn: crate::dsp::cdef::CdefDirFn,
     fb_y: CdefFilterFn,
     fb_uv: CdefFilterFn,
+    paketli8: Option<crate::cpu::Avx512IclToken>,
     bw: usize,
     bh: usize,
     n_planes: usize,
@@ -2259,7 +2317,9 @@ fn apply_parallel_bands(
                             };
                             crate::dsp::profil_olc!(
                                 CdefFb,
-                                fb_y(
+                                fb_cagir(
+                                    fb_y,
+                                    paketli8,
                                     &mut job.dst[0][band_y_off[0] + x_y * bpp..],
                                     y_stride,
                                     left_s,
@@ -2300,7 +2360,9 @@ fn apply_parallel_bands(
                         };
                         crate::dsp::profil_olc!(
                             CdefFb,
-                            fb_y(
+                            fb_cagir(
+                                fb_y,
+                                paketli8,
                                 &mut job.dst[0][band_y_off[0] + x_y * bpp..],
                                 y_stride,
                                 left_s,
@@ -2351,7 +2413,9 @@ fn apply_parallel_bands(
                             };
                             crate::dsp::profil_olc!(
                                 CdefFb,
-                                fb_uv(
+                                fb_cagir(
+                                    fb_uv,
+                                    paketli8,
                                     &mut job.dst[p][band_y_off[p] + x_uv * bpp..],
                                     uv_stride,
                                     left_s,

@@ -192,6 +192,11 @@ pub struct BitDepthDsp {
     cdef: CdefDsp,
     lr: LrDsp,
     fg: FgDsp,
+    /// 8 bpc CDEF `fb` yuvaları AVX512ICL gövdesiyle kurulduysa belirteci:
+    /// çözücü paketli 8×8/4×4 çekirdeklerini işlev işaretçisi ve sözleşme
+    /// katmanı olmadan doğrudan çağırır (`decode::cdef`). Yuvaları değiştiren
+    /// test erişimi ([`DspDispatch::test_cdef_mut`]) bunu temizler.
+    cdef_paketli8: Option<Avx512IclToken>,
 }
 
 impl BitDepthDsp {
@@ -214,6 +219,7 @@ impl BitDepthDsp {
             ipred: IntraPredDsp::scalar::<BPC>(),
             lf: LoopFilterDsp::scalar::<BPC>(),
             cdef: CdefDsp::scalar::<BPC>(),
+            cdef_paketli8: None,
             lr: LrDsp::scalar::<BPC>(),
             fg: FgDsp::scalar::<BPC>(),
         }
@@ -266,6 +272,12 @@ impl BitDepthDsp {
     #[must_use]
     pub const fn cdef(&self) -> &CdefDsp {
         &self.cdef
+    }
+
+    /// 8 bpc CDEF'in doğrudan paketli çağrı belirteci (bkz. alan belgesi).
+    #[must_use]
+    pub(crate) const fn cdef_paketli8(&self) -> Option<Avx512IclToken> {
+        self.cdef_paketli8
     }
 
     /// Loop restoration ailesi (`Dav1dLoopRestorationDSPContext`).
@@ -594,7 +606,12 @@ impl DspDispatch {
                     }];
                     match entry {
                         IsaEntry::CdefDir(f) => t.cdef.dir = f,
-                        IsaEntry::CdefFb(i, f) => t.cdef.fb[i] = f,
+                        IsaEntry::CdefFb(i, f) => {
+                            t.cdef.fb[i] = f;
+                            if candidate.bit_depth == 8 && candidate.implementation == "avx512icl" {
+                                t.cdef_paketli8 = self.avx512icl;
+                            }
+                        }
                         IsaEntry::Mc(i, f) => t.mc.mc[i] = f,
                         IsaEntry::Mct(i, f) => t.mc.mct[i] = f,
                         IsaEntry::Avg(f) => t.mc.avg = f,
@@ -9375,6 +9392,7 @@ impl DspDispatch {
 
     /// Test: bit derinliği tablosunun CDEF ailesine yazma.
     pub(crate) fn test_cdef_mut(t: &mut BitDepthDsp) -> &mut CdefDsp {
+        t.cdef_paketli8 = None;
         &mut t.cdef
     }
 }

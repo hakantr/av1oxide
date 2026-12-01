@@ -296,6 +296,74 @@ fn filter_avx512_entry(
     }
 }
 
+/// Çözücünün 8 bpc doğrudan çağrısı (`decode::cdef`): işlev işaretçisi ve
+/// [`filter_ok`] katmanı olmadan paketli 4×4/8×8 çekirdeklerine gider; diğer
+/// durumlar [`filter_avx512_entry`]'ye düşer. Çağıranın satır içine alınır.
+///
+/// Tam [`filter_ok`] yerine yalnız paketli çekirdeklerin hızlı pencerelerinin
+/// istediği uzunluklar denetlenir; yetmeyen girdi sözleşmeli girişe düşer.
+/// Çekirdekler belleğe yalnız denetimli pencerelerle erişir.
+#[inline(always)]
+pub(crate) fn suz_dogrudan(
+    t: Avx512IclToken,
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    params: CdefFilterParams,
+) {
+    let _ = t;
+    let (pri, sec) = (params.pri_strength, params.sec_strength);
+    let paketli = params.bit_depth == CdefBitDepth::B8
+        && pri <= 15
+        && sec <= 4
+        && (pri | sec) != 0
+        && params.dir < 8
+        && params.damping <= 6;
+    if !paketli {
+        return filter_avx512_entry(dst, stride, left, top, bottom, params);
+    }
+    // Paketli çekirdeklerin hızlı pencerelerinin istediği uzunluklar
+    // (8×8: gövde 8 satır × 16, kenar satırı 12, sol 16; 4×4: 4 × 8, 8, 8).
+    // Yetmezse (dilim sonu köşe blokları) sözleşmeli giriş skalere devreder.
+    let (h, gw, kw) = match params.size {
+        CdefBlockSize::W8H8 => (8usize, 16usize, 12usize),
+        CdefBlockSize::W4H4 => (4, 8, 8),
+        CdefBlockSize::W4H8 => return filter_avx512_entry(dst, stride, left, top, bottom, params),
+    };
+    let e = params.edges.bits();
+    let yeterli = stride <= usize::MAX >> 4
+        && dst.len() >= (h - 1) * stride + gw
+        && (e & 4 == 0 || top.len() >= stride + kw)
+        && (e & 8 == 0 || bottom.len() >= stride + kw)
+        && (e & 1 == 0 || left.len() >= 2 * h);
+    if !yeterli {
+        return filter_avx512_entry(dst, stride, left, top, bottom, params);
+    }
+    let tam = e == 0b1111;
+    // SAFETY: (1) ISA: `t` (`Avx512IclToken`) VBMI, VNNI, GFNI ve BITALG dahil
+    // AVX512ICL tespitinin kanıtıdır. (2) sınır: paketli çekirdekler bütün
+    // okuma/yazmaları denetimli pencerelerden yapar (aşımda panik, bellek
+    // dışına erişim yok). (3) hizalama/takma ad: `dst` tek `&mut`, kaynaklar `&`.
+    unsafe {
+        match (params.size, tam) {
+            (CdefBlockSize::W8H8, true) => {
+                packed_filter8::<false>(dst, stride, left, top, bottom, params);
+            }
+            (CdefBlockSize::W8H8, false) => {
+                packed_filter8::<true>(dst, stride, left, top, bottom, params);
+            }
+            (_, false) => {
+                packed_filter4::<true>(dst, stride, left, top, bottom, params);
+            }
+            (_, true) => {
+                packed_filter4::<false>(dst, stride, left, top, bottom, params);
+            }
+        }
+    }
+}
+
 /// 16 bpc `fb` (AVX512ICL) girişi.
 fn filter16_avx512_entry(
     dst: &mut [u8],
