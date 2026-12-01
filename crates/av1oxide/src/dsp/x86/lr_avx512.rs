@@ -30,11 +30,13 @@
 
 use core::arch::x86_64::{
     __m256i, __m512i, _mm256_add_epi16, _mm256_cvtepu8_epi16, _mm512_add_epi32,
+    _mm512_castsi128_si512, _mm512_castsi512_si128, _mm512_cmpge_epu8_mask, _mm512_cvtepi32_epi8,
     _mm512_cvtepu8_epi16, _mm512_cvtepu8_epi32, _mm512_cvtsepi32_epi16, _mm512_cvtusepi16_epi8,
-    _mm512_madd_epi16, _mm512_max_epi32, _mm512_min_epi32, _mm512_mullo_epi32, _mm512_packs_epi32,
-    _mm512_permutexvar_epi64, _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setr_epi64,
-    _mm512_setzero_si512, _mm512_srai_epi32, _mm512_sub_epi32, _mm512_unpackhi_epi16,
-    _mm512_unpacklo_epi16,
+    _mm512_madd_epi16, _mm512_mask_blend_epi8, _mm512_mask_blend_epi32, _mm512_max_epi32,
+    _mm512_min_epi32, _mm512_min_epu32, _mm512_mullo_epi32, _mm512_packs_epi32,
+    _mm512_permutex2var_epi8, _mm512_permutexvar_epi64, _mm512_set1_epi8, _mm512_set1_epi16,
+    _mm512_set1_epi32, _mm512_setr_epi64, _mm512_setzero_si512, _mm512_srai_epi32,
+    _mm512_srli_epi32, _mm512_sub_epi32, _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -43,7 +45,7 @@ use crate::dsp::lr::{
     wiener_skaler_devret, wiener_sozlesmesi,
 };
 use crate::dsp::x86::lr_sse2::{HOR_STRIDE, LrCtx, PAD_ROW_LEN, RowRef, pad_row_8bpc};
-use crate::dsp::x86::lr_ssse3::{SGR_BUF_STRIDE, SGR_OUT_STRIDE, SgrRows, calc_row_ab_8bpc};
+use crate::dsp::x86::lr_ssse3::{SGR_BUF_STRIDE, SGR_OUT_STRIDE, SgrRows};
 use crate::dsp::x86::mem;
 
 /// 8 bpc `wiener[0]` ve `wiener[1]` AVX512ICL kurucusu (`D02747`;
@@ -705,6 +707,7 @@ fn box3_vert_avx512<const K: usize>(
     w: usize,
     s: u32,
 ) {
+    let tab = XByX::yukle();
     let (oa, ob) = (&mut ab.sq[out], &mut ab.s[out]);
     let (q0, q1, q2) = (&sums.sq[sp[0]], &sums.sq[sp[1]], &sums.sq[sp[2]]);
     let (s0, s1, s2) = (&sums.s[sp[0]], &sums.s[sp[1]], &sums.s[sp[2]]);
@@ -724,11 +727,9 @@ fn box3_vert_avx512<const K: usize>(
             ),
             mem::load_i32x16(mem::chunk::<i32, 16>(s2, x)),
         );
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(oa, x), vq);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x), vs);
+        ab_yaz(oa, ob, x, w + 2, vq, vs, 9, s, 455, &tab);
         x += 16;
     }
-    calc_row_ab_8bpc(oa, ob, w, s, 9, 455);
     sp.rotate_left(1);
 }
 
@@ -742,6 +743,7 @@ fn box5_vert_avx512(
     w: usize,
     s: u32,
 ) {
+    let tab = XByX::yukle();
     let (oa, ob) = (&mut ab.sq[out], &mut ab.s[out]);
     let q = [
         &sums.sq[sp[0]],
@@ -785,12 +787,103 @@ fn box5_vert_avx512(
             ),
             mem::load_i32x16(mem::chunk::<i32, 16>(t[4], x)),
         );
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(oa, x), vq);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x), vs);
+        ab_yaz(oa, ob, x, w + 2, vq, vs, 25, s, 164, &tab);
         x += 16;
     }
-    calc_row_ab_8bpc(oa, ob, w, s, 25, 164);
     sp.rotate_left(2);
+}
+
+/// `SGR_X_BY_X` tablosu dört 64 baytlık yazmaçta.
+struct XByX {
+    t: [__m512i; 4],
+}
+
+impl XByX {
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline]
+    fn yukle() -> Self {
+        let tab = &crate::dsp::lr_tables::SGR_X_BY_X;
+        Self {
+            t: [
+                mem::load_u8x64(mem::chunk::<u8, 64>(tab, 0)),
+                mem::load_u8x64(mem::chunk::<u8, 64>(tab, 64)),
+                mem::load_u8x64(mem::chunk::<u8, 64>(tab, 128)),
+                mem::load_u8x64(mem::chunk::<u8, 64>(tab, 192)),
+            ],
+        }
+    }
+}
+
+/// `calc_row_ab_8bpc`'nin 16 şeritlik karşılığı (dav1d `sgr_calc_ab`):
+/// `p = max(a·n − b², 0)`, `z = min((p·s + 2¹⁹) >> 20, 255)`, `x = x_by_x[z]`,
+/// `a' = (x·b·one_by_x + 2¹¹) >> 12`, `b' = x`. Tablo okuması bayt dizinleriyle
+/// iki `vpermt2b` ve bir harmanla yapılır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn calc_ab16(
+    a: __m512i,
+    b: __m512i,
+    n: i32,
+    s: u32,
+    one_by_x: u32,
+    tab: &XByX,
+) -> (__m512i, __m512i) {
+    let p = _mm512_max_epi32(
+        _mm512_sub_epi32(
+            _mm512_mullo_epi32(a, _mm512_set1_epi32(n)),
+            _mm512_mullo_epi32(b, b),
+        ),
+        _mm512_setzero_si512(),
+    );
+    let z = _mm512_srli_epi32::<20>(_mm512_add_epi32(
+        _mm512_mullo_epi32(p, _mm512_set1_epi32(s as i32)),
+        _mm512_set1_epi32(1 << 19),
+    ));
+    let z = _mm512_min_epu32(z, _mm512_set1_epi32(255));
+    let idx = _mm512_castsi128_si512(_mm512_cvtepi32_epi8(z));
+    let lo = _mm512_permutex2var_epi8(tab.t[0], idx, tab.t[1]);
+    let hi = _mm512_permutex2var_epi8(tab.t[2], idx, tab.t[3]);
+    let sel = _mm512_cmpge_epu8_mask(idx, _mm512_set1_epi8(-128));
+    let xb = _mm512_mask_blend_epi8(sel, lo, hi);
+    let x = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(xb));
+    let na = _mm512_srli_epi32::<12>(_mm512_add_epi32(
+        _mm512_mullo_epi32(_mm512_mullo_epi32(x, b), _mm512_set1_epi32(one_by_x as i32)),
+        _mm512_set1_epi32(1 << 11),
+    ));
+    (na, x)
+}
+
+/// Kutu toplamlarından `a`/`b`'yi hesaplayıp yazar; `x + 16 > lim` olan kuyruk
+/// şeritleri özgün toplamlarıyla kalır (skaler döngü `0..lim` aralığını işler).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn ab_yaz(
+    oa: &mut [i32; SGR_BUF_STRIDE],
+    ob: &mut [i32; SGR_BUF_STRIDE],
+    x: usize,
+    lim: usize,
+    vq: __m512i,
+    vs: __m512i,
+    n: i32,
+    s: u32,
+    one_by_x: u32,
+    tab: &XByX,
+) {
+    let (na, nb) = calc_ab16(vq, vs, n, s, one_by_x, tab);
+    let k: u16 = if x + 16 <= lim {
+        u16::MAX
+    } else {
+        ((1u32 << (lim - x)) - 1) as u16
+    };
+    mem::store_i32x16(
+        mem::chunk_mut::<i32, 16>(oa, x),
+        _mm512_mask_blend_epi32(k, vq, na),
+    );
+    mem::store_i32x16(
+        mem::chunk_mut::<i32, 16>(ob, x),
+        _mm512_mask_blend_epi32(k, vs, nb),
+    );
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]

@@ -473,14 +473,14 @@ impl Butce {
         }
     }
 
-    /// `old` vektörünün kapasitesi `[n, 2*n]` aralığındaysa ve `old.len() >= n`
-    /// ise (`allocation_limit` kapalıyken) içeriği sıfırlamadan `truncate(n)` ile
-    /// geri döndürür (`(_, true)`). Aksi hâlde sıfır dolu taze vektör döner
+    /// `old` vektörünün kapasitesi `[n, 2*n]` aralığındaysa (`allocation_limit`
+    /// kapalıyken) içeriği sıfırlamadan `n` uzunluğa getirip geri döndürür
+    /// (`(_, true)`; kısa tamponda yalnız eksik kuyruk sıfırlanır). Aksi hâlde sıfır dolu taze vektör döner
     /// (`(_, false)`).
     ///
     /// Yalnızca çağıranın etkin alanın tamamını üzerine yazacağı ve hizalama/kuyruk
     /// dolgusunu ayrıca temizleyeceği durumlar içindir (`5.C.1`).
-    pub(crate) fn reuse_vec_dirty<T: bytemuck::Zeroable>(
+    pub(crate) fn reuse_vec_dirty<T: bytemuck::Zeroable + Clone>(
         &self,
         mut old: Vec<T>,
         n: usize,
@@ -491,12 +491,14 @@ impl Butce {
             drop(old);
             return Ok((Vec::new(), false));
         }
-        if !self.has_limit()
-            && old.len() >= n
-            && old.capacity() >= n
-            && old.capacity() <= n.saturating_mul(2)
-        {
-            old.truncate(n);
+        if !self.has_limit() && old.capacity() >= n && old.capacity() <= n.saturating_mul(2) {
+            // Kısa tampon (ör. çıktı karesine kısaltılmış) yalnız eksik kuyruğu
+            // sıfırlanarak uzatılır; kapasite yeterli olduğundan yeniden ayırma yok.
+            if old.len() >= n {
+                old.truncate(n);
+            } else {
+                old.resize(n, T::zeroed());
+            }
             Ok((old, true))
         } else {
             drop(old);
