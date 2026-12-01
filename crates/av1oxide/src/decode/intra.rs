@@ -7944,11 +7944,31 @@ impl Dec<'_> {
             mx_put = (mx << u32::from(ss_hor == 0)) as u8;
             my_put = (my << u32::from(ss_ver == 0)) as u8;
             let interior = dx >= 3 && dy >= 3 && dx + pw as i32 + 4 <= w && dy + ph as i32 + 4 <= h;
+            // dav1d koşulu (`recon_tmpl.c:966-990`): kesri sıfır olan eksende
+            // süzgeç komşu okumaz, pay gerekmez. Dolgu hücresi (satır −3,
+            // sütun −3) düzlem belleğinin içindeyse ve SIMD sözleşmesinin
+            // uzunluğu karşılanıyorsa `emu_edge` atlanır: çekirdek o eksende
+            // yalnız blok piksellerini (referansın içinde) kullanır.
+            let ss = refp.stride[plane];
+            let dolgu_ofs = (dy - 3) * ss as i32 + (dx - 3) * bpp as i32;
+            let mxn0 = i32::from(mx_put != 0);
+            let myn0 = i32::from(my_put != 0);
+            let dav1d_ic = !(dx < 3 * mxn0
+                || dy < 3 * myn0
+                || dx + pw as i32 + 4 * mxn0 > w
+                || dy + ph as i32 + 4 * myn0 > h);
+            let dogrudan = interior
+                || (dav1d_ic
+                    && dolgu_ofs >= 0
+                    && (ph + 6)
+                        .checked_mul(ss)
+                        .and_then(|v| v.checked_add((pw + 7) * bpp + crate::dsp::mc::MC_KUYRUK))
+                        .and_then(|v| v.checked_add(dolgu_ofs as usize))
+                        .is_some_and(|son| son <= refp.data[plane].len()));
             // Filtre penceresi referansın içindeyse ve iz kapalıysa
             // doğrudan aynı DSP yuvasına geç.
-            if interior && !trace_on {
-                let ss = refp.stride[plane];
-                let src = &refp.data[plane][(dy as usize - 3) * ss + (dx as usize - 3) * bpp..];
+            if dogrudan && !trace_on {
+                let src = &refp.data[plane][dolgu_ofs as usize..];
                 match out {
                     McOut::Pic { plane, x, y } => {
                         let off = self.pic.off(plane, x, y);
