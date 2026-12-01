@@ -56,15 +56,262 @@ use core::arch::x86_64::{
 
 use crate::cpu::Avx512IclToken;
 use crate::dsp::ipred::{AngularPredFn, Edge, IntraPredMode, PalPredFn};
+use crate::dsp::ipred::{filter_edge_u16, upsample_edge_u16};
 use crate::dsp::ipred_tables::{FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
-    angular_kontrol_16, pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16,
+    Kenar16, angular_kontrol_16, pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16,
     z3_hazirla_16,
 };
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
+use core::arch::x86_64::{
+    _mm512_add_epi32, _mm512_castsi256_si512, _mm512_cvtepi32_epi16, _mm512_cvtepu16_epi32,
+    _mm512_mask_blend_epi16 as harmanla16, _mm512_max_epi16, _mm512_max_epi32, _mm512_min_epi16,
+    _mm512_min_epi32, _mm512_mullo_epi16, _mm512_mullo_epi32, _mm512_permutex2var_epi16,
+    _mm512_setzero_si512, _mm512_sub_epi32,
+};
 
 const TMP_BASE: isize = 128;
+
+// ---------------------------------------------------------------------------
+// Kenar süzgeci ve yukarı örnekleme (dav1d `filter_edge` / `upsample_edge`)
+// ---------------------------------------------------------------------------
+
+/// AVX512ICL gövdelerinin kenar işlemleri. Tür modül dışına açılmaz ve yalnız
+/// `Avx512IclToken` ile verilen gövdelerin hazırlığında kullanılır.
+struct Avx512Kenar16;
+
+impl Kenar16 for Avx512Kenar16 {
+    #[inline(always)]
+    fn suz(
+        out: &mut [i16],
+        sz: usize,
+        lim_from: isize,
+        lim_to: isize,
+        edge: Edge<'_>,
+        in_base: isize,
+        from: isize,
+        to: isize,
+        strength: usize,
+    ) {
+        // SAFETY: (1) ISA: `Avx512Kenar16` yalnız bu modülün AVX512ICL
+        // gövdelerinde (adresleri `Avx512IclToken` ile verilir) kullanılır;
+        // AVX-512F/BW/VL tespit edilmiştir. (2) sınır: gövde her erişimi dilim
+        // denetimli yardımcılarla yapar, sözleşme dışında skaler yola düşer.
+        // (3) hizalama/takma ad: `out` tek `&mut`, `edge` salt okunur.
+        unsafe {
+            filter_edge16_avx512(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+        }
+    }
+    #[inline(always)]
+    fn ust(
+        out: &mut [i16],
+        hsz: usize,
+        edge: Edge<'_>,
+        in_base: isize,
+        from: isize,
+        to: isize,
+        bitdepth_max: i32,
+    ) {
+        // SAFETY: (1) ISA: `suz` gibi yalnız AVX512ICL gövdelerinden ulaşılır.
+        // (2) sınır: gövde erişimlerini dilim denetimli yardımcılarla yapar,
+        // sözleşme dışında skaler yola düşer. (3) hizalama/takma ad: `out` tek
+        // `&mut`, `edge` salt okunur.
+        unsafe { upsample_edge16_avx512(out, hsz, edge, in_base, from, to, bitdepth_max) }
+    }
+}
+
+/// `0, 1, …, 31` (kelime rampası).
+static RAMPA16: [i16; 32] = {
+    let mut v = [0i16; 32];
+    let mut i = 0;
+    while i < 32 {
+        v[i] = i as i16;
+        i += 1;
+    }
+    v
+};
+
+/// `[0, 32, 1, 33, …]`: iki yazmacın ilk 16 kelimesini sırayla dizer.
+static SERPISTIR16: [i16; 32] = {
+    let mut v = [0i16; 32];
+    let mut i = 0;
+    while i < 16 {
+        v[2 * i] = i as i16;
+        v[2 * i + 1] = (32 + i) as i16;
+        i += 1;
+    }
+    v
+};
+
+/// Kenar girdisi `in[j] = edge[in_base + from + j]`, `j ∈ [0, len)`. Çıktı
+/// `i`'nin dokunuşu `t` için `in[clip(i + t − from, 0, len − 1)]`; 32 çıktılık
+/// parça `i0`'dan başlar. Pencere `in[b .. b + 64]` iki yazmaçtadır (`b` =
+/// parçanın en küçük kesilmiş dizini; açıklık en çok 36 kelime).
+#[derive(Clone, Copy)]
+struct KenarPencere {
+    lo: __m512i,
+    hi: __m512i,
+    b: isize,
+    len: isize,
+    from: isize,
+    i0: isize,
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn kenar_pencere(
+    bytes: &[u8],
+    s0: usize,
+    len: usize,
+    from: isize,
+    i0: usize,
+    t_min: isize,
+) -> KenarPencere {
+    let b = (i0 as isize + t_min - from).clamp(0, len as isize - 1);
+    let nw = (len - b as usize).min(64);
+    let kaynak = &bytes[s0 + 2 * b as usize..];
+    let lo = mem::load_u8_kn(kaynak, (2 * nw).min(64));
+    let hi = if nw > 32 {
+        mem::load_u8_kn(&kaynak[64..], 2 * nw - 64)
+    } else {
+        _mm512_setzero_si512()
+    };
+    KenarPencere {
+        lo,
+        hi,
+        b,
+        len: len as isize,
+        from,
+        i0: i0 as isize,
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn kenar_dokunus16(p: &KenarPencere, ramp: __m512i, t: isize) -> __m512i {
+    let j = _mm512_add_epi16(ramp, _mm512_set1_epi16((p.i0 + t - p.from) as i16));
+    let j = _mm512_min_epi16(
+        _mm512_max_epi16(j, _mm512_setzero_si512()),
+        _mm512_set1_epi16((p.len - 1) as i16),
+    );
+    let idx = _mm512_sub_epi16(j, _mm512_set1_epi16(p.b as i16));
+    _mm512_permutex2var_epi16(p.lo, idx, p.hi)
+}
+
+/// Kenar girdisi dilimde mi? `in[0]`'ın bayt ofseti ve `len`.
+#[inline(always)]
+fn kenar_girdisi(edge: Edge<'_>, in_base: isize, from: isize, to: isize) -> Option<(usize, usize)> {
+    let len = to - from;
+    let s0 = edge.topleft as isize + 2 * (in_base + from);
+    if len <= 0 || len > 4096 || s0 < 0 || s0 as usize + 2 * len as usize > edge.bytes.len() {
+        return None;
+    }
+    Some((s0 as usize, len as usize))
+}
+
+/// 16 bpc kenar süzgeci (dav1d `filter_edge`), AVX512ICL: 32 çıktılık her
+/// parçada beş dokunuş iki yazmaçlık pencereden `vpermi2w` ile toplanır.
+/// Değerler en çok 12 bit ve ağırlık toplamı 16 olduğundan toplam `u16`'ya
+/// sığar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[allow(clippy::too_many_arguments)]
+fn filter_edge16_avx512(
+    out: &mut [i16],
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    strength: usize,
+) {
+    let Some((s0, len)) = kenar_girdisi(edge, in_base, from, to)
+        .filter(|_| (1..=3).contains(&strength) && sz <= out.len() && sz <= 4096)
+    else {
+        return filter_edge_u16(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+    };
+    const KERNEL: [[i16; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+    let k = KERNEL[strength - 1];
+    let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
+    let filter_end = usize::try_from(lim_to)
+        .map_or(0, |v| v.min(sz))
+        .max(copy_end);
+    let ramp = mem::load_i16x32(&RAMPA16);
+    let r8 = _mm512_set1_epi16(8);
+    let mut i0 = 0;
+    while i0 < sz {
+        let n = (sz - i0).min(32);
+        let p = kenar_pencere(edge.bytes, s0, len, from, i0, -2);
+        let p2 = kenar_dokunus16(&p, ramp, 0);
+        let mut s = _mm512_mullo_epi16(p2, _mm512_set1_epi16(k[2]));
+        for (t, w) in [(-1isize, k[1]), (1, k[3])] {
+            s = _mm512_add_epi16(
+                s,
+                _mm512_mullo_epi16(kenar_dokunus16(&p, ramp, t), _mm512_set1_epi16(w)),
+            );
+        }
+        if k[0] != 0 {
+            for t in [-2isize, 2] {
+                s = _mm512_add_epi16(
+                    s,
+                    _mm512_mullo_epi16(kenar_dokunus16(&p, ramp, t), _mm512_set1_epi16(k[0])),
+                );
+            }
+        }
+        let filt = _mm512_srli_epi16::<4>(_mm512_add_epi16(s, r8));
+        let bits = |e: usize| {
+            let e = e.saturating_sub(i0).min(32);
+            if e == 32 { u32::MAX } else { (1u32 << e) - 1 }
+        };
+        let fmask = bits(filter_end) & !bits(copy_end);
+        mem::store_i16_kn(&mut out[i0..], harmanla16(fmask, p2, filt), n);
+        i0 += 32;
+    }
+}
+
+/// 16 bpc kenar yukarı örneklemesi (dav1d `upsample_edge`), AVX512ICL
+/// (`hsz ≤ 16`: tek parça; ara değerler 32 bit hesaplanır).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+fn upsample_edge16_avx512(
+    out: &mut [i16],
+    hsz: usize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    bitdepth_max: i32,
+) {
+    let Some((s0, len)) = kenar_girdisi(edge, in_base, from, to)
+        .filter(|_| (1..=16).contains(&hsz) && 2 * hsz - 1 <= out.len())
+    else {
+        return upsample_edge_u16(out, hsz, edge, in_base, from, to, bitdepth_max);
+    };
+    let ramp = mem::load_i16x32(&RAMPA16);
+    let p = kenar_pencere(edge.bytes, s0, len, from, 0, -1);
+    let genis =
+        |t: isize| _mm512_cvtepu16_epi32(_mm512_castsi512_si256(kenar_dokunus16(&p, ramp, t)));
+    let b16 = kenar_dokunus16(&p, ramp, 0);
+    let (a, b, c, d) = (
+        genis(-1),
+        _mm512_cvtepu16_epi32(_mm512_castsi512_si256(b16)),
+        genis(1),
+        genis(2),
+    );
+    let f = _mm512_sub_epi32(
+        _mm512_mullo_epi32(_mm512_add_epi32(b, c), _mm512_set1_epi32(9)),
+        _mm512_add_epi32(a, d),
+    );
+    let f = _mm512_srai_epi32::<4>(_mm512_add_epi32(f, _mm512_set1_epi32(8)));
+    let f = _mm512_min_epi32(
+        _mm512_max_epi32(f, _mm512_setzero_si512()),
+        _mm512_set1_epi32(bitdepth_max),
+    );
+    let f = _mm512_castsi256_si512(_mm512_cvtepi32_epi16(f));
+    let karisik = _mm512_permutex2var_epi16(b16, mem::load_i16x32(&SERPISTIR16), f);
+    mem::store_i16_kn(out, karisik, 2 * hsz - 1);
+}
 
 /// `intra_pred[mode]` 16-bpc AVX-512ICL yuva kurucusu (yalnız `8` kip:
 /// `Paeth`, `Smooth`, `SmoothH`, `SmoothV`, `Z1`, `Z2`, `Z3`, `Filter`).
@@ -738,7 +985,7 @@ fn ipred_z1_16bpc_avx512_giris(
 ) {
     let mut top_buf = [0i16; 320];
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16(&mut top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16::<Avx512Kenar16>(&mut top_buf, edge, width, height, angle, bitdepth_max);
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
 
@@ -882,7 +1129,7 @@ fn ipred_z2_16bpc_avx512_giris(
     max_height: usize,
     bitdepth_max: u16,
 ) {
-    let z = z2_hazirla_16(
+    let z = z2_hazirla_16::<Avx512Kenar16>(
         edge,
         width,
         height,
@@ -1119,7 +1366,7 @@ fn ipred_z3_16bpc_avx512_giris(
 ) {
     let mut col_buf = [0i16; 320];
     let (dy, base_inc, max_base_y) =
-        z3_hazirla_16(&mut col_buf, edge, width, height, angle, bitdepth_max);
+        z3_hazirla_16::<Avx512Kenar16>(&mut col_buf, edge, width, height, angle, bitdepth_max);
 
     for x in (0..width).step_by(4) {
         let yp0 = (x as i32 + 1) * dy;

@@ -57,8 +57,8 @@ use crate::dsp::ipred::{
 };
 use crate::dsp::ipred_tables::{FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
-    angular_kontrol_16, cfl_ac_kontrol_16, cfl_pred_kontrol_16, pal_pred_kontrol_16, read_px_16,
-    z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
+    Skaler16, angular_kontrol_16, cfl_ac_kontrol_16, cfl_pred_kontrol_16, pal_pred_kontrol_16,
+    read_px_16, z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
 };
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -1107,7 +1107,7 @@ fn ipred_z1_16bpc_avx2_giris(
 ) {
     let mut top_buf = [0i16; 320];
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16(&mut top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16::<Skaler16>(&mut top_buf, edge, width, height, angle, bitdepth_max);
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
 
@@ -1245,7 +1245,7 @@ fn ipred_z2_16bpc_avx2_giris(
     max_height: usize,
     bitdepth_max: u16,
 ) {
-    let z = z2_hazirla_16(
+    let z = z2_hazirla_16::<Skaler16>(
         edge,
         width,
         height,
@@ -1480,7 +1480,7 @@ fn ipred_z3_16bpc_avx2_giris(
 ) {
     let mut col_buf = [0i16; 320];
     let (dy, base_inc, max_base_y) =
-        z3_hazirla_16(&mut col_buf, edge, width, height, angle, bitdepth_max);
+        z3_hazirla_16::<Skaler16>(&mut col_buf, edge, width, height, angle, bitdepth_max);
 
     for x in (0..width).step_by(4) {
         let yp0 = (x as i32 + 1) * dy;

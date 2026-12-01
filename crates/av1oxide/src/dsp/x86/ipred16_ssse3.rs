@@ -403,6 +403,68 @@ pub(super) use crate::dsp::ipred::{
     filter_edge_u16 as filter_edge_16, upsample_edge_u16 as upsample_edge_16,
 };
 
+/// Yönlü tahmin hazırlığının kenar süzgeci ve yukarı örneklemesi (dav1d
+/// `filter_edge` / `upsample_edge`). SSSE3 ve AVX2 gövdeleri ortak skaler
+/// yolu, AVX512ICL gövdeleri vektör yolunu kullanır; hazırlık işlevleri
+/// (`z*_hazirla_16`) bu trait üzerinden geneldir.
+pub(super) trait Kenar16 {
+    /// [`filter_edge_16`] ile aynı sözleşme.
+    #[allow(clippy::too_many_arguments)]
+    fn suz(
+        out: &mut [i16],
+        sz: usize,
+        lim_from: isize,
+        lim_to: isize,
+        edge: Edge<'_>,
+        in_base: isize,
+        from: isize,
+        to: isize,
+        strength: usize,
+    );
+    /// [`upsample_edge_16`] ile aynı sözleşme.
+    fn ust(
+        out: &mut [i16],
+        hsz: usize,
+        edge: Edge<'_>,
+        in_base: isize,
+        from: isize,
+        to: isize,
+        bitdepth_max: i32,
+    );
+}
+
+/// Ortak skaler kenar işlemleri.
+pub(super) struct Skaler16;
+
+impl Kenar16 for Skaler16 {
+    #[inline(always)]
+    fn suz(
+        out: &mut [i16],
+        sz: usize,
+        lim_from: isize,
+        lim_to: isize,
+        edge: Edge<'_>,
+        in_base: isize,
+        from: isize,
+        to: isize,
+        strength: usize,
+    ) {
+        filter_edge_16(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+    }
+    #[inline(always)]
+    fn ust(
+        out: &mut [i16],
+        hsz: usize,
+        edge: Edge<'_>,
+        in_base: isize,
+        from: isize,
+        to: isize,
+        bitdepth_max: i32,
+    ) {
+        upsample_edge_16(out, hsz, edge, in_base, from, to, bitdepth_max);
+    }
+}
+
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn load_u8x8(src: &[u8; 8]) -> __m128i {
@@ -1165,7 +1227,7 @@ fn ipred_smooth_16bpc_ssse3_giris(
 // Z1 / Z2 / Z3
 // ---------------------------------------------------------------------------
 
-pub(super) fn z1_hazirla_16(
+pub(super) fn z1_hazirla_16<K: Kenar16>(
     top_buf: &mut [i16; 320],
     edge: Edge<'_>,
     width: usize,
@@ -1179,7 +1241,7 @@ pub(super) fn z1_hazirla_16(
     let mut dx = i32::from(DR_INTRA_DERIVATIVE[base_angle >> 1]);
     let upsample = enable && get_upsample(width + height, 90 - base_angle, is_sm);
     let (base_inc, max_base_x) = if upsample {
-        upsample_edge_16(
+        K::ust(
             top_buf,
             width + height,
             edge,
@@ -1197,7 +1259,7 @@ pub(super) fn z1_hazirla_16(
             0
         };
         if strength > 0 {
-            filter_edge_16(
+            K::suz(
                 top_buf,
                 width + height,
                 0,
@@ -1269,7 +1331,7 @@ fn ipred_z1_16bpc_ssse3_giris(
 ) {
     let mut top_buf = [0i16; 320];
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16(&mut top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16::<Skaler16>(&mut top_buf, edge, width, height, angle, bitdepth_max);
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
 
@@ -1344,7 +1406,7 @@ pub(super) struct Z2Hazirlik {
     pub upsample_left: bool,
 }
 
-pub(super) fn z2_hazirla_16(
+pub(super) fn z2_hazirla_16<K: Kenar16>(
     edge: Edge<'_>,
     width: usize,
     height: usize,
@@ -1365,7 +1427,7 @@ pub(super) fn z2_hazirla_16(
     let bdmax = i32::from(bitdepth_max);
 
     if upsample_above {
-        upsample_edge_16(
+        K::ust(
             &mut buffer[TMP_BASE as usize..],
             width + 1,
             edge,
@@ -1382,7 +1444,7 @@ pub(super) fn z2_hazirla_16(
             0
         };
         if strength > 0 {
-            filter_edge_16(
+            K::suz(
                 &mut buffer[(TMP_BASE + 1) as usize..],
                 width,
                 0,
@@ -1402,7 +1464,7 @@ pub(super) fn z2_hazirla_16(
     }
 
     if upsample_left {
-        upsample_edge_16(
+        K::ust(
             &mut buffer[(TMP_BASE - 2 * height as isize) as usize..],
             height + 1,
             edge,
@@ -1419,7 +1481,7 @@ pub(super) fn z2_hazirla_16(
             0
         };
         if strength > 0 {
-            filter_edge_16(
+            K::suz(
                 &mut buffer[(TMP_BASE - height as isize) as usize..],
                 height,
                 height.saturating_sub(max_height) as isize,
@@ -1505,7 +1567,7 @@ fn ipred_z2_16bpc_ssse3_giris(
     max_height: usize,
     bitdepth_max: u16,
 ) {
-    let z = z2_hazirla_16(
+    let z = z2_hazirla_16::<Skaler16>(
         edge,
         width,
         height,
@@ -1618,7 +1680,7 @@ fn ipred_z2_16bpc_ssse3_giris(
     }
 }
 
-pub(super) fn z3_hazirla_16(
+pub(super) fn z3_hazirla_16<K: Kenar16>(
     col_buf: &mut [i16; 320],
     edge: Edge<'_>,
     width: usize,
@@ -1639,7 +1701,7 @@ pub(super) fn z3_hazirla_16(
     };
     let mut left_out = [0i16; TMP_LEN];
     let (base_inc, max_base_y) = if upsample {
-        upsample_edge_16(
+        K::ust(
             &mut left_out,
             width + height,
             edge,
@@ -1655,7 +1717,7 @@ pub(super) fn z3_hazirla_16(
         dy <<= 1;
         (2usize, max_by)
     } else if strength > 0 {
-        filter_edge_16(
+        K::suz(
             &mut left_out,
             width + height,
             0,
@@ -1746,7 +1808,7 @@ fn ipred_z3_16bpc_ssse3_giris(
 ) {
     let mut col_buf = [0i16; 320];
     let (dy, base_inc, max_base_y) =
-        z3_hazirla_16(&mut col_buf, edge, width, height, angle, bitdepth_max);
+        z3_hazirla_16::<Skaler16>(&mut col_buf, edge, width, height, angle, bitdepth_max);
 
     for x in (0..width).step_by(4) {
         let yp0 = (x as i32 + 1) * dy;
