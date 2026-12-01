@@ -34,6 +34,18 @@ use core::arch::x86_64::{
     _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
 };
 
+use core::arch::x86_64::{
+    __m512i, _mm512_abs_epi16, _mm512_add_epi8, _mm512_add_epi16, _mm512_castsi512_si256,
+    _mm512_cmpeq_epi8_mask, _mm512_cmpeq_epi16_mask, _mm512_cmpge_epu8_mask,
+    _mm512_cmpge_epu16_mask, _mm512_cmpgt_epi16_mask, _mm512_cmple_epi16_mask,
+    _mm512_cmple_epu8_mask, _mm512_cmplt_epu8_mask, _mm512_cmpneq_epi8_mask,
+    _mm512_cmpneq_epi16_mask, _mm512_cvtepu8_epi16, _mm512_extracti64x4_epi64,
+    _mm512_mask_blend_epi8, _mm512_mask_blend_epi16, _mm512_maskz_mov_epi8, _mm512_maskz_mov_epi16,
+    _mm512_max_epi16, _mm512_min_epi16, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16,
+    _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_sll_epi16, _mm512_slli_epi16,
+    _mm512_srai_epi16, _mm512_srli_epi16, _mm512_sub_epi16,
+};
+
 use crate::cpu::Avx512IclToken;
 use crate::dsp::lf::{LimLut, LoopFilterSbFn, lpf_sb_skaler_devret, lpf_sb_sozlesmesi};
 use crate::dsp::x86::mem;
@@ -1106,125 +1118,548 @@ fn lpf_v_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
     count: usize,
 ) {
     let shift = BPC - 8;
+    let tabs = GenisTablo16::yeni(lut);
     for gy in y0..y0 + count {
         if gy == 0 {
             continue;
         }
-        let mut gx = 0usize;
-        while gx < w4 {
-            let v0 = mask[gy * mask_stride + gx];
-            if v0 == 0 {
-                gx += 1;
-                continue;
-            }
-            let l0 = level_or(
+        let mut gx_chunk = 0usize;
+        while gx_chunk < w4 {
+            let n_units = (w4 - gx_chunk).min(8);
+            let gx_end = gx_chunk + n_units;
+            if lpf_v_genis16::<BPC, PLANE>(
+                dst,
+                stride,
+                &mask[gy * mask_stride + gx_chunk..gy * mask_stride + gx_end],
                 level,
-                gy * lvl_stride + gx,
-                (gy - 1) * lvl_stride + gx,
+                gy * lvl_stride + gx_chunk,
+                (gy - 1) * lvl_stride + gx_chunk,
                 lvl_idx,
-            );
-            if l0 == 0 || l0 >= 64 {
-                gx += 1;
+                &tabs,
+                gy,
+                gx_chunk * 4,
+                n_units,
+            ) {
+                gx_chunk = gx_end;
                 continue;
             }
-            let wd0 = if PLANE == 0 {
-                if v0 > 3 {
+            let w4 = gx_end;
+            let mut gx = gx_chunk;
+            while gx < w4 {
+                let v0 = mask[gy * mask_stride + gx];
+                if v0 == 0 {
                     gx += 1;
                     continue;
                 }
-                4usize << (v0 - 1)
-            } else {
-                if v0 > 2 {
+                let l0 = level_or(
+                    level,
+                    gy * lvl_stride + gx,
+                    (gy - 1) * lvl_stride + gx,
+                    lvl_idx,
+                );
+                if l0 == 0 || l0 >= 64 {
                     gx += 1;
                     continue;
                 }
-                4 + 2 * usize::from(v0 - 1)
-            };
-            if gy == 1 && wd0 > 8 {
-                gx += 1;
-                continue;
-            }
-            let off0 = gy * 4 * stride + gx * 8;
-            if wd0 >= 16 && off0 + 6 * stride + 8 > dst.len() {
-                gx += 1;
-                continue;
-            }
-            let e0 = (lut.e[l0] << shift) as i16;
-            let i0 = (lut.i[l0] << shift) as i16;
-            let h0 = (((l0 >> 4) as i32) << shift) as i16;
-
-            if wd0 == 4
-                && gx + 3 < w4
-                && mask[gy * mask_stride + gx + 1] == v0
-                && mask[gy * mask_stride + gx + 2] == v0
-                && mask[gy * mask_stride + gx + 3] == v0
-            {
-                let l1 = level_or(
-                    level,
-                    gy * lvl_stride + gx + 1,
-                    (gy - 1) * lvl_stride + gx + 1,
-                    lvl_idx,
-                );
-                let l2 = level_or(
-                    level,
-                    gy * lvl_stride + gx + 2,
-                    (gy - 1) * lvl_stride + gx + 2,
-                    lvl_idx,
-                );
-                let l3 = level_or(
-                    level,
-                    gy * lvl_stride + gx + 3,
-                    (gy - 1) * lvl_stride + gx + 3,
-                    lvl_idx,
-                );
-                if l1 > 0 && l1 < 64 && l2 > 0 && l2 < 64 && l3 > 0 && l3 < 64 {
-                    let e = [
-                        e0,
-                        (lut.e[l1] << shift) as i16,
-                        (lut.e[l2] << shift) as i16,
-                        (lut.e[l3] << shift) as i16,
-                    ];
-                    let i = [
-                        i0,
-                        (lut.i[l1] << shift) as i16,
-                        (lut.i[l2] << shift) as i16,
-                        (lut.i[l3] << shift) as i16,
-                    ];
-                    let h = [
-                        h0,
-                        (((l1 >> 4) as i32) << shift) as i16,
-                        (((l2 >> 4) as i32) << shift) as i16,
-                        (((l3 >> 4) as i32) << shift) as i16,
-                    ];
-                    edge_v_quad_wd4_avx512::<BPC>(dst, off0, stride, e, i, h);
-                    gx += 4;
+                let wd0 = if PLANE == 0 {
+                    if v0 > 3 {
+                        gx += 1;
+                        continue;
+                    }
+                    4usize << (v0 - 1)
+                } else {
+                    if v0 > 2 {
+                        gx += 1;
+                        continue;
+                    }
+                    4 + 2 * usize::from(v0 - 1)
+                };
+                if gy == 1 && wd0 > 8 {
+                    gx += 1;
                     continue;
                 }
-            }
-
-            if gx + 1 < w4
-                && mask[gy * mask_stride + gx + 1] == v0
-                && (wd0 < 16 || off0 + 6 * stride + 16 <= dst.len())
-            {
-                let l1 = level_or(
-                    level,
-                    gy * lvl_stride + gx + 1,
-                    (gy - 1) * lvl_stride + gx + 1,
-                    lvl_idx,
-                );
-                if l1 > 0 && l1 < 64 {
-                    let e1 = (lut.e[l1] << shift) as i16;
-                    let i1 = (lut.i[l1] << shift) as i16;
-                    let h1 = (((l1 >> 4) as i32) << shift) as i16;
-                    edge_v_pair_avx512::<BPC>(dst, off0, stride, wd0, e0, i0, h0, e1, i1, h1);
-                    gx += 2;
+                let off0 = gy * 4 * stride + gx * 8;
+                if wd0 >= 16 && off0 + 6 * stride + 8 > dst.len() {
+                    gx += 1;
                     continue;
                 }
-            }
+                let e0 = (lut.e[l0] << shift) as i16;
+                let i0 = (lut.i[l0] << shift) as i16;
+                let h0 = (((l0 >> 4) as i32) << shift) as i16;
 
-            edge_v_avx512::<BPC>(dst, off0, stride, wd0, e0, i0, h0);
-            gx += 1;
+                if wd0 == 4
+                    && gx + 3 < w4
+                    && mask[gy * mask_stride + gx + 1] == v0
+                    && mask[gy * mask_stride + gx + 2] == v0
+                    && mask[gy * mask_stride + gx + 3] == v0
+                {
+                    let l1 = level_or(
+                        level,
+                        gy * lvl_stride + gx + 1,
+                        (gy - 1) * lvl_stride + gx + 1,
+                        lvl_idx,
+                    );
+                    let l2 = level_or(
+                        level,
+                        gy * lvl_stride + gx + 2,
+                        (gy - 1) * lvl_stride + gx + 2,
+                        lvl_idx,
+                    );
+                    let l3 = level_or(
+                        level,
+                        gy * lvl_stride + gx + 3,
+                        (gy - 1) * lvl_stride + gx + 3,
+                        lvl_idx,
+                    );
+                    if l1 > 0 && l1 < 64 && l2 > 0 && l2 < 64 && l3 > 0 && l3 < 64 {
+                        let e = [
+                            e0,
+                            (lut.e[l1] << shift) as i16,
+                            (lut.e[l2] << shift) as i16,
+                            (lut.e[l3] << shift) as i16,
+                        ];
+                        let i = [
+                            i0,
+                            (lut.i[l1] << shift) as i16,
+                            (lut.i[l2] << shift) as i16,
+                            (lut.i[l3] << shift) as i16,
+                        ];
+                        let h = [
+                            h0,
+                            (((l1 >> 4) as i32) << shift) as i16,
+                            (((l2 >> 4) as i32) << shift) as i16,
+                            (((l3 >> 4) as i32) << shift) as i16,
+                        ];
+                        edge_v_quad_wd4_avx512::<BPC>(dst, off0, stride, e, i, h);
+                        gx += 4;
+                        continue;
+                    }
+                }
+
+                if gx + 1 < w4
+                    && mask[gy * mask_stride + gx + 1] == v0
+                    && (wd0 < 16 || off0 + 6 * stride + 16 <= dst.len())
+                {
+                    let l1 = level_or(
+                        level,
+                        gy * lvl_stride + gx + 1,
+                        (gy - 1) * lvl_stride + gx + 1,
+                        lvl_idx,
+                    );
+                    if l1 > 0 && l1 < 64 {
+                        let e1 = (lut.e[l1] << shift) as i16;
+                        let i1 = (lut.i[l1] << shift) as i16;
+                        let h1 = (((l1 >> 4) as i32) << shift) as i16;
+                        edge_v_pair_avx512::<BPC>(dst, off0, stride, wd0, e0, i0, h0, e1, i1, h1);
+                        gx += 2;
+                        continue;
+                    }
+                }
+
+                edge_v_avx512::<BPC>(dst, off0, stride, wd0, e0, i0, h0);
+                gx += 1;
+            }
+            gx_chunk = gx_end;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geniş (32 şeritli, 16 bit) yatay kenar çekirdeği: bir kenar satırındaki
+// 8 birim (32 piksel) tek geçişte süzülür (8 bpc çekirdeğinin 16 bit eşi).
+// ---------------------------------------------------------------------------
+
+/// Seviye → `E`/`I`/`H` bayt tabloları (kaydırmadan önce, seviye `< 64`).
+struct GenisTablo16 {
+    e: [u8; 64],
+    i: [u8; 64],
+    h: [u8; 64],
+}
+
+impl GenisTablo16 {
+    fn yeni(lut: &LimLut) -> Self {
+        let mut e = [0u8; 64];
+        let mut i = [0u8; 64];
+        let mut h = [0u8; 64];
+        for l in 0..64 {
+            e[l] = lut.e[l].clamp(0, 255) as u8;
+            i[l] = lut.i[l].clamp(0, 255) as u8;
+            h[l] = (l >> 4) as u8;
+        }
+        Self { e, i, h }
+    }
+}
+
+/// `[0, 4, 8, …, 60]`: dört baytlık seviye hücrelerinden birini seçer.
+const fn lvl_sec16() -> [u8; 64] {
+    let mut v = [0u8; 64];
+    let mut i = 0;
+    while i < 16 {
+        v[i] = (4 * i) as u8;
+        i += 1;
+    }
+    v
+}
+
+/// `[0,0,0,0,1,1,1,1,…]` (16 bit küçük-endian dizinler, 32 şerit).
+const fn birim_yay16() -> [u8; 64] {
+    let mut v = [0u8; 64];
+    let mut i = 0;
+    while i < 32 {
+        v[2 * i] = (i / 4) as u8;
+        i += 1;
+    }
+    v
+}
+
+static LVL_SEC16: [u8; 64] = lvl_sec16();
+static BIRIM_YAY16: [u8; 64] = birim_yay16();
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn fark16(a: __m512i, b: __m512i) -> __m512i {
+    _mm512_abs_epi16(_mm512_sub_epi16(a, b))
+}
+
+/// `v`'nin ilk `n` baytını (`n ≤ 64`) `out`'a yazar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn genis16_sakla(out: &mut [u8], v: __m512i, n: usize) {
+    if n == 64 {
+        mem::store_u8x64(mem::chunk_mut::<u8, 64>(out, 0), v);
+        return;
+    }
+    let lo = n.min(32);
+    mem::store_u8x32_kn(out, _mm512_castsi512_si256(v), lo);
+    if n > 32 {
+        mem::store_u8x32_kn(&mut out[32..], _mm512_extracti64x4_epi64::<1>(v), n - 32);
+    }
+}
+
+/// Bir kenar satırındaki en çok 8 birimi (32 piksel) süzer; erişim sınırın
+/// dışına taşacaksa `false` döner.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn lpf_v_genis16<const BPC: u32, const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: &[u8],
+    level: &[[u8; 4]],
+    lvl_cur: usize,
+    lvl_prev: usize,
+    lvl_idx: usize,
+    tabs: &GenisTablo16,
+    gy: usize,
+    x0: usize,
+    n_units: usize,
+) -> bool {
+    let n_px = 4 * n_units;
+    let n_b = 2 * n_px;
+    let unit_mask: u64 = (1u64 << n_units) - 1;
+    let z = _mm512_setzero_si512();
+    let m = mem::load_u8_kn(mask, n_units);
+    let nz = _mm512_cmpneq_epi8_mask(m, z);
+    if nz & unit_mask == 0 {
+        return true;
+    }
+    let max_v: i8 = if PLANE == 0 { 3 } else { 2 };
+    let flat = level.as_flattened();
+    let sel = _mm512_add_epi8(mem::load_u8x64(&LVL_SEC16), _mm512_set1_epi8(lvl_idx as i8));
+    let lc = _mm512_permutexvar_epi8(sel, mem::load_u8_kn(&flat[lvl_cur * 4..], n_units * 4));
+    let lp = _mm512_permutexvar_epi8(sel, mem::load_u8_kn(&flat[lvl_prev * 4..], n_units * 4));
+    let l = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(lc, z), lc, lp);
+    let mut active = nz
+        & _mm512_cmple_epu8_mask(m, _mm512_set1_epi8(max_v))
+        & _mm512_cmpneq_epi8_mask(l, z)
+        & _mm512_cmplt_epu8_mask(l, _mm512_set1_epi8(64))
+        & unit_mask;
+    if active == 0 {
+        return true;
+    }
+    let row = 4 * gy;
+    let mut is16 = if PLANE == 0 {
+        _mm512_cmpeq_epi8_mask(m, _mm512_set1_epi8(3)) & active
+    } else {
+        0
+    };
+    if is16 != 0 && row < 7 {
+        active &= !is16;
+        is16 = 0;
+        if active == 0 {
+            return true;
+        }
+    }
+    let is_wide = _mm512_cmpge_epu8_mask(m, _mm512_set1_epi8(2)) & active;
+    let (back, fwd) = if is16 != 0 {
+        (7usize, 6usize)
+    } else if is_wide != 0 {
+        if PLANE == 0 { (4, 3) } else { (3, 2) }
+    } else {
+        (2, 1)
+    };
+    let xb = 2 * x0;
+    if row < back || (row + fwd) * stride + xb + n_b > dst.len() {
+        return false;
+    }
+    let sh = _mm_cvtsi32_si128((BPC - 8) as i32);
+    let yay = mem::load_u8x64(&BIRIM_YAY16);
+    let w16 = |v8: __m512i| -> __m512i {
+        _mm512_permutexvar_epi16(yay, _mm512_cvtepu8_epi16(_mm512_castsi512_si256(v8)))
+    };
+    let e = _mm512_sll_epi16(
+        w16(_mm512_permutexvar_epi8(l, mem::load_u8x64(&tabs.e))),
+        sh,
+    );
+    let iv = _mm512_sll_epi16(
+        w16(_mm512_permutexvar_epi8(l, mem::load_u8x64(&tabs.i))),
+        sh,
+    );
+    let h = _mm512_sll_epi16(
+        w16(_mm512_permutexvar_epi8(l, mem::load_u8x64(&tabs.h))),
+        sh,
+    );
+    let code = w16(_mm512_maskz_mov_epi8(active, m));
+    let px_mask: u32 = if n_px == 32 {
+        u32::MAX
+    } else {
+        (1u32 << n_px) - 1
+    };
+    let act = _mm512_cmpneq_epi16_mask(code, z) & px_mask;
+    let wide = _mm512_cmpge_epu16_mask(code, _mm512_set1_epi16(2)) & px_mask;
+    let w16m = if PLANE == 0 {
+        _mm512_cmpeq_epi16_mask(code, _mm512_set1_epi16(3)) & px_mask
+    } else {
+        0
+    };
+    let mut r = [z; 14];
+    let first = 7 - back;
+    for (k, rv) in r.iter_mut().enumerate().take(8 + fwd).skip(first) {
+        let o = (row + k - 7) * stride + xb;
+        *rv = mem::load_u8_kn(&dst[o..], n_b);
+    }
+    let (w0, w1) = genis16_suz::<BPC, PLANE>(&mut r, e, iv, h, act, wide, w16m);
+    for (k, v) in r.iter().enumerate().take(w1).skip(w0) {
+        let off = (row + k - 7) * stride + xb;
+        genis16_sakla(&mut dst[off..], *v, n_b);
+    }
+    true
+}
+
+/// 16 bit ortak süzgeç gövdesi (yerinde; bkz. 8 bpc `genis_suz`).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn genis16_suz<const BPC: u32, const PLANE: usize>(
+    o: &mut [__m512i; 14],
+    e: __m512i,
+    iv: __m512i,
+    h: __m512i,
+    act: u32,
+    wide: u32,
+    w16: u32,
+) -> (usize, usize) {
+    let r = &*o;
+    let (p3, p2, p1, p0) = (r[3], r[4], r[5], r[6]);
+    let (q0, q1, q2, q3) = (r[7], r[8], r[9], r[10]);
+    let (p6, p5, p4, q4, q5, q6) = (r[0], r[1], r[2], r[11], r[12], r[13]);
+    let f = _mm512_set1_epi16(1 << (BPC - 8));
+    let le = |a: __m512i, b: __m512i| _mm512_cmple_epi16_mask(a, b);
+    let ap1p0 = fark16(p1, p0);
+    let aq1q0 = fark16(q1, q0);
+    let ap0q0 = fark16(p0, q0);
+    let half = _mm512_srli_epi16::<1>(fark16(p1, q1));
+    let mut fm = le(ap1p0, iv)
+        & le(aq1q0, iv)
+        & le(_mm512_add_epi16(_mm512_add_epi16(ap0q0, ap0q0), half), e)
+        & act;
+    let mut flat8in = 0u32;
+    if wide != 0 {
+        let c6 = le(fark16(p2, p1), iv) & le(fark16(q2, q1), iv);
+        let mut f_in = le(fark16(p2, p0), f) & le(ap1p0, f) & le(aq1q0, f) & le(fark16(q2, q0), f);
+        let c = if PLANE == 0 {
+            f_in &= le(fark16(p3, p0), f) & le(fark16(q3, q0), f);
+            c6 & le(fark16(p3, p2), iv) & le(fark16(q3, q2), iv)
+        } else {
+            c6
+        };
+        fm &= !wide | c;
+        flat8in = f_in & wide;
+    }
+    if fm == 0 {
+        return (0, 0);
+    }
+    let mut use16 = 0u32;
+    if w16 != 0 {
+        let f_out = le(fark16(p6, p0), f)
+            & le(fark16(p5, p0), f)
+            & le(fark16(p4, p0), f)
+            & le(fark16(q4, q0), f)
+            & le(fark16(q5, q0), f)
+            & le(fark16(q6, q0), f);
+        use16 = fm & w16 & flat8in & f_out;
+    }
+    let use_flat = fm & wide & flat8in & !use16;
+    let use4 = fm & !use16 & !use_flat;
+    if use4 != 0 {
+        genis16_dar::<BPC>(o, h, use4);
+    }
+    if use_flat != 0 {
+        if PLANE == 0 {
+            genis16_duz8(o, use_flat);
+        } else {
+            genis16_duz6(o, use_flat);
+        }
+    }
+    if use16 != 0 {
+        genis16_duz16(o, use16);
+        (1, 13)
+    } else if use_flat != 0 {
+        if PLANE == 0 { (4, 10) } else { (5, 9) }
+    } else {
+        (5, 9)
+    }
+}
+
+/// 16 bit dar süzgeç (dav1d `loop_filter` wd4 dalı).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn genis16_dar<const BPC: u32>(o: &mut [__m512i; 14], h: __m512i, use4: u32) {
+    let (p1, p0, q0, q1) = (o[5], o[6], o[7], o[8]);
+    let hev =
+        _mm512_cmpgt_epi16_mask(fark16(p1, p0), h) | _mm512_cmpgt_epi16_mask(fark16(q1, q0), h);
+    let lo = _mm512_set1_epi16(-(128i16 << (BPC - 8)));
+    let hi = _mm512_set1_epi16((128i16 << (BPC - 8)) - 1);
+    let pmax = _mm512_set1_epi16(((1i32 << BPC) - 1) as i16);
+    let z = _mm512_setzero_si512();
+    let clip_d = |v: __m512i| _mm512_min_epi16(_mm512_max_epi16(v, lo), hi);
+    let clip_p = |v: __m512i| _mm512_min_epi16(_mm512_max_epi16(v, z), pmax);
+    let mut f = _mm512_maskz_mov_epi16(hev, clip_d(_mm512_sub_epi16(p1, q1)));
+    let d = _mm512_sub_epi16(q0, p0);
+    f = clip_d(_mm512_add_epi16(
+        _mm512_add_epi16(_mm512_add_epi16(d, d), d),
+        f,
+    ));
+    let f1 = _mm512_srai_epi16::<3>(_mm512_min_epi16(
+        _mm512_add_epi16(f, _mm512_set1_epi16(4)),
+        hi,
+    ));
+    let f2 = _mm512_srai_epi16::<3>(_mm512_min_epi16(
+        _mm512_add_epi16(f, _mm512_set1_epi16(3)),
+        hi,
+    ));
+    let np0 = clip_p(_mm512_add_epi16(p0, f2));
+    let nq0 = clip_p(_mm512_sub_epi16(q0, f1));
+    let f3 = _mm512_srai_epi16::<1>(_mm512_add_epi16(f1, _mm512_set1_epi16(1)));
+    let np1 = clip_p(_mm512_add_epi16(p1, f3));
+    let nq1 = clip_p(_mm512_sub_epi16(q1, f3));
+    o[6] = _mm512_mask_blend_epi16(use4, o[6], np0);
+    o[7] = _mm512_mask_blend_epi16(use4, o[7], nq0);
+    let nh = use4 & !hev;
+    o[5] = _mm512_mask_blend_epi16(nh, o[5], np1);
+    o[8] = _mm512_mask_blend_epi16(nh, o[8], nq1);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn a16(a: __m512i, b: __m512i) -> __m512i {
+    _mm512_add_epi16(a, b)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn d2(a: __m512i) -> __m512i {
+    _mm512_slli_epi16::<1>(a)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn yuv3_16(v: __m512i) -> __m512i {
+    _mm512_srli_epi16::<3>(_mm512_add_epi16(v, _mm512_set1_epi16(4)))
+}
+
+/// Luma wd8 (`p2..q2`).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn genis16_duz8(o: &mut [__m512i; 14], m: u32) {
+    let (p3, p2, p1, p0, q0, q1, q2, q3) = (o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10]);
+    let v = [
+        yuv3_16(a16(a16(a16(d2(p3), p3), d2(p2)), a16(a16(p1, p0), q0))),
+        yuv3_16(a16(a16(d2(p3), p2), a16(a16(d2(p1), p0), a16(q0, q1)))),
+        yuv3_16(a16(a16(a16(p3, p2), a16(p1, d2(p0))), a16(a16(q0, q1), q2))),
+        yuv3_16(a16(a16(a16(p2, p1), a16(p0, d2(q0))), a16(a16(q1, q2), q3))),
+        yuv3_16(a16(a16(a16(p1, p0), a16(q0, d2(q1))), a16(q2, d2(q3)))),
+        yuv3_16(a16(a16(a16(p0, q0), a16(q1, d2(q2))), a16(d2(q3), q3))),
+    ];
+    for j in 0..6 {
+        o[4 + j] = _mm512_mask_blend_epi16(m, o[4 + j], v[j]);
+    }
+}
+
+/// Kroma wd6 (`p1..q1`).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn genis16_duz6(o: &mut [__m512i; 14], m: u32) {
+    let (p2, p1, p0, q0, q1, q2) = (o[4], o[5], o[6], o[7], o[8], o[9]);
+    let v = [
+        yuv3_16(a16(a16(a16(d2(p2), p2), d2(p1)), a16(d2(p0), q0))),
+        yuv3_16(a16(a16(p2, d2(p1)), a16(a16(d2(p0), d2(q0)), q1))),
+        yuv3_16(a16(a16(p1, d2(p0)), a16(a16(d2(q0), d2(q1)), q2))),
+        yuv3_16(a16(a16(p0, d2(q0)), a16(d2(q1), a16(d2(q2), q2)))),
+    ];
+    for j in 0..4 {
+        o[5 + j] = _mm512_mask_blend_epi16(m, o[5 + j], v[j]);
+    }
+}
+
+/// `s + a + b − c − d` (modüler 16 bit).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn kaydir16b(s: __m512i, a: __m512i, b: __m512i, c: __m512i, d: __m512i) -> __m512i {
+    _mm512_sub_epi16(
+        _mm512_add_epi16(s, _mm512_add_epi16(a, b)),
+        _mm512_add_epi16(c, d),
+    )
+}
+
+/// Luma wd16 (`p5..q5`), kayan toplam; ara değerler 16 bit modüler, gerçek
+/// toplam her adımda `16·(2^BPC − 1) + 8 < 65536`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn genis16_duz16(o: &mut [__m512i; 14], m: u32) {
+    let (p6, p5, p4, p3, p2, p1, p0) = (o[0], o[1], o[2], o[3], o[4], o[5], o[6]);
+    let (q0, q1, q2, q3, q4, q5, q6) = (o[7], o[8], o[9], o[10], o[11], o[12], o[13]);
+    let sh = |v: __m512i| _mm512_srli_epi16::<4>(v);
+    let p6x7 = _mm512_sub_epi16(_mm512_slli_epi16::<3>(p6), p6);
+    let mut s = a16(
+        a16(p6x7, d2(a16(p5, p4))),
+        a16(a16(a16(p3, p2), a16(p1, p0)), a16(q0, _mm512_set1_epi16(8))),
+    );
+    let mut v = [s; 12];
+    v[0] = sh(s);
+    s = kaydir16b(s, p3, q1, p6, p6);
+    v[1] = sh(s);
+    s = kaydir16b(s, p2, q2, p6, p5);
+    v[2] = sh(s);
+    s = kaydir16b(s, p1, q3, p6, p4);
+    v[3] = sh(s);
+    s = kaydir16b(s, p0, q4, p6, p3);
+    v[4] = sh(s);
+    s = kaydir16b(s, q0, q5, p6, p2);
+    v[5] = sh(s);
+    s = kaydir16b(s, q1, q6, p6, p1);
+    v[6] = sh(s);
+    s = kaydir16b(s, q2, q6, p5, p0);
+    v[7] = sh(s);
+    s = kaydir16b(s, q3, q6, p4, q0);
+    v[8] = sh(s);
+    s = kaydir16b(s, q4, q6, p3, q1);
+    v[9] = sh(s);
+    s = kaydir16b(s, q5, q6, p2, q2);
+    v[10] = sh(s);
+    s = kaydir16b(s, q6, q6, p1, q3);
+    v[11] = sh(s);
+    for j in 0..12 {
+        o[1 + j] = _mm512_mask_blend_epi16(m, o[1 + j], v[j]);
     }
 }
 
