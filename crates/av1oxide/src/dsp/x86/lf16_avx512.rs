@@ -35,15 +35,18 @@ use core::arch::x86_64::{
 };
 
 use core::arch::x86_64::{
-    __m512i, _mm512_abs_epi16, _mm512_add_epi8, _mm512_add_epi16, _mm512_castsi512_si256,
-    _mm512_cmpeq_epi8_mask, _mm512_cmpeq_epi16_mask, _mm512_cmpge_epu8_mask,
-    _mm512_cmpge_epu16_mask, _mm512_cmpgt_epi16_mask, _mm512_cmple_epi16_mask,
-    _mm512_cmple_epu8_mask, _mm512_cmplt_epu8_mask, _mm512_cmpneq_epi8_mask,
-    _mm512_cmpneq_epi16_mask, _mm512_cvtepu8_epi16, _mm512_extracti64x4_epi64,
+    __m512i, _mm512_abs_epi16, _mm512_add_epi8, _mm512_add_epi16, _mm512_castsi128_si512,
+    _mm512_castsi512_si128, _mm512_castsi512_si256, _mm512_cmpeq_epi8_mask,
+    _mm512_cmpeq_epi16_mask, _mm512_cmpge_epu8_mask, _mm512_cmpge_epu16_mask,
+    _mm512_cmpgt_epi16_mask, _mm512_cmple_epi16_mask, _mm512_cmple_epu8_mask,
+    _mm512_cmplt_epu8_mask, _mm512_cmpneq_epi8_mask, _mm512_cmpneq_epi16_mask,
+    _mm512_cvtepu8_epi16, _mm512_extracti32x4_epi32, _mm512_extracti64x4_epi64, _mm512_inserti32x4,
     _mm512_mask_blend_epi8, _mm512_mask_blend_epi16, _mm512_maskz_mov_epi8, _mm512_maskz_mov_epi16,
     _mm512_max_epi16, _mm512_min_epi16, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16,
     _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_sll_epi16, _mm512_slli_epi16,
-    _mm512_srai_epi16, _mm512_srli_epi16, _mm512_sub_epi16,
+    _mm512_srai_epi16, _mm512_srli_epi16, _mm512_sub_epi16, _mm512_unpackhi_epi16,
+    _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi16, _mm512_unpacklo_epi32,
+    _mm512_unpacklo_epi64,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -1034,73 +1037,279 @@ fn lpf_h_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
     count: usize,
 ) {
     let shift = BPC - 8;
-    let y_end = y0 + count;
+    let tabs = (count >= 4).then(|| GenisTablo16::yeni(lut));
     for gx in 1..w4 {
-        let mut gy = y0;
-        while gy < y_end {
-            let v0 = mask[gy * mask_stride + gx];
-            if v0 == 0 {
-                gy += 1;
-                continue;
-            }
-            let l0 = level_or(
-                level,
-                gy * lvl_stride + gx,
-                gy * lvl_stride + gx - 1,
-                lvl_idx,
-            );
-            if l0 == 0 || l0 >= 64 {
-                gy += 1;
-                continue;
-            }
-            let wd0 = if PLANE == 0 {
-                if v0 > 3 {
-                    gy += 1;
-                    continue;
-                }
-                4usize << (v0 - 1)
-            } else {
-                if v0 > 2 {
-                    gy += 1;
-                    continue;
-                }
-                4 + 2 * usize::from(v0 - 1)
-            };
-            if gx == 1 && wd0 > 8 {
-                gy += 1;
-                continue;
-            }
-            let off0 = gy * 4 * stride + gx * 8;
-            if wd0 >= 16 && off0 + 3 * stride + 14 > dst.len() {
-                gy += 1;
-                continue;
-            }
-            let e0 = (lut.e[l0] << shift) as i16;
-            let i0 = (lut.i[l0] << shift) as i16;
-            let h0 = (((l0 >> 4) as i32) << shift) as i16;
-
-            if wd0 == 4 && gy + 1 < y_end && mask[(gy + 1) * mask_stride + gx] == v0 {
-                let l1 = level_or(
+        let mut gy_chunk = y0;
+        while gy_chunk < y0 + count {
+            let n_units = (y0 + count - gy_chunk).min(8);
+            if let Some(tabs) = tabs.as_ref()
+                && n_units >= 4
+                && lpf_h_genis16::<BPC, PLANE>(
+                    dst,
+                    stride,
+                    mask,
+                    mask_stride,
                     level,
-                    (gy + 1) * lvl_stride + gx,
-                    (gy + 1) * lvl_stride + gx - 1,
+                    lvl_stride,
+                    lvl_idx,
+                    tabs,
+                    gx,
+                    gy_chunk,
+                    n_units,
+                )
+            {
+                gy_chunk += n_units;
+                continue;
+            }
+            let y_end = gy_chunk + n_units;
+            let mut gy = gy_chunk;
+            while gy < y_end {
+                let v0 = mask[gy * mask_stride + gx];
+                if v0 == 0 {
+                    gy += 1;
+                    continue;
+                }
+                let l0 = level_or(
+                    level,
+                    gy * lvl_stride + gx,
+                    gy * lvl_stride + gx - 1,
                     lvl_idx,
                 );
-                if l1 > 0 && l1 < 64 {
-                    let off1 = (gy + 1) * 4 * stride + gx * 8;
-                    let e1 = (lut.e[l1] << shift) as i16;
-                    let i1 = (lut.i[l1] << shift) as i16;
-                    let h1 = (((l1 >> 4) as i32) << shift) as i16;
-                    edge_h_pair_avx512::<BPC>(dst, off0, off1, stride, 4, e0, i0, h0, e1, i1, h1);
-                    gy += 2;
+                if l0 == 0 || l0 >= 64 {
+                    gy += 1;
                     continue;
                 }
-            }
+                let wd0 = if PLANE == 0 {
+                    if v0 > 3 {
+                        gy += 1;
+                        continue;
+                    }
+                    4usize << (v0 - 1)
+                } else {
+                    if v0 > 2 {
+                        gy += 1;
+                        continue;
+                    }
+                    4 + 2 * usize::from(v0 - 1)
+                };
+                if gx == 1 && wd0 > 8 {
+                    gy += 1;
+                    continue;
+                }
+                let off0 = gy * 4 * stride + gx * 8;
+                if wd0 >= 16 && off0 + 3 * stride + 14 > dst.len() {
+                    gy += 1;
+                    continue;
+                }
+                let e0 = (lut.e[l0] << shift) as i16;
+                let i0 = (lut.i[l0] << shift) as i16;
+                let h0 = (((l0 >> 4) as i32) << shift) as i16;
 
-            edge_h_avx512::<BPC>(dst, off0, stride, wd0, e0, i0, h0);
-            gy += 1;
+                if wd0 == 4 && gy + 1 < y_end && mask[(gy + 1) * mask_stride + gx] == v0 {
+                    let l1 = level_or(
+                        level,
+                        (gy + 1) * lvl_stride + gx,
+                        (gy + 1) * lvl_stride + gx - 1,
+                        lvl_idx,
+                    );
+                    if l1 > 0 && l1 < 64 {
+                        let off1 = (gy + 1) * 4 * stride + gx * 8;
+                        let e1 = (lut.e[l1] << shift) as i16;
+                        let i1 = (lut.i[l1] << shift) as i16;
+                        let h1 = (((l1 >> 4) as i32) << shift) as i16;
+                        edge_h_pair_avx512::<BPC>(
+                            dst, off0, off1, stride, 4, e0, i0, h0, e1, i1, h1,
+                        );
+                        gy += 2;
+                        continue;
+                    }
+                }
+
+                edge_h_avx512::<BPC>(dst, off0, stride, wd0, e0, i0, h0);
+                gy += 1;
+            }
+            gy_chunk = y_end;
         }
     }
+}
+
+/// Dört 128 bit şeritte aynı anda 8×8 `u16` devrik (şerit içi; iki kez
+/// uygulanınca kimlik).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn devrik8x16(a: &mut [__m512i; 8]) {
+    let mut t = *a;
+    for i in 0..4 {
+        t[i] = _mm512_unpacklo_epi16(a[2 * i], a[2 * i + 1]);
+        t[i + 4] = _mm512_unpackhi_epi16(a[2 * i], a[2 * i + 1]);
+    }
+    let mut u = t;
+    for j in 0..2 {
+        for k in 0..2 {
+            let (x, y) = (t[4 * j + 2 * k], t[4 * j + 2 * k + 1]);
+            u[4 * j + k] = _mm512_unpacklo_epi32(x, y);
+            u[4 * j + 2 + k] = _mm512_unpackhi_epi32(x, y);
+        }
+    }
+    for p in 0..4 {
+        let (x, y) = (u[2 * p], u[2 * p + 1]);
+        a[2 * p] = _mm512_unpacklo_epi64(x, y);
+        a[2 * p + 1] = _mm512_unpackhi_epi64(x, y);
+    }
+}
+
+/// Bir sütundaki en çok 8 birimi (32 satır) dikey kenarda süzer: satırlar
+/// 32 bayt (16 piksel) okunur, şerit içi 8×8 `u16` devrikle sütun
+/// vektörlerine çevrilir ve ortak 16 bit gövdeyle süzülür. Erişim sınırın
+/// dışına taşacaksa `false` döner.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn lpf_h_genis16<const BPC: u32, const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: &[u8],
+    mask_stride: usize,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    tabs: &GenisTablo16,
+    gx: usize,
+    gy0: usize,
+    n_units: usize,
+) -> bool {
+    let x = 4 * gx;
+    let n_rows = 4 * n_units;
+    let row0 = 4 * gy0;
+    if x < 8 || (row0 + n_rows - 1) * stride + 2 * (x + 8) > dst.len() {
+        return false;
+    }
+    let max_v: i8 = if PLANE == 0 { 3 } else { 2 };
+    let mut mb = [0u8; 64];
+    let mut cb = [0u8; 64];
+    let mut pb = [0u8; 64];
+    let mut or_m = 0u8;
+    for k in 0..n_units {
+        let gy = gy0 + k;
+        let v = mask[gy * mask_stride + gx];
+        or_m |= v;
+        mb[k] = v;
+        let lv = &level[gy * lvl_stride + gx - 1..gy * lvl_stride + gx + 1];
+        pb[k] = lv[0][lvl_idx];
+        cb[k] = lv[1][lvl_idx];
+    }
+    if or_m == 0 {
+        return true;
+    }
+    let z = _mm512_setzero_si512();
+    let mv = mem::load_u8x64(&mb);
+    let lc = mem::load_u8x64(&cb);
+    let lp = mem::load_u8x64(&pb);
+    let lv = _mm512_mask_blend_epi8(_mm512_cmpeq_epi8_mask(lc, z), lc, lp);
+    let active = _mm512_cmpneq_epi8_mask(mv, z)
+        & _mm512_cmple_epu8_mask(mv, _mm512_set1_epi8(max_v))
+        & _mm512_cmpneq_epi8_mask(lv, z)
+        & _mm512_cmplt_epu8_mask(lv, _mm512_set1_epi8(64));
+    if active == 0 {
+        return true;
+    }
+    let l = _mm512_maskz_mov_epi8(active, lv);
+    let sh = _mm_cvtsi32_si128((BPC - 8) as i32);
+    let yay = mem::load_u8x64(&BIRIM_YAY16);
+    let w16 = |v8: __m512i| -> __m512i {
+        _mm512_permutexvar_epi16(yay, _mm512_cvtepu8_epi16(_mm512_castsi512_si256(v8)))
+    };
+    let e = _mm512_sll_epi16(
+        w16(_mm512_permutexvar_epi8(l, mem::load_u8x64(&tabs.e))),
+        sh,
+    );
+    let iv = _mm512_sll_epi16(
+        w16(_mm512_permutexvar_epi8(l, mem::load_u8x64(&tabs.i))),
+        sh,
+    );
+    let h = _mm512_sll_epi16(
+        w16(_mm512_permutexvar_epi8(l, mem::load_u8x64(&tabs.h))),
+        sh,
+    );
+    let code = w16(_mm512_maskz_mov_epi8(active, mv));
+    let px_mask: u32 = if n_rows == 32 {
+        u32::MAX
+    } else {
+        (1u32 << n_rows) - 1
+    };
+    let act = _mm512_cmpneq_epi16_mask(code, z) & px_mask;
+    let wide = _mm512_cmpge_epu16_mask(code, _mm512_set1_epi16(2)) & px_mask;
+    let w16m = if PLANE == 0 {
+        _mm512_cmpeq_epi16_mask(code, _mm512_set1_epi16(3)) & px_mask
+    } else {
+        0
+    };
+    // --- satırları yükle ve devir --------------------------------------------
+    let base = row0 * stride + 2 * (x - 8);
+    let half_at =
+        |j: usize, h: usize| mem::load_u8x16(mem::chunk::<u8, 16>(dst, base + j * stride + 16 * h));
+    let mut lo = [z; 8];
+    let mut hi = [z; 8];
+    for r in 0..8 {
+        for (hh, dst_arr) in [(0usize, &mut lo), (1usize, &mut hi)] {
+            let mut v = z;
+            if r < n_rows {
+                v = _mm512_castsi128_si512(half_at(r, hh));
+            }
+            if 8 + r < n_rows {
+                v = _mm512_inserti32x4::<1>(v, half_at(8 + r, hh));
+            }
+            if 16 + r < n_rows {
+                v = _mm512_inserti32x4::<2>(v, half_at(16 + r, hh));
+            }
+            if 24 + r < n_rows {
+                v = _mm512_inserti32x4::<3>(v, half_at(24 + r, hh));
+            }
+            dst_arr[r] = v;
+        }
+    }
+    devrik8x16(&mut lo);
+    devrik8x16(&mut hi);
+    // Sütunlar: lo[c] = sütun c (x−8+c), hi[c] = sütun 8+c.
+    let mut col = [
+        lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], hi[0], hi[1], hi[2], hi[3], hi[4], hi[5],
+        hi[6],
+    ];
+    let (w0, w1) = genis16_suz::<BPC, PLANE>(&mut col, e, iv, h, act, wide, w16m);
+    if w0 >= w1 {
+        return true;
+    }
+    // Yazmaç taşımaları; dilim kopyası `memcpy` çağrısına dönüşebiliyor.
+    #[allow(clippy::manual_memcpy)]
+    for k in 0..7 {
+        lo[1 + k] = col[k];
+        hi[k] = col[7 + k];
+    }
+    devrik8x16(&mut lo);
+    devrik8x16(&mut hi);
+    for r in 0..8 {
+        for (hh, src_arr) in [(0usize, &lo), (1usize, &hi)] {
+            let v = src_arr[r];
+            let mut put = |j: usize, x: __m128i| {
+                mem::store_u8x16(
+                    mem::chunk_mut::<u8, 16>(dst, base + j * stride + 16 * hh),
+                    x,
+                );
+            };
+            if r < n_rows {
+                put(r, _mm512_castsi512_si128(v));
+            }
+            if 8 + r < n_rows {
+                put(8 + r, _mm512_extracti32x4_epi32::<1>(v));
+            }
+            if 16 + r < n_rows {
+                put(16 + r, _mm512_extracti32x4_epi32::<2>(v));
+            }
+            if 24 + r < n_rows {
+                put(24 + r, _mm512_extracti32x4_epi32::<3>(v));
+            }
+        }
+    }
+    true
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
