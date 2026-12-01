@@ -54,6 +54,75 @@ pub fn chunk_mut<T, const N: usize>(s: &mut [T], at: usize) -> &mut [T; N] {
         .expect("SIMD saklaması dilim sınırını aşıyor")
 }
 
+/// `R` satırlık, satır başına en az `W` bayt erişilebilir pencere: sınır
+/// denetimi kurulurken **bir kez** yapılır, satır erişimleri denetimsizdir
+/// (SIMD çekirdeklerinin satır başına tekrarlanan dilim denetimlerini
+/// kaldırır). `satir::<N>(y)` için `y < R` ve `N <= W` derleme zamanında
+/// sabit katlanır; aşım panik verir.
+#[derive(Clone, Copy)]
+pub struct Satirlar<'a, const R: usize, const W: usize> {
+    s: &'a [u8],
+    stride: usize,
+}
+
+impl<'a, const R: usize, const W: usize> Satirlar<'a, R, W> {
+    /// `s[o..]` üzerinde `stride` adımlı pencere; `R` satırın her biri `W`
+    /// bayta kadar okunabiliyorsa `Some`.
+    #[inline(always)]
+    #[must_use]
+    pub fn yeni(s: &'a [u8], o: usize, stride: usize) -> Option<Self> {
+        const { assert!(R > 0 && W > 0) };
+        let son = stride.checked_mul(R - 1)?.checked_add(W)?;
+        let s = s.get(o..)?;
+        (s.len() >= son).then_some(Self { s, stride })
+    }
+
+    /// Satır `y`'nin ilk `N` baytı.
+    #[inline(always)]
+    #[must_use]
+    pub fn satir<const N: usize>(&self, y: usize) -> &'a [u8; N] {
+        const { assert!(N <= W) };
+        assert!(y < R, "Satirlar: satır aralık dışı");
+        // SAFETY: `yeni` `(R - 1) * stride + W <= s.len()` olduğunu taşmasız
+        // doğruladı; `y < R` ve `N <= W` iken `y * stride + N` bu sınırın
+        // içindedir. Paylaşılan referanstan `[u8; N]` (hizalama 1) okunur.
+        unsafe { &*self.s.as_ptr().add(y * self.stride).cast::<[u8; N]>() }
+    }
+}
+
+/// [`Satirlar`]'ın yazılabilir eşi (`dst` satır saklamaları).
+pub struct SatirlarMut<'a, const R: usize, const W: usize> {
+    s: &'a mut [u8],
+    stride: usize,
+}
+
+impl<'a, const R: usize, const W: usize> SatirlarMut<'a, R, W> {
+    /// `s[o..]` üzerinde `stride` adımlı yazılabilir pencere.
+    #[inline(always)]
+    #[must_use]
+    pub fn yeni(s: &'a mut [u8], o: usize, stride: usize) -> Option<Self> {
+        const { assert!(R > 0 && W > 0) };
+        let son = stride.checked_mul(R - 1)?.checked_add(W)?;
+        let s = s.get_mut(o..)?;
+        if s.len() >= son {
+            Some(Self { s, stride })
+        } else {
+            None
+        }
+    }
+
+    /// Satır `y`'nin ilk `N` baytı (yazma).
+    #[inline(always)]
+    #[must_use]
+    pub fn satir_mut<const N: usize>(&mut self, y: usize) -> &mut [u8; N] {
+        const { assert!(N <= W) };
+        assert!(y < R, "SatirlarMut: satır aralık dışı");
+        // SAFETY: bkz. [`Satirlar::satir`]; `&mut self` tek yazarı garanti eder
+        // ve dönen referans `self`'in ödüncüne bağlıdır.
+        unsafe { &mut *self.s.as_mut_ptr().add(y * self.stride).cast::<[u8; N]>() }
+    }
+}
+
 /// 16 baytı hizasız yükler.
 #[target_feature(enable = "sse2")]
 #[inline]

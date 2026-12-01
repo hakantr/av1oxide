@@ -35,7 +35,10 @@
 
 use super::cdef::{DIR_AB, MAX_ROWS, TAPS16, Tap, ilog2};
 use super::cdef_sse::{SEL4, SEL8, VSEL4, VSEL8, dir_ok, filter_ok, filter_skaler};
-use super::mem::{chunk, chunk_mut, load_i32x16, load_u8x16, load_u8x64, store_u8_k, store_u8x16};
+use super::mem::{
+    Satirlar, SatirlarMut, chunk, chunk_mut, load_i32x16, load_u8x16, load_u8x64, store_u8_k,
+    store_u8x16,
+};
 use crate::cpu::Avx512IclToken;
 use crate::dsp::cdef::{
     CdefBitDepth, CdefBlockSize, CdefDirFn, CdefDirResult, CdefDsp, CdefEdgeFlags, CdefFilterFn,
@@ -355,6 +358,15 @@ fn edge_row<const W: usize>(s: &[u8], o: usize) -> __m128i {
     } else {
         v
     }
+}
+
+/// [`edge_row::<8>`]'in denetimi önceden yapılmış eşi (12 baytlık satır).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn kenar12(r: &[u8; 12]) -> __m128i {
+    let (a, b) = r.split_at(8);
+    let v = _mm_cvtsi64_si128(i64::from_le_bytes(a.try_into().unwrap_or([0; 8])));
+    _mm_insert_epi32::<2>(v, i32::from_le_bytes(b.try_into().unwrap_or([0; 4])))
 }
 
 /// 8 bpc blok satırı: sütun −2, −1 `left`'ten (`l`), `0 .. w+2` `dst`'den.
@@ -854,16 +866,22 @@ fn packed_filter4(
             | (i64::from(le!(u16, 2, dst, off + 4)) << 48)
     };
     // Son satır geniş okumaya elverişliyse diğer gövde satırları da elverişlidir.
-    let src = if dst.len().saturating_sub(3 * stride) >= 8 {
+    let hizli = (
+        Satirlar::<4, 8>::yeni(dst, 0, stride),
+        Satirlar::<2, 8>::yeni(top, 0, stride),
+        Satirlar::<2, 8>::yeni(bottom, 0, stride),
+    );
+    let src = if let (Some(d), Some(t), Some(bo)) = hizli {
+        let q = |r: &[u8; 8]| i64::from_le_bytes(*r);
         let body = _mm512_setr_epi64(
-            le!(i64, 8, top, 0),
-            le!(i64, 8, top, stride),
-            le!(i64, 8, dst, 0),
-            le!(i64, 8, dst, stride),
-            le!(i64, 8, dst, 2 * stride),
-            le!(i64, 8, dst, 3 * stride),
-            le!(i64, 8, bottom, 0),
-            le!(i64, 8, bottom, stride),
+            q(t.satir(0)),
+            q(t.satir(1)),
+            q(d.satir(0)),
+            q(d.satir(1)),
+            q(d.satir(2)),
+            q(d.satir(3)),
+            q(bo.satir(0)),
+            q(bo.satir(1)),
         );
         _mm512_permutex2var_epi8(
             body,
@@ -889,10 +907,13 @@ fn packed_filter4(
         _ => packed_dortluk::<false, true>(src, &k),
     };
     let out = _mm512_cvtepi32_epi8(r);
-    *chunk_mut::<u8, 4>(dst, 0) = _mm_cvtsi128_si32(out).to_le_bytes();
-    *chunk_mut::<u8, 4>(dst, stride) = _mm_extract_epi32::<1>(out).to_le_bytes();
-    *chunk_mut::<u8, 4>(dst, 2 * stride) = _mm_extract_epi32::<2>(out).to_le_bytes();
-    *chunk_mut::<u8, 4>(dst, 3 * stride) = _mm_extract_epi32::<3>(out).to_le_bytes();
+    let Some(mut d) = SatirlarMut::<4, 4>::yeni(dst, 0, stride) else {
+        unreachable!("CDEF 4x4: dst sınırı girişte denetlendi")
+    };
+    *d.satir_mut::<4>(0) = _mm_cvtsi128_si32(out).to_le_bytes();
+    *d.satir_mut::<4>(1) = _mm_extract_epi32::<1>(out).to_le_bytes();
+    *d.satir_mut::<4>(2) = _mm_extract_epi32::<2>(out).to_le_bytes();
+    *d.satir_mut::<4>(3) = _mm_extract_epi32::<3>(out).to_le_bytes();
 }
 
 // 16 bayt aralıklı sekiz satırdan bir 4×4 bölgenin 8×8 komşuluğunu seçer.
@@ -920,16 +941,22 @@ fn packed_filter8(
 ) {
     // Yazmaç başına dört satır. Bütün giriş satırları çıktı yazılmadan önce
     // yüklenir, böylece alt gruplar da özgün komşu pikselleri kullanır.
-    let (a, b, c) = if dst.len().saturating_sub(7 * stride) >= 16 {
+    // Satır pencereleri sınırı bir kez denetler (satır başına dilim denetimi yok).
+    let hizli = (
+        Satirlar::<8, 16>::yeni(dst, 0, stride),
+        Satirlar::<2, 12>::yeni(top, 0, stride),
+        Satirlar::<2, 12>::yeni(bottom, 0, stride),
+    );
+    let (a, b, c) = if let (Some(d), Some(t), Some(bo)) = hizli {
         let edge = z4(
-            edge_row::<8>(top, 0),
-            edge_row::<8>(top, stride),
-            edge_row::<8>(bottom, 0),
-            edge_row::<8>(bottom, stride),
+            kenar12(t.satir(0)),
+            kenar12(t.satir(1)),
+            kenar12(bo.satir(0)),
+            kenar12(bo.satir(1)),
         );
         let left = _mm512_castsi128_si512(load_u8x16(chunk::<u8, 16>(left, 0)));
         let body = |first: usize, perm: &[u8; 64]| {
-            let row = |y: usize| load_u8x16(chunk::<u8, 16>(dst, y * stride));
+            let row = |y: usize| load_u8x16(d.satir::<16>(y));
             let raw = z4(row(first), row(first + 1), row(first + 2), row(first + 3));
             let prefix =
                 _mm512_maskz_permutexvar_epi8(0x0003_0003_0003_0003, load_u8x64(perm), left);
@@ -1009,16 +1036,17 @@ fn packed_filter8_yaz<const PRI: bool, const SEC: bool>(
     let birlestir = load_u8x64(&PACKED_BIRLESTIR);
     let ust = _mm512_castsi512_si256(_mm512_permutex2var_epi8(tl, birlestir, tr));
     let alt = _mm512_castsi512_si256(_mm512_permutex2var_epi8(bl, birlestir, br));
+    let Some(mut d) = SatirlarMut::<8, 8>::yeni(dst, 0, stride) else {
+        unreachable!("CDEF 8x8: dst sınırı girişte denetlendi")
+    };
     for (half, v) in [ust, alt].into_iter().enumerate() {
         let row = half * 4;
         let first = _mm256_castsi256_si128(v);
         let second = _mm256_extracti128_si256::<1>(v);
-        *chunk_mut::<u8, 8>(dst, row * stride) = _mm_cvtsi128_si64(first).to_le_bytes();
-        *chunk_mut::<u8, 8>(dst, (row + 1) * stride) =
-            _mm_cvtsi128_si64(_mm_srli_si128::<8>(first)).to_le_bytes();
-        *chunk_mut::<u8, 8>(dst, (row + 2) * stride) = _mm_cvtsi128_si64(second).to_le_bytes();
-        *chunk_mut::<u8, 8>(dst, (row + 3) * stride) =
-            _mm_cvtsi128_si64(_mm_srli_si128::<8>(second)).to_le_bytes();
+        *d.satir_mut::<8>(row) = _mm_cvtsi128_si64(first).to_le_bytes();
+        *d.satir_mut::<8>(row + 1) = _mm_cvtsi128_si64(_mm_srli_si128::<8>(first)).to_le_bytes();
+        *d.satir_mut::<8>(row + 2) = _mm_cvtsi128_si64(second).to_le_bytes();
+        *d.satir_mut::<8>(row + 3) = _mm_cvtsi128_si64(_mm_srli_si128::<8>(second)).to_le_bytes();
     }
 }
 

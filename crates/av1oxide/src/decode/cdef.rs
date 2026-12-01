@@ -505,6 +505,30 @@ fn copy_2px(dst: &mut [u8], src: &[u8], bpp: usize) {
     }
 }
 
+/// Sol/sağ iki sütunluk yedek (dav1d `backup2x8`): `h` satırın `o`'dan
+/// başlayan iki pikseli `dst`'ye paketlenir. Sık boylar (8 bpc 8 ve 4 satır)
+/// tek sınır denetimli, açılmış sabit boylu kopyadır.
+#[inline(always)]
+fn yedekle_2sutun(dst: &mut [u8; 32], src: &[u8], o: usize, stride: usize, h: usize, bpp: usize) {
+    #[inline(always)]
+    fn sabit<const H: usize>(dst: &mut [u8; 32], src: &[u8], o: usize, stride: usize) {
+        let s = &src[o..o + (H - 1) * stride + 2];
+        for r in 0..H {
+            let v = u16::from_ne_bytes([s[r * stride], s[r * stride + 1]]);
+            dst[2 * r..2 * r + 2].copy_from_slice(&v.to_ne_bytes());
+        }
+    }
+    match (bpp, h) {
+        (1, 8) => sabit::<8>(dst, src, o, stride),
+        (1, 4) => sabit::<4>(dst, src, o, stride),
+        _ => {
+            for r in 0..h {
+                copy_2px(&mut dst[r * 2 * bpp..], &src[o + r * stride..], bpp);
+            }
+        }
+    }
+}
+
 /// Satır yedek tamponlarının sağ payı: en sağ blok, sağ komşusu olmasa da
 /// çekirdek sözleşmesinin istediği `w + 4` sütunu okuyabilir (skaler yola
 /// düşmez).
@@ -658,8 +682,10 @@ pub(crate) fn apply(
         if p == 0 { bx4 * 4 } else { (bx4 * 4) >> ss_hor }
     };
     let plane_w = |p: usize| if p == 0 { 8usize } else { 8usize >> ss_hor };
-    let mut left_bak = [[0u8; 32]; 3];
-    let mut right_save = [[0u8; 32]; 3];
+    // Çift tampon (dav1d `lr_bak[bit]`/`lr_bak[!bit]`): sağ yedek bir sonraki
+    // bloğun sol yedeğidir; kopyalamak yerine `bit` çevrilir.
+    let mut lr_bak = [[[0u8; 32]; 3]; 2];
+    let mut bit = 0usize;
 
     for band in 0..n_bands {
         let by = band * 2;
@@ -746,18 +772,18 @@ pub(crate) fn apply(
                     for p in 0..n_planes {
                         let group = usize::from(p != 0);
                         let h = plane_h(p);
-                        if prev_saved[group] {
-                            left_bak[p] = right_save[p];
-                        } else {
+                        if !prev_saved[group] {
                             let stride = plane_stride(p);
                             let x0 = plane_x(p, bx) - 2;
                             let y0 = plane_y(p, by);
-                            let src = &pic.data[p];
-                            for r in 0..h {
-                                let so = (y0 + r) * stride + x0 * bpp;
-                                let dof = r * 2 * bpp;
-                                copy_2px(&mut left_bak[p][dof..], &src[so..], bpp);
-                            }
+                            yedekle_2sutun(
+                                &mut lr_bak[bit][p],
+                                &pic.data[p],
+                                y0 * stride + x0 * bpp,
+                                stride,
+                                h,
+                                bpp,
+                            );
                         }
                     }
                 }
@@ -774,13 +800,14 @@ pub(crate) fn apply(
                         let stride = plane_stride(p);
                         let x0 = plane_x(p, bx) + plane_w(p) - 2;
                         let y0 = plane_y(p, by);
-                        let h = plane_h(p);
-                        let src = &pic.data[p];
-                        for r in 0..h {
-                            let so = (y0 + r) * stride + x0 * bpp;
-                            let dof = r * 2 * bpp;
-                            copy_2px(&mut right_save[p][dof..], &src[so..], bpp);
-                        }
+                        yedekle_2sutun(
+                            &mut lr_bak[bit ^ 1][p],
+                            &pic.data[p],
+                            y0 * stride + x0 * bpp,
+                            stride,
+                            plane_h(p),
+                            bpp,
+                        );
                         new_saved[group] = true;
                     }
                 }
@@ -836,7 +863,7 @@ pub(crate) fn apply(
                             dir,
                             damping as u8,
                             edges,
-                            &left_bak[0],
+                            &lr_bak[bit][0],
                             &top_cur[0],
                             &mut bot[0],
                             have_left,
@@ -866,7 +893,7 @@ pub(crate) fn apply(
                         0,
                         damping as u8,
                         edges,
-                        &left_bak[0],
+                        &lr_bak[bit][0],
                         &top_cur[0],
                         &mut bot[0],
                         have_left,
@@ -905,7 +932,7 @@ pub(crate) fn apply(
                             uvdir,
                             (damping - 1) as u8,
                             edges,
-                            &left_bak[p],
+                            &lr_bak[bit][p],
                             &top_cur[p],
                             &mut bot[p],
                             have_left,
@@ -923,6 +950,7 @@ pub(crate) fn apply(
                 }
 
                 prev_saved = new_saved;
+                bit ^= 1;
                 bx += 2;
             }
         }
