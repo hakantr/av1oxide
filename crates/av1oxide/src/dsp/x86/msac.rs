@@ -290,12 +290,16 @@ fn bool_adapt_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u32 {
     if update {
         let count = u32::from(cdf[1]);
         let rate = (4 + (count >> 4)).min(31);
+        // Dalsız güncelleme (çözülen bit tahmin edilemez): `bit = 1` →
+        // `c0 + ((32768 − c0) >> rate)`, `bit = 0` → `c0 − (c0 >> rate)`.
+        // `m = −bit`: `x = bit ? 32768 − c0 : c0` (ikisi de ≥ 0),
+        // `n = ¬m`: `(y ^ n) − n = bit ? y : −y`.
         let c0_i = c0 as i32;
-        cdf[0] = if bit != 0 {
-            (c0_i + ((32768 - c0_i) >> rate)) as u16
-        } else {
-            (c0_i - (c0_i >> rate)) as u16
-        };
+        let m = -(bit as i32);
+        let x = (c0_i ^ m) + (m & 32769);
+        let y = x >> rate;
+        let n = !m;
+        cdf[0] = (c0_i + ((y ^ n) - n)) as u16;
         cdf[1] = (count + u32::from(count < 32)) as u16;
     }
 
