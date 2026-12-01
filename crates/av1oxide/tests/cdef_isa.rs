@@ -420,3 +420,42 @@ fn p30_zorlanmis_duzeylerde_yuva_govdesi_skalerle_ayni() {
     }
     println!("[P30 zorlanmış düzeyler] {n} blok yuvadan == skaler");
 }
+
+/// Tam kenarlı 8 bpc 4×4/8×8'de gövde dilimi, sözleşmenin en küçük boyuna
+/// (`(h − 1) · stride + w + 2`) kısaltılır: paketli çekirdeğin satır penceresi
+/// (`(h − 1) · stride + 8/16`) yetmez, soğuk yol sözleşmeyi denetleyip genel
+/// yola geçer; sonuç skalerle bit düzeyinde aynı olmalıdır.
+#[test]
+fn p30_paketli_fb_en_kisa_govde_diliminde_skaler_ile_ayni() {
+    const T: &str = "cdef_isa::p30_paketli_fb_en_kisa_govde_diliminde_skaler_ile_ayni";
+    let mut n = 0usize;
+    for g in govdeler(T, 8) {
+        let Some(f) = g.fb else {
+            continue;
+        };
+        let mut rng = Rng::new(0x9A30_CDEF_0000_0007);
+        for size_code in [0u8, 2] {
+            for i in 0..600usize {
+                let mut case = random_case(&mut rng, 1, 8, size_code, (i % 4) as u8);
+                case.edges = 0b1111;
+                let a = run_filter(&case, scalar_filter(&case));
+                let (w, h) = (block_size(size_code).w(), block_size(size_code).h());
+                let (dst0, left, top, bottom) = common::cdef_fixture::slices(&case);
+                let en_az = (h - 1) * case.stride + w + 2;
+                let mut d = dst0[..en_az.min(dst0.len())].to_vec();
+                f(&mut d, case.stride, left, top, bottom, params(&case));
+                for y in 0..h {
+                    let r = y * case.stride..y * case.stride + w;
+                    assert_eq!(
+                        d[r],
+                        a[y * w..y * w + w],
+                        "{} en kısa gövde {size_code} blok {i}",
+                        g.ad
+                    );
+                }
+                n += 1;
+            }
+        }
+    }
+    println!("[P30 fb kısa gövde] {n} blok ISA == skaler");
+}
