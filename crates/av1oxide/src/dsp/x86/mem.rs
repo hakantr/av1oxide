@@ -22,10 +22,10 @@
 #![allow(unsafe_code, clippy::items_after_test_module)]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_mask_storeu_epi8, _mm_mask_storeu_epi16,
-    _mm_storel_epi64, _mm_storeu_si32, _mm_storeu_si128, _mm256_cmpge_epu32_mask,
-    _mm256_loadu_si256, _mm256_mask_storeu_epi8, _mm256_set1_epi32, _mm256_storeu_si256,
-    _mm512_i32gather_epi64, _mm512_loadu_si512, _mm512_maskz_loadu_epi8, _mm512_storeu_si512,
+    __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_mask_storeu_epi8, _mm_storel_epi64,
+    _mm_storeu_si32, _mm_storeu_si128, _mm256_cmpge_epu32_mask, _mm256_loadu_si256,
+    _mm256_mask_storeu_epi8, _mm256_set1_epi32, _mm256_storeu_si256, _mm512_i32gather_epi64,
+    _mm512_loadu_si512, _mm512_maskz_loadu_epi8, _mm512_storeu_si512,
 };
 use core::arch::x86_64::{
     __m128i as M128, _mm_setr_epi32, _mm256_and_si256, _mm256_blend_epi16, _mm256_cvtepu8_epi16,
@@ -127,23 +127,6 @@ pub fn store_u8_k<const N: usize>(dst: &mut [u8; N], v: __m128i, k: u16) {
     // yazılmaz. (3) hizalama/takma ad: hizasız maskeli saklamadır; `&mut` tek
     // erişim yoludur.
     unsafe { _mm_mask_storeu_epi8(dst.as_mut_ptr().cast::<i8>(), k, v) }
-}
-
-/// P30 — AVX-512 maskeli 16 bit saklama: `v`'nin `k` maskesindeki 16 bit
-/// lane'lerini `dst`'ye (küçük sonlu) yazar. `k`'nın yalnız `N / 2`'den küçük
-/// bitleri kullanılır (en çok 8 lane); yazılan her bayt dizinin içindedir.
-#[target_feature(enable = "avx512bw,avx512vl")]
-#[inline]
-pub fn store_u16_k<const N: usize>(dst: &mut [u8; N], v: __m128i, k: u8) {
-    const { assert!(N >= 2, "maskeli 16 bit saklama en az bir lane") };
-    let lanes = if N / 2 < 8 { N / 2 } else { 8 };
-    let k = k & ((1u32 << lanes) - 1) as u8;
-    // SAFETY: (1) ISA: `_mm_mask_storeu_epi16` AVX512BW + VL'dir; işlev bu
-    // özellikleri taşır. (2) sınır: maske yalnız `i < min(N/2, 8)` lane'lerini
-    // seçer; lane `i` `dst[2i .. 2i+2]`'ye yazar ve `2i + 2 <= N`. (3)
-    // hizalama/takma ad: hizasız maskeli saklamadır (işaretçi `i16`'ya
-    // dönüştürülür ama yalnız komuta verilir); `&mut` tek erişim yoludur.
-    unsafe { _mm_mask_storeu_epi16(dst.as_mut_ptr().cast::<i16>(), k, v) }
 }
 
 /// 16 i16'yı hizasız yükler.

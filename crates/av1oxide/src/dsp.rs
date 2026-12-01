@@ -2604,7 +2604,7 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         implementation: "avx512icl",
         requires: CpuFlags::AVX512ICL,
         default: true,
-        decision: "P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 10 bit filter 8x8: AVX512ICL 46,38/44,16 ns, AVX2 61,85/59,05 ns (eşli oran 0,75/0,75), dav1d-avx512icl 31,16/30,12 ns (1,49×/1,47×); varsayılan (çözme hattı f4-cdef-kapisi.md)",
+        decision: "P30+: 10 bit filter 8x8: 4×4 dörtlük başına iki yazmaçlık komşuluk tablosu (vpermi2w + vpdpwssd, kenarlar −16384; dav1d düzeni) AVX512ICL 29,57 ns, AVX2 54,02 ns (çekirdek 6, 1024 blok × 400 tur, en iyi 7); önceki gövde: P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 10 bit filter 8x8: AVX512ICL 46,38/44,16 ns, AVX2 61,85/59,05 ns (eşli oran 0,75/0,75), dav1d-avx512icl 31,16/30,12 ns (1,49×/1,47×); varsayılan (çözme hattı f4-cdef-kapisi.md)",
     },
     IsaCandidate {
         family: "cdef",
@@ -2613,7 +2613,7 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         implementation: "avx512icl",
         requires: CpuFlags::AVX512ICL,
         default: true,
-        decision: "P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 10 bit filter 4x8: AVX512ICL 36,24/34,50 ns, AVX2 46,50/44,84 ns (eşli oran 0,78/0,78), dav1d-avx512icl 15,81/13,78 ns (2,29×/2,50×); varsayılan (çözme hattı f4-cdef-kapisi.md)",
+        decision: "P30+: 10 bit filter 4x8: 4×4 dörtlük başına iki yazmaçlık komşuluk tablosu (vpermi2w + vpdpwssd, kenarlar −16384; dav1d düzeni) AVX512ICL 20,42 ns, AVX2 40,98 ns (çekirdek 6, 1024 blok × 400 tur, en iyi 7); önceki gövde: P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 10 bit filter 4x8: AVX512ICL 36,24/34,50 ns, AVX2 46,50/44,84 ns (eşli oran 0,78/0,78), dav1d-avx512icl 15,81/13,78 ns (2,29×/2,50×); varsayılan (çözme hattı f4-cdef-kapisi.md)",
     },
     IsaCandidate {
         family: "cdef",
@@ -2621,8 +2621,8 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         bit_depth: 10,
         implementation: "avx512icl",
         requires: CpuFlags::AVX512ICL,
-        default: false,
-        decision: "P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 10 bit filter 4x4: AVX512ICL 34,00/32,57 ns, AVX2 32,80/31,38 ns (eşli oran 1,04/1,04), dav1d-avx512icl 11,05/8,66 ns (3,08×/3,76×); varsayılan değil: AVX2'den yavaş, yuva AVX2'de",
+        default: true,
+        decision: "P30+: 10 bit filter 4x4: 4×4 dörtlük başına iki yazmaçlık komşuluk tablosu (vpermi2w + vpdpwssd, kenarlar −16384; dav1d düzeni) AVX512ICL 13,38 ns, AVX2 27,28 ns (çekirdek 6, 1024 blok × 400 tur, en iyi 7); önceki gövde: P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 10 bit filter 4x4: AVX512ICL 34,00/32,57 ns, AVX2 32,80/31,38 ns (eşli oran 1,04/1,04), dav1d-avx512icl 11,05/8,66 ns (3,08×/3,76×); varsayılan değil: AVX2'den yavaş, yuva AVX2'de",
     },
     IsaCandidate {
         family: "cdef",
@@ -2631,7 +2631,7 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         implementation: "avx512icl",
         requires: CpuFlags::AVX512ICL,
         default: true,
-        decision: "P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 12 bit filter 8x8: AVX512ICL 46,27/45,84 ns, AVX2 61,79/61,29 ns (eşli oran 0,75/0,75), dav1d-avx512icl 30,99/31,36 ns (1,49×/1,46×); varsayılan (çözme hattı f4-cdef-kapisi.md)",
+        decision: "P30+: 12 bit filter 8x8: 4×4 dörtlük başına iki yazmaçlık komşuluk tablosu (vpermi2w + vpdpwssd, kenarlar −16384; dav1d düzeni) AVX512ICL 28,71 ns, AVX2 53,33 ns (çekirdek 6, 1024 blok × 400 tur, en iyi 7); önceki gövde: P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 12 bit filter 8x8: AVX512ICL 46,27/45,84 ns, AVX2 61,79/61,29 ns (eşli oran 0,75/0,75), dav1d-avx512icl 30,99/31,36 ns (1,49×/1,46×); varsayılan (çözme hattı f4-cdef-kapisi.md)",
     },
     IsaCandidate {
         family: "cdef",
@@ -2640,7 +2640,7 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         implementation: "avx512icl",
         requires: CpuFlags::AVX512ICL,
         default: true,
-        decision: "P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 12 bit filter 4x8: AVX512ICL 36,19/37,08 ns, AVX2 45,92/46,33 ns (eşli oran 0,78/0,82), dav1d-avx512icl 15,48/14,58 ns (2,34×/2,54×); varsayılan (çözme hattı f4-cdef-kapisi.md)",
+        decision: "P30+: 12 bit filter 4x8: 4×4 dörtlük başına iki yazmaçlık komşuluk tablosu (vpermi2w + vpdpwssd, kenarlar −16384; dav1d düzeni) AVX512ICL 20,51 ns, AVX2 41,11 ns (çekirdek 6, 1024 blok × 400 tur, en iyi 7); önceki gövde: P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 12 bit filter 4x8: AVX512ICL 36,19/37,08 ns, AVX2 45,92/46,33 ns (eşli oran 0,78/0,82), dav1d-avx512icl 15,48/14,58 ns (2,34×/2,54×); varsayılan (çözme hattı f4-cdef-kapisi.md)",
     },
     IsaCandidate {
         family: "cdef",
@@ -2648,8 +2648,8 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         bit_depth: 12,
         implementation: "avx512icl",
         requires: CpuFlags::AVX512ICL,
-        default: false,
-        decision: "P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 12 bit filter 4x4: AVX512ICL 33,96/35,18 ns, AVX2 32,20/32,37 ns (eşli oran 1,05/1,05), dav1d-avx512icl 10,99/9,45 ns (3,09×/3,72×); varsayılan değil: AVX2'den yavaş, yuva AVX2'de",
+        default: true,
+        decision: "P30+: 12 bit filter 4x4: 4×4 dörtlük başına iki yazmaçlık komşuluk tablosu (vpermi2w + vpdpwssd, kenarlar −16384; dav1d düzeni) AVX512ICL 13,40 ns, AVX2 27,25 ns (çekirdek 6, 1024 blok × 400 tur, en iyi 7); önceki gövde: P30: cdef-bench (aynı girdi, 9 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) 12 bit filter 4x4: AVX512ICL 33,96/35,18 ns, AVX2 32,20/32,37 ns (eşli oran 1,05/1,05), dav1d-avx512icl 10,99/9,45 ns (3,09×/3,72×); varsayılan değil: AVX2'den yavaş, yuva AVX2'de",
     },
     IsaCandidate {
         family: "mc",
