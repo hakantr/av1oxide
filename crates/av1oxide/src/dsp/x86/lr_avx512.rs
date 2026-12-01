@@ -29,6 +29,12 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
+    __m128i, _mm_cvtsi32_si128, _mm_packus_epi16, _mm256_castsi256_si128, _mm256_extracti128_si256,
+    _mm512_add_epi16, _mm512_castsi512_si256, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
+    _mm512_max_epi16, _mm512_min_epi16, _mm512_packus_epi16, _mm512_permutexvar_epi8,
+    _mm512_slli_epi32,
+};
+use core::arch::x86_64::{
     __m256i, __m512i, _mm256_add_epi16, _mm256_cvtepu8_epi16, _mm512_add_epi32,
     _mm512_castsi128_si512, _mm512_castsi512_si128, _mm512_cmpge_epu8_mask, _mm512_cvtepi32_epi8,
     _mm512_cvtepu8_epi16, _mm512_cvtepu8_epi32, _mm512_cvtsepi32_epi16, _mm512_cvtusepi16_epi8,
@@ -37,11 +43,6 @@ use core::arch::x86_64::{
     _mm512_permutex2var_epi8, _mm512_permutexvar_epi64, _mm512_set1_epi8, _mm512_set1_epi16,
     _mm512_set1_epi32, _mm512_setr_epi64, _mm512_setzero_si512, _mm512_srai_epi32,
     _mm512_srli_epi32, _mm512_sub_epi32, _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
-};
-use core::arch::x86_64::{
-    _mm_cvtsi32_si128, _mm512_add_epi16, _mm512_castsi512_si256, _mm512_dpbusd_epi32,
-    _mm512_dpwssd_epi32, _mm512_max_epi16, _mm512_min_epi16, _mm512_packus_epi16,
-    _mm512_permutexvar_epi8,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -908,6 +909,64 @@ fn box5_row_h_avx512(
     }
 }
 
+/// [`box3_row_h_avx512`] ve [`box5_row_h_avx512`] tek geçişte (dav1d mix
+/// `.h`): 3'lü toplam `pad[j+1 .. j+4]`, 5'li toplam ona `pad[j]` ve
+/// `pad[j+4]` eklenerek; yükleme, genişletme ve unpack'ler bir kez yapılır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn box35_row_h_avx512(
+    sumsq3: &mut [i32; SGR_BUF_STRIDE],
+    sum3: &mut [i32; SGR_BUF_STRIDE],
+    sumsq5: &mut [i32; SGR_BUF_STRIDE],
+    sum5: &mut [i32; SGR_BUF_STRIDE],
+    pad: &[u8; PAD_ROW_LEN],
+    w: usize,
+) {
+    let z = _mm512_setzero_si512();
+    let perm = perm_interleave_idx();
+    let yuk = |o: usize| {
+        _mm512_permutexvar_epi64(
+            perm,
+            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, o))),
+        )
+    };
+    let mut j = 0usize;
+    while j < w + 2 {
+        let (a, b, c, d, e) = (yuk(j), yuk(j + 1), yuk(j + 2), yuk(j + 3), yuk(j + 4));
+        let lo = |v: __m512i| _mm512_unpacklo_epi16(v, z);
+        let hi = |v: __m512i| _mm512_unpackhi_epi16(v, z);
+        let s3_lo = _mm512_add_epi32(_mm512_add_epi32(lo(b), lo(c)), lo(d));
+        let s3_hi = _mm512_add_epi32(_mm512_add_epi32(hi(b), hi(c)), hi(d));
+        let s5_lo = _mm512_add_epi32(s3_lo, _mm512_add_epi32(lo(a), lo(e)));
+        let s5_hi = _mm512_add_epi32(s3_hi, _mm512_add_epi32(hi(a), hi(e)));
+        let bc_lo = _mm512_unpacklo_epi16(b, c);
+        let bc_hi = _mm512_unpackhi_epi16(b, c);
+        let ae_lo = _mm512_unpacklo_epi16(a, e);
+        let ae_hi = _mm512_unpackhi_epi16(a, e);
+        let q3_lo = _mm512_add_epi32(
+            _mm512_madd_epi16(bc_lo, bc_lo),
+            _mm512_madd_epi16(lo(d), lo(d)),
+        );
+        let q3_hi = _mm512_add_epi32(
+            _mm512_madd_epi16(bc_hi, bc_hi),
+            _mm512_madd_epi16(hi(d), hi(d)),
+        );
+        let q5_lo = _mm512_add_epi32(q3_lo, _mm512_madd_epi16(ae_lo, ae_lo));
+        let q5_hi = _mm512_add_epi32(q3_hi, _mm512_madd_epi16(ae_hi, ae_hi));
+        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum3, j), s3_lo);
+        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq3, j), q3_lo);
+        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum5, j), s5_lo);
+        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq5, j), q5_lo);
+        if j + 16 < SGR_BUF_STRIDE {
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum3, j + 16), s3_hi);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq3, j + 16), q3_hi);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum5, j + 16), s5_hi);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq5, j + 16), q5_hi);
+        }
+        j += 32;
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn box3_vert_avx512<const K: usize>(
@@ -1039,11 +1098,18 @@ fn calc_ab16(
     one_by_x: u32,
     tab: &XByX,
 ) -> (__m512i, __m512i) {
+    // `n ∈ {9, 25}`: `a·n` kaydırma/toplamayla; `b ≤ 25·255 < 2¹⁵` ve üst
+    // kelimesi 0 olduğundan `b² = pmaddwd(b, b)` (vpmulld yerine).
+    let an = if n == 9 {
+        _mm512_add_epi32(_mm512_slli_epi32::<3>(a), a)
+    } else {
+        _mm512_add_epi32(
+            _mm512_add_epi32(_mm512_slli_epi32::<4>(a), _mm512_slli_epi32::<3>(a)),
+            a,
+        )
+    };
     let p = _mm512_max_epi32(
-        _mm512_sub_epi32(
-            _mm512_mullo_epi32(a, _mm512_set1_epi32(n)),
-            _mm512_mullo_epi32(b, b),
-        ),
+        _mm512_sub_epi32(an, _mm512_madd_epi16(b, b)),
         _mm512_setzero_si512(),
     );
     let z = _mm512_srli_epi32::<20>(_mm512_add_epi32(
@@ -1057,8 +1123,11 @@ fn calc_ab16(
     let sel = _mm512_cmpge_epu8_mask(idx, _mm512_set1_epi8(-128));
     let xb = _mm512_mask_blend_epi8(sel, lo, hi);
     let x = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(xb));
+    // `b·one_by_x` (`b < 2¹⁵`, `one_by_x ≤ 455`) tek `pmaddwd`; `x ≤ 255`
+    // ile çarpım `< 2³¹`.
+    let b_obx = _mm512_madd_epi16(b, _mm512_set1_epi32(one_by_x as i32 & 0xffff));
     let na = _mm512_srli_epi32::<12>(_mm512_add_epi32(
-        _mm512_mullo_epi32(_mm512_mullo_epi32(x, b), _mm512_set1_epi32(one_by_x as i32)),
+        _mm512_mullo_epi32(x, b_obx),
         _mm512_set1_epi32(1 << 11),
     ));
     (na, x)
@@ -1107,77 +1176,99 @@ fn finish_filter_row1_avx512<const K: usize>(
     ap: [usize; 3],
     w: usize,
 ) {
-    let (b0, b1, b2) = (&ab.s[ap[0]], &ab.s[ap[1]], &ab.s[ap[2]]);
-    let (a0, a1, a2) = (&ab.sq[ap[0]], &ab.sq[ap[1]], &ab.sq[ap[2]]);
-    let c4 = _mm512_set1_epi32(4);
-    let c3 = _mm512_set1_epi32(3);
     let rnd = _mm512_set1_epi32(1 << 8);
-    let mut src_row = [0u8; HOR_STRIDE];
-    src_row[..w].copy_from_slice(&dst[row_off..row_off + w]);
-
+    let src = &dst[row_off..row_off + w];
+    // `4·çapraz + 3·köşe = 3·(s3_üst + s3_alt) + 4·s3_orta + x_üst + x_alt`
+    // (`s3` yatay üçlü toplam; çarpma yok), kaynak satır doğrudan okunur.
+    let agirlik = |x: [&[i32; SGR_BUF_STRIDE]; 3], j: usize| {
+        let s3 = |v: &[i32; SGR_BUF_STRIDE]| {
+            let ld = |o: usize| mem::load_i32x16(mem::chunk::<i32, 16>(v, o));
+            let m = ld(j);
+            (
+                m,
+                _mm512_add_epi32(_mm512_add_epi32(ld(j - 1), m), ld(j + 1)),
+            )
+        };
+        let (m0, t0) = s3(x[0]);
+        let (_, t1) = s3(x[1]);
+        let (m2, t2) = s3(x[2]);
+        let dis = _mm512_add_epi32(t0, t2);
+        _mm512_add_epi32(
+            _mm512_add_epi32(
+                _mm512_add_epi32(_mm512_slli_epi32::<1>(dis), dis),
+                _mm512_slli_epi32::<2>(t1),
+            ),
+            _mm512_add_epi32(m0, m2),
+        )
+    };
     let mut i = 0usize;
     while i < w {
-        let src_v = _mm512_cvtepu8_epi32(mem::load_u8x16(mem::chunk::<u8, 16>(&src_row, i)));
+        let n = (w - i).min(16);
+        let src_v = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(mem::load_u8_kn(&src[i..], n)));
         let j = i + 1;
-        let b_cross = _mm512_add_epi32(
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(b1, j)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(b1, j - 1)),
-            ),
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(b1, j + 1)),
-                _mm512_add_epi32(
-                    mem::load_i32x16(mem::chunk::<i32, 16>(b0, j)),
-                    mem::load_i32x16(mem::chunk::<i32, 16>(b2, j)),
-                ),
-            ),
-        );
-        let b_diag = _mm512_add_epi32(
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(b0, j - 1)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(b2, j - 1)),
-            ),
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(b0, j + 1)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(b2, j + 1)),
-            ),
-        );
-        let a_v = _mm512_add_epi32(
-            _mm512_mullo_epi32(b_cross, c4),
-            _mm512_mullo_epi32(b_diag, c3),
-        );
-
-        let a_cross = _mm512_add_epi32(
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(a1, j)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(a1, j - 1)),
-            ),
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(a1, j + 1)),
-                _mm512_add_epi32(
-                    mem::load_i32x16(mem::chunk::<i32, 16>(a0, j)),
-                    mem::load_i32x16(mem::chunk::<i32, 16>(a2, j)),
-                ),
-            ),
-        );
-        let a_diag = _mm512_add_epi32(
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(a0, j - 1)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(a2, j - 1)),
-            ),
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(a0, j + 1)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(a2, j + 1)),
-            ),
-        );
-        let b_v = _mm512_add_epi32(
-            _mm512_mullo_epi32(a_cross, c4),
-            _mm512_mullo_epi32(a_diag, c3),
-        );
-
+        let a_v = agirlik([&ab.s[ap[0]], &ab.s[ap[1]], &ab.s[ap[2]]], j);
+        let b_v = agirlik([&ab.sq[ap[0]], &ab.sq[ap[1]], &ab.sq[ap[2]]], j);
         let prod = _mm512_mullo_epi32(a_v, src_v);
         let res = _mm512_srai_epi32::<9>(_mm512_add_epi32(_mm512_sub_epi32(b_v, prod), rnd));
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(tmp, i), res);
+        i += 16;
+    }
+}
+
+/// İki ardışık çıktı satırı (`[r0, r1, r2]` ve `[r1, r2, r3]` üçlüleri) için
+/// [`finish_filter_row1_avx512`] tek döngüde: her halka satırının yatay
+/// üçlü toplamı `s3` bir kez hesaplanır, `4·çapraz + 3·köşe = 3·(s3_üst +
+/// s3_alt) + 4·s3_orta + x_üst + x_alt` (çarpma yok); kaynak satırlar
+/// doğrudan okunur.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn finish_filter_row1_cift(
+    tmp: &mut [i32],
+    dst: &[u8],
+    row0_off: usize,
+    row1_off: usize,
+    ab: &SgrRows<4>,
+    ap: [usize; 4],
+    w: usize,
+) {
+    let rnd = _mm512_set1_epi32(1 << 8);
+    let (src0, src1) = (&dst[row0_off..row0_off + w], &dst[row1_off..row1_off + w]);
+    let mut i = 0usize;
+    while i < w {
+        let n = (w - i).min(16);
+        let px =
+            |s: &[u8]| _mm512_cvtepu8_epi32(_mm512_castsi512_si128(mem::load_u8_kn(&s[i..], n)));
+        let j = i + 1;
+        // `k`: 0 = `s` (çarpan), 1 = `sq`; dört satırın merkez ve üçlü toplamı.
+        let satirlar = |k: usize| -> [(__m512i, __m512i); 4] {
+            core::array::from_fn(|r| {
+                let x = if k == 0 { &ab.s[ap[r]] } else { &ab.sq[ap[r]] };
+                let ld = |o: usize| mem::load_i32x16(mem::chunk::<i32, 16>(x, o));
+                let m = ld(j);
+                (
+                    m,
+                    _mm512_add_epi32(_mm512_add_epi32(ld(j - 1), m), ld(j + 1)),
+                )
+            })
+        };
+        let agirlik = |v: &[(__m512i, __m512i); 4], u: usize| {
+            let dis = _mm512_add_epi32(v[u].1, v[u + 2].1);
+            _mm512_add_epi32(
+                _mm512_add_epi32(
+                    _mm512_add_epi32(_mm512_slli_epi32::<1>(dis), dis),
+                    _mm512_slli_epi32::<2>(v[u + 1].1),
+                ),
+                _mm512_add_epi32(v[u].0, v[u + 2].0),
+            )
+        };
+        let (sv, qv) = (satirlar(0), satirlar(1));
+        for (u, src) in [src0, src1].into_iter().enumerate() {
+            let a_v = agirlik(&sv, u);
+            let b_v = agirlik(&qv, u);
+            let prod = _mm512_mullo_epi32(a_v, px(src));
+            let res = _mm512_srai_epi32::<9>(_mm512_add_epi32(_mm512_sub_epi32(b_v, prod), rnd));
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(tmp, u * SGR_OUT_STRIDE + i), res);
+        }
         i += 16;
     }
 }
@@ -1196,111 +1287,67 @@ fn finish_filter2_avx512(
 ) {
     let (b0, b1) = (&ab.s[ap[0]], &ab.s[ap[1]]);
     let (a0, a1) = (&ab.sq[ap[0]], &ab.sq[ap[1]]);
-    let c6 = _mm512_set1_epi32(6);
-    let c5 = _mm512_set1_epi32(5);
     let rnd0 = _mm512_set1_epi32(1 << 8);
-    let mut src0_row = [0u8; HOR_STRIDE];
-    src0_row[..w].copy_from_slice(&dst[r0_off..r0_off + w]);
-
+    let rnd1 = _mm512_set1_epi32(1 << 7);
+    let src0 = &dst[r0_off..r0_off + w];
+    let src1 = &dst[r1_off..r1_off + w];
+    // `H565 = 5·x[j−1] + 6·x[j] + 5·x[j+1] = 5·s3 + x[j]`; çift satır iki
+    // halka satırının, tek satır yalnız ikincinin toplamı (her H bir kez).
+    let h565 = |x: &[i32; SGR_BUF_STRIDE], j: usize| {
+        let ld = |o: usize| mem::load_i32x16(mem::chunk::<i32, 16>(x, o));
+        let m = ld(j);
+        let s3 = _mm512_add_epi32(_mm512_add_epi32(ld(j - 1), m), ld(j + 1));
+        _mm512_add_epi32(_mm512_add_epi32(_mm512_slli_epi32::<2>(s3), s3), m)
+    };
     let mut i = 0usize;
     while i < w {
-        let src_v = _mm512_cvtepu8_epi32(mem::load_u8x16(mem::chunk::<u8, 16>(&src0_row, i)));
+        let n = (w - i).min(16);
+        let px =
+            |s: &[u8]| _mm512_cvtepu8_epi32(_mm512_castsi512_si128(mem::load_u8_kn(&s[i..], n)));
         let j = i + 1;
-        let b_mid = _mm512_add_epi32(
-            mem::load_i32x16(mem::chunk::<i32, 16>(b0, j)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(b1, j)),
-        );
-        let b_side = _mm512_add_epi32(
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(b0, j - 1)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(b1, j - 1)),
-            ),
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(b0, j + 1)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(b1, j + 1)),
-            ),
-        );
-        let a_v = _mm512_add_epi32(
-            _mm512_mullo_epi32(b_mid, c6),
-            _mm512_mullo_epi32(b_side, c5),
-        );
-
-        let a_mid = _mm512_add_epi32(
-            mem::load_i32x16(mem::chunk::<i32, 16>(a0, j)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(a1, j)),
-        );
-        let a_side = _mm512_add_epi32(
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(a0, j - 1)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(a1, j - 1)),
-            ),
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(a0, j + 1)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(a1, j + 1)),
-            ),
-        );
-        let b_v = _mm512_add_epi32(
-            _mm512_mullo_epi32(a_mid, c6),
-            _mm512_mullo_epi32(a_side, c5),
-        );
-
-        let prod = _mm512_mullo_epi32(a_v, src_v);
+        let (hb1, ha1) = (h565(b1, j), h565(a1, j));
+        let a_v = _mm512_add_epi32(h565(b0, j), hb1);
+        let b_v = _mm512_add_epi32(h565(a0, j), ha1);
+        let prod = _mm512_mullo_epi32(a_v, px(src0));
         let res = _mm512_srai_epi32::<9>(_mm512_add_epi32(_mm512_sub_epi32(b_v, prod), rnd0));
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(tmp, i), res);
-        i += 16;
-    }
-
-    if h <= 1 {
-        return;
-    }
-
-    let rnd1 = _mm512_set1_epi32(1 << 7);
-    let mut src1_row = [0u8; HOR_STRIDE];
-    src1_row[..w].copy_from_slice(&dst[r1_off..r1_off + w]);
-
-    let mut i = 0usize;
-    while i < w {
-        let src_v = _mm512_cvtepu8_epi32(mem::load_u8x16(mem::chunk::<u8, 16>(&src1_row, i)));
-        let j = i + 1;
-        let b_mid = mem::load_i32x16(mem::chunk::<i32, 16>(b1, j));
-        let b_side = _mm512_add_epi32(
-            mem::load_i32x16(mem::chunk::<i32, 16>(b1, j - 1)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(b1, j + 1)),
-        );
-        let a_v = _mm512_add_epi32(
-            _mm512_mullo_epi32(b_mid, c6),
-            _mm512_mullo_epi32(b_side, c5),
-        );
-
-        let a_mid = mem::load_i32x16(mem::chunk::<i32, 16>(a1, j));
-        let a_side = _mm512_add_epi32(
-            mem::load_i32x16(mem::chunk::<i32, 16>(a1, j - 1)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(a1, j + 1)),
-        );
-        let b_v = _mm512_add_epi32(
-            _mm512_mullo_epi32(a_mid, c6),
-            _mm512_mullo_epi32(a_side, c5),
-        );
-
-        let prod = _mm512_mullo_epi32(a_v, src_v);
-        let res = _mm512_srai_epi32::<8>(_mm512_add_epi32(_mm512_sub_epi32(b_v, prod), rnd1));
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(tmp, SGR_OUT_STRIDE + i), res);
+        if h > 1 {
+            let prod = _mm512_mullo_epi32(hb1, px(src1));
+            let res = _mm512_srai_epi32::<8>(_mm512_add_epi32(_mm512_sub_epi32(ha1, prod), rnd1));
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(tmp, SGR_OUT_STRIDE + i), res);
+        }
         i += 16;
     }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn pack_i32x16_to_u8x16_avx512(d16: __m256i, v: __m512i) -> [u8; 16] {
-    let v16 = _mm512_cvtsepi32_epi16(v);
-    let sum16 = _mm256_add_epi16(d16, v16);
-    let mut tmp16 = [0i16; 16];
-    mem::store_i16x16(&mut tmp16, sum16);
-    let mut out = [0u8; 16];
-    for k in 0..16 {
-        out[k] = tmp16[k].clamp(0, 255) as u8;
-    }
-    out
+fn pack_i32x16_to_u8x16_avx512(d16: __m256i, v: __m512i) -> __m128i {
+    // `d + sat16(v)` (i16, sarmalı) ve `[0, 255]` kırpması: `packuswb`
+    // işaretli girdiyi aynı biçimde doyurur (geçici dizi ve skaler döngü yok).
+    let sum16 = _mm256_add_epi16(d16, _mm512_cvtsepi32_epi16(v));
+    _mm_packus_epi16(
+        _mm256_castsi256_si128(sum16),
+        _mm256_extracti128_si256::<1>(sum16),
+    )
+}
+
+/// Hedef satırın `i ..` 16 (kuyrukta `w − i`) pikselini `u16`'ya genişletir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn satir16(satir: &[u8], i: usize) -> __m256i {
+    _mm256_cvtepu8_epi16(_mm512_castsi512_si128(mem::load_u8_kn(
+        &satir[i..],
+        (satir.len() - i).min(16),
+    )))
+}
+
+/// 16 (kuyrukta `w − i`) baytı hedef satıra yazar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn satir_yaz(satir: &mut [u8], i: usize, v: __m128i) {
+    let n = (satir.len() - i).min(16);
+    mem::store_u8_kn(&mut satir[i..], v, n);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -1308,21 +1355,17 @@ fn pack_i32x16_to_u8x16_avx512(d16: __m256i, v: __m512i) -> [u8; 16] {
 fn weighted_row1_avx512(dst: &mut [u8], off: usize, t1: &[i32], w: usize, w1: i32) {
     let w1_v = _mm512_set1_epi32(w1);
     let rnd = _mm512_set1_epi32(1 << 10);
-    let mut io_row = [0u8; HOR_STRIDE];
-    io_row[..w].copy_from_slice(&dst[off..off + w]);
-
+    let satir = &mut dst[off..off + w];
     let mut i = 0usize;
     while i < w {
-        let d16 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&io_row, i)));
+        let d16 = satir16(satir, i);
         let v = _mm512_srai_epi32::<11>(_mm512_add_epi32(
             _mm512_mullo_epi32(mem::load_i32x16(mem::chunk::<i32, 16>(t1, i)), w1_v),
             rnd,
         ));
-        *mem::chunk_mut::<u8, 16>(&mut io_row, i) = pack_i32x16_to_u8x16_avx512(d16, v);
+        satir_yaz(satir, i, pack_i32x16_to_u8x16_avx512(d16, v));
         i += 16;
     }
-
-    dst[off..off + w].copy_from_slice(&io_row[..w]);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -1341,16 +1384,13 @@ fn weighted2_avx512(
     let w0_v = _mm512_set1_epi32(w0);
     let w1_v = _mm512_set1_epi32(w1);
     let rnd = _mm512_set1_epi32(1 << 10);
-
     for j in 0..h {
         let row = off + j * stride;
         let t = j * SGR_OUT_STRIDE;
-        let mut io_row = [0u8; HOR_STRIDE];
-        io_row[..w].copy_from_slice(&dst[row..row + w]);
-
+        let satir = &mut dst[row..row + w];
         let mut i = 0usize;
         while i < w {
-            let d16 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&io_row, i)));
+            let d16 = satir16(satir, i);
             let v = _mm512_srai_epi32::<11>(_mm512_add_epi32(
                 _mm512_add_epi32(
                     _mm512_mullo_epi32(mem::load_i32x16(mem::chunk::<i32, 16>(t1, t + i)), w0_v),
@@ -1358,11 +1398,9 @@ fn weighted2_avx512(
                 ),
                 rnd,
             ));
-            *mem::chunk_mut::<u8, 16>(&mut io_row, i) = pack_i32x16_to_u8x16_avx512(d16, v);
+            satir_yaz(satir, i, pack_i32x16_to_u8x16_avx512(d16, v));
             i += 16;
         }
-
-        dst[row..row + w].copy_from_slice(&io_row[..w]);
     }
 }
 
@@ -1427,21 +1465,23 @@ fn finish_mix_avx512(
     let r = *dst_row;
     let r1 = if h > 1 { r + 1 } else { r };
     finish_filter2_avx512(tmp5, dst, r * c.stride, r1 * c.stride, ab5, *ap5, c.w, h);
-    finish_filter_row1_avx512::<4>(
-        &mut tmp3[..],
-        dst,
-        r * c.stride,
-        ab3,
-        [ap3[0], ap3[1], ap3[2]],
-        c.w,
-    );
     if h > 1 {
-        finish_filter_row1_avx512::<4>(
-            &mut tmp3[SGR_OUT_STRIDE..],
+        finish_filter_row1_cift(
+            &mut tmp3[..],
             dst,
+            r * c.stride,
             (r + 1) * c.stride,
             ab3,
-            [ap3[1], ap3[2], ap3[3]],
+            *ap3,
+            c.w,
+        );
+    } else {
+        finish_filter_row1_avx512::<4>(
+            &mut tmp3[..],
+            dst,
+            r * c.stride,
+            ab3,
+            [ap3[0], ap3[1], ap3[2]],
             c.w,
         );
     }
@@ -1733,8 +1773,14 @@ fn sgr_mix_avx512_giris(
     macro_rules! row_h35 {
         ($row:expr, $r3:expr, $r5:expr) => {{
             pad_row_8bpc::<3>(&mut pad, c, dst, $row);
-            box3_row_h_avx512(&mut sums3.sq[$r3], &mut sums3.s[$r3], &pad, w);
-            box5_row_h_avx512(&mut sums5.sq[$r5], &mut sums5.s[$r5], &pad, w);
+            box35_row_h_avx512(
+                &mut sums3.sq[$r3],
+                &mut sums3.s[$r3],
+                &mut sums5.sq[$r5],
+                &mut sums5.s[$r5],
+                &pad,
+                w,
+            );
         }};
     }
 
