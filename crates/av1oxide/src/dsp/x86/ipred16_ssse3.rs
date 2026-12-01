@@ -339,11 +339,6 @@ pub(super) fn read_px_16(buf: &[u8], offset: usize) -> i16 {
 }
 
 #[inline(always)]
-fn clip_isize(value: isize, low: isize, high: isize) -> isize {
-    value.max(low).min(high)
-}
-
-#[inline(always)]
 fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
     if is_sm {
         if wh <= 8 {
@@ -404,72 +399,9 @@ const fn get_upsample(wh: usize, angle: usize, is_sm: bool) -> bool {
     angle < 40 && wh <= if is_sm { 8 } else { 16 }
 }
 
-pub(super) fn filter_edge_16(
-    out: &mut [i16],
-    sz: usize,
-    lim_from: isize,
-    lim_to: isize,
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-    strength: usize,
-) {
-    const KERNEL: [[i32; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
-    let copy_end = if lim_from < 0 {
-        0
-    } else {
-        sz.min(lim_from as usize)
-    };
-    let mut i = 0;
-    while i < copy_end {
-        out[i] = read_edge_16(edge, in_base + clip_isize(i as isize, from, to - 1)) as i16;
-        i += 1;
-    }
-    let filter_end = if lim_to < 0 {
-        0
-    } else {
-        sz.min(lim_to as usize)
-    };
-    while i < filter_end {
-        let mut sum = 0;
-        for (j, weight) in KERNEL[strength - 1].iter().enumerate() {
-            let pos = clip_isize(i as isize - 2 + j as isize, from, to - 1);
-            sum += read_edge_16(edge, in_base + pos) * weight;
-        }
-        out[i] = ((sum + 8) >> 4) as i16;
-        i += 1;
-    }
-    while i < sz {
-        out[i] = read_edge_16(edge, in_base + clip_isize(i as isize, from, to - 1)) as i16;
-        i += 1;
-    }
-}
-
-pub(super) fn upsample_edge_16(
-    out: &mut [i16],
-    hsz: usize,
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-    bitdepth_max: i32,
-) {
-    const KERNEL: [i32; 4] = [-1, 9, 9, -1];
-    let mut i = 0;
-    while i < hsz - 1 {
-        out[i * 2] = read_edge_16(edge, in_base + clip_isize(i as isize, from, to - 1)) as i16;
-        let mut sum = 0;
-        for (j, weight) in KERNEL.iter().enumerate() {
-            let pos = clip_isize(i as isize + j as isize - 1, from, to - 1);
-            sum += read_edge_16(edge, in_base + pos) * weight;
-        }
-        out[i * 2 + 1] = ((sum + 8) >> 4).max(0).min(bitdepth_max) as i16;
-        i += 1;
-    }
-    out[(hsz - 1) * 2] =
-        read_edge_16(edge, in_base + clip_isize(hsz as isize - 1, from, to - 1)) as i16;
-}
+pub(super) use crate::dsp::ipred::{
+    filter_edge_u16 as filter_edge_16, upsample_edge_u16 as upsample_edge_16,
+};
 
 #[target_feature(enable = "ssse3")]
 #[inline]

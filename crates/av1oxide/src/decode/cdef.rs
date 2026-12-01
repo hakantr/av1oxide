@@ -918,7 +918,7 @@ pub(crate) fn apply(
 /// Dilim sonundaki sağ-alt köşe bloğunda (`dst_slice.len() < (h - 1) * stride + (w + 2) * bpp`)
 /// CDEF SIMD sözleşmesini bozmadan küçük yığın tamponu üzerinden filtreler;
 /// diğer tüm bloklarda doğrudan `fb(dst_slice, stride, ...)` çağırır (`5.C.1`).
-#[inline]
+#[inline(always)]
 #[allow(clippy::too_many_arguments)]
 fn filter_block_inplace(
     fb: CdefFilterFn,
@@ -939,6 +939,39 @@ fn filter_block_inplace(
         crate::dsp::profil_olc!(CdefFb, fb(dst_slice, stride, left_s, top_s, bot_s, params));
         return;
     }
+    filter_block_corner(
+        fb,
+        dst_slice,
+        stride,
+        left_s,
+        top_s,
+        bot_s,
+        have_top,
+        have_bottom,
+        bpp,
+        params,
+    );
+}
+
+/// Dilim sonu köşe bloğu: küçük yığın tamponu üzerinden süzer (seyrek yol,
+/// satır dışı tutulur).
+#[inline(never)]
+#[cold]
+#[allow(clippy::too_many_arguments)]
+fn filter_block_corner(
+    fb: CdefFilterFn,
+    dst_slice: &mut [u8],
+    stride: usize,
+    left_s: &[u8],
+    top_s: &[u8],
+    bot_s: &[u8],
+    have_top: bool,
+    have_bottom: bool,
+    bpp: usize,
+    params: CdefFilterParams,
+) {
+    let w = params.size.w();
+    let h = params.size.h();
     const C_STRIDE: usize = 32;
     let row_bytes = w * bpp;
     let ctx_bytes = (w + 2) * bpp;
