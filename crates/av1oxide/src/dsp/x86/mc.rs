@@ -451,6 +451,9 @@ pub(super) fn put_giris_icl<const FH: usize, const FV: usize>(
             (true, true) if w == 8 => {
                 super::mc_avx512::yol_hv8::<FH, FV, false>(hd, src, ss, h, mx, my)
             }
+            (true, true) if w == 4 && h.is_multiple_of(4) && FH != BILIN => {
+                super::mc_avx512::yol_hv4::<FH, FV, false>(hd, src, ss, h, mx, my)
+            }
             (true, true) => yol_hv::<FH, FV, false>(hd, src, ss, w, h, mx, my),
         }
     }
@@ -510,6 +513,9 @@ pub(super) fn prep_giris_icl<const FH: usize, const FV: usize>(
             }
             (true, true) if w == 8 => {
                 super::mc_avx512::yol_hv8::<FH, FV, true>(hd, src, ss, h, mx, my)
+            }
+            (true, true) if w == 4 && h.is_multiple_of(4) && FH != BILIN => {
+                super::mc_avx512::yol_hv4::<FH, FV, true>(hd, src, ss, h, mx, my)
             }
             (true, true) => yol_hv::<FH, FV, true>(hd, src, ss, w, h, mx, my),
         }

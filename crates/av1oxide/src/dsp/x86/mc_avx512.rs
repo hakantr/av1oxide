@@ -54,7 +54,8 @@ use core::arch::x86_64::{
     _mm512_unpacklo_epi16,
 };
 use core::arch::x86_64::{
-    _mm_extract_epi64, _mm256_srai_epi16, _mm512_broadcast_i32x4, _mm512_cvtepi32_epi16,
+    _mm_cvtsi128_si32, _mm_extract_epi32, _mm_extract_epi64, _mm256_alignr_epi64,
+    _mm256_setzero_si256, _mm256_srai_epi16, _mm512_broadcast_i32x4, _mm512_cvtepi32_epi16,
     _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
     _mm512_mask_broadcast_i32x4, _mm512_max_epi32, _mm512_permutex2var_epi16, _mm512_shuffle_epi8,
 };
@@ -228,6 +229,155 @@ pub(super) fn yol_hv16<const FH: usize, const FV: usize, const PREP: bool>(
         8 => hv16_vnni::<4, PREP>(hd, src, ss, h, fh, fv),
         6 => hv16_vnni::<3, PREP>(hd, src, ss, h, fh, fv),
         _ => hv16_vnni::<2, PREP>(hd, src, ss, h, fh, fv),
+    }
+}
+
+/// `w = 4` hv (`h % 4 == 0`; dav1d yöntemi): yatayda 4 dokunuşlu tablo
+/// (`w ≤ 4`), dört kaynak satırı bir zmm'de tek `vpdpbusd`; dikeyde dört
+/// çıkış satırı birlikte (satır dörtlükleri `valignq` ile kaydırılır, ikililer
+/// `vpermt2w`).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+pub(super) fn yol_hv4<const FH: usize, const FV: usize, const PREP: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    let fh = filtre_satiri(FH, 4, mx);
+    let fv = filtre_satiri(FV, h, my);
+    match tap(FV, h) {
+        8 => hv4_vnni::<4, PREP>(hd, src, ss, h, fh, fv),
+        6 => hv4_vnni::<3, PREP>(hd, src, ss, h, fh, fv),
+        _ => hv4_vnni::<2, PREP>(hd, src, ss, h, fh, fv),
+    }
+}
+
+static HV4_PENCERE: [u8; 64] = hv4_pencere();
+static HV4_CIFT: [i16; 32] = hv4_cift();
+
+const fn hv4_pencere() -> [u8; 64] {
+    let mut m = [0u8; 64];
+    let mut i = 0;
+    while i < 64 {
+        let j = i % 16;
+        m[i] = (2 + j / 4 + j % 4) as u8;
+        i += 1;
+    }
+    m
+}
+
+const fn hv4_cift() -> [i16; 32] {
+    let mut m = [0i16; 32];
+    let mut i = 0;
+    while i < 4 {
+        let mut c = 0;
+        while c < 4 {
+            m[8 * i + 2 * c] = (4 * i + c) as i16;
+            m[8 * i + 2 * c + 1] = (32 + 4 * i + c) as i16;
+            c += 1;
+        }
+        i += 1;
+    }
+    m
+}
+
+/// Kaynak satırları `r0 .. r0 + 4`'ün ara değerleri (`son`'dan sonrası
+/// tekrarlanır, kullanılmaz).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn hv4_dortluk(src: &[u8], ss: usize, r0: usize, son: usize, pen: __m512i, c: __m512i) -> __m256i {
+    let r = |i: usize| load_u8x16(chunk(src, (r0 + i).min(son) * ss));
+    let v = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(r(0)), r(1));
+    let v = _mm512_inserti32x4::<3>(_mm512_inserti32x4::<2>(v, r(2)), r(3));
+    let acc = _mm512_dpbusd_epi32(_mm512_set1_epi32(34), _mm512_shuffle_epi8(v, pen), c);
+    _mm256_srai_epi16::<2>(_mm512_cvtsepi32_epi16(acc))
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn hv4_vnni<const NP: usize, const PREP: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    fh: &[i8; 8],
+    fv: &[i8; 8],
+) {
+    let s0 = (8 - 2 * NP) / 2;
+    let son = h + 6;
+    let c = _mm512_set1_epi32(i32::from_le_bytes([
+        fh[2] as u8,
+        fh[3] as u8,
+        fh[4] as u8,
+        fh[5] as u8,
+    ]));
+    let pen = load_u8x64(&HV4_PENCERE);
+    let olcek = if PREP { 1 } else { 64 };
+    let cv: [__m512i; NP] = core::array::from_fn(|k| {
+        let lo = (i32::from(fv[s0 + 2 * k]) * olcek) as u16;
+        let hi = (i32::from(fv[s0 + 2 * k + 1]) * olcek) as u16;
+        _mm512_set1_epi32((u32::from(lo) | (u32::from(hi) << 16)) as i32)
+    });
+    let idx = super::mem::load_i16x32(&HV4_CIFT);
+    // Satır dörtlüğü `m`: kaynak satırları `s0 + 4m ..+4`'ün ara değerleri
+    // (`son`'dan sonrası tekrarlanır, kullanılmaz).
+    let dortluk = |m: usize| hv4_dortluk(src, ss, s0 + 4 * m, son, pen, c);
+    let kay = |a: __m256i, b: __m256i, r: usize| match r {
+        0 => a,
+        1 => _mm256_alignr_epi64::<1>(b, a),
+        2 => _mm256_alignr_epi64::<2>(b, a),
+        _ => _mm256_alignr_epi64::<3>(b, a),
+    };
+    // Gereken dörtlük sayısı: `NP` ikili, en büyük satır kayması `2NP − 1`.
+    const G: usize = 3;
+    let ng = (2 * NP - 1) / 4 + 2;
+    let mut g = [_mm256_setzero_si256(); G];
+    for (m, gm) in g.iter_mut().enumerate().take(ng) {
+        *gm = dortluk(m);
+    }
+    let baslangic = _mm512_set1_epi32(if PREP { -480 } else { 0 });
+    let mut y = 0;
+    loop {
+        let mut acc = baslangic;
+        for k in 0..NP {
+            let sh = 2 * k;
+            let (q0, q1) = (sh / 4, (sh + 1) / 4);
+            let a = kay(g[q0], g[q0 + 1], sh % 4);
+            let b = kay(g[q1], g[q1 + 1], (sh + 1) % 4);
+            let p = _mm512_permutex2var_epi16(
+                _mm512_castsi256_si512(a),
+                idx,
+                _mm512_castsi256_si512(b),
+            );
+            acc = _mm512_dpwssd_epi32(acc, p, cv[k]);
+        }
+        if PREP {
+            let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(acc));
+            store_i16x16(chunk_mut(hd.tmp, y * 4), r);
+        } else {
+            let r = _mm512_max_epi32(_mm512_srai_epi32::<16>(acc), _mm512_setzero_si512());
+            let b = _mm512_cvtusepi32_epi8(r);
+            let ds = hd.ds;
+            *chunk_mut::<u8, 4>(hd.dst, y * ds) = _mm_cvtsi128_si32(b).to_le_bytes();
+            *chunk_mut::<u8, 4>(hd.dst, (y + 1) * ds) = _mm_extract_epi32::<1>(b).to_le_bytes();
+            *chunk_mut::<u8, 4>(hd.dst, (y + 2) * ds) = _mm_extract_epi32::<2>(b).to_le_bytes();
+            *chunk_mut::<u8, 4>(hd.dst, (y + 3) * ds) = _mm_extract_epi32::<3>(b).to_le_bytes();
+        }
+        y += 4;
+        if y >= h {
+            break;
+        }
+        let yeni = dortluk(y / 4 + ng - 1);
+        g = core::array::from_fn(|m| {
+            if m + 1 < ng {
+                g[m + 1]
+            } else if m + 1 == ng {
+                yeni
+            } else {
+                g[m]
+            }
+        });
     }
 }
 
