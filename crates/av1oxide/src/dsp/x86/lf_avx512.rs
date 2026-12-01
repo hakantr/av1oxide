@@ -1649,7 +1649,7 @@ fn genis_suz<const PLANE: usize>(
 /// Dört 128 bit şeritte aynı anda 16×16 bayt devrik (şerit içi; iki kez
 /// uygulanınca kimlik).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn devrik16(z: &mut [__m512i; 16]) {
     let mut s1 = *z;
     for i in 0..8 {
@@ -1760,21 +1760,54 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
     let mut zr = [z0; 16];
     let base = row0 * stride + x - 8;
     let row_at = |j: usize| mem::load_u8x16(mem::chunk::<u8, 16>(dst, base + j * stride));
-    for (r, zv) in zr.iter_mut().enumerate() {
-        let mut v = z0;
-        if r < n_rows {
-            v = _mm512_castsi128_si512(row_at(r));
+    let tam = n_rows == 64;
+    if tam {
+        // Tam parça (64 satır): tek dilim, satır başına dal yok. Dizi açık
+        // ifadeyle kurulur; döngüyle kurulunca yığına yazılıp `memcpy` ile
+        // taşınıyor ve satır başına sınır dalları ölçülebilir süre alıyordu.
+        let blk = &dst[base..base + 63 * stride + 16];
+        let ld = |j: usize| mem::load_u8x16(mem::chunk::<u8, 16>(blk, j * stride));
+        let dort = |r: usize| {
+            let v = _mm512_castsi128_si512(ld(r));
+            let v = _mm512_inserti32x4::<1>(v, ld(16 + r));
+            let v = _mm512_inserti32x4::<2>(v, ld(32 + r));
+            _mm512_inserti32x4::<3>(v, ld(48 + r))
+        };
+        zr = [
+            dort(0),
+            dort(1),
+            dort(2),
+            dort(3),
+            dort(4),
+            dort(5),
+            dort(6),
+            dort(7),
+            dort(8),
+            dort(9),
+            dort(10),
+            dort(11),
+            dort(12),
+            dort(13),
+            dort(14),
+            dort(15),
+        ];
+    } else {
+        for (r, zv) in zr.iter_mut().enumerate() {
+            let mut v = z0;
+            if r < n_rows {
+                v = _mm512_castsi128_si512(row_at(r));
+            }
+            if 16 + r < n_rows {
+                v = _mm512_inserti32x4::<1>(v, row_at(16 + r));
+            }
+            if 32 + r < n_rows {
+                v = _mm512_inserti32x4::<2>(v, row_at(32 + r));
+            }
+            if 48 + r < n_rows {
+                v = _mm512_inserti32x4::<3>(v, row_at(48 + r));
+            }
+            *zv = v;
         }
-        if 16 + r < n_rows {
-            v = _mm512_inserti32x4::<1>(v, row_at(16 + r));
-        }
-        if 32 + r < n_rows {
-            v = _mm512_inserti32x4::<2>(v, row_at(32 + r));
-        }
-        if 48 + r < n_rows {
-            v = _mm512_inserti32x4::<3>(v, row_at(48 + r));
-        }
-        *zv = v;
     }
     devrik16(&mut zr);
     let Ok(sutun) = <&mut [__m512i; 14]>::try_from(&mut zr[1..15]) else {
@@ -1785,6 +1818,53 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
         return true;
     }
     devrik16(&mut zr);
+    if tam {
+        let blk = &mut dst[base..base + 63 * stride + 16];
+        let mut yaz = |r: usize, v: __m512i| {
+            let mut put = |j: usize, x: __m128i| {
+                mem::store_u8x16(mem::chunk_mut::<u8, 16>(blk, j * stride), x);
+            };
+            put(r, _mm512_castsi512_si128(v));
+            put(16 + r, _mm512_extracti32x4_epi32::<1>(v));
+            put(32 + r, _mm512_extracti32x4_epi32::<2>(v));
+            put(48 + r, _mm512_extracti32x4_epi32::<3>(v));
+        };
+        let [
+            z00,
+            z01,
+            z02,
+            z03,
+            z04,
+            z05,
+            z06,
+            z07,
+            z08,
+            z09,
+            z10,
+            z11,
+            z12,
+            z13,
+            z14,
+            z15,
+        ] = zr;
+        yaz(0, z00);
+        yaz(1, z01);
+        yaz(2, z02);
+        yaz(3, z03);
+        yaz(4, z04);
+        yaz(5, z05);
+        yaz(6, z06);
+        yaz(7, z07);
+        yaz(8, z08);
+        yaz(9, z09);
+        yaz(10, z10);
+        yaz(11, z11);
+        yaz(12, z12);
+        yaz(13, z13);
+        yaz(14, z14);
+        yaz(15, z15);
+        return true;
+    }
     for (r, zv) in zr.iter().enumerate() {
         let v = *zv;
         let mut put = |j: usize, x: __m128i| {
