@@ -10,11 +10,11 @@
 #![allow(unsafe_code)]
 
 use crate::cpu::Avx2Token;
-use crate::dsp::x86::mem::{
-    chunk, load_u16x4, load_u16x8, load_u16x16, store_u16x4, store_u16x8, store_u16x16,
-};
 #[cfg(not(feature = "msac-trace"))]
-use crate::dsp::x86::mem::{chunk_mut, store_u8x32};
+use crate::dsp::x86::mem::store_u8x32;
+use crate::dsp::x86::mem::{
+    chunk, chunk_mut, load_u16x4, load_u16x8, load_u16x16, store_u16x4, store_u16x8, store_u16x16,
+};
 use crate::dsp::x86::msac::{MASK_LT, MIN_PROB};
 #[cfg(not(feature = "msac-trace"))]
 use crate::entropy::msac::ctx_refill_fast;
@@ -29,6 +29,17 @@ use core::arch::x86_64::{
     _mm256_mulhi_epu16, _mm256_set1_epi16, _mm256_slli_epi16, _mm256_sra_epi16, _mm256_srli_epi16,
     _mm256_sub_epi16,
 };
+
+/// 4 şeritli aralık uçları (dalsız): `val == 0` → `(rng, v[0])`, aksi hâlde
+/// `(v[val − 1], v[val])`. `w = v ‖ rng` (rng en alt 16 bitte); `val`
+/// veriye bağlı ve tahmin edilemez olduğundan dal yerine değişken kaydırma.
+#[inline(always)]
+fn uv4(v64: u64, rng: u32, val: usize) -> (u32, u32) {
+    debug_assert!(rng <= 0xffff && val <= 3);
+    let w = (u128::from(v64) << 16) | u128::from(rng & 0xffff);
+    let pair = (w >> (val * 16)) as u32;
+    (pair & 0xffff, pair >> 16)
+}
 
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 #[inline]
@@ -48,12 +59,7 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
     let val = ((mask.trailing_zeros() >> 1) as usize).min(nsym);
 
     let v64 = _mm_cvtsi128_si64(v) as u64;
-    let (u_val, v_val) = if val == 0 {
-        (s.rng, (v64 & 0xffff) as u32)
-    } else {
-        let pair = (v64 >> ((val - 1) * 16)) as u32;
-        (pair & 0xffff, pair >> 16)
-    };
+    let (u_val, v_val) = uv4(v64, s.rng, val);
 
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
@@ -95,14 +101,12 @@ fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
     let mask = _mm_movemask_epi8(eq) as u32;
     let val = ((mask.trailing_zeros() >> 1) as usize).min(nsym);
 
-    let mut v_arr = [0u16; 8];
-    store_u16x8(&mut v_arr, v);
-    let v_val = u32::from(v_arr[val]);
-    let u_val = if val == 0 {
-        s.rng
-    } else {
-        u32::from(v_arr[val - 1])
-    };
+    // Dalsız aralık uçları: `a[0] = rng`, `a[1..] = v`; `u = a[val]`, `v = a[val + 1]`.
+    let mut v_arr = [0u16; 9];
+    store_u16x8(chunk_mut::<u16, 8>(&mut v_arr, 1), v);
+    v_arr[0] = s.rng as u16;
+    let u_val = u32::from(v_arr[val]);
+    let v_val = u32::from(v_arr[val + 1]);
 
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
@@ -144,14 +148,12 @@ fn adapt16_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
     let mask = _mm256_movemask_epi8(eq) as u32;
     let val = ((mask.trailing_zeros() >> 1) as usize).min(nsym);
 
-    let mut v_arr = [0u16; 16];
-    store_u16x16(&mut v_arr, v);
-    let v_val = u32::from(v_arr[val]);
-    let u_val = if val == 0 {
-        s.rng
-    } else {
-        u32::from(v_arr[val - 1])
-    };
+    // Dalsız aralık uçları: `a[0] = rng`, `a[1..] = v`; `u = a[val]`, `v = a[val + 1]`.
+    let mut v_arr = [0u16; 17];
+    store_u16x16(chunk_mut::<u16, 16>(&mut v_arr, 1), v);
+    v_arr[0] = s.rng as u16;
+    let u_val = u32::from(v_arr[val]);
+    let v_val = u32::from(v_arr[val + 1]);
 
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
@@ -198,12 +200,7 @@ fn hi_tok_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
         let val = ((mask.trailing_zeros() >> 1) as usize).min(3);
 
         let v64 = _mm_cvtsi128_si64(v) as u64;
-        let (u_val, v_val) = if val == 0 {
-            (s.rng, (v64 & 0xffff) as u32)
-        } else {
-            let pair = (v64 >> ((val - 1) * 16)) as u32;
-            (pair & 0xffff, pair >> 16)
-        };
+        let (u_val, v_val) = uv4(v64, s.rng, val);
 
         let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
             tok = 3 * (round + 1);
@@ -393,12 +390,7 @@ fn decode_ac_2d_avx2_core<const SLH: usize, const UPDATE: bool>(
         let val = ((mask_b.trailing_zeros() >> 1) as usize).min(3);
 
         let v64 = _mm_cvtsi128_si64(v) as u64;
-        let (u_val, v_val) = if val == 0 {
-            (rng, (v64 & 0xffff) as u32)
-        } else {
-            let pair = (v64 >> ((val - 1) * 16)) as u32;
-            (pair & 0xffff, pair >> 16)
-        };
+        let (u_val, v_val) = uv4(v64, rng, val);
 
         let new_dif = dif.wrapping_sub(u64::from(v_val) << 48);
         let new_rng = u_val.wrapping_sub(v_val);
@@ -465,12 +457,7 @@ fn decode_ac_2d_avx2_core<const SLH: usize, const UPDATE: bool>(
     let mut dc_tok = ((mask_b.trailing_zeros() >> 1) as usize).min(3);
 
     let v64 = _mm_cvtsi128_si64(v) as u64;
-    let (u_val, v_val) = if dc_tok == 0 {
-        (rng, (v64 & 0xffff) as u32)
-    } else {
-        let pair = (v64 >> ((dc_tok - 1) * 16)) as u32;
-        (pair & 0xffff, pair >> 16)
-    };
+    let (u_val, v_val) = uv4(v64, rng, dc_tok);
     let new_dif = dif.wrapping_sub(u64::from(v_val) << 48);
     let new_rng = u_val.wrapping_sub(v_val);
     let d = 15 ^ (31 ^ new_rng.leading_zeros());
@@ -545,12 +532,7 @@ fn hi_tok_regs<const UPDATE: bool>(
         let val = ((mask_b.trailing_zeros() >> 1) as usize).min(3);
 
         let v64 = _mm_cvtsi128_si64(v) as u64;
-        let (u_val, v_val) = if val == 0 {
-            (*rng, (v64 & 0xffff) as u32)
-        } else {
-            let pair = (v64 >> ((val - 1) * 16)) as u32;
-            (pair & 0xffff, pair >> 16)
-        };
+        let (u_val, v_val) = uv4(v64, *rng, val);
 
         let new_dif = (*dif).wrapping_sub(u64::from(v_val) << 48);
         let new_rng = u_val.wrapping_sub(v_val);
