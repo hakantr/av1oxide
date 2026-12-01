@@ -983,14 +983,30 @@ impl RefMvs {
             // (T40: `test30` k2, by4=0 bx4=54, `n_mvs` 1 ↔ 2). Ayrıca
             // `globalmv_ctx` yanlış hücreden hesaplanıyordu. Burada koşu
             // mantığı birebir kurulur.
-            let mut cells = [TemporalBlock::default(); 64];
+            // Hücreler dolgusuz 8 baytlık `u64` olarak saklanır: 6 baytlık
+            // `TemporalBlock` dizisini LLVM hücre hücre bayt+dword yazılarıyla
+            // sıfırlıyordu (find'ın ~%10'u); `u64` dizisi vektörlü `memset`'tir.
+            let paketle = |b: TemporalBlock| {
+                u64::from(b.mv.y as u16)
+                    | (u64::from(b.mv.x as u16) << 16)
+                    | (u64::from(b.ref_) << 32)
+            };
+            let ac = |p: u64| TemporalBlock {
+                mv: Mv {
+                    y: p as u16 as i16,
+                    x: (p >> 16) as u16 as i16,
+                },
+                ref_: (p >> 32) as u8,
+            };
+            let mut cells = [0u64; 64];
             let mut cells_len = 0usize;
             let mut y = 0usize;
             while y < h8 {
                 let row = (by8 + y) * stride + bx8;
                 let mut x = 0usize;
                 while x < w8 {
-                    cells[cells_len] = self.rp_proj.get(row + x).copied().unwrap_or_default();
+                    cells[cells_len] =
+                        paketle(self.rp_proj.get(row + x).copied().unwrap_or_default());
                     cells_len += 1;
                     x += step_h;
                 }
@@ -1000,10 +1016,10 @@ impl RefMvs {
             let mut idx = 0usize;
             let mut first = true;
             while idx < cells.len() {
-                let run = cells[idx];
+                let run = ac(cells[idx]);
                 let mut len = 1usize;
                 while idx + len < cells.len() {
-                    let b = cells[idx + len];
+                    let b = ac(cells[idx + len]);
                     // `refmvs.c:426-430`: INVALID_MV eşitliğinde `.ref`
                     // okunmaz (iki geçersiz hücre aynı koşudur).
                     if b.mv.n() == run.mv.n() && (b.mv.is_invalid() || b.ref_ == run.ref_) {
