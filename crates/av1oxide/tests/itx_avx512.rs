@@ -1032,9 +1032,19 @@ fn p43_itx8_avx512_isa_ve_yigin_denetimi() {
                     && let Ok(bytes) = usize::from_str_radix(hex, 16)
                 {
                     max_rsp_sub = max_rsp_sub.max(bytes);
+                    // İstisna: 64 noktalı dönüşümün 16 şeritlik tek parçaları
+                    // (`*_odd_yaz_x16`, `pass1_64_qtr_odd_x16`) 32 canlı `ymm`
+                    // çıktı tutar ve yazmaç taşırır; çerçeveleri 1,5 KB'ın
+                    // altında kalmalıdır.
+                    let sinir =
+                        if aktif_ad.contains("_odd_yaz_x16") || aktif_ad.contains("_qtr_odd_x16") {
+                            0x600
+                        } else {
+                            0x400
+                        };
                     assert!(
-                        bytes < 0x400,
-                        "{modul} aşırı yığın çerçevesi ({bytes:#x} >= 0x400): {aktif_ad}"
+                        bytes < sinir,
+                        "{modul} aşırı yığın çerçevesi ({bytes:#x} >= {sinir:#x}): {aktif_ad}"
                     );
                 }
             }
