@@ -10514,6 +10514,7 @@ pub(crate) fn decode_frame(
                 bd,
                 dec.bdsp.cdef(),
                 dec.bdsp.cdef_paketli8(),
+                dec.bdsp.cdef_paketli16(),
                 &dec.cdef_state,
                 &mut dec.tools,
                 frame_no,

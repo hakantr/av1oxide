@@ -760,6 +760,321 @@ fn sb420_tam(
     bx
 }
 
+/// SB başına sabit girdiler ([`sb16`]; 10/12 bit 4:2:0 ya da tek renk).
+#[derive(Clone, Copy)]
+pub(crate) struct Sb16Par {
+    pub bit_depth: CdefBitDepth,
+    /// Luma ve kroma satır adımı (bayt).
+    pub ys: usize,
+    pub uvs: usize,
+    /// Bandın ilk satırının düzlem içindeki bayt ofseti (`plane_y * stride`).
+    pub y_row: usize,
+    pub uv_row: usize,
+    /// Kare genişliği (4 piksellik birim) ve bandın üst ve alt komşusu var mı.
+    pub bw: usize,
+    pub have_top: bool,
+    pub have_bottom: bool,
+    /// Bit derinliğine ölçeklenmiş luma/kroma birincil ve ikincil güçleri
+    /// (`<< bitdepth_min_8`); sönümleme (luma, kroma `damping - 1`).
+    pub y_pri: u8,
+    pub y_sec: u8,
+    pub uv_pri: u8,
+    pub uv_sec: u8,
+    pub damping: u8,
+    /// Kroma süzülecek mi (4:2:0 ve `uv_lvl != 0`).
+    pub chroma: bool,
+    /// Yön/varyans geçerli mi (`y_pri != 0 || uv_pri != 0`).
+    pub dir_var: bool,
+}
+
+/// [`sb16_tam`] için belirteçli giriş (çağıranın satır içine alınır).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sb16(
+    t: Avx512IclToken,
+    data: &mut [Vec<u8>; 3],
+    tops: &[&[u8]; 3],
+    lr: &mut [[[u8; 32]; 3]; 2],
+    durum: &mut Sb420Durum,
+    p: &Sb16Par,
+    say: &mut Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
+    let _ = t;
+    // SAFETY: (1) ISA: `t` (`Avx512IclToken`) AVX512ICL tespitinin kanıtıdır
+    // (paketli 16 bpc çekirdekler VBMI ve VNNI de ister). (2) sınır: çekirdek
+    // düzlemlere yalnız dilim denetimli pencerelerle erişir; süzgeç
+    // çekirdeklerinin girişi sözleşme uzunluklarını denetler, yetmezse
+    // sözleşmeli girişe (skaler devir dahil) düşer. (3) hizalama/takma ad:
+    // düzlemler tek `&mut` dizisinden ayrık alınır; kenar tamponları
+    // paylaşılan dilimdir.
+    unsafe {
+        sb16_tam(
+            data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        )
+    }
+}
+
+/// Bir düzlem bloğunu 16 bpc paketli çekirdekle süzer (`filter_plane` eşi):
+/// alt iki satır canlı satırlardır (`dst` ile aynı tampon, `split_at_mut`).
+/// Dilimler yetmezse sözleşmeli girişe düşer.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn suz16_duzlem<const B: u8>(
+    plane: &mut [u8],
+    stride: usize,
+    row0: usize,
+    off: usize,
+    top: &[u8],
+    left: &[u8],
+    params: CdefFilterParams,
+) {
+    let (w, h) = (params.size.w(), params.size.h());
+    let have_bottom = params.edges.contains(CdefEdgeFlags::HAVE_BOTTOM);
+    let top = if params.edges.contains(CdefEdgeFlags::HAVE_TOP) {
+        top
+    } else {
+        &[]
+    };
+    let left = if params.edges.contains(CdefEdgeFlags::HAVE_LEFT) {
+        left
+    } else {
+        &[]
+    };
+    let mid = row0.wrapping_add(h.wrapping_mul(stride));
+    let (dst, bottom): (&mut [u8], &[u8]) = if have_bottom && mid <= plane.len() {
+        let (up, low) = plane.split_at_mut(mid);
+        let low: &[u8] = low;
+        // Alt iki satır `x − 2` sütunundan başlar (`off - row0 = 2x` bayt).
+        let b = (off - row0).wrapping_sub(4);
+        match (up.get_mut(off..), low.get(b..)) {
+            (Some(d), Some(b)) => (d, b),
+            (Some(d), None) => (d, &[]),
+            (None, _) => return,
+        }
+    } else {
+        match plane.get_mut(off..) {
+            Some(d) => (d, &[]),
+            None => return,
+        }
+    };
+    let ok = stride >= 2 * (w + 4)
+        && stride <= usize::MAX >> 4
+        && dst.len() >= (h - 1) * stride + 2 * (w + 2)
+        && (left.is_empty() && !params.edges.contains(CdefEdgeFlags::HAVE_LEFT)
+            || left.len() >= h * 4)
+        && (!params.edges.contains(CdefEdgeFlags::HAVE_TOP) || top.len() >= stride + 2 * (w + 4))
+        && (!params.edges.contains(CdefEdgeFlags::HAVE_BOTTOM)
+            || bottom.len() >= stride + 2 * (w + 4));
+    if ok && (params.pri_strength | params.sec_strength) != 0 {
+        paket16_boyut::<B>(dst, stride, left, top, bottom, params);
+    } else {
+        filter16_avx512_entry(dst, stride, left, top, bottom, params);
+    }
+}
+
+/// 10/12 bit 4:2:0 (ya da tek renk) süper bloğun blokları: [`sb420_tam`]'in
+/// 16 bpc eşi. Her blokta bloğun sağ iki sütunu (bir sonraki bloğun sol
+/// yedeği) süzmeden önce okunur; luma 8×8 ve (varsa) iki kroma 4×4 doğrudan
+/// paketli çekirdeğe gider (blok başına `filter_plane`/`cdef_paket`/işlev
+/// işaretçisi yok). Sol sütun bloğu (`bx == 0`) ve pencereleri yetmeyen ilk
+/// blokta hiçbir şey yazmadan o bloğun `bx`'i döner.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn sb16_tam(
+    data: &mut [Vec<u8>; 3],
+    tops: &[&[u8]; 3],
+    lr: &mut [[[u8; 32]; 3]; 2],
+    durum: &mut Sb420Durum,
+    p: &Sb16Par,
+    say: &mut Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    mut bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
+    let (ys, uvs) = (p.ys, p.uvs);
+    if ys.max(uvs) > STRIDE_SINIR {
+        return bx;
+    }
+    let chroma = p.chroma;
+    let mut bit = durum.bit & 1;
+    let mut prev = durum.prev_saved;
+    let [dy, du, dv] = data;
+    let ust_alt = u8::from(p.have_top) << 2 | u8::from(p.have_bottom) << 3;
+    while bx < bx_end {
+        let i = ((bx - bx0) >> 1) & 7;
+        if (noskip >> i) & 1 == 0 {
+            say.skipped8 += 1;
+            prev = [false; 2];
+            bx += 2;
+            continue;
+        }
+        if bx == 0 {
+            break;
+        }
+        let e = 1 | u8::from(bx + 2 < p.bw) << 1 | ust_alt;
+        let (dir, var) = yonler[i];
+        let (luma, ypri) = if p.y_pri != 0 {
+            let adj = adjust_strength(i32::from(p.y_pri), var) as u8;
+            (adj != 0 || p.y_sec != 0, adj)
+        } else {
+            (p.y_sec != 0, 0)
+        };
+        let ydir = if p.y_pri != 0 { dir & 7 } else { 0 };
+        let udir = if p.uv_pri != 0 { dir & 7 } else { 0 };
+        if !luma && !chroma {
+            if p.dir_var {
+                say.dir_hist[usize::from(dir & 7)] += 1;
+            }
+            if p.y_pri != 0 {
+                say.adj_zero += 1;
+            }
+            prev = [false; 2];
+            bit ^= 1;
+            bx += 2;
+            continue;
+        }
+        // Byte ofsetleri: piksel başına 2 bayt.
+        let (xb, xub) = (bx * 8, bx * 4);
+        // Satırın sağ ucunda gövde penceresi çekirdek sözleşmesinin
+        // `(w + 2)` pikselini taşımıyorsa blok genel yolun köşe tamponundan
+        // geçer (skaler devre düşmemek için burada bırakılır).
+        if (luma && ys < xb + 20) || (chroma && uvs < xub + 12) {
+            break;
+        }
+        let (y_off, uv_off) = (p.y_row + xb, p.uv_row + xub);
+        // --- sağ/sol yedekler: süzmeden önce canlı piksellerden (pencereler
+        // yazmadan önce doğrulanır) -------------------------------------
+        let mut sag_y = [0u32; 8];
+        let mut sag_u = [0u32; 4];
+        let mut sag_v = [0u32; 4];
+        if luma {
+            let Some(w) = Satirlar::<8, 4>::yeni(dy, y_off + 12, ys) else {
+                break;
+            };
+            for r in 0..8 {
+                sag_y[r] = u32::from_le_bytes(*w.satir::<4>(r));
+            }
+            if !prev[0] {
+                let Some(w) = Satirlar::<8, 4>::yeni(dy, y_off - 4, ys) else {
+                    break;
+                };
+                for r in 0..8 {
+                    *chunk_mut::<u8, 4>(&mut lr[bit][0], 4 * r) = *w.satir::<4>(r);
+                }
+            }
+        }
+        if chroma {
+            let (Some(wu), Some(wv)) = (
+                Satirlar::<4, 4>::yeni(du, uv_off + 4, uvs),
+                Satirlar::<4, 4>::yeni(dv, uv_off + 4, uvs),
+            ) else {
+                break;
+            };
+            for r in 0..4 {
+                sag_u[r] = u32::from_le_bytes(*wu.satir::<4>(r));
+                sag_v[r] = u32::from_le_bytes(*wv.satir::<4>(r));
+            }
+            if !prev[1] {
+                let (Some(wu), Some(wv)) = (
+                    Satirlar::<4, 4>::yeni(du, uv_off - 4, uvs),
+                    Satirlar::<4, 4>::yeni(dv, uv_off - 4, uvs),
+                ) else {
+                    break;
+                };
+                for r in 0..4 {
+                    *chunk_mut::<u8, 4>(&mut lr[bit][1], 4 * r) = *wu.satir::<4>(r);
+                    *chunk_mut::<u8, 4>(&mut lr[bit][2], 4 * r) = *wv.satir::<4>(r);
+                }
+            }
+        }
+        let edges = CdefEdgeFlags::from_bits(e).unwrap_or(CdefEdgeFlags::ALL);
+        // --- luma 8×8 --------------------------------------------------
+        if luma {
+            let params = CdefFilterParams {
+                bit_depth: p.bit_depth,
+                size: CdefBlockSize::W8H8,
+                pri_strength: ypri,
+                sec_strength: p.y_sec,
+                dir: ydir,
+                damping: p.damping,
+                edges,
+            };
+            suz16_duzlem::<2>(
+                dy,
+                ys,
+                p.y_row,
+                y_off,
+                &tops[0][xb.min(tops[0].len())..],
+                &lr[bit][0],
+                params,
+            );
+            for r in 0..8 {
+                *chunk_mut::<u8, 4>(&mut lr[bit ^ 1][0], 4 * r) = sag_y[r].to_le_bytes();
+            }
+        }
+        // --- iki kroma 4×4 ---------------------------------------------
+        if chroma {
+            let params = CdefFilterParams {
+                bit_depth: p.bit_depth,
+                size: CdefBlockSize::W4H4,
+                pri_strength: p.uv_pri,
+                sec_strength: p.uv_sec,
+                dir: udir,
+                damping: p.damping - 1,
+                edges,
+            };
+            suz16_duzlem::<0>(
+                du,
+                uvs,
+                p.uv_row,
+                uv_off,
+                &tops[1][xub.min(tops[1].len())..],
+                &lr[bit][1],
+                params,
+            );
+            suz16_duzlem::<0>(
+                dv,
+                uvs,
+                p.uv_row,
+                uv_off,
+                &tops[2][xub.min(tops[2].len())..],
+                &lr[bit][2],
+                params,
+            );
+            for r in 0..4 {
+                *chunk_mut::<u8, 4>(&mut lr[bit ^ 1][1], 4 * r) = sag_u[r].to_le_bytes();
+                *chunk_mut::<u8, 4>(&mut lr[bit ^ 1][2], 4 * r) = sag_v[r].to_le_bytes();
+            }
+        }
+        if p.dir_var {
+            say.dir_hist[usize::from(dir & 7)] += 1;
+        }
+        if luma {
+            say.luma += 1;
+        } else if p.y_pri != 0 {
+            say.adj_zero += 1;
+        }
+        if chroma {
+            say.chroma += 2;
+        }
+        say.filtered8 += 1;
+        prev = [luma, chroma];
+        bit ^= 1;
+        bx += 2;
+    }
+    durum.bit = bit;
+    durum.prev_saved = prev;
+    bx
+}
+
 /// 16 bpc `fb` (AVX512ICL) girişi.
 fn filter16_avx512_entry(
     dst: &mut [u8],

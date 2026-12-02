@@ -197,6 +197,10 @@ pub struct BitDepthDsp {
     /// katmanı olmadan doğrudan çağırır (`decode::cdef`). Yuvaları değiştiren
     /// test erişimi ([`DspDispatch::test_cdef_mut`]) bunu temizler.
     cdef_paketli8: Option<Avx512IclToken>,
+    /// 10/12 bpc CDEF `fb` yuvaları AVX512ICL gövdesiyle kurulduysa belirteci:
+    /// çözücü 4:2:0/tek renk süper blok döngüsünü (`cdef_avx512::sb16`)
+    /// kullanır. Yuvaları değiştiren test erişimi bunu temizler.
+    cdef_paketli16: Option<Avx512IclToken>,
     /// 8 bpc `mc[0..10]` ve `mct[0..10]` yuvalarının hepsi AVX512ICL
     /// gövdesiyle kurulduysa belirteci: `mc_block` işlev işaretçisi yerine
     /// `x86::mc::put_dogrudan_icl`/`prep_dogrudan_icl`'i çağırır. Yuvaları
@@ -225,6 +229,7 @@ impl BitDepthDsp {
             lf: LoopFilterDsp::scalar::<BPC>(),
             cdef: CdefDsp::scalar::<BPC>(),
             cdef_paketli8: None,
+            cdef_paketli16: None,
             mc_paketli8: None,
             lr: LrDsp::scalar::<BPC>(),
             fg: FgDsp::scalar::<BPC>(),
@@ -284,6 +289,12 @@ impl BitDepthDsp {
     #[must_use]
     pub(crate) const fn cdef_paketli8(&self) -> Option<Avx512IclToken> {
         self.cdef_paketli8
+    }
+
+    /// 10/12 bpc CDEF süper blok döngüsü belirteci (bkz. alan belgesi).
+    #[must_use]
+    pub(crate) const fn cdef_paketli16(&self) -> Option<Avx512IclToken> {
+        self.cdef_paketli16
     }
 
     /// 8 bpc MC `put`/`prep` doğrudan çağrı belirteci (bkz. alan belgesi).
@@ -624,6 +635,9 @@ impl DspDispatch {
                             t.cdef.fb[i] = f;
                             if candidate.bit_depth == 8 && candidate.implementation == "avx512icl" {
                                 t.cdef_paketli8 = self.avx512icl;
+                            }
+                            if candidate.bit_depth != 8 && candidate.implementation == "avx512icl" {
+                                t.cdef_paketli16 = self.avx512icl;
                             }
                         }
                         IsaEntry::Mc(i, f) => {
@@ -9431,6 +9445,7 @@ impl DspDispatch {
     /// Test: bit derinliği tablosunun CDEF ailesine yazma.
     pub(crate) fn test_cdef_mut(t: &mut BitDepthDsp) -> &mut CdefDsp {
         t.cdef_paketli8 = None;
+        t.cdef_paketli16 = None;
         &mut t.cdef
     }
 }
