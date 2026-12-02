@@ -839,15 +839,17 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
             let bx_end = ((sbx + 1) << 4).min(bw);
             // SB'nin 8×8 blokları için süzülme bayrakları (bit k = blok k).
             let mut nmask = 0u8;
-            for k in 0..((bx_end - (sbx << 4)) >> 1) {
-                let bxk = (sbx << 4) + 2 * k;
-                let ok = state
-                    .noskip
-                    .get((by >> 1) * state.noskip_stride + (bxk >> 1))
-                    .copied()
-                    .unwrap_or(0)
-                    != 0;
-                nmask |= u8::from(ok) << k;
+            let n8 = (bx_end - (sbx << 4)) >> 1;
+            let satir = (by >> 1) * state.noskip_stride + (sbx << 3);
+            if let Some(row) = state.noskip.get(satir..satir + n8) {
+                for (k, &b) in row.iter().enumerate() {
+                    nmask |= u8::from(b != 0) << k;
+                }
+            } else {
+                for k in 0..n8 {
+                    let ok = state.noskip.get(satir + k).copied().unwrap_or(0) != 0;
+                    nmask |= u8::from(ok) << k;
+                }
             }
             // Yön + varyans (`cdef_apply_tmpl.c:210-212`) süper bloğun bütün
             // 8×8'leri için önceden: yön araması yalnız bloğun kendi 8×8
