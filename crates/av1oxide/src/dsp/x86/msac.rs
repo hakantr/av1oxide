@@ -15,10 +15,10 @@ use crate::cpu::Sse2Token;
 use crate::dsp::x86::mem::{chunk, chunk_mut, load_u16x4, load_u16x8, store_u16x4, store_u16x8};
 use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
 use core::arch::x86_64::{
-    _mm_add_epi16, _mm_and_si128, _mm_avg_epu16, _mm_cmpeq_epi16, _mm_cvtsi32_si128,
-    _mm_cvtsi128_si64, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_packs_epi16, _mm_set1_epi16,
-    _mm_setzero_si128, _mm_slli_epi16, _mm_sra_epi16, _mm_srli_epi16, _mm_sub_epi16,
-    _mm_subs_epu16,
+    __m128i, _mm_add_epi16, _mm_and_si128, _mm_andnot_si128, _mm_avg_epu16, _mm_cmpeq_epi16,
+    _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_insert_epi16, _mm_movemask_epi8, _mm_mulhi_epu16,
+    _mm_or_si128, _mm_packs_epi16, _mm_set1_epi16, _mm_setr_epi16, _mm_setzero_si128,
+    _mm_slli_epi16, _mm_sra_epi16, _mm_srli_epi16, _mm_sub_epi16, _mm_subs_epu16,
 };
 
 /// `n_symbols` (`0..=15`) için `EC_MIN_PROB * (n_symbols - i)` (`i < n_symbols`,
@@ -68,6 +68,26 @@ pub(super) fn uv4(v64: u64, rng: u32, val: usize) -> (u32, u32) {
     (pair & 0xffff, pair >> 16)
 }
 
+/// `v` içindeki `taban + şerit == nsym` şeridini `(count + (count < 32))` ile değiştirir
+/// (sayaç hücresi; SSE2: `cmpeq` + `and/andnot/or`).
+#[target_feature(enable = "sse2")]
+#[inline]
+fn sayac_birlestir(v: __m128i, nsym: usize, taban: i16, count: u32) -> __m128i {
+    let idx = _mm_setr_epi16(
+        taban,
+        taban + 1,
+        taban + 2,
+        taban + 3,
+        taban + 4,
+        taban + 5,
+        taban + 6,
+        taban + 7,
+    );
+    let sel = _mm_cmpeq_epi16(idx, _mm_set1_epi16(nsym as i16));
+    let yeni_sayac = _mm_set1_epi16((count + u32::from(count < 32)) as i16);
+    _mm_or_si128(_mm_andnot_si128(sel, v), _mm_and_si128(sel, yeni_sayac))
+}
+
 #[target_feature(enable = "sse2")]
 #[inline]
 fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) -> usize {
@@ -101,8 +121,10 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
         let delta = _mm_sub_epi16(diff, eq);
         let mask_lt = load_u16x4(chunk::<u16, 4>(&MASK_LT[nsym], 0));
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
-        store_u16x4(cdf, m0_new);
-        cdf[nsym] = (count + u32::from(count < 32)) as u16;
+        // Sayaç hücresi vektörde birleştirilir: tek saklama (ayrı skaler `u16`
+        // saklaması sonraki 8 baytlık yüklemede yazma→yükleme iletimini bozar).
+        let yeni = sayac_birlestir(m0_new, nsym, 0, count);
+        store_u16x4(cdf, yeni);
     }
 
     ctx_norm_ctx(s, new_dif, new_rng);
@@ -146,8 +168,8 @@ fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
         let delta = _mm_sub_epi16(diff, eq);
         let mask_lt = load_u16x8(chunk::<u16, 8>(&MASK_LT[nsym], 0));
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
-        store_u16x8(cdf, m0_new);
-        cdf[nsym] = (count + u32::from(count < 32)) as u16;
+        let yeni = sayac_birlestir(m0_new, nsym, 0, count);
+        store_u16x8(cdf, yeni);
     }
 
     ctx_norm_ctx(s, new_dif, new_rng);
@@ -204,9 +226,10 @@ fn adapt16_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
         let mask_lt1 = load_u16x8(chunk::<u16, 8>(&MASK_LT[nsym], 8));
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta0, mask_lt0));
         let m1_new = _mm_add_epi16(m1, _mm_and_si128(delta1, mask_lt1));
-        store_u16x8(chunk_mut::<u16, 8>(cdf, 0), m0_new);
-        store_u16x8(chunk_mut::<u16, 8>(cdf, 8), m1_new);
-        cdf[nsym] = (count + u32::from(count < 32)) as u16;
+        let y0 = sayac_birlestir(m0_new, nsym, 0, count);
+        let y1 = sayac_birlestir(m1_new, nsym, 8, count);
+        store_u16x8(chunk_mut::<u16, 8>(cdf, 0), y0);
+        store_u16x8(chunk_mut::<u16, 8>(cdf, 8), y1);
     }
 
     ctx_norm_ctx(s, new_dif, new_rng);
@@ -266,8 +289,7 @@ fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
     }
 
     if update {
-        store_u16x4(cdf, m0);
-        cdf[3] = count as u16;
+        store_u16x4(cdf, _mm_insert_epi16::<3>(m0, count as i32));
     }
     tok
 }
