@@ -924,13 +924,16 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                     );
                     bit = durum.bit;
                     prev_saved = durum.prev_saved;
-                    tools.cdef_luma_blocks += say.luma;
-                    tools.cdef_chroma_blocks += say.chroma;
-                    tools.cdef_adj_zero += say.adj_zero;
-                    tools.cdef_skipped8 += say.skipped8;
-                    tools.cdef_8x8_filtered += say.filtered8;
+                    // Sayaçlar çekirdekte skaler saklanır; derleyici bunları
+                    // vektör yükleyip toplarsa yazma->yükleme iletimi bozulur
+                    // (STLI), bu yüzden alanlar tek tek skaler okunur.
+                    tools.cdef_luma_blocks += core::hint::black_box(say.luma);
+                    tools.cdef_chroma_blocks += core::hint::black_box(say.chroma);
+                    tools.cdef_adj_zero += core::hint::black_box(say.adj_zero);
+                    tools.cdef_skipped8 += core::hint::black_box(say.skipped8);
+                    tools.cdef_8x8_filtered += core::hint::black_box(say.filtered8);
                     for (h, v) in tools.cdef_dir_hist.iter_mut().zip(say.dir_hist) {
-                        *h += v;
+                        *h += core::hint::black_box(v);
                     }
                     if bx >= bx_end {
                         break;
