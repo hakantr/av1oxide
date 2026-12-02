@@ -625,3 +625,186 @@ fn p47_msac_x86_isa_siniri_objdump_denetimi() {
         "decode_symbol_adapt16_avx2 sembolü bulunmalı"
     );
 }
+
+/// `decode_ac_2d_avx2` için skaler `MsacContext` oracle'ı: `decode/coef.rs` genel yolunun
+/// (eob jetonu + AC döngüsü + `dc_tok`) bağımsız, doğrudan yazımı.
+#[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+#[allow(clippy::too_many_arguments)]
+fn ac_2d_oracle<const SLH: usize>(
+    s: &mut MsacContext<'_>,
+    lo_cdf: &mut [[u16; 4]; 41],
+    hi_cdf: &mut [[u16; 4]; 21],
+    levels: &mut [u8; 32 * 34 + 64],
+    cf: &mut [i32; 1024],
+    scan: &[u16],
+    lo_ctx_offsets: &[[u8; 5]; 5],
+    slw: usize,
+    eob_idx: usize,
+    eob_tok: usize,
+) -> (usize, usize) {
+    let shift = SLH + 2;
+    let stride = 4usize << SLH;
+    let mask = stride - 1;
+    levels[..stride * ((4usize << slw) + 2)].fill(0);
+    let mut rc = usize::from(scan[eob_idx]) & 0x3ff;
+    let mut tok = eob_tok + 1;
+    let mut level_tok = tok * 0x41;
+    if eob_tok == 2 {
+        let hi_ctx = if (rc >> shift) | (rc & mask) > 1 {
+            14
+        } else {
+            7
+        };
+        tok = s.decode_hi_tok(&mut hi_cdf[hi_ctx]);
+        level_tok = tok + (3 << 6);
+    }
+    cf[rc] = (tok << 11) as i32;
+    levels[rc] = level_tok as u8;
+    for &scan_rc in scan[1..eob_idx].iter().rev() {
+        let rc_i = usize::from(scan_rc) & 0x3ff;
+        let x = rc_i >> shift;
+        let y = rc_i & mask;
+        let mut mag = usize::from(levels[rc_i + 1])
+            + usize::from(levels[rc_i + stride])
+            + usize::from(levels[rc_i + stride + 1]);
+        let hi_mag = mag;
+        mag += usize::from(levels[rc_i + 2]) + usize::from(levels[rc_i + 2 * stride]);
+        let lo_ctx = usize::from(lo_ctx_offsets[y.min(4)][x.min(4)]) + ((mag + 64) >> 7).min(4);
+        let t = s.decode_symbol_adapt4(&mut lo_cdf[lo_ctx], 3);
+        if t == 3 {
+            let m = hi_mag & 63;
+            let base_ctx = if (x | y) > 1 { 14 } else { 7 };
+            let hi_ctx = base_ctx + if m > 12 { 6 } else { (m + 1) >> 1 };
+            let h = s.decode_hi_tok(&mut hi_cdf[hi_ctx]);
+            levels[rc_i] = (h + (3 << 6)) as u8;
+            cf[rc_i] = ((h << 11) | rc) as i32;
+            rc = rc_i;
+        } else {
+            let t32 = (t as u32) * 0x17ff41;
+            levels[rc_i] = t32 as u8;
+            cf[rc_i] = ((t32 >> 9) & (rc as u32).wrapping_add(!0x7ffu32)) as i32;
+            if t != 0 {
+                rc = rc_i;
+            }
+        }
+    }
+    let mut dc_tok = s.decode_symbol_adapt4(&mut lo_cdf[0], 3);
+    if dc_tok == 3 {
+        let m = (usize::from(levels[1])
+            + usize::from(levels[stride])
+            + usize::from(levels[stride + 1]))
+            & 63;
+        let hi_ctx = if m > 12 { 6 } else { (m + 1) >> 1 };
+        dc_tok = s.decode_hi_tok(&mut hi_cdf[hi_ctx]);
+    }
+    (rc, dc_tok)
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+fn ac_2d_karsilastir<const SLH: usize>(avx2: av1oxide::cpu::Avx2Token, rng: &mut u64) -> u64 {
+    let stride = 4usize << SLH;
+    let mut ozet = 0xcbf2_9ce4_8422_2325u64;
+    for slw in 0..4usize {
+        let npos = (stride * (4usize << slw)).min(1024);
+        for update in [true, false] {
+            for oturum in 0..120 {
+                // Kısa/boş tamponlar dahil (EOB ve yeniden doldurma yolları).
+                let len = match oturum % 4 {
+                    0 => (rng_next(rng) % 6) as usize,
+                    1 => (rng_next(rng) % 40) as usize,
+                    _ => 40 + (rng_next(rng) % 400) as usize,
+                };
+                let buf: Vec<u8> = (0..len).map(|_| rng_next(rng) as u8).collect();
+
+                // `scan[0] == 0` (DC), kalan konumlar rastgele devrik.
+                let mut scan: Vec<u16> = (0..npos as u16).collect();
+                for i in (2..npos).rev() {
+                    let j = 1 + (rng_next(rng) as usize % i);
+                    scan.swap(i, j);
+                }
+                let eob_idx = 1 + (rng_next(rng) as usize % (npos - 1));
+                let eob_tok = (rng_next(rng) % 3) as usize;
+                let mut lo_ctx_offsets = [[0u8; 5]; 5];
+                for satir in &mut lo_ctx_offsets {
+                    for h in satir.iter_mut() {
+                        *h = (rng_next(rng) % 37) as u8;
+                    }
+                }
+                let mut lo_a = [[0u16; 4]; 41];
+                for c in &mut lo_a {
+                    c.copy_from_slice(&gen_cdf(rng, 3)[..4]);
+                }
+                let mut hi_a = [[0u16; 4]; 21];
+                for c in &mut hi_a {
+                    c.copy_from_slice(&gen_cdf(rng, 3)[..4]);
+                }
+                let (mut lo_b, mut hi_b) = (lo_a, hi_a);
+                let mut lev_a = [0xCCu8; 32 * 34 + 64];
+                let mut lev_b = lev_a;
+                let mut cf_a = [0i32; 1024];
+                let mut cf_b = [0i32; 1024];
+
+                let mut sa = MsacContext::init(&buf, !update);
+                let mut sb = MsacContext::init(&buf, !update);
+                let ra = av1oxide::dsp::x86::msac_avx2::decode_ac_2d_avx2::<SLH>(
+                    avx2,
+                    &mut sa,
+                    &mut lo_a,
+                    &mut hi_a,
+                    &mut lev_a,
+                    &mut cf_a,
+                    &scan,
+                    &lo_ctx_offsets,
+                    slw,
+                    eob_idx,
+                    eob_tok,
+                );
+                let rb = ac_2d_oracle::<SLH>(
+                    &mut sb,
+                    &mut lo_b,
+                    &mut hi_b,
+                    &mut lev_b,
+                    &mut cf_b,
+                    &scan,
+                    &lo_ctx_offsets,
+                    slw,
+                    eob_idx,
+                    eob_tok,
+                );
+                let ad = format!("SLH={SLH} slw={slw} update={update} oturum={oturum}");
+                assert_eq!(ra, rb, "(rc, dc_tok) farkı: {ad}");
+                assert_eq!(cf_a[..], cf_b[..], "katsayı farkı: {ad}");
+                let temiz = stride * ((4usize << slw) + 2);
+                assert_eq!(lev_a[..temiz], lev_b[..temiz], "levels farkı: {ad}");
+                assert_eq!(lo_a, lo_b, "lo_cdf (sayaç hücresi dahil) farkı: {ad}");
+                assert_eq!(hi_a, hi_b, "hi_cdf (sayaç hücresi dahil) farkı: {ad}");
+                assert_eq!(
+                    (sa.rng(), sa.dif(), sa.cnt(), sa.buf_pos()),
+                    (sb.rng(), sb.dif(), sb.cnt(), sb.buf_pos()),
+                    "msac durumu farkı: {ad}"
+                );
+                ozet = fnv_u32(ozet, ra.0 as u32);
+                ozet = fnv_u32(ozet, ra.1 as u32);
+            }
+        }
+    }
+    ozet
+}
+
+/// `decode_ac_2d_avx2` (tüm `SLH` türevleri, `UPDATE` açık/kapalı) skaler genel yolla
+/// aynı katsayıları, CDF'leri (sayaç hücresi dahil) ve msac durumunu üretir.
+#[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+#[test]
+fn msac_ac_2d_avx2_cekirdegi_skaler_ile_birebir() {
+    let Some((_, avx2)) = msac_tokenlari("msac_x86::msac_ac_2d_avx2_cekirdegi_skaler_ile_birebir")
+    else {
+        return;
+    };
+    let mut rng = 0x5eed_ac2d_0001_u64;
+    let mut ozet = 0u64;
+    ozet ^= ac_2d_karsilastir::<0>(avx2, &mut rng);
+    ozet ^= ac_2d_karsilastir::<1>(avx2, &mut rng);
+    ozet ^= ac_2d_karsilastir::<2>(avx2, &mut rng);
+    ozet ^= ac_2d_karsilastir::<3>(avx2, &mut rng);
+    assert_ne!(ozet, 0);
+}

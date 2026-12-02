@@ -725,10 +725,14 @@ fn decode_ac_2d_avx2_entry<const SLH: usize>(
 }
 
 /// 2B AC katsayı döngüsü + `dc_tok` güvenli AVX2+BMI1+BMI2 girişi (`decode/coef.rs`).
+///
+/// `#[doc(hidden)] pub`: `tests/msac_x86.rs` karşılaştırmalı testi için dış erişim
+/// (üretim çağrısı yalnız `decode/coef.rs`).
+#[doc(hidden)]
 #[cfg(not(feature = "msac-trace"))]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub(crate) fn decode_ac_2d_avx2<const SLH: usize>(
+pub fn decode_ac_2d_avx2<const SLH: usize>(
     _token: Avx2Token,
     s: &mut MsacContext<'_>,
     lo_cdf: &mut [[u16; 4]; 41],
