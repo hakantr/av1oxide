@@ -131,6 +131,51 @@ pub(super) fn genis<const FH: usize, const FV: usize, const PREP: bool>(
 // Yol seçimi
 // ---------------------------------------------------------------------------
 
+/// Dikey iki-boyutlu çekirdeklerin `pmaddwd` katsayı ikilileri (`(f[s0+2k],
+/// f[s0+2k+1])` 16 bitlik çiftleri, `put` için ×64, `prep` için ×1): filtre
+/// satırı başına tek yükleme. Dizin: `[prep][s0][tablo][m − 1][k]`.
+static DIKEY_CIFT: [[[[[[i32; 4]; 15]; 6]; 3]; 2]; 1] = [dikey_cift_kur()];
+
+const fn dikey_cift_kur() -> [[[[[i32; 4]; 15]; 6]; 3]; 2] {
+    let mut t = [[[[[0i32; 4]; 15]; 6]; 3]; 2];
+    let mut pr = 0;
+    while pr < 2 {
+        let olcek = if pr == 1 { 1 } else { 64 };
+        let mut s0 = 0;
+        while s0 < 3 {
+            let mut tb = 0;
+            while tb < 6 {
+                let mut m = 0;
+                while m < 15 {
+                    let f = crate::dsp::mc_tables::MC_SUBPEL_FILTERS[tb][m];
+                    let mut k = 0;
+                    while k < 4 - s0 {
+                        let a = s0 + 2 * k;
+                        if a + 1 < 8 {
+                            let lo = (f[a] as i32 * olcek) as u16;
+                            let hi = (f[a + 1] as i32 * olcek) as u16;
+                            t[pr][s0][tb][m][k] = (lo as u32 | ((hi as u32) << 16)) as i32;
+                        }
+                        k += 1;
+                    }
+                    m += 1;
+                }
+                tb += 1;
+            }
+            s0 += 1;
+        }
+        pr += 1;
+    }
+    t
+}
+
+/// [`DIKEY_CIFT`] satırı: filtre türü `t`, boyut (`h`), alt piksel `m ≥ 1`.
+#[inline(always)]
+fn dikey_cift<const NP: usize, const PREP: bool>(t: usize, boyut: usize, m: u8) -> &'static [i32; 4] {
+    let tablo = if boyut > 4 { t } else { 3 + (t & 1) };
+    &DIKEY_CIFT[0][usize::from(PREP)][(8 - 2 * NP) / 2][tablo][usize::from(m) - 1]
+}
+
 /// Tap sayısı (`w`, `h` ≥ 32 dalında boyut > 4): `sharp` → 8; aksi hâlde 6.
 /// Dikeyde `h ≤ 4` 4 tap (AVX2 gövdesiyle aynı kural).
 const fn tap(t: usize, boyut: usize) -> usize {
@@ -230,11 +275,10 @@ pub(super) fn yol_hv16<const FH: usize, const FV: usize, const PREP: bool>(
         return iki16::<2, 2, PREP, true>(hd, src, ss, h, &kat_bilin(mx), &kat_bilin_w(my));
     }
     let fh = filtre_satiri(FH, 16, mx);
-    let fv = filtre_satiri(FV, h, my);
     match tap(FV, h) {
-        8 => hv16_vnni::<4, PREP>(hd, src, ss, h, 16, fh, fv),
-        6 => hv16_vnni::<3, PREP>(hd, src, ss, h, 16, fh, fv),
-        _ => hv16_vnni::<2, PREP>(hd, src, ss, h, 16, fh, fv),
+        8 => hv16_vnni::<4, PREP>(hd, src, ss, h, 16, fh, dikey_cift::<4, PREP>(FV, h, my)),
+        6 => hv16_vnni::<3, PREP>(hd, src, ss, h, 16, fh, dikey_cift::<3, PREP>(FV, h, my)),
+        _ => hv16_vnni::<2, PREP>(hd, src, ss, h, 16, fh, dikey_cift::<2, PREP>(FV, h, my)),
     }
 }
 
@@ -252,7 +296,6 @@ pub(super) fn yol_hv_serit<const FH: usize, const FV: usize, const PREP: bool>(
     my: u8,
 ) {
     let fh = filtre_satiri(FH, w, mx);
-    let fv = filtre_satiri(FV, h, my);
     let ds = hd.ds;
     for x in (0..w).step_by(16) {
         let mut sh = Hedef {
@@ -262,9 +305,9 @@ pub(super) fn yol_hv_serit<const FH: usize, const FV: usize, const PREP: bool>(
         };
         let sr = &src[x..];
         match tap(FV, h) {
-            8 => hv16_vnni::<4, PREP>(&mut sh, sr, ss, h, w, fh, fv),
-            6 => hv16_vnni::<3, PREP>(&mut sh, sr, ss, h, w, fh, fv),
-            _ => hv16_vnni::<2, PREP>(&mut sh, sr, ss, h, w, fh, fv),
+            8 => hv16_vnni::<4, PREP>(&mut sh, sr, ss, h, w, fh, dikey_cift::<4, PREP>(FV, h, my)),
+            6 => hv16_vnni::<3, PREP>(&mut sh, sr, ss, h, w, fh, dikey_cift::<3, PREP>(FV, h, my)),
+            _ => hv16_vnni::<2, PREP>(&mut sh, sr, ss, h, w, fh, dikey_cift::<2, PREP>(FV, h, my)),
         }
     }
 }
@@ -283,11 +326,10 @@ pub(super) fn yol_hv4<const FH: usize, const FV: usize, const PREP: bool>(
     my: u8,
 ) {
     let fh = filtre_satiri(FH, 4, mx);
-    let fv = filtre_satiri(FV, h, my);
     match tap(FV, h) {
-        8 => hv4_vnni::<4, PREP>(hd, src, ss, h, fh, fv),
-        6 => hv4_vnni::<3, PREP>(hd, src, ss, h, fh, fv),
-        _ => hv4_vnni::<2, PREP>(hd, src, ss, h, fh, fv),
+        8 => hv4_vnni::<4, PREP>(hd, src, ss, h, fh, dikey_cift::<4, PREP>(FV, h, my)),
+        6 => hv4_vnni::<3, PREP>(hd, src, ss, h, fh, dikey_cift::<3, PREP>(FV, h, my)),
+        _ => hv4_vnni::<2, PREP>(hd, src, ss, h, fh, dikey_cift::<2, PREP>(FV, h, my)),
     }
 }
 
@@ -339,7 +381,7 @@ fn hv4_vnni<const NP: usize, const PREP: bool>(
     ss: usize,
     h: usize,
     fh: &[i8; 8],
-    fv: &[i8; 8],
+    fvp: &[i32; 4],
 ) {
     let s0 = (8 - 2 * NP) / 2;
     let son = h + 6;
@@ -350,12 +392,7 @@ fn hv4_vnni<const NP: usize, const PREP: bool>(
         fh[5] as u8,
     ]));
     let pen = load_u8x64(&HV4_PENCERE);
-    let olcek = if PREP { 1 } else { 64 };
-    let cv: [__m512i; NP] = core::array::from_fn(|k| {
-        let lo = (i32::from(fv[s0 + 2 * k]) * olcek) as u16;
-        let hi = (i32::from(fv[s0 + 2 * k + 1]) * olcek) as u16;
-        _mm512_set1_epi32((u32::from(lo) | (u32::from(hi) << 16)) as i32)
-    });
+    let cv: [__m512i; NP] = core::array::from_fn(|k| _mm512_set1_epi32(fvp[k]));
     let idx = super::mem::load_i16x32(&HV4_CIFT);
     // Satır dörtlüğü `m`: kaynak satırları `s0 + 4m ..+4`'ün ara değerleri
     // (`son`'dan sonrası tekrarlanır, kullanılmaz).
@@ -454,7 +491,7 @@ fn hv16_vnni<const NP: usize, const PREP: bool>(
     h: usize,
     ts: usize,
     fh: &[i8; 8],
-    fv: &[i8; 8],
+    fvp: &[i32; 4],
 ) {
     let s0 = (8 - 2 * NP) / 2;
     let b4 = |k: usize| {
@@ -467,12 +504,7 @@ fn hv16_vnni<const NP: usize, const PREP: bool>(
     };
     let c = [_mm512_set1_epi32(b4(0)), _mm512_set1_epi32(b4(4))];
     let pen = [load_u8x64(&HV16_PENCERE[0]), load_u8x64(&HV16_PENCERE[1])];
-    let olcek = if PREP { 1 } else { 64 };
-    let cv: [__m512i; NP] = core::array::from_fn(|k| {
-        let lo = (i32::from(fv[s0 + 2 * k]) * olcek) as u16;
-        let hi = (i32::from(fv[s0 + 2 * k + 1]) * olcek) as u16;
-        _mm512_set1_epi32((u32::from(lo) | (u32::from(hi) << 16)) as i32)
-    });
+    let cv: [__m512i; NP] = core::array::from_fn(|k| _mm512_set1_epi32(fvp[k]));
     let idx = super::mem::load_i16x32(&HV16_CIFT);
     // Kaynak satırı `r`'nin 16 ara değeri.
     let yatay = |r: usize| {
@@ -671,11 +703,10 @@ pub(super) fn yol_hv8<const FH: usize, const FV: usize, const PREP: bool>(
         return avx2::yol_hv::<FH, FV, PREP>(hd, src, ss, 8, h, mx, my);
     }
     let fh = filtre_satiri(FH, 8, mx);
-    let fv = filtre_satiri(FV, h, my);
     match tap(FV, h) {
-        8 => hv8_vnni::<4, PREP>(hd, src, ss, h, fh, fv),
-        6 => hv8_vnni::<3, PREP>(hd, src, ss, h, fh, fv),
-        _ => hv8_vnni::<2, PREP>(hd, src, ss, h, fh, fv),
+        8 => hv8_vnni::<4, PREP>(hd, src, ss, h, fh, dikey_cift::<4, PREP>(FV, h, my)),
+        6 => hv8_vnni::<3, PREP>(hd, src, ss, h, fh, dikey_cift::<3, PREP>(FV, h, my)),
+        _ => hv8_vnni::<2, PREP>(hd, src, ss, h, fh, dikey_cift::<2, PREP>(FV, h, my)),
     }
 }
 
@@ -738,7 +769,7 @@ fn hv8_vnni<const NP: usize, const PREP: bool>(
     ss: usize,
     h: usize,
     fh: &[i8; 8],
-    fv: &[i8; 8],
+    fvp: &[i32; 4],
 ) {
     let nv = 2 * NP;
     let s0 = (8 - nv) / 2;
@@ -753,12 +784,7 @@ fn hv8_vnni<const NP: usize, const PREP: bool>(
     };
     let c = [_mm512_set1_epi32(b4(0)), _mm512_set1_epi32(b4(4))];
     let kar = [load_u8x64(&HV8_KARISTIR[0]), load_u8x64(&HV8_KARISTIR[1])];
-    let olcek = if PREP { 1 } else { 64 };
-    let cv: [__m512i; NP] = core::array::from_fn(|k| {
-        let lo = (i32::from(fv[s0 + 2 * k]) * olcek) as u16;
-        let hi = (i32::from(fv[s0 + 2 * k + 1]) * olcek) as u16;
-        _mm512_set1_epi32((u32::from(lo) | (u32::from(hi) << 16)) as i32)
-    });
+    let cv: [__m512i; NP] = core::array::from_fn(|k| _mm512_set1_epi32(fvp[k]));
     let idx = super::mem::load_i16x32(&HV8_CIFT);
     let yatay = |i: usize| {
         let r0 = s0 + 2 * i;
