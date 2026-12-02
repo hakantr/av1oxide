@@ -15,7 +15,9 @@ use crate::dsp::x86::mem::store_u8x32;
 use crate::dsp::x86::mem::{
     chunk, chunk_mut, load_u16x4, load_u16x8, load_u16x16, store_u16x4, store_u16x8, store_u16x16,
 };
-use crate::dsp::x86::msac::{MASK_LT, MIN_PROB, uv3};
+#[cfg(not(feature = "msac-trace"))]
+use crate::dsp::x86::msac::uv3;
+use crate::dsp::x86::msac::{MASK_LT, MIN_PROB, uv4};
 #[cfg(not(feature = "msac-trace"))]
 use crate::entropy::msac::ctx_refill_val;
 use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
@@ -54,7 +56,7 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
     let val = ((mask.trailing_zeros() >> 1) as usize).min(nsym);
 
     let v64 = _mm_cvtsi128_si64(v) as u64;
-    let (u_val, v_val) = uv3(v64, s.rng, val);
+    let (u_val, v_val) = uv4(v64, s.rng, val);
 
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
@@ -216,10 +218,10 @@ fn hi_tok_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
         let v = _mm_add_epi16(_mm_mulhi_epu16(q, r_vec), min_p);
         let eq = _mm_cmpeq_epi16(_mm_max_epu16(v, c_vec), c_vec);
         let mask = _mm_movemask_epi8(eq) as u32;
-        let val = ((mask | 0xc0).trailing_zeros() >> 1) as usize;
+        let val = ((mask.trailing_zeros() >> 1) as usize).min(3);
 
         let v64 = _mm_cvtsi128_si64(v) as u64;
-        let (u_val, v_val) = uv3(v64, s.rng, val);
+        let (u_val, v_val) = uv4(v64, s.rng, val);
 
         let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
             tok = 3 * (round + 1);

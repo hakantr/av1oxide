@@ -57,6 +57,17 @@ pub(crate) const MASK_LT: [[u16; 16]; 16] = {
     t
 };
 
+/// 4 şeritli aralık uçları (dalsız): `val == 0` → `(rng, v[0])`, aksi hâlde
+/// `(v[val − 1], v[val])`. `w = v ‖ rng` (rng en alt 16 bitte); `val`
+/// veriye bağlı ve tahmin edilemez olduğundan dal yerine değişken kaydırma.
+#[inline(always)]
+pub(super) fn uv4(v64: u64, rng: u32, val: usize) -> (u32, u32) {
+    debug_assert!(rng <= 0xffff && val <= 3);
+    let w = (u128::from(v64) << 16) | u128::from(rng & 0xffff);
+    let pair = (w >> (val * 16)) as u32;
+    (pair & 0xffff, pair >> 16)
+}
+
 /// `v` içindeki `taban + şerit == nsym` şeridini `(count + (count < 32))` ile değiştirir
 /// (sayaç hücresi; SSE2: `cmpeq` + `and/andnot/or`).
 #[target_feature(enable = "sse2")]
@@ -77,10 +88,12 @@ fn sayac_birlestir(v: __m128i, nsym: usize, taban: i16, count: u32) -> __m128i {
     _mm_or_si128(_mm_andnot_si128(sel, v), _mm_and_si128(sel, yeni_sayac))
 }
 
-/// Aralık uçları (dalsız, `n_symbols <= 3`): `val == 0` → `(rng, v[0])`, aksi hâlde
-/// `(v[val − 1], v[val])`. `w = rng | v0 << 16 | v1 << 32 | v2 << 48` üzerinde tek 64 bit
-/// kaydırma (`v[3]` bilerek atılır; `n_symbols == 3` için sıfırdır, sayaç
-/// hücresi `<= 32` iken `q == 0`). `val <= 3`.
+/// [`uv4`]'ün 3 sembollü (`v[3] == 0`) biçimi: `w = rng | v0 << 16 | v1 << 32 | v2 << 48`
+/// üzerinde tek 64 bit kaydırma. `v[3]` bilerek atılır: sayaç hücresi `<= 32` iken `q == 0`
+/// olduğundan sıfırdır; bu değişmez yalnız dahili durumda (ac2d çekirdeği, `hi_tok_regs`)
+/// kullanılır — genel API yolları (`adapt4`/`hi_tok`) geçersiz CDF için aralık doğrulamasını
+/// [`uv4`] ile korur. `val <= 3`.
+#[cfg(not(feature = "msac-trace"))]
 #[inline(always)]
 pub(super) fn uv3(v64: u64, rng: u32, val: usize) -> (u32, u32) {
     debug_assert!(rng <= 0xffff && val <= 3);
@@ -107,7 +120,7 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
     let val = ((mask.trailing_zeros() >> 1) as usize).min(nsym);
 
     let v64 = _mm_cvtsi128_si64(v) as u64;
-    let (u_val, v_val) = uv3(v64, s.rng, val);
+    let (u_val, v_val) = uv4(v64, s.rng, val);
 
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
@@ -257,12 +270,14 @@ fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
         let v = _mm_add_epi16(_mm_mulhi_epu16(q, r_vec), min_p);
         let eq = _mm_cmpeq_epi16(_mm_subs_epu16(v, c_vec), zero);
         let mask = _mm_movemask_epi8(eq) as u32;
-        let val = ((mask | 0xc0).trailing_zeros() >> 1) as usize;
+        let val = ((mask.trailing_zeros() >> 1) as usize).min(3);
 
         // GPR üzerinden 4×u16 şerit çekimi (store-to-load stall önlemi).
         let v_u64 = _mm_cvtsi128_si64(v) as u64;
-        // Dalsız aralık uçları ([`uv3`]): `v_val = v[val]`, `u_val = val ? v[val − 1] : rng`.
-        let (u_val, v_val) = uv3(v_u64, s.rng, val);
+        // Dalsız aralık uçları ([`uv4`]): `v_val = v[val]`, `u_val = val ? v[val − 1] : rng`.
+        let w = (u128::from(v_u64) << 16) | u128::from(s.rng & 0xffff);
+        let pair = (w >> (val * 16)) as u32;
+        let (u_val, v_val) = (pair & 0xffff, pair >> 16);
 
         let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
             tok = 3 * (round + 1);
