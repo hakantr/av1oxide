@@ -2178,4 +2178,140 @@ mod seviye_paketleme_testleri {
             assert_eq!(lf.level[0][2..], [33, 44], "kroma");
         }
     }
+
+    /// Eleman başına indisli referans (dilim yineleyicili yazımların öncesindeki
+    /// biçim): dört yazıcı da aynı sonucu üretmeli.
+    fn ref_mask(
+        f: &mut LfFrame,
+        gx: usize,
+        gy: usize,
+        w4: usize,
+        h4: usize,
+        td: &[u8],
+        skip: bool,
+        chroma: bool,
+        intra: bool,
+        a: &mut [u8],
+        l: &mut [u8],
+    ) {
+        let (col, row, stride) = if chroma {
+            (&mut f.mask_uv_col, &mut f.mask_uv_row, f.stride_uv)
+        } else {
+            (&mut f.mask_y_col, &mut f.mask_y_row, f.stride_y)
+        };
+        let (lgx, lgy) = if chroma {
+            ((gx >> 1) - (f.x_base >> 1), (gy >> 1) - (f.y_base >> 1))
+        } else {
+            (gx - f.x_base, gy - f.y_base)
+        };
+        let (twl4c, thl4c) = if chroma {
+            (u8::from(td[2] != 0), u8::from(td[3] != 0))
+        } else {
+            (td[2].min(2), td[3].min(2))
+        };
+        for y in 0..h4 {
+            col[(lgy + y) * stride + lgx] = twl4c.min(l[y]) + 1;
+        }
+        for x in 0..w4 {
+            row[lgy * stride + lgx + x] = thl4c.min(a[x]) + 1;
+        }
+        if intra || !skip {
+            let hstep = usize::from(td[0]);
+            let mut x = hstep;
+            while x < w4 {
+                for y in 0..h4 {
+                    col[(lgy + y) * stride + lgx + x] = twl4c + 1;
+                }
+                x += hstep;
+            }
+            let vstep = usize::from(td[1]);
+            let mut y = vstep;
+            while y < h4 {
+                for x in 0..w4 {
+                    row[(lgy + y) * stride + lgx + x] = thl4c + 1;
+                }
+                y += vstep;
+            }
+        }
+        l[..h4].fill(twl4c);
+        a[..w4].fill(thl4c);
+    }
+
+    /// `mask_edges_{intra,inter(basit),chroma}` yazıcıları ve `fill_level`
+    /// referansla bit düzeyinde aynı (rastgele blok/tx/skip/bağlam).
+    #[test]
+    fn maske_yazicilari_referansla_ayni() {
+        let butce = crate::frame::butce::Butce::sinirsiz();
+        let h = FrameHeader::default();
+        let mut rng = 0x1357_9BDF_2468_ACE0u64;
+        let mut rnd = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            (rng >> 16) as usize
+        };
+        for _ in 0..3000 {
+            let mut a = LfFrame::new(&h, 64, 64, 1, 1, false, &butce).expect("lf");
+            let mut b = LfFrame::new(&h, 64, 64, 1, 1, false, &butce).expect("lf");
+            let chroma = rnd() % 2 == 0;
+            let intra = rnd() % 2 == 0;
+            let skip = rnd() % 2 == 0;
+            let tx = rnd() % 19;
+            let td = t::TXFM_DIMENSIONS[tx];
+            let (w4, h4) = (1 + rnd() % 8, 1 + rnd() % 8);
+            let (gx, gy) = (rnd() % 8, rnd() % 8);
+            let mut al: Vec<u8> = (0..32).map(|_| (rnd() % 3) as u8).collect();
+            let mut ll: Vec<u8> = (0..32).map(|_| (rnd() % 3) as u8).collect();
+            let (mut a2, mut l2) = (al.clone(), ll.clone());
+            // Baytlar 0..: yazıcıya, önceki yazımlarla karışmasın diye aynı başlangıç.
+            let (v0, v1) = ((rnd() % 64) as u8, (rnd() % 64) as u8);
+            let (cgx, cgy) = if chroma { (gx >> 1, gy >> 1) } else { (gx, gy) };
+            a.fill_level(cgx, cgy, w4, h4, !chroma, v0, v1);
+            if chroma {
+                a.mask_edges_chroma(gx, gy, w4, h4, !intra && skip, tx, &mut al, &mut ll, 1, 1);
+            } else if intra {
+                a.mask_edges_intra(gx, gy, w4, h4, tx, &mut al, &mut ll);
+            } else {
+                a.mask_edges_inter(gx, gy, w4, h4, skip, tx, &[0, 0], &mut al, &mut ll);
+            }
+            // Referans: fill_level (eleman başına) + ref_mask.
+            let (xb, yb) = if chroma {
+                (b.x_base >> 1, b.y_base >> 1)
+            } else {
+                (b.x_base, b.y_base)
+            };
+            let st = b.stride_y;
+            for yy in 0..h4 {
+                for xx in 0..w4 {
+                    let e = &mut b.level[(cgy - yb + yy) * st + cgx - xb + xx];
+                    if chroma {
+                        e[2] = v0;
+                        e[3] = v1;
+                    } else {
+                        e[0] = v0;
+                        e[1] = v1;
+                    }
+                }
+            }
+            ref_mask(
+                &mut b,
+                gx,
+                gy,
+                w4,
+                h4,
+                &td[..],
+                skip,
+                chroma,
+                intra,
+                &mut a2,
+                &mut l2,
+            );
+            assert!(a.mask_y_col == b.mask_y_col, "y col");
+            assert!(a.mask_y_row == b.mask_y_row, "y row");
+            assert!(a.mask_uv_col == b.mask_uv_col, "uv col");
+            assert!(a.mask_uv_row == b.mask_uv_row, "uv row");
+            assert!(a.level == b.level, "level");
+            assert_eq!((al, ll), (a2, l2), "baglam");
+        }
+    }
 }
