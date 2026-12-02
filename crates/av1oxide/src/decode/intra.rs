@@ -1092,6 +1092,50 @@ fn mc_prep_cagir(
     (mc.mct[f])(tmp, src, src_stride, w, h, mx, my, bd, bmax);
 }
 
+/// 8 bpc AVX512ICL doğrudan `put`: çağıran sözleşmeyi sağlamıştır
+/// (`x86::mc::put_dogrudan_onayli`). x86 dışında erişilmez (`mc_paketli8` boş).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_put_onayli(
+    t: crate::cpu::Avx512IclToken,
+    f: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    crate::dsp::x86::mc_avx512::put_dogrudan_onayli(
+        t, f, dst, dst_stride, src, src_stride, w, h, mx, my,
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (t, f, dst, dst_stride, src, src_stride, w, h, mx, my);
+}
+
+/// [`mc_put_onayli`]'nin `prep` karşılığı.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_prep_onayli(
+    t: crate::cpu::Avx512IclToken,
+    f: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    #[cfg(target_arch = "x86_64")]
+    crate::dsp::x86::mc_avx512::prep_dogrudan_onayli(t, f, tmp, src, src_stride, w, h, mx, my);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (t, f, tmp, src, src_stride, w, h, mx, my);
+}
+
 /// MC çıktı hedefi (`mc()` C imzasındaki `dst8`/`dst16` ayrımı).
 enum McOut<'a> {
     /// Geçerli kare düzlemine yaz (`x`, `y` piksel).
@@ -8100,45 +8144,54 @@ impl Dec<'_> {
         let mc = self.bdsp.mc();
         let mcd = self.bdsp.mc_paketli8();
         let f = usize::from(filter2d);
+        // 8 bpc AVX512ICL doğrudan çağrı: sözleşme (şekil, kaynak ve hedef
+        // uzunluğu) burada açıkça sağlanıyorsa çekirdeğin giriş denetimi
+        // atlanır (çekirdekler dilim denetimlidir: ihlal panik, bellek dışı
+        // erişim değil). Sağlanmıyorsa tam denetimli yol.
+        let sekil = (pw.wrapping_sub(2) < 127)
+            & (pw & pw.wrapping_sub(1) == 0)
+            & (ph.wrapping_sub(2) < 127)
+            & (ph & 1 == 0);
+        let kaynak_ok =
+            (ph + 6).saturating_mul(ss) + pw + 7 + crate::dsp::mc::MC_KUYRUK <= src.len();
+        let onay = mcd.filter(|_| sekil & kaynak_ok & (bpp == 1));
         match out {
             McOut::Pic { plane, x, y } => {
                 let off = self.pic.off(*plane, *x, *y);
                 let ds = self.pic.stride[*plane];
-                mc_put_cagir(
-                    mc,
-                    mcd,
-                    f,
-                    &mut self.pic.data[*plane][off..],
-                    ds,
-                    src,
-                    ss,
-                    pw,
-                    ph,
-                    mx_put,
-                    my_put,
-                    bd,
-                    bmax,
-                );
+                let dst = &mut self.pic.data[*plane][off..];
+                if let Some(t) = onay
+                    && (ds >= pw)
+                    && (ph - 1).saturating_mul(ds) + pw <= dst.len()
+                {
+                    mc_put_onayli(t, f, dst, ds, src, ss, pw, ph, mx_put, my_put);
+                } else {
+                    mc_put_cagir(
+                        mc, mcd, f, dst, ds, src, ss, pw, ph, mx_put, my_put, bd, bmax,
+                    );
+                }
             }
             McOut::Bytes { dst, stride, off } => {
-                mc_put_cagir(
-                    mc,
-                    mcd,
-                    f,
-                    &mut dst[*off..],
-                    *stride,
-                    src,
-                    ss,
-                    pw,
-                    ph,
-                    mx_put,
-                    my_put,
-                    bd,
-                    bmax,
-                );
+                let dst = &mut dst[*off..];
+                if let Some(t) = onay
+                    && (*stride >= pw)
+                    && (ph - 1).saturating_mul(*stride) + pw <= dst.len()
+                {
+                    mc_put_onayli(t, f, dst, *stride, src, ss, pw, ph, mx_put, my_put);
+                } else {
+                    mc_put_cagir(
+                        mc, mcd, f, dst, *stride, src, ss, pw, ph, mx_put, my_put, bd, bmax,
+                    );
+                }
             }
             McOut::Prep { tmp } => {
-                mc_prep_cagir(mc, mcd, f, tmp, src, ss, pw, ph, mx_put, my_put, bd, bmax);
+                if let Some(t) = onay
+                    && pw * ph <= tmp.len()
+                {
+                    mc_prep_onayli(t, f, tmp, src, ss, pw, ph, mx_put, my_put);
+                } else {
+                    mc_prep_cagir(mc, mcd, f, tmp, src, ss, pw, ph, mx_put, my_put, bd, bmax);
+                }
             }
         }
         true

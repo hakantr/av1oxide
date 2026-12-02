@@ -34,7 +34,9 @@
 use super::mc as avx2;
 use super::mc::{BILIN, Hedef, filtre_satiri};
 /// Çözücünün doğrudan çağrıları (`decode::intra`): gövde AVX2 modülündedir.
-pub(crate) use super::mc::{prep_dogrudan_icl, put_dogrudan_icl};
+pub(crate) use super::mc::{
+    prep_dogrudan_icl, prep_dogrudan_onayli, put_dogrudan_icl, put_dogrudan_onayli,
+};
 use super::mem::{
     chunk, chunk_mut, load_u8_kz, load_u8x16, load_u8x32, load_u8x64, store_i16x16, store_i16x32,
     store_u8x16, store_u8x32, store_u8x64,
@@ -42,9 +44,9 @@ use super::mem::{
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Filter2d, McPrepFn, McPutFn};
 use core::arch::x86_64::{
-    _mm256_castsi256_si128,
-    __m128i, _mm_cvtsi128_si64, _mm_setzero_si128, _mm512_alignr_epi64, _mm512_castsi128_si512,
-    _mm512_castsi512_si128, _mm512_extracti32x4_epi32, _mm512_inserti32x4, _mm512_shuffle_i64x2,
+    __m128i, _mm_cvtsi128_si64, _mm_setzero_si128, _mm256_castsi256_si128, _mm512_alignr_epi64,
+    _mm512_castsi128_si512, _mm512_castsi512_si128, _mm512_extracti32x4_epi32, _mm512_inserti32x4,
+    _mm512_shuffle_i64x2,
 };
 use core::arch::x86_64::{
     __m256i, __m512i, _mm512_add_epi16, _mm512_add_epi32, _mm512_castsi256_si512,
@@ -58,9 +60,10 @@ use core::arch::x86_64::{
 };
 use core::arch::x86_64::{
     _mm_cvtsi128_si32, _mm_extract_epi32, _mm_extract_epi64, _mm256_alignr_epi64,
-    _mm256_extracti128_si256, _mm256_setzero_si256, _mm256_srai_epi16, _mm512_cvtusepi16_epi8, _mm512_max_epi16, _mm512_broadcast_i32x4, _mm512_cvtepi32_epi16,
-    _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
-    _mm512_mask_broadcast_i32x4, _mm512_max_epi32, _mm512_permutex2var_epi16, _mm512_shuffle_epi8,
+    _mm256_extracti128_si256, _mm256_setzero_si256, _mm256_srai_epi16, _mm512_broadcast_i32x4,
+    _mm512_cvtepi32_epi16, _mm512_cvtsepi32_epi16, _mm512_cvtusepi16_epi8, _mm512_cvtusepi32_epi8,
+    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_mask_broadcast_i32x4, _mm512_max_epi16,
+    _mm512_max_epi32, _mm512_permutex2var_epi16, _mm512_shuffle_epi8,
 };
 
 // ---------------------------------------------------------------------------
@@ -935,10 +938,8 @@ fn v16_avx512<const N: usize, const PREP: bool>(
     let perm = load_u8x64(&V16_PERM);
     let yuk = |j: usize| load_u8x16(chunk(src, j * ss + 3));
     let kur = |r0: __m128i, r1: __m128i, r2: __m128i| {
-        let z = _mm512_inserti32x4::<2>(
-            _mm512_inserti32x4::<1>(_mm512_castsi128_si512(r0), r1),
-            r2,
-        );
+        let z =
+            _mm512_inserti32x4::<2>(_mm512_inserti32x4::<1>(_mm512_castsi128_si512(r0), r1), r2);
         _mm512_permutexvar_epi8(perm, z)
     };
     let mut satir = [_mm_setzero_si128(); 9];
@@ -964,7 +965,10 @@ fn v16_avx512<const N: usize, const PREP: bool>(
             let b = _mm512_cvtusepi16_epi8(_mm512_max_epi16(v, _mm512_setzero_si512()));
             let ds = hd.ds;
             store_u8x16(chunk_mut(hd.dst, y * ds), _mm256_castsi256_si128(b));
-            store_u8x16(chunk_mut(hd.dst, (y + 1) * ds), _mm256_extracti128_si256::<1>(b));
+            store_u8x16(
+                chunk_mut(hd.dst, (y + 1) * ds),
+                _mm256_extracti128_si256::<1>(b),
+            );
         }
         y += 2;
         if y >= h {

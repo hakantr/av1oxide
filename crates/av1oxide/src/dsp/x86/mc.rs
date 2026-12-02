@@ -452,7 +452,9 @@ pub(super) fn put_giris_icl<const FH: usize, const FV: usize>(
                 super::mc_avx512::yol_h_vnni::<FH, false>(hd, src, ss, w, h, mx)
             }
             (true, false) => yol_h::<FH, false>(hd, src, ss, w, h, mx),
-            (false, true) if w == 16 && FV != BILIN => super::mc_avx512::yol_v16_avx512::<FV, false>(hd, src, ss, h, my),
+            (false, true) if w == 16 && FV != BILIN => {
+                super::mc_avx512::yol_v16_avx512::<FV, false>(hd, src, ss, h, my)
+            }
             (false, true) => yol_v::<FV, false>(hd, src, ss, w, h, my),
             (true, true) if w == 16 && h.is_multiple_of(2) => {
                 super::mc_avx512::yol_hv16::<FH, FV, false>(hd, src, ss, h, mx, my)
@@ -524,7 +526,9 @@ pub(super) fn prep_giris_icl<const FH: usize, const FV: usize>(
                 super::mc_avx512::yol_h_vnni::<FH, true>(hd, src, ss, w, h, mx)
             }
             (true, false) => yol_h::<FH, true>(hd, src, ss, w, h, mx),
-            (false, true) if w == 16 && FV != BILIN => super::mc_avx512::yol_v16_avx512::<FV, true>(hd, src, ss, h, my),
+            (false, true) if w == 16 && FV != BILIN => {
+                super::mc_avx512::yol_v16_avx512::<FV, true>(hd, src, ss, h, my)
+            }
             (false, true) => yol_v::<FV, true>(hd, src, ss, w, h, my),
             (true, true) if w == 16 && h.is_multiple_of(2) => {
                 super::mc_avx512::yol_hv16::<FH, FV, true>(hd, src, ss, h, mx, my)
@@ -600,6 +604,28 @@ pub(crate) fn put_dogrudan_icl(
             255,
         );
     }
+    put_dogrudan_onayli(t, f, dst, dst_stride, src, src_stride, w, h, mx, my)
+}
+
+/// [`put_dogrudan_icl`]'in denetimsiz gövdesi: çağıran `simd_sozlesmesi`
+/// koşullarını (şekil, kaynak/hedef uzunluğu) kendi değişmezleriyle sağlamıştır
+/// (`mc_sik`: blok boyutları sabit tablolardan, kaynak/hedef uzunlukları açıkça
+/// denetlenir). Çekirdekler dilim denetimlidir: koşul ihlali bellek dışı erişim
+/// değil panik olur.
+#[inline(never)]
+pub(crate) fn put_dogrudan_onayli(
+    t: Avx512IclToken,
+    f: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    let _ = t;
     let mut hd = Hedef {
         dst,
         ds: dst_stride,
@@ -637,8 +663,10 @@ pub(crate) fn put_dogrudan_icl(
                             super::mc_avx512::yol_h_vnni::<FH, false>(hd, src, ss, w, h, mx)
                         }
                         (true, false) => yol_h::<FH, false>(hd, src, ss, w, h, mx),
-                        (false, true) if w == 16 && FV != BILIN => super::mc_avx512::yol_v16_avx512::<FV, false>(hd, src, ss, h, my),
-            (false, true) => yol_v::<FV, false>(hd, src, ss, w, h, my),
+                        (false, true) if w == 16 && FV != BILIN => {
+                            super::mc_avx512::yol_v16_avx512::<FV, false>(hd, src, ss, h, my)
+                        }
+                        (false, true) => yol_v::<FV, false>(hd, src, ss, w, h, my),
                         (true, true) if w == 16 && h.is_multiple_of(2) => {
                             super::mc_avx512::yol_hv16::<FH, FV, false>(hd, src, ss, h, mx, my)
                         }
@@ -687,6 +715,23 @@ pub(crate) fn prep_dogrudan_icl(
             255,
         );
     }
+    prep_dogrudan_onayli(t, f, tmp, src, src_stride, w, h, mx, my)
+}
+
+/// [`prep_dogrudan_icl`]'in denetimsiz gövdesi ([`put_dogrudan_onayli`] gibi).
+#[inline(never)]
+pub(crate) fn prep_dogrudan_onayli(
+    t: Avx512IclToken,
+    f: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    let _ = t;
     let mut hd = Hedef {
         dst: &mut [],
         ds: 0,
@@ -723,8 +768,10 @@ pub(crate) fn prep_dogrudan_icl(
                             super::mc_avx512::yol_h_vnni::<FH, true>(hd, src, ss, w, h, mx)
                         }
                         (true, false) => yol_h::<FH, true>(hd, src, ss, w, h, mx),
-                        (false, true) if w == 16 && FV != BILIN => super::mc_avx512::yol_v16_avx512::<FV, true>(hd, src, ss, h, my),
-            (false, true) => yol_v::<FV, true>(hd, src, ss, w, h, my),
+                        (false, true) if w == 16 && FV != BILIN => {
+                            super::mc_avx512::yol_v16_avx512::<FV, true>(hd, src, ss, h, my)
+                        }
+                        (false, true) => yol_v::<FV, true>(hd, src, ss, w, h, my),
                         (true, true) if w == 16 && h.is_multiple_of(2) => {
                             super::mc_avx512::yol_hv16::<FH, FV, true>(hd, src, ss, h, mx, my)
                         }
