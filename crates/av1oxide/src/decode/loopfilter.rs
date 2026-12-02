@@ -2131,3 +2131,66 @@ mod loopfilter_oracle_tests {
         assert!(calls >= 1);
     }
 }
+
+#[cfg(test)]
+mod seviye_paketleme_testleri {
+    use super::*;
+
+    /// `create_mask_intra/inter` paketli `u32` seviyeyi doğru açar: luma hücreleri
+    /// bayt 0/1, kroma hücreleri bayt 2/3 (`create_lf_mask` paketlemesinin sözleşmesi).
+    #[test]
+    fn paketli_seviye_hucrelere_dogru_yazilir() {
+        let butce = crate::frame::butce::Butce::sinirsiz();
+        let h = FrameHeader::default();
+        let lv = u32::from_le_bytes([11, 22, 33, 44]);
+        for inter in [false, true] {
+            let mut lf = LfFrame::new(&h, 16, 16, 1, 1, false, &butce).expect("lf");
+            let (mut ay, mut ly) = ([0u8; 32], [0u8; 32]);
+            let (mut auv, mut luv) = ([0u8; 32], [0u8; 32]);
+            // 8x8 blok (4x4 birim cinsinden 2x2).
+            let bs = (0..22u8)
+                .find(|&k| t::BLOCK_DIMENSIONS[usize::from(k)][..2] == [2, 2])
+                .expect("8x8");
+            let b_dim = t::BLOCK_DIMENSIONS[usize::from(bs)];
+            let (w4, h4) = (usize::from(b_dim[0]), usize::from(b_dim[1]));
+            assert_eq!((w4, h4), (2, 2));
+            if inter {
+                lf.create_mask_inter(
+                    0,
+                    0,
+                    16,
+                    16,
+                    bs,
+                    false,
+                    0,
+                    &[0, 0],
+                    0,
+                    lv,
+                    &mut ay,
+                    &mut ly,
+                    Some((&mut auv, &mut luv)),
+                );
+            } else {
+                lf.create_mask_intra(
+                    0,
+                    0,
+                    16,
+                    16,
+                    bs,
+                    0,
+                    0,
+                    lv,
+                    &mut ay,
+                    &mut ly,
+                    Some((&mut auv, &mut luv)),
+                );
+            }
+            for y in 0..h4 {
+                for x in 0..w4 {
+                    assert_eq!(lf.level[y * lf.stride_y + x][..2], [11, 22], "luma");
+                }
+            }
+            assert_eq!(lf.level[0][2..], [33, 44], "kroma");
+        }
+    }
+}
