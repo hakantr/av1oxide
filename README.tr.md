@@ -348,7 +348,7 @@ Depoda doğrudan çalıştırılabilen beş kullanım örneği bulunur:
 
 ## `main` dalında performans ve dav1d eşdeğerliği
 
-Bu ölçümler yayımlanmamış `main` dalını (çözücü kodu `f4db376`), `0.6.1` sürümünü (`38809d9`) ve [dav1d GitHub `master` revizyonu `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810)'yi karşılaştırır. AMD Ryzen 9 9950X3D (Zen 5, AVX-512) üzerinde Linux `x86_64` ve Rust `1.100.1` ile alındı. Üç çözücü de aynı ölçüm aracında koştu: yalnız çözme çağrıları (paket gönderme ve kare alma) zamanlandı; dosya okuma, ayrıştırma ve özetleme ölçüme girmedi. Tek iş parçacığı iş yükleri tek çekirdeğe sabitlendi (`max_frame_delay = 1`) ve çözücüler dönüşümlü sırayla koştu. Her değer yedi koşunun (çok iş parçacıklı iş yüklerinde beş koşunun) ortancasıdır; toplamlar iş yükü ortancalarının toplamıdır. Tepe RSS, `/usr/bin/time`'ın bildirdiği süreç tepesidir. Her koşunun çıktı MD5'i dav1d ile aynıydı.
+Bu ölçümler yayımlanmamış `main` dalını (çözücü kodu `a432746`), `0.6.1` sürümünü (`38809d9`) ve [dav1d GitHub `master` revizyonu `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810)'yi karşılaştırır. AMD Ryzen 9 9950X3D (Zen 5, AVX-512) üzerinde Linux `x86_64` ve Rust `1.100.1` ile alındı. Üç çözücü de aynı ölçüm aracında koştu: yalnız çözme çağrıları (paket gönderme ve kare alma) zamanlandı; dosya okuma, ayrıştırma ve özetleme ölçüme girmedi. Tek iş parçacığı iş yükleri tek çekirdeğe sabitlendi (`max_frame_delay = 1`) ve çözücüler dönüşümlü sırayla koştu. Her değer yedi koşunun (çok iş parçacıklı iş yüklerinde beş koşunun) ortancasıdır; toplamlar iş yükü ortancalarının toplamıdır. Tepe RSS, `/usr/bin/time`'ın bildirdiği süreç tepesidir. Her koşunun çıktı MD5'i dav1d ile aynıydı.
 
 ### Çıktı, uyarı ve hata eşdeğerliği
 
@@ -360,75 +360,91 @@ Karşılaştırmanın bulduğu iki fark `main`'de düzeltildi. Segmentasyon aç�
 
 | İş yükü | `0.6.1` (ms) | `main` (ms) | dav1d (ms) | `main` / dav1d | `main` / `0.6.1` | Tepe RSS `main` / dav1d (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `422_oddheight` 64×63, 8 bit 4:2:2, film grain, 1 kare × 80 | 22,45 | 20,70 | 16,99 | 1,218× | 0,922× | 8,1 / 3,7 |
-| `422_oddheight` 64×63, 10 bit 4:2:2, film grain, 1 kare × 80 | 22,76 | 20,86 | 18,17 | 1,148× | 0,917× | 8,2 / 4,0 |
-| `vq002` 432×240, 8 bit 4:2:0, 10 kare × 5 | 138,99 | 128,49 | 101,60 | 1,265× | 0,924× | 10,6 / 5,5 |
-| Argon `test10755` 1024×512, 10 bit 4:2:0, 8 kare × 3 | 62,07 | 54,08 | 36,54 | 1,480× | 0,871× | 15,3 / 11,5 |
-| `film_grain-50` 352×288, 10 bit 4:2:0, 10 kare × 10 | 84,78 | 75,71 | 45,65 | 1,658× | 0,893× | 12,6 / 6,5 |
-| Argon `test25` 7680×4320, 8 bit 4:4:4, film grain, 6 kare | 1.325,09 | 1.102,02 | 731,62 | 1,506× | 0,832× | 654,0 / 609,0 |
-| Argon `test1472` 306×255, 8 bit 4:4:4, 9 kare × 5 | 14,51 | 11,71 | 6,73 | 1,740× | 0,807× | 10,1 / 5,2 |
-| `ccvb_film_grain` 640×480, 8 bit 4:2:0, 100 kare | 135,68 | 111,04 | 63,90 | 1,738× | 0,818× | 14,9 / 9,2 |
-| **Toplam** | **1.806,33** | **1.524,61** | **1.021,20** | **1,493×** | **0,844×** | |
+| `422_oddheight` 64×63, 8 bit 4:2:2, film grain, 1 kare × 80 | 22,43 | 19,28 | 17,04 | 1,132× | 0,860× | 8,1 / 3,7 |
+| `422_oddheight` 64×63, 10 bit 4:2:2, film grain, 1 kare × 80 | 22,84 | 19,35 | 18,21 | 1,063× | 0,847× | 8,6 / 4,0 |
+| `vq002` 432×240, 8 bit 4:2:0, 10 kare × 5 | 139,15 | 113,59 | 101,86 | 1,115× | 0,816× | 10,6 / 5,5 |
+| Argon `test10755` 1024×512, 10 bit 4:2:0, 8 kare × 3 | 62,42 | 47,78 | 36,65 | 1,304× | 0,766× | 15,5 / 11,5 |
+| `film_grain-50` 352×288, 10 bit 4:2:0, 10 kare × 10 | 83,74 | 68,36 | 45,74 | 1,494× | 0,816× | 12,9 / 6,5 |
+| Argon `test25` 7680×4320, 8 bit 4:4:4, film grain, 6 kare | 1.313,49 | 1.040,01 | 731,97 | 1,421× | 0,792× | 656,0 / 609,0 |
+| Argon `test1472` 306×255, 8 bit 4:4:4, 9 kare × 5 | 14,00 | 10,37 | 6,73 | 1,542× | 0,741× | 10,1 / 5,2 |
+| `ccvb_film_grain` 640×480, 8 bit 4:2:0, 100 kare | 134,06 | 93,37 | 63,89 | 1,461× | 0,697× | 15,0 / 9,2 |
+| **Toplam** | **1.792,13** | **1.412,11** | **1.022,08** | **1,382×** | **0,788×** | |
 
-19 akışlık korpus (`dav1d-test-data`, Syntax VQ akışları ve kesik bir akış) `main`'de 937,4 ms, `0.6.1`'de 1.085,9 ms, dav1d ile 592,6 ms sürdü (`main` / dav1d = 1,582×, `main` / `0.6.1` = 0,863×).
+19 akışlık korpus (`dav1d-test-data`, Syntax VQ akışları ve kesik bir akış) `main`'de 807,9 ms, `0.6.1`'de 1.073,6 ms, dav1d ile 591,8 ms sürdü (`main` / dav1d = 1,365×, `main` / `0.6.1` = 0,753×).
 
 ### Çok iş parçacıklı AV1
 
 | İş yükü | `0.6.1` (ms) | `main` (ms) | dav1d (ms) | `main` / dav1d | `main` / `0.6.1` | Tepe RSS `main` / dav1d (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `vq002`, `t=8`, `mfd=1`, 10 geçiş | 254,96 | 245,57 | 241,44 | 1,017× | 0,963× | 11,3 / 6,7 |
-| `film_grain-50` 10 bit, `t=8`, `mfd=1`, 15 geçiş | 126,08 | 120,56 | 65,10 | 1,852× | 0,956× | 13,3 / 7,5 |
-| `ccvb_film_grain`, `t=8`, `mfd=1`, 3 geçiş | 338,70 | 313,08 | 188,65 | 1,660× | 0,924× | 15,3 / 10,2 |
-| 10 bit monokrom, kare başına 1–32 karo, `t=16`, `mfd=0`, 15 geçiş | 198,46 | 191,95 | 132,23 | 1,452× | 0,967× | 151,7 / 294,7 |
-| 10 bit monokrom, kare başına 1–32 karo, `t=16`, `mfd=4`, 15 geçiş | 212,64 | 188,14 | 127,37 | 1,477× | 0,885× | 151,8 / 273,8 |
-| 8K 8 bit 4:4:4 film grain, kare başına 8–120 karo, `t=4` | 615,67 | 358,56 | 277,38 | 1,293× | 0,582× | 776,8 / 1.156,8 |
-| 8K 8 bit 4:4:4 film grain, kare başına 8–120 karo, `t=8` | 361,82 | 226,67 | 190,37 | 1,191× | 0,626× | 777,4 / 1.417,2 |
-| 8K 12 bit monokrom, kare başına 80–120 karo, `t=16`, 2 geçiş | 415,10 | 203,81 | 168,73 | 1,208× | 0,491× | 538,1 / 1.007,3 |
+| `vq002`, `t=8`, `mfd=1`, 10 geçiş | 254,66 | 216,41 | 252,03 | 0,859× | 0,850× | 11,3 / 7,0 |
+| `film_grain-50` 10 bit, `t=8`, `mfd=1`, 15 geçiş | 126,00 | 100,57 | 71,43 | 1,408× | 0,798× | 13,5 / 7,5 |
+| `ccvb_film_grain`, `t=8`, `mfd=1`, 3 geçiş | 336,38 | 250,31 | 189,04 | 1,324× | 0,744× | 15,6 / 10,2 |
+| 10 bit tek renk, kare başına 1–32 karo, `t=16`, `mfd=0`, 15 geçiş | 196,96 | 160,83 | 127,12 | 1,265× | 0,817× | 148,7 / 283,4 |
+| 10 bit tek renk, kare başına 1–32 karo, `t=16`, `mfd=4`, 15 geçiş | 203,58 | 162,62 | 130,69 | 1,244× | 0,799× | 151,6 / 285,9 |
+| 8K 8 bit 4:4:4 film grain, kare başına 8–120 karo, `t=4` | 603,76 | 347,41 | 270,84 | 1,283× | 0,575× | 777,5 / 1.157,7 |
+| 8K 8 bit 4:4:4 film grain, kare başına 8–120 karo, `t=8` | 359,31 | 227,82 | 191,50 | 1,190× | 0,634× | 783,2 / 1.416,9 |
+| 8K 12 bit tek renk, kare başına 80–120 karo, `t=16`, 2 geçiş | 413,42 | 211,66 | 163,64 | 1,293× | 0,512× | 551,3 / 1.007,1 |
+| **Toplam** | **2.494,07** | **1.677,64** | **1.396,28** | **1,202×** | **0,673×** | |
 
 ### Bellek
 
-- Küçük ve orta boy akışlarda av1oxide'ın tepe RSS'i (7,7–15,3 MiB) dav1d'ninkinden (3,7–11,5 MiB) yüksek. Farkın çoğu, SIMD dağıtım tablolarıyla birlikte statik bağlanan daha büyük ikiliden gelir; çözücünün canlı yığını bunun küçük bir parçasıdır.
-- Tek iş parçacıklı 8K 4:4:4 akışta tepe RSS 654,0 MiB, dav1d'de 609,0 MiB.
-- Çok iş parçacıklı büyük kare ve çok karolu iş yüklerinde av1oxide, dav1d'nin tepe RSS'inin 0,51–0,67 katını kullanır (`t=4`'te 776,8 MiB'a karşı 1.156,8 MiB; 12 bit akışta 538,1 MiB'a karşı 1.007,3 MiB).
+- Küçük ve orta boy akışlarda av1oxide'ın tepe RSS'i (8,1–15,6 MiB) dav1d'ninkinden (3,7–11,5 MiB) yüksek. Farkın çoğu, SIMD dağıtım tablolarıyla birlikte statik bağlanan daha büyük ikiliden gelir; çözücünün canlı yığını bunun küçük bir parçasıdır.
+- Tek iş parçacıklı 8K 4:4:4 akışta tepe RSS 656,0 MiB, dav1d'de 609,0 MiB.
+- Çok iş parçacıklı büyük kare ve çok karolu iş yüklerinde av1oxide, dav1d'nin tepe RSS'inin 0,52–0,67 katını kullanır (`t=4`'te 777,5 MiB'a karşı 1.157,7 MiB; 12 bit akışta 551,3 MiB'a karşı 1.007,1 MiB; 10 bit çok karolu akışta 148,7 MiB'a karşı 283,4 MiB).
 
 ### Kalan sürenin dağılımı
 
-Örnekleme profilleri (10 kHz, çerçeve işaretçili derleme, tekrarlı çözümlerin ortalaması, çözüm başına milisaniye) her örneği bir çözme aşamasına ait en içteki işleve atar. Örnekleme biraz süre eklediği için toplamlar süre tablosundan az farklıdır:
+Örnekleme profilleri (10 kHz, çerçeve işaretçili derleme, 20 çözümün ortalaması, çözüm başına milisaniye) her örneği bir çözme aşamasına ait en içteki işleve atar. Örnekleme biraz süre eklediği için toplamlar süre tablosundan az farklıdır:
 
 | `ccvb_film_grain` 8 bit aşaması | av1oxide (ms) | dav1d (ms) | Fark (ms) | Oran |
 | --- | ---: | ---: | ---: | ---: |
-| CDEF | 19,56 | 8,01 | +11,54 | 2,44× |
-| Hareket telafisi | 18,38 | 9,30 | +9,08 | 1,98× |
-| Deblock süzgeci | 9,07 | 4,25 | +4,82 | 2,13× |
-| Referans MV arama | 15,87 | 11,30 | +4,57 | 1,40× |
-| Entropi çözme (msac) | 12,84 | 8,51 | +4,32 | 1,51× |
-| Ters dönüşüm | 3,74 | 1,13 | +2,61 | 3,31× |
-| Döngü onarımı | 3,90 | 1,61 | +2,30 | 2,43× |
-| memcpy/memset/ayırma | 2,36 | 0,41 | +1,95 | 5,75× |
-| Blok ayrıştırma | 6,68 | 5,20 | +1,49 | 1,29× |
-| Kare kurulumu ve çıktı | 1,40 | 0,11 | +1,28 | 12,24× |
-| Film grain | 7,78 | 6,73 | +1,05 | 1,16× |
-| Deblock maskeleri | 3,16 | 2,33 | +0,83 | 1,36× |
-| Intra tahmin | 1,39 | 0,61 | +0,78 | 2,27× |
-| **Bütün çözüm** | **111,17** | **65,48** | **+45,69** | **1,70×** |
+| Hareket telafisi | 17,08 | 9,30 | +7,78 | 1,84× |
+| CDEF | 14,02 | 8,01 | +6,01 | 1,75× |
+| Referans MV arama | 14,35 | 11,30 | +3,06 | 1,27× |
+| Entropi çözme (msac) | 11,14 | 8,51 | +2,63 | 1,31× |
+| Ters dönüşüm | 3,45 | 1,13 | +2,33 | 3,06× |
+| Döngü onarımı | 3,52 | 1,60 | +1,91 | 2,19× |
+| memcpy/memset/ayırma | 2,07 | 0,41 | +1,66 | 5,05× |
+| Blok ayrıştırma | 6,42 | 5,20 | +1,22 | 1,24× |
+| Film grain | 7,92 | 6,73 | +1,18 | 1,18× |
+| Deblock süzgeci | 5,19 | 4,25 | +0,94 | 1,22× |
+| Kare kurulumu ve çıktı | 1,00 | 0,11 | +0,89 | 8,77× |
+| Deblock maskeleri | 3,20 | 2,33 | +0,87 | 1,37× |
+| Intra tahmin | 1,22 | 0,61 | +0,60 | 1,98× |
+| Katsayı ayrıştırma | 3,18 | 3,39 | −0,21 | 0,94× |
+| Yeniden kurma yapıştırıcısı | 1,55 | 2,06 | −0,52 | 0,75× |
+| **Bütün çözüm** | **95,30** | **65,47** | **+29,83** | **1,46×** |
 
 | Argon `test10755` 10 bit aşaması | av1oxide (ms) | dav1d (ms) | Fark (ms) | Oran |
 | --- | ---: | ---: | ---: | ---: |
-| Intra tahmin | 3,02 | 1,16 | +1,86 | 2,61× |
-| Entropi çözme (msac) | 5,95 | 4,87 | +1,09 | 1,22× |
-| Yeniden kurma yapıştırıcısı | 1,87 | 1,16 | +0,71 | 1,61× |
-| Deblock süzgeci | 0,90 | 0,37 | +0,53 | 2,44× |
-| memcpy/memset/ayırma | 0,65 | 0,14 | +0,51 | 4,65× |
-| CDEF | 1,46 | 1,01 | +0,45 | 1,45× |
-| Hareket telafisi | 0,56 | 0,21 | +0,36 | 2,72× |
-| Blok ayrıştırma | 1,27 | 0,96 | +0,32 | 1,33× |
-| Ters dönüşüm | 0,45 | 0,18 | +0,27 | 2,48× |
-| **Bütün çözüm** | **18,15** | **12,27** | **+5,88** | **1,48×** |
+| Intra tahmin | 1,98 | 1,24 | +0,74 | 1,60× |
+| Entropi çözme (msac) | 5,85 | 5,31 | +0,54 | 1,10× |
+| Yeniden kurma yapıştırıcısı | 1,43 | 0,97 | +0,46 | 1,48× |
+| Hareket telafisi | 0,57 | 0,20 | +0,37 | 2,79× |
+| memcpy/memset/ayırma | 0,45 | 0,11 | +0,35 | 4,30× |
+| Deblock süzgeci | 0,69 | 0,35 | +0,34 | 1,97× |
+| Ters dönüşüm | 0,47 | 0,15 | +0,32 | 3,09× |
+| CDEF | 1,30 | 1,09 | +0,22 | 1,20× |
+| Blok ayrıştırma | 1,22 | 1,24 | −0,01 | 0,99× |
+| Katsayı ayrıştırma | 1,03 | 1,33 | −0,30 | 0,77× |
+| **Bütün çözüm** | **15,95** | **13,26** | **+2,69** | **1,20×** |
 
-Entropi çözme ile katsayı ayrıştırma birlikte dav1d'nin 1,1–1,4 katı içindedir. En büyük farklar SIMD çekirdeklerinde ve çevrelerindeki kodda kalıyor: CDEF ve blok başına kurulumu, 32 pikselden dar bloklarda hareket telafisi (bu bloklar hâlâ AVX2 çekirdeklerini kullanır), deblock (maske ve seviyelerin adımlı toplanması), büyük ters dönüşümler, döngü onarımı ve yönlü intra tahmin. dav1d'nin elle yazılmış assembly kodu bütün bloğu yazmaçlarda tutar ve her blok boyutunu ayrı özelleştirir; av1oxide çekirdekleri sınır denetimli yüklemeler ve ortak bir çağrı katmanı kullanır.
+Katsayı ayrıştırma artık dav1d'den hızlı; entropi çözme, blok ayrıştırma ve referans MV arama dav1d'nin 1,0–1,3 katı içinde. `ccvb_film_grain` üzerinde donanım sayaçları, av1oxide'ın dav1d'nin yaklaşık iki katı komut ve üç katı dal çalıştırdığını, ama daha yüksek IPC ile çalıştırdığını gösteriyor. Blok sayıları ve ana çekirdeklerin çağrı sayıları (hareket telafisi, OBMC, CDEF 8×8 ve 4×4 blokları, döngü onarımı birimleri, palet blokları) dav1d ile birebir aynı; yani fark fazladan çağrıdan değil, çağrı başına yapılan işten geliyor. İstisna kenar öykünmesi (edge emulation): dav1d'den yaklaşık %30 daha sık çalışıyor. Kalan en büyük farklar hareket telafisi (çoğunlukla çekirdeklerin çevresindeki blok başı kurulum), CDEF (blok döngüsünde düzlem başı kurulum ve yazmaç taşmaları), çarpıtılmış hareket (warp), büyük ters dönüşümler, döngü onarımı (dav1d 16 bitlik toplamları paketlerken av1oxide 32 bitlik kutu toplamları kullanır) ve film grain gürültü ekleme (dav1d 8 bit bileşende 8 bitlik tahıl tablosu, av1oxide 16 bitlik tablo kullanır).
+
+### Derleme yapılandırması
+
+- Sürüm profili ince (thin) LTO kullanır. Tam LTO ve `codegen-units = 1`, kod yerleşimi rastgeleleştirilmiş derlemelerle ölçüldü ve daha hızlı değildi; tam LTO `ccvb_film_grain` ve `film_grain-50`'de 0,4–0,9 ms yavaştı.
+- Profil güdümlü derleme (PGO), ölçüm kümesi dışındaki akışlarla eğitildiğinde `test10755`'i yaklaşık 1,3 ms, 4:2:2 ve 4:4:4 film grain akışlarını %3,6–6,0 hızlandırdı, ama `vq002`'yi yaklaşık %0,5 yavaşlattı. Yukarıdaki sayılar PGO'suz varsayılan derlemeyle alındı.
 
 ### `0.6.1`'den bu yana değişenler
 
+- Çok iş parçacıklı çözme, son süzgeç aşamalarını (deblock, CDEF, döngü onarımı) ve karo birleştirmeyi kalıcı bir işçi havuzunda çalıştırır. Önceden her karenin her aşaması kendi iş parçacıklarını açıyordu; küçük karelerde bu, paralel işin kazandırdığından fazlasına mal oluyordu.
+- Entropi çözme, uyarlanan her CDF'yi tek vektör saklamasıyla yazar; bu, bir sonraki sembolde oluşan yazma→yükleme iletimi (store-to-load forwarding) takılmasını kaldırır. Sembol aralık uçları ve boolean CDF güncellemeleri dalsız seçilir.
+- Deblock, 16 sütunun maske ve süzgeç seviyelerini tek 16×16 bayt devrikle toplar, satırları dalsız yükler ve yazar. Süzgeç gövdeleri vektörlerini yazmaçlarda tutar.
+- CDEF, satır sınırlarını blok penceresi başına bir kez denetler, süper bloktaki bütün 8×8 blokların yönünü süzmeden önce arar, kenarı eksik blokları da paketli AVX-512 çekirdeğinde süzer ve 8 bit çekirdeği `lzcnt` dizinli kaydırma tablosuyla doğrudan çağırır.
+- 4, 8 ve 16 piksel genişliğindeki 8 bit bloklarda iki boyutlu hareket telafisi AVX-512 VNNI (`vpdpbusd`) kullanır. Bir eksende kesirli kayması sıfır olan bloklar o eksende kenar dolgusu istemez.
+- 10 ve 12 bit yönlü intra tahmin 4×4 kenarlarını yazmaçta hazırlar. Palet renk sıralaması dalsızdır.
+- 8 bit Wiener süzgeci dav1d'nin yöntemini izler, kendinden kılavuzlu onarım yatay toplamlarını birleştirir, 64 noktalı ters dönüşümün tek yarısı 16 şeritle tek geçişte çalışır, referans MV arama kare ızgarasını kareler arasında korur ve zamansal adayları dolgusuz saklar.
 - Çıktı kareleri, çağıran yazana kadar referans kare tamponunu kopyasız paylaşır; sahipli çıktı tamponları çözücünün havuzuna döner. Çözücü sıfırlanınca havuz korunur.
 - CDEF, her bloğun altındaki iki satırı kopyalamadan yerinde okur. 8 bit AVX-512 çekirdeği sabitlerini her 8×8 blokta bir kez kurar. 10 ve 12 bit bloklar her boyutta ve her kenar durumunda 4×4 dörtlük başına iki yazmaçlık komşuluk tablosu kullanır (`vpermi2w` ve `vpdpwssd`).
 - Deblock kenarları yerinde süzer; iki yönde de 64 şeritli (8 bit) ve 32 şeritli (10 ve 12 bit) AVX-512 çekirdekleri kullanılır.
