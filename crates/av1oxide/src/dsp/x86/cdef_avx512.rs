@@ -48,13 +48,13 @@ use alloc::vec::Vec;
 use core::arch::x86_64::_mm512_setr_epi64;
 use core::arch::x86_64::{
     __m128i, __m512i, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_insert_epi16, _mm_insert_epi32,
-    _mm_setzero_si128, _mm_slli_si128, _mm_srli_si128, _mm_unpacklo_epi64, _mm256_castsi256_si128,
-    _mm256_extracti128_si256, _mm512_abs_epi16, _mm512_add_epi16, _mm512_broadcast_i32x4,
-    _mm512_castsi128_si512, _mm512_cvtepi16_epi8, _mm512_inserti32x4, _mm512_mask_blend_epi16,
-    _mm512_mask_sub_epi16, _mm512_max_epi16, _mm512_min_epi16, _mm512_min_epu16,
-    _mm512_movepi16_mask, _mm512_mulhrs_epi16, _mm512_mullo_epi16, _mm512_or_si512,
-    _mm512_set1_epi16, _mm512_setzero_si512, _mm512_shuffle_epi8, _mm512_slli_epi16,
-    _mm512_srai_epi16, _mm512_srl_epi16, _mm512_sub_epi16, _mm512_subs_epu16,
+    _mm_set_epi64x, _mm_setzero_si128, _mm_slli_si128, _mm_srli_si128, _mm_unpacklo_epi64,
+    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm512_abs_epi16, _mm512_add_epi16,
+    _mm512_broadcast_i32x4, _mm512_castsi128_si512, _mm512_cvtepi16_epi8, _mm512_inserti32x4,
+    _mm512_mask_blend_epi16, _mm512_mask_sub_epi16, _mm512_max_epi16, _mm512_min_epi16,
+    _mm512_min_epu16, _mm512_movepi16_mask, _mm512_mulhrs_epi16, _mm512_mullo_epi16,
+    _mm512_or_si512, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_shuffle_epi8,
+    _mm512_slli_epi16, _mm512_srai_epi16, _mm512_srl_epi16, _mm512_sub_epi16, _mm512_subs_epu16,
 };
 use core::arch::x86_64::{
     _mm_cvtsi128_si32, _mm_loadu_si128, _mm256_add_epi32, _mm256_cmpeq_epi32_mask,
@@ -502,6 +502,11 @@ fn sb420_tam(
     let chroma = p.chroma;
     let mut bit = durum.bit & 1;
     let mut prev = durum.prev_saved;
+    // Sol yedekler döngü boyunca yazmaçta taşınır (blok başına bellek turu ve
+    // `lr` saklama/yükleme yok); girişte `lr[bit]`'ten alınır, çıkışta geri yazılır.
+    let mut sy = load_u8x16(chunk::<u8, 16>(&lr[bit][0], 0));
+    let mut su = le!(i64, 8, &lr[bit][1], 0);
+    let mut sv = le!(i64, 8, &lr[bit][2], 0);
     let [dy, du, dv] = data;
     let sag_idx = load_u8x64(&SAG_YEDEK4);
     let li = load_u8x64(&PACKED_LEFT4);
@@ -571,9 +576,11 @@ fn sb420_tam(
                         let Some(w) = Satirlar::<8, 2>::yeni(dy, y_off - 2, ys) else {
                             break;
                         };
-                        for r in 0..8 {
-                            *chunk_mut::<u8, 2>(&mut lr[bit][0], 2 * r) = *w.satir::<2>(r);
-                        }
+                        let q = |a: usize| {
+                            let r = |k: usize| u64::from(u16::from_le_bytes(*w.satir::<2>(a + k)));
+                            (r(0) | r(1) << 16 | r(2) << 32 | r(3) << 48) as i64
+                        };
+                        sy = _mm_set_epi64x(q(4), q(0));
                     }
                     dly = SatirlarMut::<8, 16>::yeni(dy, y_off, ys);
                     if dly.is_none() {
@@ -614,10 +621,12 @@ fn sb420_tam(
                         ) else {
                             break;
                         };
-                        for r in 0..4 {
-                            *chunk_mut::<u8, 2>(&mut lr[bit][1], 2 * r) = *wu.satir::<2>(r);
-                            *chunk_mut::<u8, 2>(&mut lr[bit][2], 2 * r) = *wv.satir::<2>(r);
-                        }
+                        let q = |w: &Satirlar<'_, 4, 2>| {
+                            let r = |k: usize| u64::from(u16::from_le_bytes(*w.satir::<2>(k)));
+                            (r(0) | r(1) << 16 | r(2) << 32 | r(3) << 48) as i64
+                        };
+                        su = q(&wu);
+                        sv = q(&wv);
                     }
                     dlu = SatirlarMut::<4, 8>::yeni(du, uv_off, uvs);
                     dlv = SatirlarMut::<4, 8>::yeni(dv, uv_off, uvs);
@@ -625,25 +634,13 @@ fn sb420_tam(
                         break;
                     }
                 }
-                let sol_y = if has_left {
-                    *chunk::<u8, 16>(&lr[bit][0], 0)
-                } else {
-                    [0; 16]
-                };
-                let sol_u = if has_left {
-                    le!(i64, 8, &lr[bit][1], 0)
-                } else {
-                    0
-                };
-                let sol_v = if has_left {
-                    le!(i64, 8, &lr[bit][2], 0)
-                } else {
-                    0
-                };
-
                 // --- luma 8×8 --------------------------------------------
                 if let (true, Some(dly)) = (luma, dly.as_mut()) {
-                    let left = _mm512_castsi128_si512(load_u8x16(&sol_y));
+                    let left = if has_left {
+                        _mm512_castsi128_si512(sy)
+                    } else {
+                        _mm512_setzero_si512()
+                    };
                     let mut body = |first: usize, perm: &[u8; 64]| {
                         let mut row = |r: usize| load_u8x16(dly.satir_mut::<16>(r));
                         let raw = z4(row(first), row(first + 1), row(first + 2), row(first + 3));
@@ -657,10 +654,7 @@ fn sb420_tam(
                     let (ab, raw_ab) = body(0, &PACKED_LEFT8_FIRST);
                     let (cd, raw_cd) = body(4, &PACKED_LEFT8_SECOND);
                     let sag = _mm512_permutex2var_epi8(raw_ab, load_u8x64(&SAG_YEDEK8), raw_cd);
-                    store_u8x16(
-                        chunk_mut::<u8, 16>(&mut lr[bit ^ 1][0], 0),
-                        _mm512_castsi512_si128(sag),
-                    );
+                    sy = _mm512_castsi512_si128(sag);
                     let a = _mm512_shuffle_i32x4::<0b01000100>(edge_y, ab);
                     let b = _mm512_shuffle_i32x4::<0b01001110>(ab, cd);
                     let c = _mm512_shuffle_i32x4::<0b11101110>(cd, edge_y);
@@ -699,7 +693,7 @@ fn sb420_tam(
                     let k = packed_sabit(params);
                     let m = KENAR_MASKE[usize::from(e)];
                     macro_rules! kroma {
-                        ($d:ident, $t0:expr, $t1:expr, $b0:expr, $b1:expr, $sol:expr, $p:literal) => {{
+                        ($d:ident, $t0:expr, $t1:expr, $b0:expr, $b1:expr, $sol:ident) => {{
                             let qd = |r: &[u8; 8]| i64::from_le_bytes(*r);
                             let body = _mm512_setr_epi64(
                                 $t0,
@@ -712,14 +706,18 @@ fn sb420_tam(
                                 $b1,
                             );
                             let sag = _mm512_permutexvar_epi8(sag_idx, body);
-                            *chunk_mut::<u8, 8>(&mut lr[bit ^ 1][$p], 0) =
-                                _mm_cvtsi128_si64(_mm512_castsi512_si128(sag)).to_le_bytes();
-                            let src = _mm512_permutex2var_epi8(body, li, _mm512_set1_epi64($sol));
+                            let nsol = _mm_cvtsi128_si64(_mm512_castsi512_si128(sag));
+                            let src = _mm512_permutex2var_epi8(
+                                body,
+                                li,
+                                _mm512_set1_epi64(if has_left { $sol } else { 0 }),
+                            );
                             let r = match (p.uv_pri != 0, p.uv_sec != 0) {
                                 (true, true) => packed_dortluk::<true, true, $k>(src, &k, m),
                                 (true, false) => packed_dortluk::<true, false, $k>(src, &k, m),
                                 _ => packed_dortluk::<false, true, $k>(src, &k, m),
                             };
+                            $sol = nsol;
                             let out = _mm512_cvtepi32_epi8(r);
                             *$d.satir_mut::<4>(0) = _mm_cvtsi128_si32(out).to_le_bytes();
                             *$d.satir_mut::<4>(1) = _mm_extract_epi32::<1>(out).to_le_bytes();
@@ -727,8 +725,8 @@ fn sb420_tam(
                             *$d.satir_mut::<4>(3) = _mm_extract_epi32::<3>(out).to_le_bytes();
                         }};
                     }
-                    kroma!(dlu, tu0, tu1, bu0, bu1, sol_u, 1);
-                    kroma!(dlv, tv0, tv1, bv0, bv1, sol_v, 2);
+                    kroma!(dlu, tu0, tu1, bu0, bu1, su);
+                    kroma!(dlv, tv0, tv1, bv0, bv1, sv);
                 }
             }};
         }
@@ -753,6 +751,10 @@ fn sb420_tam(
         bit ^= 1;
         bx += 2;
     }
+    // Sonraki bloğun (ya da genel yolun) sol yedeği `lr[bit]`'te olmalı.
+    store_u8x16(chunk_mut::<u8, 16>(&mut lr[bit][0], 0), sy);
+    *chunk_mut::<u8, 8>(&mut lr[bit][1], 0) = su.to_le_bytes();
+    *chunk_mut::<u8, 8>(&mut lr[bit][2], 0) = sv.to_le_bytes();
     durum.bit = bit;
     durum.prev_saved = prev;
     bx
