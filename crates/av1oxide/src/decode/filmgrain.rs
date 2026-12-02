@@ -154,6 +154,99 @@ fn rows_hash(data: &[u8], stride: usize, rows: usize, row_bytes: usize) -> u64 {
 struct GrainPrep {
     luts: [GrainLut; 3],
     scaling: [[u8; SCALING_SIZE_MAX]; 3],
+    /// 8 bpc AVX512ICL: kare başına bir kez üretilen `i8` tahıl tabloları.
+    l8: Option<alloc::sync::Arc<[alloc::boxed::Box<crate::dsp::fg::GrainLut8>; 3]>>,
+}
+
+/// Film grain çekirdek çağrıları: AVX512ICL 8 bpc'de kare başına üretilmiş `i8`
+/// tabloyu (`l8`) kullanan yuvalar, aksi hâlde dsp'nin genel yuvaları.
+struct FgKern {
+    dsp: crate::dsp::fg::FgDsp,
+    l8: Option<alloc::sync::Arc<[alloc::boxed::Box<crate::dsp::fg::GrainLut8>; 3]>>,
+}
+
+impl FgKern {
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn fgy(
+        &self,
+        dst: &mut [u8],
+        src: &[u8],
+        stride: usize,
+        data: &FilmGrainData,
+        pw: usize,
+        scaling: &[u8],
+        lut: &GrainLut,
+        bh: usize,
+        row: usize,
+        bd: FgBitDepth,
+    ) {
+        if let (Some(f8), Some(l8)) = (self.dsp.fg8, &self.l8) {
+            (f8.fgy)(
+                dst, src, stride, data, pw, scaling, lut, &l8[0], bh, row, bd,
+            );
+        } else {
+            (self.dsp.fgy_32x32xn)(dst, src, stride, data, pw, scaling, lut, bh, row, bd);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn fguv(
+        &self,
+        layout: usize,
+        dst: &mut [u8],
+        src: &[u8],
+        stride: usize,
+        data: &FilmGrainData,
+        pw: usize,
+        scaling: &[u8],
+        lut: &GrainLut,
+        bh: usize,
+        row: usize,
+        luma: &[u8],
+        luma_stride: usize,
+        uv: usize,
+        is_id: bool,
+        bd: FgBitDepth,
+    ) {
+        if let (Some(f8), Some(l8), true) = (self.dsp.fg8, &self.l8, layout < 2) {
+            (f8.fguv[layout])(
+                dst,
+                src,
+                stride,
+                data,
+                pw,
+                scaling,
+                lut,
+                &l8[1 + uv],
+                bh,
+                row,
+                luma,
+                luma_stride,
+                uv,
+                is_id,
+                bd,
+            );
+        } else {
+            (self.dsp.fguv_32x32xn[layout])(
+                dst,
+                src,
+                stride,
+                data,
+                pw,
+                scaling,
+                lut,
+                bh,
+                row,
+                luma,
+                luma_stride,
+                uv,
+                is_id,
+                bd,
+            );
+        }
+    }
 }
 
 fn prep_grain(
@@ -234,7 +327,10 @@ fn prep_grain(
             );
         }
     }
-    GrainPrep { luts, scaling }
+    let l8 = dsp.fg8.map(|f| {
+        alloc::sync::Arc::new([(f.uret)(&luts[0]), (f.uret)(&luts[1]), (f.uret)(&luts[2])])
+    });
+    GrainPrep { luts, scaling, l8 }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -396,6 +492,10 @@ pub(crate) fn apply_grain_in_place(
         None
     };
 
+    let kern = FgKern {
+        dsp: *dsp,
+        l8: prep.l8.clone(),
+    };
     for row in 0..rows {
         let y0 = row * FG_BLOCK_SIZE;
         let band = (h - y0).min(FG_BLOCK_SIZE);
@@ -444,7 +544,8 @@ pub(crate) fn apply_grain_in_place(
                     };
                     crate::dsp::profil_olc!(
                         FgUv,
-                        (dsp.fguv_32x32xn[l.index()])(
+                        kern.fguv(
+                            l.index(),
                             &mut c_pl.data_mut()[uv_off..uv_off + len],
                             &src_strip[..len],
                             c_stride,
@@ -474,7 +575,7 @@ pub(crate) fn apply_grain_in_place(
             src_strip[..len].copy_from_slice(&y_pl.data()[off..off + len]);
             crate::dsp::profil_olc!(
                 FgY,
-                (dsp.fgy_32x32xn)(
+                kern.fgy(
                     &mut y_pl.data_mut()[off..off + len],
                     &src_strip[..len],
                     y_stride,
@@ -639,11 +740,13 @@ fn apply_grain_in_place_waves(
         });
     }
 
+    let kern_arc = Arc::new(FgKern {
+        dsp: *dsp,
+        l8: prep.l8.clone(),
+    });
     let luts_arc = Arc::new(crate::frame::butce::kutu(prep.luts)?);
     let scaling_arc = Arc::new(crate::frame::butce::kutu(prep.scaling)?);
     let fg_data = *data;
-    let fgy_fn = dsp.fgy_32x32xn;
-    let fguv_fns = dsp.fguv_32x32xn;
     let scratch_pool = Arc::new(pool.handle());
 
     for wave_start in (0..rows).step_by(wave_size) {
@@ -677,6 +780,7 @@ fn apply_grain_in_place_waves(
         }
 
         let luts_w = Arc::clone(&luts_arc);
+        let kern_w = Arc::clone(&kern_arc);
         let scaling_w = Arc::clone(&scaling_arc);
         let sp_w = Arc::clone(&scratch_pool);
         pool.execute_tasks(
@@ -686,7 +790,6 @@ fn apply_grain_in_place_waves(
                     let tmp = ws.ensure_bytes(max_scratch)?;
                     // 1) Kroma düzlemlerini grain'siz `job.y_buf` okunurken sentezle.
                     if let Some(l) = layout.filter(|_| do_u || do_v) {
-                        let fguv_fn = fguv_fns[l.index()];
                         let (luma_ref, lstride): (&[u8], usize) = if pad_luma {
                             fill_luma_strip(
                                 &mut job.luma_pad,
@@ -713,7 +816,8 @@ fn apply_grain_in_place_waves(
                             };
                             crate::dsp::profil_olc!(
                                 FgUv,
-                                (fguv_fn)(
+                                kern_w.fguv(
+                                    l.index(),
                                     &mut job.u_buf[..len],
                                     &tmp[..len],
                                     u_stride,
@@ -741,7 +845,8 @@ fn apply_grain_in_place_waves(
                             };
                             crate::dsp::profil_olc!(
                                 FgUv,
-                                (fguv_fn)(
+                                kern_w.fguv(
+                                    l.index(),
                                     &mut job.v_buf[..len],
                                     &tmp[..len],
                                     v_stride,
@@ -766,7 +871,7 @@ fn apply_grain_in_place_waves(
                         tmp[..len].copy_from_slice(&job.y_buf[..len]);
                         crate::dsp::profil_olc!(
                             FgY,
-                            (fgy_fn)(
+                            kern_w.fgy(
                                 &mut job.y_buf[..len],
                                 &tmp[..len],
                                 y_stride,
@@ -1084,6 +1189,10 @@ fn apply_grain_into_out_slices(
 
     let cpw = (w + ss_x) >> ss_x;
     let rows = h.div_ceil(FG_BLOCK_SIZE);
+    let kern = FgKern {
+        dsp: *dsp,
+        l8: prep.l8.clone(),
+    };
     for row in 0..rows {
         let y0 = row * FG_BLOCK_SIZE;
         let band = (h - y0).min(FG_BLOCK_SIZE);
@@ -1105,7 +1214,7 @@ fn apply_grain_into_out_slices(
             };
             crate::dsp::profil_olc!(
                 FgY,
-                (dsp.fgy_32x32xn)(
+                kern.fgy(
                     &mut y_out.data_mut()[dst_off..],
                     src_ref,
                     dst_stride,
@@ -1175,7 +1284,8 @@ fn apply_grain_into_out_slices(
             };
             crate::dsp::profil_olc!(
                 FgUv,
-                (dsp.fguv_32x32xn[l.index()])(
+                kern.fguv(
+                    l.index(),
                     &mut c_out.data_mut()[dst_off..],
                     src_ref,
                     dst_stride,
@@ -1343,11 +1453,13 @@ where
         });
     }
 
+    let kern_arc = Arc::new(FgKern {
+        dsp: *dsp,
+        l8: prep.l8.clone(),
+    });
     let luts_arc = Arc::new(crate::frame::butce::kutu(prep.luts)?);
     let scaling_arc = Arc::new(crate::frame::butce::kutu(prep.scaling)?);
     let fg_data = *data;
-    let fgy_fn = dsp.fgy_32x32xn;
-    let fguv_fns = dsp.fguv_32x32xn;
     let scratch_pool = Arc::new(pool.handle());
 
     for wave_start in (0..rows).step_by(wave_size) {
@@ -1365,6 +1477,7 @@ where
 
         let holder_w = Arc::clone(holder);
         let luts_w = Arc::clone(&luts_arc);
+        let kern_w = Arc::clone(&kern_arc);
         let scaling_w = Arc::clone(&scaling_arc);
         let sp_w = Arc::clone(&scratch_pool);
         pool.execute_tasks(&mut jobs, move |_wid, local_idx, job: &mut WaveJob| {
@@ -1391,7 +1504,7 @@ where
                     };
                     crate::dsp::profil_olc!(
                         FgY,
-                        (fgy_fn)(
+                        kern_w.fgy(
                             &mut job.y_dst[..job.band * y_dst_stride],
                             src_ref,
                             y_dst_stride,
@@ -1406,7 +1519,6 @@ where
                     );
                 }
                 if let Some(l) = layout.filter(|_| do_u || do_v) {
-                    let fguv_fn = fguv_fns[l.index()];
                     let (luma_ref, lstride): (&[u8], usize) = if pad_luma {
                         fill_luma_strip(
                             &mut job.luma_pad,
@@ -1453,7 +1565,8 @@ where
                         };
                         crate::dsp::profil_olc!(
                             FgUv,
-                            (fguv_fn)(
+                            kern_w.fguv(
+                                l.index(),
                                 &mut dst_buf[..job.bh * dst_stride],
                                 src_ref,
                                 dst_stride,

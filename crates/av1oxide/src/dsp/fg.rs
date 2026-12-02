@@ -63,6 +63,12 @@ pub const SCALING_SIZE_MAX: usize = 4096;
 /// aralığında kaldığı için `i16` saklama dav1d ile aynı değeri verir.
 pub type GrainLut = [[i16; GRAIN_WIDTH]; GRAIN_HEIGHT];
 
+/// `i8` tahıl tablosunun satır başı bayt sayısı.
+pub const LUT8_SATIR: usize = 80;
+
+/// 8 bpc tahıl tablosunun `i8` kopyası (AVX512ICL yolu; kare başına bir kez).
+pub type GrainLut8 = [[u8; LUT8_SATIR]; 73];
+
 /// Boş (sıfır) grain LUT'u.
 pub const EMPTY_LUT: GrainLut = [[0; GRAIN_WIDTH]; GRAIN_HEIGHT];
 
@@ -203,6 +209,52 @@ pub type FguvFn = fn(
     bd: FgBitDepth,
 );
 
+/// `fgy` — kare başına üretilmiş `i8` tabloyla (`GrainLut8`).
+pub type Fgy8Fn = fn(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    l8: &GrainLut8,
+    bh: usize,
+    row_num: usize,
+    bd: FgBitDepth,
+);
+
+/// `fguv` (4:2:0 / 4:2:2) — kare başına üretilmiş `i8` tabloyla.
+pub type Fguv8Fn = fn(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    l8: &GrainLut8,
+    bh: usize,
+    row_num: usize,
+    luma: &[u8],
+    luma_stride: usize,
+    uv: usize,
+    is_id: bool,
+    bd: FgBitDepth,
+);
+
+/// 8 bpc AVX512ICL `i8` tahıl yolu: tablo kare başına bir kez [`Self::uret`]
+/// ile `i8`'e çevrilir; çekirdekler her çağrıda dönüştürmez.
+#[derive(Clone, Copy)]
+pub struct Fg8Dsp {
+    /// `i16` tablosunu `i8` kopyaya çevirir.
+    pub uret: fn(&GrainLut) -> alloc::boxed::Box<GrainLut8>,
+    /// `fgy` (8 bpc).
+    pub fgy: Fgy8Fn,
+    /// `fguv` `[4:2:0, 4:2:2]` (8 bpc).
+    pub fguv: [Fguv8Fn; 2],
+}
+
 /// Film grain çekirdek tablosu (dav1d `Dav1dFilmGrainDSPContext`).
 #[derive(Clone, Copy)]
 pub struct FgDsp {
@@ -214,6 +266,8 @@ pub struct FgDsp {
     pub fgy_32x32xn: FgyFn,
     /// `fguv_32x32xn[layout − 1]`.
     pub fguv_32x32xn: [FguvFn; 3],
+    /// 8 bpc AVX512ICL kare başına `i8` tahıl yolu (varsa).
+    pub fg8: Option<Fg8Dsp>,
 }
 
 impl core::fmt::Debug for FgDsp {
@@ -402,6 +456,7 @@ impl FgDsp {
                 fg::fguv_32x32xn_422::<BPC>,
                 fg::fguv_32x32xn_444::<BPC>,
             ],
+            fg8: None,
         }
     }
 

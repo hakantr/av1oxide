@@ -608,6 +608,8 @@ impl DspDispatch {
         let mut dolu = [0u64; KURULU_KELIME];
         // 8 bpc AVX512ICL ile kurulan `mc`/`mct` yuvası sayısı (20 = hepsi).
         let mut mc_icl8 = 0u32;
+        // 8 bpc AVX512ICL ile kurulan `fgy` + `fguv[0..3]` yuvası sayısı (4 = hepsi).
+        let mut fg_icl8 = 0u32;
         for &(rank, index, yuva) in kurulum_sirasi() {
             let (index, yuva) = (usize::from(index), usize::from(yuva));
             if !self.duzey_belirteci(rank) || dolu[yuva / 64] & (1u64 << (yuva % 64)) != 0 {
@@ -667,8 +669,18 @@ impl DspDispatch {
                         IsaEntry::Resize(f) => t.resize = f,
                         IsaEntry::FgGrainY(f) => t.fg.generate_grain_y = f,
                         IsaEntry::FgGrainUv(i, f) => t.fg.generate_grain_uv[i] = f,
-                        IsaEntry::Fgy(f) => t.fg.fgy_32x32xn = f,
-                        IsaEntry::Fguv(i, f) => t.fg.fguv_32x32xn[i] = f,
+                        IsaEntry::Fgy(f) => {
+                            t.fg.fgy_32x32xn = f;
+                            fg_icl8 += u32::from(
+                                candidate.bit_depth == 8 && candidate.implementation == "avx512icl",
+                            );
+                        }
+                        IsaEntry::Fguv(i, f) => {
+                            t.fg.fguv_32x32xn[i] = f;
+                            fg_icl8 += u32::from(
+                                candidate.bit_depth == 8 && candidate.implementation == "avx512icl",
+                            );
+                        }
                         IsaEntry::Itx(tx_i, txtp_i, f) => t.itx.itxfm_add[tx_i][txtp_i] = f,
                         IsaEntry::IpredAngular(i, f) => t.ipred.intra_pred[i] = f,
                         IsaEntry::IpredCflAc(i, f) => t.ipred.cfl_ac[i] = f,
@@ -689,6 +701,22 @@ impl DspDispatch {
             self.installed[index / 64] |= 1u64 << (index % 64);
         }
         self.tables[0].mc_paketli8 = if mc_icl8 == 20 { self.avx512icl } else { None };
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.tables[0].fg.fg8 = match self.avx512icl {
+                Some(t) if fg_icl8 == 4 => Some(fg::Fg8Dsp {
+                    uret: x86::fg_avx512::grain8_uret_fn(t),
+                    fgy: x86::fg_avx512::fgy8_fn(t),
+                    fguv: [
+                        x86::fg_avx512::fguv8_fn(t, 0),
+                        x86::fg_avx512::fguv8_fn(t, 1),
+                    ],
+                }),
+                _ => None,
+            };
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = fg_icl8;
     }
 
     /// Düzeyin ([`isa_rank`]) belirteci bu kurulumda üretildi mi; bilinmeyen

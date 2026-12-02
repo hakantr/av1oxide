@@ -29,8 +29,8 @@
 use super::fg::{GRAIN_MAX, GRAIN_MIN, W};
 use super::fg_ssse3::{OLCEKLEME_BOYU, uv_katsayi_sozlesmesi};
 use super::mem::{
-    chunk, chunk_mut, load_i16x16, load_i16x32, load_u8_kn, load_u8x16, load_u8x32, load_u8x64,
-    store_u8_kn, store_u8x16, store_u8x32, store_u8x32_kn,
+    Satirlar, SatirlarMut, chunk, chunk_mut, load_i16x16, load_i16x32, load_u8_kn, load_u8x16,
+    load_u8x32, load_u8x64, store_u8_kn, store_u8x16, store_u8x32, store_u8x32_kn,
 };
 use crate::bitstream::frame_header::FilmGrainData;
 use crate::cpu::Avx512IclToken;
@@ -50,6 +50,11 @@ use core::arch::x86_64::{
     _mm512_mullo_epi16, _mm512_packus_epi16, _mm512_permutex2var_epi8, _mm512_set1_epi8,
     _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setr_epi32, _mm512_setzero_si512,
     _mm512_shuffle_i32x4, _mm512_srai_epi16, _mm512_unpackhi_epi8, _mm512_unpacklo_epi8,
+};
+use core::arch::x86_64::{
+    _mm_cvtsi32_si128, _mm512_broadcast_i32x4, _mm512_castsi128_si512, _mm512_cvtepi16_epi8,
+    _mm512_inserti32x4, _mm512_mask_mov_epi8, _mm512_packs_epi16, _mm512_set1_epi64,
+    _mm512_shuffle_epi8,
 };
 
 /// `luma` yatay 2:1 alt-örneklemesi için çift bayt dizinleri (`[0, 2, 4, ..., 126]`).
@@ -153,6 +158,49 @@ macro_rules! olcekle64 {
         let hi = _mm512_permutex2var_epi8(($t).s2, idx_v, ($t).s3);
         let k = _mm512_movepi8_mask(idx_v);
         _mm512_mask_blend_epi8(k, lo, hi)
+    }};
+}
+
+/// 8 bpc tahıl değerleri `[-128, 127]` aralığındadır (`GRAIN_MIN/MAX`, dav1d
+/// `entry = int8_t`); AVX-512 gürültü ekleme yolu tabloyu `i8` kopya olarak
+/// kullanır: iki satır tek 32 baytlık yüklemeyle `zmm`'e girer, çarpım
+/// `vpmaddubsw` ile yapılır (dav1d `filmgrain_avx512.asm`).
+use crate::dsp::fg::{GrainLut8, LUT8_SATIR};
+
+/// `i16` tablosunun `i8` kopyası (satır başı 80 bayt; okunan en büyük sütun 75).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+pub(super) fn lut_i8(lut: &GrainLut) -> GrainLut8 {
+    const { assert!(GRAIN_MIN >= -128 && GRAIN_MAX <= 127) };
+    let mut o = [[0u8; LUT8_SATIR]; 73];
+    for (d, satir) in o.iter_mut().zip(lut.iter()) {
+        // Sütun 0..32, 32..64 ve (örtüşmeli) 48..80 (okunan en büyük sütun 75).
+        for ofs in [0usize, 32, 48] {
+            let v = _mm512_cvtepi16_epi8(load_i16x32(chunk(satir, ofs)));
+            store_u8x32(chunk_mut(d, ofs), v);
+        }
+    }
+    o
+}
+
+/// `pb_even`/`interleave_hl` (dav1d): her 128 bit şeritte `[8,0,9,1,..,15,7]`.
+const INTERLEAVE_HL: [u8; 16] = [8, 0, 9, 1, 10, 2, 11, 3, 12, 4, 13, 5, 14, 6, 15, 7];
+
+/// 64 piksellik `fgy` çekirdek hesabı, tahıl `i8` (`g`: iki satır × 32 × `i8`).
+macro_rules! fgy8_hesapla64 {
+    ($s:expr, $g:expr, $t:expr, $ihl:expr, $carpan:expr, $vmin:expr, $vmax:expr, $z:expr) => {{
+        let s_v: __m512i = $s;
+        let g_v: __m512i = $g;
+        let sc = olcekle64!($t, s_v);
+        let scp = _mm512_shuffle_epi8(sc, $ihl);
+        let gl = _mm512_unpacklo_epi8($z, g_v);
+        let gh = _mm512_unpackhi_epi8(g_v, $z);
+        let n_lo = _mm512_mulhrs_epi16(_mm512_maddubs_epi16(scp, gl), $carpan);
+        let n_hi = _mm512_mulhrs_epi16(_mm512_maddubs_epi16(scp, gh), $carpan);
+        let s_lo = _mm512_unpacklo_epi8(s_v, $z);
+        let s_hi = _mm512_unpackhi_epi8(s_v, $z);
+        let b = _mm512_packus_epi16(_mm512_add_epi16(s_lo, n_lo), _mm512_add_epi16(s_hi, n_hi));
+        _mm512_max_epu8(_mm512_min_epu8(b, $vmax), $vmin)
     }};
 }
 
@@ -364,6 +412,7 @@ fn fgy_govde(
     pw: usize,
     scaling: &[u8; OLCEKLEME_BOYU],
     lut: &GrainLut,
+    l8o: Option<&GrainLut8>,
     bh: usize,
     row_num: usize,
 ) {
@@ -385,8 +434,6 @@ fn fgy_govde(
     let z = _mm512_setzero_si512();
     let w0 = _mm512_set1_epi32(27 | (17 << 16));
     let w1 = _mm512_set1_epi32(17 | (27 << 16));
-    let vw0 = _mm512_mask_blend_epi16(0xFFFF_0000, _mm512_set1_epi16(27), _mm512_set1_epi16(17));
-    let vw1 = _mm512_mask_blend_epi16(0xFFFF_0000, _mm512_set1_epi16(17), _mm512_set1_epi16(27));
     let bin24 = _mm512_set1_epi16(1 << 10);
     let gmin = _mm512_set1_epi16(GRAIN_MIN as i16);
     let gmax = _mm512_set1_epi16(GRAIN_MAX as i16);
@@ -397,25 +444,6 @@ fn fgy_govde(
     let mut offsets = [[0i32; 2]; 2];
     let mut bx = 0usize;
 
-    macro_rules! cift_uygula {
-        ($i0:expr, $g_lo:expr, $g_hi:expr) => {{
-            let i0_v: usize = $i0;
-            let s_win = &src[i0_v..i0_v + s_span];
-            let s0 = load_u8x32(s_win.first_chunk::<32>().unwrap());
-            let s1 = load_u8x32(s_win.last_chunk::<32>().unwrap());
-            let s = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(s0), s1);
-            let out = fgy_hesapla64!(s, $g_lo, $g_hi, tablo, carpan, vmin, vmax, z);
-            let d_win = &mut dst[i0_v..i0_v + s_span];
-            store_u8x32(
-                d_win.first_chunk_mut::<32>().unwrap(),
-                _mm512_castsi512_si256(out),
-            );
-            store_u8x32(
-                d_win.last_chunk_mut::<32>().unwrap(),
-                _mm512_extracti64x4_epi64::<1>(out),
-            );
-        }};
-    }
     macro_rules! tek_tam {
         ($i0:expr, $ga:expr) => {{
             let i0_v: usize = $i0;
@@ -427,105 +455,200 @@ fn fgy_govde(
         }};
     }
 
-    // Tam blok (`bw == 32`) döngüsü: sıfır iç işlev çağrısı (tüm ZMM sabitleri yazmaçta kalır).
-    while bx + FG_BLOCK_SIZE <= pw {
-        if overlap && bx != 0 {
-            offsets[1] = offsets[0];
+    // Tam blok (`bw == 32`) döngüsü: tahıl `i8` kopyadan (dav1d yöntemi).
+    let l8_own;
+    let l8: &GrainLut8 = match l8o {
+        Some(x) => x,
+        None => {
+            l8_own = lut_i8(lut);
+            &l8_own
         }
-        offsets[0][0] = scalar::get_random_number(8, &mut seed[0]);
-        if ust_var {
-            offsets[0][1] = scalar::get_random_number(8, &mut seed[1]);
-        }
-        let xstart = if overlap && bx != 0 { 2 } else { 0 };
-        let of = Ofsetler512::yeni(&offsets, 0, 0);
-        if ystart == 2 {
-            let g_a = load_i16x32(chunk(&lut[of.o.1], of.o.0));
-            let g_b = load_i16x32(chunk(&lut[of.o.1 + 1], of.o.0));
-            let mut g_lo = _mm512_shuffle_i32x4::<0x88>(g_a, g_b);
-            let g_hi = _mm512_shuffle_i32x4::<0xDD>(g_a, g_b);
-            let uy = of.ust.1 + FG_BLOCK_SIZE;
-            let t_a = load_i16x32(chunk(&lut[uy], of.ust.0));
-            let t_b = load_i16x32(chunk(&lut[uy + 1], of.ust.0));
-            let mut t_lo = _mm512_shuffle_i32x4::<0x88>(t_a, t_b);
-            let t_hi = _mm512_shuffle_i32x4::<0xDD>(t_a, t_b);
-            if xstart > 0 {
-                let s_sol0 = paket_i16x2(&lut[of.sol.1], of.sol.0 + FG_BLOCK_SIZE);
-                let s_sol1 = paket_i16x2(&lut[of.sol.1 + 1], of.sol.0 + FG_BLOCK_SIZE);
-                let eski =
-                    _mm512_setr_epi32(s_sol0, 0, 0, 0, 0, 0, 0, 0, s_sol1, 0, 0, 0, 0, 0, 0, 0);
-                let x =
-                    _mm512_add_epi16(_mm512_mullo_epi16(eski, w0), _mm512_mullo_epi16(g_lo, w1));
-                let r =
-                    _mm512_max_epi16(_mm512_min_epi16(_mm512_mulhrs_epi16(x, bin24), gmax), gmin);
-                g_lo = _mm512_mask_blend_epi16(0x0003_0003, g_lo, r);
-                let ky = of.kose.1 + FG_BLOCK_SIZE;
-                let k_sol0 = paket_i16x2(&lut[ky], of.kose.0 + FG_BLOCK_SIZE);
-                let k_sol1 = paket_i16x2(&lut[ky + 1], of.kose.0 + FG_BLOCK_SIZE);
-                let eski_t =
-                    _mm512_setr_epi32(k_sol0, 0, 0, 0, 0, 0, 0, 0, k_sol1, 0, 0, 0, 0, 0, 0, 0);
-                let xt =
-                    _mm512_add_epi16(_mm512_mullo_epi16(eski_t, w0), _mm512_mullo_epi16(t_lo, w1));
-                let rt =
-                    _mm512_max_epi16(_mm512_min_epi16(_mm512_mulhrs_epi16(xt, bin24), gmax), gmin);
-                t_lo = _mm512_mask_blend_epi16(0x0003_0003, t_lo, rt);
+    };
+    let ihl = _mm512_broadcast_i32x4(load_u8x16(&INTERLEAVE_HL));
+    // `pb_27_17_17_27` (sol örtüşme ağırlıkları, bayt çiftleri).
+    let w_h = _mm512_set1_epi64(i64::from_le_bytes([27, 17, 17, 27, 0, 32, 0, 32]));
+    // Dikey örtüşme: satır 0 (27, 17), satır 1 (17, 27).
+    let w_v = _mm512_mask_blend_epi16(
+        0xFFFF_0000,
+        _mm512_set1_epi16(i16::from_le_bytes([27, 17])),
+        _mm512_set1_epi16(i16::from_le_bytes([17, 27])),
+    );
+    let rnd1024 = _mm512_set1_epi16(1 << 10);
+    // Her 256 bitlik yarının ilk 4 baytı (iki satırın örtüşen 2+2 sütunu).
+    const H_MASKE: u64 = 0x0000_000f_0000_000f;
+
+    // Satır çifti: `satirlar[r]` ve `satirlar[r + 1]` içinden 32'şer bayt (`c` sütunundan).
+    macro_rules! cift8 {
+        ($satirlar:expr, $r:expr, $c:expr) => {{
+            let (r, c): (usize, usize) = ($r, $c);
+            let a = load_u8x32(chunk(&($satirlar)[r], c));
+            let b = load_u8x32(chunk(&($satirlar)[r + 1], c));
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b)
+        }};
+    }
+    // Sol blokla yatay örtüşme: `cur` çiftinin ilk 2 sütunu (`sr`: sol satırlar, `y`, `sc` sütun).
+    macro_rules! yatay8 {
+        ($cur:expr, $satirlar:expr, $sr:expr, $sc:expr) => {{
+            let cur: __m512i = $cur;
+            let (sr, sc): (usize, usize) = ($sr, $sc);
+            let l0 = u32::from_le_bytes(*chunk::<u8, 4>(&($satirlar)[sr], sc));
+            let l1 = u32::from_le_bytes(*chunk::<u8, 4>(&($satirlar)[sr + 1], sc));
+            let sol = _mm512_inserti32x4::<2>(
+                _mm512_castsi128_si512(_mm_cvtsi32_si128(l0 as i32)),
+                _mm_cvtsi32_si128(l1 as i32),
+            );
+            let p = _mm512_unpacklo_epi8(sol, cur);
+            let m = _mm512_mulhrs_epi16(_mm512_maddubs_epi16(w_h, p), rnd1024);
+            let pk = _mm512_packs_epi16(m, m);
+            _mm512_mask_mov_epi8(cur, H_MASKE, pk)
+        }};
+    }
+    // Dikey örtüşme (`top`, `cur`) -> `i8` tahıl çifti.
+    macro_rules! dikey8 {
+        ($top:expr, $cur:expr) => {{
+            let (t, c): (__m512i, __m512i) = ($top, $cur);
+            let lo = _mm512_mulhrs_epi16(
+                _mm512_maddubs_epi16(w_v, _mm512_unpacklo_epi8(t, c)),
+                rnd1024,
+            );
+            let hi = _mm512_mulhrs_epi16(
+                _mm512_maddubs_epi16(w_v, _mm512_unpackhi_epi8(t, c)),
+                rnd1024,
+            );
+            _mm512_packs_epi16(lo, hi)
+        }};
+    }
+    // `win`: tam bant (`bh == 32`) için blok başına bir kez denetlenen 32 satırlık
+    // pencereler; yoksa (kısmi bant) satır çifti dilimleri.
+    macro_rules! cift8_uygula {
+        (true, $win:expr, $y:expr, $g:expr) => {{
+            let y_v: usize = $y;
+            let (sw, dw) = &mut $win;
+            let s0 = load_u8x32(sw.satir::<32>(y_v));
+            let s1 = load_u8x32(sw.satir::<32>(y_v + 1));
+            let s = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(s0), s1);
+            let out = fgy8_hesapla64!(s, $g, tablo, ihl, carpan, vmin, vmax, z);
+            store_u8x32(dw.satir_mut::<32>(y_v), _mm512_castsi512_si256(out));
+            store_u8x32(
+                dw.satir_mut::<32>(y_v + 1),
+                _mm512_extracti64x4_epi64::<1>(out),
+            );
+        }};
+        (false, $win:expr, $y:expr, $g:expr) => {{
+            let y_v: usize = $y;
+            {
+                let i0_v = y_v * stride + bx;
+                let s_win = &src[i0_v..i0_v + s_span];
+                let s0 = load_u8x32(s_win.first_chunk::<32>().unwrap());
+                let s1 = load_u8x32(s_win.last_chunk::<32>().unwrap());
+                let s = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(s0), s1);
+                let out = fgy8_hesapla64!(s, $g, tablo, ihl, carpan, vmin, vmax, z);
+                let d_win = &mut dst[i0_v..i0_v + s_span];
+                store_u8x32(
+                    d_win.first_chunk_mut::<32>().unwrap(),
+                    _mm512_castsi512_si256(out),
+                );
+                store_u8x32(
+                    d_win.last_chunk_mut::<32>().unwrap(),
+                    _mm512_extracti64x4_epi64::<1>(out),
+                );
             }
-            let xv_lo =
-                _mm512_add_epi16(_mm512_mullo_epi16(t_lo, vw0), _mm512_mullo_epi16(g_lo, vw1));
-            let xv_hi =
-                _mm512_add_epi16(_mm512_mullo_epi16(t_hi, vw0), _mm512_mullo_epi16(g_hi, vw1));
-            let gv_lo = _mm512_max_epi16(
-                _mm512_min_epi16(_mm512_mulhrs_epi16(xv_lo, bin24), gmax),
-                gmin,
-            );
-            let gv_hi = _mm512_max_epi16(
-                _mm512_min_epi16(_mm512_mulhrs_epi16(xv_hi, bin24), gmax),
-                gmin,
-            );
-            cift_uygula!(bx, gv_lo, gv_hi);
-        } else if ystart == 1 {
-            let g0 = satir32_ust_m!(lut, of, 0, xstart, w0, w1, bin24, gmin, gmax);
+        }};
+    }
+
+    // Tam blok döngüsü; `$tam = true`: `bh == 32` (pencereli yol, `dst` bir kez
+    // ödünç alınır; ystart ∈ {0, 2} ve çift satır sayısı olduğundan tek satırlı
+    // yollar ulaşılamaz).
+    macro_rules! blok_dongusu {
+        ($tam:tt) => {
+            while bx + FG_BLOCK_SIZE <= pw {
+                if overlap && bx != 0 {
+                    offsets[1] = offsets[0];
+                }
+                offsets[0][0] = scalar::get_random_number(8, &mut seed[0]);
+                if ust_var {
+                    offsets[0][1] = scalar::get_random_number(8, &mut seed[1]);
+                }
+                let xstart = if overlap && bx != 0 { 2 } else { 0 };
+                let of = Ofsetler512::yeni(&offsets, 0, 0);
+                #[allow(unused_mut, unused_variables)]
+                let mut win = blok_pencere!($tam, bx);
+                // LUT satırları blok başına bir kez dilimlenir (satır başı denetim yok).
+                let cur_rows = &l8[of.o.1..of.o.1 + bh];
+                if ystart == 2 {
+                    let mut cur = cift8!(cur_rows, 0, of.o.0);
+                    let ust_rows = &l8[of.ust.1 + FG_BLOCK_SIZE..of.ust.1 + FG_BLOCK_SIZE + 2];
+                    let mut top = cift8!(ust_rows, 0, of.ust.0);
+                    if xstart > 0 {
+                        let sol_rows = &l8[of.sol.1..of.sol.1 + 2];
+                        cur = yatay8!(cur, sol_rows, 0, of.sol.0 + FG_BLOCK_SIZE);
+                        let kose_rows =
+                            &l8[of.kose.1 + FG_BLOCK_SIZE..of.kose.1 + FG_BLOCK_SIZE + 2];
+                        top = yatay8!(top, kose_rows, 0, of.kose.0 + FG_BLOCK_SIZE);
+                    }
+                    let g = dikey8!(top, cur);
+                    cift8_uygula!($tam, win, 0usize, g);
+                } else if ystart == 1 {
+                    tek_satir_ust!($tam, of, xstart);
+                }
+                let mut y = ystart;
+                if xstart > 0 {
+                    let sol_rows = &l8[of.sol.1..of.sol.1 + bh];
+                    while y + 2 <= bh {
+                        let cur = cift8!(cur_rows, y, of.o.0);
+                        let g = yatay8!(cur, sol_rows, y, of.sol.0 + FG_BLOCK_SIZE);
+                        cift8_uygula!($tam, win, y, g);
+                        y += 2;
+                    }
+                } else {
+                    while y + 2 <= bh {
+                        let g = cift8!(cur_rows, y, of.o.0);
+                        cift8_uygula!($tam, win, y, g);
+                        y += 2;
+                    }
+                }
+                if y < bh {
+                    tek_satir_son!($tam, y, of, xstart);
+                }
+                bx += FG_BLOCK_SIZE;
+            }
+        };
+    }
+    // Pencere kurma: tam bantta `(Satirlar, SatirlarMut)`, aksi hâlde birim.
+    macro_rules! blok_pencere {
+        (true, $bx:expr) => {{
+            match (
+                Satirlar::<32, 32>::yeni(src, $bx, stride),
+                SatirlarMut::<32, 32>::yeni(dst, $bx, stride),
+            ) {
+                (Some(sw), Some(dw)) => (sw, dw),
+                _ => unreachable!("FG Y: 32 satırlık pencere girişte denetlendi"),
+            }
+        }};
+        (false, $bx:expr) => {{}};
+    }
+    macro_rules! tek_satir_ust {
+        (true, $of:expr, $xs:expr) => {
+            unreachable!("FG Y: bh = 32 iken ystart 1 olamaz")
+        };
+        (false, $of:expr, $xs:expr) => {{
+            let g0 = satir32_ust_m!(lut, $of, 0, $xs, w0, w1, bin24, gmin, gmax);
             tek_tam!(bx, g0);
-        }
-        let mut y = ystart;
-        let mut i0 = y * stride + bx;
-        if xstart > 0 {
-            while y + 2 <= bh {
-                let g_a = load_i16x32(chunk(&lut[of.o.1 + y], of.o.0));
-                let g_b = load_i16x32(chunk(&lut[of.o.1 + y + 1], of.o.0));
-                let mut g_lo = _mm512_shuffle_i32x4::<0x88>(g_a, g_b);
-                let g_hi = _mm512_shuffle_i32x4::<0xDD>(g_a, g_b);
-                let s_sol0 = paket_i16x2(&lut[of.sol.1 + y], of.sol.0 + FG_BLOCK_SIZE);
-                let s_sol1 = paket_i16x2(&lut[of.sol.1 + y + 1], of.sol.0 + FG_BLOCK_SIZE);
-                let eski =
-                    _mm512_setr_epi32(s_sol0, 0, 0, 0, 0, 0, 0, 0, s_sol1, 0, 0, 0, 0, 0, 0, 0);
-                let x =
-                    _mm512_add_epi16(_mm512_mullo_epi16(eski, w0), _mm512_mullo_epi16(g_lo, w1));
-                let r =
-                    _mm512_max_epi16(_mm512_min_epi16(_mm512_mulhrs_epi16(x, bin24), gmax), gmin);
-                g_lo = _mm512_mask_blend_epi16(0x0003_0003, g_lo, r);
-                cift_uygula!(i0, g_lo, g_hi);
-                i0 += 2 * stride;
-                y += 2;
-            }
-        } else {
-            while y + 2 <= bh {
-                let g_a = load_i16x32(chunk(&lut[of.o.1 + y], of.o.0));
-                let g_b = load_i16x32(chunk(&lut[of.o.1 + y + 1], of.o.0));
-                let g_lo = _mm512_shuffle_i32x4::<0x88>(g_a, g_b);
-                let g_hi = _mm512_shuffle_i32x4::<0xDD>(g_a, g_b);
-                cift_uygula!(i0, g_lo, g_hi);
-                i0 += 2 * stride;
-                y += 2;
-            }
-        }
-        if y < bh {
+        }};
+    }
+    macro_rules! tek_satir_son {
+        (true, $y:expr, $of:expr, $xs:expr) => {
+            unreachable!("FG Y: bh = 32 iken tek satır kalmaz")
+        };
+        (false, $y:expr, $of:expr, $xs:expr) => {{
+            let i0 = $y * stride + bx;
             let g0 = satir32_yatay_m!(
                 lut,
-                of.o.1 + y,
-                of.o.0,
-                of.sol.1 + y,
-                of.sol.0,
-                xstart,
+                ($of).o.1 + $y,
+                ($of).o.0,
+                ($of).sol.1 + $y,
+                ($of).sol.0,
+                $xs,
                 w0,
                 w1,
                 bin24,
@@ -533,8 +656,13 @@ fn fgy_govde(
                 gmax
             );
             tek_tam!(i0, g0);
-        }
-        bx += FG_BLOCK_SIZE;
+        }};
+    }
+
+    if bh == FG_BLOCK_SIZE && Satirlar::<32, 32>::yeni(src, 0, stride).is_some() {
+        blok_dongusu!(true);
+    } else {
+        blok_dongusu!(false);
     }
 
     // Varsa en sondaki tek kısmi genişlikli blok (`bw < 32`).
@@ -553,6 +681,40 @@ fn fgy_govde(
             dst, src, stride, data, scaling, lut, &of, bx, bw, bh, xstart, ystart,
         );
     }
+}
+
+/// [`fguv_hesapla64`]'in `i8` tahıllı eşi (`g`: dört satır × 16 × `i8`, şerit = satır).
+macro_rules! fguv8_hesapla64 {
+    ($csfl:expr, $s:expr, $avg_u8:expr, $g:expr, $t:expr, $ihl:expr, $carpan:expr, $carpan_uv:expr, $ofs:expr, $vmin:expr, $vmax:expr, $z:expr) => {{
+        let s_v: __m512i = $s;
+        let avg_v: __m512i = $avg_u8;
+        let g_v: __m512i = $g;
+        let idx = if $csfl {
+            avg_v
+        } else {
+            let p_lo = _mm512_unpacklo_epi8(avg_v, s_v);
+            let p_hi = _mm512_unpackhi_epi8(avg_v, s_v);
+            let v_lo = _mm512_add_epi16(
+                _mm512_srai_epi16::<6>(_mm512_maddubs_epi16(p_lo, $carpan_uv)),
+                $ofs,
+            );
+            let v_hi = _mm512_add_epi16(
+                _mm512_srai_epi16::<6>(_mm512_maddubs_epi16(p_hi, $carpan_uv)),
+                $ofs,
+            );
+            _mm512_packus_epi16(v_lo, v_hi)
+        };
+        let sc = olcekle64!($t, idx);
+        let scp = _mm512_shuffle_epi8(sc, $ihl);
+        let gl = _mm512_unpacklo_epi8($z, g_v);
+        let gh = _mm512_unpackhi_epi8(g_v, $z);
+        let n_lo = _mm512_mulhrs_epi16(_mm512_maddubs_epi16(scp, gl), $carpan);
+        let n_hi = _mm512_mulhrs_epi16(_mm512_maddubs_epi16(scp, gh), $carpan);
+        let s_lo = _mm512_unpacklo_epi8(s_v, $z);
+        let s_hi = _mm512_unpackhi_epi8(s_v, $z);
+        let b = _mm512_packus_epi16(_mm512_add_epi16(s_lo, n_lo), _mm512_add_epi16(s_hi, n_hi));
+        _mm512_max_epu8(_mm512_min_epu8(b, $vmax), $vmin)
+    }};
 }
 
 /// 64 kroma pikseli (`s`: 64 × `u8`) ve 64 luma ortalaması (`avg_u8`: 64 × `u8`)
@@ -1112,6 +1274,7 @@ fn fguv444_govde_ic<const CSFL: bool>(
 }
 
 /// `fguv 420 / 422` (`SX = 1`) sıcak gövdesi.
+#[allow(unused_assignments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline(never)]
 fn fguv42x_govde_ic<const SY: usize, const CSFL: bool>(
@@ -1122,6 +1285,7 @@ fn fguv42x_govde_ic<const SY: usize, const CSFL: bool>(
     pw: usize,
     scaling: &[u8; OLCEKLEME_BOYU],
     lut: &GrainLut,
+    l8o: Option<&GrainLut8>,
     bh: usize,
     row_num: usize,
     luma: &[u8],
@@ -1155,11 +1319,6 @@ fn fguv42x_govde_ic<const SY: usize, const CSFL: bool>(
     let pb_even = load_u8x64(&PB_EVEN);
     let pb_odd = load_u8x64(&PB_ODD);
     let z = _mm512_setzero_si512();
-    let w0 = _mm512_set1_epi16(23);
-    let w1 = _mm512_set1_epi16(22);
-    let bin24 = _mm512_set1_epi16(1 << 10);
-    let gmin = _mm512_set1_epi16(GRAIN_MIN as i16);
-    let gmax = _mm512_set1_epi16(GRAIN_MAX as i16);
     let tablo = OlcekTablosu::yeni(scaling);
     let ystart = if ust_var { bh.min(2 >> SY) } else { 0 };
     let lstep = luma_stride << SY;
@@ -1171,8 +1330,67 @@ fn fguv42x_govde_ic<const SY: usize, const CSFL: bool>(
     let mut offsets = [[0i32; 2]; 2];
     let mut bx = 0usize;
 
-    macro_rules! dortlu16 {
-        ($i0:expr, $lx0:expr, $g_lo:expr, $g_hi:expr) => {{
+    // Tahıl `i8` kopyadan (dav1d yöntemi): dört satır × 16 bayt tek `zmm`'de.
+    let l8_own;
+    let l8: &[[u8; LUT8_SATIR]] = match l8o {
+        Some(x) => x,
+        None => {
+            l8_own = lut_i8(lut);
+            &l8_own
+        }
+    };
+    let ihl = _mm512_broadcast_i32x4(load_u8x16(&INTERLEAVE_HL));
+    let rnd1024 = _mm512_set1_epi16(1 << 10);
+    // Sol örtüşme: ilk sütun (23, 22), diğerleri aynen (0, 32).
+    let w_h = _mm512_set1_epi64(i64::from_le_bytes([23, 22, 0, 32, 0, 32, 0, 32]));
+    // Her 128 bit şeridin ilk baytı (dört satırın örtüşen ilk sütunu).
+    const H_MASKE: u64 = 0x0001_0001_0001_0001;
+
+    macro_rules! satir4 {
+        ($satirlar:expr, $r:expr, $c:expr) => {{
+            let (r, c): (usize, usize) = ($r, $c);
+            let a = load_u8x16(chunk(&($satirlar)[r], c));
+            let b = load_u8x16(chunk(&($satirlar)[r + 1], c));
+            let d = load_u8x16(chunk(&($satirlar)[r + 2], c));
+            let e = load_u8x16(chunk(&($satirlar)[r + 3], c));
+            let lo = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), b);
+            let hi = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(d), e);
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+        }};
+    }
+    macro_rules! dword4 {
+        ($satirlar:expr, $r:expr, $c:expr, $n:expr) => {{
+            let (r, c): (usize, usize) = ($r, $c);
+            let ld = |k: usize| -> __m128i {
+                _mm_cvtsi32_si128(u32::from_le_bytes(*chunk::<u8, 4>(&($satirlar)[r + k], c)) as i32)
+            };
+            let l0 = ld(0);
+            let l1 = ld(1);
+            if $n == 4 {
+                let l2 = ld(2);
+                let l3 = ld(3);
+                _mm512_inserti64x4::<1>(
+                    _mm512_castsi256_si512(_mm256_inserti128_si256::<1>(
+                        _mm256_castsi128_si256(l0),
+                        l1,
+                    )),
+                    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(l2), l3),
+                )
+            } else {
+                _mm512_inserti32x4::<1>(_mm512_castsi128_si512(l0), l1)
+            }
+        }};
+    }
+    macro_rules! yatay_uv8 {
+        ($cur:expr, $sol:expr, $mask:expr) => {{
+            let cur: __m512i = $cur;
+            let p = _mm512_unpacklo_epi8($sol, cur);
+            let m = _mm512_mulhrs_epi16(_mm512_maddubs_epi16(w_h, p), rnd1024);
+            _mm512_mask_mov_epi8(cur, $mask, _mm512_packs_epi16(m, m))
+        }};
+    }
+    macro_rules! dortlu16_s {
+        ($i0:expr, $lx0:expr, $y:expr, $win:expr, $g:expr) => {{
             let i0_v: usize = $i0;
             let s_win = &src[i0_v..i0_v + s_span4];
             let s_mid = &s_win[stride..stride + s_span2];
@@ -1199,8 +1417,8 @@ fn fguv42x_govde_ic<const SY: usize, const CSFL: bool>(
             let even = _mm512_permutex2var_epi8(l01, pb_even, l23);
             let odd = _mm512_permutex2var_epi8(l01, pb_odd, l23);
             let avg_u8 = _mm512_avg_epu8(even, odd);
-            let out = fguv_hesapla64!(
-                CSFL, s, avg_u8, $g_lo, $g_hi, tablo, carpan, carpan_uv, ofs, vmin, vmax, z
+            let out = fguv8_hesapla64!(
+                CSFL, s, avg_u8, $g, tablo, ihl, carpan, carpan_uv, ofs, vmin, vmax, z
             );
             let out_lo = _mm512_castsi512_si256(out);
             let out_hi = _mm512_extracti64x4_epi64::<1>(out);
@@ -1225,198 +1443,169 @@ fn fguv42x_govde_ic<const SY: usize, const CSFL: bool>(
         }};
     }
 
+    // Pencereli sürüm: src/luma/dst için blok başına bir kez denetlenen pencereler.
+    macro_rules! dortlu16_w {
+        ($i0:expr, $lx0:expr, $y:expr, $win:expr, $g:expr) => {{
+            let y_v: usize = $y;
+            let (sw, lw, dw) = &mut $win;
+            let s01 = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(load_u8x16(sw.satir::<16>(y_v))),
+                load_u8x16(sw.satir::<16>(y_v + 1)),
+            );
+            let s23 = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(load_u8x16(sw.satir::<16>(y_v + 2))),
+                load_u8x16(sw.satir::<16>(y_v + 3)),
+            );
+            let s = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(s01), s23);
+            let l01 = _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(load_u8x32(lw.satir::<32>(y_v))),
+                load_u8x32(lw.satir::<32>(y_v + 1)),
+            );
+            let l23 = _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(load_u8x32(lw.satir::<32>(y_v + 2))),
+                load_u8x32(lw.satir::<32>(y_v + 3)),
+            );
+            let even = _mm512_permutex2var_epi8(l01, pb_even, l23);
+            let odd = _mm512_permutex2var_epi8(l01, pb_odd, l23);
+            let avg_u8 = _mm512_avg_epu8(even, odd);
+            let out = fguv8_hesapla64!(
+                CSFL, s, avg_u8, $g, tablo, ihl, carpan, carpan_uv, ofs, vmin, vmax, z
+            );
+            let out_lo = _mm512_castsi512_si256(out);
+            let out_hi = _mm512_extracti64x4_epi64::<1>(out);
+            store_u8x16(dw.satir_mut::<16>(y_v), _mm256_castsi256_si128(out_lo));
+            store_u8x16(
+                dw.satir_mut::<16>(y_v + 1),
+                _mm256_extracti128_si256::<1>(out_lo),
+            );
+            store_u8x16(dw.satir_mut::<16>(y_v + 2), _mm256_castsi256_si128(out_hi));
+            store_u8x16(
+                dw.satir_mut::<16>(y_v + 3),
+                _mm256_extracti128_si256::<1>(out_hi),
+            );
+        }};
+    }
+    macro_rules! dortlu16 {
+        (true, $i0:expr, $lx0:expr, $y:expr, $win:expr, $g:expr) => {
+            dortlu16_w!($i0, $lx0, $y, $win, $g)
+        };
+        (false, $i0:expr, $lx0:expr, $y:expr, $win:expr, $g:expr) => {
+            dortlu16_s!($i0, $lx0, $y, $win, $g)
+        };
+    }
+    macro_rules! uv_pencere {
+        (true, $r:tt, $bx:expr) => {{
+            match (
+                Satirlar::<$r, 16>::yeni(src, $bx, stride),
+                Satirlar::<$r, 32>::yeni(luma, $bx << 1, lstep),
+                SatirlarMut::<$r, 16>::yeni(dst, $bx, stride),
+            ) {
+                (Some(a), Some(b), Some(c)) => (a, b, c),
+                _ => unreachable!("FG UV: pencere girişte denetlendi"),
+            }
+        }};
+        (false, $r:tt, $bx:expr) => {{}};
+    }
+
     // Tam blok (`bw == 16`, `bh % 4 == 0`) sıcak döngüsü: sıfır iç `call`.
-    if (bh & 3) == 0 {
-        let v_mask: u32 = if SY == 1 { 0x00FF } else { 0xFFFF };
-        let vw0 = if SY == 1 {
-            _mm512_set1_epi16(23)
-        } else {
-            _mm512_mask_blend_epi16(0xFF00, _mm512_set1_epi16(27), _mm512_set1_epi16(17))
-        };
-        let vw1 = if SY == 1 {
-            _mm512_set1_epi16(22)
-        } else {
-            _mm512_mask_blend_epi16(0xFF00, _mm512_set1_epi16(17), _mm512_set1_epi16(27))
-        };
-        while bx + bstep <= pw {
-            if overlap && bx != 0 {
-                offsets[1] = offsets[0];
-            }
-            offsets[0][0] = scalar::get_random_number(8, &mut seed[0]);
-            if ust_var {
-                offsets[0][1] = scalar::get_random_number(8, &mut seed[1]);
-            }
-            let xstart = usize::from(overlap && bx != 0);
-            let of = Ofsetler512::yeni(&offsets, 1, SY);
-            let mut y = 0usize;
-            let mut i0 = bx;
-            let mut lx0 = bx << 1;
-            let ox_s = of.sol.0 + bstep;
-            if ystart > 0 {
-                let oy = of.o.1;
-                let g0 = load_i16x16(chunk(&lut[oy], of.o.0));
-                let g1 = load_i16x16(chunk(&lut[oy + 1], of.o.0));
-                let g2 = load_i16x16(chunk(&lut[oy + 2], of.o.0));
-                let g3 = load_i16x16(chunk(&lut[oy + 3], of.o.0));
-                let g_a = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g0), g1);
-                let g_b = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g2), g3);
-                let mut g_lo = _mm512_shuffle_i32x4::<0x88>(g_a, g_b);
-                let mut g_hi = _mm512_shuffle_i32x4::<0xDD>(g_a, g_b);
-                let uy = of.ust.1 + bh_k;
-                let t0 = load_i16x16(chunk(&lut[uy], of.ust.0));
-                let t1 = if SY == 0 {
-                    load_i16x16(chunk(&lut[uy + 1], of.ust.0))
-                } else {
-                    _mm256_setzero_si256()
-                };
-                let t_a = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(t0), t1);
-                let mut t_lo = _mm512_shuffle_i32x4::<0x88>(t_a, z);
-                let t_hi = _mm512_shuffle_i32x4::<0xDD>(t_a, z);
-                if xstart > 0 {
-                    let oy_s = of.sol.1;
-                    let eski = _mm512_setr_epi32(
-                        i32::from(lut[oy_s][ox_s]),
-                        0,
-                        0,
-                        0,
-                        i32::from(lut[oy_s + 1][ox_s]),
-                        0,
-                        0,
-                        0,
-                        i32::from(lut[oy_s + 2][ox_s]),
-                        0,
-                        0,
-                        0,
-                        i32::from(lut[oy_s + 3][ox_s]),
-                        0,
-                        0,
-                        0,
-                    );
-                    let x = _mm512_add_epi16(
-                        _mm512_mullo_epi16(eski, w0),
-                        _mm512_mullo_epi16(g_lo, w1),
-                    );
-                    let r = _mm512_max_epi16(
-                        _mm512_min_epi16(_mm512_mulhrs_epi16(x, bin24), gmax),
-                        gmin,
-                    );
-                    g_lo = _mm512_mask_blend_epi16(0x0101_0101, g_lo, r);
-                    let ky = of.kose.1 + bh_k;
-                    let kx = of.kose.0 + bstep;
-                    let k1 = if SY == 0 {
-                        i32::from(lut[ky + 1][kx])
-                    } else {
-                        0
-                    };
-                    let eski_t = _mm512_setr_epi32(
-                        i32::from(lut[ky][kx]),
-                        0,
-                        0,
-                        0,
-                        k1,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                        0,
-                    );
-                    let xt = _mm512_add_epi16(
-                        _mm512_mullo_epi16(eski_t, w0),
-                        _mm512_mullo_epi16(t_lo, w1),
-                    );
-                    let rt = _mm512_max_epi16(
-                        _mm512_min_epi16(_mm512_mulhrs_epi16(xt, bin24), gmax),
-                        gmin,
-                    );
-                    t_lo = _mm512_mask_blend_epi16(0x0101, t_lo, rt);
-                }
-                let xv_lo =
-                    _mm512_add_epi16(_mm512_mullo_epi16(t_lo, vw0), _mm512_mullo_epi16(g_lo, vw1));
-                let rv_lo = _mm512_max_epi16(
-                    _mm512_min_epi16(_mm512_mulhrs_epi16(xv_lo, bin24), gmax),
-                    gmin,
-                );
-                g_lo = _mm512_mask_blend_epi16(v_mask, g_lo, rv_lo);
-                let xv_hi =
-                    _mm512_add_epi16(_mm512_mullo_epi16(t_hi, vw0), _mm512_mullo_epi16(g_hi, vw1));
-                let rv_hi = _mm512_max_epi16(
-                    _mm512_min_epi16(_mm512_mulhrs_epi16(xv_hi, bin24), gmax),
-                    gmin,
-                );
-                g_hi = _mm512_mask_blend_epi16(v_mask, g_hi, rv_hi);
-                dortlu16!(i0, lx0, g_lo, g_hi);
-                i0 += 4 * stride;
-                lx0 += 4 * lstep;
-                y = 4;
-            }
-            if xstart > 0 {
-                while y + 4 <= bh {
-                    let oy = of.o.1 + y;
-                    let g0 = load_i16x16(chunk(&lut[oy], of.o.0));
-                    let g1 = load_i16x16(chunk(&lut[oy + 1], of.o.0));
-                    let g2 = load_i16x16(chunk(&lut[oy + 2], of.o.0));
-                    let g3 = load_i16x16(chunk(&lut[oy + 3], of.o.0));
-                    let g_a = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g0), g1);
-                    let g_b = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g2), g3);
-                    let mut g_lo = _mm512_shuffle_i32x4::<0x88>(g_a, g_b);
-                    let g_hi = _mm512_shuffle_i32x4::<0xDD>(g_a, g_b);
-                    let oy_s = of.sol.1 + y;
-                    let eski = _mm512_setr_epi32(
-                        i32::from(lut[oy_s][ox_s]),
-                        0,
-                        0,
-                        0,
-                        i32::from(lut[oy_s + 1][ox_s]),
-                        0,
-                        0,
-                        0,
-                        i32::from(lut[oy_s + 2][ox_s]),
-                        0,
-                        0,
-                        0,
-                        i32::from(lut[oy_s + 3][ox_s]),
-                        0,
-                        0,
-                        0,
-                    );
-                    let x = _mm512_add_epi16(
-                        _mm512_mullo_epi16(eski, w0),
-                        _mm512_mullo_epi16(g_lo, w1),
-                    );
-                    let r = _mm512_max_epi16(
-                        _mm512_min_epi16(_mm512_mulhrs_epi16(x, bin24), gmax),
-                        gmin,
-                    );
-                    g_lo = _mm512_mask_blend_epi16(0x0101_0101, g_lo, r);
-                    dortlu16!(i0, lx0, g_lo, g_hi);
-                    i0 += 4 * stride;
-                    lx0 += 4 * lstep;
-                    y += 4;
-                }
+    // `$tam = true`: `bh == bh_k` (pencereli yol, `dst` bir kez ödünç alınır).
+    macro_rules! uv_dongu {
+        ($tam:tt, $r:tt) => {
+            // Dikey örtüşme ağırlıkları (üst, mevcut): SY = 1 tek satır (23, 22);
+            // SY = 0 satır 0 (27, 17), satır 1 (17, 27).
+            let w_v = if SY == 1 {
+                _mm512_set1_epi16(i16::from_le_bytes([23, 22]))
             } else {
-                while y + 4 <= bh {
-                    let oy = of.o.1 + y;
-                    let g0 = load_i16x16(chunk(&lut[oy], of.o.0));
-                    let g1 = load_i16x16(chunk(&lut[oy + 1], of.o.0));
-                    let g2 = load_i16x16(chunk(&lut[oy + 2], of.o.0));
-                    let g3 = load_i16x16(chunk(&lut[oy + 3], of.o.0));
-                    let g_a = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g0), g1);
-                    let g_b = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(g2), g3);
-                    let g_lo = _mm512_shuffle_i32x4::<0x88>(g_a, g_b);
-                    let g_hi = _mm512_shuffle_i32x4::<0xDD>(g_a, g_b);
-                    dortlu16!(i0, lx0, g_lo, g_hi);
+                _mm512_mask_blend_epi16(
+                    0xFFFF_FF00,
+                    _mm512_set1_epi16(i16::from_le_bytes([27, 17])),
+                    _mm512_set1_epi16(i16::from_le_bytes([17, 27])),
+                )
+            };
+            let v_maske: u64 = if SY == 1 { 0xFFFF } else { 0xFFFF_FFFF };
+            while bx + bstep <= pw {
+                if overlap && bx != 0 {
+                    offsets[1] = offsets[0];
+                }
+                offsets[0][0] = scalar::get_random_number(8, &mut seed[0]);
+                if ust_var {
+                    offsets[0][1] = scalar::get_random_number(8, &mut seed[1]);
+                }
+                let xstart = usize::from(overlap && bx != 0);
+                let of = Ofsetler512::yeni(&offsets, 1, SY);
+                let mut y = 0usize;
+                #[allow(unused_assignments, unused_variables)]
+                let mut i0 = bx;
+                #[allow(unused_assignments, unused_variables)]
+                let mut lx0 = bx << 1;
+                let ox_s = of.sol.0 + bstep;
+                #[allow(unused_mut, unused_variables)]
+                let mut win = uv_pencere!($tam, $r, bx);
+                let cur_rows = &l8[of.o.1..of.o.1 + bh];
+                if ystart > 0 {
+                    let mut cur = satir4!(cur_rows, 0, of.o.0);
+                    let ust_rows = &l8[of.ust.1 + bh_k..of.ust.1 + bh_k + 2];
+                    let a = load_u8x16(chunk(&ust_rows[0], of.ust.0));
+                    let b = if SY == 0 {
+                        load_u8x16(chunk(&ust_rows[1], of.ust.0))
+                    } else {
+                        a
+                    };
+                    let mut top = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(a), b);
+                    if xstart > 0 {
+                        let sol_rows = &l8[of.sol.1..of.sol.1 + 4];
+                        cur = yatay_uv8!(cur, dword4!(sol_rows, 0, ox_s, 4), H_MASKE);
+                        let kose_rows = &l8[of.kose.1 + bh_k..of.kose.1 + bh_k + 2];
+                        top = yatay_uv8!(
+                            top,
+                            dword4!(kose_rows, 0, of.kose.0 + bstep, 2),
+                            0x0001_0001
+                        );
+                    }
+                    let lo = _mm512_mulhrs_epi16(
+                        _mm512_maddubs_epi16(w_v, _mm512_unpacklo_epi8(top, cur)),
+                        rnd1024,
+                    );
+                    let hi = _mm512_mulhrs_epi16(
+                        _mm512_maddubs_epi16(w_v, _mm512_unpackhi_epi8(top, cur)),
+                        rnd1024,
+                    );
+                    let g = _mm512_mask_mov_epi8(cur, v_maske, _mm512_packs_epi16(lo, hi));
+                    dortlu16!($tam, i0, lx0, 0usize, win, g);
                     i0 += 4 * stride;
                     lx0 += 4 * lstep;
-                    y += 4;
+                    y = 4;
                 }
+                if xstart > 0 {
+                    let sol_rows = &l8[of.sol.1..of.sol.1 + bh];
+                    while y + 4 <= bh {
+                        let cur = satir4!(cur_rows, y, of.o.0);
+                        let g = yatay_uv8!(cur, dword4!(sol_rows, y, ox_s, 4), H_MASKE);
+                        dortlu16!($tam, i0, lx0, y, win, g);
+                        i0 += 4 * stride;
+                        lx0 += 4 * lstep;
+                        y += 4;
+                    }
+                } else {
+                    while y + 4 <= bh {
+                        let g = satir4!(cur_rows, y, of.o.0);
+                        dortlu16!($tam, i0, lx0, y, win, g);
+                        i0 += 4 * stride;
+                        lx0 += 4 * lstep;
+                        y += 4;
+                    }
+                }
+                bx += bstep;
             }
-            bx += bstep;
+        };
+    }
+    if (bh & 3) == 0 {
+        if bh == bh_k && SY == 1 && Satirlar::<16, 16>::yeni(src, 0, stride).is_some() {
+            uv_dongu!(true, 16);
+        } else if bh == bh_k && SY == 0 && Satirlar::<32, 16>::yeni(src, 0, stride).is_some() {
+            uv_dongu!(true, 32);
+        } else {
+            uv_dongu!(false, 16);
         }
     }
     while bx < pw {
@@ -1462,6 +1651,7 @@ fn fguv_govde<const SX: usize, const SY: usize>(
     pw: usize,
     scaling: &[u8; OLCEKLEME_BOYU],
     lut: &GrainLut,
+    l8o: Option<&GrainLut8>,
     bh: usize,
     row_num: usize,
     luma: &[u8],
@@ -1512,6 +1702,7 @@ fn fguv_govde<const SX: usize, const SY: usize>(
             pw,
             scaling,
             lut,
+            l8o,
             bh,
             row_num,
             luma,
@@ -1528,6 +1719,7 @@ fn fguv_govde<const SX: usize, const SY: usize>(
             pw,
             scaling,
             lut,
+            l8o,
             bh,
             row_num,
             luma,
@@ -1538,7 +1730,8 @@ fn fguv_govde<const SX: usize, const SY: usize>(
     }
 }
 
-fn fgy_giris(
+#[inline(always)]
+fn fgy_giris_ic(
     dst: &mut [u8],
     src: &[u8],
     stride: usize,
@@ -1546,6 +1739,7 @@ fn fgy_giris(
     pw: usize,
     scaling: &[u8],
     grain_lut: &GrainLut,
+    l8o: Option<&GrainLut8>,
     bh: usize,
     row_num: usize,
     bd: FgBitDepth,
@@ -1570,7 +1764,57 @@ fn fgy_giris(
     // baytı kapsadığını ve `stride ≥ pw`'yi, `first_chunk` tablonun 256 baytını
     // garanti eder; kısmi genişlikler maskeli yükleme/saklama ile yalnız `bw`
     // bayta dokunur. (3) hizalama/takma ad: `dst` tek `&mut`, diğerleri `&`.
-    unsafe { fgy_govde(dst, src, stride, data, pw, tablo, grain_lut, bh, row_num) }
+    unsafe {
+        fgy_govde(
+            dst, src, stride, data, pw, tablo, grain_lut, l8o, bh, row_num,
+        )
+    }
+}
+
+fn fgy_giris(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    bh: usize,
+    row_num: usize,
+    bd: FgBitDepth,
+) {
+    fgy_giris_ic(
+        dst, src, stride, data, pw, scaling, grain_lut, None, bh, row_num, bd,
+    );
+}
+
+/// Kare başına üretilmiş `i8` tabloyla `fgy` (bkz. [`grain8_uret`]).
+fn fgy8_giris(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    l8: &GrainLut8,
+    bh: usize,
+    row_num: usize,
+    bd: FgBitDepth,
+) {
+    fgy_giris_ic(
+        dst,
+        src,
+        stride,
+        data,
+        pw,
+        scaling,
+        grain_lut,
+        Some(l8),
+        bh,
+        row_num,
+        bd,
+    );
 }
 
 /// `fguv` girişlerinin ortak sözleşme + skaler devir denetimi.
@@ -1608,7 +1852,8 @@ fn fguv_on_denetim<'a>(
     })
 }
 
-fn fguv_420_giris(
+#[inline(always)]
+fn fguv_420_giris_ic(
     dst: &mut [u8],
     src: &[u8],
     stride: usize,
@@ -1616,6 +1861,7 @@ fn fguv_420_giris(
     pw: usize,
     scaling: &[u8],
     grain_lut: &GrainLut,
+    l8o: Option<&GrainLut8>,
     bh: usize,
     row_num: usize,
     luma: &[u8],
@@ -1677,6 +1923,7 @@ fn fguv_420_giris(
             pw,
             tablo,
             grain_lut,
+            l8o,
             bh,
             row_num,
             luma,
@@ -1687,7 +1934,8 @@ fn fguv_420_giris(
     }
 }
 
-fn fguv_422_giris(
+#[inline(always)]
+fn fguv_422_giris_ic(
     dst: &mut [u8],
     src: &[u8],
     stride: usize,
@@ -1695,6 +1943,7 @@ fn fguv_422_giris(
     pw: usize,
     scaling: &[u8],
     grain_lut: &GrainLut,
+    l8o: Option<&GrainLut8>,
     bh: usize,
     row_num: usize,
     luma: &[u8],
@@ -1756,6 +2005,7 @@ fn fguv_422_giris(
             pw,
             tablo,
             grain_lut,
+            l8o,
             bh,
             row_num,
             luma,
@@ -1764,6 +2014,150 @@ fn fguv_422_giris(
             is_id,
         )
     }
+}
+
+fn fguv_420_giris(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    bh: usize,
+    row_num: usize,
+    luma: &[u8],
+    luma_stride: usize,
+    uv: usize,
+    is_id: bool,
+    bd: FgBitDepth,
+) {
+    fguv_420_giris_ic(
+        dst,
+        src,
+        stride,
+        data,
+        pw,
+        scaling,
+        grain_lut,
+        None,
+        bh,
+        row_num,
+        luma,
+        luma_stride,
+        uv,
+        is_id,
+        bd,
+    );
+}
+
+/// Kare başına üretilmiş `i8` tabloyla.
+fn fguv8_420_giris(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    l8: &GrainLut8,
+    bh: usize,
+    row_num: usize,
+    luma: &[u8],
+    luma_stride: usize,
+    uv: usize,
+    is_id: bool,
+    bd: FgBitDepth,
+) {
+    fguv_420_giris_ic(
+        dst,
+        src,
+        stride,
+        data,
+        pw,
+        scaling,
+        grain_lut,
+        Some(l8),
+        bh,
+        row_num,
+        luma,
+        luma_stride,
+        uv,
+        is_id,
+        bd,
+    );
+}
+
+fn fguv_422_giris(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    bh: usize,
+    row_num: usize,
+    luma: &[u8],
+    luma_stride: usize,
+    uv: usize,
+    is_id: bool,
+    bd: FgBitDepth,
+) {
+    fguv_422_giris_ic(
+        dst,
+        src,
+        stride,
+        data,
+        pw,
+        scaling,
+        grain_lut,
+        None,
+        bh,
+        row_num,
+        luma,
+        luma_stride,
+        uv,
+        is_id,
+        bd,
+    );
+}
+
+/// Kare başına üretilmiş `i8` tabloyla.
+fn fguv8_422_giris(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    l8: &GrainLut8,
+    bh: usize,
+    row_num: usize,
+    luma: &[u8],
+    luma_stride: usize,
+    uv: usize,
+    is_id: bool,
+    bd: FgBitDepth,
+) {
+    fguv_422_giris_ic(
+        dst,
+        src,
+        stride,
+        data,
+        pw,
+        scaling,
+        grain_lut,
+        Some(l8),
+        bh,
+        row_num,
+        luma,
+        luma_stride,
+        uv,
+        is_id,
+        bd,
+    );
 }
 
 fn fguv_444_giris(
@@ -1835,6 +2229,7 @@ fn fguv_444_giris(
             pw,
             tablo,
             grain_lut,
+            None,
             bh,
             row_num,
             luma,
@@ -1858,5 +2253,37 @@ pub fn fguv_fn(_icl: Avx512IclToken, duzen: usize) -> FguvFn {
         0 => fguv_420_giris,
         1 => fguv_422_giris,
         _ => fguv_444_giris,
+    }
+}
+
+/// 8 bpc tahıl tablosunu kare başına bir kez `i8` kopyaya çevirir.
+fn grain8_uret_giris(lut: &GrainLut) -> alloc::boxed::Box<GrainLut8> {
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
+    // (`grain8_uret_fn`); belirteç AVX512ICL (F/BW/VL/VBMI) tespiti + maske
+    // izninin kanıtıdır. (2) sınır: `lut_i8` tabloyu sabit boyutlu dizi
+    // sarmalayıcılarıyla (`chunk`/`chunk_mut`) okur ve yazar, denetimlidir.
+    // (3) hizalama/takma ad: `lut` `&`, çıktı yeni sahipli dizidir.
+    alloc::boxed::Box::new(unsafe { lut_i8(lut) })
+}
+
+/// Tahıl `i8` dönüşümü yuvası (yalnız belirteçle).
+#[must_use]
+pub fn grain8_uret_fn(_icl: Avx512IclToken) -> fn(&GrainLut) -> alloc::boxed::Box<GrainLut8> {
+    grain8_uret_giris
+}
+
+/// Kare başına `i8` tabloyla `fgy` yuvası.
+#[must_use]
+pub fn fgy8_fn(_icl: Avx512IclToken) -> crate::dsp::fg::Fgy8Fn {
+    fgy8_giris
+}
+
+/// Kare başına `i8` tabloyla `fguv` yuvaları (`0` = 4:2:0, `1` = 4:2:2).
+#[must_use]
+pub fn fguv8_fn(_icl: Avx512IclToken, duzen: usize) -> crate::dsp::fg::Fguv8Fn {
+    if duzen == 0 {
+        fguv8_420_giris
+    } else {
+        fguv8_422_giris
     }
 }
