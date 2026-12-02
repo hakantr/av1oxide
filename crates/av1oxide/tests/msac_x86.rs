@@ -746,18 +746,11 @@ fn ac_2d_karsilastir<const SLH: usize>(avx2: av1oxide::cpu::Avx2Token, rng: &mut
 
                 let mut sa = MsacContext::init(&buf, !update);
                 let mut sb = MsacContext::init(&buf, !update);
+                let lo_ctx_rc =
+                    av1oxide::dsp::x86::msac_avx2::lo_ctx_rc_tablosu(&lo_ctx_offsets, SLH);
                 let ra = av1oxide::dsp::x86::msac_avx2::decode_ac_2d_avx2::<SLH>(
-                    avx2,
-                    &mut sa,
-                    &mut lo_a,
-                    &mut hi_a,
-                    &mut lev_a,
-                    &mut cf_a,
-                    &scan,
-                    &lo_ctx_offsets,
-                    slw,
-                    eob_idx,
-                    eob_tok,
+                    avx2, &mut sa, &mut lo_a, &mut hi_a, &mut lev_a, &mut cf_a, &scan, &lo_ctx_rc,
+                    slw, eob_idx, eob_tok,
                 );
                 let rb = ac_2d_oracle::<SLH>(
                     &mut sb,

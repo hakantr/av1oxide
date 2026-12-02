@@ -31,6 +31,11 @@ use core::arch::x86_64::{
     _mm256_sub_epi16,
 };
 
+/// `tests/msac_x86.rs` için: `decode_ac_2d_avx2`'nin beklediği rc-dizinli bağlam tablosunu
+/// 5x5 ofset tablosundan kurar.
+#[doc(hidden)]
+pub use crate::tables::decode::lo_ctx_rc_tablosu;
+
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 #[inline]
 fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) -> usize {
@@ -323,7 +328,7 @@ fn decode_ac_2d_avx2_core<const SLH: usize, const UPDATE: bool>(
     levels: &mut [u8; 32 * 34 + 64],
     cf: &mut [i32; 1024],
     scan: &[u16],
-    lo_ctx_offsets: &[[u8; 5]; 5],
+    lo_ctx_rc: &[u8; 1024],
     slw: usize,
     eob_idx: usize,
     eob_tok: usize,
@@ -388,7 +393,7 @@ fn decode_ac_2d_avx2_core<const SLH: usize, const UPDATE: bool>(
             + u32::from(levels[rc_i + stride + 1]);
         let hi_mag = mag;
         mag += u32::from(levels[rc_i + 2]) + u32::from(levels[rc_i + 2 * stride]);
-        let offset = usize::from(lo_ctx_offsets[y.min(4)][x.min(4)]);
+        let offset = usize::from(lo_ctx_rc[rc_i]);
         let add = (((mag + 64) >> 7) as usize).min(4);
         let lo_ctx = offset + add;
 
@@ -693,36 +698,18 @@ fn decode_ac_2d_avx2_entry<const SLH: usize>(
     levels: &mut [u8; 32 * 34 + 64],
     cf: &mut [i32; 1024],
     scan: &[u16],
-    lo_ctx_offsets: &[[u8; 5]; 5],
+    lo_ctx_rc: &[u8; 1024],
     slw: usize,
     eob_idx: usize,
     eob_tok: usize,
 ) -> (usize, usize) {
     if s.allow_update_cdf {
         decode_ac_2d_avx2_core::<SLH, true>(
-            s,
-            lo_cdf,
-            hi_cdf,
-            levels,
-            cf,
-            scan,
-            lo_ctx_offsets,
-            slw,
-            eob_idx,
-            eob_tok,
+            s, lo_cdf, hi_cdf, levels, cf, scan, lo_ctx_rc, slw, eob_idx, eob_tok,
         )
     } else {
         decode_ac_2d_avx2_core::<SLH, false>(
-            s,
-            lo_cdf,
-            hi_cdf,
-            levels,
-            cf,
-            scan,
-            lo_ctx_offsets,
-            slw,
-            eob_idx,
-            eob_tok,
+            s, lo_cdf, hi_cdf, levels, cf, scan, lo_ctx_rc, slw, eob_idx, eob_tok,
         )
     }
 }
@@ -743,7 +730,7 @@ pub fn decode_ac_2d_avx2<const SLH: usize>(
     levels: &mut [u8; 32 * 34 + 64],
     cf: &mut [i32; 1024],
     scan: &[u16],
-    lo_ctx_offsets: &[[u8; 5]; 5],
+    lo_ctx_rc: &[u8; 1024],
     slw: usize,
     eob_idx: usize,
     eob_tok: usize,
@@ -755,16 +742,7 @@ pub fn decode_ac_2d_avx2<const SLH: usize>(
     // `store_u8x32` ile hizasız ve ayrık `&mut` referanslar üzerinden yapılır.
     unsafe {
         decode_ac_2d_avx2_entry::<SLH>(
-            s,
-            lo_cdf,
-            hi_cdf,
-            levels,
-            cf,
-            scan,
-            lo_ctx_offsets,
-            slw,
-            eob_idx,
-            eob_tok,
+            s, lo_cdf, hi_cdf, levels, cf, scan, lo_ctx_rc, slw, eob_idx, eob_tok,
         )
     }
 }

@@ -178,6 +178,42 @@ pub(crate) static LO_CTX_OFFSETS: [[[u8; 5]; 5]; 3] = [
     ],
 ];
 
+/// `lo_ctx_offsets` 5x5 tablosunun rc ile doğrudan dizinlenen biçimi (`slh` = `0..=3`):
+/// `rc = x << (slh + 2) | y` için `[y.min(4)][x.min(4)]` (ön hesap; AC döngüsünde
+/// `min`/dizin aritmetiği yerine tek yükleme).
+#[must_use]
+pub const fn lo_ctx_rc_tablosu(offsets: &[[u8; 5]; 5], slh: usize) -> [u8; 1024] {
+    let shift = slh + 2;
+    let mask = (4usize << slh) - 1;
+    let mut t = [0u8; 1024];
+    let mut rc = 0;
+    while rc < 1024 {
+        let x = rc >> shift;
+        let y = rc & mask;
+        let xm = if x < 4 { x } else { 4 };
+        let ym = if y < 4 { y } else { 4 };
+        t[rc] = offsets[ym][xm];
+        rc += 1;
+    }
+    t
+}
+
+/// [`LO_CTX_OFFSETS`] (`[idx]`) için [`lo_ctx_rc_tablosu`] çıktıları (`[idx][slh]`).
+#[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+pub(crate) static LO_CTX_BY_RC: [[[u8; 1024]; 4]; 3] = {
+    let mut t = [[[0u8; 1024]; 4]; 3];
+    let mut i = 0;
+    while i < 3 {
+        let mut h = 0;
+        while h < 4 {
+            t[i][h] = lo_ctx_rc_tablosu(&LO_CTX_OFFSETS[i], h);
+            h += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
 pub(crate) static SKIP_CTX: [[u8; 5]; 5] = [
     [1, 2, 2, 2, 3],
     [2, 4, 4, 4, 5],
