@@ -670,36 +670,31 @@ impl LfFrame {
         let thl4 = td[3];
         let twl4c = twl4.min(2);
         let thl4c = thl4.min(2);
-        for y in 0..h4 {
-            let idx = usize::from(twl4c).min(usize::from(l[y]));
-            self.mask_y_col[(lgy + y) * stride + lgx] = idx as u8 + 1;
+        let base = lgy * stride + lgx;
+        let col = &mut self.mask_y_col[base..];
+        for (c, &lv) in col.chunks_mut(stride).zip(&l[..h4]) {
+            c[0] = twl4c.min(lv) + 1;
         }
-        for x in 0..w4 {
-            let idx = usize::from(thl4c).min(usize::from(a[x]));
-            self.mask_y_row[lgy * stride + lgx + x] = idx as u8 + 1;
+        let row = &mut self.mask_y_row[base..];
+        for (r, &av) in row[..w4].iter_mut().zip(&a[..w4]) {
+            *r = thl4c.min(av) + 1;
         }
         let hstep = usize::from(td[0]);
         let mut x = hstep;
         while x < w4 {
-            for y in 0..h4 {
-                self.mask_y_col[(lgy + y) * stride + lgx + x] = twl4c + 1;
+            for c in col.chunks_mut(stride).take(h4) {
+                c[x] = twl4c + 1;
             }
             x += hstep;
         }
         let vstep = usize::from(td[1]);
         let mut y = vstep;
         while y < h4 {
-            for x in 0..w4 {
-                self.mask_y_row[(lgy + y) * stride + lgx + x] = thl4c + 1;
-            }
+            row[y * stride..y * stride + w4].fill(thl4c + 1);
             y += vstep;
         }
-        for y in 0..h4 {
-            l[y] = twl4c;
-        }
-        for x in 0..w4 {
-            a[x] = thl4c;
-        }
+        l[..h4].fill(twl4c);
+        a[..w4].fill(thl4c);
     }
 
     /// `mask_edges_inter` (`lf_mask.c:79-145`).
