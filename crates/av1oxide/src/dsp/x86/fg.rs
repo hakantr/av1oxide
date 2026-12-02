@@ -807,8 +807,11 @@ pub(super) fn grain_sozlesmesi(data: &FilmGrainData) -> bool {
 
 #[target_feature(enable = "avx2")]
 fn grain_y_govde(buf: &mut GrainLut, data: &FilmGrainData) {
-    let shift = 4 + data.grain_scale_shift as u32;
-    gauss_doldur(buf, data.seed, GRAIN_WIDTH, GRAIN_HEIGHT, shift);
+    super::fg16::gauss_doldur_16::<8, GRAIN_WIDTH, GRAIN_HEIGHT>(
+        buf,
+        data.seed,
+        data.grain_scale_shift,
+    );
     let lag = data.ar_coeff_lag as usize;
     if lag > 0 {
         ar_suz(
@@ -843,7 +846,23 @@ fn grain_uv_govde<const SX: usize, const SY: usize>(
         },
     );
     let seed = data.seed ^ if uv != 0 { 0x49d8 } else { 0xb524 };
-    gauss_doldur(buf, seed, w, h, 4 + data.grain_scale_shift as u32);
+    match (SX, SY) {
+        (1, 1) => super::fg16::gauss_doldur_16::<8, SUB_GRAIN_WIDTH, SUB_GRAIN_HEIGHT>(
+            buf,
+            seed,
+            data.grain_scale_shift,
+        ),
+        (1, _) => super::fg16::gauss_doldur_16::<8, SUB_GRAIN_WIDTH, GRAIN_HEIGHT>(
+            buf,
+            seed,
+            data.grain_scale_shift,
+        ),
+        _ => super::fg16::gauss_doldur_16::<8, GRAIN_WIDTH, GRAIN_HEIGHT>(
+            buf,
+            seed,
+            data.grain_scale_shift,
+        ),
+    }
     let lag = data.ar_coeff_lag as usize;
     let katsayi = &data.ar_coeffs_uv[uv];
     let luma = (data.num_y_points != 0)

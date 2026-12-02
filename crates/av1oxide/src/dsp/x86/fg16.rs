@@ -122,7 +122,7 @@ impl Gauss4 {
 /// `1 << (15 − shift)` `i16` taşıracağından `shift == 0` dalında Gauss örnekleri
 /// doğrudan yazılır (`round2(x, 0) = x`).
 #[target_feature(enable = "avx2")]
-fn gauss_doldur_16<const BPC: u32, const W: usize, const H: usize>(
+pub(super) fn gauss_doldur_16<const BPC: u32, const W: usize, const H: usize>(
     buf: &mut GrainLut,
     tohum: u32,
     grain_scale_shift: i32,
