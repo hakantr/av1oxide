@@ -369,16 +369,11 @@ pub(crate) const fn tmp_index(x: i32, y: i32) -> usize {
 #[inline]
 #[must_use]
 pub fn adjust_strength(strength: i32, var: u32) -> i32 {
-    if var == 0 {
-        return 0;
-    }
-    let v = var >> 6;
-    let i = if v != 0 {
-        (31 - v.leading_zeros()).min(12) as i32
-    } else {
-        0
-    };
-    (strength * (4 + i) + 8) >> 4
+    // Dalsız: `v | 1` ile `lzcnt` sıfırı da 0'a götürür (`ulog2(0)` çağrılmaz);
+    // `var == 0` sonucu maskeyle sıfırlanır.
+    let v = (var >> 6) | 1;
+    let i = (31 - v.leading_zeros()).min(12) as i32;
+    ((strength * (4 + i) + 8) >> 4) & -i32::from(var != 0)
 }
 
 /// `apply_sign(v, s)`: `s < 0` ise `−v`, değilse `v` (dav1d `intops.h:59-61`).
