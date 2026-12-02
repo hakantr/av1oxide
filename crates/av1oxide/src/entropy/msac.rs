@@ -185,13 +185,35 @@ pub(crate) fn ctx_refill_ctx(s: &mut MsacContext<'_>) {
 }
 
 /// [`ctx_refill_fast`]'in değer geçen eşi: sıcak döngüler `pos/dif/cnt`'yi
-/// yazmaçlarda tutar (adres alınmaz), dolgu yalnız gerektiğinde bu satır dışı
-/// işlevde yapılır.
+/// yazmaçlarda tutar (adres alınmaz). Hızlı yol satır içidir (çağrı/yazmaç taşması
+/// yok); yalnız tampon sonu yolu değer geçen soğuk [`ctx_refill_tail_val`]'a gider.
 #[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn ctx_refill_val(buf: &[u8], pos: usize, dif: u64, cnt: i32) -> (usize, u64, i32) {
+    let c: i32 = EC_WIN_BITS - cnt - 24;
+    debug_assert!((0..=55).contains(&c), "ctx_refill kaydırması: {c}");
+    if let Some(window) = buf.get(pos..).and_then(<[u8]>::first_chunk::<8>) {
+        let raw = u64::from_be_bytes(*window);
+        let cu = c as u32;
+        let num_bytes = (cu >> 3) + 1;
+        let shift_r = 56 - (cu & !7);
+        let shift_l = cu & 7;
+        (
+            pos + num_bytes as usize,
+            dif | (((!raw) >> shift_r) << shift_l),
+            cnt + (num_bytes * 8) as i32,
+        )
+    } else {
+        ctx_refill_tail_val(buf, pos, dif, cnt, c)
+    }
+}
+
+#[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+#[cold]
+#[inline(never)]
+fn ctx_refill_tail_val(buf: &[u8], pos: usize, dif: u64, cnt: i32, c: i32) -> (usize, u64, i32) {
     let (mut pos, mut dif, mut cnt) = (pos, dif, cnt);
-    ctx_refill_fast(buf, &mut pos, &mut dif, &mut cnt);
+    ctx_refill_tail(buf, &mut pos, &mut dif, &mut cnt, c);
     (pos, dif, cnt)
 }
 
