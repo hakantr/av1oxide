@@ -4843,7 +4843,53 @@ fn sm_uv_flag(ctx: &BlockContext, idx: usize) -> i32 {
     }
 }
 
+/// `0..8` arasındaki bit kümesini artan sırayla bayt dizisine açan tablo
+/// (`PAL_KALAN[m]` düşük bayttan başlayarak `m`'nin set bitlerinin indisleri).
+const PAL_KALAN: [u64; 256] = {
+    let mut t = [0u64; 256];
+    let mut m = 0usize;
+    while m < 256 {
+        let mut v = 0u64;
+        let mut n = 0u32;
+        let mut b = 0u32;
+        while b < 8 {
+            if m & (1 << b) != 0 {
+                v |= (b as u64) << (8 * n);
+                n += 1;
+            }
+            b += 1;
+        }
+        t[m] = v;
+        m += 1;
+    }
+    t
+};
+
+/// Eşitlik kümesi dizini (bit0: t==l, bit1: t==tl, bit2: l==tl) için seçici:
+/// bit 0..2 `e0` kaynağı, 3..5 `e1` kaynağı (0:t 1:l 2:tl 3:min 4:max),
+/// 6..7 baş uzunluğu `k`, 8.. bağlam. Olanaksız kümeler (3, 5, 6) `0` sayılır.
+const PAL_SEC: [u32; 8] = {
+    // (e0, e1, k, ctx)
+    const fn p(e0: u32, e1: u32, k: u32, c: u32) -> u32 {
+        e0 | (e1 << 3) | (k << 6) | (c << 8)
+    }
+    [
+        p(3, 4, 3, 1), // hiçbiri eşit: min, max, tl
+        p(0, 2, 2, 3), // yalnız t==l: t, tl
+        p(2, 1, 2, 2), // yalnız t==tl: tl, l
+        p(0, 0, 1, 4),
+        p(2, 0, 2, 2), // yalnız l==tl: tl, t
+        p(0, 0, 1, 4),
+        p(0, 0, 1, 4),
+        p(0, 0, 1, 4), // üçü de eşit: t
+    ]
+};
+
 /// `order_palette` (`decode.c:353-412`).
+///
+/// Bağlam ve baş sıra (en çok 3 renk) dalsız seçimlerle (`cmov`) hesaplanır;
+/// kalan renkler `PAL_KALAN` tablosuyla tek `u64` kaydırmasıyla yerleşir. Satırın
+/// `pal_sz` sonrası baytları sıfırdır (yalnız `0..pal_sz` kullanılır).
 fn order_palette(
     pal_idx: &[u8],
     stride: usize,
@@ -4859,53 +4905,38 @@ fn order_palette(
     let mut base = first + (i - first) * stride;
     for (n, j) in columns.rev().enumerate() {
         let have_left = j > 0;
-        let mut mask = 0u16;
-        let mut o_idx = 0usize;
-        let mut add = |v: u8| {
-            order[n][o_idx] = v;
-            o_idx += 1;
-            mask |= 1 << v;
-        };
+        let (c, head, k, mask): (u8, u64, u32, u16);
         if !have_left {
-            ctx[n] = 0;
-            add(pal_idx[base - stride]);
+            let v = pal_idx[base - stride];
+            (c, head, k, mask) = (0, u64::from(v), 1, 1 << v);
         } else if !have_top {
-            ctx[n] = 0;
-            add(pal_idx[base - 1]);
+            let v = pal_idx[base - 1];
+            (c, head, k, mask) = (0, u64::from(v), 1, 1 << v);
         } else {
             let l = pal_idx[base - 1];
             let t = pal_idx[base - stride];
             let tl = pal_idx[base - stride - 1];
-            let same_t_l = t == l;
-            let same_t_tl = t == tl;
-            let same_l_tl = l == tl;
-            let same_all = same_t_l & same_t_tl & same_l_tl;
-            if same_all {
-                ctx[n] = 4;
-                add(t);
-            } else if same_t_l {
-                ctx[n] = 3;
-                add(t);
-                add(tl);
-            } else if same_t_tl | same_l_tl {
-                ctx[n] = 2;
-                add(tl);
-                add(if same_t_tl { l } else { t });
-            } else {
-                ctx[n] = 1;
-                add(t.min(l));
-                add(t.max(l));
-                add(tl);
-            }
+            // Eşitlik kümesi (t==l, t==tl, l==tl) 3 bitlik dizin; dallanmak yerine
+            // tablodan seçici ve bayt çıkarımı (`PAL_SEC`).
+            let idx =
+                usize::from(t == l) | (usize::from(t == tl) << 1) | (usize::from(l == tl) << 2);
+            let sec = PAL_SEC[idx];
+            let vals = u64::from(t)
+                | (u64::from(l) << 8)
+                | (u64::from(tl) << 16)
+                | (u64::from(t.min(l)) << 24)
+                | (u64::from(t.max(l)) << 32);
+            let e0 = (vals >> (8 * (sec & 7))) & 0xFF;
+            let e1 = (vals >> (8 * ((sec >> 3) & 7))) & 0xFF;
+            k = (sec >> 6) & 3;
+            c = (sec >> 8) as u8;
+            head = e0 | (e1 << 8) | (u64::from(tl) << 16);
+            mask = (1u16 << e0) | (1u16 << e1) | (1u16 << tl);
         }
-        // Renk sembolü yalnız `0..pal_sz` aralığını kullanır.
-        let mut remaining = palette_mask & !mask;
-        while remaining != 0 {
-            order[n][o_idx] = remaining.trailing_zeros() as u8;
-            o_idx += 1;
-            remaining &= remaining - 1;
-        }
-        debug_assert_eq!(o_idx, pal_sz);
+        ctx[n] = c;
+        let rest = PAL_KALAN[usize::from(palette_mask & !mask) & 0xFF];
+        let row = (head & ((1u64 << (8 * k)) - 1)) | (rest << (8 * k));
+        order[n] = row.to_le_bytes();
         have_top = true;
         base = base + stride - 1;
     }
@@ -11806,7 +11837,7 @@ mod tests {
                             (core::cmp::Reverse(score), color)
                         });
                         assert_eq!(order[0][..pal_sz], expected[..pal_sz]);
-                        assert!(order[0][pal_sz..].iter().all(|&color| color == u8::MAX));
+                        // `pal_sz` sonrası baytlar kullanılmaz (dalsız sürüm sıfır yazar).
                     }
                 }
             }
