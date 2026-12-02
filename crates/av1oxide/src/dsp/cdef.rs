@@ -363,6 +363,24 @@ pub(crate) const fn tmp_index(x: i32, y: i32) -> usize {
     (TMP_BASE as i32 + y * TMP_STRIDE as i32 + x) as usize
 }
 
+/// `adjust_strength` (`cdef_apply_tmpl.c:91-95`): yalnız luma birincil gücü.
+///
+/// `var == 0` → 0 (`ulog2(0)` çağrılmaz). `i = min(ulog2(var >> 6), 12)`.
+#[inline]
+#[must_use]
+pub fn adjust_strength(strength: i32, var: u32) -> i32 {
+    if var == 0 {
+        return 0;
+    }
+    let v = var >> 6;
+    let i = if v != 0 {
+        (31 - v.leading_zeros()).min(12) as i32
+    } else {
+        0
+    };
+    (strength * (4 + i) + 8) >> 4
+}
+
 /// `apply_sign(v, s)`: `s < 0` ise `−v`, değilse `v` (dav1d `intops.h:59-61`).
 #[must_use]
 pub const fn apply_sign(v: i32, s: i32) -> i32 {

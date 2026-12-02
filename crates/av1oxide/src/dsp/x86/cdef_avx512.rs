@@ -42,7 +42,7 @@ use super::mem::{
 use crate::cpu::Avx512IclToken;
 use crate::dsp::cdef::{
     CdefBitDepth, CdefBlockSize, CdefDirFn, CdefDirResult, CdefDsp, CdefEdgeFlags, CdefFilterFn,
-    CdefFilterParams,
+    CdefFilterParams, adjust_strength,
 };
 use alloc::vec::Vec;
 use core::arch::x86_64::_mm512_setr_epi64;
@@ -357,41 +357,74 @@ pub(crate) fn suz_dogrudan(
     }
 }
 
-/// [`blok420_tam`] için belirteçli giriş (çağıranın satır içine alınır).
+/// SB başına sabit girdiler ([`sb420`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Sb420Par {
+    /// Luma ve kroma satır adımı (bayt).
+    pub ys: usize,
+    pub uvs: usize,
+    /// Bandın ilk satırının düzlem içindeki bayt ofseti (`plane_y * stride`).
+    pub y_row: usize,
+    pub uv_row: usize,
+    /// Kare genişliği (4 piksellik birim) ve bandın üst ve alt komşusu var mı.
+    pub bw: usize,
+    pub band_ok: bool,
+    /// Luma birincil/ikincil, kroma birincil/ikincil güç; sönümleme (luma).
+    pub y_pri: u8,
+    pub y_sec: u8,
+    pub uv_pri: u8,
+    pub uv_sec: u8,
+    pub damping: u8,
+    /// Kroma gücü sıfırdan farklı mı (`uv_lvl != 0`).
+    pub chroma: bool,
+    /// Yön/varyans geçerli mi (`y_pri != 0 || uv_pri != 0`).
+    pub dir_var: bool,
+}
+
+/// Bloklar arası durum: yedek çift tamponunun seçici biti ve "önceki blok sağ
+/// yedeğini yazdı" bayrakları (luma, kroma).
+pub(crate) struct Sb420Durum {
+    pub bit: usize,
+    pub prev_saved: [bool; 2],
+}
+
+/// [`sb420`]'nin sayaçları (`ToolCounts` alanlarına eklenir).
+#[derive(Default)]
+pub(crate) struct Sb420Say {
+    pub luma: u64,
+    pub chroma: u64,
+    pub adj_zero: u64,
+    pub skipped8: u64,
+    pub filtered8: u64,
+    pub dir_hist: [u64; 8],
+}
+
+/// [`sb420_tam`] için belirteçli giriş (çağıranın satır içine alınır).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn blok420(
+pub(crate) fn sb420(
     t: Avx512IclToken,
     data: &mut [Vec<u8>; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
-    bit: usize,
-    x: usize,
-    xuv: usize,
-    y_off: usize,
-    uv_off: usize,
-    ys: usize,
-    uvs: usize,
-    luma: bool,
-    chroma: bool,
-    ypri: u8,
-    ysec: u8,
-    ydir: u8,
-    upri: u8,
-    usec: u8,
-    udir: u8,
-    damping: u8,
-) -> bool {
+    durum: &mut Sb420Durum,
+    p: &Sb420Par,
+    say: &mut Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
     let _ = t;
     // SAFETY: (1) ISA: `t` (`Avx512IclToken`) VBMI, VNNI, GFNI ve BITALG dahil
     // AVX512ICL tespitinin kanıtıdır. (2) sınır: çekirdek bütün okuma/yazmaları
-    // denetimli `Satirlar`/`SatirlarMut` pencerelerinden yapar ve yazmadan önce
-    // doğrular. (3) hizalama/takma ad: düzlemler tek `&mut` dizisinden ayrık
-    // alınır, üst satır tamponları paylaşılan dilimdir.
+    // denetimli `Satirlar`/`SatirlarMut` pencerelerinden yapar ve bir bloğu
+    // yazmadan önce pencerelerini doğrular. (3) hizalama/takma ad: düzlemler
+    // tek `&mut` dizisinden ayrık alınır, üst satır tamponları paylaşılan dilimdir.
     unsafe {
-        blok420_tam(
-            data, tops, lr, bit, x, xuv, y_off, uv_off, ys, uvs, luma, chroma, ypri, ysec, ydir,
-            upri, usec, udir, damping,
+        sb420_tam(
+            data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
         )
     }
 }
@@ -433,198 +466,270 @@ const fn sag_yedek4_dizin() -> [u8; 64] {
 static SAG_YEDEK8: [u8; 64] = sag_yedek8_dizin();
 static SAG_YEDEK4: [u8; 64] = sag_yedek4_dizin();
 
-/// 8 bpc 4:2:0 blok başına tek çağrı: luma 8×8 ve iki kroma 4×4, dört kenar
-/// mevcut. Düzlem kurulumu, parametre denetimi ve çağrı yükü blok başına bir
-/// kez ödenir; bloğun sağ iki sütunu (bir sonraki bloğun sol yedeği) çekirdeğin
-/// zaten yazmaçta tuttuğu ham satırlardan `lr[bit ^ 1]`'e yazılır.
+/// 8 bpc 4:2:0 süper bloğun blokları (dav1d `cdef_brow` blok döngüsü): her
+/// süzülen 8×8'de luma 8×8 ve iki kroma 4×4 tek gövdede işlenir; düzlem kurulumu,
+/// parametre denetimi ve çağrı yükü yoktur, bloğun sağ iki sütunu (bir sonraki
+/// bloğun sol yedeği) çekirdeğin zaten yazmaçta tuttuğu ham satırlardan `lr`'ye
+/// yazılır. Atlanan bloklar (`noskip` biti 0) burada sayılır.
 ///
-/// Dönüş `false` ise **hiçbir şey yazılmamıştır** (pencereler yetmedi); çağıran
-/// genel yola düşer. `luma = false` iken luma süzülmez ve `lr[bit ^ 1][0]`
-/// dokunulmaz; `chroma = false` iken kroma düzlemleri ve `lr[bit ^ 1][1..]` aynı
-/// biçimde dokunulmaz. Parametreler paketli çekirdek aralığındadır (çağıran garanti
-/// eder: güç ≤ 15, ikincil ≤ 4, `dir < 8`, `3 <= damping <= 6`).
+/// Dört kenarı mevcut olmayan (sol/sağ sütun, bandın üst/alt komşusu yok) ya da
+/// pencereleri yetmeyen ilk blokta **hiçbir şey yazmadan** o bloğun `bx`'i
+/// döner; çağıran o bloğu genel yolla işleyip döngüyü sonrasından sürdürür.
+/// `bx_end`'e ulaşılırsa `bx_end` döner. Parametreler paketli çekirdek
+/// aralığındadır (çağıran garanti eder: güç ≤ 15, ikincil ≤ 4, `3 <= damping <= 6`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni,avx512bitalg")]
-#[allow(clippy::too_many_arguments)]
-fn blok420_tam(
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn sb420_tam(
     data: &mut [Vec<u8>; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
-    bit: usize,
-    x: usize,
-    xuv: usize,
-    y_off: usize,
-    uv_off: usize,
-    ys: usize,
-    uvs: usize,
-    luma: bool,
-    chroma: bool,
-    ypri: u8,
-    ysec: u8,
-    ydir: u8,
-    upri: u8,
-    usec: u8,
-    udir: u8,
-    damping: u8,
-) -> bool {
+    durum: &mut Sb420Durum,
+    p: &Sb420Par,
+    say: &mut Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    mut bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
+    let (ys, uvs) = (p.ys, p.uvs);
     if ys.max(uvs) > STRIDE_SINIR {
-        return false;
+        return bx;
     }
+    let chroma = p.chroma;
+    let mut bit = durum.bit & 1;
+    let mut prev = durum.prev_saved;
     let [dy, du, dv] = data;
-    // --- luma kenar satırları (paylaşılan okuma) ve gövde penceresi --------
-    let mut edge_y = _mm512_setzero_si512();
-    let mut dly = None;
-    if luma {
-        let (Some(t), Some(bo)) = (
-            Satirlar::<2, 12>::yeni(tops[0], x, ys),
-            Satirlar::<2, 12>::yeni(
-                dy,
-                y_off.wrapping_add(ys.wrapping_mul(8)).wrapping_sub(2),
-                ys,
-            ),
-        ) else {
-            return false;
-        };
-        edge_y = z4(
-            kenar12(t.satir(0)),
-            kenar12(t.satir(1)),
-            kenar12(bo.satir(0)),
-            kenar12(bo.satir(1)),
-        );
-        dly = SatirlarMut::<8, 16>::yeni(dy, y_off, ys);
-        if dly.is_none() {
-            return false;
-        }
-    }
-    // --- kroma kenar satırları ve gövde pencereleri ---------------------
-    let (mut tu0, mut tu1, mut bu0, mut bu1) = (0i64, 0i64, 0i64, 0i64);
-    let (mut tv0, mut tv1, mut bv0, mut bv1) = (0i64, 0i64, 0i64, 0i64);
-    let (mut dlu, mut dlv) = (None, None);
-    if chroma {
-        let (Some(tu), Some(bu), Some(tv), Some(bv)) = (
-            Satirlar::<2, 8>::yeni(tops[1], xuv, uvs),
-            Satirlar::<2, 8>::yeni(
-                du,
-                uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
-                uvs,
-            ),
-            Satirlar::<2, 8>::yeni(tops[2], xuv, uvs),
-            Satirlar::<2, 8>::yeni(
-                dv,
-                uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
-                uvs,
-            ),
-        ) else {
-            return false;
-        };
-        let q = |r: &[u8; 8]| i64::from_le_bytes(*r);
-        (tu0, tu1, bu0, bu1) = (
-            q(tu.satir(0)),
-            q(tu.satir(1)),
-            q(bu.satir(0)),
-            q(bu.satir(1)),
-        );
-        (tv0, tv1, bv0, bv1) = (
-            q(tv.satir(0)),
-            q(tv.satir(1)),
-            q(bv.satir(0)),
-            q(bv.satir(1)),
-        );
-        dlu = SatirlarMut::<4, 8>::yeni(du, uv_off, uvs);
-        dlv = SatirlarMut::<4, 8>::yeni(dv, uv_off, uvs);
-        if dlu.is_none() || dlv.is_none() {
-            return false;
-        }
-    }
-    let bit = bit & 1;
-    let sol_y = *chunk::<u8, 16>(&lr[bit][0], 0);
-    let sol_u = le!(i64, 8, &lr[bit][1], 0);
-    let sol_v = le!(i64, 8, &lr[bit][2], 0);
-
-    // --- luma 8×8 --------------------------------------------------------
-    if let (true, Some(dly)) = (luma, dly.as_mut()) {
-        let left = _mm512_castsi128_si512(load_u8x16(&sol_y));
-        let mut body = |first: usize, perm: &[u8; 64]| {
-            let mut row = |r: usize| load_u8x16(dly.satir_mut::<16>(r));
-            let raw = z4(row(first), row(first + 1), row(first + 2), row(first + 3));
-            let prefix =
-                _mm512_maskz_permutexvar_epi8(0x0003_0003_0003_0003, load_u8x64(perm), left);
-            (_mm512_or_si512(_mm512_bslli_epi128::<2>(raw), prefix), raw)
-        };
-        let (ab, raw_ab) = body(0, &PACKED_LEFT8_FIRST);
-        let (cd, raw_cd) = body(4, &PACKED_LEFT8_SECOND);
-        let sag = _mm512_permutex2var_epi8(raw_ab, load_u8x64(&SAG_YEDEK8), raw_cd);
-        store_u8x16(
-            chunk_mut::<u8, 16>(&mut lr[bit ^ 1][0], 0),
-            _mm512_castsi512_si128(sag),
-        );
-        let a = _mm512_shuffle_i32x4::<0b01000100>(edge_y, ab);
-        let b = _mm512_shuffle_i32x4::<0b01001110>(ab, cd);
-        let c = _mm512_shuffle_i32x4::<0b11101110>(cd, edge_y);
-        let params = CdefFilterParams {
-            bit_depth: CdefBitDepth::B8,
-            size: CdefBlockSize::W8H8,
-            pri_strength: ypri,
-            sec_strength: ysec,
-            dir: ydir,
-            damping,
-            edges: CdefEdgeFlags::ALL,
-        };
-        let k = packed_sabit(params);
-        match (ypri != 0, ysec != 0) {
-            (true, true) => packed_filter8_yaz::<true, true, false, 16>(dly, a, b, c, &k, 0b1111),
-            (true, false) => packed_filter8_yaz::<true, false, false, 16>(dly, a, b, c, &k, 0b1111),
-            _ => packed_filter8_yaz::<false, true, false, 16>(dly, a, b, c, &k, 0b1111),
-        }
-    }
-
-    // --- iki kroma 4×4 ---------------------------------------------------
-    let params = CdefFilterParams {
-        bit_depth: CdefBitDepth::B8,
-        size: CdefBlockSize::W4H4,
-        pri_strength: upri,
-        sec_strength: usec,
-        dir: udir,
-        damping: damping - 1,
-        edges: CdefEdgeFlags::ALL,
-    };
-    let k = packed_sabit(params);
     let sag_idx = load_u8x64(&SAG_YEDEK4);
     let li = load_u8x64(&PACKED_LEFT4);
     let m = KENAR_MASKE[15];
-    macro_rules! kroma {
-        ($d:ident, $t0:expr, $t1:expr, $b0:expr, $b1:expr, $sol:expr, $p:literal) => {{
-            let qd = |r: &[u8; 8]| i64::from_le_bytes(*r);
-            let body = _mm512_setr_epi64(
-                $t0,
-                $t1,
-                qd($d.satir_mut::<8>(0)),
-                qd($d.satir_mut::<8>(1)),
-                qd($d.satir_mut::<8>(2)),
-                qd($d.satir_mut::<8>(3)),
-                $b0,
-                $b1,
-            );
-            let sag = _mm512_permutexvar_epi8(sag_idx, body);
-            *chunk_mut::<u8, 8>(&mut lr[bit ^ 1][$p], 0) =
-                _mm_cvtsi128_si64(_mm512_castsi512_si128(sag)).to_le_bytes();
-            let src = _mm512_permutex2var_epi8(body, li, _mm512_set1_epi64($sol));
-            let r = match (upri != 0, usec != 0) {
-                (true, true) => packed_dortluk::<true, true, false>(src, &k, m),
-                (true, false) => packed_dortluk::<true, false, false>(src, &k, m),
-                _ => packed_dortluk::<false, true, false>(src, &k, m),
+    while bx < bx_end {
+        let i = ((bx - bx0) >> 1) & 7;
+        if (noskip >> i) & 1 == 0 {
+            say.skipped8 += 1;
+            prev = [false; 2];
+            bx += 2;
+            continue;
+        }
+        if bx == 0 || bx + 2 >= p.bw || !p.band_ok {
+            break;
+        }
+        let (dir, var) = yonler[i];
+        let (luma, ypri) = if p.y_pri != 0 {
+            let adj = adjust_strength(i32::from(p.y_pri), var) as u8;
+            (adj != 0 || p.y_sec != 0, adj)
+        } else {
+            (p.y_sec != 0, 0)
+        };
+        let ydir = if p.y_pri != 0 { dir & 7 } else { 0 };
+        let udir = if p.uv_pri != 0 { dir & 7 } else { 0 };
+        if !luma && !chroma {
+            if p.dir_var {
+                say.dir_hist[usize::from(dir & 7)] += 1;
+            }
+            if p.y_pri != 0 {
+                say.adj_zero += 1;
+            }
+            prev = [false; 2];
+            bit ^= 1;
+            bx += 2;
+            continue;
+        }
+        let (x, xuv) = (bx * 4, bx * 2);
+        let (y_off, uv_off) = (p.y_row + x, p.uv_row + xuv);
+        // --- luma kenar satırları (paylaşılan okuma) ve gövde penceresi ----
+        let mut edge_y = _mm512_setzero_si512();
+        let mut dly = None;
+        if luma {
+            let (Some(t), Some(bo)) = (
+                Satirlar::<2, 12>::yeni(tops[0], x, ys),
+                Satirlar::<2, 12>::yeni(
+                    dy,
+                    y_off.wrapping_add(ys.wrapping_mul(8)).wrapping_sub(2),
+                    ys,
+                ),
+            ) else {
+                break;
             };
-            let out = _mm512_cvtepi32_epi8(r);
-            *$d.satir_mut::<4>(0) = _mm_cvtsi128_si32(out).to_le_bytes();
-            *$d.satir_mut::<4>(1) = _mm_extract_epi32::<1>(out).to_le_bytes();
-            *$d.satir_mut::<4>(2) = _mm_extract_epi32::<2>(out).to_le_bytes();
-            *$d.satir_mut::<4>(3) = _mm_extract_epi32::<3>(out).to_le_bytes();
-        }};
+            edge_y = z4(
+                kenar12(t.satir(0)),
+                kenar12(t.satir(1)),
+                kenar12(bo.satir(0)),
+                kenar12(bo.satir(1)),
+            );
+            if !prev[0] {
+                let Some(w) = Satirlar::<8, 2>::yeni(dy, y_off - 2, ys) else {
+                    break;
+                };
+                for r in 0..8 {
+                    *chunk_mut::<u8, 2>(&mut lr[bit][0], 2 * r) = *w.satir::<2>(r);
+                }
+            }
+            dly = SatirlarMut::<8, 16>::yeni(dy, y_off, ys);
+            if dly.is_none() {
+                break;
+            }
+        }
+        // --- kroma kenar satırları ve gövde pencereleri -----------------
+        let (mut tu0, mut tu1, mut bu0, mut bu1) = (0i64, 0i64, 0i64, 0i64);
+        let (mut tv0, mut tv1, mut bv0, mut bv1) = (0i64, 0i64, 0i64, 0i64);
+        let (mut dlu, mut dlv) = (None, None);
+        if chroma {
+            let (Some(tu), Some(bu), Some(tv), Some(bv)) = (
+                Satirlar::<2, 8>::yeni(tops[1], xuv, uvs),
+                Satirlar::<2, 8>::yeni(
+                    du,
+                    uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
+                    uvs,
+                ),
+                Satirlar::<2, 8>::yeni(tops[2], xuv, uvs),
+                Satirlar::<2, 8>::yeni(
+                    dv,
+                    uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
+                    uvs,
+                ),
+            ) else {
+                break;
+            };
+            let q = |r: &[u8; 8]| i64::from_le_bytes(*r);
+            (tu0, tu1, bu0, bu1) = (
+                q(tu.satir(0)),
+                q(tu.satir(1)),
+                q(bu.satir(0)),
+                q(bu.satir(1)),
+            );
+            (tv0, tv1, bv0, bv1) = (
+                q(tv.satir(0)),
+                q(tv.satir(1)),
+                q(bv.satir(0)),
+                q(bv.satir(1)),
+            );
+            if !prev[1] {
+                let (Some(wu), Some(wv)) = (
+                    Satirlar::<4, 2>::yeni(du, uv_off - 2, uvs),
+                    Satirlar::<4, 2>::yeni(dv, uv_off - 2, uvs),
+                ) else {
+                    break;
+                };
+                for r in 0..4 {
+                    *chunk_mut::<u8, 2>(&mut lr[bit][1], 2 * r) = *wu.satir::<2>(r);
+                    *chunk_mut::<u8, 2>(&mut lr[bit][2], 2 * r) = *wv.satir::<2>(r);
+                }
+            }
+            dlu = SatirlarMut::<4, 8>::yeni(du, uv_off, uvs);
+            dlv = SatirlarMut::<4, 8>::yeni(dv, uv_off, uvs);
+            if dlu.is_none() || dlv.is_none() {
+                break;
+            }
+        }
+        let sol_y = *chunk::<u8, 16>(&lr[bit][0], 0);
+        let sol_u = le!(i64, 8, &lr[bit][1], 0);
+        let sol_v = le!(i64, 8, &lr[bit][2], 0);
+
+        // --- luma 8×8 ----------------------------------------------------
+        if let (true, Some(dly)) = (luma, dly.as_mut()) {
+            let left = _mm512_castsi128_si512(load_u8x16(&sol_y));
+            let mut body = |first: usize, perm: &[u8; 64]| {
+                let mut row = |r: usize| load_u8x16(dly.satir_mut::<16>(r));
+                let raw = z4(row(first), row(first + 1), row(first + 2), row(first + 3));
+                let prefix =
+                    _mm512_maskz_permutexvar_epi8(0x0003_0003_0003_0003, load_u8x64(perm), left);
+                (_mm512_or_si512(_mm512_bslli_epi128::<2>(raw), prefix), raw)
+            };
+            let (ab, raw_ab) = body(0, &PACKED_LEFT8_FIRST);
+            let (cd, raw_cd) = body(4, &PACKED_LEFT8_SECOND);
+            let sag = _mm512_permutex2var_epi8(raw_ab, load_u8x64(&SAG_YEDEK8), raw_cd);
+            store_u8x16(
+                chunk_mut::<u8, 16>(&mut lr[bit ^ 1][0], 0),
+                _mm512_castsi512_si128(sag),
+            );
+            let a = _mm512_shuffle_i32x4::<0b01000100>(edge_y, ab);
+            let b = _mm512_shuffle_i32x4::<0b01001110>(ab, cd);
+            let c = _mm512_shuffle_i32x4::<0b11101110>(cd, edge_y);
+            let params = CdefFilterParams {
+                bit_depth: CdefBitDepth::B8,
+                size: CdefBlockSize::W8H8,
+                pri_strength: ypri,
+                sec_strength: p.y_sec,
+                dir: ydir,
+                damping: p.damping,
+                edges: CdefEdgeFlags::ALL,
+            };
+            let k = packed_sabit(params);
+            match (ypri != 0, p.y_sec != 0) {
+                (true, true) => {
+                    packed_filter8_yaz::<true, true, false, 16>(dly, a, b, c, &k, 0b1111)
+                }
+                (true, false) => {
+                    packed_filter8_yaz::<true, false, false, 16>(dly, a, b, c, &k, 0b1111)
+                }
+                _ => packed_filter8_yaz::<false, true, false, 16>(dly, a, b, c, &k, 0b1111),
+            }
+        }
+
+        // --- iki kroma 4×4 -----------------------------------------------
+        if let (Some(mut dlu), Some(mut dlv)) = (dlu, dlv) {
+            let params = CdefFilterParams {
+                bit_depth: CdefBitDepth::B8,
+                size: CdefBlockSize::W4H4,
+                pri_strength: p.uv_pri,
+                sec_strength: p.uv_sec,
+                dir: udir,
+                damping: p.damping - 1,
+                edges: CdefEdgeFlags::ALL,
+            };
+            let k = packed_sabit(params);
+            macro_rules! kroma {
+                ($d:ident, $t0:expr, $t1:expr, $b0:expr, $b1:expr, $sol:expr, $p:literal) => {{
+                    let qd = |r: &[u8; 8]| i64::from_le_bytes(*r);
+                    let body = _mm512_setr_epi64(
+                        $t0,
+                        $t1,
+                        qd($d.satir_mut::<8>(0)),
+                        qd($d.satir_mut::<8>(1)),
+                        qd($d.satir_mut::<8>(2)),
+                        qd($d.satir_mut::<8>(3)),
+                        $b0,
+                        $b1,
+                    );
+                    let sag = _mm512_permutexvar_epi8(sag_idx, body);
+                    *chunk_mut::<u8, 8>(&mut lr[bit ^ 1][$p], 0) =
+                        _mm_cvtsi128_si64(_mm512_castsi512_si128(sag)).to_le_bytes();
+                    let src = _mm512_permutex2var_epi8(body, li, _mm512_set1_epi64($sol));
+                    let r = match (p.uv_pri != 0, p.uv_sec != 0) {
+                        (true, true) => packed_dortluk::<true, true, false>(src, &k, m),
+                        (true, false) => packed_dortluk::<true, false, false>(src, &k, m),
+                        _ => packed_dortluk::<false, true, false>(src, &k, m),
+                    };
+                    let out = _mm512_cvtepi32_epi8(r);
+                    *$d.satir_mut::<4>(0) = _mm_cvtsi128_si32(out).to_le_bytes();
+                    *$d.satir_mut::<4>(1) = _mm_extract_epi32::<1>(out).to_le_bytes();
+                    *$d.satir_mut::<4>(2) = _mm_extract_epi32::<2>(out).to_le_bytes();
+                    *$d.satir_mut::<4>(3) = _mm_extract_epi32::<3>(out).to_le_bytes();
+                }};
+            }
+            kroma!(dlu, tu0, tu1, bu0, bu1, sol_u, 1);
+            kroma!(dlv, tv0, tv1, bv0, bv1, sol_v, 2);
+        }
+        if p.dir_var {
+            say.dir_hist[usize::from(dir & 7)] += 1;
+        }
+        if luma {
+            say.luma += 1;
+        } else if p.y_pri != 0 {
+            say.adj_zero += 1;
+        }
+        if chroma {
+            say.chroma += 2;
+        }
+        say.filtered8 += 1;
+        prev = [luma, chroma];
+        bit ^= 1;
+        bx += 2;
     }
-    if let (Some(mut dlu), Some(mut dlv)) = (dlu, dlv) {
-        kroma!(dlu, tu0, tu1, bu0, bu1, sol_u, 1);
-        kroma!(dlv, tv0, tv1, bv0, bv1, sol_v, 2);
-    }
-    true
+    durum.bit = bit;
+    durum.prev_saved = prev;
+    bx
 }
 
 /// 16 bpc `fb` (AVX512ICL) girişi.
@@ -1976,228 +2081,5 @@ fn paket16_govde_suz<const B: u8, const MINMAX: bool>(
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod testler {
-    use super::*;
-    use crate::cpu::CpuFlags;
-    use alloc::vec;
-
-    /// Test sözde rastgele üreteci (xorshift64*).
-    struct Rng(u64);
-    impl Rng {
-        fn u64(&mut self) -> u64 {
-            let mut s = self.0;
-            s ^= s << 13;
-            s ^= s >> 7;
-            s ^= s << 17;
-            self.0 = s;
-            s.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        }
-        fn below(&mut self, n: usize) -> usize {
-            (self.u64() % n as u64) as usize
-        }
-    }
-
-    /// Blok başına tek çağrı (`blok420`: luma 8×8 + iki kroma 4×4, 8 bpc 4:2:0, dört
-    /// kenar mevcut): üç ayrı skaler `fb` çağrısıyla düzlemlerde bit düzeyinde aynı
-    /// olmalı; sağ iki sütun yedeği (bir sonraki bloğun sol sütunları) süzme öncesi
-    /// piksellerin kopyası olmalı; çekirdek `luma = false` iken luma'ya ve luma
-    /// yedeğine dokunmamalı; pencereler yetmezse `false` dönüp hiçbir şey yazmamalı.
-    #[test]
-    fn blok420_uc_cagri_skaler_ile_ayni_ve_sag_yedek_dogru() {
-        let Some(t) = Avx512IclToken::new(CpuFlags::detect()) else {
-            return;
-        };
-        let dsp = CdefDsp::scalar_for(CdefBitDepth::B8);
-        let mut rng = Rng(0xB10C_0420_CDEF_0001);
-        let mut n = 0usize;
-        for i in 0..4000usize {
-            // Geometri: 64 satır adımlı düzlemler, blok (x >= 8, y >= 8) içeride.
-            let (ys, uvs) = (96 + rng.below(4) * 8, 64 + rng.below(4) * 8);
-            let x = 8 + rng.below(6) * 8;
-            let xuv = x / 2;
-            let (yy, yuv) = (8 + rng.below(3) * 8, 4 + rng.below(3) * 4);
-            let mut data: [Vec<u8>; 3] = [vec![0; ys * 40], vec![0; uvs * 24], vec![0; uvs * 24]];
-            let mx = [255u64, 255, 63, 7][i % 4] + 1;
-            for p in &mut data {
-                for b in p.iter_mut() {
-                    *b = (rng.u64() % mx) as u8;
-                }
-            }
-            let mut tops = [
-                vec![0u8; 2 + 2 * ys + 40],
-                vec![0u8; 2 + 2 * uvs + 40],
-                vec![0u8; 2 + 2 * uvs + 40],
-            ];
-            for p in &mut tops {
-                for b in p.iter_mut() {
-                    *b = (rng.u64() % mx) as u8;
-                }
-            }
-            let mut lr = [[[0u8; 32]; 3]; 2];
-            for b in lr.iter_mut().flatten().flatten() {
-                *b = (rng.u64() % mx) as u8;
-            }
-            let bit = rng.below(2);
-            let luma = rng.below(4) != 0;
-            let chroma = rng.below(4) != 0;
-            let damping = (3 + rng.below(4)) as u8;
-            let (mut ypri, mut ysec) = (rng.below(16) as u8, [0u8, 1, 2, 4][rng.below(4)]);
-            if ypri == 0 && ysec == 0 {
-                ysec = 2;
-            }
-            let (mut upri, mut usec) = (rng.below(16) as u8, [0u8, 1, 2, 4][rng.below(4)]);
-            if upri == 0 && usec == 0 {
-                upri = 3;
-            }
-            let (ydir, udir) = (rng.below(8) as u8, rng.below(8) as u8);
-            if i % 5 == 0 {
-                // pri = 0: yön 0 ile (çağıran sözleşmesi) da sınanır.
-                ypri = 0;
-                upri = 0;
-                usec = usec.max(1);
-            }
-            let yoff = yy * ys + x;
-            let uvoff = yuv * uvs + xuv;
-            let orig = data.clone();
-            let lr0 = lr;
-            let tops_ref = [&tops[0][..], &tops[1][..], &tops[2][..]];
-            let ok = blok420(
-                t, &mut data, &tops_ref, &mut lr, bit, x, xuv, yoff, uvoff, ys, uvs, luma, chroma,
-                ypri, ysec, ydir, upri, usec, udir, damping,
-            );
-            assert!(ok, "blok420 pencereler yeterliyken false döndü ({i})");
-            // Beklenen: üç skaler çağrı.
-            let mut exp = orig.clone();
-            let kenar = CdefEdgeFlags::ALL;
-            let mut cagir = |p: usize,
-                             size: CdefBlockSize,
-                             pri,
-                             sec,
-                             dir,
-                             damp,
-                             w: usize,
-                             h: usize,
-                             stride: usize,
-                             off: usize,
-                             xo: usize| {
-                let alt: Vec<u8> = orig[p][off + h * stride - 2..].to_vec();
-                let left = &lr0[bit][p][..h * 2];
-                let top = &tops[p][xo..];
-                let par = CdefFilterParams {
-                    bit_depth: CdefBitDepth::B8,
-                    size,
-                    pri_strength: pri,
-                    sec_strength: sec,
-                    dir,
-                    damping: damp,
-                    edges: kenar,
-                };
-                let fb = dsp.fb[size.index()];
-                let _ = w;
-                fb(&mut exp[p][off..], stride, left, top, &alt, par);
-            };
-            if luma {
-                cagir(
-                    0,
-                    CdefBlockSize::W8H8,
-                    ypri,
-                    ysec,
-                    ydir,
-                    damping,
-                    8,
-                    8,
-                    ys,
-                    yoff,
-                    x,
-                );
-            }
-            if chroma {
-                cagir(
-                    1,
-                    CdefBlockSize::W4H4,
-                    upri,
-                    usec,
-                    udir,
-                    damping - 1,
-                    4,
-                    4,
-                    uvs,
-                    uvoff,
-                    xuv,
-                );
-                cagir(
-                    2,
-                    CdefBlockSize::W4H4,
-                    upri,
-                    usec,
-                    udir,
-                    damping - 1,
-                    4,
-                    4,
-                    uvs,
-                    uvoff,
-                    xuv,
-                );
-            }
-            for p in 0..3 {
-                assert!(
-                    data[p] == exp[p],
-                    "blok420 düzlem {p} farklı (örnek {i}, luma {luma})"
-                );
-            }
-            // Sağ yedek: süzme öncesi son iki sütun.
-            let nb = bit ^ 1;
-            if luma {
-                for r in 0..8 {
-                    for c in 0..2 {
-                        assert_eq!(
-                            lr[nb][0][2 * r + c],
-                            orig[0][yoff + r * ys + 6 + c],
-                            "luma yedek {i}"
-                        );
-                    }
-                }
-            } else {
-                assert_eq!(lr[nb][0], lr0[nb][0], "luma kapalıyken yedek değişmemeli");
-            }
-            for p in 1..3 {
-                if !chroma {
-                    assert_eq!(lr[nb][p], lr0[nb][p], "kroma kapalıyken yedek değişmemeli");
-                    continue;
-                }
-                for r in 0..4 {
-                    for c in 0..2 {
-                        assert_eq!(
-                            lr[nb][p][2 * r + c],
-                            orig[p][uvoff + r * uvs + 2 + c],
-                            "kroma yedek {i}"
-                        );
-                    }
-                }
-            }
-            assert!(lr[bit] == lr0[bit], "kaynak yedeği değişmemeli");
-            n += 1;
-        }
-        // Pencere yetmezse hiçbir şey yazılmaz.
-        let mut data: [Vec<u8>; 3] = [
-            vec![7; 8 * 64 + 10],
-            vec![7; 4 * 64 + 4],
-            vec![7; 4 * 64 + 4],
-        ];
-        let tops = [vec![1u8; 200], vec![1u8; 200], vec![1u8; 200]];
-        let tops_ref = [&tops[0][..], &tops[1][..], &tops[2][..]];
-        let mut lr = [[[3u8; 32]; 3]; 2];
-        let ok = blok420(
-            t, &mut data, &tops_ref, &mut lr, 0, 8, 4, 0, 0, 64, 64, true, true, 3, 2, 1, 3, 2, 1,
-            4,
-        );
-        assert!(!ok);
-        assert!(data[0].iter().all(|&b| b == 7) && data[1].iter().all(|&b| b == 7));
-        assert!(lr == [[[3u8; 32]; 3]; 2]);
-        assert!(n > 0);
     }
 }

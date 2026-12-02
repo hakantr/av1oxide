@@ -37,6 +37,7 @@ use crate::bitstream::frame_header::FrameHeader;
 use crate::decode::intra::{PicBuf, ToolCounts};
 use crate::dsp::cdef::{
     CdefBitDepth, CdefBlockSize, CdefDsp, CdefEdgeFlags, CdefFilterFn, CdefFilterParams,
+    adjust_strength,
 };
 use crate::frame::{BitDepth, ChromaFormat};
 
@@ -92,23 +93,6 @@ fn fnv_block(data: &[u8], stride: usize, w: usize, h: usize, bpp: usize) -> u64 
         }
     }
     hash
-}
-
-/// `adjust_strength` (`cdef_apply_tmpl.c:91-95`): yalnız luma birincil gücü.
-///
-/// `var == 0` → 0 (`ulog2(0)` çağrılmaz). `i = min(ulog2(var >> 6), 12)`.
-#[inline]
-fn adjust_strength(strength: i32, var: u32) -> i32 {
-    if var == 0 {
-        return 0;
-    }
-    let v = var >> 6;
-    let i = if v != 0 {
-        (31 - v.leading_zeros()).min(12) as i32
-    } else {
-        0
-    };
-    (strength * (4 + i) + 8) >> 4
 }
 
 /// Blok konumunun `cdef_idx[4]` yuvası (`decode.c:2662-2668`, `948-963`).
@@ -819,6 +803,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
             band_edges = band_edges.union(CdefEdgeFlags::HAVE_BOTTOM);
         }
 
+        #[cfg(target_arch = "x86_64")]
         let tops: [&[u8]; 3] = [&top_cur[0], &top_cur[1], &top_cur[2]];
         let sb64y = by >> 4;
         // `prev_flag` bandın tamamı boyunca yaşar (`cdef_apply_tmpl.c:143`);
@@ -852,14 +837,18 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
             uv_sec_lvl <<= bitdepth_min_8;
 
             let bx_end = ((sbx + 1) << 4).min(bw);
-            let noskip_at = |bx: usize| {
-                state
+            // SB'nin 8×8 blokları için süzülme bayrakları (bit k = blok k).
+            let mut nmask = 0u8;
+            for k in 0..((bx_end - (sbx << 4)) >> 1) {
+                let bxk = (sbx << 4) + 2 * k;
+                let ok = state
                     .noskip
-                    .get((by >> 1) * state.noskip_stride + (bx >> 1))
+                    .get((by >> 1) * state.noskip_stride + (bxk >> 1))
                     .copied()
                     .unwrap_or(0)
-                    != 0
-            };
+                    != 0;
+                nmask |= u8::from(ok) << k;
+            }
             // Yön + varyans (`cdef_apply_tmpl.c:210-212`) süper bloğun bütün
             // 8×8'leri için önceden: yön araması yalnız bloğun kendi 8×8
             // pikselini okur ve bir bloğu süzmek diğerlerininkini değiştirmez,
@@ -869,7 +858,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
             if y_pri_lvl != 0 || uv_pri_lvl != 0 {
                 let mut b = sbx << 4;
                 while b < bx_end {
-                    if noskip_at(b) {
+                    if (nmask >> ((b - (sbx << 4)) >> 1)) & 1 != 0 {
                         let off = plane_y(0, by) * y_stride + plane_x(0, b) * bpp;
                         let res = crate::dsp::profil_olc!(
                             CdefDir,
@@ -880,11 +869,75 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                     b += 2;
                 }
             }
+            // 8 bpc 4:2:0 AVX512ICL: süzülen blokların tamamı `sb420` döngüsünde
+            // (luma + iki kroma tek gövde, sağ yedek çekirdekten); kenar blokları
+            // ve pencereleri yetmeyen bloklar aşağıdaki genel yoldan geçer.
+            #[cfg(target_arch = "x86_64")]
+            let sb_hizli = if BPP == 1
+                && SSH == 1
+                && SSV == 1
+                && has_chroma
+                && trace.is_none()
+                && let Some(t) = paketli8
+            {
+                Some((
+                    t,
+                    crate::dsp::x86::cdef_avx512::Sb420Par {
+                        ys: y_stride,
+                        uvs: uv_stride,
+                        y_row: plane_y(0, by) * y_stride,
+                        uv_row: plane_y(1, by) * uv_stride,
+                        bw,
+                        band_ok: have_top && have_bottom,
+                        y_pri: y_pri_lvl as u8,
+                        y_sec: y_sec_lvl as u8,
+                        uv_pri: uv_pri_lvl as u8,
+                        uv_sec: uv_sec_lvl as u8,
+                        damping: damping as u8,
+                        chroma: uv_lvl != 0,
+                        dir_var: y_pri_lvl != 0 || uv_pri_lvl != 0,
+                    },
+                ))
+            } else {
+                None
+            };
             let mut bx = sbx << 4;
             while bx < bx_end {
+                #[cfg(target_arch = "x86_64")]
+                if let Some((t, par)) = &sb_hizli {
+                    let mut durum = crate::dsp::x86::cdef_avx512::Sb420Durum { bit, prev_saved };
+                    let mut say = crate::dsp::x86::cdef_avx512::Sb420Say::default();
+                    bx = crate::dsp::x86::cdef_avx512::sb420(
+                        *t,
+                        &mut pic.data,
+                        &tops,
+                        &mut lr_bak,
+                        &mut durum,
+                        par,
+                        &mut say,
+                        nmask,
+                        &yonler,
+                        bx,
+                        bx_end,
+                        sbx << 4,
+                    );
+                    bit = durum.bit;
+                    prev_saved = durum.prev_saved;
+                    tools.cdef_luma_blocks += say.luma;
+                    tools.cdef_chroma_blocks += say.chroma;
+                    tools.cdef_adj_zero += say.adj_zero;
+                    tools.cdef_skipped8 += say.skipped8;
+                    tools.cdef_8x8_filtered += say.filtered8;
+                    for (h, v) in tools.cdef_dir_hist.iter_mut().zip(say.dir_hist) {
+                        *h += v;
+                    }
+                    if bx >= bx_end {
+                        break;
+                    }
+                }
                 let have_left = bx > 0;
                 let have_right = bx + 2 < bw;
-                let noskip_ok = noskip_at(bx);
+                let noskip_ok = (nmask >> ((bx - (sbx << 4)) >> 1)) & 1 != 0;
                 if !noskip_ok {
                     tools.cdef_skipped8 += 1;
                     prev_saved = [false; 2];
@@ -915,6 +968,29 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                     }
                 }
 
+                // Sağ iki sütun: filtre öncesi canlı değerlerden yedekle
+                // (`backup2x8`, `lr_bak[!bit]` — `cdef_apply_tmpl.c:203-207`).
+                let mut new_saved = [false; 2];
+                if have_right {
+                    for p in 0..n_planes {
+                        let group = usize::from(p != 0);
+                        if !flag[group] {
+                            continue;
+                        }
+                        let stride = plane_stride(p);
+                        let x0 = plane_x(p, bx) + plane_w(p) - 2;
+                        let y0 = plane_y(p, by);
+                        yedekle_2sutun(
+                            &mut lr_bak[bit ^ 1][p],
+                            &pic.data[p],
+                            y0 * stride + x0 * bpp,
+                            stride,
+                            plane_h(p),
+                            bpp,
+                        );
+                        new_saved[group] = true;
+                    }
+                }
                 // Yön + varyans yalnız luma ya da kroma birincil gücü sıfırdan
                 // farklıysa vardır (yukarıda önceden hesaplandı).
                 let mut dir = 0u8;
@@ -941,132 +1017,11 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                     edges = edges.union(CdefEdgeFlags::HAVE_RIGHT);
                 }
 
-                // Blok başına tek çağrı (8 bpc 4:2:0 AVX512ICL, dört kenar mevcut):
-                // luma ve iki kroma aynı çekirdek çağrısında süzülür, sağ yedek
-                // çekirdeğin yazmaçtaki ham satırlarından yazılır.
-                let mut new_saved = [false; 2];
-                let mut fast_done = false;
-                #[cfg(target_arch = "x86_64")]
-                if BPP == 1
-                    && SSH == 1
-                    && SSV == 1
-                    && edges.bits() == 0b1111
-                    && has_chroma
-                    && trace.is_none()
-                    && paketli8.is_some()
-                {
-                    let (luma_on, ypri) = if y_pri_lvl != 0 {
-                        let adj = adjust_strength(y_pri_lvl, variance);
-                        (adj != 0 || y_sec_lvl != 0, adj)
-                    } else {
-                        (y_sec_lvl != 0, 0)
-                    };
-                    let uvdir = if uv_pri_lvl != 0 {
-                        uv_dir[usize::from(dir & 7)]
-                    } else {
-                        0
-                    };
-                    let (x, xuv) = (plane_x(0, bx), plane_x(1, bx));
-                    let (yy, yuv) = (plane_y(0, by), plane_y(1, by));
-                    if let Some(t) = paketli8
-                        && (!luma_on && uv_lvl == 0
-                            || crate::dsp::x86::cdef_avx512::blok420(
-                                t,
-                                &mut pic.data,
-                                &tops,
-                                &mut lr_bak,
-                                bit,
-                                x,
-                                xuv,
-                                yy * y_stride + x,
-                                yuv * uv_stride + xuv,
-                                y_stride,
-                                uv_stride,
-                                luma_on,
-                                uv_lvl != 0,
-                                ypri as u8,
-                                y_sec_lvl as u8,
-                                if y_pri_lvl != 0 { dir } else { 0 },
-                                uv_pri_lvl as u8,
-                                uv_sec_lvl as u8,
-                                uvdir,
-                                damping as u8,
-                            ))
-                    {
-                        if luma_on {
-                            tools.cdef_luma_blocks += 1;
-                        } else if y_pri_lvl != 0 {
-                            tools.cdef_adj_zero += 1;
-                        }
-                        if uv_lvl != 0 {
-                            tools.cdef_chroma_blocks += 2;
-                        }
-                        new_saved = [luma_on, uv_lvl != 0];
-                        fast_done = true;
-                    }
-                }
-                if !fast_done {
-                    // Sağ iki sütun: filtre öncesi canlı değerlerden yedekle
-                    // (`backup2x8`, `lr_bak[!bit]` — `cdef_apply_tmpl.c:203-207`).
-                    if have_right {
-                        for p in 0..n_planes {
-                            let group = usize::from(p != 0);
-                            if !flag[group] {
-                                continue;
-                            }
-                            let stride = plane_stride(p);
-                            let x0 = plane_x(p, bx) + plane_w(p) - 2;
-                            let y0 = plane_y(p, by);
-                            yedekle_2sutun(
-                                &mut lr_bak[bit ^ 1][p],
-                                &pic.data[p],
-                                y0 * stride + x0 * bpp,
-                                stride,
-                                plane_h(p),
-                                bpp,
-                            );
-                            new_saved[group] = true;
-                        }
-                    }
-                }
-
-                let mut any = fast_done;
-                if !fast_done {
-                    // --- luma (`fb[0]`) -------------------------------------
-                    if y_pri_lvl != 0 {
-                        let adj = adjust_strength(y_pri_lvl, variance);
-                        if adj != 0 || y_sec_lvl != 0 {
-                            filter_plane(
-                                pic,
-                                fb_y,
-                                paketli8,
-                                0,
-                                bpp,
-                                bit_depth,
-                                y_stride,
-                                plane_x(0, bx),
-                                plane_y(0, by),
-                                CdefBlockSize::W8H8,
-                                adj as u8,
-                                y_sec_lvl as u8,
-                                dir,
-                                damping as u8,
-                                edges,
-                                &lr_bak[bit][0],
-                                &top_cur[0],
-                                &mut bot[0],
-                                have_left,
-                                have_top,
-                                have_bottom,
-                                trace,
-                                frame_no,
-                            );
-                            tools.cdef_luma_blocks += 1;
-                            any = true;
-                        } else {
-                            tools.cdef_adj_zero += 1;
-                        }
-                    } else if y_sec_lvl != 0 {
+                let mut any = false;
+                // --- luma (`fb[0]`) -------------------------------------
+                if y_pri_lvl != 0 {
+                    let adj = adjust_strength(y_pri_lvl, variance);
+                    if adj != 0 || y_sec_lvl != 0 {
                         filter_plane(
                             pic,
                             fb_y,
@@ -1078,9 +1033,9 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                             plane_x(0, bx),
                             plane_y(0, by),
                             CdefBlockSize::W8H8,
-                            0,
+                            adj as u8,
                             y_sec_lvl as u8,
-                            0,
+                            dir,
                             damping as u8,
                             edges,
                             &lr_bak[bit][0],
@@ -1094,47 +1049,77 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                         );
                         tools.cdef_luma_blocks += 1;
                         any = true;
+                    } else {
+                        tools.cdef_adj_zero += 1;
                     }
+                } else if y_sec_lvl != 0 {
+                    filter_plane(
+                        pic,
+                        fb_y,
+                        paketli8,
+                        0,
+                        bpp,
+                        bit_depth,
+                        y_stride,
+                        plane_x(0, bx),
+                        plane_y(0, by),
+                        CdefBlockSize::W8H8,
+                        0,
+                        y_sec_lvl as u8,
+                        0,
+                        damping as u8,
+                        edges,
+                        &lr_bak[bit][0],
+                        &top_cur[0],
+                        &mut bot[0],
+                        have_left,
+                        have_top,
+                        have_bottom,
+                        trace,
+                        frame_no,
+                    );
+                    tools.cdef_luma_blocks += 1;
+                    any = true;
+                }
 
-                    // --- kroma (`fb[uv_idx]`, damping − 1) -----------------
-                    if has_chroma && uv_lvl != 0 {
-                        let uvdir = if uv_pri_lvl != 0 {
-                            uv_dir[usize::from(dir & 7)]
-                        } else {
-                            0
-                        };
-                        if uv_pri_lvl != 0 && chroma == ChromaFormat::C422 {
-                            tools.cdef_uv422_pri += 1;
-                        }
-                        for p in 1..3 {
-                            filter_plane(
-                                pic,
-                                fb_uv,
-                                paketli8,
-                                p,
-                                bpp,
-                                bit_depth,
-                                uv_stride,
-                                plane_x(p, bx),
-                                plane_y(p, by),
-                                uv_size,
-                                uv_pri_lvl as u8,
-                                uv_sec_lvl as u8,
-                                uvdir,
-                                (damping - 1) as u8,
-                                edges,
-                                &lr_bak[bit][p],
-                                &top_cur[p],
-                                &mut bot[p],
-                                have_left,
-                                have_top,
-                                have_bottom,
-                                trace,
-                                frame_no,
-                            );
-                            tools.cdef_chroma_blocks += 1;
-                            any = true;
-                        }
+                // --- kroma (`fb[uv_idx]`, damping − 1) -----------------
+                if has_chroma && uv_lvl != 0 {
+                    let uvdir = if uv_pri_lvl != 0 {
+                        uv_dir[usize::from(dir & 7)]
+                    } else {
+                        0
+                    };
+                    if uv_pri_lvl != 0 && chroma == ChromaFormat::C422 {
+                        tools.cdef_uv422_pri += 1;
+                    }
+                    for p in 1..3 {
+                        filter_plane(
+                            pic,
+                            fb_uv,
+                            paketli8,
+                            p,
+                            bpp,
+                            bit_depth,
+                            uv_stride,
+                            plane_x(p, bx),
+                            plane_y(p, by),
+                            uv_size,
+                            uv_pri_lvl as u8,
+                            uv_sec_lvl as u8,
+                            uvdir,
+                            (damping - 1) as u8,
+                            edges,
+                            &lr_bak[bit][p],
+                            &top_cur[p],
+                            &mut bot[p],
+                            have_left,
+                            have_top,
+                            have_bottom,
+                            trace,
+                            frame_no,
+                        );
+                        tools.cdef_chroma_blocks += 1;
+                        any = true;
                     }
                 }
                 if any {
@@ -2638,5 +2623,109 @@ mod tests {
     fn uv_dirs_422_tablosu() {
         assert_eq!(UV_DIRS[0], [0, 1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(UV_DIRS[1], [7, 0, 2, 4, 5, 6, 6, 6]);
+    }
+
+    /// 8 bpc 4:2:0 AVX512ICL `sb420` döngüsü ([`apply_sirali`]): paketli yol
+    /// (kenar blokları genel yoldan) ve skaler yol aynı kareyi bit düzeyinde aynı
+    /// üretmeli; sayaçlar da aynı olmalı. Rastgele boyut, `noskip`, `cdef_idx`,
+    /// güç, sönümleme ve piksel aralıklarıyla.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sb420_dongusu_genel_yolla_ayni() {
+        use crate::bitstream::frame_header::CdefParams;
+        use crate::cpu::{Avx512IclToken, CpuFlags};
+        use alloc::vec;
+        let Some(tok) = Avx512IclToken::new(CpuFlags::detect()) else {
+            return;
+        };
+        let butce = crate::frame::butce::Butce::sinirsiz();
+        let mut rng = 0x5B42_0C0D_EF00_1234u64;
+        let mut rnd = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        let dsp = CdefDsp::scalar_for(CdefBitDepth::B8);
+        for it in 0..80usize {
+            let w = 24 + (rnd() % 180) as usize;
+            let h = 24 + (rnd() % 140) as usize;
+            let mut pic =
+                PicBuf::new(w, h, ChromaFormat::C420, BitDepth::Eight, &butce).expect("pic");
+            let mx = [255u64, 255, 31, 7][it % 4] + 1;
+            for p in 0..3 {
+                for b in pic.data[p].iter_mut() {
+                    *b = (rnd() % mx) as u8;
+                }
+            }
+            let bw = ((pic.width + 7) >> 3) << 1;
+            let bh = ((pic.height + 7) >> 3) << 1;
+            let mut state = CdefState::new(bw, bh, &butce).expect("durum");
+            for b in state.noskip.iter_mut() {
+                *b = u8::from(rnd() % 8 != 0);
+            }
+            for v in state.idx64.iter_mut() {
+                *v = if rnd() % 7 == 0 {
+                    -1
+                } else {
+                    (rnd() % 8) as i32
+                };
+            }
+            let mut cdef = CdefParams {
+                damping: (3 + rnd() % 4) as u8,
+                ..CdefParams::default()
+            };
+            for i in 0..8 {
+                // Bazı girdilerde luma ya da kroma gücü sıfır, bazılarında yalnız ikincil.
+                cdef.y_strength[i] = if rnd() % 5 == 0 {
+                    0
+                } else {
+                    (rnd() % 64) as u8
+                };
+                cdef.uv_strength[i] = if rnd() % 4 == 0 {
+                    0
+                } else {
+                    (rnd() % 64) as u8
+                };
+                if rnd() % 6 == 0 {
+                    cdef.y_strength[i] &= 3;
+                }
+            }
+            let ortak = |paketli8| SiraliOrtak {
+                cdef: &cdef,
+                chroma: ChromaFormat::C420,
+                bit_depth: CdefBitDepth::B8,
+                bitdepth_min_8: 0,
+                damping: u32::from(cdef.damping),
+                has_chroma: true,
+                uv_size: CdefBlockSize::ALL[2],
+                uv_dir: &UV_DIRS[0],
+                dir_fn: dsp.dir,
+                fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
+                fb_uv: dsp.fb[CdefBlockSize::ALL[2].index()],
+                paketli8,
+                bw,
+                bh,
+                n_planes: 3,
+                y_stride: pic.stride[0],
+                uv_stride: pic.stride[1],
+                n_bands: (bh + 1) >> 1,
+            };
+            let mut a = pic.clone();
+            let mut b = pic.clone();
+            let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
+            apply_sirali::<1, 1, 1>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                .expect("skaler");
+            apply_sirali::<1, 1, 1>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
+                .expect("paketli");
+            for p in 0..3 {
+                assert!(
+                    a.data[p] == b.data[p],
+                    "düzlem {p} farklı (tur {it}, {w}x{h})"
+                );
+            }
+            assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
+            let _ = vec![0u8; 0];
+        }
     }
 }
