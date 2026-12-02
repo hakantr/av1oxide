@@ -34,7 +34,7 @@ use core::arch::x86_64::{
     __m128i, __m256i, _mm_maddubs_epi16, _mm_mulhrs_epi16, _mm_packus_epi16, _mm_set_epi64x,
     _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi32, _mm_srli_si128, _mm_sub_epi8, _mm_unpackhi_epi8,
     _mm_unpacklo_epi8, _mm256_maddubs_epi16, _mm256_mulhrs_epi16, _mm256_packus_epi16,
-    _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_sub_epi8, _mm256_unpackhi_epi8,
+    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_sub_epi8, _mm256_unpackhi_epi8,
     _mm256_unpacklo_epi8,
 };
 
@@ -187,6 +187,25 @@ fn blend_v_govde<const W: usize>(dst: &mut [u8], ds: usize, tmp: &[u8], h: usize
             let d = yukle32(dst, y * ds);
             let r = harmanla(d, yukle32(tmp, y * W), m);
             store_u8x32(chunk_mut(dst, y * ds), r);
+        }
+        return;
+    }
+    if W == 8 && h.is_multiple_of(4) {
+        // Dört satır bir ymm'de: yükleme/karıştırma/saklama maliyeti satır
+        // başına yarıya iner (`topla16`/`dagit16` iki satırlıktı).
+        let m = yazmac(tablo);
+        for y in (0..h).step_by(4) {
+            let r64 = |r: usize| i64::from_le_bytes(*chunk(dst, (y + r) * ds));
+            let d = _mm256_set_m128i(
+                _mm_set_epi64x(r64(3), r64(2)),
+                _mm_set_epi64x(r64(1), r64(0)),
+            );
+            let r = harmanla(d, yukle32(tmp, y * 8), m);
+            let (lo, hi) = (_mm256_castsi256_si128(r), _mm256_extracti128_si256::<1>(r));
+            store_u8x8(chunk_mut(dst, y * ds), lo);
+            store_u8x8(chunk_mut(dst, (y + 1) * ds), _mm_srli_si128::<8>(lo));
+            store_u8x8(chunk_mut(dst, (y + 2) * ds), hi);
+            store_u8x8(chunk_mut(dst, (y + 3) * ds), _mm_srli_si128::<8>(hi));
         }
         return;
     }
