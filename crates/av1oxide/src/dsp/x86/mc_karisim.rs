@@ -539,3 +539,55 @@ pub(super) fn blend_h_giris_icl(
         }
     }
 }
+
+/// 8 bpc `blend_h` doğrudan çağrısı (OBMC): çağıran [`karisim_sozlesmesi`]
+/// koşullarını (şekil, `tmp`/hedef uzunluğu) kendi değişmezleriyle sağlamıştır;
+/// `Avx512IclToken` AVX512ICL tespitinin kanıtıdır. Gövdeler dilim denetimlidir.
+pub(crate) fn blend_h_onayli(
+    _t: crate::cpu::Avx512IclToken,
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &[u8],
+    w: usize,
+    h: usize,
+) {
+    // SAFETY: (1) ISA: belirteç AVX512ICL (AVX2'yi kapsar) tespitinin kanıtıdır.
+    // (2) sınır: çağıran `tmp`'nin `w·h` öğesini ve hedefte `(h·3) >> 2` satır × `w`
+    // baytı doğruladı; erişimler denetimlidir (ihlal panik). (3) hizalama/takma ad:
+    // `dst` tek `&mut`, `tmp` `&`.
+    unsafe {
+        match w {
+            2 => blend_h_govde::<2>(dst, ds, tmp, h),
+            4 => blend_h_govde::<4>(dst, ds, tmp, h),
+            8 => blend_h_govde::<8>(dst, ds, tmp, h),
+            16 => blend_h_govde::<16>(dst, ds, tmp, h),
+            32 => super::mc_karisim_avx512::blend_h_govde::<32>(dst, ds, tmp, h),
+            64 => super::mc_karisim_avx512::blend_h_govde::<64>(dst, ds, tmp, h),
+            _ => super::mc_karisim_avx512::blend_h_govde::<128>(dst, ds, tmp, h),
+        }
+    }
+}
+
+/// 8 bpc `blend_v` doğrudan çağrısı ([`blend_h_onayli`] gibi).
+pub(crate) fn blend_v_onayli(
+    _t: crate::cpu::Avx512IclToken,
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &[u8],
+    w: usize,
+    h: usize,
+) {
+    // SAFETY: (1) ISA: belirteç AVX512ICL (AVX2'yi kapsar) tespitinin kanıtıdır.
+    // (2) sınır: çağıran `tmp`'nin `w·h` öğesini ve hedefte `h` satır × `w` baytı
+    // doğruladı; erişimler denetimlidir (ihlal panik). (3) hizalama/takma ad: `dst`
+    // tek `&mut`, `tmp` `&`.
+    unsafe {
+        match w {
+            2 => blend_v_govde::<2>(dst, ds, tmp, h),
+            4 => blend_v_govde::<4>(dst, ds, tmp, h),
+            8 => blend_v_govde::<8>(dst, ds, tmp, h),
+            16 => blend_v_govde::<16>(dst, ds, tmp, h),
+            _ => super::mc_karisim_avx512::blend_v_govde(dst, ds, tmp, h),
+        }
+    }
+}

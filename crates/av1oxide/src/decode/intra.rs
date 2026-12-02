@@ -1136,6 +1136,60 @@ fn mc_prep_onayli(
     let _ = (t, f, tmp, src, src_stride, w, h, mx, my);
 }
 
+/// OBMC karışımı (`blend_h` ya da `blend_v`): 8 bpc AVX512ICL'de çağıranın
+/// değişmezleriyle (şekil, `tmp`/hedef uzunluğu) giriş denetimi atlanır; aksi
+/// hâlde yuva işlevi. Çekirdekler dilim denetimlidir.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_blend_cagir<const YATAY: bool>(
+    mc: &crate::dsp::mc::McDsp,
+    dogrudan: Option<crate::cpu::Avx512IclToken>,
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &[u8],
+    w: usize,
+    h: usize,
+    bd: BitDepth,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(t) = dogrudan {
+        let (w_ok, h_ok, satir) = if YATAY {
+            (
+                (w.wrapping_sub(2) < 127) & (w & w.wrapping_sub(1) == 0),
+                (h.wrapping_sub(2) < 31) & (h & h.wrapping_sub(1) == 0),
+                h * 3 >> 2,
+            )
+        } else {
+            (
+                (w.wrapping_sub(2) < 31) & (w & w.wrapping_sub(1) == 0),
+                (h.wrapping_sub(2) < 127) & (h & h.wrapping_sub(1) == 0),
+                h,
+            )
+        };
+        if w_ok
+            & h_ok
+            & (ds >= w)
+            & (w * h <= tmp.len())
+            & ((satir - 1).saturating_mul(ds) + w <= dst.len())
+        {
+            if YATAY {
+                crate::dsp::x86::mc_avx512::blend_h_onayli(t, dst, ds, tmp, w, h);
+            } else {
+                crate::dsp::x86::mc_avx512::blend_v_onayli(t, dst, ds, tmp, w, h);
+            }
+            return;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = dogrudan;
+    let bmax = bd.max_sample() as u16;
+    if YATAY {
+        crate::dsp::profil_olc!(McBlendH, (mc.blend_h)(dst, ds, tmp, w, h, bd, bmax));
+    } else {
+        crate::dsp::profil_olc!(McBlendV, (mc.blend_v)(dst, ds, tmp, w, h, bd, bmax));
+    }
+}
+
 /// MC çıktı hedefi (`mc()` C imzasındaki `dst8`/`dst16` ayrımı).
 enum McOut<'a> {
     /// Geçerli kare düzlemine yaz (`x`, `y` piksel).
@@ -9078,17 +9132,15 @@ impl Dec<'_> {
                         self.scratch.lap = lap;
                         return Err(e);
                     }
-                    crate::dsp::profil_olc!(
-                        McBlendH,
-                        (self.bdsp.mc().blend_h)(
-                            &mut dst[x * h_mul * bpp..],
-                            dst_stride,
-                            &lap,
-                            h_mul * ow4,
-                            v_mul * oh4,
-                            self.bd,
-                            self.bd.max_sample() as u16,
-                        )
+                    mc_blend_cagir::<true>(
+                        self.bdsp.mc(),
+                        self.bdsp.mc_paketli8(),
+                        &mut dst[x * h_mul * bpp..],
+                        dst_stride,
+                        &lap,
+                        h_mul * ow4,
+                        v_mul * oh4,
+                        self.bd,
                     );
                     if dsp_trace().frame_ok(self.frame_no) {
                         let hash = pred_hash(
@@ -9148,17 +9200,15 @@ impl Dec<'_> {
                         self.scratch.lap = lap;
                         return Err(e);
                     }
-                    crate::dsp::profil_olc!(
-                        McBlendV,
-                        (self.bdsp.mc().blend_v)(
-                            &mut dst[y * v_mul * dst_stride..],
-                            dst_stride,
-                            &lap,
-                            h_mul * ow4,
-                            v_mul * oh4,
-                            self.bd,
-                            self.bd.max_sample() as u16,
-                        )
+                    mc_blend_cagir::<false>(
+                        self.bdsp.mc(),
+                        self.bdsp.mc_paketli8(),
+                        &mut dst[y * v_mul * dst_stride..],
+                        dst_stride,
+                        &lap,
+                        h_mul * ow4,
+                        v_mul * oh4,
+                        self.bd,
                     );
                     if dsp_trace().frame_ok(self.frame_no) {
                         let hash = pred_hash(
