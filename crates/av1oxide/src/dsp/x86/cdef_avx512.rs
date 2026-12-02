@@ -760,6 +760,233 @@ fn sb420_tam(
     bx
 }
 
+/// [`sb444_tam`] için belirteçli giriş (çağıranın satır içine alınır).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sb444(
+    t: Avx512IclToken,
+    data: &mut [Vec<u8>; 3],
+    tops: &[&[u8]; 3],
+    lr: &mut [[[u8; 32]; 3]; 2],
+    durum: &mut Sb420Durum,
+    p: &Sb420Par,
+    say: &mut Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
+    let _ = t;
+    // SAFETY: (1) ISA: `t` (`Avx512IclToken`) VBMI, VNNI, GFNI ve BITALG dahil
+    // AVX512ICL tespitinin kanıtıdır. (2) sınır: çekirdek bütün okuma/yazmaları
+    // denetimli `Satirlar`/`SatirlarMut` pencerelerinden yapar ve bir bloğu
+    // yazmadan önce pencerelerini doğrular. (3) hizalama/takma ad: düzlemler
+    // tek `&mut` dizisinden ayrık alınır, üst satır tamponları paylaşılan dilimdir.
+    unsafe {
+        sb444_tam(
+            data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        )
+    }
+}
+
+/// 8 bpc 4:4:4 süper blok döngüsü ([`sb420_tam`]'in eşi): üç düzlem de 8×8'dir,
+/// luma ile aynı paketli 8×8 gövdesi kullanılır (kroma gücü/yönü/sönümü ile).
+/// Sol yedekler döngü boyunca üç xmm yazmaçta taşınır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni,avx512bitalg")]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn sb444_tam(
+    data: &mut [Vec<u8>; 3],
+    tops: &[&[u8]; 3],
+    lr: &mut [[[u8; 32]; 3]; 2],
+    durum: &mut Sb420Durum,
+    p: &Sb420Par,
+    say: &mut Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    mut bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
+    static SIFIR12: [u8; 12] = [0; 12];
+    let (ys, uvs) = (p.ys, p.uvs);
+    if ys.max(uvs) > STRIDE_SINIR {
+        return bx;
+    }
+    let chroma = p.chroma;
+    let mut bit = durum.bit & 1;
+    let mut prev = durum.prev_saved;
+    let mut s0 = load_u8x16(chunk::<u8, 16>(&lr[bit][0], 0));
+    let mut s1 = load_u8x16(chunk::<u8, 16>(&lr[bit][1], 0));
+    let mut s2 = load_u8x16(chunk::<u8, 16>(&lr[bit][2], 0));
+    let [d0, d1, d2] = data;
+    let ust_alt = u8::from(p.have_top) << 2 | u8::from(p.have_bottom) << 3;
+    while bx < bx_end {
+        let i = ((bx - bx0) >> 1) & 7;
+        if (noskip >> i) & 1 == 0 {
+            say.skipped8 += 1;
+            prev = [false; 2];
+            bx += 2;
+            continue;
+        }
+        let e = u8::from(bx > 0) | u8::from(bx + 2 < p.bw) << 1 | ust_alt;
+        let (dir, var) = yonler[i];
+        let (luma, ypri) = if p.y_pri != 0 {
+            let adj = adjust_strength(i32::from(p.y_pri), var) as u8;
+            (adj != 0 || p.y_sec != 0, adj)
+        } else {
+            (p.y_sec != 0, 0)
+        };
+        let ydir = if p.y_pri != 0 { dir & 7 } else { 0 };
+        let udir = if p.uv_pri != 0 { dir & 7 } else { 0 };
+        if !luma && !chroma {
+            if p.dir_var {
+                say.dir_hist[usize::from(dir & 7)] += 1;
+            }
+            if p.y_pri != 0 {
+                say.adj_zero += 1;
+            }
+            prev = [false; 2];
+            bit ^= 1;
+            bx += 2;
+            continue;
+        }
+        let x = bx * 4;
+        let (y_off, uv_off) = (p.y_row + x, p.uv_row + x);
+        let has_left = e & 1 != 0;
+        macro_rules! govde {
+            ($k:literal) => {{
+                macro_rules! hazirla {
+                    ($on:expr, $d:ident, $top:expr, $st:expr, $off:expr, $sreg:ident, $pv:expr, $win:ident, $edge:ident) => {
+                        let mut $edge = _mm512_setzero_si512();
+                        let mut $win = None;
+                        if $on {
+                            let (t0, t1) = if !$k || e & 4 != 0 {
+                                let Some(t) = Satirlar::<2, 12>::yeni($top, x, $st) else {
+                                    break;
+                                };
+                                (t.satir(0), t.satir(1))
+                            } else {
+                                (&SIFIR12, &SIFIR12)
+                            };
+                            let (b0, b1) = if !$k || e & 8 != 0 {
+                                let Some(bo) = Satirlar::<2, 12>::yeni(
+                                    $d,
+                                    $off.wrapping_add($st.wrapping_mul(8)).wrapping_sub(2),
+                                    $st,
+                                ) else {
+                                    break;
+                                };
+                                (bo.satir(0), bo.satir(1))
+                            } else {
+                                (&SIFIR12, &SIFIR12)
+                            };
+                            $edge = z4(kenar12(t0), kenar12(t1), kenar12(b0), kenar12(b1));
+                            if has_left && !$pv {
+                                let Some(w) = Satirlar::<8, 2>::yeni($d, $off - 2, $st) else {
+                                    break;
+                                };
+                                let q = |a: usize| {
+                                    let r = |k: usize| {
+                                        u64::from(u16::from_le_bytes(*w.satir::<2>(a + k)))
+                                    };
+                                    (r(0) | r(1) << 16 | r(2) << 32 | r(3) << 48) as i64
+                                };
+                                $sreg = _mm_set_epi64x(q(4), q(0));
+                            }
+                            $win = SatirlarMut::<8, 16>::yeni($d, $off, $st);
+                            if $win.is_none() {
+                                break;
+                            }
+                        }
+                    };
+                }
+                hazirla!(luma, d0, tops[0], ys, y_off, s0, prev[0], w0, e0);
+                hazirla!(chroma, d1, tops[1], uvs, uv_off, s1, prev[1], w1, e1);
+                hazirla!(chroma, d2, tops[2], uvs, uv_off, s2, prev[1], w2, e2);
+                macro_rules! suz {
+                    ($win:ident, $edge:ident, $sreg:ident, $pri:expr, $sec:expr, $dir:expr, $damp:expr) => {
+                        if let Some(dly) = $win.as_mut() {
+                            let left = if has_left {
+                                _mm512_castsi128_si512($sreg)
+                            } else {
+                                _mm512_setzero_si512()
+                            };
+                            let mut body = |first: usize, perm: &[u8; 64]| {
+                                let mut row = |r: usize| load_u8x16(dly.satir_mut::<16>(r));
+                                let raw =
+                                    z4(row(first), row(first + 1), row(first + 2), row(first + 3));
+                                let prefix = _mm512_maskz_permutexvar_epi8(
+                                    0x0003_0003_0003_0003,
+                                    load_u8x64(perm),
+                                    left,
+                                );
+                                (_mm512_or_si512(_mm512_bslli_epi128::<2>(raw), prefix), raw)
+                            };
+                            let (ab, raw_ab) = body(0, &PACKED_LEFT8_FIRST);
+                            let (cd, raw_cd) = body(4, &PACKED_LEFT8_SECOND);
+                            let sag =
+                                _mm512_permutex2var_epi8(raw_ab, load_u8x64(&SAG_YEDEK8), raw_cd);
+                            $sreg = _mm512_castsi512_si128(sag);
+                            let a = _mm512_shuffle_i32x4::<0b01000100>($edge, ab);
+                            let b = _mm512_shuffle_i32x4::<0b01001110>(ab, cd);
+                            let c = _mm512_shuffle_i32x4::<0b11101110>(cd, $edge);
+                            let params = CdefFilterParams {
+                                bit_depth: CdefBitDepth::B8,
+                                size: CdefBlockSize::W8H8,
+                                pri_strength: $pri,
+                                sec_strength: $sec,
+                                dir: $dir,
+                                damping: $damp,
+                                edges: CdefEdgeFlags::ALL,
+                            };
+                            let k = packed_sabit(params);
+                            match ($pri != 0, $sec != 0) {
+                                (true, true) => {
+                                    packed_filter8_yaz::<true, true, $k, 16>(dly, a, b, c, &k, e)
+                                }
+                                (true, false) => {
+                                    packed_filter8_yaz::<true, false, $k, 16>(dly, a, b, c, &k, e)
+                                }
+                                _ => packed_filter8_yaz::<false, true, $k, 16>(dly, a, b, c, &k, e),
+                            }
+                        }
+                    };
+                }
+                suz!(w0, e0, s0, ypri, p.y_sec, ydir, p.damping);
+                suz!(w1, e1, s1, p.uv_pri, p.uv_sec, udir, p.damping - 1);
+                suz!(w2, e2, s2, p.uv_pri, p.uv_sec, udir, p.damping - 1);
+            }};
+        }
+        if e == 0b1111 {
+            govde!(false);
+        } else {
+            govde!(true);
+        }
+        if p.dir_var {
+            say.dir_hist[usize::from(dir & 7)] += 1;
+        }
+        if luma {
+            say.luma += 1;
+        } else if p.y_pri != 0 {
+            say.adj_zero += 1;
+        }
+        if chroma {
+            say.chroma += 2;
+        }
+        say.filtered8 += 1;
+        prev = [luma, chroma];
+        bit ^= 1;
+        bx += 2;
+    }
+    store_u8x16(chunk_mut::<u8, 16>(&mut lr[bit][0], 0), s0);
+    store_u8x16(chunk_mut::<u8, 16>(&mut lr[bit][1], 0), s1);
+    store_u8x16(chunk_mut::<u8, 16>(&mut lr[bit][2], 0), s2);
+    durum.bit = bit;
+    durum.prev_saved = prev;
+    bx
+}
+
 /// SB başına sabit girdiler ([`sb16`]; 10/12 bit 4:2:0 ya da tek renk).
 #[derive(Clone, Copy)]
 pub(crate) struct Sb16Par {
