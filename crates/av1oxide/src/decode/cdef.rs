@@ -952,7 +952,6 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                     && SSV == 1
                     && edges.bits() == 0b1111
                     && has_chroma
-                    && uv_lvl != 0
                     && trace.is_none()
                     && paketli8.is_some()
                 {
@@ -970,35 +969,39 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                     let (x, xuv) = (plane_x(0, bx), plane_x(1, bx));
                     let (yy, yuv) = (plane_y(0, by), plane_y(1, by));
                     if let Some(t) = paketli8
-                        && crate::dsp::x86::cdef_avx512::blok420(
-                            t,
-                            &mut pic.data,
-                            &tops,
-                            &mut lr_bak,
-                            bit,
-                            x,
-                            xuv,
-                            yy * y_stride + x,
-                            yuv * uv_stride + xuv,
-                            y_stride,
-                            uv_stride,
-                            luma_on,
-                            ypri as u8,
-                            y_sec_lvl as u8,
-                            if y_pri_lvl != 0 { dir } else { 0 },
-                            uv_pri_lvl as u8,
-                            uv_sec_lvl as u8,
-                            uvdir,
-                            damping as u8,
-                        )
+                        && (!luma_on && uv_lvl == 0
+                            || crate::dsp::x86::cdef_avx512::blok420(
+                                t,
+                                &mut pic.data,
+                                &tops,
+                                &mut lr_bak,
+                                bit,
+                                x,
+                                xuv,
+                                yy * y_stride + x,
+                                yuv * uv_stride + xuv,
+                                y_stride,
+                                uv_stride,
+                                luma_on,
+                                uv_lvl != 0,
+                                ypri as u8,
+                                y_sec_lvl as u8,
+                                if y_pri_lvl != 0 { dir } else { 0 },
+                                uv_pri_lvl as u8,
+                                uv_sec_lvl as u8,
+                                uvdir,
+                                damping as u8,
+                            ))
                     {
                         if luma_on {
                             tools.cdef_luma_blocks += 1;
                         } else if y_pri_lvl != 0 {
                             tools.cdef_adj_zero += 1;
                         }
-                        tools.cdef_chroma_blocks += 2;
-                        new_saved = [luma_on, true];
+                        if uv_lvl != 0 {
+                            tools.cdef_chroma_blocks += 2;
+                        }
+                        new_saved = [luma_on, uv_lvl != 0];
                         fast_done = true;
                     }
                 }

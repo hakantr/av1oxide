@@ -373,6 +373,7 @@ pub(crate) fn blok420(
     ys: usize,
     uvs: usize,
     luma: bool,
+    chroma: bool,
     ypri: u8,
     ysec: u8,
     ydir: u8,
@@ -389,8 +390,8 @@ pub(crate) fn blok420(
     // alınır, üst satır tamponları paylaşılan dilimdir.
     unsafe {
         blok420_tam(
-            data, tops, lr, bit, x, xuv, y_off, uv_off, ys, uvs, luma, ypri, ysec, ydir, upri,
-            usec, udir, damping,
+            data, tops, lr, bit, x, xuv, y_off, uv_off, ys, uvs, luma, chroma, ypri, ysec, ydir,
+            upri, usec, udir, damping,
         )
     }
 }
@@ -439,7 +440,8 @@ static SAG_YEDEK4: [u8; 64] = sag_yedek4_dizin();
 ///
 /// Dönüş `false` ise **hiçbir şey yazılmamıştır** (pencereler yetmedi); çağıran
 /// genel yola düşer. `luma = false` iken luma süzülmez ve `lr[bit ^ 1][0]`
-/// dokunulmaz. Parametreler paketli çekirdek aralığındadır (çağıran garanti
+/// dokunulmaz; `chroma = false` iken kroma düzlemleri ve `lr[bit ^ 1][1..]` aynı
+/// biçimde dokunulmaz. Parametreler paketli çekirdek aralığındadır (çağıran garanti
 /// eder: güç ≤ 15, ikincil ≤ 4, `dir < 8`, `3 <= damping <= 6`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni,avx512bitalg")]
 #[allow(clippy::too_many_arguments)]
@@ -455,6 +457,7 @@ fn blok420_tam(
     ys: usize,
     uvs: usize,
     luma: bool,
+    chroma: bool,
     ypri: u8,
     ysec: u8,
     ydir: u8,
@@ -467,8 +470,9 @@ fn blok420_tam(
         return false;
     }
     let [dy, du, dv] = data;
-    // --- luma kenar satırları (paylaşılan okuma) ---------------------------
+    // --- luma kenar satırları (paylaşılan okuma) ve gövde penceresi --------
     let mut edge_y = _mm512_setzero_si512();
+    let mut dly = None;
     if luma {
         let (Some(t), Some(bo)) = (
             Satirlar::<2, 12>::yeni(tops[0], x, ys),
@@ -486,52 +490,58 @@ fn blok420_tam(
             kenar12(bo.satir(0)),
             kenar12(bo.satir(1)),
         );
+        dly = SatirlarMut::<8, 16>::yeni(dy, y_off, ys);
+        if dly.is_none() {
+            return false;
+        }
     }
-    // --- kroma kenar satırları ----------------------------------------
-    let (Some(tu), Some(bu), Some(tv), Some(bv)) = (
-        Satirlar::<2, 8>::yeni(tops[1], xuv, uvs),
-        Satirlar::<2, 8>::yeni(
-            du,
-            uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
-            uvs,
-        ),
-        Satirlar::<2, 8>::yeni(tops[2], xuv, uvs),
-        Satirlar::<2, 8>::yeni(
-            dv,
-            uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
-            uvs,
-        ),
-    ) else {
-        return false;
-    };
-    let q = |r: &[u8; 8]| i64::from_le_bytes(*r);
-    let (tu0, tu1, bu0, bu1) = (
-        q(tu.satir(0)),
-        q(tu.satir(1)),
-        q(bu.satir(0)),
-        q(bu.satir(1)),
-    );
-    let (tv0, tv1, bv0, bv1) = (
-        q(tv.satir(0)),
-        q(tv.satir(1)),
-        q(bv.satir(0)),
-        q(bv.satir(1)),
-    );
-    // --- yazılabilir gövde pencereleri (hepsi yazmadan önce doğrulanır) ----
-    let (Some(mut dly), Some(mut dlu), Some(mut dlv)) = (
-        SatirlarMut::<8, 16>::yeni(dy, y_off, ys),
-        SatirlarMut::<4, 8>::yeni(du, uv_off, uvs),
-        SatirlarMut::<4, 8>::yeni(dv, uv_off, uvs),
-    ) else {
-        return false;
-    };
+    // --- kroma kenar satırları ve gövde pencereleri ---------------------
+    let (mut tu0, mut tu1, mut bu0, mut bu1) = (0i64, 0i64, 0i64, 0i64);
+    let (mut tv0, mut tv1, mut bv0, mut bv1) = (0i64, 0i64, 0i64, 0i64);
+    let (mut dlu, mut dlv) = (None, None);
+    if chroma {
+        let (Some(tu), Some(bu), Some(tv), Some(bv)) = (
+            Satirlar::<2, 8>::yeni(tops[1], xuv, uvs),
+            Satirlar::<2, 8>::yeni(
+                du,
+                uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
+                uvs,
+            ),
+            Satirlar::<2, 8>::yeni(tops[2], xuv, uvs),
+            Satirlar::<2, 8>::yeni(
+                dv,
+                uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
+                uvs,
+            ),
+        ) else {
+            return false;
+        };
+        let q = |r: &[u8; 8]| i64::from_le_bytes(*r);
+        (tu0, tu1, bu0, bu1) = (
+            q(tu.satir(0)),
+            q(tu.satir(1)),
+            q(bu.satir(0)),
+            q(bu.satir(1)),
+        );
+        (tv0, tv1, bv0, bv1) = (
+            q(tv.satir(0)),
+            q(tv.satir(1)),
+            q(bv.satir(0)),
+            q(bv.satir(1)),
+        );
+        dlu = SatirlarMut::<4, 8>::yeni(du, uv_off, uvs);
+        dlv = SatirlarMut::<4, 8>::yeni(dv, uv_off, uvs);
+        if dlu.is_none() || dlv.is_none() {
+            return false;
+        }
+    }
     let bit = bit & 1;
     let sol_y = *chunk::<u8, 16>(&lr[bit][0], 0);
     let sol_u = le!(i64, 8, &lr[bit][1], 0);
     let sol_v = le!(i64, 8, &lr[bit][2], 0);
 
     // --- luma 8×8 --------------------------------------------------------
-    if luma {
+    if let (true, Some(dly)) = (luma, dly.as_mut()) {
         let left = _mm512_castsi128_si512(load_u8x16(&sol_y));
         let mut body = |first: usize, perm: &[u8; 64]| {
             let mut row = |r: usize| load_u8x16(dly.satir_mut::<16>(r));
@@ -561,13 +571,9 @@ fn blok420_tam(
         };
         let k = packed_sabit(params);
         match (ypri != 0, ysec != 0) {
-            (true, true) => {
-                packed_filter8_yaz::<true, true, false, 16>(&mut dly, a, b, c, &k, 0b1111)
-            }
-            (true, false) => {
-                packed_filter8_yaz::<true, false, false, 16>(&mut dly, a, b, c, &k, 0b1111)
-            }
-            _ => packed_filter8_yaz::<false, true, false, 16>(&mut dly, a, b, c, &k, 0b1111),
+            (true, true) => packed_filter8_yaz::<true, true, false, 16>(dly, a, b, c, &k, 0b1111),
+            (true, false) => packed_filter8_yaz::<true, false, false, 16>(dly, a, b, c, &k, 0b1111),
+            _ => packed_filter8_yaz::<false, true, false, 16>(dly, a, b, c, &k, 0b1111),
         }
     }
 
@@ -614,8 +620,10 @@ fn blok420_tam(
             *$d.satir_mut::<4>(3) = _mm_extract_epi32::<3>(out).to_le_bytes();
         }};
     }
-    kroma!(dlu, tu0, tu1, bu0, bu1, sol_u, 1);
-    kroma!(dlv, tv0, tv1, bv0, bv1, sol_v, 2);
+    if let (Some(mut dlu), Some(mut dlv)) = (dlu, dlv) {
+        kroma!(dlu, tu0, tu1, bu0, bu1, sol_u, 1);
+        kroma!(dlv, tv0, tv1, bv0, bv1, sol_v, 2);
+    }
     true
 }
 
@@ -2035,6 +2043,7 @@ mod testler {
             }
             let bit = rng.below(2);
             let luma = rng.below(4) != 0;
+            let chroma = rng.below(4) != 0;
             let damping = (3 + rng.below(4)) as u8;
             let (mut ypri, mut ysec) = (rng.below(16) as u8, [0u8, 1, 2, 4][rng.below(4)]);
             if ypri == 0 && ysec == 0 {
@@ -2057,8 +2066,8 @@ mod testler {
             let lr0 = lr;
             let tops_ref = [&tops[0][..], &tops[1][..], &tops[2][..]];
             let ok = blok420(
-                t, &mut data, &tops_ref, &mut lr, bit, x, xuv, yoff, uvoff, ys, uvs, luma, ypri,
-                ysec, ydir, upri, usec, udir, damping,
+                t, &mut data, &tops_ref, &mut lr, bit, x, xuv, yoff, uvoff, ys, uvs, luma, chroma,
+                ypri, ysec, ydir, upri, usec, udir, damping,
             );
             assert!(ok, "blok420 pencereler yeterliyken false döndü ({i})");
             // Beklenen: üç skaler çağrı.
@@ -2106,32 +2115,34 @@ mod testler {
                     x,
                 );
             }
-            cagir(
-                1,
-                CdefBlockSize::W4H4,
-                upri,
-                usec,
-                udir,
-                damping - 1,
-                4,
-                4,
-                uvs,
-                uvoff,
-                xuv,
-            );
-            cagir(
-                2,
-                CdefBlockSize::W4H4,
-                upri,
-                usec,
-                udir,
-                damping - 1,
-                4,
-                4,
-                uvs,
-                uvoff,
-                xuv,
-            );
+            if chroma {
+                cagir(
+                    1,
+                    CdefBlockSize::W4H4,
+                    upri,
+                    usec,
+                    udir,
+                    damping - 1,
+                    4,
+                    4,
+                    uvs,
+                    uvoff,
+                    xuv,
+                );
+                cagir(
+                    2,
+                    CdefBlockSize::W4H4,
+                    upri,
+                    usec,
+                    udir,
+                    damping - 1,
+                    4,
+                    4,
+                    uvs,
+                    uvoff,
+                    xuv,
+                );
+            }
             for p in 0..3 {
                 assert!(
                     data[p] == exp[p],
@@ -2154,6 +2165,10 @@ mod testler {
                 assert_eq!(lr[nb][0], lr0[nb][0], "luma kapalıyken yedek değişmemeli");
             }
             for p in 1..3 {
+                if !chroma {
+                    assert_eq!(lr[nb][p], lr0[nb][p], "kroma kapalıyken yedek değişmemeli");
+                    continue;
+                }
                 for r in 0..4 {
                     for c in 0..2 {
                         assert_eq!(
@@ -2177,7 +2192,8 @@ mod testler {
         let tops_ref = [&tops[0][..], &tops[1][..], &tops[2][..]];
         let mut lr = [[[3u8; 32]; 3]; 2];
         let ok = blok420(
-            t, &mut data, &tops_ref, &mut lr, 0, 8, 4, 0, 0, 64, 64, true, 3, 2, 1, 3, 2, 1, 4,
+            t, &mut data, &tops_ref, &mut lr, 0, 8, 4, 0, 0, 64, 64, true, true, 3, 2, 1, 3, 2, 1,
+            4,
         );
         assert!(!ok);
         assert!(data[0].iter().all(|&b| b == 7) && data[1].iter().all(|&b| b == 7));
