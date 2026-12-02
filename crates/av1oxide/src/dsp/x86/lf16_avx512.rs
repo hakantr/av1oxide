@@ -41,10 +41,10 @@ use core::arch::x86_64::{
     _mm512_cmpeq_epi16_mask, _mm512_cmpge_epu8_mask, _mm512_cmpge_epu16_mask,
     _mm512_cmpgt_epi16_mask, _mm512_cmple_epi16_mask, _mm512_cmple_epu8_mask,
     _mm512_cmplt_epu8_mask, _mm512_cmpneq_epi8_mask, _mm512_cmpneq_epi16_mask,
-    _mm512_cvtepu8_epi16, _mm512_extracti32x4_epi32, _mm512_extracti64x4_epi64, _mm512_inserti32x4,
-    _mm512_mask_blend_epi8, _mm512_mask_blend_epi16, _mm512_maskz_mov_epi8, _mm512_maskz_mov_epi16,
-    _mm512_max_epi16, _mm512_min_epi16, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16,
-    _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_sll_epi16, _mm512_slli_epi16,
+    _mm512_cvtepu8_epi16, _mm512_extracti32x4_epi32, _mm512_inserti32x4, _mm512_mask_blend_epi8,
+    _mm512_mask_blend_epi16, _mm512_maskz_mov_epi8, _mm512_maskz_mov_epi16, _mm512_max_epi16,
+    _mm512_min_epi16, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16, _mm512_set1_epi8,
+    _mm512_set1_epi16, _mm512_setzero_si512, _mm512_sll_epi16, _mm512_slli_epi16,
     _mm512_srai_epi16, _mm512_srli_epi16, _mm512_sub_epi16, _mm512_unpackhi_epi16,
     _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi16, _mm512_unpacklo_epi32,
     _mm512_unpacklo_epi64, _mm512_zextsi128_si512,
@@ -1773,10 +1773,17 @@ fn genis16_sakla(out: &mut [u8], v: __m512i, n: usize) {
         mem::store_u8x64(mem::chunk_mut::<u8, 64>(out, 0), v);
         return;
     }
-    let lo = n.min(32);
-    mem::store_u8x32_kn(out, _mm512_castsi512_si256(v), lo);
-    if n > 32 {
-        mem::store_u8x32_kn(&mut out[32..], _mm512_extracti64x4_epi64::<1>(v), n - 32);
+    mem::store_u8x64_kn(out, v, n);
+}
+
+/// `src`'nin ilk `n` baytını (`n ≤ 64`) yükler; tam 64 baytta maskesiz yükleme.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn genis16_yukle(src: &[u8], n: usize) -> __m512i {
+    if n == 64 {
+        mem::load_u8x64(mem::chunk::<u8, 64>(src, 0))
+    } else {
+        mem::load_u8_kn(src, n)
     }
 }
 
@@ -1875,17 +1882,27 @@ fn lpf_v_genis16<const BPC: u32, const PLANE: usize>(
     } else {
         0
     };
-    let mut r = [z; 14];
+    // Sabit indisli (açılmış) yükleme/saklama: dizi yazmaçta kalır.
     let first = 7 - back;
-    for (k, rv) in r.iter_mut().enumerate().take(8 + fwd).skip(first) {
-        let o = (row + k - 7) * stride + xb;
-        *rv = mem::load_u8_kn(&dst[o..], n_b);
+    let last = 8 + fwd;
+    let mut r = [z; 14];
+    macro_rules! yukle {
+        ($($k:literal)*) => {$(
+            if first <= $k && $k < last {
+                r[$k] = genis16_yukle(&dst[(row + $k - 7) * stride + xb..], n_b);
+            }
+        )*};
     }
+    yukle!(0 1 2 3 4 5 6 7 8 9 10 11 12 13);
     let (w0, w1) = genis16_suz::<BPC, PLANE>(&mut r, e, iv, h, act, wide, w16m);
-    for (k, v) in r.iter().enumerate().take(w1).skip(w0) {
-        let off = (row + k - 7) * stride + xb;
-        genis16_sakla(&mut dst[off..], *v, n_b);
+    macro_rules! sakla {
+        ($($k:literal)*) => {$(
+            if w0 <= $k && $k < w1 {
+                genis16_sakla(&mut dst[(row + $k - 7) * stride + xb..], r[$k], n_b);
+            }
+        )*};
     }
+    sakla!(0 1 2 3 4 5 6 7 8 9 10 11 12 13);
     true
 }
 
