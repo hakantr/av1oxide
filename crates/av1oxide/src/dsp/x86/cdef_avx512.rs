@@ -368,7 +368,8 @@ pub(crate) struct Sb420Par {
     pub uv_row: usize,
     /// Kare genişliği (4 piksellik birim) ve bandın üst ve alt komşusu var mı.
     pub bw: usize,
-    pub band_ok: bool,
+    pub have_top: bool,
+    pub have_bottom: bool,
     /// Luma birincil/ikincil, kroma birincil/ikincil güç; sönümleme (luma).
     pub y_pri: u8,
     pub y_sec: u8,
@@ -470,13 +471,14 @@ static SAG_YEDEK4: [u8; 64] = sag_yedek4_dizin();
 /// süzülen 8×8'de luma 8×8 ve iki kroma 4×4 tek gövdede işlenir; düzlem kurulumu,
 /// parametre denetimi ve çağrı yükü yoktur, bloğun sağ iki sütunu (bir sonraki
 /// bloğun sol yedeği) çekirdeğin zaten yazmaçta tuttuğu ham satırlardan `lr`'ye
-/// yazılır. Atlanan bloklar (`noskip` biti 0) burada sayılır.
+/// yazılır. Atlanan bloklar (`noskip` biti 0) burada sayılır. Dört kenarı mevcut
+/// bloklar kenarsız gövdeyi (`K = false`), kare kenarındaki bloklar eksik kenar
+/// komşularını merkez pikselle değiştiren gövdeyi (`K = true`) kullanır.
 ///
-/// Dört kenarı mevcut olmayan (sol/sağ sütun, bandın üst/alt komşusu yok) ya da
-/// pencereleri yetmeyen ilk blokta **hiçbir şey yazmadan** o bloğun `bx`'i
-/// döner; çağıran o bloğu genel yolla işleyip döngüyü sonrasından sürdürür.
-/// `bx_end`'e ulaşılırsa `bx_end` döner. Parametreler paketli çekirdek
-/// aralığındadır (çağıran garanti eder: güç ≤ 15, ikincil ≤ 4, `3 <= damping <= 6`).
+/// Pencereleri yetmeyen ilk blokta **hiçbir şey yazmadan** o bloğun `bx`'i döner;
+/// çağıran o bloğu genel yolla işleyip döngüyü sonrasından sürdürür. `bx_end`'e
+/// ulaşılırsa `bx_end` döner. Parametreler paketli çekirdek aralığındadır
+/// (çağıran garanti eder: güç ≤ 15, ikincil ≤ 4, `3 <= damping <= 6`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni,avx512bitalg")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn sb420_tam(
@@ -492,6 +494,7 @@ fn sb420_tam(
     bx_end: usize,
     bx0: usize,
 ) -> usize {
+    static SIFIR12: [u8; 12] = [0; 12];
     let (ys, uvs) = (p.ys, p.uvs);
     if ys.max(uvs) > STRIDE_SINIR {
         return bx;
@@ -502,7 +505,7 @@ fn sb420_tam(
     let [dy, du, dv] = data;
     let sag_idx = load_u8x64(&SAG_YEDEK4);
     let li = load_u8x64(&PACKED_LEFT4);
-    let m = KENAR_MASKE[15];
+    let ust_alt = u8::from(p.have_top) << 2 | u8::from(p.have_bottom) << 3;
     while bx < bx_end {
         let i = ((bx - bx0) >> 1) & 7;
         if (noskip >> i) & 1 == 0 {
@@ -511,9 +514,7 @@ fn sb420_tam(
             bx += 2;
             continue;
         }
-        if bx == 0 || bx + 2 >= p.bw || !p.band_ok {
-            break;
-        }
+        let e = u8::from(bx > 0) | u8::from(bx + 2 < p.bw) << 1 | ust_alt;
         let (dir, var) = yonler[i];
         let (luma, ypri) = if p.y_pri != 0 {
             let adj = adjust_strength(i32::from(p.y_pri), var) as u8;
@@ -537,179 +538,204 @@ fn sb420_tam(
         }
         let (x, xuv) = (bx * 4, bx * 2);
         let (y_off, uv_off) = (p.y_row + x, p.uv_row + xuv);
-        // --- luma kenar satırları (paylaşılan okuma) ve gövde penceresi ----
-        let mut edge_y = _mm512_setzero_si512();
-        let mut dly = None;
-        if luma {
-            let (Some(t), Some(bo)) = (
-                Satirlar::<2, 12>::yeni(tops[0], x, ys),
-                Satirlar::<2, 12>::yeni(
-                    dy,
-                    y_off.wrapping_add(ys.wrapping_mul(8)).wrapping_sub(2),
-                    ys,
-                ),
-            ) else {
-                break;
-            };
-            edge_y = z4(
-                kenar12(t.satir(0)),
-                kenar12(t.satir(1)),
-                kenar12(bo.satir(0)),
-                kenar12(bo.satir(1)),
-            );
-            if !prev[0] {
-                let Some(w) = Satirlar::<8, 2>::yeni(dy, y_off - 2, ys) else {
-                    break;
-                };
-                for r in 0..8 {
-                    *chunk_mut::<u8, 2>(&mut lr[bit][0], 2 * r) = *w.satir::<2>(r);
-                }
-            }
-            dly = SatirlarMut::<8, 16>::yeni(dy, y_off, ys);
-            if dly.is_none() {
-                break;
-            }
-        }
-        // --- kroma kenar satırları ve gövde pencereleri -----------------
-        let (mut tu0, mut tu1, mut bu0, mut bu1) = (0i64, 0i64, 0i64, 0i64);
-        let (mut tv0, mut tv1, mut bv0, mut bv1) = (0i64, 0i64, 0i64, 0i64);
-        let (mut dlu, mut dlv) = (None, None);
-        if chroma {
-            let (Some(tu), Some(bu), Some(tv), Some(bv)) = (
-                Satirlar::<2, 8>::yeni(tops[1], xuv, uvs),
-                Satirlar::<2, 8>::yeni(
-                    du,
-                    uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
-                    uvs,
-                ),
-                Satirlar::<2, 8>::yeni(tops[2], xuv, uvs),
-                Satirlar::<2, 8>::yeni(
-                    dv,
-                    uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2),
-                    uvs,
-                ),
-            ) else {
-                break;
-            };
-            let q = |r: &[u8; 8]| i64::from_le_bytes(*r);
-            (tu0, tu1, bu0, bu1) = (
-                q(tu.satir(0)),
-                q(tu.satir(1)),
-                q(bu.satir(0)),
-                q(bu.satir(1)),
-            );
-            (tv0, tv1, bv0, bv1) = (
-                q(tv.satir(0)),
-                q(tv.satir(1)),
-                q(bv.satir(0)),
-                q(bv.satir(1)),
-            );
-            if !prev[1] {
-                let (Some(wu), Some(wv)) = (
-                    Satirlar::<4, 2>::yeni(du, uv_off - 2, uvs),
-                    Satirlar::<4, 2>::yeni(dv, uv_off - 2, uvs),
-                ) else {
-                    break;
-                };
-                for r in 0..4 {
-                    *chunk_mut::<u8, 2>(&mut lr[bit][1], 2 * r) = *wu.satir::<2>(r);
-                    *chunk_mut::<u8, 2>(&mut lr[bit][2], 2 * r) = *wv.satir::<2>(r);
-                }
-            }
-            dlu = SatirlarMut::<4, 8>::yeni(du, uv_off, uvs);
-            dlv = SatirlarMut::<4, 8>::yeni(dv, uv_off, uvs);
-            if dlu.is_none() || dlv.is_none() {
-                break;
-            }
-        }
-        let sol_y = *chunk::<u8, 16>(&lr[bit][0], 0);
-        let sol_u = le!(i64, 8, &lr[bit][1], 0);
-        let sol_v = le!(i64, 8, &lr[bit][2], 0);
-
-        // --- luma 8×8 ----------------------------------------------------
-        if let (true, Some(dly)) = (luma, dly.as_mut()) {
-            let left = _mm512_castsi128_si512(load_u8x16(&sol_y));
-            let mut body = |first: usize, perm: &[u8; 64]| {
-                let mut row = |r: usize| load_u8x16(dly.satir_mut::<16>(r));
-                let raw = z4(row(first), row(first + 1), row(first + 2), row(first + 3));
-                let prefix =
-                    _mm512_maskz_permutexvar_epi8(0x0003_0003_0003_0003, load_u8x64(perm), left);
-                (_mm512_or_si512(_mm512_bslli_epi128::<2>(raw), prefix), raw)
-            };
-            let (ab, raw_ab) = body(0, &PACKED_LEFT8_FIRST);
-            let (cd, raw_cd) = body(4, &PACKED_LEFT8_SECOND);
-            let sag = _mm512_permutex2var_epi8(raw_ab, load_u8x64(&SAG_YEDEK8), raw_cd);
-            store_u8x16(
-                chunk_mut::<u8, 16>(&mut lr[bit ^ 1][0], 0),
-                _mm512_castsi512_si128(sag),
-            );
-            let a = _mm512_shuffle_i32x4::<0b01000100>(edge_y, ab);
-            let b = _mm512_shuffle_i32x4::<0b01001110>(ab, cd);
-            let c = _mm512_shuffle_i32x4::<0b11101110>(cd, edge_y);
-            let params = CdefFilterParams {
-                bit_depth: CdefBitDepth::B8,
-                size: CdefBlockSize::W8H8,
-                pri_strength: ypri,
-                sec_strength: p.y_sec,
-                dir: ydir,
-                damping: p.damping,
-                edges: CdefEdgeFlags::ALL,
-            };
-            let k = packed_sabit(params);
-            match (ypri != 0, p.y_sec != 0) {
-                (true, true) => {
-                    packed_filter8_yaz::<true, true, false, 16>(dly, a, b, c, &k, 0b1111)
-                }
-                (true, false) => {
-                    packed_filter8_yaz::<true, false, false, 16>(dly, a, b, c, &k, 0b1111)
-                }
-                _ => packed_filter8_yaz::<false, true, false, 16>(dly, a, b, c, &k, 0b1111),
-            }
-        }
-
-        // --- iki kroma 4×4 -----------------------------------------------
-        if let (Some(mut dlu), Some(mut dlv)) = (dlu, dlv) {
-            let params = CdefFilterParams {
-                bit_depth: CdefBitDepth::B8,
-                size: CdefBlockSize::W4H4,
-                pri_strength: p.uv_pri,
-                sec_strength: p.uv_sec,
-                dir: udir,
-                damping: p.damping - 1,
-                edges: CdefEdgeFlags::ALL,
-            };
-            let k = packed_sabit(params);
-            macro_rules! kroma {
-                ($d:ident, $t0:expr, $t1:expr, $b0:expr, $b1:expr, $sol:expr, $p:literal) => {{
-                    let qd = |r: &[u8; 8]| i64::from_le_bytes(*r);
-                    let body = _mm512_setr_epi64(
-                        $t0,
-                        $t1,
-                        qd($d.satir_mut::<8>(0)),
-                        qd($d.satir_mut::<8>(1)),
-                        qd($d.satir_mut::<8>(2)),
-                        qd($d.satir_mut::<8>(3)),
-                        $b0,
-                        $b1,
-                    );
-                    let sag = _mm512_permutexvar_epi8(sag_idx, body);
-                    *chunk_mut::<u8, 8>(&mut lr[bit ^ 1][$p], 0) =
-                        _mm_cvtsi128_si64(_mm512_castsi512_si128(sag)).to_le_bytes();
-                    let src = _mm512_permutex2var_epi8(body, li, _mm512_set1_epi64($sol));
-                    let r = match (p.uv_pri != 0, p.uv_sec != 0) {
-                        (true, true) => packed_dortluk::<true, true, false>(src, &k, m),
-                        (true, false) => packed_dortluk::<true, false, false>(src, &k, m),
-                        _ => packed_dortluk::<false, true, false>(src, &k, m),
+        let has_left = e & 1 != 0;
+        // Blok gövdesi: `$k` = eksik kenar var (maskeli). Aynı gövde iki kez açılır.
+        macro_rules! govde {
+            ($k:literal) => {{
+                // --- luma kenar satırları (paylaşılan okuma) ve gövde penceresi
+                let mut edge_y = _mm512_setzero_si512();
+                let mut dly = None;
+                if luma {
+                    let (t0, t1) = if !$k || e & 4 != 0 {
+                        let Some(t) = Satirlar::<2, 12>::yeni(tops[0], x, ys) else {
+                            break;
+                        };
+                        (t.satir(0), t.satir(1))
+                    } else {
+                        (&SIFIR12, &SIFIR12)
                     };
-                    let out = _mm512_cvtepi32_epi8(r);
-                    *$d.satir_mut::<4>(0) = _mm_cvtsi128_si32(out).to_le_bytes();
-                    *$d.satir_mut::<4>(1) = _mm_extract_epi32::<1>(out).to_le_bytes();
-                    *$d.satir_mut::<4>(2) = _mm_extract_epi32::<2>(out).to_le_bytes();
-                    *$d.satir_mut::<4>(3) = _mm_extract_epi32::<3>(out).to_le_bytes();
-                }};
-            }
-            kroma!(dlu, tu0, tu1, bu0, bu1, sol_u, 1);
-            kroma!(dlv, tv0, tv1, bv0, bv1, sol_v, 2);
+                    let (b0, b1) = if !$k || e & 8 != 0 {
+                        let Some(bo) = Satirlar::<2, 12>::yeni(
+                            dy,
+                            y_off.wrapping_add(ys.wrapping_mul(8)).wrapping_sub(2),
+                            ys,
+                        ) else {
+                            break;
+                        };
+                        (bo.satir(0), bo.satir(1))
+                    } else {
+                        (&SIFIR12, &SIFIR12)
+                    };
+                    edge_y = z4(kenar12(t0), kenar12(t1), kenar12(b0), kenar12(b1));
+                    if has_left && !prev[0] {
+                        let Some(w) = Satirlar::<8, 2>::yeni(dy, y_off - 2, ys) else {
+                            break;
+                        };
+                        for r in 0..8 {
+                            *chunk_mut::<u8, 2>(&mut lr[bit][0], 2 * r) = *w.satir::<2>(r);
+                        }
+                    }
+                    dly = SatirlarMut::<8, 16>::yeni(dy, y_off, ys);
+                    if dly.is_none() {
+                        break;
+                    }
+                }
+                // --- kroma kenar satırları ve gövde pencereleri -------------
+                let (mut tu0, mut tu1, mut bu0, mut bu1) = (0i64, 0i64, 0i64, 0i64);
+                let (mut tv0, mut tv1, mut bv0, mut bv1) = (0i64, 0i64, 0i64, 0i64);
+                let (mut dlu, mut dlv) = (None, None);
+                if chroma {
+                    let q = |r: &[u8; 8]| i64::from_le_bytes(*r);
+                    if !$k || e & 4 != 0 {
+                        let (Some(tu), Some(tv)) = (
+                            Satirlar::<2, 8>::yeni(tops[1], xuv, uvs),
+                            Satirlar::<2, 8>::yeni(tops[2], xuv, uvs),
+                        ) else {
+                            break;
+                        };
+                        (tu0, tu1) = (q(tu.satir(0)), q(tu.satir(1)));
+                        (tv0, tv1) = (q(tv.satir(0)), q(tv.satir(1)));
+                    }
+                    if !$k || e & 8 != 0 {
+                        let o = uv_off.wrapping_add(uvs.wrapping_mul(4)).wrapping_sub(2);
+                        let (Some(bu), Some(bv)) = (
+                            Satirlar::<2, 8>::yeni(du, o, uvs),
+                            Satirlar::<2, 8>::yeni(dv, o, uvs),
+                        ) else {
+                            break;
+                        };
+                        (bu0, bu1) = (q(bu.satir(0)), q(bu.satir(1)));
+                        (bv0, bv1) = (q(bv.satir(0)), q(bv.satir(1)));
+                    }
+                    if has_left && !prev[1] {
+                        let (Some(wu), Some(wv)) = (
+                            Satirlar::<4, 2>::yeni(du, uv_off - 2, uvs),
+                            Satirlar::<4, 2>::yeni(dv, uv_off - 2, uvs),
+                        ) else {
+                            break;
+                        };
+                        for r in 0..4 {
+                            *chunk_mut::<u8, 2>(&mut lr[bit][1], 2 * r) = *wu.satir::<2>(r);
+                            *chunk_mut::<u8, 2>(&mut lr[bit][2], 2 * r) = *wv.satir::<2>(r);
+                        }
+                    }
+                    dlu = SatirlarMut::<4, 8>::yeni(du, uv_off, uvs);
+                    dlv = SatirlarMut::<4, 8>::yeni(dv, uv_off, uvs);
+                    if dlu.is_none() || dlv.is_none() {
+                        break;
+                    }
+                }
+                let sol_y = if has_left {
+                    *chunk::<u8, 16>(&lr[bit][0], 0)
+                } else {
+                    [0; 16]
+                };
+                let sol_u = if has_left {
+                    le!(i64, 8, &lr[bit][1], 0)
+                } else {
+                    0
+                };
+                let sol_v = if has_left {
+                    le!(i64, 8, &lr[bit][2], 0)
+                } else {
+                    0
+                };
+
+                // --- luma 8×8 --------------------------------------------
+                if let (true, Some(dly)) = (luma, dly.as_mut()) {
+                    let left = _mm512_castsi128_si512(load_u8x16(&sol_y));
+                    let mut body = |first: usize, perm: &[u8; 64]| {
+                        let mut row = |r: usize| load_u8x16(dly.satir_mut::<16>(r));
+                        let raw = z4(row(first), row(first + 1), row(first + 2), row(first + 3));
+                        let prefix = _mm512_maskz_permutexvar_epi8(
+                            0x0003_0003_0003_0003,
+                            load_u8x64(perm),
+                            left,
+                        );
+                        (_mm512_or_si512(_mm512_bslli_epi128::<2>(raw), prefix), raw)
+                    };
+                    let (ab, raw_ab) = body(0, &PACKED_LEFT8_FIRST);
+                    let (cd, raw_cd) = body(4, &PACKED_LEFT8_SECOND);
+                    let sag = _mm512_permutex2var_epi8(raw_ab, load_u8x64(&SAG_YEDEK8), raw_cd);
+                    store_u8x16(
+                        chunk_mut::<u8, 16>(&mut lr[bit ^ 1][0], 0),
+                        _mm512_castsi512_si128(sag),
+                    );
+                    let a = _mm512_shuffle_i32x4::<0b01000100>(edge_y, ab);
+                    let b = _mm512_shuffle_i32x4::<0b01001110>(ab, cd);
+                    let c = _mm512_shuffle_i32x4::<0b11101110>(cd, edge_y);
+                    let params = CdefFilterParams {
+                        bit_depth: CdefBitDepth::B8,
+                        size: CdefBlockSize::W8H8,
+                        pri_strength: ypri,
+                        sec_strength: p.y_sec,
+                        dir: ydir,
+                        damping: p.damping,
+                        edges: CdefEdgeFlags::ALL,
+                    };
+                    let k = packed_sabit(params);
+                    match (ypri != 0, p.y_sec != 0) {
+                        (true, true) => {
+                            packed_filter8_yaz::<true, true, $k, 16>(dly, a, b, c, &k, e)
+                        }
+                        (true, false) => {
+                            packed_filter8_yaz::<true, false, $k, 16>(dly, a, b, c, &k, e)
+                        }
+                        _ => packed_filter8_yaz::<false, true, $k, 16>(dly, a, b, c, &k, e),
+                    }
+                }
+
+                // --- iki kroma 4×4 ---------------------------------------
+                if let (Some(mut dlu), Some(mut dlv)) = (dlu, dlv) {
+                    let params = CdefFilterParams {
+                        bit_depth: CdefBitDepth::B8,
+                        size: CdefBlockSize::W4H4,
+                        pri_strength: p.uv_pri,
+                        sec_strength: p.uv_sec,
+                        dir: udir,
+                        damping: p.damping - 1,
+                        edges: CdefEdgeFlags::ALL,
+                    };
+                    let k = packed_sabit(params);
+                    let m = KENAR_MASKE[usize::from(e)];
+                    macro_rules! kroma {
+                        ($d:ident, $t0:expr, $t1:expr, $b0:expr, $b1:expr, $sol:expr, $p:literal) => {{
+                            let qd = |r: &[u8; 8]| i64::from_le_bytes(*r);
+                            let body = _mm512_setr_epi64(
+                                $t0,
+                                $t1,
+                                qd($d.satir_mut::<8>(0)),
+                                qd($d.satir_mut::<8>(1)),
+                                qd($d.satir_mut::<8>(2)),
+                                qd($d.satir_mut::<8>(3)),
+                                $b0,
+                                $b1,
+                            );
+                            let sag = _mm512_permutexvar_epi8(sag_idx, body);
+                            *chunk_mut::<u8, 8>(&mut lr[bit ^ 1][$p], 0) =
+                                _mm_cvtsi128_si64(_mm512_castsi512_si128(sag)).to_le_bytes();
+                            let src = _mm512_permutex2var_epi8(body, li, _mm512_set1_epi64($sol));
+                            let r = match (p.uv_pri != 0, p.uv_sec != 0) {
+                                (true, true) => packed_dortluk::<true, true, $k>(src, &k, m),
+                                (true, false) => packed_dortluk::<true, false, $k>(src, &k, m),
+                                _ => packed_dortluk::<false, true, $k>(src, &k, m),
+                            };
+                            let out = _mm512_cvtepi32_epi8(r);
+                            *$d.satir_mut::<4>(0) = _mm_cvtsi128_si32(out).to_le_bytes();
+                            *$d.satir_mut::<4>(1) = _mm_extract_epi32::<1>(out).to_le_bytes();
+                            *$d.satir_mut::<4>(2) = _mm_extract_epi32::<2>(out).to_le_bytes();
+                            *$d.satir_mut::<4>(3) = _mm_extract_epi32::<3>(out).to_le_bytes();
+                        }};
+                    }
+                    kroma!(dlu, tu0, tu1, bu0, bu1, sol_u, 1);
+                    kroma!(dlv, tv0, tv1, bv0, bv1, sol_v, 2);
+                }
+            }};
+        }
+        if e == 0b1111 {
+            govde!(false);
+        } else {
+            govde!(true);
         }
         if p.dir_var {
             say.dir_hist[usize::from(dir & 7)] += 1;
