@@ -2573,6 +2573,147 @@ fn paket16_govde_suz<const B: u8, const MINMAX: bool>(
     let has_left = e.contains(CdefEdgeFlags::HAVE_LEFT);
     let has_right = e.contains(CdefEdgeFlags::HAVE_RIGHT);
     let cok_buyuk = _mm512_set1_epi16(-16384);
+    // Hızlı yol (4×4 ve 8×8): bütün satır erişimleri tek pencere denetimiyle
+    // (satır başına dilim denetimi ve kısa son satır dalı yok). Pencereler
+    // yetmezse (dilim sonu köşe blokları) aşağıdaki denetimli yol çalışır.
+    if B != 1 {
+        let sol_m = if has_left { 0u16 } else { 0x1111 };
+        let sag_m = if has_right { 0u16 } else { 0x8888 };
+        if stride <= STRIDE_SINIR {
+            if B == 0 {
+                if let Some(mut d) = SatirlarMut::<4, 16>::yeni(dst, 0, stride) {
+                    let t = if has_top {
+                        Satirlar::<2, 16>::yeni(top, 0, stride)
+                    } else {
+                        None
+                    };
+                    let b = if has_bottom {
+                        Satirlar::<2, 16>::yeni(bottom, 0, stride)
+                    } else {
+                        None
+                    };
+                    if (!has_top || t.is_some())
+                        && (!has_bottom || b.is_some())
+                        && (!has_left || left.len() >= 16)
+                    {
+                        let kenar = |w: &Option<Satirlar<'_, 2, 16>>, y: usize| match w {
+                            Some(w) => load_u8x16(w.satir::<16>(y)),
+                            None => _mm_set1_epi16(-16384),
+                        };
+                        let lft = |y: usize| {
+                            if has_left {
+                                le!(i32, 4, left, 4 * y)
+                            } else {
+                                0
+                            }
+                        };
+                        let mut gv = |y: usize| {
+                            let r = load_u8x16(d.satir_mut::<16>(y));
+                            _mm_or_si128(_mm_slli_si128::<4>(r), _mm_cvtsi32_si128(lft(y)))
+                        };
+                        let (g0, g1, g2, g3) = (gv(0), gv(1), gv(2), gv(3));
+                        let m = sol_m | sag_m;
+                        let maskele = |v: __m512i| {
+                            if m != 0 {
+                                _mm512_mask_mov_epi32(v, m, cok_buyuk)
+                            } else {
+                                v
+                            }
+                        };
+                        let a = maskele(z4(kenar(&t, 0), kenar(&t, 1), g0, g1));
+                        let bq = maskele(z4(g2, g3, kenar(&b, 0), kenar(&b, 1)));
+                        let out = paket16_dortluk::<MINMAX>(a, bq, k);
+                        let (lo, hi) = (
+                            _mm256_castsi256_si128(out),
+                            _mm256_extracti128_si256::<1>(out),
+                        );
+                        *d.satir_mut::<8>(0) = _mm_cvtsi128_si64(lo).to_le_bytes();
+                        *d.satir_mut::<8>(1) =
+                            _mm_cvtsi128_si64(_mm_srli_si128::<8>(lo)).to_le_bytes();
+                        *d.satir_mut::<8>(2) = _mm_cvtsi128_si64(hi).to_le_bytes();
+                        *d.satir_mut::<8>(3) =
+                            _mm_cvtsi128_si64(_mm_srli_si128::<8>(hi)).to_le_bytes();
+                        return;
+                    }
+                }
+            } else if let Some(mut d) = SatirlarMut::<8, 20>::yeni(dst, 0, stride) {
+                let t = if has_top {
+                    Satirlar::<2, 24>::yeni(top, 0, stride)
+                } else {
+                    None
+                };
+                let b = if has_bottom {
+                    Satirlar::<2, 24>::yeni(bottom, 0, stride)
+                } else {
+                    None
+                };
+                if (!has_top || t.is_some())
+                    && (!has_bottom || b.is_some())
+                    && (!has_left || left.len() >= 32)
+                {
+                    let kenar = |w: &Option<Satirlar<'_, 2, 24>>, y: usize, o: usize| match w {
+                        Some(w) => load_u8x16(chunk::<u8, 16>(w.satir::<24>(y), o)),
+                        None => _mm_set1_epi16(-16384),
+                    };
+                    let lft = |y: usize| {
+                        if has_left {
+                            le!(i32, 4, left, 4 * y)
+                        } else {
+                            0
+                        }
+                    };
+                    let mut sol = [_mm_setzero_si128(); 8];
+                    let mut sag = [_mm_setzero_si128(); 8];
+                    for y in 0..8 {
+                        let r = d.satir_mut::<20>(y);
+                        sol[y] = _mm_or_si128(
+                            _mm_slli_si128::<4>(load_u8x16(chunk::<u8, 16>(r, 0))),
+                            _mm_cvtsi32_si128(lft(y)),
+                        );
+                        sag[y] = load_u8x16(chunk::<u8, 16>(r, 4));
+                    }
+                    let maskele = |v: __m512i, m: u16| {
+                        if m != 0 {
+                            _mm512_mask_mov_epi32(v, m, cok_buyuk)
+                        } else {
+                            v
+                        }
+                    };
+                    let al = maskele(z4(kenar(&t, 0, 0), kenar(&t, 1, 0), sol[0], sol[1]), sol_m);
+                    let bl = maskele(z4(sol[2], sol[3], sol[4], sol[5]), sol_m);
+                    let cl = maskele(z4(sol[6], sol[7], kenar(&b, 0, 0), kenar(&b, 1, 0)), sol_m);
+                    let ar = maskele(z4(kenar(&t, 0, 8), kenar(&t, 1, 8), sag[0], sag[1]), sag_m);
+                    let br = maskele(z4(sag[2], sag[3], sag[4], sag[5]), sag_m);
+                    let cr = maskele(z4(sag[6], sag[7], kenar(&b, 0, 8), kenar(&b, 1, 8)), sag_m);
+                    let ust_sol = paket16_dortluk::<MINMAX>(al, bl, k);
+                    let ust_sag = paket16_dortluk::<MINMAX>(ar, br, k);
+                    let alt_sol = paket16_dortluk::<MINMAX>(bl, cl, k);
+                    let alt_sag = paket16_dortluk::<MINMAX>(br, cr, k);
+                    for (y0, sl, sg) in [(0usize, ust_sol, ust_sag), (4, alt_sol, alt_sag)] {
+                        let cift = _mm256_unpacklo_epi64(sl, sg);
+                        let tek = _mm256_unpackhi_epi64(sl, sg);
+                        store_u8x16(
+                            chunk_mut::<u8, 16>(d.satir_mut::<20>(y0), 0),
+                            _mm256_castsi256_si128(cift),
+                        );
+                        store_u8x16(
+                            chunk_mut::<u8, 16>(d.satir_mut::<20>(y0 + 1), 0),
+                            _mm256_castsi256_si128(tek),
+                        );
+                        store_u8x16(
+                            chunk_mut::<u8, 16>(d.satir_mut::<20>(y0 + 2), 0),
+                            _mm256_extracti128_si256::<1>(cift),
+                        );
+                        store_u8x16(
+                            chunk_mut::<u8, 16>(d.satir_mut::<20>(y0 + 3), 0),
+                            _mm256_extracti128_si256::<1>(tek),
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+    }
     let govde = |y: usize| paket16_govde(dst, y * stride, left, y, has_left);
     let ust = |o: usize| {
         (
