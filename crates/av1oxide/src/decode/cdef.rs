@@ -819,6 +819,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
             band_edges = band_edges.union(CdefEdgeFlags::HAVE_BOTTOM);
         }
 
+        let tops: [&[u8]; 3] = [&top_cur[0], &top_cur[1], &top_cur[2]];
         let sb64y = by >> 4;
         // `prev_flag` bandın tamamı boyunca yaşar (`cdef_apply_tmpl.c:143`);
         // 64×64 atlanınca sıfırlanır (`:154`).
@@ -914,29 +915,6 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                     }
                 }
 
-                // Sağ iki sütun: filtre öncesi canlı değerlerden yedekle
-                // (`backup2x8`, `lr_bak[!bit]` — `cdef_apply_tmpl.c:203-207`).
-                let mut new_saved = [false; 2];
-                if have_right {
-                    for p in 0..n_planes {
-                        let group = usize::from(p != 0);
-                        if !flag[group] {
-                            continue;
-                        }
-                        let stride = plane_stride(p);
-                        let x0 = plane_x(p, bx) + plane_w(p) - 2;
-                        let y0 = plane_y(p, by);
-                        yedekle_2sutun(
-                            &mut lr_bak[bit ^ 1][p],
-                            &pic.data[p],
-                            y0 * stride + x0 * bpp,
-                            stride,
-                            plane_h(p),
-                            bpp,
-                        );
-                        new_saved[group] = true;
-                    }
-                }
                 // Yön + varyans yalnız luma ya da kroma birincil gücü sıfırdan
                 // farklıysa vardır (yukarıda önceden hesaplandı).
                 let mut dir = 0u8;
@@ -963,11 +941,129 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                     edges = edges.union(CdefEdgeFlags::HAVE_RIGHT);
                 }
 
-                let mut any = false;
-                // --- luma (`fb[0]`) -------------------------------------
-                if y_pri_lvl != 0 {
-                    let adj = adjust_strength(y_pri_lvl, variance);
-                    if adj != 0 || y_sec_lvl != 0 {
+                // Blok başına tek çağrı (8 bpc 4:2:0 AVX512ICL, dört kenar mevcut):
+                // luma ve iki kroma aynı çekirdek çağrısında süzülür, sağ yedek
+                // çekirdeğin yazmaçtaki ham satırlarından yazılır.
+                let mut new_saved = [false; 2];
+                let mut fast_done = false;
+                #[cfg(target_arch = "x86_64")]
+                if BPP == 1
+                    && SSH == 1
+                    && SSV == 1
+                    && edges.bits() == 0b1111
+                    && has_chroma
+                    && uv_lvl != 0
+                    && trace.is_none()
+                    && paketli8.is_some()
+                {
+                    let (luma_on, ypri) = if y_pri_lvl != 0 {
+                        let adj = adjust_strength(y_pri_lvl, variance);
+                        (adj != 0 || y_sec_lvl != 0, adj)
+                    } else {
+                        (y_sec_lvl != 0, 0)
+                    };
+                    let uvdir = if uv_pri_lvl != 0 {
+                        uv_dir[usize::from(dir & 7)]
+                    } else {
+                        0
+                    };
+                    let (x, xuv) = (plane_x(0, bx), plane_x(1, bx));
+                    let (yy, yuv) = (plane_y(0, by), plane_y(1, by));
+                    if let Some(t) = paketli8
+                        && crate::dsp::x86::cdef_avx512::blok420(
+                            t,
+                            &mut pic.data,
+                            &tops,
+                            &mut lr_bak,
+                            bit,
+                            x,
+                            xuv,
+                            yy * y_stride + x,
+                            yuv * uv_stride + xuv,
+                            y_stride,
+                            uv_stride,
+                            luma_on,
+                            ypri as u8,
+                            y_sec_lvl as u8,
+                            if y_pri_lvl != 0 { dir } else { 0 },
+                            uv_pri_lvl as u8,
+                            uv_sec_lvl as u8,
+                            uvdir,
+                            damping as u8,
+                        )
+                    {
+                        if luma_on {
+                            tools.cdef_luma_blocks += 1;
+                        } else if y_pri_lvl != 0 {
+                            tools.cdef_adj_zero += 1;
+                        }
+                        tools.cdef_chroma_blocks += 2;
+                        new_saved = [luma_on, true];
+                        fast_done = true;
+                    }
+                }
+                if !fast_done {
+                    // Sağ iki sütun: filtre öncesi canlı değerlerden yedekle
+                    // (`backup2x8`, `lr_bak[!bit]` — `cdef_apply_tmpl.c:203-207`).
+                    if have_right {
+                        for p in 0..n_planes {
+                            let group = usize::from(p != 0);
+                            if !flag[group] {
+                                continue;
+                            }
+                            let stride = plane_stride(p);
+                            let x0 = plane_x(p, bx) + plane_w(p) - 2;
+                            let y0 = plane_y(p, by);
+                            yedekle_2sutun(
+                                &mut lr_bak[bit ^ 1][p],
+                                &pic.data[p],
+                                y0 * stride + x0 * bpp,
+                                stride,
+                                plane_h(p),
+                                bpp,
+                            );
+                            new_saved[group] = true;
+                        }
+                    }
+                }
+
+                let mut any = fast_done;
+                if !fast_done {
+                    // --- luma (`fb[0]`) -------------------------------------
+                    if y_pri_lvl != 0 {
+                        let adj = adjust_strength(y_pri_lvl, variance);
+                        if adj != 0 || y_sec_lvl != 0 {
+                            filter_plane(
+                                pic,
+                                fb_y,
+                                paketli8,
+                                0,
+                                bpp,
+                                bit_depth,
+                                y_stride,
+                                plane_x(0, bx),
+                                plane_y(0, by),
+                                CdefBlockSize::W8H8,
+                                adj as u8,
+                                y_sec_lvl as u8,
+                                dir,
+                                damping as u8,
+                                edges,
+                                &lr_bak[bit][0],
+                                &top_cur[0],
+                                &mut bot[0],
+                                have_left,
+                                have_top,
+                                have_bottom,
+                                trace,
+                                frame_no,
+                            );
+                            tools.cdef_luma_blocks += 1;
+                            any = true;
+                        } else {
+                            tools.cdef_adj_zero += 1;
+                        }
+                    } else if y_sec_lvl != 0 {
                         filter_plane(
                             pic,
                             fb_y,
@@ -979,9 +1075,9 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                             plane_x(0, bx),
                             plane_y(0, by),
                             CdefBlockSize::W8H8,
-                            adj as u8,
+                            0,
                             y_sec_lvl as u8,
-                            dir,
+                            0,
                             damping as u8,
                             edges,
                             &lr_bak[bit][0],
@@ -995,77 +1091,47 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
                         );
                         tools.cdef_luma_blocks += 1;
                         any = true;
-                    } else {
-                        tools.cdef_adj_zero += 1;
                     }
-                } else if y_sec_lvl != 0 {
-                    filter_plane(
-                        pic,
-                        fb_y,
-                        paketli8,
-                        0,
-                        bpp,
-                        bit_depth,
-                        y_stride,
-                        plane_x(0, bx),
-                        plane_y(0, by),
-                        CdefBlockSize::W8H8,
-                        0,
-                        y_sec_lvl as u8,
-                        0,
-                        damping as u8,
-                        edges,
-                        &lr_bak[bit][0],
-                        &top_cur[0],
-                        &mut bot[0],
-                        have_left,
-                        have_top,
-                        have_bottom,
-                        trace,
-                        frame_no,
-                    );
-                    tools.cdef_luma_blocks += 1;
-                    any = true;
-                }
 
-                // --- kroma (`fb[uv_idx]`, damping − 1) -----------------
-                if has_chroma && uv_lvl != 0 {
-                    let uvdir = if uv_pri_lvl != 0 {
-                        uv_dir[usize::from(dir & 7)]
-                    } else {
-                        0
-                    };
-                    if uv_pri_lvl != 0 && chroma == ChromaFormat::C422 {
-                        tools.cdef_uv422_pri += 1;
-                    }
-                    for p in 1..3 {
-                        filter_plane(
-                            pic,
-                            fb_uv,
-                            paketli8,
-                            p,
-                            bpp,
-                            bit_depth,
-                            uv_stride,
-                            plane_x(p, bx),
-                            plane_y(p, by),
-                            uv_size,
-                            uv_pri_lvl as u8,
-                            uv_sec_lvl as u8,
-                            uvdir,
-                            (damping - 1) as u8,
-                            edges,
-                            &lr_bak[bit][p],
-                            &top_cur[p],
-                            &mut bot[p],
-                            have_left,
-                            have_top,
-                            have_bottom,
-                            trace,
-                            frame_no,
-                        );
-                        tools.cdef_chroma_blocks += 1;
-                        any = true;
+                    // --- kroma (`fb[uv_idx]`, damping − 1) -----------------
+                    if has_chroma && uv_lvl != 0 {
+                        let uvdir = if uv_pri_lvl != 0 {
+                            uv_dir[usize::from(dir & 7)]
+                        } else {
+                            0
+                        };
+                        if uv_pri_lvl != 0 && chroma == ChromaFormat::C422 {
+                            tools.cdef_uv422_pri += 1;
+                        }
+                        for p in 1..3 {
+                            filter_plane(
+                                pic,
+                                fb_uv,
+                                paketli8,
+                                p,
+                                bpp,
+                                bit_depth,
+                                uv_stride,
+                                plane_x(p, bx),
+                                plane_y(p, by),
+                                uv_size,
+                                uv_pri_lvl as u8,
+                                uv_sec_lvl as u8,
+                                uvdir,
+                                (damping - 1) as u8,
+                                edges,
+                                &lr_bak[bit][p],
+                                &top_cur[p],
+                                &mut bot[p],
+                                have_left,
+                                have_top,
+                                have_bottom,
+                                trace,
+                                frame_no,
+                            );
+                            tools.cdef_chroma_blocks += 1;
+                            any = true;
+                        }
                     }
                 }
                 if any {
