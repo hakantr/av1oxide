@@ -641,21 +641,12 @@ impl LfFrame {
         let lx = x - xb;
         let ly = y - yb;
         let stride = self.stride_y;
-        if luma {
-            for yy in 0..h {
-                let base = (ly + yy) * stride + lx;
-                for e in &mut self.level[base..base + w] {
-                    e[0] = v0;
-                    e[1] = v1;
-                }
-            }
-        } else {
-            for yy in 0..h {
-                let base = (ly + yy) * stride + lx;
-                for e in &mut self.level[base..base + w] {
-                    e[2] = v0;
-                    e[3] = v1;
-                }
+        let at = ly * stride + lx;
+        let (i0, i1) = if luma { (0, 1) } else { (2, 3) };
+        for r in self.level[at..].chunks_mut(stride).take(h) {
+            for e in &mut r[..w] {
+                e[i0] = v0;
+                e[i1] = v1;
             }
         }
     }
