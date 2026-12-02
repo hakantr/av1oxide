@@ -275,21 +275,18 @@ fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
 #[target_feature(enable = "sse2")]
 #[inline]
 fn bool_adapt_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u32 {
-    let r = s.rng;
-    let dif = s.dif;
     let c0 = u32::from(cdf[0]) & 0x7fff;
-    let v = (((r >> 8).wrapping_mul(c0 >> 6)) >> 1) + 4;
+    let v = (((s.rng >> 8).wrapping_mul(c0 >> 6)) >> 1) + 4;
+    let dif = s.dif;
     let vw = u64::from(v) << 48;
     let ge = dif >= vw;
-    let new_dif = if ge { dif.wrapping_sub(vw) } else { dif };
-    let new_rng = if ge { r.wrapping_sub(v) } else { v };
     let bit = u32::from(!ge);
-    let update = s.allow_update_cdf;
-    ctx_norm_ctx(s, new_dif, new_rng);
-
-    if update {
+    // Güncelleme (dav1d `msac_decode_bool_adapt`): `cdf` ve `bit` yazmaçları
+    // normalizasyondan önce serbest kalır (yazmaç baskısı, callee-saved push yok).
+    if s.allow_update_cdf {
         let count = u32::from(cdf[1]);
-        let rate = (4 + (count >> 4)).min(31);
+        // `count <= 32` olduğundan `rate <= 6`.
+        let rate = 4 + (count >> 4);
         // Dalsız güncelleme (çözülen bit tahmin edilemez): `bit = 1` →
         // `c0 + ((32768 − c0) >> rate)`, `bit = 0` → `c0 − (c0 >> rate)`.
         // `m = −bit`: `x = bit ? 32768 − c0 : c0` (ikisi de ≥ 0),
@@ -302,7 +299,9 @@ fn bool_adapt_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u32 {
         cdf[0] = (c0_i + ((y ^ n) - n)) as u16;
         cdf[1] = (count + u32::from(count < 32)) as u16;
     }
-
+    let new_dif = if ge { dif.wrapping_sub(vw) } else { dif };
+    let new_rng = if ge { s.rng.wrapping_sub(v) } else { v };
+    ctx_norm_ctx(s, new_dif, new_rng);
     bit
 }
 
