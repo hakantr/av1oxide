@@ -33,8 +33,8 @@
 #![allow(clippy::needless_range_loop)]
 
 use super::mem::{
-    OLCEKLEME_TOPLAMA, chunk, chunk_mut, gather_u8_256, load_i16x8, load_i16x16, load_u8x16,
-    load_u8x32, olcekleme16, olcekleme16_u16, olcekleme32, store_i32x8, store_u8x16, store_u8x32,
+    OLCEKLEME_TOPLAMA, chunk, chunk_mut, gather_u8_256, load_i16x16, load_u8x16, load_u8x32,
+    olcekleme16, olcekleme16_u16, olcekleme32, store_u8x16, store_u8x32,
 };
 use crate::bitstream::frame_header::FilmGrainData;
 use crate::cpu::Avx2Token;
@@ -48,13 +48,13 @@ use crate::dsp::scalar::fg as scalar;
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_max_epu8, _mm_min_epu8, _mm_packus_epi16, _mm_set1_epi8,
     _mm256_add_epi16, _mm256_add_epi32, _mm256_broadcastsi128_si256, _mm256_castsi256_si128,
-    _mm256_cvtepi16_epi32, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_insert_epi16,
-    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_epi16, _mm256_max_epi32, _mm256_max_epu8,
-    _mm256_min_epi16, _mm256_min_epi32, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
-    _mm256_mullo_epi32, _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256,
-    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16,
-    _mm256_setzero_si256, _mm256_srai_epi32, _mm256_srav_epi32, _mm256_srli_epi16,
-    _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
+    _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_insert_epi16, _mm256_madd_epi16,
+    _mm256_maddubs_epi16, _mm256_max_epi16, _mm256_max_epi32, _mm256_max_epu8, _mm256_min_epi16,
+    _mm256_min_epi32, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
+    _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256, _mm256_set1_epi8,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16, _mm256_setzero_si256,
+    _mm256_srai_epi32, _mm256_srli_epi16, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16,
+    _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
 };
 
 /// Örtüşme ağırlıkları `[alt örnekleme][konum] = [eski, yeni]` (skaler
@@ -760,10 +760,9 @@ pub(super) fn gauss_doldur(buf: &mut GrainLut, seed: u32, w: usize, h: usize, sh
     }
 }
 
-/// AR süzgeci (`ar_coeff_lag` `L` ≥ 1 ya da luma katkısı): satır `y` için üst
-/// satırların ve luma'nın katkısı (sütunlar `3..w−3`, 8'li parçalar, son parça
-/// örtüşür) AVX2 ile `ust`'e, sonra satır içi bağımlı kısım sıralı.
-/// `luma`: `(buf_y, subx, suby, katsayı)` — `None`: luma katkısı yok.
+/// AR süzgeci (8 bpc): 16 bit yoldaki (`BPC = 8`) AVX2 `pmaddwd` çekirdeğinin
+/// ([`super::fg16`]) aynısı; üst satır katkıları 16'lı şeritlerle toplanır,
+/// satır içi bağımlı kısım sıralı. `luma`: `(buf_y, subx, suby, katsayı)`.
 #[target_feature(enable = "avx2")]
 fn ar_suz(
     buf: &mut GrainLut,
@@ -774,57 +773,27 @@ fn ar_suz(
     ar_shift: u32,
     luma: Option<(&GrainLut, usize, usize, i32)>,
 ) {
-    let son = w - 3;
-    let n_ust = lag * (2 * lag + 1);
-    let mut ust = [0i32; 82];
-    let parca_bas = |x0: usize| x0.min(son - 8);
-    for y in 3..h {
-        let mut x0 = 3;
-        while x0 < son {
-            let xb = parca_bas(x0);
-            let mut acc = _mm256_setzero_si256();
-            for r in 1..=lag {
-                let satir = &buf[y - r];
-                for dx in 0..=2 * lag {
-                    let c = i32::from(katsayi[(lag - r) * (2 * lag + 1) + dx]);
-                    let v = _mm256_cvtepi16_epi32(load_i16x8(chunk(satir, xb + dx - lag)));
-                    acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(v, _mm256_set1_epi32(c)));
-                }
-            }
-            if let Some((by, subx, suby, c)) = luma {
-                let lx = ((xb - 3) << subx) + 3;
-                let ly = ((y - 3) << suby) + 3;
-                let satir_topla = |r: &[i16; 82]| {
-                    if subx != 0 {
-                        _mm256_madd_epi16(load_i16x16(chunk(r, lx)), _mm256_set1_epi16(1))
-                    } else {
-                        _mm256_cvtepi16_epi32(load_i16x8(chunk(r, lx)))
+    use super::fg16::{ar_suz_lag_16, ar_suz_lag0_16};
+    let by = luma.map(|l| l.0);
+    let lk = luma.map_or(0, |l| l.3 as i8);
+    macro_rules! boyut {
+        ($w:expr, $h:expr, $sx:literal, $sy:literal) => {
+            match lag {
+                0 => {
+                    if let Some(y_lut) = by {
+                        ar_suz_lag0_16::<8, $w, $h, $sx, $sy>(buf, y_lut, lk, ar_shift);
                     }
-                };
-                let mut l = satir_topla(&by[ly]);
-                if suby != 0 {
-                    l = _mm256_add_epi32(l, satir_topla(&by[ly + 1]));
                 }
-                let sh = (subx + suby) as i32;
-                let l = _mm256_srav_epi32(
-                    _mm256_add_epi32(l, _mm256_set1_epi32((1 << sh) >> 1)),
-                    _mm256_set1_epi32(sh),
-                );
-                acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(l, _mm256_set1_epi32(c)));
+                1 => ar_suz_lag_16::<8, $w, $h, 1, $sx, $sy>(buf, by, katsayi, lk, ar_shift),
+                2 => ar_suz_lag_16::<8, $w, $h, 2, $sx, $sy>(buf, by, katsayi, lk, ar_shift),
+                _ => ar_suz_lag_16::<8, $w, $h, 3, $sx, $sy>(buf, by, katsayi, lk, ar_shift),
             }
-            store_i32x8(chunk_mut(&mut ust, xb), acc);
-            x0 = xb + 8;
-        }
-        let yuvarla = (1i32 << ar_shift) >> 1;
-        let satir = &mut buf[y];
-        for x in 3..son {
-            let mut sum = ust[x];
-            for k in 1..=lag {
-                sum += i32::from(katsayi[n_ust + lag - k]) * i32::from(satir[x - k]);
-            }
-            let g = i32::from(satir[x]) + ((sum + yuvarla) >> ar_shift);
-            satir[x] = g.clamp(GRAIN_MIN, GRAIN_MAX) as i16;
-        }
+        };
+    }
+    match (w, h) {
+        (GRAIN_WIDTH, GRAIN_HEIGHT) => boyut!(GRAIN_WIDTH, GRAIN_HEIGHT, 0, 0),
+        (SUB_GRAIN_WIDTH, SUB_GRAIN_HEIGHT) => boyut!(SUB_GRAIN_WIDTH, SUB_GRAIN_HEIGHT, 1, 1),
+        _ => boyut!(SUB_GRAIN_WIDTH, GRAIN_HEIGHT, 1, 0),
     }
 }
 
