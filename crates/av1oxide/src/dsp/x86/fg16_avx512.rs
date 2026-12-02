@@ -44,8 +44,9 @@
 use core::arch::x86_64::*;
 
 use super::mem::{
-    Satirlar, SatirlarMut, chunk, chunk_mut, load_i16x8, load_i16x16, load_i16x32, load_u8x32,
-    load_u8x64, olcekleme16_dogrudan_256, olcekleme16_dogrudan_512, store_u8x32, store_u8x64,
+    Pencere, PencereMut, Satirlar, SatirlarMut, chunk, chunk_mut, load_i16x8, load_i16x16,
+    load_i16x32, load_u8x32, load_u8x64, olcekleme16_dogrudan_256, olcekleme16_dogrudan_512,
+    store_u8x32, store_u8x64,
 };
 use crate::bitstream::frame_header::FilmGrainData;
 use crate::cpu::Avx512IclToken;
@@ -1000,11 +1001,9 @@ fn fguv_blok_tam_512<
     const SY: usize,
     const CSFL: bool,
 >(
-    dst: &mut [u8],
-    src: &[u8],
-    stride: usize,
-    luma: &[u8],
-    luma_stride: usize,
+    src_p: &Pencere<'_>,
+    luma_p: &Pencere<'_>,
+    dst_p: &mut PencereMut<'_>,
     scaling: &[u8; N],
     grain_lut: &GrainLut,
     offsets: &[[i32; 2]; 2],
@@ -1020,25 +1019,7 @@ fn fguv_blok_tam_512<
     pw_even: __m512i,
     pw_odd: __m512i,
 ) {
-    let bstep = FG_BLOCK_SIZE >> SX;
     let bh = FG_BLOCK_SIZE >> SY;
-    assert!(bx + bstep <= (1 << 16));
-    assert!(stride >= (bx + bstep) * 2 && stride <= (1 << 20));
-    assert!(luma_stride >= ((bx + bstep) << SX) * 2 && luma_stride <= (1 << 20));
-    let s_span = stride + bstep * 2;
-    let lstep = luma_stride << SY;
-    let l_span = lstep + (bstep << SX) * 2;
-    let s_max = (bh - 2) * stride;
-    let l_max = (bh - 2) * lstep;
-    let gerekli = s_max + s_span;
-    let luma_gerekli = l_max + l_span;
-    let s_off0 = bx * 2;
-    let l_off0 = (bx << SX) * 2;
-    assert!(src.len() >= s_off0 + gerekli && dst.len() >= s_off0 + gerekli);
-    assert!(luma.len() >= l_off0 + luma_gerekli);
-    let dst = &mut dst[s_off0..s_off0 + gerekli];
-    let src = &src[s_off0..s_off0 + gerekli];
-    let luma = &luma[l_off0..l_off0 + luma_gerekli];
     const W_Y: [[[i16; 2]; 2]; 2] = [[[27, 17], [17, 27]], [[23, 22], [0, 0]]];
     let (ox00, oy00) = lut_ofset(offsets, SX, SY, 0, 0);
     let (ox10, oy10) = lut_ofset(offsets, SX, SY, 1, 0);
@@ -1048,27 +1029,27 @@ fn fguv_blok_tam_512<
     let lut10: &[[i16; 82]; 32] = chunk(grain_lut, oy10);
 
     if SX == 0 {
-        assert!(s_span >= 64 && l_span >= 64);
+        // Satır imleçleri: bant başına doğrulanan pencerelerden blok başına bir kez kesilir.
+        let mut si = src_p.imlec::<64>(bx * 2);
+        let mut li = luma_p.imlec::<64>((bx << SX) * 2);
+        let mut di = dst_p.imlec::<64>(bx * 2);
         macro_rules! cift32_uygula {
             ($y:expr, $g0:expr, $g1:expr) => {{
-                let y_v: usize = $y;
-                let s_baz0 = (y_v * stride).min(s_max);
-                let l_baz0 = (y_v * lstep).min(l_max);
-                let s_win = &src[s_baz0..s_baz0 + s_span];
-                let s0 = load_u8x64(s_win.first_chunk::<64>().unwrap());
-                let s1 = load_u8x64(s_win[stride..].first_chunk::<64>().unwrap());
-                let l_win = &luma[l_baz0..l_baz0 + l_span];
-                let l0 = load_u8x64(l_win.first_chunk::<64>().unwrap());
-                let l1 = load_u8x64(l_win[lstep..].first_chunk::<64>().unwrap());
+                let [s_a, s_b] = si.satirlar::<2, 64>();
+                let [l_a, l_b] = li.satirlar::<2, 64>();
+                let [d_a, d_b] = di.satirlar_mut::<2, 64>();
+                let s0 = load_u8x64(s_a);
+                let s1 = load_u8x64(s_b);
+                let l0 = load_u8x64(l_a);
+                let l1 = load_u8x64(l_b);
                 let out0 = fguv_32_hesapla::<BPC, N, CSFL>(
                     s0, l0, scaling, $g0, carpan, vmin, vmax, vbdmax, carpan_uv, v_ofs32,
                 );
                 let out1 = fguv_32_hesapla::<BPC, N, CSFL>(
                     s1, l1, scaling, $g1, carpan, vmin, vmax, vbdmax, carpan_uv, v_ofs32,
                 );
-                let d_win = &mut dst[s_baz0..s_baz0 + s_span];
-                store_u8x64(d_win.first_chunk_mut::<64>().unwrap(), out0);
-                store_u8x64(d_win[stride..].first_chunk_mut::<64>().unwrap(), out1);
+                store_u8x64(d_a, out0);
+                store_u8x64(d_b, out1);
             }};
         }
         let (g0_ilk, g1_ilk) = if ystart > 0 {
@@ -1129,34 +1110,27 @@ fn fguv_blok_tam_512<
             }
         }
     } else {
-        assert!(s_span >= 32 && l_span >= 64);
+        let mut si = src_p.imlec::<32>(bx * 2);
+        let mut li = luma_p.imlec::<64>((bx << SX) * 2);
+        let mut di = dst_p.imlec::<32>(bx * 2);
         macro_rules! cift16_uygula {
             ($y:expr, $g:expr) => {{
-                let y_v: usize = $y;
-                let l_baz0 = (y_v * lstep).min(l_max);
-                let l_win = &luma[l_baz0..l_baz0 + l_span];
-                let l0 = load_u8x64(l_win.first_chunk::<64>().unwrap());
-                let l1 = load_u8x64(l_win[lstep..].first_chunk::<64>().unwrap());
+                let [s_a, s_b] = si.satirlar::<2, 32>();
+                let [l_a, l_b] = li.satirlar::<2, 64>();
+                let [d_a, d_b] = di.satirlar_mut::<2, 32>();
+                let l0 = load_u8x64(l_a);
+                let l1 = load_u8x64(l_b);
                 let cift = _mm512_permutex2var_epi16(l0, pw_even, l1);
                 let tek = _mm512_permutex2var_epi16(l0, pw_odd, l1);
                 let avg = _mm512_avg_epu16(cift, tek);
-                let s_baz0 = (y_v * stride).min(s_max);
-                let s_win = &src[s_baz0..s_baz0 + s_span];
-                let s0 = load_u8x32(s_win.first_chunk::<32>().unwrap());
-                let s1 = load_u8x32(s_win[stride..].first_chunk::<32>().unwrap());
+                let s0 = load_u8x32(s_a);
+                let s1 = load_u8x32(s_b);
                 let s = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(s0), s1);
                 let g_v: __m512i = $g;
                 let sc = fguv_32_olcek::<BPC, N, CSFL>(s, avg, scaling, vbdmax, carpan_uv, v_ofs32);
                 let out = gurultu_ekle_32(s, sc, g_v, carpan, vmin, vmax);
-                let d_win = &mut dst[s_baz0..s_baz0 + s_span];
-                store_u8x32(
-                    d_win.first_chunk_mut::<32>().unwrap(),
-                    _mm512_castsi512_si256(out),
-                );
-                store_u8x32(
-                    d_win[stride..].first_chunk_mut::<32>().unwrap(),
-                    _mm512_extracti64x4_epi64::<1>(out),
-                );
+                store_u8x32(d_a, _mm512_castsi512_si256(out));
+                store_u8x32(d_b, _mm512_extracti64x4_epi64::<1>(out));
             }};
         }
         let cur0_ilk = load_i16x16(chunk(&lut00[0], ox00));
@@ -1402,6 +1376,14 @@ fn fguv_govde<
     let pw_odd = load_i16x32(&PW_ODD);
     let mut bx = 0usize;
     if bh == bh_k {
+        let lstep = luma_stride << SY;
+        let (Some(src_p), Some(luma_p), Some(mut dst_p)) = (
+            Pencere::yeni(src, 0, stride, bh_k, pw * 2),
+            Pencere::yeni(luma, 0, lstep, bh_k, luma_min_w),
+            PencereMut::yeni(dst, 0, stride, bh_k, pw * 2),
+        ) else {
+            unreachable!("FG UV 16 bpc: pencere girişte denetlendi")
+        };
         while bx + bstep <= pw {
             if overlap && bx != 0 {
                 offsets[1][0] = offsets[0][0];
@@ -1415,25 +1397,8 @@ fn fguv_govde<
             }
             let xstart = if overlap && bx != 0 { 2 >> SX } else { 0 };
             fguv_blok_tam_512::<BPC, N, SX, SY, CSFL>(
-                dst,
-                src,
-                stride,
-                luma,
-                luma_stride,
-                scaling,
-                grain_lut,
-                &offsets,
-                bx,
-                xstart,
-                ystart,
-                carpan,
-                vmin,
-                vmax,
-                vbdmax,
-                carpan_uv,
-                v_ofs32,
-                pw_even,
-                pw_odd,
+                &src_p, &luma_p, &mut dst_p, scaling, grain_lut, &offsets, bx, xstart, ystart,
+                carpan, vmin, vmax, vbdmax, carpan_uv, v_ofs32, pw_even, pw_odd,
             );
             bx += bstep;
         }
