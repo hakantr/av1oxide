@@ -875,8 +875,9 @@ impl LfFrame {
 
     /// `dav1d_create_lf_mask_intra` (`lf_mask.c:274-325`).
     ///
-    /// `lv` seçili segmentin/yönün dört seviyesidir:
-    /// `[y_dikey, y_yatay, u, v]`.
+    /// `lv` seçili segmentin/yönün dört seviyesidir (bayt 0..3, küçük uçlu):
+    /// `[y_dikey, y_yatay, u, v]`. Yığında bayt bayt yazılıp dword okunan bir
+    /// dizi yerine tek yazmaçta taşınır (yazma->yükleme iletimi bozulması).
     #[allow(clippy::too_many_arguments)]
     pub fn create_mask_intra(
         &mut self,
@@ -887,7 +888,7 @@ impl LfFrame {
         bs: u8,
         ytx: usize,
         uvtx: usize,
-        lv: [u8; 4],
+        lv: u32,
         ay: &mut [u8],
         ly: &mut [u8],
         auv: Option<(&mut [u8], &mut [u8])>,
@@ -898,7 +899,7 @@ impl LfFrame {
         // C yalnız luma dalını `if (bw4 && bh4)` ile korur; kroma dalı
         // `auv` varsa **bw4/bh4 sıfır olsa da** çalışır (`lf_mask.c:299-315`).
         if bw4 > 0 && bh4 > 0 {
-            self.fill_level(bx, by, bw4, bh4, true, lv[0], lv[1]);
+            self.fill_level(bx, by, bw4, bh4, true, lv as u8, (lv >> 8) as u8);
             self.mask_edges_intra(bx, by, bw4, bh4, ytx, ay, ly);
         }
         let Some((auv, luv)) = auv else { return };
@@ -915,8 +916,8 @@ impl LfFrame {
             cbw4,
             cbh4,
             false,
-            lv[2],
-            lv[3],
+            (lv >> 16) as u8,
+            (lv >> 24) as u8,
         );
         self.mask_edges_chroma(
             bx,
@@ -945,7 +946,7 @@ impl LfFrame {
         max_ytx: usize,
         tx_masks: &[u16; 2],
         uvtx: usize,
-        lv: [u8; 4],
+        lv: u32,
         ay: &mut [u8],
         ly: &mut [u8],
         auv: Option<(&mut [u8], &mut [u8])>,
@@ -954,7 +955,7 @@ impl LfFrame {
         let bw4 = usize::from(b_dim[0]).min(iw - bx);
         let bh4 = usize::from(b_dim[1]).min(ih - by);
         if bw4 > 0 && bh4 > 0 {
-            self.fill_level(bx, by, bw4, bh4, true, lv[0], lv[1]);
+            self.fill_level(bx, by, bw4, bh4, true, lv as u8, (lv >> 8) as u8);
             self.mask_edges_inter(bx, by, bw4, bh4, skip, max_ytx, tx_masks, ay, ly);
         }
         let Some((auv, luv)) = auv else { return };
@@ -971,8 +972,8 @@ impl LfFrame {
             cbw4,
             cbh4,
             false,
-            lv[2],
-            lv[3],
+            (lv >> 16) as u8,
+            (lv >> 24) as u8,
         );
         self.mask_edges_chroma(
             bx,

@@ -2974,7 +2974,10 @@ impl<'a> Dec<'a> {
         let seg = usize::from(b.seg_id);
         let t = &self.lflvl[seg];
         let lv = if intra {
-            [t[0][0][0], t[1][0][0], t[2][0][0], t[3][0][0]]
+            u32::from(t[0][0][0])
+                | u32::from(t[1][0][0]) << 8
+                | u32::from(t[2][0][0]) << 16
+                | u32::from(t[3][0][0]) << 24
         } else {
             if !(0..7).contains(&b.ref0) {
                 return;
@@ -2988,7 +2991,10 @@ impl<'a> Dec<'a> {
             // dav1d `decode.c:1893-1900`: `[!is_globalmv]` — GLOBALMV **0**,
             // diğer inter kipler **1**.
             let g = usize::from(!gmv);
-            [t[0][r][g], t[1][r][g], t[2][r][g], t[3][r][g]]
+            u32::from(t[0][r][g])
+                | u32::from(t[1][r][g]) << 8
+                | u32::from(t[2][r][g]) << 16
+                | u32::from(t[3][r][g]) << 24
         };
         if dsp_trace().lf_blk
             && self.by == 0
@@ -3005,7 +3011,7 @@ impl<'a> Dec<'a> {
                 has_chroma,
                 intra,
                 b.seg_id,
-                lv,
+                lv.to_le_bytes(),
                 b.ref0,
                 b.inter_mode,
                 b.comp_type
