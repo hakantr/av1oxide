@@ -33,9 +33,9 @@ use crate::frame::BitDepth;
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_maddubs_epi16, _mm_mulhrs_epi16, _mm_packus_epi16, _mm_set_epi64x,
     _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi32, _mm_srli_si128, _mm_sub_epi8, _mm_unpackhi_epi8,
-    _mm_unpacklo_epi8, _mm256_maddubs_epi16, _mm256_mulhrs_epi16, _mm256_packus_epi16,
-    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_sub_epi8, _mm256_unpackhi_epi8,
-    _mm256_unpacklo_epi8,
+    _mm_unpacklo_epi8, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_maddubs_epi16,
+    _mm256_mulhrs_epi16, _mm256_packus_epi16, _mm256_set_m128i, _mm256_set1_epi8,
+    _mm256_set1_epi16, _mm256_sub_epi8, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
 };
 
 /// 32 baytlık iki yarıdan (`lo`, `hi`) yazmaç.
