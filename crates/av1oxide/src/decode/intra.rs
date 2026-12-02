@@ -8179,13 +8179,14 @@ impl Dec<'_> {
         // uzunluğu) burada açıkça sağlanıyorsa çekirdeğin giriş denetimi
         // atlanır (çekirdekler dilim denetimlidir: ihlal panik, bellek dışı
         // erişim değil). Sağlanmıyorsa tam denetimli yol.
-        let sekil = (pw.wrapping_sub(2) < 127)
-            & (pw & pw.wrapping_sub(1) == 0)
-            & (ph.wrapping_sub(2) < 127)
-            & (ph & 1 == 0);
-        let kaynak_ok =
-            (ph + 6).saturating_mul(ss) + pw + 7 + crate::dsp::mc::MC_KUYRUK <= src.len();
-        let onay = mcd.filter(|_| sekil & kaynak_ok & (bpp == 1));
+        let onay = mcd.filter(|_| {
+            (bpp == 1)
+                & (pw.wrapping_sub(2) < 127)
+                & (pw & pw.wrapping_sub(1) == 0)
+                & (ph.wrapping_sub(2) < 127)
+                & (ph & 1 == 0)
+                & ((ph + 6).saturating_mul(ss) + pw + 7 + crate::dsp::mc::MC_KUYRUK <= src.len())
+        });
         match out {
             McOut::Pic { plane, x, y } => {
                 let off = self.pic.off(*plane, *x, *y);
