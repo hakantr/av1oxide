@@ -366,6 +366,19 @@ pub fn store_u8_kn(dst: &mut [u8], v: __m128i, n: usize) {
     unsafe { _mm_mask_storeu_epi8(dst.as_mut_ptr().cast::<i8>(), k, v) }
 }
 
+/// [`store_u8_kn`]'nin 64 baytlık (`zmm`) karşılığı (`n ≤ 64`): tek maskeli saklama.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+pub fn store_u8x64_kn(dst: &mut [u8], v: __m512i, n: usize) {
+    assert!(n <= 64 && n <= dst.len(), "maskeli saklama dilim dışında");
+    let k = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+    // SAFETY: (1) ISA: `_mm512_mask_storeu_epi8` AVX512BW'dir; işlev bu
+    // özelliği taşır. (2) sınır: maske yalnız `i < n ≤ dst.len()` baytlarını
+    // seçer (yukarıdaki denetim); maskesiz bayta yazılmaz. (3) hizalama/takma
+    // ad: hizasız maskeli saklamadır; `&mut` tek erişim yoludur.
+    unsafe { _mm512_mask_storeu_epi8(dst.as_mut_ptr().cast::<i8>(), k, v) }
+}
+
 /// P36: [`store_u8_kn`]'nin 32 baytlık (`ymm`) karşılığı (`n ≤ 32`).
 #[target_feature(enable = "avx512bw,avx512vl")]
 #[inline]
@@ -377,20 +390,6 @@ pub fn store_u8x32_kn(dst: &mut [u8], v: __m256i, n: usize) {
     // seçer (yukarıdaki denetim); maskesiz bayta yazılmaz. (3) hizalama/takma
     // ad: hizasız maskeli saklamadır; `&mut` tek erişim yoludur.
     unsafe { _mm256_mask_storeu_epi8(dst.as_mut_ptr().cast::<i8>(), k, v) }
-}
-
-/// [`store_u8x32_kn`]'nin 64 baytlık (`zmm`) karşılığı (`n ≤ 64`): `v`'nin
-/// ilk `n` baytı `dst`'nin başına yazılır, öbür baytlar değişmez.
-#[target_feature(enable = "avx512f,avx512bw")]
-#[inline]
-pub fn store_u8x64_kn(dst: &mut [u8], v: __m512i, n: usize) {
-    assert!(n <= 64 && n <= dst.len(), "maskeli saklama dilim dışında");
-    let k = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-    // SAFETY: (1) ISA: `_mm512_mask_storeu_epi8` AVX512BW'dir; işlev bu
-    // özelliği taşır. (2) sınır: maske yalnız `i < n ≤ dst.len()` baytlarını
-    // seçer (yukarıdaki denetim); maskesiz bayta yazılmaz. (3) hizalama/takma
-    // ad: hizasız maskeli saklamadır; `&mut` tek erişim yoludur.
-    unsafe { _mm512_mask_storeu_epi8(dst.as_mut_ptr().cast::<i8>(), k, v) }
 }
 
 /// `v`'nin ilk `n` kelimesini (`n ≤ 32`) `dst`'nin başına yazar (maskeli
