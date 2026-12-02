@@ -8135,6 +8135,37 @@ impl Dec<'_> {
             return true;
         }
         if !((dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h)) {
+            // Sıfır kesirli 8 bpc `Bytes`/`Prep`: blok referansın içindeyse süzgeç
+            // penceresi (−3) gerekmez; dav1d `mc()` koşulu emu_edge çağırmaz. Satırlar
+            // doğrudan kopyalanır (`prep`: `<< 4`), `emu_edge` ve çekirdek çağrısı yok.
+            if (mx_put | my_put) == 0
+                && g.bpp == 1
+                && (dx >= 0)
+                && (dy >= 0)
+                && (dx + pwi <= g.w)
+                && (dy + phi <= g.h)
+            {
+                let so = dy as usize * ss + dx as usize;
+                match out {
+                    McOut::Bytes { dst, stride, off } => {
+                        for r in 0..ph {
+                            let d = *off + r * *stride;
+                            dst[d..d + pw].copy_from_slice(&data[so + r * ss..so + r * ss + pw]);
+                        }
+                        return true;
+                    }
+                    McOut::Prep { tmp } => {
+                        for r in 0..ph {
+                            let sr = &data[so + r * ss..so + r * ss + pw];
+                            for (o, &p) in tmp[r * pw..(r + 1) * pw].iter_mut().zip(sr) {
+                                *o = i16::from(p) << 4;
+                            }
+                        }
+                        return true;
+                    }
+                    McOut::Pic { .. } => {}
+                }
+            }
             return false;
         }
         let bpp = usize::from(g.bpp);
