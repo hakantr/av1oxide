@@ -16,9 +16,9 @@ use crate::dsp::x86::mem::{
     chunk, chunk_mut, load_u16x4, load_u16x8, load_u16x16, store_u16x4, store_u16x8, store_u16x16,
 };
 use crate::dsp::x86::msac::{MASK_LT, MIN_PROB, uv4};
-use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
 #[cfg(not(feature = "msac-trace"))]
-use crate::entropy::msac::{ctx_refill_fast, ctx_refill_val};
+use crate::entropy::msac::ctx_refill_val;
+use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
 #[cfg(not(feature = "msac-trace"))]
 use core::arch::x86_64::_mm256_setzero_si256;
 use core::arch::x86_64::{
@@ -481,7 +481,7 @@ fn decode_ac_2d_avx2_core<const SLH: usize, const UPDATE: bool>(
     rng = new_rng << d;
     cnt = old_cnt - d as i32;
     if (old_cnt as u32) < d {
-        ctx_refill_fast(buf, &mut pos, &mut dif, &mut cnt);
+        (pos, dif, cnt) = ctx_refill_val(buf, pos, dif, cnt);
     }
     if UPDATE {
         let count = u32::from(dc_cdf[3]);
@@ -559,7 +559,7 @@ fn hi_tok_regs<const UPDATE: bool>(
         *rng = new_rng << d;
         *cnt = old_cnt - d as i32;
         if (old_cnt as u32) < d {
-            ctx_refill_fast(buf, pos, dif, cnt);
+            (*pos, *dif, *cnt) = ctx_refill_val(buf, *pos, *dif, *cnt);
         }
 
         if UPDATE {
@@ -591,14 +591,14 @@ fn hi_tok_regs<const UPDATE: bool>(
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 fn read_golomb_regs(
     buf: &[u8],
-    pos: &mut usize,
-    dif: &mut u64,
-    rng: &mut u32,
-    cnt: &mut i32,
-) -> u32 {
-    // Durum yerel değişkenlerde (yazmaç) tutulur; bellek yalnız girişte okunur,
-    // çıkışta yazılır (bit başına yükleme/saklama zinciri yok).
-    let (mut p, mut d, mut r, mut c) = (*pos, *dif, *rng, *cnt);
+    pos: usize,
+    dif: u64,
+    rng: u32,
+    cnt: i32,
+) -> (u32, usize, u64, u32, i32) {
+    // Durum değer olarak girer/çıkar: çağıranın yerel değişkenlerinin adresi
+    // kaçmaz (yazmaçta kalır); bit başına bellek turu yok.
+    let (mut p, mut d, mut r, mut c) = (pos, dif, rng, cnt);
     let mut len = 0u32;
     let mut val = 1u32;
     loop {
@@ -614,8 +614,7 @@ fn read_golomb_regs(
             .wrapping_shl(1)
             .wrapping_add(bool_equi_regs(buf, &mut p, &mut d, &mut r, &mut c));
     }
-    (*pos, *dif, *rng, *cnt) = (p, d, r, c);
-    val.wrapping_sub(1)
+    (val.wrapping_sub(1), p, d, r, c)
 }
 
 #[cfg(not(feature = "msac-trace"))]
@@ -663,9 +662,9 @@ fn dequant_no_qm_avx2_core(
         let sign = bool_equi_regs(buf, &mut pos, &mut dif, &mut rng, &mut cnt);
         let rc_tok = cf[rc] as u32;
         let dq = if rc_tok >= (15 << 11) {
-            let tok = read_golomb_regs(buf, &mut pos, &mut dif, &mut rng, &mut cnt)
-                .wrapping_add(15)
-                & 0xfffff;
+            let (g, p, d, r, c) = read_golomb_regs(buf, pos, dif, rng, cnt);
+            (pos, dif, rng, cnt) = (p, d, r, c);
+            let tok = g.wrapping_add(15) & 0xfffff;
             cul_level += tok;
             ((ac_dq.wrapping_mul(tok) & 0xffffff) >> dq_shift).min(cf_max.wrapping_add(sign))
         } else {
@@ -796,7 +795,7 @@ pub(crate) fn dequant_no_qm_avx2(
 #[inline(always)]
 pub(crate) fn read_golomb_avx2(_token: Avx2Token, s: &mut MsacContext<'_>) -> u32 {
     // SAFETY: (1) ISA: `_token` (`Avx2Token`) `AVX2 + BMI1 + BMI2` yetkisini
-    // kanıtlar. (2) sınır: tampon erişimi `ctx_refill_fast` içinde
+    // kanıtlar. (2) sınır: tampon erişimi `ctx_refill_val` içinde
     // `pos + 8 <= buf.len()` denetimiyle sınırlıdır. (3) hizalama/takma ad:
     // `s` tek `&mut` referanstır; alanlar ayrık `&mut` olarak geçirilir.
     unsafe { read_golomb_avx2_core(s) }
@@ -805,6 +804,7 @@ pub(crate) fn read_golomb_avx2(_token: Avx2Token, s: &mut MsacContext<'_>) -> u3
 #[cfg(not(feature = "msac-trace"))]
 #[target_feature(enable = "avx2,bmi1,bmi2")]
 fn read_golomb_avx2_core(s: &mut MsacContext<'_>) -> u32 {
-    let buf = s.buf;
-    read_golomb_regs(buf, &mut s.pos, &mut s.dif, &mut s.rng, &mut s.cnt)
+    let (g, p, d, r, c) = read_golomb_regs(s.buf, s.pos, s.dif, s.rng, s.cnt);
+    (s.pos, s.dif, s.rng, s.cnt) = (p, d, r, c);
+    g
 }
