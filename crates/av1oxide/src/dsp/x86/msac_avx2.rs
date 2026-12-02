@@ -596,10 +596,13 @@ fn read_golomb_regs(
     rng: &mut u32,
     cnt: &mut i32,
 ) -> u32 {
+    // Durum yerel değişkenlerde (yazmaç) tutulur; bellek yalnız girişte okunur,
+    // çıkışta yazılır (bit başına yükleme/saklama zinciri yok).
+    let (mut p, mut d, mut r, mut c) = (*pos, *dif, *rng, *cnt);
     let mut len = 0u32;
     let mut val = 1u32;
     loop {
-        let bit = bool_equi_regs(buf, pos, dif, rng, cnt);
+        let bit = bool_equi_regs(buf, &mut p, &mut d, &mut r, &mut c);
         if bit != 0 || len >= 32 {
             break;
         }
@@ -609,8 +612,9 @@ fn read_golomb_regs(
         len -= 1;
         val = val
             .wrapping_shl(1)
-            .wrapping_add(bool_equi_regs(buf, pos, dif, rng, cnt));
+            .wrapping_add(bool_equi_regs(buf, &mut p, &mut d, &mut r, &mut c));
     }
+    (*pos, *dif, *rng, *cnt) = (p, d, r, c);
     val.wrapping_sub(1)
 }
 
@@ -632,7 +636,7 @@ fn bool_equi_regs(buf: &[u8], pos: &mut usize, dif: &mut u64, rng: &mut u32, cnt
     *rng = new_rng << d;
     *cnt = old_cnt - d as i32;
     if (old_cnt as u32) < d {
-        ctx_refill_fast(buf, pos, dif, cnt);
+        (*pos, *dif, *cnt) = ctx_refill_val(buf, *pos, *dif, *cnt);
     }
     bit
 }
