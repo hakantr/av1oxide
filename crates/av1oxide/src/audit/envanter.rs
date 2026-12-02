@@ -162,12 +162,12 @@ fn envanter_bloklari_kaynakla_uyumlu() {
         .iter()
         .filter(|(rel, _, _)| rel == "capi/ffi.rs")
         .count();
-    assert_eq!(dsp_blok, 391, "SIMD dsp/ altında 391 blok beklenir");
+    assert_eq!(dsp_blok, 393, "SIMD dsp/ altında 393 blok beklenir");
     assert_eq!(capi_blok, 37, "capi/ffi.rs altında 37 blok beklenir");
     assert_eq!(
         bloklar.len(),
-        428,
-        "beklenen SIMD + C-ABI sınır bloğu sayısı 428 olmalı"
+        430,
+        "beklenen SIMD + C-ABI sınır bloğu sayısı 430 olmalı"
     );
 }
 

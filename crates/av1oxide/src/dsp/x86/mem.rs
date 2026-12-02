@@ -129,6 +129,152 @@ impl<'a, const R: usize, const W: usize> SatirlarMut<'a, R, W> {
     }
 }
 
+/// `rows` satır × `w` bayt erişilebilir pencere: denetim kurulurken **bir kez** yapılır;
+/// [`Pencere::imlec`] ile blok başına `W` baytlık sütun dilimi (`c + W <= w`) tek karşılaştırmayla
+/// alınır ve [`Imlec`] satırları sırayla tüketir (satır başına çarpma/denetim yok).
+#[derive(Clone, Copy)]
+pub struct Pencere<'a> {
+    p: *const u8,
+    stride: usize,
+    rows: usize,
+    w: usize,
+    _m: core::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a> Pencere<'a> {
+    /// `s[o..]` üzerinde `stride` adımlı `rows` satır × `w` bayt pencere; sığmıyorsa `None`.
+    #[inline(always)]
+    #[must_use]
+    pub fn yeni(s: &'a [u8], o: usize, stride: usize, rows: usize, w: usize) -> Option<Self> {
+        let son = stride.checked_mul(rows.checked_sub(1)?)?.checked_add(w)?;
+        let s = s.get(o..)?;
+        (s.len() >= son).then_some(Self {
+            p: s.as_ptr(),
+            stride,
+            rows,
+            w,
+            _m: core::marker::PhantomData,
+        })
+    }
+
+    /// `c` bayt sütunundan başlayan `W` baytlık satır imleci; `c + W <= w` değilse panik.
+    #[inline(always)]
+    #[must_use]
+    pub fn imlec<const W: usize>(&self, c: usize) -> Imlec<'a, W> {
+        assert!(c <= self.w && W <= self.w - c, "Pencere: sütun aralık dışı");
+        Imlec {
+            p: self.p.wrapping_add(c),
+            stride: self.stride,
+            kalan: self.rows,
+            _m: core::marker::PhantomData,
+        }
+    }
+}
+
+/// [`Pencere::imlec`] imleci: kalan satırların ilk `W` baytı; her çağrı `K` satırı tüketip ilerler.
+pub struct Imlec<'a, const W: usize> {
+    p: *const u8,
+    stride: usize,
+    kalan: usize,
+    _m: core::marker::PhantomData<&'a [u8]>,
+}
+
+impl<'a, const W: usize> Imlec<'a, W> {
+    /// Sıradaki `K` satırın ilk `N` baytı; imleç `K` satır ilerler. Kalan satır `K`'dan azsa panik.
+    #[inline(always)]
+    #[must_use]
+    pub fn satirlar<const K: usize, const N: usize>(&mut self) -> [&'a [u8; N]; K] {
+        const { assert!(N <= W && K > 0) };
+        assert!(self.kalan >= K, "Imlec: satır kalmadı");
+        let p = self.p;
+        let stride = self.stride;
+        self.p = p.wrapping_add(K * stride);
+        self.kalan -= K;
+        // SAFETY: (1) ISA: işaretçi aritmetiği ve okuma ek işlemci özelliği gerektirmez.
+        // (2) sınır: `Pencere::yeni` `(rows - 1) * stride + w <= uzunluk` olduğunu taşmasız
+        // doğruladı, `Pencere::imlec` `c + W <= w` olduğunu denetledi; `kalan >= K` iken
+        // `K` satırın her biri `(rows - kalan + k) * stride + c + N` (`N <= W`) ile pencerenin
+        // içindedir. (3) hizalama/takma ad: `[u8; N]` hizası 1'dir; paylaşılan `&'a [u8]`
+        // üzerinden salt okumadır.
+        core::array::from_fn(|k| unsafe { &*p.add(k * stride).cast::<[u8; N]>() })
+    }
+}
+
+/// [`Pencere`]'nin yazılabilir eşi.
+pub struct PencereMut<'a> {
+    p: *mut u8,
+    stride: usize,
+    rows: usize,
+    w: usize,
+    _m: core::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> PencereMut<'a> {
+    /// `s[o..]` üzerinde `stride` adımlı `rows` satır × `w` bayt yazılabilir pencere.
+    #[inline(always)]
+    #[must_use]
+    pub fn yeni(s: &'a mut [u8], o: usize, stride: usize, rows: usize, w: usize) -> Option<Self> {
+        let son = stride.checked_mul(rows.checked_sub(1)?)?.checked_add(w)?;
+        let s = s.get_mut(o..)?;
+        (s.len() >= son).then_some(Self {
+            p: s.as_mut_ptr(),
+            stride,
+            rows,
+            w,
+            _m: core::marker::PhantomData,
+        })
+    }
+
+    /// `c` bayt sütunundan başlayan `W` baytlık yazılabilir satır imleci (`&mut self` tek yazarı
+    /// garanti eder); `c + W <= w` değilse panik.
+    #[inline(always)]
+    #[must_use]
+    pub fn imlec<const W: usize>(&mut self, c: usize) -> ImlecMut<'_, W> {
+        assert!(
+            c <= self.w && W <= self.w - c,
+            "PencereMut: sütun aralık dışı"
+        );
+        ImlecMut {
+            p: self.p.wrapping_add(c),
+            stride: self.stride,
+            kalan: self.rows,
+            _m: core::marker::PhantomData,
+        }
+    }
+}
+
+/// [`PencereMut::imlec`] imleci.
+pub struct ImlecMut<'a, const W: usize> {
+    p: *mut u8,
+    stride: usize,
+    kalan: usize,
+    _m: core::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl<const W: usize> ImlecMut<'_, W> {
+    /// Sıradaki `K` satırın ilk `N` baytı (yazma); imleç `K` satır ilerler. Kalan satır `K`'dan
+    /// azsa ya da `stride < N` (satırlar çakışırdı) ise panik.
+    #[inline(always)]
+    #[must_use]
+    pub fn satirlar_mut<const K: usize, const N: usize>(&mut self) -> [&mut [u8; N]; K] {
+        const { assert!(N <= W && K > 0) };
+        assert!(self.kalan >= K, "ImlecMut: satır kalmadı");
+        assert!(self.stride >= N, "ImlecMut: satırlar çakışır");
+        let p = self.p;
+        let stride = self.stride;
+        self.p = p.wrapping_add(K * stride);
+        self.kalan -= K;
+        // SAFETY: (1) ISA: işaretçi aritmetiği ve yazma ek işlemci özelliği gerektirmez.
+        // (2) sınır: `PencereMut::yeni` `(rows - 1) * stride + w <= uzunluk` olduğunu taşmasız
+        // doğruladı, `PencereMut::imlec` `c + W <= w` olduğunu denetledi; `kalan >= K` iken
+        // `K` satırın her biri pencerenin içindedir. (3) hizalama/takma ad: `[u8; N]` hizası 1'dir;
+        // `stride >= N` satırların ayrık olduğunu, `PencereMut` tek `&mut [u8]` ödünçlü ve `imlec`
+        // `&mut self` aldığı için başka yazar olmadığını garanti eder; dönen referanslar `&mut self`'e
+        // bağlıdır.
+        core::array::from_fn(|k| unsafe { &mut *p.add(k * stride).cast::<[u8; N]>() })
+    }
+}
+
 /// 16 baytı hizasız yükler.
 #[target_feature(enable = "sse2")]
 #[inline]
@@ -643,6 +789,47 @@ mod tests {
         let mut w = [0u8; 4];
         *chunk_mut::<u8, 2>(&mut w, 2) = [7, 8];
         assert_eq!(w, [0, 0, 7, 8]);
+    }
+
+    /// `Pencere`/`Imlec` satırları sırayla, doğru adreslerden tüketir; sığmayan pencere ve
+    /// fazla satır isteği reddedilir (`ImlecMut` yazmaları yalnız kendi sütunlarına düşer).
+    #[test]
+    fn pencere_imlec_sirayla_tuketir_ve_siniri_korur() {
+        use super::{Pencere, PencereMut};
+        let (stride, rows) = (10usize, 6usize);
+        let buf: Vec<u8> = (0..(stride * rows) as u8).collect();
+        // 6 satır x 8 bayt, 2. bayttan: son satır 2 + 5 * 10 + 8 = 60 baytı tam kullanır.
+        assert!(Pencere::yeni(&buf, 2, stride, rows, 8).is_some());
+        assert!(Pencere::yeni(&buf, 3, stride, rows, 8).is_none());
+        assert!(Pencere::yeni(&buf, 2, stride, rows, 9).is_none());
+        let p = Pencere::yeni(&buf, 2, stride, rows, 8).unwrap();
+        let mut im = p.imlec::<4>(4);
+        let [a, b] = im.satirlar::<2, 4>();
+        assert_eq!((a, b), (&[6, 7, 8, 9], &[16, 17, 18, 19]));
+        let [c, d, e, f] = im.satirlar::<4, 3>();
+        assert_eq!(
+            [c, d, e, f],
+            [&[26, 27, 28], &[36, 37, 38], &[46, 47, 48], &[56, 57, 58]]
+        );
+        assert!(
+            std::panic::catch_unwind(|| {
+                let mut im = p.imlec::<4>(4);
+                let _ = im.satirlar::<4, 4>();
+                let _ = im.satirlar::<4, 4>();
+            })
+            .is_err()
+        );
+        assert!(std::panic::catch_unwind(|| p.imlec::<4>(5)).is_err());
+        let mut w = vec![0u8; stride * rows];
+        let mut pm = PencereMut::yeni(&mut w, 2, stride, rows, 8).unwrap();
+        let mut im = pm.imlec::<4>(4);
+        for (k, r) in im.satirlar_mut::<3, 4>().into_iter().enumerate() {
+            *r = [k as u8 + 1; 4];
+        }
+        assert_eq!(&w[6..10], &[1; 4]);
+        assert_eq!(&w[16..20], &[2; 4]);
+        assert_eq!(&w[26..30], &[3; 4]);
+        assert_eq!(w.iter().filter(|&&v| v != 0).count(), 12);
     }
 
     /// P36: çalışma zamanı uzunluklu maskeli yükleme yalnız ilk `n` baytı okur
