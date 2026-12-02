@@ -969,6 +969,71 @@ struct ScalableMotionParams {
     step: i32,
 }
 
+/// Kare başına bir `(referans, düzlem)` çiftinin MC geometrisi ve piksel
+/// dilimi: `mc_block` sık yolunun blok başına yeniden hesaplamadığı (ya da
+/// `refs` → `Arc` → `PicBuf` → `Vec` zincirinden okumadığı) sabitler.
+#[derive(Clone, Copy, Debug, Default)]
+struct McGeo<'a> {
+    /// Referans düzlem pikselleri.
+    data: &'a [u8],
+    /// Düzlem genişliği/yüksekliği (`(boyut + ss) >> ss`).
+    w: i32,
+    h: i32,
+    /// Referans düzlem satır adımı (bayt).
+    stride: usize,
+    /// Kesir maskesi (`15 >> (ss == 0)`) ve `put` ölçeği için sol kaydırma.
+    mmx: i32,
+    mmy: i32,
+    /// Düzlem alt örnekleme kaydırmaları.
+    sh: u32,
+    sv: u32,
+    shx: u32,
+    shy: u32,
+    /// Piksel başına bayt.
+    bpp: u8,
+    /// Sık yol kullanılabilir: ölçeksiz, iz kapalı, düzlem verisi var.
+    ok: bool,
+}
+
+/// [`McGeo`] tablosu: her `(referans, düzlem)` için geometri ve dilim.
+fn mc_geo_kur<'a>(
+    refs: &'a [Option<Arc<RefFrame>>; 8],
+    refidx: &[i8],
+    svc: &[[ScalableMotionParams; 2]; 7],
+    ss_hor: usize,
+    ss_ver: usize,
+) -> [[McGeo<'a>; 3]; 7] {
+    let mut geo = [[McGeo::default(); 3]; 7];
+    let iz_kapali = !dsp_trace().on;
+    for (i, satir) in geo.iter_mut().enumerate() {
+        let Some(r) = refs
+            .get(usize::from(refidx[i] as u8))
+            .and_then(|r| r.as_deref())
+        else {
+            continue;
+        };
+        let hizli = iz_kapali && svc[i][0].scale == 0 && svc[i][1].scale == 0;
+        for (p, g) in satir.iter_mut().enumerate() {
+            let (sh, sv) = if p == 0 { (0, 0) } else { (ss_hor, ss_ver) };
+            *g = McGeo {
+                data: &r.pic.data[p],
+                w: ((r.pic.width + sh) >> sh) as i32,
+                h: ((r.pic.height + sv) >> sv) as i32,
+                stride: r.pic.stride[p],
+                mmx: 15 >> u32::from(sh == 0),
+                mmy: 15 >> u32::from(sv == 0),
+                sh: sh as u32,
+                sv: sv as u32,
+                shx: u32::from(sh == 0),
+                shy: u32::from(sv == 0),
+                bpp: r.pic.bpp as u8,
+                ok: hizli && !r.pic.data[p].is_empty(),
+            };
+        }
+    }
+    geo
+}
+
 /// `mc.mc[f]` çağrısı; 8 bpc AVX512ICL'de işlev işaretçisi yerine doğrudan
 /// `x86::mc::put_dogrudan_icl`.
 #[inline(always)]
@@ -1799,6 +1864,8 @@ struct Dec<'a> {
     tl_4x4_filter: u8,
     /// `f->svc[7][2]` — ölçekli referans ölçek/adım çarpanları.
     svc: [[ScalableMotionParams; 2]; 7],
+    /// Kare başına `[referans][düzlem]` MC geometrisi ([`McGeo`]).
+    mc_geo: [[McGeo<'a>; 3]; 7],
     /// `f->gmv_warp_allowed[7]`.
     gmv_warp_allowed: [bool; 7],
     /// Global motion shear parametreleri (`u.abcd`).
@@ -2629,6 +2696,7 @@ impl<'a> Dec<'a> {
             refrefpoc: [[0; 7]; 7],
             tl_4x4_filter: 0,
             svc: [[ScalableMotionParams::default(); 2]; 7],
+            mc_geo: [[McGeo::default(); 3]; 7],
             gmv_warp_allowed: [false; 7],
             gmv_warp: [[0; 4]; 7],
             jnt_weights: [[0; 7]; 7],
@@ -2722,6 +2790,7 @@ impl<'a> Dec<'a> {
                     && shear.is_some()
                     && dec.svc[i][0].scale == 0;
             }
+            dec.mc_geo = mc_geo_kur(refs, &hdr.refidx, &dec.svc, ss_hor, ss_ver);
             // Mesafe ağırlıklı compound ağırlıkları (`decode.c:3098-3131`).
             if hdr.switchable_comp_refs {
                 const QUANT_DIST_WEIGHT: [[i32; 2]; 3] = [[2, 3], [2, 5], [2, 7]];
@@ -7954,12 +8023,153 @@ impl Dec<'_> {
         Ok(())
     }
 
+    /// [`Self::mc_block`] sık yolu: ölçeksiz referans, iz kapalı, süzgeç
+    /// penceresi (blok − 3 .. + 4) referans düzleminin içinde. Düzlem
+    /// geometrisi kare başına [`McGeo`] tablosundan gelir. Sıfır kesirli `put`
+    /// (`McOut::Pic`) bloğun kendisi içerideyse doğrudan kopyalanır (dav1d
+    /// `mc()` koşulu). İşi yaptıysa `true`; aksi hâlde yan etki yoktur ve
+    /// çağıran genel yola düşer.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn mc_sik(
+        &mut self,
+        plane: usize,
+        ref_idx: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        bh4: usize,
+        mv: Mv,
+        filter2d: u8,
+        out: &mut McOut<'_>,
+    ) -> bool {
+        let g = self.mc_geo[ref_idx][plane];
+        if !g.ok | (filter2d > 9) {
+            return false;
+        }
+        let (hm, vm) = (4usize >> g.sh, 4usize >> g.sv);
+        let (pw, ph) = (bw4 * hm, bh4 * vm);
+        let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
+        let mx_put = ((mvx & g.mmx) << g.shx) as u8;
+        let my_put = ((mvy & g.mmy) << g.shy) as u8;
+        let dx = (bx * hm) as i32 + (mvx >> (3 + g.sh));
+        let dy = (by * vm) as i32 + (mvy >> (3 + g.sv));
+        let (pwi, phi) = (pw as i32, ph as i32);
+        let ss = g.stride;
+        let data = g.data;
+        if let McOut::Pic { plane: dp, x, y } = *out
+            && (mx_put | my_put) == 0
+            && g.bpp == 1
+            && (dx >= 0)
+            && (dy >= 0)
+            && (dx + pwi <= g.w)
+            && (dy + phi <= g.h)
+        {
+            let so = dy as usize * ss + dx as usize;
+            let off = self.pic.off(dp, x, y);
+            let ds = self.pic.stride[dp];
+            let dst = &mut self.pic.data[dp];
+            macro_rules! satirlar {
+                ($n:literal) => {
+                    for r in 0..ph {
+                        let sr = so + r * ss;
+                        let dr = off + r * ds;
+                        dst[dr..dr + $n].copy_from_slice(&data[sr..sr + $n]);
+                    }
+                };
+            }
+            match pw {
+                2 => satirlar!(2),
+                4 => satirlar!(4),
+                8 => satirlar!(8),
+                16 => satirlar!(16),
+                32 => satirlar!(32),
+                64 => satirlar!(64),
+                128 => satirlar!(128),
+                _ => return false,
+            }
+            return true;
+        }
+        if !((dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h)) {
+            return false;
+        }
+        let bpp = usize::from(g.bpp);
+        let dolgu_ofs = (dy as usize - 3) * ss + (dx as usize - 3) * bpp;
+        let src = &data[dolgu_ofs..];
+        let (bd, bmax) = (self.bd, self.bd.max_sample() as u16);
+        let mc = self.bdsp.mc();
+        let mcd = self.bdsp.mc_paketli8();
+        let f = usize::from(filter2d);
+        match out {
+            McOut::Pic { plane, x, y } => {
+                let off = self.pic.off(*plane, *x, *y);
+                let ds = self.pic.stride[*plane];
+                mc_put_cagir(
+                    mc,
+                    mcd,
+                    f,
+                    &mut self.pic.data[*plane][off..],
+                    ds,
+                    src,
+                    ss,
+                    pw,
+                    ph,
+                    mx_put,
+                    my_put,
+                    bd,
+                    bmax,
+                );
+            }
+            McOut::Bytes { dst, stride, off } => {
+                mc_put_cagir(
+                    mc,
+                    mcd,
+                    f,
+                    &mut dst[*off..],
+                    *stride,
+                    src,
+                    ss,
+                    pw,
+                    ph,
+                    mx_put,
+                    my_put,
+                    bd,
+                    bmax,
+                );
+            }
+            McOut::Prep { tmp } => {
+                mc_prep_cagir(mc, mcd, f, tmp, src, ss, pw, ph, mx_put, my_put, bd, bmax);
+            }
+        }
+        true
+    }
+
     /// `mc()` (`recon_tmpl.c:938-1048`) — tek blok MC; ölçekli referans dâhil.
     ///
     /// `out` hedefi seçer: kare düzlemi (`dst8`), ham bayt dilimi (OBMC
     /// `lap`) ya da `i16` ara tampon (`tmp`, compound).
     #[allow(clippy::too_many_arguments)]
     fn mc_block(
+        &mut self,
+        plane: usize,
+        ref_idx: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        bh4: usize,
+        mv: Mv,
+        filter2d: u8,
+        mut out: McOut<'_>,
+    ) -> Result<()> {
+        if self.mc_sik(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, &mut out) {
+            return Ok(());
+        }
+        self.mc_block_genel(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn mc_block_genel(
         &mut self,
         plane: usize,
         ref_idx: usize,
@@ -11063,6 +11273,7 @@ fn decode_tiles_parallel(
                 refrefpoc,
                 tl_4x4_filter: 0,
                 svc,
+                mc_geo: mc_geo_kur(&refs_w, &hdr_w.refidx, &svc, ss_hor, ss_ver),
                 gmv_warp_allowed,
                 gmv_warp,
                 jnt_weights,
