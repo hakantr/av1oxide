@@ -1674,6 +1674,44 @@ mod tests {
             assert_eq!(a.buf_pos(), b.buf_pos(), "tüketilen bayt aynı olmalı");
         }
     }
+
+    /// Algılanan ISA'nın (x86_64 AVX2'de yazmaç yolu `read_golomb_avx2`) golomb'u skaler ISA ile
+    /// değer ve tüm çözücü durumuyla (`dif`, `rng`, `cnt`, `pos`) birebir aynı çözmesi.
+    #[cfg(all(target_arch = "x86_64", not(miri)))]
+    #[test]
+    fn golomb_algilanan_isa_skalerle_ayni() {
+        use crate::{cpu::CpuFlags, dsp::DspDispatch};
+        let isa = DspDispatch::select(CpuFlags::detect()).msac_isa();
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for case in 0..4_000 {
+            let mut buf = vec![0u8; case % 64];
+            for b in &mut buf {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1);
+                // Sıfır ağırlıklı baytlar: uzun golomb önekleri ve veri sonu dolgusu.
+                *b = if state >> 62 == 0 {
+                    (state >> 33) as u8
+                } else {
+                    0
+                };
+            }
+            let mut a = MsacContext::init_with_isa(&buf, true, isa);
+            let mut b = MsacContext::init(&buf, true);
+            for _ in 0..3 {
+                assert_eq!(
+                    read_golomb(&mut a),
+                    read_golomb(&mut b),
+                    "tampon {case}: değer"
+                );
+                assert_eq!(
+                    (a.dif(), a.rng(), a.cnt(), a.buf_pos()),
+                    (b.dif(), b.rng(), b.cnt(), b.buf_pos()),
+                    "tampon {case}: çözücü durumu"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(all(test, feature = "std"))]
