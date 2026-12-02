@@ -22,11 +22,12 @@ use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
 #[cfg(not(feature = "msac-trace"))]
 use core::arch::x86_64::_mm256_setzero_si256;
 use core::arch::x86_64::{
-    _mm_add_epi16, _mm_and_si128, _mm_avg_epu16, _mm_cmpeq_epi16, _mm_cvtsi32_si128,
-    _mm_cvtsi128_si64, _mm_max_epu16, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_set1_epi16,
-    _mm_slli_epi16, _mm_sra_epi16, _mm_srli_epi16, _mm_sub_epi16, _mm256_add_epi16,
-    _mm256_and_si256, _mm256_avg_epu16, _mm256_cmpeq_epi16, _mm256_max_epu16, _mm256_movemask_epi8,
-    _mm256_mulhi_epu16, _mm256_set1_epi16, _mm256_slli_epi16, _mm256_sra_epi16, _mm256_srli_epi16,
+    _mm_add_epi16, _mm_and_si128, _mm_avg_epu16, _mm_blendv_epi8, _mm_cmpeq_epi16,
+    _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_insert_epi16, _mm_max_epu16, _mm_movemask_epi8,
+    _mm_mulhi_epu16, _mm_set1_epi16, _mm_setr_epi16, _mm_slli_epi16, _mm_sra_epi16, _mm_srli_epi16,
+    _mm_sub_epi16, _mm256_add_epi16, _mm256_and_si256, _mm256_avg_epu16, _mm256_blendv_epi8,
+    _mm256_cmpeq_epi16, _mm256_max_epu16, _mm256_movemask_epi8, _mm256_mulhi_epu16,
+    _mm256_set1_epi16, _mm256_setr_epi16, _mm256_slli_epi16, _mm256_sra_epi16, _mm256_srli_epi16,
     _mm256_sub_epi16,
 };
 
@@ -66,8 +67,16 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
         let delta = _mm_sub_epi16(diff, eq);
         let mask_lt = load_u16x4(chunk::<u16, 4>(&MASK_LT[nsym], 0));
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
-        store_u16x4(cdf, m0_new);
-        cdf[nsym] = (count + u32::from(count < 32)) as u16;
+        let sel = _mm_cmpeq_epi16(
+            _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7),
+            _mm_set1_epi16(nsym as i16),
+        );
+        let yeni = _mm_blendv_epi8(
+            m0_new,
+            _mm_set1_epi16((count + u32::from(count < 32)) as i16),
+            sel,
+        );
+        store_u16x4(cdf, yeni);
     }
 
     val
@@ -113,8 +122,16 @@ fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
         let delta = _mm_sub_epi16(diff, eq);
         let mask_lt = load_u16x8(chunk::<u16, 8>(&MASK_LT[nsym], 0));
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
-        store_u16x8(cdf, m0_new);
-        cdf[nsym] = (count + u32::from(count < 32)) as u16;
+        let sel = _mm_cmpeq_epi16(
+            _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7),
+            _mm_set1_epi16(nsym as i16),
+        );
+        let yeni = _mm_blendv_epi8(
+            m0_new,
+            _mm_set1_epi16((count + u32::from(count < 32)) as i16),
+            sel,
+        );
+        store_u16x8(cdf, yeni);
     }
 
     val
@@ -160,8 +177,16 @@ fn adapt16_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
         let delta = _mm256_sub_epi16(diff, eq);
         let mask_lt = load_u16x16(&MASK_LT[nsym]);
         let m0_new = _mm256_add_epi16(m0, _mm256_and_si256(delta, mask_lt));
-        store_u16x16(cdf, m0_new);
-        cdf[nsym] = (count + u32::from(count < 32)) as u16;
+        let sel = _mm256_cmpeq_epi16(
+            _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
+            _mm256_set1_epi16(nsym as i16),
+        );
+        let yeni = _mm256_blendv_epi8(
+            m0_new,
+            _mm256_set1_epi16((count + u32::from(count < 32)) as i16),
+            sel,
+        );
+        store_u16x16(cdf, yeni);
     }
 
     val
@@ -215,8 +240,7 @@ fn hi_tok_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
     }
 
     if update {
-        store_u16x4(cdf, m0);
-        cdf[3] = count as u16;
+        store_u16x4(cdf, _mm_insert_epi16::<3>(m0, count as i32));
     }
     tok
 }
@@ -400,8 +424,10 @@ fn decode_ac_2d_avx2_core<const SLH: usize, const UPDATE: bool>(
             let diff = _mm_sra_epi16(_mm_sub_epi16(target, m0), rate_v);
             let delta = _mm_sub_epi16(diff, eq);
             let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
-            store_u16x4(cdf, m0_new);
-            cdf[3] = (count + u32::from(count < 32)) as u16;
+            store_u16x4(
+                cdf,
+                _mm_insert_epi16::<3>(m0_new, (count + u32::from(count < 32)) as i32),
+            );
         }
 
         if val == 3 {
@@ -465,8 +491,10 @@ fn decode_ac_2d_avx2_core<const SLH: usize, const UPDATE: bool>(
         let diff = _mm_sra_epi16(_mm_sub_epi16(target, m0), rate_v);
         let delta = _mm_sub_epi16(diff, eq);
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
-        store_u16x4(dc_cdf, m0_new);
-        dc_cdf[3] = (count + u32::from(count < 32)) as u16;
+        store_u16x4(
+            dc_cdf,
+            _mm_insert_epi16::<3>(m0_new, (count + u32::from(count < 32)) as i32),
+        );
     }
     if dc_tok == 3 {
         let mag =
@@ -552,8 +580,7 @@ fn hi_tok_regs<const UPDATE: bool>(
     }
 
     if UPDATE {
-        store_u16x4(cdf, m0);
-        cdf[3] = count as u16;
+        store_u16x4(cdf, _mm_insert_epi16::<3>(m0, count as i32));
     }
     tok
 }

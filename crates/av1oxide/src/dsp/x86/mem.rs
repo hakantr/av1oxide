@@ -853,11 +853,10 @@ pub fn load_u16x4(src: &[u16; 4]) -> __m128i {
 #[target_feature(enable = "sse2")]
 #[inline]
 pub fn store_u16x4(dst: &mut [u16; 4], v: __m128i) {
+    // Tek 8 baytlık saklama: dört ayrı u16 saklaması (`vmovd` + `vpextrw` +
+    // `mov`) sonraki 8 baytlık yüklemeyle yazma-yükleme iletimini bozuyordu.
     let w = core::arch::x86_64::_mm_cvtsi128_si64(v) as u64;
-    dst[0] = w as u16;
-    dst[1] = (w >> 16) as u16;
-    dst[2] = (w >> 32) as u16;
-    dst[3] = (w >> 48) as u16;
+    *bytemuck::cast_mut::<[u16; 4], [u8; 8]>(dst) = w.to_le_bytes();
 }
 
 /// P47: 8 u16'yı (`16` bayt) hizasız yükler (`unsafe` yok: `load_u8x16` üzerinden).
@@ -880,13 +879,7 @@ pub fn load_u16x8(src: &[u16; 8]) -> __m128i {
 #[target_feature(enable = "sse2")]
 #[inline]
 pub fn store_u16x8(dst: &mut [u16; 8], v: __m128i) {
-    let mut b = [0u8; 16];
-    store_u8x16(&mut b, v);
-    let mut i = 0;
-    while i < 8 {
-        dst[i] = u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
-        i += 1;
-    }
+    store_u8x16(bytemuck::cast_mut::<[u16; 8], [u8; 16]>(dst), v);
 }
 
 /// P47: 16 u16'yı (`32` bayt) hizasız yükler (`unsafe` yok: `load_u8x32` üzerinden).
@@ -909,11 +902,5 @@ pub fn load_u16x16(src: &[u16; 16]) -> __m256i {
 #[target_feature(enable = "avx2")]
 #[inline]
 pub fn store_u16x16(dst: &mut [u16; 16], v: __m256i) {
-    let mut b = [0u8; 32];
-    store_u8x32(&mut b, v);
-    let mut i = 0;
-    while i < 16 {
-        dst[i] = u16::from_le_bytes([b[2 * i], b[2 * i + 1]]);
-        i += 1;
-    }
+    store_u8x32(bytemuck::cast_mut::<[u16; 16], [u8; 32]>(dst), v);
 }
