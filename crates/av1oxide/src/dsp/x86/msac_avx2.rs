@@ -789,3 +789,22 @@ pub(crate) fn dequant_no_qm_avx2(
     // (3) hizalama/takma ad: `s` ve `cf` ayrık `&mut` referanslardır.
     unsafe { dequant_no_qm_avx2_core(s, cf, rc, ac_dq, dq_shift, cf_max, cul_level) }
 }
+
+/// `read_golomb` (`recon_tmpl.c:49-57`) AVX2+BMI1+BMI2 girişi: durum yazmaçta
+/// (bit başına bellek turu yok); `decode/coef.rs` DC/QM yolları için.
+#[cfg(not(feature = "msac-trace"))]
+#[inline(always)]
+pub(crate) fn read_golomb_avx2(_token: Avx2Token, s: &mut MsacContext<'_>) -> u32 {
+    // SAFETY: (1) ISA: `_token` (`Avx2Token`) `AVX2 + BMI1 + BMI2` yetkisini
+    // kanıtlar. (2) sınır: tampon erişimi `ctx_refill_fast` içinde
+    // `pos + 8 <= buf.len()` denetimiyle sınırlıdır. (3) hizalama/takma ad:
+    // `s` tek `&mut` referanstır; alanlar ayrık `&mut` olarak geçirilir.
+    unsafe { read_golomb_avx2_core(s) }
+}
+
+#[cfg(not(feature = "msac-trace"))]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+fn read_golomb_avx2_core(s: &mut MsacContext<'_>) -> u32 {
+    let buf = s.buf;
+    read_golomb_regs(buf, &mut s.pos, &mut s.dif, &mut s.rng, &mut s.cnt)
+}

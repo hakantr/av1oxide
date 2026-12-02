@@ -111,10 +111,10 @@
 //! - Üretim kaynaklarında haricî `.asm` / `.S` veya satır içi `asm!` / `global_asm!` kullanılmaz.
 //! - `crates/av1oxide/src` altındaki `219` kaynak dosyadan `125`'i doğrudan `#![forbid(unsafe_code)]`
 //!   taşır (kalan `5` üst modül kökü `0` `unsafe` bloğu içerir); yalnız [`audit::UNSAFE_EXEMPTIONS`]
-//!   içindeki `88` `x86_64`/`aarch64` SIMD dosyası (`0` `unsafe fn`, `384` `// SAFETY:` belgeli
+//!   içindeki `88` `x86_64`/`aarch64` SIMD dosyası (`0` `unsafe fn`, `385` `// SAFETY:` belgeli
 //!   `unsafe` blok) ve `1` C-ABI sınır dosyası (`capi/ffi.rs`: `19` `#[cfg_attr(feature = "capi", unsafe(no_mangle))]`
 //!   C giriş noktası + `1` `VaList` köprüsü + `1` varsayılan günlük geri çağrısı olmak üzere `21` `unsafe extern "C" fn`
-//!   ve `37` `// SAFETY:` belgeli `unsafe` blok; toplam `421` blok) dar kapsamlı işlemler için muaf tutulur.
+//!   ve `37` `// SAFETY:` belgeli `unsafe` blok; toplam `422` blok) dar kapsamlı işlemler için muaf tutulur.
 //!
 //! ## Bağımlılık Politikası
 //!

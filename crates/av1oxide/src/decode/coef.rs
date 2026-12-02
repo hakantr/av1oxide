@@ -148,6 +148,10 @@ impl QmSel {
 #[cold]
 #[inline(never)]
 fn read_golomb(msac: &mut MsacContext<'_>) -> u32 {
+    #[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+    if let crate::entropy::msac::MsacIsa::Avx2(_, t_avx2) = msac.isa() {
+        return crate::dsp::x86::msac_avx2::read_golomb_avx2(t_avx2, msac);
+    }
     let mut len = 0u32;
     let mut val = 1u32;
     while msac.decode_bool_equi() == 0 && len < 32 {
