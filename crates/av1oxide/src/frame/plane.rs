@@ -141,6 +141,18 @@ impl PlaneLayout {
                 rhs: align - 1,
             })?
             & !(align - 1);
+        // Satır adımı 1024 baytın katıysa bir superblok satırları aynı L1/L2
+        // kümelerine düşer ve birbirini dışarı atar (dav1d `picture.c` aynı
+        // önlemi alır): iki hizalama birimi eklenir.
+        let stride = if stride & 1023 == 0 {
+            stride.checked_add(align * 2).ok_or(Error::SizeOverflow {
+                stage: SizeStage::Stride,
+                lhs: stride,
+                rhs: align * 2,
+            })?
+        } else {
+            stride
+        };
 
         let area = stride.checked_mul(height).ok_or(Error::SizeOverflow {
             stage: SizeStage::PlaneArea,
@@ -719,6 +731,24 @@ mod tests {
     use alloc::sync::Arc;
     use alloc::vec;
     use alloc::vec::Vec;
+
+    /// Satır adımı 1024 baytın katı olmamalı (L1/L2 küme çakışması); diğer
+    /// genişliklerde adım yalnız hizalamayla belirlenir.
+    #[test]
+    fn stride_1024_kati_olmaz() {
+        for (w, bd, beklenen) in [
+            (8192, BitDepth::Eight, 8192 + 128),
+            (4096, BitDepth::Eight, 4096 + 128),
+            (512, BitDepth::Ten, 1024 + 128),
+            (7680, BitDepth::Eight, 7680),
+            (1920, BitDepth::Eight, 1920),
+            (432, BitDepth::Eight, 448),
+        ] {
+            let l = PlaneLayout::compute(w, 64, bd, 64, 0).unwrap();
+            assert_eq!(l.stride(), beklenen, "genişlik {w}");
+            assert_ne!(l.stride() & 1023, 0, "genişlik {w}");
+        }
+    }
 
     struct Kaynak(Vec<u8>);
 
