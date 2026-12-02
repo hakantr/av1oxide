@@ -173,11 +173,7 @@ const fn dikey_cift_kur() -> DikeyCift {
 
 /// [`DIKEY_CIFT`] satırı: filtre türü `t`, boyut (`h`), alt piksel `m ≥ 1`.
 #[inline(always)]
-fn dikey_cift<const NP: usize, const PREP: bool>(
-    t: usize,
-    boyut: usize,
-    m: u8,
-) -> &'static [i32; 4] {
+fn dikey_cift<const NP: usize, const PREP: bool>(t: usize, boyut: usize, m: u8) -> &'static [i32; 4] {
     let tablo = if boyut > 4 { t } else { 3 + (t & 1) };
     &DIKEY_CIFT[usize::from(PREP)][(8 - 2 * NP) / 2][tablo][usize::from(m) - 1]
 }
