@@ -312,6 +312,11 @@ struct SharedQueue {
     /// Etkin `std::thread::scope` şerit aşamalarının tuttuğu ek iş parçacığı sayısı.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     scoped_active: CachePadded<AtomicUsize>,
+    /// Şerit aşamaları için kalıcı (tembel kurulan) `rayon-core` havuzu: aşama başına
+    /// `std::thread::scope` ile iş parçacığı açma (kare başına onlarca `clone`) yerine
+    /// ödünç veriyle çalışan, kalıcı iş parçacıkları.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    scoped_pool: std::sync::OnceLock<Option<rayon_core::ThreadPool>>,
 }
 
 struct QueueState {
@@ -593,6 +598,7 @@ impl WorkerPool {
                 work_cv: Condvar::new(),
                 progress_cv: Condvar::new(),
                 scoped_active: CachePadded::new(AtomicUsize::new(0)),
+                scoped_pool: std::sync::OnceLock::new(),
             });
             let mut workers = Vec::with_capacity(n_threads - 1);
             for worker_id in 1..n_threads {
@@ -823,6 +829,94 @@ impl WorkerPool {
                 Err(actual) => cur = actual,
             }
         }
+    }
+
+    /// Kalıcı şerit havuzu (`n_threads - 1` iş parçacığı); kurulamazsa `None`.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn scoped_pool(&self) -> Option<&rayon_core::ThreadPool> {
+        let shared = self.shared.as_ref()?;
+        shared
+            .scoped_pool
+            .get_or_init(|| {
+                rayon_core::ThreadPoolBuilder::new()
+                    .num_threads(self.n_threads.saturating_sub(1).max(1))
+                    .stack_size(WORKER_STACK_SIZE)
+                    .thread_name(|i| alloc::format!("av1oxide-s{i}"))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    /// `run`'u çağıran iş parçacığında bir kez ve `n_spawn` yardımcıda çalıştırır
+    /// (borçlu veriyle; kalıcı havuz yoksa `std::thread::scope`'a düşer). Dönüş:
+    /// bir çalıştırma panikledi mi.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn scoped_run(&self, n_spawn: usize, run: &(dyn Fn() + Sync)) -> bool {
+        let panicked = AtomicBool::new(false);
+        let go = || {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
+                panicked.store(true, Ordering::Release);
+            }
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(tp) = self.scoped_pool() {
+                tp.in_place_scope(|s| {
+                    for _ in 0..n_spawn {
+                        s.spawn(|_| go());
+                    }
+                    go();
+                });
+            } else {
+                thread::scope(|s| {
+                    for _ in 0..n_spawn {
+                        // Açılamayan işçi atlanır; kuyruğu çağıran iş parçacığı boşaltır.
+                        if thread::Builder::new().spawn_scoped(s, go).is_err() {
+                            break;
+                        }
+                    }
+                    go();
+                });
+            }
+        }));
+        res.is_err() || panicked.load(Ordering::Acquire)
+    }
+
+    /// [`Self::scoped_run`]'ın işçi başına değiştirilebilir durumlu biçimi: `rest`'teki her
+    /// öğe bir yardımcıda, `first` çağıranda `run`'a verilir.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn scoped_run_each<W: Send>(
+        &self,
+        first: &mut W,
+        rest: &mut [W],
+        run: &(dyn Fn(&mut W) + Sync),
+    ) -> bool {
+        let panicked = AtomicBool::new(false);
+        let go = |w: &mut W| {
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(w))).is_err() {
+                panicked.store(true, Ordering::Release);
+            }
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(tp) = self.scoped_pool() {
+                tp.in_place_scope(|s| {
+                    for w in rest.iter_mut() {
+                        s.spawn(|_| go(w));
+                    }
+                    go(first);
+                });
+            } else {
+                thread::scope(|s| {
+                    for w in rest.iter_mut() {
+                        if thread::Builder::new().spawn_scoped(s, || go(w)).is_err() {
+                            break;
+                        }
+                    }
+                    go(first);
+                });
+            }
+        }));
+        res.is_err() || panicked.load(Ordering::Acquire)
     }
 
     /// `tasks` vektöründeki her `&mut T` öğesini kalıcı `WorkerPool` iş

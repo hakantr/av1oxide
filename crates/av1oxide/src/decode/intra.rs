@@ -11444,39 +11444,10 @@ fn decode_tiles_parallel(
                 };
 
                 let n_spawn = guard.total_threads().min(n_merge_tasks).saturating_sub(1);
-                let panicked = core::sync::atomic::AtomicBool::new(false);
-                let panicked_ref = &panicked;
-                let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    std::thread::scope(|s| {
-                        for _ in 0..n_spawn {
-                            // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi
-                            // atlanır ve paylaşılan kuyruğu çağıran iş parçacığı boşaltır.
-                            if std::thread::Builder::new()
-                                .spawn_scoped(s, || {
-                                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                        run_merge,
-                                    ))
-                                    .is_err()
-                                    {
-                                        panicked_ref
-                                            .store(true, core::sync::atomic::Ordering::Release);
-                                    }
-                                })
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run_merge))
-                            .is_err()
-                        {
-                            panicked_ref.store(true, core::sync::atomic::Ordering::Release);
-                        }
-                    });
-                }));
+                let scope_failed = pool.scoped_run(n_spawn, &run_merge);
                 drop(queue);
                 drop(guard);
-                if scope_res.is_err() || panicked.load(core::sync::atomic::Ordering::Acquire) {
+                if scope_failed {
                     return Err(Error::InvalidState("paralel işçi görevi panikledi"));
                 }
             }

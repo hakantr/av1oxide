@@ -1250,45 +1250,13 @@ fn apply_parallel_sbrows(
                     }
                 };
 
-                let panicked = core::sync::atomic::AtomicBool::new(false);
-                let panicked_ref = &panicked;
                 let mut scope_failed = false;
                 if let Some((first_wb, rest_wbs)) = worker_bufs.split_first_mut() {
-                    let scope_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        std::thread::scope(|s| {
-                            for wb in rest_wbs {
-                                // `Scope::spawn` iş parçacığı açılamazsa panikler; açılamayan işçi
-                                // atlanır ve paylaşılan kuyruğu çağıran iş parçacığı boşaltır.
-                                if std::thread::Builder::new()
-                                    .spawn_scoped(s, || {
-                                        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-                                            || run_worker(wb),
-                                        ))
-                                        .is_err()
-                                        {
-                                            panicked_ref
-                                                .store(true, core::sync::atomic::Ordering::Release);
-                                        }
-                                    })
-                                    .is_err()
-                                {
-                                    break;
-                                }
-                            }
-                            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                run_worker(first_wb)
-                            }))
-                            .is_err()
-                            {
-                                panicked_ref.store(true, core::sync::atomic::Ordering::Release);
-                            }
-                        });
-                    }));
-                    scope_failed = scope_res.is_err();
+                    scope_failed = pool.scoped_run_each(first_wb, rest_wbs, &run_worker);
                 }
                 drop(queue);
                 drop(guard);
-                if scope_failed || panicked.load(core::sync::atomic::Ordering::Acquire) {
+                if scope_failed {
                     return Err(crate::error::Error::InvalidState(
                         "paralel işçi görevi panikledi",
                     ));
