@@ -42,6 +42,7 @@ use super::mem::{
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Filter2d, McPrepFn, McPutFn};
 use core::arch::x86_64::{
+    _mm256_castsi256_si128,
     __m128i, _mm_cvtsi128_si64, _mm_setzero_si128, _mm512_alignr_epi64, _mm512_castsi128_si512,
     _mm512_castsi512_si128, _mm512_extracti32x4_epi32, _mm512_inserti32x4, _mm512_shuffle_i64x2,
 };
@@ -57,7 +58,7 @@ use core::arch::x86_64::{
 };
 use core::arch::x86_64::{
     _mm_cvtsi128_si32, _mm_extract_epi32, _mm_extract_epi64, _mm256_alignr_epi64,
-    _mm256_setzero_si256, _mm256_srai_epi16, _mm512_broadcast_i32x4, _mm512_cvtepi32_epi16,
+    _mm256_extracti128_si256, _mm256_setzero_si256, _mm256_srai_epi16, _mm512_cvtusepi16_epi8, _mm512_max_epi16, _mm512_broadcast_i32x4, _mm512_cvtepi32_epi16,
     _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
     _mm512_mask_broadcast_i32x4, _mm512_max_epi32, _mm512_permutex2var_epi16, _mm512_shuffle_epi8,
 };
@@ -878,6 +879,103 @@ fn h8_vnni_yatay<const PREP: bool>(
             *chunk_mut::<u8, 8>(hd.dst, y * ds) = _mm_cvtsi128_si64(b8).to_le_bytes();
             *chunk_mut::<u8, 8>(hd.dst, (y + 1) * ds) = _mm_extract_epi64::<1>(b8).to_le_bytes();
         }
+    }
+}
+
+/// `w = 16` yalnız dikey, bilinear dışı (dav1d `.v_w16` yöntemi): üç ardışık
+/// satır bir zmm'de (`[r0 | r1 | r2]`), tek `vpermb` iki çıkış satırının
+/// ikililerini birden kurar (`[lo(r0,r1) | hi(r0,r1) | lo(r1,r2) | hi(r1,r2)]`);
+/// `N/2` ikili kayan pencerede, `pmaddubsw` ve toplama zmm'de. Çıkış `put`:
+/// iki satır tek `vpmovuswb`; `prep`: iki satır tek 64 baytlık saklama.
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+pub(super) fn yol_v16_avx512<const FV: usize, const PREP: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    my: u8,
+) {
+    let f = filtre_satiri(FV, h, my);
+    match tap(FV, h) {
+        8 => v16_avx512::<8, PREP>(hd, src, ss, h, &kat_b::<8>(f)),
+        6 => v16_avx512::<6, PREP>(hd, src, ss, h, &kat_b::<6>(f)),
+        _ => v16_avx512::<4, PREP>(hd, src, ss, h, &kat_b::<4>(f)),
+    }
+}
+
+static V16_PERM: [u8; 64] = v16_perm();
+
+const fn v16_perm() -> [u8; 64] {
+    let mut m = [0u8; 64];
+    let mut l = 0;
+    while l < 4 {
+        let (ra, rb) = if l < 2 { (0, 1) } else { (1, 2) };
+        let mut q = 0;
+        while q < 16 {
+            let r = if q % 2 == 0 { ra } else { rb };
+            m[16 * l + q] = (16 * r + (l % 2) * 8 + q / 2) as u8;
+            q += 1;
+        }
+        l += 1;
+    }
+    m
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+fn v16_avx512<const N: usize, const PREP: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    c: &[__m512i; 4],
+) {
+    let s = (8 - N) / 2;
+    let n = N / 2;
+    let perm = load_u8x64(&V16_PERM);
+    let yuk = |j: usize| load_u8x16(chunk(src, j * ss + 3));
+    let kur = |r0: __m128i, r1: __m128i, r2: __m128i| {
+        let z = _mm512_inserti32x4::<2>(
+            _mm512_inserti32x4::<1>(_mm512_castsi128_si512(r0), r1),
+            r2,
+        );
+        _mm512_permutexvar_epi8(perm, z)
+    };
+    let mut satir = [_mm_setzero_si128(); 9];
+    for (j, sj) in satir.iter_mut().enumerate().take(N + 1) {
+        *sj = yuk(s + j);
+    }
+    let mut p = [_mm512_setzero_si512(); 4];
+    for (k, pk) in p.iter_mut().enumerate().take(n) {
+        *pk = kur(satir[2 * k], satir[2 * k + 1], satir[2 * k + 2]);
+    }
+    let mut son = satir[N];
+    let mut y = 0;
+    let mut oa = (s + N + 1) * ss + 3;
+    loop {
+        let mut acc = _mm512_maddubs_epi16(p[0], c[0]);
+        for k in 1..n {
+            acc = _mm512_add_epi16(acc, _mm512_maddubs_epi16(p[k], c[k]));
+        }
+        let v = yuv_v::<PREP, false>(acc);
+        if PREP {
+            store_i16x32(chunk_mut(hd.tmp, y * 16), v);
+        } else {
+            let b = _mm512_cvtusepi16_epi8(_mm512_max_epi16(v, _mm512_setzero_si512()));
+            let ds = hd.ds;
+            store_u8x16(chunk_mut(hd.dst, y * ds), _mm256_castsi256_si128(b));
+            store_u8x16(chunk_mut(hd.dst, (y + 1) * ds), _mm256_extracti128_si256::<1>(b));
+        }
+        y += 2;
+        if y >= h {
+            break;
+        }
+        let a = load_u8x16(chunk(src, oa));
+        let b = load_u8x16(chunk(src, oa + ss));
+        oa += 2 * ss;
+        let nw = kur(son, a, b);
+        p = core::array::from_fn(|k| if k + 1 < n { p[k + 1] } else { nw });
+        son = b;
     }
 }
 
