@@ -220,7 +220,20 @@ fn p42_fgy16_fguv16_avx512_skalerle_bit_exact_ve_sentinel() {
             let row_num = r.sec(&[0, 1, 2, 7]);
             let stride = (pw + r.sec(&[0, 1, 9])) * 2;
             let (sc_buf, sc_n) = olcekleme_tamponu(&mut r, bd, kip);
-            let scaling = &sc_buf[64..64 + sc_n];
+            // Çözme hattı gibi dolgulu (`SCALING_TABLO_BOYU`) tablo: geçerli baytlardan sonrası
+            // nöbetçi (0xA5); çıktı nöbetçiye bağlı olmamalı. Tek-dilim (kısa) tablolar soğuk
+            // kopya yolunu sınar.
+            let genis: Vec<u8> = sc_buf[64..64 + sc_n]
+                .iter()
+                .copied()
+                .chain(core::iter::repeat(0xA5))
+                .take(av1oxide::dsp::fg::SCALING_TABLO_BOYU)
+                .collect();
+            let scaling = if vaka % 2 == 0 {
+                &genis[..]
+            } else {
+                &sc_buf[64..64 + sc_n]
+            };
             let l = lut(&mut r, bd, uc);
             // fgy
             let bh = r.sec(&[1, 2, 3, 15, 16, 31, 32]);

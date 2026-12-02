@@ -26,7 +26,7 @@ use alloc::vec::Vec;
 use crate::bitstream::frame_header::FilmGrainData;
 use crate::dsp::fg::{
     EMPTY_LUT, FG_BLOCK_SIZE, FgBitDepth, FgDsp, FgLayout, GRAIN_HEIGHT, GRAIN_WIDTH, GrainLut,
-    SCALING_SIZE_MAX, SUB_GRAIN_HEIGHT, SUB_GRAIN_WIDTH,
+    SCALING_TABLO_BOYU, SUB_GRAIN_HEIGHT, SUB_GRAIN_WIDTH,
 };
 use crate::frame::{BitDepth, ChromaFormat, Frame, PlaneType};
 
@@ -153,7 +153,7 @@ fn rows_hash(data: &[u8], stride: usize, rows: usize, row_bytes: usize) -> u64 {
 
 struct GrainPrep {
     luts: [GrainLut; 3],
-    scaling: [[u8; SCALING_SIZE_MAX]; 3],
+    scaling: [[u8; SCALING_TABLO_BOYU]; 3],
     /// 8 bpc AVX512ICL: kare başına bir kez üretilen `i8` tahıl tabloları.
     l8: Option<alloc::sync::Arc<[alloc::boxed::Box<crate::dsp::fg::GrainLut8>; 3]>>,
 }
@@ -310,7 +310,7 @@ fn prep_grain(
             }
         }
     }
-    let mut scaling = [[0u8; SCALING_SIZE_MAX]; 3];
+    let mut scaling = [[0u8; SCALING_TABLO_BOYU]; 3];
     if data.num_y_points != 0 || data.chroma_scaling_from_luma {
         generate_scaling(
             bd,
@@ -695,7 +695,7 @@ fn apply_grain_in_place_waves(
         crate::sync::Mutex<Option<InPlaceWaveJob>>,
     >());
     let shared_fg_bytes = core::mem::size_of::<[GrainLut; 3]>()
-        + core::mem::size_of::<[[u8; SCALING_SIZE_MAX]; 3]>()
+        + core::mem::size_of::<[[u8; SCALING_TABLO_BOYU]; 3]>()
         + 3 * 64;
     let total_wave_bytes = wave_size
         .saturating_mul(per_job_bytes)
@@ -1393,7 +1393,7 @@ where
     .saturating_add(core::mem::size_of::<WaveJob>())
     .saturating_add(core::mem::size_of::<crate::sync::Mutex<Option<WaveJob>>>());
     let shared_fg_bytes = core::mem::size_of::<[GrainLut; 3]>()
-        + core::mem::size_of::<[[u8; SCALING_SIZE_MAX]; 3]>()
+        + core::mem::size_of::<[[u8; SCALING_TABLO_BOYU]; 3]>()
         + 3 * 64;
     let total_wave_bytes = wave_size
         .saturating_mul(per_job_bytes)

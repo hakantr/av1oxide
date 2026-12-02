@@ -57,6 +57,9 @@ pub const SUB_GRAIN_HEIGHT: usize = 38;
 pub const FG_BLOCK_SIZE: usize = 32;
 /// En büyük ölçekleme tablosu boyu (16bpc `SCALING_SIZE`).
 pub const SCALING_SIZE_MAX: usize = 4096;
+/// Çözme hattının ölçekleme tablosu boyu: `SCALING_SIZE_MAX` + 64 bayt sıfır dolgu (AVX512 16 bpc
+/// bayt adresli gather her dizinin ardından 3 bayt okur).
+pub const SCALING_TABLO_BOYU: usize = SCALING_SIZE_MAX + 64;
 
 /// Grain LUT'u: `[GRAIN_HEIGHT][GRAIN_WIDTH]` (dav1d `entry`; 8 bitte
 /// `int8_t`, 16bpc'de `int16_t`). 8 bitte bütün değerler `[−128, 127]`

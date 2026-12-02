@@ -21,6 +21,7 @@
 
 #![allow(unsafe_code, clippy::items_after_test_module)]
 
+use core::arch::x86_64::_mm512_maskz_permutex2var_epi8;
 use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_mask_storeu_epi8, _mm_storel_epi64,
     _mm_storeu_si32, _mm_storeu_si128, _mm256_cmpge_epu32_mask, _mm256_loadu_si256,
@@ -29,12 +30,10 @@ use core::arch::x86_64::{
     _mm512_storeu_si512,
 };
 use core::arch::x86_64::{
-    __m128i as M128, _mm_setr_epi32, _mm256_and_si256, _mm256_blend_epi16, _mm256_cvtepu8_epi16,
+    __m128i as M128, _mm256_and_si256, _mm256_blend_epi16, _mm256_cvtepu8_epi16,
     _mm256_i32gather_epi32, _mm256_set1_epi16, _mm256_setzero_si256, _mm256_slli_epi32,
     _mm256_srli_epi32, _mm256_srlv_epi32, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
-    _mm512_and_si512, _mm512_broadcast_i32x4, _mm512_i32gather_epi32, _mm512_or_si512,
-    _mm512_set1_epi16, _mm512_set1_epi32, _mm512_shuffle_epi8, _mm512_srli_epi32,
-    _mm512_ternarylogic_epi32,
+    _mm512_and_si512, _mm512_i32gather_epi32, _mm512_set1_epi32, _mm512_srli_epi32,
 };
 
 /// `s[at .. at + N]`'i sabit boyutlu diziye ayırır; aşımda panik.
@@ -509,6 +508,51 @@ pub fn olcekleme32(
     (lo, hi, olcekleme_u16(tablo, lo), olcekleme_u16(tablo, hi))
 }
 
+/// 32 `u16` dizinden (`v`, her biri `<= MASK`) 32 ölçekleme baytı: dav1d
+/// `filmgrain16_avx512.asm` gibi bayt adresli (`SCALE = 1`) iki `vpgatherdd`
+/// (alt/üst yarım sözcük) + tek `vpermt2b` (bayt 0 seçimi, kalan bayt sıfır).
+/// Her gather dizinin ardından 3 bayt okur; bu yüzden `MASK + 4 <= N` aranır
+/// (10 bpc: tablo 4096 baytlık dizi, dizinler `<= 1023`).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+#[must_use]
+pub fn olcekleme16_dogrudan_512<const MASK: u32, const N: usize>(
+    tablo: &[u8; N],
+    v: __m512i,
+) -> __m512i {
+    // Derleme zamanı sabiti: geçerli örneklerde katlanır, ulaşılamaz örneklerde panik kalır.
+    assert!(MASK as usize + 4 <= N && (MASK + 1).is_power_of_two() && MASK < 0x1_0000);
+    const KONTROL: [u8; 64] = {
+        let mut k = [0u8; 64];
+        let mut i = 0;
+        while i < 64 {
+            // Çıkış bayt 4d: gl bayt 4d; çıkış bayt 4d+2: gh bayt 4d (+64); kalanlar maske ile sıfır.
+            k[i] = match i % 4 {
+                0 => i as u8,
+                2 => (64 + i - 2) as u8,
+                _ => 0,
+            };
+            i += 1;
+        }
+        k
+    };
+    let m = _mm512_set1_epi32(MASK as i32);
+    let alt = _mm512_and_si512(v, m);
+    let ust = _mm512_and_si512(_mm512_srli_epi32::<16>(v), m);
+    // SAFETY: (1) ISA: `_mm512_i32gather_epi32` AVX-512F'dir; işlev AVX-512F/BW/VL/VBMI
+    // `#[target_feature]` taşır. (2) sınır: `alt` ve `ust` `& MASK` ile `0..=MASK`
+    // aralığındadır, `SCALE = 1` ile `tablo[d .. d + 4]` okunur ve derleme zamanında
+    // `MASK + 4 <= N` doğrulanmıştır. (3) hizalama/takma ad: hizasız 32 bitlik okumalar,
+    // paylaşılan referans üzerinden salt okuma.
+    let (gl, gh) = unsafe {
+        (
+            _mm512_i32gather_epi32::<1>(alt, tablo.as_ptr().cast::<i32>()),
+            _mm512_i32gather_epi32::<1>(ust, tablo.as_ptr().cast::<i32>()),
+        )
+    };
+    _mm512_maskz_permutex2var_epi8(0x5555_5555_5555_5555, gl, load_u8x64(&KONTROL), gh)
+}
+
 /// P42: `N` (`1024` ya da `4096`) baytlık 16 bpc film grain ölçekleme
 /// tablosundan 16 `u16` dizin için 16 ölçekleme baytı (`0..=255`, aynı sıra).
 ///
@@ -554,48 +598,33 @@ pub fn olcekleme16_gather<const N: usize>(tablo: &[u8; N], v: __m256i) -> __m256
     _mm256_and_si256(w, _mm256_set1_epi16(0xFF))
 }
 
-/// P42: `N` (`1024` ya da `4096`) baytlık 16 bpc film grain ölçekleme
-/// tablosundan 32 `u16` dizin için 32 ölçekleme baytı (`0..=255`, aynı sıra).
-///
-/// `dav1d`'nin `filmgrain16_avx512.asm` dosyası `vpgatherdd` ile `[scalingq + m16]`
-/// (`SCALE = 1`, `N − 1`'de +3 bayt taşma) okur; bu modülde tablo dışına erişim
-/// yasaktır. Her dizin `(idx >> 2) & ((N − 1) >> 2)` ile `[0, N / 4)` aralığındaki
-/// 4 bayt hizalı dword dizinine indirgenir (`SCALE = 4`), `tablo[(idx & !3) .. (idx & !3) + 4]`
-/// okunur ve `vpshufb` + `vpblendmw` ile `(idx & 3)` baytı seçilip üst bayt sıfırlanır.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+/// 16 `u16` dizinden (`v`, her biri `<= MASK`) 16 ölçekleme baytı (`0..=255`, aynı sıra):
+/// [`olcekleme16_dogrudan_512`]'nin 256 bitlik eşi (iki bayt adresli `vpgatherdd` + harman).
+/// Her gather dizinin ardından 3 bayt okur; bu yüzden `MASK + 4 <= N` aranır.
+#[target_feature(enable = "avx2")]
 #[inline]
 #[must_use]
-pub fn olcekleme16_gather_512<const N: usize>(tablo: &[u8; N], v: __m512i) -> __m512i {
-    const {
-        assert!(
-            N == 1024 || N == 4096,
-            "16 bpc ölçekleme tablosu 1024 ya da 4096 bayt"
-        );
-    }
-    let dmask = _mm512_set1_epi32(((N - 1) >> 2) as i32);
-    let dc = _mm512_and_si512(_mm512_srli_epi32::<2>(v), dmask);
-    let dt = _mm512_and_si512(_mm512_srli_epi32::<18>(v), dmask);
-    // SAFETY: (1) ISA: `_mm512_i32gather_epi32` AVX-512F'dir; işlev AVX-512F/BW/VL
-    // `#[target_feature]` taşır. (2) sınır: `dc` ve `dt` `& ((N - 1) >> 2)` ile
-    // `0..N/4` aralığındadır ve `SCALE = 4` ile `tablo[d * 4 .. d * 4 + 4]`
-    // okunur (`d * 4 + 4 <= N`). (3) hizalama/takma ad: 4 bayt adımlı 32 bitlik
-    // okumalar, paylaşılan referans üzerinden salt okuma.
-    let (gc, gt) = unsafe {
+pub fn olcekleme16_dogrudan_256<const MASK: u32, const N: usize>(
+    tablo: &[u8; N],
+    v: __m256i,
+) -> __m256i {
+    // Derleme zamanı sabiti: geçerli örneklerde katlanır, ulaşılamaz örneklerde panik kalır.
+    assert!(MASK as usize + 4 <= N && (MASK + 1).is_power_of_two() && MASK < 0x1_0000);
+    let m = _mm256_set1_epi32(MASK as i32);
+    let alt = _mm256_and_si256(v, m);
+    let ust = _mm256_and_si256(_mm256_srli_epi32::<16>(v), m);
+    // SAFETY: (1) ISA: `_mm256_i32gather_epi32` AVX2'dir; işlev AVX2 `#[target_feature]`
+    // taşır. (2) sınır: `alt` ve `ust` `& MASK` ile `0..=MASK` aralığındadır, `SCALE = 1`
+    // ile `tablo[d .. d + 4]` okunur ve derleme zamanında `MASK + 4 <= N` doğrulanmıştır.
+    // (3) hizalama/takma ad: hizasız 32 bitlik okumalar, paylaşılan referans üzerinden salt okuma.
+    let (gl, gh) = unsafe {
         (
-            _mm512_i32gather_epi32::<4>(dc, tablo.as_ptr().cast::<i32>()),
-            _mm512_i32gather_epi32::<4>(dt, tablo.as_ptr().cast::<i32>()),
+            _mm256_i32gather_epi32::<1>(tablo.as_ptr().cast::<i32>(), alt),
+            _mm256_i32gather_epi32::<1>(tablo.as_ptr().cast::<i32>(), ust),
         )
     };
-    let taban = _mm512_broadcast_i32x4(_mm_setr_epi32(
-        0x8000_8000u32 as i32,
-        0x8004_8004u32 as i32,
-        0x8008_8008u32 as i32,
-        0x800C_800Cu32 as i32,
-    ));
-    let shuf = _mm512_or_si512(_mm512_and_si512(v, _mm512_set1_epi16(3)), taban);
-    let bc = _mm512_shuffle_epi8(gc, shuf);
-    let bt = _mm512_shuffle_epi8(gt, shuf);
-    _mm512_ternarylogic_epi32::<0xD8>(bt, bc, dmask)
+    let w = _mm256_blend_epi16::<0xAA>(gl, _mm256_slli_epi32::<16>(gh));
+    _mm256_and_si256(w, _mm256_set1_epi16(0xFF))
 }
 
 #[cfg(all(test, feature = "std"))]

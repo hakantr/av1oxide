@@ -20,13 +20,14 @@
 //! `1024`/`4096` baytlık tabloyu `vpgatherdd` ile topladığından `SLOW_GATHER` (`0x20`,
 //! örn. Zen 4) açıkken **kurulmaz**.
 //!
-//! ## Sınır güvenli 512-bit `vpgatherdd` (`&[u8; 1024]` / `&[u8; 4096]`)
+//! ## Sınır güvenli bayt adresli `vpgatherdd` (`&[u8; SCALING_TABLO_BOYU]`)
 //!
 //! `dav1d`'nin `filmgrain16_avx512.asm` dosyası `vpgatherdd` ile `[scalingq + m16]`
-//! (`SCALE = 1`, `N − 1`'de +3 bayt taşma) okur; bu modülde tablo dışına okuma yasaktır.
-//! Ölçekleme tablosu [`olcekleme16_gather_512`] ve [`olcekleme16_gather`] üzerinden her
-//! dizin `& (N − 1)` ile maskelenip `idx >> 2` dword diziniyle (`SCALE = 4`, 4 bayt hizalı)
-//! tam `&[u8; 1024]` (`B10`) ve `&[u8; 4096]` (`B12`) sınırları içinde toplanır.
+//! (`SCALE = 1`) okur; her gather dizinin ardından 3 bayt daha okur. Bu modülde tablo dışına
+//! okuma yasaktır: tablo `4096 + 64` baytlık sıfır dolgulu dizidir (çözme hattının
+//! `SCALING_TABLO_BOYU`'su; kısa tablolar soğuk yolda aynı boya kopyalanır) ve dizinler
+//! `& (1 << bit) - 1` ile `0..=1023` (10 bpc) ya da `0..=4095` (12 bpc) aralığına sınırlanır
+//! ([`olcekleme16_dogrudan_512`], [`olcekleme16_dogrudan_256`]).
 //!
 //! ## Sembol eşlemesi (dav1d @ `99f3354`)
 //!
@@ -43,14 +44,14 @@
 use core::arch::x86_64::*;
 
 use super::mem::{
-    chunk, chunk_mut, load_i16x8, load_i16x16, load_i16x32, load_u8x32, load_u8x64,
-    olcekleme16_gather, olcekleme16_gather_512, store_u8x32, store_u8x64,
+    Satirlar, SatirlarMut, chunk, chunk_mut, load_i16x8, load_i16x16, load_i16x32, load_u8x32,
+    load_u8x64, olcekleme16_dogrudan_256, olcekleme16_dogrudan_512, store_u8x32, store_u8x64,
 };
 use crate::bitstream::frame_header::FilmGrainData;
 use crate::cpu::Avx512IclToken;
 use crate::dsp::fg::{
-    FG_BLOCK_SIZE, FgBitDepth, FguvFn, FgyFn, GrainLut, fg_skaler_devri_say, fguv16_sozlesmesi,
-    fgy16_sozlesmesi,
+    FG_BLOCK_SIZE, FgBitDepth, FguvFn, FgyFn, GrainLut, SCALING_TABLO_BOYU, fg_skaler_devri_say,
+    fguv16_sozlesmesi, fgy16_sozlesmesi,
 };
 use crate::dsp::scalar::fg::{self as scalar, get_random_number, round2, sample_lut};
 
@@ -341,10 +342,33 @@ fn yatay_harmanla_16<const BPC: u32>(sol2: __m128i, g: __m256i) -> __m256i {
     _mm256_blend_epi32::<0x01>(g, _mm256_castsi128_si256(k))
 }
 
+/// 256 bitlik [`olcek512`] eşi (16 dizin).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn olcek256<const BPC: u32, const N: usize>(scaling: &[u8; N], v: __m256i) -> __m256i {
+    if BPC == 10 {
+        olcekleme16_dogrudan_256::<1023, N>(scaling, v)
+    } else {
+        olcekleme16_dogrudan_256::<4095, N>(scaling, v)
+    }
+}
+
+/// Bayt adresli (doğrudan) gather: 10 bpc dizinler `<= 1023`, 12 bpc `<= 4095`; tablo
+/// `TABLO_N` baytlık dolgulu dizidir (`SCALING_TABLO_BOYU`).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn olcek512<const BPC: u32, const N: usize>(scaling: &[u8; N], v: __m512i) -> __m512i {
+    if BPC == 10 {
+        olcekleme16_dogrudan_512::<1023, N>(scaling, v)
+    } else {
+        olcekleme16_dogrudan_512::<4095, N>(scaling, v)
+    }
+}
+
 /// 32 piksellik (`64` bayt) tam luma satırını 512-bit ZMM ile işler ve `d64`'e yazar.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn fgy_32_parca<const N: usize>(
+fn fgy_32_parca<const BPC: u32, const N: usize>(
     d64: &mut [u8; 64],
     s64: &[u8; 64],
     scaling: &[u8; N],
@@ -354,7 +378,7 @@ fn fgy_32_parca<const N: usize>(
     vmax: __m512i,
 ) {
     let s = load_u8x64(s64);
-    let sc = olcekleme16_gather_512::<N>(scaling, s);
+    let sc = olcek512::<BPC, N>(scaling, s);
     let out = gurultu_ekle_32(s, sc, g, carpan, vmin, vmax);
     store_u8x64(d64, out);
 }
@@ -362,7 +386,7 @@ fn fgy_32_parca<const N: usize>(
 /// 16 piksellik (`32` bayt) luma parçasını 256-bit YMM ile işler ve `d32`'ye yazar.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn fgy_16_parca<const N: usize>(
+fn fgy_16_parca<const BPC: u32, const N: usize>(
     d32: &mut [u8; 32],
     s32: &[u8; 32],
     scaling: &[u8; N],
@@ -372,7 +396,7 @@ fn fgy_16_parca<const N: usize>(
     vmax: __m256i,
 ) {
     let s = load_u8x32(s32);
-    let sc = olcekleme16_gather::<N>(scaling, s);
+    let sc = olcek256::<BPC, N>(scaling, s);
     let out = gurultu_ekle_16(s, sc, g, carpan, vmin, vmax);
     store_u8x32(d32, out);
 }
@@ -419,57 +443,64 @@ fn fgy_blok_32_512<const BPC: u32, const N: usize>(
         (0, 0)
     };
 
-    for y in 0..ystart {
-        let off = y * stride + bx * 2;
-        let mut ust = lut_32(grain_lut, oy01 + y, ox01);
-        let mut cur = lut_32(grain_lut, oy00 + y, ox00);
-        if xstart != 0 {
-            let sol_ust = lut_8(grain_lut, oy11 + y, ox11);
-            let sol_cur = lut_8(grain_lut, oy10 + y, ox10);
-            ust = yatay_harmanla_32::<BPC>(sol_ust, ust);
-            cur = yatay_harmanla_32::<BPC>(sol_cur, cur);
-        }
-        let g = harmanla_32::<BPC>(ust, cur, W[y]);
-        fgy_32_parca::<N>(
-            chunk_mut(dst, off),
-            chunk(src, off),
-            scaling,
-            g,
-            carpan,
-            vmin,
-            vmax,
-        );
+    // LUT satırları blok başına bir kez dilimlenir (satır başı sınır denetimi yok).
+    let cur_rows = &grain_lut[oy00..oy00 + bh];
+    let sol_rows: &[[i16; crate::dsp::fg::GRAIN_WIDTH]] = if xstart != 0 {
+        &grain_lut[oy10..oy10 + bh]
+    } else {
+        &[]
+    };
+    let ust_rows: &[[i16; crate::dsp::fg::GRAIN_WIDTH]] = if ystart != 0 {
+        &grain_lut[oy01..oy01 + ystart]
+    } else {
+        &[]
+    };
+    let kose_rows: &[[i16; crate::dsp::fg::GRAIN_WIDTH]] = if ystart != 0 && xstart != 0 {
+        &grain_lut[oy11..oy11 + ystart]
+    } else {
+        &[]
+    };
+
+    // Satır gövdesi: `$s`/`$d` satır `$y` için kaynak/hedef 64 baytlık satırı verir.
+    macro_rules! govde {
+        ($y:ident => $s:expr, $d:expr) => {
+            for $y in 0..ystart {
+                let mut ust = load_i16x32(chunk(&ust_rows[$y], ox01));
+                let mut cur = load_i16x32(chunk(&cur_rows[$y], ox00));
+                if xstart != 0 {
+                    let sol_ust = load_i16x8(chunk(&kose_rows[$y], ox11));
+                    let sol_cur = load_i16x8(chunk(&sol_rows[$y], ox10));
+                    ust = yatay_harmanla_32::<BPC>(sol_ust, ust);
+                    cur = yatay_harmanla_32::<BPC>(sol_cur, cur);
+                }
+                let g = harmanla_32::<BPC>(ust, cur, W[$y]);
+                fgy_32_parca::<BPC, N>($d, $s, scaling, g, carpan, vmin, vmax);
+            }
+            if xstart != 0 {
+                for $y in ystart..bh {
+                    let sol = load_i16x8(chunk(&sol_rows[$y], ox10));
+                    let g = yatay_harmanla_32::<BPC>(sol, load_i16x32(chunk(&cur_rows[$y], ox00)));
+                    fgy_32_parca::<BPC, N>($d, $s, scaling, g, carpan, vmin, vmax);
+                }
+            } else {
+                for $y in ystart..bh {
+                    let g = load_i16x32(chunk(&cur_rows[$y], ox00));
+                    fgy_32_parca::<BPC, N>($d, $s, scaling, g, carpan, vmin, vmax);
+                }
+            }
+        };
     }
 
-    if xstart != 0 {
-        for y in ystart..bh {
-            let off = y * stride + bx * 2;
-            let sol = lut_8(grain_lut, oy10 + y, ox10);
-            let g = yatay_harmanla_32::<BPC>(sol, lut_32(grain_lut, oy00 + y, ox00));
-            fgy_32_parca::<N>(
-                chunk_mut(dst, off),
-                chunk(src, off),
-                scaling,
-                g,
-                carpan,
-                vmin,
-                vmax,
-            );
-        }
+    // Tam bantta (`bh == 32`) kaynak/hedef için blok başına bir kez denetlenen pencereler.
+    if bh == FG_BLOCK_SIZE
+        && let (Some(sw), Some(mut dw)) = (
+            Satirlar::<32, 64>::yeni(src, bx * 2, stride),
+            SatirlarMut::<32, 64>::yeni(dst, bx * 2, stride),
+        )
+    {
+        govde!(y => sw.satir::<64>(y), dw.satir_mut::<64>(y));
     } else {
-        for y in ystart..bh {
-            let off = y * stride + bx * 2;
-            let g = lut_32(grain_lut, oy00 + y, ox00);
-            fgy_32_parca::<N>(
-                chunk_mut(dst, off),
-                chunk(src, off),
-                scaling,
-                g,
-                carpan,
-                vmin,
-                vmax,
-            );
-        }
+        govde!(y => chunk(src, y * stride + bx * 2), chunk_mut(dst, y * stride + bx * 2));
     }
 }
 
@@ -528,7 +559,7 @@ fn fgy_kismi_16<const BPC: u32, const N: usize>(
                 cur0 = yatay_harmanla_16::<BPC>(sol_cur, cur0);
             }
             let g0 = harmanla_16::<BPC>(ust0, cur0, W[y]);
-            fgy_16_parca::<N>(
+            fgy_16_parca::<BPC, N>(
                 chunk_mut(dst, off),
                 chunk(src, off),
                 scaling,
@@ -546,7 +577,7 @@ fn fgy_kismi_16<const BPC: u32, const N: usize>(
                     let g1_lo = _mm_blend_epi16::<0x01>(_mm256_castsi256_si128(g1), g0_s1);
                     g1 = _mm256_blend_epi32::<0x01>(g1, _mm256_castsi128_si256(g1_lo));
                 }
-                fgy_16_parca::<N>(
+                fgy_16_parca::<BPC, N>(
                     chunk_mut(dst, off + dx1 * 2),
                     chunk(src, off + dx1 * 2),
                     scaling,
@@ -562,7 +593,7 @@ fn fgy_kismi_16<const BPC: u32, const N: usize>(
                 let sol = lut_8(grain_lut, oy10 + y, ox10);
                 g0 = yatay_harmanla_16::<BPC>(sol, g0);
             }
-            fgy_16_parca::<N>(
+            fgy_16_parca::<BPC, N>(
                 chunk_mut(dst, off),
                 chunk(src, off),
                 scaling,
@@ -578,7 +609,7 @@ fn fgy_kismi_16<const BPC: u32, const N: usize>(
                     let g1_lo = _mm_blend_epi16::<0x01>(_mm256_castsi256_si128(g1), g0_s1);
                     g1 = _mm256_blend_epi32::<0x01>(g1, _mm256_castsi128_si256(g1_lo));
                 }
-                fgy_16_parca::<N>(
+                fgy_16_parca::<BPC, N>(
                     chunk_mut(dst, off + dx1 * 2),
                     chunk(src, off + dx1 * 2),
                     scaling,
@@ -614,7 +645,7 @@ fn fgy_kismi_blok_16<const BPC: u32, const N: usize>(
     let gmin = -(1i32 << (BPC - 1));
     let gmax = (1i32 << (BPC - 1)) - 1;
     const W: [[i32; 2]; 2] = [[27, 17], [17, 27]];
-    let mask = N - 1;
+    let mask = (1usize << BPC) - 1;
     let mut uygula = |x: usize, y: usize, grain: i32| {
         let off = y * stride + (bx + x) * 2;
         let s = i32::from(u16::from_le_bytes([src[off], src[off + 1]]));
@@ -733,6 +764,30 @@ fn fgy_govde<const BPC: u32, const N: usize>(
     }
 }
 
+/// Ölçekleme tablosunun dolgulu boyu: 12 bpc dizinleri `<= 4095` ve bayt adresli gather her
+/// dizinin ardından 3 bayt daha okur (`SCALING_TABLO_BOYU = 4096 + 64`, dolgu 0).
+const TABLO_N: usize = SCALING_TABLO_BOYU;
+
+/// `bd` için geçerli ölçekleme baytları (`1 << bit`) `uzun` içinde var mı.
+#[inline(always)]
+fn tablo_yeterli(uzun: usize, bd: FgBitDepth) -> bool {
+    match bd {
+        FgBitDepth::B8 => false,
+        FgBitDepth::B10 => uzun >= 1024,
+        FgBitDepth::B12 => uzun >= 4096,
+    }
+}
+
+/// Dolgusuz (kısa) tabloyu soğuk yolda `TABLO_N` baytlık sıfır dolgulu diziye kopyalar.
+#[cold]
+#[inline(never)]
+fn tablo_kopya(scaling: &[u8]) -> [u8; TABLO_N] {
+    let mut t = [0u8; TABLO_N];
+    let n = scaling.len().min(TABLO_N);
+    t[..n].copy_from_slice(&scaling[..n]);
+    t
+}
+
 fn fgy_giris(
     dst: &mut [u8],
     src: &[u8],
@@ -746,17 +801,7 @@ fn fgy_giris(
     bd: FgBitDepth,
 ) {
     let ok = fgy16_sozlesmesi(dst.len(), src.len(), stride, pw, bh, data, bd);
-    let t10 = if ok && bd == FgBitDepth::B10 {
-        scaling.first_chunk::<1024>()
-    } else {
-        None
-    };
-    let t12 = if ok && bd == FgBitDepth::B12 {
-        scaling.first_chunk::<4096>()
-    } else {
-        None
-    };
-    if t10.is_none() && t12.is_none() {
+    if !(ok && tablo_yeterli(scaling.len(), bd)) {
         fg_skaler_devri_say();
         let f = match bd {
             FgBitDepth::B8 => scalar::fgy_32x32xn::<8>,
@@ -767,17 +812,25 @@ fn fgy_giris(
             dst, src, stride, data, pw, scaling, grain_lut, bh, row_num, bd,
         );
     }
+    let kopya;
+    let tablo: &[u8; TABLO_N] = if let Some(t) = scaling.first_chunk::<TABLO_N>() {
+        t
+    } else {
+        kopya = tablo_kopya(scaling);
+        &kopya
+    };
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
     // (`fgy_fn`); belirteç AVX512ICL tespiti + maske izninin kanıtıdır. (2) sınır:
     // `fgy16_sozlesmesi` `src`/`dst`'nin `(bh−1)·stride + pw·2` baytı kapsadığını,
-    // `stride`'ın çift ve `≥ pw·2` olduğunu, `first_chunk` tablonun `1024`/`4096`
-    // baytını garanti eder; bütün erişimler denetimli dilim/dizi erişimidir.
-    // (3) hizalama/takma ad: `dst` tek `&mut`, diğerleri `&`.
+    // `stride`'ın çift ve `≥ pw·2` olduğunu, `tablo_yeterli` geçerli tablo baytlarının
+    // (`1 << bit` adet) var olduğunu, `TABLO_N` dolgusu gather taşmasını karşıladığını
+    // garanti eder; bütün erişimler denetimli dilim/dizi erişimidir. (3) hizalama/takma ad:
+    // `dst` tek `&mut`, diğerleri `&`.
     unsafe {
-        if let Some(tablo) = t10 {
-            fgy_govde::<10, 1024>(dst, src, stride, data, pw, tablo, grain_lut, bh, row_num);
-        } else if let Some(tablo) = t12 {
-            fgy_govde::<12, 4096>(dst, src, stride, data, pw, tablo, grain_lut, bh, row_num);
+        if bd == FgBitDepth::B10 {
+            fgy_govde::<10, TABLO_N>(dst, src, stride, data, pw, tablo, grain_lut, bh, row_num);
+        } else {
+            fgy_govde::<12, TABLO_N>(dst, src, stride, data, pw, tablo, grain_lut, bh, row_num);
         }
     }
 }
@@ -880,7 +933,7 @@ fn yatay_harmanla_uv_dort_16<const BPC: u32>(
 /// 512-bit `vpgatherdd` ile ölçekleme değerlerini toplar.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn fguv_32_olcek<const N: usize, const CSFL: bool>(
+fn fguv_32_olcek<const BPC: u32, const N: usize, const CSFL: bool>(
     s: __m512i,
     avg: __m512i,
     scaling: &[u8; N],
@@ -901,14 +954,14 @@ fn fguv_32_olcek<const N: usize, const CSFL: bool>(
         ));
         _mm512_min_epu16(_mm512_packus_epi32(lo, hi), vbdmax)
     };
-    olcekleme16_gather_512::<N>(scaling, idx)
+    olcek512::<BPC, N>(scaling, idx)
 }
 
 /// 32 kroma pikselinin (`s` ve `avg` 512-bit ZMM) ölçekleme tablosu dizinlerini hesaplar,
 /// 512-bit `vpgatherdd` ile ölçekleme değerlerini toplar ve gürültü eklenmiş pikselleri döndürür.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn fguv_32_hesapla<const N: usize, const CSFL: bool>(
+fn fguv_32_hesapla<const BPC: u32, const N: usize, const CSFL: bool>(
     s: __m512i,
     avg: __m512i,
     scaling: &[u8; N],
@@ -920,7 +973,7 @@ fn fguv_32_hesapla<const N: usize, const CSFL: bool>(
     carpan_uv: __m512i,
     v_ofs32: __m512i,
 ) -> __m512i {
-    let sc = fguv_32_olcek::<N, CSFL>(s, avg, scaling, vbdmax, carpan_uv, v_ofs32);
+    let sc = fguv_32_olcek::<BPC, N, CSFL>(s, avg, scaling, vbdmax, carpan_uv, v_ofs32);
     gurultu_ekle_32(s, sc, g, carpan, vmin, vmax)
 }
 
@@ -1007,10 +1060,10 @@ fn fguv_blok_tam_512<
                 let l_win = &luma[l_baz0..l_baz0 + l_span];
                 let l0 = load_u8x64(l_win.first_chunk::<64>().unwrap());
                 let l1 = load_u8x64(l_win[lstep..].first_chunk::<64>().unwrap());
-                let out0 = fguv_32_hesapla::<N, CSFL>(
+                let out0 = fguv_32_hesapla::<BPC, N, CSFL>(
                     s0, l0, scaling, $g0, carpan, vmin, vmax, vbdmax, carpan_uv, v_ofs32,
                 );
-                let out1 = fguv_32_hesapla::<N, CSFL>(
+                let out1 = fguv_32_hesapla::<BPC, N, CSFL>(
                     s1, l1, scaling, $g1, carpan, vmin, vmax, vbdmax, carpan_uv, v_ofs32,
                 );
                 let d_win = &mut dst[s_baz0..s_baz0 + s_span];
@@ -1093,7 +1146,7 @@ fn fguv_blok_tam_512<
                 let s1 = load_u8x32(s_win[stride..].first_chunk::<32>().unwrap());
                 let s = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(s0), s1);
                 let g_v: __m512i = $g;
-                let sc = fguv_32_olcek::<N, CSFL>(s, avg, scaling, vbdmax, carpan_uv, v_ofs32);
+                let sc = fguv_32_olcek::<BPC, N, CSFL>(s, avg, scaling, vbdmax, carpan_uv, v_ofs32);
                 let out = gurultu_ekle_32(s, sc, g_v, carpan, vmin, vmax);
                 let d_win = &mut dst[s_baz0..s_baz0 + s_span];
                 store_u8x32(
@@ -1223,7 +1276,7 @@ fn fguv_kismi_blok_16<const BPC: u32, const N: usize, const SX: usize, const SY:
     } else {
         data.uv_offset[uv] * (1 << min_8)
     };
-    let mask = N - 1;
+    let mask = (1usize << BPC) - 1;
 
     let mut uygula = |x: usize, y: usize, grain: i32| {
         let lx = ((bx + x) << SX) * 2;
@@ -1492,17 +1545,7 @@ macro_rules! fguv_giris {
                 data,
                 bd,
             ) && uv_katsayi_sozlesmesi(data, uv);
-            let t10 = if ok && bd == FgBitDepth::B10 {
-                scaling.first_chunk::<1024>()
-            } else {
-                None
-            };
-            let t12 = if ok && bd == FgBitDepth::B12 {
-                scaling.first_chunk::<4096>()
-            } else {
-                None
-            };
-            if t10.is_none() && t12.is_none() {
+            if !(ok && tablo_yeterli(scaling.len(), bd)) {
                 fg_skaler_devri_say();
                 let f = match bd {
                     FgBitDepth::B8 => scalar::$skaler::<8>,
@@ -1526,81 +1569,45 @@ macro_rules! fguv_giris {
                     bd,
                 );
             }
+            let kopya;
+            let tablo: &[u8; TABLO_N] = if let Some(t) = scaling.first_chunk::<TABLO_N>() {
+                t
+            } else {
+                kopya = tablo_kopya(scaling);
+                &kopya
+            };
+            macro_rules! cagri {
+                ($bpc:literal, $csfl:literal) => {
+                    fguv_govde::<$bpc, TABLO_N, $sx, $sy, $csfl>(
+                        dst,
+                        src,
+                        stride,
+                        data,
+                        pw,
+                        tablo,
+                        grain_lut,
+                        bh,
+                        row_num,
+                        luma,
+                        luma_stride,
+                        uv,
+                        is_id,
+                    )
+                };
+            }
             // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
             // (`fguv_fn`); belirteç AVX512ICL tespiti + maske izninin kanıtıdır. (2) sınır:
             // `fguv16_sozlesmesi` `src`/`dst`'nin `(bh−1)·stride + pw·2` baytı ve lumanın
             // `((bh−1) << sy)·luma_stride + (((pw−1) << sx) + sx + 1)·2` baytı kapsadığını,
-            // `first_chunk` tablonun `1024`/`4096` baytını garanti eder; erişimler denetimlidir.
-            // (3) hizalama/takma ad: `dst` tek `&mut`, diğerleri `&`.
+            // `tablo_yeterli` geçerli tablo baytlarının var olduğunu, `TABLO_N` dolgusu gather
+            // taşmasını karşıladığını garanti eder; erişimler denetimlidir. (3) hizalama/takma
+            // ad: `dst` tek `&mut`, diğerleri `&`.
             unsafe {
-                if let Some(tablo) = t10 {
-                    if data.chroma_scaling_from_luma {
-                        fguv_govde::<10, 1024, $sx, $sy, true>(
-                            dst,
-                            src,
-                            stride,
-                            data,
-                            pw,
-                            tablo,
-                            grain_lut,
-                            bh,
-                            row_num,
-                            luma,
-                            luma_stride,
-                            uv,
-                            is_id,
-                        );
-                    } else {
-                        fguv_govde::<10, 1024, $sx, $sy, false>(
-                            dst,
-                            src,
-                            stride,
-                            data,
-                            pw,
-                            tablo,
-                            grain_lut,
-                            bh,
-                            row_num,
-                            luma,
-                            luma_stride,
-                            uv,
-                            is_id,
-                        );
-                    }
-                } else if let Some(tablo) = t12 {
-                    if data.chroma_scaling_from_luma {
-                        fguv_govde::<12, 4096, $sx, $sy, true>(
-                            dst,
-                            src,
-                            stride,
-                            data,
-                            pw,
-                            tablo,
-                            grain_lut,
-                            bh,
-                            row_num,
-                            luma,
-                            luma_stride,
-                            uv,
-                            is_id,
-                        );
-                    } else {
-                        fguv_govde::<12, 4096, $sx, $sy, false>(
-                            dst,
-                            src,
-                            stride,
-                            data,
-                            pw,
-                            tablo,
-                            grain_lut,
-                            bh,
-                            row_num,
-                            luma,
-                            luma_stride,
-                            uv,
-                            is_id,
-                        );
-                    }
+                match (bd == FgBitDepth::B10, data.chroma_scaling_from_luma) {
+                    (true, true) => cagri!(10, true),
+                    (true, false) => cagri!(10, false),
+                    (false, true) => cagri!(12, true),
+                    (false, false) => cagri!(12, false),
                 }
             }
         }
