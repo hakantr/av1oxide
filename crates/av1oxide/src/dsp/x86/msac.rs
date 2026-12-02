@@ -13,7 +13,7 @@
 
 use crate::cpu::Sse2Token;
 use crate::dsp::x86::mem::{chunk, chunk_mut, load_u16x4, load_u16x8, store_u16x4, store_u16x8};
-use crate::entropy::msac::{MsacContext, ctx_norm_ctx, ctx_refill_fast};
+use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
 use core::arch::x86_64::{
     _mm_add_epi16, _mm_and_si128, _mm_avg_epu16, _mm_cmpeq_epi16, _mm_cvtsi32_si128,
     _mm_cvtsi128_si64, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_packs_epi16, _mm_set1_epi16,
@@ -325,7 +325,7 @@ fn bool_equi_sse2(s: &mut MsacContext<'_>) -> u32 {
     s.rng = new_rng << d;
     s.cnt = old_cnt - d as i32;
     if (old_cnt as u32) < d {
-        ctx_refill_fast(s.buf, &mut s.pos, &mut s.dif, &mut s.cnt);
+        crate::entropy::msac::ctx_refill_ctx(s);
     }
     bit
 }

@@ -172,8 +172,16 @@ pub(crate) fn ctx_norm_ctx(s: &mut MsacContext<'_>, new_dif: u64, new_rng: u32) 
     s.rng = new_rng << d;
     s.cnt = old_cnt - d as i32;
     if (old_cnt as u32) < d {
-        ctx_refill_fast(s.buf, &mut s.pos, &mut s.dif, &mut s.cnt);
+        ctx_refill_ctx(s);
     }
+}
+
+/// Dolgu yolu satır dışıdır: sıcak sembol çözücülerin yazmaç baskısını
+/// (callee-saved push/pop) dolgu gövdesinden ayırır.
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+pub(crate) fn ctx_refill_ctx(s: &mut MsacContext<'_>) {
+    ctx_refill_fast(s.buf, &mut s.pos, &mut s.dif, &mut s.cnt);
 }
 
 /// MSAC çözücü durumu (dav1d `MsacContext`).
