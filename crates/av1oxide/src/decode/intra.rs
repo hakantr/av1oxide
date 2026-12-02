@@ -1157,7 +1157,7 @@ fn mc_blend_cagir<const YATAY: bool>(
             (
                 (w.wrapping_sub(2) < 127) & (w & w.wrapping_sub(1) == 0),
                 (h.wrapping_sub(2) < 31) & (h & h.wrapping_sub(1) == 0),
-                h * 3 >> 2,
+                (h * 3) >> 2,
             )
         } else {
             (
