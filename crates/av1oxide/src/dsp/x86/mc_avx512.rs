@@ -134,9 +134,10 @@ pub(super) fn genis<const FH: usize, const FV: usize, const PREP: bool>(
 /// Dikey iki-boyutlu çekirdeklerin `pmaddwd` katsayı ikilileri (`(f[s0+2k],
 /// f[s0+2k+1])` 16 bitlik çiftleri, `put` için ×64, `prep` için ×1): filtre
 /// satırı başına tek yükleme. Dizin: `[prep][s0][tablo][m − 1][k]`.
-static DIKEY_CIFT: [[[[[[i32; 4]; 15]; 6]; 3]; 2]; 1] = [dikey_cift_kur()];
+type DikeyCift = [[[[[i32; 4]; 15]; 6]; 3]; 2];
+static DIKEY_CIFT: DikeyCift = dikey_cift_kur();
 
-const fn dikey_cift_kur() -> [[[[[i32; 4]; 15]; 6]; 3]; 2] {
+const fn dikey_cift_kur() -> DikeyCift {
     let mut t = [[[[[0i32; 4]; 15]; 6]; 3]; 2];
     let mut pr = 0;
     while pr < 2 {
@@ -177,7 +178,7 @@ fn dikey_cift<const NP: usize, const PREP: bool>(
     m: u8,
 ) -> &'static [i32; 4] {
     let tablo = if boyut > 4 { t } else { 3 + (t & 1) };
-    &DIKEY_CIFT[0][usize::from(PREP)][(8 - 2 * NP) / 2][tablo][usize::from(m) - 1]
+    &DIKEY_CIFT[usize::from(PREP)][(8 - 2 * NP) / 2][tablo][usize::from(m) - 1]
 }
 
 /// Tap sayısı (`w`, `h` ≥ 32 dalında boyut > 4): `sharp` → 8; aksi hâlde 6.
