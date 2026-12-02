@@ -40,13 +40,14 @@ use crate::dsp::fg::{
 };
 use crate::dsp::scalar::fg as scalar;
 use core::arch::x86_64::{
-    __m128i, __m256i, __m512i, _mm256_add_epi16, _mm256_castsi128_si256, _mm256_castsi256_si128,
-    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_mask_blend_epi16, _mm256_max_epi16,
-    _mm256_min_epi16, _mm256_mulhrs_epi16, _mm256_mullo_epi16, _mm256_set1_epi16,
-    _mm256_setzero_si256, _mm512_add_epi16, _mm512_avg_epu8, _mm512_castsi256_si512,
-    _mm512_castsi512_si128, _mm512_castsi512_si256, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
-    _mm512_maddubs_epi16, _mm512_mask_blend_epi8, _mm512_mask_blend_epi16, _mm512_max_epi16,
-    _mm512_max_epu8, _mm512_min_epi16, _mm512_min_epu8, _mm512_movepi8_mask, _mm512_mulhrs_epi16,
+    __m128i, __m256i, __m512i, _MM_HINT_ET0, _MM_HINT_T0, _mm_prefetch, _mm256_add_epi16,
+    _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_extracti128_si256,
+    _mm256_inserti128_si256, _mm256_mask_blend_epi16, _mm256_max_epi16, _mm256_min_epi16,
+    _mm256_mulhrs_epi16, _mm256_mullo_epi16, _mm256_set1_epi16, _mm256_setzero_si256,
+    _mm512_add_epi16, _mm512_avg_epu8, _mm512_castsi256_si512, _mm512_castsi512_si128,
+    _mm512_castsi512_si256, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_maddubs_epi16,
+    _mm512_mask_blend_epi8, _mm512_mask_blend_epi16, _mm512_max_epi16, _mm512_max_epu8,
+    _mm512_min_epi16, _mm512_min_epu8, _mm512_movepi8_mask, _mm512_mulhrs_epi16,
     _mm512_mullo_epi16, _mm512_packus_epi16, _mm512_permutex2var_epi8, _mm512_set1_epi8,
     _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512, _mm512_shuffle_i32x4,
     _mm512_srai_epi16, _mm512_unpackhi_epi8, _mm512_unpacklo_epi8,
@@ -166,6 +167,13 @@ macro_rules! olcekle64 {
 /// kullanır: iki satır tek 32 baytlık yüklemeyle `zmm`'e girer, çarpım
 /// `vpmaddubsw` ile yapılır (dav1d `filmgrain_avx512.asm`).
 use crate::dsp::fg::{GrainLut8, LUT8_SATIR};
+
+/// Soğuk (DRAM) büyük karelerde blok yürüyüşü donanım önceden getirmesini
+/// atlatır (her blok 32 satır × 3 akış yeni satır ister); `ON_GETIR` bayt ilerisi
+/// yazılım önceden getirmesiyle istenir. Yalnız çok geniş düzlemlerde açılır.
+const ON_GETIR: usize = 256;
+/// Önceden getirmenin açıldığı en küçük çekirdek genişliği (bayt).
+const ON_GETIR_ESIK: usize = 2048;
 
 /// `i16` tablosunun `i8` kopyası (satır başı 80 bayt; okunan en büyük sütun 75).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
@@ -437,6 +445,7 @@ fn fgy_govde(
     let bin24 = _mm512_set1_epi16(1 << 10);
     let gmin = _mm512_set1_epi16(GRAIN_MIN as i16);
     let gmax = _mm512_set1_epi16(GRAIN_MAX as i16);
+    let on_getir = pw >= ON_GETIR_ESIK;
     let tablo = OlcekTablosu::yeni(scaling);
     let ystart = if ust_var { bh.min(2) } else { 0 };
     let s_span = stride + FG_BLOCK_SIZE;
@@ -527,6 +536,29 @@ fn fgy_govde(
             let s0 = load_u8x32(sw.satir::<32>(y_v));
             let s1 = load_u8x32(sw.satir::<32>(y_v + 1));
             let s = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(s0), s1);
+            if on_getir {
+                _mm_prefetch::<{ _MM_HINT_T0 }>(
+                    sw.satir::<32>(y_v).as_ptr().wrapping_add(ON_GETIR).cast(),
+                );
+                _mm_prefetch::<{ _MM_HINT_T0 }>(
+                    sw.satir::<32>(y_v + 1)
+                        .as_ptr()
+                        .wrapping_add(ON_GETIR)
+                        .cast(),
+                );
+                _mm_prefetch::<{ _MM_HINT_ET0 }>(
+                    dw.satir_mut::<32>(y_v)
+                        .as_ptr()
+                        .wrapping_add(ON_GETIR)
+                        .cast(),
+                );
+                _mm_prefetch::<{ _MM_HINT_ET0 }>(
+                    dw.satir_mut::<32>(y_v + 1)
+                        .as_ptr()
+                        .wrapping_add(ON_GETIR)
+                        .cast(),
+                );
+            }
             let out = fgy8_hesapla64!(s, $g, tablo, ihl, carpan, vmin, vmax, z);
             store_u8x32(dw.satir_mut::<32>(y_v), _mm512_castsi512_si256(out));
             store_u8x32(
@@ -1080,6 +1112,7 @@ fn fguv444_govde_ic<const CSFL: bool>(
     let bin24 = _mm512_set1_epi16(1 << 10);
     let gmin = _mm512_set1_epi16(GRAIN_MIN as i16);
     let gmax = _mm512_set1_epi16(GRAIN_MAX as i16);
+    let on_getir = pw >= ON_GETIR_ESIK;
     let tablo = OlcekTablosu::yeni(scaling);
     let ystart = if ust_var { bh.min(2) } else { 0 };
     let s_span = stride + FG_BLOCK_SIZE;
@@ -1155,6 +1188,21 @@ fn fguv444_govde_ic<const CSFL: bool>(
             let l0 = load_u8x32(l_win.first_chunk::<32>().unwrap());
             let l1 = load_u8x32(l_win.last_chunk::<32>().unwrap());
             let l = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(l0), l1);
+            if on_getir {
+                for (p, o) in [
+                    (s_win.as_ptr(), 0usize),
+                    (s_win.as_ptr(), stride),
+                    (l_win.as_ptr(), 0usize),
+                    (l_win.as_ptr(), luma_stride),
+                ] {
+                    _mm_prefetch::<{ _MM_HINT_T0 }>(p.wrapping_add(o + ON_GETIR).cast());
+                }
+                for o in [0usize, stride] {
+                    _mm_prefetch::<{ _MM_HINT_ET0 }>(
+                        dst.as_ptr().wrapping_add(i0_v + o + ON_GETIR).cast(),
+                    );
+                }
+            }
             let out = fguv8_hesapla64!(
                 CSFL, s, l, $g, tablo, ihl, carpan, carpan_uv, ofs, vmin, vmax, z
             );
@@ -1329,6 +1377,7 @@ fn fguv42x_govde_ic<const SY: usize, const CSFL: bool>(
     let pb_even = load_u8x64(&PB_EVEN);
     let pb_odd = load_u8x64(&PB_ODD);
     let z = _mm512_setzero_si512();
+    let on_getir = pw >= ON_GETIR_ESIK;
     let tablo = OlcekTablosu::yeni(scaling);
     let ystart = if ust_var { bh.min(2 >> SY) } else { 0 };
     let lstep = luma_stride << SY;
@@ -1475,6 +1524,28 @@ fn fguv42x_govde_ic<const SY: usize, const CSFL: bool>(
                 _mm512_castsi256_si512(load_u8x32(lw.satir::<32>(y_v + 2))),
                 load_u8x32(lw.satir::<32>(y_v + 3)),
             );
+            if on_getir {
+                for k in 0..4 {
+                    _mm_prefetch::<{ _MM_HINT_T0 }>(
+                        sw.satir::<16>(y_v + k)
+                            .as_ptr()
+                            .wrapping_add(ON_GETIR)
+                            .cast(),
+                    );
+                    _mm_prefetch::<{ _MM_HINT_T0 }>(
+                        lw.satir::<32>(y_v + k)
+                            .as_ptr()
+                            .wrapping_add(2 * ON_GETIR)
+                            .cast(),
+                    );
+                    _mm_prefetch::<{ _MM_HINT_ET0 }>(
+                        dw.satir_mut::<16>(y_v + k)
+                            .as_ptr()
+                            .wrapping_add(ON_GETIR)
+                            .cast(),
+                    );
+                }
+            }
             let even = _mm512_permutex2var_epi8(l01, pb_even, l23);
             let odd = _mm512_permutex2var_epi8(l01, pb_odd, l23);
             let avg_u8 = _mm512_avg_epu8(even, odd);
