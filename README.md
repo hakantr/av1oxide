@@ -1,4 +1,4 @@
-# av1oxide (`v0.6.1`)
+# av1oxide (`v0.6.2`)
 
 **English** | [Türkçe](README.tr.md)
 
@@ -20,6 +20,13 @@
 - **Separate `image` Ecosystem Adapter (`av1oxide-image`):** Workspace crate [`crates/av1oxide-image`](crates/av1oxide-image/README.md) (`v0.2.1`, `100% #![forbid(unsafe_code)]`) provides `image::ImageDecoder` (`Rgb8`/`Rgba8`/`Rgb16`/`Rgba16`, `icc_profile`, `exif_metadata`, `xmp_metadata`, `Limits`) and `register_decoding_hook` without adding `image` to `av1oxide`'s dependency graph.
 
 ---
+
+## What's new in 0.6.2
+
+- Faster decoding. Across the eight single-thread benchmark workloads, decode time is 1.382× dav1d's and 0.788× that of `0.6.1`; across the eight multithreaded workloads it is 1.202× dav1d's and 0.673× that of `0.6.1`. `vq002` at `t=8` now decodes faster than dav1d. See [Performance and dav1d parity in 0.6.2](#performance-and-dav1d-parity-in-062).
+- Multithreaded decoding runs the post-filter stages on a persistent worker pool instead of spawning threads for every stage of every frame.
+- Output, warning and error parity with dav1d was re-verified on 4,761 streams (the Argon v2.1 suite, `dav1d-test-data` and 57 additional real-world 8K and edge-case streams) with `--threads 1` and `--threads 4`.
+- No public API changes.
 
 ## What's new in 0.6.1
 
@@ -346,19 +353,19 @@ Five standalone examples are included in the crate:
 
 ---
 
-## Performance and dav1d parity on `main`
+## Performance and dav1d parity in 0.6.2
 
-These measurements cover the unreleased `main` branch at decoder commit `a432746`, the `0.6.1` release (`38809d9`) and [dav1d GitHub `master` at `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810). They were taken on an AMD Ryzen 9 9950X3D (Zen 5, AVX-512) running Linux `x86_64` with Rust `1.100.1`. All three decoders ran in the same harness, which times only the decode calls (packet submission and picture retrieval) and excludes file I/O, demuxing and hashing. Single-thread workloads were pinned to one core with `max_frame_delay = 1`, and the decoders ran in alternating order. Each value is the median of seven runs (five for multithreaded workloads); totals add the per-workload medians. Peak RSS is the process maximum reported by `/usr/bin/time`. Every run produced the same output MD5 as dav1d.
+These measurements cover the `0.6.2` release (decoder code identical to commit `a432746`), the `0.6.1` release (`38809d9`) and [dav1d GitHub `master` at `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810). They were taken on an AMD Ryzen 9 9950X3D (Zen 5, AVX-512) running Linux `x86_64` with Rust `1.100.1`. All three decoders ran in the same harness, which times only the decode calls (packet submission and picture retrieval) and excludes file I/O, demuxing and hashing. Single-thread workloads were pinned to one core with `max_frame_delay = 1`, and the decoders ran in alternating order. Each value is the median of seven runs (five for multithreaded workloads); totals add the per-workload medians. Peak RSS is the process maximum reported by `/usr/bin/time`. Every run produced the same output MD5 as dav1d.
 
 ### Output, warning and error parity with dav1d
 
 All 4,704 streams of the Argon coverage suite v2.1 (3,921) and `dav1d-test-data` (783) were decoded twice with the dav1d `1.5.5` command-line tool: once linked against libdav1d and once against the av1oxide C ABI installed as a drop-in `libdav1d.so.7`. For every stream, the comparison covered the exit code, the MD5 of all decoded frames and each line written to stderr (warnings, informational messages and errors, with only timing figures removed). With `--threads 1` and with `--threads 4`, all 4,704 streams matched one to one. That covers 84,119 decoded frames, 96 streams that both decoders reject with the same exit status, and 824 streams that print the same warnings and errors (about 9,100 lines). A further 57 streams outside these suites also matched one to one with `--threads 1` and `--threads 4`: 44 real-world 8K AV1 recordings (remuxed from MP4 to IVF without re-encoding), five malformed-input samples, four test fixtures and four player samples, 38,307 frames in total.
 
-Two differences found by this comparison were fixed on `main`. When segmentation is enabled but no segment feature is active, segment IDs are now derived with dav1d's unsigned bound (Argon `profile2_error/test286`). The default logger and the OBU error messages now use dav1d's wording.
+Two differences found by this comparison were fixed in `0.6.2`. When segmentation is enabled but no segment feature is active, segment IDs are now derived with dav1d's unsigned bound (Argon `profile2_error/test286`). The default logger and the OBU error messages now use dav1d's wording.
 
 ### Single-thread AV1, `t=1`, `mfd=1`
 
-| Workload | `0.6.1` (ms) | `main` (ms) | dav1d (ms) | `main` / dav1d | `main` / `0.6.1` | Peak RSS `main` / dav1d (MiB) |
+| Workload | `0.6.1` (ms) | `0.6.2` (ms) | dav1d (ms) | `0.6.2` / dav1d | `0.6.2` / `0.6.1` | Peak RSS `0.6.2` / dav1d (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `422_oddheight` 64×63, 8-bit 4:2:2, film grain, 1 frame × 80 | 22.43 | 19.28 | 17.04 | 1.132× | 0.860× | 8.1 / 3.7 |
 | `422_oddheight` 64×63, 10-bit 4:2:2, film grain, 1 frame × 80 | 22.84 | 19.35 | 18.21 | 1.063× | 0.847× | 8.6 / 4.0 |
@@ -370,11 +377,11 @@ Two differences found by this comparison were fixed on `main`. When segmentation
 | `ccvb_film_grain` 640×480, 8-bit 4:2:0, 100 frames | 134.06 | 93.37 | 63.89 | 1.461× | 0.697× | 15.0 / 9.2 |
 | **Total** | **1,792.13** | **1,412.11** | **1,022.08** | **1.382×** | **0.788×** | |
 
-The 19-stream corpus (`dav1d-test-data`, the Syntax VQ streams and a truncated stream) took 807.9 ms on `main`, 1,073.6 ms on `0.6.1` and 591.8 ms with dav1d (`main` / dav1d = 1.365×, `main` / `0.6.1` = 0.753×).
+The 19-stream corpus (`dav1d-test-data`, the Syntax VQ streams and a truncated stream) took 807.9 ms on `0.6.2`, 1,073.6 ms on `0.6.1` and 591.8 ms with dav1d (`0.6.2` / dav1d = 1.365×, `0.6.2` / `0.6.1` = 0.753×).
 
 ### Multithreaded AV1
 
-| Workload | `0.6.1` (ms) | `main` (ms) | dav1d (ms) | `main` / dav1d | `main` / `0.6.1` | Peak RSS `main` / dav1d (MiB) |
+| Workload | `0.6.1` (ms) | `0.6.2` (ms) | dav1d (ms) | `0.6.2` / dav1d | `0.6.2` / `0.6.1` | Peak RSS `0.6.2` / dav1d (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `vq002`, `t=8`, `mfd=1`, 10 passes | 254.66 | 216.41 | 252.03 | 0.859× | 0.850× | 11.3 / 7.0 |
 | `film_grain-50` 10-bit, `t=8`, `mfd=1`, 15 passes | 126.00 | 100.57 | 71.43 | 1.408× | 0.798× | 13.5 / 7.5 |
@@ -451,7 +458,7 @@ Coefficient parsing is now faster than in dav1d, and entropy decoding, block par
 - Directional intra prediction runs the edge filter and edge upsampling with AVX-512 for all bit depths, and builds z2 rows with byte permutes.
 - Self-guided loop restoration computes its a/b coefficients with AVX-512.
 - CDEF parameters are packed outside the block loop, which removes a store-forwarding stall on every block. Tile CDF contexts are copied only for the tile that updates them.
-- Earlier commits on `main` filter interior motion-compensation blocks directly from the reference frame, cache DSP tables per active CPU mask, reduce CDEF row packing for 4×4 and 8×8 blocks, generate only valid palette colors during sorting, reuse 8K tile motion-vector grids, 8K C ABI output buffers and worker pools for small AVIF grids, and improve AVIF conversion and 8K frame parallelism.
+- Other changes since `0.6.1` filter interior motion-compensation blocks directly from the reference frame, cache DSP tables per active CPU mask, reduce CDEF row packing for 4×4 and 8×8 blocks, generate only valid palette colors during sorting, reuse 8K tile motion-vector grids, 8K C ABI output buffers and worker pools for small AVIF grids, and improve AVIF conversion and 8K frame parallelism.
 
 ## Performance in 0.6.0
 

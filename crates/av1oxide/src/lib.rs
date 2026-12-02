@@ -109,12 +109,12 @@
 //!   Genel amaçlı video kapsayıcıları (MP4/Matroska/WebM), GPU yüklemesi ve AV1 kodlama bu
 //!   kütüphanenin kapsamı dışındadır.
 //! - Üretim kaynaklarında haricî `.asm` / `.S` veya satır içi `asm!` / `global_asm!` kullanılmaz.
-//! - `crates/av1oxide/src` altındaki `218` kaynak dosyadan `124`'ü doğrudan `#![forbid(unsafe_code)]`
+//! - `crates/av1oxide/src` altındaki `219` kaynak dosyadan `125`'i doğrudan `#![forbid(unsafe_code)]`
 //!   taşır (kalan `5` üst modül kökü `0` `unsafe` bloğu içerir); yalnız [`audit::UNSAFE_EXEMPTIONS`]
-//!   içindeki `88` `x86_64`/`aarch64` SIMD dosyası (`0` `unsafe fn`, `373` `// SAFETY:` belgeli
+//!   içindeki `88` `x86_64`/`aarch64` SIMD dosyası (`0` `unsafe fn`, `378` `// SAFETY:` belgeli
 //!   `unsafe` blok) ve `1` C-ABI sınır dosyası (`capi/ffi.rs`: `19` `#[cfg_attr(feature = "capi", unsafe(no_mangle))]`
-//!   C giriş noktası + `1` `VaList` köprüsü olmak üzere `20` `unsafe extern "C" fn` ve `35` `// SAFETY:`
-//!   belgeli `unsafe` blok; toplam `408` blok) dar kapsamlı işlemler için muaf tutulur.
+//!   C giriş noktası + `1` `VaList` köprüsü + `1` varsayılan günlük geri çağrısı olmak üzere `21` `unsafe extern "C" fn`
+//!   ve `37` `// SAFETY:` belgeli `unsafe` blok; toplam `415` blok) dar kapsamlı işlemler için muaf tutulur.
 //!
 //! ## Bağımlılık Politikası
 //!

@@ -1,4 +1,4 @@
-# av1oxide (`v0.6.1`)
+# av1oxide (`v0.6.2`)
 
 [English](README.md) | **Türkçe**
 
@@ -20,6 +20,13 @@
 - **Ayrı `image` Ekosistem Köprüsü (`av1oxide-image`):** Çalışma alanı içindeki bağımsız [`crates/av1oxide-image`](crates/av1oxide-image/README.tr.md) (`v0.2.1`, `%100 #![forbid(unsafe_code)]`) paketi, ana `av1oxide` bağımlılık ağacına `image` eklemeden `image::ImageDecoder` (`Rgb8`/`Rgba8`/`Rgb16`/`Rgba16`, `icc_profile`, `exif_metadata`, `xmp_metadata`, `Limits`) ve `register_decoding_hook` uyumluluğu sunar.
 
 ---
+
+## 0.6.2 sürümündeki değişiklikler
+
+- Daha hızlı çözme. Sekiz tek iş parçacıklı ölçüm iş yükünün toplamında çözme süresi dav1d'nin 1,382 katı ve `0.6.1`'in 0,788 katı; sekiz çok iş parçacıklı iş yükünde dav1d'nin 1,202 katı ve `0.6.1`'in 0,673 katı. `vq002`, `t=8`'de artık dav1d'den hızlı çözülüyor. Ayrıntı: [0.6.2 sürümünde performans ve dav1d eşdeğerliği](#062-sürümünde-performans-ve-dav1d-eşdeğerliği).
+- Çok iş parçacıklı çözme, son süzgeç aşamalarını her karenin her aşamasında iş parçacığı açmak yerine kalıcı bir işçi havuzunda çalıştırır.
+- dav1d ile çıktı, uyarı ve hata eşdeğerliği 4.761 akışta (Argon v2.1 paketi, `dav1d-test-data` ve 57 ek gerçek dünya 8K ve sınır durumu akışı) `--threads 1` ve `--threads 4` ile yeniden doğrulandı.
+- Herkese açık API değişmedi.
 
 ## 0.6.1 sürümündeki değişiklikler
 
@@ -346,19 +353,19 @@ Depoda doğrudan çalıştırılabilen beş kullanım örneği bulunur:
 
 ---
 
-## `main` dalında performans ve dav1d eşdeğerliği
+## 0.6.2 sürümünde performans ve dav1d eşdeğerliği
 
-Bu ölçümler yayımlanmamış `main` dalını (çözücü kodu `a432746`), `0.6.1` sürümünü (`38809d9`) ve [dav1d GitHub `master` revizyonu `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810)'yi karşılaştırır. AMD Ryzen 9 9950X3D (Zen 5, AVX-512) üzerinde Linux `x86_64` ve Rust `1.100.1` ile alındı. Üç çözücü de aynı ölçüm aracında koştu: yalnız çözme çağrıları (paket gönderme ve kare alma) zamanlandı; dosya okuma, ayrıştırma ve özetleme ölçüme girmedi. Tek iş parçacığı iş yükleri tek çekirdeğe sabitlendi (`max_frame_delay = 1`) ve çözücüler dönüşümlü sırayla koştu. Her değer yedi koşunun (çok iş parçacıklı iş yüklerinde beş koşunun) ortancasıdır; toplamlar iş yükü ortancalarının toplamıdır. Tepe RSS, `/usr/bin/time`'ın bildirdiği süreç tepesidir. Her koşunun çıktı MD5'i dav1d ile aynıydı.
+Bu ölçümler `0.6.2` sürümünü (çözücü kodu `a432746` commit'iyle aynı), `0.6.1` sürümünü (`38809d9`) ve [dav1d GitHub `master` revizyonu `114addd`](https://github.com/videolan/dav1d/commit/114adddfa8b6f783c3deff10fe61b112329f1810)'yi karşılaştırır. AMD Ryzen 9 9950X3D (Zen 5, AVX-512) üzerinde Linux `x86_64` ve Rust `1.100.1` ile alındı. Üç çözücü de aynı ölçüm aracında koştu: yalnız çözme çağrıları (paket gönderme ve kare alma) zamanlandı; dosya okuma, ayrıştırma ve özetleme ölçüme girmedi. Tek iş parçacığı iş yükleri tek çekirdeğe sabitlendi (`max_frame_delay = 1`) ve çözücüler dönüşümlü sırayla koştu. Her değer yedi koşunun (çok iş parçacıklı iş yüklerinde beş koşunun) ortancasıdır; toplamlar iş yükü ortancalarının toplamıdır. Tepe RSS, `/usr/bin/time`'ın bildirdiği süreç tepesidir. Her koşunun çıktı MD5'i dav1d ile aynıydı.
 
 ### Çıktı, uyarı ve hata eşdeğerliği
 
 Argon kapsama paketi v2.1'in (3.921) ve `dav1d-test-data`'nın (783) 4.704 akışının tamamı dav1d `1.5.5` komut satırı aracıyla iki kez çözüldü: bir kez libdav1d'ye, bir kez de av1oxide C-ABI'sine (doğrudan yerine geçen `libdav1d.so.7` olarak kurulu) bağlı olarak. Her akışta çıkış kodu, çözülen bütün karelerin MD5'i ve stderr'e yazılan her satır (uyarılar, bilgi iletileri ve hatalar; yalnız zaman değerleri çıkarıldı) karşılaştırıldı. `--threads 1` ve `--threads 4` ile 4.704 akışın tamamı birebir eşleşti. Bu, 84.119 çözülmüş kareyi, iki çözücünün de aynı çıkış koduyla reddettiği 96 akışı ve aynı uyarı ve hataları basan 824 akışı (yaklaşık 9.100 satır) kapsar. Bu kümelerin dışındaki 57 akış da `--threads 1` ve `--threads 4` ile birebir eşleşti: MP4'ten IVF'ye yeniden kodlamadan aktarılan 44 gerçek dünya 8K AV1 kaydı, beş bozuk girdi örneği, dört test akışı ve dört oynatıcı örneği; toplam 38.307 kare.
 
-Karşılaştırmanın bulduğu iki fark `main`'de düzeltildi. Segmentasyon açık ama hiçbir segment özelliği etkin değilken segment kimliği artık dav1d'nin işaretsiz sınırıyla türetiliyor (Argon `profile2_error/test286`). Varsayılan günlük geri çağrısı ve OBU hata iletileri artık dav1d'nin ifadelerini kullanıyor.
+Karşılaştırmanın bulduğu iki fark `0.6.2`'de düzeltildi. Segmentasyon açık ama hiçbir segment özelliği etkin değilken segment kimliği artık dav1d'nin işaretsiz sınırıyla türetiliyor (Argon `profile2_error/test286`). Varsayılan günlük geri çağrısı ve OBU hata iletileri artık dav1d'nin ifadelerini kullanıyor.
 
 ### Tek iş parçacığı, `t=1`, `mfd=1`
 
-| İş yükü | `0.6.1` (ms) | `main` (ms) | dav1d (ms) | `main` / dav1d | `main` / `0.6.1` | Tepe RSS `main` / dav1d (MiB) |
+| İş yükü | `0.6.1` (ms) | `0.6.2` (ms) | dav1d (ms) | `0.6.2` / dav1d | `0.6.2` / `0.6.1` | Tepe RSS `0.6.2` / dav1d (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `422_oddheight` 64×63, 8 bit 4:2:2, film grain, 1 kare × 80 | 22,43 | 19,28 | 17,04 | 1,132× | 0,860× | 8,1 / 3,7 |
 | `422_oddheight` 64×63, 10 bit 4:2:2, film grain, 1 kare × 80 | 22,84 | 19,35 | 18,21 | 1,063× | 0,847× | 8,6 / 4,0 |
@@ -370,11 +377,11 @@ Karşılaştırmanın bulduğu iki fark `main`'de düzeltildi. Segmentasyon aç�
 | `ccvb_film_grain` 640×480, 8 bit 4:2:0, 100 kare | 134,06 | 93,37 | 63,89 | 1,461× | 0,697× | 15,0 / 9,2 |
 | **Toplam** | **1.792,13** | **1.412,11** | **1.022,08** | **1,382×** | **0,788×** | |
 
-19 akışlık korpus (`dav1d-test-data`, Syntax VQ akışları ve kesik bir akış) `main`'de 807,9 ms, `0.6.1`'de 1.073,6 ms, dav1d ile 591,8 ms sürdü (`main` / dav1d = 1,365×, `main` / `0.6.1` = 0,753×).
+19 akışlık korpus (`dav1d-test-data`, Syntax VQ akışları ve kesik bir akış) `0.6.2`'de 807,9 ms, `0.6.1`'de 1.073,6 ms, dav1d ile 591,8 ms sürdü (`0.6.2` / dav1d = 1,365×, `0.6.2` / `0.6.1` = 0,753×).
 
 ### Çok iş parçacıklı AV1
 
-| İş yükü | `0.6.1` (ms) | `main` (ms) | dav1d (ms) | `main` / dav1d | `main` / `0.6.1` | Tepe RSS `main` / dav1d (MiB) |
+| İş yükü | `0.6.1` (ms) | `0.6.2` (ms) | dav1d (ms) | `0.6.2` / dav1d | `0.6.2` / `0.6.1` | Tepe RSS `0.6.2` / dav1d (MiB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | `vq002`, `t=8`, `mfd=1`, 10 geçiş | 254,66 | 216,41 | 252,03 | 0,859× | 0,850× | 11,3 / 7,0 |
 | `film_grain-50` 10 bit, `t=8`, `mfd=1`, 15 geçiş | 126,00 | 100,57 | 71,43 | 1,408× | 0,798× | 13,5 / 7,5 |
@@ -451,7 +458,7 @@ Katsayı ayrıştırma artık dav1d'den hızlı; entropi çözme, blok ayrışt�
 - Yönlü intra tahmin, kenar süzgecini ve kenar yukarı örneklemesini bütün bit derinliklerinde AVX-512 ile yapar; z2 satırları bayt permütasyonlarıyla kurulur.
 - Kendinden kılavuzlu döngü onarımı a/b katsayılarını AVX-512 ile hesaplar.
 - CDEF parametreleri blok döngüsünün dışında paketlenir; bu, her blokta oluşan bir store-forwarding takılmasını kaldırır. Karo CDF bağlamları yalnız onları güncelleyen karo için kopyalanır.
-- `main` dalındaki daha önceki commit'ler hareket telafisinde iç blokları doğrudan referans kareden süzer, DSP tablolarını etkin CPU maskesine göre önbelleğe alır, 4×4 ve 8×8 CDEF satır paketlemesini azaltır, palet sıralamasında yalnız geçerli renkleri üretir, 8K karo hareket vektörü ızgaralarını, 8K C-ABI çıktı tamponlarını ve küçük AVIF ızgaralarındaki işçi havuzunu yeniden kullanır, AVIF dönüşümünü ve 8K kare paralelliğini iyileştirir.
+- `0.6.1`'den bu yana yapılan diğer değişiklikler hareket telafisinde iç blokları doğrudan referans kareden süzer, DSP tablolarını etkin CPU maskesine göre önbelleğe alır, 4×4 ve 8×8 CDEF satır paketlemesini azaltır, palet sıralamasında yalnız geçerli renkleri üretir, 8K karo hareket vektörü ızgaralarını, 8K C-ABI çıktı tamponlarını ve küçük AVIF ızgaralarındaki işçi havuzunu yeniden kullanır, AVIF dönüşümünü ve 8K kare paralelliğini iyileştirir.
 
 ## 0.6.0 performans ölçümleri
 
