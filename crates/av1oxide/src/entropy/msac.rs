@@ -184,6 +184,17 @@ pub(crate) fn ctx_refill_ctx(s: &mut MsacContext<'_>) {
     ctx_refill_fast(s.buf, &mut s.pos, &mut s.dif, &mut s.cnt);
 }
 
+/// [`ctx_refill_fast`]'in değer geçen eşi: sıcak döngüler `pos/dif/cnt`'yi
+/// yazmaçlarda tutar (adres alınmaz), dolgu yalnız gerektiğinde bu satır dışı
+/// işlevde yapılır.
+#[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+#[inline(never)]
+pub(crate) fn ctx_refill_val(buf: &[u8], pos: usize, dif: u64, cnt: i32) -> (usize, u64, i32) {
+    let (mut pos, mut dif, mut cnt) = (pos, dif, cnt);
+    ctx_refill_fast(buf, &mut pos, &mut dif, &mut cnt);
+    (pos, dif, cnt)
+}
+
 /// MSAC çözücü durumu (dav1d `MsacContext`).
 ///
 /// `dif`/`rng`/`cnt` alanları dav1d ile **birebir** aynı anlamdadır; `pos`

@@ -16,9 +16,9 @@ use crate::dsp::x86::mem::{
     chunk, chunk_mut, load_u16x4, load_u16x8, load_u16x16, store_u16x4, store_u16x8, store_u16x16,
 };
 use crate::dsp::x86::msac::{MASK_LT, MIN_PROB, uv4};
-#[cfg(not(feature = "msac-trace"))]
-use crate::entropy::msac::ctx_refill_fast;
 use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
+#[cfg(not(feature = "msac-trace"))]
+use crate::entropy::msac::{ctx_refill_fast, ctx_refill_val};
 #[cfg(not(feature = "msac-trace"))]
 use core::arch::x86_64::_mm256_setzero_si256;
 use core::arch::x86_64::{
@@ -413,7 +413,7 @@ fn decode_ac_2d_avx2_core<const SLH: usize, const UPDATE: bool>(
         rng = new_rng << d;
         cnt = old_cnt - d as i32;
         if (old_cnt as u32) < d {
-            ctx_refill_fast(buf, &mut pos, &mut dif, &mut cnt);
+            (pos, dif, cnt) = ctx_refill_val(buf, pos, dif, cnt);
         }
 
         if UPDATE {
