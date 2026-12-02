@@ -224,7 +224,7 @@ pub type Fgy8Fn = fn(
     bd: FgBitDepth,
 );
 
-/// `fguv` (4:2:0 / 4:2:2) — kare başına üretilmiş `i8` tabloyla.
+/// `fguv` (4:2:0 / 4:2:2 / 4:4:4) — kare başına üretilmiş `i8` tabloyla.
 pub type Fguv8Fn = fn(
     dst: &mut [u8],
     src: &[u8],
@@ -251,8 +251,8 @@ pub struct Fg8Dsp {
     pub uret: fn(&GrainLut) -> alloc::boxed::Box<GrainLut8>,
     /// `fgy` (8 bpc).
     pub fgy: Fgy8Fn,
-    /// `fguv` `[4:2:0, 4:2:2]` (8 bpc).
-    pub fguv: [Fguv8Fn; 2],
+    /// `fguv` `[4:2:0, 4:2:2, 4:4:4]` (8 bpc).
+    pub fguv: [Fguv8Fn; 3],
 }
 
 /// Film grain çekirdek tablosu (dav1d `Dav1dFilmGrainDSPContext`).

@@ -292,3 +292,76 @@ fn p41_avx512_sozlesme_disi_skalere_devreder_ve_sayilir() {
     assert_eq!(dst_a2, dst_s2);
     assert_eq!(fg_skaler_devir_sayisi(), devir0 + 2);
 }
+
+/// Geniş düzlemler (`pw >= 4096`, yazılım önceden getirme yolu) ve kare başına
+/// `i8` tahıl tablosu (`Fg8Dsp`: `uret` + `fgy8` + `fguv8`; kodlayıcı yolu bunu
+/// kullanır) skalerle bit düzeyinde aynı olmalı (4:2:0 / 4:2:2 / 4:4:4).
+#[test]
+fn p42_fg8_kare_basi_i8_tahil_ve_genis_duzlem_skalerle_bit_exact() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use av1oxide::dsp::x86::fg_avx512;
+        let Some(t) =
+            av1oxide::dsp::DspDispatch::select(av1oxide::cpu::CpuFlags::detect()).avx512icl_token()
+        else {
+            on_kosul::eksik(
+                "fg_avx512::p42_fg8_kare_basi_i8_tahil_ve_genis_duzlem_skalerle_bit_exact",
+                Neden::isa(),
+                "[P42] 8 bpc AVX512ICL film grain i8 yolu AVX512ICL ister",
+            );
+            return;
+        };
+        let uret = fg_avx512::grain8_uret_fn(t);
+        let fgy8 = fg_avx512::fgy8_fn(t);
+        let fguv8 = [0usize, 1, 2].map(|d| fg_avx512::fguv8_fn(t, d));
+        let sk = FgDsp::scalar_for(BD);
+        let mut r = Rng(0x5042_0301);
+        const GENIS: [usize; 8] = [33, 95, 255, 4095, 4096, 4097, 4127, 4352];
+        for vaka in 0..240usize {
+            let uc = vaka % 5 == 0;
+            let kip = (vaka % 7) as u32;
+            let (ov, clip) = (vaka % 2 == 1, vaka % 3 == 1);
+            let pw = GENIS[vaka % GENIS.len()];
+            let row_num = r.sec(&[0, 1, 2, 7]);
+            let stride = pw + r.sec(&[0, 1, 9]);
+            let scaling = olcekleme(&mut r, kip);
+            let l = lut(&mut r, uc);
+            let l8 = uret(&l);
+            let bh = r.sec(&[1, 2, 3, 15, 16, 31, 32]);
+            let d = veri(&mut r, ov, clip, false, uc);
+            let (src, mut dst_s) = tampon(&mut r, pw, bh, stride, kip);
+            let mut dst_a = dst_s.clone();
+            (sk.fgy_32x32xn)(
+                &mut dst_s, &src, stride, &d, pw, &scaling, &l, bh, row_num, BD,
+            );
+            fgy8(
+                &mut dst_a, &src, stride, &d, pw, &scaling, &l, &l8, bh, row_num, BD,
+            );
+            assert_eq!(dst_a, dst_s, "fgy8 vaka {vaka}: pw {pw} bh {bh}");
+            for duzen in 0..3 {
+                let (sx, sy) = [(1, 1), (1, 0), (0, 0)][duzen];
+                let bh = (r.sec(&[1usize, 2, 3, 15, 16, 31, 32]) >> sy).max(1);
+                let csfl = r.u64() & 1 == 1;
+                let d = veri(&mut r, ov, clip, csfl, uc);
+                let (uv, is_id) = ((r.u64() & 1) as usize, r.u64() & 1 == 1);
+                let (src, mut dst_s) = tampon(&mut r, pw, bh, stride, kip);
+                let mut dst_a = dst_s.clone();
+                let luma_son = ((pw - 1) << sx) + sx + 1;
+                let ls = luma_son + r.sec(&[0, 1, 13]);
+                let luma = baytlar(&mut r, ((bh - 1) << sy) * ls + luma_son, kip);
+                (sk.fguv_32x32xn[duzen])(
+                    &mut dst_s, &src, stride, &d, pw, &scaling, &l, bh, row_num, &luma, ls, uv,
+                    is_id, BD,
+                );
+                fguv8[duzen](
+                    &mut dst_a, &src, stride, &d, pw, &scaling, &l, &l8, bh, row_num, &luma, ls,
+                    uv, is_id, BD,
+                );
+                assert_eq!(
+                    dst_a, dst_s,
+                    "fguv8[{duzen}] vaka {vaka}: pw {pw} bh {bh} ls {ls} csfl {csfl}"
+                );
+            }
+        }
+    }
+}

@@ -48,8 +48,8 @@ use core::arch::x86_64::{
     _mm512_maddubs_epi16, _mm512_mask_blend_epi8, _mm512_mask_blend_epi16, _mm512_max_epi16,
     _mm512_max_epu8, _mm512_min_epi16, _mm512_min_epu8, _mm512_movepi8_mask, _mm512_mulhrs_epi16,
     _mm512_mullo_epi16, _mm512_packus_epi16, _mm512_permutex2var_epi8, _mm512_set1_epi8,
-    _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setr_epi32, _mm512_setzero_si512,
-    _mm512_shuffle_i32x4, _mm512_srai_epi16, _mm512_unpackhi_epi8, _mm512_unpacklo_epi8,
+    _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512, _mm512_shuffle_i32x4,
+    _mm512_srai_epi16, _mm512_unpackhi_epi8, _mm512_unpacklo_epi8,
 };
 use core::arch::x86_64::{
     _mm_cvtsi32_si128, _mm512_broadcast_i32x4, _mm512_castsi128_si512, _mm512_cvtepi16_epi8,
@@ -1046,6 +1046,7 @@ fn fguv444_govde_ic<const CSFL: bool>(
     pw: usize,
     scaling: &[u8; OLCEKLEME_BOYU],
     lut: &GrainLut,
+    l8o: Option<&GrainLut8>,
     bh: usize,
     row_num: usize,
     luma: &[u8],
@@ -1076,8 +1077,6 @@ fn fguv444_govde_ic<const CSFL: bool>(
     let z = _mm512_setzero_si512();
     let w0 = _mm512_set1_epi32(27 | (17 << 16));
     let w1 = _mm512_set1_epi32(17 | (27 << 16));
-    let vw0 = _mm512_mask_blend_epi16(0xFFFF_0000, _mm512_set1_epi16(27), _mm512_set1_epi16(17));
-    let vw1 = _mm512_mask_blend_epi16(0xFFFF_0000, _mm512_set1_epi16(17), _mm512_set1_epi16(27));
     let bin24 = _mm512_set1_epi16(1 << 10);
     let gmin = _mm512_set1_epi16(GRAIN_MIN as i16);
     let gmax = _mm512_set1_epi16(GRAIN_MAX as i16);
@@ -1089,8 +1088,63 @@ fn fguv444_govde_ic<const CSFL: bool>(
     let mut offsets = [[0i32; 2]; 2];
     let mut bx = 0usize;
 
-    macro_rules! cift444_uygula {
-        ($i0:expr, $lx0:expr, $g_lo:expr, $g_hi:expr) => {{
+    // Tahıl `i8` kopyadan (dav1d yöntemi): iki satır × 32 × `i8` tek `zmm`'de.
+    let l8_own;
+    let l8: &GrainLut8 = match l8o {
+        Some(x) => x,
+        None => {
+            l8_own = lut_i8(lut);
+            &l8_own
+        }
+    };
+    let ihl = _mm512_broadcast_i32x4(load_u8x16(&INTERLEAVE_HL));
+    let w_h = _mm512_set1_epi64(i64::from_le_bytes([27, 17, 17, 27, 0, 32, 0, 32]));
+    let w_v = _mm512_mask_blend_epi16(
+        0xFFFF_0000,
+        _mm512_set1_epi16(i16::from_le_bytes([27, 17])),
+        _mm512_set1_epi16(i16::from_le_bytes([17, 27])),
+    );
+    let rnd1024 = _mm512_set1_epi16(1 << 10);
+    const H_MASKE: u64 = 0x0000_000f_0000_000f;
+    macro_rules! cift8 {
+        ($satirlar:expr, $r:expr, $c:expr) => {{
+            let (r, c): (usize, usize) = ($r, $c);
+            let a = load_u8x32(chunk(&($satirlar)[r], c));
+            let b = load_u8x32(chunk(&($satirlar)[r + 1], c));
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512(a), b)
+        }};
+    }
+    macro_rules! yatay8 {
+        ($cur:expr, $satirlar:expr, $sr:expr, $sc:expr) => {{
+            let cur: __m512i = $cur;
+            let (sr, sc): (usize, usize) = ($sr, $sc);
+            let l0 = u32::from_le_bytes(*chunk::<u8, 4>(&($satirlar)[sr], sc));
+            let l1 = u32::from_le_bytes(*chunk::<u8, 4>(&($satirlar)[sr + 1], sc));
+            let sol = _mm512_inserti32x4::<2>(
+                _mm512_castsi128_si512(_mm_cvtsi32_si128(l0 as i32)),
+                _mm_cvtsi32_si128(l1 as i32),
+            );
+            let p = _mm512_unpacklo_epi8(sol, cur);
+            let m = _mm512_mulhrs_epi16(_mm512_maddubs_epi16(w_h, p), rnd1024);
+            _mm512_mask_mov_epi8(cur, H_MASKE, _mm512_packs_epi16(m, m))
+        }};
+    }
+    macro_rules! dikey8 {
+        ($top:expr, $cur:expr) => {{
+            let (t, c): (__m512i, __m512i) = ($top, $cur);
+            let lo = _mm512_mulhrs_epi16(
+                _mm512_maddubs_epi16(w_v, _mm512_unpacklo_epi8(t, c)),
+                rnd1024,
+            );
+            let hi = _mm512_mulhrs_epi16(
+                _mm512_maddubs_epi16(w_v, _mm512_unpackhi_epi8(t, c)),
+                rnd1024,
+            );
+            _mm512_packs_epi16(lo, hi)
+        }};
+    }
+    macro_rules! cift444_uygula8 {
+        ($i0:expr, $lx0:expr, $g:expr) => {{
             let i0_v: usize = $i0;
             let lx0_v: usize = $lx0;
             let s_win = &src[i0_v..i0_v + s_span];
@@ -1101,8 +1155,8 @@ fn fguv444_govde_ic<const CSFL: bool>(
             let l0 = load_u8x32(l_win.first_chunk::<32>().unwrap());
             let l1 = load_u8x32(l_win.last_chunk::<32>().unwrap());
             let l = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(l0), l1);
-            let out = fguv_hesapla64!(
-                CSFL, s, l, $g_lo, $g_hi, tablo, carpan, carpan_uv, ofs, vmin, vmax, z
+            let out = fguv8_hesapla64!(
+                CSFL, s, l, $g, tablo, ihl, carpan, carpan_uv, ofs, vmin, vmax, z
             );
             let d_win = &mut dst[i0_v..i0_v + s_span];
             store_u8x32(
@@ -1140,50 +1194,19 @@ fn fguv444_govde_ic<const CSFL: bool>(
         }
         let xstart = if overlap && bx != 0 { 2 } else { 0 };
         let of = Ofsetler512::yeni(&offsets, 0, 0);
+        let cur_rows = &l8[of.o.1..of.o.1 + bh];
         if ystart == 2 {
-            let g_a = load_i16x32(chunk(&lut[of.o.1], of.o.0));
-            let g_b = load_i16x32(chunk(&lut[of.o.1 + 1], of.o.0));
-            let mut g_lo = _mm512_shuffle_i32x4::<0x88>(g_a, g_b);
-            let g_hi = _mm512_shuffle_i32x4::<0xDD>(g_a, g_b);
-            let uy = of.ust.1 + FG_BLOCK_SIZE;
-            let t_a = load_i16x32(chunk(&lut[uy], of.ust.0));
-            let t_b = load_i16x32(chunk(&lut[uy + 1], of.ust.0));
-            let mut t_lo = _mm512_shuffle_i32x4::<0x88>(t_a, t_b);
-            let t_hi = _mm512_shuffle_i32x4::<0xDD>(t_a, t_b);
+            let mut cur = cift8!(cur_rows, 0, of.o.0);
+            let ust_rows = &l8[of.ust.1 + FG_BLOCK_SIZE..of.ust.1 + FG_BLOCK_SIZE + 2];
+            let mut top = cift8!(ust_rows, 0, of.ust.0);
             if xstart > 0 {
-                let s_sol0 = paket_i16x2(&lut[of.sol.1], of.sol.0 + FG_BLOCK_SIZE);
-                let s_sol1 = paket_i16x2(&lut[of.sol.1 + 1], of.sol.0 + FG_BLOCK_SIZE);
-                let eski =
-                    _mm512_setr_epi32(s_sol0, 0, 0, 0, 0, 0, 0, 0, s_sol1, 0, 0, 0, 0, 0, 0, 0);
-                let x =
-                    _mm512_add_epi16(_mm512_mullo_epi16(eski, w0), _mm512_mullo_epi16(g_lo, w1));
-                let r =
-                    _mm512_max_epi16(_mm512_min_epi16(_mm512_mulhrs_epi16(x, bin24), gmax), gmin);
-                g_lo = _mm512_mask_blend_epi16(0x0003_0003, g_lo, r);
-                let ky = of.kose.1 + FG_BLOCK_SIZE;
-                let k_sol0 = paket_i16x2(&lut[ky], of.kose.0 + FG_BLOCK_SIZE);
-                let k_sol1 = paket_i16x2(&lut[ky + 1], of.kose.0 + FG_BLOCK_SIZE);
-                let eski_t =
-                    _mm512_setr_epi32(k_sol0, 0, 0, 0, 0, 0, 0, 0, k_sol1, 0, 0, 0, 0, 0, 0, 0);
-                let xt =
-                    _mm512_add_epi16(_mm512_mullo_epi16(eski_t, w0), _mm512_mullo_epi16(t_lo, w1));
-                let rt =
-                    _mm512_max_epi16(_mm512_min_epi16(_mm512_mulhrs_epi16(xt, bin24), gmax), gmin);
-                t_lo = _mm512_mask_blend_epi16(0x0003_0003, t_lo, rt);
+                let sol_rows = &l8[of.sol.1..of.sol.1 + 2];
+                cur = yatay8!(cur, sol_rows, 0, of.sol.0 + FG_BLOCK_SIZE);
+                let kose_rows = &l8[of.kose.1 + FG_BLOCK_SIZE..of.kose.1 + FG_BLOCK_SIZE + 2];
+                top = yatay8!(top, kose_rows, 0, of.kose.0 + FG_BLOCK_SIZE);
             }
-            let xv_lo =
-                _mm512_add_epi16(_mm512_mullo_epi16(t_lo, vw0), _mm512_mullo_epi16(g_lo, vw1));
-            let xv_hi =
-                _mm512_add_epi16(_mm512_mullo_epi16(t_hi, vw0), _mm512_mullo_epi16(g_hi, vw1));
-            let gv_lo = _mm512_max_epi16(
-                _mm512_min_epi16(_mm512_mulhrs_epi16(xv_lo, bin24), gmax),
-                gmin,
-            );
-            let gv_hi = _mm512_max_epi16(
-                _mm512_min_epi16(_mm512_mulhrs_epi16(xv_hi, bin24), gmax),
-                gmin,
-            );
-            cift444_uygula!(bx, bx, gv_lo, gv_hi);
+            let g = dikey8!(top, cur);
+            cift444_uygula8!(bx, bx, g);
         } else if ystart == 1 {
             let g0 = satir32_ust_m!(lut, of, 0, xstart, w0, w1, bin24, gmin, gmax);
             tek444!(bx, bx, g0);
@@ -1192,32 +1215,19 @@ fn fguv444_govde_ic<const CSFL: bool>(
         let mut i0 = y * stride + bx;
         let mut lx0 = y * luma_stride + bx;
         if xstart > 0 {
+            let sol_rows = &l8[of.sol.1..of.sol.1 + bh];
             while y + 2 <= bh {
-                let g_a = load_i16x32(chunk(&lut[of.o.1 + y], of.o.0));
-                let g_b = load_i16x32(chunk(&lut[of.o.1 + y + 1], of.o.0));
-                let mut g_lo = _mm512_shuffle_i32x4::<0x88>(g_a, g_b);
-                let g_hi = _mm512_shuffle_i32x4::<0xDD>(g_a, g_b);
-                let s_sol0 = paket_i16x2(&lut[of.sol.1 + y], of.sol.0 + FG_BLOCK_SIZE);
-                let s_sol1 = paket_i16x2(&lut[of.sol.1 + y + 1], of.sol.0 + FG_BLOCK_SIZE);
-                let eski =
-                    _mm512_setr_epi32(s_sol0, 0, 0, 0, 0, 0, 0, 0, s_sol1, 0, 0, 0, 0, 0, 0, 0);
-                let x =
-                    _mm512_add_epi16(_mm512_mullo_epi16(eski, w0), _mm512_mullo_epi16(g_lo, w1));
-                let r =
-                    _mm512_max_epi16(_mm512_min_epi16(_mm512_mulhrs_epi16(x, bin24), gmax), gmin);
-                g_lo = _mm512_mask_blend_epi16(0x0003_0003, g_lo, r);
-                cift444_uygula!(i0, lx0, g_lo, g_hi);
+                let cur = cift8!(cur_rows, y, of.o.0);
+                let g = yatay8!(cur, sol_rows, y, of.sol.0 + FG_BLOCK_SIZE);
+                cift444_uygula8!(i0, lx0, g);
                 i0 += 2 * stride;
                 lx0 += 2 * luma_stride;
                 y += 2;
             }
         } else {
             while y + 2 <= bh {
-                let g_a = load_i16x32(chunk(&lut[of.o.1 + y], of.o.0));
-                let g_b = load_i16x32(chunk(&lut[of.o.1 + y + 1], of.o.0));
-                let g_lo = _mm512_shuffle_i32x4::<0x88>(g_a, g_b);
-                let g_hi = _mm512_shuffle_i32x4::<0xDD>(g_a, g_b);
-                cift444_uygula!(i0, lx0, g_lo, g_hi);
+                let g = cift8!(cur_rows, y, of.o.0);
+                cift444_uygula8!(i0, lx0, g);
                 i0 += 2 * stride;
                 lx0 += 2 * luma_stride;
                 y += 2;
@@ -1669,6 +1679,7 @@ fn fguv_govde<const SX: usize, const SY: usize>(
                 pw,
                 scaling,
                 lut,
+                l8o,
                 bh,
                 row_num,
                 luma,
@@ -1685,6 +1696,7 @@ fn fguv_govde<const SX: usize, const SY: usize>(
                 pw,
                 scaling,
                 lut,
+                l8o,
                 bh,
                 row_num,
                 luma,
@@ -2160,7 +2172,8 @@ fn fguv8_422_giris(
     );
 }
 
-fn fguv_444_giris(
+#[inline(always)]
+fn fguv_444_giris_ic(
     dst: &mut [u8],
     src: &[u8],
     stride: usize,
@@ -2168,6 +2181,7 @@ fn fguv_444_giris(
     pw: usize,
     scaling: &[u8],
     grain_lut: &GrainLut,
+    l8o: Option<&GrainLut8>,
     bh: usize,
     row_num: usize,
     luma: &[u8],
@@ -2229,7 +2243,7 @@ fn fguv_444_giris(
             pw,
             tablo,
             grain_lut,
-            None,
+            l8o,
             bh,
             row_num,
             luma,
@@ -2238,6 +2252,78 @@ fn fguv_444_giris(
             is_id,
         )
     }
+}
+
+fn fguv_444_giris(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    bh: usize,
+    row_num: usize,
+    luma: &[u8],
+    luma_stride: usize,
+    uv: usize,
+    is_id: bool,
+    bd: FgBitDepth,
+) {
+    fguv_444_giris_ic(
+        dst,
+        src,
+        stride,
+        data,
+        pw,
+        scaling,
+        grain_lut,
+        None,
+        bh,
+        row_num,
+        luma,
+        luma_stride,
+        uv,
+        is_id,
+        bd,
+    );
+}
+
+/// Kare başına üretilmiş `i8` tabloyla.
+fn fguv8_444_giris(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    l8: &GrainLut8,
+    bh: usize,
+    row_num: usize,
+    luma: &[u8],
+    luma_stride: usize,
+    uv: usize,
+    is_id: bool,
+    bd: FgBitDepth,
+) {
+    fguv_444_giris_ic(
+        dst,
+        src,
+        stride,
+        data,
+        pw,
+        scaling,
+        grain_lut,
+        Some(l8),
+        bh,
+        row_num,
+        luma,
+        luma_stride,
+        uv,
+        is_id,
+        bd,
+    );
 }
 
 /// `fgy_32x32xn` 8 bpc AVX512ICL yuvası (yalnız belirteçle; `SLOW_GATHER`'dan etkilenmez).
@@ -2278,12 +2364,12 @@ pub fn fgy8_fn(_icl: Avx512IclToken) -> crate::dsp::fg::Fgy8Fn {
     fgy8_giris
 }
 
-/// Kare başına `i8` tabloyla `fguv` yuvaları (`0` = 4:2:0, `1` = 4:2:2).
+/// Kare başına `i8` tabloyla `fguv` yuvaları (`0` = 4:2:0, `1` = 4:2:2, `2` = 4:4:4).
 #[must_use]
 pub fn fguv8_fn(_icl: Avx512IclToken, duzen: usize) -> crate::dsp::fg::Fguv8Fn {
-    if duzen == 0 {
-        fguv8_420_giris
-    } else {
-        fguv8_422_giris
+    match duzen {
+        0 => fguv8_420_giris,
+        1 => fguv8_422_giris,
+        _ => fguv8_444_giris,
     }
 }

@@ -210,7 +210,7 @@ impl FgKern {
         is_id: bool,
         bd: FgBitDepth,
     ) {
-        if let (Some(f8), Some(l8), true) = (self.dsp.fg8, &self.l8, layout < 2) {
+        if let (Some(f8), Some(l8), true) = (self.dsp.fg8, &self.l8, layout < 3) {
             (f8.fguv[layout])(
                 dst,
                 src,

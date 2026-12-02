@@ -710,6 +710,7 @@ impl DspDispatch {
                     fguv: [
                         x86::fg_avx512::fguv8_fn(t, 0),
                         x86::fg_avx512::fguv8_fn(t, 1),
+                        x86::fg_avx512::fguv8_fn(t, 2),
                     ],
                 }),
                 _ => None,
