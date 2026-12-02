@@ -798,6 +798,89 @@ fn hv8_vnni<const NP: usize, const PREP: bool>(
     }
 }
 
+/// Yalnız yatay, `w ∈ {8, 16}`, bilinear dışı: dav1d `put_8tap`/`prep_8tap`
+/// `.h` yöntemi (`vpermb`/`pshufb` + `vpdpbusd`). Satır başına 16 çıktı
+/// (`w = 16`) ya da iki satır bir zmm'de (`w = 8`); filtre 8 dokunuşlu
+/// düzende (6 dokunuşlu satırların dış katsayıları sıfırdır).
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
+pub(super) fn yol_h_vnni<const FH: usize, const PREP: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+) {
+    let f = filtre_satiri(FH, w, mx);
+    if w == 16 {
+        h16_vnni_yatay::<PREP>(hd, src, ss, h, f);
+    } else {
+        h8_vnni_yatay::<PREP>(hd, src, ss, h, f);
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
+fn h16_vnni_yatay<const PREP: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    f: &[i8; 8],
+) {
+    let b4 =
+        |k: usize| i32::from_le_bytes([f[k] as u8, f[k + 1] as u8, f[k + 2] as u8, f[k + 3] as u8]);
+    let c0 = _mm512_set1_epi32(b4(0));
+    let c1 = _mm512_set1_epi32(b4(4));
+    let p0 = load_u8x64(&HV16_PENCERE[0]);
+    let p1 = load_u8x64(&HV16_PENCERE[1]);
+    let bas = _mm512_set1_epi32(if PREP { 2 } else { 34 });
+    for y in 0..h {
+        let v = _mm512_castsi256_si512(load_u8x32(chunk(src, (y + 3) * ss)));
+        let acc = _mm512_dpbusd_epi32(bas, _mm512_permutexvar_epi8(p0, v), c0);
+        let acc = _mm512_dpbusd_epi32(acc, _mm512_permutexvar_epi8(p1, v), c1);
+        if PREP {
+            let r = _mm512_cvtsepi32_epi16(_mm512_srai_epi32::<2>(acc));
+            store_i16x16(chunk_mut(hd.tmp, y * 16), r);
+        } else {
+            let r = _mm512_max_epi32(_mm512_srai_epi32::<6>(acc), _mm512_setzero_si512());
+            store_u8x16(chunk_mut(hd.dst, y * hd.ds), _mm512_cvtusepi32_epi8(r));
+        }
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
+fn h8_vnni_yatay<const PREP: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    f: &[i8; 8],
+) {
+    let b4 =
+        |k: usize| i32::from_le_bytes([f[k] as u8, f[k + 1] as u8, f[k + 2] as u8, f[k + 3] as u8]);
+    let c = [_mm512_set1_epi32(b4(0)), _mm512_set1_epi32(b4(4))];
+    let kar = [load_u8x64(&HV8_KARISTIR[0]), load_u8x64(&HV8_KARISTIR[1])];
+    let bas = _mm512_set1_epi32(if PREP { 2 } else { 34 });
+    for y in (0..h).step_by(2) {
+        let a = load_u8x16(chunk(src, (y + 3) * ss));
+        let b = load_u8x16(chunk(src, (y + 4) * ss));
+        let v = _mm512_mask_broadcast_i32x4(_mm512_broadcast_i32x4(a), 0xff00, b);
+        let acc = _mm512_dpbusd_epi32(bas, _mm512_shuffle_epi8(v, kar[0]), c[0]);
+        let acc = _mm512_dpbusd_epi32(acc, _mm512_shuffle_epi8(v, kar[1]), c[1]);
+        if PREP {
+            let r = _mm512_cvtsepi32_epi16(_mm512_srai_epi32::<2>(acc));
+            store_i16x16(chunk_mut(hd.tmp, y * 8), r);
+        } else {
+            let r = _mm512_max_epi32(_mm512_srai_epi32::<6>(acc), _mm512_setzero_si512());
+            let b8 = _mm512_cvtusepi32_epi8(r);
+            let ds = hd.ds;
+            *chunk_mut::<u8, 8>(hd.dst, y * ds) = _mm_cvtsi128_si64(b8).to_le_bytes();
+            *chunk_mut::<u8, 8>(hd.dst, (y + 1) * ds) = _mm_extract_epi64::<1>(b8).to_le_bytes();
+        }
+    }
+}
+
 /// `vpermb` dizinleri (`w = 8`, dört satır): lane `L` satır `L`'nin
 /// penceresi `16L`. bayttan başlar.
 static IKILI8: [[u8; 64]; 4] = [ikili8(0), ikili8(1), ikili8(2), ikili8(3)];

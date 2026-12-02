@@ -448,6 +448,9 @@ pub(super) fn put_giris_icl<const FH: usize, const FV: usize>(
         match (mx != 0, my != 0) {
             (false, false) if w < 16 => kopya_put(hd, src, ss, w, h),
             (false, false) => kopya_genis::<false>(hd, src, ss, w, h),
+            (true, false) if (w == 8 || w == 16) && FH != BILIN => {
+                super::mc_avx512::yol_h_vnni::<FH, false>(hd, src, ss, w, h, mx)
+            }
             (true, false) => yol_h::<FH, false>(hd, src, ss, w, h, mx),
             (false, true) => yol_v::<FV, false>(hd, src, ss, w, h, my),
             (true, true) if w == 16 && h.is_multiple_of(2) => {
@@ -516,6 +519,9 @@ pub(super) fn prep_giris_icl<const FH: usize, const FV: usize>(
         match (mx != 0, my != 0) {
             (false, false) if w < 16 => kopya_prep(hd, src, ss, w, h),
             (false, false) => kopya_genis::<true>(hd, src, ss, w, h),
+            (true, false) if (w == 8 || w == 16) && FH != BILIN => {
+                super::mc_avx512::yol_h_vnni::<FH, true>(hd, src, ss, w, h, mx)
+            }
             (true, false) => yol_h::<FH, true>(hd, src, ss, w, h, mx),
             (false, true) => yol_v::<FV, true>(hd, src, ss, w, h, my),
             (true, true) if w == 16 && h.is_multiple_of(2) => {
@@ -617,10 +623,17 @@ pub(crate) fn put_dogrudan_icl(
                 const FH: usize = $fh;
                 const FV: usize = $fv;
                 if w >= 32 {
-                    super::mc_avx512::genis::<FH, FV, false>(hd, src, ss, w, h, mx, my)
+                    if mx != 0 && my != 0 && FH != BILIN && h.is_multiple_of(2) {
+                        super::mc_avx512::yol_hv_serit::<FH, FV, false>(hd, src, ss, w, h, mx, my)
+                    } else {
+                        super::mc_avx512::genis::<FH, FV, false>(hd, src, ss, w, h, mx, my)
+                    }
                 } else {
                     match (mx != 0, my != 0) {
                         (false, false) => unreachable!(),
+                        (true, false) if (w == 8 || w == 16) && FH != BILIN => {
+                            super::mc_avx512::yol_h_vnni::<FH, false>(hd, src, ss, w, h, mx)
+                        }
                         (true, false) => yol_h::<FH, false>(hd, src, ss, w, h, mx),
                         (false, true) => yol_v::<FV, false>(hd, src, ss, w, h, my),
                         (true, true) if w == 16 && h.is_multiple_of(2) => {
@@ -695,10 +708,17 @@ pub(crate) fn prep_dogrudan_icl(
                 const FH: usize = $fh;
                 const FV: usize = $fv;
                 if w >= 32 {
-                    super::mc_avx512::genis::<FH, FV, true>(hd, src, ss, w, h, mx, my)
+                    if mx != 0 && my != 0 && FH != BILIN && h.is_multiple_of(2) {
+                        super::mc_avx512::yol_hv_serit::<FH, FV, true>(hd, src, ss, w, h, mx, my)
+                    } else {
+                        super::mc_avx512::genis::<FH, FV, true>(hd, src, ss, w, h, mx, my)
+                    }
                 } else {
                     match (mx != 0, my != 0) {
                         (false, false) => unreachable!(),
+                        (true, false) if (w == 8 || w == 16) && FH != BILIN => {
+                            super::mc_avx512::yol_h_vnni::<FH, true>(hd, src, ss, w, h, mx)
+                        }
                         (true, false) => yol_h::<FH, true>(hd, src, ss, w, h, mx),
                         (false, true) => yol_v::<FV, true>(hd, src, ss, w, h, my),
                         (true, true) if w == 16 && h.is_multiple_of(2) => {
