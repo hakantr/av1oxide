@@ -106,25 +106,26 @@ fn p36_warp_avx512_skalerle_bit_exact_ve_sentinel() {
     let mut rng = Rng(0x005e_ed0f_3a3a_1234);
     let bd = BitDepth::Eight;
     let mut cagri = 0usize;
-    for ps in 0..1440u32 {
-        // `a` (yatay) ve `c` (dikey) küçükken çekirdek toplamasız filtre karışımı yoluna
-        // girer: `7·|x| < 1024` (`|x| <= 146`) iki, `< 3072` (`|x| <= 438`) dört aday;
-        // sınır değerleri (146/147, 438/439) dahil dört birleşimin hepsi sınanır.
+    for ps in 0..2880u32 {
+        // `a` (yatay) ve `c` (dikey) için çekirdeğin kademeleri: `7·|x|` < 7168
+        // (`|x| <= 1023`) sekiz, < 15360 (`<= 2194`) on altı, < 31744 (`<= 4534`)
+        // otuz iki ardışık süzgeç girişi yazmaçta seçilir; daha büyüğü `vpgatherdq`.
+        // Sınır değerleri dahil dört birleşimin hepsi sınanır.
         let (sa, sc) =
             [(false, false), (true, true), (true, false), (false, true)][(ps % 4) as usize];
         let mut abcd: [i16; 4] = core::array::from_fn(|_| rng.aralik(-4096, 4096) as i16);
-        let kucuk = |rng: &mut Rng| match rng.aralik(0, 9) {
-            0 => 146,
-            1 => -146,
-            2 => 147,
-            3 => -147,
-            4 => 438,
-            5 => -438,
-            6 => 439,
-            7 => -439,
-            8 => rng.aralik(-160, 160),
-            _ => rng.aralik(-470, 470),
-        } as i16;
+        let kucuk = |rng: &mut Rng| {
+            const SINIR: [i32; 14] = [
+                0, 1, 146, 147, 438, 439, 1023, 1024, 2194, 2195, 4534, 4535, 4536, 8000,
+            ];
+            let v = match rng.aralik(0, 4) {
+                0 | 1 => SINIR[rng.aralik(0, 13) as usize],
+                2 => rng.aralik(0, 1100),
+                3 => rng.aralik(1000, 2300),
+                _ => rng.aralik(2000, 8000),
+            };
+            (if rng.aralik(0, 1) == 0 { v } else { -v }) as i16
+        };
         if sa {
             abcd[0] = kucuk(&mut rng);
         }

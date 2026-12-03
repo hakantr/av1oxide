@@ -33,8 +33,8 @@
 
 use super::mc_warp::{WARP_V, WARP_V256};
 use super::mem::{
-    chunk, chunk_mut, gather_i64x8, gather_i64x8_256, load_i16x32, load_u8x16, load_u8x64,
-    store_i16x8, store_u8x8,
+    chunk, chunk_mut, gather_i64x8, gather_i64x8_256, load_i16x32, load_i64x8, load_u8x16,
+    load_u8x64, store_i16x8, store_u8x8,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Warp8x8Fn, Warp8x8tFn, skaler_devri_say, warp_sozlesmesi};
@@ -42,14 +42,15 @@ use crate::dsp::scalar::mc as scalar;
 use crate::frame::BitDepth;
 use core::arch::x86_64::{
     __m256i, __m512i, _mm_srli_si128, _mm256_add_epi32, _mm256_castsi256_si128,
-    _mm256_cmpgt_epi32_mask, _mm256_extracti128_si256, _mm256_mullo_epi32, _mm256_set1_epi32,
-    _mm256_setr_epi32, _mm256_srai_epi32, _mm512_add_epi32, _mm512_castsi512_si256,
-    _mm512_cvtepi64_epi16, _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32,
-    _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_mask_blend_epi64,
-    _mm512_maskz_permutex2var_epi8, _mm512_max_epi32, _mm512_mullo_epi32, _mm512_permutexvar_epi8,
-    _mm512_permutexvar_epi16, _mm512_set1_epi32, _mm512_set1_epi64, _mm512_setr_epi32,
+    _mm256_extracti128_si256, _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_setr_epi32,
+    _mm256_srai_epi32, _mm256_sub_epi32, _mm512_add_epi32, _mm512_castsi512_si256,
+    _mm512_cvtepi64_epi16, _mm512_cvtepu32_epi64, _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8,
+    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_mask_blend_epi64,
+    _mm512_maskz_permutex2var_epi8, _mm512_max_epi32, _mm512_mullo_epi32,
+    _mm512_permutex2var_epi64, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16,
+    _mm512_permutexvar_epi64, _mm512_set1_epi32, _mm512_set1_epi64, _mm512_setr_epi32,
     _mm512_setzero_si512, _mm512_srai_epi16, _mm512_srai_epi32, _mm512_srli_epi64,
-    _mm512_zextsi128_si512,
+    _mm512_test_epi64_mask, _mm512_zextsi128_si512,
 };
 
 /// Filtre indeksi `64 + ((t + 512) >> 10)`'un toplamsal sabiti (`t`'ye
@@ -119,20 +120,6 @@ pub(super) fn filtre_ikilisi(f0: __m512i, dizin: __m512i, f1: __m512i) -> __m512
     _mm512_srai_epi16::<8>(_mm512_maskz_permutex2var_epi8(TEK_BAYT, f0, dizin, f1))
 }
 
-/// `ix` şeritlerinin hepsi `[i0, i0 + K)` içindeyse `WARP_V[ix]` (`K` skaler
-/// yayım + şerit maskeli karışım; toplama yok). Dizin `& 255` ile tabloya sınırlıdır.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn karisim<const K: usize>(i0: i32, ix: __m256i) -> __m512i {
-    let mut f = _mm512_set1_epi64(WARP_V256[(i0 & 255) as usize]);
-    for k in 1..K {
-        let ik = i0 + k as i32;
-        let m = _mm256_cmpgt_epi32_mask(ix, _mm256_set1_epi32(ik - 1));
-        f = _mm512_mask_blend_epi64(m, f, _mm512_set1_epi64(WARP_V256[(ik & 255) as usize]));
-    }
-    f
-}
-
 /// [`filtre_ikilisi`]'nin ×256 ölçekli biçimi: işaret genişletme yok; süzgeç
 /// baytı `i16`'nın üst baytında (`f << 8`) kalır, toplamlar 256 kat büyür.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
@@ -141,11 +128,37 @@ fn filtre_ikilisi256(f0: __m512i, dizin: __m512i, f1: __m512i) -> __m512i {
     _mm512_maskz_permutex2var_epi8(TEK_BAYT, f0, dizin, f1)
 }
 
+/// `ix` şeritlerinin hepsi `[i0, i0 + K)` içindeyse `WARP_V256[ix]`; toplama yok,
+/// tablonun `K` ardışık girişi yazmaçlara yüklenir ve `vpermq`/`vpermt2q` ile
+/// seçilir (`K` 8, 16 ya da 32). `i0` sözleşmeyle `[0, 192]`'dedir (yükleme
+/// sınırı için ayrıca kısılır; dizinler donanımda yazmaç içi seçilir, bellek
+/// dışına erişim yoktur).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn permuta<const K: usize>(i0: i32, ix: __m256i) -> __m512i {
+    let b = (i0 as usize).min(192);
+    let idx = _mm512_cvtepu32_epi64(_mm256_sub_epi32(ix, _mm256_set1_epi32(i0)));
+    let t = |j: usize| load_i64x8(chunk(&WARP_V256, b + 8 * j));
+    match K {
+        8 => _mm512_permutexvar_epi64(idx, t(0)),
+        16 => _mm512_permutex2var_epi64(t(0), idx, t(1)),
+        _ => {
+            let m = _mm512_test_epi64_mask(idx, _mm512_set1_epi64(16));
+            _mm512_mask_blend_epi64(
+                m,
+                _mm512_permutex2var_epi64(t(0), idx, t(1)),
+                _mm512_permutex2var_epi64(t(2), idx, t(3)),
+            )
+        }
+    }
+}
+
 /// Yatay geçiş (8 bpc): 15 ara satır `mid[8r..8r+8]`, `(Σ + 4) >> 3`.
 ///
 /// `K > 0` iken `7·|a| < 1024·(K − 1)` olduğundan bir satırdaki 8 filtre indeksi en
-/// çok `K` ardışık değer alır (`i0 … i0 + K − 1`): filtreler `K` skaler yayımla
-/// alınıp şerit maskeleriyle karıştırılır (toplama yok). `K = 0`: `vpgatherdq`.
+/// çok `K` ardışık değer alır (`i0 … i0 + K − 1`): filtreler tablodan `K` ardışık
+/// giriş yüklenip yazmaçta seçilir ([`permuta`], toplama yok). `K = 0`:
+/// `vpgatherdq`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn yatay<const K: usize>(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32, mid: &mut [i16; 128]) {
@@ -161,7 +174,7 @@ fn yatay<const K: usize>(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32, mid: &
     for r in 0..15 {
         let ix = _mm256_srai_epi32::<10>(_mm256_add_epi32(xa, _mm256_set1_epi32(t)));
         let f = if K > 0 {
-            karisim::<K>((t + alt) >> 10, ix)
+            permuta::<K>((t + alt) >> 10, ix)
         } else {
             gather_i64x8_256(&WARP_V256, ix)
         };
@@ -244,8 +257,8 @@ fn dikey8<const K: usize>(
         let ix = _mm512_srai_epi32::<10>(_mm512_add_epi32(xc, _mm512_set1_epi32(t)));
         let (f0, f1) = if K > 0 {
             (
-                karisim::<K>((t + alt) >> 10, _mm512_castsi512_si256(ix)),
-                karisim::<K>((t + d + alt) >> 10, _mm512_extracti64x4_epi64::<1>(ix)),
+                permuta::<K>((t + alt) >> 10, _mm512_castsi512_si256(ix)),
+                permuta::<K>((t + d + alt) >> 10, _mm512_extracti64x4_epi64::<1>(ix)),
             )
         } else {
             (
@@ -278,19 +291,23 @@ fn warp_govde<const T: bool>(
 ) {
     let mut mid = [0i16; 128];
     let ka = 7 * i32::from(abcd[0]).abs();
-    if ka < 1024 {
-        yatay::<2>(src, ss, abcd, mx, &mut mid);
-    } else if ka < 3072 {
-        yatay::<4>(src, ss, abcd, mx, &mut mid);
+    if ka < 7168 {
+        yatay::<8>(src, ss, abcd, mx, &mut mid);
+    } else if ka < 15360 {
+        yatay::<16>(src, ss, abcd, mx, &mut mid);
+    } else if ka < 31744 {
+        yatay::<32>(src, ss, abcd, mx, &mut mid);
     } else {
         yatay::<0>(src, ss, abcd, mx, &mut mid);
     }
     let yuv = _mm512_set1_epi32(if T { 64 << 8 } else { 1024 << 8 });
     let kc = 7 * i32::from(abcd[2]).abs();
-    let toplam = if kc < 1024 {
-        dikey8::<2>(&mid, abcd, my, yuv)
-    } else if kc < 3072 {
-        dikey8::<4>(&mid, abcd, my, yuv)
+    let toplam = if kc < 7168 {
+        dikey8::<8>(&mid, abcd, my, yuv)
+    } else if kc < 15360 {
+        dikey8::<16>(&mid, abcd, my, yuv)
+    } else if kc < 31744 {
+        dikey8::<32>(&mid, abcd, my, yuv)
     } else {
         dikey8::<0>(&mid, abcd, my, yuv)
     };

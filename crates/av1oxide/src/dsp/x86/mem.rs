@@ -608,6 +608,18 @@ pub fn gather_i64x8(tablo: &[i64], idx: __m256i) -> __m512i {
     unsafe { _mm512_i32gather_epi64::<8>(idx, tablo.as_ptr()) }
 }
 
+/// J1: 8 `i64`'ü (64 bayt) hizasız yükler.
+#[target_feature(enable = "avx512f")]
+#[inline]
+#[must_use]
+pub fn load_i64x8(src: &[i64; 8]) -> __m512i {
+    // SAFETY: (1) ISA: `_mm512_loadu_si512` AVX-512F'dir; işlev bu özelliği
+    // taşır. (2) sınır: `src` tam 8 öğe = 64 bayttır, komut tam 64 bayt okur.
+    // (3) hizalama/takma ad: hizasız yüklemedir; paylaşılan referanstan salt
+    // okuma.
+    unsafe { _mm512_loadu_si512(src.as_ptr().cast::<__m512i>()) }
+}
+
 /// J2: `tablo[idx[i] & 255]` (`i` 0…7) 8 `i64` toplama (`vpgatherdq`). Dizin
 /// `& 255` ile 256 girişli tabloya sınırlanır (vektör denetimi ve panik yolu
 /// yoktur); çağıran gerçek aralığı (`[0, 192]`) sözleşmeyle ayrıca güvenceler.
