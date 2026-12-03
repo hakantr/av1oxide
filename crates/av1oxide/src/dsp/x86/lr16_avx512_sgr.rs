@@ -16,17 +16,16 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::x86_64::{
-    __m512i, _mm512_add_epi16, _mm512_add_epi32, _mm512_avg_epu16, _mm512_castsi128_si512,
-    _mm512_castsi256_si512, _mm512_castsi512_si128, _mm512_castsi512_si256, _mm512_cvtepu8_epi16,
-    _mm512_cvtepu8_epi32, _mm512_cvtepu16_epi32, _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8,
-    _mm512_dpwssd_epi32, _mm512_extracti32x4_epi32, _mm512_extracti64x4_epi64, _mm512_inserti32x4,
-    _mm512_inserti64x4, _mm512_madd_epi16, _mm512_mask_blend_epi8, _mm512_max_epi16,
-    _mm512_max_epi32, _mm512_min_epi16, _mm512_movepi8_mask, _mm512_mulhrs_epi16,
+    __m512i, _mm512_add_epi16, _mm512_add_epi32, _mm512_adds_epu16, _mm512_andnot_si512,
+    _mm512_avg_epu16, _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepu16_epi32,
+    _mm512_cvtsepi32_epi16, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
+    _mm512_madd_epi16, _mm512_mask_alignr_epi8, _mm512_mask_blend_epi8, _mm512_max_epi16,
+    _mm512_min_epi16, _mm512_min_epi32, _mm512_movepi8_mask, _mm512_mulhrs_epi16,
     _mm512_mullo_epi32, _mm512_packs_epi32, _mm512_permutex2var_epi8, _mm512_permutex2var_epi16,
-    _mm512_permutex2var_epi32, _mm512_permutexvar_epi32, _mm512_set1_epi16, _mm512_set1_epi32,
-    _mm512_setzero_si512, _mm512_slli_epi16, _mm512_slli_epi32, _mm512_srai_epi32,
-    _mm512_srli_epi16, _mm512_srli_epi32, _mm512_sub_epi16, _mm512_sub_epi32,
-    _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
+    _mm512_permutex2var_epi32, _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512,
+    _mm512_slli_epi16, _mm512_slli_epi32, _mm512_srai_epi16, _mm512_srai_epi32, _mm512_srli_epi16,
+    _mm512_srli_epi32, _mm512_sub_epi16, _mm512_sub_epi32, _mm512_unpackhi_epi16,
+    _mm512_unpacklo_epi16,
 };
 
 use crate::dsp::lr::LrEdgeFlags;
@@ -174,8 +173,6 @@ const fn v1_idx(r: usize) -> [i16; 32] {
     t
 }
 
-/// Bayt dizinleri doğal sıraya: dword `[0, 4, 1, 5, 2, 6, 3, 7]` (alt 8 dword).
-static BAYT_DOGAL: [i32; 16] = [0, 4, 1, 5, 2, 6, 3, 7, 0, 0, 0, 0, 0, 0, 0, 0];
 static DOGAL: [[i32; 16]; 2] = [
     [0, 1, 2, 3, 16, 17, 18, 19, 4, 5, 6, 7, 20, 21, 22, 23],
     [8, 9, 10, 11, 24, 25, 26, 27, 12, 13, 14, 15, 28, 29, 30, 31],
@@ -343,48 +340,51 @@ pub(crate) fn h35_satir<const N3: usize, const N5: usize>(
     }
 }
 
-/// `z = min((p·s + 2¹⁹) >> 20, 255)` dizinleri (16 bayt); `p = max(a·n − b², 0)`,
-/// `a = (Σ² + 8) >> 4`, `b = (Σ + 2) >> 2` (10 bpc ölçekleme).
+/// dav1d `.hv` ab hesabı (10 bpc): `b16` = kutu toplamı (16 bit sözcükler),
+/// `q_*` = kareler toplamı (`punpcklwd`/`punpckhwd` şerit sırası), `nsv` = `−s`.
+/// `p = max(a·n − b², 0)`; `p·s` üst yarıları `vpalignr` ile tek sözcük
+/// vektöründe birleşir, `paddusw` + `psraw` `min(z, 255) − 256` dizinini verir
+/// (u32 `p·s` sarma davranışı korunur). Çıktı: doğal sütun sırasında `x`
+/// sözcükleri ve `b'` dword'ları.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn z16<const N: i32>(q: __m512i, bs: __m512i, sv: __m512i) -> core::arch::x86_64::__m128i {
-    let a = _mm512_srli_epi32::<4>(_mm512_add_epi32(q, _mm512_set1_epi32(8)));
-    let p = _mm512_max_epi32(
-        _mm512_sub_epi32(
-            _mm512_mullo_epi32(a, _mm512_set1_epi32(N)),
-            _mm512_madd_epi16(bs, bs),
-        ),
-        _mm512_setzero_si512(),
-    );
-    let z = _mm512_srli_epi32::<20>(_mm512_add_epi32(
-        _mm512_mullo_epi32(p, sv),
-        _mm512_set1_epi32(1 << 19),
-    ));
-    _mm512_cvtusepi32_epi8(z)
-}
-
-/// Dikey toplamlardan (`b16` 16 bit toplam, `q_*` kareler toplamı) `x` sözcükleri
-/// ve `b'` dword'larını (doğal sütun sırası) üretir.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn ab_hesapla<const N: i32, const OBX: i32>(
+fn ab_hesapla2<const N: i32, const OBX: i32>(
     b16: __m512i,
     q_lo: __m512i,
     q_hi: __m512i,
-    sv: __m512i,
+    nsv: __m512i,
     tab: &XByX,
 ) -> (__m512i, __m512i, __m512i) {
     let z = _mm512_setzero_si512();
     // `(b + 2) >> 2` = `((b >> 1) + 1) >> 1`
     let bs = _mm512_avg_epu16(_mm512_srli_epi16::<1>(b16), z);
-    let zl = z16::<N>(q_lo, _mm512_unpacklo_epi16(bs, z), sv);
-    let zh = z16::<N>(q_hi, _mm512_unpackhi_epi16(bs, z), sv);
-    let idx = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(zl), zh);
+    let (bs_lo, bs_hi) = (_mm512_unpacklo_epi16(bs, z), _mm512_unpackhi_epi16(bs, z));
+    let r8 = _mm512_set1_epi32(8);
+    let nn = _mm512_set1_epi32(-N);
+    let a_lo = _mm512_srli_epi32::<4>(_mm512_add_epi32(q_lo, r8));
+    let a_hi = _mm512_srli_epi32::<4>(_mm512_add_epi32(q_hi, r8));
+    // −p = b² − a·n (p ≥ 0 için ≤ 0): p'nin sıfıra kırpılması −p'nin 0 ile en küçüğü.
+    let np_lo = _mm512_min_epi32(
+        _mm512_dpwssd_epi32(_mm512_mullo_epi32(a_lo, nn), bs_lo, bs_lo),
+        z,
+    );
+    let np_hi = _mm512_min_epi32(
+        _mm512_dpwssd_epi32(_mm512_mullo_epi32(a_hi, nn), bs_hi, bs_hi),
+        z,
+    );
+    let ps_lo = _mm512_mullo_epi32(np_lo, nsv);
+    let ps_hi = _mm512_mullo_epi32(np_hi, nsv);
+    let m = _mm512_mask_alignr_epi8::<2>(ps_hi, 0x3333_3333_3333_3333, ps_lo, ps_lo);
+    let idx = _mm512_srai_epi16::<4>(_mm512_adds_epu16(
+        m,
+        _mm512_set1_epi32(61448 | (61448 << 16)),
+    ));
     let lo = _mm512_permutex2var_epi8(tab.t(0), idx, tab.t(1));
     let hi = _mm512_permutex2var_epi8(tab.t(2), idx, tab.t(3));
     let xb = _mm512_mask_blend_epi8(_mm512_movepi8_mask(idx), lo, hi);
-    let x_lo = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(xb));
-    let x_hi = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<1>(xb));
+    let mask = _mm512_set1_epi32(-4096);
+    let x_lo = _mm512_andnot_si512(mask, xb);
+    let x_hi = _mm512_srli_epi32::<16>(xb);
     let obx = _mm512_set1_epi32(OBX);
     let rnd = _mm512_set1_epi32(34816);
     let bl = _mm512_unpacklo_epi16(b16, z);
@@ -399,11 +399,9 @@ fn ab_hesapla<const N: i32, const OBX: i32>(
     ));
     let i0 = mem::load_i32x16(&DOGAL[0]);
     let i1 = mem::load_i32x16(&DOGAL[1]);
-    // `x` baytları doğal sıraya (4'lü gruplar), sonra 32 sözcük.
-    let xn = _mm512_permutexvar_epi32(mem::load_i32x16(&BAYT_DOGAL), xb);
-    let xw = _mm512_cvtepu8_epi16(_mm512_castsi512_si256(xn));
     (
-        xw,
+        // x_lo/x_hi şerit içinde 0..4 / 4..8 sütunlardır: `packssdw` doğal sıradır.
+        _mm512_packs_epi32(x_lo, x_hi),
         _mm512_permutex2var_epi32(t_lo, i0, t_hi),
         _mm512_permutex2var_epi32(t_lo, i1, t_hi),
     )
@@ -420,7 +418,7 @@ pub(crate) fn vert3<const K: usize>(
     s: u32,
 ) {
     let tab = XByX::yukle();
-    let sv = _mm512_set1_epi32(s as i32);
+    let nsv = _mm512_set1_epi32((s as i32).wrapping_neg());
     let nch = (w + 2).div_ceil(32);
     let (ox, ob) = (&mut ab.x[out].0, &mut ab.b[out].0);
     let (s0, s1, s2) = (&sums.s[sp[0]].0, &sums.s[sp[1]].0, &sums.s[sp[2]].0);
@@ -437,7 +435,7 @@ pub(crate) fn vert3<const K: usize>(
         let ql = |q: &[i32; COLS], o: usize| mem::load_i32x16(mem::chunk::<i32, 16>(q, x + o));
         let q_lo = _mm512_add_epi32(_mm512_add_epi32(ql(q0, 0), ql(q1, 0)), ql(q2, 0));
         let q_hi = _mm512_add_epi32(_mm512_add_epi32(ql(q0, 16), ql(q1, 16)), ql(q2, 16));
-        let (xw, b0, b1) = ab_hesapla::<9, 455>(b, q_lo, q_hi, sv, &tab);
+        let (xw, b0, b1) = ab_hesapla2::<9, 455>(b, q_lo, q_hi, nsv, &tab);
         mem::store_i16x32(mem::chunk_mut::<i16, 32>(ox, x), xw);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x), b0);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x + 16), b1);
@@ -456,7 +454,7 @@ pub(crate) fn vert5<const K: usize>(
     s: u32,
 ) {
     let tab = XByX::yukle();
-    let sv = _mm512_set1_epi32(s as i32);
+    let nsv = _mm512_set1_epi32((s as i32).wrapping_neg());
     let nch = (w + 2).div_ceil(32);
     let (ox, ob) = (&mut ab.x[out].0, &mut ab.b[out].0);
     let sr = [
@@ -498,7 +496,7 @@ pub(crate) fn vert5<const K: usize>(
             ),
             ql(4, 16),
         );
-        let (xw, b0, b1) = ab_hesapla::<25, 164>(b, q_lo, q_hi, sv, &tab);
+        let (xw, b0, b1) = ab_hesapla2::<25, 164>(b, q_lo, q_hi, nsv, &tab);
         mem::store_i16x32(mem::chunk_mut::<i16, 32>(ox, x), xw);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x), b0);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x + 16), b1);
