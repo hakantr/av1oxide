@@ -33,6 +33,8 @@ pub mod probe;
 pub mod refmvs;
 pub mod refmvs_tmvs;
 pub mod refs;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub mod sbpipe;
 pub mod superres;
 pub mod warpv;
 pub mod wedge;

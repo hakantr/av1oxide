@@ -882,6 +882,31 @@ impl WorkerPool {
         res.is_err() || panicked.load(Ordering::Acquire)
     }
 
+    /// SB satırı boru hattı için bir kalıcı işçi rezerve eder (tüketici iş parçacığı):
+    /// havuz kurulamadıysa ya da işçi bütçesi doluysa `None`. Bekçi düşünce bütçe iade edilir.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn boru_isci(&self) -> Option<ScopeWorkersGuard<'_>> {
+        self.scoped_pool()?;
+        let guard = self.acquire_scope_workers(1);
+        (guard.extra_workers >= 1).then_some(guard)
+    }
+
+    /// `tuketici`yi kalıcı havuzdaki bir işçide, `uretici`yi çağıran iş parçacığında
+    /// eşzamanlı çalıştırır ve ikisi de bitince `uretici`nin sonucunu döndürür.
+    /// Çağıran, [`Self::boru_isci`] bekçisini çalışma boyunca tutmalıdır; havuz yoksa `None`.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn boru_calistir<R>(
+        &self,
+        tuketici: impl FnOnce() + Send,
+        uretici: impl FnOnce() -> R,
+    ) -> Option<R> {
+        let tp = self.scoped_pool()?;
+        Some(tp.in_place_scope(|s| {
+            s.spawn(move |_| tuketici());
+            uretici()
+        }))
+    }
+
     /// [`Self::scoped_run`]'ın işçi başına değiştirilebilir durumlu biçimi: `rest`'teki her
     /// öğe bir yardımcıda, `first` çağıranda `run`'a verilir.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

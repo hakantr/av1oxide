@@ -253,6 +253,21 @@ fn decomp_tx(
     }
 }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+/// Bir SB satırının seviye ve kenar maskesi verisi (SB satırı boru hattı paketi).
+#[derive(Default)]
+pub(crate) struct LfSatir {
+    /// Luma seviyeleri (`level[..][0..2]`) luma hücre satırlarında.
+    pub(crate) level_y: Vec<[u8; 2]>,
+    /// Kroma seviyeleri (`level[..][2..4]`): kroma hücre `(cy, cx)` düzeni luma
+    /// ızgarasının sol üst köşesinde, `bw` adımıyla tutulur (`fill_level`).
+    pub(crate) level_uv: Vec<[u8; 2]>,
+    pub(crate) mask_y_col: Vec<u8>,
+    pub(crate) mask_y_row: Vec<u8>,
+    pub(crate) mask_uv_col: Vec<u8>,
+    pub(crate) mask_uv_row: Vec<u8>,
+}
+
 /// Deblocking kare durumu: seviye önbelleği, kenar maskeleri, tile bağlamları.
 pub(crate) struct LfFrame {
     pub bw: usize,
@@ -986,7 +1001,7 @@ fn fnv_bytes(mut h: u64, b: &[u8]) -> u64 {
 }
 
 #[inline(always)]
-fn trace_on() -> bool {
+pub(crate) fn trace_on() -> bool {
     #[cfg(feature = "std")]
     {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -1141,20 +1156,7 @@ impl LfFrame {
         if hdr.loopfilter.level_y[0] == 0 && hdr.loopfilter.level_y[1] == 0 {
             return Ok(());
         }
-        // `start_of_tile_row` (`decode.c:2769-2775`).
-        let mut start_of_tile_row = butce.gecici(self.sbh, 0u8)?;
-        let mut sby = 0usize;
-        for tr in 0..self.n_rows {
-            if sby < self.sbh {
-                start_of_tile_row[sby] = tr as u8;
-                sby += 1;
-            }
-            let end = usize::from(hdr.tiling.row_start_sb[tr + 1]).min(self.sbh);
-            while sby < end {
-                start_of_tile_row[sby] = 0;
-                sby += 1;
-            }
-        }
+        let start_of_tile_row = self.karo_satiri_baslari(hdr, butce)?;
         let has_chroma = pic.has_chroma;
         let uv_lvl = hdr.loopfilter.level_u != 0 || hdr.loopfilter.level_v != 0;
         #[cfg(feature = "std")]
@@ -1194,160 +1196,16 @@ impl LfFrame {
             return self.apply_parallel_planes(pic, hdr, &start_of_tile_row, dsp, butce, pool);
         }
         for sby in 0..self.sbh {
-            let y0 = sby * self.sb_step;
-            let count = (self.bh - y0).min(self.sb_step);
-            let trace = trace_on() && frame_no < 12;
-            if trace {
-                self.trace_dump(pic, frame_no, sby, "pre-cols", y0, count);
-            }
-            // --- tile sütun sınırlarında filtre boyunu düzelt -----------------
-            for tile_col in 1..self.n_cols {
-                let gx = usize::from(hdr.tiling.col_start_sb[tile_col]) * self.sb_step;
-                if gx >= self.bw {
-                    break;
-                }
-                let base = (tile_col - 1) * self.align_h + y0;
-                for i in 0..count {
-                    let gy = y0 + i;
-                    let v = self.mask_y_col[gy * self.bw + gx];
-                    let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                    let lp = usize::from(self.tx_right_y[base + i]);
-                    self.mask_y_col[gy * self.bw + gx] = idx.min(lp) as u8 + 1;
-                }
-                if has_chroma {
-                    let cgx = gx >> self.ss_hor;
-                    let cy0 = y0 >> self.ss_ver;
-                    let ccount = ((y0 + count + self.ss_ver) >> self.ss_ver) - cy0;
-                    let base = (tile_col - 1) * (self.align_h >> self.ss_ver) + cy0;
-                    for i in 0..ccount {
-                        let cy = cy0 + i;
-                        let v = self.mask_uv_col[cy * self.cw + cgx];
-                        let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                        let lp = usize::from(self.tx_right_uv[base + i]);
-                        self.mask_uv_col[cy * self.cw + cgx] = idx.min(lp) as u8 + 1;
-                    }
-                }
-            }
-            // --- tile satırı başında üst kenarı düzelt -----------------------
-            let tr = usize::from(start_of_tile_row[sby]);
-            if tr != 0 {
-                let prev = (tr - 1) * self.sb128w;
-                for x in 0..self.sb128w {
-                    let w = 32.min(self.bw - x * 32);
-                    for i in 0..w {
-                        let gx = x * 32 + i;
-                        let v = self.mask_y_row[y0 * self.bw + gx];
-                        let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                        let lp = usize::from(self.row_lpf_y[prev + x][i]);
-                        self.mask_y_row[y0 * self.bw + gx] = idx.min(lp) as u8 + 1;
-                    }
-                    if has_chroma {
-                        let cw = (w + self.ss_hor) >> self.ss_hor;
-                        let cgy = y0 >> self.ss_ver;
-                        let cbx = (x * 32) >> self.ss_hor;
-                        for i in 0..cw {
-                            let cgx = cbx + i;
-                            let v = self.mask_uv_row[cgy * self.cw + cgx];
-                            let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                            let lp = usize::from(self.row_lpf_uv[prev + x][i]);
-                            self.mask_uv_row[cgy * self.cw + cgx] = idx.min(lp) as u8 + 1;
-                        }
-                    }
-                }
-            }
-            // --- sütun (dikey) kenarlar, Y -----------------------------------
-            if trace {
-                self.trace_dump(pic, frame_no, sby, "pre-filter", y0, count);
-            }
-            // F3c: kenar kümeleri `loop_filter_sb[düzlem][yön]` yuvalarından
-            // süzülür (dav1d `lf_apply_tmpl.c` `filter_plane_{cols,rows}_{y,uv}`).
-            let [[h_y, v_y], [h_uv, v_uv]] = dsp.loop_filter_sb;
-            let (bw, cw) = (self.bw, self.cw);
-            crate::dsp::profil_olc!(
-                LoopFilterSb,
-                h_y(
-                    &mut pic.data[0],
-                    pic.stride[0],
-                    &self.mask_y_col,
-                    bw,
-                    &self.level,
-                    bw,
-                    0,
-                    &self.lim,
-                    bw,
-                    y0,
-                    count,
-                )
+            self.satir_suz(
+                pic,
+                hdr,
+                frame_no,
+                dsp,
+                sby,
+                &start_of_tile_row,
+                has_chroma,
+                uv_lvl,
             );
-            if trace {
-                self.trace_dump(pic, frame_no, sby, "post-cols", y0, count);
-            }
-            crate::dsp::profil_olc!(
-                LoopFilterSb,
-                v_y(
-                    &mut pic.data[0],
-                    pic.stride[0],
-                    &self.mask_y_row,
-                    bw,
-                    &self.level,
-                    bw,
-                    1,
-                    &self.lim,
-                    bw,
-                    y0,
-                    count,
-                )
-            );
-            if trace {
-                self.trace_dump(pic, frame_no, sby, "post-rows-y", y0, count);
-            }
-            if !has_chroma || !uv_lvl {
-                continue;
-            }
-            let cy0 = y0 >> self.ss_ver;
-            let ccount = ((y0 + count + self.ss_ver) >> self.ss_ver) - cy0;
-            // Kroma: U ([2]) ve V ([3]) ayrı düzlemlerdir; eski döngü kenar
-            // başına iki düzlemi sırayla süzüyordu, düzlemler birbirinden
-            // bağımsız olduğundan düzlem başına çağrı aynı sonucu verir.
-            for pl in 1..3 {
-                crate::dsp::profil_olc!(
-                    LoopFilterSb,
-                    h_uv(
-                        &mut pic.data[pl],
-                        pic.stride[1],
-                        &self.mask_uv_col,
-                        cw,
-                        &self.level,
-                        bw,
-                        pl + 1,
-                        &self.lim,
-                        cw,
-                        cy0,
-                        ccount,
-                    )
-                );
-            }
-            for pl in 1..3 {
-                crate::dsp::profil_olc!(
-                    LoopFilterSb,
-                    v_uv(
-                        &mut pic.data[pl],
-                        pic.stride[1],
-                        &self.mask_uv_row,
-                        cw,
-                        &self.level,
-                        bw,
-                        pl + 1,
-                        &self.lim,
-                        cw,
-                        cy0,
-                        ccount,
-                    )
-                );
-            }
-            if trace {
-                self.trace_dump(pic, frame_no, sby, "post-rows", y0, count);
-            }
         }
         if trace_on() && frame_no < 12 {
             crate::trace_eprintln!(
@@ -1360,6 +1218,277 @@ impl LfFrame {
             );
         }
         Ok(())
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// SB satırı `sby`nin seviye/maske hücre aralıkları: (luma, kroma).
+    fn satir_hucreleri(&self, sby: usize) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
+        let y0 = sby * self.sb_step;
+        let count = (self.bh.saturating_sub(y0)).min(self.sb_step);
+        let cy0 = y0 >> self.ss_ver;
+        let cy1 = (y0 + count + self.ss_ver) >> self.ss_ver;
+        (
+            y0 * self.bw..(y0 + count) * self.bw,
+            cy0 * self.cw..cy1 * self.cw,
+        )
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// SB satırı `sby`nin seviye ve kenar maskelerini `hedef`e kopyalar
+    /// (SB satırı boru hattı: tüketici kendi `LfFrame`ine [`Self::satir_koy`] ile yükler).
+    pub(crate) fn satir_al(&self, sby: usize, hedef: &mut LfSatir) {
+        let (l, c) = self.satir_hucreleri(sby);
+        hedef.level_y.clear();
+        hedef
+            .level_y
+            .extend(self.level[l.clone()].iter().map(|e| [e[0], e[1]]));
+        // Kroma seviyeleri luma ızgarasında `bw` adımlı, `cw` sütunlu satırlardır.
+        hedef.level_uv.clear();
+        for r in c.start / self.cw.max(1)..c.end / self.cw.max(1) {
+            let t = r * self.bw;
+            hedef
+                .level_uv
+                .extend(self.level[t..t + self.cw].iter().map(|e| [e[2], e[3]]));
+        }
+        hedef.mask_y_col.clear();
+        hedef
+            .mask_y_col
+            .extend_from_slice(&self.mask_y_col[l.clone()]);
+        hedef.mask_y_row.clear();
+        hedef.mask_y_row.extend_from_slice(&self.mask_y_row[l]);
+        hedef.mask_uv_col.clear();
+        hedef
+            .mask_uv_col
+            .extend_from_slice(&self.mask_uv_col[c.clone()]);
+        hedef.mask_uv_row.clear();
+        hedef.mask_uv_row.extend_from_slice(&self.mask_uv_row[c]);
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// [`Self::satir_al`]ın tersi: `kaynak`taki SB satırı verisini bu çerçeveye yazar.
+    pub(crate) fn satir_koy(&mut self, sby: usize, kaynak: &LfSatir) {
+        let (l, c) = self.satir_hucreleri(sby);
+        for (e, k) in self.level[l.clone()].iter_mut().zip(&kaynak.level_y) {
+            e[0] = k[0];
+            e[1] = k[1];
+        }
+        let cw = self.cw.max(1);
+        for (i, r) in (c.start / cw..c.end / cw).enumerate() {
+            let t = r * self.bw;
+            for (e, k) in self.level[t..t + self.cw]
+                .iter_mut()
+                .zip(&kaynak.level_uv[i * self.cw..(i + 1) * self.cw])
+            {
+                e[2] = k[0];
+                e[3] = k[1];
+            }
+        }
+        self.mask_y_col[l.clone()].copy_from_slice(&kaynak.mask_y_col);
+        self.mask_y_row[l].copy_from_slice(&kaynak.mask_y_row);
+        self.mask_uv_col[c.clone()].copy_from_slice(&kaynak.mask_uv_col);
+        self.mask_uv_row[c].copy_from_slice(&kaynak.mask_uv_row);
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// Bir SB satırının hücre sayıları (`level`/luma maske, kroma maske): tampon ayırmada.
+    pub(crate) fn satir_hucre_sayilari(&self) -> (usize, usize) {
+        let (l, c) = self.satir_hucreleri(0);
+        (l.len(), c.len())
+    }
+
+    /// Bir SB satırının (`sby`) deblocking'i: karo sınırı maske düzeltmeleri,
+    /// ardından luma ve kroma dikey/yatay kenarlar (`apply` döngüsünün gövdesi;
+    /// SB satırı boru hattı da satır satır çağırır). Satır `sby` yalnız kendi
+    /// satırlarını ve bir üstteki satırın alt altı pikselini değiştirir.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn satir_suz(
+        &mut self,
+        pic: &mut crate::decode::intra::PicBuf,
+        hdr: &FrameHeader,
+        frame_no: u32,
+        dsp: &LoopFilterDsp,
+        sby: usize,
+        start_of_tile_row: &[u8],
+        has_chroma: bool,
+        uv_lvl: bool,
+    ) {
+        let y0 = sby * self.sb_step;
+        let count = (self.bh - y0).min(self.sb_step);
+        let trace = trace_on() && frame_no < 12;
+        if trace {
+            self.trace_dump(pic, frame_no, sby, "pre-cols", y0, count);
+        }
+        // --- tile sütun sınırlarında filtre boyunu düzelt -----------------
+        for tile_col in 1..self.n_cols {
+            let gx = usize::from(hdr.tiling.col_start_sb[tile_col]) * self.sb_step;
+            if gx >= self.bw {
+                break;
+            }
+            let base = (tile_col - 1) * self.align_h + y0;
+            for i in 0..count {
+                let gy = y0 + i;
+                let v = self.mask_y_col[gy * self.bw + gx];
+                let idx = if v > 0 { usize::from(v - 1) } else { 0 };
+                let lp = usize::from(self.tx_right_y[base + i]);
+                self.mask_y_col[gy * self.bw + gx] = idx.min(lp) as u8 + 1;
+            }
+            if has_chroma {
+                let cgx = gx >> self.ss_hor;
+                let cy0 = y0 >> self.ss_ver;
+                let ccount = ((y0 + count + self.ss_ver) >> self.ss_ver) - cy0;
+                let base = (tile_col - 1) * (self.align_h >> self.ss_ver) + cy0;
+                for i in 0..ccount {
+                    let cy = cy0 + i;
+                    let v = self.mask_uv_col[cy * self.cw + cgx];
+                    let idx = if v > 0 { usize::from(v - 1) } else { 0 };
+                    let lp = usize::from(self.tx_right_uv[base + i]);
+                    self.mask_uv_col[cy * self.cw + cgx] = idx.min(lp) as u8 + 1;
+                }
+            }
+        }
+        // --- tile satırı başında üst kenarı düzelt -----------------------
+        let tr = usize::from(start_of_tile_row[sby]);
+        if tr != 0 {
+            let prev = (tr - 1) * self.sb128w;
+            for x in 0..self.sb128w {
+                let w = 32.min(self.bw - x * 32);
+                for i in 0..w {
+                    let gx = x * 32 + i;
+                    let v = self.mask_y_row[y0 * self.bw + gx];
+                    let idx = if v > 0 { usize::from(v - 1) } else { 0 };
+                    let lp = usize::from(self.row_lpf_y[prev + x][i]);
+                    self.mask_y_row[y0 * self.bw + gx] = idx.min(lp) as u8 + 1;
+                }
+                if has_chroma {
+                    let cw = (w + self.ss_hor) >> self.ss_hor;
+                    let cgy = y0 >> self.ss_ver;
+                    let cbx = (x * 32) >> self.ss_hor;
+                    for i in 0..cw {
+                        let cgx = cbx + i;
+                        let v = self.mask_uv_row[cgy * self.cw + cgx];
+                        let idx = if v > 0 { usize::from(v - 1) } else { 0 };
+                        let lp = usize::from(self.row_lpf_uv[prev + x][i]);
+                        self.mask_uv_row[cgy * self.cw + cgx] = idx.min(lp) as u8 + 1;
+                    }
+                }
+            }
+        }
+        // --- sütun (dikey) kenarlar, Y -----------------------------------
+        if trace {
+            self.trace_dump(pic, frame_no, sby, "pre-filter", y0, count);
+        }
+        // F3c: kenar kümeleri `loop_filter_sb[düzlem][yön]` yuvalarından
+        // süzülür (dav1d `lf_apply_tmpl.c` `filter_plane_{cols,rows}_{y,uv}`).
+        let [[h_y, v_y], [h_uv, v_uv]] = dsp.loop_filter_sb;
+        let (bw, cw) = (self.bw, self.cw);
+        crate::dsp::profil_olc!(
+            LoopFilterSb,
+            h_y(
+                &mut pic.data[0],
+                pic.stride[0],
+                &self.mask_y_col,
+                bw,
+                &self.level,
+                bw,
+                0,
+                &self.lim,
+                bw,
+                y0,
+                count,
+            )
+        );
+        if trace {
+            self.trace_dump(pic, frame_no, sby, "post-cols", y0, count);
+        }
+        crate::dsp::profil_olc!(
+            LoopFilterSb,
+            v_y(
+                &mut pic.data[0],
+                pic.stride[0],
+                &self.mask_y_row,
+                bw,
+                &self.level,
+                bw,
+                1,
+                &self.lim,
+                bw,
+                y0,
+                count,
+            )
+        );
+        if trace {
+            self.trace_dump(pic, frame_no, sby, "post-rows-y", y0, count);
+        }
+        if !has_chroma || !uv_lvl {
+            return;
+        }
+        let cy0 = y0 >> self.ss_ver;
+        let ccount = ((y0 + count + self.ss_ver) >> self.ss_ver) - cy0;
+        // Kroma: U ([2]) ve V ([3]) ayrı düzlemlerdir; eski döngü kenar
+        // başına iki düzlemi sırayla süzüyordu, düzlemler birbirinden
+        // bağımsız olduğundan düzlem başına çağrı aynı sonucu verir.
+        for pl in 1..3 {
+            crate::dsp::profil_olc!(
+                LoopFilterSb,
+                h_uv(
+                    &mut pic.data[pl],
+                    pic.stride[1],
+                    &self.mask_uv_col,
+                    cw,
+                    &self.level,
+                    bw,
+                    pl + 1,
+                    &self.lim,
+                    cw,
+                    cy0,
+                    ccount,
+                )
+            );
+        }
+        for pl in 1..3 {
+            crate::dsp::profil_olc!(
+                LoopFilterSb,
+                v_uv(
+                    &mut pic.data[pl],
+                    pic.stride[1],
+                    &self.mask_uv_row,
+                    cw,
+                    &self.level,
+                    bw,
+                    pl + 1,
+                    &self.lim,
+                    cw,
+                    cy0,
+                    ccount,
+                )
+            );
+        }
+        if trace {
+            self.trace_dump(pic, frame_no, sby, "post-rows", y0, count);
+        }
+    }
+
+    /// `start_of_tile_row` (`decode.c:2769-2775`): SB satırı başına karo satırı
+    /// numarası (karo satırının ilk SB satırında), aksi hâlde 0.
+    pub(crate) fn karo_satiri_baslari<'b>(
+        &self,
+        hdr: &FrameHeader,
+        butce: &'b crate::frame::butce::Butce,
+    ) -> crate::error::Result<crate::frame::butce::Gecici<'b, u8>> {
+        let mut start_of_tile_row = butce.gecici(self.sbh, 0u8)?;
+        let mut sby = 0usize;
+        for tr in 0..self.n_rows {
+            if sby < self.sbh {
+                start_of_tile_row[sby] = tr as u8;
+                sby += 1;
+            }
+            let end = usize::from(hdr.tiling.row_start_sb[tr + 1]).min(self.sbh);
+            while sby < end {
+                start_of_tile_row[sby] = 0;
+                sby += 1;
+            }
+        }
+        Ok(start_of_tile_row)
     }
 
     /// Karo sütun ve satır sınırlarındaki filtre boyu maske düzeltmelerini uygular.

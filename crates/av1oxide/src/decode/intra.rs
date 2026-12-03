@@ -1931,6 +1931,9 @@ impl ToolCounts {
     }
 }
 
+/// SB satırı bittiğinde çağrılan kanca (SB satırı boru hattı).
+type SatirKancasi<'k, 'a> = Option<&'k mut dyn FnMut(&Dec<'a>, usize)>;
+
 struct Dec<'a> {
     seq: &'a SequenceHeader,
     hdr: &'a FrameHeader,
@@ -3135,12 +3138,50 @@ impl<'a> Dec<'a> {
     }
 
     /// Bir karonun bütün süper blok satırlarını çözer.
+    /// Karoları sırayla çözer; `satir_bitti` her SB satırı bitince çağrılır.
+    fn decode_tiles_sirali(
+        &mut self,
+        hdr: &FrameHeader,
+        tiles: &[&[u8]],
+        cdf_in: &CdfContext,
+        tile_cdfs: &mut Vec<CdfContext>,
+        mut satir_bitti: SatirKancasi<'_, 'a>,
+    ) -> Result<()> {
+        let n_cols = usize::from(hdr.tiling.cols);
+        let n_rows = usize::from(hdr.tiling.rows);
+        let upd = usize::from(hdr.tiling.update).min((n_rows * n_cols).saturating_sub(1));
+        // Tek çalışma bağlamı karo başına bir kez giriş bağlamından tazelenir.
+        let mut cdf = cdf_in.clone();
+        for tile_row in 0..n_rows {
+            for tile_col in 0..n_cols {
+                let idx = tile_row * n_cols + tile_col;
+                if idx > 0 {
+                    cdf.copy_from(cdf_in);
+                }
+                self.decode_tile(
+                    tile_row,
+                    tile_col,
+                    tiles[idx],
+                    &mut cdf,
+                    satir_bitti
+                        .as_mut()
+                        .map(|f| &mut **f as &mut dyn FnMut(&Self, usize)),
+                )?;
+                if idx == upd {
+                    tile_cdfs.push(cdf.clone());
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn decode_tile(
         &mut self,
         tile_row: usize,
         tile_col: usize,
         data: &[u8],
         cdf: &mut CdfContext,
+        mut satir_bitti: SatirKancasi<'_, 'a>,
     ) -> Result<()> {
         let mut msac =
             MsacContext::init_with_isa(data, self.hdr.disable_cdf_update, self.dsp.msac_isa());
@@ -3231,6 +3272,10 @@ impl<'a> Dec<'a> {
                 };
                 lf.tx_right_uv[uvdst..uvdst + uvn]
                     .copy_from_slice(&self.blocks.left.tx_lpf_uv[uvoff..uvoff + uvn]);
+            }
+            // SB satırı boru hattı: satır bitti (süzgeç verisi dâhil).
+            if let Some(kanca) = satir_bitti.as_deref_mut() {
+                kanca(&*self, sby);
             }
         }
         // dav1d `decode.c:2784-2792`: karo sonu MSAC izleyen bit + sıfır dolgu denetimi.
@@ -10888,6 +10933,19 @@ pub(crate) fn decode_frame(
         butce.reuse_vec(old_tmvs, tmvs_len, TemporalBlock::default())
     };
     let mut tmvs = Vec::new();
+    let run_deblock = inloop_filters.contains(crate::api::InloopFilters::DEBLOCK) && !dt.lf_off;
+    let run_cdef = inloop_filters.contains(crate::api::InloopFilters::CDEF) && !dt.cdef_off;
+    let run_lr = inloop_filters.contains(crate::api::InloopFilters::RESTORATION) && !dt.lr_off;
+    // SB satırı boru hattı: son süzgeçler giriş çözümüyle örtüşür (bkz. `decode::sbpipe`).
+    let boru = if parallel_tiles || n_tiles != 1 || trace_active {
+        None
+    } else {
+        boru_uygun(&dec, hdr, pool, run_deblock, run_cdef, run_lr)
+    };
+    let (boru_lf, boru_cdef, boru_lr) = boru
+        .as_ref()
+        .map_or((false, false, false), |b| (b.lf, b.cdef, b.lr));
+    let mut boru_pre: Option<crate::decode::lr::LrCdefBackup> = None;
     // Kare sonu bağlamı yalnız `tiling.update` karosundan türetilir; diğer
     // karoların bağlamı saklanmaz (dav1d `decode.c:3317-3320`).
     let mut tile_cdfs: Vec<CdfContext> = butce.kapasite(1)?;
@@ -10906,33 +10964,26 @@ pub(crate) fn decode_frame(
             butce,
             pool,
         )?;
+    } else if let Some(boru) = boru {
+        boru_pre = boru_hatti_coz(
+            boru,
+            &mut dec,
+            hdr,
+            tiles,
+            &cdf_in,
+            &mut tile_cdfs,
+            butce,
+            pool,
+            buf_pool,
+            &mut work_bufs,
+        )?;
     } else {
-        let n_cols = usize::from(hdr.tiling.cols);
-        let n_rows = usize::from(hdr.tiling.rows);
-        let upd = usize::from(hdr.tiling.update).min((n_rows * n_cols).saturating_sub(1));
-        // Tek çalışma bağlamı karo başına bir kez giriş bağlamından tazelenir.
-        let mut cdf = cdf_in.clone();
-        for tile_row in 0..n_rows {
-            for tile_col in 0..n_cols {
-                let idx = tile_row * n_cols + tile_col;
-                if idx > 0 {
-                    cdf.copy_from(&cdf_in);
-                }
-                dec.decode_tile(tile_row, tile_col, tiles[idx], &mut cdf)?;
-                if idx == upd {
-                    tile_cdfs.push(cdf.clone());
-                }
-            }
-        }
+        dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, None)?;
     }
-    let run_deblock = inloop_filters.contains(crate::api::InloopFilters::DEBLOCK) && !dt.lf_off;
-    let run_cdef = inloop_filters.contains(crate::api::InloopFilters::CDEF) && !dt.cdef_off;
-    let run_lr = inloop_filters.contains(crate::api::InloopFilters::RESTORATION) && !dt.lr_off;
-
     // --- deblocking (`recon_tmpl.c:1987-2020`): kare bittikten sonra,
     // SB satırı sırasıyla önce dikey sonra yatay kenarlar. Intra tahmin
     // filtrelenmemiş pikselleri kullandığı için sonuç dav1d ile aynıdır.
-    if let Some(lf) = dec.lf.as_mut().filter(|_| run_deblock) {
+    if let Some(lf) = dec.lf.as_mut().filter(|_| run_deblock && !boru_lf) {
         lf.apply(&mut dec.pic, hdr, dec.frame_no, dec.bdsp.lf(), butce, pool)?;
     }
     // LR şerit sınırı satırları deblocking sonrası, CDEF öncesi piksellerdir
@@ -10940,6 +10991,7 @@ pub(crate) fn decode_frame(
     // açık düzlemlerin 4-satırlık şerit sınırları saklanır (`4.A.1`).
     // CDEF kapalı olsa dahi LR açıkken deblock-sonrası (veya ham) piksellerden alınır.
     let mut pre_cdef = match dec.lr.as_ref().filter(|_| run_lr) {
+        Some(_) if boru_lr => boru_pre.take(),
         Some(lr) => {
             let old_pre = work_bufs
                 .lr_cdef_backup
@@ -10958,7 +11010,7 @@ pub(crate) fn decode_frame(
     // Filtre girdileri deblocking sonrası, CDEF öncesi piksellerdir; CDEF
     // kare sonunda 8 satırlık bantlar hâlinde uygulanır (bkz. `decode::cdef`).
     {
-        if run_cdef {
+        if run_cdef && !boru_cdef {
             let (chroma, bd, frame_no) = (dec.chroma, dec.bd, dec.frame_no);
             crate::decode::cdef::apply(
                 &mut dec.pic,
@@ -11041,6 +11093,7 @@ pub(crate) fn decode_frame(
     // büyütmesinden) **sonra**. Referans yuvasına LR sonrası kare gider.
     if let (Some(lr), Some(pre)) = (dec.lr.as_ref(), pre_cdef.as_mut())
         && run_lr
+        && !boru_lr
     {
         let kernels = crate::decode::lr::LrKernels {
             wiener: dsp.for_bit_depth(bd).lr().wiener,
@@ -11157,6 +11210,301 @@ pub(crate) fn decode_frame(
         bh,
         tools,
     })
+}
+
+/// SB satırı boru hattının en az kaç SB satırlı karede kullanılacağı: daha kısa
+/// karelerde ardışık bariyer + doldurma/boşaltma gecikmesi kazancı aşar.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+const BORU_EN_AZ_SB_SATIRI: usize = 3;
+
+/// SB satırı boru hattı için seçilen aşamalar ve ayrılan tüketici işçisi.
+struct BoruIstegi<'p> {
+    lf: bool,
+    cdef: bool,
+    lr: bool,
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    _isci: crate::thread::ScopeWorkersGuard<'p>,
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    _p: core::marker::PhantomData<&'p ()>,
+}
+
+/// Kare SB satırı boru hattına uygun mu? Koşullar: çok iş parçacıklı havuz, tek
+/// karo, superres yok, süzgeç izi kapalı, en az bir süzgeç etkin, yeterince SB
+/// satırı ve boşta bir havuz işçisi.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn boru_uygun<'p>(
+    dec: &Dec<'_>,
+    hdr: &FrameHeader,
+    pool: &'p crate::thread::WorkerPool,
+    run_deblock: bool,
+    run_cdef: bool,
+    run_lr: bool,
+) -> Option<BoruIstegi<'p>> {
+    if !pool.is_parallel() || hdr.width[0] != hdr.width[1] {
+        return None;
+    }
+    let sbh = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
+    if sbh < BORU_EN_AZ_SB_SATIRI {
+        return None;
+    }
+    let lf = run_deblock && dec.lf.is_some();
+    let cdef = run_cdef
+        && (hdr.cdef.y_strength.iter().any(|&v| v != 0)
+            || hdr.cdef.uv_strength.iter().any(|&v| v != 0));
+    let lr = run_lr && dec.lr.is_some();
+    if !(lf || cdef || lr)
+        || (lf && crate::decode::loopfilter::trace_on())
+        || (cdef && !crate::decode::cdef::iz_kapali())
+        || (lr && !crate::decode::lr::iz_kapali())
+    {
+        return None;
+    }
+    let isci = pool.boru_isci()?;
+    Some(BoruIstegi {
+        lf,
+        cdef,
+        lr,
+        _isci: isci,
+    })
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn boru_uygun<'p>(
+    _dec: &Dec<'_>,
+    _hdr: &FrameHeader,
+    _pool: &'p crate::thread::WorkerPool,
+    _run_deblock: bool,
+    _run_cdef: bool,
+    _run_lr: bool,
+) -> Option<BoruIstegi<'p>> {
+    None
+}
+
+/// Tek karolu kareyi SB satırı boru hattıyla çözer: giriş çözümü çağıran iş
+/// parçacığında, süzgeçler (LF → CDEF → LR) satır satır gölge karede bir havuz
+/// işçisinde koşar; bitince gölge düzlemler `dec.pic`'e takas edilir. Çıktı kare
+/// sonu süzgeç sırasıyla bit düzeyinde aynıdır. LR yedeğini (geri dönüşüm için)
+/// döndürür.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn boru_hatti_coz(
+    boru: BoruIstegi<'_>,
+    dec: &mut Dec<'_>,
+    hdr: &FrameHeader,
+    tiles: &[&[u8]],
+    cdf_in: &CdfContext,
+    tile_cdfs: &mut Vec<CdfContext>,
+    butce: &Butce,
+    pool: &crate::thread::WorkerPool,
+    buf_pool: &DecodeBufPool,
+    work_bufs: &mut WorkFrameBufs,
+) -> Result<Option<crate::decode::lr::LrCdefBackup>> {
+    use crate::decode::cdef::{CdefAkis, CdefState};
+    use crate::decode::loopfilter::LfFrame;
+    use crate::decode::lr::{LrCdefBackup, LrKernels, LrState};
+    use crate::decode::sbpipe::{
+        Cikti, Geo, Golge, Hat, KapatBekcisi, Tuketici, Uretici, paket_ayir,
+    };
+
+    let has_limit = butce.has_limit();
+    let (bd, chroma) = (dec.bd, dec.chroma);
+    let (ss_hor, ss_ver) = (dec.ss_hor, dec.ss_ver);
+    // --- gölge durum (üretici tarafında, tüketici başlamadan) -------------
+    let mut golge_bufs = buf_pool.take_work_bufs(has_limit);
+    let pic_lens = PicBuf::plane_byte_lens(dec.pic.width, dec.pic.height, chroma, bd)?;
+    let g_pic = PicBuf::new_with_reuse(
+        dec.pic.width,
+        dec.pic.height,
+        chroma,
+        bd,
+        buf_pool.take_u8_triple(pic_lens, has_limit),
+        butce,
+    )?;
+    let g_lf = if boru.lf {
+        Some(LfFrame::new_with_reuse(
+            hdr,
+            dec.w4,
+            dec.h4,
+            ss_hor,
+            ss_ver,
+            dec.sb128,
+            golge_bufs.lf.take(),
+            butce,
+            true,
+        )?)
+    } else {
+        None
+    };
+    let g_cdef = CdefState::new_with_reuse(dec.bw, dec.bh, golge_bufs.cdef_state.take(), butce)?;
+    let g_lr = if boru.lr {
+        LrState::new_with_reuse(hdr, chroma, core::mem::take(&mut golge_bufs.lr_mask), butce)?
+    } else {
+        None
+    };
+    let lf_baslari = match g_lf.as_ref() {
+        Some(lf) => Some(lf.karo_satiri_baslari(hdr, butce)?),
+        None => None,
+    };
+    let cdef_akis = if boru.cdef {
+        CdefAkis::yeni(
+            &g_pic,
+            hdr,
+            chroma,
+            bd,
+            dec.bdsp.cdef(),
+            dec.bdsp.cdef_paketli8(),
+            dec.bdsp.cdef_paketli16(),
+            butce,
+        )?
+    } else {
+        None
+    };
+    let pre = match g_lr.as_ref() {
+        Some(lr) => {
+            let old_pre = work_bufs
+                .lr_cdef_backup
+                .take()
+                .unwrap_or_else(|| [Vec::new(), Vec::new(), Vec::new()]);
+            Some(LrCdefBackup::ayir(
+                &g_pic,
+                lr.restore_planes,
+                old_pre,
+                butce,
+            )?)
+        }
+        None => None,
+    };
+    let sb_px = 64usize << usize::from(dec.sb128);
+    let geo = Geo {
+        sb_px,
+        sbh: (dec.bh + dec.sb_step - 1) >> dec.sb_shift,
+        ss_ver,
+        plane_len: [
+            g_pic.data[0].len(),
+            g_pic.data[1].len(),
+            g_pic.data[2].len(),
+        ],
+        stride: g_pic.stride,
+        n_planes: if dec.has_chroma { 3 } else { 1 },
+    };
+    let (paketler, _paket_bekcisi) =
+        paket_ayir(&geo, g_lf.as_ref(), &g_cdef, g_lr.as_ref(), butce)?;
+    let hat = Hat::yeni(paketler);
+    let uretici = Uretici { hat: &hat, geo };
+    let uv_lvl = hdr.loopfilter.level_u != 0 || hdr.loopfilter.level_v != 0;
+    let tuketici = Tuketici {
+        hat: &hat,
+        golge: Golge {
+            pic: g_pic,
+            lf: g_lf,
+            cdef: g_cdef,
+            lr: g_lr,
+        },
+        geo,
+        hdr,
+        frame_no: dec.frame_no,
+        lf_dsp: dec.bdsp.lf(),
+        lf_baslari,
+        uv_lvl,
+        cdef: cdef_akis,
+        pre,
+        lr_kernels: LrKernels {
+            wiener: dec.bdsp.lr().wiener,
+            sgr: dec.bdsp.lr().sgr,
+        },
+        bd,
+        sb128: dec.sb128,
+        butce,
+    };
+    // --- eşzamanlı çalıştırma ---------------------------------------------
+    let cikti_yuvasi: crate::sync::Mutex<Option<std::thread::Result<Cikti>>> =
+        crate::sync::Mutex::new(None);
+    let cozum = pool.boru_calistir(
+        || {
+            let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| tuketici.calis()));
+            *cikti_yuvasi.lock() = Some(c);
+        },
+        || {
+            let _kapat = KapatBekcisi(&hat);
+            let mut kanca = |d: &Dec<'_>, sby: usize| {
+                uretici.satir(&d.pic, d.lf.as_ref(), &d.cdef_state, d.lr.as_ref(), sby);
+            };
+            dec.decode_tiles_sirali(hdr, tiles, cdf_in, tile_cdfs, Some(&mut kanca))
+        },
+    );
+    let Some(cozum) = cozum else {
+        return Err(Error::InvalidState("SB satırı havuzu kurulamadı"));
+    };
+    cozum?;
+    let cikti = match cikti_yuvasi.into_inner() {
+        Some(Ok(c)) => c,
+        Some(Err(_)) => {
+            return Err(Error::InvalidState("paralel işçi görevi panikledi"));
+        }
+        None => return Err(Error::InvalidState("SB satırı tüketicisi çalışmadı")),
+    };
+    if let Some(e) = cikti.hata {
+        return Err(e);
+    }
+    crate::decode::sbpipe::kare_say();
+    // --- süzülmüş gölge kareyi yerine al -----------------------------------
+    let Cikti {
+        golge: mut g,
+        pre,
+        tools: t,
+        ..
+    } = cikti;
+    core::mem::swap(&mut dec.pic.data, &mut g.pic.data);
+    butce.birak(g.pic.bayt());
+    for v in g.pic.data {
+        buf_pool.put_u8_vec(v, has_limit);
+    }
+    golge_bufs.lf = g.lf;
+    golge_bufs.cdef_state = Some(g.cdef);
+    if let Some(l) = g.lr {
+        golge_bufs.lr_mask = l.mask;
+    }
+    buf_pool.put_work_bufs(golge_bufs, has_limit);
+    let d = &mut dec.tools;
+    d.cdef_8x8_filtered += t.cdef_8x8_filtered;
+    d.cdef_luma_blocks += t.cdef_luma_blocks;
+    d.cdef_chroma_blocks += t.cdef_chroma_blocks;
+    d.cdef_skipped64 += t.cdef_skipped64;
+    d.cdef_skipped8 += t.cdef_skipped8;
+    d.cdef_adj_zero += t.cdef_adj_zero;
+    d.cdef_uv422_pri += t.cdef_uv422_pri;
+    for (a, b) in d.cdef_dir_hist.iter_mut().zip(t.cdef_dir_hist) {
+        *a += b;
+    }
+    d.lr_wiener7 += t.lr_wiener7;
+    d.lr_wiener5 += t.lr_wiener5;
+    d.lr_sgr5x5 += t.lr_sgr5x5;
+    d.lr_sgr3x3 += t.lr_sgr3x3;
+    d.lr_sgrmix += t.lr_sgrmix;
+    if t.lr_unit_y != 0 {
+        d.lr_unit_y = t.lr_unit_y;
+    }
+    if t.lr_unit_uv != 0 {
+        d.lr_unit_uv = t.lr_unit_uv;
+    }
+    Ok(pre)
+}
+
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+#[allow(clippy::too_many_arguments)]
+fn boru_hatti_coz(
+    _boru: BoruIstegi<'_>,
+    _dec: &mut Dec<'_>,
+    _hdr: &FrameHeader,
+    _tiles: &[&[u8]],
+    _cdf_in: &CdfContext,
+    _tile_cdfs: &mut Vec<CdfContext>,
+    _butce: &Butce,
+    _pool: &crate::thread::WorkerPool,
+    _buf_pool: &DecodeBufPool,
+    _work_bufs: &mut WorkFrameBufs,
+) -> Result<Option<crate::decode::lr::LrCdefBackup>> {
+    Err(Error::Unsupported("SB satırı boru hattı bu hedefte yok"))
 }
 
 /// Karedeki tüm `(tile_row, tile_col)` karolarını kalıcı `WorkerPool` üzerinde
@@ -11837,7 +12185,7 @@ fn decode_tiles_parallel(
                 qmatrix_frame,
                 strict_std_compliance,
             };
-            let res = tdec.decode_tile(w.tile_row, w.tile_col, &w.data, &mut w.cdf);
+            let res = tdec.decode_tile(w.tile_row, w.tile_col, &w.data, &mut w.cdf, None);
             w.data = Vec::new();
             let Dec {
                 pic,

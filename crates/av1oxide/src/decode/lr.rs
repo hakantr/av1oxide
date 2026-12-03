@@ -118,6 +118,47 @@ pub(crate) struct LrState {
 }
 
 impl LrState {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// SB satırı `sby`nin 128×128 birim satırı (`mask` dizisinde `sb128w` öğe).
+    fn satir_araligi(&self, sby: usize, sb_px: usize) -> core::ops::Range<usize> {
+        let m = (sby * sb_px) >> 7;
+        let satirlar = self.mask.len() / self.sb128w.max(1);
+        let m = m.min(satirlar);
+        m * self.sb128w..((m + 1) * self.sb128w).min(self.mask.len())
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// SB satırının LR birimlerini kopyalar (SB satırı boru hattı).
+    pub(crate) fn satir_al(&self, sby: usize, sb_px: usize, hedef: &mut Vec<[[LrUnit; 4]; 3]>) {
+        let r = self.satir_araligi(sby, sb_px);
+        hedef.clear();
+        hedef.extend_from_slice(&self.mask[r]);
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// [`Self::satir_al`]ın tersi.
+    pub(crate) fn satir_koy(&mut self, sby: usize, sb_px: usize, kaynak: &[[[LrUnit; 4]; 3]]) {
+        let r = self.satir_araligi(sby, sb_px);
+        self.mask[r].copy_from_slice(kaynak);
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// Bir SB satırının birim öğe sayısı (tampon ayırmada).
+    pub(crate) fn satir_birim_sayisi(&self) -> usize {
+        self.sb128w
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// `apply`'ın çözüm başı sayaç ayarı (birim boyutu); boru hattı da kullanır.
+    pub(crate) fn sayac_baslat(&self, tools: &mut ToolCounts) {
+        if self.restore_planes & 1 != 0 {
+            tools.lr_unit_y = 1u64 << self.unit_size[0];
+        }
+        if self.restore_planes & 6 != 0 {
+            tools.lr_unit_uv = 1u64 << self.unit_size[1];
+        }
+    }
+
     /// Havuzdan geri dönüştürülmüş `old_mask` varsa kapasitesi eşleştiğinde
     /// yeniden kullanarak `LrState` kurar (`F8b-1`).
     pub(crate) fn new_with_reuse(
@@ -518,6 +559,12 @@ struct TraceCfg {
     plane: Option<usize>,
 }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+/// Süzgeç izi kapalı mı (SB satırı boru hattı yalnız izsiz çalışır).
+pub(crate) fn iz_kapali() -> bool {
+    trace_cfg().is_none()
+}
+
 fn trace_cfg() -> Option<TraceCfg> {
     #[cfg(feature = "std")]
     {
@@ -577,6 +624,18 @@ impl LrCdefBackup {
         old_data: [Vec<u8>; 3],
         butce: &crate::frame::butce::Butce,
     ) -> crate::error::Result<Self> {
+        let mut yedek = Self::ayir(pic, restore_planes, old_data, butce)?;
+        yedek.yakala(pic, 0, usize::MAX);
+        Ok(yedek)
+    }
+
+    /// Yedek tamponlarını ayırır; içerik [`Self::yakala`] ile doldurulur.
+    pub(crate) fn ayir(
+        pic: &PicBuf,
+        restore_planes: u8,
+        old_data: [Vec<u8>; 3],
+        butce: &crate::frame::butce::Butce,
+    ) -> crate::error::Result<Self> {
         let mut old_iter = old_data.into_iter();
         let mut data = [Vec::new(), Vec::new(), Vec::new()];
         let mut stride = [0usize; 3];
@@ -597,17 +656,7 @@ impl LrCdefBackup {
                 0
             };
             let s = pic.stride[p];
-            let mut buf = butce.reuse_vec(old_p, 4 * n_b * s, 0u8)?;
-            for k in 0..n_b {
-                let b = first_b + k * step_b;
-                let src_rows = [b - 2, b - 1, b, (b + 1).min(plane_h - 1)];
-                for (r, &sy) in src_rows.iter().enumerate() {
-                    let doff = (4 * k + r) * s;
-                    let soff = sy * s;
-                    buf[doff..doff + s].copy_from_slice(&pic.data[p][soff..soff + s]);
-                }
-            }
-            data[p] = buf;
+            data[p] = butce.reuse_vec(old_p, 4 * n_b * s, 0u8)?;
             stride[p] = s;
             n_boundaries[p] = n_b;
         }
@@ -616,6 +665,36 @@ impl LrCdefBackup {
             stride,
             n_boundaries,
         })
+    }
+
+    /// Luma satırı `[y0, y1)` aralığına düşen şerit sınırlarının dört satırını
+    /// (`b - 2 .. b + 1`, deblocking sonrası, CDEF öncesi) kopyalar. Sınırın
+    /// dört satırı aynı SB satırındadır; aralık SB satırı sınırlarında verilmelidir.
+    pub(crate) fn yakala(&mut self, pic: &PicBuf, y0: usize, y1: usize) {
+        for p in 0..3 {
+            let n_b = self.n_boundaries[p];
+            if n_b == 0 {
+                continue;
+            }
+            let ss_ver = if p == 0 { 0 } else { pic.ss_ver };
+            let plane_h = if p == 0 { pic.height } else { pic.ch };
+            let first_b = 56 >> ss_ver;
+            let step_b = 64 >> ss_ver;
+            let (py0, py1) = (y0 >> ss_ver, y1 >> ss_ver);
+            let s = self.stride[p];
+            for k in 0..n_b {
+                let b = first_b + k * step_b;
+                if b < py0 || b >= py1 {
+                    continue;
+                }
+                let src_rows = [b - 2, b - 1, b, (b + 1).min(plane_h - 1)];
+                for (r, &sy) in src_rows.iter().enumerate() {
+                    let doff = (4 * k + r) * s;
+                    let soff = sy * s;
+                    self.data[p][doff..doff + s].copy_from_slice(&pic.data[p][soff..soff + s]);
+                }
+            }
+        }
     }
 
     /// Yedek tamponlarının toplam bayt boyutu.
@@ -728,6 +807,45 @@ pub(crate) fn apply(
         );
     }
 
+    for sby in 0..sbh {
+        sb_satiri(
+            pic, pre_cdef, st, sb128, bd, kernels, tools, frame_no, butce, sby,
+        )?;
+    }
+    Ok(())
+}
+
+/// LR'nin SB satırı sayısı.
+pub(crate) fn sb_satir_sayisi(st: &LrState, sb128: bool) -> usize {
+    let sb_shift = 4 + usize::from(sb128);
+    let bh4 = ((st.height + 7) >> 3) << 1;
+    (bh4 + (1 << sb_shift) - 1) >> sb_shift
+}
+
+/// Bir SB satırının (`sby`) LR şeritleri (`apply`'ın tek iş parçacıklı gövdesi;
+/// SB satırı boru hattı da satır satır çağırır). Şerit penceresi `[64·sby − 8,
+/// 64·(sby+1) − 8)`dir: pencere içi satırlar CDEF sonrası olmalı, pencere dışı
+/// destek satırları `pre_cdef` yedeğinden okunur.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sb_satiri(
+    pic: &mut PicBuf,
+    pre_cdef: &LrCdefBackup,
+    st: &LrState,
+    sb128: bool,
+    bd: BitDepth,
+    kernels: &LrKernels,
+    tools: &mut ToolCounts,
+    frame_no: u32,
+    butce: &crate::frame::butce::Butce,
+    sby: usize,
+) -> crate::error::Result<()> {
+    let lbd = match bd {
+        BitDepth::Eight => LrBitDepth::B8,
+        BitDepth::Ten => LrBitDepth::B10,
+        BitDepth::Twelve => LrBitDepth::B12,
+    };
+    let sb128_u = usize::from(sb128);
+    let sbh = sb_satir_sayisi(st, sb128);
     let a = Apply {
         st,
         pre_cdef,
@@ -737,33 +855,31 @@ pub(crate) fn apply(
         hbd: bd != BitDepth::Eight,
         sb128: sb128_u,
         sbh,
-        trace,
+        trace: trace_cfg(),
         frame_no,
         butce,
     };
-    for sby in 0..sbh {
-        let offset_y = if sby != 0 { 8 } else { 0 };
-        let not_last = usize::from(sby + 1 < sbh);
-        if st.restore_planes & 1 != 0 {
-            let h = st.height;
-            let w = st.width;
-            let next_row_y = (sby + 1) << (6 + sb128_u);
-            let row_h = (next_row_y - 8 * not_last).min(h);
-            let y_stripe = (sby << (6 + sb128_u)) - offset_y;
-            a.lr_sbrow(pic, tools, y_stripe, w, h, row_h, 0)?;
-        }
-        if st.restore_planes & 6 != 0 {
-            let (ss_hor, ss_ver) = (st.ss_hor, st.ss_ver);
-            let h = (st.height + ss_ver) >> ss_ver;
-            let w = (st.width + ss_hor) >> ss_hor;
-            let next_row_y = (sby + 1) << ((6 - ss_ver) + sb128_u);
-            let row_h = (next_row_y - (8 >> ss_ver) * not_last).min(h);
-            let offset_uv = offset_y >> ss_ver;
-            let y_stripe = (sby << ((6 - ss_ver) + sb128_u)) - offset_uv;
-            for p in 1..3 {
-                if (st.restore_planes >> p) & 1 != 0 {
-                    a.lr_sbrow(pic, tools, y_stripe, w, h, row_h, p)?;
-                }
+    let offset_y = if sby != 0 { 8 } else { 0 };
+    let not_last = usize::from(sby + 1 < sbh);
+    if st.restore_planes & 1 != 0 {
+        let h = st.height;
+        let w = st.width;
+        let next_row_y = (sby + 1) << (6 + sb128_u);
+        let row_h = (next_row_y - 8 * not_last).min(h);
+        let y_stripe = (sby << (6 + sb128_u)) - offset_y;
+        a.lr_sbrow(pic, tools, y_stripe, w, h, row_h, 0)?;
+    }
+    if st.restore_planes & 6 != 0 {
+        let (ss_hor, ss_ver) = (st.ss_hor, st.ss_ver);
+        let h = (st.height + ss_ver) >> ss_ver;
+        let w = (st.width + ss_hor) >> ss_hor;
+        let next_row_y = (sby + 1) << ((6 - ss_ver) + sb128_u);
+        let row_h = (next_row_y - (8 >> ss_ver) * not_last).min(h);
+        let offset_uv = offset_y >> ss_ver;
+        let y_stripe = (sby << ((6 - ss_ver) + sb128_u)) - offset_uv;
+        for p in 1..3 {
+            if (st.restore_planes >> p) & 1 != 0 {
+                a.lr_sbrow(pic, tools, y_stripe, w, h, row_h, p)?;
             }
         }
     }

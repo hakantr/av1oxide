@@ -298,6 +298,104 @@ fn kare_ici_paralellik_1_2_3_4_8_16_0_thread_bit_ayni() {
     }
 }
 
+/// SB satırı boru hattıyla çözülmüş kare sayısı (hat yoksa `0`).
+fn boru_kare_sayisi() -> u64 {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    {
+        av1oxide::decode::sbpipe::kare_sayisi()
+    }
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    {
+        0
+    }
+}
+
+/// SB satırı boru hattı (`decode::sbpipe`): son süzgeçler giriş çözümüyle
+/// örtüşür. Hattın gerçekten kullanıldığı (kare sayacı artar) ve çıktının
+/// `n_threads = 1` (boru hattı yok) ile iş parçacığı sayısından bağımsız bit
+/// özdeş olduğu doğrulanır. Fixture akışları 432x240 (4 SB satırı) olduğundan
+/// hat devrededir; 10 bit 4:2:2 film grain akışı ikincil biçimleri kapsar.
+#[test]
+fn sb_satiri_boru_hatti_kullanilir_ve_iki_ucta_bit_ayni() {
+    let root = repo_root();
+    let mut candidates: Vec<PathBuf> = vec![
+        root.join("crates/av1oxide/tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_001_vq_aom_ctest_4.2.stripped.ivf"),
+        root.join("crates/av1oxide/tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf"),
+    ];
+    for p in [
+        root.join(".cache/dav1d-test-data/10-bit/film_grain/422_oddheight.ivf"),
+        root.join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf"),
+    ] {
+        if p.exists() {
+            candidates.push(p);
+        }
+    }
+    for path in &candidates {
+        let mut packets = read_packets(path);
+        packets.truncate(40);
+        let ref_run = decode_stream(&packets, 1, None).expect("n_threads=1");
+        for n_threads in [2usize, 3, 8] {
+            let once = boru_kare_sayisi();
+            let run = decode_stream(&packets, n_threads, None).expect("çok iş parçacıklı");
+            let sonra = boru_kare_sayisi();
+            // `msac-trace` özelliği izleme kipini zorlar; hat o kipte kapalıdır.
+            if cfg!(feature = "std")
+                && !cfg!(feature = "msac-trace")
+                && path.to_string_lossy().contains("ccvb")
+            {
+                assert!(
+                    sonra > once,
+                    "n_threads={n_threads}: SB satırı boru hattı hiç kullanılmadı: {}",
+                    path.display()
+                );
+            }
+            assert_eq!(
+                run.output(),
+                ref_run.output(),
+                "n_threads={n_threads} boru hattı çıktısı n_threads=1'den farklı: {}",
+                path.display()
+            );
+        }
+    }
+}
+
+/// Boru hattı açıkken bütçe defteri zamanlamadan bağımsızdır: `P` bütçesi geçer,
+/// `P - 1` tam olarak `P` istekli `BudgetExceeded` döner (tüketici ayırmaları
+/// üretici ayırmalarıyla yarışmaz; paketler ve gölge durum önceden ayrılır).
+#[test]
+fn sb_satiri_boru_hatti_butce_tepesi_belirlenimli() {
+    let root = repo_root();
+    let path = root.join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
+    if !path.exists() {
+        return;
+    }
+    let mut packets = read_packets(&path);
+    packets.truncate(12);
+    for n_threads in [2usize, 4, 8] {
+        let ref_run = decode_stream(&packets, n_threads, None).expect("sınırsız");
+        for _ in 0..4 {
+            let again = decode_stream(&packets, n_threads, None).expect("sınırsız (tekrar)");
+            assert_eq!(
+                again.allocation_peak, ref_run.allocation_peak,
+                "n_threads={n_threads}: tepe bütçe çalıştırmalar arasında değişti"
+            );
+        }
+        let peak = ref_run.allocation_peak;
+        assert_eq!(
+            &decode_stream(&packets, n_threads, Some(peak)).expect("P bütçe"),
+            &ref_run
+        );
+        let err = decode_stream(&packets, n_threads, Some(peak - 1)).expect_err("P-1 bütçe");
+        assert_eq!(
+            err,
+            Error::BudgetExceeded {
+                requested: peak,
+                limit: peak - 1,
+            }
+        );
+    }
+}
+
 #[test]
 fn test25_8k_1_2_4_8_thread_bit_ayni() {
     if std::env::var_os("AV1OXIDE_THREAD_TEST_QUICK").is_some() {

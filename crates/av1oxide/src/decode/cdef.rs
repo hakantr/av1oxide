@@ -55,6 +55,12 @@ struct TraceCfg {
     plane: Option<usize>,
 }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+/// Süzgeç izi kapalı mı (SB satırı boru hattı yalnız izsiz çalışır).
+pub(crate) fn iz_kapali() -> bool {
+    trace_cfg().is_none()
+}
+
 fn trace_cfg() -> Option<TraceCfg> {
     #[cfg(feature = "std")]
     {
@@ -368,6 +374,58 @@ impl CdefState {
                 self.idx64[y * self.sb64w + x] = idx[cdef_idx_slot(bx, by)];
             }
         }
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// SB satırı `sby`nin `noskip` (8×8 satırları) ve `idx64` (64×64 satırları)
+    /// dizi aralıkları; `sb_px` süper blok yüksekliği (64 ya da 128 piksel).
+    fn satir_araliklari(
+        &self,
+        sby: usize,
+        sb_px: usize,
+    ) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
+        let n8 = sb_px / 8;
+        let r0 = (sby * n8).min(self.noskip_h);
+        let r1 = ((sby + 1) * n8).min(self.noskip_h);
+        let n64 = sb_px / 64;
+        let toplam64 = self.idx64.len() / self.sb64w.max(1);
+        let q0 = (sby * n64).min(toplam64);
+        let q1 = ((sby + 1) * n64).min(toplam64);
+        (
+            r0 * self.noskip_stride..r1 * self.noskip_stride,
+            q0 * self.sb64w..q1 * self.sb64w,
+        )
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// SB satırı `sby`nin CDEF girdilerini kopyalar (SB satırı boru hattı).
+    pub(crate) fn satir_al(
+        &self,
+        sby: usize,
+        sb_px: usize,
+        noskip: &mut Vec<u8>,
+        idx64: &mut Vec<i32>,
+    ) {
+        let (n, q) = self.satir_araliklari(sby, sb_px);
+        noskip.clear();
+        noskip.extend_from_slice(&self.noskip[n]);
+        idx64.clear();
+        idx64.extend_from_slice(&self.idx64[q]);
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// [`Self::satir_al`]ın tersi.
+    pub(crate) fn satir_koy(&mut self, sby: usize, sb_px: usize, noskip: &[u8], idx64: &[i32]) {
+        let (n, q) = self.satir_araliklari(sby, sb_px);
+        self.noskip[n].copy_from_slice(noskip);
+        self.idx64[q].copy_from_slice(idx64);
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// Bir SB satırının en çok `(noskip, idx64)` öğe sayısı (tampon ayırmada).
+    pub(crate) fn satir_sayilari(&self, sb_px: usize) -> (usize, usize) {
+        let (n, q) = self.satir_araliklari(0, sb_px);
+        (n.len(), q.len())
     }
 }
 
@@ -710,10 +768,178 @@ struct SiraliOrtak<'a> {
     n_bands: usize,
 }
 
-/// Sıralı CDEF (`dav1d_cdef_brow`): bayt/piksel ve kroma alt örnekleme
-/// sabit (`BPP`, `SSH`, `SSV`) olduğundan düzlem boyları ve yedek kopyaları
-/// derleme zamanında bilinir.
-#[allow(clippy::too_many_lines)]
+/// Sıralı CDEF'in bantlar arası taşınan durumu: bir önceki bandın filtre
+/// öncesi son iki satırı (`top_cur`), sıradaki bandın yedeği (`top_next`),
+/// alt satır tamponu ve sol/sağ yedek çifti (`lr_bak`/`bit`).
+pub(crate) struct SiraliDurum<'b> {
+    top_cur: [crate::frame::butce::Gecici<'b, u8>; 3],
+    top_next: [crate::frame::butce::Gecici<'b, u8>; 3],
+    bot: [crate::frame::butce::Gecici<'b, u8>; 3],
+    lr_bak: [[[u8; 32]; 3]; 2],
+    bit: usize,
+}
+
+impl<'b> SiraliDurum<'b> {
+    /// P38: satır tamponları (en çok 9 × (2 · bpp + 2 · stride) bayt) bütçe
+    /// defterinden geçici ayrılır; durum düşünce defterden düşer (`n_threads`
+    /// değerinden bağımsız olarak aynı tepe bütçeyi üretir).
+    fn yeni(
+        butce: &'b crate::frame::butce::Butce,
+        bpp: usize,
+        y_stride: usize,
+        uv_stride: usize,
+    ) -> crate::error::Result<Self> {
+        let mk_lines = |stride: usize| butce.gecici(2 * bpp + 2 * stride + LINE_SUFFIX, 0u8);
+        Ok(Self {
+            top_cur: [
+                mk_lines(y_stride)?,
+                mk_lines(uv_stride)?,
+                mk_lines(uv_stride)?,
+            ],
+            top_next: [
+                mk_lines(y_stride)?,
+                mk_lines(uv_stride)?,
+                mk_lines(uv_stride)?,
+            ],
+            bot: [
+                mk_lines(y_stride)?,
+                mk_lines(uv_stride)?,
+                mk_lines(uv_stride)?,
+            ],
+            lr_bak: [[[0u8; 32]; 3]; 2],
+            bit: 0,
+        })
+    }
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+/// Bantları dışarıdan, artan aralıklarla süren sıralı CDEF
+/// (SB satırı boru hattı: bir bant, altındaki iki satır deblocking sonrası
+/// kesinleşince süzülür). Çıktı [`apply`] ile aynıdır.
+pub(crate) struct CdefAkis<'a> {
+    ortak: SiraliOrtak<'a>,
+    durum: Option<SiraliDurum<'a>>,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl<'a> CdefAkis<'a> {
+    /// CDEF kare için fiilen kapalıysa (`apply` ile aynı koşul) `None`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn yeni(
+        pic: &PicBuf,
+        hdr: &'a FrameHeader,
+        chroma: ChromaFormat,
+        bd: BitDepth,
+        dsp: &CdefDsp,
+        paketli8: Option<crate::cpu::Avx512IclToken>,
+        paketli16: Option<crate::cpu::Avx512IclToken>,
+        butce: &'a crate::frame::butce::Butce,
+    ) -> crate::error::Result<Option<Self>> {
+        let cdef = &hdr.cdef;
+        if !cdef.y_strength.iter().any(|&v| v != 0) && !cdef.uv_strength.iter().any(|&v| v != 0) {
+            return Ok(None);
+        }
+        let bit_depth = match bd {
+            BitDepth::Eight => CdefBitDepth::B8,
+            BitDepth::Ten => CdefBitDepth::B10,
+            BitDepth::Twelve => CdefBitDepth::B12,
+        };
+        let bitdepth_min_8 = bit_depth.min_8();
+        let damping = u32::from(cdef.damping) + bitdepth_min_8;
+        let has_chroma = chroma.has_chroma();
+        let uv_idx = match chroma {
+            ChromaFormat::C444 => 0,
+            ChromaFormat::C422 => 1,
+            _ => 2,
+        };
+        let uv_size = CdefBlockSize::ALL[uv_idx];
+        let uv_dir = &UV_DIRS[usize::from(chroma == ChromaFormat::C422)];
+        let bw = ((pic.width + 7) >> 3) << 1;
+        let bh = ((pic.height + 7) >> 3) << 1;
+        let ortak = SiraliOrtak {
+            cdef,
+            chroma,
+            bit_depth,
+            bitdepth_min_8,
+            damping,
+            has_chroma,
+            uv_size,
+            uv_dir,
+            dir_fn: dsp.dir,
+            fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
+            fb_uv: dsp.fb[uv_size.index()],
+            paketli8,
+            paketli16,
+            bw,
+            bh,
+            n_planes: if has_chroma { 3 } else { 1 },
+            y_stride: pic.stride[0],
+            uv_stride: pic.stride[1],
+            n_bands: (bh + 1) >> 1,
+        };
+        let durum = SiraliDurum::yeni(
+            butce,
+            bd.bytes_per_sample(),
+            ortak.y_stride,
+            ortak.uv_stride,
+        )?;
+        Ok(Some(Self {
+            ortak,
+            durum: Some(durum),
+        }))
+    }
+
+    /// Karedeki 8 satırlık CDEF bandı sayısı.
+    pub(crate) fn bant_sayisi(&self) -> usize {
+        self.ortak.n_bands
+    }
+
+    /// `bands` bant aralığını (öncekini bitişik izleyerek) süzer.
+    pub(crate) fn bantlar(
+        &mut self,
+        pic: &mut PicBuf,
+        state: &CdefState,
+        tools: &mut ToolCounts,
+        frame_no: u32,
+        bands: core::ops::Range<usize>,
+    ) -> crate::error::Result<()> {
+        let Some(durum) = self.durum.take() else {
+            return Err(crate::error::Error::InvalidState("CDEF akışı bozuk"));
+        };
+        let o = &self.ortak;
+        let ss = o.chroma.chroma_shift();
+        let bpp = if o.bit_depth == CdefBitDepth::B8 {
+            1
+        } else {
+            2
+        };
+        let yeni = match (bpp, ss.0 as usize, ss.1 as usize) {
+            (1, 1, 1) => {
+                apply_sirali_aralik::<1, 1, 1>(o, pic, state, tools, frame_no, None, durum, bands)?
+            }
+            (1, 1, 0) => {
+                apply_sirali_aralik::<1, 1, 0>(o, pic, state, tools, frame_no, None, durum, bands)?
+            }
+            (1, 0, 0) => {
+                apply_sirali_aralik::<1, 0, 0>(o, pic, state, tools, frame_no, None, durum, bands)?
+            }
+            (2, 1, 1) => {
+                apply_sirali_aralik::<2, 1, 1>(o, pic, state, tools, frame_no, None, durum, bands)?
+            }
+            (2, 1, 0) => {
+                apply_sirali_aralik::<2, 1, 0>(o, pic, state, tools, frame_no, None, durum, bands)?
+            }
+            (2, 0, 0) => {
+                apply_sirali_aralik::<2, 0, 0>(o, pic, state, tools, frame_no, None, durum, bands)?
+            }
+            (b, h, v) => unreachable!("CDEF: desteklenmeyen düzen bpp={b} ss=({h},{v})"),
+        };
+        self.durum = Some(yeni);
+        Ok(())
+    }
+}
+
+/// Sıralı CDEF (`dav1d_cdef_brow`), bütün bantlar.
 fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
     o: &SiraliOrtak<'_>,
     pic: &mut PicBuf,
@@ -723,6 +949,27 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
     butce: &crate::frame::butce::Butce,
     trace: Option<&TraceCfg>,
 ) -> crate::error::Result<()> {
+    let durum = SiraliDurum::yeni(butce, BPP, o.y_stride, o.uv_stride)?;
+    apply_sirali_aralik::<BPP, SSH, SSV>(o, pic, state, tools, frame_no, trace, durum, 0..o.n_bands)
+        .map(|_| ())
+}
+
+/// Sıralı CDEF'in `bands` bant aralığı: bayt/piksel ve kroma alt örnekleme
+/// sabit (`BPP`, `SSH`, `SSV`) olduğundan düzlem boyları ve yedek kopyaları
+/// derleme zamanında bilinir. Bantlar artan sırada ve bitişik aralıklarla
+/// verilmelidir; `durum` aralıklar arasında taşınır (SB satırı boru hattı
+/// bantları satır satır sürer).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>(
+    o: &SiraliOrtak<'_>,
+    pic: &mut PicBuf,
+    state: &CdefState,
+    tools: &mut ToolCounts,
+    frame_no: u32,
+    trace: Option<&TraceCfg>,
+    durum: SiraliDurum<'b>,
+    bands: core::ops::Range<usize>,
+) -> crate::error::Result<SiraliDurum<'b>> {
     let SiraliOrtak {
         cdef,
         chroma,
@@ -742,7 +989,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
         n_planes,
         y_stride,
         uv_stride,
-        n_bands,
+        n_bands: _,
     } = *o;
     let (bpp, ss_hor, ss_ver) = (BPP, SSH, SSV);
     let plane_stride = |p: usize| if p == 0 { y_stride } else { uv_stride };
@@ -750,29 +997,13 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
         if p == 0 { by4 * 4 } else { (by4 * 4) >> ss_ver }
     };
     let plane_h = |p: usize| if p == 0 { 8usize } else { 8usize >> ss_ver };
-    // Üst iki satır: bir önceki bandın **filtre öncesi** son iki satırı
-    // (dav1d `backup2lines`). Alt iki satır: henüz filtrelenmemiş canlı
-    // satırlar (dav1d `bot = bptrs + h`); bant başında kopyalanır.
-    // P38: satır tamponları (en çok 9 × (2 · bpp + 2 · stride) bayt) bütçe
-    // defterinden geçici ayrılır; işlev dönünce defterden düşer (`n_threads`
-    // değerinden bağımsız olarak aynı tepe bütçeyi üretir).
-    let mk_lines = |stride: usize| butce.gecici(2 * bpp + 2 * stride + LINE_SUFFIX, 0u8);
-    let mut top_cur = [
-        mk_lines(y_stride)?,
-        mk_lines(uv_stride)?,
-        mk_lines(uv_stride)?,
-    ];
-    let mut top_next = [
-        mk_lines(y_stride)?,
-        mk_lines(uv_stride)?,
-        mk_lines(uv_stride)?,
-    ];
-    let mut bot = [
-        mk_lines(y_stride)?,
-        mk_lines(uv_stride)?,
-        mk_lines(uv_stride)?,
-    ];
-
+    let SiraliDurum {
+        mut top_cur,
+        mut top_next,
+        mut bot,
+        mut lr_bak,
+        mut bit,
+    } = durum;
     // Sol/sağ ikişer sütun (paketli): en çok 8 satır × 2 piksel × 2 bayt.
     let plane_x = |p: usize, bx4: usize| {
         if p == 0 { bx4 * 4 } else { (bx4 * 4) >> ss_hor }
@@ -780,10 +1011,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
     let plane_w = |p: usize| if p == 0 { 8usize } else { 8usize >> ss_hor };
     // Çift tampon (dav1d `lr_bak[bit]`/`lr_bak[!bit]`): sağ yedek bir sonraki
     // bloğun sol yedeğidir; kopyalamak yerine `bit` çevrilir.
-    let mut lr_bak = [[[0u8; 32]; 3]; 2];
-    let mut bit = 0usize;
-
-    for band in 0..n_bands {
+    for band in bands {
         let by = band * 2;
         let have_top = by > 0;
         let have_bottom = by + 2 < bh;
@@ -1337,7 +1565,13 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
 
         core::mem::swap(&mut top_cur, &mut top_next);
     }
-    Ok(())
+    Ok(SiraliDurum {
+        top_cur,
+        top_next,
+        bot,
+        lr_bak,
+        bit,
+    })
 }
 
 /// `fb` çağrısı; 8 bpc AVX512ICL'de paketli çekirdeğe doğrudan

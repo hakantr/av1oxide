@@ -1,0 +1,480 @@
+//! SB satırı boru hattı: son süzgeçleri (deblocking, CDEF, LR) giriş çözümüyle
+//! örtüştürür (dav1d `thread_task.c` sbrow görevlerinin güvenli karşılığı).
+//!
+//! ## Düzen
+//!
+//! Üretici (çağıran iş parçacığı) entropi çözümü + geri çatımı sürer; her SB
+//! satırı bitince o satırın **piksellerini ve süzgeç üst verisini** (deblocking
+//! seviye/maskeleri, CDEF `noskip`/`idx64`, LR birimleri) sabit sayıda geri
+//! dönüşümlü pakete kopyalar. Tüketici (kalıcı havuzdaki bir işçi) paketleri
+//! kendi **gölge** durumuna yükler ve süzgeçleri SB satırı sırasıyla koşturur:
+//!
+//! ```text
+//! paket k:  LF(k) → LR yedeği(k−1) → CDEF(k−1) → LR(k−1)     (son satır: ardından k için de)
+//! ```
+//!
+//! Üreticinin `dec.pic` düzlemi süzülmemiş kalır (intra tahmin için), süzülmüş
+//! kare gölgededir; kare bitince gölge düzlemler `dec.pic`'e takas edilir.
+//! Böylece iki iş parçacığı **hiçbir ortak değişebilir durum paylaşmaz**: veri
+//! yalnız `Mutex` ile korunan paket kuyruğundan geçer (yeni `unsafe` yok).
+//!
+//! ## Doğruluk ve belirlenimlilik
+//!
+//! * Çıktı, kare sonu süzgeç sırasıyla (`LF → CDEF → LR`) bit düzeyinde aynıdır:
+//!   `LF(k)` yalnız `k` satırını ve `k−1`in alt altı pikselini değiştirir;
+//!   `CDEF(k−1)` altındaki iki satır `LF(k)` sonrası kesindir; LR şerit penceresi
+//!   dışındaki destek satırları `CDEF` öncesi yedekten okunur.
+//! * Bütçe defterindeki bütün ayırmalar (gölge durum, paketler, CDEF/LR geçici
+//!   tamponları) tüketici başlamadan **üretici tarafında** yapılır; tüketicideki
+//!   LR geçici tamponları da kendi dizisini sabit sırada ayırdığından tepe
+//!   bütçe zamanlamadan bağımsızdır.
+
+#![forbid(unsafe_code)]
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use crate::bitstream::frame_header::FrameHeader;
+use crate::decode::cdef::{CdefAkis, CdefState};
+use crate::decode::intra::{PicBuf, ToolCounts};
+use crate::decode::loopfilter::{LfFrame, LfSatir};
+use crate::decode::lr::{LrCdefBackup, LrKernels, LrState, LrUnit};
+use crate::dsp::lf::LoopFilterDsp;
+use crate::error::{Error, Result};
+use crate::frame::BitDepth;
+use crate::frame::butce::{Butce, Gecici};
+use crate::sync::{Condvar, Mutex};
+
+/// Boru hattıyla çözülen kare sayısı (tanılama; testler hattın gerçekten
+/// kullanıldığını bununla doğrular).
+static KARE_SAYISI: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Süreç boyunca SB satırı boru hattıyla çözülmüş kare sayısı (tanılama).
+#[doc(hidden)]
+#[must_use]
+pub fn kare_sayisi() -> u64 {
+    KARE_SAYISI.load(Ordering::Relaxed)
+}
+
+/// Bir karenin boru hattıyla çözüldüğünü kaydeder.
+pub(crate) fn kare_say() {
+    KARE_SAYISI.fetch_add(1, Ordering::Relaxed);
+}
+
+/// Hatta aynı anda bulunabilecek en çok paket (geri dönüşümlü).
+pub(crate) const PAKET_SAYISI: usize = 4;
+
+/// Boru hattının kare geometrisi.
+#[derive(Clone, Copy)]
+pub(crate) struct Geo {
+    /// Süper blok yüksekliği (luma satırı: 64 ya da 128).
+    pub(crate) sb_px: usize,
+    /// Kare SB satırı sayısı.
+    pub(crate) sbh: usize,
+    /// Kroma dikey alt örnekleme.
+    pub(crate) ss_ver: usize,
+    /// Düzlem uzunlukları (bayt) ve satır adımları.
+    pub(crate) plane_len: [usize; 3],
+    pub(crate) stride: [usize; 3],
+    pub(crate) n_planes: usize,
+}
+
+impl Geo {
+    /// Düzlem `p`de SB satırı `s`nin bayt aralığı; son satır düzlem sonuna
+    /// (kuyruk dolgusu dâhil) uzanır, böylece gölge düzlem bayt bayt aynı olur.
+    fn bayt_araligi(&self, p: usize, s: usize) -> (usize, usize) {
+        let ss = if p == 0 { 0 } else { self.ss_ver };
+        let r0 = (s * self.sb_px) >> ss;
+        let a = (r0 * self.stride[p]).min(self.plane_len[p]);
+        let b = if s + 1 >= self.sbh {
+            self.plane_len[p]
+        } else {
+            ((((s + 1) * self.sb_px) >> ss) * self.stride[p]).min(self.plane_len[p])
+        };
+        (a, b.max(a))
+    }
+}
+
+/// Üreticiden tüketiciye bir SB satırı.
+#[derive(Default)]
+pub(crate) struct Paket {
+    sby: usize,
+    px: [Vec<u8>; 3],
+    px_ofs: [usize; 3],
+    lf: LfSatir,
+    noskip: Vec<u8>,
+    idx64: Vec<i32>,
+    lr: Vec<[[LrUnit; 4]; 3]>,
+}
+
+struct Kuyruk {
+    dolu: VecDeque<Paket>,
+    bos: Vec<Paket>,
+    kapali: bool,
+}
+
+/// Paket kuyruğu: bounded, geri dönüşümlü; iki Condvar (dolu / boş).
+pub(crate) struct Hat {
+    m: Mutex<Kuyruk>,
+    cv_dolu: Condvar,
+    cv_bos: Condvar,
+    /// Gönderilen toplam paket sayısı (tüketicinin kilitsiz kısa beklemesi için).
+    gonderilen: AtomicUsize,
+    kapali_bayrak: AtomicBool,
+}
+
+/// Tüketicinin uykuya dalmadan önce kilitsiz bekleyeceği en uzun süre. Paketler
+/// bir SB satırı aralığıyla (onlarca µs) geldiğinden, çekirdeği uyutmadan
+/// beklemek hem uyandırma sistem çağrısını hem de çekirdeğin saat düşüşünü önler.
+const KISA_BEKLEME: core::time::Duration = core::time::Duration::from_micros(150);
+
+impl Hat {
+    pub(crate) fn yeni(bos: Vec<Paket>) -> Self {
+        Self {
+            m: Mutex::new(Kuyruk {
+                dolu: VecDeque::new(),
+                bos,
+                kapali: false,
+            }),
+            cv_dolu: Condvar::new(),
+            cv_bos: Condvar::new(),
+            gonderilen: AtomicUsize::new(0),
+            kapali_bayrak: AtomicBool::new(false),
+        }
+    }
+
+    /// Üretici: boş paket bekler; hat kapandıysa (tüketici öldü) `None`.
+    fn bos_al(&self) -> Option<Paket> {
+        let mut g = self.m.lock();
+        loop {
+            if let Some(p) = g.bos.pop() {
+                return Some(p);
+            }
+            if g.kapali {
+                return None;
+            }
+            g = self.cv_bos.wait(g);
+        }
+    }
+
+    fn gonder(&self, p: Paket) {
+        let mut g = self.m.lock();
+        g.dolu.push_back(p);
+        self.gonderilen.fetch_add(1, Ordering::Release);
+        self.cv_dolu.notify_one();
+    }
+
+    /// Tüketici: dolu paket bekler; üretici bitti ve kuyruk boşsa `None`.
+    fn al(&self, okunan: usize) -> Option<Paket> {
+        // Kilitsiz kısa bekleme: yeni paket ya da kapanış gelene kadar.
+        let baslangic = std::time::Instant::now();
+        let mut tur = 0u32;
+        while self.gonderilen.load(Ordering::Acquire) <= okunan
+            && !self.kapali_bayrak.load(Ordering::Acquire)
+        {
+            core::hint::spin_loop();
+            tur += 1;
+            if tur.is_multiple_of(256) && baslangic.elapsed() > KISA_BEKLEME {
+                break;
+            }
+        }
+        let mut g = self.m.lock();
+        loop {
+            if let Some(p) = g.dolu.pop_front() {
+                return Some(p);
+            }
+            if g.kapali {
+                return None;
+            }
+            g = self.cv_dolu.wait(g);
+        }
+    }
+
+    fn iade(&self, p: Paket) {
+        let mut g = self.m.lock();
+        g.bos.push(p);
+        self.cv_bos.notify_one();
+    }
+
+    /// Üretici bitti (ya da hata/panik): bekleyenleri uyandırır.
+    pub(crate) fn kapat(&self) {
+        let mut g = self.m.lock();
+        g.kapali = true;
+        self.kapali_bayrak.store(true, Ordering::Release);
+        self.cv_dolu.notify_all();
+        self.cv_bos.notify_all();
+    }
+}
+
+/// Paket tamponlarının bütçe defteri bekçisi (düşünce iade eder).
+pub(crate) struct PaketBekcisi<'b> {
+    butce: &'b Butce,
+    bayt: usize,
+}
+
+impl Drop for PaketBekcisi<'_> {
+    fn drop(&mut self) {
+        if self.bayt > 0 {
+            self.butce.birak(self.bayt);
+        }
+    }
+}
+
+/// `PAKET_SAYISI` paketin tamponlarını kapasiteyle (sıfırlamadan) ayırır; her
+/// ayırma defterden geçer, böylece tepe bütçe zamanlamadan bağımsızdır.
+pub(crate) fn paket_ayir<'b>(
+    geo: &Geo,
+    lf: Option<&LfFrame>,
+    cdef: &CdefState,
+    lr: Option<&LrState>,
+    butce: &'b Butce,
+) -> Result<(Vec<Paket>, PaketBekcisi<'b>)> {
+    let mut bekci = PaketBekcisi { butce, bayt: 0 };
+    let mut kap = |n: usize, bayt_boy: usize| -> Result<()> {
+        butce.ayir(n.saturating_mul(bayt_boy))?;
+        bekci.bayt += n.saturating_mul(bayt_boy);
+        Ok(())
+    };
+    let mut px_kap = [0usize; 3];
+    for (pl, k) in px_kap.iter_mut().enumerate().take(geo.n_planes) {
+        *k = (0..geo.sbh)
+            .map(|s| {
+                let (a, b) = geo.bayt_araligi(pl, s);
+                b - a
+            })
+            .max()
+            .unwrap_or(0);
+    }
+    let (lf_l, lf_c) = lf.map_or((0, 0), LfFrame::satir_hucre_sayilari);
+    let (n_noskip, n_idx) = cdef.satir_sayilari(geo.sb_px);
+    let n_lr = lr.map_or(0, LrState::satir_birim_sayisi);
+    let mut paketler = Vec::new();
+    paketler
+        .try_reserve_exact(PAKET_SAYISI)
+        .map_err(|_| Error::AllocationFailed {
+            requested: PAKET_SAYISI * core::mem::size_of::<Paket>(),
+        })?;
+    for _ in 0..PAKET_SAYISI {
+        let mut p = Paket::default();
+        for pl in 0..geo.n_planes {
+            kap(px_kap[pl], 1)?;
+            p.px[pl] = tampon(px_kap[pl])?;
+        }
+        kap(lf_l, 2 + 1 + 1)?;
+        kap(lf_c, 2 + 1 + 1)?;
+        p.lf.level_y = tampon(lf_l)?;
+        p.lf.level_uv = tampon(lf_c)?;
+        p.lf.mask_y_col = tampon(lf_l)?;
+        p.lf.mask_y_row = tampon(lf_l)?;
+        p.lf.mask_uv_col = tampon(lf_c)?;
+        p.lf.mask_uv_row = tampon(lf_c)?;
+        kap(n_noskip, 1)?;
+        kap(n_idx, core::mem::size_of::<i32>())?;
+        kap(n_lr, core::mem::size_of::<[[LrUnit; 4]; 3]>())?;
+        p.noskip = tampon(n_noskip)?;
+        p.idx64 = tampon(n_idx)?;
+        p.lr = tampon(n_lr)?;
+        paketler.push(p);
+    }
+    Ok((paketler, bekci))
+}
+
+/// `n` öğe kapasiteli boş vektör (düşebilir ayırma).
+fn tampon<T>(n: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)
+        .map_err(|_| Error::AllocationFailed {
+            requested: n.saturating_mul(core::mem::size_of::<T>()),
+        })?;
+    Ok(v)
+}
+
+/// Düşünce hattı kapatan bekçi (üretici panik/erken dönüşte tüketiciyi serbest bırakır).
+pub(crate) struct KapatBekcisi<'h>(pub(crate) &'h Hat);
+
+impl Drop for KapatBekcisi<'_> {
+    fn drop(&mut self) {
+        self.0.kapat();
+    }
+}
+
+/// Üretici tarafı: SB satırı bitince paketi doldurup hatta gönderir.
+pub(crate) struct Uretici<'h> {
+    pub(crate) hat: &'h Hat,
+    pub(crate) geo: Geo,
+}
+
+impl Uretici<'_> {
+    /// SB satırı `sby` bitti: pikselleri ve süzgeç üst verisini kopyalayıp gönderir.
+    pub(crate) fn satir(
+        &self,
+        pic: &PicBuf,
+        lf: Option<&LfFrame>,
+        cdef: &CdefState,
+        lr: Option<&LrState>,
+        sby: usize,
+    ) {
+        let Some(mut p) = self.hat.bos_al() else {
+            return;
+        };
+        p.sby = sby;
+        for pl in 0..self.geo.n_planes {
+            let (a, b) = self.geo.bayt_araligi(pl, sby);
+            p.px_ofs[pl] = a;
+            p.px[pl].clear();
+            p.px[pl].extend_from_slice(&pic.data[pl][a..b]);
+        }
+        if let Some(lf) = lf {
+            lf.satir_al(sby, &mut p.lf);
+        }
+        cdef.satir_al(sby, self.geo.sb_px, &mut p.noskip, &mut p.idx64);
+        if let Some(lr) = lr {
+            lr.satir_al(sby, self.geo.sb_px, &mut p.lr);
+        }
+        self.hat.gonder(p);
+    }
+}
+
+/// Tüketicinin sahip olduğu gölge durum.
+pub(crate) struct Golge {
+    pub(crate) pic: PicBuf,
+    pub(crate) lf: Option<LfFrame>,
+    pub(crate) cdef: CdefState,
+    pub(crate) lr: Option<LrState>,
+}
+
+/// Tüketici parametreleri (kare başına sabit).
+pub(crate) struct Tuketici<'a> {
+    pub(crate) hat: &'a Hat,
+    pub(crate) golge: Golge,
+    pub(crate) geo: Geo,
+    pub(crate) hdr: &'a FrameHeader,
+    pub(crate) frame_no: u32,
+    pub(crate) lf_dsp: &'a LoopFilterDsp,
+    /// Deblocking açıksa karo satırı başlangıçları (tek karoda sıfırlar).
+    pub(crate) lf_baslari: Option<Gecici<'a, u8>>,
+    pub(crate) uv_lvl: bool,
+    pub(crate) cdef: Option<CdefAkis<'a>>,
+    pub(crate) pre: Option<LrCdefBackup>,
+    pub(crate) lr_kernels: LrKernels,
+    pub(crate) bd: BitDepth,
+    pub(crate) sb128: bool,
+    pub(crate) butce: &'a Butce,
+}
+
+/// Tüketicinin çıktısı.
+pub(crate) struct Cikti {
+    pub(crate) golge: Golge,
+    pub(crate) pre: Option<LrCdefBackup>,
+    pub(crate) tools: ToolCounts,
+    pub(crate) hata: Option<Error>,
+}
+
+impl Tuketici<'_> {
+    /// Hat kapanana kadar paketleri işler.
+    pub(crate) fn calis(mut self) -> Cikti {
+        let mut tools = ToolCounts::default();
+        if let Some(lr) = self.golge.lr.as_ref().filter(|_| self.pre.is_some()) {
+            lr.sayac_baslat(&mut tools);
+        }
+        let mut hata: Option<Error> = None;
+        let mut okunan = 0usize;
+        while let Some(p) = self.hat.al(okunan) {
+            okunan += 1;
+            if hata.is_none()
+                && let Err(e) = self.paket_isle(&p, &mut tools)
+            {
+                hata = Some(e);
+            }
+            self.hat.iade(p);
+        }
+        Cikti {
+            golge: self.golge,
+            pre: self.pre,
+            tools,
+            hata,
+        }
+    }
+
+    fn paket_isle(&mut self, p: &Paket, tools: &mut ToolCounts) -> Result<()> {
+        let k = p.sby;
+        for pl in 0..self.geo.n_planes {
+            let a = p.px_ofs[pl];
+            self.golge.pic.data[pl][a..a + p.px[pl].len()].copy_from_slice(&p.px[pl]);
+        }
+        if let Some(lf) = self.golge.lf.as_mut() {
+            lf.satir_koy(k, &p.lf);
+        }
+        self.golge
+            .cdef
+            .satir_koy(k, self.geo.sb_px, &p.noskip, &p.idx64);
+        if let Some(lr) = self.golge.lr.as_mut() {
+            lr.satir_koy(k, self.geo.sb_px, &p.lr);
+        }
+        // Deblocking(k): `k − 1`in alt altı pikselini de kesinleştirir.
+        if let (Some(lf), Some(starts)) = (self.golge.lf.as_mut(), self.lf_baslari.as_ref())
+            && k < lf.sbh
+        {
+            lf.satir_suz(
+                &mut self.golge.pic,
+                self.hdr,
+                self.frame_no,
+                self.lf_dsp,
+                k,
+                starts,
+                self.geo.n_planes > 1,
+                self.uv_lvl,
+            );
+        }
+        self.satir_sonrasi(k, tools)
+    }
+
+    /// SB satırı `s` yüklenip deblocking'i bittikten sonraki aşamalar.
+    ///
+    /// * LR sınır yedeği: şerit sınırı satırları (`b − 2 .. b + 1`, SB satırı içinde)
+    ///   `LF(s)` sonrası kesindir ve CDEF onları değiştirmeden **önce** alınır.
+    /// * CDEF: `s`nin son bandı altındaki iki satır `LF(s + 1)` ile kesinleşir,
+    ///   bu yüzden o bant bir sonraki satırla birlikte süzülür; diğer bantlar
+    ///   hemen. Son satırda kalan bütün bantlar süzülür.
+    /// * LR(`s`): şerit penceresi `[64·s − 8, 64·(s + 1) − 8)`; ilk satır dışında
+    ///   `s − 1`in son bandı ile `s`nin son bant dışı bantları CDEF sonrasıdır.
+    ///   Son satırın penceresi kare sonuna kadar uzandığından tüm CDEF'ten sonra.
+    fn satir_sonrasi(&mut self, s: usize, tools: &mut ToolCounts) -> Result<()> {
+        let sb_px = self.geo.sb_px;
+        let son = s + 1 >= self.geo.sbh;
+        if let Some(pre) = self.pre.as_mut() {
+            pre.yakala(&self.golge.pic, s * sb_px, (s + 1) * sb_px);
+        }
+        if let Some(cdef) = self.cdef.as_mut() {
+            let bant = sb_px / 8;
+            let n = cdef.bant_sayisi();
+            let b0 = if s == 0 { 0 } else { s * bant - 1 };
+            let b1 = if son { n } else { (s + 1) * bant - 1 };
+            cdef.bantlar(
+                &mut self.golge.pic,
+                &self.golge.cdef,
+                tools,
+                self.frame_no,
+                b0.min(n)..b1.min(n),
+            )?;
+        }
+        if let (Some(lr), Some(pre)) = (self.golge.lr.as_ref(), self.pre.as_ref())
+            && s < crate::decode::lr::sb_satir_sayisi(lr, self.sb128)
+        {
+            crate::decode::lr::sb_satiri(
+                &mut self.golge.pic,
+                pre,
+                lr,
+                self.sb128,
+                self.bd,
+                &self.lr_kernels,
+                tools,
+                self.frame_no,
+                self.butce,
+                s,
+            )?;
+        }
+        Ok(())
+    }
+}
