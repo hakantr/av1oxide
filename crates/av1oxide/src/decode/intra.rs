@@ -4362,7 +4362,11 @@ impl<'a> Dec<'a> {
     }
 
     /// `dav1d_recon_b_intra` (`recon_tmpl.c:1176-1556`).
-    #[allow(clippy::too_many_lines)]
+    ///
+    /// Tanılama (iz/probe) kapalıyken `DIAG = false` gövdesi çalışır: iz,
+    /// probe ve yavaş katsayı yolu derleme zamanında elenir, böylece blok
+    /// başı hazırlık yığına taşmaz.
+    #[inline(always)]
     fn recon_b_intra(
         &mut self,
         msac: &mut MsacContext<'_>,
@@ -4371,8 +4375,39 @@ impl<'a> Dec<'a> {
         intra_edge_flags: u8,
         b: &Av1Block,
     ) -> Result<()> {
-        let trace_frame_ok = dsp_trace().frame_ok(self.frame_no);
-        let probe_on = probe::enabled();
+        if dsp_trace().frame_ok(self.frame_no) || probe::enabled() {
+            self.recon_b_intra_tani(msac, cdf, bs, intra_edge_flags, b)
+        } else {
+            self.recon_b_intra_impl::<false>(msac, cdf, bs, intra_edge_flags, b)
+        }
+    }
+
+    /// Tanılama açık yol (soğuk).
+    #[cold]
+    #[inline(never)]
+    fn recon_b_intra_tani(
+        &mut self,
+        msac: &mut MsacContext<'_>,
+        cdf: &mut CdfContext,
+        bs: u8,
+        intra_edge_flags: u8,
+        b: &Av1Block,
+    ) -> Result<()> {
+        self.recon_b_intra_impl::<true>(msac, cdf, bs, intra_edge_flags, b)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    #[inline(always)]
+    fn recon_b_intra_impl<const DIAG: bool>(
+        &mut self,
+        msac: &mut MsacContext<'_>,
+        cdf: &mut CdfContext,
+        bs: u8,
+        intra_edge_flags: u8,
+        b: &Av1Block,
+    ) -> Result<()> {
+        let trace_frame_ok = DIAG && dsp_trace().frame_ok(self.frame_no);
+        let probe_on = DIAG && probe::enabled();
         if trace_frame_ok {
             block_trace_line(self.frame_no, self.bx, self.by, bs, b);
         }
