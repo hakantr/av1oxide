@@ -348,12 +348,14 @@ impl PicBuf {
         };
         let aligned_w = hizala(width)?;
         let aligned_h = hizala(height)?;
-        let y_stride =
+        let y_stride = crate::frame::kume_dolgulu_adim(
             aligned_w
                 .checked_mul(bpp)
-                .ok_or(tasma(SizeStage::RowBytes, aligned_w, bpp))?;
+                .ok_or(tasma(SizeStage::RowBytes, aligned_w, bpp))?,
+            64,
+        )?;
         let uv_stride = if has_chroma {
-            (aligned_w >> ss_hor) * bpp
+            crate::frame::kume_dolgulu_adim((aligned_w >> ss_hor) * bpp, 64)?
         } else {
             0
         };
