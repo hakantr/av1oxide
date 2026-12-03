@@ -16,10 +16,9 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::x86_64::{
-    __m512i, _mm512_add_epi16, _mm512_castsi512_si256, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
-    _mm512_max_epi16, _mm512_min_epi16, _mm512_packs_epi32, _mm512_packus_epi16,
-    _mm512_permutexvar_epi8, _mm512_permutexvar_epi64, _mm512_set1_epi16, _mm512_set1_epi32,
-    _mm512_setr_epi64, _mm512_setzero_si512, _mm512_srai_epi32, _mm512_unpackhi_epi16,
+    __m512i, _mm512_add_epi16, _mm512_cvtusepi16_epi8, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
+    _mm512_max_epi16, _mm512_packs_epi32, _mm512_permutexvar_epi8, _mm512_set1_epi32,
+    _mm512_setzero_si512, _mm512_srai_epi16, _mm512_srai_epi32, _mm512_unpackhi_epi16,
     _mm512_unpacklo_epi16,
 };
 
@@ -107,16 +106,16 @@ fn sabit(k: &WienerK) -> Sabit {
     Sabit {
         ka: _mm512_set1_epi32(k.ka),
         kb: _mm512_set1_epi32(k.kb),
-        bias: _mm512_set1_epi32(16388),
+        bias: _mm512_set1_epi32(-16380),
         idx: core::array::from_fn(|i| mem::load_u8x64(&YATAY_IDX[i])),
         k01: _mm512_set1_epi32(k.k01),
         k23: _mm512_set1_epi32(k.k23),
-        vbias: _mm512_set1_epi32(-261120),
+        vbias: _mm512_set1_epi32(263168),
     }
 }
 
 /// 32 çıktı pikseli için yatay süzgeç: `v` = pencere (`piksel 32·k − 3 ..`);
-/// sonuç `[0, 8191]` kırpılmış 32 `i16` (doğal sıra).
+/// sonuç `[−4096, 4095]` kırpılmış 32 `i16` (`h − 4096`, doğal sıra).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn yatay32(v: __m512i, c: &Sabit) -> __m512i {
@@ -124,21 +123,12 @@ fn yatay32(v: __m512i, c: &Sabit) -> __m512i {
     let b0 = _mm512_permutexvar_epi8(c.idx[1], v);
     let a1 = _mm512_permutexvar_epi8(c.idx[2], v);
     let b1 = _mm512_permutexvar_epi8(c.idx[3], v);
-    let g0 = _mm512_srai_epi32::<3>(_mm512_dpbusd_epi32(
-        _mm512_dpbusd_epi32(c.bias, a0, c.ka),
-        b0,
-        c.kb,
-    ));
-    let g1 = _mm512_srai_epi32::<3>(_mm512_dpbusd_epi32(
-        _mm512_dpbusd_epi32(c.bias, a1, c.ka),
-        b1,
-        c.kb,
-    ));
-    let r = _mm512_packs_epi32(g0, g1);
-    _mm512_min_epi16(
-        _mm512_max_epi16(r, _mm512_setzero_si512()),
-        _mm512_set1_epi16(8191),
-    )
+    let g0 = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(c.bias, a0, c.ka), b0, c.kb);
+    let g1 = _mm512_dpbusd_epi32(_mm512_dpbusd_epi32(c.bias, a1, c.ka), b1, c.kb);
+    // `packssdw` ±32768 doygunluğu, `[0, 8191]` kırpmasının `−4096` kaydırılmış hâlidir
+    // (bias −32768 daha düşük): ara satırlar `h − 4096` olarak saklanır; dikey bias bunu
+    // dengeler (süzgeç ağırlıkları toplamı 128).
+    _mm512_srai_epi16::<3>(_mm512_packs_epi32(g0, g1))
 }
 
 /// Yedi `i16` satırından 32 çıktı baytı (`[0, 255]`, doğal sıra) — simetrik çiftler
@@ -160,11 +150,7 @@ fn dikey32(r: [__m512i; 7], c: &Sabit) -> core::arch::x86_64::__m256i {
         c.k23,
     );
     let w16 = _mm512_packs_epi32(_mm512_srai_epi32::<11>(lo), _mm512_srai_epi32::<11>(hi));
-    let b8 = _mm512_packus_epi16(w16, w16);
-    _mm512_castsi512_si256(_mm512_permutexvar_epi64(
-        _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7),
-        b8,
-    ))
+    _mm512_cvtusepi16_epi8(_mm512_max_epi16(w16, _mm512_setzero_si512()))
 }
 
 /// Halka yuva dizinleri: 7 girdi × 3 bit tek `u32`da (bellek yok: yazma→yükleme
@@ -267,42 +253,31 @@ fn dikey_satir(out: &mut [u8], hor: &[HSatir; 7], p: [usize; 6], w: usize, k: &S
 }
 
 /// Yatay + dikey tek geçiş (makro: çağrı yükü ve yığın taşıması olmasın diye satır içi
-/// genişler): yeni yatay satır `yuva`ya yazılır ve altıncı komşu olarak kullanılır.
+/// genişler): yeni yatay satır `o`ya yazılır ve yedinci (en yeni) satır olarak
+/// kullanılır; `r` = altı canlı satır (paylaşılan).
 macro_rules! hv_satir {
-    ($out:expr, $hor:expr, $p:expr, $yuva:expr, $row:expr, $w:expr, $c:expr) => {{
-        let (out, hor, p, yuva, row, w, c): (
+    ($out:expr, $o:expr, $r:expr, $row:expr, $w:expr, $c:expr) => {{
+        let (out, o, r, row, w, c): (
             &mut [u8],
-            &mut [HSatir; 7],
-            [usize; 6],
-            usize,
+            &mut HSatir,
+            [&HSatir; 6],
             &Row8<'_>,
             usize,
             &Sabit,
-        ) = ($out, $hor, $p, $yuva, $row, $w, $c);
-        // Yazılacak yuva halkadan ayrılır; okunan altı satır paylaşılan görünümdür.
-        let mut halka: [Option<&mut HSatir>; 7] = hor.each_mut().map(Some);
-        if let Some(o) = halka[yuva].take() {
-            let ok = |i: usize| -> &HSatir {
-                match halka[i].as_deref() {
-                    Some(s) => s,
-                    None => &HSatir([[0; 32]; 13]),
-                }
-            };
-            let r = p.map(ok);
-            for kk in 0..nch(w) {
-                let h = yatay32(pencere64::<3>(row, kk), c);
-                let v = [
-                    mem::load_i16x32(&r[0].0[kk]),
-                    mem::load_i16x32(&r[1].0[kk]),
-                    mem::load_i16x32(&r[2].0[kk]),
-                    mem::load_i16x32(&r[3].0[kk]),
-                    mem::load_i16x32(&r[4].0[kk]),
-                    mem::load_i16x32(&r[5].0[kk]),
-                    h,
-                ];
-                mem::store_i16x32(&mut o.0[kk], h);
-                yaz(out, 32 * kk, w, dikey32(v, c));
-            }
+        ) = ($out, $o, $r, $row, $w, $c);
+        for kk in 0..nch(w) {
+            let h = yatay32(pencere64::<3>(row, kk), c);
+            let v = [
+                mem::load_i16x32(&r[0].0[kk]),
+                mem::load_i16x32(&r[1].0[kk]),
+                mem::load_i16x32(&r[2].0[kk]),
+                mem::load_i16x32(&r[3].0[kk]),
+                mem::load_i16x32(&r[4].0[kk]),
+                mem::load_i16x32(&r[5].0[kk]),
+                h,
+            ];
+            mem::store_i16x32(&mut o.0[kk], h);
+            yaz(out, 32 * kk, w, dikey32(v, c));
         }
     }};
 }
@@ -357,7 +332,10 @@ impl Halka {
     }
 
     /// `n` ardışık satır için `hv`; kaynak satır `row`dan başlar (`Main(r)` ise `r, r+1, ..`;
-    /// `Lpf` ise yalnız `n = 1`). Döngü tek işlevde: çağrı/yığın yükü satır başına değil.
+    /// `Lpf` ise yalnız `n = 1`). Altı canlı satır ayrık yuvalardaysa (kararlı durum)
+    /// halka işaretçileri bir kez kurulur ve satır başına yalnız döndürülür (dav1d
+    /// `t0..t6` işaretçi döndürmesi); aksi hâlde (üstteki kopya satırlar) tek satır
+    /// genel yolla işlenir.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
     #[inline]
     fn hv_n(
@@ -369,49 +347,135 @@ impl Halka {
         n: usize,
         k: &Sabit,
     ) {
-        for i in 0..n {
+        let mut i = 0usize;
+        while i < n {
             let canli = self.ptrs.canli_maske();
-            let yuva = (!canli).trailing_zeros() as usize;
-            let p = [
-                self.ptrs.al(0),
-                self.ptrs.al(1),
-                self.ptrs.al(2),
-                self.ptrs.al(3),
-                self.ptrs.al(4),
-                self.ptrs.al(5),
-            ];
+            if canli.count_ones() == 6 {
+                let kalan = n - i;
+                let r = match row {
+                    RowRef::Main(r0) => RowRef::Main(r0 + i),
+                    l => l,
+                };
+                self.hv_kararli(dst, c, p_row + i, r, kalan, k);
+                return;
+            }
+            self.hv_genel(dst, c, p_row + i, row, i, k);
+            i += 1;
+        }
+    }
+
+    /// Altı canlı satır ayrık: `n` satır halka döndürmesiyle.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline]
+    fn hv_kararli(
+        &mut self,
+        dst: &mut [u8],
+        c: &LrCtx<'_>,
+        p_row: usize,
+        row: RowRef,
+        n: usize,
+        k: &Sabit,
+    ) {
+        let canli = self.ptrs.canli_maske();
+        let bos = (!canli).trailing_zeros() as usize;
+        let sira = [
+            self.ptrs.al(0),
+            self.ptrs.al(1),
+            self.ptrs.al(2),
+            self.ptrs.al(3),
+            self.ptrs.al(4),
+            self.ptrs.al(5),
+            bos,
+        ];
+        let mut tut: [Option<&mut HSatir>; 7] = self.hor.each_mut().map(Some);
+        let [mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut o] =
+            core::array::from_fn::<&mut HSatir, 7, _>(|j| match tut[sira[j]].take() {
+                Some(x) => x,
+                None => unreachable!(),
+            });
+        let w = c.w;
+        for i in 0..n {
             let off = (p_row + i) * c.stride;
+            let r = [&*r0, &*r1, &*r2, &*r3, &*r4, &*r5];
             match row {
-                RowRef::Main(r0) => {
+                RowRef::Main(r0s) => {
                     // Çıktı satırı (`p_row ≤ r − 3`) kaynak satırdan önce biter: dilimi böl.
-                    let kes = (r0 + i) * c.stride;
+                    let kes = (r0s + i) * c.stride;
                     let (bas, kuyruk) = dst.split_at_mut(kes);
-                    let rw = row8_at::<3>(c, kuyruk, RowRef::Main(r0 + i), kes);
-                    hv_satir!(
-                        &mut bas[off..off + c.w],
-                        &mut self.hor,
-                        p,
-                        yuva,
-                        &rw,
-                        c.w,
-                        k
-                    );
+                    let rw = row8_at::<3>(c, kuyruk, RowRef::Main(r0s + i), kes);
+                    hv_satir!(&mut bas[off..off + w], &mut *o, r, &rw, w, k);
                 }
                 RowRef::Lpf(_) => {
                     let rw = row8_at::<3>(c, &[], row, 0);
-                    hv_satir!(
-                        &mut dst[off..off + c.w],
-                        &mut self.hor,
-                        p,
-                        yuva,
-                        &rw,
-                        c.w,
-                        k
-                    );
+                    hv_satir!(&mut dst[off..off + w], &mut *o, r, &rw, w, k);
                 }
             }
-            self.ptrs.hv_kaydir(yuva);
+            // Halka döndürmesi: en eski satır boşalır, yeni satır en yeni olur.
+            let t = r0;
+            r0 = r1;
+            r1 = r2;
+            r2 = r3;
+            r3 = r4;
+            r4 = r5;
+            r5 = o;
+            o = t;
         }
+        let mut son = sira;
+        son.rotate_left(n % 7);
+        for j in 0..6 {
+            self.ptrs.koy(j, son[j]);
+        }
+        self.ptrs.koy(6, son[6]);
+    }
+
+    /// Genel yol: tek satır (kopya satırlar olabilir).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline]
+    fn hv_genel(
+        &mut self,
+        dst: &mut [u8],
+        c: &LrCtx<'_>,
+        p_row: usize,
+        row: RowRef,
+        i: usize,
+        k: &Sabit,
+    ) {
+        let canli = self.ptrs.canli_maske();
+        let yuva = (!canli).trailing_zeros() as usize;
+        let off = p_row * c.stride;
+        let w = c.w;
+        let p = [
+            self.ptrs.al(0),
+            self.ptrs.al(1),
+            self.ptrs.al(2),
+            self.ptrs.al(3),
+            self.ptrs.al(4),
+            self.ptrs.al(5),
+        ];
+        let mut halka: [Option<&mut HSatir>; 7] = self.hor.each_mut().map(Some);
+        let Some(o) = halka[yuva].take() else {
+            unreachable!()
+        };
+        let ok = |j: usize| -> &HSatir {
+            match halka[j].as_deref() {
+                Some(s) => s,
+                None => &HSatir([[0; 32]; 13]),
+            }
+        };
+        let r = p.map(ok);
+        match row {
+            RowRef::Main(r0s) => {
+                let kes = (r0s + i) * c.stride;
+                let (bas, kuyruk) = dst.split_at_mut(kes);
+                let rw = row8_at::<3>(c, kuyruk, RowRef::Main(r0s + i), kes);
+                hv_satir!(&mut bas[off..off + w], o, r, &rw, w, k);
+            }
+            RowRef::Lpf(_) => {
+                let rw = row8_at::<3>(c, &[], row, 0);
+                hv_satir!(&mut dst[off..off + w], o, r, &rw, w, k);
+            }
+        }
+        self.ptrs.hv_kaydir(yuva);
     }
 }
 
