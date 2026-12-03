@@ -65,6 +65,22 @@ pub(super) static WARP_V256: [i64; 256] = {
     t
 };
 
+/// `WARP_V256` süzgecinin ilk dört katsayısı (`Σ_{k<4}` dword'ü; `i32`'ye bitişik).
+pub(super) static WARP_VL: [i32; 288] = bol(false);
+/// `WARP_V256` süzgecinin son dört katsayısı (`Σ_{k≥4}` dword'ü).
+pub(super) static WARP_VH: [i32; 288] = bol(true);
+
+const fn bol(ust: bool) -> [i32; 288] {
+    let mut t = [0i32; 288];
+    let mut i = 0;
+    while i < 256 {
+        let v = WARP_V256[i];
+        t[i] = if ust { (v >> 32) as i32 } else { v as i32 };
+        i += 1;
+    }
+    t
+}
+
 const fn tablo(yatay: bool) -> [i64; N_WARP_FILTERS] {
     const SIRA: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
     let mut t = [0i64; N_WARP_FILTERS];

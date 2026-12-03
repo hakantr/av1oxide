@@ -31,26 +31,28 @@
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mc_warp::{WARP_V, WARP_V256};
+use super::mc_warp::{WARP_V, WARP_V256, WARP_VH, WARP_VL};
 use super::mem::{
-    chunk, chunk_mut, gather_i64x8, gather_i64x8_256, load_i16x32, load_i64x8, load_u8x16,
-    load_u8x64, store_i16x8, store_u8x8,
+    chunk, chunk_mut, gather_i64x8, gather_i64x8_256, load_i16x32, load_i32x16_d, load_i64x8,
+    load_u8x16, load_u8x64, store_i16x8, store_u8x8,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Warp8x8Fn, Warp8x8tFn, skaler_devri_say, warp_sozlesmesi};
 use crate::dsp::scalar::mc as scalar;
 use crate::frame::BitDepth;
 use core::arch::x86_64::{
-    __m256i, __m512i, _mm_srli_si128, _mm256_add_epi32, _mm256_castsi256_si128,
-    _mm256_extracti128_si256, _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_setr_epi32,
-    _mm256_srai_epi32, _mm256_sub_epi32, _mm512_add_epi32, _mm512_castsi512_si256,
-    _mm512_cvtepi64_epi16, _mm512_cvtepu32_epi64, _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8,
-    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_mask_blend_epi64,
+    __m256i, __m512i, _mm_srli_si128, _mm256_add_epi32, _mm256_castsi128_si256,
+    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_mullo_epi32,
+    _mm256_set1_epi32, _mm256_setr_epi32, _mm256_srai_epi32, _mm256_sub_epi32, _mm512_add_epi32,
+    _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepi32_epi16, _mm512_cvtepi64_epi16,
+    _mm512_cvtepu32_epi64, _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32,
+    _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_mask_blend_epi64,
     _mm512_maskz_permutex2var_epi8, _mm512_max_epi32, _mm512_mullo_epi32,
-    _mm512_permutex2var_epi64, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16,
-    _mm512_permutexvar_epi64, _mm512_set1_epi32, _mm512_set1_epi64, _mm512_setr_epi32,
-    _mm512_setzero_si512, _mm512_srai_epi16, _mm512_srai_epi32, _mm512_srli_epi64,
-    _mm512_test_epi64_mask, _mm512_zextsi128_si512,
+    _mm512_permutex2var_epi32, _mm512_permutex2var_epi64, _mm512_permutexvar_epi8,
+    _mm512_permutexvar_epi16, _mm512_permutexvar_epi32, _mm512_permutexvar_epi64,
+    _mm512_set1_epi32, _mm512_set1_epi64, _mm512_setr_epi32, _mm512_setzero_si512,
+    _mm512_srai_epi16, _mm512_srai_epi32, _mm512_srli_epi64, _mm512_sub_epi32,
+    _mm512_test_epi64_mask, _mm512_zextsi128_si512, _mm512_zextsi256_si512,
 };
 
 /// Filtre indeksi `64 + ((t + 512) >> 10)`'un toplamsal sabiti (`t`'ye
@@ -67,6 +69,24 @@ static YATAY_SIRA: [u8; 64] = {
     }
     m
 };
+
+/// Çift satır yatay geçişi (`yatay2`): kaynak zmm'si alt xmm'de satır a, üst
+/// xmm'de satır b; dword `(r, x)` (`r` satır, `x` sütun) = `s[16r + x + j]`
+/// (`j` 0…3) ya da `+4` (üst dörtlü).
+static CIFT_ALT: [u8; 64] = cift_sira(0);
+static CIFT_UST: [u8; 64] = cift_sira(4);
+
+const fn cift_sira(ek: usize) -> [u8; 64] {
+    let mut m = [0u8; 64];
+    let mut p = 0;
+    while p < 64 {
+        let (d, j) = (p / 4, p % 4);
+        let (r, x) = (d / 8, d % 8);
+        m[p] = (16 * r + x + ek + j) as u8;
+        p += 1;
+    }
+    m
+}
 
 /// `vpermw` dizinleri (dikey): 32 `i16`'lık pencere ara satır `b..b+4`'ten;
 /// alt yarı dword `x` = `(mid[b][x], mid[b+1][x])`, üst yarı `(mid[b+1][x],
@@ -153,15 +173,13 @@ fn permuta<const K: usize>(i0: i32, ix: __m256i) -> __m512i {
     }
 }
 
-/// Yatay geçiş (8 bpc): 15 ara satır `mid[8r..8r+8]`, `(Σ + 4) >> 3`.
-///
-/// `K > 0` iken `7·|a| < 1024·(K − 1)` olduğundan bir satırdaki 8 filtre indeksi en
-/// çok `K` ardışık değer alır (`i0 … i0 + K − 1`): filtreler tablodan `K` ardışık
-/// giriş yüklenip yazmaçta seçilir ([`permuta`], toplama yok). `K = 0`:
-/// `vpgatherdq`.
+/// Yatay geçiş (8 bpc, gather): ara satır çiftleri `p[k]` = satırlar `2k`, `2k+1`
+/// (16 `i16`, `(Σ + 4) >> 3`; satır 15 için satır 14 yinelenir). `7·|a| + |b|`
+/// büyükken ([`yatay2`] kapsamı dışı) kullanılır; filtreler `vpgatherdq` ile
+/// toplanır.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn yatay<const K: usize>(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32, mid: &mut [i16; 128]) {
+fn yatay(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32) -> [__m256i; 8] {
     let (a, b) = (i32::from(abcd[0]), i32::from(abcd[1]));
     let xa = _mm256_mullo_epi32(
         _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
@@ -169,24 +187,39 @@ fn yatay<const K: usize>(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32, mid: &
     );
     let sira = load_u8x64(&YATAY_SIRA);
     let yuv = _mm512_set1_epi32(4);
-    let alt = (7 * a).min(0);
-    let mut t = mx + INDEKS_EK;
-    for r in 0..15 {
-        let ix = _mm256_srai_epi32::<10>(_mm256_add_epi32(xa, _mm256_set1_epi32(t)));
-        let f = if K > 0 {
-            permuta::<K>((t + alt) >> 10, ix)
-        } else {
-            gather_i64x8_256(&WARP_V256, ix)
-        };
-        let s =
-            _mm512_permutexvar_epi8(sira, _mm512_zextsi128_si512(load_u8x16(chunk(src, r * ss))));
-        let d = _mm512_dpbusd_epi32(_mm512_setzero_si512(), s, f);
-        // qword `x`'in alt dword'ü: `Σ_{k<4} + Σ_{k≥4}`.
-        let v = _mm512_add_epi32(d, _mm512_srli_epi64::<32>(d));
-        let v = _mm512_srai_epi32::<3>(_mm512_add_epi32(v, yuv));
-        store_i16x8(chunk_mut(mid, 8 * r), _mm512_cvtepi64_epi16(v));
-        t += b;
+    let t0 = mx + INDEKS_EK;
+    macro_rules! satir {
+        ($r:expr) => {{
+            let ix = _mm256_srai_epi32::<10>(_mm256_add_epi32(xa, _mm256_set1_epi32(t0 + b * $r)));
+            let f = gather_i64x8_256(&WARP_V256, ix);
+            let s = _mm512_permutexvar_epi8(
+                sira,
+                _mm512_zextsi128_si512(load_u8x16(chunk(src, $r * ss))),
+            );
+            let d = _mm512_dpbusd_epi32(_mm512_setzero_si512(), s, f);
+            // qword `x`'in alt dword'ü: `Σ_{k<4} + Σ_{k≥4}`.
+            let v = _mm512_add_epi32(d, _mm512_srli_epi64::<32>(d));
+            let v = _mm512_srai_epi32::<3>(_mm512_add_epi32(v, yuv));
+            _mm512_cvtepi64_epi16(v)
+        }};
     }
+    macro_rules! cift {
+        ($r:expr, $q:expr) => {{
+            let (u, v) = (satir!($r), satir!($q));
+            _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(u), v)
+        }};
+    }
+    let r14 = satir!(14);
+    [
+        cift!(0, 1),
+        cift!(2, 3),
+        cift!(4, 5),
+        cift!(6, 7),
+        cift!(8, 9),
+        cift!(10, 11),
+        cift!(12, 13),
+        _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(r14), r14),
+    ]
 }
 
 /// Dikey geçiş toplamları: çıkış satırı çifti `(2q, 2q+1)` için 16 `i32`
@@ -226,17 +259,152 @@ pub(super) fn dikey(mid: &[i16; 128], abcd: &[i16; 4], my: i32, yuv: __m512i) ->
     cikti
 }
 
-/// 8 bpc dikey geçiş toplamları ([`dikey`] ile aynı sonuç). `K > 0` iken
-/// `7·|c| < 1024·(K − 1)` olduğundan her çıkış satırındaki 8 filtre indeksi en çok `K`
-/// ardışık değer alır; filtreler `K` skaler yayımla alınıp maskeyle karıştırılır.
+/// Warp gövdesi: `T = false` → `warp8x8` (bayt), `true` → `warp8x8t` (`i16`).
+/// Yatay ve dikey süzgeç seçim kademeleri (`KH`: 16/32/0 = gather, `KV`: 8/16/32/0)
+/// derleme zamanı parametresidir; her birleşim yatay ve dikey gövdeyi tek
+/// işlevde birleştirir (ara satır çiftleri yazmaçta kalır, bellek turu yok).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn dikey8<const K: usize>(
-    mid: &[i16; 128],
+fn warp_govde<const T: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
     abcd: &[i16; 4],
+    mx: i32,
     my: i32,
-    yuv: __m512i,
-) -> [__m512i; 4] {
+) {
+    macro_rules! dikey_sec {
+        ($kh:literal) => {{
+            let kc = 7 * i32::from(abcd[2]).abs();
+            if kc < 7168 {
+                govde::<T, $kh, 8>(dst, tmp, ds, src, ss, abcd, mx, my)
+            } else if kc < 15360 {
+                govde::<T, $kh, 16>(dst, tmp, ds, src, ss, abcd, mx, my)
+            } else if kc < 31744 {
+                govde::<T, $kh, 32>(dst, tmp, ds, src, ss, abcd, mx, my)
+            } else {
+                govde::<T, $kh, 0>(dst, tmp, ds, src, ss, abcd, mx, my)
+            }
+        }};
+    }
+    let ka = 7 * i32::from(abcd[0]).abs() + i32::from(abcd[1]).abs();
+    if ka < 15360 {
+        dikey_sec!(16)
+    } else if ka < 31744 {
+        dikey_sec!(32)
+    } else {
+        dikey_sec!(0)
+    }
+}
+
+/// Tek birleşim (`T`, `KH`, `KV`).
+///
+/// - **Yatay** (`KH` 16 ya da 32; 0 = gather, [`yatay`]): iki kaynak satırı tek
+///   zmm'de (16 dword = 2 satır × 8 çıktı); süzgeç dörtlüleri `WARP_VL`/`WARP_VH`
+///   tablolarından yazmaçta seçilir (toplama yok): `Σ_{k<4}` ve `Σ_{k≥4}` iki
+///   `vpdpbusd` ile aynı dword'de birikir. Sonuç ara satır çiftleri `mid[k]`
+///   (satırlar `2k`, `2k+1`; 16 `i16`) yazmaçlarda kalır, bellek turu yoktur
+///   (bellekten dönen ara satırlar 64 baytlık yüklemede iki saklamayı kapsayıp
+///   yazma→yükleme iletimini bozuyordu). Satır 15 için satır 14 yinelenir.
+///   Çiftteki 16 süzgeç indeksi en çok `KH` ardışık değer alır
+///   (`7·|a| + |b| < 1024·(KH − 1)`).
+/// - **Dikey** (`KV` 8/16/32; 0 = gather): çıkış satırı yarısındaki 8 indeks en
+///   çok `KV` ardışık değer alır (`7·|c| < 1024·(KV − 1)`); süzgeç tablodan
+///   yüklenip `vpermq`/`vpermt2q` ile seçilir ([`permuta`]). Süzgeç ×256
+///   (`f << 8`): toplam 256 kat, kaydırma 19 / 15. Dikey pencere `w` (ara satırlar
+///   `2w..2w+3` = çiftler `w`, `w+1`) çıkış çiftlerinde `q + j = w` ile paylaşılır
+///   (16 yerine 7 `vpermw`).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn govde<const T: bool, const KH: usize, const KV: usize>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
+    abcd: &[i16; 4],
+    mx: i32,
+    my: i32,
+) {
+    // Kaynak: 14 satır adımı + 16 bayt (satır 14); tek denetim, satır başına denetim yok.
+    assert!(ss < 1 << 40);
+    let src = &src[..14 * ss + 16];
+    let (a, b) = (i32::from(abcd[0]), i32::from(abcd[1]));
+    let xa8 = _mm256_mullo_epi32(
+        _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
+        _mm256_set1_epi32(a),
+    );
+    let xa = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(xa8), xa8);
+    let sl = load_u8x64(&CIFT_ALT);
+    let su = load_u8x64(&CIFT_UST);
+    let yuv4 = _mm512_set1_epi32(4);
+    let alt = (7 * a).min(0);
+    let satir_ofset = _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1);
+    let t0 = mx + INDEKS_EK;
+    // Çift `$p` (satırlar `2p`, `2p+1`): 16 `i16`. Döngü yerine açık makro:
+    // döngü açılmazsa ara satırlar belleğe taşar.
+    macro_rules! cift {
+        ($p:literal) => {{
+            // son çiftte ikinci satır birincinin yinelenmesidir (satır 15 yok).
+            let bb = if $p == 7 { 0 } else { b };
+            let t = t0 + 2 * b * $p;
+            let ra = 2 * $p;
+            let rb = if $p == 7 { 14 } else { 2 * $p + 1 };
+            let ix = _mm512_srai_epi32::<10>(_mm512_add_epi32(
+                xa,
+                _mm512_add_epi32(
+                    _mm512_set1_epi32(t),
+                    _mm512_mullo_epi32(satir_ofset, _mm512_set1_epi32(bb)),
+                ),
+            ));
+            let i0 = (t + alt + bb.min(0)) >> 10;
+            let idx = _mm512_sub_epi32(ix, _mm512_set1_epi32(i0));
+            let tb = (i0 & 255) as usize;
+            let (fl, fh) = if KH == 16 {
+                (
+                    _mm512_permutexvar_epi32(idx, load_i32x16_d(chunk(&WARP_VL, tb))),
+                    _mm512_permutexvar_epi32(idx, load_i32x16_d(chunk(&WARP_VH, tb))),
+                )
+            } else {
+                (
+                    _mm512_permutex2var_epi32(
+                        load_i32x16_d(chunk(&WARP_VL, tb)),
+                        idx,
+                        load_i32x16_d(chunk(&WARP_VL, tb + 16)),
+                    ),
+                    _mm512_permutex2var_epi32(
+                        load_i32x16_d(chunk(&WARP_VH, tb)),
+                        idx,
+                        load_i32x16_d(chunk(&WARP_VH, tb + 16)),
+                    ),
+                )
+            };
+            let s0 = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(load_u8x16(chunk(src, ra * ss))),
+                load_u8x16(chunk(src, rb * ss)),
+            );
+            let s = _mm512_zextsi256_si512(s0);
+            let acc = _mm512_dpbusd_epi32(yuv4, _mm512_permutexvar_epi8(sl, s), fl);
+            let acc = _mm512_dpbusd_epi32(acc, _mm512_permutexvar_epi8(su, s), fh);
+            _mm512_cvtepi32_epi16(_mm512_srai_epi32::<3>(acc))
+        }};
+    }
+    let m: [__m256i; 8] = if KH == 0 {
+        yatay(src, ss, abcd, mx)
+    } else {
+        [
+            cift!(0),
+            cift!(1),
+            cift!(2),
+            cift!(3),
+            cift!(4),
+            cift!(5),
+            cift!(6),
+            cift!(7),
+        ]
+    };
+    let yuv = _mm512_set1_epi32(if T { 64 << 8 } else { 1024 << 8 });
     let (c, d) = (i32::from(abcd[2]), i32::from(abcd[3]));
     let xc = _mm512_add_epi32(
         _mm512_mullo_epi32(
@@ -249,68 +417,67 @@ fn dikey8<const K: usize>(
         ),
     );
     let zs = load_i16x32(&DIKEY_SIRA);
-    let gs: [__m512i; 4] = core::array::from_fn(|j| load_u8x64(&DIKEY_FILTRE[j]));
     let alt = (7 * c).min(0);
-    let mut cikti = [_mm512_setzero_si512(); 4];
-    let mut t = my + INDEKS_EK;
-    for (q, cq) in cikti.iter_mut().enumerate() {
-        let ix = _mm512_srai_epi32::<10>(_mm512_add_epi32(xc, _mm512_set1_epi32(t)));
-        let (f0, f1) = if K > 0 {
-            (
-                permuta::<K>((t + alt) >> 10, _mm512_castsi512_si256(ix)),
-                permuta::<K>((t + d + alt) >> 10, _mm512_extracti64x4_epi64::<1>(ix)),
-            )
-        } else {
-            (
-                gather_i64x8_256(&WARP_V256, _mm512_castsi512_si256(ix)),
-                gather_i64x8_256(&WARP_V256, _mm512_extracti64x4_epi64::<1>(ix)),
+    macro_rules! pencere {
+        ($w:literal) => {
+            _mm512_permutexvar_epi16(
+                zs,
+                _mm512_inserti64x4::<1>(_mm512_castsi256_si512(m[$w]), m[$w + 1]),
             )
         };
-        let mut acc = yuv;
-        for (j, g) in gs.iter().enumerate() {
-            let z = _mm512_permutexvar_epi16(zs, load_i16x32(chunk(mid, 8 * (2 * q + 2 * j))));
-            acc = _mm512_dpwssd_epi32(acc, z, filtre_ikilisi256(f0, *g, f1));
-        }
-        *cq = acc;
-        t += 2 * d;
     }
-    cikti
-}
-
-/// Warp gövdesi: `T = false` → `warp8x8` (bayt), `true` → `warp8x8t` (`i16`).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-fn warp_govde<const T: bool>(
-    dst: &mut [u8],
-    tmp: &mut [i16],
-    ds: usize,
-    src: &[u8],
-    ss: usize,
-    abcd: &[i16; 4],
-    mx: i32,
-    my: i32,
-) {
-    let mut mid = [0i16; 128];
-    let ka = 7 * i32::from(abcd[0]).abs();
-    if ka < 7168 {
-        yatay::<8>(src, ss, abcd, mx, &mut mid);
-    } else if ka < 15360 {
-        yatay::<16>(src, ss, abcd, mx, &mut mid);
-    } else if ka < 31744 {
-        yatay::<32>(src, ss, abcd, mx, &mut mid);
-    } else {
-        yatay::<0>(src, ss, abcd, mx, &mut mid);
+    let (z0, z1, z2, z3, z4, z5, z6) = (
+        pencere!(0),
+        pencere!(1),
+        pencere!(2),
+        pencere!(3),
+        pencere!(4),
+        pencere!(5),
+        pencere!(6),
+    );
+    macro_rules! dikey_q {
+        ($q:literal, $za:expr, $zb:expr, $zc:expr, $zd:expr) => {{
+            let t = my + INDEKS_EK + 2 * d * $q;
+            let ix = _mm512_srai_epi32::<10>(_mm512_add_epi32(xc, _mm512_set1_epi32(t)));
+            let (f0, f1) = if KV > 0 {
+                (
+                    permuta::<KV>((t + alt) >> 10, _mm512_castsi512_si256(ix)),
+                    permuta::<KV>((t + d + alt) >> 10, _mm512_extracti64x4_epi64::<1>(ix)),
+                )
+            } else {
+                (
+                    gather_i64x8_256(&WARP_V256, _mm512_castsi512_si256(ix)),
+                    gather_i64x8_256(&WARP_V256, _mm512_extracti64x4_epi64::<1>(ix)),
+                )
+            };
+            let acc = _mm512_dpwssd_epi32(
+                yuv,
+                $za,
+                filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[0]), f1),
+            );
+            let acc = _mm512_dpwssd_epi32(
+                acc,
+                $zb,
+                filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[1]), f1),
+            );
+            let acc = _mm512_dpwssd_epi32(
+                acc,
+                $zc,
+                filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[2]), f1),
+            );
+            _mm512_dpwssd_epi32(
+                acc,
+                $zd,
+                filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[3]), f1),
+            )
+        }};
     }
-    let yuv = _mm512_set1_epi32(if T { 64 << 8 } else { 1024 << 8 });
-    let kc = 7 * i32::from(abcd[2]).abs();
-    let toplam = if kc < 7168 {
-        dikey8::<8>(&mid, abcd, my, yuv)
-    } else if kc < 15360 {
-        dikey8::<16>(&mid, abcd, my, yuv)
-    } else if kc < 31744 {
-        dikey8::<32>(&mid, abcd, my, yuv)
-    } else {
-        dikey8::<0>(&mid, abcd, my, yuv)
-    };
+    let toplam = [
+        dikey_q!(0, z0, z1, z2, z3),
+        dikey_q!(1, z1, z2, z3, z4),
+        dikey_q!(2, z2, z3, z4, z5),
+        dikey_q!(3, z3, z4, z5, z6),
+    ];
     for (q, s) in toplam.into_iter().enumerate() {
         let y = 2 * q;
         if T {
