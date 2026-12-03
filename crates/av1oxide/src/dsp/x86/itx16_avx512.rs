@@ -65,7 +65,7 @@ const fn cift_katsayi(c0: i16, c1: i16) -> i32 {
 /// `coeff[..N]` bölgesini (`N` 8'in katı) 256-bit sıfır saklamalarıyla temizler.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn sifirla_katsayi<const N: usize>(coeff: &mut [i32]) {
+fn sifirla_katsayi<const N: usize>(coeff: &mut [i32; 1024]) {
     const { assert!(N.is_multiple_of(8) && N <= 1024) };
     let z = _mm256_setzero_si256();
     let mut i = 0;
@@ -81,14 +81,14 @@ fn sifirla_katsayi<const N: usize>(coeff: &mut [i32]) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn yukle_i32x8(coeff: &[i32], off: usize) -> __m256i {
+fn yukle_i32x8(coeff: &[i32; 1024], off: usize) -> __m256i {
     let c = chunk::<i32, 8>(coeff, off);
     _mm256_setr_epi32(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7])
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn yukle_i32x16(coeff: &[i32], off: usize) -> __m512i {
+fn yukle_i32x16(coeff: &[i32; 1024], off: usize) -> __m512i {
     let c = chunk::<i32, 16>(coeff, off);
     _mm512_setr_epi32(
         c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], c[12], c[13],
@@ -315,7 +315,7 @@ fn ekle_yaz_16x1(dst: &mut [u8], off: usize, r: __m256i) {
 fn dc_yalniz<const W: usize, const H: usize, const SHIFT: u32, const RECT2: bool>(
     dst: &mut [u8],
     stride: usize,
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
 ) {
     let mut dc = i64::from(coeff[0]);
     coeff[0] = 0;
@@ -1537,7 +1537,7 @@ impl_gecis2_ortak!(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn blok_8x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn blok_8x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     let txtp = TxType::from_index(TXTP as usize).expect("geçerli txtp");
     if matches!(txtp, TxType::DctDct) && eob == 0 {
         dc_yalniz::<8, 8, 1, false>(dst, stride, coeff);
@@ -1567,7 +1567,7 @@ fn blok_8x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eo
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn blok_8x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn blok_8x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     let txtp = TxType::from_index(TXTP as usize).expect("geçerli txtp");
     if matches!(txtp, TxType::DctDct) && eob == 0 {
         dc_yalniz::<8, 16, 1, true>(dst, stride, coeff);
@@ -1616,7 +1616,7 @@ fn blok_8x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], e
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn blok_16x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn blok_16x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     let txtp = TxType::from_index(TXTP as usize).expect("geçerli txtp");
     if matches!(txtp, TxType::DctDct) && eob == 0 {
         dc_yalniz::<16, 8, 1, true>(dst, stride, coeff);
@@ -1645,7 +1645,7 @@ fn blok_16x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], e
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn gecis1_16x16_yarim_x8(coeff: &[i32], yatay: Tx1dType, out: &mut [__m256i; 8]) {
+fn gecis1_16x16_yarim_x8(coeff: &[i32; 1024], yatay: Tx1dType, out: &mut [__m256i; 8]) {
     let z = _mm256_setzero_si256();
     let mut g = [
         yukle_i32x8(coeff, 0),
@@ -1672,7 +1672,7 @@ fn gecis1_16x16_yarim_x8(coeff: &[i32], yatay: Tx1dType, out: &mut [__m256i; 8])
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn gecis1_16x16_tam_z16(coeff: &[i32], yatay: Tx1dType, sutun: &mut [__m256i; 16]) {
+fn gecis1_16x16_tam_z16(coeff: &[i32; 1024], yatay: Tx1dType, sutun: &mut [__m256i; 16]) {
     let mut g = [
         yukle_i32x16(coeff, 0),
         yukle_i32x16(coeff, 16),
@@ -1728,7 +1728,7 @@ fn gecis1_16x16_tam_z16(coeff: &[i32], yatay: Tx1dType, sutun: &mut [__m256i; 16
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn blok_16x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn blok_16x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     let txtp = TxType::from_index(TXTP as usize).expect("geçerli txtp");
     if matches!(txtp, TxType::DctDct) && eob == 0 {
         dc_yalniz::<16, 16, 2, false>(dst, stride, coeff);
@@ -1759,7 +1759,7 @@ fn blok_16x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], 
 fn itx10_avx512_cekirdek<const TX: u8, const TXTP: u8>(
     dst: &mut [u8],
     dst_stride: usize,
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     eob: usize,
 ) {
     match TxSize::from_index(TX as usize).expect("geçerli tx") {
@@ -1795,6 +1795,7 @@ fn itx10_avx512_giris<const TX: u8, const TXTP: u8>(
         }
         return;
     }
+    let coeff1024 = chunk_mut::<i32, 1024>(coeff, 0);
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`itx10_avx512_fn`);
     // belirteç AVX512ICL (F/BW/VL/VBMI/VNNI) tespiti ve maske izninin kanıtıdır. (2) sınır:
     // `itx16_sozlesmesi` `dst_stride`'ın çift ve `≥ w·2` olduğunu, `dst`'nin
@@ -1802,7 +1803,7 @@ fn itx10_avx512_giris<const TX: u8, const TXTP: u8>(
     // bellek erişimleri sabit boyutlu `chunk`/`chunk_mut` dizileri üzerindendir. (3) hizalama/takma ad:
     // `dst` ve `coeff` ayrık `&mut` referanslardır, yalnız hizasız erişim kullanılır.
     unsafe {
-        itx10_avx512_cekirdek::<TX, TXTP>(dst, dst_stride, coeff, eob);
+        itx10_avx512_cekirdek::<TX, TXTP>(dst, dst_stride, coeff1024, eob);
     }
 }
 

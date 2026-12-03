@@ -64,20 +64,20 @@ const fn cift_katsayi(c0: i16, c1: i16) -> i32 {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn yukle_i32x8(coeff: &[i32], off: usize) -> __m256i {
+fn yukle_i32x8(coeff: &[i32; 1024], off: usize) -> __m256i {
     let c = chunk::<i32, 8>(coeff, off);
     _mm256_setr_epi32(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7])
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn sakla_i32x8(coeff: &mut [i32], off: usize, v: __m256i) {
+fn sakla_i32x8(coeff: &mut [i32; 1024], off: usize, v: __m256i) {
     store_i32x8(chunk_mut(coeff, off), v);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn sifirla_katsayi<const N: usize>(coeff: &mut [i32]) {
+fn sifirla_katsayi<const N: usize>(coeff: &mut [i32; 1024]) {
     const { assert!(N.is_multiple_of(8) && N <= 1024) };
     let z = _mm256_setzero_si256();
     let mut i = 0;
@@ -111,7 +111,7 @@ mod p1 {
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
     #[inline]
-    pub(super) fn yukle_opt<const RECT2: bool>(coeff: &[i32], off: usize) -> __m256i {
+    pub(super) fn yukle_opt<const RECT2: bool>(coeff: &[i32; 1024], off: usize) -> __m256i {
         let v = yukle_i32x8(coeff, off);
         if RECT2 { olcekle_181(v) } else { v }
     }
@@ -1213,7 +1213,7 @@ fn ekle_yaz_w16_kelebek64(
 fn dc_yalniz<const W: usize, const H: usize, const SHIFT: u32, const RECT2: bool>(
     dst: &mut [u8],
     stride: usize,
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
 ) {
     let mut dc = i64::from(coeff[0]);
     coeff[0] = 0;
@@ -1278,7 +1278,7 @@ macro_rules! sakla_serit8 {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn gecis1_dct8_serit(coeff: &mut [i32], y0: usize) {
+fn gecis1_dct8_serit(coeff: &mut [i32; 1024], y0: usize) {
     let mut c0 = yukle_i32x8(coeff, y0);
     let mut c1 = yukle_i32x8(coeff, y0 + 32);
     let mut c2 = yukle_i32x8(coeff, y0 + 2 * 32);
@@ -1303,7 +1303,7 @@ fn gecis1_dct8_serit(coeff: &mut [i32], y0: usize) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn gecis1_dct16_serit<const SHIFT: u32, const RECT2: bool>(
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     y0: usize,
     sh: usize,
     yarim: bool,
@@ -1369,7 +1369,7 @@ fn gecis1_dct16_serit<const SHIFT: u32, const RECT2: bool>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn gecis1_dct32_even<const RECT2: bool>(
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     y0: usize,
     sh: usize,
     ceyrek: bool,
@@ -1448,7 +1448,7 @@ fn gecis1_dct32_even<const RECT2: bool>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn gecis1_dct32_serit<const SHIFT: u32, const RECT2: bool>(
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     y0: usize,
     sh: usize,
     ceyrek: bool,
@@ -1540,7 +1540,7 @@ const fn slot_e64(k: usize) -> usize {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn gecis1_dct64_even_ust<const RECT2: bool>(
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     y0: usize,
     sh: usize,
     yarim: bool,
@@ -1602,7 +1602,12 @@ fn gecis1_dct64_even_ust<const RECT2: bool>(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn gecis1_dct64_even_alt<const RECT2: bool>(coeff: &mut [i32], y0: usize, sh: usize, yarim: bool) {
+fn gecis1_dct64_even_alt<const RECT2: bool>(
+    coeff: &mut [i32; 1024],
+    y0: usize,
+    sh: usize,
+    yarim: bool,
+) {
     let (o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15) = if yarim {
         let i2 = p1::yukle_opt::<RECT2>(coeff, y0 + 2 * sh);
         let i6 = p1::yukle_opt::<RECT2>(coeff, y0 + 6 * sh);
@@ -1707,7 +1712,7 @@ macro_rules! p1_dis_ciftler_sakla {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn gecis1_dct64_odd_qtr_dis<const SHIFT: u32>(
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     y0: usize,
     sh: usize,
     dis_girdi: &[__m256i; 8],
@@ -1727,7 +1732,7 @@ fn gecis1_dct64_odd_qtr_dis<const SHIFT: u32>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn gecis1_dct64_odd_full_dis<const SHIFT: u32>(
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     y0: usize,
     sh: usize,
     dis_girdi: &[__m256i; 8],
@@ -1747,7 +1752,7 @@ fn gecis1_dct64_odd_full_dis<const SHIFT: u32>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn gecis1_dct64_dis_ve_ic_devrik<const SHIFT: u32>(
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     y0: usize,
     sh: usize,
     hi: &[__m256i; 16],
@@ -1809,7 +1814,7 @@ fn gecis1_dct64_dis_ve_ic_devrik<const SHIFT: u32>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn gecis1_dct64_serit<const SHIFT: u32, const RECT2: bool>(
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     y0: usize,
     sh: usize,
     yarim: bool,
@@ -1838,7 +1843,7 @@ const fn satir_ofseti(g_off: usize, y: usize, sh: usize) -> usize {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn yukle_z32_satir(coeff: &[i32], g_off: usize, y: usize, sh: usize) -> __m512i {
+fn yukle_z32_satir(coeff: &[i32; 1024], g_off: usize, y: usize, sh: usize) -> __m512i {
     let lo = yukle_i32x8(coeff, satir_ofseti(g_off, y, sh));
     let hi = yukle_i32x8(coeff, satir_ofseti(g_off + 8, y, sh));
     _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
@@ -1846,7 +1851,13 @@ fn yukle_z32_satir(coeff: &[i32], g_off: usize, y: usize, sh: usize) -> __m512i 
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn gecis2_dct8_w32(dst: &mut [u8], stride: usize, coeff: &[i32], g_off: usize, x_bayt: usize) {
+fn gecis2_dct8_w32(
+    dst: &mut [u8],
+    stride: usize,
+    coeff: &[i32; 1024],
+    g_off: usize,
+    x_bayt: usize,
+) {
     let mut c0 = yukle_z32_satir(coeff, g_off, 0, 8);
     let mut c1 = yukle_z32_satir(coeff, g_off, 1, 8);
     let mut c2 = yukle_z32_satir(coeff, g_off, 2, 8);
@@ -1871,7 +1882,7 @@ fn gecis2_dct8_w32(dst: &mut [u8], stride: usize, coeff: &[i32], g_off: usize, x
 fn gecis2_dct16_w32(
     dst: &mut [u8],
     stride: usize,
-    coeff: &[i32],
+    coeff: &[i32; 1024],
     g_off: usize,
     x_bayt: usize,
     yarim: bool,
@@ -1938,7 +1949,7 @@ macro_rules! gecis2_dct32_govde {
     ($fn_even:ident, $fn_ana:ident, $m:ident, $yaz_kelebek:ident $(, $x_bayt_arg:ident : usize)?) => {
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
         #[inline(never)]
-        fn $fn_even(coeff: &mut [i32], g_off: usize, ceyrek: bool, yarim: bool) {
+        fn $fn_even(coeff: &mut [i32; 1024], g_off: usize, ceyrek: bool, yarim: bool) {
             let (e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15) = if ceyrek
             {
                 let i0 = yukle_i32x8(coeff, satir_ofseti(g_off, 0, 32));
@@ -2009,7 +2020,7 @@ macro_rules! gecis2_dct32_govde {
         fn $fn_ana(
             dst: &mut [u8],
             stride: usize,
-            coeff: &mut [i32],
+            coeff: &mut [i32; 1024],
             g_off: usize,
             $($x_bayt_arg: usize,)?
             ceyrek: bool,
@@ -2108,7 +2119,7 @@ gecis2_dct32_govde!(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn gecis2_dct64_w16_even_ust(
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     g_off: usize,
     yarim: bool,
     tek_sakla: &mut [__m256i; 16],
@@ -2169,7 +2180,7 @@ fn gecis2_dct64_w16_even_ust(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn gecis2_dct64_w16_even_alt(coeff: &mut [i32], g_off: usize, yarim: bool) {
+fn gecis2_dct64_w16_even_alt(coeff: &mut [i32; 1024], g_off: usize, yarim: bool) {
     let (o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15) = if yarim {
         let i2 = yukle_i32x8(coeff, satir_ofseti(g_off, 2, 32));
         let i6 = yukle_i32x8(coeff, satir_ofseti(g_off, 6, 32));
@@ -2235,7 +2246,7 @@ fn gecis2_dct64_w16_even_alt(coeff: &mut [i32], g_off: usize, yarim: bool) {
 fn gecis2_dct64_w16_odd_yaz(
     dst: &mut [u8],
     stride: usize,
-    coeff: &[i32],
+    coeff: &[i32; 1024],
     g_off: usize,
     x_bayt: usize,
     yarim: bool,
@@ -2294,7 +2305,7 @@ fn gecis2_dct64_w16_odd_yaz(
 fn gecis2_dct64_w16(
     dst: &mut [u8],
     stride: usize,
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     g_off: usize,
     x_bayt: usize,
     yarim: bool,
@@ -2313,7 +2324,7 @@ fn gecis2_dct64_w16(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idtx_8x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn idtx_8x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     let y_blok = if eob <= 42 {
         1
     } else if eob <= 106 {
@@ -2349,7 +2360,7 @@ fn idtx_8x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idtx_32x8(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn idtx_32x8(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     let x_blok = if eob <= 42 {
         1
     } else if eob <= 106 {
@@ -2386,7 +2397,7 @@ fn idtx_32x8(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn idtx_16x32_olcekle(coeff: &[i32], off: usize) -> __m256i {
+fn idtx_16x32_olcekle(coeff: &[i32; 1024], off: usize) -> __m256i {
     let v = p1::yukle_opt::<true>(coeff, off);
     let s = _mm256_srai_epi32::<12>(_mm256_add_epi32(
         _mm256_mullo_epi32(v, _mm256_set1_epi32(5793)),
@@ -2397,7 +2408,7 @@ fn idtx_16x32_olcekle(coeff: &[i32], off: usize) -> __m256i {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idtx_16x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn idtx_16x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     let y_blok = if eob <= 43 {
         1
     } else if eob <= 150 {
@@ -2471,7 +2482,7 @@ fn idtx_16x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn idtx_32x16_yukle(coeff: &[i32], off: usize) -> __m256i {
+fn idtx_32x16_yukle(coeff: &[i32; 1024], off: usize) -> __m256i {
     let v = p1::yukle_opt::<true>(coeff, off);
     _mm256_packs_epi32(_mm256_add_epi32(v, v), _mm256_setzero_si256())
 }
@@ -2494,7 +2505,7 @@ fn idtx_32x16_p2_yaz(dst: &mut [u8], off: usize, t: __m256i) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idtx_32x16(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn idtx_32x16(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     let x_blok = if eob <= 43 {
         1
     } else if eob <= 150 {
@@ -2539,7 +2550,7 @@ fn idtx_32x16(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idtx_32x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn idtx_32x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     let blok = if eob <= 35 {
         1
     } else if eob <= 135 {
@@ -2635,7 +2646,7 @@ fn idtx_32x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_8x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_8x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<8, 32, 2, false>(dst, stride, coeff);
         return;
@@ -2660,7 +2671,7 @@ fn dct_8x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_32x8(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_32x8(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<32, 8, 2, false>(dst, stride, coeff);
         return;
@@ -2672,7 +2683,7 @@ fn dct_32x8(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_16x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_16x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<16, 32, 1, true>(dst, stride, coeff);
         return;
@@ -2697,7 +2708,7 @@ fn dct_16x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_32x16(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_32x16(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<32, 16, 1, true>(dst, stride, coeff);
         return;
@@ -2716,7 +2727,7 @@ fn dct_32x16(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_32x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_32x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<32, 32, 2, false>(dst, stride, coeff);
         return;
@@ -2742,7 +2753,7 @@ fn dct_32x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_16x64(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_16x64(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<16, 64, 2, false>(dst, stride, coeff);
         return;
@@ -2767,7 +2778,7 @@ fn dct_16x64(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_64x16(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_64x16(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<64, 16, 2, false>(dst, stride, coeff);
         return;
@@ -2787,7 +2798,7 @@ fn dct_64x16(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_32x64(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_32x64(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<32, 64, 1, true>(dst, stride, coeff);
         return;
@@ -2813,7 +2824,7 @@ fn dct_32x64(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_64x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_64x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<64, 32, 1, true>(dst, stride, coeff);
         return;
@@ -2842,7 +2853,7 @@ fn dct_64x32(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_64x64(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
+fn dct_64x64(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob == 0 {
         dc_yalniz::<64, 64, 2, false>(dst, stride, coeff);
         return;
@@ -2875,7 +2886,7 @@ fn dct_64x64(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
 fn itx10_buyuk_avx512_cekirdek<const TX: u8, const TXTP: u8>(
     dst: &mut [u8],
     dst_stride: usize,
-    coeff: &mut [i32],
+    coeff: &mut [i32; 1024],
     eob: usize,
 ) {
     let tx = const { TxSize::from_index(TX as usize).unwrap() };
@@ -2922,6 +2933,7 @@ fn itx10_buyuk_avx512_giris<const TX: u8, const TXTP: u8>(
         }
         return;
     }
+    let coeff1024 = chunk_mut::<i32, 1024>(coeff, 0);
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
     // (`itx10_buyuk_avx512_fn`); belirteç AVX512ICL (F/BW/VL/VBMI/VNNI) tespiti ve maske
     // izninin kanıtıdır. (2) sınır: `itx16_sozlesmesi` `dst_stride`'ın çift ve `≥ w·2`
@@ -2930,7 +2942,7 @@ fn itx10_buyuk_avx512_giris<const TX: u8, const TXTP: u8>(
     // dizileri üzerindendir. (3) hizalama/takma ad: `dst` ve `coeff` ayrık `&mut`
     // referanslardır, hizasız erişim kullanılır.
     unsafe {
-        itx10_buyuk_avx512_cekirdek::<TX, TXTP>(dst, dst_stride, coeff, eob);
+        itx10_buyuk_avx512_cekirdek::<TX, TXTP>(dst, dst_stride, coeff1024, eob);
     }
 }
 
