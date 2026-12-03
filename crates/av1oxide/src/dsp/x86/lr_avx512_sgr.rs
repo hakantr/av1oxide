@@ -682,38 +682,46 @@ pub(crate) fn fin3n(
     let wv = _mm512_set1_epi16((w1 << 4) as i16);
     let m = _mm512_set1_epi32(0xfff);
     let mut x = 0usize;
-    while x < w {
-        let n = w - x;
-        let win = mem::chunk::<i32, 34>(&abn.0, x);
-        // yarı 0: sütun x..x+16, yarı 1: x+16..x+32
-        let (n222_0, n343_0) = n222_343::<0, 1, 2>(win);
-        let (n222_1, n343_1) = n222_343::<16, 17, 18>(win);
-        let o222_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a222.0, x));
-        let o222_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a222.0, x + 16));
-        let o343_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a343[cur].0, x));
-        let o343_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a343[cur].0, x + 16));
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a222.0, x), n222_0);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a222.0, x + 16), n222_1);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a343[cur].0, x), n343_0);
-        mem::store_i32x16(
-            mem::chunk_mut::<i32, 16>(&mut nb.a343[cur].0, x + 16),
-            n343_1,
-        );
-        let comb = |o222: __m512i, o343: __m512i, n343: __m512i| {
-            let m0 = _mm512_add_epi32(o222, o343);
-            let m2 = _mm512_add_epi32(o222, n343);
-            (
-                _mm512_add_epi32(_mm512_and_si512(m0, m), _mm512_and_si512(m2, m)),
-                _mm512_add_epi32(_mm512_srli_epi32::<12>(m0), _mm512_srli_epi32::<12>(m2)),
-            )
-        };
-        let (a0, b0) = comb(o222_0, o343_0, n343_0);
-        let (a1, b1) = comb(o222_1, o343_1, n343_1);
-        let (srcw, s0, s1) = kaynak32(dst, row_off + x, n);
-        let t = sureklilik::<9>(a0, b0, a1, b1, s0, s1);
-        let v = _mm512_mulhrs_epi16(t, wv);
-        yaz32(dst, row_off + x, n, srcw, v);
+    macro_rules! govde {
+        ($n:expr) => {{
+            let n: usize = $n;
+            let win = mem::chunk::<i32, 34>(&abn.0, x);
+            // yarı 0: sütun x..x+16, yarı 1: x+16..x+32
+            let (n222_0, n343_0) = n222_343::<0, 1, 2>(win);
+            let (n222_1, n343_1) = n222_343::<16, 17, 18>(win);
+            let o222_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a222.0, x));
+            let o222_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a222.0, x + 16));
+            let o343_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a343[cur].0, x));
+            let o343_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a343[cur].0, x + 16));
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a222.0, x), n222_0);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a222.0, x + 16), n222_1);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a343[cur].0, x), n343_0);
+            mem::store_i32x16(
+                mem::chunk_mut::<i32, 16>(&mut nb.a343[cur].0, x + 16),
+                n343_1,
+            );
+            let comb = |o222: __m512i, o343: __m512i, n343: __m512i| {
+                let m0 = _mm512_add_epi32(o222, o343);
+                let m2 = _mm512_add_epi32(o222, n343);
+                (
+                    _mm512_add_epi32(_mm512_and_si512(m0, m), _mm512_and_si512(m2, m)),
+                    _mm512_add_epi32(_mm512_srli_epi32::<12>(m0), _mm512_srli_epi32::<12>(m2)),
+                )
+            };
+            let (a0, b0) = comb(o222_0, o343_0, n343_0);
+            let (a1, b1) = comb(o222_1, o343_1, n343_1);
+            let (srcw, s0, s1) = kaynak32(dst, row_off + x, n);
+            let t = sureklilik::<9>(a0, b0, a1, b1, s0, s1);
+            let v = _mm512_mulhrs_epi16(t, wv);
+            yaz32(dst, row_off + x, n, srcw, v);
+        }};
+    }
+    while x + 32 <= w {
+        govde!(32);
         x += 32;
+    }
+    if x < w {
+        govde!(w - x);
     }
 }
 
@@ -767,38 +775,46 @@ pub(crate) fn fin5n(
 ) {
     let wv = _mm512_set1_epi16((w0 << 4) as i16);
     let mut x = 0usize;
-    while x < w {
-        let n = w - x;
-        let win = mem::chunk::<i32, 34>(&abn.0, x);
-        let (e1a, e1b) = ab565::<0, 1, 2>(win);
-        let (f1a, f1b) = ab565::<16, 17, 18>(win);
-        let (e0a, f0a, e0b, f0b) = (
-            mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a.0, x)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a.0, x + 16)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(&nb.b.0, x)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(&nb.b.0, x + 16)),
-        );
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a.0, x), e1a);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a.0, x + 16), f1a);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.b.0, x), e1b);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.b.0, x + 16), f1b);
-        let (srcw, s0, s1) = kaynak32(dst, row_off + x, n);
-        let t = sureklilik::<9>(
-            _mm512_add_epi32(e0a, e1a),
-            _mm512_add_epi32(e0b, e1b),
-            _mm512_add_epi32(f0a, f1a),
-            _mm512_add_epi32(f0b, f1b),
-            s0,
-            s1,
-        );
-        yaz32(dst, row_off + x, n, srcw, _mm512_mulhrs_epi16(t, wv));
-        if h > 1 {
-            let o1 = row_off + stride + x;
-            let (srcw, s0, s1) = kaynak32(dst, o1, n);
-            let t = sureklilik::<8>(e1a, e1b, f1a, f1b, s0, s1);
-            yaz32(dst, o1, n, srcw, _mm512_mulhrs_epi16(t, wv));
-        }
+    macro_rules! govde {
+        ($n:expr) => {{
+            let n: usize = $n;
+            let win = mem::chunk::<i32, 34>(&abn.0, x);
+            let (e1a, e1b) = ab565::<0, 1, 2>(win);
+            let (f1a, f1b) = ab565::<16, 17, 18>(win);
+            let (e0a, f0a, e0b, f0b) = (
+                mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a.0, x)),
+                mem::load_i32x16(mem::chunk::<i32, 16>(&nb.a.0, x + 16)),
+                mem::load_i32x16(mem::chunk::<i32, 16>(&nb.b.0, x)),
+                mem::load_i32x16(mem::chunk::<i32, 16>(&nb.b.0, x + 16)),
+            );
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a.0, x), e1a);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.a.0, x + 16), f1a);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.b.0, x), e1b);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb.b.0, x + 16), f1b);
+            let (srcw, s0, s1) = kaynak32(dst, row_off + x, n);
+            let t = sureklilik::<9>(
+                _mm512_add_epi32(e0a, e1a),
+                _mm512_add_epi32(e0b, e1b),
+                _mm512_add_epi32(f0a, f1a),
+                _mm512_add_epi32(f0b, f1b),
+                s0,
+                s1,
+            );
+            yaz32(dst, row_off + x, n, srcw, _mm512_mulhrs_epi16(t, wv));
+            if h > 1 {
+                let o1 = row_off + stride + x;
+                let (srcw, s0, s1) = kaynak32(dst, o1, n);
+                let t = sureklilik::<8>(e1a, e1b, f1a, f1b, s0, s1);
+                yaz32(dst, o1, n, srcw, _mm512_mulhrs_epi16(t, wv));
+            }
+        }};
+    }
+    while x + 32 <= w {
+        govde!(32);
         x += 32;
+    }
+    if x < w {
+        govde!(w - x);
     }
 }
 
@@ -834,76 +850,84 @@ pub(crate) fn fin_mix_n(
         )
     };
     let mut x = 0usize;
-    while x < w {
-        let n = w - x;
-        // 5×5: yeni 565, önceki 565 durumu
-        let win5 = mem::chunk::<i32, 34>(&ab5n.0, x);
-        let (e1a, e1b) = ab565::<0, 1, 2>(win5);
-        let (f1a, f1b) = ab565::<16, 17, 18>(win5);
-        let (e0a, f0a, e0b, f0b) = (
-            mem::load_i32x16(mem::chunk::<i32, 16>(&nb5.a.0, x)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(&nb5.a.0, x + 16)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(&nb5.b.0, x)),
-            mem::load_i32x16(mem::chunk::<i32, 16>(&nb5.b.0, x + 16)),
-        );
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb5.a.0, x), e1a);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb5.a.0, x + 16), f1a);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb5.b.0, x), e1b);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb5.b.0, x + 16), f1b);
-        // 3×3: ilk yeni satır
-        let win3 = mem::chunk::<i32, 34>(&ab3_0.0, x);
-        let (n222_0, n343_0) = n222_343::<0, 1, 2>(win3);
-        let (n222_1, n343_1) = n222_343::<16, 17, 18>(win3);
-        let o222_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a222.0, x));
-        let o222_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a222.0, x + 16));
-        let o343_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a343[cur].0, x));
-        let o343_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a343[cur].0, x + 16));
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a343[cur].0, x), n343_0);
-        mem::store_i32x16(
-            mem::chunk_mut::<i32, 16>(&mut nb3.a343[cur].0, x + 16),
-            n343_1,
-        );
-        let (a0, b0) = comb(o222_0, o343_0, n343_0);
-        let (a1, b1) = comb(o222_1, o343_1, n343_1);
-        let (srcw, s0, s1) = kaynak32(dst, row_off + x, n);
-        let t5 = sureklilik::<9>(
-            _mm512_add_epi32(e0a, e1a),
-            _mm512_add_epi32(e0b, e1b),
-            _mm512_add_epi32(f0a, f1a),
-            _mm512_add_epi32(f0b, f1b),
-            s0,
-            s1,
-        );
-        let t3 = sureklilik::<9>(a0, b0, a1, b1, s0, s1);
-        yaz32(dst, row_off + x, n, srcw, karma_birlestir(t5, t3, wp, rnd));
-        if h > 1 {
-            let win3 = mem::chunk::<i32, 34>(&ab3_1.0, x);
-            let (m222_0, m343_0) = n222_343::<0, 1, 2>(win3);
-            let (m222_1, m343_1) = n222_343::<16, 17, 18>(win3);
-            let p343_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a343[cur ^ 1].0, x));
-            let p343_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a343[cur ^ 1].0, x + 16));
-            mem::store_i32x16(
-                mem::chunk_mut::<i32, 16>(&mut nb3.a343[cur ^ 1].0, x),
-                m343_0,
+    macro_rules! govde {
+        ($n:expr) => {{
+            let n: usize = $n;
+            // 5×5: yeni 565, önceki 565 durumu
+            let win5 = mem::chunk::<i32, 34>(&ab5n.0, x);
+            let (e1a, e1b) = ab565::<0, 1, 2>(win5);
+            let (f1a, f1b) = ab565::<16, 17, 18>(win5);
+            let (e0a, f0a, e0b, f0b) = (
+                mem::load_i32x16(mem::chunk::<i32, 16>(&nb5.a.0, x)),
+                mem::load_i32x16(mem::chunk::<i32, 16>(&nb5.a.0, x + 16)),
+                mem::load_i32x16(mem::chunk::<i32, 16>(&nb5.b.0, x)),
+                mem::load_i32x16(mem::chunk::<i32, 16>(&nb5.b.0, x + 16)),
             );
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb5.a.0, x), e1a);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb5.a.0, x + 16), f1a);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb5.b.0, x), e1b);
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb5.b.0, x + 16), f1b);
+            // 3×3: ilk yeni satır
+            let win3 = mem::chunk::<i32, 34>(&ab3_0.0, x);
+            let (n222_0, n343_0) = n222_343::<0, 1, 2>(win3);
+            let (n222_1, n343_1) = n222_343::<16, 17, 18>(win3);
+            let o222_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a222.0, x));
+            let o222_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a222.0, x + 16));
+            let o343_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a343[cur].0, x));
+            let o343_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a343[cur].0, x + 16));
+            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a343[cur].0, x), n343_0);
             mem::store_i32x16(
-                mem::chunk_mut::<i32, 16>(&mut nb3.a343[cur ^ 1].0, x + 16),
-                m343_1,
+                mem::chunk_mut::<i32, 16>(&mut nb3.a343[cur].0, x + 16),
+                n343_1,
             );
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a222.0, x), m222_0);
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a222.0, x + 16), m222_1);
-            let (a0, b0) = comb(n222_0, p343_0, m343_0);
-            let (a1, b1) = comb(n222_1, p343_1, m343_1);
-            let o1 = row_off + stride + x;
-            let (srcw, s0, s1) = kaynak32(dst, o1, n);
-            let t5 = sureklilik::<8>(e1a, e1b, f1a, f1b, s0, s1);
+            let (a0, b0) = comb(o222_0, o343_0, n343_0);
+            let (a1, b1) = comb(o222_1, o343_1, n343_1);
+            let (srcw, s0, s1) = kaynak32(dst, row_off + x, n);
+            let t5 = sureklilik::<9>(
+                _mm512_add_epi32(e0a, e1a),
+                _mm512_add_epi32(e0b, e1b),
+                _mm512_add_epi32(f0a, f1a),
+                _mm512_add_epi32(f0b, f1b),
+                s0,
+                s1,
+            );
             let t3 = sureklilik::<9>(a0, b0, a1, b1, s0, s1);
-            yaz32(dst, o1, n, srcw, karma_birlestir(t5, t3, wp, rnd));
-        } else {
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a222.0, x), n222_0);
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a222.0, x + 16), n222_1);
-        }
+            yaz32(dst, row_off + x, n, srcw, karma_birlestir(t5, t3, wp, rnd));
+            if h > 1 {
+                let win3 = mem::chunk::<i32, 34>(&ab3_1.0, x);
+                let (m222_0, m343_0) = n222_343::<0, 1, 2>(win3);
+                let (m222_1, m343_1) = n222_343::<16, 17, 18>(win3);
+                let p343_0 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a343[cur ^ 1].0, x));
+                let p343_1 = mem::load_i32x16(mem::chunk::<i32, 16>(&nb3.a343[cur ^ 1].0, x + 16));
+                mem::store_i32x16(
+                    mem::chunk_mut::<i32, 16>(&mut nb3.a343[cur ^ 1].0, x),
+                    m343_0,
+                );
+                mem::store_i32x16(
+                    mem::chunk_mut::<i32, 16>(&mut nb3.a343[cur ^ 1].0, x + 16),
+                    m343_1,
+                );
+                mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a222.0, x), m222_0);
+                mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a222.0, x + 16), m222_1);
+                let (a0, b0) = comb(n222_0, p343_0, m343_0);
+                let (a1, b1) = comb(n222_1, p343_1, m343_1);
+                let o1 = row_off + stride + x;
+                let (srcw, s0, s1) = kaynak32(dst, o1, n);
+                let t5 = sureklilik::<8>(e1a, e1b, f1a, f1b, s0, s1);
+                let t3 = sureklilik::<9>(a0, b0, a1, b1, s0, s1);
+                yaz32(dst, o1, n, srcw, karma_birlestir(t5, t3, wp, rnd));
+            } else {
+                mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a222.0, x), n222_0);
+                mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut nb3.a222.0, x + 16), n222_1);
+            }
+        }};
+    }
+    while x + 32 <= w {
+        govde!(32);
         x += 32;
+    }
+    if x < w {
+        govde!(w - x);
     }
 }
 
