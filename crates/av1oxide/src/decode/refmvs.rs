@@ -841,6 +841,98 @@ impl RefMvs {
         }
     }
 
+    /// Compound genişletilmiş adaylar (`refmvs.c:603-666`); `cnt < 2` iken çağrılır,
+    /// yeni aday sayısını (2) döndürür.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn compound_genisletilmis(
+        &self,
+        stack: &mut [Candidate; 8],
+        cnt: usize,
+        ref_pair: [i8; 2],
+        tgmv: [Mv; 2],
+        (by4, bx4): (usize, usize),
+        (w4, h4): (usize, usize),
+        (n_rows_var, n_cols_var): (bool, bool),
+    ) -> usize {
+        let sign0 = self.sign_bias[usize::from(ref_pair[0] as u8) - 1];
+        let sign1 = self.sign_bias[usize::from(ref_pair[1] as u8) - 1];
+        let sz4 = w4.min(h4);
+        let mut same = [Candidate::default(); 4];
+        let mut same_count = [0usize; 4];
+        if n_rows_var {
+            let mut x = 0usize;
+            while x < sz4 {
+                let b = self.get(bx4 + x, by4 - 1);
+                add_compound_extended_candidate(
+                    &mut same,
+                    &mut same_count,
+                    b,
+                    sign0,
+                    sign1,
+                    ref_pair,
+                    &self.sign_bias,
+                );
+                x += usize::from(t::BLOCK_DIMENSIONS[usize::from(b.bs)][0]);
+            }
+        }
+        if n_cols_var {
+            let mut y = 0usize;
+            while y < sz4 {
+                let b = self.get(bx4 - 1, by4 + y);
+                add_compound_extended_candidate(
+                    &mut same,
+                    &mut same_count,
+                    b,
+                    sign0,
+                    sign1,
+                    ref_pair,
+                    &self.sign_bias,
+                );
+                y += usize::from(t::BLOCK_DIMENSIONS[usize::from(b.bs)][1]);
+            }
+        }
+        // "same" ve "diff" adaylarını birleştir.
+        for n in 0..2 {
+            let mut m = same_count[n];
+            if m >= 2 {
+                continue;
+            }
+            let l = same_count[2 + n];
+            if l != 0 {
+                same[m].mv[n] = same[2].mv[n];
+                m += 1;
+                if m == 2 {
+                    continue;
+                }
+                if l == 2 {
+                    same[1].mv[n] = same[3].mv[n];
+                    continue;
+                }
+            }
+            while m < 2 {
+                same[m].mv[n] = tgmv[n];
+                m += 1;
+            }
+        }
+        // C kodu adayları doğrudan `mvstack[cnt..]` üzerinde tutar;
+        // burada yerel `same` dizisi kullanıldığı için son değerler
+        // dav1d'nin yazdığı yerlere birebir taşınır.
+        if cnt == 0 {
+            stack[0].mv = same[0].mv;
+            stack[1].mv = same[1].mv;
+            stack[0].weight = 2;
+            stack[1].weight = 2;
+        } else {
+            let eq =
+                stack[0].mv[0].n() == same[0].mv[0].n() && stack[0].mv[1].n() == same[0].mv[1].n();
+            stack[1].mv = if eq { same[1].mv } else { same[0].mv };
+            stack[1].weight = 2;
+        }
+        2
+    }
+
     /// `dav1d_refmvs_find` (`refmvs.c:349-700`) — yalnız uzamsal yol.
     ///
     /// `intra_edge_flags`: `EDGE_I444_TOP_HAS_RIGHT` biti kullanılır.
@@ -1253,83 +1345,18 @@ impl RefMvs {
 
         let mut ctx = ctx;
         if ref_pair[1] > 0 {
-            // Compound: genişletilmiş adaylar (`refmvs.c:603-666`).
+            // Compound: genişletilmiş adaylar (`refmvs.c:603-666`) — seyrek yol,
+            // `find` gövdesini şişirmesin diye ayrı soğuk işlevde.
             if cnt < 2 {
-                let sign0 = self.sign_bias[usize::from(ref_pair[0] as u8) - 1];
-                let sign1 = self.sign_bias[usize::from(ref_pair[1] as u8) - 1];
-                let sz4 = w4.min(h4);
-                let mut same = [Candidate::default(); 4];
-                let mut same_count = [0usize; 4];
-                if n_rows.is_some() {
-                    let mut x = 0usize;
-                    while x < sz4 {
-                        let b = self.get(bx4 + x, by4 - 1);
-                        add_compound_extended_candidate(
-                            &mut same,
-                            &mut same_count,
-                            b,
-                            sign0,
-                            sign1,
-                            ref_pair,
-                            &self.sign_bias,
-                        );
-                        x += usize::from(t::BLOCK_DIMENSIONS[usize::from(b.bs)][0]);
-                    }
-                }
-                if n_cols.is_some() {
-                    let mut y = 0usize;
-                    while y < sz4 {
-                        let b = self.get(bx4 - 1, by4 + y);
-                        add_compound_extended_candidate(
-                            &mut same,
-                            &mut same_count,
-                            b,
-                            sign0,
-                            sign1,
-                            ref_pair,
-                            &self.sign_bias,
-                        );
-                        y += usize::from(t::BLOCK_DIMENSIONS[usize::from(b.bs)][1]);
-                    }
-                }
-                // "same" ve "diff" adaylarını birleştir.
-                for n in 0..2 {
-                    let mut m = same_count[n];
-                    if m >= 2 {
-                        continue;
-                    }
-                    let l = same_count[2 + n];
-                    if l != 0 {
-                        same[m].mv[n] = same[2].mv[n];
-                        m += 1;
-                        if m == 2 {
-                            continue;
-                        }
-                        if l == 2 {
-                            same[1].mv[n] = same[3].mv[n];
-                            continue;
-                        }
-                    }
-                    while m < 2 {
-                        same[m].mv[n] = tgmv[n];
-                        m += 1;
-                    }
-                }
-                // C kodu adayları doğrudan `mvstack[cnt..]` üzerinde tutar;
-                // burada yerel `same` dizisi kullanıldığı için son değerler
-                // dav1d'nin yazdığı yerlere birebir taşınır.
-                if cnt == 0 {
-                    stack[0].mv = same[0].mv;
-                    stack[1].mv = same[1].mv;
-                    stack[0].weight = 2;
-                    stack[1].weight = 2;
-                } else {
-                    let eq = stack[0].mv[0].n() == same[0].mv[0].n()
-                        && stack[0].mv[1].n() == same[0].mv[1].n();
-                    stack[1].mv = if eq { same[1].mv } else { same[0].mv };
-                    stack[1].weight = 2;
-                }
-                cnt = 2;
+                cnt = self.compound_genisletilmis(
+                    &mut stack,
+                    cnt,
+                    ref_pair,
+                    tgmv,
+                    (by4, bx4),
+                    (w4, h4),
+                    (n_rows.is_some(), n_cols.is_some()),
+                );
             }
             for c in stack.iter_mut().take(cnt) {
                 c.mv[0].x = clip_i32(i32::from(c.mv[0].x), left, right) as i16;
