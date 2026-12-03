@@ -1603,6 +1603,9 @@ fn test_lr_16bpc_wiener_avx512_genislik_ve_ucdeger_taramasi() {
                 let f_ref = skaler.wiener[tap];
                 let f_yeni = avx512.wiener[tap];
                 for (ui, &(a0, a1, a2)) in uclar.iter().enumerate() {
+                    // Çift dizinlerde yatay süzgeç simetrik, tek dizinlerde bilerek asimetrik
+                    // (simetrik çift toplama yolunun ve genel yolun ikisi de sınanır).
+                    let asimetrik = ui % 2 == 1;
                     let (b0, b1, b2) = uclar[(ui + 1) % uclar.len()];
                     let mut filter = [[0i16; 8]; 2];
                     for (k, (x0, x1, x2)) in [(a0, a1, a2), (b0, b1, b2)].into_iter().enumerate() {
@@ -1618,6 +1621,10 @@ fn test_lr_16bpc_wiener_avx512_genislik_ve_ucdeger_taramasi() {
                         } else {
                             128 - (x0 + x1 + x2) * 2
                         };
+                    }
+                    if asimetrik && tap == 0 {
+                        filter[0][6] += 2;
+                        filter[0][5] -= 2;
                     }
                     let params = LrParams::Wiener { filter };
                     for w in (1usize..=100).chain([127, 129, 255, 257, 384]) {
