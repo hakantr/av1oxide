@@ -1373,6 +1373,325 @@ fn z2_4x4_avx512(
     z4x4_sakla(dst, dst_stride, out);
 }
 
+/// `z2` pencere yolu için şerit tabloları: `L` şeridinin sütunu `L & (w - 1)`,
+/// satırı `L >> log2(w)` (32 şerit = bir parça; `w = 4, 8, 16, 32`).
+static Z2P_X: [[i16; 32]; 4] = {
+    let mut t = [[0i16; 32]; 4];
+    let mut k = 0;
+    while k < 4 {
+        let mut l = 0;
+        while l < 32 {
+            t[k][l] = (l & ((4usize << k) - 1)) as i16;
+            l += 1;
+        }
+        k += 1;
+    }
+    t
+};
+static Z2P_Y: [[i16; 32]; 4] = {
+    let mut t = [[0i16; 32]; 4];
+    let mut k = 0;
+    while k < 4 {
+        let mut l = 0;
+        while l < 32 {
+            t[k][l] = (l >> (2 + k)) as i16;
+            l += 1;
+        }
+        k += 1;
+    }
+    t
+};
+
+/// 16 bpc `z2` pencere yolu (`w, h ∈ {4, 8, 16, 32}`, `(h << ul) + (w << ua) + 4 ≤ 64`):
+/// hazırlanan kenar tamponunun 64 kelimelik penceresi iki yazmaçta tutulur
+/// ([`z2_dongu_avx512`]).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn z2_pencere_avx512(
+    dst: &mut [u8],
+    dst_stride: usize,
+    z: &crate::dsp::x86::ipred16_ssse3::Z2Hazirlik,
+    width: usize,
+    height: usize,
+) {
+    let ul = i16::from(z.upsample_left);
+    let k_ust = ((height as i16) << ul) + 2;
+    let o = (TMP_BASE as usize) - ((height << usize::from(z.upsample_left)) + 2);
+    let lo = mem::load_i16x32(mem::chunk(&z.buffer, o));
+    let hi = mem::load_i16x32(mem::chunk(&z.buffer, o + 32));
+    z2_dongu_avx512(
+        dst,
+        dst_stride,
+        lo,
+        hi,
+        k_ust,
+        k_ust - 1 - ul,
+        z.dx as i16,
+        z.dy as i16,
+        z.upsample_above,
+        z.upsample_left,
+        width,
+        height,
+    );
+}
+
+/// `z2` ortak parça döngüsü (`w ∈ {4, 8, 16, 32}`, `w * h ≥ 32`). Kenar
+/// değerleri `vpermi2w` kaynakları `lo`/`hi`'de; üst piksel için dizin
+/// `taban_x + k_ust`, sol piksel için `k_sol − taban_y` (dav1d
+/// `ipred_z2_c` ile aynı konumlar). 32 piksellik parçanın dizinleri ve
+/// ağırlıkları vektörde hesaplanır; parçadan parçaya konumlar toplamsal ilerler.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn z2_dongu_avx512(
+    dst: &mut [u8],
+    dst_stride: usize,
+    lo: __m512i,
+    hi: __m512i,
+    k_ust: i16,
+    k_sol: i16,
+    dx: i16,
+    dy: i16,
+    ua: bool,
+    ul: bool,
+    width: usize,
+    height: usize,
+) {
+    use core::arch::x86_64::{
+        _mm512_and_si512, _mm512_extracti64x4_epi64, _mm512_mask_sub_epi16, _mm512_movepi16_mask,
+        _mm512_slli_epi16, _mm512_srai_epi16,
+    };
+    let lw = width.trailing_zeros() as usize - 2;
+    let ul = i16::from(ul);
+    let inc = 1 + i16::from(ua);
+    let xs = mem::load_i16x32(&Z2P_X[lw]);
+    let ysb = mem::load_i16x32(&Z2P_Y[lw]);
+    let one = _mm512_set1_epi16(1);
+    let dxv = _mm512_set1_epi16(dx);
+    let dyv = _mm512_set1_epi16(dy);
+    let xsb = _mm512_mullo_epi16(xs, _mm512_set1_epi16(inc));
+    let m3e = _mm512_set1_epi16(0x3e);
+    let kv = _mm512_set1_epi16(k_ust);
+    let kl = _mm512_set1_epi16(k_sol);
+    let r = 8usize >> lw; // parça başına satır (w=4: 8, 8: 4, 16: 2, 32: 1)
+    let mut xpos = _mm512_sub_epi16(
+        _mm512_set1_epi16(inc << 6),
+        _mm512_mullo_epi16(dxv, _mm512_add_epi16(ysb, one)),
+    );
+    let mut ypos = _mm512_sub_epi16(
+        _mm512_mullo_epi16(ysb, _mm512_set1_epi16(64 << ul)),
+        _mm512_mullo_epi16(dyv, _mm512_add_epi16(xs, one)),
+    );
+    let xstep = _mm512_mullo_epi16(dxv, _mm512_set1_epi16(r as i16));
+    let ystep = _mm512_set1_epi16((r as i16) * (64 << ul));
+    let mut y0 = 0;
+    while y0 < height {
+        let base_x = _mm512_add_epi16(_mm512_srai_epi16::<6>(xpos), xsb);
+        let fx = _mm512_slli_epi16::<9>(_mm512_and_si512(xpos, m3e));
+        let base_y = _mm512_srai_epi16::<6>(ypos);
+        let fy = _mm512_slli_epi16::<9>(_mm512_and_si512(ypos, m3e));
+        let sol = _mm512_movepi16_mask(base_x);
+        let t0 = _mm512_add_epi16(base_x, kv);
+        let l0 = _mm512_sub_epi16(kl, base_y);
+        let i0 = harmanla16(sol, t0, l0);
+        let i1 = _mm512_mask_sub_epi16(_mm512_add_epi16(i0, one), sol, i0, one);
+        let f = harmanla16(sol, fx, fy);
+        let v0 = _mm512_permutex2var_epi16(lo, i0, hi);
+        let v1 = _mm512_permutex2var_epi16(lo, i1, hi);
+        let out = _mm512_add_epi16(v0, _mm512_mulhrs_epi16(_mm512_sub_epi16(v1, v0), f));
+        let row = y0 * dst_stride;
+        match lw {
+            0 => {
+                for q in 0..4 {
+                    let x = match q {
+                        0 => _mm512_castsi512_si128(out),
+                        1 => _mm512_extracti32x4_epi32::<1>(out),
+                        2 => _mm512_extracti32x4_epi32::<2>(out),
+                        _ => _mm512_extracti32x4_epi32::<3>(out),
+                    };
+                    mem::store_u8x8(mem::chunk_mut(dst, row + (2 * q) * dst_stride), x);
+                    mem::store_u8x8(
+                        mem::chunk_mut(dst, row + (2 * q + 1) * dst_stride),
+                        _mm_srli_si128::<8>(x),
+                    );
+                }
+            }
+            1 => {
+                mem::store_u8x16(mem::chunk_mut(dst, row), _mm512_castsi512_si128(out));
+                mem::store_u8x16(
+                    mem::chunk_mut(dst, row + dst_stride),
+                    _mm512_extracti32x4_epi32::<1>(out),
+                );
+                mem::store_u8x16(
+                    mem::chunk_mut(dst, row + 2 * dst_stride),
+                    _mm512_extracti32x4_epi32::<2>(out),
+                );
+                mem::store_u8x16(
+                    mem::chunk_mut(dst, row + 3 * dst_stride),
+                    _mm512_extracti32x4_epi32::<3>(out),
+                );
+            }
+            2 => {
+                mem::store_u8x32(mem::chunk_mut(dst, row), _mm512_castsi512_si256(out));
+                mem::store_u8x32(
+                    mem::chunk_mut(dst, row + dst_stride),
+                    _mm512_extracti64x4_epi64::<1>(out),
+                );
+            }
+            _ => mem::store_u8x64(mem::chunk_mut(dst, row), out),
+        }
+        xpos = _mm512_sub_epi16(xpos, xstep);
+        ypos = _mm512_add_epi16(ypos, ystep);
+        y0 += r;
+    }
+}
+
+/// Kenar süzgeci (`filter_edge`) yazmaçta: `ham` dizisinin ilk eleman şeridi 0;
+/// `maske` şeritleri süzülür, diğerleri kopyalanır. Dokunuş dizini
+/// `[0, son]` aralığına kıstırılır (dav1d `filter_edge` kenar kıstırması).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn z2r_suz(ham: __m512i, ramp: __m512i, son: i16, maske: u32, guc: usize) -> __m512i {
+    let k = [[0i16, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]][guc - 1];
+    let sifir = _mm512_setzero_si512();
+    let ust = _mm512_set1_epi16(son);
+    let dok = |t: i16| {
+        let j = _mm512_min_epi16(
+            _mm512_max_epi16(_mm512_add_epi16(ramp, _mm512_set1_epi16(t)), sifir),
+            ust,
+        );
+        _mm512_permutexvar_epi16(j, ham)
+    };
+    let mut s = _mm512_add_epi16(
+        _mm512_mullo_epi16(ham, _mm512_set1_epi16(k[2])),
+        _mm512_mullo_epi16(_mm512_add_epi16(dok(-1), dok(1)), _mm512_set1_epi16(k[1])),
+    );
+    if k[0] != 0 {
+        s = _mm512_add_epi16(
+            s,
+            _mm512_mullo_epi16(_mm512_add_epi16(dok(-2), dok(2)), _mm512_set1_epi16(k[0])),
+        );
+    }
+    let f = _mm512_srli_epi16::<4>(_mm512_add_epi16(s, _mm512_set1_epi16(8)));
+    harmanla16(maske, ham, f)
+}
+
+/// Kenar yukarı örneklemesi (`upsample_edge`) yazmaçta: `ham` şerit 0'dan
+/// başlayan `hsz` girdiyi taşır; sonuç `[b0, f0, b1, f1, …]` (`2 * hsz − 1`
+/// geçerli kelime). `hsz ≤ 16`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn z2r_ust(ham: __m512i, hsz: usize, ramp: __m512i, bitdepth_max: i32) -> __m512i {
+    let sifir = _mm512_setzero_si512();
+    let ust = _mm512_set1_epi16(hsz as i16 - 1);
+    let dok = |t: i16| {
+        let j = _mm512_min_epi16(
+            _mm512_max_epi16(_mm512_add_epi16(ramp, _mm512_set1_epi16(t)), sifir),
+            ust,
+        );
+        _mm512_cvtepu16_epi32(_mm512_castsi512_si256(_mm512_permutexvar_epi16(j, ham)))
+    };
+    let (a, b, c, d) = (
+        dok(-1),
+        _mm512_cvtepu16_epi32(_mm512_castsi512_si256(ham)),
+        dok(1),
+        dok(2),
+    );
+    let f = _mm512_sub_epi32(
+        _mm512_mullo_epi32(_mm512_add_epi32(b, c), _mm512_set1_epi32(9)),
+        _mm512_add_epi32(a, d),
+    );
+    let f = _mm512_srai_epi32::<4>(_mm512_add_epi32(f, _mm512_set1_epi32(8)));
+    let f = _mm512_min_epi32(
+        _mm512_max_epi32(f, _mm512_setzero_si512()),
+        _mm512_set1_epi32(bitdepth_max),
+    );
+    let f = _mm512_castsi256_si512(_mm512_cvtepi32_epi16(f));
+    _mm512_permutex2var_epi16(ham, mem::load_i16x32(&SERPISTIR16), f)
+}
+
+/// 16 bpc `z2`, `w, h ∈ {4, 8, 16}` ve `w * h ≥ 32`: kenar hazırlığı (süzgeç /
+/// yukarı örnekleme) bellek tamponu olmadan iki yazmaçta yapılır; sol dizi
+/// şerit `a`, üst dizi şerit `b` (dav1d `ipred16_avx512.asm` z2 yöntemi).
+/// `false`: kenar tamponu pencereye uymuyor (çağıran genel yola düşer).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn z2_yazmac_avx512(
+    dst: &mut [u8],
+    dst_stride: usize,
+    edge: Edge<'_>,
+    width: usize,
+    height: usize,
+    angle: usize,
+    max_width: usize,
+    max_height: usize,
+    bitdepth_max: u16,
+) -> bool {
+    if edge.topleft < 2 * height {
+        return false;
+    }
+    let base_angle = angle & 511;
+    let is_sm = ((angle >> 9) & 1) != 0;
+    let enable = (angle >> 10) != 0;
+    let wh = width + height;
+    let mut dy = DR_INTRA_DERIVATIVE[(base_angle - 90) >> 1] as i16;
+    let mut dx = DR_INTRA_DERIVATIVE[(180 - base_angle) >> 1] as i16;
+    let ul = enable && get_upsample(wh, 180 - base_angle, is_sm);
+    let ua = enable && get_upsample(wh, base_angle - 90, is_sm);
+    let sa = if enable && !ua {
+        get_filter_strength(wh, base_angle - 90, is_sm)
+    } else {
+        0
+    };
+    let sl = if enable && !ul {
+        get_filter_strength(wh, 180 - base_angle, is_sm)
+    } else {
+        0
+    };
+    let sifir = _mm512_setzero_si512();
+    let a_ham = mem::load_u16x32_fill(edge.bytes, edge.topleft - 2 * height, sifir);
+    let b_ham = mem::load_u16x32_fill(edge.bytes, edge.topleft, sifir);
+    let ramp = mem::load_i16x32(&RAMPA16);
+    let bmax = i32::from(bitdepth_max);
+    let b = if ua {
+        dx <<= 1;
+        z2r_ust(b_ham, width + 1, ramp, bmax)
+    } else if sa > 0 {
+        let fe = width.min(max_width);
+        z2r_suz(
+            b_ham,
+            ramp,
+            width as i16,
+            (((1u64 << (fe + 1)) - 2) & 0xffff_ffff) as u32,
+            sa,
+        )
+    } else {
+        b_ham
+    };
+    let a = if ul {
+        dy <<= 1;
+        z2r_ust(a_ham, height + 1, ramp, bmax)
+    } else if sl > 0 {
+        let lf = height.saturating_sub(max_height);
+        let m = (((1u64 << height) - 1) & !((1u64 << lf) - 1)) as u32;
+        z2r_suz(a_ham, ramp, height as i16, m, sl)
+    } else {
+        a_ham
+    };
+    let ul = i16::from(ul);
+    z2_dongu_avx512(
+        dst,
+        dst_stride,
+        a,
+        b,
+        32,
+        ((height as i16) << ul) - 1 - ul,
+        dx,
+        dy,
+        ua,
+        ul != 0,
+        width,
+        height,
+    );
+    true
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn ipred_z2_16bpc_avx512_giris(
     dst: &mut [u8],
@@ -1385,6 +1704,23 @@ fn ipred_z2_16bpc_avx512_giris(
     max_height: usize,
     bitdepth_max: u16,
 ) {
+    if width <= 16
+        && height <= 16
+        && width * height >= 32
+        && z2_yazmac_avx512(
+            dst,
+            dst_stride,
+            edge,
+            width,
+            height,
+            angle,
+            max_width,
+            max_height,
+            bitdepth_max,
+        )
+    {
+        return;
+    }
     let z = z2_hazirla_16::<Avx512Kenar16>(
         edge,
         width,
@@ -1394,6 +1730,14 @@ fn ipred_z2_16bpc_avx512_giris(
         max_height,
         bitdepth_max,
     );
+    if matches!(width, 4 | 8 | 16 | 32)
+        && matches!(height, 4 | 8 | 16 | 32)
+        && width * height >= 32
+        && (height << usize::from(z.upsample_left)) + (width << usize::from(z.upsample_above)) + 4
+            <= 64
+    {
+        return z2_pencere_avx512(dst, dst_stride, &z, width, height);
+    }
     let base = TMP_BASE;
     let base_inc_x = 1 + isize::from(z.upsample_above);
     let y_step = 1usize << u32::from(z.upsample_left);

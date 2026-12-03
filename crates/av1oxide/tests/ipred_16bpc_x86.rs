@@ -1154,3 +1154,105 @@ fn ipred16_z_4x4_yazmac_yolu_skaler_ile_ayni() {
         }
     }
 }
+
+/// 16 bpc `z1/z2/z3` yazmaç yolları (4×4 dışındaki bütün boyutlar): açı × bayrak ×
+/// `max_width`/`max_height` uç değerleri × rastgele kenar verisi × hedef adımı,
+/// skaler referansla bit düzeyinde aynı olmalı (`I1`: z2 pencere/yazmaç yolları).
+#[test]
+fn ipred16_z_genel_boyut_yazmac_yollari_skaler_ile_ayni() {
+    let Some(t) =
+        ipred16_tablolari("ipred_16bpc_x86::ipred16_z_genel_boyut_yazmac_yollari_skaler_ile_ayni")
+    else {
+        return;
+    };
+    let scalar_dsp = DspDispatch::select(CpuFlags::from_dav1d_x86_bits(0));
+    const ACILAR: [usize; 27] = [
+        3, 6, 9, 14, 17, 20, 23, 26, 29, 32, 36, 39, 42, 45, 48, 51, 54, 58, 61, 64, 67, 70, 73,
+        76, 81, 84, 87,
+    ];
+    const BOYUTLAR: [usize; 5] = [4, 8, 16, 32, 64];
+    let mut x: u64 = 0x2545_F491_4F6C_DD1D;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    for (bit_depth, bd_max) in [(BitDepth::Ten, 1023u16), (BitDepth::Twelve, 4095u16)] {
+        let simd = t.avx512.for_bit_depth(bit_depth).ipred();
+        let refd = scalar_dsp.for_bit_depth(bit_depth).ipred();
+        for mode in [IntraPredMode::Z1, IntraPredMode::Z2, IntraPredMode::Z3] {
+            let m90 = match mode {
+                IntraPredMode::Z1 => 0,
+                IntraPredMode::Z2 => 90,
+                _ => 180,
+            };
+            for &w in &BOYUTLAR {
+                for &h in &BOYUTLAR {
+                    if (w == 4 && h == 4) || w * h > 64 * 32 || w > 4 * h || h > 4 * w {
+                        continue;
+                    }
+                    for &a in &ACILAR {
+                        for bayrak in [0usize, 512, 1024, 1536] {
+                            let angle = (m90 + a) | bayrak;
+                            let maxlar: [(usize, usize); 5] = if mode == IntraPredMode::Z2 {
+                                [
+                                    (65536, 65536),
+                                    (1, h),
+                                    (w / 2, h / 2),
+                                    (w, 1),
+                                    (w + 4, h + 4),
+                                ]
+                            } else {
+                                [(0, 0); 5]
+                            };
+                            for &(mw, mh) in
+                                maxlar
+                                    .iter()
+                                    .take(if mode == IntraPredMode::Z2 { 5 } else { 1 })
+                            {
+                                let (back, front) = kenar_okuma_araligi(mode, w, h, angle).unwrap();
+                                let len = (back + 1 + front) * 2;
+                                let mut edge = vec![0u8; len];
+                                for c in edge.as_chunks_mut::<2>().0 {
+                                    *c = ((rnd() >> 20) as u16 & bd_max).to_le_bytes();
+                                }
+                                let stride = 2 * w + 32;
+                                let mut out_a = vec![0x55u8; h * stride];
+                                let mut out_b = vec![0x55u8; h * stride];
+                                simd.intra_pred[mode.index()](
+                                    &mut out_a,
+                                    stride,
+                                    Edge::new(&edge, back * 2),
+                                    w,
+                                    h,
+                                    angle,
+                                    mw,
+                                    mh,
+                                    bit_depth,
+                                    bd_max,
+                                );
+                                refd.intra_pred[mode.index()](
+                                    &mut out_b,
+                                    stride,
+                                    Edge::new(&edge, back * 2),
+                                    w,
+                                    h,
+                                    angle,
+                                    mw,
+                                    mh,
+                                    bit_depth,
+                                    bd_max,
+                                );
+                                assert_eq!(
+                                    out_a, out_b,
+                                    "{mode:?} {w}x{h} {bit_depth:?} angle={angle} mw={mw} mh={mh}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
