@@ -981,68 +981,51 @@ impl RefMvs {
             // (T40: `test30` k2, by4=0 bx4=54, `n_mvs` 1 ↔ 2). Ayrıca
             // `globalmv_ctx` yanlış hücreden hesaplanıyordu. Burada koşu
             // mantığı birebir kurulur.
-            // Hücreler dolgusuz 8 baytlık `u64` olarak saklanır: 6 baytlık
-            // `TemporalBlock` dizisini LLVM hücre hücre bayt+dword yazılarıyla
-            // sıfırlıyordu (find'ın ~%10'u); `u64` dizisi vektörlü `memset`'tir.
-            let paketle = |b: TemporalBlock| {
-                u64::from(b.mv.y as u16)
-                    | (u64::from(b.mv.x as u16) << 16)
-                    | (u64::from(b.ref_) << 32)
-            };
-            let ac = |p: u64| TemporalBlock {
-                mv: Mv {
-                    y: p as u16 as i16,
-                    x: (p >> 16) as u16 as i16,
-                },
-                ref_: (p >> 32) as u8,
-            };
-            let mut cells = [0u64; 64];
-            let mut cells_len = 0usize;
+            // Hücre `u64` olarak paketlenir (`y | x << 16 | ref << 32`); geçersiz
+            // MV (`INVALID_MV`) kanonik biçimde `ref = 0` ile yazılır. Böylece
+            // koşu eşitliği (`refmvs.c:426-430`: INVALID_MV'de `.ref` okunmaz)
+            // tek 64 bit karşılaştırmadır ve `ref - 1 < 31` denetimi geçersiz
+            // hücreyi de eler. Koşular akışla birleştirilir (ara dizi yok).
+            let tp = TemporalParams::new(self, ref_pair, tgmv[0]);
+            let mut run = 0u64;
+            let mut len = 0usize;
+            let mut first = true;
             let mut y = 0usize;
             while y < h8 {
                 let row = (by8 + y) * stride + bx8;
                 let mut x = 0usize;
                 while x < w8 {
-                    cells[cells_len] =
-                        paketle(self.rp_proj.get(row + x).copied().unwrap_or_default());
-                    cells_len += 1;
+                    let c = paketle_hucre(self.rp_proj.get(row + x).copied().unwrap_or_default());
+                    if len != 0 && c == run {
+                        len += 1;
+                    } else {
+                        if len != 0 {
+                            let gctx = if first {
+                                first = false;
+                                Some(&mut globalmv_ctx)
+                            } else {
+                                None
+                            };
+                            hits += add_temporal_candidate(
+                                &tp,
+                                &mut stack,
+                                &mut cnt,
+                                run,
+                                gctx,
+                                (2 * len) as i32,
+                            );
+                        }
+                        run = c;
+                        len = 1;
+                    }
                     x += step_h;
                 }
                 y += step_v;
             }
-            let cells = &cells[..cells_len];
-            let mut idx = 0usize;
-            let mut first = true;
-            while idx < cells.len() {
-                let run = ac(cells[idx]);
-                let mut len = 1usize;
-                while idx + len < cells.len() {
-                    let b = ac(cells[idx + len]);
-                    // `refmvs.c:426-430`: INVALID_MV eşitliğinde `.ref`
-                    // okunmaz (iki geçersiz hücre aynı koşudur).
-                    if b.mv.n() == run.mv.n() && (b.mv.is_invalid() || b.ref_ == run.ref_) {
-                        len += 1;
-                    } else {
-                        break;
-                    }
-                }
-                let gctx = if first {
-                    first = false;
-                    Some(&mut globalmv_ctx)
-                } else {
-                    None
-                };
-                hits += add_temporal_candidate(
-                    self,
-                    &mut stack,
-                    &mut cnt,
-                    run,
-                    ref_pair,
-                    gctx,
-                    tgmv,
-                    (2 * len) as i32,
-                );
-                idx += len;
+            if len != 0 {
+                let gctx = if first { Some(&mut globalmv_ctx) } else { None };
+                hits +=
+                    add_temporal_candidate(&tp, &mut stack, &mut cnt, run, gctx, (2 * len) as i32);
             }
             // Sağ-alt/sol-alt köşe adayları (`refmvs.c:445-465`).
             if bw4.min(bh4) >= 2 && bw4.max(bh4) < 16 {
@@ -1053,7 +1036,12 @@ impl RefMvs {
                 if has_bottom && bx8 > (tile.col_start >> 1).max(bx8 & !7) {
                     let rb = self.rp_proj.get(row + bx8 - 1).copied().unwrap_or_default();
                     hits += add_temporal_candidate(
-                        self, &mut stack, &mut cnt, rb, ref_pair, None, tgmv, 2,
+                        &tp,
+                        &mut stack,
+                        &mut cnt,
+                        paketle_hucre(rb),
+                        None,
+                        2,
                     );
                 }
                 if bx8 + bw8 < (tile.col_end >> 1).min((bx8 & !7) + 8) {
@@ -1064,7 +1052,12 @@ impl RefMvs {
                             .copied()
                             .unwrap_or_default();
                         hits += add_temporal_candidate(
-                            self, &mut stack, &mut cnt, rb, ref_pair, None, tgmv, 2,
+                            &tp,
+                            &mut stack,
+                            &mut cnt,
+                            paketle_hucre(rb),
+                            None,
+                            2,
                         );
                     }
                     let has_prev =
@@ -1088,7 +1081,12 @@ impl RefMvs {
                             .copied()
                             .unwrap_or_default();
                         hits += add_temporal_candidate(
-                            self, &mut stack, &mut cnt, rb, ref_pair, None, tgmv, 2,
+                            &tp,
+                            &mut stack,
+                            &mut cnt,
+                            paketle_hucre(rb),
+                            None,
+                            2,
                         );
                     }
                 }
@@ -1384,20 +1382,6 @@ fn fix_int_mv_precision(mv: &mut Mv) {
     mv.y = ((y - (y >> 15) + 3) & !7) as i16;
 }
 
-/// `fix_mv_precision` (`env.h:467-474`).
-#[inline]
-fn fix_mv_precision(hdr: (bool, bool), mv: &mut Mv) {
-    let (force_integer_mv, hp) = hdr;
-    if force_integer_mv {
-        fix_int_mv_precision(mv);
-    } else if !hp {
-        let x = i32::from(mv.x);
-        let y = i32::from(mv.y);
-        mv.x = ((x - (x >> 15)) & !1) as i16;
-        mv.y = ((y - (y >> 15)) & !1) as i16;
-    }
-}
-
 /// `get_gmv_2d` (`env.h:476-522`).
 pub(crate) fn get_gmv_2d(
     gmv: &WarpedMotionParams,
@@ -1551,30 +1535,99 @@ fn add_single_extended_candidate(
     }
 }
 
-/// `add_temporal_candidate` (`refmvs.c:194-238`) — tek referans dalı.
-#[allow(clippy::too_many_arguments)]
+/// Zamansal hücreyi `y | x << 16 | ref << 32` olarak paketler; `INVALID_MV`
+/// kanonik biçimde `ref = 0` yazılır (bkz. koşu taraması).
+#[inline(always)]
+fn paketle_hucre(b: TemporalBlock) -> u64 {
+    let lo = u64::from(b.mv.y as u16) | (u64::from(b.mv.x as u16) << 16);
+    if lo == 0x8000_8000 {
+        lo
+    } else {
+        lo | (u64::from(b.ref_) << 32)
+    }
+}
+
+/// `find` başına bir kez kurulan, zamansal adayların döngü değişmezleri.
+struct TemporalParams {
+    /// `rf->pocdiff[ref_pair[n] - 1]` (tek referansta `num[1]` kullanılmaz).
+    num: [i32; 2],
+    /// İki referans mı?
+    comp: bool,
+    /// `globalmv_ctx` için `tgmv[0]`.
+    tgmv0: Mv,
+    /// `fix_mv_precision` dalsız maskeleri: `v - ((v >> 15) & sign) + add) & and`.
+    sign: i32,
+    add: i32,
+    and: i32,
+}
+
+impl TemporalParams {
+    #[inline(always)]
+    fn new(rf: &RefMvs, ref_pair: [i8; 2], tgmv0: Mv) -> Self {
+        let comp = ref_pair[1] != -1;
+        let (sign, add, and) = if rf.force_integer_mv {
+            (-1, 3, !7)
+        } else if !rf.hp {
+            (-1, 0, !1)
+        } else {
+            (0, 0, -1)
+        };
+        Self {
+            num: [
+                i32::from(rf.pocdiff[usize::from(ref_pair[0] as u8) - 1]),
+                if comp {
+                    i32::from(rf.pocdiff[usize::from(ref_pair[1] as u8) - 1])
+                } else {
+                    0
+                },
+            ],
+            comp,
+            tgmv0,
+            sign,
+            add,
+            and,
+        }
+    }
+
+    /// `fix_mv_precision` (`env.h:467-474`) dalsız biçimde.
+    #[inline(always)]
+    fn duzelt(&self, mut mv: Mv) -> Mv {
+        let f = |v: i16| {
+            let v = i32::from(v);
+            ((v - ((v >> 15) & self.sign) + self.add) & self.and) as i16
+        };
+        mv.y = f(mv.y);
+        mv.x = f(mv.x);
+        mv
+    }
+}
+
+/// `add_temporal_candidate` (`refmvs.c:194-238`) — `p` paketli hücredir
+/// ([`paketle_hucre`]). Aday eklenirse (geçerli hücre) 1, aksi halde 0 döner
+/// (tanılama sayacı).
+#[inline(never)]
 fn add_temporal_candidate(
-    rf: &RefMvs,
+    tp: &TemporalParams,
     stack: &mut [Candidate; 8],
     cnt: &mut usize,
-    rb: TemporalBlock,
-    ref_pair: [i8; 2],
+    p: u64,
     globalmv_ctx: Option<&mut usize>,
-    tgmv: [Mv; 2],
     weight: i32,
 ) -> u32 {
-    if rb.mv == Mv::INVALID || rb.mv.is_invalid() {
+    // `ref` 1..=31 (kanonik geçersiz hücre `ref = 0` olduğundan elenir).
+    let den = ((p >> 32) as u32).wrapping_sub(1);
+    if den >= 31 {
         return 0;
     }
-    if rb.ref_ == 0 || rb.ref_ > 31 {
-        return 0;
-    }
-    let num0 = i32::from(rf.pocdiff[usize::from(ref_pair[0] as u8) - 1]);
-    let mut mv0 = mv_projection_aralikta(rb.mv, num0, usize::from(rb.ref_));
-    fix_mv_precision((rf.force_integer_mv, rf.hp), &mut mv0);
-    if ref_pair[1] == -1 {
+    let den = den as usize + 1;
+    let mv = Mv {
+        y: p as i16,
+        x: (p >> 16) as i16,
+    };
+    let mv0 = tp.duzelt(mv_projection_aralikta(mv, tp.num[0], den));
+    if !tp.comp {
         if let Some(ctx) = globalmv_ctx {
-            *ctx = usize::from((mv0.x.abs_diff(tgmv[0].x) | mv0.y.abs_diff(tgmv[0].y)) >= 16);
+            *ctx = usize::from((mv0.x.abs_diff(tp.tgmv0.x) | mv0.y.abs_diff(tp.tgmv0.y)) >= 16);
         }
         let last = *cnt;
         for c in stack.iter_mut().take(last) {
@@ -1589,9 +1642,7 @@ fn add_temporal_candidate(
             *cnt = last + 1;
         }
     } else {
-        let num1 = i32::from(rf.pocdiff[usize::from(ref_pair[1] as u8) - 1]);
-        let mut mv1 = mv_projection_aralikta(rb.mv, num1, usize::from(rb.ref_));
-        fix_mv_precision((rf.force_integer_mv, rf.hp), &mut mv1);
+        let mv1 = tp.duzelt(mv_projection_aralikta(mv, tp.num[1], den));
         let last = *cnt;
         for c in stack.iter_mut().take(last) {
             if c.mv[0].n() == mv0.n() && c.mv[1].n() == mv1.n() {
@@ -1901,6 +1952,200 @@ mod tests {
         assert_eq!(Mv::INVALID.n(), 0x8000_8000u32 as i32);
         assert!(Mv::INVALID.is_invalid());
         assert!(!Mv::ZERO.is_invalid());
+    }
+
+    /// dav1d `fix_mv_precision` (`env.h:467-474`) — dalsız maskelerin referansı.
+    fn fix_mv_precision_ref(force_int: bool, hp: bool, mv: Mv) -> Mv {
+        let f = |v: i16, int: bool| {
+            let v = i32::from(v);
+            if int {
+                ((v - (v >> 15) + 3) & !7) as i16
+            } else {
+                ((v - (v >> 15)) & !1) as i16
+            }
+        };
+        if force_int {
+            Mv {
+                y: f(mv.y, true),
+                x: f(mv.x, true),
+            }
+        } else if !hp {
+            Mv {
+                y: f(mv.y, false),
+                x: f(mv.x, false),
+            }
+        } else {
+            mv
+        }
+    }
+
+    fn tp_kur(force_int: bool, hp: bool, num: [i32; 2], comp: bool, tgmv0: Mv) -> TemporalParams {
+        let (sign, add, and) = if force_int {
+            (-1, 3, !7)
+        } else if !hp {
+            (-1, 0, !1)
+        } else {
+            (0, 0, -1)
+        };
+        TemporalParams {
+            num,
+            comp,
+            tgmv0,
+            sign,
+            add,
+            and,
+        }
+    }
+
+    /// Dalsız MV hassasiyet düzeltmesi tüm i16 değerlerinde dav1d formülüyle aynıdır.
+    #[test]
+    fn zamansal_hassasiyet_duzeltmesi_referansla_ayni() {
+        for (fi, hp) in [(true, false), (true, true), (false, false), (false, true)] {
+            let tp = tp_kur(fi, hp, [0, 0], false, Mv::ZERO);
+            for v in i16::MIN..=i16::MAX {
+                let mv = Mv {
+                    y: v,
+                    x: v.wrapping_mul(7).wrapping_add(3),
+                };
+                assert_eq!(
+                    tp.duzelt(mv),
+                    fix_mv_precision_ref(fi, hp, mv),
+                    "{fi} {hp} {v}"
+                );
+            }
+        }
+    }
+
+    /// `add_temporal_candidate` (`refmvs.c:194-238`) doğrudan çevirisi; paketli
+    /// hücre yerine `TemporalBlock` alır ve `mv_projection` (aralık denetimli) kullanır.
+    #[allow(clippy::too_many_arguments)]
+    fn add_temporal_ref(
+        tp: &TemporalParams,
+        fi: bool,
+        hp: bool,
+        stack: &mut [Candidate; 8],
+        cnt: &mut usize,
+        rb: TemporalBlock,
+        ctx: Option<&mut usize>,
+        weight: i32,
+    ) -> u32 {
+        use crate::decode::refmvs_tmvs::mv_projection;
+        if rb.mv == Mv::INVALID || rb.ref_ == 0 || rb.ref_ > 31 {
+            return 0;
+        }
+        let mv0 = fix_mv_precision_ref(fi, hp, mv_projection(rb.mv, tp.num[0], i32::from(rb.ref_)));
+        if !tp.comp {
+            if let Some(c) = ctx {
+                *c = usize::from((mv0.x.abs_diff(tp.tgmv0.x) | mv0.y.abs_diff(tp.tgmv0.y)) >= 16);
+            }
+            let last = *cnt;
+            for c in stack.iter_mut().take(last) {
+                if c.mv[0].n() == mv0.n() {
+                    c.weight += weight;
+                    return 1;
+                }
+            }
+            if last < 8 {
+                stack[last].mv[0] = mv0;
+                stack[last].weight = weight;
+                *cnt = last + 1;
+            }
+        } else {
+            let mv1 =
+                fix_mv_precision_ref(fi, hp, mv_projection(rb.mv, tp.num[1], i32::from(rb.ref_)));
+            let last = *cnt;
+            for c in stack.iter_mut().take(last) {
+                if c.mv[0].n() == mv0.n() && c.mv[1].n() == mv1.n() {
+                    c.weight += weight;
+                    return 1;
+                }
+            }
+            if last < 8 {
+                stack[last].mv = [mv0, mv1];
+                stack[last].weight = weight;
+                *cnt = last + 1;
+            }
+        }
+        1
+    }
+
+    /// Paketli/dalsız `add_temporal_candidate`, ardışık rastgele hücrelerle
+    /// (geçersiz, ref 0, ref > 31, yinelenen MV, tüm hassasiyet/tek-çift kipleri)
+    /// referans çeviriyle aynı yığın, sayaç, bağlam ve dönüş değerini verir.
+    #[test]
+    fn add_temporal_candidate_referansla_ayni() {
+        let mut durum = 0x1234_5678_9abc_def0u64;
+        let mut rnd = move || {
+            durum ^= durum << 13;
+            durum ^= durum >> 7;
+            durum ^= durum << 17;
+            durum
+        };
+        for tur in 0..4000 {
+            let fi = tur & 1 != 0;
+            let hp = tur & 2 != 0;
+            let comp = tur & 4 != 0;
+            let num = [(rnd() % 63) as i32 - 31, (rnd() % 63) as i32 - 31];
+            let tgmv0 = Mv {
+                y: (rnd() % 64) as i16 - 32,
+                x: (rnd() % 64) as i16 - 32,
+            };
+            let tp = tp_kur(fi, hp, num, comp, tgmv0);
+            let mut s_a = [Candidate::default(); 8];
+            let mut s_b = [Candidate::default(); 8];
+            let (mut n_a, mut n_b) = (0usize, 0usize);
+            let (mut c_a, mut c_b) = (7usize, 7usize);
+            for k in 0..12 {
+                let sec = rnd() % 8;
+                let mv = match sec {
+                    0 => Mv::INVALID,
+                    1 => Mv { y: i16::MIN, x: 5 },
+                    2 => Mv { y: 5, x: i16::MIN },
+                    3 => Mv {
+                        y: (rnd() % 8) as i16,
+                        x: (rnd() % 8) as i16,
+                    },
+                    _ => Mv {
+                        y: (rnd() % 4096) as i16 - 2048,
+                        x: (rnd() % 4096) as i16 - 2048,
+                    },
+                };
+                let ref_ = match rnd() % 6 {
+                    0 => 0,
+                    1 => 32 + (rnd() % 200) as u8,
+                    _ => 1 + (rnd() % 31) as u8,
+                };
+                let rb = TemporalBlock { mv, ref_ };
+                let weight = 2 * (1 + (rnd() % 4) as i32);
+                let use_ctx = k == 0;
+                let r_a = add_temporal_candidate(
+                    &tp,
+                    &mut s_a,
+                    &mut n_a,
+                    paketle_hucre(rb),
+                    use_ctx.then_some(&mut c_a),
+                    weight,
+                );
+                let r_b = add_temporal_ref(
+                    &tp,
+                    fi,
+                    hp,
+                    &mut s_b,
+                    &mut n_b,
+                    rb,
+                    use_ctx.then_some(&mut c_b),
+                    weight,
+                );
+                assert_eq!((r_a, n_a, c_a), (r_b, n_b, c_b), "tur {tur} k {k}");
+                for i in 0..n_a {
+                    assert_eq!(s_a[i].mv[0], s_b[i].mv[0]);
+                    assert_eq!(s_a[i].weight, s_b[i].weight);
+                    if comp {
+                        assert_eq!(s_a[i].mv[1], s_b[i].mv[1]);
+                    }
+                }
+            }
+        }
     }
 
     /// `iclip` sınırları.
