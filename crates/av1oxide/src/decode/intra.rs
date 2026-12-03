@@ -12378,6 +12378,11 @@ mod tests {
             assert_eq!(p.stride[1], au, "kroma {w}");
             assert_ne!(p.stride[0] & 1023, 0);
             assert_ne!(p.stride[1] & 1023, 0);
+            // Havuz/bütçe yardımcısı gerçek düzlem uzunluklarıyla aynı olmalı.
+            let l = PicBuf::plane_byte_lens(w, 64, ChromaFormat::C420, bd).expect("uzunluk");
+            for i in 0..3 {
+                assert_eq!(p.data[i].len(), l[i], "düzlem {i} genişlik {w}");
+            }
         }
     }
 
