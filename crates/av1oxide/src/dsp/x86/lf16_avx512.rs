@@ -1123,8 +1123,9 @@ fn lpf_h_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
             let mut gx0 = 1;
             while gx0 < w4 {
                 let ncols = (w4 - gx0).min(16);
-                let tile = if n_units >= 4 {
-                    super::lf_avx512::h_tile_topla(
+                let mut zr = [_mm512_setzero_si512(); 16];
+                let tile = n_units >= 4
+                    && super::lf_avx512::h_tile_topla(
                         mask,
                         mask_stride,
                         level,
@@ -1133,13 +1134,11 @@ fn lpf_h_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
                         gx0,
                         gy_chunk,
                         n_units,
-                    )
-                } else {
-                    None
-                };
+                        &mut zr,
+                    );
                 for c in 0..ncols {
                     let gx = gx0 + c;
-                    let ok = if let Some(zr) = tile.as_ref() {
+                    let ok = if tile {
                         let z = zr[c];
                         lpf_h_genis16_govde::<BPC, PLANE>(
                             dst,

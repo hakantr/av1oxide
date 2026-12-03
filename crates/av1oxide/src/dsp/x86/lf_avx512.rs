@@ -1280,8 +1280,11 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
                         _mm_prefetch::<{ _MM_HINT_T0 }>(q.wrapping_add(64).cast());
                     }
                 }
-                let tile = if n_units >= 4 {
-                    h_tile_topla(
+                // Karo çıkış parametresiyle toplanır: `Option<[__m512i; 16]>` döndürmek
+                // 1 KiB'lık bir `memcpy` üretiyordu.
+                let mut zr = [_mm512_setzero_si512(); 16];
+                let tile = n_units >= 4
+                    && h_tile_topla(
                         mask,
                         mask_stride,
                         level,
@@ -1290,13 +1293,11 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
                         gx0,
                         gy0,
                         n_units,
-                    )
-                } else {
-                    None
-                };
+                        &mut zr,
+                    );
                 for c in 0..ncols {
                     let gx = gx0 + c;
-                    let ok = if let Some(zr) = tile.as_ref() {
+                    let ok = if tile {
                         let z = zr[c];
                         lpf_h_genis_govde::<PLANE>(
                             dst,
@@ -1803,20 +1804,21 @@ pub(super) fn h_tile_topla(
     gx0: usize,
     gy0: usize,
     n_units: usize,
-) -> Option<[__m512i; 16]> {
+    zr: &mut [__m512i; 16],
+) -> bool {
     let gl = gy0 + n_units - 1;
     if gx0 == 0
         || mask.len() < gl * mask_stride + gx0 + 16
         || level.len() < gl * lvl_stride + gx0 + 16
     {
-        return None;
+        return false;
     }
     let idx = _mm512_add_epi8(
         mem::load_u8x64(&SEVIYE_DIZIN),
         _mm512_set1_epi8(lvl_idx as i8),
     );
     let z = _mm512_setzero_si512();
-    let mut zr = [z; 16];
+    *zr = [z; 16];
     for k in 0..n_units {
         let gy = gy0 + k;
         let m = mem::load_u8x16(mem::chunk::<u8, 16>(mask, gy * mask_stride + gx0));
@@ -1826,8 +1828,8 @@ pub(super) fn h_tile_topla(
         let v = _mm512_inserti32x4::<1>(v, _mm512_castsi512_si128(cur));
         zr[k] = _mm512_inserti32x4::<2>(v, _mm512_castsi512_si128(prv));
     }
-    devrik16(&mut zr);
-    Some(zr)
+    devrik16(zr);
+    true
 }
 
 /// Bir sütundaki en çok 16 birimin maske/seviye değerlerini birim başına
