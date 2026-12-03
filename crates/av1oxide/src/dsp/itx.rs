@@ -672,6 +672,14 @@ fn itx_bolge_sonu(h: usize, stride: usize, w_bayt: usize) -> Option<usize> {
     (h - 1).checked_mul(stride)?.checked_add(w_bayt)
 }
 
+/// Sözleşme denetimleri için hızlı biçim: `stride ≤ 2^30` iken `(h − 1)·stride + w_bayt`
+/// (`h ≤ 64`) taşamaz, taşma denetimi yoktur; daha büyük adım sözleşme dışıdır (`None`) ve
+/// skaler devire gider (skaler yol kendi tam denetimini yapar).
+#[inline(always)]
+fn itx_bolge_sonu_hizli(h: usize, stride: usize, w_bayt: usize) -> Option<usize> {
+    (stride <= 1 << 30).then(|| (h - 1) * stride + w_bayt)
+}
+
 /// P43: 8 bpc (`bpp = 1`) SIMD `itxfm_add` girişinin O(1) sözleşmesi:
 /// `is_supported(tx, txtp)`, `coeff_len ≥ 1024`, `dst_stride ≥ w`,
 /// `dst_len ≥ (h − 1)·dst_stride + w`, ve WHT/DC-only dışındaki genel yolda
@@ -695,7 +703,9 @@ pub fn itx8_sozlesmesi(
     let eob_ok = matches!(txtp, TxType::WhtWht)
         || (matches!(txtp, TxType::DctDct) && eob == 0)
         || eob < sw * sh;
-    eob_ok && dst_stride >= w && itx_bolge_sonu(h, dst_stride, w).is_some_and(|n| dst_len >= n)
+    eob_ok
+        && dst_stride >= w
+        && itx_bolge_sonu_hizli(h, dst_stride, w).is_some_and(|n| dst_len >= n)
 }
 
 /// P43: 16 bpc (`10`/`12` bit, `bpp = 2`) SIMD `itxfm_add` girişinin O(1)
@@ -724,7 +734,7 @@ pub fn itx16_sozlesmesi(
         || eob < sw * sh;
     eob_ok
         && dst_stride >= w_bayt
-        && itx_bolge_sonu(h, dst_stride, w_bayt).is_some_and(|n| dst_len >= n)
+        && itx_bolge_sonu_hizli(h, dst_stride, w_bayt).is_some_and(|n| dst_len >= n)
 }
 
 /// P43: Sözleşme dışı girdide skaler devir sayacını artırır; tampon ve hücre

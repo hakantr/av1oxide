@@ -1058,6 +1058,9 @@ fn hedef<const R: usize, const W: usize>(
     stride: usize,
     x_off: usize,
 ) -> SatirlarMut<'_, R, W> {
+    // Sözleşme (`itx8_sozlesmesi`) `stride <= 2^30` ister; sınır derleyiciye de bildirilir
+    // (taşma denetimleri düşer).
+    assert!(stride <= 1 << 30, "itx: adım sözleşme dışı");
     SatirlarMut::<R, W>::yeni(dst, x_off, stride).expect("itx: hedef penceresi yetersiz")
 }
 

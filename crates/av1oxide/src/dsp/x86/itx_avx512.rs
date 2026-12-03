@@ -1065,8 +1065,14 @@ fn transpose_16x8_x8_to_z16(cols: &[__m256i; 16]) -> [__m512i; 8] {
 /// `R` satır × 16 bayt hedef penceresi: sınır denetimi çağrı başına **bir kez** yapılır
 /// (satır başına dilim denetimi yoktur); `itx8_sozlesmesi` pencerenin sığdığını zaten garanti eder.
 #[inline(always)]
-fn hedef_penceresi<const R: usize>(dst: &mut [u8], stride: usize) -> SatirlarMut<'_, R, 16> {
-    SatirlarMut::<R, 16>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz")
+fn hedef_penceresi<const R: usize, const W: usize>(
+    dst: &mut [u8],
+    stride: usize,
+) -> SatirlarMut<'_, R, W> {
+    // Sözleşme (`itx8_sozlesmesi`) `stride <= 2^30` ister; sınır derleyiciye de bildirilir
+    // (taşma denetimleri düşer).
+    assert!(stride <= 1 << 30, "itx: adım sözleşme dışı");
+    SatirlarMut::<R, W>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz")
 }
 
 /// `w = 4`: her satırda tam 4 bayt okur, `del` alt 4 `i16` şeridini ekler, `[0, 255]` kırpıp 4 bayt yazar.
@@ -1074,7 +1080,7 @@ fn hedef_penceresi<const R: usize>(dst: &mut [u8], stride: usize) -> SatirlarMut
 #[inline]
 fn ekle_yaz_w4<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m128i; H]) {
     const { assert!(H.is_multiple_of(4)) };
-    let mut d = SatirlarMut::<H, 4>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
+    let mut d = hedef_penceresi::<H, 4>(dst, stride);
     let mut y = 0;
     while y < H {
         let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y)));
@@ -1099,7 +1105,7 @@ fn ekle_yaz_w4<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m128i; H
 #[inline]
 fn ekle_yaz_w8<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m128i; H]) {
     const { assert!(H.is_multiple_of(2)) };
-    let mut d = SatirlarMut::<H, 8>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
+    let mut d = hedef_penceresi::<H, 8>(dst, stride);
     let mut y = 0;
     while y < H {
         let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y)));
@@ -1118,7 +1124,7 @@ fn ekle_yaz_w8<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m128i; H
 #[inline]
 fn ekle_yaz_w8_split<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m256i; H]) {
     const { assert!(H.is_multiple_of(2)) };
-    let mut d = SatirlarMut::<H, 8>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
+    let mut d = hedef_penceresi::<H, 8>(dst, stride);
     let mut y = 0;
     while y < H {
         let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y)));
@@ -1161,7 +1167,7 @@ fn ekle_yaz_w16_z16_cift<const R: usize>(
 #[inline]
 fn ekle_yaz_w16_split_zmm<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m512i; H]) {
     const { assert!(H.is_multiple_of(2)) };
-    let mut d = hedef_penceresi::<H>(dst, stride);
+    let mut d = hedef_penceresi::<H, 16>(dst, stride);
     let mut y = 0;
     while y < H {
         ekle_yaz_w16_z16_cift(&mut d, y, rows[y], rows[y + 1]);
@@ -1192,8 +1198,7 @@ fn dc_only<const W: usize, const H: usize, const SHIFT: u32, const RECT2: bool>(
     let vs = _mm_set1_epi8((-dc).clamp(0, 255) as u8 as i8);
 
     if W == 4 {
-        let mut d =
-            SatirlarMut::<H, 4>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
+        let mut d = hedef_penceresi::<H, 4>(dst, stride);
         let mut y = 0;
         while y < H {
             let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y)));
@@ -1204,8 +1209,7 @@ fn dc_only<const W: usize, const H: usize, const SHIFT: u32, const RECT2: bool>(
             y += 2;
         }
     } else if W == 8 {
-        let mut d =
-            SatirlarMut::<H, 8>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
+        let mut d = hedef_penceresi::<H, 8>(dst, stride);
         let mut y = 0;
         while y < H {
             let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y)));
@@ -1216,8 +1220,7 @@ fn dc_only<const W: usize, const H: usize, const SHIFT: u32, const RECT2: bool>(
             y += 2;
         }
     } else {
-        let mut d =
-            SatirlarMut::<H, 16>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
+        let mut d = hedef_penceresi::<H, 16>(dst, stride);
         for y in 0..H {
             let r = d.satir_mut::<16>(y);
             let v = load_u8x16(r);
@@ -1270,7 +1273,7 @@ fn cekirdek_4x4<const H1D: u8, const V1D: u8>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn ekle_yaz_w4_y8_packed(dst: &mut [u8], stride: usize, y01_45: __m256i, y23_67: __m256i) {
-    let mut d = SatirlarMut::<8, 4>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
+    let mut d = hedef_penceresi::<8, 4>(dst, stride);
     let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(0)));
     let d1 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(1)));
     let d2 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(2)));
@@ -2116,7 +2119,7 @@ fn cekirdek_16x16_dct_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]
     z16_16_gecis!(
         0, 2, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
     );
-    let mut d = hedef_penceresi::<16>(dst, stride);
+    let mut d = hedef_penceresi::<16, 16>(dst, stride);
     ekle_yaz_w16_z16_cift(&mut d, 0, m0, m1);
     ekle_yaz_w16_z16_cift(&mut d, 2, m2, m3);
     ekle_yaz_w16_z16_cift(&mut d, 4, m4, m5);
@@ -2202,7 +2205,54 @@ fn cekirdek_16x16_gecis2<const V1D: u8>(dst: &mut [u8], stride: usize, coeff: &m
     z16_16_gecis!(
         V1D, 2, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
     );
-    let mut d = hedef_penceresi::<16>(dst, stride);
+    let mut d = hedef_penceresi::<16, 16>(dst, stride);
+    ekle_yaz_w16_z16_cift(&mut d, 0, m0, m1);
+    ekle_yaz_w16_z16_cift(&mut d, 2, m2, m3);
+    ekle_yaz_w16_z16_cift(&mut d, 4, m4, m5);
+    ekle_yaz_w16_z16_cift(&mut d, 6, m6, m7);
+    ekle_yaz_w16_z16_cift(&mut d, 8, m8, m9);
+    ekle_yaz_w16_z16_cift(&mut d, 10, m10, m11);
+    ekle_yaz_w16_z16_cift(&mut d, 12, m12, m13);
+    ekle_yaz_w16_z16_cift(&mut d, 14, m14, m15);
+    sifirla_katsayi::<256>(coeff);
+}
+
+/// 16x16 IDTX yolu (seyrek): dağıtıcı işlevin yazmaç baskısını/giriş-çıkış maliyetini büyütmesin diye ayrı.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn cekirdek_16x16_idtx(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
+    let k = _mm512_set1_epi16(27152);
+    let r4 = _mm512_set1_epi16(2048);
+    macro_rules! yukle_idtx {
+        ($off:expr) => {{
+            let v0 = yukle_z16(chunk(coeff, $off));
+            let t1 = _mm512_mulhrs_epi16(v0, k);
+            let v1 = _mm512_avg_epu16(v0, _mm512_srai_epi16::<1>(t1));
+            let t2 = _mm512_mulhrs_epi16(v1, k);
+            let s2 = _mm512_adds_epi16(_mm512_adds_epi16(v1, v1), t2);
+            _mm512_mulhrs_epi16(s2, r4)
+        }};
+    }
+    let mut m0 = yukle_idtx!(0);
+    let mut m1 = yukle_idtx!(16);
+    let mut m2 = yukle_idtx!(32);
+    let mut m3 = yukle_idtx!(48);
+    let mut m4 = yukle_idtx!(64);
+    let mut m5 = yukle_idtx!(80);
+    let mut m6 = yukle_idtx!(96);
+    let mut m7 = yukle_idtx!(112);
+    let mut m8 = yukle_idtx!(128);
+    let mut m9 = yukle_idtx!(144);
+    let mut m10 = yukle_idtx!(160);
+    let mut m11 = yukle_idtx!(176);
+    let mut m12 = yukle_idtx!(192);
+    let mut m13 = yukle_idtx!(208);
+    let mut m14 = yukle_idtx!(224);
+    let mut m15 = yukle_idtx!(240);
+    transpose_16x16_z16_v!(
+        m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
+    );
+    let mut d = hedef_penceresi::<16, 16>(dst, stride);
     ekle_yaz_w16_z16_cift(&mut d, 0, m0, m1);
     ekle_yaz_w16_z16_cift(&mut d, 2, m2, m3);
     ekle_yaz_w16_z16_cift(&mut d, 4, m4, m5);
@@ -2222,47 +2272,7 @@ fn cekirdek_16x16<const H1D: u8, const V1D: u8>(
     eob: usize,
 ) {
     if H1D == 2 && V1D == 2 {
-        let k = _mm512_set1_epi16(27152);
-        let r4 = _mm512_set1_epi16(2048);
-        macro_rules! yukle_idtx {
-            ($off:expr) => {{
-                let v0 = yukle_z16(chunk(coeff, $off));
-                let t1 = _mm512_mulhrs_epi16(v0, k);
-                let v1 = _mm512_avg_epu16(v0, _mm512_srai_epi16::<1>(t1));
-                let t2 = _mm512_mulhrs_epi16(v1, k);
-                let s2 = _mm512_adds_epi16(_mm512_adds_epi16(v1, v1), t2);
-                _mm512_mulhrs_epi16(s2, r4)
-            }};
-        }
-        let mut m0 = yukle_idtx!(0);
-        let mut m1 = yukle_idtx!(16);
-        let mut m2 = yukle_idtx!(32);
-        let mut m3 = yukle_idtx!(48);
-        let mut m4 = yukle_idtx!(64);
-        let mut m5 = yukle_idtx!(80);
-        let mut m6 = yukle_idtx!(96);
-        let mut m7 = yukle_idtx!(112);
-        let mut m8 = yukle_idtx!(128);
-        let mut m9 = yukle_idtx!(144);
-        let mut m10 = yukle_idtx!(160);
-        let mut m11 = yukle_idtx!(176);
-        let mut m12 = yukle_idtx!(192);
-        let mut m13 = yukle_idtx!(208);
-        let mut m14 = yukle_idtx!(224);
-        let mut m15 = yukle_idtx!(240);
-        transpose_16x16_z16_v!(
-            m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
-        );
-        let mut d = hedef_penceresi::<16>(dst, stride);
-        ekle_yaz_w16_z16_cift(&mut d, 0, m0, m1);
-        ekle_yaz_w16_z16_cift(&mut d, 2, m2, m3);
-        ekle_yaz_w16_z16_cift(&mut d, 4, m4, m5);
-        ekle_yaz_w16_z16_cift(&mut d, 6, m6, m7);
-        ekle_yaz_w16_z16_cift(&mut d, 8, m8, m9);
-        ekle_yaz_w16_z16_cift(&mut d, 10, m10, m11);
-        ekle_yaz_w16_z16_cift(&mut d, 12, m12, m13);
-        ekle_yaz_w16_z16_cift(&mut d, 14, m14, m15);
-        sifirla_katsayi::<256>(coeff);
+        cekirdek_16x16_idtx(dst, stride, coeff);
         return;
     }
 
