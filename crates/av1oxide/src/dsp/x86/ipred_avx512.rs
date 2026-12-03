@@ -972,68 +972,61 @@ fn ipred_filter_avx512_giris(
     let t2 = mem::load_u8x16(mem::chunk::<u8, 16>(&taps_bytes, 32));
     let t3 = mem::load_u8x16(mem::chunk::<u8, 16>(&taps_bytes, 48));
     let round8 = _mm_set1_epi16(8);
+    // Döngüye bağlı bağımlılığı kısaltmak için sol komşu (p5, p6) katkısı ayrılır:
+    // `tc` her şeritte (tap5, tap6) çiftidir; bağımsız kısım (p0..p4 ve yuvarlama)
+    // önceden toplanır, kritik zincir yalnız pshufb -> maddubs -> add -> shift -> packus.
+    let t2_odd = _mm_shuffle_epi8(
+        t2,
+        _mm_setr_epi8(1, -1, 3, -1, 5, -1, 7, -1, 9, -1, 11, -1, 13, -1, 15, -1),
+    );
+    let t3_even = _mm_shuffle_epi8(
+        t3,
+        _mm_setr_epi8(-1, 0, -1, 2, -1, 4, -1, 6, -1, 8, -1, 10, -1, 12, -1, 14),
+    );
+    let tc = _mm_or_si128(t2_odd, t3_even);
+    let tasi = _mm_setr_epi8(3, 7, 3, 7, 3, 7, 3, 7, 3, 7, 3, 7, 3, 7, 3, 7);
+    let s01 = _mm_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1);
+    let s23 = _mm_setr_epi8(2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3);
+    let s4 = _mm_setr_epi8(4, -1, 4, -1, 4, -1, 4, -1, 4, -1, 4, -1, 4, -1, 4, -1);
 
+    // Her parça sütunu için bir önceki satır çiftinin alt satırı (4 bayt) yazmaçta/yığında
+    // tutulur: hedef bellekten yeniden yüklemek (iki farklı saklamayı kapsayan yükleme)
+    // iletim bozulması üretiyordu. Başlangıçta üst satır kenardan gelir.
+    let mut ust_satir = [0u32; 8];
+    for (g, u) in ust_satir.iter_mut().enumerate().take(width / 4) {
+        *u = u32::from_le_bytes(*mem::chunk::<u8, 4>(edge.bytes, edge.topleft + 1 + 4 * g));
+    }
     let mut y = 0;
     while y < height {
-        let top_from_edge = y == 0;
         let edge_tl = edge.topleft - y;
         let mut x = 0;
+        // Sol komşu çifti (p5, p6): kenardan; p0 (üst-sol): satır başında kenardan.
+        let mut vc =
+            _mm_set1_epi16(
+                u16::from_le_bytes([edge.bytes[edge_tl - 1], edge.bytes[edge_tl - 2]]) as i16,
+            );
+        let mut p0 = u64::from(edge.bytes[edge_tl]);
         while x < width {
             let group = x / 4;
-            let (p0, p1, p2, p3, p4) = if top_from_edge {
-                if group == 0 {
-                    (
-                        edge.bytes[edge_tl],
-                        edge.bytes[edge.topleft + 1],
-                        edge.bytes[edge.topleft + 2],
-                        edge.bytes[edge.topleft + 3],
-                        edge.bytes[edge.topleft + 4],
-                    )
-                } else {
-                    let col = edge.topleft + 4 * group;
-                    (
-                        edge.bytes[col],
-                        edge.bytes[col + 1],
-                        edge.bytes[col + 2],
-                        edge.bytes[col + 3],
-                        edge.bytes[col + 4],
-                    )
-                }
-            } else {
-                let top_row = (y - 1) * stride;
-                let col = 4 * group;
-                let p0 = if group == 0 {
-                    edge.bytes[edge_tl]
-                } else {
-                    dst[top_row + col - 1]
-                };
-                (
-                    p0,
-                    dst[top_row + col],
-                    dst[top_row + col + 1],
-                    dst[top_row + col + 2],
-                    dst[top_row + col + 3],
-                )
-            };
-            let (p5, p6) = if group == 0 {
-                (edge.bytes[edge_tl - 1], edge.bytes[edge_tl - 2])
-            } else {
-                (dst[y * stride + x - 1], dst[(y + 1) * stride + x - 1])
-            };
-
-            let v01 = _mm_set1_epi16(u16::from_le_bytes([p0, p1]) as i16);
-            let v23 = _mm_set1_epi16(u16::from_le_bytes([p2, p3]) as i16);
-            let v45 = _mm_set1_epi16(u16::from_le_bytes([p4, p5]) as i16);
-            let v60 = _mm_set1_epi16(u16::from_le_bytes([p6, 0]) as i16);
-
-            let acc0 = _mm_add_epi16(_mm_maddubs_epi16(v01, t0), _mm_maddubs_epi16(v23, t1));
-            let acc1 = _mm_add_epi16(_mm_maddubs_epi16(v45, t2), _mm_maddubs_epi16(v60, t3));
-            let sum = _mm_srai_epi16::<4>(_mm_add_epi16(_mm_add_epi16(acc0, acc1), round8));
+            let eski = ust_satir[group & 7];
+            let ust = _mm_cvtsi64_si128(((u64::from(eski) << 8) | p0) as i64);
+            p0 = u64::from(eski >> 24);
+            let v01 = _mm_shuffle_epi8(ust, s01);
+            let v23 = _mm_shuffle_epi8(ust, s23);
+            let v4 = _mm_shuffle_epi8(ust, s4);
+            let ind = _mm_add_epi16(
+                _mm_add_epi16(_mm_maddubs_epi16(v01, t0), _mm_maddubs_epi16(v23, t1)),
+                _mm_add_epi16(_mm_maddubs_epi16(v4, t2), round8),
+            );
+            let sum = _mm_srai_epi16::<4>(_mm_add_epi16(ind, _mm_maddubs_epi16(vc, tc)));
             let packed = _mm_packus_epi16(sum, sum);
             let row1 = _mm_shuffle_epi32::<0x55>(packed);
 
             mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, y * stride + x), packed);
             mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, (y + 1) * stride + x), row1);
+            ust_satir[group & 7] = _mm_cvtsi128_si32(row1) as u32;
+            // Sonraki parçanın sol komşuları: bu parçanın son sütunu (satır y, y + 1).
+            vc = _mm_shuffle_epi8(packed, tasi);
             x += 4;
         }
         y += 2;
