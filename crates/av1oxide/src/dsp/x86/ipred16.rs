@@ -57,8 +57,8 @@ use crate::dsp::ipred::{
 };
 use crate::dsp::ipred_tables::{FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
-    Skaler16, angular_kontrol_16, cfl_ac_kontrol_16, cfl_pred_kontrol_16, pal_pred_kontrol_16,
-    read_px_16, z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
+    Skaler16, angular_kontrol_16, cfl_ac_kontrol_16, cfl_pred_kontrol_16, hizli_4x4_16,
+    pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
 };
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -219,6 +219,53 @@ fn splat_dc_avx2(dst: &mut [u8], dst_stride: usize, width: usize, height: usize,
 }
 
 // ---------------------------------------------------------------------------
+// 4x4 DC / V / H: hafif sözleşme + tek denetimli satır saklama
+// ---------------------------------------------------------------------------
+
+/// 4x4 `DC_PRED`: `(üst_4 + sol_4 + 4) >> 3`; dört satıra ayrı 8 baytlık saklama.
+#[target_feature(enable = "avx2")]
+fn dc_4x4_avx2(dst: &mut [u8], dst_stride: usize, edge: Edge<'_>) {
+    let top = load_u8x8(mem::chunk::<u8, 8>(edge.bytes, edge.topleft + 2));
+    let left = load_u8x8(mem::chunk::<u8, 8>(edge.bytes, edge.topleft - 8));
+    let ones = _mm_set1_epi16(1);
+    let s = _mm_add_epi32(_mm_madd_epi16(top, ones), _mm_madd_epi16(left, ones));
+    let sum = _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32::<0x01>(s)));
+    let dc = _mm_set1_epi16(((sum + 4) >> 3) as i16);
+    let Some(mut r) = mem::SatirlarMut::<4, 8>::yeni(dst, 0, dst_stride) else {
+        panic!("dc_4x4_avx2: hedef pencere dışı");
+    };
+    for y in 0..4 {
+        mem::store_u8x8(r.satir_mut::<8>(y), dc);
+    }
+}
+
+/// 4x4 `VERT_PRED`.
+#[target_feature(enable = "avx2")]
+fn v_4x4_avx2(dst: &mut [u8], dst_stride: usize, edge: Edge<'_>) {
+    let top = load_u8x8(mem::chunk::<u8, 8>(edge.bytes, edge.topleft + 2));
+    let Some(mut r) = mem::SatirlarMut::<4, 8>::yeni(dst, 0, dst_stride) else {
+        panic!("v_4x4_avx2: hedef pencere dışı");
+    };
+    for y in 0..4 {
+        mem::store_u8x8(r.satir_mut::<8>(y), top);
+    }
+}
+
+/// 4x4 `HOR_PRED`: satır `y`, sol kenar `y`'nin tekrarıdır (`E(-1 - y)`).
+#[target_feature(enable = "avx2")]
+fn h_4x4_avx2(dst: &mut [u8], dst_stride: usize, edge: Edge<'_>) {
+    let l = load_u8x8(mem::chunk::<u8, 8>(edge.bytes, edge.topleft - 8));
+    let l4 = _mm_unpacklo_epi16(l, l);
+    let Some(mut r) = mem::SatirlarMut::<4, 8>::yeni(dst, 0, dst_stride) else {
+        panic!("h_4x4_avx2: hedef pencere dışı");
+    };
+    mem::store_u8x8(r.satir_mut::<8>(0), _mm_shuffle_epi32::<0xFF>(l4));
+    mem::store_u8x8(r.satir_mut::<8>(1), _mm_shuffle_epi32::<0xAA>(l4));
+    mem::store_u8x8(r.satir_mut::<8>(2), _mm_shuffle_epi32::<0x55>(l4));
+    mem::store_u8x8(r.satir_mut::<8>(3), _mm_shuffle_epi32::<0x00>(l4));
+}
+
+// ---------------------------------------------------------------------------
 // DC / TopDC / LeftDC / DC128 / V / H
 // ---------------------------------------------------------------------------
 
@@ -234,6 +281,24 @@ fn ipred_dc_16bpc_avx2(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::Dc,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx2Token` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe { dc_4x4_avx2(dst, dst_stride, edge) };
+    }
     if !angular_kontrol_16(
         IntraPredMode::Dc,
         dst,
@@ -414,6 +479,24 @@ fn ipred_v_16bpc_avx2(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::Vert,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx2Token` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe { v_4x4_avx2(dst, dst_stride, edge) };
+    }
     if !angular_kontrol_16(
         IntraPredMode::Vert,
         dst,
@@ -511,6 +594,24 @@ fn ipred_h_16bpc_avx2(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::Hor,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx2Token` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe { h_4x4_avx2(dst, dst_stride, edge) };
+    }
     if !angular_kontrol_16(
         IntraPredMode::Hor,
         dst,
