@@ -347,6 +347,14 @@ pub(crate) struct Golge {
     pub(crate) lr: Option<LrState>,
 }
 
+/// Boşta tüketicide üretilecek film grain şablonları isteği.
+pub(crate) struct GrainIstegi<'a> {
+    pub(crate) bd: BitDepth,
+    pub(crate) chroma: crate::frame::ChromaFormat,
+    pub(crate) data: &'a crate::bitstream::frame_header::FilmGrainData,
+    pub(crate) dsp: &'a crate::dsp::fg::FgDsp,
+}
+
 /// Tüketici parametreleri (kare başına sabit).
 pub(crate) struct Tuketici<'a> {
     pub(crate) hat: &'a Hat,
@@ -364,6 +372,8 @@ pub(crate) struct Tuketici<'a> {
     pub(crate) bd: BitDepth,
     pub(crate) sb128: bool,
     pub(crate) butce: &'a Butce,
+    /// Film grain şablonları: kare başında, ilk paket gelmeden önce üretilir.
+    pub(crate) grain: Option<GrainIstegi<'a>>,
 }
 
 /// Tüketicinin çıktısı.
@@ -372,6 +382,7 @@ pub(crate) struct Cikti {
     pub(crate) pre: Option<LrCdefBackup>,
     pub(crate) tools: ToolCounts,
     pub(crate) hata: Option<Error>,
+    pub(crate) grain: Option<crate::decode::filmgrain::GrainPrep>,
 }
 
 impl Tuketici<'_> {
@@ -382,6 +393,11 @@ impl Tuketici<'_> {
             lr.sayac_baslat(&mut tools);
         }
         let mut hata: Option<Error> = None;
+        // İlk SB satırı çözülürken boşta olan bu iş parçacığı grain şablonlarını üretir.
+        let grain = self
+            .grain
+            .take()
+            .map(|g| crate::decode::filmgrain::on_hazirla(g.bd, g.chroma, g.data, g.dsp));
         let mut okunan = 0usize;
         while let Some(p) = self.hat.al(okunan) {
             okunan += 1;
@@ -397,6 +413,7 @@ impl Tuketici<'_> {
             pre: self.pre,
             tools,
             hata,
+            grain,
         }
     }
 

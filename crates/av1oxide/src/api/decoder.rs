@@ -1805,6 +1805,10 @@ impl Decoder {
                 &self.pool,
                 inloop_filters,
                 strict,
+                // Çıktı karesine grain uygulanacaksa şablonlar kare çözülürken üretilebilir.
+                self.config.apply_grain
+                    && want_output
+                    && crate::decode::filmgrain::has_grain(&header.film_grain.data),
             )
         });
         self.tepe_kat(&butce);
@@ -1826,12 +1830,13 @@ impl Decoder {
                 }
             };
             let decoded_tools = decoded.tools;
-            let (pic, chroma, bd, segmap, tmvs) = (
+            let (pic, chroma, bd, segmap, tmvs, grain_prep) = (
                 decoded.pic,
                 decoded.chroma,
                 decoded.bd,
                 decoded.segmap,
                 decoded.tmvs,
+                decoded.grain_prep,
             );
             self.pool
                 .buf_pool()
@@ -1851,6 +1856,7 @@ impl Decoder {
                     self.outputs_pushed,
                     &mut tools,
                     &out_butce,
+                    grain_prep,
                 )
                 .and_then(|frame| {
                     self.reserve_diagnostics_decoded_tools(&out_butce)?;
@@ -1961,6 +1967,7 @@ impl Decoder {
                 return Ok((decoded, Some((None, tools))));
             }
             let mut tools = decoded.tools;
+            let grain_prep = decoded.grain_prep.take();
             let frame_res = build_output_frame_from_mut_pic(
                 self.config.apply_grain,
                 &self.dsp,
@@ -1973,6 +1980,7 @@ impl Decoder {
                 self.outputs_pushed,
                 &mut tools,
                 &out_butce,
+                grain_prep,
             )
             .and_then(|frame| {
                 self.reserve_diagnostics_decoded_tools(&out_butce)?;
@@ -2487,6 +2495,7 @@ impl Decoder {
                     &pool_w,
                     inloop_filters_w,
                     strict_w,
+                    false,
                 )?;
                 drop(tiles);
                 drop(resolved_refs);
@@ -3903,6 +3912,7 @@ fn build_output_frame_in_place(
     output_seq: u64,
     tools: &mut ToolCounts,
     butce: &Butce,
+    grain_prep: Option<crate::decode::filmgrain::GrainPrep>,
 ) -> Result<Frame> {
     use crate::decode::filmgrain;
     let (_, total) = Frame::plane_byte_lens_and_total(pic.width, pic.height, chroma, bd)?;
@@ -3923,7 +3933,7 @@ fn build_output_frame_in_place(
     }
     fill_fg_tools(fg, tools);
     crate::dsp::profil_bd!(bd);
-    filmgrain::apply_grain_in_place(
+    filmgrain::apply_grain_in_place_onceden(
         &mut frame,
         d,
         mc_identity,
@@ -3931,6 +3941,7 @@ fn build_output_frame_in_place(
         filmgrain::trace_picture(output_seq),
         butce,
         pool,
+        grain_prep,
     )
     .inspect_err(|_| butce.birak(total))?;
     Ok(pool_output_frame(pool, frame, butce.has_limit()))
@@ -3951,6 +3962,7 @@ fn build_output_frame_from_mut_pic(
     output_seq: u64,
     tools: &mut ToolCounts,
     butce: &Butce,
+    grain_prep: Option<crate::decode::filmgrain::GrainPrep>,
 ) -> Result<Frame> {
     use crate::decode::filmgrain;
     let (lens, _) = Frame::plane_byte_lens_and_total(pic.width, pic.height, chroma, bd)?;
@@ -3982,6 +3994,7 @@ fn build_output_frame_from_mut_pic(
         bufs,
         butce,
         pool,
+        grain_prep,
     )
     .map(|frame| pool_output_frame(pool, frame, butce.has_limit()))
 }

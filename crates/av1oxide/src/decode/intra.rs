@@ -604,6 +604,9 @@ pub(crate) struct DecodedFrame {
     pub bh: usize,
     /// Araç sayaçları.
     pub tools: ToolCounts,
+    /// Çıktı karesinin film grain şablonları (SB satırı boru hattının boşta
+    /// tüketicisinde kare çözülürken üretildiyse; aksi hâlde `None`).
+    pub grain_prep: Option<crate::decode::filmgrain::GrainPrep>,
 }
 
 /// dav1d `BlockContext` — yalnız intra kare yolunda kullanılan alanlar.
@@ -10824,6 +10827,7 @@ pub(crate) fn decode_frame(
     pool: &crate::thread::WorkerPool,
     inloop_filters: crate::api::InloopFilters,
     strict_std_compliance: bool,
+    grain_hazirla: bool,
 ) -> Result<DecodedFrame> {
     if hdr.show_existing_frame {
         return Err(Error::Unsupported("show_existing_frame"));
@@ -10949,6 +10953,7 @@ pub(crate) fn decode_frame(
         .as_ref()
         .map_or((false, false, false), |b| (b.lf, b.cdef, b.lr));
     let mut boru_pre: Option<crate::decode::lr::LrCdefBackup> = None;
+    let mut grain_prep: Option<crate::decode::filmgrain::GrainPrep> = None;
     // Kare sonu bağlamı yalnız `tiling.update` karosundan türetilir; diğer
     // karoların bağlamı saklanmaz (dav1d `decode.c:3317-3320`).
     let mut tile_cdfs: Vec<CdfContext> = butce.kapasite(1)?;
@@ -10968,7 +10973,7 @@ pub(crate) fn decode_frame(
             pool,
         )?;
     } else if let Some(boru) = boru {
-        boru_pre = boru_hatti_coz(
+        (boru_pre, grain_prep) = boru_hatti_coz(
             boru,
             &mut dec,
             hdr,
@@ -10979,6 +10984,7 @@ pub(crate) fn decode_frame(
             pool,
             buf_pool,
             &mut work_bufs,
+            grain_hazirla,
         )?;
     } else {
         dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, None)?;
@@ -11212,6 +11218,7 @@ pub(crate) fn decode_frame(
         refpoc,
         bh,
         tools,
+        grain_prep,
     })
 }
 
@@ -11301,7 +11308,11 @@ fn boru_hatti_coz(
     pool: &crate::thread::WorkerPool,
     buf_pool: &DecodeBufPool,
     work_bufs: &mut WorkFrameBufs,
-) -> Result<Option<crate::decode::lr::LrCdefBackup>> {
+    grain_hazirla: bool,
+) -> Result<(
+    Option<crate::decode::lr::LrCdefBackup>,
+    Option<crate::decode::filmgrain::GrainPrep>,
+)> {
     use crate::decode::cdef::{CdefAkis, CdefState};
     use crate::decode::loopfilter::LfFrame;
     use crate::decode::lr::{LrCdefBackup, LrKernels, LrState};
@@ -11418,6 +11429,19 @@ fn boru_hatti_coz(
         bd,
         sb128: dec.sb128,
         butce,
+        grain: if grain_hazirla
+            && crate::decode::filmgrain::has_grain(&hdr.film_grain.data)
+            && !crate::decode::filmgrain::iz_ayarli()
+        {
+            Some(crate::decode::sbpipe::GrainIstegi {
+                bd,
+                chroma,
+                data: &hdr.film_grain.data,
+                dsp: dec.bdsp.fg(),
+            })
+        } else {
+            None
+        },
     };
     // --- eşzamanlı çalıştırma ---------------------------------------------
     let cikti_yuvasi: crate::sync::Mutex<Option<std::thread::Result<Cikti>>> =
@@ -11455,6 +11479,7 @@ fn boru_hatti_coz(
         golge: mut g,
         pre,
         tools: t,
+        grain,
         ..
     } = cikti;
     core::mem::swap(&mut dec.pic.data, &mut g.pic.data);
@@ -11490,7 +11515,7 @@ fn boru_hatti_coz(
     if t.lr_unit_uv != 0 {
         d.lr_unit_uv = t.lr_unit_uv;
     }
-    Ok(pre)
+    Ok((pre, grain))
 }
 
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
@@ -11506,7 +11531,11 @@ fn boru_hatti_coz(
     _pool: &crate::thread::WorkerPool,
     _buf_pool: &DecodeBufPool,
     _work_bufs: &mut WorkFrameBufs,
-) -> Result<Option<crate::decode::lr::LrCdefBackup>> {
+    _grain_hazirla: bool,
+) -> Result<(
+    Option<crate::decode::lr::LrCdefBackup>,
+    Option<crate::decode::filmgrain::GrainPrep>,
+)> {
     Err(Error::Unsupported("SB satırı boru hattı bu hedefte yok"))
 }
 

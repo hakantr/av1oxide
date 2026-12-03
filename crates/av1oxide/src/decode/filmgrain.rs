@@ -151,7 +151,10 @@ fn rows_hash(data: &[u8], stride: usize, rows: usize, row_bytes: usize) -> u64 {
     h
 }
 
-struct GrainPrep {
+/// Kare başına grain şablonları, ölçekleme tabloları ve (8 bpc) `i8` tablolar.
+/// Yalnız film grain parametrelerine bağlıdır; resim verisine değil, bu yüzden
+/// kare çözülürken boşta bir iş parçacığında önceden üretilebilir.
+pub(crate) struct GrainPrep {
     luts: [GrainLut; 3],
     scaling: [[u8; SCALING_TABLO_BOYU]; 3],
     /// 8 bpc AVX512ICL: kare başına bir kez üretilen `i8` tahıl tabloları.
@@ -333,6 +336,41 @@ fn prep_grain(
     GrainPrep { luts, scaling, l8 }
 }
 
+/// Grain şablonlarını kare çözülürken (resim verisinden bağımsız) üretir.
+#[must_use]
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) fn on_hazirla(
+    bd: BitDepth,
+    chroma: ChromaFormat,
+    data: &FilmGrainData,
+    dsp: &FgDsp,
+) -> GrainPrep {
+    prep_grain(0, 0, fg_bd(bd), fg_layout(chroma), data, dsp, None)
+}
+
+/// Film grain izi (`AV1OXIDE_FG_TRACE`) açık mı: açıkken şablonlar sırayla ve
+/// yerinde üretilir (iz çıktısı sırası korunur).
+#[must_use]
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) fn iz_ayarli() -> bool {
+    #[cfg(feature = "std")]
+    {
+        use std::sync::OnceLock;
+        static ACIK: OnceLock<bool> = OnceLock::new();
+        *ACIK.get_or_init(|| std::env::var_os("AV1OXIDE_FG_TRACE").is_some())
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        false
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn fill_luma_strip(
@@ -395,6 +433,22 @@ pub(crate) fn apply_grain_in_place(
     butce: &crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
 ) -> crate::error::Result<()> {
+    apply_grain_in_place_onceden(frame, data, is_id, dsp, trace, butce, pool, None)
+}
+
+/// [`apply_grain_in_place`] + önceden üretilmiş grain şablonları (`onceden`;
+/// yoksa burada üretilir).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_grain_in_place_onceden(
+    frame: &mut Frame,
+    data: &FilmGrainData,
+    is_id: bool,
+    dsp: &FgDsp,
+    trace: Option<u64>,
+    butce: &crate::frame::butce::Butce,
+    pool: &crate::thread::WorkerPool,
+    onceden: Option<GrainPrep>,
+) -> crate::error::Result<()> {
     let w = frame.width();
     let h = frame.height();
     if w == 0 || h == 0 || frame.plane(PlaneType::Y).is_none() {
@@ -412,7 +466,7 @@ pub(crate) fn apply_grain_in_place(
     let do_u = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[0] != 0);
     let do_v = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[1] != 0);
 
-    let prep = prep_grain(w, h, bd, layout, data, dsp, trace);
+    let prep = onceden.unwrap_or_else(|| prep_grain(w, h, bd, layout, data, dsp, trace));
     if !do_y && !do_u && !do_v {
         frame.metadata_mut().film_grain_applied = true;
         return Ok(());
@@ -943,6 +997,7 @@ pub(crate) fn apply_grain_from_pic_mut(
     recycled: [Vec<u8>; 3],
     butce: &crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
+    onceden: Option<GrainPrep>,
 ) -> crate::error::Result<Frame> {
     let bd = fg_bd(bd_in);
     let layout = fg_layout(chroma);
@@ -971,7 +1026,8 @@ pub(crate) fn apply_grain_from_pic_mut(
         use crate::frame::butce::arc_alloc_bytes;
         use alloc::sync::Arc;
 
-        let prep = prep_grain(pic.width, pic.height, bd, layout, data, dsp, None);
+        let prep = onceden
+            .unwrap_or_else(|| prep_grain(pic.width, pic.height, bd, layout, data, dsp, None));
         let source_bytes = arc_alloc_bytes::<[Vec<u8>; 3]>();
         butce.ayir(source_bytes)?;
         let _source_guard = PicGrainTempBudgetGuard {
@@ -1018,7 +1074,7 @@ pub(crate) fn apply_grain_from_pic_mut(
         pic.data[2].as_slice(),
     ];
     apply_grain_into_out_slices(
-        src_data, pic.stride, &mut out, data, is_id, dsp, bd, layout, trace, butce,
+        src_data, pic.stride, &mut out, data, is_id, dsp, bd, layout, trace, butce, onceden,
     )?;
     out.metadata_mut().film_grain_applied = true;
     Ok(out)
@@ -1090,7 +1146,7 @@ pub(crate) fn apply_grain_from_ref_pic(
         pic.data[2].as_slice(),
     ];
     apply_grain_into_out_slices(
-        src_data, pic.stride, &mut out, data, is_id, dsp, bd, layout, trace, butce,
+        src_data, pic.stride, &mut out, data, is_id, dsp, bd, layout, trace, butce, None,
     )?;
     out.metadata_mut().film_grain_applied = true;
     Ok(out)
@@ -1121,6 +1177,7 @@ fn apply_grain_into_out_slices(
     layout: Option<FgLayout>,
     trace: Option<u64>,
     butce: &crate::frame::butce::Butce,
+    onceden: Option<GrainPrep>,
 ) -> crate::error::Result<()> {
     let w = out.width();
     let h = out.height();
@@ -1134,7 +1191,7 @@ fn apply_grain_into_out_slices(
     let do_u = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[0] != 0);
     let do_v = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[1] != 0);
 
-    let prep = prep_grain(w, h, bd, layout, data, dsp, trace);
+    let prep = onceden.unwrap_or_else(|| prep_grain(w, h, bd, layout, data, dsp, trace));
     if !do_y && !do_u && !do_v {
         return Ok(());
     }
@@ -1803,8 +1860,26 @@ mod tests {
                     [Vec::new(), Vec::new(), Vec::new()],
                     &crate::frame::butce::Butce::sinirsiz(),
                     &crate::thread::WorkerPool::new(nth),
+                    None,
                 )
                 .expect("from_pic");
+                // Kare çözülürken önceden üretilen şablonlar aynı çıktıyı verir.
+                let onceden = on_hazirla(bd, chroma, &data(), &FgDsp::scalar_for(fg_bd));
+                let out_onceden = apply_grain_from_pic_mut(
+                    &mut pic,
+                    chroma,
+                    bd,
+                    &data(),
+                    false,
+                    &FgDsp::scalar_for(fg_bd),
+                    None,
+                    [Vec::new(), Vec::new(), Vec::new()],
+                    &crate::frame::butce::Butce::sinirsiz(),
+                    &crate::thread::WorkerPool::new(nth),
+                    Some(onceden),
+                )
+                .expect("from_pic önceden");
+                assert_eq!(out_onceden, out_pic, "önceden üretilen şablonlar nth={nth}");
                 assert_eq!(out_pic.metadata(), out.metadata());
                 assert_eq!(out_pic.plane_count(), out.plane_count());
                 for p in [PlaneType::Y, PlaneType::U, PlaneType::V] {
