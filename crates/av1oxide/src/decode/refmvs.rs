@@ -2024,6 +2024,26 @@ mod tests {
         }
     }
 
+    /// `TemporalParams::new` maskeleri `force_integer_mv`/`hp` kiplerinin
+    /// her birinde dav1d `fix_mv_precision` sonucunu verir (üretim yapıcısı).
+    #[test]
+    fn temporal_params_new_kipleri_referansla_ayni() {
+        for (fi, hp) in [(true, false), (true, true), (false, false), (false, true)] {
+            let mut rf = RefMvs::new_empty(64, 64, crate::dsp::refmvs::RefmvsDsp::SCALAR);
+            rf.force_integer_mv = fi;
+            rf.hp = hp;
+            let tp = TemporalParams::new(&rf, [1, -1], Mv::ZERO);
+            for v in (i16::MIN..=i16::MAX).step_by(3) {
+                let mv = Mv { y: v, x: !v };
+                assert_eq!(
+                    tp.duzelt(mv),
+                    fix_mv_precision_ref(fi, hp, mv),
+                    "{fi} {hp} {v}"
+                );
+            }
+        }
+    }
+
     /// Dalsız MV hassasiyet düzeltmesi tüm i16 değerlerinde dav1d formülüyle aynıdır.
     #[test]
     fn zamansal_hassasiyet_duzeltmesi_referansla_ayni() {
