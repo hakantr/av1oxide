@@ -462,6 +462,33 @@ pub(crate) fn apply_grain_in_place_onceden(
     if w == 0 || h == 0 || frame.plane(PlaneType::Y).is_none() {
         return Ok(());
     }
+    // Önceden üretilmemişse şablon çağıranın yığınında yerinde üretilir (bkz.
+    // `apply_grain_into_out_slices`: yuvaya taşıma 48 KB'lık fazladan kopya doğurur).
+    match onceden {
+        Some(prep) => apply_grain_in_place_prep(&prep, frame, data, is_id, dsp, trace, butce, pool),
+        None => {
+            let bd = fg_bd(frame.bit_depth());
+            let layout = fg_layout(frame.chroma_format());
+            let prep = prep_grain(w, h, bd, layout, data, dsp, trace);
+            apply_grain_in_place_prep(&prep, frame, data, is_id, dsp, trace, butce, pool)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn apply_grain_in_place_prep(
+    prep: &GrainPrep,
+    frame: &mut Frame,
+    data: &FilmGrainData,
+    is_id: bool,
+    dsp: &FgDsp,
+    trace: Option<u64>,
+    butce: &crate::frame::butce::Butce,
+    pool: &crate::thread::WorkerPool,
+) -> crate::error::Result<()> {
+    let w = frame.width();
+    let h = frame.height();
     let bd = fg_bd(frame.bit_depth());
     let layout = fg_layout(frame.chroma_format());
     let bpp = bd.bytes();
@@ -474,15 +501,6 @@ pub(crate) fn apply_grain_in_place_onceden(
     let do_u = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[0] != 0);
     let do_v = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[1] != 0);
 
-    // Yerinde üretim (taşıma/kopya yok); önceden üretilmişse onu kullan.
-    let prep_yerel;
-    let prep = match onceden.as_ref() {
-        Some(p) => &**p,
-        None => {
-            prep_yerel = prep_grain(w, h, bd, layout, data, dsp, trace);
-            &prep_yerel
-        }
-    };
     if !do_y && !do_u && !do_v {
         frame.metadata_mut().film_grain_applied = true;
         return Ok(());
@@ -1187,6 +1205,9 @@ impl Drop for PicGrainTempBudgetGuard<'_> {
     }
 }
 
+/// Grain şablonu önceden üretilmemişse (`onceden` yok) burada, çağıranın
+/// yığınında yerinde üretilir: şablonu `Option`/ertelenmiş atama ile bir
+/// yuvaya taşımak her karede 48 KB'lık fazladan kopya (memcpy) doğurur.
 #[allow(clippy::too_many_arguments)]
 fn apply_grain_into_out_slices(
     src_data: [&[u8]; 3],
@@ -1201,6 +1222,34 @@ fn apply_grain_into_out_slices(
     butce: &crate::frame::butce::Butce,
     onceden: Option<alloc::boxed::Box<GrainPrep>>,
 ) -> crate::error::Result<()> {
+    match onceden {
+        Some(prep) => apply_grain_into_out_slices_prep(
+            &prep, src_data, src_stride, out, data, is_id, dsp, bd, layout, trace, butce,
+        ),
+        None => {
+            let prep = prep_grain(out.width(), out.height(), bd, layout, data, dsp, trace);
+            apply_grain_into_out_slices_prep(
+                &prep, src_data, src_stride, out, data, is_id, dsp, bd, layout, trace, butce,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn apply_grain_into_out_slices_prep(
+    prep: &GrainPrep,
+    src_data: [&[u8]; 3],
+    src_stride: [usize; 3],
+    out: &mut Frame,
+    data: &FilmGrainData,
+    is_id: bool,
+    dsp: &FgDsp,
+    bd: FgBitDepth,
+    layout: Option<FgLayout>,
+    trace: Option<u64>,
+    butce: &crate::frame::butce::Butce,
+) -> crate::error::Result<()> {
     let w = out.width();
     let h = out.height();
     let bpp = bd.bytes();
@@ -1213,14 +1262,6 @@ fn apply_grain_into_out_slices(
     let do_u = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[0] != 0);
     let do_v = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[1] != 0);
 
-    let prep_yerel;
-    let prep = match onceden.as_ref() {
-        Some(p) => &**p,
-        None => {
-            prep_yerel = prep_grain(w, h, bd, layout, data, dsp, trace);
-            &prep_yerel
-        }
-    };
     if !do_y && !do_u && !do_v {
         return Ok(());
     }
