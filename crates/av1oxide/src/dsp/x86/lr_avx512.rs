@@ -47,7 +47,8 @@ use crate::dsp::lr::{
     wiener_skaler_devret, wiener_sozlesmesi,
 };
 use crate::dsp::x86::lr_avx512_sgr::{
-    Ab, Sums, fin_mix, fin3, fin5, h3_satir, h5_satir, h35_satir, row8, vert3, vert5,
+    Ab, Nb3, Nb5, Sums, fin_mix_n, fin3n, fin5n, h3_satir, h5_satir, h35_satir, prep3, prep5, row8,
+    vert3, vert5,
 };
 use crate::dsp::x86::lr_avx512_wiener::{WienerK, wiener_hizli_giris};
 use crate::dsp::x86::lr_sse2::{HOR_STRIDE, LrCtx, PAD_ROW_LEN, RowRef, pad_row_8bpc};
@@ -784,68 +785,7 @@ fn wiener_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, filter: &[[i16; 
 // SGR AVX512ICL (dav1d yöntemi; çekirdekler `lr_avx512_sgr.rs`)
 // ---------------------------------------------------------------------------
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn finish1(
-    dst: &mut [u8],
-    c: &LrCtx<'_>,
-    dst_row: &mut usize,
-    ab: &Ab<3>,
-    ap: &mut [usize; 3],
-    w1: i32,
-) {
-    fin3(dst, *dst_row * c.stride, ab, *ap, c.w, w1);
-    *dst_row += 1;
-    ap.rotate_left(1);
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn finish2(
-    dst: &mut [u8],
-    c: &LrCtx<'_>,
-    dst_row: &mut usize,
-    ab: &Ab<2>,
-    ap: &mut [usize; 2],
-    h: usize,
-    w0: i32,
-) {
-    fin5(dst, *dst_row * c.stride, c.stride, ab, *ap, c.w, h, w0);
-    *dst_row += h;
-    ap.rotate_left(1);
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn finish_mix(
-    dst: &mut [u8],
-    c: &LrCtx<'_>,
-    dst_row: &mut usize,
-    ab5: &Ab<2>,
-    ap5: &mut [usize; 2],
-    ab3: &Ab<4>,
-    ap3: &mut [usize; 4],
-    h: usize,
-    w0: i32,
-    w1: i32,
-) {
-    fin_mix(
-        dst,
-        *dst_row * c.stride,
-        c.stride,
-        ab5,
-        *ap5,
-        ab3,
-        *ap3,
-        c.w,
-        h,
-        w0,
-        w1,
-    );
-    *dst_row += h;
-    ap5.rotate_left(1);
-    ap3.rotate_left(1);
-}
+#[allow(unused_assignments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i32) {
     serit_onceden_getir(dst, c.stride, c.w, h);
@@ -856,9 +796,10 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
     }
     let w = c.w;
     let mut sums = Sums::<3>::new();
-    let mut ab = Ab::<3>::new();
+    let mut ab = Ab::<2>::new();
+    let mut nb = Nb3::new();
+    let mut cur = 0usize;
     let mut sp: [usize; 3];
-    let mut ap = [0usize, 1, 2];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
@@ -869,6 +810,28 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
             h3_satir(&mut sums, $r, &rw, w);
         }};
     }
+    // Akışın ilk `a|b` satırı (`ab[-1]`).
+    macro_rules! e0 {
+        () => {{
+            vert3::<2>(&sums, &mut sp, &mut ab, 0, w, s1);
+        }};
+    }
+    // İkinci satır (`ab[0]`): komşu durumu kurulur.
+    macro_rules! e1 {
+        () => {{
+            vert3::<2>(&sums, &mut sp, &mut ab, 1, w, s1);
+            prep3(&mut nb, &ab.p[0], &ab.p[1], w);
+        }};
+    }
+    // Sonraki her satır (`ab[y+1]`): çıktı satırı `y`.
+    macro_rules! ef {
+        () => {{
+            vert3::<2>(&sums, &mut sp, &mut ab, 0, w, s1);
+            fin3n(dst, dr * c.stride, &mut nb, cur, &ab.p[0], w, w1);
+            dr += 1;
+            cur ^= 1;
+        }};
+    }
 
     let kuyruk = 'akis: {
         if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
@@ -876,17 +839,15 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
             row_h!(RowRef::Lpf(0), 0);
             row_h!(RowRef::Lpf(1), 1);
             row_h!(RowRef::Main(sr), sp[2]);
-            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            e0!();
             sr += 1;
-            ap.rotate_left(1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert1;
             }
             row_h!(RowRef::Main(sr), sp[2]);
-            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            e1!();
             sr += 1;
-            ap.rotate_left(1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -895,17 +856,15 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
             sp = [0, 0, 0];
             row_h!(RowRef::Main(sr), 0);
             sr += 1;
-            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-            ap.rotate_left(1);
+            e0!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert1;
             }
             sp[2] = 1;
             row_h!(RowRef::Main(sr), sp[2]);
-            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            e1!();
             sr += 1;
-            ap.rotate_left(1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -915,9 +874,8 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
 
         loop {
             row_h!(RowRef::Main(sr), sp[2]);
-            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            ef!();
             sr += 1;
-            finish1(dst, c, &mut dr, &ab, &mut ap, w1);
             h -= 1;
             if h == 0 {
                 break;
@@ -928,11 +886,9 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
             break 'akis Kuyruk::Vert2;
         }
         row_h!(RowRef::Lpf(6), sp[2]);
-        vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1(dst, c, &mut dr, &ab, &mut ap, w1);
+        ef!();
         row_h!(RowRef::Lpf(7), sp[2]);
-        vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1(dst, c, &mut dr, &ab, &mut ap, w1);
+        ef!();
         Kuyruk::Bitti
     };
 
@@ -940,20 +896,18 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
         Kuyruk::Bitti => return,
         Kuyruk::Vert2 => {
             sp[2] = sp[1];
-            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-            finish1(dst, c, &mut dr, &ab, &mut ap, w1);
+            ef!();
         }
         Kuyruk::Vert1 => {
             sp[2] = sp[1];
-            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-            ap.rotate_left(1);
+            e1!();
         }
     }
     sp[2] = sp[1];
-    vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-    finish1(dst, c, &mut dr, &ab, &mut ap, w1);
+    ef!();
 }
 
+#[allow(unused_assignments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i32) {
     serit_onceden_getir(dst, c.stride, c.w, h);
@@ -965,9 +919,9 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
     }
     let w = c.w;
     let mut sums = Sums::<5>::new();
-    let mut ab = Ab::<2>::new();
+    let mut ab = Ab::<1>::new();
+    let mut nb = Nb5::new();
     let mut sp: [usize; 5];
-    let mut ap = [0usize, 1];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
@@ -976,6 +930,22 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
         ($row:expr, $r:expr) => {{
             let rw = row8::<3>(c, dst, $row);
             h5_satir(&mut sums, $r, &rw, w);
+        }};
+    }
+
+    // Akışın ilk `a|b` satırı: `565` durumu kurulur.
+    macro_rules! e0 {
+        () => {{
+            vert5::<1>(&sums, &mut sp, &mut ab, 0, w, s0);
+            prep5(&mut nb, &ab.p[0], w);
+        }};
+    }
+    // Sonraki satır: çıktı satırları (`h` = 2 ya da 1).
+    macro_rules! ef {
+        ($h:expr) => {{
+            vert5::<1>(&sums, &mut sp, &mut ab, 0, w, s0);
+            fin5n(dst, dr * c.stride, c.stride, &mut nb, &ab.p[0], w, $h, w0);
+            dr += $h;
         }};
     }
 
@@ -992,8 +962,7 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
             }
             row_h!(RowRef::Main(sr), 3);
             sr += 1;
-            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            ap.rotate_left(1);
+            e0!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1010,8 +979,7 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
             sp[4] = 1;
             row_h!(RowRef::Main(sr), 1);
             sr += 1;
-            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            ap.rotate_left(1);
+            e0!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1026,8 +994,7 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
             }
             row_h!(RowRef::Main(sr), 3);
             sr += 1;
-            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2(dst, c, &mut dr, &ab, &mut ap, 2, w0);
+            ef!(2);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1044,8 +1011,7 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
             }
             row_h!(RowRef::Main(sr), sp[4]);
             sr += 1;
-            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2(dst, c, &mut dr, &ab, &mut ap, 2, w0);
+            ef!(2);
             h -= 1;
             if h == 0 {
                 break;
@@ -1069,28 +1035,25 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
         }
         Kuyruk::Odd => {
             sp[4] = sp[3];
-            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2(dst, c, &mut dr, &ab, &mut ap, 2, w0);
+            ef!(2);
             true
         }
         Kuyruk::Vert1 => {
             sp[4] = sp[3];
-            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            ap.rotate_left(1);
+            e0!();
             true
         }
     };
     if output_1 {
         sp[3] = sp[2];
         sp[4] = sp[2];
-        vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
-        finish2(dst, c, &mut dr, &ab, &mut ap, 1, w0);
+        ef!(1);
     } else {
-        vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
-        finish2(dst, c, &mut dr, &ab, &mut ap, 2, w0);
+        ef!(2);
     }
 }
 
+#[allow(unused_assignments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn sgr_mix_avx512_giris(
     dst: &mut [u8],
@@ -1111,12 +1074,14 @@ fn sgr_mix_avx512_giris(
     let w = c.w;
     let mut sums5 = Sums::<5>::new();
     let mut sums3 = Sums::<3>::new();
-    let mut ab5 = Ab::<2>::new();
-    let mut ab3 = Ab::<4>::new();
+    let mut ab5 = Ab::<1>::new();
+    let mut ab3 = Ab::<2>::new();
+    let mut nb5 = Nb5::new();
+    let mut nb3 = Nb3::new();
+    let cur = 0usize;
+    let mut n3 = 0usize;
     let mut sp5: [usize; 5];
     let mut sp3: [usize; 3];
-    let mut ap5 = [0usize, 1];
-    let mut ap3 = [0usize, 1, 2, 3];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
@@ -1128,6 +1093,72 @@ fn sgr_mix_avx512_giris(
         }};
     }
 
+    // 3×3 akışının ilk iki `a|b` satırı komşu durumunu kurar; sonrakiler çıktı
+    // grubunun ilk yeni satırıdır (yuva 0).
+    macro_rules! p1 {
+        () => {{
+            let sl = usize::from(n3 == 1);
+            vert3::<2>(&sums3, &mut sp3, &mut ab3, sl, w, s1);
+            if n3 == 1 {
+                prep3(&mut nb3, &ab3.p[0], &ab3.p[1], w);
+            }
+            n3 += 1;
+        }};
+    }
+    // 5×5 akışının ilk satırı: `565` durumu.
+    macro_rules! e5 {
+        () => {{
+            vert5::<1>(&sums5, &mut sp5, &mut ab5, 0, w, s0);
+            prep5(&mut nb5, &ab5.p[0], w);
+        }};
+    }
+    // İki çıktı satırı: yeni 5×5 satırı + ikinci yeni 3×3 satırı (yuva 1).
+    macro_rules! g2 {
+        () => {{
+            vert5::<1>(&sums5, &mut sp5, &mut ab5, 0, w, s0);
+            vert3::<2>(&sums3, &mut sp3, &mut ab3, 1, w, s1);
+            fin_mix_n(
+                dst,
+                dr * c.stride,
+                c.stride,
+                &mut nb5,
+                &ab5.p[0],
+                &mut nb3,
+                cur,
+                &ab3.p[0],
+                &ab3.p[1],
+                w,
+                2,
+                w0,
+                w1,
+            );
+            dr += 2;
+        }};
+    }
+    // Tek çıktı satırı: yeni 5×5 ve 3×3 satırları (yuva 0).
+    macro_rules! g1 {
+        () => {{
+            vert5::<1>(&sums5, &mut sp5, &mut ab5, 0, w, s0);
+            vert3::<2>(&sums3, &mut sp3, &mut ab3, 0, w, s1);
+            fin_mix_n(
+                dst,
+                dr * c.stride,
+                c.stride,
+                &mut nb5,
+                &ab5.p[0],
+                &mut nb3,
+                cur,
+                &ab3.p[0],
+                &ab3.p[0],
+                w,
+                1,
+                w0,
+                w1,
+            );
+            dr += 1;
+        }};
+    }
+
     let kuyruk = 'akis: {
         if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
             sp5 = [0, 0, 1, 2, 3];
@@ -1136,18 +1167,15 @@ fn sgr_mix_avx512_giris(
             row_h35!(RowRef::Lpf(1), 1, 1);
             row_h35!(RowRef::Main(sr), 2, 2);
             sr += 1;
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            ap3.rotate_left(1);
+            p1!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert1;
             }
             row_h35!(RowRef::Main(sr), sp3[2], 3);
             sr += 1;
-            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            ap5.rotate_left(1);
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            ap3.rotate_left(1);
+            e5!();
+            p1!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1158,8 +1186,7 @@ fn sgr_mix_avx512_giris(
             sp3 = [0; 3];
             row_h35!(RowRef::Main(sr), 0, 0);
             sr += 1;
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            ap3.rotate_left(1);
+            p1!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert1;
@@ -1168,10 +1195,8 @@ fn sgr_mix_avx512_giris(
             sp3[2] = 1;
             row_h35!(RowRef::Main(sr), 1, 1);
             sr += 1;
-            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            ap5.rotate_left(1);
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            ap3.rotate_left(1);
+            e5!();
+            p1!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1181,17 +1206,14 @@ fn sgr_mix_avx512_giris(
             sp3[2] = 2;
             row_h35!(RowRef::Main(sr), 2, 2);
             sr += 1;
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            ap3.rotate_left(1);
+            p1!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Odd;
             }
             row_h35!(RowRef::Main(sr), sp3[2], 3);
             sr += 1;
-            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 2, w0, w1);
+            g2!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1202,17 +1224,14 @@ fn sgr_mix_avx512_giris(
         loop {
             row_h35!(RowRef::Main(sr), sp3[2], sp5[3]);
             sr += 1;
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            ap3.rotate_left(1);
+            p1!();
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Odd;
             }
             row_h35!(RowRef::Main(sr), sp3[2], sp5[4]);
             sr += 1;
-            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 2, w0, w1);
+            g2!();
             h -= 1;
             if h == 0 {
                 break;
@@ -1223,8 +1242,7 @@ fn sgr_mix_avx512_giris(
             break 'akis Kuyruk::Vert2;
         }
         row_h35!(RowRef::Lpf(6), sp3[2], sp5[3]);
-        vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-        ap3.rotate_left(1);
+        p1!();
         row_h35!(RowRef::Lpf(7), sp3[2], sp5[4]);
         Kuyruk::Output2
     };
@@ -1235,26 +1253,21 @@ fn sgr_mix_avx512_giris(
             sp5[3] = sp5[2];
             sp5[4] = sp5[2];
             sp3[2] = sp3[1];
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            ap3.rotate_left(1);
+            p1!();
             sp3[2] = sp3[1];
             false
         }
         Kuyruk::Odd => {
             sp5[4] = sp5[3];
             sp3[2] = sp3[1];
-            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 2, w0, w1);
+            g2!();
             true
         }
         Kuyruk::Vert1 => {
             sp5[4] = sp5[3];
             sp3[2] = sp3[1];
-            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            ap5.rotate_left(1);
-            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            ap3.rotate_left(1);
+            e5!();
+            p1!();
             true
         }
     };
@@ -1262,13 +1275,8 @@ fn sgr_mix_avx512_giris(
         sp5[3] = sp5[2];
         sp5[4] = sp5[2];
         sp3[2] = sp3[1];
-        vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-        vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-        ap3.rotate_left(1);
-        finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 1, w0, w1);
+        g1!();
     } else {
-        vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-        vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-        finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 2, w0, w1);
+        g2!();
     }
 }
