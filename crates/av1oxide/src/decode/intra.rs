@@ -11227,6 +11227,12 @@ pub(crate) fn decode_frame(
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 const BORU_EN_AZ_SB_SATIRI: usize = 3;
 
+/// Kare `sbh` SB satırıyla boru hattına yetecek kadar yüksek mi?
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn boru_satiri_yeterli(sbh: usize) -> bool {
+    sbh >= BORU_EN_AZ_SB_SATIRI
+}
+
 /// SB satırı boru hattı için seçilen aşamalar ve ayrılan tüketici işçisi.
 struct BoruIstegi<'p> {
     lf: bool,
@@ -11254,7 +11260,7 @@ fn boru_uygun<'p>(
         return None;
     }
     let sbh = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
-    if sbh < BORU_EN_AZ_SB_SATIRI {
+    if !boru_satiri_yeterli(sbh) {
         return None;
     }
     let lf = run_deblock && dec.lf.is_some();
@@ -13001,6 +13007,18 @@ impl Dec<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Boru hattı eşiği: `BORU_EN_AZ_SB_SATIRI - 1` satırlı kare hatta girmez,
+    /// eşikte ve üstünde girer (432x240, 128'lik SB = 2 satır → kapalı).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn boru_hatti_esigin_iki_tarafi() {
+        assert!(!boru_satiri_yeterli(0));
+        assert!(!boru_satiri_yeterli(2));
+        assert!(boru_satiri_yeterli(BORU_EN_AZ_SB_SATIRI));
+        assert!(boru_satiri_yeterli(BORU_EN_AZ_SB_SATIRI + 1));
+        assert!(!boru_satiri_yeterli(BORU_EN_AZ_SB_SATIRI - 1));
+    }
 
     /// Sıfırdan farklıysa `Scratch::new_with_reuse` kirli tamponları bu bayt
     /// desenine doldurur (zehirleme); çıktının değişmemesi gerekir.

@@ -313,8 +313,8 @@ fn boru_kare_sayisi() -> u64 {
 /// SB satırı boru hattı (`decode::sbpipe`): son süzgeçler giriş çözümüyle
 /// örtüşür. Hattın gerçekten kullanıldığı (kare sayacı artar) ve çıktının
 /// `n_threads = 1` (boru hattı yok) ile iş parçacığı sayısından bağımsız bit
-/// özdeş olduğu doğrulanır. Fixture akışları 432x240 (4 SB satırı) olduğundan
-/// hat devrededir; 10 bit 4:2:2 film grain akışı ikincil biçimleri kapsar.
+/// özdeş olduğu doğrulanır. ccvb (480p, 4 SB satırı) hattı kullanır; 432x240
+/// fixture'ları eşiğin altındadır (bkz. `sbpipe_esik.rs`).
 #[test]
 fn sb_satiri_boru_hatti_kullanilir_ve_iki_ucta_bit_ayni() {
     let root = repo_root();
