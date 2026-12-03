@@ -229,6 +229,7 @@ fn luma_ort_16<const SUBX: usize, const SUBY: usize>(
 /// AVX2 `_mm256_madd_epi16` şeritleriyle `ust` dizisine biriktirir, aynı satırın
 /// (`yy == y`) ardışık bağımlı `LAG` sol komşusunu skaler tamamlar.
 #[target_feature(enable = "avx2")]
+#[inline]
 pub(super) fn ar_suz_lag_16<
     const BPC: u32,
     const W: usize,
