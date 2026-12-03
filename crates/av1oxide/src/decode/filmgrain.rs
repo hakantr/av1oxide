@@ -347,8 +347,16 @@ pub(crate) fn on_hazirla(
     chroma: ChromaFormat,
     data: &FilmGrainData,
     dsp: &FgDsp,
-) -> GrainPrep {
-    prep_grain(0, 0, fg_bd(bd), fg_layout(chroma), data, dsp, None)
+) -> alloc::boxed::Box<GrainPrep> {
+    alloc::boxed::Box::new(prep_grain(
+        0,
+        0,
+        fg_bd(bd),
+        fg_layout(chroma),
+        data,
+        dsp,
+        None,
+    ))
 }
 
 /// Film grain izi (`AV1OXIDE_FG_TRACE`) açık mı: açıkken şablonlar sırayla ve
@@ -447,7 +455,7 @@ pub(crate) fn apply_grain_in_place_onceden(
     trace: Option<u64>,
     butce: &crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
-    onceden: Option<GrainPrep>,
+    onceden: Option<alloc::boxed::Box<GrainPrep>>,
 ) -> crate::error::Result<()> {
     let w = frame.width();
     let h = frame.height();
@@ -466,7 +474,15 @@ pub(crate) fn apply_grain_in_place_onceden(
     let do_u = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[0] != 0);
     let do_v = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[1] != 0);
 
-    let prep = onceden.unwrap_or_else(|| prep_grain(w, h, bd, layout, data, dsp, trace));
+    // Yerinde üretim (taşıma/kopya yok); önceden üretilmişse onu kullan.
+    let prep_yerel;
+    let prep = match onceden.as_ref() {
+        Some(p) => &**p,
+        None => {
+            prep_yerel = prep_grain(w, h, bd, layout, data, dsp, trace);
+            &prep_yerel
+        }
+    };
     if !do_y && !do_u && !do_v {
         frame.metadata_mut().film_grain_applied = true;
         return Ok(());
@@ -510,7 +526,7 @@ pub(crate) fn apply_grain_in_place_onceden(
             u_stride,
             v_stride,
             luma_save_stride,
-            &prep,
+            prep,
             rows,
             butce,
             pool,
@@ -997,7 +1013,7 @@ pub(crate) fn apply_grain_from_pic_mut(
     recycled: [Vec<u8>; 3],
     butce: &crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
-    onceden: Option<GrainPrep>,
+    onceden: Option<alloc::boxed::Box<GrainPrep>>,
 ) -> crate::error::Result<Frame> {
     let bd = fg_bd(bd_in);
     let layout = fg_layout(chroma);
@@ -1026,8 +1042,14 @@ pub(crate) fn apply_grain_from_pic_mut(
         use crate::frame::butce::arc_alloc_bytes;
         use alloc::sync::Arc;
 
-        let prep = onceden
-            .unwrap_or_else(|| prep_grain(pic.width, pic.height, bd, layout, data, dsp, None));
+        let prep_yerel;
+        let prep = match onceden.as_ref() {
+            Some(p) => &**p,
+            None => {
+                prep_yerel = prep_grain(pic.width, pic.height, bd, layout, data, dsp, None);
+                &prep_yerel
+            }
+        };
         let source_bytes = arc_alloc_bytes::<[Vec<u8>; 3]>();
         butce.ayir(source_bytes)?;
         let _source_guard = PicGrainTempBudgetGuard {
@@ -1052,7 +1074,7 @@ pub(crate) fn apply_grain_from_pic_mut(
             do_y,
             do_u,
             do_v,
-            &prep,
+            prep,
             rows,
             butce,
             pool,
@@ -1177,7 +1199,7 @@ fn apply_grain_into_out_slices(
     layout: Option<FgLayout>,
     trace: Option<u64>,
     butce: &crate::frame::butce::Butce,
-    onceden: Option<GrainPrep>,
+    onceden: Option<alloc::boxed::Box<GrainPrep>>,
 ) -> crate::error::Result<()> {
     let w = out.width();
     let h = out.height();
@@ -1191,7 +1213,14 @@ fn apply_grain_into_out_slices(
     let do_u = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[0] != 0);
     let do_v = do_uv && (data.chroma_scaling_from_luma || data.num_uv_points[1] != 0);
 
-    let prep = onceden.unwrap_or_else(|| prep_grain(w, h, bd, layout, data, dsp, trace));
+    let prep_yerel;
+    let prep = match onceden.as_ref() {
+        Some(p) => &**p,
+        None => {
+            prep_yerel = prep_grain(w, h, bd, layout, data, dsp, trace);
+            &prep_yerel
+        }
+    };
     if !do_y && !do_u && !do_v {
         return Ok(());
     }

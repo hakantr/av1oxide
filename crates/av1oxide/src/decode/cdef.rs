@@ -960,6 +960,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
 /// verilmelidir; `durum` aralıklar arasında taşınır (SB satırı boru hattı
 /// bantları satır satır sürer).
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+#[inline(always)]
 fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>(
     o: &SiraliOrtak<'_>,
     pic: &mut PicBuf,

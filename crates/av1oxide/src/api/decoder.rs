@@ -3912,7 +3912,7 @@ fn build_output_frame_in_place(
     output_seq: u64,
     tools: &mut ToolCounts,
     butce: &Butce,
-    grain_prep: Option<crate::decode::filmgrain::GrainPrep>,
+    grain_prep: Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
 ) -> Result<Frame> {
     use crate::decode::filmgrain;
     let (_, total) = Frame::plane_byte_lens_and_total(pic.width, pic.height, chroma, bd)?;
@@ -3962,7 +3962,7 @@ fn build_output_frame_from_mut_pic(
     output_seq: u64,
     tools: &mut ToolCounts,
     butce: &Butce,
-    grain_prep: Option<crate::decode::filmgrain::GrainPrep>,
+    grain_prep: Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
 ) -> Result<Frame> {
     use crate::decode::filmgrain;
     let (lens, _) = Frame::plane_byte_lens_and_total(pic.width, pic.height, chroma, bd)?;

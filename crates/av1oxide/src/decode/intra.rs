@@ -606,7 +606,7 @@ pub(crate) struct DecodedFrame {
     pub tools: ToolCounts,
     /// Çıktı karesinin film grain şablonları (SB satırı boru hattının boşta
     /// tüketicisinde kare çözülürken üretildiyse; aksi hâlde `None`).
-    pub grain_prep: Option<crate::decode::filmgrain::GrainPrep>,
+    pub grain_prep: Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
 }
 
 /// dav1d `BlockContext` — yalnız intra kare yolunda kullanılan alanlar.
@@ -10953,7 +10953,7 @@ pub(crate) fn decode_frame(
         .as_ref()
         .map_or((false, false, false), |b| (b.lf, b.cdef, b.lr));
     let mut boru_pre: Option<crate::decode::lr::LrCdefBackup> = None;
-    let mut grain_prep: Option<crate::decode::filmgrain::GrainPrep> = None;
+    let mut grain_prep: Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>> = None;
     // Kare sonu bağlamı yalnız `tiling.update` karosundan türetilir; diğer
     // karoların bağlamı saklanmaz (dav1d `decode.c:3317-3320`).
     let mut tile_cdfs: Vec<CdfContext> = butce.kapasite(1)?;
@@ -11311,7 +11311,7 @@ fn boru_hatti_coz(
     grain_hazirla: bool,
 ) -> Result<(
     Option<crate::decode::lr::LrCdefBackup>,
-    Option<crate::decode::filmgrain::GrainPrep>,
+    Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
 )> {
     use crate::decode::cdef::{CdefAkis, CdefState};
     use crate::decode::loopfilter::LfFrame;
@@ -11534,7 +11534,7 @@ fn boru_hatti_coz(
     _grain_hazirla: bool,
 ) -> Result<(
     Option<crate::decode::lr::LrCdefBackup>,
-    Option<crate::decode::filmgrain::GrainPrep>,
+    Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
 )> {
     Err(Error::Unsupported("SB satırı boru hattı bu hedefte yok"))
 }

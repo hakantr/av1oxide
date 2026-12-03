@@ -382,7 +382,7 @@ pub(crate) struct Cikti {
     pub(crate) pre: Option<LrCdefBackup>,
     pub(crate) tools: ToolCounts,
     pub(crate) hata: Option<Error>,
-    pub(crate) grain: Option<crate::decode::filmgrain::GrainPrep>,
+    pub(crate) grain: Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
 }
 
 impl Tuketici<'_> {
