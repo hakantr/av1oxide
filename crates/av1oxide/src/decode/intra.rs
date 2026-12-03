@@ -11295,6 +11295,7 @@ fn decode_tiles_parallel(
     let cdef_meta = Arc::new(crate::decode::cdef::CdefState {
         noskip: Vec::new(),
         noskip_stride: dec.cdef_state.noskip_stride,
+        noskip_h: dec.cdef_state.noskip_h,
         noskip_x_base: 0,
         noskip_y_base: 0,
         idx64: Vec::new(),
@@ -12340,6 +12341,7 @@ fn decode_tiles_parallel(
                     crate::decode::cdef::CdefState {
                         noskip: Vec::new(),
                         noskip_stride: 1,
+                        noskip_h: 1,
                         noskip_x_base: 0,
                         noskip_y_base: 0,
                         idx64: Vec::new(),

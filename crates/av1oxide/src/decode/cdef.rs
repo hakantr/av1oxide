@@ -121,6 +121,8 @@ pub(crate) struct CdefState {
     pub(crate) noskip: Vec<u8>,
     /// `noskip` satır adımı (8×8 sütun sayısı).
     pub(crate) noskip_stride: usize,
+    /// `noskip` satır sayısı (`noskip.len() / noskip_stride`; blok başına bölme yok).
+    pub(crate) noskip_h: usize,
     /// Karo-yerel `noskip` X tabanı (8×8 biriminde; tam karede `0`).
     pub(crate) noskip_x_base: usize,
     /// Karo-yerel `noskip` Y tabanı (8×8 biriminde; tam karede `0`).
@@ -195,6 +197,7 @@ impl CdefState {
         Ok(Self {
             noskip: butce.reuse_vec(old_noskip, noskip_len, 0)?,
             noskip_stride,
+            noskip_h,
             noskip_x_base: 0,
             noskip_y_base: 0,
             idx64: butce.reuse_vec(old_idx64, idx64_len, -1)?,
@@ -261,6 +264,7 @@ impl CdefState {
         Ok(Self {
             noskip: dolu_vec(noskip_len, 0)?,
             noskip_stride,
+            noskip_h,
             noskip_x_base,
             noskip_y_base,
             idx64: dolu_vec(idx64_len, -1)?,
@@ -321,7 +325,6 @@ impl CdefState {
         if bw4 == 0 || bh4 == 0 {
             return;
         }
-        let noskip_h = self.noskip.len() / self.noskip_stride;
         let x0 = (bx4 >> 1).saturating_sub(self.noskip_x_base);
         let x1 = ((bx4 + bw4 - 1) >> 1)
             .saturating_sub(self.noskip_x_base)
@@ -329,10 +332,19 @@ impl CdefState {
         let y0 = (by4 >> 1).saturating_sub(self.noskip_y_base);
         let y1 = ((by4 + bh4 - 1) >> 1)
             .saturating_sub(self.noskip_y_base)
-            .min(noskip_h - 1);
+            .min(self.noskip_h - 1);
         for y in y0..=y1 {
             let base = y * self.noskip_stride;
-            self.noskip[base + x0..=base + x1].fill(1);
+            let row = &mut self.noskip[base + x0..=base + x1];
+            // Çoğu blok 1-2 sütun kaplar: bellek doldurma çağrısı yerine doğrudan saklama.
+            match row.len() {
+                1 => row[0] = 1,
+                2 => {
+                    row[0] = 1;
+                    row[1] = 1;
+                }
+                _ => row.fill(1),
+            }
         }
     }
 
