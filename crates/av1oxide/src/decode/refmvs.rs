@@ -166,8 +166,6 @@ pub(crate) struct RefMvs {
     force_integer_mv: bool,
     /// `rf->n_mfmvs`, `mfmv_ref`, `mfmv_ref2cur`, `mfmv_ref2ref`.
     mfmv: MfmvPlan,
-    /// Tanılama: temporal aday kullanım sayısı (araç sayacı).
-    pub(crate) temporal_hits: core::sync::atomic::AtomicU64,
 }
 
 impl RefMvs {
@@ -208,7 +206,6 @@ impl RefMvs {
             hp: false,
             force_integer_mv: false,
             mfmv: MfmvPlan::default(),
-            temporal_hits: core::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -272,7 +269,6 @@ impl RefMvs {
             hp: false,
             force_integer_mv: false,
             mfmv: MfmvPlan::default(),
-            temporal_hits: core::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -329,7 +325,6 @@ impl RefMvs {
             hp: self.hp,
             force_integer_mv: self.force_integer_mv,
             mfmv: self.mfmv,
-            temporal_hits: core::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -849,7 +844,9 @@ impl RefMvs {
     /// `dav1d_refmvs_find` (`refmvs.c:349-700`) — yalnız uzamsal yol.
     ///
     /// `intra_edge_flags`: `EDGE_I444_TOP_HAS_RIGHT` biti kullanılır.
-    /// Dönüş: `(aday yığını, aday sayısı, bağlam)`.
+    /// Dönüş: `(aday yığını, aday sayısı, bağlam, zamansal aday sayısı)`; son
+    /// değer tanılama sayacı içindir (`ToolCounts::temporal_candidate`) ve
+    /// ortak sayaç yerine çağrı başına yerel olarak toplanır.
     #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
     pub(crate) fn find(
         &self,
@@ -859,7 +856,7 @@ impl RefMvs {
         by4: usize,
         bx4: usize,
         tile: TileBounds,
-    ) -> ([Candidate; 8], usize, usize) {
+    ) -> ([Candidate; 8], usize, usize, u32) {
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
         let bw4 = usize::from(b_dim[0]);
         let bh4 = usize::from(b_dim[1]);
@@ -966,6 +963,7 @@ impl RefMvs {
         // `globalmv_ctx` **başlık** bayrağından gelir (`refmvs.c:400`), plan
         // türetilmiş `use_ref_frame_mvs`'ten değil.
         let mut globalmv_ctx = usize::from(self.hdr_use_ref_frame_mvs);
+        let mut hits = 0u32;
         if self.use_ref_frame_mvs {
             let stride = self.rp_stride;
             let by8 = by4 >> 1;
@@ -1034,7 +1032,7 @@ impl RefMvs {
                 } else {
                     None
                 };
-                add_temporal_candidate(
+                hits += add_temporal_candidate(
                     self,
                     &mut stack,
                     &mut cnt,
@@ -1054,7 +1052,9 @@ impl RefMvs {
                 let has_bottom = by8 + bh8 < (tile.row_end >> 1).min((by8 & !7) + 8);
                 if has_bottom && bx8 > (tile.col_start >> 1).max(bx8 & !7) {
                     let rb = self.rp_proj.get(row + bx8 - 1).copied().unwrap_or_default();
-                    add_temporal_candidate(self, &mut stack, &mut cnt, rb, ref_pair, None, tgmv, 2);
+                    hits += add_temporal_candidate(
+                        self, &mut stack, &mut cnt, rb, ref_pair, None, tgmv, 2,
+                    );
                 }
                 if bx8 + bw8 < (tile.col_end >> 1).min((bx8 & !7) + 8) {
                     if has_bottom {
@@ -1063,7 +1063,7 @@ impl RefMvs {
                             .get(row + bx8 + bw8)
                             .copied()
                             .unwrap_or_default();
-                        add_temporal_candidate(
+                        hits += add_temporal_candidate(
                             self, &mut stack, &mut cnt, rb, ref_pair, None, tgmv, 2,
                         );
                     }
@@ -1087,7 +1087,7 @@ impl RefMvs {
                             .get(row + bx8 + bw8 - stride)
                             .copied()
                             .unwrap_or_default();
-                        add_temporal_candidate(
+                        hits += add_temporal_candidate(
                             self, &mut stack, &mut cnt, rb, ref_pair, None, tgmv, 2,
                         );
                     }
@@ -1371,7 +1371,7 @@ impl RefMvs {
             );
         }
 
-        (stack, cnt.min(8), ctx)
+        (stack, cnt.min(8), ctx, hits)
     }
 }
 
@@ -1562,18 +1562,16 @@ fn add_temporal_candidate(
     globalmv_ctx: Option<&mut usize>,
     tgmv: [Mv; 2],
     weight: i32,
-) {
+) -> u32 {
     if rb.mv == Mv::INVALID || rb.mv.is_invalid() {
-        return;
+        return 0;
     }
     if rb.ref_ == 0 || rb.ref_ > 31 {
-        return;
+        return 0;
     }
     let num0 = i32::from(rf.pocdiff[usize::from(ref_pair[0] as u8) - 1]);
     let mut mv0 = mv_projection(rb.mv, num0, i32::from(rb.ref_));
     fix_mv_precision((rf.force_integer_mv, rf.hp), &mut mv0);
-    rf.temporal_hits
-        .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     if ref_pair[1] == -1 {
         if let Some(ctx) = globalmv_ctx {
             *ctx = usize::from((mv0.x.abs_diff(tgmv[0].x) | mv0.y.abs_diff(tgmv[0].y)) >= 16);
@@ -1582,7 +1580,7 @@ fn add_temporal_candidate(
         for c in stack.iter_mut().take(last) {
             if c.mv[0].n() == mv0.n() {
                 c.weight += weight;
-                return;
+                return 1;
             }
         }
         if last < 8 {
@@ -1598,7 +1596,7 @@ fn add_temporal_candidate(
         for c in stack.iter_mut().take(last) {
             if c.mv[0].n() == mv0.n() && c.mv[1].n() == mv1.n() {
                 c.weight += weight;
-                return;
+                return 1;
             }
         }
         if last < 8 {
@@ -1607,6 +1605,7 @@ fn add_temporal_candidate(
             *cnt = last + 1;
         }
     }
+    1
 }
 
 /// Tanılama: `dav1d_refmvs_find` çağrı izi — **varsayılan kapalı**.
@@ -1932,12 +1931,12 @@ mod tests {
         // 8x8 (bs=4) intrabc bloğu (0,0)'a yazılır; (2,0)'daki 4x4 blok
         // sol komşusundan aday alır.
         rf.splat_intrabc(0, 0, 2, 2, 4, mv);
-        let (stack, cnt, _ctx) = rf.find([0, -1], 21, 0, 0, 2, tile);
+        let (stack, cnt, _ctx, _) = rf.find([0, -1], 21, 0, 0, 2, tile);
         assert_eq!(cnt, 1, "intrabc komşusu aday olmalı");
         assert_eq!(stack[0].mv[0], mv);
         // Aynı ızgaraya intraref yazılırsa aday kalmaz.
         rf.splat_intra(0, 0, 2, 2, 4);
-        let (_, cnt, _) = rf.find([0, -1], 21, 0, 0, 2, tile);
+        let (_, cnt, _, _) = rf.find([0, -1], 21, 0, 0, 2, tile);
         assert_eq!(cnt, 0, "intraref aday üretmemeli");
     }
 
@@ -1965,7 +1964,7 @@ mod tests {
             col_start: 4,
             col_end: 8,
         };
-        let (_, cnt, _) = rf.find([0, -1], 17, 0, 4, 4, tile);
+        let (_, cnt, _, _) = rf.find([0, -1], 17, 0, 4, 4, tile);
         assert_eq!(cnt, 0, "sol tarama yokken çapraz eklenmemeli");
         // Tile sütunu 0'dan başlarsa iki tarama da yapılır → çapraz eklenir.
         let tile0 = TileBounds {
@@ -1974,7 +1973,7 @@ mod tests {
             col_start: 0,
             col_end: 8,
         };
-        let (stack, cnt, _) = rf.find([0, -1], 17, 0, 4, 4, tile0);
+        let (stack, cnt, _, _) = rf.find([0, -1], 17, 0, 4, 4, tile0);
         assert_eq!(cnt, 1, "iki tarama varken çapraz eklenmeli");
         assert_eq!(stack[0].mv[0], mv);
     }
@@ -2001,7 +2000,7 @@ mod tests {
             col_end: 8,
         };
         // EDGE_I444_TOP_HAS_RIGHT = 1 << 0.
-        let (stack, cnt, ctx) = rf.find([0, -1], 17, 1, 4, 0, tile);
+        let (stack, cnt, ctx, _) = rf.find([0, -1], 17, 1, 4, 0, tile);
         assert_eq!(cnt, 1, "üst-sağ aday eklenmeli");
         assert_eq!(stack[0].mv[0], mv);
         // nearest_match = have_col + have_row = 0 + 1 = 1;
@@ -2038,7 +2037,7 @@ mod tests {
         };
         // 4x4 blok (by4=32, bx4=0): bw4 = bh4 = 1 → max_rows = 2,
         // üst tarama n_rows = 1 verir; n = 2 için ikincil satır = 32-3 = 29.
-        let (stack, cnt, _) = rf.find([0, -1], 21, 0, 32, 0, tile);
+        let (stack, cnt, _, _) = rf.find([0, -1], 21, 0, 32, 0, tile);
         assert_eq!(cnt, 1, "ikincil satır adayı bulunmalı");
         assert_eq!(
             stack[0].mv[0], mv_row29,

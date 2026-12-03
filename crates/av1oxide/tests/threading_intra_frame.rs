@@ -600,3 +600,35 @@ fn cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz() {
         }
     }
 }
+
+/// `temporal_candidate` sayacı çağrı başına yerel toplanır (ortak atomik yok);
+/// zamansal aday kullanan bir akışta değeri korunmalı ve karo/iş parçacığı
+/// sayısından bağımsız olmalıdır (taban değer: `add_temporal_candidate`
+/// çağrılarından önceki atomik sayaçla ölçülen 99, 138).
+#[test]
+fn temporal_candidate_sayaci_zamansal_akista_korunur() {
+    let path = repo_root().join("crates/av1oxide/tests/fixtures/streams/00001105.ivf");
+    let packets = read_packets(&path);
+    let run = |n_threads: usize| {
+        let mut dec = Decoder::new(Config {
+            n_threads,
+            max_frame_delay: 1,
+            ..Config::default()
+        })
+        .expect("decoder");
+        dec.set_collect_diagnostics(true);
+        for pkt in &packets {
+            dec.send_packet(&Packet::new(pkt)).expect("send_packet");
+            while dec.receive_frame().expect("receive_frame").is_some() {}
+        }
+        dec.flush();
+        while dec.receive_frame().expect("receive_frame").is_some() {}
+        dec.decoded_tool_counts()
+            .iter()
+            .map(|t| t.temporal_candidate)
+            .collect::<Vec<u64>>()
+    };
+    let t1 = run(1);
+    assert_eq!(t1, vec![0, 0, 0, 99, 138]);
+    assert_eq!(t1, run(4));
+}

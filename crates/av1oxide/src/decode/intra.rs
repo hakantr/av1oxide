@@ -6065,7 +6065,7 @@ impl<'a> Dec<'a> {
             col_start: self.col_start,
             col_end: self.col_end,
         };
-        let (stack, _ncnt, _nctx) =
+        let (stack, _ncnt, _nctx, _) =
             self.refmvs
                 .find([0, -1], bs, edge_flags, self.by, self.bx, tile);
         let sb128 = u32::from(self.sb128);
@@ -7581,7 +7581,7 @@ impl Dec<'_> {
             b.inter_mode = 0; // NEARESTMV_NEARESTMV
             b.drl_idx = NEAREST_DRL;
             has_subpel_filter = false;
-            let (stack, _n_mvs, _ctx) = self.refmvs.find(
+            let (stack, _n_mvs, _ctx, hits) = self.refmvs.find(
                 [b.ref0 + 1, b.ref1 + 1],
                 bs,
                 edge_flags,
@@ -7593,6 +7593,7 @@ impl Dec<'_> {
             b.mv[1] = stack[0].mv[1];
             fix_mv_precision(self.hdr, &mut b.mv[0]);
             fix_mv_precision(self.hdr, &mut b.mv[1]);
+            self.tools.temporal_candidate += u64::from(hits);
             self.tools.skip_mode += 1;
         } else if is_comp {
             // `decode.c:1429-1619`
@@ -7668,7 +7669,7 @@ impl Dec<'_> {
                 }
             }
 
-            let (stack, n_mvs, ctx) = self.refmvs.find(
+            let (stack, n_mvs, ctx, hits) = self.refmvs.find(
                 [b.ref0 + 1, b.ref1 + 1],
                 bs,
                 edge_flags,
@@ -7676,6 +7677,7 @@ impl Dec<'_> {
                 self.bx,
                 tile,
             );
+            self.tools.temporal_candidate += u64::from(hits);
             b.inter_mode = msac.decode_symbol_adapt(
                 &mut cdf.cells_mut()[base + layout::MODE_comp_inter_mode + ctx * 8..],
                 7,
@@ -7811,9 +7813,10 @@ impl Dec<'_> {
                 _ => self.read_single_ref(msac, cdf, bx4, by4, have_top, have_left),
             };
 
-            let (stack, n_mvs, ctx) =
+            let (stack, n_mvs, ctx, hits) =
                 self.refmvs
                     .find([b.ref0 + 1, -1], bs, edge_flags, self.by, self.bx, tile);
+            self.tools.temporal_candidate += u64::from(hits);
             let seg_force = seg.is_some_and(|s| s.skip || s.globalmv);
             let gmv_params = self.hdr.gmv[usize::from(b.ref0 as u8)];
 
@@ -10675,10 +10678,6 @@ pub(crate) fn decode_frame(
     tools.multi_tile_frame = dec.multi_tile_frame;
     tools.segmentation_frame = dec.segmentation_frame;
     tools.qmatrix_frame = dec.qmatrix_frame;
-    tools.temporal_candidate = dec
-        .refmvs
-        .temporal_hits
-        .load(core::sync::atomic::Ordering::Relaxed);
     tools.lr_units = dec.lr_counts.units;
     tools.lr_switchable_units = dec.lr_counts.switchable_units;
     tools.lr_none_units = dec.lr_counts.none_units;
@@ -10779,7 +10778,6 @@ fn decode_tiles_parallel(
         lr_counts: crate::decode::lr::LrSyntaxCounts,
         segmap: Vec<u8>,
         refmvs: Option<RefMvs>,
-        temporal_hits: u64,
         tools: ToolCounts,
     }
 
@@ -11265,7 +11263,6 @@ fn decode_tiles_parallel(
                     lr_counts: crate::decode::lr::LrSyntaxCounts::default(),
                     segmap: Vec::new(),
                     refmvs: None,
-                    temporal_hits: 0,
                     tools: ToolCounts::default(),
                 })?);
             }
@@ -11434,9 +11431,6 @@ fn decode_tiles_parallel(
             w.lr = lr;
             w.lr_counts = lr_counts;
             w.segmap = segmap;
-            w.temporal_hits = refmvs
-                .temporal_hits
-                .load(core::sync::atomic::Ordering::Relaxed);
             if save_tmvs {
                 w.refmvs = Some(refmvs);
             } else if res.is_ok()
@@ -11474,7 +11468,6 @@ fn decode_tiles_parallel(
             pool.execute_tasks(&mut works, decode_tile)?;
         }
 
-        let mut temporal_hits = 0u64;
         for w in &mut works {
             if let (Some(dst_lr), Some(src_lr)) = (dec.lr.as_mut(), w.lr.take()) {
                 dst_lr.merge_tile_from(&src_lr);
@@ -11485,15 +11478,9 @@ fn decode_tiles_parallel(
             dec.lr_counts.wiener_units += w.lr_counts.wiener_units;
             dec.lr_counts.sgr_units += w.lr_counts.sgr_units;
             dec.tools.merge_from(&w.tools);
-            temporal_hits += w.temporal_hits;
             if w.tile_row * usize::from(hdr.tiling.cols) + w.tile_col == upd_tile {
                 tile_cdfs.push(w.cdf.clone());
             }
-        }
-        if temporal_hits != 0 {
-            dec.refmvs
-                .temporal_hits
-                .fetch_add(temporal_hits, core::sync::atomic::Ordering::Relaxed);
         }
 
         // Faz 2 (`5.C.1`): bu dalganın karolarını `tile_row` şeritlerine `split_at_mut`
