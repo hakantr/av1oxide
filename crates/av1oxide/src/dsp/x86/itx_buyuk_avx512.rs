@@ -4310,9 +4310,9 @@ fn dct_dct_32x64_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
         x16, 1, coeff, 512, 8, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
     );
 
-    transpoz_cift_16x16(coeff, 0, 8, 128);
-    idct64_yaz_w16_qtr_from_coeff(dst, stride, 0, coeff, 0, 256);
-    idct64_yaz_w16_qtr_from_coeff(dst, stride, 16, coeff, 128, 256);
+    transpoz_cift_16x16_z(coeff, 512);
+    idct64_qtr_even_z32(coeff, 512);
+    idct64_qtr_odd_yaz_z32(dst, stride, 0, coeff, 512);
     sifirla_katsayi::<1024>(coeff);
 }
 
