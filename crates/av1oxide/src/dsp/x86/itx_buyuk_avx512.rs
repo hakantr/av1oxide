@@ -53,8 +53,8 @@ use core::arch::x86_64::{
 };
 
 use super::mem::{
-    chunk, chunk_mut, load_u8x16, load_u8x32, load_u8x64, store_i32x8, store_u8x8, store_u8x16,
-    store_u8x32, store_u8x64,
+    chunk, chunk_mut, load_u8x16, load_u8x32, load_u8x64, store_i32x8, store_i32x16, store_u8x8,
+    store_u8x16, store_u8x32, store_u8x64,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::itx::{ItxFn, TxSize, TxType, itx_skaler_devret, itx8_sozlesmesi};
@@ -3134,6 +3134,43 @@ fn transpoz_cift_16x16(coeff: &mut [i32; 1024], dst_lo: usize, dst_step: usize, 
     );
 }
 
+/// `transpoz_cift_16x16` ile aynı iki 16×16 devrik; `lo`/`hi` satırları `[lo_k || hi_k]` olarak
+/// birleştirilip `coeff[dst + k * 16 ..]` içine TEK 64 baytlık saklamayla yazılır (sonraki ZMM
+/// yüklemesi iki ayrı 32 baytlık saklamadan iletim bozulması yaşamaz).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn transpoz_cift_16x16_z(coeff: &mut [i32; 1024], dst: usize) {
+    yukle_ymm16!(coeff, 0, 8 => l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
+    transpose_16x16_ymm_v!(
+        l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15
+    );
+    yukle_ymm16!(coeff, 128, 8 => h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
+    transpose_16x16_ymm_v!(
+        h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15
+    );
+    macro_rules! s {
+        ($k:literal, $l:ident, $h:ident) => {
+            store_i32x16(chunk_mut(coeff, dst + $k * 16), birlestir_zmm($l, $h));
+        };
+    }
+    s!(0, l0, h0);
+    s!(1, l1, h1);
+    s!(2, l2, h2);
+    s!(3, l3, h3);
+    s!(4, l4, h4);
+    s!(5, l5, h5);
+    s!(6, l6, h6);
+    s!(7, l7, h7);
+    s!(8, l8, h8);
+    s!(9, l9, h9);
+    s!(10, l10, h10);
+    s!(11, l11, h11);
+    s!(12, l12, h12);
+    s!(13, l13, h13);
+    s!(14, l14, h14);
+    s!(15, l15, h15);
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn dct_dct_32x32_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
@@ -3164,7 +3201,7 @@ fn dct_dct_32x32_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
         x16, 2, coeff, 512, 8, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
     );
 
-    transpoz_cift_16x16(coeff, 512, 16, 520);
+    transpoz_cift_16x16_z(coeff, 512);
     idct32_yaz_z32_half_from_coeff(dst, stride, 0, coeff, 512, 0);
     sifirla_katsayi::<1024>(coeff);
 }
