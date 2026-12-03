@@ -1723,7 +1723,11 @@ fn filter_block_corner(
 /// Yalnızca şerit sınırlarındaki 2+2 komşu satır (`~2 MiB`) önceden yedeklenir;
 /// tam kare kopyası (`~99 MiB`) ve seri geri birleştirme tamamen ortadan kalkar.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+// Satır dışı: `apply` içine açılınca (apply_sirali gövdelerinin satır içi açılmasından sonra
+// devasa bir çerçeve) işçi kapanışı vq002_t8'de ~%35 daha çok örnek topluyor (kare başına
+// ~0,35 ms duvar); ayrı çerçevede kapanış eski hızına döner.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn apply_parallel_inplace(
     pic: &mut PicBuf,
     cdef: &crate::bitstream::frame_header::CdefParams,
