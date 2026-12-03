@@ -5457,11 +5457,80 @@ const PAL_SEC: [u32; 8] = {
     ]
 };
 
-/// `order_palette` (`decode.c:353-412`).
+/// Tek konumun palet bağlamı ve sıralı renk satırı (`order_palette` gövdesi).
 ///
 /// Bağlam ve baş sıra (en çok 3 renk) dalsız seçimlerle (`cmov`) hesaplanır;
-/// kalan renkler `PAL_KALAN` tablosuyla tek `u64` kaydırmasıyla yerleşir. Satırın
-/// `pal_sz` sonrası baytları sıfırdır (yalnız `0..pal_sz` kullanılır).
+/// kalan renkler `PAL_KALAN` tablosuyla tek `u64` kaydırmasıyla yerleşir.
+/// Dönüş: (bağlam, satır): satırın `k`'ıncı baytı `k`'ıncı sıralı renktir;
+/// `pal_sz` sonrası baytlar sıfırdır (yalnız `0..pal_sz` kullanılır).
+#[inline(always)]
+fn palet_konum(
+    pal_idx: &[u8],
+    base: usize,
+    stride: usize,
+    have_left: bool,
+    have_top: bool,
+    palette_mask: u16,
+) -> (u8, u64) {
+    let (c, head, k, mask): (u8, u64, u32, u16);
+    if !have_left {
+        let v = pal_idx[base - stride];
+        (c, head, k, mask) = (0, u64::from(v), 1, 1 << v);
+    } else if !have_top {
+        let v = pal_idx[base - 1];
+        (c, head, k, mask) = (0, u64::from(v), 1, 1 << v);
+    } else {
+        let l = pal_idx[base - 1];
+        let t = pal_idx[base - stride];
+        let tl = pal_idx[base - stride - 1];
+        // Eşitlik kümesi (t==l, t==tl, l==tl) 3 bitlik dizin; dallanmak yerine
+        // tablodan seçici ve bayt çıkarımı (`PAL_SEC`).
+        let idx = usize::from(t == l) | (usize::from(t == tl) << 1) | (usize::from(l == tl) << 2);
+        let sec = PAL_SEC[idx];
+        let vals = u64::from(t)
+            | (u64::from(l) << 8)
+            | (u64::from(tl) << 16)
+            | (u64::from(t.min(l)) << 24)
+            | (u64::from(t.max(l)) << 32);
+        let e0 = (vals >> (8 * (sec & 7))) & 0xFF;
+        let e1 = (vals >> (8 * ((sec >> 3) & 7))) & 0xFF;
+        k = (sec >> 6) & 3;
+        c = (sec >> 8) as u8;
+        head = e0 | (e1 << 8) | (u64::from(tl) << 16);
+        mask = (1u16 << e0) | (1u16 << e1) | (1u16 << tl);
+    }
+    let rest = PAL_KALAN[usize::from(palette_mask & !mask) & 0xFF];
+    (c, (head & ((1u64 << (8 * k)) - 1)) | (rest << (8 * k)))
+}
+
+/// İkili palet (`pal_sz == 2`) için tek konumun bağlamı ve öncelikli rengi
+/// (dav1d `decode.c:390-425`). Bağlam 1 olanaksızdır (üç ayrı komşu renk
+/// gerekir); sembol 0 öncelikli rengi, 1 öteki rengi seçer (`bit ^ p0`).
+#[inline(always)]
+fn palet_konum_ikili(
+    pal_idx: &[u8],
+    base: usize,
+    stride: usize,
+    have_left: bool,
+    have_top: bool,
+) -> (usize, u8) {
+    if !have_left {
+        (0, pal_idx[base - stride])
+    } else if !have_top {
+        (0, pal_idx[base - 1])
+    } else {
+        let l = pal_idx[base - 1];
+        let t = pal_idx[base - stride];
+        let tl = pal_idx[base - stride - 1];
+        let same_t_l = t == l;
+        let c = 2 + usize::from(same_t_l) + usize::from(same_t_l & (t == tl));
+        (c, if same_t_l { t } else { tl })
+    }
+}
+
+/// `order_palette` (`decode.c:353-412`): bir köşegenin tüm konumları için
+/// bağlam ve sıralı renk satırları (testler ve karşılaştırma için).
+#[cfg(test)]
 fn order_palette(
     pal_idx: &[u8],
     stride: usize,
@@ -5476,38 +5545,8 @@ fn order_palette(
     let mut have_top = i > first;
     let mut base = first + (i - first) * stride;
     for (n, j) in columns.rev().enumerate() {
-        let have_left = j > 0;
-        let (c, head, k, mask): (u8, u64, u32, u16);
-        if !have_left {
-            let v = pal_idx[base - stride];
-            (c, head, k, mask) = (0, u64::from(v), 1, 1 << v);
-        } else if !have_top {
-            let v = pal_idx[base - 1];
-            (c, head, k, mask) = (0, u64::from(v), 1, 1 << v);
-        } else {
-            let l = pal_idx[base - 1];
-            let t = pal_idx[base - stride];
-            let tl = pal_idx[base - stride - 1];
-            // Eşitlik kümesi (t==l, t==tl, l==tl) 3 bitlik dizin; dallanmak yerine
-            // tablodan seçici ve bayt çıkarımı (`PAL_SEC`).
-            let idx =
-                usize::from(t == l) | (usize::from(t == tl) << 1) | (usize::from(l == tl) << 2);
-            let sec = PAL_SEC[idx];
-            let vals = u64::from(t)
-                | (u64::from(l) << 8)
-                | (u64::from(tl) << 16)
-                | (u64::from(t.min(l)) << 24)
-                | (u64::from(t.max(l)) << 32);
-            let e0 = (vals >> (8 * (sec & 7))) & 0xFF;
-            let e1 = (vals >> (8 * ((sec >> 3) & 7))) & 0xFF;
-            k = (sec >> 6) & 3;
-            c = (sec >> 8) as u8;
-            head = e0 | (e1 << 8) | (u64::from(tl) << 16);
-            mask = (1u16 << e0) | (1u16 << e1) | (1u16 << tl);
-        }
+        let (c, row) = palet_konum(pal_idx, base, stride, j > 0, have_top, palette_mask);
         ctx[n] = c;
-        let rest = PAL_KALAN[usize::from(palette_mask & !mask) & 0xFF];
-        let row = (head & ((1u64 << (8 * k)) - 1)) | (rest << (8 * k));
         order[n] = row.to_le_bytes();
         have_top = true;
         base = base + stride - 1;
@@ -6255,32 +6294,60 @@ impl<'a> Dec<'a> {
         let mut pal_tmp = core::mem::take(&mut self.scratch.pal_tmp);
         pal_tmp[0] = first;
         let cm_base = layout::CDF_m + layout::MODE_color_map + ((pl * 7 + pal_sz - 2) * 5) * 8;
-        let mut order = [[0u8; 8]; 64];
-        let mut ctxs = [0u8; 64];
-        for i in 1..4 * (w4 + h4) - 1 {
-            let first = i.min(w4 * 4 - 1);
-            let last = i.saturating_sub(h4 * 4 - 1);
-            order_palette(
-                &pal_tmp,
-                stride,
-                i,
-                last..=first,
-                pal_sz,
-                &mut order,
-                &mut ctxs,
-            );
-            let mut j = first;
-            let mut m = 0usize;
-            while j >= last {
-                let row = cm_base + usize::from(ctxs[m]) * 8;
-                let color_idx = msac.decode_symbol_adapt(&mut cdf.cells_mut()[row..], pal_sz - 1);
-                let value = order[m][color_idx];
-                pal_tmp[(i - j) * stride + j] = value;
-                if j == 0 {
-                    break;
+        let palette_mask = (1u16 << pal_sz) - 1;
+        let cells = cdf.cells_mut();
+        // İkili palet (dav1d `decode.c:390-425`): bağlam 1 olanaksızdır (üç ayrı
+        // komşu renk gerekir); öncelikli renk her zaman tek ve sembol 0/1 onu
+        // değiştirir, bu yüzden simge yerine ikili (bool) çözüm yeter.
+        if pal_sz == 2 {
+            for i in 1..4 * (w4 + h4) - 1 {
+                let first = i.min(w4 * 4 - 1);
+                let last = i.saturating_sub(h4 * 4 - 1);
+                let mut have_top = i > first;
+                let mut base = first + (i - first) * stride;
+                let mut j = first;
+                loop {
+                    let (ctx, p0) = palet_konum_ikili(&pal_tmp, base, stride, j > 0, have_top);
+                    let bit = msac.decode_bool_adapt(&mut cells[cm_base + ctx * 8..]) as u8;
+                    pal_tmp[base] = bit ^ p0;
+                    if j == last {
+                        break;
+                    }
+                    j -= 1;
+                    have_top = true;
+                    base = base + stride - 1;
                 }
-                j -= 1;
-                m += 1;
+            }
+        } else {
+            // Köşegen (dalga cephesi) sırası: her konum bağlamı ve sıralı renk
+            // satırını hesaplar, simgeyi çözer, rengi yerleştirir (ara dizi yok).
+            for i in if pal_sz == 2 {
+                1..1
+            } else {
+                1..4 * (w4 + h4) - 1
+            } {
+                let first = i.min(w4 * 4 - 1);
+                let last = i.saturating_sub(h4 * 4 - 1);
+                let mut have_top = i > first;
+                let mut base = first + (i - first) * stride;
+                let mut j = first;
+                loop {
+                    let (ctx, row) =
+                        palet_konum(&pal_tmp, base, stride, j > 0, have_top, palette_mask);
+                    let cdf_row = &mut cells[cm_base + usize::from(ctx) * 8..];
+                    let color_idx = if pal_sz <= 4 {
+                        msac.decode_symbol_adapt4(cdf_row, pal_sz - 1)
+                    } else {
+                        msac.decode_symbol_adapt8(cdf_row, pal_sz - 1)
+                    };
+                    pal_tmp[base] = (row >> (8 * (color_idx & 7))) as u8;
+                    if j == last {
+                        break;
+                    }
+                    j -= 1;
+                    have_top = true;
+                    base = base + stride - 1;
+                }
             }
         }
         let pal_dsp = self.dsp.pal();
@@ -12557,6 +12624,37 @@ mod tests {
         assert_eq!(segid_from_diff(1, 2, 7), 3);
         assert_eq!(segid_from_diff(7, 7, 7), 0);
         assert_eq!(segid_from_diff(0, 7, 7), 7);
+    }
+
+    /// İkili palet hızlı yolu genel sıralamayla aynı bağlam ve renkleri verir:
+    /// sembol 0 -> genel sıranın 0. rengi, sembol 1 -> 1. rengi (`bit ^ p0`).
+    #[test]
+    fn palet_ikili_konum_genel_siralamayla_ayni() {
+        let stride = 4usize;
+        for t in 0..2u8 {
+            for l in 0..2u8 {
+                for tl in 0..2u8 {
+                    // base = 1 + 1 * stride: sol, üst ve sol-üst komşu mevcut.
+                    let mut idx = [0u8; 16];
+                    idx[0] = tl;
+                    idx[1] = t;
+                    idx[4] = l;
+                    for (have_left, have_top) in [(true, true), (false, true), (true, false)] {
+                        let base = match (have_left, have_top) {
+                            (true, true) => 5,
+                            (false, _) => 4,
+                            (true, false) => 1,
+                        };
+                        let (c2, p0) = palet_konum_ikili(&idx, base, stride, have_left, have_top);
+                        let (c, row) = palet_konum(&idx, base, stride, have_left, have_top, 0b11);
+                        let satir = row.to_le_bytes();
+                        assert_eq!(c2, usize::from(c), "bağlam t={t} l={l} tl={tl}");
+                        assert_eq!(p0, satir[0], "öncelikli renk t={t} l={l} tl={tl}");
+                        assert_eq!(p0 ^ 1, satir[1], "öteki renk t={t} l={l} tl={tl}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
