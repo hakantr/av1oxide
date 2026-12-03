@@ -89,6 +89,7 @@ pub mod lr16;
 pub mod lr16_avx512;
 pub mod lr16_ssse3;
 pub mod lr_avx512;
+pub mod lr_avx512_sgr;
 pub mod lr_sse2;
 pub mod lr_ssse3;
 pub mod mc;

@@ -29,20 +29,16 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m128i, _MM_HINT_T0, _mm_cvtsi32_si128, _mm_packus_epi16, _mm_prefetch,
-    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm512_add_epi16, _mm512_castsi512_si256,
-    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_max_epi16, _mm512_min_epi16,
-    _mm512_packus_epi16, _mm512_permutexvar_epi8, _mm512_slli_epi32,
+    __m512i, _mm512_add_epi32, _mm512_castsi128_si512, _mm512_cvtepu8_epi16,
+    _mm512_cvtusepi16_epi8, _mm512_madd_epi16, _mm512_mask_blend_epi8, _mm512_max_epi32,
+    _mm512_min_epi32, _mm512_packs_epi32, _mm512_permutex2var_epi8, _mm512_permutexvar_epi64,
+    _mm512_set1_epi8, _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setr_epi64,
+    _mm512_setzero_si512, _mm512_srai_epi32, _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
 };
 use core::arch::x86_64::{
-    __m256i, __m512i, _mm256_add_epi16, _mm256_cvtepu8_epi16, _mm512_add_epi32,
-    _mm512_castsi128_si512, _mm512_castsi512_si128, _mm512_cmpge_epu8_mask, _mm512_cvtepi32_epi8,
-    _mm512_cvtepu8_epi16, _mm512_cvtepu8_epi32, _mm512_cvtsepi32_epi16, _mm512_cvtusepi16_epi8,
-    _mm512_madd_epi16, _mm512_mask_blend_epi8, _mm512_mask_blend_epi32, _mm512_max_epi32,
-    _mm512_min_epi32, _mm512_min_epu32, _mm512_mullo_epi32, _mm512_packs_epi32,
-    _mm512_permutex2var_epi8, _mm512_permutexvar_epi64, _mm512_set1_epi8, _mm512_set1_epi16,
-    _mm512_set1_epi32, _mm512_setr_epi64, _mm512_setzero_si512, _mm512_srai_epi32,
-    _mm512_srli_epi32, _mm512_sub_epi32, _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
+    _MM_HINT_T0, _mm_cvtsi32_si128, _mm_prefetch, _mm512_add_epi16, _mm512_castsi512_si256,
+    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_max_epi16, _mm512_min_epi16,
+    _mm512_packus_epi16, _mm512_permutexvar_epi8,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -50,8 +46,10 @@ use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams, sgr_skaler_devret, sgr_sozlesmesi,
     wiener_skaler_devret, wiener_sozlesmesi,
 };
+use crate::dsp::x86::lr_avx512_sgr::{
+    Ab, Sums, fin_mix, fin3, fin5, h3_satir, h5_satir, h35_satir, row8, vert3, vert5,
+};
 use crate::dsp::x86::lr_sse2::{HOR_STRIDE, LrCtx, PAD_ROW_LEN, RowRef, pad_row_8bpc};
-use crate::dsp::x86::lr_ssse3::{SGR_BUF_STRIDE, SGR_OUT_STRIDE, SgrRows};
 use crate::dsp::x86::mem;
 
 /// 8 bpc `wiener[0]` ve `wiener[1]` AVX512ICL kurucusu (`D02747`;
@@ -251,12 +249,6 @@ fn sgr_8bpc_avx512<const SGR_IDX: usize>(
 // ---------------------------------------------------------------------------
 // Wiener AVX512ICL (512-bit, 32 piksel / adım)
 // ---------------------------------------------------------------------------
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn perm_interleave_idx() -> __m512i {
-    _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7)
-}
 
 /// Yatay geçişin `vpdpbusd` dizinleri: grup `g`, 128 bitlik lane `L`, dword
 /// `j` → piksel `q = 8L + 4g + j` (`packssdw` lane içi birleşince doğal
@@ -784,731 +776,72 @@ fn wiener_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, filter: &[[i16; 
         p_row += 1;
     }
 }
-
 // ---------------------------------------------------------------------------
-// SGR AVX512ICL (512-bit, 16 i32 / 16..32 u8)
+// SGR AVX512ICL (dav1d yöntemi; çekirdekler `lr_avx512_sgr.rs`)
 // ---------------------------------------------------------------------------
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn box3_row_h_avx512(
-    sumsq: &mut [i32; SGR_BUF_STRIDE],
-    sum: &mut [i32; SGR_BUF_STRIDE],
-    pad: &[u8; PAD_ROW_LEN],
-    w: usize,
-) {
-    let z = _mm512_setzero_si512();
-    let perm = perm_interleave_idx();
-    let mut j = 0usize;
-    while j < w + 2 {
-        let a = _mm512_permutexvar_epi64(
-            perm,
-            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, j + 1))),
-        );
-        let b = _mm512_permutexvar_epi64(
-            perm,
-            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, j + 2))),
-        );
-        let c = _mm512_permutexvar_epi64(
-            perm,
-            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, j + 3))),
-        );
-
-        let a_lo = _mm512_unpacklo_epi16(a, z);
-        let a_hi = _mm512_unpackhi_epi16(a, z);
-        let b_lo = _mm512_unpacklo_epi16(b, z);
-        let b_hi = _mm512_unpackhi_epi16(b, z);
-        let c_lo = _mm512_unpacklo_epi16(c, z);
-        let c_hi = _mm512_unpackhi_epi16(c, z);
-
-        let s_lo = _mm512_add_epi32(_mm512_add_epi32(a_lo, b_lo), c_lo);
-        let s_hi = _mm512_add_epi32(_mm512_add_epi32(a_hi, b_hi), c_hi);
-
-        let ab_lo = _mm512_unpacklo_epi16(a, b);
-        let ab_hi = _mm512_unpackhi_epi16(a, b);
-        let sq_lo = _mm512_add_epi32(
-            _mm512_madd_epi16(ab_lo, ab_lo),
-            _mm512_madd_epi16(c_lo, c_lo),
-        );
-        let sq_hi = _mm512_add_epi32(
-            _mm512_madd_epi16(ab_hi, ab_hi),
-            _mm512_madd_epi16(c_hi, c_hi),
-        );
-
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum, j), s_lo);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq, j), sq_lo);
-        if j + 16 < SGR_BUF_STRIDE {
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum, j + 16), s_hi);
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq, j + 16), sq_hi);
-        }
-        j += 32;
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn box5_row_h_avx512(
-    sumsq: &mut [i32; SGR_BUF_STRIDE],
-    sum: &mut [i32; SGR_BUF_STRIDE],
-    pad: &[u8; PAD_ROW_LEN],
-    w: usize,
-) {
-    let z = _mm512_setzero_si512();
-    let perm = perm_interleave_idx();
-    let mut j = 0usize;
-    while j < w + 2 {
-        let a = _mm512_permutexvar_epi64(
-            perm,
-            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, j))),
-        );
-        let b = _mm512_permutexvar_epi64(
-            perm,
-            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, j + 1))),
-        );
-        let c = _mm512_permutexvar_epi64(
-            perm,
-            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, j + 2))),
-        );
-        let d = _mm512_permutexvar_epi64(
-            perm,
-            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, j + 3))),
-        );
-        let e = _mm512_permutexvar_epi64(
-            perm,
-            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, j + 4))),
-        );
-
-        let a_lo = _mm512_unpacklo_epi16(a, z);
-        let a_hi = _mm512_unpackhi_epi16(a, z);
-        let b_lo = _mm512_unpacklo_epi16(b, z);
-        let b_hi = _mm512_unpackhi_epi16(b, z);
-        let c_lo = _mm512_unpacklo_epi16(c, z);
-        let c_hi = _mm512_unpackhi_epi16(c, z);
-        let d_lo = _mm512_unpacklo_epi16(d, z);
-        let d_hi = _mm512_unpackhi_epi16(d, z);
-        let e_lo = _mm512_unpacklo_epi16(e, z);
-        let e_hi = _mm512_unpackhi_epi16(e, z);
-
-        let s_lo = _mm512_add_epi32(
-            _mm512_add_epi32(_mm512_add_epi32(a_lo, b_lo), _mm512_add_epi32(c_lo, d_lo)),
-            e_lo,
-        );
-        let s_hi = _mm512_add_epi32(
-            _mm512_add_epi32(_mm512_add_epi32(a_hi, b_hi), _mm512_add_epi32(c_hi, d_hi)),
-            e_hi,
-        );
-
-        let ab_lo = _mm512_unpacklo_epi16(a, b);
-        let ab_hi = _mm512_unpackhi_epi16(a, b);
-        let cd_lo = _mm512_unpacklo_epi16(c, d);
-        let cd_hi = _mm512_unpackhi_epi16(c, d);
-        let sq_lo = _mm512_add_epi32(
-            _mm512_add_epi32(
-                _mm512_madd_epi16(ab_lo, ab_lo),
-                _mm512_madd_epi16(cd_lo, cd_lo),
-            ),
-            _mm512_madd_epi16(e_lo, e_lo),
-        );
-        let sq_hi = _mm512_add_epi32(
-            _mm512_add_epi32(
-                _mm512_madd_epi16(ab_hi, ab_hi),
-                _mm512_madd_epi16(cd_hi, cd_hi),
-            ),
-            _mm512_madd_epi16(e_hi, e_hi),
-        );
-
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum, j), s_lo);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq, j), sq_lo);
-        if j + 16 < SGR_BUF_STRIDE {
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum, j + 16), s_hi);
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq, j + 16), sq_hi);
-        }
-        j += 32;
-    }
-}
-
-/// [`box3_row_h_avx512`] ve [`box5_row_h_avx512`] tek geçişte (dav1d mix
-/// `.h`): 3'lü toplam `pad[j+1 .. j+4]`, 5'li toplam ona `pad[j]` ve
-/// `pad[j+4]` eklenerek; yükleme, genişletme ve unpack'ler bir kez yapılır.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn box35_row_h_avx512(
-    sumsq3: &mut [i32; SGR_BUF_STRIDE],
-    sum3: &mut [i32; SGR_BUF_STRIDE],
-    sumsq5: &mut [i32; SGR_BUF_STRIDE],
-    sum5: &mut [i32; SGR_BUF_STRIDE],
-    pad: &[u8; PAD_ROW_LEN],
-    w: usize,
-) {
-    let z = _mm512_setzero_si512();
-    let perm = perm_interleave_idx();
-    let yuk = |o: usize| {
-        _mm512_permutexvar_epi64(
-            perm,
-            _mm512_cvtepu8_epi16(mem::load_u8x32(mem::chunk::<u8, 32>(pad, o))),
-        )
-    };
-    let mut j = 0usize;
-    while j < w + 2 {
-        let (a, b, c, d, e) = (yuk(j), yuk(j + 1), yuk(j + 2), yuk(j + 3), yuk(j + 4));
-        let lo = |v: __m512i| _mm512_unpacklo_epi16(v, z);
-        let hi = |v: __m512i| _mm512_unpackhi_epi16(v, z);
-        let s3_lo = _mm512_add_epi32(_mm512_add_epi32(lo(b), lo(c)), lo(d));
-        let s3_hi = _mm512_add_epi32(_mm512_add_epi32(hi(b), hi(c)), hi(d));
-        let s5_lo = _mm512_add_epi32(s3_lo, _mm512_add_epi32(lo(a), lo(e)));
-        let s5_hi = _mm512_add_epi32(s3_hi, _mm512_add_epi32(hi(a), hi(e)));
-        let bc_lo = _mm512_unpacklo_epi16(b, c);
-        let bc_hi = _mm512_unpackhi_epi16(b, c);
-        let ae_lo = _mm512_unpacklo_epi16(a, e);
-        let ae_hi = _mm512_unpackhi_epi16(a, e);
-        let q3_lo = _mm512_add_epi32(
-            _mm512_madd_epi16(bc_lo, bc_lo),
-            _mm512_madd_epi16(lo(d), lo(d)),
-        );
-        let q3_hi = _mm512_add_epi32(
-            _mm512_madd_epi16(bc_hi, bc_hi),
-            _mm512_madd_epi16(hi(d), hi(d)),
-        );
-        let q5_lo = _mm512_add_epi32(q3_lo, _mm512_madd_epi16(ae_lo, ae_lo));
-        let q5_hi = _mm512_add_epi32(q3_hi, _mm512_madd_epi16(ae_hi, ae_hi));
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum3, j), s3_lo);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq3, j), q3_lo);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum5, j), s5_lo);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq5, j), q5_lo);
-        if j + 16 < SGR_BUF_STRIDE {
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum3, j + 16), s3_hi);
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq3, j + 16), q3_hi);
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sum5, j + 16), s5_hi);
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(sumsq5, j + 16), q5_hi);
-        }
-        j += 32;
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn box3_vert_avx512<const K: usize>(
-    sums: &SgrRows<3>,
-    sp: &mut [usize; 3],
-    ab: &mut SgrRows<K>,
-    out: usize,
-    w: usize,
-    s: u32,
-) {
-    let tab = XByX::yukle();
-    let (oa, ob) = (&mut ab.sq[out], &mut ab.s[out]);
-    let (q0, q1, q2) = (&sums.sq[sp[0]], &sums.sq[sp[1]], &sums.sq[sp[2]]);
-    let (s0, s1, s2) = (&sums.s[sp[0]], &sums.s[sp[1]], &sums.s[sp[2]]);
-    let mut x = 0usize;
-    while x < w + 2 {
-        let vq = _mm512_add_epi32(
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(q0, x)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(q1, x)),
-            ),
-            mem::load_i32x16(mem::chunk::<i32, 16>(q2, x)),
-        );
-        let vs = _mm512_add_epi32(
-            _mm512_add_epi32(
-                mem::load_i32x16(mem::chunk::<i32, 16>(s0, x)),
-                mem::load_i32x16(mem::chunk::<i32, 16>(s1, x)),
-            ),
-            mem::load_i32x16(mem::chunk::<i32, 16>(s2, x)),
-        );
-        ab_yaz(oa, ob, x, w + 2, vq, vs, 9, s, 455, &tab);
-        x += 16;
-    }
-    sp.rotate_left(1);
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn box5_vert_avx512(
-    sums: &SgrRows<5>,
-    sp: &mut [usize; 5],
-    ab: &mut SgrRows<2>,
-    out: usize,
-    w: usize,
-    s: u32,
-) {
-    let tab = XByX::yukle();
-    let (oa, ob) = (&mut ab.sq[out], &mut ab.s[out]);
-    let q = [
-        &sums.sq[sp[0]],
-        &sums.sq[sp[1]],
-        &sums.sq[sp[2]],
-        &sums.sq[sp[3]],
-        &sums.sq[sp[4]],
-    ];
-    let t = [
-        &sums.s[sp[0]],
-        &sums.s[sp[1]],
-        &sums.s[sp[2]],
-        &sums.s[sp[3]],
-        &sums.s[sp[4]],
-    ];
-    let mut x = 0usize;
-    while x < w + 2 {
-        let vq = _mm512_add_epi32(
-            _mm512_add_epi32(
-                _mm512_add_epi32(
-                    mem::load_i32x16(mem::chunk::<i32, 16>(q[0], x)),
-                    mem::load_i32x16(mem::chunk::<i32, 16>(q[1], x)),
-                ),
-                _mm512_add_epi32(
-                    mem::load_i32x16(mem::chunk::<i32, 16>(q[2], x)),
-                    mem::load_i32x16(mem::chunk::<i32, 16>(q[3], x)),
-                ),
-            ),
-            mem::load_i32x16(mem::chunk::<i32, 16>(q[4], x)),
-        );
-        let vs = _mm512_add_epi32(
-            _mm512_add_epi32(
-                _mm512_add_epi32(
-                    mem::load_i32x16(mem::chunk::<i32, 16>(t[0], x)),
-                    mem::load_i32x16(mem::chunk::<i32, 16>(t[1], x)),
-                ),
-                _mm512_add_epi32(
-                    mem::load_i32x16(mem::chunk::<i32, 16>(t[2], x)),
-                    mem::load_i32x16(mem::chunk::<i32, 16>(t[3], x)),
-                ),
-            ),
-            mem::load_i32x16(mem::chunk::<i32, 16>(t[4], x)),
-        );
-        ab_yaz(oa, ob, x, w + 2, vq, vs, 25, s, 164, &tab);
-        x += 16;
-    }
-    sp.rotate_left(2);
-}
-
-/// `SGR_X_BY_X` tablosu dört 64 baytlık yazmaçta.
-struct XByX {
-    t: [__m512i; 4],
-}
-
-impl XByX {
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn yukle() -> Self {
-        let tab = &crate::dsp::lr_tables::SGR_X_BY_X;
-        Self {
-            t: [
-                mem::load_u8x64(mem::chunk::<u8, 64>(tab, 0)),
-                mem::load_u8x64(mem::chunk::<u8, 64>(tab, 64)),
-                mem::load_u8x64(mem::chunk::<u8, 64>(tab, 128)),
-                mem::load_u8x64(mem::chunk::<u8, 64>(tab, 192)),
-            ],
-        }
-    }
-}
-
-/// `calc_row_ab_8bpc`'nin 16 şeritlik karşılığı (dav1d `sgr_calc_ab`):
-/// `p = max(a·n − b², 0)`, `z = min((p·s + 2¹⁹) >> 20, 255)`, `x = x_by_x[z]`,
-/// `a' = (x·b·one_by_x + 2¹¹) >> 12`, `b' = x`. Tablo okuması bayt dizinleriyle
-/// iki `vpermt2b` ve bir harmanla yapılır.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn calc_ab16(
-    a: __m512i,
-    b: __m512i,
-    n: i32,
-    s: u32,
-    one_by_x: u32,
-    tab: &XByX,
-) -> (__m512i, __m512i) {
-    // `n ∈ {9, 25}`: `a·n` kaydırma/toplamayla; `b ≤ 25·255 < 2¹⁵` ve üst
-    // kelimesi 0 olduğundan `b² = pmaddwd(b, b)` (vpmulld yerine).
-    let an = if n == 9 {
-        _mm512_add_epi32(_mm512_slli_epi32::<3>(a), a)
-    } else {
-        _mm512_add_epi32(
-            _mm512_add_epi32(_mm512_slli_epi32::<4>(a), _mm512_slli_epi32::<3>(a)),
-            a,
-        )
-    };
-    let p = _mm512_max_epi32(
-        _mm512_sub_epi32(an, _mm512_madd_epi16(b, b)),
-        _mm512_setzero_si512(),
-    );
-    let z = _mm512_srli_epi32::<20>(_mm512_add_epi32(
-        _mm512_mullo_epi32(p, _mm512_set1_epi32(s as i32)),
-        _mm512_set1_epi32(1 << 19),
-    ));
-    let z = _mm512_min_epu32(z, _mm512_set1_epi32(255));
-    let idx = _mm512_castsi128_si512(_mm512_cvtepi32_epi8(z));
-    let lo = _mm512_permutex2var_epi8(tab.t[0], idx, tab.t[1]);
-    let hi = _mm512_permutex2var_epi8(tab.t[2], idx, tab.t[3]);
-    let sel = _mm512_cmpge_epu8_mask(idx, _mm512_set1_epi8(-128));
-    let xb = _mm512_mask_blend_epi8(sel, lo, hi);
-    let x = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(xb));
-    // `b·one_by_x` (`b < 2¹⁵`, `one_by_x ≤ 455`) tek `pmaddwd`; `x ≤ 255`
-    // ile çarpım `< 2³¹`.
-    let b_obx = _mm512_madd_epi16(b, _mm512_set1_epi32(one_by_x as i32 & 0xffff));
-    let na = _mm512_srli_epi32::<12>(_mm512_add_epi32(
-        _mm512_mullo_epi32(x, b_obx),
-        _mm512_set1_epi32(1 << 11),
-    ));
-    (na, x)
-}
-
-/// Kutu toplamlarından `a`/`b`'yi hesaplayıp yazar; `x + 16 > lim` olan kuyruk
-/// şeritleri özgün toplamlarıyla kalır (skaler döngü `0..lim` aralığını işler).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn ab_yaz(
-    oa: &mut [i32; SGR_BUF_STRIDE],
-    ob: &mut [i32; SGR_BUF_STRIDE],
-    x: usize,
-    lim: usize,
-    vq: __m512i,
-    vs: __m512i,
-    n: i32,
-    s: u32,
-    one_by_x: u32,
-    tab: &XByX,
-) {
-    let (na, nb) = calc_ab16(vq, vs, n, s, one_by_x, tab);
-    let k: u16 = if x + 16 <= lim {
-        u16::MAX
-    } else {
-        ((1u32 << (lim - x)) - 1) as u16
-    };
-    mem::store_i32x16(
-        mem::chunk_mut::<i32, 16>(oa, x),
-        _mm512_mask_blend_epi32(k, vq, na),
-    );
-    mem::store_i32x16(
-        mem::chunk_mut::<i32, 16>(ob, x),
-        _mm512_mask_blend_epi32(k, vs, nb),
-    );
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn finish_filter_row1_avx512<const K: usize>(
-    tmp: &mut [i32],
-    dst: &[u8],
-    row_off: usize,
-    ab: &SgrRows<K>,
-    ap: [usize; 3],
-    w: usize,
-) {
-    let rnd = _mm512_set1_epi32(1 << 8);
-    let src = &dst[row_off..row_off + w];
-    // `4·çapraz + 3·köşe = 3·(s3_üst + s3_alt) + 4·s3_orta + x_üst + x_alt`
-    // (`s3` yatay üçlü toplam; çarpma yok), kaynak satır doğrudan okunur.
-    let agirlik = |x: [&[i32; SGR_BUF_STRIDE]; 3], j: usize| {
-        let s3 = |v: &[i32; SGR_BUF_STRIDE]| {
-            let ld = |o: usize| mem::load_i32x16(mem::chunk::<i32, 16>(v, o));
-            let m = ld(j);
-            (
-                m,
-                _mm512_add_epi32(_mm512_add_epi32(ld(j - 1), m), ld(j + 1)),
-            )
-        };
-        let (m0, t0) = s3(x[0]);
-        let (_, t1) = s3(x[1]);
-        let (m2, t2) = s3(x[2]);
-        let dis = _mm512_add_epi32(t0, t2);
-        _mm512_add_epi32(
-            _mm512_add_epi32(
-                _mm512_add_epi32(_mm512_slli_epi32::<1>(dis), dis),
-                _mm512_slli_epi32::<2>(t1),
-            ),
-            _mm512_add_epi32(m0, m2),
-        )
-    };
-    let mut i = 0usize;
-    while i < w {
-        let n = (w - i).min(16);
-        let src_v = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(mem::load_u8_kn(&src[i..], n)));
-        let j = i + 1;
-        let a_v = agirlik([&ab.s[ap[0]], &ab.s[ap[1]], &ab.s[ap[2]]], j);
-        let b_v = agirlik([&ab.sq[ap[0]], &ab.sq[ap[1]], &ab.sq[ap[2]]], j);
-        let prod = _mm512_mullo_epi32(a_v, src_v);
-        let res = _mm512_srai_epi32::<9>(_mm512_add_epi32(_mm512_sub_epi32(b_v, prod), rnd));
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(tmp, i), res);
-        i += 16;
-    }
-}
-
-/// İki ardışık çıktı satırı (`[r0, r1, r2]` ve `[r1, r2, r3]` üçlüleri) için
-/// [`finish_filter_row1_avx512`] tek döngüde: her halka satırının yatay
-/// üçlü toplamı `s3` bir kez hesaplanır, `4·çapraz + 3·köşe = 3·(s3_üst +
-/// s3_alt) + 4·s3_orta + x_üst + x_alt` (çarpma yok); kaynak satırlar
-/// doğrudan okunur.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn finish_filter_row1_cift(
-    tmp: &mut [i32],
-    dst: &[u8],
-    row0_off: usize,
-    row1_off: usize,
-    ab: &SgrRows<4>,
-    ap: [usize; 4],
-    w: usize,
-) {
-    let rnd = _mm512_set1_epi32(1 << 8);
-    let (src0, src1) = (&dst[row0_off..row0_off + w], &dst[row1_off..row1_off + w]);
-    let mut i = 0usize;
-    while i < w {
-        let n = (w - i).min(16);
-        let px =
-            |s: &[u8]| _mm512_cvtepu8_epi32(_mm512_castsi512_si128(mem::load_u8_kn(&s[i..], n)));
-        let j = i + 1;
-        // `k`: 0 = `s` (çarpan), 1 = `sq`; dört satırın merkez ve üçlü toplamı.
-        let satirlar = |k: usize| -> [(__m512i, __m512i); 4] {
-            core::array::from_fn(|r| {
-                let x = if k == 0 { &ab.s[ap[r]] } else { &ab.sq[ap[r]] };
-                let ld = |o: usize| mem::load_i32x16(mem::chunk::<i32, 16>(x, o));
-                let m = ld(j);
-                (
-                    m,
-                    _mm512_add_epi32(_mm512_add_epi32(ld(j - 1), m), ld(j + 1)),
-                )
-            })
-        };
-        let agirlik = |v: &[(__m512i, __m512i); 4], u: usize| {
-            let dis = _mm512_add_epi32(v[u].1, v[u + 2].1);
-            _mm512_add_epi32(
-                _mm512_add_epi32(
-                    _mm512_add_epi32(_mm512_slli_epi32::<1>(dis), dis),
-                    _mm512_slli_epi32::<2>(v[u + 1].1),
-                ),
-                _mm512_add_epi32(v[u].0, v[u + 2].0),
-            )
-        };
-        let (sv, qv) = (satirlar(0), satirlar(1));
-        for (u, src) in [src0, src1].into_iter().enumerate() {
-            let a_v = agirlik(&sv, u);
-            let b_v = agirlik(&qv, u);
-            let prod = _mm512_mullo_epi32(a_v, px(src));
-            let res = _mm512_srai_epi32::<9>(_mm512_add_epi32(_mm512_sub_epi32(b_v, prod), rnd));
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(tmp, u * SGR_OUT_STRIDE + i), res);
-        }
-        i += 16;
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn finish_filter2_avx512(
-    tmp: &mut [i32; 2 * SGR_OUT_STRIDE],
-    dst: &[u8],
-    r0_off: usize,
-    r1_off: usize,
-    ab: &SgrRows<2>,
-    ap: [usize; 2],
-    w: usize,
-    h: usize,
-) {
-    let (b0, b1) = (&ab.s[ap[0]], &ab.s[ap[1]]);
-    let (a0, a1) = (&ab.sq[ap[0]], &ab.sq[ap[1]]);
-    let rnd0 = _mm512_set1_epi32(1 << 8);
-    let rnd1 = _mm512_set1_epi32(1 << 7);
-    let src0 = &dst[r0_off..r0_off + w];
-    let src1 = &dst[r1_off..r1_off + w];
-    // `H565 = 5·x[j−1] + 6·x[j] + 5·x[j+1] = 5·s3 + x[j]`; çift satır iki
-    // halka satırının, tek satır yalnız ikincinin toplamı (her H bir kez).
-    let h565 = |x: &[i32; SGR_BUF_STRIDE], j: usize| {
-        let ld = |o: usize| mem::load_i32x16(mem::chunk::<i32, 16>(x, o));
-        let m = ld(j);
-        let s3 = _mm512_add_epi32(_mm512_add_epi32(ld(j - 1), m), ld(j + 1));
-        _mm512_add_epi32(_mm512_add_epi32(_mm512_slli_epi32::<2>(s3), s3), m)
-    };
-    let mut i = 0usize;
-    while i < w {
-        let n = (w - i).min(16);
-        let px =
-            |s: &[u8]| _mm512_cvtepu8_epi32(_mm512_castsi512_si128(mem::load_u8_kn(&s[i..], n)));
-        let j = i + 1;
-        let (hb1, ha1) = (h565(b1, j), h565(a1, j));
-        let a_v = _mm512_add_epi32(h565(b0, j), hb1);
-        let b_v = _mm512_add_epi32(h565(a0, j), ha1);
-        let prod = _mm512_mullo_epi32(a_v, px(src0));
-        let res = _mm512_srai_epi32::<9>(_mm512_add_epi32(_mm512_sub_epi32(b_v, prod), rnd0));
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(tmp, i), res);
-        if h > 1 {
-            let prod = _mm512_mullo_epi32(hb1, px(src1));
-            let res = _mm512_srai_epi32::<8>(_mm512_add_epi32(_mm512_sub_epi32(ha1, prod), rnd1));
-            mem::store_i32x16(mem::chunk_mut::<i32, 16>(tmp, SGR_OUT_STRIDE + i), res);
-        }
-        i += 16;
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn pack_i32x16_to_u8x16_avx512(d16: __m256i, v: __m512i) -> __m128i {
-    // `d + sat16(v)` (i16, sarmalı) ve `[0, 255]` kırpması: `packuswb`
-    // işaretli girdiyi aynı biçimde doyurur (geçici dizi ve skaler döngü yok).
-    let sum16 = _mm256_add_epi16(d16, _mm512_cvtsepi32_epi16(v));
-    _mm_packus_epi16(
-        _mm256_castsi256_si128(sum16),
-        _mm256_extracti128_si256::<1>(sum16),
-    )
-}
-
-/// Hedef satırın `i ..` 16 (kuyrukta `w − i`) pikselini `u16`'ya genişletir.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn satir16(satir: &[u8], i: usize) -> __m256i {
-    _mm256_cvtepu8_epi16(_mm512_castsi512_si128(mem::load_u8_kn(
-        &satir[i..],
-        (satir.len() - i).min(16),
-    )))
-}
-
-/// 16 (kuyrukta `w − i`) baytı hedef satıra yazar.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn satir_yaz(satir: &mut [u8], i: usize, v: __m128i) {
-    let n = (satir.len() - i).min(16);
-    mem::store_u8_kn(&mut satir[i..], v, n);
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn weighted_row1_avx512(dst: &mut [u8], off: usize, t1: &[i32], w: usize, w1: i32) {
-    let w1_v = _mm512_set1_epi32(w1);
-    let rnd = _mm512_set1_epi32(1 << 10);
-    let satir = &mut dst[off..off + w];
-    let mut i = 0usize;
-    while i < w {
-        let d16 = satir16(satir, i);
-        let v = _mm512_srai_epi32::<11>(_mm512_add_epi32(
-            _mm512_mullo_epi32(mem::load_i32x16(mem::chunk::<i32, 16>(t1, i)), w1_v),
-            rnd,
-        ));
-        satir_yaz(satir, i, pack_i32x16_to_u8x16_avx512(d16, v));
-        i += 16;
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn weighted2_avx512(
-    dst: &mut [u8],
-    off: usize,
-    stride: usize,
-    t1: &[i32; 2 * SGR_OUT_STRIDE],
-    t2: &[i32; 2 * SGR_OUT_STRIDE],
-    w: usize,
-    h: usize,
-    w0: i32,
-    w1: i32,
-) {
-    let w0_v = _mm512_set1_epi32(w0);
-    let w1_v = _mm512_set1_epi32(w1);
-    let rnd = _mm512_set1_epi32(1 << 10);
-    for j in 0..h {
-        let row = off + j * stride;
-        let t = j * SGR_OUT_STRIDE;
-        let satir = &mut dst[row..row + w];
-        let mut i = 0usize;
-        while i < w {
-            let d16 = satir16(satir, i);
-            let v = _mm512_srai_epi32::<11>(_mm512_add_epi32(
-                _mm512_add_epi32(
-                    _mm512_mullo_epi32(mem::load_i32x16(mem::chunk::<i32, 16>(t1, t + i)), w0_v),
-                    _mm512_mullo_epi32(mem::load_i32x16(mem::chunk::<i32, 16>(t2, t + i)), w1_v),
-                ),
-                rnd,
-            ));
-            satir_yaz(satir, i, pack_i32x16_to_u8x16_avx512(d16, v));
-            i += 16;
-        }
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn finish1_avx512(
+fn finish1(
     dst: &mut [u8],
     c: &LrCtx<'_>,
     dst_row: &mut usize,
-    ab: &SgrRows<3>,
+    ab: &Ab<3>,
     ap: &mut [usize; 3],
-    tmp: &mut [i32; 2 * SGR_OUT_STRIDE],
     w1: i32,
 ) {
-    let r = *dst_row;
-    finish_filter_row1_avx512::<3>(tmp, dst, r * c.stride, ab, *ap, c.w);
-    weighted_row1_avx512(dst, r * c.stride, &tmp[..], c.w, w1);
+    fin3(dst, *dst_row * c.stride, ab, *ap, c.w, w1);
     *dst_row += 1;
     ap.rotate_left(1);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn finish2_avx512(
+fn finish2(
     dst: &mut [u8],
     c: &LrCtx<'_>,
     dst_row: &mut usize,
-    ab: &SgrRows<2>,
+    ab: &Ab<2>,
     ap: &mut [usize; 2],
-    tmp: &mut [i32; 2 * SGR_OUT_STRIDE],
     h: usize,
     w0: i32,
 ) {
-    let r = *dst_row;
-    let r1 = if h > 1 { r + 1 } else { r };
-    finish_filter2_avx512(tmp, dst, r * c.stride, r1 * c.stride, ab, *ap, c.w, h);
-    weighted_row1_avx512(dst, r * c.stride, &tmp[..], c.w, w0);
-    *dst_row += 1;
-    if h > 1 {
-        weighted_row1_avx512(dst, (r + 1) * c.stride, &tmp[SGR_OUT_STRIDE..], c.w, w0);
-        *dst_row += 1;
-    }
+    fin5(dst, *dst_row * c.stride, c.stride, ab, *ap, c.w, h, w0);
+    *dst_row += h;
     ap.rotate_left(1);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn finish_mix_avx512(
+fn finish_mix(
     dst: &mut [u8],
     c: &LrCtx<'_>,
     dst_row: &mut usize,
-    ab5: &SgrRows<2>,
+    ab5: &Ab<2>,
     ap5: &mut [usize; 2],
-    ab3: &SgrRows<4>,
+    ab3: &Ab<4>,
     ap3: &mut [usize; 4],
-    tmp5: &mut [i32; 2 * SGR_OUT_STRIDE],
-    tmp3: &mut [i32; 2 * SGR_OUT_STRIDE],
     h: usize,
     w0: i32,
     w1: i32,
 ) {
-    let r = *dst_row;
-    let r1 = if h > 1 { r + 1 } else { r };
-    finish_filter2_avx512(tmp5, dst, r * c.stride, r1 * c.stride, ab5, *ap5, c.w, h);
-    if h > 1 {
-        finish_filter_row1_cift(
-            &mut tmp3[..],
-            dst,
-            r * c.stride,
-            (r + 1) * c.stride,
-            ab3,
-            *ap3,
-            c.w,
-        );
-    } else {
-        finish_filter_row1_avx512::<4>(
-            &mut tmp3[..],
-            dst,
-            r * c.stride,
-            ab3,
-            [ap3[0], ap3[1], ap3[2]],
-            c.w,
-        );
-    }
-    weighted2_avx512(dst, r * c.stride, c.stride, tmp5, tmp3, c.w, h, w0, w1);
+    fin_mix(
+        dst,
+        *dst_row * c.stride,
+        c.stride,
+        ab5,
+        *ap5,
+        ab3,
+        *ap3,
+        c.w,
+        h,
+        w0,
+        w1,
+    );
     *dst_row += h;
     ap5.rotate_left(1);
     ap3.rotate_left(1);
 }
-
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i32) {
     serit_onceden_getir(dst, c.stride, c.w, h);
@@ -1518,20 +851,18 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
         Vert1,
     }
     let w = c.w;
-    let mut sums = SgrRows::<3>::new();
-    let mut ab = SgrRows::<3>::new();
+    let mut sums = Sums::<3>::new();
+    let mut ab = Ab::<3>::new();
     let mut sp: [usize; 3];
     let mut ap = [0usize, 1, 2];
-    let mut tmp = [0i32; 2 * SGR_OUT_STRIDE];
-    let mut pad = [0u8; PAD_ROW_LEN];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
 
     macro_rules! row_h {
         ($row:expr, $r:expr) => {{
-            pad_row_8bpc::<2>(&mut pad, c, dst, $row);
-            box3_row_h_avx512(&mut sums.sq[$r], &mut sums.s[$r], &pad, w);
+            let rw = row8::<2>(c, dst, $row);
+            h3_satir(&mut sums, $r, &rw, w);
         }};
     }
 
@@ -1541,7 +872,7 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
             row_h!(RowRef::Lpf(0), 0);
             row_h!(RowRef::Lpf(1), 1);
             row_h!(RowRef::Main(sr), sp[2]);
-            box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1549,7 +880,7 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
                 break 'akis Kuyruk::Vert1;
             }
             row_h!(RowRef::Main(sr), sp[2]);
-            box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1560,7 +891,7 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
             sp = [0, 0, 0];
             row_h!(RowRef::Main(sr), 0);
             sr += 1;
-            box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1568,7 +899,7 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
             }
             sp[2] = 1;
             row_h!(RowRef::Main(sr), sp[2]);
-            box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1580,9 +911,9 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
 
         loop {
             row_h!(RowRef::Main(sr), sp[2]);
-            box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
-            finish1_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+            finish1(dst, c, &mut dr, &ab, &mut ap, w1);
             h -= 1;
             if h == 0 {
                 break;
@@ -1593,11 +924,11 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
             break 'akis Kuyruk::Vert2;
         }
         row_h!(RowRef::Lpf(6), sp[2]);
-        box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+        vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+        finish1(dst, c, &mut dr, &ab, &mut ap, w1);
         row_h!(RowRef::Lpf(7), sp[2]);
-        box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+        vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+        finish1(dst, c, &mut dr, &ab, &mut ap, w1);
         Kuyruk::Bitti
     };
 
@@ -1605,18 +936,18 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
         Kuyruk::Bitti => return,
         Kuyruk::Vert2 => {
             sp[2] = sp[1];
-            box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-            finish1_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            finish1(dst, c, &mut dr, &ab, &mut ap, w1);
         }
         Kuyruk::Vert1 => {
             sp[2] = sp[1];
-            box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             ap.rotate_left(1);
         }
     }
     sp[2] = sp[1];
-    box3_vert_avx512::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-    finish1_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+    vert3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+    finish1(dst, c, &mut dr, &ab, &mut ap, w1);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -1629,20 +960,18 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
         Vert1,
     }
     let w = c.w;
-    let mut sums = SgrRows::<5>::new();
-    let mut ab = SgrRows::<2>::new();
+    let mut sums = Sums::<5>::new();
+    let mut ab = Ab::<2>::new();
     let mut sp: [usize; 5];
     let mut ap = [0usize, 1];
-    let mut tmp = [0i32; 2 * SGR_OUT_STRIDE];
-    let mut pad = [0u8; PAD_ROW_LEN];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
 
     macro_rules! row_h {
         ($row:expr, $r:expr) => {{
-            pad_row_8bpc::<3>(&mut pad, c, dst, $row);
-            box5_row_h_avx512(&mut sums.sq[$r], &mut sums.s[$r], &pad, w);
+            let rw = row8::<3>(c, dst, $row);
+            h5_satir(&mut sums, $r, &rw, w);
         }};
     }
 
@@ -1659,7 +988,7 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
             }
             row_h!(RowRef::Main(sr), 3);
             sr += 1;
-            box5_vert_avx512(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1677,7 +1006,7 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
             sp[4] = 1;
             row_h!(RowRef::Main(sr), 1);
             sr += 1;
-            box5_vert_avx512(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1693,8 +1022,8 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
             }
             row_h!(RowRef::Main(sr), 3);
             sr += 1;
-            box5_vert_avx512(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, 2, w0);
+            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            finish2(dst, c, &mut dr, &ab, &mut ap, 2, w0);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1711,8 +1040,8 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
             }
             row_h!(RowRef::Main(sr), sp[4]);
             sr += 1;
-            box5_vert_avx512(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, 2, w0);
+            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            finish2(dst, c, &mut dr, &ab, &mut ap, 2, w0);
             h -= 1;
             if h == 0 {
                 break;
@@ -1736,13 +1065,13 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
         }
         Kuyruk::Odd => {
             sp[4] = sp[3];
-            box5_vert_avx512(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, 2, w0);
+            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            finish2(dst, c, &mut dr, &ab, &mut ap, 2, w0);
             true
         }
         Kuyruk::Vert1 => {
             sp[4] = sp[3];
-            box5_vert_avx512(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
             ap.rotate_left(1);
             true
         }
@@ -1750,11 +1079,11 @@ fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i3
     if output_1 {
         sp[3] = sp[2];
         sp[4] = sp[2];
-        box5_vert_avx512(&sums, &mut sp, &mut ab, ap[1], w, s0);
-        finish2_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, 1, w0);
+        vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
+        finish2(dst, c, &mut dr, &ab, &mut ap, 1, w0);
     } else {
-        box5_vert_avx512(&sums, &mut sp, &mut ab, ap[1], w, s0);
-        finish2_avx512(dst, c, &mut dr, &ab, &mut ap, &mut tmp, 2, w0);
+        vert5(&sums, &mut sp, &mut ab, ap[1], w, s0);
+        finish2(dst, c, &mut dr, &ab, &mut ap, 2, w0);
     }
 }
 
@@ -1776,32 +1105,22 @@ fn sgr_mix_avx512_giris(
         Vert1,
     }
     let w = c.w;
-    let mut sums5 = SgrRows::<5>::new();
-    let mut sums3 = SgrRows::<3>::new();
-    let mut ab5 = SgrRows::<2>::new();
-    let mut ab3 = SgrRows::<4>::new();
+    let mut sums5 = Sums::<5>::new();
+    let mut sums3 = Sums::<3>::new();
+    let mut ab5 = Ab::<2>::new();
+    let mut ab3 = Ab::<4>::new();
     let mut sp5: [usize; 5];
     let mut sp3: [usize; 3];
     let mut ap5 = [0usize, 1];
     let mut ap3 = [0usize, 1, 2, 3];
-    let mut tmp5 = [0i32; 2 * SGR_OUT_STRIDE];
-    let mut tmp3 = [0i32; 2 * SGR_OUT_STRIDE];
-    let mut pad = [0u8; PAD_ROW_LEN];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
 
     macro_rules! row_h35 {
         ($row:expr, $r3:expr, $r5:expr) => {{
-            pad_row_8bpc::<3>(&mut pad, c, dst, $row);
-            box35_row_h_avx512(
-                &mut sums3.sq[$r3],
-                &mut sums3.s[$r3],
-                &mut sums5.sq[$r5],
-                &mut sums5.s[$r5],
-                &pad,
-                w,
-            );
+            let rw = row8::<3>(c, dst, $row);
+            h35_satir(&mut sums3, $r3, &mut sums5, $r5, &rw, w);
         }};
     }
 
@@ -1813,7 +1132,7 @@ fn sgr_mix_avx512_giris(
             row_h35!(RowRef::Lpf(1), 1, 1);
             row_h35!(RowRef::Main(sr), 2, 2);
             sr += 1;
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1821,9 +1140,9 @@ fn sgr_mix_avx512_giris(
             }
             row_h35!(RowRef::Main(sr), sp3[2], 3);
             sr += 1;
-            box5_vert_avx512(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1835,7 +1154,7 @@ fn sgr_mix_avx512_giris(
             sp3 = [0; 3];
             row_h35!(RowRef::Main(sr), 0, 0);
             sr += 1;
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1845,9 +1164,9 @@ fn sgr_mix_avx512_giris(
             sp3[2] = 1;
             row_h35!(RowRef::Main(sr), 1, 1);
             sr += 1;
-            box5_vert_avx512(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1858,7 +1177,7 @@ fn sgr_mix_avx512_giris(
             sp3[2] = 2;
             row_h35!(RowRef::Main(sr), 2, 2);
             sr += 1;
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1866,11 +1185,9 @@ fn sgr_mix_avx512_giris(
             }
             row_h35!(RowRef::Main(sr), sp3[2], 3);
             sr += 1;
-            box5_vert_avx512(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            finish_mix_avx512(
-                dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 2, w0, w1,
-            );
+            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 2, w0, w1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1881,7 +1198,7 @@ fn sgr_mix_avx512_giris(
         loop {
             row_h35!(RowRef::Main(sr), sp3[2], sp5[3]);
             sr += 1;
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1889,11 +1206,9 @@ fn sgr_mix_avx512_giris(
             }
             row_h35!(RowRef::Main(sr), sp3[2], sp5[4]);
             sr += 1;
-            box5_vert_avx512(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            finish_mix_avx512(
-                dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 2, w0, w1,
-            );
+            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 2, w0, w1);
             h -= 1;
             if h == 0 {
                 break;
@@ -1904,7 +1219,7 @@ fn sgr_mix_avx512_giris(
             break 'akis Kuyruk::Vert2;
         }
         row_h35!(RowRef::Lpf(6), sp3[2], sp5[3]);
-        box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+        vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
         ap3.rotate_left(1);
         row_h35!(RowRef::Lpf(7), sp3[2], sp5[4]);
         Kuyruk::Output2
@@ -1916,7 +1231,7 @@ fn sgr_mix_avx512_giris(
             sp5[3] = sp5[2];
             sp5[4] = sp5[2];
             sp3[2] = sp3[1];
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             sp3[2] = sp3[1];
             false
@@ -1924,19 +1239,17 @@ fn sgr_mix_avx512_giris(
         Kuyruk::Odd => {
             sp5[4] = sp5[3];
             sp3[2] = sp3[1];
-            box5_vert_avx512(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            finish_mix_avx512(
-                dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 2, w0, w1,
-            );
+            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 2, w0, w1);
             true
         }
         Kuyruk::Vert1 => {
             sp5[4] = sp5[3];
             sp3[2] = sp3[1];
-            box5_vert_avx512(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             true
         }
@@ -1945,17 +1258,13 @@ fn sgr_mix_avx512_giris(
         sp5[3] = sp5[2];
         sp5[4] = sp5[2];
         sp3[2] = sp3[1];
-        box5_vert_avx512(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-        box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+        vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+        vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
         ap3.rotate_left(1);
-        finish_mix_avx512(
-            dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 1, w0, w1,
-        );
+        finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 1, w0, w1);
     } else {
-        box5_vert_avx512(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-        box3_vert_avx512::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-        finish_mix_avx512(
-            dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 2, w0, w1,
-        );
+        vert5(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+        vert3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+        finish_mix(dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, 2, w0, w1);
     }
 }

@@ -1218,3 +1218,102 @@ fn test_lr_8bpc_isa_sinir_denetimi() {
     assert!(avx2_bulundu >= 1, "x86::lr (AVX2) sembolü bulunmalı");
     assert!(avx512_bulundu >= 1, "lr_avx512 sembolü bulunmalı");
 }
+
+/// AVX512ICL SGR çekirdekleri (5×5 / 3×3 / karma): `1..=100` her genişlik,
+/// 16 kenar bayrağı, uç piksel örüntüleri (rastgele, 0/255 dama, sabit 255,
+/// sabit 0) ve gerçekçi `s`/`w` parametreleriyle skaler gövdeye bit düzeyinde
+/// eşitlik (kutu toplamı sınırları, `a|b` paketleme taşması, `i16` doyurma).
+#[test]
+fn test_lr_8bpc_sgr_avx512_genislik_ve_ucdeger_taramasi() {
+    let Some(t) =
+        lr8_tablolari("lr_8bpc_x86::test_lr_8bpc_sgr_avx512_genislik_ve_ucdeger_taramasi")
+    else {
+        return;
+    };
+    let _kilit = SAYAC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut rng = Rng(0x2026_1203_00c0_ffee);
+    for func in 2..5usize {
+        let reach = if func == 3 { 2 } else { 3 };
+        let f_ref = kernel_of(&t.skaler, func);
+        let f_yeni = kernel_of(&t.avx512, func);
+        for w in (1usize..=100).chain([127, 129, 255, 257, 383, 384]) {
+            for &h in &[1usize, 2, 3, 6, 9, 17] {
+                for desen in 0..4u32 {
+                    let e_bits = (rng.u64() & 15) as u8;
+                    let edges = LrEdgeFlags::from_bits(e_bits);
+                    let have_left = edges.contains(LrEdgeFlags::HAVE_LEFT);
+                    let have_right = edges.contains(LrEdgeFlags::HAVE_RIGHT);
+                    let have_top = edges.contains(LrEdgeFlags::HAVE_TOP);
+                    let have_bottom = edges.contains(LrEdgeFlags::HAVE_BOTTOM);
+                    let rreach = if have_right { reach } else { 0 };
+                    let lreach = if have_left { reach } else { 0 };
+                    let stride = w + rreach + 1;
+                    let dst_len = (h - 1) * stride + w + rreach;
+                    let mut piksel = |i: usize| -> u8 {
+                        match desen {
+                            0 => rng.aralik(0, 255) as u8,
+                            1 => {
+                                if i.is_multiple_of(2) {
+                                    0
+                                } else {
+                                    255
+                                }
+                            }
+                            2 => 255,
+                            _ => 0,
+                        }
+                    };
+                    let orig: Vec<u8> = (0..dst_len).map(&mut piksel).collect();
+                    let left: Vec<u8> = (0..if have_left { h * 4 } else { 0 })
+                        .map(&mut piksel)
+                        .collect();
+                    let lpf_x = lreach;
+                    let lpf_stride = lpf_x + w + rreach + 2;
+                    let lpf_len = if have_bottom {
+                        7 * lpf_stride + lpf_x + w + rreach
+                    } else if have_top {
+                        lpf_stride + lpf_x + w + rreach
+                    } else {
+                        0
+                    };
+                    let lpf: Vec<u8> = (0..lpf_len).map(&mut piksel).collect();
+                    let params = ornek_params(&mut rng, func);
+                    let mut ref_dst = orig.clone();
+                    f_ref(
+                        &mut ref_dst,
+                        stride,
+                        &left,
+                        &lpf,
+                        lpf_stride,
+                        lpf_x,
+                        w,
+                        h,
+                        &params,
+                        edges,
+                        LrBitDepth::B8,
+                    );
+                    let mut out = orig.clone();
+                    f_yeni(
+                        &mut out,
+                        stride,
+                        &left,
+                        &lpf,
+                        lpf_stride,
+                        lpf_x,
+                        w,
+                        h,
+                        &params,
+                        edges,
+                        LrBitDepth::B8,
+                    );
+                    assert_eq!(
+                        out, ref_dst,
+                        "avx512icl SGR skaler farkı (func={func} w={w} h={h} edges={e_bits:04b} desen={desen})"
+                    );
+                }
+            }
+        }
+    }
+}
