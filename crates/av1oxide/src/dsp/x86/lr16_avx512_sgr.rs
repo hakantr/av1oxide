@@ -30,7 +30,7 @@ use core::arch::x86_64::{
 };
 
 use crate::dsp::lr::LrEdgeFlags;
-use crate::dsp::x86::lr_avx512_sgr::{COLS, Sums, XByX};
+use crate::dsp::x86::lr_avx512_sgr::{A32, COLS, Sums, XByX};
 use crate::dsp::x86::lr_sse2::{LrCtx, RowRef};
 use crate::dsp::x86::mem;
 
@@ -39,16 +39,20 @@ pub(crate) const ABL: usize = COLS + 32;
 
 /// `N` satırlık `x` (16 bit) / `b'` (32 bit) halkası; doğal sütun sırası, `c = x + 1`.
 pub(crate) struct Ab16<const N: usize> {
-    pub(crate) x: [[i16; ABL]; N],
-    pub(crate) b: [[i32; ABL]; N],
+    pub(crate) x: [X16; N],
+    pub(crate) b: [A32; N],
 }
+
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+pub(crate) struct X16(pub(crate) [i16; ABL]);
 
 impl<const N: usize> Ab16<N> {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
-            x: [[0; ABL]; N],
-            b: [[0; ABL]; N],
+            x: [X16([0; ABL]); N],
+            b: [A32([0; ABL]); N],
         }
     }
 }
@@ -232,7 +236,7 @@ fn kare_cift(q: (__m512i, __m512i), a: __m512i, b: __m512i) -> (__m512i, __m512i
 #[inline]
 pub(crate) fn h3_satir<const N: usize>(sums: &mut Sums<N>, r: usize, row: &Row16<'_>, w: usize) {
     let nch = (w + 2).div_ceil(32);
-    let (sr, qr) = (&mut sums.s[r], &mut sums.q[r]);
+    let (sr, qr) = (&mut sums.s[r].0, &mut sums.q[r].0);
     for k in 0..nch {
         let t = taps16::<2>(row, k);
         let s = _mm512_add_epi16(_mm512_add_epi16(t[0], t[1]), t[2]);
@@ -247,7 +251,7 @@ pub(crate) fn h3_satir<const N: usize>(sums: &mut Sums<N>, r: usize, row: &Row16
 #[inline]
 pub(crate) fn h5_satir<const N: usize>(sums: &mut Sums<N>, r: usize, row: &Row16<'_>, w: usize) {
     let nch = (w + 2).div_ceil(32);
-    let (sr, qr) = (&mut sums.s[r], &mut sums.q[r]);
+    let (sr, qr) = (&mut sums.s[r].0, &mut sums.q[r].0);
     for k in 0..nch {
         let t = taps16::<3>(row, k);
         let s = _mm512_add_epi16(
@@ -278,12 +282,18 @@ pub(crate) fn h35_satir<const N3: usize, const N5: usize>(
         let sum5 = _mm512_add_epi16(sum3, _mm512_add_epi16(t[0], t[4]));
         let q3 = kare_cift(kare_orta(t[2]), t[1], t[3]);
         let q5 = kare_cift(q3, t[0], t[4]);
-        mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut s3.s[r3], 32 * k), sum3);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s3.q[r3], 32 * k), q3.0);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s3.q[r3], 32 * k + 16), q3.1);
-        mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut s5.s[r5], 32 * k), sum5);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s5.q[r5], 32 * k), q5.0);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s5.q[r5], 32 * k + 16), q5.1);
+        mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut s3.s[r3].0, 32 * k), sum3);
+        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s3.q[r3].0, 32 * k), q3.0);
+        mem::store_i32x16(
+            mem::chunk_mut::<i32, 16>(&mut s3.q[r3].0, 32 * k + 16),
+            q3.1,
+        );
+        mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut s5.s[r5].0, 32 * k), sum5);
+        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s5.q[r5].0, 32 * k), q5.0);
+        mem::store_i32x16(
+            mem::chunk_mut::<i32, 16>(&mut s5.q[r5].0, 32 * k + 16),
+            q5.1,
+        );
     }
 }
 
@@ -366,9 +376,9 @@ pub(crate) fn vert3<const K: usize>(
     let tab = XByX::yukle();
     let sv = _mm512_set1_epi32(s as i32);
     let nch = (w + 2).div_ceil(32);
-    let (ox, ob) = (&mut ab.x[out], &mut ab.b[out]);
-    let (s0, s1, s2) = (&sums.s[sp[0]], &sums.s[sp[1]], &sums.s[sp[2]]);
-    let (q0, q1, q2) = (&sums.q[sp[0]], &sums.q[sp[1]], &sums.q[sp[2]]);
+    let (ox, ob) = (&mut ab.x[out].0, &mut ab.b[out].0);
+    let (s0, s1, s2) = (&sums.s[sp[0]].0, &sums.s[sp[1]].0, &sums.s[sp[2]].0);
+    let (q0, q1, q2) = (&sums.q[sp[0]].0, &sums.q[sp[1]].0, &sums.q[sp[2]].0);
     for k in 0..nch {
         let x = 32 * k;
         let b = _mm512_add_epi16(
@@ -402,20 +412,20 @@ pub(crate) fn vert5(
     let tab = XByX::yukle();
     let sv = _mm512_set1_epi32(s as i32);
     let nch = (w + 2).div_ceil(32);
-    let (ox, ob) = (&mut ab.x[out], &mut ab.b[out]);
+    let (ox, ob) = (&mut ab.x[out].0, &mut ab.b[out].0);
     let sr = [
-        &sums.s[sp[0]],
-        &sums.s[sp[1]],
-        &sums.s[sp[2]],
-        &sums.s[sp[3]],
-        &sums.s[sp[4]],
+        &sums.s[sp[0]].0,
+        &sums.s[sp[1]].0,
+        &sums.s[sp[2]].0,
+        &sums.s[sp[3]].0,
+        &sums.s[sp[4]].0,
     ];
     let qr = [
-        &sums.q[sp[0]],
-        &sums.q[sp[1]],
-        &sums.q[sp[2]],
-        &sums.q[sp[3]],
-        &sums.q[sp[4]],
+        &sums.q[sp[0]].0,
+        &sums.q[sp[1]].0,
+        &sums.q[sp[2]].0,
+        &sums.q[sp[3]].0,
+        &sums.q[sp[4]].0,
     ];
     for k in 0..nch {
         let x = 32 * k;
@@ -589,8 +599,8 @@ pub(crate) fn fin3<const K: usize>(
     w1: i32,
 ) {
     let wv = _mm512_set1_epi16((w1 << 4) as i16);
-    let (x0, x1, x2) = (&ab.x[ap[0]], &ab.x[ap[1]], &ab.x[ap[2]]);
-    let (b0, b1, b2) = (&ab.b[ap[0]], &ab.b[ap[1]], &ab.b[ap[2]]);
+    let (x0, x1, x2) = (&ab.x[ap[0]].0, &ab.x[ap[1]].0, &ab.x[ap[2]].0);
+    let (b0, b1, b2) = (&ab.b[ap[0]].0, &ab.b[ap[1]].0, &ab.b[ap[2]].0);
     let mut x = 0usize;
     while x < w {
         let n = w - x;
@@ -626,8 +636,8 @@ pub(crate) fn fin5(
     w0: i32,
 ) {
     let wv = _mm512_set1_epi16((w0 << 4) as i16);
-    let (xa, xb) = (&ab.x[ap[0]], &ab.x[ap[1]]);
-    let (ba, bb) = (&ab.b[ap[0]], &ab.b[ap[1]]);
+    let (xa, xb) = (&ab.x[ap[0]].0, &ab.x[ap[1]].0);
+    let (ba, bb) = (&ab.b[ap[0]].0, &ab.b[ap[1]].0);
     let mut x = 0usize;
     while x < w {
         let n = w - x;
@@ -672,20 +682,20 @@ pub(crate) fn fin_mix(
 ) {
     let wp = _mm512_set1_epi32((w0 & 0xffff) | (w1 << 16));
     let rnd = _mm512_set1_epi32(1 << 10);
-    let (xa, xb) = (&ab5.x[ap5[0]], &ab5.x[ap5[1]]);
-    let (ba, bb) = (&ab5.b[ap5[0]], &ab5.b[ap5[1]]);
+    let (xa, xb) = (&ab5.x[ap5[0]].0, &ab5.x[ap5[1]].0);
+    let (ba, bb) = (&ab5.b[ap5[0]].0, &ab5.b[ap5[1]].0);
     let (r3x, r3b) = (
         [
-            &ab3.x[ap3[0]],
-            &ab3.x[ap3[1]],
-            &ab3.x[ap3[2]],
-            &ab3.x[ap3[3]],
+            &ab3.x[ap3[0]].0,
+            &ab3.x[ap3[1]].0,
+            &ab3.x[ap3[2]].0,
+            &ab3.x[ap3[3]].0,
         ],
         [
-            &ab3.b[ap3[0]],
-            &ab3.b[ap3[1]],
-            &ab3.b[ap3[2]],
-            &ab3.b[ap3[3]],
+            &ab3.b[ap3[0]].0,
+            &ab3.b[ap3[1]].0,
+            &ab3.b[ap3[2]].0,
+            &ab3.b[ap3[3]].0,
         ],
     );
     let mut x = 0usize;

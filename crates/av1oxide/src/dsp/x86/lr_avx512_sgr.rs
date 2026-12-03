@@ -47,29 +47,43 @@ pub(crate) const ABL: usize = COLS + 32;
 /// `q` = 32 bit kareler toplamı (her 32 sütunluk yığında önce `punpcklwd`
 /// yarısı, sonra `punpckhwd` yarısı: şerit içi serpiştirilmiş sıra).
 pub(crate) struct Sums<const N: usize> {
-    pub(crate) s: [[i16; COLS]; N],
-    pub(crate) q: [[i32; COLS]; N],
+    pub(crate) s: [S16; N],
+    pub(crate) q: [S32; N],
 }
+
+/// 64 bayta hizalı satırlar: 64 baytlık yükleme/saklamalar önbellek çizgisi bölmez
+/// (çizgi bölen saklamadan yükleme iletimi başarısız olur).
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+pub(crate) struct S16(pub(crate) [i16; COLS]);
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+pub(crate) struct S32(pub(crate) [i32; COLS]);
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+pub(crate) struct A32(pub(crate) [i32; ABL]);
 
 impl<const N: usize> Sums<N> {
     #[inline(always)]
     pub(crate) fn new() -> Self {
         Self {
-            s: [[0; COLS]; N],
-            q: [[0; COLS]; N],
+            s: [S16([0; COLS]); N],
+            q: [S32([0; COLS]); N],
         }
     }
 }
 
 /// `N` satırlık paketli `a|b` halkası (doğal sütun sırası; sütun `c = x + 1`).
 pub(crate) struct Ab<const N: usize> {
-    pub(crate) p: [[i32; ABL]; N],
+    pub(crate) p: [A32; N],
 }
 
 impl<const N: usize> Ab<N> {
     #[inline(always)]
     pub(crate) fn new() -> Self {
-        Self { p: [[0; ABL]; N] }
+        Self {
+            p: [A32([0; ABL]); N],
+        }
     }
 }
 
@@ -253,7 +267,7 @@ fn box3_h(a: __m512i, b: __m512i, c: __m512i) -> (__m512i, __m512i, __m512i) {
 #[inline]
 pub(crate) fn h3_satir<const N: usize>(sums: &mut Sums<N>, r: usize, row: &Row8<'_>, w: usize) {
     let nch = (w + 2).div_ceil(32);
-    let (sr, qr) = (&mut sums.s[r], &mut sums.q[r]);
+    let (sr, qr) = (&mut sums.s[r].0, &mut sums.q[r].0);
     for k in 0..nch {
         let t = taps8::<2>(row, k);
         let (s, q_lo, q_hi) = box3_h(t[0], t[1], t[2]);
@@ -294,7 +308,7 @@ fn box5_h(t: &[__m512i; 5]) -> (__m512i, __m512i, __m512i) {
 #[inline]
 pub(crate) fn h5_satir<const N: usize>(sums: &mut Sums<N>, r: usize, row: &Row8<'_>, w: usize) {
     let nch = (w + 2).div_ceil(32);
-    let (sr, qr) = (&mut sums.s[r], &mut sums.q[r]);
+    let (sr, qr) = (&mut sums.s[r].0, &mut sums.q[r].0);
     for k in 0..nch {
         let t = taps8::<3>(row, k);
         let (s, q_lo, q_hi) = box5_h(&t);
@@ -330,12 +344,18 @@ pub(crate) fn h35_satir<const N3: usize, const N5: usize>(
         let q3_hi = _mm512_dpwssd_epi32(_mm512_unpackhi_epi16(m, z), a13_hi, a13_hi);
         let q5_lo = _mm512_dpwssd_epi32(q3_lo, a04_lo, a04_lo);
         let q5_hi = _mm512_dpwssd_epi32(q3_hi, a04_hi, a04_hi);
-        mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut s3.s[r3], 32 * k), sum3);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s3.q[r3], 32 * k), q3_lo);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s3.q[r3], 32 * k + 16), q3_hi);
-        mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut s5.s[r5], 32 * k), sum5);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s5.q[r5], 32 * k), q5_lo);
-        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s5.q[r5], 32 * k + 16), q5_hi);
+        mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut s3.s[r3].0, 32 * k), sum3);
+        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s3.q[r3].0, 32 * k), q3_lo);
+        mem::store_i32x16(
+            mem::chunk_mut::<i32, 16>(&mut s3.q[r3].0, 32 * k + 16),
+            q3_hi,
+        );
+        mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut s5.s[r5].0, 32 * k), sum5);
+        mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s5.q[r5].0, 32 * k), q5_lo);
+        mem::store_i32x16(
+            mem::chunk_mut::<i32, 16>(&mut s5.q[r5].0, 32 * k + 16),
+            q5_hi,
+        );
     }
 }
 
@@ -432,9 +452,9 @@ pub(crate) fn vert3<const K: usize>(
     let sv = _mm512_set1_epi32(s as i32);
     let z = _mm512_setzero_si512();
     let nch = (w + 2).div_ceil(32);
-    let o = &mut ab.p[out];
-    let (s0, s1, s2) = (&sums.s[sp[0]], &sums.s[sp[1]], &sums.s[sp[2]]);
-    let (q0, q1, q2) = (&sums.q[sp[0]], &sums.q[sp[1]], &sums.q[sp[2]]);
+    let o = &mut ab.p[out].0;
+    let (s0, s1, s2) = (&sums.s[sp[0]].0, &sums.s[sp[1]].0, &sums.s[sp[2]].0);
+    let (q0, q1, q2) = (&sums.q[sp[0]].0, &sums.q[sp[1]].0, &sums.q[sp[2]].0);
     for k in 0..nch {
         let x = 32 * k;
         let b = _mm512_add_epi16(
@@ -476,20 +496,20 @@ pub(crate) fn vert5(
     let sv = _mm512_set1_epi32(s as i32);
     let z = _mm512_setzero_si512();
     let nch = (w + 2).div_ceil(32);
-    let o = &mut ab.p[out];
+    let o = &mut ab.p[out].0;
     let sr = [
-        &sums.s[sp[0]],
-        &sums.s[sp[1]],
-        &sums.s[sp[2]],
-        &sums.s[sp[3]],
-        &sums.s[sp[4]],
+        &sums.s[sp[0]].0,
+        &sums.s[sp[1]].0,
+        &sums.s[sp[2]].0,
+        &sums.s[sp[3]].0,
+        &sums.s[sp[4]].0,
     ];
     let qr = [
-        &sums.q[sp[0]],
-        &sums.q[sp[1]],
-        &sums.q[sp[2]],
-        &sums.q[sp[3]],
-        &sums.q[sp[4]],
+        &sums.q[sp[0]].0,
+        &sums.q[sp[1]].0,
+        &sums.q[sp[2]].0,
+        &sums.q[sp[3]].0,
+        &sums.q[sp[4]].0,
     ];
     for k in 0..nch {
         let x = 32 * k;
@@ -640,7 +660,7 @@ pub(crate) fn fin3<const K: usize>(
     w1: i32,
 ) {
     let wv = _mm512_set1_epi16((w1 << 4) as i16);
-    let (r0, r1, r2) = (&ab.p[ap[0]], &ab.p[ap[1]], &ab.p[ap[2]]);
+    let (r0, r1, r2) = (&ab.p[ap[0]].0, &ab.p[ap[1]].0, &ab.p[ap[2]].0);
     let mut x = 0usize;
     while x < w {
         let n = w - x;
@@ -674,7 +694,7 @@ pub(crate) fn fin5(
     w0: i32,
 ) {
     let wv = _mm512_set1_epi16((w0 << 4) as i16);
-    let (r0, r1) = (&ab.p[ap[0]], &ab.p[ap[1]]);
+    let (r0, r1) = (&ab.p[ap[0]].0, &ab.p[ap[1]].0);
     let mut x = 0usize;
     while x < w {
         let n = w - x;
@@ -722,12 +742,12 @@ pub(crate) fn fin_mix(
 ) {
     let wp = _mm512_set1_epi32((w0 & 0xffff) | (w1 << 16));
     let rnd = _mm512_set1_epi32(1 << 10);
-    let (r5a, r5b) = (&ab5.p[ap5[0]], &ab5.p[ap5[1]]);
+    let (r5a, r5b) = (&ab5.p[ap5[0]].0, &ab5.p[ap5[1]].0);
     let (r3a, r3b, r3c, r3d) = (
-        &ab3.p[ap3[0]],
-        &ab3.p[ap3[1]],
-        &ab3.p[ap3[2]],
-        &ab3.p[ap3[3]],
+        &ab3.p[ap3[0]].0,
+        &ab3.p[ap3[1]].0,
+        &ab3.p[ap3[2]].0,
+        &ab3.p[ap3[3]].0,
     );
     let mut x = 0usize;
     while x < w {
