@@ -52,6 +52,19 @@ static WARP_H: [i64; N_WARP_FILTERS] = tablo(true);
 /// gövdesi de kullanır).
 pub(super) static WARP_V: [i64; N_WARP_FILTERS] = tablo(false);
 
+/// `WARP_V`'nin 256 girişe sıfırla doldurulmuş kopyası (dizin `& 255` ile sınırsız
+/// erişimde panik yolu olmasın diye).
+pub(super) static WARP_V256: [i64; 256] = {
+    let v = tablo(false);
+    let mut t = [0i64; 256];
+    let mut i = 0;
+    while i < N_WARP_FILTERS {
+        t[i] = v[i];
+        i += 1;
+    }
+    t
+};
+
 const fn tablo(yatay: bool) -> [i64; N_WARP_FILTERS] {
     const SIRA: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
     let mut t = [0i64; N_WARP_FILTERS];

@@ -106,15 +106,44 @@ fn p36_warp_avx512_skalerle_bit_exact_ve_sentinel() {
     let mut rng = Rng(0x005e_ed0f_3a3a_1234);
     let bd = BitDepth::Eight;
     let mut cagri = 0usize;
-    for ps in 0..90u32 {
-        let abcd: [i16; 4] = core::array::from_fn(|_| rng.aralik(-4096, 4096) as i16);
-        let mx = baslangic(&mut rng, i32::from(abcd[1]), i32::from(abcd[0]), 14, ps % 3);
+    for ps in 0..1440u32 {
+        // `a` (yatay) ve `c` (dikey) küçükken çekirdek toplamasız filtre karışımı yoluna
+        // girer: `7·|x| < 1024` (`|x| <= 146`) iki, `< 3072` (`|x| <= 438`) dört aday;
+        // sınır değerleri (146/147, 438/439) dahil dört birleşimin hepsi sınanır.
+        let (sa, sc) =
+            [(false, false), (true, true), (true, false), (false, true)][(ps % 4) as usize];
+        let mut abcd: [i16; 4] = core::array::from_fn(|_| rng.aralik(-4096, 4096) as i16);
+        let kucuk = |rng: &mut Rng| match rng.aralik(0, 9) {
+            0 => 146,
+            1 => -146,
+            2 => 147,
+            3 => -147,
+            4 => 438,
+            5 => -438,
+            6 => 439,
+            7 => -439,
+            8 => rng.aralik(-160, 160),
+            _ => rng.aralik(-470, 470),
+        } as i16;
+        if sa {
+            abcd[0] = kucuk(&mut rng);
+        }
+        if sc {
+            abcd[2] = kucuk(&mut rng);
+        }
+        let mx = baslangic(
+            &mut rng,
+            i32::from(abcd[1]),
+            i32::from(abcd[0]),
+            14,
+            (ps / 4) % 3,
+        );
         let my = baslangic(
             &mut rng,
             i32::from(abcd[3]),
             i32::from(abcd[2]),
             7,
-            (ps / 3) % 3,
+            (ps / 12) % 3,
         );
         for &(ss, ds) in &[(15usize, 8usize), (20, 13), (47, 40)] {
             for desen in 0..4u8 {

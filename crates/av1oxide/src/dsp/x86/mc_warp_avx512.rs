@@ -31,7 +31,7 @@
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mc_warp::WARP_V;
+use super::mc_warp::{WARP_V, WARP_V256};
 use super::mem::{
     chunk, chunk_mut, gather_i64x8, load_i16x32, load_u8x16, load_u8x64, store_i16x8, store_u8x8,
 };
@@ -41,13 +41,14 @@ use crate::dsp::scalar::mc as scalar;
 use crate::frame::BitDepth;
 use core::arch::x86_64::{
     __m256i, __m512i, _mm_srli_si128, _mm256_add_epi32, _mm256_castsi256_si128,
-    _mm256_extracti128_si256, _mm256_mullo_epi32, _mm256_set1_epi32, _mm256_setr_epi32,
-    _mm256_srai_epi32, _mm512_add_epi32, _mm512_castsi512_si256, _mm512_cvtepi64_epi16,
-    _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
-    _mm512_extracti64x4_epi64, _mm512_maskz_permutex2var_epi8, _mm512_max_epi32,
-    _mm512_mullo_epi32, _mm512_permutexvar_epi8, _mm512_permutexvar_epi16, _mm512_set1_epi32,
-    _mm512_setr_epi32, _mm512_setzero_si512, _mm512_srai_epi16, _mm512_srai_epi32,
-    _mm512_srli_epi64, _mm512_zextsi128_si512,
+    _mm256_cmpgt_epi32_mask, _mm256_extracti128_si256, _mm256_mullo_epi32, _mm256_set1_epi32,
+    _mm256_setr_epi32, _mm256_srai_epi32, _mm512_add_epi32, _mm512_castsi512_si256,
+    _mm512_cvtepi64_epi16, _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32,
+    _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_mask_blend_epi64,
+    _mm512_maskz_permutex2var_epi8, _mm512_max_epi32, _mm512_mullo_epi32, _mm512_permutexvar_epi8,
+    _mm512_permutexvar_epi16, _mm512_set1_epi32, _mm512_set1_epi64, _mm512_setr_epi32,
+    _mm512_setzero_si512, _mm512_srai_epi16, _mm512_srai_epi32, _mm512_srli_epi64,
+    _mm512_zextsi128_si512,
 };
 
 /// Filtre indeksi `64 + ((t + 512) >> 10)`'un toplamsal sabiti (`t`'ye
@@ -117,10 +118,28 @@ pub(super) fn filtre_ikilisi(f0: __m512i, dizin: __m512i, f1: __m512i) -> __m512
     _mm512_srai_epi16::<8>(_mm512_maskz_permutex2var_epi8(TEK_BAYT, f0, dizin, f1))
 }
 
-/// Yatay geçiş (8 bpc): 15 ara satır `mid[8r..8r+8]`, `(Σ + 4) >> 3`.
+/// `ix` şeritlerinin hepsi `[i0, i0 + K)` içindeyse `WARP_V[ix]` (`K` skaler
+/// yayım + şerit maskeli karışım; toplama yok). Dizin `& 255` ile tabloya sınırlıdır.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn yatay(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32, mid: &mut [i16; 128]) {
+fn karisim<const K: usize>(i0: i32, ix: __m256i) -> __m512i {
+    let mut f = _mm512_set1_epi64(WARP_V256[(i0 & 255) as usize]);
+    for k in 1..K {
+        let ik = i0 + k as i32;
+        let m = _mm256_cmpgt_epi32_mask(ix, _mm256_set1_epi32(ik - 1));
+        f = _mm512_mask_blend_epi64(m, f, _mm512_set1_epi64(WARP_V256[(ik & 255) as usize]));
+    }
+    f
+}
+
+/// Yatay geçiş (8 bpc): 15 ara satır `mid[8r..8r+8]`, `(Σ + 4) >> 3`.
+///
+/// `K > 0` iken `7·|a| < 1024·(K − 1)` olduğundan bir satırdaki 8 filtre indeksi en
+/// çok `K` ardışık değer alır (`i0 … i0 + K − 1`): filtreler `K` skaler yayımla
+/// alınıp şerit maskeleriyle karıştırılır (toplama yok). `K = 0`: `vpgatherdq`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn yatay<const K: usize>(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32, mid: &mut [i16; 128]) {
     let (a, b) = (i32::from(abcd[0]), i32::from(abcd[1]));
     let xa = _mm256_mullo_epi32(
         _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7),
@@ -128,10 +147,15 @@ fn yatay(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32, mid: &mut [i16; 128]) 
     );
     let sira = load_u8x64(&YATAY_SIRA);
     let yuv = _mm512_set1_epi32(4);
+    let alt = (7 * a).min(0);
     let mut t = mx + INDEKS_EK;
     for r in 0..15 {
         let ix = _mm256_srai_epi32::<10>(_mm256_add_epi32(xa, _mm256_set1_epi32(t)));
-        let f = gather_i64x8(&WARP_V, ix);
+        let f = if K > 0 {
+            karisim::<K>((t + alt) >> 10, ix)
+        } else {
+            gather_i64x8(&WARP_V, ix)
+        };
         let s =
             _mm512_permutexvar_epi8(sira, _mm512_zextsi128_si512(load_u8x16(chunk(src, r * ss))));
         let d = _mm512_dpbusd_epi32(_mm512_setzero_si512(), s, f);
@@ -180,6 +204,57 @@ pub(super) fn dikey(mid: &[i16; 128], abcd: &[i16; 4], my: i32, yuv: __m512i) ->
     cikti
 }
 
+/// 8 bpc dikey geçiş toplamları ([`dikey`] ile aynı sonuç). `K > 0` iken
+/// `7·|c| < 1024·(K − 1)` olduğundan her çıkış satırındaki 8 filtre indeksi en çok `K`
+/// ardışık değer alır; filtreler `K` skaler yayımla alınıp maskeyle karıştırılır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn dikey8<const K: usize>(
+    mid: &[i16; 128],
+    abcd: &[i16; 4],
+    my: i32,
+    yuv: __m512i,
+) -> [__m512i; 4] {
+    let (c, d) = (i32::from(abcd[2]), i32::from(abcd[3]));
+    let xc = _mm512_add_epi32(
+        _mm512_mullo_epi32(
+            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7),
+            _mm512_set1_epi32(c),
+        ),
+        _mm512_mullo_epi32(
+            _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
+            _mm512_set1_epi32(d),
+        ),
+    );
+    let zs = load_i16x32(&DIKEY_SIRA);
+    let gs: [__m512i; 4] = core::array::from_fn(|j| load_u8x64(&DIKEY_FILTRE[j]));
+    let alt = (7 * c).min(0);
+    let mut cikti = [_mm512_setzero_si512(); 4];
+    let mut t = my + INDEKS_EK;
+    for (q, cq) in cikti.iter_mut().enumerate() {
+        let ix = _mm512_srai_epi32::<10>(_mm512_add_epi32(xc, _mm512_set1_epi32(t)));
+        let (f0, f1) = if K > 0 {
+            (
+                karisim::<K>((t + alt) >> 10, _mm512_castsi512_si256(ix)),
+                karisim::<K>((t + d + alt) >> 10, _mm512_extracti64x4_epi64::<1>(ix)),
+            )
+        } else {
+            (
+                gather_i64x8(&WARP_V, _mm512_castsi512_si256(ix)),
+                gather_i64x8(&WARP_V, _mm512_extracti64x4_epi64::<1>(ix)),
+            )
+        };
+        let mut acc = yuv;
+        for (j, g) in gs.iter().enumerate() {
+            let z = _mm512_permutexvar_epi16(zs, load_i16x32(chunk(mid, 8 * (2 * q + 2 * j))));
+            acc = _mm512_dpwssd_epi32(acc, z, filtre_ikilisi(f0, *g, f1));
+        }
+        *cq = acc;
+        t += 2 * d;
+    }
+    cikti
+}
+
 /// Warp gövdesi: `T = false` → `warp8x8` (bayt), `true` → `warp8x8t` (`i16`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn warp_govde<const T: bool>(
@@ -193,8 +268,23 @@ fn warp_govde<const T: bool>(
     my: i32,
 ) {
     let mut mid = [0i16; 128];
-    yatay(src, ss, abcd, mx, &mut mid);
-    let toplam = dikey(&mid, abcd, my, _mm512_set1_epi32(if T { 64 } else { 1024 }));
+    let ka = 7 * i32::from(abcd[0]).abs();
+    if ka < 1024 {
+        yatay::<2>(src, ss, abcd, mx, &mut mid);
+    } else if ka < 3072 {
+        yatay::<4>(src, ss, abcd, mx, &mut mid);
+    } else {
+        yatay::<0>(src, ss, abcd, mx, &mut mid);
+    }
+    let yuv = _mm512_set1_epi32(if T { 64 } else { 1024 });
+    let kc = 7 * i32::from(abcd[2]).abs();
+    let toplam = if kc < 1024 {
+        dikey8::<2>(&mid, abcd, my, yuv)
+    } else if kc < 3072 {
+        dikey8::<4>(&mid, abcd, my, yuv)
+    } else {
+        dikey8::<0>(&mid, abcd, my, yuv)
+    };
     for (q, s) in toplam.into_iter().enumerate() {
         let y = 2 * q;
         if T {
