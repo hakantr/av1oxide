@@ -567,13 +567,7 @@ pub fn warp_sozlesmesi(
     dst_len: usize,
     dst_stride: usize,
 ) -> bool {
-    let icinde = |t: i64| (0..=192).contains(&(64 + ((t + 512) >> 10)));
     let [a, b, c, d] = abcd.map(i64::from);
-    let koseler = |t0: i64, satir: i64, sutun: i64, son_satir: i64| {
-        [0, son_satir]
-            .iter()
-            .all(|&r| [0, 7].iter().all(|&x| icinde(t0 + r * satir + x * sutun)))
-    };
     src_stride >= 15
         && 14usize
             .checked_mul(src_stride)
@@ -584,25 +578,28 @@ pub fn warp_sozlesmesi(
             .checked_mul(dst_stride)
             .and_then(|v| v.checked_add(8))
             .is_some_and(|need| dst_len >= need)
-        && koseler(i64::from(mx), b, a, 14)
-        && koseler(i64::from(my), d, c, 7)
+        && warp_indeks_araligi(i64::from(mx), b, a, 14)
+        && warp_indeks_araligi(i64::from(my), d, c, 7)
+}
+
+/// `t = t0 + r·satir + x·sutun` (`r` 0…`son_satir`, `x` 0…7) için filtre indeksi
+/// `64 + ((t + 512) >> 10)` `[0, 192]` içinde mi: `t` doğrusal olduğundan en küçük
+/// ve en büyük değer yeter (`t >= −66048` ve `t <= 131583`).
+#[inline]
+fn warp_indeks_araligi(t0: i64, satir: i64, sutun: i64, son_satir: i64) -> bool {
+    let (r, x) = (satir * son_satir, sutun * 7);
+    t0 + r.min(0) + x.min(0) >= -66048 && t0 + r.max(0) + x.max(0) <= 131_583
 }
 
 /// Warp filtre indeksi `64 + ((t + 512) >> 10)` yatayda (`t = mx + r·b + x·a`,
 /// `r` 0…14) ve dikeyde (`t = my + y·d + x·c`, `y` 0…7), `x` 0…7 için
 /// `[0, 192]` içinde mi; `t` doğrusal olduğundan dört köşe yeter. P34 16 bpc
-/// sözleşmesinin denetimi; 8 bpc [`warp_sozlesmesi`] aynı hesabı kendi
-/// gövdesinde yapar (ortak çağrı 8 bpc girişinin satır içi alınmasını değiştirirdi).
+/// sözleşmesinin denetimi; 8 bpc [`warp_sozlesmesi`] aynı aralık denetimini
+/// kullanır.
 #[must_use]
 pub fn warp_indeksleri_icinde(abcd: &[i16; 4], mx: i32, my: i32) -> bool {
-    let icinde = |t: i64| (0..=192).contains(&(64 + ((t + 512) >> 10)));
     let [a, b, c, d] = abcd.map(i64::from);
-    let koseler = |t0: i64, satir: i64, sutun: i64, son_satir: i64| {
-        [0, son_satir]
-            .iter()
-            .all(|&r| [0, 7].iter().all(|&x| icinde(t0 + r * satir + x * sutun)))
-    };
-    koseler(i64::from(mx), b, a, 14) && koseler(i64::from(my), d, c, 7)
+    warp_indeks_araligi(i64::from(mx), b, a, 14) && warp_indeks_araligi(i64::from(my), d, c, 7)
 }
 
 /// SIMD 16 bpc `warp8x8`/`warp8x8t` girişinin O(1) sözleşme denetimi (10/12

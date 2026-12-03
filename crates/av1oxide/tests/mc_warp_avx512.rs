@@ -212,3 +212,57 @@ fn p36_warp_avx512_sozlesme_disi_skalere_devreder() {
     assert_eq!(a, b);
     assert_eq!(skaler_devir_sayisi(), d0 + 1, "kuyruksuz dilim sayılmalı");
 }
+
+/// J4: `warp_sozlesmesi` / `warp_indeksleri_icinde` aralık denetimi, dört köşeli
+/// tanım denetimiyle (`64 + ((t + 512) >> 10)` ∈ `[0, 192]`) aynı sonucu verir:
+/// sınır değerleri (`T_ALT`, `T_UST` ve ±1) ve rastgele girdiler.
+#[test]
+fn j4_warp_sozlesmesi_aralik_denetimi_dort_koseyle_ayni() {
+    use av1oxide::dsp::mc::{warp_indeksleri_icinde, warp_sozlesmesi};
+    fn icinde(t: i64) -> bool {
+        (0..=192).contains(&(64 + ((t + 512) >> 10)))
+    }
+    fn referans(abcd: &[i16; 4], mx: i32, my: i32) -> bool {
+        let [a, b, c, d] = abcd.map(i64::from);
+        let koseler = |t0: i64, satir: i64, sutun: i64, son: i64| {
+            [0, son]
+                .iter()
+                .all(|&r| [0, 7].iter().all(|&x| icinde(t0 + r * satir + x * sutun)))
+        };
+        koseler(i64::from(mx), b, a, 14) && koseler(i64::from(my), d, c, 7)
+    }
+    let mut rng = Rng(0x4a34_77aa_0b1c_9d2e);
+    let (ss, ds) = (20usize, 11usize);
+    let (src_len, dst_len) = (14 * ss + 15 + MC_KUYRUK, 7 * ds + 8);
+    let mut icerde = 0usize;
+    for i in 0..200_000u32 {
+        let abcd: [i16; 4] = core::array::from_fn(|_| match rng.aralik(0, 3) {
+            0 => rng.aralik(-300, 300) as i16,
+            1 => rng.aralik(-4096, 4096) as i16,
+            2 => rng.aralik(-9000, 9000) as i16,
+            _ => rng.aralik(-32768, 32767) as i16,
+        });
+        let ba = |rng: &mut Rng| match rng.aralik(0, 5) {
+            0 => T_ALT + rng.aralik(-3, 3),
+            1 => T_UST + rng.aralik(-3, 3),
+            2 => rng.aralik(-200_000, 300_000),
+            3 => i32::MIN + rng.aralik(0, 3),
+            4 => i32::MAX - rng.aralik(0, 3),
+            _ => rng.aralik(-70_000, 135_000),
+        };
+        let (mx, my) = (ba(&mut rng), ba(&mut rng));
+        let bekle = referans(&abcd, mx, my);
+        icerde += usize::from(bekle);
+        assert_eq!(
+            warp_sozlesmesi(src_len, ss, &abcd, mx, my, dst_len, ds),
+            bekle,
+            "sozlesmesi abcd={abcd:?} mx={mx} my={my} i={i}"
+        );
+        assert_eq!(
+            warp_indeksleri_icinde(&abcd, mx, my),
+            bekle,
+            "icinde abcd={abcd:?} mx={mx} my={my} i={i}"
+        );
+    }
+    assert!(icerde > 1000, "yeterince sözleşme içi örnek yok: {icerde}");
+}
