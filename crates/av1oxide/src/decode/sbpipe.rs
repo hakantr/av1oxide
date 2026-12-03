@@ -125,9 +125,12 @@ pub(crate) struct Hat {
 }
 
 /// Tüketicinin uykuya dalmadan önce kilitsiz bekleyeceği en uzun süre. Paketler
-/// bir SB satırı aralığıyla (onlarca µs) geldiğinden, çekirdeği uyutmadan
-/// beklemek hem uyandırma sistem çağrısını hem de çekirdeğin saat düşüşünü önler.
-const KISA_BEKLEME: core::time::Duration = core::time::Duration::from_micros(150);
+/// bir SB satırı aralığıyla (onlarca µs) geldiğinden kısa bir bekleme, uyandırma
+/// sistem çağrısını (üreticide ~2-3 µs) ve uyuyan çekirdeğin geç uyanmasını
+/// önler. Ölçüm (ccvb_t8, 8 iş parçacığı): 0 µs → 25 µs toplam CPU +%10, duvar
+/// süresi -1,2 ms; 150 µs toplam CPU +%40 için ek -1,7 ms. 8K 12 bit akışta
+/// 25 µs 150 µs ile aynı kazancı verir (t25_12b_t16 -9 ms).
+const KISA_BEKLEME: core::time::Duration = core::time::Duration::from_micros(25);
 
 impl Hat {
     pub(crate) fn yeni(bos: Vec<Paket>) -> Self {
