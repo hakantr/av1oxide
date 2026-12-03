@@ -115,15 +115,43 @@ fn p36_warp16_avx512_skalerle_bit_exact_ve_sentinel() {
     let mut cagri = 0usize;
     for (bd, max) in [(BitDepth::Ten, 1023u16), (BitDepth::Twelve, 4095)] {
         let sk = McDsp::scalar_for(bd);
-        for ps in 0..90u32 {
-            let abcd: [i16; 4] = core::array::from_fn(|_| rng.aralik(-4096, 4096) as i16);
-            let mx = baslangic(&mut rng, i32::from(abcd[1]), i32::from(abcd[0]), 14, ps % 3);
+        for ps in 0..1440u32 {
+            // `a` (yatay) ve `c` (dikey) için çekirdeğin kademeleri: `7·|x|` < 7168
+            // (`|x| <= 1023`) sekiz, < 31744 (`<= 4534`) otuz iki ardışık süzgeç
+            // girişi yazmaçta seçilir; daha büyüğü `vpgatherdq`. Sınır değerleri
+            // dahil dört birleşimin hepsi sınanır.
+            let (sa, sc) =
+                [(false, false), (true, true), (true, false), (false, true)][(ps % 4) as usize];
+            let mut abcd: [i16; 4] = core::array::from_fn(|_| rng.aralik(-4096, 4096) as i16);
+            let kucuk = |rng: &mut Rng| {
+                const SINIR: [i32; 10] = [0, 1, 146, 1023, 1024, 1025, 4534, 4535, 4536, 8000];
+                let v = match rng.aralik(0, 4) {
+                    0 | 1 => SINIR[rng.aralik(0, 9) as usize],
+                    2 => rng.aralik(0, 1100),
+                    3 => rng.aralik(1000, 4600),
+                    _ => rng.aralik(4000, 8000),
+                };
+                (if rng.aralik(0, 1) == 0 { v } else { -v }) as i16
+            };
+            if sa {
+                abcd[0] = kucuk(&mut rng);
+            }
+            if sc {
+                abcd[2] = kucuk(&mut rng);
+            }
+            let mx = baslangic(
+                &mut rng,
+                i32::from(abcd[1]),
+                i32::from(abcd[0]),
+                14,
+                (ps / 4) % 3,
+            );
             let my = baslangic(
                 &mut rng,
                 i32::from(abcd[3]),
                 i32::from(abcd[2]),
                 7,
-                (ps / 3) % 3,
+                (ps / 12) % 3,
             );
             // (kaynak satır adımı bayt, hedef satır adımı: warp8x8 bayt, warp8x8t öğe)
             for &(ss, ds, ts) in &[(30usize, 16usize, 8usize), (40, 26, 13), (94, 80, 40)] {

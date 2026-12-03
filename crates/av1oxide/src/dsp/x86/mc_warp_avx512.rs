@@ -6,24 +6,30 @@
 //! AVX2 gövdesinin sözleşmesi ([`super::mc_warp`],
 //! [`crate::dsp::mc::warp_sozlesmesi`]): kaynak 15 satır × 16 bayt
 //! (`MC_KUYRUK` içinde), hedef 8 × 8, filtre indeksi `[0, 192]`. Sözleşme dışı
-//! girdi skalere devreder ve sayılır. Filtreler `vpgatherdq` ile toplanır;
-//! toplama yardımcısı ([`super::mem::gather_i64x8`]) dizinleri ayrıca vektörle
-//! denetler. Yuva `SLOW_GATHER` bayrağı olan işlemcide kurulmaz
-//! (`dsp::candidate_entry`).
+//! girdi skalere devreder ve sayılır. Yuva `SLOW_GATHER` bayrağı olan
+//! işlemcide kurulmaz (`dsp::candidate_entry`).
 //!
 //! ## Yöntem
 //!
-//! - **Yatay** (15 satır × 8 çıktı): satırın 16 baytından `vpermb` ile qword
-//!   `x` = `s[x..x+8]`; çıktı başına filtre (`f0..f7`, [`super::mc_warp`]
-//!   `WARP_V` tablosu) qword olarak toplanır; `vpdpbusd` (VNNI, `u8 × i8`,
-//!   doymasız) qword'ün iki dword'üne `Σ_{k<4}` ve `Σ_{k≥4}` verir, ikisi
-//!   toplanır; `(Σ + 4) >> 3`, `vpmovqw` → `i16` ara satır (yığında 16 × 8).
-//! - **Dikey** ([`dikey`], 16 bpc gövdesiyle ortak): iki çıkış satırı bir
-//!   zmm'de; ara satır ikilisi `(r, r+1)` sütun başına bir dword
-//!   (`vpermw`), filtre ikilisi `(f[2j], f[2j+1])` toplanan qword'lerden
-//!   `vpermt2b` (sıfırlayan maske) + `psraw 8` ile işaret genişletilmiş
-//!   `i16`; `vpdpwssd` (doymasız `i32` birikim). `warp8x8` `(Σ + 1024) >> 11`
-//!   → `[0, 255]`, `warp8x8t` `(Σ + 64) >> 7` (8 bpc'de `PREP_BIAS` 0).
+//! Filtre indeksi satır içinde `7·|a|` (dikeyde `7·|c|`) kadar oynar; bu yüzden
+//! bir satırdaki 8 süzgeç tablonun birkaç **ardışık** girişinden gelir. Süzgeçler
+//! `vpgatherdq` ile toplanmaz: `K` (8/16/32) ardışık giriş yazmaçlara yüklenip
+//! `vpermq`/`vpermt2q`/`vpermd` ile seçilir ([`permuta`], `yatay` çift satır
+//! yolu). Yalnız `7·|a|` ≥ 31744 iken `vpgatherdq` kalır (dizin `& 255`, 256
+//! girişli [`super::mc_warp::WARP_V256`]).
+//!
+//! - **Yatay** (`govde`): iki kaynak satırı tek zmm'de (16 dword = 2 satır × 8
+//!   çıktı); süzgeç dörtlüleri `WARP_VL`/`WARP_VH`'den; `vpdpbusd` (VNNI,
+//!   `u8 × i8`) `Σ_{k<4}` ve `Σ_{k≥4}`'ü iki çağrıyla aynı dword'de biriktirir;
+//!   `(Σ + 4) >> 3`, `vpmovdw` → 16 `i16` (ara satır çifti). Ara satırlar
+//!   yazmaçta kalır.
+//! - **Dikey** ([`warp_dikey_q`], 16 bpc gövdesiyle ortak): iki çıkış satırı bir
+//!   zmm'de; ara satır ikilisi `(r, r+1)` sütun başına bir dword (`vpermw`,
+//!   pencere çıkış çiftleri arasında paylaşılır), filtre ikilisi `(f[2j],
+//!   f[2j+1])` `vpermt2b` (sıfırlayan maske) ile `i16`'nın **üst baytına**
+//!   alınır (`f << 8`, işaret genişletme yok; toplamlar 256 kat); `vpdpwssd`
+//!   (doymasız `i32` birikim). `warp8x8` `(Σ + 1024·256) >> 19` → `[0, 255]`,
+//!   `warp8x8t` `(Σ + 64·256) >> 15` (8 bpc'de `PREP_BIAS` 0).
 //!
 //! Filtre indeksi `64 + ((t + 512) >> 10) = (t + 66048) >> 10` (aritmetik
 //! kaydırma; `64·1024` 1024'ün katı).
@@ -31,10 +37,10 @@
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mc_warp::{WARP_V, WARP_V256, WARP_VH, WARP_VL};
+use super::mc_warp::{WARP_V256, WARP_VH, WARP_VL};
 use super::mem::{
-    chunk, chunk_mut, gather_i64x8, gather_i64x8_256, load_i16x32, load_i32x16_d, load_i64x8,
-    load_u8x16, load_u8x64, store_i16x8, store_u8x8,
+    chunk, chunk_mut, gather_i64x8_256, load_i16x32, load_i32x16_d, load_i64x8, load_u8x16,
+    load_u8x64, store_i16x8, store_u8x8,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Warp8x8Fn, Warp8x8tFn, skaler_devri_say, warp_sozlesmesi};
@@ -51,8 +57,8 @@ use core::arch::x86_64::{
     _mm512_permutex2var_epi32, _mm512_permutex2var_epi64, _mm512_permutexvar_epi8,
     _mm512_permutexvar_epi16, _mm512_permutexvar_epi32, _mm512_permutexvar_epi64,
     _mm512_set1_epi32, _mm512_set1_epi64, _mm512_setr_epi32, _mm512_setzero_si512,
-    _mm512_srai_epi16, _mm512_srai_epi32, _mm512_srli_epi64, _mm512_sub_epi32,
-    _mm512_test_epi64_mask, _mm512_zextsi128_si512, _mm512_zextsi256_si512,
+    _mm512_srai_epi32, _mm512_srli_epi64, _mm512_sub_epi32, _mm512_test_epi64_mask,
+    _mm512_zextsi128_si512, _mm512_zextsi256_si512,
 };
 
 /// Filtre indeksi `64 + ((t + 512) >> 10)`'un toplamsal sabiti (`t`'ye
@@ -91,7 +97,7 @@ const fn cift_sira(ek: usize) -> [u8; 64] {
 /// `vpermw` dizinleri (dikey): 32 `i16`'lık pencere ara satır `b..b+4`'ten;
 /// alt yarı dword `x` = `(mid[b][x], mid[b+1][x])`, üst yarı `(mid[b+1][x],
 /// mid[b+2][x])`.
-static DIKEY_SIRA: [i16; 32] = {
+pub(super) static DIKEY_SIRA: [i16; 32] = {
     let mut m = [0i16; 32];
     let mut w = 0;
     while w < 32 {
@@ -106,7 +112,7 @@ static DIKEY_SIRA: [i16; 32] = {
 /// yarısı, `x` sütun) bayt 1 = `f_x[2j]`, bayt 3 = `f_x[2j+1]` (ikinci kaynak
 /// `h = 1`, +64); bayt 0 ve 2 sıfırlayan maskeyle 0 → `psraw 8` işaret
 /// genişletir.
-static DIKEY_FILTRE: [[u8; 64]; 4] = [
+pub(super) static DIKEY_FILTRE: [[u8; 64]; 4] = [
     dikey_filtre(0),
     dikey_filtre(1),
     dikey_filtre(2),
@@ -132,19 +138,12 @@ const fn dikey_filtre(j: usize) -> [u8; 64] {
 /// Tek baytları seçen sıfırlayan maske.
 pub(super) const TEK_BAYT: u64 = 0xAAAA_AAAA_AAAA_AAAA;
 
-/// `vpermt2b` + `psraw 8`: toplanmış qword filtrelerden (`f0`, `f1`: iki satır)
-/// işaret genişletilmiş `i16` ikilileri.
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-#[inline]
-pub(super) fn filtre_ikilisi(f0: __m512i, dizin: __m512i, f1: __m512i) -> __m512i {
-    _mm512_srai_epi16::<8>(_mm512_maskz_permutex2var_epi8(TEK_BAYT, f0, dizin, f1))
-}
-
-/// [`filtre_ikilisi`]'nin ×256 ölçekli biçimi: işaret genişletme yok; süzgeç
+/// `vpermt2b`: toplanmış qword süzgeçlerden (`f0`, `f1`: iki satır) `i16` ikilileri,
+/// ×256 ölçekli: işaret genişletme yok; süzgeç
 /// baytı `i16`'nın üst baytında (`f << 8`) kalır, toplamlar 256 kat büyür.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 #[inline]
-fn filtre_ikilisi256(f0: __m512i, dizin: __m512i, f1: __m512i) -> __m512i {
+pub(super) fn filtre_ikilisi256(f0: __m512i, dizin: __m512i, f1: __m512i) -> __m512i {
     _mm512_maskz_permutex2var_epi8(TEK_BAYT, f0, dizin, f1)
 }
 
@@ -155,7 +154,7 @@ fn filtre_ikilisi256(f0: __m512i, dizin: __m512i, f1: __m512i) -> __m512i {
 /// dışına erişim yoktur).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn permuta<const K: usize>(i0: i32, ix: __m256i) -> __m512i {
+pub(super) fn permuta<const K: usize>(i0: i32, ix: __m256i) -> __m512i {
     let b = (i0 as usize).min(192);
     let idx = _mm512_cvtepu32_epi64(_mm256_sub_epi32(ix, _mm256_set1_epi32(i0)));
     let t = |j: usize| load_i64x8(chunk(&WARP_V256, b + 8 * j));
@@ -222,45 +221,108 @@ fn yatay(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32) -> [__m256i; 8] {
     ]
 }
 
-/// Dikey geçiş toplamları: çıkış satırı çifti `(2q, 2q+1)` için 16 `i32`
-/// (dword `x` satır `2q`, `8 + x` satır `2q+1`), birikim `yuv`'dan başlar.
-/// Ara satırlar `mid[8r..8r+8]` (`r` 0…14; satır 15 okunur, kullanılmaz).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-pub(super) fn dikey(mid: &[i16; 128], abcd: &[i16; 4], my: i32, yuv: __m512i) -> [__m512i; 4] {
-    let (c, d) = (i32::from(abcd[2]), i32::from(abcd[3]));
-    // dword `(h, x)` = `x·c + h·d`.
-    let xc = _mm512_add_epi32(
-        _mm512_mullo_epi32(
-            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7),
-            _mm512_set1_epi32(c),
-        ),
-        _mm512_mullo_epi32(
-            _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
-            _mm512_set1_epi32(d),
-        ),
-    );
-    let zs = load_i16x32(&DIKEY_SIRA);
-    let gs: [__m512i; 4] = core::array::from_fn(|j| load_u8x64(&DIKEY_FILTRE[j]));
-    let mut cikti = [_mm512_setzero_si512(); 4];
-    let mut t = my + INDEKS_EK;
-    for (q, cq) in cikti.iter_mut().enumerate() {
-        let ix = _mm512_srai_epi32::<10>(_mm512_add_epi32(xc, _mm512_set1_epi32(t)));
-        let f0 = gather_i64x8(&WARP_V, _mm512_castsi512_si256(ix));
-        let f1 = gather_i64x8(&WARP_V, _mm512_extracti64x4_epi64::<1>(ix));
-        let mut acc = yuv;
-        for (j, g) in gs.iter().enumerate() {
-            let z = _mm512_permutexvar_epi16(zs, load_i16x32(chunk(mid, 8 * (2 * q + 2 * j))));
-            acc = _mm512_dpwssd_epi32(acc, z, filtre_ikilisi(f0, *g, f1));
-        }
-        *cq = acc;
-        t += 2 * d;
-    }
-    cikti
+/// Dikey pencere `w` (ara satır çiftleri `w`, `w+1` = satırlar `2w..2w+3`): sütun
+/// başına `(mid[b][x], mid[b+1][x])` ikilileri (`vpermw`). Dikey geçişte çıkış
+/// çifti `q`, pencereleri `q..q+3` kullanır; pencere `w` çıkış çiftleri arasında
+/// paylaşılır (16 yerine 7 `vpermw`).
+macro_rules! warp_pencere {
+    ($zs:expr, $ma:expr, $mb:expr) => {
+        _mm512_permutexvar_epi16(
+            $zs,
+            _mm512_inserti64x4::<1>(_mm512_castsi256_si512($ma), $mb),
+        )
+    };
 }
 
+/// Dikey geçiş kurulumu: `(c, d, xc)`, `xc` dword `(h, x)` = `x·c + h·d`.
+macro_rules! warp_dikey_kur {
+    ($abcd:expr) => {{
+        let (c, d) = (i32::from($abcd[2]), i32::from($abcd[3]));
+        let xc = _mm512_add_epi32(
+            _mm512_mullo_epi32(
+                _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7),
+                _mm512_set1_epi32(c),
+            ),
+            _mm512_mullo_epi32(
+                _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
+                _mm512_set1_epi32(d),
+            ),
+        );
+        (c, d, xc)
+    }};
+}
+
+/// Dikey geçiş, çıkış satırı çifti `$q`: süzgeç ×256 (`f << 8`), birikim `$yuv`'dan.
+/// `$kv` > 0: süzgeç `$kv` ardışık tablo girişinden yazmaçta seçilir
+/// ([`permuta`]); 0: `vpgatherdq`.
+macro_rules! warp_dikey_q {
+    ($kv:expr, $xc:expr, $c:expr, $d:expr, $my:expr, $yuv:expr, $q:literal, $za:expr, $zb:expr, $zc:expr, $zd:expr) => {{
+        let alt = (7 * $c).min(0);
+        let t = $my + INDEKS_EK + 2 * $d * $q;
+        let ix = _mm512_srai_epi32::<10>(_mm512_add_epi32($xc, _mm512_set1_epi32(t)));
+        let (f0, f1) = if $kv > 0 {
+            (
+                permuta::<{ $kv }>((t + alt) >> 10, _mm512_castsi512_si256(ix)),
+                permuta::<{ $kv }>((t + $d + alt) >> 10, _mm512_extracti64x4_epi64::<1>(ix)),
+            )
+        } else {
+            (
+                gather_i64x8_256(&WARP_V256, _mm512_castsi512_si256(ix)),
+                gather_i64x8_256(&WARP_V256, _mm512_extracti64x4_epi64::<1>(ix)),
+            )
+        };
+        let acc = _mm512_dpwssd_epi32(
+            $yuv,
+            $za,
+            filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[0]), f1),
+        );
+        let acc = _mm512_dpwssd_epi32(
+            acc,
+            $zb,
+            filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[1]), f1),
+        );
+        let acc = _mm512_dpwssd_epi32(
+            acc,
+            $zc,
+            filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[2]), f1),
+        );
+        _mm512_dpwssd_epi32(
+            acc,
+            $zd,
+            filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[3]), f1),
+        )
+    }};
+}
+
+/// Dikey geçiş toplamları (`[__m512i; 4]`, çıkış satırı çiftleri; dword `x` satır
+/// `2q`, `8 + x` satır `2q+1`): `$m` 8 ara satır çifti (`[__m256i; 8]`, her biri
+/// 16 `i16`), süzgeç ×256, birikim `$yuv`'dan (zaten ×256). Makro: ara değerler
+/// yazmaçta kalsın diye açık biçimde açılır.
+macro_rules! warp_dikey {
+    ($kv:expr, $m:expr, $abcd:expr, $my:expr, $yuv:expr) => {{
+        let (c, d, xc) = warp_dikey_kur!($abcd);
+        let zs = load_i16x32(&DIKEY_SIRA);
+        let (z0, z1, z2, z3, z4, z5, z6) = (
+            warp_pencere!(zs, $m[0], $m[1]),
+            warp_pencere!(zs, $m[1], $m[2]),
+            warp_pencere!(zs, $m[2], $m[3]),
+            warp_pencere!(zs, $m[3], $m[4]),
+            warp_pencere!(zs, $m[4], $m[5]),
+            warp_pencere!(zs, $m[5], $m[6]),
+            warp_pencere!(zs, $m[6], $m[7]),
+        );
+        [
+            warp_dikey_q!($kv, xc, c, d, $my, $yuv, 0, z0, z1, z2, z3),
+            warp_dikey_q!($kv, xc, c, d, $my, $yuv, 1, z1, z2, z3, z4),
+            warp_dikey_q!($kv, xc, c, d, $my, $yuv, 2, z2, z3, z4, z5),
+            warp_dikey_q!($kv, xc, c, d, $my, $yuv, 3, z3, z4, z5, z6),
+        ]
+    }};
+}
+pub(super) use {warp_dikey_kur, warp_dikey_q, warp_pencere};
+
 /// Warp gövdesi: `T = false` → `warp8x8` (bayt), `true` → `warp8x8t` (`i16`).
-/// Yatay ve dikey süzgeç seçim kademeleri (`KH`: 16/32/0 = gather, `KV`: 8/16/32/0)
+/// Yatay ve dikey süzgeç seçim kademeleri (`KH`: 16/32/0 = gather, `KV`: 8/32/0)
 /// derleme zamanı parametresidir; her birleşim yatay ve dikey gövdeyi tek
 /// işlevde birleştirir (ara satır çiftleri yazmaçta kalır, bellek turu yok).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -278,13 +340,11 @@ fn warp_govde<const T: bool>(
         ($kh:literal) => {{
             let kc = 7 * i32::from(abcd[2]).abs();
             if kc < 7168 {
-                govde::<T, $kh, 8>(dst, tmp, ds, src, ss, abcd, mx, my)
-            } else if kc < 15360 {
-                govde::<T, $kh, 16>(dst, tmp, ds, src, ss, abcd, mx, my)
+                govde::<$kh, 8>(T, dst, tmp, ds, src, ss, abcd, mx, my)
             } else if kc < 31744 {
-                govde::<T, $kh, 32>(dst, tmp, ds, src, ss, abcd, mx, my)
+                govde::<$kh, 32>(T, dst, tmp, ds, src, ss, abcd, mx, my)
             } else {
-                govde::<T, $kh, 0>(dst, tmp, ds, src, ss, abcd, mx, my)
+                govde::<$kh, 0>(T, dst, tmp, ds, src, ss, abcd, mx, my)
             }
         }};
     }
@@ -298,7 +358,7 @@ fn warp_govde<const T: bool>(
     }
 }
 
-/// Tek birleşim (`T`, `KH`, `KV`).
+/// Tek birleşim (`KH`, `KV`; `t_cikti`: `warp8x8t`).
 ///
 /// - **Yatay** (`KH` 16 ya da 32; 0 = gather, [`yatay`]): iki kaynak satırı tek
 ///   zmm'de (16 dword = 2 satır × 8 çıktı); süzgeç dörtlüleri `WARP_VL`/`WARP_VH`
@@ -317,7 +377,8 @@ fn warp_govde<const T: bool>(
 ///   (16 yerine 7 `vpermw`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn govde<const T: bool, const KH: usize, const KV: usize>(
+fn govde<const KH: usize, const KV: usize>(
+    t_cikti: bool,
     dst: &mut [u8],
     tmp: &mut [i16],
     ds: usize,
@@ -404,83 +465,11 @@ fn govde<const T: bool, const KH: usize, const KV: usize>(
             cift!(7),
         ]
     };
-    let yuv = _mm512_set1_epi32(if T { 64 << 8 } else { 1024 << 8 });
-    let (c, d) = (i32::from(abcd[2]), i32::from(abcd[3]));
-    let xc = _mm512_add_epi32(
-        _mm512_mullo_epi32(
-            _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7),
-            _mm512_set1_epi32(c),
-        ),
-        _mm512_mullo_epi32(
-            _mm512_setr_epi32(0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1),
-            _mm512_set1_epi32(d),
-        ),
-    );
-    let zs = load_i16x32(&DIKEY_SIRA);
-    let alt = (7 * c).min(0);
-    macro_rules! pencere {
-        ($w:literal) => {
-            _mm512_permutexvar_epi16(
-                zs,
-                _mm512_inserti64x4::<1>(_mm512_castsi256_si512(m[$w]), m[$w + 1]),
-            )
-        };
-    }
-    let (z0, z1, z2, z3, z4, z5, z6) = (
-        pencere!(0),
-        pencere!(1),
-        pencere!(2),
-        pencere!(3),
-        pencere!(4),
-        pencere!(5),
-        pencere!(6),
-    );
-    macro_rules! dikey_q {
-        ($q:literal, $za:expr, $zb:expr, $zc:expr, $zd:expr) => {{
-            let t = my + INDEKS_EK + 2 * d * $q;
-            let ix = _mm512_srai_epi32::<10>(_mm512_add_epi32(xc, _mm512_set1_epi32(t)));
-            let (f0, f1) = if KV > 0 {
-                (
-                    permuta::<KV>((t + alt) >> 10, _mm512_castsi512_si256(ix)),
-                    permuta::<KV>((t + d + alt) >> 10, _mm512_extracti64x4_epi64::<1>(ix)),
-                )
-            } else {
-                (
-                    gather_i64x8_256(&WARP_V256, _mm512_castsi512_si256(ix)),
-                    gather_i64x8_256(&WARP_V256, _mm512_extracti64x4_epi64::<1>(ix)),
-                )
-            };
-            let acc = _mm512_dpwssd_epi32(
-                yuv,
-                $za,
-                filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[0]), f1),
-            );
-            let acc = _mm512_dpwssd_epi32(
-                acc,
-                $zb,
-                filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[1]), f1),
-            );
-            let acc = _mm512_dpwssd_epi32(
-                acc,
-                $zc,
-                filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[2]), f1),
-            );
-            _mm512_dpwssd_epi32(
-                acc,
-                $zd,
-                filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[3]), f1),
-            )
-        }};
-    }
-    let toplam = [
-        dikey_q!(0, z0, z1, z2, z3),
-        dikey_q!(1, z1, z2, z3, z4),
-        dikey_q!(2, z2, z3, z4, z5),
-        dikey_q!(3, z3, z4, z5, z6),
-    ];
+    let yuv = _mm512_set1_epi32(if t_cikti { 64 << 8 } else { 1024 << 8 });
+    let toplam = warp_dikey!(KV, m, abcd, my, yuv);
     for (q, s) in toplam.into_iter().enumerate() {
         let y = 2 * q;
-        if T {
+        if t_cikti {
             let v: __m256i = _mm512_cvtsepi32_epi16(_mm512_srai_epi32::<15>(s));
             store_i16x8(chunk_mut(tmp, y * ds), _mm256_castsi256_si128(v));
             store_i16x8(

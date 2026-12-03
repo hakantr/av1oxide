@@ -24,9 +24,9 @@
 use core::arch::x86_64::_mm512_maskz_permutex2var_epi8;
 use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_mask_storeu_epi8, _mm_storel_epi64,
-    _mm_storeu_si32, _mm_storeu_si128, _mm256_cmpge_epu32_mask, _mm256_loadu_si256,
-    _mm256_mask_storeu_epi8, _mm256_set1_epi32, _mm256_storeu_si256, _mm512_i32gather_epi64,
-    _mm512_loadu_si512, _mm512_mask_loadu_epi8, _mm512_mask_loadu_epi16, _mm512_mask_storeu_epi8,
+    _mm_storeu_si32, _mm_storeu_si128, _mm256_loadu_si256, _mm256_mask_storeu_epi8,
+    _mm256_set1_epi32, _mm256_storeu_si256, _mm512_i32gather_epi64, _mm512_loadu_si512,
+    _mm512_mask_loadu_epi8, _mm512_mask_loadu_epi16, _mm512_mask_storeu_epi8,
     _mm512_mask_storeu_epi16, _mm512_maskz_loadu_epi8, _mm512_storeu_si512,
 };
 use core::arch::x86_64::{
@@ -586,26 +586,6 @@ pub fn store_i16_kn(dst: &mut [i16], v: __m512i, n: usize) {
     // seçer (yukarıdaki denetim); maskesiz kelimeye yazılmaz. (3) hizalama/takma
     // ad: hizasız maskeli saklamadır; `&mut` tek erişim yoludur.
     unsafe { _mm512_mask_storeu_epi16(dst.as_mut_ptr(), k, v) }
-}
-
-/// P36: `tablo[idx[i]]` (`i` 0…7) 8 `i64` toplama (`vpgatherdq`). Dizinler
-/// vektörle denetlenir: biri `tablo.len()`'den küçük değilse (negatif dizin
-/// işaretsiz karşılaştırmada büyüktür) panik; bellek dışına erişim yoktur.
-#[target_feature(enable = "avx512f,avx512vl")]
-#[inline]
-#[must_use]
-pub fn gather_i64x8(tablo: &[i64], idx: __m256i) -> __m512i {
-    let n = _mm256_set1_epi32(i32::try_from(tablo.len()).unwrap_or(i32::MAX));
-    assert!(
-        _mm256_cmpge_epu32_mask(idx, n) == 0,
-        "toplama dizini tablo dışında"
-    );
-    // SAFETY: (1) ISA: `_mm512_i32gather_epi64` AVX-512F'dir; işlev bu özelliği
-    // taşır. (2) sınır: her dizin `[0, tablo.len())` içindedir (yukarıdaki
-    // işaretsiz karşılaştırma, aksi hâlde panik) ve ölçek 8 `i64` boyudur; okunan
-    // her öğe `tablo`'nun içindedir. (3) hizalama/takma ad: doğal hizalı `i64`
-    // dizisinden, paylaşılan referans üzerinden salt okuma.
-    unsafe { _mm512_i32gather_epi64::<8>(idx, tablo.as_ptr()) }
 }
 
 /// J3: 16 `i32`'yi (64 bayt) tek komutla hizasız yükler.
