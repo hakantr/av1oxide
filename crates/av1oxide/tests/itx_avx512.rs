@@ -1037,11 +1037,16 @@ fn p43_itx8_avx512_isa_ve_yigin_denetimi() {
                     // çıktı tutar ve yazmaç taşırır; çerçeveleri 1,5 KB'ın
                     // altında kalmalıdır. 32 şeritlik (`*_odd_yaz_z32`) karşılığı
                     // 32 canlı `zmm` taşırır; çerçevesi 2,5 KB'ın altında kalmalıdır.
+                    // Hedef penceresi (`SatirlarMut`) satır başına denetimi kaldırdığı için bu
+                    // işlevler tek temel blok olarak zamanlanır ve LLVM çıktı satırlarını erken
+                    // hesaplar (daha çok taşma): çerçeve büyür ama komut sayısı ve tik düşer.
                     let sinir = if aktif_ad.contains("_odd_yaz_z32") {
-                        0xa00
-                    } else if aktif_ad.contains("_odd_yaz_x16") || aktif_ad.contains("_qtr_odd_x16")
+                        0xd00
+                    } else if aktif_ad.contains("_odd_yaz_x16")
+                        || aktif_ad.contains("_qtr_odd_x16")
+                        || aktif_ad.contains("dct_dct_16x32_half")
                     {
-                        0x600
+                        0x680
                     } else {
                         0x400
                     };

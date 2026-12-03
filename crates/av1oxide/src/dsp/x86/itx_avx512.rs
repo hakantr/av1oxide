@@ -62,7 +62,8 @@ use core::arch::x86_64::{
 };
 
 use super::mem::{
-    chunk, chunk_mut, load_u8x16, store_i32x8, store_i32x16, store_u8x4, store_u8x8, store_u8x16,
+    SatirlarMut, chunk, chunk_mut, load_u8x16, store_i32x8, store_i32x16, store_u8x4, store_u8x8,
+    store_u8x16,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::itx::{ItxFn, TxSize, TxType, is_supported, itx_skaler_devret, itx8_sozlesmesi};
@@ -1061,30 +1062,34 @@ fn transpose_16x8_x8_to_z16(cols: &[__m256i; 16]) -> [__m512i; 8] {
 // Sınır-güvenli piksel ekleme ve saklama yardımcıları (`0` gather/scatter)
 // ---------------------------------------------------------------------------
 
+/// `R` satır × 16 bayt hedef penceresi: sınır denetimi çağrı başına **bir kez** yapılır
+/// (satır başına dilim denetimi yoktur); `itx8_sozlesmesi` pencerenin sığdığını zaten garanti eder.
+#[inline(always)]
+fn hedef_penceresi<const R: usize>(dst: &mut [u8], stride: usize) -> SatirlarMut<'_, R, 16> {
+    SatirlarMut::<R, 16>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz")
+}
+
 /// `w = 4`: her satırda tam 4 bayt okur, `del` alt 4 `i16` şeridini ekler, `[0, 255]` kırpıp 4 bayt yazar.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn ekle_yaz_w4<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m128i; H]) {
     const { assert!(H.is_multiple_of(4)) };
+    let mut d = SatirlarMut::<H, 4>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
     let mut y = 0;
     while y < H {
-        let b0 = y * stride;
-        let b1 = b0 + stride;
-        let b2 = b1 + stride;
-        let b3 = b2 + stride;
-        let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b0)));
-        let d1 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b1)));
-        let d2 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b2)));
-        let d3 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b3)));
+        let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y)));
+        let d1 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y + 1)));
+        let d2 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y + 2)));
+        let d3 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y + 3)));
         let px01 = _mm_cvtepu8_epi16(_mm_unpacklo_epi32(d0, d1));
         let px23 = _mm_cvtepu8_epi16(_mm_unpacklo_epi32(d2, d3));
         let del01 = _mm_unpacklo_epi64(rows[y], rows[y + 1]);
         let del23 = _mm_unpacklo_epi64(rows[y + 2], rows[y + 3]);
         let p = _mm_packus_epi16(_mm_add_epi16(px01, del01), _mm_add_epi16(px23, del23));
-        store_u8x4(chunk_mut(dst, b0), p);
-        store_u8x4(chunk_mut(dst, b1), _mm_srli_si128::<4>(p));
-        store_u8x4(chunk_mut(dst, b2), _mm_srli_si128::<8>(p));
-        store_u8x4(chunk_mut(dst, b3), _mm_srli_si128::<12>(p));
+        store_u8x4(d.satir_mut::<4>(y), p);
+        store_u8x4(d.satir_mut::<4>(y + 1), _mm_srli_si128::<4>(p));
+        store_u8x4(d.satir_mut::<4>(y + 2), _mm_srli_si128::<8>(p));
+        store_u8x4(d.satir_mut::<4>(y + 3), _mm_srli_si128::<12>(p));
         y += 4;
     }
 }
@@ -1094,15 +1099,16 @@ fn ekle_yaz_w4<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m128i; H
 #[inline]
 fn ekle_yaz_w8<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m128i; H]) {
     const { assert!(H.is_multiple_of(2)) };
+    let mut d = SatirlarMut::<H, 8>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
     let mut y = 0;
     while y < H {
-        let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*chunk::<u8, 8>(dst, y * stride)));
-        let d1 = _mm_cvtsi64_si128(i64::from_le_bytes(*chunk::<u8, 8>(dst, (y + 1) * stride)));
+        let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y)));
+        let d1 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y + 1)));
         let s0 = _mm_add_epi16(_mm_cvtepu8_epi16(d0), rows[y]);
         let s1 = _mm_add_epi16(_mm_cvtepu8_epi16(d1), rows[y + 1]);
         let p = _mm_packus_epi16(s0, s1);
-        store_u8x8(chunk_mut(dst, y * stride), p);
-        store_u8x8(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<8>(p));
+        store_u8x8(d.satir_mut::<8>(y), p);
+        store_u8x8(d.satir_mut::<8>(y + 1), _mm_srli_si128::<8>(p));
         y += 2;
     }
 }
@@ -1112,16 +1118,17 @@ fn ekle_yaz_w8<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m128i; H
 #[inline]
 fn ekle_yaz_w8_split<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m256i; H]) {
     const { assert!(H.is_multiple_of(2)) };
+    let mut d = SatirlarMut::<H, 8>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
     let mut y = 0;
     while y < H {
-        let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*chunk::<u8, 8>(dst, y * stride)));
-        let d1 = _mm_cvtsi64_si128(i64::from_le_bytes(*chunk::<u8, 8>(dst, (y + 1) * stride)));
+        let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y)));
+        let d1 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y + 1)));
         let px01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(d0, d1));
         let del01 = _mm256_permute4x64_epi64::<0xD8>(_mm256_unpacklo_epi64(rows[y], rows[y + 1]));
         let s = _mm256_add_epi16(px01, del01);
         let p = _mm_packus_epi16(_mm256_castsi256_si128(s), _mm256_extracti128_si256::<1>(s));
-        store_u8x8(chunk_mut(dst, y * stride), p);
-        store_u8x8(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<8>(p));
+        store_u8x8(d.satir_mut::<8>(y), p);
+        store_u8x8(d.satir_mut::<8>(y + 1), _mm_srli_si128::<8>(p));
         y += 2;
     }
 }
@@ -1129,10 +1136,15 @@ fn ekle_yaz_w8_split<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m2
 /// İki Split-ZMM (`z16`) satırını (`r0, r1`) değerle (`zmm0, zmm1`) alıp `dst` üzerine yazar.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn ekle_yaz_w16_z16_cift(dst: &mut [u8], stride: usize, y: usize, r0: __m512i, r1: __m512i) {
+fn ekle_yaz_w16_z16_cift<const R: usize>(
+    d: &mut SatirlarMut<'_, R, 16>,
+    y: usize,
+    r0: __m512i,
+    r1: __m512i,
+) {
     let perm = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
-    let d0 = load_u8x16(chunk(dst, y * stride));
-    let d1 = load_u8x16(chunk(dst, (y + 1) * stride));
+    let d0 = load_u8x16(d.satir_mut::<16>(y));
+    let d1 = load_u8x16(d.satir_mut::<16>(y + 1));
     let px01 = _mm512_cvtepu8_epi16(_mm256_set_m128i(d1, d0));
     let del01 = _mm512_permutexvar_epi64(perm, _mm512_unpacklo_epi64(r0, r1));
     let s = _mm512_add_epi16(px01, del01);
@@ -1140,11 +1152,8 @@ fn ekle_yaz_w16_z16_cift(dst: &mut [u8], stride: usize, y: usize, r0: __m512i, r
         _mm512_castsi512_si256(s),
         _mm512_extracti64x4_epi64::<1>(s),
     ));
-    store_u8x16(chunk_mut(dst, y * stride), _mm256_castsi256_si128(p));
-    store_u8x16(
-        chunk_mut(dst, (y + 1) * stride),
-        _mm256_extracti128_si256::<1>(p),
-    );
+    store_u8x16(d.satir_mut::<16>(y), _mm256_castsi256_si128(p));
+    store_u8x16(d.satir_mut::<16>(y + 1), _mm256_extracti128_si256::<1>(p));
 }
 
 /// `w = 16` (`H ∈ {4, 8}`, Split-ZMM `z16`): ikişer satır birleştirip yazar.
@@ -1152,9 +1161,10 @@ fn ekle_yaz_w16_z16_cift(dst: &mut [u8], stride: usize, y: usize, r0: __m512i, r
 #[inline]
 fn ekle_yaz_w16_split_zmm<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m512i; H]) {
     const { assert!(H.is_multiple_of(2)) };
+    let mut d = hedef_penceresi::<H>(dst, stride);
     let mut y = 0;
     while y < H {
-        ekle_yaz_w16_z16_cift(dst, stride, y, rows[y], rows[y + 1]);
+        ekle_yaz_w16_z16_cift(&mut d, y, rows[y], rows[y + 1]);
         y += 2;
     }
 }
@@ -1182,30 +1192,36 @@ fn dc_only<const W: usize, const H: usize, const SHIFT: u32, const RECT2: bool>(
     let vs = _mm_set1_epi8((-dc).clamp(0, 255) as u8 as i8);
 
     if W == 4 {
+        let mut d =
+            SatirlarMut::<H, 4>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
         let mut y = 0;
         while y < H {
-            let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, y * stride)));
-            let d1 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, (y + 1) * stride)));
+            let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y)));
+            let d1 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y + 1)));
             let p = _mm_subs_epu8(_mm_adds_epu8(_mm_unpacklo_epi32(d0, d1), va), vs);
-            store_u8x4(chunk_mut(dst, y * stride), p);
-            store_u8x4(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<4>(p));
+            store_u8x4(d.satir_mut::<4>(y), p);
+            store_u8x4(d.satir_mut::<4>(y + 1), _mm_srli_si128::<4>(p));
             y += 2;
         }
     } else if W == 8 {
+        let mut d =
+            SatirlarMut::<H, 8>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
         let mut y = 0;
         while y < H {
-            let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*chunk::<u8, 8>(dst, y * stride)));
-            let d1 = _mm_cvtsi64_si128(i64::from_le_bytes(*chunk::<u8, 8>(dst, (y + 1) * stride)));
+            let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y)));
+            let d1 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y + 1)));
             let p = _mm_subs_epu8(_mm_adds_epu8(_mm_unpacklo_epi64(d0, d1), va), vs);
-            store_u8x8(chunk_mut(dst, y * stride), p);
-            store_u8x8(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<8>(p));
+            store_u8x8(d.satir_mut::<8>(y), p);
+            store_u8x8(d.satir_mut::<8>(y + 1), _mm_srli_si128::<8>(p));
             y += 2;
         }
     } else {
+        let mut d =
+            SatirlarMut::<H, 16>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
         for y in 0..H {
-            let off = y * stride;
-            let d = load_u8x16(chunk(dst, off));
-            store_u8x16(chunk_mut(dst, off), _mm_subs_epu8(_mm_adds_epu8(d, va), vs));
+            let r = d.satir_mut::<16>(y);
+            let v = load_u8x16(r);
+            store_u8x16(r, _mm_subs_epu8(_mm_adds_epu8(v, va), vs));
         }
     }
 }
@@ -1254,22 +1270,15 @@ fn cekirdek_4x4<const H1D: u8, const V1D: u8>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn ekle_yaz_w4_y8_packed(dst: &mut [u8], stride: usize, y01_45: __m256i, y23_67: __m256i) {
-    let b0 = 0;
-    let b1 = stride;
-    let b2 = 2 * stride;
-    let b3 = 3 * stride;
-    let b4 = 4 * stride;
-    let b5 = 5 * stride;
-    let b6 = 6 * stride;
-    let b7 = 7 * stride;
-    let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b0)));
-    let d1 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b1)));
-    let d2 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b2)));
-    let d3 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b3)));
-    let d4 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b4)));
-    let d5 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b5)));
-    let d6 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b6)));
-    let d7 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, b7)));
+    let mut d = SatirlarMut::<8, 4>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz");
+    let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(0)));
+    let d1 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(1)));
+    let d2 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(2)));
+    let d3 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(3)));
+    let d4 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(4)));
+    let d5 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(5)));
+    let d6 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(6)));
+    let d7 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(7)));
     let px01_45 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi64(
         _mm_unpacklo_epi32(d0, d1),
         _mm_unpacklo_epi32(d4, d5),
@@ -1284,14 +1293,14 @@ fn ekle_yaz_w4_y8_packed(dst: &mut [u8], stride: usize, y01_45: __m256i, y23_67:
     );
     let p03 = _mm256_castsi256_si128(p);
     let p47 = _mm256_extracti128_si256::<1>(p);
-    store_u8x4(chunk_mut(dst, b0), p03);
-    store_u8x4(chunk_mut(dst, b1), _mm_srli_si128::<4>(p03));
-    store_u8x4(chunk_mut(dst, b2), _mm_srli_si128::<8>(p03));
-    store_u8x4(chunk_mut(dst, b3), _mm_srli_si128::<12>(p03));
-    store_u8x4(chunk_mut(dst, b4), p47);
-    store_u8x4(chunk_mut(dst, b5), _mm_srli_si128::<4>(p47));
-    store_u8x4(chunk_mut(dst, b6), _mm_srli_si128::<8>(p47));
-    store_u8x4(chunk_mut(dst, b7), _mm_srli_si128::<12>(p47));
+    store_u8x4(d.satir_mut::<4>(0), p03);
+    store_u8x4(d.satir_mut::<4>(1), _mm_srli_si128::<4>(p03));
+    store_u8x4(d.satir_mut::<4>(2), _mm_srli_si128::<8>(p03));
+    store_u8x4(d.satir_mut::<4>(3), _mm_srli_si128::<12>(p03));
+    store_u8x4(d.satir_mut::<4>(4), p47);
+    store_u8x4(d.satir_mut::<4>(5), _mm_srli_si128::<4>(p47));
+    store_u8x4(d.satir_mut::<4>(6), _mm_srli_si128::<8>(p47));
+    store_u8x4(d.satir_mut::<4>(7), _mm_srli_si128::<12>(p47));
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -2107,14 +2116,15 @@ fn cekirdek_16x16_dct_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]
     z16_16_gecis!(
         0, 2, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
     );
-    ekle_yaz_w16_z16_cift(dst, stride, 0, m0, m1);
-    ekle_yaz_w16_z16_cift(dst, stride, 2, m2, m3);
-    ekle_yaz_w16_z16_cift(dst, stride, 4, m4, m5);
-    ekle_yaz_w16_z16_cift(dst, stride, 6, m6, m7);
-    ekle_yaz_w16_z16_cift(dst, stride, 8, m8, m9);
-    ekle_yaz_w16_z16_cift(dst, stride, 10, m10, m11);
-    ekle_yaz_w16_z16_cift(dst, stride, 12, m12, m13);
-    ekle_yaz_w16_z16_cift(dst, stride, 14, m14, m15);
+    let mut d = hedef_penceresi::<16>(dst, stride);
+    ekle_yaz_w16_z16_cift(&mut d, 0, m0, m1);
+    ekle_yaz_w16_z16_cift(&mut d, 2, m2, m3);
+    ekle_yaz_w16_z16_cift(&mut d, 4, m4, m5);
+    ekle_yaz_w16_z16_cift(&mut d, 6, m6, m7);
+    ekle_yaz_w16_z16_cift(&mut d, 8, m8, m9);
+    ekle_yaz_w16_z16_cift(&mut d, 10, m10, m11);
+    ekle_yaz_w16_z16_cift(&mut d, 12, m12, m13);
+    ekle_yaz_w16_z16_cift(&mut d, 14, m14, m15);
     sifirla_katsayi::<256>(coeff);
 }
 
@@ -2192,14 +2202,15 @@ fn cekirdek_16x16_gecis2<const V1D: u8>(dst: &mut [u8], stride: usize, coeff: &m
     z16_16_gecis!(
         V1D, 2, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
     );
-    ekle_yaz_w16_z16_cift(dst, stride, 0, m0, m1);
-    ekle_yaz_w16_z16_cift(dst, stride, 2, m2, m3);
-    ekle_yaz_w16_z16_cift(dst, stride, 4, m4, m5);
-    ekle_yaz_w16_z16_cift(dst, stride, 6, m6, m7);
-    ekle_yaz_w16_z16_cift(dst, stride, 8, m8, m9);
-    ekle_yaz_w16_z16_cift(dst, stride, 10, m10, m11);
-    ekle_yaz_w16_z16_cift(dst, stride, 12, m12, m13);
-    ekle_yaz_w16_z16_cift(dst, stride, 14, m14, m15);
+    let mut d = hedef_penceresi::<16>(dst, stride);
+    ekle_yaz_w16_z16_cift(&mut d, 0, m0, m1);
+    ekle_yaz_w16_z16_cift(&mut d, 2, m2, m3);
+    ekle_yaz_w16_z16_cift(&mut d, 4, m4, m5);
+    ekle_yaz_w16_z16_cift(&mut d, 6, m6, m7);
+    ekle_yaz_w16_z16_cift(&mut d, 8, m8, m9);
+    ekle_yaz_w16_z16_cift(&mut d, 10, m10, m11);
+    ekle_yaz_w16_z16_cift(&mut d, 12, m12, m13);
+    ekle_yaz_w16_z16_cift(&mut d, 14, m14, m15);
     sifirla_katsayi::<256>(coeff);
 }
 
@@ -2242,14 +2253,15 @@ fn cekirdek_16x16<const H1D: u8, const V1D: u8>(
         transpose_16x16_z16_v!(
             m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
         );
-        ekle_yaz_w16_z16_cift(dst, stride, 0, m0, m1);
-        ekle_yaz_w16_z16_cift(dst, stride, 2, m2, m3);
-        ekle_yaz_w16_z16_cift(dst, stride, 4, m4, m5);
-        ekle_yaz_w16_z16_cift(dst, stride, 6, m6, m7);
-        ekle_yaz_w16_z16_cift(dst, stride, 8, m8, m9);
-        ekle_yaz_w16_z16_cift(dst, stride, 10, m10, m11);
-        ekle_yaz_w16_z16_cift(dst, stride, 12, m12, m13);
-        ekle_yaz_w16_z16_cift(dst, stride, 14, m14, m15);
+        let mut d = hedef_penceresi::<16>(dst, stride);
+        ekle_yaz_w16_z16_cift(&mut d, 0, m0, m1);
+        ekle_yaz_w16_z16_cift(&mut d, 2, m2, m3);
+        ekle_yaz_w16_z16_cift(&mut d, 4, m4, m5);
+        ekle_yaz_w16_z16_cift(&mut d, 6, m6, m7);
+        ekle_yaz_w16_z16_cift(&mut d, 8, m8, m9);
+        ekle_yaz_w16_z16_cift(&mut d, 10, m10, m11);
+        ekle_yaz_w16_z16_cift(&mut d, 12, m12, m13);
+        ekle_yaz_w16_z16_cift(&mut d, 14, m14, m15);
         sifirla_katsayi::<256>(coeff);
         return;
     }
