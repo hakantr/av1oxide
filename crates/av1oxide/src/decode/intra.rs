@@ -56,6 +56,7 @@ use crate::dsp::ipred::Edge;
 use crate::dsp::itx::{TxSize, TxType};
 use crate::dsp::{BitDepthDsp, DspDispatch};
 use crate::entropy::CdfContext;
+use crate::kisa::fill_kisa;
 use crate::entropy::cdf_layout as layout;
 use crate::entropy::msac::{MsacContext, ulog2};
 use crate::error::{Error, Result, SizeStage};
@@ -679,40 +680,6 @@ fn fill_small<T: Copy>(slice: &mut [T], off: usize, count: usize, val: T) {
                 i += 1;
             }
         }
-    }
-}
-
-/// Kısa dilimleri (`dst.len()` genellikle 1..=32) `memset` kütüphane çağrısına
-/// düşmeden doldurur: uzunluk sınıfına göre sabit genişlikli, uçları örtüşen
-/// iki saklama (dav1d `memset_wN` ailesinin karşılığı). Uzun dilimler `fill`'e düşer.
-#[inline(always)]
-pub(crate) fn fill_kisa<T: Copy>(dst: &mut [T], val: T) {
-    let n = dst.len();
-    match n {
-        0 => {}
-        1 => dst[0] = val,
-        2..=3 => {
-            dst[0] = val;
-            dst[1] = val;
-            dst[n - 1] = val;
-        }
-        4..=7 => {
-            dst[..4].copy_from_slice(&[val; 4]);
-            dst[n - 4..].copy_from_slice(&[val; 4]);
-        }
-        8..=15 => {
-            dst[..8].copy_from_slice(&[val; 8]);
-            dst[n - 8..].copy_from_slice(&[val; 8]);
-        }
-        16..=31 => {
-            dst[..16].copy_from_slice(&[val; 16]);
-            dst[n - 16..].copy_from_slice(&[val; 16]);
-        }
-        32..=63 => {
-            dst[..32].copy_from_slice(&[val; 32]);
-            dst[n - 32..].copy_from_slice(&[val; 32]);
-        }
-        _ => dst.fill(val),
     }
 }
 

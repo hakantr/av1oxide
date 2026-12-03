@@ -820,7 +820,7 @@ pub(crate) fn decode_coefs(
                     dc_tok_fused = Some(dc_out);
                 }
                 if dc_tok_fused.is_none() {
-                    levels[..stride * ((4usize << slw) + 2)].fill(0);
+                    crate::kisa::sifirla_u8(&mut levels[..stride * ((4usize << slw) + 2)]);
                     rc = match slh {
                         0 => decode_ac_2d::<0>(
                             msac,
@@ -886,7 +886,7 @@ pub(crate) fn decode_coefs(
             let mut level_tok = tok * 0x41;
             let is_h = tx_class == 1;
             let sl_1d = if is_h { slh } else { slw };
-            levels[..16 * ((4usize << sl_1d) + 2)].fill(0);
+            crate::kisa::sifirla_u8(&mut levels[..16 * ((4usize << sl_1d) + 2)]);
             let mask_1d = (4usize << sl_1d) - 1;
             let shift_1d = sl_1d + 2;
             let x = eob_idx & mask_1d;

@@ -31,7 +31,7 @@
 )]
 
 use crate::bitstream::frame_header::{FrameHeader, MAX_SEGMENTS};
-use crate::decode::intra::fill_kisa;
+use crate::kisa::fill_kisa;
 use crate::tables::decode as t;
 use alloc::format;
 use alloc::vec::Vec;

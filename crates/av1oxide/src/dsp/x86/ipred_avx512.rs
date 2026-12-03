@@ -1301,7 +1301,10 @@ fn ipred_z1_avx512_giris(
             (1usize, width + height - 1)
         } else {
             let n = width + width.min(height);
-            buf[..n].copy_from_slice(&edge.bytes[edge.topleft + 1..edge.topleft + 1 + n]);
+            crate::kisa::kopya_kisa(
+                &mut buf[..n],
+                &edge.bytes[edge.topleft + 1..edge.topleft + 1 + n],
+            );
             (1usize, n - 1)
         }
     };
@@ -1467,8 +1470,10 @@ fn ipred_z2_avx512_giris(
                 strength,
             );
         } else {
-            buf[(base + 1) as usize..(base + 1) as usize + width]
-                .copy_from_slice(&edge.bytes[edge.topleft + 1..edge.topleft + 1 + width]);
+            crate::kisa::kopya_kisa(
+                &mut buf[(base + 1) as usize..(base + 1) as usize + width],
+                &edge.bytes[edge.topleft + 1..edge.topleft + 1 + width],
+            );
         }
     }
 
@@ -1501,8 +1506,10 @@ fn ipred_z2_avx512_giris(
                 strength,
             );
         } else {
-            buf[(base - height as isize) as usize..base as usize]
-                .copy_from_slice(&edge.bytes[edge.topleft - height..edge.topleft]);
+            crate::kisa::kopya_kisa(
+                &mut buf[(base - height as isize) as usize..base as usize],
+                &edge.bytes[edge.topleft - height..edge.topleft],
+            );
         }
     }
     buf[base as usize] = edge.bytes[edge.topleft];
@@ -1803,18 +1810,15 @@ fn ipred_z3_avx512_giris(
     let dy_u = dy as usize;
 
     if width == 4 {
-        let mut wpair = [_mm_setzero_si128(); 4];
-        let mut wpair256 = [_mm256_setzero_si256(); 4];
-        let mut bases = [0usize; 4];
-        let mut ypos = dy_u;
-        for k in 0..4 {
-            let frac = (ypos & 0x3E) as i8;
-            let w16 = u16::from_le_bytes([(64 - frac) as u8, frac as u8]) as i16;
-            wpair[k] = _mm_set1_epi16(w16);
-            wpair256[k] = _mm256_set1_epi16(w16);
-            bases[k] = ypos >> 6;
-            ypos += dy_u;
-        }
+        // Sıfırlı dizi + döngü, her çağrıda 32 baytlık bir `memset` çağrısı üretiyordu;
+        // `from_fn` doğrudan yazmaçlara/yığına yazar.
+        let w16s: [i16; 4] = core::array::from_fn(|k| {
+            let frac = ((dy_u * (k + 1)) & 0x3E) as i8;
+            u16::from_le_bytes([(64 - frac) as u8, frac as u8]) as i16
+        });
+        let wpair: [__m128i; 4] = core::array::from_fn(|k| _mm_set1_epi16(w16s[k]));
+        let wpair256: [__m256i; 4] = core::array::from_fn(|k| _mm256_set1_epi16(w16s[k]));
+        let bases: [usize; 4] = core::array::from_fn(|k| (dy_u * (k + 1)) >> 6);
         if height == 4 {
             let mut cols = [_mm_setzero_si128(); 4];
             for k in 0..4 {
