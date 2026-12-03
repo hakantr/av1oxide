@@ -239,12 +239,17 @@ impl PicBuf {
         };
         let aligned_w = hizala(width)?;
         let aligned_h = hizala(height)?;
-        let y_stride =
+        // Adım 1024 baytın katıysa (8192 genişlik) L1/L2 küme çakışmasını önlemek
+        // için dolgu eklenir (dav1d `picture.c`): LF/CDEF/LR sütun yürüyüşleri
+        // aynı kümeye düşen satırlarla her sütunda yeniden getirme yapıyordu.
+        let y_stride = crate::frame::kume_dolgulu_adim(
             aligned_w
                 .checked_mul(bpp)
-                .ok_or(tasma(SizeStage::RowBytes, aligned_w, bpp))?;
+                .ok_or(tasma(SizeStage::RowBytes, aligned_w, bpp))?,
+            64,
+        )?;
         let uv_stride = if has_chroma {
-            (aligned_w >> ss_hor) * bpp
+            crate::frame::kume_dolgulu_adim((aligned_w >> ss_hor) * bpp, 64)?
         } else {
             0
         };
@@ -12324,7 +12329,8 @@ mod tests {
         };
         let pic = PicBuf::new(65536, 65536, ChromaFormat::C444, BitDepth::Twelve, &b).err();
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(pic, Some(butce_hatasi(131_072 * 65_537 + 16)));
+        // Adım 131 072 bayt 1024'ün katı: +128 küme dolgusu eklenir.
+        assert_eq!(pic, Some(butce_hatasi((131_072 + 128) * 65_537 + 16)));
         #[cfg(not(target_pointer_width = "64"))]
         assert!(matches!(pic, Some(Error::SizeOverflow { .. })));
         let mut h = FrameHeader::default();
@@ -12349,6 +12355,27 @@ mod tests {
                 ),
                 "{w}×{h}"
             );
+        }
+    }
+
+    /// Çalışma tamponunun (`PicBuf`) satır adımı 1024 baytın katı olmamalı
+    /// (L1/L2 küme çakışması; dav1d `picture.c`): 8192 genişlik LF'de 4 kat
+    /// yavaşlıyordu.
+    #[test]
+    fn picbuf_adimi_1024_kati_olmaz() {
+        let b = Butce::yeni(None, 0);
+        for (w, bd, ay, au) in [
+            (8192, BitDepth::Eight, 8192 + 128, 4096 + 128),
+            (4096, BitDepth::Eight, 4096 + 128, 2048 + 128),
+            (512, BitDepth::Ten, 1024 + 128, 512),
+            (7680, BitDepth::Eight, 7680, 3840),
+            (1920, BitDepth::Eight, 1920, 960),
+        ] {
+            let p = PicBuf::new(w, 64, ChromaFormat::C420, bd, &b).expect("PicBuf");
+            assert_eq!(p.stride[0], ay, "luma {w}");
+            assert_eq!(p.stride[1], au, "kroma {w}");
+            assert_ne!(p.stride[0] & 1023, 0);
+            assert_ne!(p.stride[1] & 1023, 0);
         }
     }
 

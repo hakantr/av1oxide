@@ -25,5 +25,5 @@ mod plane;
 pub use bit_depth::BitDepth;
 pub use chroma::ChromaFormat;
 pub use picture::{Frame, FrameMetadata};
-pub(crate) use plane::SharedPlanes;
 pub use plane::{FramePlane, PlaneLayout, PlaneType};
+pub(crate) use plane::{SharedPlanes, kume_dolgulu_adim};

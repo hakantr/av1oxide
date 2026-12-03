@@ -85,6 +85,22 @@ pub struct PlaneLayout {
     padding: usize,
 }
 
+/// Satır adımı 1024 baytın katıysa bir superblok satırları aynı L1/L2
+/// kümelerine düşer ve birbirini dışarı atar (dav1d `picture.c` aynı önlemi
+/// alır): iki hizalama birimi eklenir. Çözme sırasındaki çalışma tamponu
+/// (`PicBuf`) da aynı kuralı kullanır.
+pub(crate) fn kume_dolgulu_adim(stride: usize, align: usize) -> Result<usize> {
+    if stride & 1023 == 0 {
+        stride.checked_add(align * 2).ok_or(Error::SizeOverflow {
+            stage: SizeStage::Stride,
+            lhs: stride,
+            rhs: align * 2,
+        })
+    } else {
+        Ok(stride)
+    }
+}
+
 impl PlaneLayout {
     /// Varsayılan hizalama: 64 bayt.
     ///
@@ -141,18 +157,7 @@ impl PlaneLayout {
                 rhs: align - 1,
             })?
             & !(align - 1);
-        // Satır adımı 1024 baytın katıysa bir superblok satırları aynı L1/L2
-        // kümelerine düşer ve birbirini dışarı atar (dav1d `picture.c` aynı
-        // önlemi alır): iki hizalama birimi eklenir.
-        let stride = if stride & 1023 == 0 {
-            stride.checked_add(align * 2).ok_or(Error::SizeOverflow {
-                stage: SizeStage::Stride,
-                lhs: stride,
-                rhs: align * 2,
-            })?
-        } else {
-            stride
-        };
+        let stride = kume_dolgulu_adim(stride, align)?;
 
         let area = stride.checked_mul(height).ok_or(Error::SizeOverflow {
             stage: SizeStage::PlaneArea,
