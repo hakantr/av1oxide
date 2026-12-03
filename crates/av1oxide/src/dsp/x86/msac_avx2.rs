@@ -316,6 +316,37 @@ pub fn decode_hi_tok_avx2(_token: Avx2Token, s: &mut MsacContext<'_>, cdf: &mut 
     unsafe { hi_tok_avx2(s, cdf) }
 }
 
+/// `levels[..n32 * 32]` bölgesini 256-bit saklamalarla sıfırlar (`1 <= n32 <= 36`).
+///
+/// Bir sayma döngüsü LLVM'in döngü kalıbı tanımasıyla `memset` kütüphane
+/// çağrısına dönüşüyordu (ccvb'de çözüm başına ~20 bin çağrı). Burada uzunluk
+/// sınıfına göre uçları örtüşen sabit sayıda düz saklama yapılır: `H` saklama
+/// baştan ve `H` saklama sondan (`n32 <= 2 * H`), araya kalan bölge örtüşmeyle
+/// kapanır.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn levels_temizle_avx2(levels: &mut [u8; 32 * 34 + 64], n32: usize) {
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn uclu<const H: usize>(levels: &mut [u8; 32 * 34 + 64], n: usize) {
+        let z = _mm256_setzero_si256();
+        for i in 0..H {
+            store_u8x32(chunk_mut::<u8, 32>(levels, i * 32), z);
+            store_u8x32(chunk_mut::<u8, 32>(levels, n - 32 * (i + 1)), z);
+        }
+    }
+    let n = n32 * 32;
+    match n32 {
+        0 => {}
+        1..=2 => uclu::<1>(levels, n),
+        3..=4 => uclu::<2>(levels, n),
+        5..=8 => uclu::<4>(levels, n),
+        9..=16 => uclu::<8>(levels, n),
+        17..=32 => uclu::<16>(levels, n),
+        _ => uclu::<18>(levels, n),
+    }
+}
+
 /// 2B AC katsayı döngüsü + `eob` + `dc_tok` çözümü (AVX2+BMI1+BMI2 birleşik çekirdek).
 ///
 /// `MsacContext` alanları (`dif`, `rng`, `cnt`, `pos`) döngü boyunca yerel
@@ -343,14 +374,7 @@ fn decode_ac_2d_avx2_core<const SLH: usize, const UPDATE: bool>(
     // `levels` temizleme: `memset` çağrısı yerine 256-bit AVX2 sıfırlama.
     // `clear_bytes <= 32 * 34 = 1088 <= 1152 = 36 * 32`.
     let clear_bytes = stride * ((4usize << slw) + 2);
-    let n32 = ((clear_bytes + 31) >> 5).min(36);
-    let zero256 = _mm256_setzero_si256();
-    let mut off = 0usize;
-    let end = n32 * 32;
-    while off < end {
-        store_u8x32(chunk_mut::<u8, 32>(levels, off), zero256);
-        off += 32;
-    }
+    levels_temizle_avx2(levels, ((clear_bytes + 31) >> 5).min(36));
 
     let buf = s.buf;
     let mut pos = s.pos;
