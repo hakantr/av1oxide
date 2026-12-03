@@ -21,7 +21,7 @@
 use core::arch::x86_64::{__m128i, _mm_setr_epi32, _mm_shuffle_epi32};
 
 use crate::cpu::Sse2Token;
-use crate::decode::refmvs::RefBlock;
+use crate::decode::refmvs::{Mv, RefBlock};
 use crate::dsp::refmvs::{SplatMvFn, splat_mv_skaler_devret, splat_mv_sozlesmesi};
 use crate::dsp::x86::mem;
 
@@ -67,10 +67,38 @@ pub(crate) fn refblock_dwords(rmv: RefBlock) -> [i32; 3] {
     [d0, d1, d2]
 }
 
+/// [`refblock_dwords`]'in tersi: kaydı yazmaçtaki üç dword'dan kurar (bellekteki
+/// 12 baytlık kaydı 8+4 bayt yükleyip parçalı saklamalarla çakışmaz).
+#[target_feature(enable = "sse2")]
+#[inline]
+pub(crate) fn refblock_from_dwords([d0, d1, d2]: [i32; 3]) -> RefBlock {
+    let b = d2.to_le_bytes();
+    RefBlock {
+        mv: [
+            Mv {
+                y: d0 as i16,
+                x: (d0 >> 16) as i16,
+            },
+            Mv {
+                y: d1 as i16,
+                x: (d1 >> 16) as i16,
+            },
+        ],
+        ref_pair: [b[0] as i8, b[1] as i8],
+        bs: b[2],
+        mf: b[3],
+    }
+}
+
 #[target_feature(enable = "sse2")]
 #[inline]
 pub(crate) fn splat_xmm_triple(rmv: RefBlock) -> (__m128i, __m128i, __m128i) {
-    let [d0, d1, d2] = refblock_dwords(rmv);
+    splat_xmm_triple_d(refblock_dwords(rmv))
+}
+
+#[target_feature(enable = "sse2")]
+#[inline]
+pub(crate) fn splat_xmm_triple_d([d0, d1, d2]: [i32; 3]) -> (__m128i, __m128i, __m128i) {
     let base = _mm_setr_epi32(d0, d1, d2, d0);
     // `q0210 = 0x24`, `q1021 = 0x49`, `q2102 = 0x92` (`src/x86/refmvs.asm:308-310`).
     let m0 = _mm_shuffle_epi32::<0x24>(base);

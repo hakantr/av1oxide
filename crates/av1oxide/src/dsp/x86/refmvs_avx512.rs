@@ -39,7 +39,7 @@ use crate::dsp::refmvs::{
     splat_mv_sozlesmesi,
 };
 use crate::dsp::x86::mem;
-use crate::dsp::x86::refmvs_sse2::{refblock_dwords, splat_xmm_triple};
+use crate::dsp::x86::refmvs_sse2::{refblock_from_dwords, splat_xmm_triple_d};
 use crate::dsp::x86::refmvs_ssse3::{bw8_shift_of_bs, refblock_to_m128i, temporal_pack_masks};
 
 /// `save_tmvs` AVX512ICL yuva işaretçisi (`D03046` / `D03047`).
@@ -111,6 +111,12 @@ fn splat_mv_avx512icl(
         return;
     }
     let sub = &mut grid[by4 * iw4 + bx4..];
+    // Üç dword ayrı yazmaç bağımsız değişkeni olarak geçer: kaydı bellekte
+    // 8+4 baytla kopyalamak, çağıranın dword saklamalarıyla yazma→yükleme
+    // iletimini bozuyordu.
+    let d0 = rmv.mv[0].n();
+    let d1 = rmv.mv[1].n();
+    let d2 = i32::from_le_bytes([rmv.ref_pair[0] as u8, rmv.ref_pair[1] as u8, rmv.bs, rmv.mf]);
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
     // (`splat_mv_avx512icl_fn`); belirteç AVX512ICL tespiti + maske izninin kanıtıdır.
     // (2) sınır: `splat_mv_sozlesmesi` `bx4 + bw4 <= iw4` ve
@@ -118,7 +124,7 @@ fn splat_mv_avx512icl(
     // doğruladı. (3) hizalama/takma ad: tüm vektör saklamaları `mem::store_refblock_x16_avx512`,
     // `mem::store_refblock_x8_avx2` ve `mem::store_refblock_x4` hizasız sabit
     // boyutlu dizi yardımcılarıyla yapılır; `sub` `&mut [RefBlock]` tek erişim yoludur.
-    unsafe { splat_mv_avx512icl_giris(sub, iw4, rmv, bw4, bh4) }
+    unsafe { splat_mv_avx512icl_giris(sub, iw4, d0, d1, d2, bw4, bh4) }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
@@ -316,8 +322,7 @@ fn save_tmvs_avx512icl_giris(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn splat_zmm_triple(rmv: RefBlock) -> (__m512i, __m512i, __m512i) {
-    let [d0, d1, d2] = refblock_dwords(rmv);
+fn splat_zmm_triple([d0, d1, d2]: [i32; 3]) -> (__m512i, __m512i, __m512i) {
     // `src/x86/refmvs.asm:54-57, 880-884, 924-925`:
     // `m0` (64 B): `[d0,d1,d2,d0 | d1,d2,d0,d1 | d2,d0,d1,d2 | d0,d1,d2,d0]` (5.33 RefBlock)
     // `m1` = `pshufd m0, q1021 (0x49)`: `[d1,d2,d0,d1 | d2,d0,d1,d2 | d0,d1,d2,d0 | d1,d2,d0,d1]`
@@ -332,8 +337,7 @@ fn splat_zmm_triple(rmv: RefBlock) -> (__m512i, __m512i, __m512i) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn splat_ymm_triple(rmv: RefBlock) -> (__m256i, __m256i, __m256i) {
-    let [d0, d1, d2] = refblock_dwords(rmv);
+fn splat_ymm_triple([d0, d1, d2]: [i32; 3]) -> (__m256i, __m256i, __m256i) {
     let m0 = _mm256_setr_epi32(d0, d1, d2, d0, d1, d2, d0, d1);
     let m1 = _mm256_shuffle_epi32::<0x92>(m0);
     let m2 = _mm256_shuffle_epi32::<0x49>(m0);
@@ -346,13 +350,14 @@ fn splat_ymm_triple(rmv: RefBlock) -> (__m256i, __m256i, __m256i) {
 fn splat_mv_avx512icl_genel(
     grid: &mut [RefBlock],
     iw4: usize,
-    rmv: RefBlock,
+    d: [i32; 3],
     bw4: usize,
     bh4: usize,
 ) {
-    let (zm0, zm1, zm2) = splat_zmm_triple(rmv);
-    let (ym0, ym1, ym2) = splat_ymm_triple(rmv);
-    let (xm0, xm1, xm2) = splat_xmm_triple(rmv);
+    let rmv = refblock_from_dwords(d);
+    let (zm0, zm1, zm2) = splat_zmm_triple(d);
+    let (ym0, ym1, ym2) = splat_ymm_triple(d);
+    let (xm0, xm1, xm2) = splat_xmm_triple_d(d);
     let mut off = 0usize;
     for _ in 0..bh4 {
         let row = &mut grid[off..off + bw4];
@@ -376,22 +381,28 @@ fn splat_mv_avx512icl_genel(
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[allow(clippy::too_many_arguments)]
 fn splat_mv_avx512icl_giris(
     grid: &mut [RefBlock],
     iw4: usize,
-    rmv: RefBlock,
+    d0: i32,
+    d1: i32,
+    d2: i32,
     bw4: usize,
     bh4: usize,
 ) {
+    let d = [d0, d1, d2];
     let mut off = 0usize;
     match bw4 {
         1 => {
+            let rmv = refblock_from_dwords(d);
             for _ in 0..bh4 {
                 grid[off] = rmv;
                 off += iw4;
             }
         }
         2 => {
+            let rmv = refblock_from_dwords(d);
             for _ in 0..bh4 {
                 if let Some(dst) = grid[off..].first_chunk_mut::<2>() {
                     dst[0] = rmv;
@@ -401,7 +412,7 @@ fn splat_mv_avx512icl_giris(
             }
         }
         4 => {
-            let (xm0, xm1, xm2) = splat_xmm_triple(rmv);
+            let (xm0, xm1, xm2) = splat_xmm_triple_d(d);
             for _ in 0..bh4 {
                 if let Some(dst) = grid[off..].first_chunk_mut::<4>() {
                     mem::store_refblock_x4(dst, xm0, xm1, xm2);
@@ -410,7 +421,7 @@ fn splat_mv_avx512icl_giris(
             }
         }
         8 => {
-            let (ym0, ym1, ym2) = splat_ymm_triple(rmv);
+            let (ym0, ym1, ym2) = splat_ymm_triple(d);
             for _ in 0..bh4 {
                 if let Some(dst) = grid[off..].first_chunk_mut::<8>() {
                     mem::store_refblock_x8_avx2(dst, ym0, ym1, ym2);
@@ -419,7 +430,7 @@ fn splat_mv_avx512icl_giris(
             }
         }
         16 => {
-            let (zm0, zm1, zm2) = splat_zmm_triple(rmv);
+            let (zm0, zm1, zm2) = splat_zmm_triple(d);
             for _ in 0..bh4 {
                 if let Some(dst) = grid[off..].first_chunk_mut::<16>() {
                     mem::store_refblock_x16_avx512(dst, zm0, zm1, zm2);
@@ -428,7 +439,7 @@ fn splat_mv_avx512icl_giris(
             }
         }
         32 => {
-            let (zm0, zm1, zm2) = splat_zmm_triple(rmv);
+            let (zm0, zm1, zm2) = splat_zmm_triple(d);
             for _ in 0..bh4 {
                 if let Some(dst) = grid[off..].first_chunk_mut::<32>() {
                     let (c0, c1) = dst.split_first_chunk_mut::<16>().unwrap();
@@ -443,6 +454,6 @@ fn splat_mv_avx512icl_giris(
                 off += iw4;
             }
         }
-        _ => splat_mv_avx512icl_genel(grid, iw4, rmv, bw4, bh4),
+        _ => splat_mv_avx512icl_genel(grid, iw4, d, bw4, bh4),
     }
 }
