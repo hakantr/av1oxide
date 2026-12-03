@@ -5396,6 +5396,63 @@ impl<'a> Dec<'a> {
     }
 }
 
+/// `r` referansının komşu sayısı (`komsu_ref_sayilari` nibble'ı).
+#[inline(always)]
+fn nb(v: u32, r: u32) -> i32 {
+    ((v >> (4 * r)) & 15) as i32
+}
+
+/// Üç durumlu karşılaştırma bağlamı: eşit 1, küçük 0, büyük 2 (`env.h`).
+#[inline(always)]
+fn ucdurum(a: i32, b: i32) -> usize {
+    (1 + i32::from(a > b) - i32::from(a < b)) as usize
+}
+
+/// `av1_get_ref_ctx`: `r < 4` (ileri) ile `r >= 4` (geri) sayıları.
+#[inline(always)]
+fn ref_ctx_v(v: u32) -> usize {
+    ucdurum(
+        nb(v, 0) + nb(v, 1) + nb(v, 2) + nb(v, 3),
+        nb(v, 4) + nb(v, 5) + nb(v, 6),
+    )
+}
+
+/// `av1_get_fwd_ref_ctx`: {LAST,LAST2} ile {LAST3,GOLDEN}.
+#[inline(always)]
+fn fwd_ref_ctx_v(v: u32) -> usize {
+    ucdurum(nb(v, 0) + nb(v, 1), nb(v, 2) + nb(v, 3))
+}
+
+/// `av1_get_fwd_ref_1_ctx`: LAST ile LAST2.
+#[inline(always)]
+fn fwd_ref_1_ctx_v(v: u32) -> usize {
+    ucdurum(nb(v, 0), nb(v, 1))
+}
+
+/// `av1_get_fwd_ref_2_ctx`: LAST3 ile GOLDEN.
+#[inline(always)]
+fn fwd_ref_2_ctx_v(v: u32) -> usize {
+    ucdurum(nb(v, 2), nb(v, 3))
+}
+
+/// `av1_get_bwd_ref_ctx`: {BWDREF,ALTREF2} ile ALTREF.
+#[inline(always)]
+fn bwd_ref_ctx_v(v: u32) -> usize {
+    ucdurum(nb(v, 4) + nb(v, 5), nb(v, 6))
+}
+
+/// `av1_get_bwd_ref_1_ctx`: BWDREF ile ALTREF2.
+#[inline(always)]
+fn bwd_ref_1_ctx_v(v: u32) -> usize {
+    ucdurum(nb(v, 4), nb(v, 5))
+}
+
+/// `av1_get_uni_p1_ctx`: LAST2 ile {LAST3,GOLDEN}.
+#[inline(always)]
+fn uni_p1_ctx_v(v: u32) -> usize {
+    ucdurum(nb(v, 1), nb(v, 2) + nb(v, 3))
+}
+
 /// `sm_flag` (`ipred_prepare.h:95-100`).
 fn sm_flag(ctx: &BlockContext, idx: usize) -> i32 {
     if ctx.intra[idx] == 0 {
@@ -7428,47 +7485,31 @@ impl Dec<'_> {
         prev_segid_in_map(map, self.frame_segmap_stride, by, bx, w4, h4)
     }
 
-    /// Komşu referans kayıtları üzerinde dolaşır (`env.h` inter bağlamları).
-    fn for_each_neighbor_ref(
-        &self,
-        bx4: usize,
-        by4: usize,
-        have_top: bool,
-        have_left: bool,
-        mut f: impl FnMut(i8),
-    ) {
+    /// Komşu (üst/sol) inter bloklarının referans sayıları: nibble `r`,
+    /// `r` referansının kaç kez kullanıldığıdır (en çok 4 referans). Bağlam
+    /// işlevleri sayımı bir kez ister (`env.h` `av1_get_*_ref_ctx` döngüleri
+    /// dalsız ve ortak).
+    #[inline(always)]
+    fn komsu_ref_sayilari(&self, bx4: usize, by4: usize, have_top: bool, have_left: bool) -> u32 {
         let a = &self.blocks.above[self.above_base + (self.bx >> 5)];
         let l = &self.blocks.left;
-        if have_top && a.intra[bx4] == 0 {
-            f(a.ref_pair[0][bx4]);
-            if a.comp_type[bx4] != 0 {
-                f(a.ref_pair[1][bx4]);
-            }
-        }
-        if have_left && l.intra[by4] == 0 {
-            f(l.ref_pair[0][by4]);
-            if l.comp_type[by4] != 0 {
-                f(l.ref_pair[1][by4]);
-            }
-        }
+        let ta = have_top && a.intra[bx4] == 0;
+        let tl = have_left && l.intra[by4] == 0;
+        let nib = |c: bool, r: i8| u32::from(c) << (4 * (u32::from(r as u8) & 7));
+        nib(ta, a.ref_pair[0][bx4])
+            + nib(ta && a.comp_type[bx4] != 0, a.ref_pair[1][bx4])
+            + nib(tl, l.ref_pair[0][by4])
+            + nib(tl && l.comp_type[by4] != 0, l.ref_pair[1][by4])
     }
 
     /// `av1_get_ref_ctx` (`env.h:283-305`).
+    #[inline(always)]
     fn av1_get_ref_ctx(&self, bx4: usize, by4: usize, have_top: bool, have_left: bool) -> usize {
-        let mut cnt = [0i32; 2];
-        self.for_each_neighbor_ref(bx4, by4, have_top, have_left, |r| {
-            cnt[usize::from(r >= 4)] += 1;
-        });
-        if cnt[0] == cnt[1] {
-            1
-        } else if cnt[0] < cnt[1] {
-            0
-        } else {
-            2
-        }
+        ref_ctx_v(self.komsu_ref_sayilari(bx4, by4, have_top, have_left))
     }
 
     /// `av1_get_fwd_ref_ctx` (`env.h:307-333`).
+    #[inline(always)]
     fn av1_get_fwd_ref_ctx(
         &self,
         bx4: usize,
@@ -7476,24 +7517,11 @@ impl Dec<'_> {
         have_top: bool,
         have_left: bool,
     ) -> usize {
-        let mut cnt = [0i32; 4];
-        self.for_each_neighbor_ref(bx4, by4, have_top, have_left, |r| {
-            if (0..4).contains(&r) {
-                cnt[usize::from(r as u8)] += 1;
-            }
-        });
-        cnt[0] += cnt[1];
-        cnt[2] += cnt[3];
-        if cnt[0] == cnt[2] {
-            1
-        } else if cnt[0] < cnt[2] {
-            0
-        } else {
-            2
-        }
+        fwd_ref_ctx_v(self.komsu_ref_sayilari(bx4, by4, have_top, have_left))
     }
 
     /// `av1_get_fwd_ref_1_ctx` (`env.h:335-359`).
+    #[inline(always)]
     fn av1_get_fwd_ref_1_ctx(
         &self,
         bx4: usize,
@@ -7501,22 +7529,11 @@ impl Dec<'_> {
         have_top: bool,
         have_left: bool,
     ) -> usize {
-        let mut cnt = [0i32; 2];
-        self.for_each_neighbor_ref(bx4, by4, have_top, have_left, |r| {
-            if (0..2).contains(&r) {
-                cnt[usize::from(r as u8)] += 1;
-            }
-        });
-        if cnt[0] == cnt[1] {
-            1
-        } else if cnt[0] < cnt[1] {
-            0
-        } else {
-            2
-        }
+        fwd_ref_1_ctx_v(self.komsu_ref_sayilari(bx4, by4, have_top, have_left))
     }
 
     /// `av1_get_fwd_ref_2_ctx` (`env.h:361-385`).
+    #[inline(always)]
     fn av1_get_fwd_ref_2_ctx(
         &self,
         bx4: usize,
@@ -7524,22 +7541,11 @@ impl Dec<'_> {
         have_top: bool,
         have_left: bool,
     ) -> usize {
-        let mut cnt = [0i32; 2];
-        self.for_each_neighbor_ref(bx4, by4, have_top, have_left, |r| {
-            if r == 2 || r == 3 {
-                cnt[usize::from((r - 2) as u8)] += 1;
-            }
-        });
-        if cnt[0] == cnt[1] {
-            1
-        } else if cnt[0] < cnt[1] {
-            0
-        } else {
-            2
-        }
+        fwd_ref_2_ctx_v(self.komsu_ref_sayilari(bx4, by4, have_top, have_left))
     }
 
     /// `av1_get_bwd_ref_ctx` (`env.h:387-411`).
+    #[inline(always)]
     fn av1_get_bwd_ref_ctx(
         &self,
         bx4: usize,
@@ -7547,23 +7553,11 @@ impl Dec<'_> {
         have_top: bool,
         have_left: bool,
     ) -> usize {
-        let mut cnt = [0i32; 3];
-        self.for_each_neighbor_ref(bx4, by4, have_top, have_left, |r| {
-            if r >= 4 {
-                cnt[usize::from((r - 4) as u8)] += 1;
-            }
-        });
-        cnt[1] += cnt[0];
-        if cnt[2] == cnt[1] {
-            1
-        } else if cnt[1] < cnt[2] {
-            0
-        } else {
-            2
-        }
+        bwd_ref_ctx_v(self.komsu_ref_sayilari(bx4, by4, have_top, have_left))
     }
 
     /// `av1_get_bwd_ref_1_ctx` (`env.h:413-437`).
+    #[inline(always)]
     fn av1_get_bwd_ref_1_ctx(
         &self,
         bx4: usize,
@@ -7571,19 +7565,7 @@ impl Dec<'_> {
         have_top: bool,
         have_left: bool,
     ) -> usize {
-        let mut cnt = [0i32; 3];
-        self.for_each_neighbor_ref(bx4, by4, have_top, have_left, |r| {
-            if r >= 4 {
-                cnt[usize::from((r - 4) as u8)] += 1;
-            }
-        });
-        if cnt[0] == cnt[1] {
-            1
-        } else if cnt[0] < cnt[1] {
-            0
-        } else {
-            2
-        }
+        bwd_ref_1_ctx_v(self.komsu_ref_sayilari(bx4, by4, have_top, have_left))
     }
 
     /// `get_comp_ctx` (`env.h:156-184`).
@@ -7707,21 +7689,9 @@ impl Dec<'_> {
     }
 
     /// `av1_get_uni_p1_ctx` (`env.h:413-437`).
+    #[inline(always)]
     fn av1_get_uni_p1_ctx(&self, bx4: usize, by4: usize, have_top: bool, have_left: bool) -> usize {
-        let mut cnt = [0i32; 3];
-        self.for_each_neighbor_ref(bx4, by4, have_top, have_left, |r| {
-            if (1..4).contains(&r) {
-                cnt[usize::from((r - 1) as u8)] += 1;
-            }
-        });
-        cnt[1] += cnt[2];
-        if cnt[0] == cnt[1] {
-            1
-        } else if cnt[0] < cnt[1] {
-            0
-        } else {
-            2
-        }
+        uni_p1_ctx_v(self.komsu_ref_sayilari(bx4, by4, have_top, have_left))
     }
 
     /// `get_jnt_comp_ctx` (`env.h:240-256`).
@@ -7914,30 +7884,34 @@ impl Dec<'_> {
         have_left: bool,
     ) -> i8 {
         let base = layout::CDF_m + layout::MODE_ref;
-        let ctx1 = self.av1_get_ref_ctx(bx4, by4, have_top, have_left);
-        let b0 = msac.decode_bool_adapt(&mut cdf.cells_mut()[base + ctx1 * 2..]) != 0;
+        // Komşu referans sayımı tek kez; tüm bağlamlar ondan türetilir.
+        let v = self.komsu_ref_sayilari(bx4, by4, have_top, have_left);
+        let b0 = msac.decode_bool_adapt(&mut cdf.cells_mut()[base + ref_ctx_v(v) * 2..]) != 0;
         if b0 {
-            let ctx2 = self.av1_get_bwd_ref_ctx(bx4, by4, have_top, have_left);
-            let b1 = msac.decode_bool_adapt(&mut cdf.cells_mut()[base + (3 + ctx2) * 2..]) != 0;
+            let b1 = msac
+                .decode_bool_adapt(&mut cdf.cells_mut()[base + (3 + bwd_ref_ctx_v(v)) * 2..])
+                != 0;
             if b1 {
                 6
             } else {
-                let ctx3 = self.av1_get_bwd_ref_1_ctx(bx4, by4, have_top, have_left);
-                let b2 =
-                    msac.decode_bool_adapt(&mut cdf.cells_mut()[base + (15 + ctx3) * 2..]) != 0;
+                let b2 = msac.decode_bool_adapt(
+                    &mut cdf.cells_mut()[base + (15 + bwd_ref_1_ctx_v(v)) * 2..],
+                ) != 0;
                 4 + i8::from(b2)
             }
         } else {
-            let ctx2 = self.av1_get_fwd_ref_ctx(bx4, by4, have_top, have_left);
-            let b1 = msac.decode_bool_adapt(&mut cdf.cells_mut()[base + (6 + ctx2) * 2..]) != 0;
+            let b1 = msac
+                .decode_bool_adapt(&mut cdf.cells_mut()[base + (6 + fwd_ref_ctx_v(v)) * 2..])
+                != 0;
             if b1 {
-                let ctx3 = self.av1_get_fwd_ref_2_ctx(bx4, by4, have_top, have_left);
-                let b2 =
-                    msac.decode_bool_adapt(&mut cdf.cells_mut()[base + (12 + ctx3) * 2..]) != 0;
+                let b2 = msac.decode_bool_adapt(
+                    &mut cdf.cells_mut()[base + (12 + fwd_ref_2_ctx_v(v)) * 2..],
+                ) != 0;
                 2 + i8::from(b2)
             } else {
-                let ctx3 = self.av1_get_fwd_ref_1_ctx(bx4, by4, have_top, have_left);
-                let b2 = msac.decode_bool_adapt(&mut cdf.cells_mut()[base + (9 + ctx3) * 2..]) != 0;
+                let b2 = msac
+                    .decode_bool_adapt(&mut cdf.cells_mut()[base + (9 + fwd_ref_1_ctx_v(v)) * 2..])
+                    != 0;
                 i8::from(b2)
             }
         }
@@ -12624,6 +12598,75 @@ mod tests {
         assert_eq!(segid_from_diff(1, 2, 7), 3);
         assert_eq!(segid_from_diff(7, 7, 7), 0);
         assert_eq!(segid_from_diff(0, 7, 7), 7);
+    }
+
+    /// Nibble sayımlı referans bağlamları, `env.h` döngülerinin (referans
+    /// listesi üzerinde dolaşıp sayaç artıran) doğrudan karşılığıyla aynı.
+    #[test]
+    fn ref_baglamlari_dongu_tanimiyla_ayni() {
+        fn karsilastir(a: i32, b: i32) -> usize {
+            if a == b {
+                1
+            } else if a < b {
+                0
+            } else {
+                2
+            }
+        }
+        // 0..=4 komşu referansı (0..=6) tüm kombinasyonlar.
+        let mut listeler: Vec<Vec<u8>> = vec![vec![]];
+        for _ in 0..4 {
+            let onceki = listeler.clone();
+            for l in onceki {
+                for r in 0..=6u8 {
+                    let mut y = l.clone();
+                    y.push(r);
+                    if !listeler.contains(&y) {
+                        listeler.push(y);
+                    }
+                }
+            }
+        }
+        for refs in &listeler {
+            let mut v = 0u32;
+            for &r in refs {
+                v += 1u32 << (4 * u32::from(r));
+            }
+            let say = |f: &dyn Fn(i8) -> Option<usize>, n: usize| {
+                let mut c = vec![0i32; n];
+                for &r in refs {
+                    if let Some(i) = f(r as i8) {
+                        c[i] += 1;
+                    }
+                }
+                c
+            };
+            // av1_get_ref_ctx
+            let c = say(&|r| Some(usize::from(r >= 4)), 2);
+            assert_eq!(ref_ctx_v(v), karsilastir(c[0], c[1]), "ref {refs:?}");
+            // fwd
+            let mut c = say(&|r| (0..4).contains(&r).then_some(r as usize), 4);
+            c[0] += c[1];
+            c[2] += c[3];
+            assert_eq!(fwd_ref_ctx_v(v), karsilastir(c[0], c[2]), "fwd {refs:?}");
+            // fwd_1
+            let c = say(&|r| (0..2).contains(&r).then_some(r as usize), 2);
+            assert_eq!(fwd_ref_1_ctx_v(v), karsilastir(c[0], c[1]), "fwd1 {refs:?}");
+            // fwd_2
+            let c = say(&|r| (r == 2 || r == 3).then_some((r - 2) as usize), 2);
+            assert_eq!(fwd_ref_2_ctx_v(v), karsilastir(c[0], c[1]), "fwd2 {refs:?}");
+            // bwd
+            let mut c = say(&|r| (r >= 4).then_some((r - 4) as usize), 3);
+            c[1] += c[0];
+            assert_eq!(bwd_ref_ctx_v(v), karsilastir(c[1], c[2]), "bwd {refs:?}");
+            // bwd_1
+            let c = say(&|r| (r >= 4).then_some((r - 4) as usize), 3);
+            assert_eq!(bwd_ref_1_ctx_v(v), karsilastir(c[0], c[1]), "bwd1 {refs:?}");
+            // uni_p1
+            let mut c = say(&|r| (1..4).contains(&r).then_some((r - 1) as usize), 3);
+            c[1] += c[2];
+            assert_eq!(uni_p1_ctx_v(v), karsilastir(c[0], c[1]), "uni {refs:?}");
+        }
     }
 
     /// İkili palet hızlı yolu genel sıralamayla aynı bağlam ve renkleri verir:
