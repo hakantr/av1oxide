@@ -407,9 +407,70 @@ fn ab_hesapla2<const N: i32, const OBX: i32>(
     )
 }
 
+/// 12 bpc `ab` hesabı: kutu toplamı `b_*` dword (5×5 için 17 bit), `a = (Σ² + 128) >> 8`,
+/// `b = (Σ + 8) >> 4`; sonrası [`ab_hesapla2`] ile aynıdır. `Σ·obx·x` u32'ye sığar
+/// (`≤ 4,29·10⁹`); çarpımlar `vpmulld` (düşük 32 bit), kaydırma mantıksaldır.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-pub(crate) fn vert3<const K: usize>(
+fn ab_hesapla12<const N: i32, const OBX: i32>(
+    b_lo: __m512i,
+    b_hi: __m512i,
+    q_lo: __m512i,
+    q_hi: __m512i,
+    nsv: __m512i,
+    tab: &XByX,
+) -> (__m512i, __m512i, __m512i) {
+    let z = _mm512_setzero_si512();
+    let r8 = _mm512_set1_epi32(8);
+    let r128 = _mm512_set1_epi32(128);
+    let nn = _mm512_set1_epi32(-N);
+    let bs_lo = _mm512_srli_epi32::<4>(_mm512_add_epi32(b_lo, r8));
+    let bs_hi = _mm512_srli_epi32::<4>(_mm512_add_epi32(b_hi, r8));
+    let a_lo = _mm512_srli_epi32::<8>(_mm512_add_epi32(q_lo, r128));
+    let a_hi = _mm512_srli_epi32::<8>(_mm512_add_epi32(q_hi, r128));
+    let np_lo = _mm512_min_epi32(
+        _mm512_dpwssd_epi32(_mm512_mullo_epi32(a_lo, nn), bs_lo, bs_lo),
+        z,
+    );
+    let np_hi = _mm512_min_epi32(
+        _mm512_dpwssd_epi32(_mm512_mullo_epi32(a_hi, nn), bs_hi, bs_hi),
+        z,
+    );
+    let ps_lo = _mm512_mullo_epi32(np_lo, nsv);
+    let ps_hi = _mm512_mullo_epi32(np_hi, nsv);
+    let m = _mm512_mask_alignr_epi8::<2>(ps_hi, 0x3333_3333_3333_3333, ps_lo, ps_lo);
+    let idx = _mm512_srai_epi16::<4>(_mm512_adds_epu16(
+        m,
+        _mm512_set1_epi32(61448 | (61448 << 16)),
+    ));
+    let lo = _mm512_permutex2var_epi8(tab.t(0), idx, tab.t(1));
+    let hi = _mm512_permutex2var_epi8(tab.t(2), idx, tab.t(3));
+    let xb = _mm512_mask_blend_epi8(_mm512_movepi8_mask(idx), lo, hi);
+    let mask = _mm512_set1_epi32(-4096);
+    let x_lo = _mm512_andnot_si512(mask, xb);
+    let x_hi = _mm512_srli_epi32::<16>(xb);
+    let obx = _mm512_set1_epi32(OBX);
+    let rnd = _mm512_set1_epi32(34816);
+    let t_lo = _mm512_srli_epi32::<12>(_mm512_add_epi32(
+        _mm512_mullo_epi32(_mm512_mullo_epi32(b_lo, obx), x_lo),
+        rnd,
+    ));
+    let t_hi = _mm512_srli_epi32::<12>(_mm512_add_epi32(
+        _mm512_mullo_epi32(_mm512_mullo_epi32(b_hi, obx), x_hi),
+        rnd,
+    ));
+    let i0 = mem::load_i32x16(&DOGAL[0]);
+    let i1 = mem::load_i32x16(&DOGAL[1]);
+    (
+        _mm512_packs_epi32(x_lo, x_hi),
+        _mm512_permutex2var_epi32(t_lo, i0, t_hi),
+        _mm512_permutex2var_epi32(t_lo, i1, t_hi),
+    )
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+pub(crate) fn vert3<const K: usize, const B12: bool>(
     sums: &Sums<3>,
     sp: &mut [usize; 3],
     ab: &mut Ab16<K>,
@@ -435,7 +496,19 @@ pub(crate) fn vert3<const K: usize>(
         let ql = |q: &[i32; COLS], o: usize| mem::load_i32x16(mem::chunk::<i32, 16>(q, x + o));
         let q_lo = _mm512_add_epi32(_mm512_add_epi32(ql(q0, 0), ql(q1, 0)), ql(q2, 0));
         let q_hi = _mm512_add_epi32(_mm512_add_epi32(ql(q0, 16), ql(q1, 16)), ql(q2, 16));
-        let (xw, b0, b1) = ab_hesapla2::<9, 455>(b, q_lo, q_hi, nsv, &tab);
+        let (xw, b0, b1) = if B12 {
+            // 3 × 12285 = 36855 < 65536: 16 bit toplam işaretsiz, dword'e sıfır genişletilir.
+            ab_hesapla12::<9, 455>(
+                _mm512_unpacklo_epi16(b, _mm512_setzero_si512()),
+                _mm512_unpackhi_epi16(b, _mm512_setzero_si512()),
+                q_lo,
+                q_hi,
+                nsv,
+                &tab,
+            )
+        } else {
+            ab_hesapla2::<9, 455>(b, q_lo, q_hi, nsv, &tab)
+        };
         mem::store_i16x32(mem::chunk_mut::<i16, 32>(ox, x), xw);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x), b0);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x + 16), b1);
@@ -445,7 +518,7 @@ pub(crate) fn vert3<const K: usize>(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-pub(crate) fn vert5<const K: usize>(
+pub(crate) fn vert5<const K: usize, const B12: bool>(
     sums: &Sums<5>,
     sp: &mut [usize; 5],
     ab: &mut Ab16<K>,
@@ -496,7 +569,26 @@ pub(crate) fn vert5<const K: usize>(
             ),
             ql(4, 16),
         );
-        let (xw, b0, b1) = ab_hesapla2::<25, 164>(b, q_lo, q_hi, nsv, &tab);
+        let (xw, b0, b1) = if B12 {
+            // 5 × 20475 > 65535: iki çift 16 bit (≤ 40950, işaretsiz) toplanır, dword'de birleşir.
+            let z = _mm512_setzero_si512();
+            let (p01, p23, p4) = (
+                _mm512_add_epi16(sl(0), sl(1)),
+                _mm512_add_epi16(sl(2), sl(3)),
+                sl(4),
+            );
+            let b_lo = _mm512_add_epi32(
+                _mm512_add_epi32(_mm512_unpacklo_epi16(p01, z), _mm512_unpacklo_epi16(p23, z)),
+                _mm512_unpacklo_epi16(p4, z),
+            );
+            let b_hi = _mm512_add_epi32(
+                _mm512_add_epi32(_mm512_unpackhi_epi16(p01, z), _mm512_unpackhi_epi16(p23, z)),
+                _mm512_unpackhi_epi16(p4, z),
+            );
+            ab_hesapla12::<25, 164>(b_lo, b_hi, q_lo, q_hi, nsv, &tab)
+        } else {
+            ab_hesapla2::<25, 164>(b, q_lo, q_hi, nsv, &tab)
+        };
         mem::store_i16x32(mem::chunk_mut::<i16, 32>(ox, x), xw);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x), b0);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(ob, x + 16), b1);
@@ -573,13 +665,106 @@ fn sureklilik<const SH: u32>(
     )
 }
 
-/// `src + v` sözcüklerini `[0, 1023]`'e kırpıp `2n` bayt olarak yazar.
+/// 12 bpc: `(B − A·src) >> SH` dword çiftleri (doyurma yok; 10 bpc'de `i16` yeter, 12 bpc'de
+/// fark `i16` dışına çıkabilir).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn yaz32(dst: &mut [u8], off: usize, n: usize, srcw: __m512i, v: __m512i) {
+fn sureklilik12<const SH: u32>(
+    a: __m512i,
+    b0: __m512i,
+    b1: __m512i,
+    s0: __m512i,
+    s1: __m512i,
+) -> (__m512i, __m512i) {
+    let a0 = _mm512_cvtepu16_epi32(_mm512_castsi512_si256(a));
+    let a1 = _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64::<1>(a));
+    (
+        _mm512_srai_epi32::<SH>(_mm512_sub_epi32(b0, _mm512_madd_epi16(a0, s0))),
+        _mm512_srai_epi32::<SH>(_mm512_sub_epi32(b1, _mm512_madd_epi16(a1, s1))),
+    )
+}
+
+/// İki dword yarısını (doğal sıra) tek sözcük vektörüne doyurarak paketler.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn paketle32(d0: __m512i, d1: __m512i) -> __m512i {
+    _mm512_inserti64x4::<1>(
+        _mm512_castsi256_si512(_mm512_cvtsepi32_epi16(d0)),
+        _mm512_cvtsepi32_epi16(d1),
+    )
+}
+
+/// Tek ağırlıklı fark: sözcük `(w·((B − A·src) >> SH) + 2¹⁰) >> 11` (12 bpc'de dword).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn delta1<const B12: bool, const SH: u32>(
+    a: __m512i,
+    b0: __m512i,
+    b1: __m512i,
+    s0: __m512i,
+    s1: __m512i,
+    w: i32,
+) -> __m512i {
+    if B12 {
+        let (v0, v1) = sureklilik12::<SH>(a, b0, b1, s0, s1);
+        let (wv, r) = (_mm512_set1_epi32(w), _mm512_set1_epi32(1 << 10));
+        paketle32(
+            _mm512_srai_epi32::<11>(_mm512_add_epi32(_mm512_mullo_epi32(v0, wv), r)),
+            _mm512_srai_epi32::<11>(_mm512_add_epi32(_mm512_mullo_epi32(v1, wv), r)),
+        )
+    } else {
+        _mm512_mulhrs_epi16(
+            sureklilik::<SH>(a, b0, b1, s0, s1),
+            _mm512_set1_epi16((w << 4) as i16),
+        )
+    }
+}
+
+/// Karma fark: 5×5 (`SH5`) ve 3×3 farkları `(w0·t5 + w1·t3 + 2¹⁰) >> 11` ile birleşir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn delta_mix<const B12: bool, const SH5: u32>(
+    a5: __m512i,
+    b50: __m512i,
+    b51: __m512i,
+    a3: __m512i,
+    b30: __m512i,
+    b31: __m512i,
+    s0: __m512i,
+    s1: __m512i,
+    wp: __m512i,
+    rnd: __m512i,
+    w0: i32,
+    w1: i32,
+) -> __m512i {
+    if B12 {
+        let (u0, u1) = sureklilik12::<SH5>(a5, b50, b51, s0, s1);
+        let (v0, v1) = sureklilik12::<9>(a3, b30, b31, s0, s1);
+        let (c0, c1) = (_mm512_set1_epi32(w0), _mm512_set1_epi32(w1));
+        let f = |u: __m512i, v: __m512i| {
+            _mm512_srai_epi32::<11>(_mm512_add_epi32(
+                _mm512_add_epi32(_mm512_mullo_epi32(u, c0), _mm512_mullo_epi32(v, c1)),
+                rnd,
+            ))
+        };
+        paketle32(f(u0, v0), f(u1, v1))
+    } else {
+        karma_birlestir(
+            sureklilik::<SH5>(a5, b50, b51, s0, s1),
+            sureklilik::<9>(a3, b30, b31, s0, s1),
+            wp,
+            rnd,
+        )
+    }
+}
+
+/// `src + v` sözcüklerini `[0, 1023]` (12 bpc: `[0, 4095]`) aralığına kırpıp `2n` bayt olarak yazar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn yaz32<const B12: bool>(dst: &mut [u8], off: usize, n: usize, srcw: __m512i, v: __m512i) {
     let d = _mm512_min_epi16(
         _mm512_max_epi16(_mm512_add_epi16(srcw, v), _mm512_setzero_si512()),
-        _mm512_set1_epi16(1023),
+        _mm512_set1_epi16(if B12 { 4095 } else { 1023 }),
     );
     if n >= 32 {
         mem::store_u8x64(mem::chunk_mut::<u8, 64>(dst, off), d);
@@ -719,7 +904,7 @@ pub(crate) fn prep5<const K: usize>(nb5: &mut Nb5, ab: &Ab16<K>, w: usize) {
 /// günceller. Çağıran sonra `cur`u çevirir.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-pub(crate) fn fin3n<const K: usize>(
+pub(crate) fn fin3n<const K: usize, const B12: bool>(
     dst: &mut [u8],
     row_off: usize,
     nb3: &mut Nb3,
@@ -729,7 +914,6 @@ pub(crate) fn fin3n<const K: usize>(
     w: usize,
     w1: i32,
 ) {
-    let wv = _mm512_set1_epi16((w1 << 4) as i16);
     let mut x = 0usize;
     macro_rules! govde {
         ($n:expr) => {{
@@ -760,8 +944,13 @@ pub(crate) fn fin3n<const K: usize>(
                 _mm512_add_epi32(o222_1, n343_1),
             );
             let (srcw, s0, s1) = kaynak32(dst, row_off + 2 * x, n);
-            let t = sureklilik::<9>(a, bl, bh, s0, s1);
-            yaz32(dst, row_off + 2 * x, n, srcw, _mm512_mulhrs_epi16(t, wv));
+            yaz32::<B12>(
+                dst,
+                row_off + 2 * x,
+                n,
+                srcw,
+                delta1::<B12, 9>(a, bl, bh, s0, s1, w1),
+            );
         }};
     }
     while x + 32 <= w {
@@ -777,7 +966,7 @@ pub(crate) fn fin3n<const K: usize>(
 /// `h` = 2 ise ardından tek satır (yeni `565`); durum yeni `565`e ilerler.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-pub(crate) fn fin5n<const K: usize>(
+pub(crate) fn fin5n<const K: usize, const B12: bool>(
     dst: &mut [u8],
     row_off: usize,
     stride: usize,
@@ -787,7 +976,6 @@ pub(crate) fn fin5n<const K: usize>(
     h: usize,
     w0: i32,
 ) {
-    let wv = _mm512_set1_epi16((w0 << 4) as i16);
     let mut x = 0usize;
     macro_rules! govde {
         ($n:expr) => {{
@@ -800,19 +988,24 @@ pub(crate) fn fin5n<const K: usize>(
             stb(&mut nb5.b.0, x, eb0);
             stb(&mut nb5.b.0, x + 16, eb1);
             let (srcw, s0, s1) = kaynak32(dst, row_off + 2 * x, n);
-            let t = sureklilik::<9>(
-                _mm512_add_epi16(pa, pb),
-                _mm512_add_epi32(ea0, eb0),
-                _mm512_add_epi32(ea1, eb1),
-                s0,
-                s1,
+            yaz32::<B12>(
+                dst,
+                row_off + 2 * x,
+                n,
+                srcw,
+                delta1::<B12, 9>(
+                    _mm512_add_epi16(pa, pb),
+                    _mm512_add_epi32(ea0, eb0),
+                    _mm512_add_epi32(ea1, eb1),
+                    s0,
+                    s1,
+                    w0,
+                ),
             );
-            yaz32(dst, row_off + 2 * x, n, srcw, _mm512_mulhrs_epi16(t, wv));
             if h > 1 {
                 let o1 = row_off + stride + 2 * x;
                 let (srcw, s0, s1) = kaynak32(dst, o1, n);
-                let t = sureklilik::<8>(pb, eb0, eb1, s0, s1);
-                yaz32(dst, o1, n, srcw, _mm512_mulhrs_epi16(t, wv));
+                yaz32::<B12>(dst, o1, n, srcw, delta1::<B12, 8>(pb, eb0, eb1, s0, s1, w0));
             }
         }};
     }
@@ -829,7 +1022,7 @@ pub(crate) fn fin5n<const K: usize>(
 /// yuva 0, `h` = 2 ise yuva 1); `h` = 2 sonrası `cur` aynı kalır.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-pub(crate) fn fin_mix_n<const K5: usize>(
+pub(crate) fn fin_mix_n<const K5: usize, const B12: bool>(
     dst: &mut [u8],
     row_off: usize,
     stride: usize,
@@ -881,20 +1074,25 @@ pub(crate) fn fin_mix_n<const K5: usize>(
                 _mm512_add_epi32(o222_1, n343_1),
             );
             let (srcw, s0, s1) = kaynak32(dst, row_off + 2 * x, n);
-            let t5 = sureklilik::<9>(
-                _mm512_add_epi16(pa, pb),
-                _mm512_add_epi32(ea0, eb0),
-                _mm512_add_epi32(ea1, eb1),
-                s0,
-                s1,
-            );
-            let t3 = sureklilik::<9>(a3, bl, bh, s0, s1);
-            yaz32(
+            yaz32::<B12>(
                 dst,
                 row_off + 2 * x,
                 n,
                 srcw,
-                karma_birlestir(t5, t3, wp, rnd),
+                delta_mix::<B12, 9>(
+                    _mm512_add_epi16(pa, pb),
+                    _mm512_add_epi32(ea0, eb0),
+                    _mm512_add_epi32(ea1, eb1),
+                    a3,
+                    bl,
+                    bh,
+                    s0,
+                    s1,
+                    wp,
+                    rnd,
+                    w0,
+                    w1,
+                ),
             );
             if h > 1 {
                 let (mx222, mx343) = nx(mem::chunk::<i16, 34>(&ab3.x[1].0, x));
@@ -926,9 +1124,13 @@ pub(crate) fn fin_mix_n<const K5: usize>(
                 );
                 let o1 = row_off + stride + 2 * x;
                 let (srcw, s0, s1) = kaynak32(dst, o1, n);
-                let t5 = sureklilik::<8>(pb, eb0, eb1, s0, s1);
-                let t3 = sureklilik::<9>(a3, bl, bh, s0, s1);
-                yaz32(dst, o1, n, srcw, karma_birlestir(t5, t3, wp, rnd));
+                yaz32::<B12>(
+                    dst,
+                    o1,
+                    n,
+                    srcw,
+                    delta_mix::<B12, 8>(pb, eb0, eb1, a3, bl, bh, s0, s1, wp, rnd, w0, w1),
+                );
             } else {
                 stx(&mut nb3.x222.0, x, nx222);
                 stb(&mut nb3.b222.0, x, n222_0);

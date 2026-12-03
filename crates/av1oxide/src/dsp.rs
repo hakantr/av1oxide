@@ -1677,7 +1677,7 @@ impl DspDispatch {
                         let sgr = lr_sgr_slot(field)?;
                         let f = match candidate.bit_depth {
                             8 => x86::lr_avx512::sgr_filter_fn(t, sgr)?,
-                            10 => x86::lr16_avx512::sgr_10bpc_avx512icl_fn(t, sgr)?,
+                            10 | 12 => x86::lr16_avx512::sgr_10bpc_avx512icl_fn(t, sgr)?,
                             _ => return None,
                         };
                         Some(IsaEntry::LrSgr(sgr, f))
@@ -2248,7 +2248,7 @@ const LR8_AVX2_KARAR: &str = "varsayılan (P46 Adım 3, 8 bpc LR 5/5 AVX2 — D0
 const LR8_AVX512_KARAR: &str = "varsayılan (P46 Adım 3, 8 bpc LR 4/4 kayıt + wiener[1]@8 eş-bağlama = 5/5 AVX512ICL — D02729/D02735/D02741/D02747): 512-bit AVX512ICL `vpmaddwd`/`vpmulld`/`vpermi2b` (`src/x86/looprestoration_avx512.asm`, `src/x86/looprestoration.h:81-86`; `SLOW_GATHER` engeli yok, 0 gather/scatter); iki CCD'de (çekirdek 6/14, 30 hücre) Rust AVX512ICL / skaler 0,18–0,52× / 0,18–0,53× (ortanca 0,34× / 0,33×), Rust AVX512ICL / AVX2 wiener7 w>=128 hücrelerinde 0,87–0,94× (0,89–1,23× / 0,87–1,32×), Rust / dav1d AVX512ICL eşli oran ortanca 3,28× / 3,36× (rust_method: core::arch)";
 const LR16_SSSE3_KARAR: &str = "varsayılan (P46 Adım 3, 16 bpc SSSE3 LR 5 kayıt / 7 yuva: Wiener @10+@12 + SGR @10 — D02732/D02738/D02744/D02751/D02757): 128-bit SSSE3 (`src/x86/looprestoration16_sse.asm`, `src/x86/looprestoration.h:62`: 12 bpc SGR skalerde kalır; 0 SSE4.1+/VEX/EVEX); iki CCD'de (çekirdek 6/14, 42 hücre) Rust SSSE3 / skaler 0,15–0,68× / 0,16–0,69× (ortanca 0,21× / 0,21×), Rust / dav1d SSSE3 eşli oran 2,07–3,29× (ortanca 2,77×) / 2,10–3,34× (ortanca 2,77×) (rust_method: core::arch)";
 const LR16_AVX2_KARAR: &str = "varsayılan (P46 Adım 3, 16 bpc AVX2 LR 5 kayıt / 7 yuva: Wiener @10+@12 + SGR @10 — D02728/D02734/D02740/D02746/D02753): 256-bit AVX2 (`src/x86/looprestoration16.asm`, `src/x86/looprestoration.h:73`: 12 bpc SGR skalerde kalır; 0 EVEX); iki CCD'de (çekirdek 6/14, 42 hücre) Rust AVX2 / skaler 0,06–0,31× / 0,05–0,30× (ortanca 0,10× / 0,10×), Rust / dav1d AVX2 eşli oran 1,74–3,05× (ortanca 2,35×) / 1,71–2,91× (ortanca 2,34×) (rust_method: core::arch)";
-const LR16_AVX512_KARAR: &str = "varsayılan (P46 Adım 3, 16 bpc AVX512ICL LR 5 kayıt / 7 yuva: Wiener @10+@12 + SGR @10 — D02730/D02736/D02742/D02748/D02754): 512-bit AVX512ICL `vpmaddwd`/`vpmulld` (`src/x86/looprestoration16_avx512.asm`, `src/x86/looprestoration.h:88`: 12 bpc SGR skalerde kalır; `SLOW_GATHER` engeli yok, 0 gather/scatter); iki CCD'de (çekirdek 6/14, 42 hücre) Rust AVX512ICL / skaler 0,04–0,51× / 0,04–0,51× (ortanca 0,15× / 0,16×), Rust AVX512ICL / AVX2 wiener w>=128 hücrelerinde 0,78–0,88× (0,79–1,74× / 0,78–1,72×), Rust / dav1d AVX512ICL eşli oran ortanca 3,68× / 3,55× (rust_method: core::arch)";
+const LR16_AVX512_KARAR: &str = "varsayılan (P46 Adım 3, 16 bpc AVX512ICL LR 5 kayıt / 7 yuva: Wiener @10+@12 + SGR @10+@12 — D02730/D02736/D02742/D02748/D02754): 512-bit AVX512ICL `vpmaddwd`/`vpmulld` (`src/x86/looprestoration16_avx512.asm`; 12 bpc SGR dav1d'de C'dir, burada 32 bit kutu toplamlı AVX512ICL gövdesi; `SLOW_GATHER` engeli yok, 0 gather/scatter); iki CCD'de (çekirdek 6/14, 42 hücre) Rust AVX512ICL / skaler 0,04–0,51× / 0,04–0,51× (ortanca 0,15× / 0,16×), Rust AVX512ICL / AVX2 wiener w>=128 hücrelerinde 0,78–0,88× (0,79–1,74× / 0,78–1,72×), Rust / dav1d AVX512ICL eşli oran ortanca 3,68× / 3,55× (rust_method: core::arch)";
 
 const MSAC_SSE2_KARAR: &str = "varsayılan (P47 Adım 1, F4-MSAC 7/7 SSE2 — x86-msac-0001..0004, 0006..0008): 128-bit SSE2 `_mm_mulhi_epu16`/`_mm_subs_epu16`/`_mm_cmpeq_epi16`/`_mm_movemask_epi8` + paralel `_mm_avg_epu16`/`_mm_sra_epi16` CDF güncellemesi ve aşırı okumasız hızlı 64-bit kelime `ctx_refill_fast` (`src/x86/msac.asm`, `src/x86/msac.h:47-64`; 0 SSSE3+/VEX/EVEX) (rust_method: core::arch)";
 const MSAC_AVX2_KARAR: &str = "varsayılan (P47 Adım 1, F4-MSAC 1/1 AVX2 — x86-msac-0005 `decode_symbol_adapt16_avx2`): 256-bit AVX2 `_mm256_mulhi_epu16`/`_mm256_max_epu16`/`_mm256_cmpeq_epi16`/`_mm256_movemask_epi8` + paralel `_mm256_avg_epu16`/`_mm256_sra_epi16` 16-şeritli CDF güncellemesi (`src/x86/msac.asm:616-671`, `src/x86/msac.h:66-68`; 0 EVEX) (rust_method: core::arch)";
@@ -9075,7 +9075,27 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         "wiener[1]",
         LR16_AVX512_KARAR,
     ),
-    // -------------------------------------------------------------------------
+    lr_aday(
+        12,
+        "avx512icl",
+        CpuFlags::AVX512ICL,
+        "sgr[0]",
+        LR16_AVX512_KARAR,
+    ),
+    lr_aday(
+        12,
+        "avx512icl",
+        CpuFlags::AVX512ICL,
+        "sgr[1]",
+        LR16_AVX512_KARAR,
+    ),
+    lr_aday(
+        12,
+        "avx512icl",
+        CpuFlags::AVX512ICL,
+        "sgr[2]",
+        LR16_AVX512_KARAR,
+    ), // -------------------------------------------------------------------------
     // P47 Adım 1: Bit derinliğinden bağımsız (`bit_depth == 0`) MSAC (`msac`,
     // 8 sembol / 7 yuva / 8 aday: 7 SSE2 + 1 AVX2 `decode_symbol_adapt16`).
     // -------------------------------------------------------------------------

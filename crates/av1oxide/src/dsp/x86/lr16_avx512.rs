@@ -232,7 +232,7 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
     }
 }
 
-/// `dav1d_sgr_filter_5x5_16bpc_avx512icl` (`D02730`, yalnız 10-bpc).
+/// `dav1d_sgr_filter_5x5_16bpc_avx512icl` (`D02730`, 10 ve 12 bpc).
 fn sgr_filter_5x5_16bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
@@ -246,20 +246,39 @@ fn sgr_filter_5x5_16bpc_avx512icl(
     edges: LrEdgeFlags,
     bd: LrBitDepth,
 ) {
-    if !sgr_sozlesmesi::<10>(
-        0,
-        dst.len(),
-        stride,
-        left.len(),
-        lpf.len(),
-        lpf_stride,
-        lpf_x,
-        w,
-        h,
-        params,
-        edges,
-        bd,
-    ) {
+    let b12 = bd == LrBitDepth::B12;
+    let uygun = if b12 {
+        sgr_sozlesmesi::<12>(
+            0,
+            dst.len(),
+            stride,
+            left.len(),
+            lpf.len(),
+            lpf_stride,
+            lpf_x,
+            w,
+            h,
+            params,
+            edges,
+            bd,
+        )
+    } else {
+        sgr_sozlesmesi::<10>(
+            0,
+            dst.len(),
+            stride,
+            left.len(),
+            lpf.len(),
+            lpf_stride,
+            lpf_x,
+            w,
+            h,
+            params,
+            edges,
+            bd,
+        )
+    };
+    if !uygun {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 0, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -284,12 +303,18 @@ fn sgr_filter_5x5_16bpc_avx512icl(
         edges,
     };
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`sgr_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
-    // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
+    // (2) sınır: `sgr_sozlesmesi` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
-    unsafe { sgr_5x5_10bpc_avx512icl_giris(dst, &c, h, s0, w0) }
+    unsafe {
+        if b12 {
+            sgr_5x5_16bpc_avx512icl_giris::<true>(dst, &c, h, s0, w0)
+        } else {
+            sgr_5x5_16bpc_avx512icl_giris::<false>(dst, &c, h, s0, w0)
+        }
+    }
 }
 
-/// `dav1d_sgr_filter_3x3_16bpc_avx512icl` (`D02736`, yalnız 10-bpc).
+/// `dav1d_sgr_filter_3x3_16bpc_avx512icl` (`D02736`, 10 ve 12 bpc).
 fn sgr_filter_3x3_16bpc_avx512icl(
     dst: &mut [u8],
     stride: usize,
@@ -303,20 +328,39 @@ fn sgr_filter_3x3_16bpc_avx512icl(
     edges: LrEdgeFlags,
     bd: LrBitDepth,
 ) {
-    if !sgr_sozlesmesi::<10>(
-        1,
-        dst.len(),
-        stride,
-        left.len(),
-        lpf.len(),
-        lpf_stride,
-        lpf_x,
-        w,
-        h,
-        params,
-        edges,
-        bd,
-    ) {
+    let b12 = bd == LrBitDepth::B12;
+    let uygun = if b12 {
+        sgr_sozlesmesi::<12>(
+            1,
+            dst.len(),
+            stride,
+            left.len(),
+            lpf.len(),
+            lpf_stride,
+            lpf_x,
+            w,
+            h,
+            params,
+            edges,
+            bd,
+        )
+    } else {
+        sgr_sozlesmesi::<10>(
+            1,
+            dst.len(),
+            stride,
+            left.len(),
+            lpf.len(),
+            lpf_stride,
+            lpf_x,
+            w,
+            h,
+            params,
+            edges,
+            bd,
+        )
+    };
+    if !uygun {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 1, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -341,9 +385,15 @@ fn sgr_filter_3x3_16bpc_avx512icl(
         edges,
     };
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`sgr_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
-    // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
+    // (2) sınır: `sgr_sozlesmesi` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
-    unsafe { sgr_3x3_10bpc_avx512icl_giris(dst, &c, h, s1, w1) }
+    unsafe {
+        if b12 {
+            sgr_3x3_16bpc_avx512icl_giris::<true>(dst, &c, h, s1, w1)
+        } else {
+            sgr_3x3_16bpc_avx512icl_giris::<false>(dst, &c, h, s1, w1)
+        }
+    }
 }
 
 /// `dav1d_sgr_filter_mix_16bpc_avx512icl` (`D02742`, yalnız 10-bpc).
@@ -360,20 +410,39 @@ fn sgr_filter_mix_16bpc_avx512icl(
     edges: LrEdgeFlags,
     bd: LrBitDepth,
 ) {
-    if !sgr_sozlesmesi::<10>(
-        2,
-        dst.len(),
-        stride,
-        left.len(),
-        lpf.len(),
-        lpf_stride,
-        lpf_x,
-        w,
-        h,
-        params,
-        edges,
-        bd,
-    ) {
+    let b12 = bd == LrBitDepth::B12;
+    let uygun = if b12 {
+        sgr_sozlesmesi::<12>(
+            2,
+            dst.len(),
+            stride,
+            left.len(),
+            lpf.len(),
+            lpf_stride,
+            lpf_x,
+            w,
+            h,
+            params,
+            edges,
+            bd,
+        )
+    } else {
+        sgr_sozlesmesi::<10>(
+            2,
+            dst.len(),
+            stride,
+            left.len(),
+            lpf.len(),
+            lpf_stride,
+            lpf_x,
+            w,
+            h,
+            params,
+            edges,
+            bd,
+        )
+    };
+    if !uygun {
         if bd == LrBitDepth::B12 {
             sgr_skaler_devret::<12>(
                 2, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
@@ -398,9 +467,15 @@ fn sgr_filter_mix_16bpc_avx512icl(
         edges,
     };
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`sgr_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
-    // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
+    // (2) sınır: `sgr_sozlesmesi` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
-    unsafe { sgr_mix_10bpc_avx512icl_giris(dst, &c, h, s0, s1, w0, w1) }
+    unsafe {
+        if b12 {
+            sgr_mix_16bpc_avx512icl_giris::<true>(dst, &c, h, s0, s1, w0, w1)
+        } else {
+            sgr_mix_16bpc_avx512icl_giris::<false>(dst, &c, h, s0, s1, w0, w1)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -409,7 +484,13 @@ fn sgr_filter_mix_16bpc_avx512icl(
 
 #[allow(unused_assignments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-fn sgr_3x3_10bpc_avx512icl_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i32) {
+fn sgr_3x3_16bpc_avx512icl_giris<const B12: bool>(
+    dst: &mut [u8],
+    c: &LrCtx<'_>,
+    h: usize,
+    s1: u32,
+    w1: i32,
+) {
     enum Kuyruk {
         Bitti,
         Vert2,
@@ -434,21 +515,21 @@ fn sgr_3x3_10bpc_avx512icl_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u3
     // Akışın ilk `a|b` satırı (`ab[-1]`).
     macro_rules! e0 {
         () => {{
-            vert3::<2>(&sums, &mut sp, &mut ab, 0, w, s1);
+            vert3::<2, B12>(&sums, &mut sp, &mut ab, 0, w, s1);
         }};
     }
     // İkinci satır (`ab[0]`): komşu durumu kurulur.
     macro_rules! e1 {
         () => {{
-            vert3::<2>(&sums, &mut sp, &mut ab, 1, w, s1);
+            vert3::<2, B12>(&sums, &mut sp, &mut ab, 1, w, s1);
             prep3(&mut nb, &ab, w);
         }};
     }
     // Sonraki her satır (`ab[y+1]`): çıktı satırı `y`.
     macro_rules! ef {
         () => {{
-            vert3::<2>(&sums, &mut sp, &mut ab, 0, w, s1);
-            fin3n(dst, dr * c.stride, &mut nb, cur, &ab, 0, w, w1);
+            vert3::<2, B12>(&sums, &mut sp, &mut ab, 0, w, s1);
+            fin3n::<_, B12>(dst, dr * c.stride, &mut nb, cur, &ab, 0, w, w1);
             dr += 1;
             cur ^= 1;
         }};
@@ -530,7 +611,13 @@ fn sgr_3x3_10bpc_avx512icl_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u3
 
 #[allow(unused_assignments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-fn sgr_5x5_10bpc_avx512icl_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i32) {
+fn sgr_5x5_16bpc_avx512icl_giris<const B12: bool>(
+    dst: &mut [u8],
+    c: &LrCtx<'_>,
+    h: usize,
+    s0: u32,
+    w0: i32,
+) {
     enum Kuyruk {
         Output2,
         Vert2,
@@ -556,15 +643,15 @@ fn sgr_5x5_10bpc_avx512icl_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u3
     // Akışın ilk `a|b` satırı: `565` durumu kurulur.
     macro_rules! e0 {
         () => {{
-            vert5::<1>(&sums, &mut sp, &mut ab, 0, w, s0);
+            vert5::<1, B12>(&sums, &mut sp, &mut ab, 0, w, s0);
             prep5(&mut nb, &ab, w);
         }};
     }
     // Sonraki satır: çıktı satırları (`h` = 2 ya da 1).
     macro_rules! ef {
         ($h:expr) => {{
-            vert5::<1>(&sums, &mut sp, &mut ab, 0, w, s0);
-            fin5n(dst, dr * c.stride, c.stride, &mut nb, &ab, w, $h, w0);
+            vert5::<1, B12>(&sums, &mut sp, &mut ab, 0, w, s0);
+            fin5n::<_, B12>(dst, dr * c.stride, c.stride, &mut nb, &ab, w, $h, w0);
             dr += $h;
         }};
     }
@@ -675,7 +762,7 @@ fn sgr_5x5_10bpc_avx512icl_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u3
 
 #[allow(unused_assignments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-fn sgr_mix_10bpc_avx512icl_giris(
+fn sgr_mix_16bpc_avx512icl_giris<const B12: bool>(
     dst: &mut [u8],
     c: &LrCtx<'_>,
     h: usize,
@@ -717,7 +804,7 @@ fn sgr_mix_10bpc_avx512icl_giris(
     macro_rules! p1 {
         () => {{
             let sl = usize::from(n3 == 1);
-            vert3::<2>(&sums3, &mut sp3, &mut ab3, sl, w, s1);
+            vert3::<2, B12>(&sums3, &mut sp3, &mut ab3, sl, w, s1);
             if n3 == 1 {
                 prep3(&mut nb3, &ab3, w);
             }
@@ -727,16 +814,16 @@ fn sgr_mix_10bpc_avx512icl_giris(
     // 5×5 akışının ilk satırı: `565` durumu.
     macro_rules! e5 {
         () => {{
-            vert5::<1>(&sums5, &mut sp5, &mut ab5, 0, w, s0);
+            vert5::<1, B12>(&sums5, &mut sp5, &mut ab5, 0, w, s0);
             prep5(&mut nb5, &ab5, w);
         }};
     }
     // İki çıktı satırı: yeni 5×5 satırı + ikinci yeni 3×3 satırı (yuva 1).
     macro_rules! g2 {
         () => {{
-            vert5::<1>(&sums5, &mut sp5, &mut ab5, 0, w, s0);
-            vert3::<2>(&sums3, &mut sp3, &mut ab3, 1, w, s1);
-            fin_mix_n(
+            vert5::<1, B12>(&sums5, &mut sp5, &mut ab5, 0, w, s0);
+            vert3::<2, B12>(&sums3, &mut sp3, &mut ab3, 1, w, s1);
+            fin_mix_n::<_, B12>(
                 dst,
                 dr * c.stride,
                 c.stride,
@@ -756,9 +843,9 @@ fn sgr_mix_10bpc_avx512icl_giris(
     // Tek çıktı satırı: yeni 5×5 ve 3×3 satırları (yuva 0).
     macro_rules! g1 {
         () => {{
-            vert5::<1>(&sums5, &mut sp5, &mut ab5, 0, w, s0);
-            vert3::<2>(&sums3, &mut sp3, &mut ab3, 0, w, s1);
-            fin_mix_n(
+            vert5::<1, B12>(&sums5, &mut sp5, &mut ab5, 0, w, s0);
+            vert3::<2, B12>(&sums3, &mut sp3, &mut ab3, 0, w, s1);
+            fin_mix_n::<_, B12>(
                 dst,
                 dr * c.stride,
                 c.stride,
