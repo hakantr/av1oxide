@@ -56,12 +56,12 @@ use crate::dsp::ipred::Edge;
 use crate::dsp::itx::{TxSize, TxType};
 use crate::dsp::{BitDepthDsp, DspDispatch};
 use crate::entropy::CdfContext;
-use crate::kisa::fill_kisa;
 use crate::entropy::cdf_layout as layout;
 use crate::entropy::msac::{MsacContext, ulog2};
 use crate::error::{Error, Result, SizeStage};
 use crate::frame::butce::Butce;
 use crate::frame::{BitDepth, ChromaFormat};
+use crate::kisa::fill_kisa;
 use crate::sync::OnceLock;
 use crate::tables::decode as t;
 use alloc::format;
@@ -5774,7 +5774,12 @@ impl<'a> Dec<'a> {
             // `u16` (`ipred_tmpl.c:723-735`, `PIXEL`). Her düzlem 16 baytlık
             // yuvaya yazılır; 8-bit'te yalnız ilk 8 baytı doludur.
             let dst = plane * 16 + i * bpp;
-            out[dst..dst + bpp].copy_from_slice(&v.to_le_bytes()[..bpp]);
+            // `bpp` çalışma zamanı değeri: `copy_from_slice` her girdide `memcpy` çağrısıydı.
+            if bpp == 1 {
+                out[dst] = v.to_le_bytes()[0];
+            } else {
+                out[dst..dst + 2].copy_from_slice(&v.to_le_bytes());
+            }
         }
         out
     }

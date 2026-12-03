@@ -1798,7 +1798,7 @@ fn ipred_z3_avx512_giris(
     };
     let fill = rev_buf[max_base_y];
     let pad_len = (height * base_inc).max(32);
-    rev_buf[max_base_y + 1..max_base_y + 1 + pad_len].fill(fill);
+    crate::kisa::fill_kisa(&mut rev_buf[max_base_y + 1..max_base_y + 1 + pad_len], fill);
 
     let shuf_inc1 = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
     let shuf256 = _mm256_setr_epi8(

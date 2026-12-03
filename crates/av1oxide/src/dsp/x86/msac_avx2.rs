@@ -323,6 +323,7 @@ pub fn decode_hi_tok_avx2(_token: Avx2Token, s: &mut MsacContext<'_>, cdf: &mut 
 /// sınıfına göre uçları örtüşen sabit sayıda düz saklama yapılır: `H` saklama
 /// baştan ve `H` saklama sondan (`n32 <= 2 * H`), araya kalan bölge örtüşmeyle
 /// kapanır.
+#[cfg(not(feature = "msac-trace"))]
 #[target_feature(enable = "avx2")]
 #[inline]
 fn levels_temizle_avx2(levels: &mut [u8; 32 * 34 + 64], n32: usize) {

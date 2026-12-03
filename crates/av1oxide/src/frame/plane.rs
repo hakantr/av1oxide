@@ -476,7 +476,7 @@ impl FramePlane {
             if dst_stride > row_bytes {
                 for y in 0..height {
                     let dst_off = y * dst_stride;
-                    buf[dst_off + row_bytes..dst_off + dst_stride].fill(0);
+                    crate::kisa::sifirla_u8(&mut buf[dst_off + row_bytes..dst_off + dst_stride]);
                 }
             }
             let area = layout.area();

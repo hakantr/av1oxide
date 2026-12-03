@@ -337,14 +337,7 @@ impl CdefState {
             let base = y * self.noskip_stride;
             let row = &mut self.noskip[base + x0..=base + x1];
             // Çoğu blok 1-2 sütun kaplar: bellek doldurma çağrısı yerine doğrudan saklama.
-            match row.len() {
-                1 => row[0] = 1,
-                2 => {
-                    row[0] = 1;
-                    row[1] = 1;
-                }
-                _ => row.fill(1),
-            }
+            crate::kisa::fill_kisa(row, 1);
         }
     }
 
