@@ -31,6 +31,7 @@
 )]
 
 use crate::bitstream::frame_header::{FrameHeader, MAX_SEGMENTS};
+use crate::decode::intra::fill_kisa;
 use crate::tables::decode as t;
 use alloc::format;
 use alloc::vec::Vec;
@@ -690,11 +691,11 @@ impl LfFrame {
         let vstep = usize::from(td[1]);
         let mut y = vstep;
         while y < h4 {
-            row[y * stride..y * stride + w4].fill(thl4c + 1);
+            fill_kisa(&mut row[y * stride..y * stride + w4], thl4c + 1);
             y += vstep;
         }
-        l[..h4].fill(twl4c);
-        a[..w4].fill(thl4c);
+        fill_kisa(&mut l[..h4], twl4c);
+        fill_kisa(&mut a[..w4], thl4c);
     }
 
     /// `mask_edges_inter` (`lf_mask.c:79-145`).
@@ -738,12 +739,12 @@ impl LfFrame {
                 let vstep = usize::from(td[1]);
                 let mut y = vstep;
                 while y < h4 {
-                    row[y * stride..y * stride + w4].fill(thl4c + 1);
+                    fill_kisa(&mut row[y * stride..y * stride + w4], thl4c + 1);
                     y += vstep;
                 }
             }
-            l[..h4].fill(twl4c);
-            a[..w4].fill(thl4c);
+            fill_kisa(&mut l[..h4], twl4c);
+            fill_kisa(&mut a[..w4], thl4c);
             return;
         }
         let mut map = TxMap::default();
@@ -850,12 +851,12 @@ impl LfFrame {
             let vstep = usize::from(td[1]);
             let mut y = vstep;
             while y < h4 {
-                row[y * stride_uv..y * stride_uv + w4].fill(thl4c + 1);
+                fill_kisa(&mut row[y * stride_uv..y * stride_uv + w4], thl4c + 1);
                 y += vstep;
             }
         }
-        l[..h4].fill(twl4c);
-        a[..w4].fill(thl4c);
+        fill_kisa(&mut l[..h4], twl4c);
+        fill_kisa(&mut a[..w4], thl4c);
     }
 
     /// `dav1d_create_lf_mask_intra` (`lf_mask.c:274-325`).
@@ -2233,8 +2234,8 @@ mod seviye_paketleme_testleri {
                 y += vstep;
             }
         }
-        l[..h4].fill(twl4c);
-        a[..w4].fill(thl4c);
+        fill_kisa(&mut l[..h4], twl4c);
+        fill_kisa(&mut a[..w4], thl4c);
     }
 
     /// `mask_edges_{intra,inter(basit),chroma}` yazıcıları ve `fill_level`
