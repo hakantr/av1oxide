@@ -1136,6 +1136,7 @@ fn lpf_h_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
                         n_units,
                         &mut zr,
                     );
+                #[allow(clippy::needless_range_loop)]
                 for c in 0..ncols {
                     let gx = gx0 + c;
                     let ok = if tile {

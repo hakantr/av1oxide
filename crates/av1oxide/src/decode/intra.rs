@@ -12630,6 +12630,7 @@ mod tests {
     /// Kirli yeniden kullanılan `Scratch` tamponları kare başında sıfırlanmadığı
     /// için hiçbir okuma önceki içeriğe bağlı olmamalı: tamponlar üç farklı
     /// bayt deseniyle zehirlendiğinde çıktı özeti sıfırlı çalıştırmayla aynı kalır.
+    #[cfg(feature = "std")]
     #[test]
     fn scratch_kirli_tamponlar_zehirleme_ile_cikti_degistirmez() {
         use crate::api::{Config, Decoder, Packet, PlaneType};

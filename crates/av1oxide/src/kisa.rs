@@ -8,6 +8,8 @@
 //! taşıma/saklama yapılır; derleyici bunları doğrudan yazmaç taşımasına çevirir.
 //! Güvenli Rust: yalnız sabit uzunluklu dilim kopyaları.
 
+#![forbid(unsafe_code)]
+
 /// `dst`'nin tamamını `val` ile doldurur (kısa dilimler için `memset` çağrısız).
 #[inline(always)]
 pub(crate) fn fill_kisa<T: Copy>(dst: &mut [T], val: T) {
