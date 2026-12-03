@@ -2800,6 +2800,28 @@ macro_rules! kelebek_z32_32_yaz16 {
     }};
 }
 
+/// Tam yol 2. geçiş girdisi (`f` frekans satırı, ZMM). `L = 0`: 1. geçiş çıktısı `B` grubunun (şeritler
+/// `2B`, `2B + 1` = 32 sütun) transpozlanmış şeritlerinden iki YMM birleştirilir; `L = 1`: satırlar
+/// `coeff[512 + f·16 ..]` içinde hazır ZMM'dir (32 sütunlu dönüşümler).
+macro_rules! ld_p2_z32 {
+    ($coeff:expr, $l:expr, $b:expr, $f:literal) => {
+        if $l == 0 {
+            birlestir_zmm(
+                yukle_i32x8(chunk(
+                    $coeff,
+                    ($f % 16) * 64 + (2 * $b) * 16 + ($f / 16) * 8,
+                )),
+                yukle_i32x8(chunk(
+                    $coeff,
+                    ($f % 16) * 64 + (2 * $b + 1) * 16 + ($f / 16) * 8,
+                )),
+            )
+        } else {
+            oku_zmm(chunk($coeff, 512 + $f * 16))
+        }
+    };
+}
+
 /// `32×32` ve `32×64` tam yolları için 512-bit ZMM 1. geçiş (`idct32`) + `32×32` transpoz:
 /// transpozlanmış `32` satırı (`[x0..31]`, her biri 1 ZMM = `16 × i32`) `coeff[512..1024]` içine yazar.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -4149,17 +4171,9 @@ fn dct_dct_32x64_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
 #[inline(never)]
 fn dct_dct_32x64_full(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
     pass1_ve_transpoz_32x32_z32::<1, true>(coeff);
-
-    for half_x in [0usize, 16] {
-        let sub = if half_x == 0 { 0usize } else { 8 };
-        for y in 0..16 {
-            let vt = yukle_i32x8(chunk(coeff, 512 + y * 16 + sub));
-            let vb = yukle_i32x8(chunk(coeff, 768 + y * 16 + sub));
-            store_i32x8(chunk_mut(coeff, y * 8), vt);
-            store_i32x8(chunk_mut(coeff, 128 + y * 8), vb);
-        }
-        idct64_yaz_w16_tam_from_coeff(dst, stride, half_x, coeff);
-    }
+    let mut ebuf = [0i32; 512];
+    idct64_tam_p2_even_z32::<1, 0>(coeff, &mut ebuf);
+    idct64_tam_p2_odd_yaz_z32::<1, 0>(dst, stride, coeff, &ebuf);
     sifirla_katsayi::<1024>(coeff);
 }
 
@@ -4386,108 +4400,68 @@ fn idct64_pass1_z32_even<const RECT2: bool>(coeff: &mut [i32; 1024]) {
     duzle_pass1_even_z32(coeff, 16);
 }
 
-/// `m * 64 + sub_in` (`sub_in in {32, 48}`) içindeki 16 tek sütunun `8 × i16` şeridini (`lane8 in {0, 8}`)
-/// `n8` (`__m128i`) ile işleyip `k * 64 + sub_in + lane8/2` (`lo`) ve `+8` (`hi`) yuvalarına yazar.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
-fn idct64_pass1_odd_n8<const RECT2: bool>(
-    coeff: &mut [i32; 1024],
-    sub_out: usize,
-    s4: usize,
-    odd_lane: &[i32; 64],
-) {
-    let _ = RECT2;
-    idct64_odd_full_v!(n8,
-        yukle_i32x4(chunk(odd_lane, 0)),
-        yukle_i32x4(chunk(odd_lane, 4)),
-        yukle_i32x4(chunk(odd_lane, 8)),
-        yukle_i32x4(chunk(odd_lane, 12)),
-        yukle_i32x4(chunk(odd_lane, 16)),
-        yukle_i32x4(chunk(odd_lane, 20)),
-        yukle_i32x4(chunk(odd_lane, 24)),
-        yukle_i32x4(chunk(odd_lane, 28)),
-        yukle_i32x4(chunk(odd_lane, 32)),
-        yukle_i32x4(chunk(odd_lane, 36)),
-        yukle_i32x4(chunk(odd_lane, 40)),
-        yukle_i32x4(chunk(odd_lane, 44)),
-        yukle_i32x4(chunk(odd_lane, 48)),
-        yukle_i32x4(chunk(odd_lane, 52)),
-        yukle_i32x4(chunk(odd_lane, 56)),
-        yukle_i32x4(chunk(odd_lane, 60))
-        => lo0, lo1, lo2, lo3, lo4, lo5, lo6, lo7, lo8, lo9, lo10, lo11, lo12, lo13, lo14, lo15;
-           hi0, hi1, hi2, hi3, hi4, hi5, hi6, hi7, hi8, hi9, hi10, hi11, hi12, hi13, hi14, hi15);
-    macro_rules! stp {
-        ($k:literal, $ol:expr, $oh:expr) => {{
-            sakla_i32x4(chunk_mut(coeff, $k * 64 + sub_out + s4), $ol);
-            sakla_i32x4(chunk_mut(coeff, $k * 64 + sub_out + 8 + s4), $oh);
-        }};
-    }
-    stp!(0, lo0, hi15);
-    stp!(1, lo1, hi14);
-    stp!(2, lo2, hi13);
-    stp!(3, lo3, hi12);
-    stp!(4, lo4, hi11);
-    stp!(5, lo5, hi10);
-    stp!(6, lo6, hi9);
-    stp!(7, lo7, hi8);
-    stp!(8, lo8, hi7);
-    stp!(9, lo9, hi6);
-    stp!(10, lo10, hi5);
-    stp!(11, lo11, hi4);
-    stp!(12, lo12, hi3);
-    stp!(13, lo13, hi2);
-    stp!(14, lo14, hi1);
-    stp!(15, lo15, hi0);
-}
-
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn idct64_pass1_z32_tam<const SHIFT: u32, const RECT2: bool>(coeff: &mut [i32; 1024]) {
     idct64_pass1_z32_even::<RECT2>(coeff);
+    idct64_pass1_odd_yaz_z32::<SHIFT, RECT2>(coeff);
+}
 
-    let mut odd_a = [0i32; 64];
-    let mut odd_b = [0i32; 64];
-    for sub in [32usize, 48] {
-        for m in 0..16 {
-            let v0 = yukle_i16x8_128(chunk(coeff, m * 64 + sub));
-            let v1 = yukle_i16x8_128(chunk(coeff, m * 64 + sub + 8));
-            let v0 = if RECT2 { n8::mul_r2(v0) } else { v0 };
-            let v1 = if RECT2 { n8::mul_r2(v1) } else { v1 };
-            sakla_i32x4(chunk_mut(&mut odd_a, m * 4), v0);
-            sakla_i32x4(chunk_mut(&mut odd_b, m * 4), v1);
-        }
-        idct64_pass1_odd_n8::<RECT2>(coeff, sub, 0, &odd_a);
-        idct64_pass1_odd_n8::<RECT2>(coeff, sub, 4, &odd_b);
+/// `idct64` 1. geçişin tek (odd) parçası + çift parçayla kelebek birleştirme, 32 satır (ZMM, 32 şerit):
+/// 16 tek giriş vektörü `coeff[m·64 + 32 ..]` (`m = 0..16`), çift sonuçlar `coeff[k·64 + {0, 16}]`'dadır;
+/// 64 çıkış vektörü `coeff[k·64 + {0, 16, 32, 48}]` içine yazılır (önceki 8 şeritli `n8` döngüsünün yerine).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn idct64_pass1_odd_yaz_z32<const SHIFT: u32, const RECT2: bool>(coeff: &mut [i32; 1024]) {
+    macro_rules! od {
+        ($m:literal) => {{
+            let v = yukle_z32(chunk(coeff, $m * 64 + 32));
+            if RECT2 { z32::mul_r2(v) } else { v }
+        }};
     }
-
-    for k in 0..16 {
-        let e_lo = oku_zmm(chunk(coeff, k * 64));
-        let e_hi = oku_zmm(chunk(coeff, k * 64 + 16));
-        let ok_lo = birlestir_zmm(
-            yukle_i32x8(chunk(coeff, k * 64 + 32)),
-            yukle_i32x8(chunk(coeff, k * 64 + 48)),
-        );
-        let ok_hi = birlestir_zmm(
-            yukle_i32x8(chunk(coeff, k * 64 + 40)),
-            yukle_i32x8(chunk(coeff, k * 64 + 56)),
-        );
-        sakla_zmm(
-            chunk_mut(coeff, k * 64),
-            z32::round_one::<SHIFT>(z32::adds(e_lo, ok_lo)),
-        );
-        sakla_zmm(
-            chunk_mut(coeff, k * 64 + 16),
-            z32::round_one::<SHIFT>(z32::adds(e_hi, ok_hi)),
-        );
-        sakla_zmm(
-            chunk_mut(coeff, k * 64 + 32),
-            z32::round_one::<SHIFT>(z32::subs(e_hi, ok_hi)),
-        );
-        sakla_zmm(
-            chunk_mut(coeff, k * 64 + 48),
-            z32::round_one::<SHIFT>(z32::subs(e_lo, ok_lo)),
-        );
+    idct64_odd_full_v!(z32,
+        od!(0), od!(1), od!(2), od!(3), od!(4), od!(5), od!(6), od!(7),
+        od!(8), od!(9), od!(10), od!(11), od!(12), od!(13), od!(14), od!(15)
+        => lo0, lo1, lo2, lo3, lo4, lo5, lo6, lo7, lo8, lo9, lo10, lo11, lo12, lo13, lo14, lo15;
+           hi0, hi1, hi2, hi3, hi4, hi5, hi6, hi7, hi8, hi9, hi10, hi11, hi12, hi13, hi14, hi15);
+    macro_rules! comb {
+        ($k:literal, $lo:ident, $hi:ident) => {{
+            let e_lo = oku_zmm(chunk(coeff, $k * 64));
+            let e_hi = oku_zmm(chunk(coeff, $k * 64 + 16));
+            sakla_zmm(
+                chunk_mut(coeff, $k * 64),
+                z32::round_one::<SHIFT>(z32::adds(e_lo, $lo)),
+            );
+            sakla_zmm(
+                chunk_mut(coeff, $k * 64 + 16),
+                z32::round_one::<SHIFT>(z32::adds(e_hi, $hi)),
+            );
+            sakla_zmm(
+                chunk_mut(coeff, $k * 64 + 32),
+                z32::round_one::<SHIFT>(z32::subs(e_hi, $hi)),
+            );
+            sakla_zmm(
+                chunk_mut(coeff, $k * 64 + 48),
+                z32::round_one::<SHIFT>(z32::subs(e_lo, $lo)),
+            );
+        }};
     }
+    comb!(0, lo0, hi15);
+    comb!(1, lo1, hi14);
+    comb!(2, lo2, hi13);
+    comb!(3, lo3, hi12);
+    comb!(4, lo4, hi11);
+    comb!(5, lo5, hi10);
+    comb!(6, lo6, hi9);
+    comb!(7, lo7, hi8);
+    comb!(8, lo8, hi7);
+    comb!(9, lo9, hi6);
+    comb!(10, lo10, hi5);
+    comb!(11, lo11, hi4);
+    comb!(12, lo12, hi3);
+    comb!(13, lo13, hi2);
+    comb!(14, lo14, hi1);
+    comb!(15, lo15, hi0);
 }
 
 /// `idct64_pass1_z32_tam` sonrasında `s` şeridinin (`k*64 + s*16 .. +16`) `16×32` verisini yerinde
@@ -4567,113 +4541,83 @@ fn dct_dct_64x32_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
-fn dct_dct_64x32_serit_yaz(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], s: usize) {
-    let mut d = hedef::<32, 16>(dst, stride, s * 16);
-    transpozla_serit16_yerinde(coeff, s);
-    let sub = s * 16;
-    let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7) = (
-        yukle_i32x8(chunk(coeff, sub)),
-        yukle_i32x8(chunk(coeff, 2 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 4 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 6 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 8 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 10 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 12 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 14 * 64 + sub)),
-    );
-    let (mut e8, mut e9, mut e10, mut e11, mut e12, mut e13, mut e14, mut e15) = (
-        yukle_i32x8(chunk(coeff, sub + 8)),
-        yukle_i32x8(chunk(coeff, 2 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 4 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 6 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 8 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 10 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 12 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 14 * 64 + sub + 8)),
-    );
-    idct16_v!(
-        x16, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15
-    );
-    store_i32x8(chunk_mut(coeff, sub), e0);
-    store_i32x8(chunk_mut(coeff, 2 * 64 + sub), e1);
-    store_i32x8(chunk_mut(coeff, 4 * 64 + sub), e2);
-    store_i32x8(chunk_mut(coeff, 6 * 64 + sub), e3);
-    store_i32x8(chunk_mut(coeff, 8 * 64 + sub), e4);
-    store_i32x8(chunk_mut(coeff, 10 * 64 + sub), e5);
-    store_i32x8(chunk_mut(coeff, 12 * 64 + sub), e6);
-    store_i32x8(chunk_mut(coeff, 14 * 64 + sub), e7);
-    store_i32x8(chunk_mut(coeff, sub + 8), e8);
-    store_i32x8(chunk_mut(coeff, 2 * 64 + sub + 8), e9);
-    store_i32x8(chunk_mut(coeff, 4 * 64 + sub + 8), e10);
-    store_i32x8(chunk_mut(coeff, 6 * 64 + sub + 8), e11);
-    store_i32x8(chunk_mut(coeff, 8 * 64 + sub + 8), e12);
-    store_i32x8(chunk_mut(coeff, 10 * 64 + sub + 8), e13);
-    store_i32x8(chunk_mut(coeff, 12 * 64 + sub + 8), e14);
-    store_i32x8(chunk_mut(coeff, 14 * 64 + sub + 8), e15);
-
-    idct32_full_odd_v!(x16,
-        yukle_i32x8(chunk(coeff, 64 + sub)),
-        yukle_i32x8(chunk(coeff, 3 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 5 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 7 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 9 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 11 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 13 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 15 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 3 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 5 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 7 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 9 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 11 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 13 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 15 * 64 + sub + 8))
-        => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15);
-
-    ekle_yaz_w16_kelebek32(&mut d, 0, yukle_i32x8(chunk(coeff, sub)), o0);
-    ekle_yaz_w16_kelebek32(&mut d, 1, yukle_i32x8(chunk(coeff, 2 * 64 + sub)), o1);
-    ekle_yaz_w16_kelebek32(&mut d, 2, yukle_i32x8(chunk(coeff, 4 * 64 + sub)), o2);
-    ekle_yaz_w16_kelebek32(&mut d, 3, yukle_i32x8(chunk(coeff, 6 * 64 + sub)), o3);
-    ekle_yaz_w16_kelebek32(&mut d, 4, yukle_i32x8(chunk(coeff, 8 * 64 + sub)), o4);
-    ekle_yaz_w16_kelebek32(&mut d, 5, yukle_i32x8(chunk(coeff, 10 * 64 + sub)), o5);
-    ekle_yaz_w16_kelebek32(&mut d, 6, yukle_i32x8(chunk(coeff, 12 * 64 + sub)), o6);
-    ekle_yaz_w16_kelebek32(&mut d, 7, yukle_i32x8(chunk(coeff, 14 * 64 + sub)), o7);
-    ekle_yaz_w16_kelebek32(&mut d, 8, yukle_i32x8(chunk(coeff, sub + 8)), o8);
-    ekle_yaz_w16_kelebek32(&mut d, 9, yukle_i32x8(chunk(coeff, 2 * 64 + sub + 8)), o9);
-    ekle_yaz_w16_kelebek32(&mut d, 10, yukle_i32x8(chunk(coeff, 4 * 64 + sub + 8)), o10);
-    ekle_yaz_w16_kelebek32(&mut d, 11, yukle_i32x8(chunk(coeff, 6 * 64 + sub + 8)), o11);
-    ekle_yaz_w16_kelebek32(&mut d, 12, yukle_i32x8(chunk(coeff, 8 * 64 + sub + 8)), o12);
-    ekle_yaz_w16_kelebek32(
-        &mut d,
-        13,
-        yukle_i32x8(chunk(coeff, 10 * 64 + sub + 8)),
-        o13,
-    );
-    ekle_yaz_w16_kelebek32(
-        &mut d,
-        14,
-        yukle_i32x8(chunk(coeff, 12 * 64 + sub + 8)),
-        o14,
-    );
-    ekle_yaz_w16_kelebek32(
-        &mut d,
-        15,
-        yukle_i32x8(chunk(coeff, 14 * 64 + sub + 8)),
-        o15,
-    );
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn dct_dct_64x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob < 136 {
         dct_dct_64x32_qtr(dst, stride, coeff);
         return;
     }
+    dct_dct_64x32_tam(dst, stride, coeff);
+}
+
+/// 64x32 tam yol 2. geçişin çift (even) parçası, 32 sütun (ZMM): `ebuf[k·16 ..]` içine `E[k]`
+/// (`k = 0..16`, 16 noktalı çift çıkışlar) yazar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn idct32_tam_p2_even_z32<const B: usize>(coeff: &[i32; 1024], ebuf: &mut [i32; 256]) {
+    let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7) = (
+        ld_p2_z32!(coeff, 0, B, 0),
+        ld_p2_z32!(coeff, 0, B, 2),
+        ld_p2_z32!(coeff, 0, B, 4),
+        ld_p2_z32!(coeff, 0, B, 6),
+        ld_p2_z32!(coeff, 0, B, 8),
+        ld_p2_z32!(coeff, 0, B, 10),
+        ld_p2_z32!(coeff, 0, B, 12),
+        ld_p2_z32!(coeff, 0, B, 14),
+    );
+    let (mut e8, mut e9, mut e10, mut e11, mut e12, mut e13, mut e14, mut e15) = (
+        ld_p2_z32!(coeff, 0, B, 16),
+        ld_p2_z32!(coeff, 0, B, 18),
+        ld_p2_z32!(coeff, 0, B, 20),
+        ld_p2_z32!(coeff, 0, B, 22),
+        ld_p2_z32!(coeff, 0, B, 24),
+        ld_p2_z32!(coeff, 0, B, 26),
+        ld_p2_z32!(coeff, 0, B, 28),
+        ld_p2_z32!(coeff, 0, B, 30),
+    );
+    idct16_v!(
+        z32, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15
+    );
+    sakla_zmm16!(
+        ebuf, 0, 16, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15
+    );
+}
+
+/// 64x32 tam yol 2. geçişin tek (odd) parçası + hedefe yazım, 32 sütun (ZMM); çift parça `ebuf`'ta.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn idct32_tam_p2_odd_yaz_z32<const B: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    coeff: &[i32; 1024],
+    ebuf: &[i32; 256],
+) {
+    let mut d = hedef::<32, 32>(dst, stride, B * 32);
+    idct32_full_odd_v!(z32,
+        ld_p2_z32!(coeff, 0, B, 1), ld_p2_z32!(coeff, 0, B, 3), ld_p2_z32!(coeff, 0, B, 5),
+        ld_p2_z32!(coeff, 0, B, 7), ld_p2_z32!(coeff, 0, B, 9), ld_p2_z32!(coeff, 0, B, 11),
+        ld_p2_z32!(coeff, 0, B, 13), ld_p2_z32!(coeff, 0, B, 15), ld_p2_z32!(coeff, 0, B, 17),
+        ld_p2_z32!(coeff, 0, B, 19), ld_p2_z32!(coeff, 0, B, 21), ld_p2_z32!(coeff, 0, B, 23),
+        ld_p2_z32!(coeff, 0, B, 25), ld_p2_z32!(coeff, 0, B, 27), ld_p2_z32!(coeff, 0, B, 29),
+        ld_p2_z32!(coeff, 0, B, 31)
+        => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15);
+    kelebek_z32_32_yaz16!(
+        &mut d, ebuf, 0, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
+    );
+}
+
+/// 64x32 tam yol (`eob >= 136`): 1. geçiş ZMM, şerit transpozu, 2. geçiş iki 32 sütunluk ZMM grubu.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn dct_dct_64x32_tam(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
     idct64_pass1_z32_tam::<1, true>(coeff);
     for s in 0..4usize {
-        dct_dct_64x32_serit_yaz(dst, stride, coeff, s);
+        transpozla_serit16_yerinde(coeff, s);
     }
+    let mut ebuf = [0i32; 256];
+    idct32_tam_p2_even_z32::<0>(coeff, &mut ebuf);
+    idct32_tam_p2_odd_yaz_z32::<0>(dst, stride, coeff, &ebuf);
+    idct32_tam_p2_even_z32::<1>(coeff, &mut ebuf);
+    idct32_tam_p2_odd_yaz_z32::<1>(dst, stride, coeff, &ebuf);
     sifirla_katsayi::<1024>(coeff);
 }
 
@@ -4837,171 +4781,74 @@ fn dct_dct_64x64_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
     sifirla_katsayi::<1024>(coeff);
 }
 
+/// 64x64 tam yol 2. geçişin çift (even) parçası, 32 sütun (ZMM): `ebuf[k·16 ..]` içine
+/// `E[k]` (`k = 0..32`, 32 noktalı çift çıkışlar) yazar.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idct64_serit_even_ee_w16(coeff: &[i32; 1024], sub: usize, hi_buf: &mut [i32; 128]) {
-    idct16_half_v!(x16,
-        yukle_i32x8(chunk(coeff, sub)),
-        yukle_i32x8(chunk(coeff, 4 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 8 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 12 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, sub + 8)),
-        yukle_i32x8(chunk(coeff, 4 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 8 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 12 * 64 + sub + 8))
+fn idct64_tam_p2_even_z32<const L: u8, const B: usize>(coeff: &[i32; 1024], ebuf: &mut [i32; 512]) {
+    idct16_half_v!(z32,
+        ld_p2_z32!(coeff, L, B, 0), ld_p2_z32!(coeff, L, B, 4), ld_p2_z32!(coeff, L, B, 8),
+        ld_p2_z32!(coeff, L, B, 12), ld_p2_z32!(coeff, L, B, 16), ld_p2_z32!(coeff, L, B, 20),
+        ld_p2_z32!(coeff, L, B, 24), ld_p2_z32!(coeff, L, B, 28)
         => ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13, ee14, ee15);
-    sakla_ymm16!(
-        hi_buf, 0, 8, ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13,
+    sakla_zmm16!(
+        ebuf, 0, 16, ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13,
         ee14, ee15
     );
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
-fn idct64_serit_even_w16(coeff: &mut [i32; 1024], sub: usize, hi_buf: &mut [i32; 128]) {
-    idct64_serit_even_ee_w16(coeff, sub, hi_buf);
-
-    idct32_half_odd_v!(x16,
-        yukle_i32x8(chunk(coeff, 2 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 6 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 10 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 14 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 2 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 6 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 10 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 14 * 64 + sub + 8))
+    idct32_half_odd_v!(z32,
+        ld_p2_z32!(coeff, L, B, 2), ld_p2_z32!(coeff, L, B, 6), ld_p2_z32!(coeff, L, B, 10),
+        ld_p2_z32!(coeff, L, B, 14), ld_p2_z32!(coeff, L, B, 18), ld_p2_z32!(coeff, L, B, 22),
+        ld_p2_z32!(coeff, L, B, 26), ld_p2_z32!(coeff, L, B, 30)
         => eo0, eo1, eo2, eo3, eo4, eo5, eo6, eo7, eo8, eo9, eo10, eo11, eo12, eo13, eo14, eo15);
-
-    // `hi_buf[k*8]` ve `hi_buf[(15-k)*8]` simetrik çiftlerini çakışmasız güncelle!
+    // `E[k] = EE[k] + EO[k]`, `E[31 - k] = EE[k] - EO[k]` (`k = 0..16`); `EE` `ebuf[0..16]`'da.
     macro_rules! st_sym {
-        ($k:literal, $m_lo:literal, $off_lo:expr, $ok_lo:expr, $rk:literal, $m_hi:literal, $off_hi:expr, $ok_hi:expr) => {{
-            let ek_a = yukle_i32x8(chunk(hi_buf, $k * 8));
-            let ek_b = yukle_i32x8(chunk(hi_buf, $rk * 8));
-            let oa = $ok_lo;
-            let ob = $ok_hi;
-            store_i32x8(
-                chunk_mut(coeff, 2 * $m_lo * 64 + sub + $off_lo),
-                x16::adds(ek_a, oa),
-            );
-            store_i32x8(
-                chunk_mut(coeff, 2 * $m_hi * 64 + sub + $off_hi),
-                x16::adds(ek_b, ob),
-            );
-            store_i32x8(chunk_mut(hi_buf, $rk * 8), x16::subs(ek_a, oa));
-            store_i32x8(chunk_mut(hi_buf, $k * 8), x16::subs(ek_b, ob));
+        ($k:literal, $oa:ident, $ob:ident) => {{
+            let a = oku_zmm(chunk(ebuf, $k * 16));
+            let b = oku_zmm(chunk(ebuf, (15 - $k) * 16));
+            sakla_zmm(chunk_mut(ebuf, $k * 16), z32::adds(a, $oa));
+            sakla_zmm(chunk_mut(ebuf, (31 - $k) * 16), z32::subs(a, $oa));
+            sakla_zmm(chunk_mut(ebuf, (15 - $k) * 16), z32::adds(b, $ob));
+            sakla_zmm(chunk_mut(ebuf, (16 + $k) * 16), z32::subs(b, $ob));
         }};
     }
-    st_sym!(0, 0, 0, eo0, 15, 7, 8, eo15);
-    st_sym!(1, 1, 0, eo1, 14, 6, 8, eo14);
-    st_sym!(2, 2, 0, eo2, 13, 5, 8, eo13);
-    st_sym!(3, 3, 0, eo3, 12, 4, 8, eo12);
-    st_sym!(4, 4, 0, eo4, 11, 3, 8, eo11);
-    st_sym!(5, 5, 0, eo5, 10, 2, 8, eo10);
-    st_sym!(6, 6, 0, eo6, 9, 1, 8, eo9);
-    st_sym!(7, 7, 0, eo7, 8, 0, 8, eo8);
+    st_sym!(0, eo0, eo15);
+    st_sym!(1, eo1, eo14);
+    st_sym!(2, eo2, eo13);
+    st_sym!(3, eo3, eo12);
+    st_sym!(4, eo4, eo11);
+    st_sym!(5, eo5, eo10);
+    st_sym!(6, eo6, eo9);
+    st_sym!(7, eo7, eo8);
 }
 
-/// [`idct64_serit_odd_yaz_n8`]'in iki 8 sütunluk yarısı yerine 16 sütun tek
-/// geçişte (`x16`); satırların 16 sütunu bitişik 8 `i32`'dir.
+/// 64x64 tam yol 2. geçişin tek (odd) parçası + hedefe yazım, 32 sütun (ZMM); çift parça `ebuf`'ta.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idct64_serit_odd_yaz_x16(
+fn idct64_tam_p2_odd_yaz_z32<const L: u8, const B: usize>(
     dst: &mut [u8],
     stride: usize,
-    s: usize,
     coeff: &[i32; 1024],
-    hi_buf: &[i32; 128],
+    ebuf: &[i32; 512],
 ) {
-    let mut d = hedef::<64, 16>(dst, stride, s * 16);
-    let sub = s * 16;
-    idct64_odd_full_v!(x16,
-        yukle_i32x8(chunk(coeff, 64 + sub)),
-        yukle_i32x8(chunk(coeff, 3 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 5 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 7 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 9 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 11 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 13 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 15 * 64 + sub)),
-        yukle_i32x8(chunk(coeff, 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 3 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 5 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 7 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 9 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 11 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 13 * 64 + sub + 8)),
-        yukle_i32x8(chunk(coeff, 15 * 64 + sub + 8))
+    let mut d = hedef::<64, 32>(dst, stride, if L == 0 { B * 32 } else { 0 });
+    idct64_odd_full_v!(z32,
+        ld_p2_z32!(coeff, L, B, 1), ld_p2_z32!(coeff, L, B, 3), ld_p2_z32!(coeff, L, B, 5),
+        ld_p2_z32!(coeff, L, B, 7), ld_p2_z32!(coeff, L, B, 9), ld_p2_z32!(coeff, L, B, 11),
+        ld_p2_z32!(coeff, L, B, 13), ld_p2_z32!(coeff, L, B, 15), ld_p2_z32!(coeff, L, B, 17),
+        ld_p2_z32!(coeff, L, B, 19), ld_p2_z32!(coeff, L, B, 21), ld_p2_z32!(coeff, L, B, 23),
+        ld_p2_z32!(coeff, L, B, 25), ld_p2_z32!(coeff, L, B, 27), ld_p2_z32!(coeff, L, B, 29),
+        ld_p2_z32!(coeff, L, B, 31)
         => lo0, lo1, lo2, lo3, lo4, lo5, lo6, lo7, lo8, lo9, lo10, lo11, lo12, lo13, lo14, lo15;
            hi0, hi1, hi2, hi3, hi4, hi5, hi6, hi7, hi8, hi9, hi10, hi11, hi12, hi13, hi14, hi15);
-
-    ekle_yaz_w16_kelebek64(&mut d, 0, yukle_i32x8(chunk(coeff, sub)), lo0);
-    ekle_yaz_w16_kelebek64(&mut d, 1, yukle_i32x8(chunk(coeff, 2 * 64 + sub)), lo1);
-    ekle_yaz_w16_kelebek64(&mut d, 2, yukle_i32x8(chunk(coeff, 4 * 64 + sub)), lo2);
-    ekle_yaz_w16_kelebek64(&mut d, 3, yukle_i32x8(chunk(coeff, 6 * 64 + sub)), lo3);
-    ekle_yaz_w16_kelebek64(&mut d, 4, yukle_i32x8(chunk(coeff, 8 * 64 + sub)), lo4);
-    ekle_yaz_w16_kelebek64(&mut d, 5, yukle_i32x8(chunk(coeff, 10 * 64 + sub)), lo5);
-    ekle_yaz_w16_kelebek64(&mut d, 6, yukle_i32x8(chunk(coeff, 12 * 64 + sub)), lo6);
-    ekle_yaz_w16_kelebek64(&mut d, 7, yukle_i32x8(chunk(coeff, 14 * 64 + sub)), lo7);
-    ekle_yaz_w16_kelebek64(&mut d, 8, yukle_i32x8(chunk(coeff, sub + 8)), lo8);
-    ekle_yaz_w16_kelebek64(&mut d, 9, yukle_i32x8(chunk(coeff, 2 * 64 + sub + 8)), lo9);
-    ekle_yaz_w16_kelebek64(
-        &mut d,
-        10,
-        yukle_i32x8(chunk(coeff, 4 * 64 + sub + 8)),
-        lo10,
-    );
-    ekle_yaz_w16_kelebek64(
-        &mut d,
-        11,
-        yukle_i32x8(chunk(coeff, 6 * 64 + sub + 8)),
-        lo11,
-    );
-    ekle_yaz_w16_kelebek64(
-        &mut d,
-        12,
-        yukle_i32x8(chunk(coeff, 8 * 64 + sub + 8)),
-        lo12,
-    );
-    ekle_yaz_w16_kelebek64(
-        &mut d,
-        13,
-        yukle_i32x8(chunk(coeff, 10 * 64 + sub + 8)),
-        lo13,
-    );
-    ekle_yaz_w16_kelebek64(
-        &mut d,
-        14,
-        yukle_i32x8(chunk(coeff, 12 * 64 + sub + 8)),
-        lo14,
-    );
-    ekle_yaz_w16_kelebek64(
-        &mut d,
-        15,
-        yukle_i32x8(chunk(coeff, 14 * 64 + sub + 8)),
-        lo15,
-    );
-
-    macro_rules! whs {
-        ($k:literal, $ok:expr) => {
-            ekle_yaz_w16_kelebek64(&mut d, 16 + $k, yukle_i32x8(chunk(hi_buf, $k * 8)), $ok)
+    macro_rules! yaz {
+        ($taban:expr; $($k:literal $v:ident),*) => {
+            $(ekle_yaz_z32_kelebek64(&mut d, $taban + $k, oku_zmm(chunk(ebuf, ($taban + $k) * 16)), $v);)*
         };
     }
-    whs!(0, hi0);
-    whs!(1, hi1);
-    whs!(2, hi2);
-    whs!(3, hi3);
-    whs!(4, hi4);
-    whs!(5, hi5);
-    whs!(6, hi6);
-    whs!(7, hi7);
-    whs!(8, hi8);
-    whs!(9, hi9);
-    whs!(10, hi10);
-    whs!(11, hi11);
-    whs!(12, hi12);
-    whs!(13, hi13);
-    whs!(14, hi14);
-    whs!(15, hi15);
+    yaz!(0; 0 lo0, 1 lo1, 2 lo2, 3 lo3, 4 lo4, 5 lo5, 6 lo6, 7 lo7,
+         8 lo8, 9 lo9, 10 lo10, 11 lo11, 12 lo12, 13 lo13, 14 lo14, 15 lo15);
+    yaz!(16; 0 hi0, 1 hi1, 2 hi2, 3 hi3, 4 hi4, 5 hi5, 6 hi6, 7 hi7,
+         8 hi8, 9 hi9, 10 hi10, 11 hi11, 12 hi12, 13 hi13, 14 hi14, 15 hi15);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -5011,13 +4858,23 @@ fn dct_dct_64x64(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: us
         return;
     }
 
+    dct_dct_64x64_tam(dst, stride, coeff);
+}
+
+/// 64x64 tam yol (`eob >= 136`): 1. geçiş ZMM, şerit transpozu, 2. geçiş iki 32 sütunluk ZMM grubu.
+/// `ebuf` (32 ZMM çift çıkışı) yığında tutulur; dağıtıcı işlevin çerçevesini şişirmemesi için ayrı işlev.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn dct_dct_64x64_tam(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
     idct64_pass1_z32_tam::<2, false>(coeff);
-    let mut hi_buf = [0i32; 128];
     for s in 0..4usize {
         transpozla_serit16_yerinde(coeff, s);
-        idct64_serit_even_w16(coeff, s * 16, &mut hi_buf);
-        idct64_serit_odd_yaz_x16(dst, stride, s, coeff, &hi_buf);
     }
+    let mut ebuf = [0i32; 512];
+    idct64_tam_p2_even_z32::<0, 0>(coeff, &mut ebuf);
+    idct64_tam_p2_odd_yaz_z32::<0, 0>(dst, stride, coeff, &ebuf);
+    idct64_tam_p2_even_z32::<0, 1>(coeff, &mut ebuf);
+    idct64_tam_p2_odd_yaz_z32::<0, 1>(dst, stride, coeff, &ebuf);
     sifirla_katsayi::<1024>(coeff);
 }
 

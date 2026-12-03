@@ -1042,6 +1042,12 @@ fn p43_itx8_avx512_isa_ve_yigin_denetimi() {
                     // hesaplar (daha çok taşma): çerçeve büyür ama komut sayısı ve tik düşer.
                     let sinir = if aktif_ad.contains("_odd_yaz_z32") {
                         0xd00
+                    } else if aktif_ad.contains("dct_dct_64x64_tam")
+                        || aktif_ad.contains("dct_dct_32x64_full")
+                        || aktif_ad.contains("dct_dct_64x32_tam")
+                    {
+                        // ZMM çift çıkış tamponu (`ebuf`, 1-2 KB) yığındadır.
+                        0x900
                     } else if aktif_ad.contains("_odd_yaz_x16")
                         || aktif_ad.contains("_qtr_odd_x16")
                         || aktif_ad.contains("dct_dct_16x32_half")
