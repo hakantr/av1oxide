@@ -608,6 +608,22 @@ pub fn gather_i64x8(tablo: &[i64], idx: __m256i) -> __m512i {
     unsafe { _mm512_i32gather_epi64::<8>(idx, tablo.as_ptr()) }
 }
 
+/// J2: `tablo[idx[i] & 255]` (`i` 0…7) 8 `i64` toplama (`vpgatherdq`). Dizin
+/// `& 255` ile 256 girişli tabloya sınırlanır (vektör denetimi ve panik yolu
+/// yoktur); çağıran gerçek aralığı (`[0, 192]`) sözleşmeyle ayrıca güvenceler.
+#[target_feature(enable = "avx512f,avx512vl")]
+#[inline]
+#[must_use]
+pub fn gather_i64x8_256(tablo: &[i64; 256], idx: __m256i) -> __m512i {
+    let i = _mm256_and_si256(idx, _mm256_set1_epi32(255));
+    // SAFETY: (1) ISA: `_mm512_i32gather_epi64` AVX-512F'dir; işlev bu özelliği
+    // taşır. (2) sınır: her dizin `& 255` ile `0..=255`'tir, tablo 256 girişlidir,
+    // ölçek 8 `i64` boyudur; okunan her öğe `tablo`'nun içindedir. (3)
+    // hizalama/takma ad: doğal hizalı `i64` dizisinden, paylaşılan referans
+    // üzerinden salt okuma.
+    unsafe { _mm512_i32gather_epi64::<8>(i, tablo.as_ptr()) }
+}
+
 /// P39: 8 bpc film grain ölçekleme tablosu araması — `tablo[idx[i] & 0xFF]`
 /// (`i` 0…7, 32 bitlik şeritler; sonuç `0..=255`). `vpgatherdd` her şeritte
 /// dizinden başlayarak 4 bayt okur; tablo bu yüzden 256 + 3 = 259 bayttır
