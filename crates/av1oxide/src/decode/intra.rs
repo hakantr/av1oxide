@@ -1378,27 +1378,59 @@ impl Scratch {
                 Vec::new(),
             ),
         };
-        Ok(Self {
-            edge: butce.reuse_vec(old_edge, 257 * bpp, 0u8)?,
-            levels: butce.reuse_vec(old_levels, 32 * 34 + 64, 0u8)?,
+        // `cf` her itx çağrısından sonra sıfırlanır (sözleşme); geri kalan tamponlar
+        // kullanılmadan önce blok içinde yazılır, bu yüzden önceki karenin içeriği
+        // korunur (dav1d tamponları da kare başında sıfırlanmaz). Yeni ayırma
+        // tümüyle sıfırdır (`reuse_vec_kirli`).
+        let sc = Self {
+            edge: butce.reuse_vec_kirli(old_edge, 257 * bpp, 0u8)?,
+            levels: butce.reuse_vec_kirli(old_levels, 32 * 34 + 64, 0u8)?,
             cf: butce.reuse_vec(old_cf, 1024, 0i32)?,
-            ac: butce.reuse_vec(old_ac, 32 * 32, 0i16)?,
-            pal_tmp: butce.reuse_vec(old_pal_tmp, 64 * 64, 0u8)?,
-            pal_idx_y: butce.reuse_vec(old_pal_idx_y, 64 * 64, 0u8)?,
-            pal_idx_uv: butce.reuse_vec(old_pal_idx_uv, 64 * 64, 0u8)?,
+            ac: butce.reuse_vec_kirli(old_ac, 32 * 32, 0i16)?,
+            pal_tmp: butce.reuse_vec_kirli(old_pal_tmp, 64 * 64, 0u8)?,
+            pal_idx_y: butce.reuse_vec_kirli(old_pal_idx_y, 64 * 64, 0u8)?,
+            pal_idx_uv: butce.reuse_vec_kirli(old_pal_idx_uv, 64 * 64, 0u8)?,
             // dav1d `src/internal.h:417-418`: 320 × (256 + 7) örnek; P32
             // kopyasız MC sözleşmesi için kuyruk (`MC_KUYRUK`).
-            emu_edge: butce.reuse_vec(
+            emu_edge: butce.reuse_vec_kirli(
                 old_emu_edge,
                 320 * (256 + 7) * bpp + crate::dsp::mc::MC_KUYRUK,
                 0u8,
             )?,
-            txtp_map: butce.reuse_vec(old_txtp_map, 32 * 32, 0u8)?,
-            compinter: butce.reuse_vec(old_compinter, 2 * 128 * 128, 0i16)?,
-            seg_mask: butce.reuse_vec(old_seg_mask, 128 * 128, 0u8)?,
-            interintra: butce.reuse_vec(old_interintra, 64 * 64 * bpp, 0u8)?,
-            lap: butce.reuse_vec(old_lap, 128 * 32 * bpp, 0u8)?,
-        })
+            txtp_map: butce.reuse_vec_kirli(old_txtp_map, 32 * 32, 0u8)?,
+            compinter: butce.reuse_vec_kirli(old_compinter, 2 * 128 * 128, 0i16)?,
+            seg_mask: butce.reuse_vec_kirli(old_seg_mask, 128 * 128, 0u8)?,
+            interintra: butce.reuse_vec_kirli(old_interintra, 64 * 64 * bpp, 0u8)?,
+            lap: butce.reuse_vec_kirli(old_lap, 128 * 32 * bpp, 0u8)?,
+        };
+        #[cfg(test)]
+        {
+            let zehir = tests::SCRATCH_ZEHIR.load(core::sync::atomic::Ordering::Relaxed);
+            if zehir != 0 {
+                let mut sc = sc;
+                sc.zehirle(zehir);
+                return Ok(sc);
+            }
+        }
+        Ok(sc)
+    }
+
+    /// Test: kirli yeniden kullanılan tamponları (`cf` hariç) verilen bayt desenine
+    /// doldurur; çıktı değişmiyorsa hiçbir okuma önceki içeriğe bağlı değildir.
+    #[cfg(test)]
+    fn zehirle(&mut self, b: u8) {
+        self.edge.fill(b);
+        self.levels.fill(b);
+        self.ac.fill(i16::from_ne_bytes([b, b]));
+        self.pal_tmp.fill(b);
+        self.pal_idx_y.fill(b);
+        self.pal_idx_uv.fill(b);
+        self.emu_edge.fill(b);
+        self.txtp_map.fill(b);
+        self.compinter.fill(i16::from_ne_bytes([b, b]));
+        self.seg_mask.fill(b);
+        self.interintra.fill(b);
+        self.lap.fill(b);
     }
 
     fn new_empty() -> Self {
@@ -12583,6 +12615,79 @@ impl Dec<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sıfırdan farklıysa `Scratch::new_with_reuse` kirli tamponları bu bayt
+    /// desenine doldurur (zehirleme); çıktının değişmemesi gerekir.
+    pub(super) static SCRATCH_ZEHIR: core::sync::atomic::AtomicU8 =
+        core::sync::atomic::AtomicU8::new(0);
+
+    /// Kirli yeniden kullanılan `Scratch` tamponları kare başında sıfırlanmadığı
+    /// için hiçbir okuma önceki içeriğe bağlı olmamalı: tamponlar üç farklı
+    /// bayt deseniyle zehirlendiğinde çıktı özeti sıfırlı çalıştırmayla aynı kalır.
+    #[test]
+    fn scratch_kirli_tamponlar_zehirleme_ile_cikti_degistirmez() {
+        use crate::api::{Config, Decoder, Packet, PlaneType};
+        use crate::container::ivf::IvfReader;
+        use core::sync::atomic::Ordering;
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let kok = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/streams");
+        let akislar = [
+            "Syntax_AV1_mainb8ss420_432x240_001_vq_aom_ctest_4.2.stripped.ivf",
+            "Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf",
+            "00001105.ivf",
+            "multitile_intrabc.ivf",
+        ];
+        fn ozet(cozucu: &mut Decoder, h: &mut DefaultHasher, kare: &mut usize) {
+            while let Some(f) = cozucu.receive_frame().expect("kare") {
+                for pt in [PlaneType::Y, PlaneType::U, PlaneType::V] {
+                    if let Some(p) = f.plane(pt) {
+                        let satir_bayt = p.width() * f.bit_depth().bytes_per_sample();
+                        for y in 0..p.height() {
+                            p.row(y).expect("satır")[..satir_bayt].hash(h);
+                        }
+                    }
+                }
+                *kare += 1;
+            }
+        }
+        let coz = |yol: &std::path::Path| -> (u64, usize) {
+            let baytlar = std::fs::read(yol).expect("akış okunmalı");
+            let mut okuyucu = IvfReader::new(baytlar.as_slice()).expect("IVF başlığı");
+            let mut cozucu = Decoder::new(Config {
+                n_threads: 1,
+                max_frame_delay: 1,
+                ..Config::default()
+            })
+            .expect("çözücü");
+            let mut tampon = Vec::new();
+            let mut h = DefaultHasher::new();
+            let mut kare = 0usize;
+            while let Some(pts) = okuyucu.read_packet_into(&mut tampon).expect("paket") {
+                cozucu
+                    .send_packet(&Packet::with_timestamp(&tampon, pts))
+                    .expect("gönderim");
+                ozet(&mut cozucu, &mut h, &mut kare);
+            }
+            cozucu.flush();
+            ozet(&mut cozucu, &mut h, &mut kare);
+            (h.finish(), kare)
+        };
+        for a in akislar {
+            let yol = kok.join(a);
+            if !yol.exists() {
+                continue;
+            }
+            SCRATCH_ZEHIR.store(0, Ordering::Relaxed);
+            let (temiz, kare) = coz(&yol);
+            assert!(kare > 0, "{a}: kare çıkmadı");
+            for desen in [0xA5u8, 0x55, 0xFF] {
+                SCRATCH_ZEHIR.store(desen, Ordering::Relaxed);
+                let (zehirli, _) = coz(&yol);
+                SCRATCH_ZEHIR.store(0, Ordering::Relaxed);
+                assert_eq!(temiz, zehirli, "{a}: desen {desen:#x} çıktıyı değiştirdi");
+            }
+        }
+    }
 
     #[test]
     fn segid_etkin_segment_yokken_dav1d_isaretsiz_karsilastirmasini_izler() {
