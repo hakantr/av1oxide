@@ -4316,7 +4316,7 @@ impl<'a> Dec<'a> {
                 if base + bw4 > self.segmap.len() {
                     break;
                 }
-                self.segmap[base..base + bw4].fill(b.seg_id);
+                fill_kisa(&mut self.segmap[base..base + bw4], b.seg_id);
             }
         }
         if dsp_trace().blk_trace {
@@ -5926,12 +5926,12 @@ impl<'a> Dec<'a> {
                 if ctw == 1 {
                     a_c[cbx4] = 0x40;
                 } else {
-                    a_c[cbx4..cbx4 + ctw].fill(0x40);
+                    fill_kisa(&mut a_c[cbx4..cbx4 + ctw], 0x40);
                 }
                 if cth == 1 {
                     l_c[cby4] = 0x40;
                 } else {
-                    l_c[cby4..cby4 + cth].fill(0x40);
+                    fill_kisa(&mut l_c[cby4..cby4 + cth], 0x40);
                 }
             } else {
                 let a_l = &mut self.blocks.above[self.above_base + ai].lcoef;
@@ -5939,12 +5939,12 @@ impl<'a> Dec<'a> {
                 if ctw == 1 {
                     a_l[bx4] = 0x40;
                 } else {
-                    a_l[bx4..bx4 + ctw].fill(0x40);
+                    fill_kisa(&mut a_l[bx4..bx4 + ctw], 0x40);
                 }
                 if cth == 1 {
                     l_l[by4] = 0x40;
                 } else {
-                    l_l[by4..by4 + cth].fill(0x40);
+                    fill_kisa(&mut l_l[by4..by4 + cth], 0x40);
                 }
             }
             if probe_on {
