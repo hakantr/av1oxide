@@ -416,9 +416,12 @@ impl PicBuf {
         let y0_uv = y0_y >> self.ss_ver;
         let tile_w_luma = ((col_end_4 * 4).saturating_sub(x0_y).max(128) + 127) & !127;
         let tile_h_luma = ((row_end_4 * 4).saturating_sub(y0_y).max(128) + 127) & !127;
-        let y_stride = tile_w_luma * self.bpp;
+        // Adım 1024 baytın katıysa küme çakışması dolgusu (`PicBuf::new_with_reuse`
+        // ile aynı kural): 2048/4096/8192 genişlikli karolar aksi hâlde 2'nin
+        // kuvveti adımla L1/L2 kümelerine çakışır (dav1d `picture.c`).
+        let y_stride = crate::frame::kume_dolgulu_adim(tile_w_luma * self.bpp, 64)?;
         let uv_stride = if self.has_chroma {
-            (tile_w_luma >> self.ss_hor) * self.bpp
+            crate::frame::kume_dolgulu_adim((tile_w_luma >> self.ss_hor) * self.bpp, 64)?
         } else {
             0
         };
@@ -11906,9 +11909,9 @@ fn decode_tiles_parallel(
                 let y0_y = (row_start * 4).saturating_sub(pad);
                 let tile_w_luma = ((col_end_sb4 * 4).saturating_sub(x0_y).max(128) + 127) & !127;
                 let tile_h_luma = ((row_end_sb4 * 4).saturating_sub(y0_y).max(128) + 127) & !127;
-                let y_stride = tile_w_luma * bpp;
+                let y_stride = crate::frame::kume_dolgulu_adim(tile_w_luma * bpp, 64)?;
                 let uv_stride = if has_chroma {
-                    (tile_w_luma >> ss_hor) * bpp
+                    crate::frame::kume_dolgulu_adim((tile_w_luma >> ss_hor) * bpp, 64)?
                 } else {
                     0
                 };
@@ -13330,6 +13333,27 @@ mod tests {
             let l = PicBuf::plane_byte_lens(w, 64, ChromaFormat::C420, bd).expect("uzunluk");
             for i in 0..3 {
                 assert_eq!(p.data[i].len(), l[i], "düzlem {i} genişlik {w}");
+            }
+        }
+    }
+
+    /// Paralel karo tamponlarının (`PicBuf::fork_for_tile`) satır adımı da 1024
+    /// baytın katı olmamalı: karo genişliği 1024/2048/4096/8192 olduğunda 2'nin
+    /// kuvveti adım L1/L2 kümelerine çakışır (Alan W'nin çok karolu karşılığı).
+    #[test]
+    fn fork_for_tile_adimi_1024_kati_olmaz() {
+        let b = Butce::yeni(None, 0);
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            for (kol, ss) in [(ChromaFormat::C420, 1usize), (ChromaFormat::C444, 0)] {
+                let p = PicBuf::new(8192, 64, kol, bd, &b).expect("PicBuf");
+                for w in [1024usize, 2048, 4096, 8192] {
+                    let t = p.fork_for_tile(0, 16, 0, w / 4, false).expect("karo");
+                    assert_ne!(t.stride[0] & 1023, 0, "luma karo {w} bd {bd:?}");
+                    assert_ne!(t.stride[1] & 1023, 0, "kroma karo {w} bd {bd:?} ss {ss}");
+                    assert!(t.stride[0] >= w * bd.bytes_per_sample());
+                    // Düzlem uzunluğu en son satırı (+ kuyruk) kapsar.
+                    assert!(t.data[0].len() >= t.stride[0] * 128);
+                }
             }
         }
     }
