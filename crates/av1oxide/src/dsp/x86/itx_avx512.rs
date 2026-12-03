@@ -1931,6 +1931,131 @@ macro_rules! z16_16_gecis {
                 $m14 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t1, t14), sm);
                 $m15 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t0, t15a), sm);
             }
+            4 => {
+                // `idct16`, yalnız `m0..m7` girişleri sıfırdan farklı (`m8..m15 = 0`): sıfır girişli
+                // rotasyonlar tek `vpmulhrsw` ile yapılır (`mul_single`).
+                // `idct16` (`even` 8 + `odd` 8) doğrudan ZMM yazmaçlarında:
+                let (e_t1, e_t0) = z16::mul_single($m0, 2896, 2896);
+                let (e_t2, e_t3) = z16::mul_single($m4, 1567, 3784);
+                let ee0 = _mm512_adds_epi16(e_t0, e_t3);
+                let ee1 = _mm512_adds_epi16(e_t1, e_t2);
+                let ee2 = _mm512_subs_epi16(e_t1, e_t2);
+                let ee3 = _mm512_subs_epi16(e_t0, e_t3);
+                let (eo4a, eo7a) = z16::mul_single($m2, 799, 4017);
+                let (eo5a, eo6a) = z16::mul_single($m6, -2276, 3406);
+                let eo4 = _mm512_adds_epi16(eo4a, eo5a);
+                let eo5_in = _mm512_subs_epi16(eo4a, eo5a);
+                let eo7 = _mm512_adds_epi16(eo7a, eo6a);
+                let eo6_in = _mm512_subs_epi16(eo7a, eo6a);
+                let (eo5, eo6) = z16::mulsub(eo6_in, eo5_in, 2896, 2896);
+                let t0 = _mm512_adds_epi16(ee0, eo7);
+                let t1 = _mm512_adds_epi16(ee1, eo6);
+                let t2 = _mm512_adds_epi16(ee2, eo5);
+                let t3 = _mm512_adds_epi16(ee3, eo4);
+                let t4 = _mm512_subs_epi16(ee3, eo4);
+                let t5 = _mm512_subs_epi16(ee2, eo5);
+                let t6 = _mm512_subs_epi16(ee1, eo6);
+                let t7 = _mm512_subs_epi16(ee0, eo7);
+
+                let (t8a, t15a) = z16::mul_single($m1, 401, 4076);
+                let (t9a, t14a) = z16::mul_single($m7, -2598, 3166);
+                let (t10a, t13a) = z16::mul_single($m5, 1931, 3612);
+                let (t11a, t12a) = z16::mul_single($m3, -1189, 3920);
+
+                let t8 = _mm512_adds_epi16(t8a, t9a);
+                let t9 = _mm512_subs_epi16(t8a, t9a);
+                let t10 = _mm512_subs_epi16(t11a, t10a);
+                let t11 = _mm512_adds_epi16(t11a, t10a);
+                let t12 = _mm512_adds_epi16(t12a, t13a);
+                let t13 = _mm512_subs_epi16(t12a, t13a);
+                let t14 = _mm512_subs_epi16(t15a, t14a);
+                let t15 = _mm512_adds_epi16(t15a, t14a);
+
+                let (t9a, t14a) = z16::mulsub(t14, t9, 1567, 3784);
+                let (t10a, t13a) = z16::mulsub(t13, t10, -3784, 1567);
+
+                let t8a = _mm512_adds_epi16(t8, t11);
+                let t9 = _mm512_adds_epi16(t9a, t10a);
+                let t10 = _mm512_subs_epi16(t9a, t10a);
+                let t11a = _mm512_subs_epi16(t8, t11);
+                let t12a = _mm512_subs_epi16(t15, t12);
+                let t13 = _mm512_subs_epi16(t14a, t13a);
+                let t14 = _mm512_adds_epi16(t14a, t13a);
+                let t15a = _mm512_adds_epi16(t15, t12);
+
+                let (t10a, t13a) = z16::mulsub(t13, t10, 2896, 2896);
+                let (t11, t12) = z16::mulsub(t12a, t11a, 2896, 2896);
+
+                let sm = _mm512_set1_epi16(sm_val);
+                $m0 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t0, t15a), sm);
+                $m1 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t1, t14), sm);
+                $m2 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t2, t13a), sm);
+                $m3 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t3, t12), sm);
+                $m4 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t4, t11), sm);
+                $m5 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t5, t10a), sm);
+                $m6 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t6, t9), sm);
+                $m7 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t7, t8a), sm);
+                $m8 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t7, t8a), sm);
+                $m9 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t6, t9), sm);
+                $m10 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t5, t10a), sm);
+                $m11 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t4, t11), sm);
+                $m12 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t3, t12), sm);
+                $m13 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t2, t13a), sm);
+                $m14 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t1, t14), sm);
+                $m15 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t0, t15a), sm);
+            }
+            5 => {
+                // `idct16`, yalnız `m0..m3` girişleri sıfırdan farklı (`m4..m15 = 0`): sıfır girişli
+                // rotasyonlar `mul_single`, `x + 0 = x` kelebekleri doğrudan eşitlik olarak yazılır.
+                let (e_t1, _) = z16::mul_single($m0, 2896, 2896);
+                let e_t0 = e_t1;
+                let (eo4a, eo7a) = z16::mul_single($m2, 799, 4017);
+                let (eo5, eo6) = z16::mulsub(eo7a, eo4a, 2896, 2896);
+                let t0 = _mm512_adds_epi16(e_t0, eo7a);
+                let t1 = _mm512_adds_epi16(e_t1, eo6);
+                let t2 = _mm512_adds_epi16(e_t1, eo5);
+                let t3 = _mm512_adds_epi16(e_t0, eo4a);
+                let t4 = _mm512_subs_epi16(e_t0, eo4a);
+                let t5 = _mm512_subs_epi16(e_t1, eo5);
+                let t6 = _mm512_subs_epi16(e_t1, eo6);
+                let t7 = _mm512_subs_epi16(e_t0, eo7a);
+
+                let (t8a, t15a) = z16::mul_single($m1, 401, 4076);
+                let (t11a, t12a) = z16::mul_single($m3, -1189, 3920);
+                // `t9 = t8a`, `t10 = t11a`, `t13 = t12a`, `t14 = t15a` (sıfır kardeşli kelebekler).
+                let (t9a, t14a) = z16::mulsub(t15a, t8a, 1567, 3784);
+                let (t10a, t13a) = z16::mulsub(t12a, t11a, -3784, 1567);
+
+                let t8a_ = _mm512_adds_epi16(t8a, t11a);
+                let t9 = _mm512_adds_epi16(t9a, t10a);
+                let t10 = _mm512_subs_epi16(t9a, t10a);
+                let t11a_ = _mm512_subs_epi16(t8a, t11a);
+                let t12a_ = _mm512_subs_epi16(t15a, t12a);
+                let t13 = _mm512_subs_epi16(t14a, t13a);
+                let t14 = _mm512_adds_epi16(t14a, t13a);
+                let t15a_ = _mm512_adds_epi16(t15a, t12a);
+
+                let (t10a, t13a) = z16::mulsub(t13, t10, 2896, 2896);
+                let (t11, t12) = z16::mulsub(t12a_, t11a_, 2896, 2896);
+
+                let sm = _mm512_set1_epi16(sm_val);
+                $m0 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t0, t15a_), sm);
+                $m1 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t1, t14), sm);
+                $m2 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t2, t13a), sm);
+                $m3 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t3, t12), sm);
+                $m4 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t4, t11), sm);
+                $m5 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t5, t10a), sm);
+                $m6 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t6, t9), sm);
+                $m7 = _mm512_mulhrs_epi16(_mm512_adds_epi16(t7, t8a_), sm);
+                $m8 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t7, t8a_), sm);
+                $m9 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t6, t9), sm);
+                $m10 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t5, t10a), sm);
+                $m11 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t4, t11), sm);
+                $m12 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t3, t12), sm);
+                $m13 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t2, t13a), sm);
+                $m14 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t1, t14), sm);
+                $m15 = _mm512_mulhrs_epi16(_mm512_subs_epi16(t0, t15a_), sm);
+            }
             1 | 3 => {
                 let (t1, t0) = z16::mulsub($m15, $m0, 201, 4091);
                 let (t3, t2) = z16::mulsub($m13, $m2, 995, 3973);
@@ -2098,27 +2223,47 @@ macro_rules! z16_16_gecis {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn cekirdek_16x16_dct_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
+fn cekirdek_16x16_dct_qtr<const Q: bool>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
+    // `Q`: eob <= 9 (tarama ilk 10 konumu `x, y <= 3`) -> yalnız `m0..m3`; aksi halde eob <= 35
+    // (`x, y <= 7`) -> `m0..m7` sıfırdan farklıdır (`LNZC_16X16`).
     let mut m0 = yukle_z16(chunk(coeff, 0));
     let mut m1 = yukle_z16(chunk(coeff, 16));
     let mut m2 = yukle_z16(chunk(coeff, 32));
     let mut m3 = yukle_z16(chunk(coeff, 48));
-    let mut m4 = yukle_z16(chunk(coeff, 64));
-    let mut m5 = yukle_z16(chunk(coeff, 80));
-    let mut m6 = yukle_z16(chunk(coeff, 96));
-    let mut m7 = yukle_z16(chunk(coeff, 112));
     let z = _mm512_setzero_si512();
+    let (mut m4, mut m5, mut m6, mut m7) = if Q {
+        (z, z, z, z)
+    } else {
+        (
+            yukle_z16(chunk(coeff, 64)),
+            yukle_z16(chunk(coeff, 80)),
+            yukle_z16(chunk(coeff, 96)),
+            yukle_z16(chunk(coeff, 112)),
+        )
+    };
     let (mut m8, mut m9, mut m10, mut m11, mut m12, mut m13, mut m14, mut m15) =
         (z, z, z, z, z, z, z, z);
-    z16_16_gecis!(
-        0, 1, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
-    );
+    if Q {
+        z16_16_gecis!(
+            5, 1, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
+        );
+    } else {
+        z16_16_gecis!(
+            4, 1, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
+        );
+    }
     transpose_16x16_z16_v!(
         m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
     );
-    z16_16_gecis!(
-        0, 2, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
-    );
+    if Q {
+        z16_16_gecis!(
+            5, 2, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
+        );
+    } else {
+        z16_16_gecis!(
+            4, 2, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
+        );
+    }
     let mut d = hedef_penceresi::<16, 16>(dst, stride);
     ekle_yaz_w16_z16_cift(&mut d, 0, m0, m1);
     ekle_yaz_w16_z16_cift(&mut d, 2, m2, m3);
@@ -2277,7 +2422,11 @@ fn cekirdek_16x16<const H1D: u8, const V1D: u8>(
     }
 
     if H1D == 0 && V1D == 0 && eob <= 35 {
-        cekirdek_16x16_dct_qtr(dst, stride, coeff);
+        if eob <= 9 {
+            cekirdek_16x16_dct_qtr::<true>(dst, stride, coeff);
+        } else {
+            cekirdek_16x16_dct_qtr::<false>(dst, stride, coeff);
+        }
         return;
     }
 

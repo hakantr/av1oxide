@@ -685,6 +685,102 @@ fn p43_itx8_avx512_sentinel_ve_tekil_stride_denetimi() {
     );
 }
 
+/// `DctDct` karesel boyutlarda eob eşik değerlerinin iki yanı (ör. 16x16: 9/10 ve 35/36,
+/// 32x32 ve 64x64: 135/136): katsayılar tarama önekinin kapsadığı üçgende (`x + y <= D`) üretilir
+/// ve AVX512ICL çıktısı (piksel + sıfırlanan katsayı tamponu) skalerle bit düzeyinde karşılaştırılır.
+#[test]
+fn p43_itx8_avx512_eob_esikleri_skaler_bit_duzeyi() {
+    const T: &str = "itx_avx512::p43_itx8_avx512_eob_esikleri_skaler_bit_duzeyi";
+    let Some((_, tablo)) = avx512_yuvalari(T) else {
+        return;
+    };
+    let _kilit = SAYAC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let skaler_tablo = ItxDsp::scalar_for(BitDepth::Eight).itxfm_add;
+    let mut rng = Rng(0x5043_0004_2026_1203);
+    let esikler: [(TxSize, &[usize]); 3] = [
+        (TxSize::Tx16x16, &[1, 2, 3, 5, 9, 10, 20, 35, 36, 60, 255]),
+        (
+            TxSize::Tx32x32,
+            &[1, 9, 10, 35, 36, 134, 135, 136, 137, 300, 1023],
+        ),
+        (TxSize::Tx64x64, &[1, 9, 35, 134, 135, 136, 137, 300, 1023]),
+    ];
+    for (tx, eobler) in esikler {
+        let w = tx.width();
+        let h = tx.height();
+        let sw = w.min(32);
+        let sh = h.min(32);
+        let f_avx512 = tablo[tx.index()][TxType::DctDct.index()];
+        let f_skaler = skaler_tablo[tx.index()][TxType::DctDct.index()];
+        for &eob in eobler {
+            // En küçük `D`: `x + y <= D` üçgeni `eob + 1` konumu içerir.
+            let mut d_max = 0usize;
+            while (d_max + 1) * (d_max + 2) / 2 < eob + 1 {
+                d_max += 1;
+            }
+            for tur in 0..3u8 {
+                let (mut c_base, _) = uret_gecerli_katsayi(tx, TxType::DctDct, 2, &mut rng);
+                // `rc = a * sw + b` (`b` = satır `y`): tarama önekinin satır sınırı `LNZC` ile korunur.
+                let satir_ust = usize::from(LNZC_TABLES[tx.index()][eob.min(sw * sh - 1)]);
+                for a in 0..sh {
+                    for b in 0..sw {
+                        if a + b > d_max || b > satir_ust {
+                            c_base[a * sw + b] = 0;
+                        }
+                    }
+                }
+                if tur == 1 {
+                    // Tek konumlarda işaret çevir (farklı işaret/gösterim desenleri).
+                    for v in c_base[..sw * sh].iter_mut().skip(1).step_by(2) {
+                        *v = -*v;
+                    }
+                }
+                if c_base[0] == 0 {
+                    c_base[0] = 91;
+                }
+                for stride in [w, w + 5] {
+                    let mut dst_ref = vec![0u8; (h - 1) * stride + w];
+                    for (i, v) in dst_ref.iter_mut().enumerate() {
+                        *v = (rng.aralik(0, 255) as u8) ^ ((i as u8 & 1) * 17);
+                    }
+                    let mut dst_avx = dst_ref.clone();
+                    let mut c_ref = c_base;
+                    let mut c_avx = c_base;
+                    f_skaler(
+                        &mut dst_ref,
+                        stride,
+                        &mut c_ref,
+                        eob,
+                        tx,
+                        TxType::DctDct,
+                        BitDepth::Eight,
+                    );
+                    f_avx512(
+                        &mut dst_avx,
+                        stride,
+                        &mut c_avx,
+                        eob,
+                        tx,
+                        TxType::DctDct,
+                        BitDepth::Eight,
+                    );
+                    assert_eq!(
+                        dst_avx, dst_ref,
+                        "{tx:?} eob={eob} tur={tur} stride={stride}: piksel != skaler"
+                    );
+                    assert_eq!(
+                        &c_avx[..sw * sh],
+                        &c_ref[..sw * sh],
+                        "{tx:?} eob={eob} tur={tur}: coeff != skaler"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn p43_itx8_avx512_sozlesme_disi_skaler_devir() {
     const T: &str = "itx_avx512::p43_itx8_avx512_sozlesme_disi_skaler_devir";
