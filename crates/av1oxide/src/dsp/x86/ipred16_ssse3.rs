@@ -49,7 +49,8 @@ use crate::cpu::Ssse3Token;
 use crate::dsp::ipred::{
     AngularPredFn, CflAcFn, CflPredFn, CflPredMode, Edge, IntraPredMode, PalPredFn,
     angular_skaler_devret, angular_sozlesmesi, cfl_ac_skaler_devret, cfl_ac_sozlesmesi,
-    cfl_pred_skaler_devret, cfl_pred_sozlesmesi, pal_pred_skaler_devret, pal_pred_sozlesmesi,
+    cfl_pred_skaler_devret, cfl_pred_sozlesmesi, kenar_okuma_araligi, pal_pred_skaler_devret,
+    pal_pred_sozlesmesi,
 };
 use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::mem;
@@ -105,6 +106,36 @@ pub const fn cfl_pred_fn(_token: Ssse3Token, mode: CflPredMode) -> CflPredFn {
 #[must_use]
 pub const fn pal_pred_fn(_token: Ssse3Token) -> PalPredFn {
     pal_pred_16bpc_ssse3
+}
+
+/// 4×4 yönlü yazmaç çekirdekleri için hafif sözleşme denetimi
+/// ([`angular_sozlesmesi`]'nin 4×4 özeti): bit derinliği, hizalama, açı geçerliliği,
+/// kenar ve hedef sınırları. `false` ise çağıran genel denetime (ve gerekirse
+/// skaler devire) düşer; sonuç ikisinde de aynıdır.
+#[inline(always)]
+pub(super) fn hizli_4x4_16(
+    mode: IntraPredMode,
+    dst_len: usize,
+    dst_stride: usize,
+    edge: Edge<'_>,
+    angle: usize,
+    bit_depth: BitDepth,
+    bitdepth_max: u16,
+) -> bool {
+    let Some((back, front)) = kenar_okuma_araligi(mode, 4, 4, angle) else {
+        return false;
+    };
+    ((bit_depth == BitDepth::Ten && bitdepth_max == 1023)
+        || (bit_depth == BitDepth::Twelve && bitdepth_max == 4095))
+        && (dst_stride | edge.topleft) & 1 == 0
+        && dst_stride >= 8
+        && dst_len.checked_sub(8).is_some_and(|r| dst_stride <= r / 3)
+        && edge.topleft >= 2 * back
+        && edge
+            .bytes
+            .len()
+            .checked_sub(edge.topleft)
+            .is_some_and(|r| r >= 2 * (front + 1))
 }
 
 #[inline(always)]

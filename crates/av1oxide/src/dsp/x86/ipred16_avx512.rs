@@ -59,8 +59,8 @@ use crate::dsp::ipred::{AngularPredFn, Edge, IntraPredMode, PalPredFn};
 use crate::dsp::ipred::{filter_edge_u16, upsample_edge_u16};
 use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
-    Kenar16, angular_kontrol_16, get_filter_strength, get_upsample, pal_pred_kontrol_16,
-    read_px_16, z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
+    Kenar16, angular_kontrol_16, get_filter_strength, get_upsample, hizli_4x4_16,
+    pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
 };
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -957,6 +957,24 @@ fn ipred_z1_16bpc_avx512(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::Z1,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx512IclToken` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe { z1_4x4_avx512(dst, dst_stride, edge, angle, bitdepth_max) };
+    }
     if !angular_kontrol_16(
         IntraPredMode::Z1,
         dst,
@@ -1298,6 +1316,34 @@ fn ipred_z2_16bpc_avx512(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::Z2,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx512IclToken` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe {
+            z2_4x4_avx512(
+                dst,
+                dst_stride,
+                edge,
+                angle,
+                max_width,
+                max_height,
+                bitdepth_max,
+            )
+        };
+    }
     if !angular_kontrol_16(
         IntraPredMode::Z2,
         dst,
@@ -2053,6 +2099,24 @@ fn ipred_z3_16bpc_avx512(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::Z3,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx512IclToken` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe { z3_4x4_avx512(dst, dst_stride, edge, angle, bitdepth_max) };
+    }
     if !angular_kontrol_16(
         IntraPredMode::Z3,
         dst,
@@ -2205,10 +2269,15 @@ fn z1_4x4_avx512(
 fn z4x4_sakla(dst: &mut [u8], dst_stride: usize, out: __m256i) {
     let lo = _mm256_castsi256_si128(out);
     let hi = _mm256_extracti128_si256::<1>(out);
-    mem::store_u8x8(mem::chunk_mut(dst, 0), lo);
-    mem::store_u8x8(mem::chunk_mut(dst, dst_stride), _mm_srli_si128::<8>(lo));
-    mem::store_u8x8(mem::chunk_mut(dst, 2 * dst_stride), hi);
-    mem::store_u8x8(mem::chunk_mut(dst, 3 * dst_stride), _mm_srli_si128::<8>(hi));
+    // Denetim bir kez (4 satır x 8 bayt); satır saklamaları denetimsizdir.
+    let Some(mut r) = mem::SatirlarMut::<4, 8>::yeni(dst, 0, dst_stride) else {
+        // Sözleşme dışı hedef: panik (sözleşme denetimi çağıranda yapılmıştır).
+        panic!("z4x4_sakla: hedef pencere dışı");
+    };
+    mem::store_u8x8(r.satir_mut::<8>(0), lo);
+    mem::store_u8x8(r.satir_mut::<8>(1), _mm_srli_si128::<8>(lo));
+    mem::store_u8x8(r.satir_mut::<8>(2), hi);
+    mem::store_u8x8(r.satir_mut::<8>(3), _mm_srli_si128::<8>(hi));
 }
 
 /// 16 bpc `z3` 4×4 (dav1d `ipred_z3_c` ile aynı sonuç): sol kenar ters çevrilmiş
