@@ -1189,7 +1189,7 @@ fn ipred16_z_genel_boyut_yazmac_yollari_skaler_ile_ayni() {
             };
             for &w in &BOYUTLAR {
                 for &h in &BOYUTLAR {
-                    if (w == 4 && h == 4) || w * h > 64 * 32 || w > 4 * h || h > 4 * w {
+                    if (w == 4 && h == 4) || w > 4 * h || h > 4 * w {
                         continue;
                     }
                     for &a in &ACILAR {

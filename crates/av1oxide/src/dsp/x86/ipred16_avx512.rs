@@ -1928,6 +1928,98 @@ fn z2_yazmac_avx512(
     true
 }
 
+/// 16 bpc `z2`, pencereye sığmayan büyük bloklar (`w ∈ {16, 32, 64}`, `h ≥ 16`,
+/// yukarı örnekleme yok): satır satır; üst pikseller kenar tamponundan sürekli
+/// (hizasız) yüklenir, sol pikseller satıra kayan 64 kelimelik pencereden
+/// `vpermi2w` ile alınır. Sol dizin farkı `C[x] − C[0]` satırdan bağımsızdır
+/// (pencere satırla birlikte kayar), bu yüzden dizin vektörleri çağrı başına bir
+/// kez kurulur. `false`: pencere yetmiyor (hiçbir şey yazılmadı; genel yol).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn z2_buyuk_avx512(
+    dst: &mut [u8],
+    dst_stride: usize,
+    z: &crate::dsp::x86::ipred16_ssse3::Z2Hazirlik,
+    width: usize,
+    height: usize,
+) -> bool {
+    use core::arch::x86_64::{_mm512_set1_epi16 as set1, _mm512_sub_epi16 as sub};
+    if z.upsample_above || z.upsample_left || width > 64 || height > 64 {
+        return false;
+    }
+    let dx = z.dx as i32;
+    let dy = z.dy as i32;
+    let base = TMP_BASE as usize;
+    // Sol dizinin `C[x] = taban − 1 + ceil(dy·(x + 1) / 64)` farkı ve ağırlıkları.
+    let c0 = (dy + 63) >> 6;
+    let mut crel = [0i16; 64];
+    let mut fyv = [0i16; 64];
+    let mut acc = 0i32;
+    for x in 0..width {
+        acc += dy;
+        crel[x] = (((acc + 63) >> 6) - c0 + 1) as i16;
+        fyv[x] = (((-acc) & 0x3e) << 9) as i16;
+    }
+    // Ön geçiş: her satırın sol şeridi pencereye sığıyor mu?
+    for y in 0..height {
+        let x0 = (64 - dx * (y as i32 + 1)) >> 6;
+        let nl = (-x0).clamp(0, width as i32) as usize;
+        if nl > 0 && crel[nl - 1] > 62 {
+            return false;
+        }
+    }
+    let nc = width.div_ceil(32);
+    let bir = set1(1);
+    let sifir = _mm512_setzero_si512();
+    for y in 0..height {
+        let xpos = 64 - dx * (y as i32 + 1);
+        let x0 = xpos >> 6;
+        let fx = set1(((xpos & 0x3e) << 9) as i16);
+        let row = y * dst_stride;
+        // Sol pencere: `s` satırla kayar (`C[0] − y − 1`).
+        let s = base - 1 + c0 as usize - y - 1;
+        let lo = mem::load_i16x32(mem::chunk(&z.buffer, s));
+        let hi = mem::load_i16x32(mem::chunk(&z.buffer, s + 32));
+        for c in 0..nc {
+            let cx = 32 * c;
+            let gecerli = (width - cx).min(32);
+            let t = x0 + cx as i32;
+            let ust_maske: u32 = if t >= 0 {
+                u32::MAX
+            } else if t > -32 {
+                u32::MAX << (-t)
+            } else {
+                0
+            };
+            let gmaske: u32 = if gecerli == 32 {
+                u32::MAX
+            } else {
+                (1u32 << gecerli) - 1
+            };
+            let mut out = sifir;
+            if ust_maske & gmaske != 0 {
+                let idx = (base as i32 + t) as usize;
+                let v0 = mem::load_i16x32(mem::chunk(&z.buffer, idx));
+                let v1 = mem::load_i16x32(mem::chunk(&z.buffer, idx + 1));
+                out = _mm512_add_epi16(v0, _mm512_mulhrs_epi16(sub(v1, v0), fx));
+            }
+            if ust_maske & gmaske != gmaske {
+                let ci = mem::load_i16x32(mem::chunk(&crel, cx));
+                let f = mem::load_i16x32(mem::chunk(&fyv, cx));
+                let v0 = _mm512_permutex2var_epi16(lo, ci, hi);
+                let v1 = _mm512_permutex2var_epi16(lo, sub(ci, bir), hi);
+                let sol = _mm512_add_epi16(v0, _mm512_mulhrs_epi16(sub(v1, v0), f));
+                out = harmanla16(ust_maske, sol, out);
+            }
+            if gecerli == 32 {
+                mem::store_u8x64(mem::chunk_mut(dst, row + 2 * cx), out);
+            } else {
+                mem::store_u8x64_kn(&mut dst[row + 2 * cx..], out, 2 * gecerli);
+            }
+        }
+    }
+    true
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn ipred_z2_16bpc_avx512_giris(
     dst: &mut [u8],
@@ -1973,6 +2065,9 @@ fn ipred_z2_16bpc_avx512_giris(
             <= 64
     {
         return z2_pencere_avx512(dst, dst_stride, &z, width, height);
+    }
+    if width >= 16 && height >= 16 && z2_buyuk_avx512(dst, dst_stride, &z, width, height) {
+        return;
     }
     let base = TMP_BASE;
     let base_inc_x = 1 + isize::from(z.upsample_above);
