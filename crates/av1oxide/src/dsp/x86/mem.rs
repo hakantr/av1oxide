@@ -26,8 +26,8 @@ use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_loadu_si128, _mm_mask_storeu_epi8, _mm_storel_epi64,
     _mm_storeu_si32, _mm_storeu_si128, _mm256_cmpge_epu32_mask, _mm256_loadu_si256,
     _mm256_mask_storeu_epi8, _mm256_set1_epi32, _mm256_storeu_si256, _mm512_i32gather_epi64,
-    _mm512_loadu_si512, _mm512_mask_loadu_epi8, _mm512_mask_storeu_epi8, _mm512_mask_storeu_epi16,
-    _mm512_maskz_loadu_epi8, _mm512_storeu_si512,
+    _mm512_loadu_si512, _mm512_mask_loadu_epi8, _mm512_mask_loadu_epi16, _mm512_mask_storeu_epi8,
+    _mm512_mask_storeu_epi16, _mm512_maskz_loadu_epi8, _mm512_storeu_si512,
 };
 use core::arch::x86_64::{
     __m128i as M128, _mm256_and_si256, _mm256_blend_epi16, _mm256_cvtepu8_epi16,
@@ -512,6 +512,24 @@ pub fn load_u8x64_fill(src: &[u8], off: usize, dolgu: __m512i) -> __m512i {
     // bastırmalı yükleme). (3) hizalama/takma ad: hizasız maskeli yüklemedir;
     // paylaşılan referanstan salt okuma.
     unsafe { _mm512_mask_loadu_epi8(dolgu, k, src.as_ptr().add(off).cast::<i8>()) }
+}
+
+/// `src[off ..]` bayt diliminden en çok 32 little-endian `u16`'yı yükler
+/// (`off` bayt ofsetidir); dilim dışında kalan sözcükler `dolgu`dan gelir
+/// (maskeli lane'ler belleğe dokunmaz). `off ≥ src.len()` ise tamamı `dolgu`dur.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+#[must_use]
+pub fn load_u16x32_fill(src: &[u8], off: usize, dolgu: __m512i) -> __m512i {
+    let off = off.min(src.len());
+    let n = ((src.len() - off) / 2).min(32);
+    let k = if n == 32 { u32::MAX } else { (1u32 << n) - 1 };
+    // SAFETY: (1) ISA: `_mm512_mask_loadu_epi16` AVX512BW'dir; işlev bu özelliği
+    // taşır. (2) sınır: `off ≤ src.len()` ve maske yalnız `i < n` sözcüklerini
+    // seçer; `off + 2n ≤ src.len()` (yukarıdaki hesap); maskesiz lane'ler okunmaz.
+    // (3) hizalama/takma ad: hizasız maskeli yüklemedir; paylaşılan referanstan
+    // salt okuma.
+    unsafe { _mm512_mask_loadu_epi16(dolgu, k, src.as_ptr().add(off).cast::<i16>()) }
 }
 
 /// P36: `v`'nin ilk `n` baytını (`n ≤ 16`, çalışma zamanı uzunluğu) `dst`'nin

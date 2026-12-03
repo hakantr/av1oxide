@@ -1440,3 +1440,132 @@ fn test_lr_16bpc_isa_sinir_denetimi() {
         "semboller bulunamadı: ssse3={ssse3_bulundu}, avx2={avx2_bulundu}, avx512={avx512_bulundu}"
     );
 }
+
+/// AVX512ICL 10-bpc SGR çekirdekleri (5×5 / 3×3 / karma): `1..=100` her genişlik, 16
+/// kenar bayrağı, uç piksel örüntüleri (rastgele, 0/1023 dama, sabit 1023, sabit 0) ve
+/// dav1d tablosundan `s`/`w` parametreleriyle skaler gövdeye bit düzeyinde eşitlik
+/// (kutu toplamı sınırları, ölçekleme, `i16` doyurma).
+#[test]
+fn test_lr_16bpc_sgr_avx512_genislik_ve_ucdeger_taramasi() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let Some(isas) =
+            isa_kernels("lr_16bpc_x86::test_lr_16bpc_sgr_avx512_genislik_ve_ucdeger_taramasi")
+        else {
+            return;
+        };
+        let _kilit = SAYAC
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let avx512 = isas[2];
+        let skaler = LrDsp::scalar::<10>();
+        let mut rng = Rng(0x2026_1203_10b1_7000);
+        let ciftler: [(u32, u32); 16] = [
+            (140, 3236),
+            (112, 2158),
+            (93, 1618),
+            (80, 1438),
+            (70, 1295),
+            (58, 1177),
+            (47, 1079),
+            (37, 996),
+            (30, 925),
+            (25, 863),
+            (0, 2589),
+            (0, 1618),
+            (0, 1177),
+            (0, 925),
+            (56, 0),
+            (22, 0),
+        ];
+        for func in 0..3usize {
+            let reach = if func == 1 { 2 } else { 3 };
+            let f_ref = skaler.sgr[func];
+            let f_yeni = avx512.sgr10[func];
+            for w in (1usize..=100).chain([127, 129, 255, 257, 383, 384]) {
+                for &h in &[1usize, 2, 3, 6, 9, 17] {
+                    for desen in 0..4u32 {
+                        let e_bits = (rng.u64() & 15) as u8;
+                        let edges = LrEdgeFlags::from_bits(e_bits);
+                        let have_left = edges.contains(LrEdgeFlags::HAVE_LEFT);
+                        let have_right = edges.contains(LrEdgeFlags::HAVE_RIGHT);
+                        let have_top = edges.contains(LrEdgeFlags::HAVE_TOP);
+                        let have_bottom = edges.contains(LrEdgeFlags::HAVE_BOTTOM);
+                        let rreach = if have_right { reach } else { 0 };
+                        let lreach = if have_left { reach } else { 0 };
+                        let stride = (w + rreach + 1) * 2;
+                        let dst_len = (h - 1) * stride + (w + rreach) * 2;
+                        let mut piksel = |i: usize| -> u16 {
+                            match desen {
+                                0 => rng.aralik(0, 1023) as u16,
+                                1 if i.is_multiple_of(2) => 0,
+                                1 | 2 => 1023,
+                                _ => 0,
+                            }
+                        };
+                        let bytes = |n: usize, f: &mut dyn FnMut(usize) -> u16| -> Vec<u8> {
+                            (0..n).flat_map(|i| f(i).to_le_bytes()).collect()
+                        };
+                        let orig = bytes(dst_len / 2 + 1, &mut piksel)[..dst_len].to_vec();
+                        let left = bytes(if have_left { h * 4 } else { 0 }, &mut piksel);
+                        let lpf_x = lreach;
+                        let lpf_stride = (lpf_x + w + rreach + 2) * 2;
+                        let lpf_len = if have_bottom {
+                            7 * lpf_stride + (lpf_x + w + rreach) * 2
+                        } else if have_top {
+                            lpf_stride + (lpf_x + w + rreach) * 2
+                        } else {
+                            0
+                        };
+                        let lpf = bytes(lpf_len / 2 + 1, &mut piksel)[..lpf_len].to_vec();
+                        let (s0, s1) = ciftler[match func {
+                            0 => 14 + (rng.u64() & 1) as usize,
+                            1 => 10 + (rng.u64() & 3) as usize,
+                            _ => (rng.u64() % 10) as usize,
+                        }];
+                        let w0 = if s0 != 0 { rng.aralik(-96, 31) } else { 0 };
+                        let w1r = if s1 != 0 { rng.aralik(-32, 95) } else { 95 };
+                        let params = LrParams::Sgr {
+                            s0,
+                            s1,
+                            w0,
+                            w1: 128 - (w0 + w1r),
+                        };
+                        let mut ref_dst = orig.clone();
+                        f_ref(
+                            &mut ref_dst,
+                            stride,
+                            &left,
+                            &lpf,
+                            lpf_stride,
+                            lpf_x,
+                            w,
+                            h,
+                            &params,
+                            edges,
+                            LrBitDepth::B10,
+                        );
+                        let mut out = orig.clone();
+                        f_yeni(
+                            &mut out,
+                            stride,
+                            &left,
+                            &lpf,
+                            lpf_stride,
+                            lpf_x,
+                            w,
+                            h,
+                            &params,
+                            edges,
+                            LrBitDepth::B10,
+                        );
+                        assert_eq!(
+                            out, ref_dst,
+                            "avx512icl 10-bpc SGR skaler farkı (func={func} w={w} h={h} edges={e_bits:04b} desen={desen})"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

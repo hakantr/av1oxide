@@ -345,6 +345,11 @@ pub(crate) struct XByX {
 }
 
 impl XByX {
+    #[inline(always)]
+    pub(crate) fn t(&self, i: usize) -> __m512i {
+        self.t[i]
+    }
+
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
     #[inline]
     pub(crate) fn yukle() -> Self {
