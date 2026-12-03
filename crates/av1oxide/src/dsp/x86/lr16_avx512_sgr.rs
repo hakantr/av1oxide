@@ -25,8 +25,8 @@ use core::arch::x86_64::{
     _mm512_mullo_epi32, _mm512_packs_epi32, _mm512_permutex2var_epi8, _mm512_permutex2var_epi16,
     _mm512_permutex2var_epi32, _mm512_permutexvar_epi32, _mm512_set1_epi16, _mm512_set1_epi32,
     _mm512_setzero_si512, _mm512_slli_epi16, _mm512_slli_epi32, _mm512_srai_epi32,
-    _mm512_srli_epi16, _mm512_srli_epi32, _mm512_sub_epi32, _mm512_unpackhi_epi16,
-    _mm512_unpacklo_epi16,
+    _mm512_srli_epi16, _mm512_srli_epi32, _mm512_sub_epi16, _mm512_sub_epi32,
+    _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
 };
 
 use crate::dsp::lr::LrEdgeFlags;
@@ -447,10 +447,10 @@ pub(crate) fn vert3<const K: usize>(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-pub(crate) fn vert5(
+pub(crate) fn vert5<const K: usize>(
     sums: &Sums<5>,
     sp: &mut [usize; 5],
-    ab: &mut Ab16<2>,
+    ab: &mut Ab16<K>,
     out: usize,
     w: usize,
     s: u32,
@@ -522,50 +522,6 @@ fn ld<const J: usize>(w: &[i32; 34]) -> __m512i {
     mem::load_i32x16(mem::chunk::<i32, 16>(w, J))
 }
 
-/// `[3 4 3; 4 4 4; 3 4 3]` ağırlıklı toplam (sözcük): `x` için.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn x3_toplam(w0: &[i16; 34], w1: &[i16; 34], w2: &[i16; 34]) -> __m512i {
-    let (a0, c0, e0) = (lw::<0>(w0), lw::<1>(w0), lw::<2>(w0));
-    let (a1, c1, e1) = (lw::<0>(w1), lw::<1>(w1), lw::<2>(w1));
-    let (a2, c2, e2) = (lw::<0>(w2), lw::<1>(w2), lw::<2>(w2));
-    let s0 = _mm512_add_epi16(_mm512_add_epi16(a0, c0), e0);
-    let s1 = _mm512_add_epi16(_mm512_add_epi16(a1, c1), e1);
-    let s2 = _mm512_add_epi16(_mm512_add_epi16(a2, c2), e2);
-    let t = _mm512_add_epi16(s0, s2);
-    _mm512_add_epi16(
-        _mm512_add_epi16(
-            _mm512_add_epi16(_mm512_slli_epi16::<1>(t), t),
-            _mm512_add_epi16(c0, c2),
-        ),
-        _mm512_slli_epi16::<2>(s1),
-    )
-}
-
-/// Aynı ağırlıklar, dword (16 piksel; `O` ∈ {0, 16}).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn b3_toplam<const O: usize, const O1: usize, const O2: usize>(
-    w0: &[i32; 34],
-    w1: &[i32; 34],
-    w2: &[i32; 34],
-) -> __m512i {
-    let (a0, c0, e0) = (ld::<O>(w0), ld::<O1>(w0), ld::<O2>(w0));
-    let (a1, c1, e1) = (ld::<O>(w1), ld::<O1>(w1), ld::<O2>(w1));
-    let (a2, c2, e2) = (ld::<O>(w2), ld::<O1>(w2), ld::<O2>(w2));
-    let s0 = _mm512_add_epi32(_mm512_add_epi32(a0, c0), e0);
-    let s1 = _mm512_add_epi32(_mm512_add_epi32(a1, c1), e1);
-    let s2 = _mm512_add_epi32(_mm512_add_epi32(a2, c2), e2);
-    let t = _mm512_add_epi32(s0, s2);
-    _mm512_add_epi32(
-        _mm512_add_epi32(
-            _mm512_add_epi32(_mm512_slli_epi32::<1>(t), t),
-            _mm512_add_epi32(c0, c2),
-        ),
-        _mm512_slli_epi32::<2>(s1),
-    )
-}
-
 /// 565 ağırlığı (`5·S + orta`): `x` (sözcük).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
@@ -634,34 +590,176 @@ fn yaz32(dst: &mut [u8], off: usize, n: usize, srcw: __m512i, v: __m512i) {
     }
 }
 
+/// 3×3 komşu ağırlıklandırmasının satırlar arası durumu (dav1d `.n`): `222`
+/// (geçerli satır) ve `343` (önceki satır, `cur` yuvası) toplamları; `x` sözcük,
+/// `b'` dword satırlarında, sütun `x` dizin `x`te.
+pub(crate) struct Nb3 {
+    x222: X16,
+    x343: [X16; 2],
+    b222: A32,
+    b343: [A32; 2],
+}
+
+impl Nb3 {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            x222: X16([0; ABL]),
+            x343: [X16([0; ABL]); 2],
+            b222: A32([0; ABL]),
+            b343: [A32([0; ABL]); 2],
+        }
+    }
+}
+
+/// 5×5 durumu: önceki `a|b` satırının `565` toplamı (`x` sözcük, `b'` dword).
+pub(crate) struct Nb5 {
+    x: X16,
+    b: A32,
+}
+
+impl Nb5 {
+    #[inline(always)]
+    pub(crate) fn new() -> Self {
+        Self {
+            x: X16([0; ABL]),
+            b: A32([0; ABL]),
+        }
+    }
+}
+
+/// `(222, 343)` sözcük: `(2S, 4·2S − (x0 + x2))`, `S = x0 + x1 + x2`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-pub(crate) fn fin3<const K: usize>(
+fn nx(w: &[i16; 34]) -> (__m512i, __m512i) {
+    let (x0, x1, x2) = (lw::<0>(w), lw::<1>(w), lw::<2>(w));
+    let e = _mm512_add_epi16(x0, x2);
+    let s = _mm512_add_epi16(e, x1);
+    let n222 = _mm512_add_epi16(s, s);
+    (n222, _mm512_sub_epi16(_mm512_add_epi16(n222, n222), e))
+}
+
+/// Aynısı dword (16 piksel; `O` ∈ {0, 16}).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn nb<const O: usize, const O1: usize, const O2: usize>(w: &[i32; 34]) -> (__m512i, __m512i) {
+    let (x0, x1, x2) = (ld::<O>(w), ld::<O1>(w), ld::<O2>(w));
+    let e = _mm512_add_epi32(x0, x2);
+    let s = _mm512_add_epi32(e, x1);
+    let n222 = _mm512_add_epi32(s, s);
+    (n222, _mm512_sub_epi32(_mm512_add_epi32(n222, n222), e))
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn ldx(a: &[i16; ABL], x: usize) -> __m512i {
+    mem::load_i16x32(mem::chunk::<i16, 32>(a, x))
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn ldb(a: &[i32; ABL], x: usize) -> __m512i {
+    mem::load_i32x16(mem::chunk::<i32, 16>(a, x))
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn stx(a: &mut [i16; ABL], x: usize, v: __m512i) {
+    mem::store_i16x32(mem::chunk_mut::<i16, 32>(a, x), v);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn stb(a: &mut [i32; ABL], x: usize, v: __m512i) {
+    mem::store_i32x16(mem::chunk_mut::<i32, 16>(a, x), v);
+}
+
+/// İlk iki `a|b` satırından (`ab[-1]` = yuva 0, `ab[0]` = yuva 1) 3×3 durumu.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+pub(crate) fn prep3(nb3: &mut Nb3, ab: &Ab16<2>, w: usize) {
+    let mut x = 0usize;
+    while x < w {
+        let (_, mx) = nx(mem::chunk::<i16, 34>(&ab.x[0].0, x));
+        let (dx, ex) = nx(mem::chunk::<i16, 34>(&ab.x[1].0, x));
+        stx(&mut nb3.x343[0].0, x, mx);
+        stx(&mut nb3.x343[1].0, x, ex);
+        stx(&mut nb3.x222.0, x, dx);
+        let (wm, w0) = (
+            mem::chunk::<i32, 34>(&ab.b[0].0, x),
+            mem::chunk::<i32, 34>(&ab.b[1].0, x),
+        );
+        let (_, m_lo) = nb::<0, 1, 2>(wm);
+        let (_, m_hi) = nb::<16, 17, 18>(wm);
+        let (d_lo, e_lo) = nb::<0, 1, 2>(w0);
+        let (d_hi, e_hi) = nb::<16, 17, 18>(w0);
+        stb(&mut nb3.b343[0].0, x, m_lo);
+        stb(&mut nb3.b343[0].0, x + 16, m_hi);
+        stb(&mut nb3.b343[1].0, x, e_lo);
+        stb(&mut nb3.b343[1].0, x + 16, e_hi);
+        stb(&mut nb3.b222.0, x, d_lo);
+        stb(&mut nb3.b222.0, x + 16, d_hi);
+        x += 32;
+    }
+}
+
+/// İlk `a|b` satırının (yuva 0) `565` durumunu kurar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+pub(crate) fn prep5<const K: usize>(nb5: &mut Nb5, ab: &Ab16<K>, w: usize) {
+    let mut x = 0usize;
+    while x < w {
+        stx(&mut nb5.x.0, x, x565(mem::chunk::<i16, 34>(&ab.x[0].0, x)));
+        let wb = mem::chunk::<i32, 34>(&ab.b[0].0, x);
+        stb(&mut nb5.b.0, x, b565::<0, 1, 2>(wb));
+        stb(&mut nb5.b.0, x + 16, b565::<16, 17, 18>(wb));
+        x += 32;
+    }
+}
+
+/// Yeni `a|b` satırı (`ab` yuva `s`, = `ab[y+1]`) ile çıktı satırı `y`; durumu
+/// günceller. Çağıran sonra `cur`u çevirir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+pub(crate) fn fin3n<const K: usize>(
     dst: &mut [u8],
     row_off: usize,
+    nb3: &mut Nb3,
+    cur: usize,
     ab: &Ab16<K>,
-    ap: [usize; 3],
+    s: usize,
     w: usize,
     w1: i32,
 ) {
     let wv = _mm512_set1_epi16((w1 << 4) as i16);
-    let (x0, x1, x2) = (&ab.x[ap[0]].0, &ab.x[ap[1]].0, &ab.x[ap[2]].0);
-    let (b0, b1, b2) = (&ab.b[ap[0]].0, &ab.b[ap[1]].0, &ab.b[ap[2]].0);
     let mut x = 0usize;
     while x < w {
         let n = w - x;
-        let a = x3_toplam(
-            mem::chunk::<i16, 34>(x0, x),
-            mem::chunk::<i16, 34>(x1, x),
-            mem::chunk::<i16, 34>(x2, x),
+        let (nx222, nx343) = nx(mem::chunk::<i16, 34>(&ab.x[s].0, x));
+        let (ox222, ox343) = (ldx(&nb3.x222.0, x), ldx(&nb3.x343[cur].0, x));
+        stx(&mut nb3.x222.0, x, nx222);
+        stx(&mut nb3.x343[cur].0, x, nx343);
+        let a = _mm512_add_epi16(
+            _mm512_add_epi16(ox222, ox343),
+            _mm512_add_epi16(ox222, nx343),
         );
-        let (wb0, wb1, wb2) = (
-            mem::chunk::<i32, 34>(b0, x),
-            mem::chunk::<i32, 34>(b1, x),
-            mem::chunk::<i32, 34>(b2, x),
+        let wb = mem::chunk::<i32, 34>(&ab.b[s].0, x);
+        let (n222_0, n343_0) = nb::<0, 1, 2>(wb);
+        let (n222_1, n343_1) = nb::<16, 17, 18>(wb);
+        let (o222_0, o222_1) = (ldb(&nb3.b222.0, x), ldb(&nb3.b222.0, x + 16));
+        let (o343_0, o343_1) = (ldb(&nb3.b343[cur].0, x), ldb(&nb3.b343[cur].0, x + 16));
+        stb(&mut nb3.b222.0, x, n222_0);
+        stb(&mut nb3.b222.0, x + 16, n222_1);
+        stb(&mut nb3.b343[cur].0, x, n343_0);
+        stb(&mut nb3.b343[cur].0, x + 16, n343_1);
+        let bl = _mm512_add_epi32(
+            _mm512_add_epi32(o222_0, o343_0),
+            _mm512_add_epi32(o222_0, n343_0),
         );
-        let bl = b3_toplam::<0, 1, 2>(wb0, wb1, wb2);
-        let bh = b3_toplam::<16, 17, 18>(wb0, wb1, wb2);
+        let bh = _mm512_add_epi32(
+            _mm512_add_epi32(o222_1, o343_1),
+            _mm512_add_epi32(o222_1, n343_1),
+        );
         let (srcw, s0, s1) = kaynak32(dst, row_off + 2 * x, n);
         let t = sureklilik::<9>(a, bl, bh, s0, s1);
         yaz32(dst, row_off + 2 * x, n, srcw, _mm512_mulhrs_epi16(t, wv));
@@ -669,29 +767,31 @@ pub(crate) fn fin3<const K: usize>(
     }
 }
 
+/// 5×5: yeni `a|b` satırı (yuva 0) ile çift satır (önceki + yeni `565`),
+/// `h` = 2 ise ardından tek satır (yeni `565`); durum yeni `565`e ilerler.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-pub(crate) fn fin5(
+pub(crate) fn fin5n<const K: usize>(
     dst: &mut [u8],
     row_off: usize,
     stride: usize,
-    ab: &Ab16<2>,
-    ap: [usize; 2],
+    nb5: &mut Nb5,
+    ab: &Ab16<K>,
     w: usize,
     h: usize,
     w0: i32,
 ) {
     let wv = _mm512_set1_epi16((w0 << 4) as i16);
-    let (xa, xb) = (&ab.x[ap[0]].0, &ab.x[ap[1]].0);
-    let (ba, bb) = (&ab.b[ap[0]].0, &ab.b[ap[1]].0);
     let mut x = 0usize;
     while x < w {
         let n = w - x;
-        let pa = x565(mem::chunk::<i16, 34>(xa, x));
-        let pb = x565(mem::chunk::<i16, 34>(xb, x));
-        let (wa, wb) = (mem::chunk::<i32, 34>(ba, x), mem::chunk::<i32, 34>(bb, x));
-        let (ea0, eb0) = (b565::<0, 1, 2>(wa), b565::<0, 1, 2>(wb));
-        let (ea1, eb1) = (b565::<16, 17, 18>(wa), b565::<16, 17, 18>(wb));
+        let pb = x565(mem::chunk::<i16, 34>(&ab.x[0].0, x));
+        let wb = mem::chunk::<i32, 34>(&ab.b[0].0, x);
+        let (eb0, eb1) = (b565::<0, 1, 2>(wb), b565::<16, 17, 18>(wb));
+        let (pa, ea0, ea1) = (ldx(&nb5.x.0, x), ldb(&nb5.b.0, x), ldb(&nb5.b.0, x + 16));
+        stx(&mut nb5.x.0, x, pb);
+        stb(&mut nb5.b.0, x, eb0);
+        stb(&mut nb5.b.0, x + 16, eb1);
         let (srcw, s0, s1) = kaynak32(dst, row_off + 2 * x, n);
         let t = sureklilik::<9>(
             _mm512_add_epi16(pa, pb),
@@ -711,16 +811,19 @@ pub(crate) fn fin5(
     }
 }
 
+/// Karma, durumlu: 5×5 yeni satırı (`ab5` yuva 0) ve 3×3 yeni satırları (`ab3`
+/// yuva 0, `h` = 2 ise yuva 1); `h` = 2 sonrası `cur` aynı kalır.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-pub(crate) fn fin_mix(
+pub(crate) fn fin_mix_n<const K5: usize>(
     dst: &mut [u8],
     row_off: usize,
     stride: usize,
-    ab5: &Ab16<2>,
-    ap5: [usize; 2],
-    ab3: &Ab16<4>,
-    ap3: [usize; 4],
+    nb5: &mut Nb5,
+    ab5: &Ab16<K5>,
+    nb3: &mut Nb3,
+    cur: usize,
+    ab3: &Ab16<2>,
     w: usize,
     h: usize,
     w0: i32,
@@ -728,30 +831,40 @@ pub(crate) fn fin_mix(
 ) {
     let wp = _mm512_set1_epi32((w0 & 0xffff) | (w1 << 16));
     let rnd = _mm512_set1_epi32(1 << 10);
-    let (xa, xb) = (&ab5.x[ap5[0]].0, &ab5.x[ap5[1]].0);
-    let (ba, bb) = (&ab5.b[ap5[0]].0, &ab5.b[ap5[1]].0);
-    let (r3x, r3b) = (
-        [
-            &ab3.x[ap3[0]].0,
-            &ab3.x[ap3[1]].0,
-            &ab3.x[ap3[2]].0,
-            &ab3.x[ap3[3]].0,
-        ],
-        [
-            &ab3.b[ap3[0]].0,
-            &ab3.b[ap3[1]].0,
-            &ab3.b[ap3[2]].0,
-            &ab3.b[ap3[3]].0,
-        ],
-    );
     let mut x = 0usize;
     while x < w {
         let n = w - x;
-        let pa = x565(mem::chunk::<i16, 34>(xa, x));
-        let pb = x565(mem::chunk::<i16, 34>(xb, x));
-        let (wa, wb) = (mem::chunk::<i32, 34>(ba, x), mem::chunk::<i32, 34>(bb, x));
-        let (ea0, eb0) = (b565::<0, 1, 2>(wa), b565::<0, 1, 2>(wb));
-        let (ea1, eb1) = (b565::<16, 17, 18>(wa), b565::<16, 17, 18>(wb));
+        // 5×5
+        let pb = x565(mem::chunk::<i16, 34>(&ab5.x[0].0, x));
+        let wb5 = mem::chunk::<i32, 34>(&ab5.b[0].0, x);
+        let (eb0, eb1) = (b565::<0, 1, 2>(wb5), b565::<16, 17, 18>(wb5));
+        let (pa, ea0, ea1) = (ldx(&nb5.x.0, x), ldb(&nb5.b.0, x), ldb(&nb5.b.0, x + 16));
+        stx(&mut nb5.x.0, x, pb);
+        stb(&mut nb5.b.0, x, eb0);
+        stb(&mut nb5.b.0, x + 16, eb1);
+        // 3×3 ilk yeni satır
+        let (nx222, nx343) = nx(mem::chunk::<i16, 34>(&ab3.x[0].0, x));
+        let (ox222, ox343) = (ldx(&nb3.x222.0, x), ldx(&nb3.x343[cur].0, x));
+        stx(&mut nb3.x343[cur].0, x, nx343);
+        let a3 = _mm512_add_epi16(
+            _mm512_add_epi16(ox222, ox343),
+            _mm512_add_epi16(ox222, nx343),
+        );
+        let wb3 = mem::chunk::<i32, 34>(&ab3.b[0].0, x);
+        let (n222_0, n343_0) = nb::<0, 1, 2>(wb3);
+        let (n222_1, n343_1) = nb::<16, 17, 18>(wb3);
+        let (o222_0, o222_1) = (ldb(&nb3.b222.0, x), ldb(&nb3.b222.0, x + 16));
+        let (o343_0, o343_1) = (ldb(&nb3.b343[cur].0, x), ldb(&nb3.b343[cur].0, x + 16));
+        stb(&mut nb3.b343[cur].0, x, n343_0);
+        stb(&mut nb3.b343[cur].0, x + 16, n343_1);
+        let bl = _mm512_add_epi32(
+            _mm512_add_epi32(o222_0, o343_0),
+            _mm512_add_epi32(o222_0, n343_0),
+        );
+        let bh = _mm512_add_epi32(
+            _mm512_add_epi32(o222_1, o343_1),
+            _mm512_add_epi32(o222_1, n343_1),
+        );
         let (srcw, s0, s1) = kaynak32(dst, row_off + 2 * x, n);
         let t5 = sureklilik::<9>(
             _mm512_add_epi16(pa, pb),
@@ -760,21 +873,6 @@ pub(crate) fn fin_mix(
             s0,
             s1,
         );
-        let wx = [
-            mem::chunk::<i16, 34>(r3x[0], x),
-            mem::chunk::<i16, 34>(r3x[1], x),
-            mem::chunk::<i16, 34>(r3x[2], x),
-            mem::chunk::<i16, 34>(r3x[3], x),
-        ];
-        let wbv = [
-            mem::chunk::<i32, 34>(r3b[0], x),
-            mem::chunk::<i32, 34>(r3b[1], x),
-            mem::chunk::<i32, 34>(r3b[2], x),
-            mem::chunk::<i32, 34>(r3b[3], x),
-        ];
-        let a3 = x3_toplam(wx[0], wx[1], wx[2]);
-        let bl = b3_toplam::<0, 1, 2>(wbv[0], wbv[1], wbv[2]);
-        let bh = b3_toplam::<16, 17, 18>(wbv[0], wbv[1], wbv[2]);
         let t3 = sureklilik::<9>(a3, bl, bh, s0, s1);
         yaz32(
             dst,
@@ -784,14 +882,42 @@ pub(crate) fn fin_mix(
             karma_birlestir(t5, t3, wp, rnd),
         );
         if h > 1 {
+            let (mx222, mx343) = nx(mem::chunk::<i16, 34>(&ab3.x[1].0, x));
+            let px343 = ldx(&nb3.x343[cur ^ 1].0, x);
+            stx(&mut nb3.x343[cur ^ 1].0, x, mx343);
+            stx(&mut nb3.x222.0, x, mx222);
+            let a3 = _mm512_add_epi16(
+                _mm512_add_epi16(nx222, px343),
+                _mm512_add_epi16(nx222, mx343),
+            );
+            let wb3 = mem::chunk::<i32, 34>(&ab3.b[1].0, x);
+            let (m222_0, m343_0) = nb::<0, 1, 2>(wb3);
+            let (m222_1, m343_1) = nb::<16, 17, 18>(wb3);
+            let (p343_0, p343_1) = (
+                ldb(&nb3.b343[cur ^ 1].0, x),
+                ldb(&nb3.b343[cur ^ 1].0, x + 16),
+            );
+            stb(&mut nb3.b343[cur ^ 1].0, x, m343_0);
+            stb(&mut nb3.b343[cur ^ 1].0, x + 16, m343_1);
+            stb(&mut nb3.b222.0, x, m222_0);
+            stb(&mut nb3.b222.0, x + 16, m222_1);
+            let bl = _mm512_add_epi32(
+                _mm512_add_epi32(n222_0, p343_0),
+                _mm512_add_epi32(n222_0, m343_0),
+            );
+            let bh = _mm512_add_epi32(
+                _mm512_add_epi32(n222_1, p343_1),
+                _mm512_add_epi32(n222_1, m343_1),
+            );
             let o1 = row_off + stride + 2 * x;
             let (srcw, s0, s1) = kaynak32(dst, o1, n);
             let t5 = sureklilik::<8>(pb, eb0, eb1, s0, s1);
-            let a3 = x3_toplam(wx[1], wx[2], wx[3]);
-            let bl = b3_toplam::<0, 1, 2>(wbv[1], wbv[2], wbv[3]);
-            let bh = b3_toplam::<16, 17, 18>(wbv[1], wbv[2], wbv[3]);
             let t3 = sureklilik::<9>(a3, bl, bh, s0, s1);
             yaz32(dst, o1, n, srcw, karma_birlestir(t5, t3, wp, rnd));
+        } else {
+            stx(&mut nb3.x222.0, x, nx222);
+            stb(&mut nb3.b222.0, x, n222_0);
+            stb(&mut nb3.b222.0, x + 16, n222_1);
         }
         x += 32;
     }
