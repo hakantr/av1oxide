@@ -86,6 +86,18 @@ pub(crate) struct Row8<'a> {
 /// `row` için [`Row8`] kurar (`R` = sol/sağ erişim: 3×3 için 2, diğerleri 3).
 #[inline(always)]
 pub(crate) fn row8<'a, const R: usize>(c: &LrCtx<'a>, dst: &'a [u8], row: RowRef) -> Row8<'a> {
+    row8_at::<R>(c, dst, row, 0)
+}
+
+/// [`row8`]; `dst`, tam hedef diliminin `dst_taban`. baytından başlayan alt
+/// dilimdir (`Main(r)` satırı `r·stride − dst_taban` ofsetindedir).
+#[inline(always)]
+pub(crate) fn row8_at<'a, const R: usize>(
+    c: &LrCtx<'a>,
+    dst: &'a [u8],
+    row: RowRef,
+    dst_taban: usize,
+) -> Row8<'a> {
     let w = c.w;
     let have_left = c.edges.contains(LrEdgeFlags::HAVE_LEFT);
     let rreach = if c.edges.contains(LrEdgeFlags::HAVE_RIGHT) {
@@ -95,7 +107,7 @@ pub(crate) fn row8<'a, const R: usize>(c: &LrCtx<'a>, dst: &'a [u8], row: RowRef
     };
     match row {
         RowRef::Main(r) => {
-            let base = r * c.stride;
+            let base = r * c.stride - dst_taban;
             let s = &dst[base..base + w + rreach];
             let ext = if have_left {
                 let l = r * 4 + 4 - R;
@@ -124,6 +136,25 @@ pub(crate) fn row8<'a, const R: usize>(c: &LrCtx<'a>, dst: &'a [u8], row: RowRef
                 plast: s[lead + w - 1],
             }
         }
+    }
+}
+
+/// Yığın `k` için 64 baytlık pencere: bayt `i` = piksel `32·k − R + i`
+/// (sol komşular `ext`, sağ taraf `plast`).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+pub(crate) fn pencere64<const R: usize>(row: &Row8<'_>, k: usize) -> __m512i {
+    let s = row.s;
+    if row.lead == R || k > 0 {
+        let off = 32 * k + row.lead - R;
+        if off + 64 <= s.len() {
+            return mem::load_u8x64(mem::chunk::<u8, 64>(s, off));
+        }
+        mem::load_u8x64_fill(s, off, _mm512_set1_epi8(row.plast as i8))
+    } else {
+        let v0 = mem::load_u8x64_fill(s, 0, _mm512_set1_epi8(row.plast as i8));
+        let kay = mem::load_u8x64(if R == 3 { &KAYDIR3 } else { &KAYDIR2 });
+        _mm512_permutex2var_epi8(v0, kay, _mm512_set1_epi32(row.ext as i32))
     }
 }
 

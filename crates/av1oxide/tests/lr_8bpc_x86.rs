@@ -1219,7 +1219,7 @@ fn test_lr_8bpc_isa_sinir_denetimi() {
     assert!(avx512_bulundu >= 1, "lr_avx512 sembolü bulunmalı");
 }
 
-/// AVX512ICL SGR çekirdekleri (5×5 / 3×3 / karma): `1..=100` her genişlik,
+/// AVX512ICL Wiener (7/5 dokunuş) ve SGR çekirdekleri (5×5 / 3×3 / karma): `1..=100` her genişlik,
 /// 16 kenar bayrağı, uç piksel örüntüleri (rastgele, 0/255 dama, sabit 255,
 /// sabit 0) ve gerçekçi `s`/`w` parametreleriyle skaler gövdeye bit düzeyinde
 /// eşitlik (kutu toplamı sınırları, `a|b` paketleme taşması, `i16` doyurma).
@@ -1234,7 +1234,7 @@ fn test_lr_8bpc_sgr_avx512_genislik_ve_ucdeger_taramasi() {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut rng = Rng(0x2026_1203_00c0_ffee);
-    for func in 2..5usize {
+    for func in 0..5usize {
         let reach = if func == 3 { 2 } else { 3 };
         let f_ref = kernel_of(&t.skaler, func);
         let f_yeni = kernel_of(&t.avx512, func);
@@ -1310,8 +1310,89 @@ fn test_lr_8bpc_sgr_avx512_genislik_ve_ucdeger_taramasi() {
                     );
                     assert_eq!(
                         out, ref_dst,
-                        "avx512icl SGR skaler farkı (func={func} w={w} h={h} edges={e_bits:04b} desen={desen})"
+                        "avx512icl LR skaler farkı (func={func} w={w} h={h} edges={e_bits:04b} desen={desen})"
                     );
+                }
+            }
+        }
+    }
+    // Wiener: sınır dokunuş birleşimleri (`f3 ∈ [-128, 90]`) ve uç piksel örüntüleri.
+    let f_ref = kernel_of(&t.skaler, 0);
+    let f_yeni = kernel_of(&t.avx512, 0);
+    let uclar = [
+        (-5i16, -23i16, -17i16),
+        (10, 8, 46),
+        (10, -23, 46),
+        (-5, 8, -17),
+    ];
+    for &(a0, a1, a2) in &uclar {
+        for &(b0, b1, b2) in &uclar {
+            let mut filter = [[0i16; 8]; 2];
+            for (k, (x0, x1, x2)) in [(a0, a1, a2), (b0, b1, b2)].into_iter().enumerate() {
+                filter[k][0] = x0;
+                filter[k][6] = x0;
+                filter[k][1] = x1;
+                filter[k][5] = x1;
+                filter[k][2] = x2;
+                filter[k][4] = x2;
+                filter[k][3] = if k == 0 {
+                    -(x0 + x1 + x2) * 2
+                } else {
+                    128 - (x0 + x1 + x2) * 2
+                };
+            }
+            let params = LrParams::Wiener { filter };
+            for &w in &[33usize, 64, 97, 256] {
+                for &h in &[9usize, 17] {
+                    for desen in 0..3u32 {
+                        let edges = LrEdgeFlags::ALL;
+                        let stride = w + 3 + 1;
+                        let dst_len = (h - 1) * stride + w + 3;
+                        let mut piksel = |i: usize| -> u8 {
+                            match desen {
+                                0 => rng.aralik(0, 255) as u8,
+                                1 if i.is_multiple_of(2) => 0,
+                                _ => 255,
+                            }
+                        };
+                        let orig: Vec<u8> = (0..dst_len).map(&mut piksel).collect();
+                        let left: Vec<u8> = (0..h * 4).map(&mut piksel).collect();
+                        let lpf_stride = 3 + w + 3 + 2;
+                        let lpf: Vec<u8> =
+                            (0..7 * lpf_stride + 3 + w + 3).map(&mut piksel).collect();
+                        let mut ref_dst = orig.clone();
+                        f_ref(
+                            &mut ref_dst,
+                            stride,
+                            &left,
+                            &lpf,
+                            lpf_stride,
+                            3,
+                            w,
+                            h,
+                            &params,
+                            edges,
+                            LrBitDepth::B8,
+                        );
+                        let mut out = orig.clone();
+                        f_yeni(
+                            &mut out,
+                            stride,
+                            &left,
+                            &lpf,
+                            lpf_stride,
+                            3,
+                            w,
+                            h,
+                            &params,
+                            edges,
+                            LrBitDepth::B8,
+                        );
+                        assert_eq!(
+                            out, ref_dst,
+                            "avx512icl Wiener uç dokunuş farkı (w={w} h={h} desen={desen})"
+                        );
+                    }
                 }
             }
         }

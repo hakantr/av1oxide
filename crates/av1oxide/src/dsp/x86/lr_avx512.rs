@@ -49,6 +49,7 @@ use crate::dsp::lr::{
 use crate::dsp::x86::lr_avx512_sgr::{
     Ab, Sums, fin_mix, fin3, fin5, h3_satir, h5_satir, h35_satir, row8, vert3, vert5,
 };
+use crate::dsp::x86::lr_avx512_wiener::{WienerK, wiener_hizli_giris};
 use crate::dsp::x86::lr_sse2::{HOR_STRIDE, LrCtx, PAD_ROW_LEN, RowRef, pad_row_8bpc};
 use crate::dsp::x86::mem;
 
@@ -673,6 +674,9 @@ fn serit_onceden_getir(dst: &[u8], stride: usize, w: usize, h: usize) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn wiener_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, filter: &[[i16; 8]; 2]) {
     serit_onceden_getir(dst, c.stride, c.w, h);
+    if let Some(k) = WienerK::yeni(filter) {
+        return wiener_hizli_giris(dst, c, h, &k);
+    }
     let fh = &filter[0];
     let fv = &filter[1];
     let mut st = WienerAvx512State {
