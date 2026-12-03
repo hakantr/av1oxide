@@ -4378,8 +4378,275 @@ impl<'a> Dec<'a> {
         if dsp_trace().frame_ok(self.frame_no) || probe::enabled() {
             self.recon_b_intra_tani(msac, cdf, bs, intra_edge_flags, b)
         } else {
-            self.recon_b_intra_impl::<false>(msac, cdf, bs, intra_edge_flags, b)
+            self.recon_b_intra_hizli(msac, cdf, bs, intra_edge_flags, b)
         }
+    }
+
+    /// Üretim yolu: tek parçalı, her düzlemde tek dönüşümlü, paletsiz intra blok
+    /// için düz (döngüsüz) gövde; diğer bloklar genel `recon_b_intra_impl`'a düşer.
+    ///
+    /// Döngüsüz yazım, döngü değişmezi olarak öne çekilen türetilmiş boyutların
+    /// (4*bw, txw*4, kaydırmalar) her blokta yığına yazılmasını önler.
+    #[inline(always)]
+    fn recon_b_intra_hizli(
+        &mut self,
+        msac: &mut MsacContext<'_>,
+        cdf: &mut CdfContext,
+        bs: u8,
+        intra_edge_flags: u8,
+        b: &Av1Block,
+    ) -> Result<()> {
+        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
+        let bw4 = usize::from(b_dim[0]);
+        let bh4 = usize::from(b_dim[1]);
+        let bx0 = self.bx;
+        let by0 = self.by;
+        let w4 = bw4.min(self.bw - bx0);
+        let h4 = bh4.min(self.bh - by0);
+        let ss_hor = self.ss_hor;
+        let ss_ver = self.ss_ver;
+        let cw4 = (w4 + ss_hor) >> ss_hor;
+        let ch4 = (h4 + ss_ver) >> ss_ver;
+        let has_chroma =
+            self.has_chroma && (bw4 > ss_hor || bx0 & 1 != 0) && (bh4 > ss_ver || by0 & 1 != 0);
+        let t_dim = t::TXFM_DIMENSIONS[usize::from(b.tx)];
+        let uv_t_dim = t::TXFM_DIMENSIONS[usize::from(b.uvtx)];
+        let txw = usize::from(t_dim[0]);
+        let txh = usize::from(t_dim[1]);
+        let uv_txw = usize::from(uv_t_dim[0]);
+        let uv_txh = usize::from(uv_t_dim[1]);
+        if w4 > 16
+            || h4 > 16
+            || txw < w4
+            || txh < h4
+            || b.pal_sz[0] != 0
+            || (has_chroma && (b.pal_sz[1] != 0 || uv_txw < cw4 || uv_txh < ch4))
+        {
+            return self.recon_b_intra_impl::<false>(msac, cdf, bs, intra_edge_flags, b);
+        }
+        let bx4 = bx0 & 31;
+        let by4 = by0 & 31;
+        let ai = bx0 >> 5;
+        let bw = self.bw;
+        let bh = self.bh;
+        let bpp = self.bd.bytes_per_sample();
+        let bd = self.bd;
+        let bitdepth_max = bd.max_sample() as u16;
+        let intra_edge_filter_flag = i32::from(self.seq.intra_edge_filter) << 10;
+        let ipred = self.bdsp.ipred();
+        let seg_id = usize::from(b.seg_id);
+        let dq_seg = self.dq[seg_id];
+        let y_mode_nofilt = if b.y_mode == FILTER_PRED {
+            t::FILTER_MODE_TO_Y_MODE[b.y_angle.clamp(0, 4) as usize]
+        } else {
+            b.y_mode
+        };
+        let fast_tx = !b.skip;
+        let env_base = CoefEnv {
+            lossless: self.hdr.segmentation.lossless[seg_id],
+            reduced_txtp: self.hdr.reduced_txtp_set,
+            seg_qidx: self.hdr.segmentation.qidx[seg_id],
+            bit_depth: bd,
+            ss_ver: ss_ver != 0,
+            ss_hor: ss_hor != 0,
+            dq: &dq_seg,
+            qm: if self.hdr.quant.qm {
+                Some(crate::decode::coef::QmSel {
+                    level: self.hdr.quant.qm_y,
+                    class: 0,
+                    tx: b.tx,
+                })
+            } else {
+                None
+            },
+            inter: !b.intra,
+            txtp_hint: 0,
+        };
+
+        // --- luma: tek dönüşüm ----------------------------------------------
+        let y_stride = self.pic.stride[0];
+        let intra_flags = sm_flag(&self.blocks.above[self.above_base + ai], bx4)
+            | sm_flag(&self.blocks.left, by4)
+            | intra_edge_filter_flag;
+        let dst_off = self.pic.off(0, 4 * bx0, 4 * by0);
+        let edge_ctx_y = EdgeCtx {
+            col_start: self.col_start,
+            row_start: self.row_start,
+            col_end: self.col_end,
+            row_end: self.row_end,
+            stride: y_stride,
+            mode_in: b.y_mode,
+            angle_in: b.y_angle,
+            tw: txw,
+            th: txh,
+            filter_edge: self.seq.intra_edge_filter,
+            topleft_off: 128 * bpp,
+            bd,
+        };
+        let prepared = prepare_intra_edges_ctx(
+            &edge_ctx_y,
+            &self.pic.data[0],
+            bx0,
+            by0,
+            intra_edge_flags & (EDGE_I444_TOP_HAS_RIGHT | EDGE_I444_LEFT_HAS_BOTTOM),
+            dst_off,
+            &mut self.scratch.edge,
+        );
+        ipred.intra_pred[usize::from(prepared.mode)](
+            &mut self.pic.data[0][dst_off..],
+            y_stride,
+            Edge::new(&self.scratch.edge, 128 * bpp),
+            txw * 4,
+            txh * 4,
+            (prepared.angle | intra_flags) as usize,
+            4 * bw - 4 * bx0,
+            4 * bh - 4 * by0,
+            bd,
+            bitdepth_max,
+        );
+        if fast_tx {
+            let tx_ctx_y = TxLoopCtx {
+                env: env_base,
+                tx_size: TxSize::from_index(usize::from(b.tx))
+                    .ok_or(Error::InvalidData("geçersiz tx boyutu"))?,
+                bs,
+                y_mode_nofilt,
+                uv_mode: b.uv_mode,
+                plane: 0,
+                tx: b.tx,
+                txw,
+                txh,
+            };
+            self.decode_tx_coefs_fast(msac, cdf, &tx_ctx_y, dst_off, bx0, by0)?;
+        }
+
+        // --- kroma: tek dönüşüm / düzlem --------------------------------------
+        if has_chroma {
+            if b.uv_mode == CFL_PRED {
+                self.recon_uv_pre::<false>(
+                    b,
+                    bw,
+                    bh,
+                    txw,
+                    txh,
+                    uv_txw,
+                    uv_txh,
+                    cw4,
+                    ch4,
+                    (bw4 + ss_hor) >> ss_hor,
+                    (bh4 + ss_ver) >> ss_ver,
+                )?;
+            }
+            let (chroma_tr_mask, chroma_bl_mask) = chroma_edge_masks(self.seq.layout.raw());
+            let uv_stride = self.pic.stride[1];
+            let sm_uv = sm_uv_flag(&self.blocks.above[self.above_base + ai], bx4 >> ss_hor)
+                | sm_uv_flag(&self.blocks.left, by4 >> ss_ver);
+            let uv_edge_flags = (if intra_edge_flags & chroma_tr_mask == 0 {
+                0
+            } else {
+                EDGE_I444_TOP_HAS_RIGHT
+            }) | (if intra_edge_flags & chroma_bl_mask == 0 {
+                0
+            } else {
+                EDGE_I444_LEFT_HAS_BOTTOM
+            });
+            let px = bx0 >> ss_hor;
+            let py = by0 >> ss_ver;
+            let edge_ctx_uv = EdgeCtx {
+                col_start: self.col_start >> ss_hor,
+                row_start: self.row_start >> ss_ver,
+                col_end: self.col_end >> ss_hor,
+                row_end: self.row_end >> ss_ver,
+                stride: uv_stride,
+                mode_in: if b.uv_mode == CFL_PRED {
+                    DC_PRED
+                } else {
+                    b.uv_mode
+                },
+                angle_in: b.uv_angle,
+                tw: uv_txw,
+                th: uv_txh,
+                filter_edge: self.seq.intra_edge_filter,
+                topleft_off: 128 * bpp,
+                bd,
+            };
+            let max_w = (4 * bw + ss_hor - 4 * (bx0 & !ss_hor)) >> ss_hor;
+            let max_h = (4 * bh + ss_ver - 4 * (by0 & !ss_ver)) >> ss_ver;
+            for pl in 0..2 {
+                let has_pred = !(b.uv_mode == CFL_PRED && b.cfl_alpha[pl] != 0);
+                if !has_pred && b.skip {
+                    continue;
+                }
+                let dst_off = self.pic.off(1 + pl, 4 * px, 4 * py);
+                if has_pred {
+                    let prepared = prepare_intra_edges_ctx(
+                        &edge_ctx_uv,
+                        &self.pic.data[1 + pl],
+                        px,
+                        py,
+                        uv_edge_flags,
+                        dst_off,
+                        &mut self.scratch.edge,
+                    );
+                    ipred.intra_pred[usize::from(prepared.mode)](
+                        &mut self.pic.data[1 + pl][dst_off..],
+                        uv_stride,
+                        Edge::new(&self.scratch.edge, 128 * bpp),
+                        uv_txw * 4,
+                        uv_txh * 4,
+                        (prepared.angle | sm_uv | intra_edge_filter_flag) as usize,
+                        max_w,
+                        max_h,
+                        bd,
+                        bitdepth_max,
+                    );
+                }
+                if fast_tx {
+                    let tx_ctx_uv = TxLoopCtx {
+                        env: CoefEnv {
+                            qm: if self.hdr.quant.qm {
+                                Some(crate::decode::coef::QmSel {
+                                    level: if pl == 0 {
+                                        self.hdr.quant.qm_u
+                                    } else {
+                                        self.hdr.quant.qm_v
+                                    },
+                                    class: 1,
+                                    tx: b.uvtx,
+                                })
+                            } else {
+                                None
+                            },
+                            ..env_base
+                        },
+                        tx_size: TxSize::from_index(usize::from(b.uvtx))
+                            .ok_or(Error::InvalidData("geçersiz tx boyutu"))?,
+                        bs,
+                        y_mode_nofilt,
+                        uv_mode: b.uv_mode,
+                        plane: 1 + pl,
+                        tx: b.uvtx,
+                        txw: uv_txw,
+                        txh: uv_txh,
+                    };
+                    self.decode_tx_coefs_fast(msac, cdf, &tx_ctx_uv, dst_off, bx0, by0)?;
+                }
+            }
+        }
+        if b.skip {
+            let above_idx = self.above_base + ai;
+            fill_small(&mut self.blocks.above[above_idx].lcoef, bx4, w4, 0x40);
+            fill_small(&mut self.blocks.left.lcoef, by4, h4, 0x40);
+            if has_chroma {
+                let cbx4 = bx4 >> ss_hor;
+                let cby4 = by4 >> ss_ver;
+                for pl in 0..2 {
+                    fill_small(&mut self.blocks.above[above_idx].ccoef[pl], cbx4, cw4, 0x40);
+                    fill_small(&mut self.blocks.left.ccoef[pl], cby4, ch4, 0x40);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Tanılama açık yol (soğuk).
@@ -4723,146 +4990,9 @@ impl<'a> Dec<'a> {
                     // yalnız tek parçalı bloklarda geçerlidir; dav1d de
                     // CFL için `assert(!init_x && !init_y)` yapar).
                     if init_x == 0 && init_y == 0 {
-                        let uv_stride = self.pic.stride[1];
-                        if b.uv_mode == CFL_PRED {
-                            let y_src_off =
-                                self.pic
-                                    .off(0, 4 * (self.bx & !ss_hor), 4 * (self.by & !ss_ver));
-                            let furthest_r = ((cw4 << ss_hor) + txw - 1) & !(txw - 1);
-                            let furthest_b = ((ch4 << ss_ver) + txh - 1) & !(txh - 1);
-                            // dav1d `recon_tmpl.c:1342-1357`: `y_src` bloğun luma sol-üst
-                            // köşesidir; çekirdek ofset almaz, dilim oradan başlamalıdır.
-                            crate::dsp::profil_olc!(
-                                CflAc,
-                                ipred.cfl_ac[match self.chroma {
-                                    ChromaFormat::C420 => 0,
-                                    ChromaFormat::C422 => 1,
-                                    _ => 2,
-                                }](
-                                    &mut self.scratch.ac,
-                                    &self.pic.data[0][y_src_off..],
-                                    self.pic.stride[0],
-                                    cbw4 - (furthest_r >> ss_hor),
-                                    cbh4 - (furthest_b >> ss_ver),
-                                    cbw4 * 4,
-                                    cbh4 * 4,
-                                    bd,
-                                )
-                            );
-                            for pl in 0..2 {
-                                if b.cfl_alpha[pl] == 0 {
-                                    continue;
-                                }
-                                let px = self.bx >> ss_hor;
-                                let py = self.by >> ss_ver;
-                                let uv_off = self.pic.off(1 + pl, px * 4, py * 4);
-                                let prepared = prepare_intra_edges(
-                                    px,
-                                    px > (col_start >> ss_hor),
-                                    py,
-                                    py > (row_start >> ss_ver),
-                                    col_end >> ss_hor,
-                                    row_end >> ss_ver,
-                                    0,
-                                    &self.pic.data[1 + pl],
-                                    uv_off,
-                                    uv_stride,
-                                    DC_PRED,
-                                    0,
-                                    uv_txw,
-                                    uv_txh,
-                                    false,
-                                    &mut self.scratch.edge,
-                                    128 * bpp,
-                                    bd,
-                                );
-                                let edge_bytes = &self.scratch.edge;
-                                let dst = &mut self.pic.data[1 + pl];
-                                let cfl_mode = match prepared.mode {
-                                    DC_PRED => 0,
-                                    3 => 1, // LEFT_DC_PRED
-                                    4 => 2, // TOP_DC_PRED
-                                    5 => 3, // DC_128_PRED
-                                    _ => {
-                                        return Err(Error::InvalidData(
-                                            "CFL için geçersiz DC modu",
-                                        ));
-                                    }
-                                };
-                                crate::dsp::profil_olc!(
-                                    CflPred,
-                                    ipred.cfl_pred[cfl_mode](
-                                        &mut dst[uv_off..],
-                                        uv_stride,
-                                        Edge::new(edge_bytes, 128 * bpp),
-                                        uv_txw * 4,
-                                        uv_txh * 4,
-                                        &self.scratch.ac,
-                                        b.cfl_alpha[pl],
-                                        bd,
-                                        bitdepth_max,
-                                    )
-                                );
-                                self.probe_pred(
-                                    1,
-                                    1 + pl,
-                                    px * 4,
-                                    py * 4,
-                                    uv_txw * 4,
-                                    uv_txh * 4,
-                                    cfl_mode as i32,
-                                    0,
-                                    0,
-                                    ((4 * bw + ss_hor - 4 * (self.bx & !ss_hor)) >> ss_hor) as i32,
-                                    ((4 * bh + ss_ver - 4 * (self.by & !ss_ver)) >> ss_ver) as i32,
-                                    b.cfl_alpha[pl],
-                                );
-                            }
-                        } else if b.pal_sz[1] != 0 {
-                            let uv_off =
-                                self.pic
-                                    .off(1, 4 * (self.bx >> ss_hor), 4 * (self.by >> ss_ver));
-                            // dav1d `recon_tmpl.c:1412-1416`: U için `pal[1]`, V için `pal[2]`.
-                            // Düzlem başına ayrı 16 baytlık palet; `pal_bytes(1)` yalnız 1.
-                            // düzlemi doldurur, bu yüzden iki ayrı çağrı gerekir.
-                            let pal_u = self.pal_bytes(1);
-                            let pal_v = self.pal_bytes(2);
-                            for pl in 0..2 {
-                                let stride = self.pic.stride[1];
-                                let dst = &mut self.pic.data[1 + pl];
-                                let pal = if pl == 0 {
-                                    &pal_u[16..32]
-                                } else {
-                                    &pal_v[32..48]
-                                };
-                                crate::dsp::profil_olc!(
-                                    PalPred,
-                                    (ipred.pal_pred)(
-                                        &mut dst[uv_off..],
-                                        stride,
-                                        pal,
-                                        &self.scratch.pal_idx_uv,
-                                        cbw4 * 4,
-                                        cbh4 * 4,
-                                        bd,
-                                    )
-                                );
-                                self.probe_pred(
-                                    2,
-                                    1 + pl,
-                                    4 * (self.bx >> ss_hor),
-                                    4 * (self.by >> ss_ver),
-                                    cbw4 * 4,
-                                    cbh4 * 4,
-                                    0,
-                                    0,
-                                    0,
-                                    ((4 * bw + ss_hor - 4 * (self.bx & !ss_hor)) >> ss_hor) as i32,
-                                    ((4 * bh + ss_ver - 4 * (self.by & !ss_ver)) >> ss_ver) as i32,
-                                    0,
-                                );
-                            }
-                        }
+                        self.recon_uv_pre::<DIAG>(
+                            b, bw, bh, txw, txh, uv_txw, uv_txh, cw4, ch4, cbw4, cbh4,
+                        )?;
                     }
                     // dav1d `recon_tmpl.c:1428-1430`: üçlü koşul. `1 & ef & mask`
                     // yazımı önce `1 & ef` yapar ve yalnız bit0'ı bırakır;
@@ -5093,6 +5223,175 @@ impl<'a> Dec<'a> {
         }
         self.bx = bx0;
         self.by = by0;
+        Ok(())
+    }
+    /// CfL/palet kroma ön tahmini (yalnız bloğun ilk parçasında; `recon_b_intra` parçası).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn recon_uv_pre<const DIAG: bool>(
+        &mut self,
+        b: &Av1Block,
+        bw: usize,
+        bh: usize,
+        txw: usize,
+        txh: usize,
+        uv_txw: usize,
+        uv_txh: usize,
+        cw4: usize,
+        ch4: usize,
+        cbw4: usize,
+        cbh4: usize,
+    ) -> Result<()> {
+        let probe_on = DIAG && probe::enabled();
+        let _ = probe_on;
+        let ss_hor = self.ss_hor;
+        let ss_ver = self.ss_ver;
+        let bpp = self.bd.bytes_per_sample();
+        let bd = self.bd;
+        let bitdepth_max = self.bd.max_sample() as u16;
+        let ipred = self.bdsp.ipred();
+        let col_start = self.col_start;
+        let row_start = self.row_start;
+        let col_end = self.col_end;
+        let row_end = self.row_end;
+        let uv_stride = self.pic.stride[1];
+        if b.uv_mode == CFL_PRED {
+            let y_src_off = self
+                .pic
+                .off(0, 4 * (self.bx & !ss_hor), 4 * (self.by & !ss_ver));
+            let furthest_r = ((cw4 << ss_hor) + txw - 1) & !(txw - 1);
+            let furthest_b = ((ch4 << ss_ver) + txh - 1) & !(txh - 1);
+            // dav1d `recon_tmpl.c:1342-1357`: `y_src` bloğun luma sol-üst
+            // köşesidir; çekirdek ofset almaz, dilim oradan başlamalıdır.
+            crate::dsp::profil_olc!(
+                CflAc,
+                ipred.cfl_ac[match self.chroma {
+                    ChromaFormat::C420 => 0,
+                    ChromaFormat::C422 => 1,
+                    _ => 2,
+                }](
+                    &mut self.scratch.ac,
+                    &self.pic.data[0][y_src_off..],
+                    self.pic.stride[0],
+                    cbw4 - (furthest_r >> ss_hor),
+                    cbh4 - (furthest_b >> ss_ver),
+                    cbw4 * 4,
+                    cbh4 * 4,
+                    bd,
+                )
+            );
+            for pl in 0..2 {
+                if b.cfl_alpha[pl] == 0 {
+                    continue;
+                }
+                let px = self.bx >> ss_hor;
+                let py = self.by >> ss_ver;
+                let uv_off = self.pic.off(1 + pl, px * 4, py * 4);
+                let prepared = prepare_intra_edges(
+                    px,
+                    px > (col_start >> ss_hor),
+                    py,
+                    py > (row_start >> ss_ver),
+                    col_end >> ss_hor,
+                    row_end >> ss_ver,
+                    0,
+                    &self.pic.data[1 + pl],
+                    uv_off,
+                    uv_stride,
+                    DC_PRED,
+                    0,
+                    uv_txw,
+                    uv_txh,
+                    false,
+                    &mut self.scratch.edge,
+                    128 * bpp,
+                    bd,
+                );
+                let edge_bytes = &self.scratch.edge;
+                let dst = &mut self.pic.data[1 + pl];
+                let cfl_mode = match prepared.mode {
+                    DC_PRED => 0,
+                    3 => 1, // LEFT_DC_PRED
+                    4 => 2, // TOP_DC_PRED
+                    5 => 3, // DC_128_PRED
+                    _ => {
+                        return Err(Error::InvalidData("CFL için geçersiz DC modu"));
+                    }
+                };
+                crate::dsp::profil_olc!(
+                    CflPred,
+                    ipred.cfl_pred[cfl_mode](
+                        &mut dst[uv_off..],
+                        uv_stride,
+                        Edge::new(edge_bytes, 128 * bpp),
+                        uv_txw * 4,
+                        uv_txh * 4,
+                        &self.scratch.ac,
+                        b.cfl_alpha[pl],
+                        bd,
+                        bitdepth_max,
+                    )
+                );
+                self.probe_pred(
+                    1,
+                    1 + pl,
+                    px * 4,
+                    py * 4,
+                    uv_txw * 4,
+                    uv_txh * 4,
+                    cfl_mode as i32,
+                    0,
+                    0,
+                    ((4 * bw + ss_hor - 4 * (self.bx & !ss_hor)) >> ss_hor) as i32,
+                    ((4 * bh + ss_ver - 4 * (self.by & !ss_ver)) >> ss_ver) as i32,
+                    b.cfl_alpha[pl],
+                );
+            }
+        } else if b.pal_sz[1] != 0 {
+            let uv_off = self
+                .pic
+                .off(1, 4 * (self.bx >> ss_hor), 4 * (self.by >> ss_ver));
+            // dav1d `recon_tmpl.c:1412-1416`: U için `pal[1]`, V için `pal[2]`.
+            // Düzlem başına ayrı 16 baytlık palet; `pal_bytes(1)` yalnız 1.
+            // düzlemi doldurur, bu yüzden iki ayrı çağrı gerekir.
+            let pal_u = self.pal_bytes(1);
+            let pal_v = self.pal_bytes(2);
+            for pl in 0..2 {
+                let stride = self.pic.stride[1];
+                let dst = &mut self.pic.data[1 + pl];
+                let pal = if pl == 0 {
+                    &pal_u[16..32]
+                } else {
+                    &pal_v[32..48]
+                };
+                crate::dsp::profil_olc!(
+                    PalPred,
+                    (ipred.pal_pred)(
+                        &mut dst[uv_off..],
+                        stride,
+                        pal,
+                        &self.scratch.pal_idx_uv,
+                        cbw4 * 4,
+                        cbh4 * 4,
+                        bd,
+                    )
+                );
+                self.probe_pred(
+                    2,
+                    1 + pl,
+                    4 * (self.bx >> ss_hor),
+                    4 * (self.by >> ss_ver),
+                    cbw4 * 4,
+                    cbh4 * 4,
+                    0,
+                    0,
+                    0,
+                    ((4 * bw + ss_hor - 4 * (self.bx & !ss_hor)) >> ss_hor) as i32,
+                    ((4 * bh + ss_ver - 4 * (self.by & !ss_ver)) >> ss_ver) as i32,
+                    0,
+                );
+            }
+        }
         Ok(())
     }
 }
