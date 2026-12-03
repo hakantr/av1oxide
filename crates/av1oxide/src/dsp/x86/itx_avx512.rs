@@ -61,7 +61,9 @@ use core::arch::x86_64::{
     _mm512_unpacklo_epi32, _mm512_unpacklo_epi64, _mm512_xor_si512,
 };
 
-use super::mem::{chunk, chunk_mut, load_u8x16, store_i32x8, store_u8x4, store_u8x8, store_u8x16};
+use super::mem::{
+    chunk, chunk_mut, load_u8x16, store_i32x8, store_i32x16, store_u8x4, store_u8x8, store_u8x16,
+};
 use crate::cpu::Avx512IclToken;
 use crate::dsp::itx::{ItxFn, TxSize, TxType, is_supported, itx_skaler_devret, itx8_sozlesmesi};
 use crate::dsp::scalar::itx_1d::Tx1dType;
@@ -119,16 +121,21 @@ fn yukle_z16(c: &[i32; 16]) -> __m512i {
     _mm512_packs_epi32(yukle_i32x16(c), _mm512_setzero_si512())
 }
 
-/// `coeff[..N]` bölgesini (`N` 8'in katı) 256-bit sıfır saklamalarıyla temizler.
+/// `coeff[..N]` bölgesini (`N` 8'in katı) 512-bit sıfır saklamalarıyla (artık 256-bit) temizler.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn sifirla_katsayi<const N: usize>(coeff: &mut [i32; 1024]) {
     const { assert!(N.is_multiple_of(8) && N <= 1024) };
-    let z = _mm256_setzero_si256();
     let mut i = 0;
-    while i < N {
-        store_i32x8(chunk_mut(coeff, i), z);
-        i += 8;
+    if N >= 16 {
+        let z = _mm512_setzero_si512();
+        while i + 16 <= N {
+            store_i32x16(chunk_mut(coeff, i), z);
+            i += 16;
+        }
+    }
+    if i < N {
+        store_i32x8(chunk_mut(coeff, i), _mm256_setzero_si256());
     }
 }
 
