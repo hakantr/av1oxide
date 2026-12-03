@@ -5203,9 +5203,33 @@ impl<'a> Dec<'a> {
         max_height: i32,
         alpha: i32,
     ) {
-        if !probe::enabled() {
-            return;
+        if probe::enabled() {
+            self.probe_pred_kayit(
+                kind, plane, x, y, w, h, mode, angle, flags, max_width, max_height, alpha,
+            );
         }
+    }
+
+    /// `probe_pred` kayıt gövdesi: soğuk, satır dışı (üretimde hiç çalışmaz;
+    /// satır içi olursa `recon_b_intra` yazmaç baskısını artırır).
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn probe_pred_kayit(
+        &self,
+        kind: u8,
+        plane: usize,
+        x: usize,
+        y: usize,
+        w: usize,
+        h: usize,
+        mode: i32,
+        angle: i32,
+        flags: i32,
+        max_width: i32,
+        max_height: i32,
+        alpha: i32,
+    ) {
         let pred = self.probe_gather(plane, x, y, w, h);
         let edge: &[u8] = if kind < 2 {
             &self.scratch.edge
