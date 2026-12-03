@@ -29,10 +29,10 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m128i, _mm_cvtsi32_si128, _mm_packus_epi16, _mm256_castsi256_si128, _mm256_extracti128_si256,
-    _mm512_add_epi16, _mm512_castsi512_si256, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
-    _mm512_max_epi16, _mm512_min_epi16, _mm512_packus_epi16, _mm512_permutexvar_epi8,
-    _mm512_slli_epi32,
+    __m128i, _MM_HINT_T0, _mm_cvtsi32_si128, _mm_packus_epi16, _mm_prefetch,
+    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm512_add_epi16, _mm512_castsi512_si256,
+    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_max_epi16, _mm512_min_epi16,
+    _mm512_packus_epi16, _mm512_permutexvar_epi8, _mm512_slli_epi32,
 };
 use core::arch::x86_64::{
     __m256i, __m512i, _mm256_add_epi16, _mm256_cvtepu8_epi16, _mm512_add_epi32,
@@ -661,8 +661,26 @@ impl WienerAvx512State {
     }
 }
 
+/// Şeridin `h` satırını (sütun `0..w`) L1'e önceden getirir. 8K genişlikli
+/// karelerde süzgeç aşamaları kare boyunca ayrı ayrı yürür ve şerit verisi
+/// önbellekte değildir; satır başına ilk satır ıskaları art arda
+/// beklenir. Getirme, ıskaları örtüştürür.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn serit_onceden_getir(dst: &[u8], stride: usize, w: usize, h: usize) {
+    let p = dst.as_ptr();
+    for r in 0..h {
+        let mut x = 0usize;
+        while x < w {
+            _mm_prefetch::<{ _MM_HINT_T0 }>(p.wrapping_add(r * stride + x).cast());
+            x += 64;
+        }
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn wiener_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, filter: &[[i16; 8]; 2]) {
+    serit_onceden_getir(dst, c.stride, c.w, h);
     let fh = &filter[0];
     let fv = &filter[1];
     let mut st = WienerAvx512State {
@@ -1493,6 +1511,7 @@ fn finish_mix_avx512(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i32) {
+    serit_onceden_getir(dst, c.stride, c.w, h);
     enum Kuyruk {
         Bitti,
         Vert2,
@@ -1602,6 +1621,7 @@ fn sgr_3x3_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i3
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn sgr_5x5_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i32) {
+    serit_onceden_getir(dst, c.stride, c.w, h);
     enum Kuyruk {
         Output2,
         Vert2,
@@ -1748,6 +1768,7 @@ fn sgr_mix_avx512_giris(
     w0: i32,
     w1: i32,
 ) {
+    serit_onceden_getir(dst, c.stride, c.w, h);
     enum Kuyruk {
         Output2,
         Vert2,
