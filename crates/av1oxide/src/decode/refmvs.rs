@@ -33,7 +33,7 @@ use alloc::vec::Vec;
 use crate::bitstream::frame_header::{
     FrameHeader, WarpedMotionParams, WarpedMotionType, get_poc_diff,
 };
-use crate::decode::refmvs_tmvs::{MfmvPlan, TemporalBlock, mv_projection};
+use crate::decode::refmvs_tmvs::{MfmvPlan, TemporalBlock, mv_projection_aralikta};
 use crate::dsp::refmvs::RefmvsDsp;
 use crate::tables::decode as t;
 
@@ -1570,7 +1570,7 @@ fn add_temporal_candidate(
         return 0;
     }
     let num0 = i32::from(rf.pocdiff[usize::from(ref_pair[0] as u8) - 1]);
-    let mut mv0 = mv_projection(rb.mv, num0, i32::from(rb.ref_));
+    let mut mv0 = mv_projection_aralikta(rb.mv, num0, usize::from(rb.ref_));
     fix_mv_precision((rf.force_integer_mv, rf.hp), &mut mv0);
     if ref_pair[1] == -1 {
         if let Some(ctx) = globalmv_ctx {
@@ -1590,7 +1590,7 @@ fn add_temporal_candidate(
         }
     } else {
         let num1 = i32::from(rf.pocdiff[usize::from(ref_pair[1] as u8) - 1]);
-        let mut mv1 = mv_projection(rb.mv, num1, i32::from(rb.ref_));
+        let mut mv1 = mv_projection_aralikta(rb.mv, num1, usize::from(rb.ref_));
         fix_mv_precision((rf.force_integer_mv, rf.hp), &mut mv1);
         let last = *cnt;
         for c in stack.iter_mut().take(last) {

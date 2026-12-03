@@ -94,23 +94,38 @@ impl TemporalBlock {
 /// aritmetiğiyle **birebir** aynıdır ([`i32::wrapping_mul`]).
 #[must_use]
 pub fn mv_projection(mv: Mv, num: i32, den: i32) -> Mv {
-    /// `div_mult[32]` (`refmvs.c:177-181`).
-    const DIV_MULT: [i32; 32] = [
-        0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170,
-        1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
-    ];
     if !(1..=31).contains(&den) || !(-31..=31).contains(&num) {
         return Mv { y: 0, x: 0 };
     }
-    let frac = num.wrapping_mul(DIV_MULT[den as usize]);
-    let y = i32::from(mv.y).wrapping_mul(frac);
-    let x = i32::from(mv.x).wrapping_mul(frac);
-    // `(y + 8192 + (y >> 31)) >> 14` — C'de `>>` negatifte aritmetiktir.
-    let ry = (y.wrapping_add(8192).wrapping_add(y >> 31)) >> 14;
-    let rx = (x.wrapping_add(8192).wrapping_add(x >> 31)) >> 14;
+    mv_projection_aralikta(mv, num, den as usize)
+}
+
+/// `div_mult[32]` (`refmvs.c:177-181`); dizin `& 31` ile sınırlanır.
+const DIV_MULT: [i32; 32] = [
+    0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170, 1092,
+    1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
+];
+
+/// Tek bileşenin projeksiyonu: `iclip((v * frac + 8192 + (v*frac >> 31)) >> 14, ±0x3fff)`.
+#[inline(always)]
+fn proje_bilesen(v: i16, frac: i32) -> i16 {
+    let m = i32::from(v).wrapping_mul(frac);
+    let r = m.wrapping_add(8192).wrapping_add(m >> 31) >> 14;
+    r.clamp(-0x3fff, 0x3fff) as i16
+}
+
+/// [`mv_projection`] ile aynı sonuç, **aralık denetimsiz**: çağıran `den`'in
+/// 1..=31 ve `num`'un -31..=31 olduğunu garanti eder (zamansal aday yolunda
+/// `ref` 1..=31 doğrulanır, `pocdiff` `iclip(-31, 31)` ile gelir). Dalsız
+/// skaler işlem: iki bileşen ayrı ayrı `cmov` ile kıskaçlanır (derleyicinin
+/// SSE2 SLP dizisi her çağrıda ~20 komut harcıyordu).
+#[inline(always)]
+#[must_use]
+pub fn mv_projection_aralikta(mv: Mv, num: i32, den: usize) -> Mv {
+    let frac = num.wrapping_mul(DIV_MULT[den & 31]);
     Mv {
-        y: ry.clamp(-0x3fff, 0x3fff) as i16,
-        x: rx.clamp(-0x3fff, 0x3fff) as i16,
+        y: proje_bilesen(mv.y, frac),
+        x: proje_bilesen(mv.x, frac),
     }
 }
 
@@ -137,6 +152,52 @@ mod tests {
     use super::*;
     use crate::decode::refmvs::RefBlock;
     use crate::dsp::scalar::refmvs::{load_tmvs, save_tmvs, splat_mv};
+
+    /// `mv_projection_aralikta` tüm geçerli (num, den) çiftleri ve uç MV
+    /// değerlerinde, tabloyu ayrı yazan bağımsız bir 64 bit referansla aynıdır.
+    #[test]
+    fn mv_projection_aralikta_referansla_ayni() {
+        const T: [i64; 32] = [
+            0, 16384, 8192, 5461, 4096, 3276, 2730, 2340, 2048, 1820, 1638, 1489, 1365, 1260, 1170,
+            1092, 1024, 963, 910, 862, 819, 780, 744, 712, 682, 655, 630, 606, 585, 564, 546, 528,
+        ];
+        let deger = [
+            i16::MIN,
+            -16384,
+            -9999,
+            -4097,
+            -255,
+            -8,
+            -1,
+            0,
+            1,
+            7,
+            63,
+            1000,
+            8191,
+            16383,
+            i16::MAX,
+        ];
+        let bilesen = |v: i16, num: i64, den: usize| -> i16 {
+            // 32 bit sarmalı çarpım (C ile aynı): iki aşamalı, sonuç i32'ye kırpılır.
+            let frac = (num * T[den]) as i32;
+            let m = i64::from((i64::from(v) * i64::from(frac)) as i32);
+            let r = (m + 8192 + (m >> 31)) >> 14;
+            r.clamp(-0x3fff, 0x3fff) as i16
+        };
+        for num in -31i32..=31 {
+            for den in 1usize..=31 {
+                for &y in &deger {
+                    for &x in &deger {
+                        let g = mv_projection_aralikta(Mv { y, x }, num, den);
+                        assert_eq!(g.y, bilesen(y, i64::from(num), den), "y {y} {num} {den}");
+                        assert_eq!(g.x, bilesen(x, i64::from(num), den), "x {x} {num} {den}");
+                        assert_eq!(g, mv_projection(Mv { y, x }, num, den as i32));
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn projeksiyon_sinir_degerleri() {
