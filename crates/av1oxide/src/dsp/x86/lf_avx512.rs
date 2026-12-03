@@ -28,14 +28,14 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_extract_epi32, _mm_setr_epi8,
-    _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_test_all_zeros, _mm_unpackhi_epi32,
-    _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi16,
-    _mm256_cmpeq_epi16_mask, _mm256_cmpgt_epi16_mask, _mm256_cvtepu8_epi16, _mm256_cvtusepi16_epi8,
-    _mm256_mask_mov_epi16, _mm256_maskz_mov_epi16, _mm256_max_epi16, _mm256_min_epi16,
-    _mm256_mullo_epi16, _mm256_set1_epi16, _mm256_set1_epi64x, _mm256_setr_epi8,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srai_epi16,
-    _mm256_srli_epi16, _mm256_sub_epi16,
+    __m128i, __m256i, _MM_HINT_T0, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_extract_epi32,
+    _mm_prefetch, _mm_setr_epi8, _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8,
+    _mm_test_all_zeros, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32,
+    _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi16, _mm256_cmpeq_epi16_mask,
+    _mm256_cmpgt_epi16_mask, _mm256_cvtepu8_epi16, _mm256_cvtusepi16_epi8, _mm256_mask_mov_epi16,
+    _mm256_maskz_mov_epi16, _mm256_max_epi16, _mm256_min_epi16, _mm256_mullo_epi16,
+    _mm256_set1_epi16, _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setzero_si256,
+    _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srli_epi16, _mm256_sub_epi16,
 };
 use core::arch::x86_64::{
     __m512i, _mm512_add_epi8, _mm512_add_epi16, _mm512_adds_epi8, _mm512_adds_epu8,
@@ -1268,6 +1268,18 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
             let mut gx0 = 1;
             while gx0 < w4 {
                 let ncols = (w4 - gx0).min(16);
+                // Bir sonraki karonun (64 piksel sağda) satırlarını önceden getir:
+                // 8K karede süzgeç aşamaları kare boyunca ayrı yürüdüğünden veri
+                // önbellekte değil ve 64 satırın ilk dokunuşu art arda bekleniyordu.
+                {
+                    let ilk = gy0 * 4 * stride + 4 * gx0 + 64;
+                    let p = dst.as_ptr().wrapping_add(ilk);
+                    for r in 0..4 * n_units {
+                        let q = p.wrapping_add(r * stride);
+                        _mm_prefetch::<{ _MM_HINT_T0 }>(q.cast());
+                        _mm_prefetch::<{ _MM_HINT_T0 }>(q.wrapping_add(64).cast());
+                    }
+                }
                 let tile = if n_units >= 4 {
                     h_tile_topla(
                         mask,
