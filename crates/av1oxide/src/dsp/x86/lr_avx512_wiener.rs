@@ -170,35 +170,35 @@ fn dikey32(r: [__m512i; 7], c: &Sabit) -> core::arch::x86_64::__m256i {
 /// Halka yuva dizinleri: 7 girdi × 3 bit tek `u32`da (bellek yok: yazma→yükleme
 /// iletim hatası ve sınır denetimi yok).
 #[derive(Clone, Copy)]
-struct Yuvalar(u32);
+pub(crate) struct Yuvalar(pub(crate) u32);
 
 impl Yuvalar {
     #[inline(always)]
-    fn al(self, i: usize) -> usize {
+    pub(crate) fn al(self, i: usize) -> usize {
         ((self.0 >> (3 * i)) & 7) as usize
     }
 
     #[inline(always)]
-    fn koy(&mut self, i: usize, v: usize) {
+    pub(crate) fn koy(&mut self, i: usize, v: usize) {
         self.0 = (self.0 & !(7 << (3 * i))) | ((v as u32 & 7) << (3 * i));
     }
 
     /// `copy_within(1..6, 0)`: girdi 5 ve 6 yerinde kalır.
     #[inline(always)]
-    fn v_kaydir(&mut self) {
+    pub(crate) fn v_kaydir(&mut self) {
         self.0 = ((self.0 >> 3) & 0x7fff) | (self.0 & (0x3f << 15));
     }
 
     /// `ptrs[6] = yuva; copy_within(1..7, 0); ptrs[6] = ptrs[0]`.
     #[inline(always)]
-    fn hv_kaydir(&mut self, yuva: usize) {
+    pub(crate) fn hv_kaydir(&mut self, yuva: usize) {
         self.koy(6, yuva);
         let yeni = (self.0 >> 3) & 0x3ffff;
         self.0 = yeni | ((yeni & 7) << 18);
     }
 
     #[inline(always)]
-    fn dizi(a: &[usize; 6]) -> Self {
+    pub(crate) fn dizi(a: &[usize; 6]) -> Self {
         let mut y = Yuvalar(0);
         for (i, &v) in a.iter().enumerate() {
             y.koy(i, v);
@@ -207,7 +207,7 @@ impl Yuvalar {
     }
 
     #[inline(always)]
-    fn canli_maske(self) -> u8 {
+    pub(crate) fn canli_maske(self) -> u8 {
         let mut m = 0u8;
         for i in 0..6 {
             m |= 1 << self.al(i);
@@ -219,7 +219,7 @@ impl Yuvalar {
 /// Bir yatay satır: 13 yığın × 32 `i16` (`w ≤ 384`).
 #[repr(align(64))]
 #[derive(Clone, Copy)]
-struct HSatir([[i16; 32]; 13]);
+pub(crate) struct HSatir(pub(crate) [[i16; 32]; 13]);
 
 /// Yedi yuvalı yatay satır halkası.
 pub(crate) struct Halka {
@@ -230,7 +230,7 @@ pub(crate) struct Halka {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn nch(w: usize) -> usize {
+pub(crate) fn nch(w: usize) -> usize {
     w.div_ceil(32).min(13)
 }
 

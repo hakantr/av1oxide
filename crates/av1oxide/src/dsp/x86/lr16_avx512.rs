@@ -26,12 +26,6 @@
 #![allow(unsafe_code)]
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
-use core::arch::x86_64::{
-    _mm512_add_epi32, _mm512_dpwssd_epi32, _mm512_madd_epi16, _mm512_max_epi16, _mm512_min_epi16,
-    _mm512_packs_epi32, _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512,
-    _mm512_srai_epi32, _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
-};
-
 use crate::cpu::Avx512IclToken;
 use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams, sgr_skaler_devret, sgr_sozlesmesi,
@@ -42,12 +36,7 @@ use crate::dsp::x86::lr_sse2::{LrCtx, RowRef};
 use crate::dsp::x86::lr16_avx512_sgr::{
     Ab16, fin_mix, fin3, fin5, h3_satir, h5_satir, h35_satir, row16, vert3, vert5,
 };
-use crate::dsp::x86::mem;
-
-/// dav1d `REST_UNIT_STRIDE` (`390`) + 32'li AVX-512 adımı hizalama payı (`416`, 32'nin katı).
-const REST_UNIT_STRIDE: usize = 416;
-/// Dolgulu kaynak satır kapasitesi (`3 + 384 + 32 = 419`, 32'nin katına yuvarlanmış `432`).
-const PAD_CAP: usize = 432;
+use crate::dsp::x86::lr16_avx512_wiener::{Wiener16K, wiener16_hizli_giris};
 
 /// `wiener[0]` (7-tap, 10/12-bpc) AVX512ICL yuva kurucusu (`D02748`).
 #[must_use]
@@ -179,7 +168,7 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
             let LrParams::Wiener { filter } = params else {
                 return;
             };
-            let c = Ctx {
+            let c = LrCtx {
                 left,
                 lpf,
                 stride,
@@ -191,7 +180,9 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
             // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`wiener_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
             // (2) sınır: `wiener_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
             // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
-            unsafe { wiener_16bpc_avx512icl_giris::<10, TAP_IDX>(dst, &c, h, filter) }
+            unsafe {
+                wiener16_hizli_giris(dst, &c, h, &Wiener16K::yeni(filter, TAP_IDX == 1, false))
+            }
         }
         LrBitDepth::B12 => {
             if !wiener_sozlesmesi::<12>(
@@ -216,7 +207,7 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
             let LrParams::Wiener { filter } = params else {
                 return;
             };
-            let c = Ctx {
+            let c = LrCtx {
                 left,
                 lpf,
                 stride,
@@ -228,7 +219,9 @@ fn wiener_dispatch_avx512icl<const TAP_IDX: usize>(
             // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir (`wiener_*_fn`); belirteç AVX512ICL tespitinin kanıtıdır.
             // (2) sınır: `wiener_sozlesmesi::<12>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
             // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
-            unsafe { wiener_16bpc_avx512icl_giris::<12, TAP_IDX>(dst, &c, h, filter) }
+            unsafe {
+                wiener16_hizli_giris(dst, &c, h, &Wiener16K::yeni(filter, TAP_IDX == 1, true))
+            }
         }
         LrBitDepth::B8 => {
             wiener_skaler_devret::<10>(
@@ -407,486 +400,6 @@ fn sgr_filter_mix_16bpc_avx512icl(
     // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
     unsafe { sgr_mix_10bpc_avx512icl_giris(dst, &c, h, s0, s1, w0, w1) }
-}
-
-// ---------------------------------------------------------------------------
-// Sınır-güvenli satır hazırlama ve çıktı yardımcıları
-// ---------------------------------------------------------------------------
-
-struct Ctx<'a> {
-    left: &'a [u8],
-    lpf: &'a [u8],
-    stride: usize,
-    lpf_stride: usize,
-    lpf_x: usize,
-    w: usize,
-    edges: LrEdgeFlags,
-}
-
-#[inline(always)]
-fn read_u16_le(buf: &[u8], off: usize) -> i16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]]) as i16
-}
-
-#[inline(always)]
-fn write_u16_le(buf: &mut [u8], off: usize, v: i16) {
-    buf[off..off + 2].copy_from_slice(&(v as u16).to_le_bytes());
-}
-
-impl Ctx<'_> {
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn stage_row(&self, dst: &[u8], row: RowRef, reach: usize, pad: &mut [i16; PAD_CAP]) {
-        let w = self.w;
-        let have_left = self.edges.contains(LrEdgeFlags::HAVE_LEFT);
-        let have_right = self.edges.contains(LrEdgeFlags::HAVE_RIGHT);
-        let rreach = if have_right { reach } else { 0 };
-        let n = w + rreach;
-
-        match row {
-            RowRef::Main(r) => {
-                let base = r * self.stride;
-                let mut x = 0usize;
-                while x + 32 <= n {
-                    let v = mem::load_u8x64(mem::chunk::<u8, 64>(dst, base + x * 2));
-                    mem::store_i16x32(mem::chunk_mut::<i16, 32>(pad, 3 + x), v);
-                    x += 32;
-                }
-                while x + 16 <= n {
-                    let v = mem::load_u8x32(mem::chunk::<u8, 32>(dst, base + x * 2));
-                    mem::store_i16x16(mem::chunk_mut::<i16, 16>(pad, 3 + x), v);
-                    x += 16;
-                }
-                while x < n {
-                    pad[3 + x] = read_u16_le(dst, base + x * 2);
-                    x += 1;
-                }
-                if have_left {
-                    let lbase = r * 8;
-                    for k in (4 - reach)..4 {
-                        pad[k - 1] = read_u16_le(self.left, lbase + k * 2);
-                    }
-                } else {
-                    let p0 = pad[3];
-                    for k in 0..reach {
-                        pad[3 - 1 - k] = p0;
-                    }
-                }
-            }
-            RowRef::Lpf(k) => {
-                let base = k * self.lpf_stride + self.lpf_x * 2;
-                let lreach = if have_left { reach } else { 0 };
-                for x in 0..lreach {
-                    let off = base - (lreach - x) * 2;
-                    pad[3 - lreach + x] = read_u16_le(self.lpf, off);
-                }
-                let mut x = 0usize;
-                while x + 32 <= n {
-                    let v = mem::load_u8x64(mem::chunk::<u8, 64>(self.lpf, base + x * 2));
-                    mem::store_i16x32(mem::chunk_mut::<i16, 32>(pad, 3 + x), v);
-                    x += 32;
-                }
-                while x + 16 <= n {
-                    let v = mem::load_u8x32(mem::chunk::<u8, 32>(self.lpf, base + x * 2));
-                    mem::store_i16x16(mem::chunk_mut::<i16, 16>(pad, 3 + x), v);
-                    x += 16;
-                }
-                while x < n {
-                    pad[3 + x] = read_u16_le(self.lpf, base + x * 2);
-                    x += 1;
-                }
-                if !have_left {
-                    let p0 = pad[3];
-                    for k in 0..reach {
-                        pad[3 - 1 - k] = p0;
-                    }
-                }
-            }
-        }
-        if !have_right {
-            let plast = pad[3 + w - 1];
-            for x in 0..reach {
-                pad[3 + w + x] = plast;
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Wiener 16-bpc (10-bpc ve 12-bpc) AVX512ICL çekirdekleri (32 piksel/adım, VNNI `vpdpwssd`)
-// ---------------------------------------------------------------------------
-
-#[inline(always)]
-fn pack_f_pair(a: i16, b: i16) -> i32 {
-    i32::from(a as u16) | (i32::from(b as u16) << 16)
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn wiener_filter_h_avx512<const BPC: u32, const TAP_IDX: usize>(
-    out: &mut [i16; REST_UNIT_STRIDE],
-    pad: &[i16; PAD_CAP],
-    fh: &[i16; 8],
-    w: usize,
-) {
-    let f01 = _mm512_set1_epi32(pack_f_pair(fh[0], fh[1]));
-    let f1z = _mm512_set1_epi32(pack_f_pair(0, fh[1]));
-    let f23 = _mm512_set1_epi32(pack_f_pair(fh[2], fh[3]));
-    let f45 = _mm512_set1_epi32(pack_f_pair(fh[4], fh[5]));
-    let f6z = _mm512_set1_epi32(pack_f_pair(fh[6], 0));
-    let _ = if TAP_IDX == 0 { f1z } else { (f01, f6z).0 };
-    let base_const = if BPC == 12 {
-        _mm512_set1_epi32((1 << 18) + 16)
-    } else {
-        _mm512_set1_epi32((1 << 16) + 4)
-    };
-    let zero = _mm512_setzero_si512();
-
-    let mut x = 0usize;
-    while x < w {
-        let p0 = mem::load_i16x32(mem::chunk::<i16, 32>(pad, x));
-        let p1 = mem::load_i16x32(mem::chunk::<i16, 32>(pad, x + 1));
-        let p2 = mem::load_i16x32(mem::chunk::<i16, 32>(pad, x + 2));
-        let p3 = mem::load_i16x32(mem::chunk::<i16, 32>(pad, x + 3));
-        let p4 = mem::load_i16x32(mem::chunk::<i16, 32>(pad, x + 4));
-        let p5 = mem::load_i16x32(mem::chunk::<i16, 32>(pad, x + 5));
-        let p6 = mem::load_i16x32(mem::chunk::<i16, 32>(pad, x + 6));
-
-        let p23_lo = _mm512_unpacklo_epi16(p2, p3);
-        let p23_hi = _mm512_unpackhi_epi16(p2, p3);
-        let p45_lo = _mm512_unpacklo_epi16(p4, p5);
-        let p45_hi = _mm512_unpackhi_epi16(p4, p5);
-
-        let (acc_lo, acc_hi) = if TAP_IDX == 0 {
-            let p01_lo = _mm512_unpacklo_epi16(p0, p1);
-            let p01_hi = _mm512_unpackhi_epi16(p0, p1);
-            let p6z_lo = _mm512_unpacklo_epi16(p6, zero);
-            let p6z_hi = _mm512_unpackhi_epi16(p6, zero);
-            let a_lo =
-                _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(base_const, p23_lo, f23), p45_lo, f45);
-            let b_lo = _mm512_dpwssd_epi32(_mm512_madd_epi16(p01_lo, f01), p6z_lo, f6z);
-            let a_hi =
-                _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(base_const, p23_hi, f23), p45_hi, f45);
-            let b_hi = _mm512_dpwssd_epi32(_mm512_madd_epi16(p01_hi, f01), p6z_hi, f6z);
-            (_mm512_add_epi32(a_lo, b_lo), _mm512_add_epi32(a_hi, b_hi))
-        } else {
-            let p01_lo = _mm512_unpacklo_epi16(zero, p1);
-            let p01_hi = _mm512_unpackhi_epi16(zero, p1);
-            let a_lo = _mm512_dpwssd_epi32(base_const, p23_lo, f23);
-            let b_lo = _mm512_dpwssd_epi32(_mm512_madd_epi16(p01_lo, f1z), p45_lo, f45);
-            let a_hi = _mm512_dpwssd_epi32(base_const, p23_hi, f23);
-            let b_hi = _mm512_dpwssd_epi32(_mm512_madd_epi16(p01_hi, f1z), p45_hi, f45);
-            (_mm512_add_epi32(a_lo, b_lo), _mm512_add_epi32(a_hi, b_hi))
-        };
-
-        let (s_lo, s_hi) = if BPC == 12 {
-            (
-                _mm512_srai_epi32::<5>(acc_lo),
-                _mm512_srai_epi32::<5>(acc_hi),
-            )
-        } else {
-            (
-                _mm512_srai_epi32::<3>(acc_lo),
-                _mm512_srai_epi32::<3>(acc_hi),
-            )
-        };
-        let packed = _mm512_max_epi16(_mm512_packs_epi32(s_lo, s_hi), zero);
-
-        mem::store_i16x32(mem::chunk_mut::<i16, 32>(out, x), packed);
-        x += 32;
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn wiener_filter_v_rows_avx512<const BPC: u32, const TAP_IDX: usize>(
-    dst: &mut [u8],
-    row_off: usize,
-    w: usize,
-    r0: &[i16; REST_UNIT_STRIDE],
-    r1: &[i16; REST_UNIT_STRIDE],
-    r2: &[i16; REST_UNIT_STRIDE],
-    r3: &[i16; REST_UNIT_STRIDE],
-    r4: &[i16; REST_UNIT_STRIDE],
-    r5: &[i16; REST_UNIT_STRIDE],
-    r6: &[i16; REST_UNIT_STRIDE],
-    fv: &[i16; 8],
-) {
-    let f01 = _mm512_set1_epi32(pack_f_pair(fv[0], fv[1]));
-    let f1z = _mm512_set1_epi32(pack_f_pair(0, fv[1]));
-    let f23 = _mm512_set1_epi32(pack_f_pair(fv[2], fv[3]));
-    let f45 = _mm512_set1_epi32(pack_f_pair(fv[4], fv[5]));
-    let f6z = _mm512_set1_epi32(pack_f_pair(fv[6], 0));
-    let _ = if TAP_IDX == 0 { f1z } else { (f01, f6z).0 };
-
-    let round_bits_v = if BPC == 12 { 9 } else { 11 };
-    let rounding_off_v = 1i32 << (round_bits_v - 1);
-    let round_offset = 1i32 << (BPC as i32 + round_bits_v - 1);
-    let const_off = -round_offset + rounding_off_v;
-    let v_const = _mm512_set1_epi32(const_off);
-    let zero = _mm512_setzero_si512();
-    let max_px = _mm512_set1_epi16(((1i32 << BPC) - 1) as i16);
-
-    let mut x = 0usize;
-    while x < w {
-        let h1 = mem::load_i16x32(mem::chunk::<i16, 32>(r1, x));
-        let h2 = mem::load_i16x32(mem::chunk::<i16, 32>(r2, x));
-        let h3 = mem::load_i16x32(mem::chunk::<i16, 32>(r3, x));
-        let h4 = mem::load_i16x32(mem::chunk::<i16, 32>(r4, x));
-        let h5 = mem::load_i16x32(mem::chunk::<i16, 32>(r5, x));
-
-        let h23_lo = _mm512_unpacklo_epi16(h2, h3);
-        let h23_hi = _mm512_unpackhi_epi16(h2, h3);
-        let h45_lo = _mm512_unpacklo_epi16(h4, h5);
-        let h45_hi = _mm512_unpackhi_epi16(h4, h5);
-
-        let (acc_lo, acc_hi) = if TAP_IDX == 0 {
-            let h0 = mem::load_i16x32(mem::chunk::<i16, 32>(r0, x));
-            let h6 = mem::load_i16x32(mem::chunk::<i16, 32>(r6, x));
-            let h01_lo = _mm512_unpacklo_epi16(h0, h1);
-            let h01_hi = _mm512_unpackhi_epi16(h0, h1);
-            let h6z_lo = _mm512_unpacklo_epi16(h6, zero);
-            let h6z_hi = _mm512_unpackhi_epi16(h6, zero);
-            let a_lo = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(v_const, h23_lo, f23), h45_lo, f45);
-            let b_lo = _mm512_dpwssd_epi32(_mm512_madd_epi16(h01_lo, f01), h6z_lo, f6z);
-            let a_hi = _mm512_dpwssd_epi32(_mm512_dpwssd_epi32(v_const, h23_hi, f23), h45_hi, f45);
-            let b_hi = _mm512_dpwssd_epi32(_mm512_madd_epi16(h01_hi, f01), h6z_hi, f6z);
-            (_mm512_add_epi32(a_lo, b_lo), _mm512_add_epi32(a_hi, b_hi))
-        } else {
-            let h01_lo = _mm512_unpacklo_epi16(zero, h1);
-            let h01_hi = _mm512_unpackhi_epi16(zero, h1);
-            let a_lo = _mm512_dpwssd_epi32(v_const, h23_lo, f23);
-            let b_lo = _mm512_dpwssd_epi32(_mm512_madd_epi16(h01_lo, f1z), h45_lo, f45);
-            let a_hi = _mm512_dpwssd_epi32(v_const, h23_hi, f23);
-            let b_hi = _mm512_dpwssd_epi32(_mm512_madd_epi16(h01_hi, f1z), h45_hi, f45);
-            (_mm512_add_epi32(a_lo, b_lo), _mm512_add_epi32(a_hi, b_hi))
-        };
-
-        let (s_lo, s_hi) = if BPC == 12 {
-            (
-                _mm512_srai_epi32::<9>(acc_lo),
-                _mm512_srai_epi32::<9>(acc_hi),
-            )
-        } else {
-            (
-                _mm512_srai_epi32::<11>(acc_lo),
-                _mm512_srai_epi32::<11>(acc_hi),
-            )
-        };
-        let p = _mm512_min_epi16(
-            _mm512_max_epi16(_mm512_packs_epi32(s_lo, s_hi), zero),
-            max_px,
-        );
-        if x + 32 <= w {
-            mem::store_u8x64(mem::chunk_mut::<u8, 64>(dst, row_off + x * 2), p);
-        } else {
-            let mut tail = [0i16; 32];
-            mem::store_i16x32(&mut tail, p);
-            let rem = w - x;
-            for k in 0..rem {
-                write_u16_le(dst, row_off + (x + k) * 2, tail[k]);
-            }
-        }
-        x += 32;
-    }
-}
-
-struct WienerStateAvx512 {
-    hor: [[i16; REST_UNIT_STRIDE]; 6],
-    tmp: [i16; REST_UNIT_STRIDE],
-    pad: [i16; PAD_CAP],
-    ptrs: [usize; 7],
-}
-
-impl WienerStateAvx512 {
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn filter_h<const BPC: u32, const TAP_IDX: usize>(
-        &mut self,
-        c: &Ctx<'_>,
-        dst: &[u8],
-        row: RowRef,
-        r: usize,
-        fh: &[i16; 8],
-    ) {
-        c.stage_row(dst, row, 3, &mut self.pad);
-        wiener_filter_h_avx512::<BPC, TAP_IDX>(&mut self.hor[r], &self.pad, fh, c.w);
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn filter_v<const BPC: u32, const TAP_IDX: usize>(
-        &mut self,
-        dst: &mut [u8],
-        c: &Ctx<'_>,
-        p_row: usize,
-        fv: &[i16; 8],
-    ) {
-        let [p0, p1, p2, p3, p4, p5, _] = self.ptrs;
-        wiener_filter_v_rows_avx512::<BPC, TAP_IDX>(
-            dst,
-            p_row * c.stride,
-            c.w,
-            &self.hor[p0],
-            &self.hor[p1],
-            &self.hor[p2],
-            &self.hor[p3],
-            &self.hor[p4],
-            &self.hor[p5],
-            &self.hor[p5],
-            fv,
-        );
-        self.ptrs.copy_within(1..6, 0);
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn filter_hv<const BPC: u32, const TAP_IDX: usize>(
-        &mut self,
-        dst: &mut [u8],
-        c: &Ctx<'_>,
-        p_row: usize,
-        row: RowRef,
-        filter: &[[i16; 8]; 2],
-    ) {
-        c.stage_row(dst, row, 3, &mut self.pad);
-        wiener_filter_h_avx512::<BPC, TAP_IDX>(&mut self.tmp, &self.pad, &filter[0], c.w);
-        let [p0, p1, p2, p3, p4, p5, p6] = self.ptrs;
-        wiener_filter_v_rows_avx512::<BPC, TAP_IDX>(
-            dst,
-            p_row * c.stride,
-            c.w,
-            &self.hor[p0],
-            &self.hor[p1],
-            &self.hor[p2],
-            &self.hor[p3],
-            &self.hor[p4],
-            &self.hor[p5],
-            &self.tmp,
-            &filter[1],
-        );
-        let mut x = 0usize;
-        while x < c.w {
-            let v = mem::load_i16x32(mem::chunk::<i16, 32>(&self.tmp, x));
-            mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut self.hor[p6], x), v);
-            x += 32;
-        }
-        self.ptrs.copy_within(1..7, 0);
-        self.ptrs[6] = self.ptrs[0];
-    }
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-fn wiener_16bpc_avx512icl_giris<const BPC: u32, const TAP_IDX: usize>(
-    dst: &mut [u8],
-    c: &Ctx<'_>,
-    h: usize,
-    filter: &[[i16; 8]; 2],
-) {
-    let fh = &filter[0];
-    let fv = &filter[1];
-    let mut st = WienerStateAvx512 {
-        hor: [[0; REST_UNIT_STRIDE]; 6],
-        tmp: [0; REST_UNIT_STRIDE],
-        pad: [0; PAD_CAP],
-        ptrs: [0; 7],
-    };
-    let mut h = h;
-    let mut src_row = 0usize;
-    let mut p_row = 0usize;
-
-    let tail: usize = 'akis: {
-        if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
-            st.ptrs[..6].copy_from_slice(&[0, 0, 1, 2, 2, 2]);
-            st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Lpf(0), 0, fh);
-            st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Lpf(1), 1, fh);
-            st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 2, fh);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 1;
-            }
-            st.ptrs[4] = 3;
-            st.ptrs[5] = 3;
-            st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 3, fh);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 2;
-            }
-            st.ptrs[5] = 4;
-            st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 4, fh);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 3;
-            }
-        } else {
-            st.ptrs[..6].copy_from_slice(&[0; 6]);
-            st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 0, fh);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 1;
-            }
-            st.ptrs[4] = 1;
-            st.ptrs[5] = 1;
-            st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 1, fh);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 2;
-            }
-            st.ptrs[5] = 2;
-            st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 2, fh);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 3;
-            }
-            st.ptrs[6] = 3;
-            st.filter_hv::<BPC, TAP_IDX>(dst, c, p_row, RowRef::Main(src_row), filter);
-            src_row += 1;
-            p_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 3;
-            }
-            st.ptrs[6] = 4;
-            st.filter_hv::<BPC, TAP_IDX>(dst, c, p_row, RowRef::Main(src_row), filter);
-            src_row += 1;
-            p_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 3;
-            }
-        }
-
-        st.ptrs[6] = st.ptrs[5] + 1;
-        loop {
-            st.filter_hv::<BPC, TAP_IDX>(dst, c, p_row, RowRef::Main(src_row), filter);
-            src_row += 1;
-            p_row += 1;
-            h -= 1;
-            if h == 0 {
-                break;
-            }
-        }
-
-        if !c.edges.contains(LrEdgeFlags::HAVE_BOTTOM) {
-            break 'akis 3;
-        }
-        st.filter_hv::<BPC, TAP_IDX>(dst, c, p_row, RowRef::Lpf(6), filter);
-        p_row += 1;
-        st.filter_hv::<BPC, TAP_IDX>(dst, c, p_row, RowRef::Lpf(7), filter);
-        p_row += 1;
-        1
-    };
-
-    for _ in 0..tail {
-        st.filter_v::<BPC, TAP_IDX>(dst, c, p_row, fv);
-        p_row += 1;
-    }
 }
 
 // ---------------------------------------------------------------------------

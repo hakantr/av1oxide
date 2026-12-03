@@ -73,6 +73,17 @@ fn px16(b: &[u8], i: usize) -> u16 {
 
 #[inline(always)]
 pub(crate) fn row16<'a, const R: usize>(c: &LrCtx<'a>, dst: &'a [u8], row: RowRef) -> Row16<'a> {
+    row16_at::<R>(c, dst, row, 0)
+}
+
+/// [`row16`]; `dst`, tam hedef diliminin `dst_taban`. baytından başlayan alt dilimdir.
+#[inline(always)]
+pub(crate) fn row16_at<'a, const R: usize>(
+    c: &LrCtx<'a>,
+    dst: &'a [u8],
+    row: RowRef,
+    dst_taban: usize,
+) -> Row16<'a> {
     let w = c.w;
     let have_left = c.edges.contains(LrEdgeFlags::HAVE_LEFT);
     let rreach = if c.edges.contains(LrEdgeFlags::HAVE_RIGHT) {
@@ -82,7 +93,7 @@ pub(crate) fn row16<'a, const R: usize>(c: &LrCtx<'a>, dst: &'a [u8], row: RowRe
     };
     match row {
         RowRef::Main(r) => {
-            let base = r * c.stride;
+            let base = r * c.stride - dst_taban;
             let s = &dst[base..base + 2 * (w + rreach)];
             let ext = if have_left {
                 let mut e = 0u64;
@@ -135,10 +146,10 @@ const fn kaydir16(r: usize) -> [i16; 32] {
 }
 
 /// `vpermt2w` dizinleri: `KAY_J[j][i] = i + j`.
-static KAY_J: [[i16; 32]; 5] = {
-    let mut t = [[0i16; 32]; 5];
+static KAY_J: [[i16; 32]; 7] = {
+    let mut t = [[0i16; 32]; 7];
     let mut j = 0;
-    while j < 5 {
+    while j < 7 {
         let mut i = 0;
         while i < 32 {
             t[j][i] = (i + j) as i16;
@@ -209,6 +220,41 @@ fn taps16<const R: usize>(row: &Row16<'_>, k: usize) -> [__m512i; 5] {
     };
     let sh = |j: usize| _mm512_permutex2var_epi16(v0, yukle_i16(&KAY_J[j]), v1);
     [v0, sh(1), sh(2), sh(3), sh(4)]
+}
+
+/// Yığın `k` için yedi kaymış sözcük vektörü: `t[j][i]` = piksel `32·k − R + j + i`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+pub(crate) fn taps16_7<const R: usize>(row: &Row16<'_>, k: usize) -> [__m512i; 7] {
+    let s = row.s;
+    let plast = _mm512_set1_epi16(row.plast as i16);
+    let (v0, v1): (__m512i, __m512i) = if row.lead == R || k > 0 {
+        let off = 2 * (32 * k + row.lead - R);
+        if off + 76 <= s.len() {
+            let win = mem::chunk::<u8, 76>(s, off);
+            let ld = |j: usize| -> __m512i { mem::load_u8x64(mem::chunk::<u8, 64>(win, 2 * j)) };
+            return [ld(0), ld(1), ld(2), ld(3), ld(4), ld(5), ld(6)];
+        }
+        (
+            mem::load_u16x32_fill(s, off, plast),
+            mem::load_u16x32_fill(s, off + 64, plast),
+        )
+    } else {
+        let ham0 = mem::load_u16x32_fill(s, 0, plast);
+        let ham1 = mem::load_u16x32_fill(s, 64, plast);
+        let kay = yukle_i16(if R == 3 { &KAYDIR16_3 } else { &KAYDIR16_2 });
+        let ext = core::arch::x86_64::_mm512_set1_epi64(row.ext as i64);
+        (
+            _mm512_permutex2var_epi16(ham0, kay, ext),
+            _mm512_permutex2var_epi16(
+                ham0,
+                yukle_i16(if R == 3 { &V1_IDX_3 } else { &V1_IDX_2 }),
+                ham1,
+            ),
+        )
+    };
+    let sh = |j: usize| _mm512_permutex2var_epi16(v0, yukle_i16(&KAY_J[j]), v1);
+    [v0, sh(1), sh(2), sh(3), sh(4), sh(5), sh(6)]
 }
 
 /// Üç/beş dokunuşlu yatay toplam ve kareler toplamı (kareler `lo`/`hi` serpiştirilmiş).

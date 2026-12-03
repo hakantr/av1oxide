@@ -1569,3 +1569,121 @@ fn test_lr_16bpc_sgr_avx512_genislik_ve_ucdeger_taramasi() {
         }
     }
 }
+
+/// AVX512ICL 10/12-bpc Wiener (7 ve 5 dokunuş): `1..=100` her genişlik, rastgele kenar
+/// bayrakları, sınır dokunuş birleşimleri (`f3 ∈ [-128, 90]`) ve uç piksel örüntüleri
+/// ile skaler gövdeye bit düzeyinde eşitlik (`i16` doyurma, ara değer sınırları).
+#[test]
+fn test_lr_16bpc_wiener_avx512_genislik_ve_ucdeger_taramasi() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let Some(isas) =
+            isa_kernels("lr_16bpc_x86::test_lr_16bpc_wiener_avx512_genislik_ve_ucdeger_taramasi")
+        else {
+            return;
+        };
+        let _kilit = SAYAC
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let avx512 = isas[2];
+        let mut rng = Rng(0x2026_1203_17ee_0001);
+        let uclar = [
+            (-5i16, -23i16, -17i16),
+            (10, 8, 46),
+            (10, -23, 46),
+            (-5, 8, -17),
+        ];
+        for (bd, bdt, maxv) in [(10u32, LrBitDepth::B10, 1023), (12, LrBitDepth::B12, 4095)] {
+            let skaler = if bd == 10 {
+                LrDsp::scalar::<10>()
+            } else {
+                LrDsp::scalar::<12>()
+            };
+            for tap in 0..2usize {
+                let f_ref = skaler.wiener[tap];
+                let f_yeni = avx512.wiener[tap];
+                for (ui, &(a0, a1, a2)) in uclar.iter().enumerate() {
+                    let (b0, b1, b2) = uclar[(ui + 1) % uclar.len()];
+                    let mut filter = [[0i16; 8]; 2];
+                    for (k, (x0, x1, x2)) in [(a0, a1, a2), (b0, b1, b2)].into_iter().enumerate() {
+                        let x0 = if tap == 1 { 0 } else { x0 };
+                        filter[k][0] = x0;
+                        filter[k][6] = x0;
+                        filter[k][1] = x1;
+                        filter[k][5] = x1;
+                        filter[k][2] = x2;
+                        filter[k][4] = x2;
+                        filter[k][3] = if k == 0 {
+                            -(x0 + x1 + x2) * 2
+                        } else {
+                            128 - (x0 + x1 + x2) * 2
+                        };
+                    }
+                    let params = LrParams::Wiener { filter };
+                    for w in (1usize..=100).chain([127, 129, 255, 257, 384]) {
+                        for &h in &[1usize, 2, 3, 4, 6, 9, 17] {
+                            for desen in 0..3u32 {
+                                let e_bits = (rng.u64() & 15) as u8;
+                                let edges = LrEdgeFlags::from_bits(e_bits);
+                                let have_left = edges.contains(LrEdgeFlags::HAVE_LEFT);
+                                let have_right = edges.contains(LrEdgeFlags::HAVE_RIGHT);
+                                let have_top = edges.contains(LrEdgeFlags::HAVE_TOP);
+                                let have_bottom = edges.contains(LrEdgeFlags::HAVE_BOTTOM);
+                                let rreach = if have_right { 3 } else { 0 };
+                                let lreach = if have_left { 3 } else { 0 };
+                                let stride = (w + rreach + 1) * 2;
+                                let dst_len = (h - 1) * stride + (w + rreach) * 2;
+                                let mut piksel = |i: usize| -> u16 {
+                                    match desen {
+                                        0 => rng.aralik(0, maxv) as u16,
+                                        1 if i.is_multiple_of(2) => 0,
+                                        _ => maxv as u16,
+                                    }
+                                };
+                                let bytes =
+                                    |n: usize, f: &mut dyn FnMut(usize) -> u16| -> Vec<u8> {
+                                        (0..n).flat_map(|i| f(i).to_le_bytes()).collect()
+                                    };
+                                let orig = bytes(dst_len / 2 + 1, &mut piksel)[..dst_len].to_vec();
+                                let left = bytes(if have_left { h * 4 } else { 0 }, &mut piksel);
+                                let lpf_x = lreach;
+                                let lpf_stride = (lpf_x + w + rreach + 2) * 2;
+                                let lpf_len = if have_bottom {
+                                    7 * lpf_stride + (lpf_x + w + rreach) * 2
+                                } else if have_top {
+                                    lpf_stride + (lpf_x + w + rreach) * 2
+                                } else {
+                                    0
+                                };
+                                let lpf = bytes(lpf_len / 2 + 1, &mut piksel)[..lpf_len].to_vec();
+                                let mut ref_dst = orig.clone();
+                                f_ref(
+                                    &mut ref_dst,
+                                    stride,
+                                    &left,
+                                    &lpf,
+                                    lpf_stride,
+                                    lpf_x,
+                                    w,
+                                    h,
+                                    &params,
+                                    edges,
+                                    bdt,
+                                );
+                                let mut out = orig.clone();
+                                f_yeni(
+                                    &mut out, stride, &left, &lpf, lpf_stride, lpf_x, w, h,
+                                    &params, edges, bdt,
+                                );
+                                assert_eq!(
+                                    out, ref_dst,
+                                    "avx512icl {bd}-bpc Wiener skaler farkı (tap={tap} w={w} h={h} edges={e_bits:04b} desen={desen})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
