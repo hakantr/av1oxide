@@ -20,16 +20,16 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, __m512i, _mm256_extracti128_si256, _mm512_add_epi16, _mm512_add_epi32,
-    _mm512_and_si512, _mm512_castsi128_si512, _mm512_castsi256_si512, _mm512_castsi512_si128,
+    __m256i, __m512i, _mm256_extracti128_si256, _mm512_add_epi16, _mm512_add_epi32,
+    _mm512_adds_epu16, _mm512_and_si512, _mm512_andnot_si512, _mm512_castsi256_si512,
     _mm512_castsi512_si256, _mm512_cvtepu8_epi16, _mm512_cvtepu8_epi32, _mm512_cvtsepi32_epi16,
-    _mm512_cvtusepi16_epi8, _mm512_cvtusepi32_epi8, _mm512_dpwssd_epi32, _mm512_extracti32x4_epi32,
-    _mm512_inserti32x4, _mm512_inserti64x4, _mm512_madd_epi16, _mm512_mask_blend_epi8,
-    _mm512_max_epi16, _mm512_movepi8_mask, _mm512_mulhrs_epi16, _mm512_mullo_epi16,
-    _mm512_mullo_epi32, _mm512_permutex2var_epi8, _mm512_permutex2var_epi32,
-    _mm512_permutexvar_epi8, _mm512_set1_epi8, _mm512_set1_epi16, _mm512_set1_epi32,
-    _mm512_setzero_si512, _mm512_slli_epi32, _mm512_srai_epi32, _mm512_srli_epi32,
-    _mm512_sub_epi32, _mm512_ternarylogic_epi32, _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
+    _mm512_cvtusepi16_epi8, _mm512_dpwssd_epi32, _mm512_inserti64x4, _mm512_madd_epi16,
+    _mm512_mask_alignr_epi8, _mm512_mask_blend_epi8, _mm512_max_epi16, _mm512_movepi8_mask,
+    _mm512_mulhrs_epi16, _mm512_mullo_epi16, _mm512_mullo_epi32, _mm512_permutex2var_epi8,
+    _mm512_permutex2var_epi32, _mm512_permutexvar_epi8, _mm512_set1_epi8, _mm512_set1_epi16,
+    _mm512_set1_epi32, _mm512_setzero_si512, _mm512_slli_epi32, _mm512_srai_epi16,
+    _mm512_srai_epi32, _mm512_srli_epi32, _mm512_sub_epi32, _mm512_ternarylogic_epi32,
+    _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
 };
 
 use crate::dsp::lr::LrEdgeFlags;
@@ -385,45 +385,50 @@ impl XByX {
     }
 }
 
-/// `z = min((p·s + 2¹⁹) >> 20, 255)` dizinleri (16 bayt): `p = a·n − b²`.
+/// dav1d `.hv` ab hesabı: `b` = kutu toplamı (16 bit sözcükler), `q_lo`/`q_hi` =
+/// kareler toplamı (`punpcklwd`/`punpckhwd` şerit sırası), `nsv` = `−s` (dword).
+/// `p·s` değerinin üst 16 biti iki yarıdan tek sözcük vektöründe birleştirilir
+/// (`vpalignr`), `paddusw` + `psraw` ile `min(z, 255) − 256` elde edilir; `x`
+/// tablodan okunup `a | b' << 12` olarak paketlenir. `BHI` = `b` sözcüğü dword'ün
+/// üst yarısındadır (3×3: `b·455`), aksi hâlde alt yarısındadır (5×5: `b·164`).
+/// Çıktı: doğal sütun sırasında `[0..16)` ve `[16..32)` paketli dword'ler.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn z16<const N: i32>(q: __m512i, b: __m512i, sv: __m512i) -> __m128i {
-    let p = _mm512_sub_epi32(
-        _mm512_mullo_epi32(q, _mm512_set1_epi32(N)),
-        _mm512_madd_epi16(b, b),
-    );
-    let z = _mm512_srli_epi32::<20>(_mm512_add_epi32(
-        _mm512_mullo_epi32(p, sv),
-        _mm512_set1_epi32(1 << 19),
-    ));
-    _mm512_cvtusepi32_epi8(z)
-}
-
-/// Kutu toplamlarından (`b_*` 16 bit toplamın dword genişlemesi, `q_*` kareler
-/// toplamı; `lo`/`hi` şerit serpiştirilmiş sırada) paketli `a|b` değerlerini
-/// hesaplayıp doğal sütun sırasında (`[0..16)`, `[16..32)`) döndürür.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn ab_paketle<const N: i32, const OBX: i32>(
-    b_lo: __m512i,
-    b_hi: __m512i,
+fn ab_paketle2<const N: i32, const BHI: bool>(
+    b: __m512i,
     q_lo: __m512i,
     q_hi: __m512i,
-    sv: __m512i,
+    nsv: __m512i,
     tab: &XByX,
 ) -> (__m512i, __m512i) {
-    let zl = z16::<N>(q_lo, b_lo, sv);
-    let zh = z16::<N>(q_hi, b_hi, sv);
-    let idx = _mm512_inserti32x4::<1>(_mm512_castsi128_si512(zl), zh);
+    let z = _mm512_setzero_si512();
+    let (b_lo, b_hi) = if BHI {
+        (_mm512_unpacklo_epi16(z, b), _mm512_unpackhi_epi16(z, b))
+    } else {
+        (_mm512_unpacklo_epi16(b, z), _mm512_unpackhi_epi16(b, z))
+    };
+    let nn = _mm512_set1_epi32(-N);
+    let ps_lo = _mm512_mullo_epi32(
+        _mm512_dpwssd_epi32(_mm512_mullo_epi32(q_lo, nn), b_lo, b_lo),
+        nsv,
+    );
+    let ps_hi = _mm512_mullo_epi32(
+        _mm512_dpwssd_epi32(_mm512_mullo_epi32(q_hi, nn), b_hi, b_hi),
+        nsv,
+    );
+    let m = _mm512_mask_alignr_epi8::<2>(ps_hi, 0x3333_3333_3333_3333, ps_lo, ps_lo);
+    let idx = _mm512_srai_epi16::<4>(_mm512_adds_epu16(
+        m,
+        _mm512_set1_epi32(61448 | (61448 << 16)),
+    ));
     let lo = _mm512_permutex2var_epi8(tab.t[0], idx, tab.t[1]);
     let hi = _mm512_permutex2var_epi8(tab.t[2], idx, tab.t[3]);
     let xb = _mm512_mask_blend_epi8(_mm512_movepi8_mask(idx), lo, hi);
-    let x_lo = _mm512_cvtepu8_epi32(_mm512_castsi512_si128(xb));
-    let x_hi = _mm512_cvtepu8_epi32(_mm512_extracti32x4_epi32::<1>(xb));
-    let obx = _mm512_set1_epi32(OBX);
-    let rnd = _mm512_set1_epi32(34816);
     let mask = _mm512_set1_epi32(-4096);
+    let x_lo = _mm512_andnot_si512(mask, xb);
+    let x_hi = _mm512_srli_epi32::<16>(xb);
+    let obx = _mm512_set1_epi32((455 << 16) | 164);
+    let rnd = _mm512_set1_epi32(34816);
     let t_lo = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_madd_epi16(b_lo, obx), x_lo), rnd);
     let t_hi = _mm512_add_epi32(_mm512_mullo_epi32(_mm512_madd_epi16(b_hi, obx), x_hi), rnd);
     let p_lo = _mm512_ternarylogic_epi32::<0xd8>(x_lo, t_lo, mask);
@@ -449,8 +454,7 @@ pub(crate) fn vert3<const K: usize>(
     s: u32,
 ) {
     let tab = XByX::yukle();
-    let sv = _mm512_set1_epi32(s as i32);
-    let z = _mm512_setzero_si512();
+    let nsv = _mm512_set1_epi32((s as i32).wrapping_neg());
     let nch = (w + 2).div_ceil(32);
     let o = &mut ab.p[out].0;
     let (s0, s1, s2) = (&sums.s[sp[0]].0, &sums.s[sp[1]].0, &sums.s[sp[2]].0);
@@ -467,14 +471,7 @@ pub(crate) fn vert3<const K: usize>(
         let ql = |q: &[i32; COLS], o: usize| mem::load_i32x16(mem::chunk::<i32, 16>(q, x + o));
         let q_lo = _mm512_add_epi32(_mm512_add_epi32(ql(q0, 0), ql(q1, 0)), ql(q2, 0));
         let q_hi = _mm512_add_epi32(_mm512_add_epi32(ql(q0, 16), ql(q1, 16)), ql(q2, 16));
-        let (n0, n1) = ab_paketle::<9, 455>(
-            _mm512_unpacklo_epi16(b, z),
-            _mm512_unpackhi_epi16(b, z),
-            q_lo,
-            q_hi,
-            sv,
-            &tab,
-        );
+        let (n0, n1) = ab_paketle2::<9, true>(b, q_lo, q_hi, nsv, &tab);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(o, x), n0);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(o, x + 16), n1);
     }
@@ -493,8 +490,7 @@ pub(crate) fn vert5<const K: usize>(
     s: u32,
 ) {
     let tab = XByX::yukle();
-    let sv = _mm512_set1_epi32(s as i32);
-    let z = _mm512_setzero_si512();
+    let nsv = _mm512_set1_epi32((s as i32).wrapping_neg());
     let nch = (w + 2).div_ceil(32);
     let o = &mut ab.p[out].0;
     let sr = [
@@ -536,14 +532,7 @@ pub(crate) fn vert5<const K: usize>(
             ),
             ql(4, 16),
         );
-        let (n0, n1) = ab_paketle::<25, 164>(
-            _mm512_unpacklo_epi16(b, z),
-            _mm512_unpackhi_epi16(b, z),
-            q_lo,
-            q_hi,
-            sv,
-            &tab,
-        );
+        let (n0, n1) = ab_paketle2::<25, false>(b, q_lo, q_hi, nsv, &tab);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(o, x), n0);
         mem::store_i32x16(mem::chunk_mut::<i32, 16>(o, x + 16), n1);
     }
