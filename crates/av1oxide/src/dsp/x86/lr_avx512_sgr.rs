@@ -749,7 +749,7 @@ impl Nb5 {
 pub(crate) struct SgrAra {
     pub(crate) sums5: Sums<5>,
     pub(crate) sums3: Sums<3>,
-    pub(crate) ab5: Ab<1>,
+    pub(crate) ab5: Ab<2>,
     pub(crate) ab3: Ab<2>,
     pub(crate) nb5: Nb5,
     pub(crate) nb3: Nb3,
@@ -760,7 +760,7 @@ impl SgrAra {
         Self {
             sums5: Sums::<5>::new(),
             sums3: Sums::<3>::new(),
-            ab5: Ab::<1>::new(),
+            ab5: Ab::<2>::new(),
             ab3: Ab::<2>::new(),
             nb5: Nb5::new(),
             nb3: Nb3::new(),

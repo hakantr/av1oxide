@@ -816,7 +816,7 @@ impl Nb5 {
 pub(crate) struct SgrAra16 {
     pub(crate) sums5: Sums<5>,
     pub(crate) sums3: Sums<3>,
-    pub(crate) ab5: Ab16<1>,
+    pub(crate) ab5: Ab16<2>,
     pub(crate) ab3: Ab16<2>,
     pub(crate) nb5: Nb5,
     pub(crate) nb3: Nb3,
@@ -827,7 +827,7 @@ impl SgrAra16 {
         Self {
             sums5: Sums::<5>::new(),
             sums3: Sums::<3>::new(),
-            ab5: Ab16::<1>::new(),
+            ab5: Ab16::<2>::new(),
             ab3: Ab16::<2>::new(),
             nb5: Nb5::new(),
             nb3: Nb3::new(),
@@ -1060,6 +1060,7 @@ pub(crate) fn fin5n<const K: usize, const B12: bool>(
     stride: usize,
     nb5: &mut Nb5,
     ab: &Ab16<K>,
+    s: usize,
     w: usize,
     h: usize,
     w0: i32,
@@ -1068,8 +1069,8 @@ pub(crate) fn fin5n<const K: usize, const B12: bool>(
     macro_rules! govde {
         ($n:expr) => {{
             let n: usize = $n;
-            let pb = x565(mem::chunk::<i16, 34>(&ab.x[0].0, x));
-            let wb = mem::chunk::<i32, 34>(&ab.b[0].0, x);
+            let pb = x565(mem::chunk::<i16, 34>(&ab.x[s].0, x));
+            let wb = mem::chunk::<i32, 34>(&ab.b[s].0, x);
             let (eb0, eb1) = (b565::<0, 1, 2>(wb), b565::<16, 17, 18>(wb));
             let (pa, ea0, ea1) = (ldx(&nb5.x.0, x), ldb(&nb5.b.0, x), ldb(&nb5.b.0, x + 16));
             stx(&mut nb5.x.0, x, pb);

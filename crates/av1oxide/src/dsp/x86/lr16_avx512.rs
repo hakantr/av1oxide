@@ -516,6 +516,10 @@ fn sgr_3x3_16bpc_govde<const B12: bool>(
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
+    // Çıktı bir satır geciktirilir: `fin3n`in kaymış `a|b` yüklemeleri `vert3`ün az önce
+    // sakladığı satıra değil bir öncekine gider (yazma→yükleme iletim hatası yok).
+    let mut ob = 0usize;
+    let mut bek: Option<usize> = None;
 
     macro_rules! row_h {
         ($row:expr, $r:expr) => {{
@@ -539,10 +543,21 @@ fn sgr_3x3_16bpc_govde<const B12: bool>(
     // Sonraki her satır (`ab[y+1]`): çıktı satırı `y`.
     macro_rules! ef {
         () => {{
-            vert3::<2, B12>(sums, &mut sp, ab, 0, w, s1);
-            fin3n::<_, B12>(dst, dr * c.stride, nb, cur, &ab, 0, w, w1);
-            dr += 1;
-            cur ^= 1;
+            vert3::<2, B12>(sums, &mut sp, ab, ob, w, s1);
+            if let Some(t) = bek {
+                fin3n::<_, B12>(dst, dr * c.stride, nb, cur, &ab, t, w, w1);
+                dr += 1;
+                cur ^= 1;
+            }
+            bek = Some(ob);
+            ob ^= 1;
+        }};
+    }
+    macro_rules! bosalt {
+        () => {{
+            if let Some(t) = bek {
+                fin3n::<_, B12>(dst, dr * c.stride, nb, cur, &ab, t, w, w1);
+            }
         }};
     }
 
@@ -606,7 +621,10 @@ fn sgr_3x3_16bpc_govde<const B12: bool>(
     };
 
     match kuyruk {
-        Kuyruk::Bitti => return,
+        Kuyruk::Bitti => {
+            bosalt!();
+            return;
+        }
         Kuyruk::Vert2 => {
             sp[2] = sp[1];
             ef!();
@@ -618,6 +636,7 @@ fn sgr_3x3_16bpc_govde<const B12: bool>(
     }
     sp[2] = sp[1];
     ef!();
+    bosalt!();
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -655,6 +674,9 @@ fn sgr_5x5_16bpc_govde<const B12: bool>(
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
+    // Çıktı bir adım geciktirilir (bkz. `sgr_3x3_16bpc_govde`); `bek` = (`ab` yuvası, satır sayısı).
+    let mut ob = 0usize;
+    let mut bek: Option<(usize, usize)> = None;
 
     macro_rules! row_h {
         ($row:expr, $r:expr) => {{
@@ -666,16 +688,27 @@ fn sgr_5x5_16bpc_govde<const B12: bool>(
     // Akışın ilk `a|b` satırı: `565` durumu kurulur.
     macro_rules! e0 {
         () => {{
-            vert5::<1, B12>(sums, &mut sp, ab, 0, w, s0);
+            vert5::<2, B12>(sums, &mut sp, ab, 0, w, s0);
             prep5(nb, &ab, w);
         }};
     }
     // Sonraki satır: çıktı satırları (`h` = 2 ya da 1).
     macro_rules! ef {
         ($h:expr) => {{
-            vert5::<1, B12>(sums, &mut sp, ab, 0, w, s0);
-            fin5n::<_, B12>(dst, dr * c.stride, c.stride, nb, &ab, w, $h, w0);
-            dr += $h;
+            vert5::<2, B12>(sums, &mut sp, ab, ob, w, s0);
+            if let Some((t, n)) = bek {
+                fin5n::<_, B12>(dst, dr * c.stride, c.stride, nb, &ab, t, w, n, w0);
+                dr += n;
+            }
+            bek = Some((ob, $h));
+            ob ^= 1;
+        }};
+    }
+    macro_rules! bosalt {
+        () => {{
+            if let Some((t, n)) = bek {
+                fin5n::<_, B12>(dst, dr * c.stride, c.stride, nb, &ab, t, w, n, w0);
+            }
         }};
     }
 
@@ -781,6 +814,7 @@ fn sgr_5x5_16bpc_govde<const B12: bool>(
     } else {
         ef!(2);
     }
+    bosalt!();
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -853,14 +887,14 @@ fn sgr_mix_16bpc_govde<const B12: bool>(
     // 5×5 akışının ilk satırı: `565` durumu.
     macro_rules! e5 {
         () => {{
-            vert5::<1, B12>(sums5, &mut sp5, ab5, 0, w, s0);
+            vert5::<2, B12>(sums5, &mut sp5, ab5, 0, w, s0);
             prep5(nb5, &ab5, w);
         }};
     }
     // İki çıktı satırı: yeni 5×5 satırı + ikinci yeni 3×3 satırı (yuva 1).
     macro_rules! g2 {
         () => {{
-            vert5::<1, B12>(sums5, &mut sp5, ab5, 0, w, s0);
+            vert5::<2, B12>(sums5, &mut sp5, ab5, 0, w, s0);
             vert3::<2, B12>(sums3, &mut sp3, ab3, 1, w, s1);
             fin_mix_n::<_, B12>(
                 dst,
@@ -882,7 +916,7 @@ fn sgr_mix_16bpc_govde<const B12: bool>(
     // Tek çıktı satırı: yeni 5×5 ve 3×3 satırları (yuva 0).
     macro_rules! g1 {
         () => {{
-            vert5::<1, B12>(sums5, &mut sp5, ab5, 0, w, s0);
+            vert5::<2, B12>(sums5, &mut sp5, ab5, 0, w, s0);
             vert3::<2, B12>(sums3, &mut sp3, ab3, 0, w, s1);
             fin_mix_n::<_, B12>(
                 dst,
