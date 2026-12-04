@@ -1266,8 +1266,11 @@ fn p43_itx8_avx512_isa_ve_yigin_denetimi() {
                         // 32 noktalı yarı dolu dönüşümün tek yarısı: 16 canlı ZMM + ara değerler
                         // (çift yarı `ee` ayrı işlevden dizi olarak gelir).
                         0x500
-                    } else if aktif_ad.contains("pass1_64_qtr_to_t") {
-                        // 1. geçişin ara dizileri: `ee` (0,5 KB) + `e` (1 KB) + `T` (2 KB) yığında.
+                    } else if aktif_ad.contains("pass1_64_qtr_to_t")
+                        || aktif_ad.contains("idct64_gecis1_ceyrek")
+                    {
+                        // 1. geçişin ara dizileri: `ee` (0,5 KB) + `e` (1 KB) + `T` (2 KB) yığında;
+                        // çift-paketli biçimde `E`/`O` (0,5 KB + 0,5 KB) ZMM dizileri.
                         0x900
                     } else if aktif_ad.contains("_odd_yaz_z32") {
                         0xd00

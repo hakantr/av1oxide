@@ -3492,7 +3492,11 @@ fn dct_dct_64x16_ceyrek<const HALF_Y: bool, const FULL: bool>(
     stride: usize,
     coeff: &mut [i32; 1024],
 ) {
-    let t = pass1_64_qtr_to_t::<2, false, 16, FULL>(coeff);
+    let t = if FULL {
+        pass1_64_qtr_to_t::<2, false, 16, true>(coeff)
+    } else {
+        paket::idct64_gecis1_ceyrek::<false, 2, 16>(coeff)
+    };
     dct_dct_64x16_ceyrek_p2::<0, HALF_Y>(dst, stride, &t);
     dct_dct_64x16_ceyrek_p2::<1, HALF_Y>(dst, stride, &t);
     sifirla_katsayi::<512>(coeff);
@@ -4189,7 +4193,7 @@ fn transpozla_serit16_yerinde(coeff: &mut [i32; 1024], s: usize) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn dct_dct_64x32_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    let t = pass1_64_qtr_to_t::<1, true, 32, false>(coeff);
+    let t = paket::idct64_gecis1_ceyrek::<true, 1, 32>(coeff);
     let u = qtr_transpoz_z::<0>(&t);
     idct32_yaz_z32_half(dst, stride, 0, &u);
     let u = qtr_transpoz_z::<1>(&t);
@@ -4496,7 +4500,7 @@ fn idct64_qtr_odd_yaz_z32(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn dct_dct_64x64_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    let t = pass1_64_qtr_to_t::<2, false, 32, false>(coeff);
+    let t = paket::idct64_gecis1_ceyrek::<false, 2, 32>(coeff);
     let u = qtr_transpoz_z::<0>(&t);
     let ee = idct64_qtr_even_ee_z32(&u);
     let e = idct64_qtr_even_z32(&u, &ee);
