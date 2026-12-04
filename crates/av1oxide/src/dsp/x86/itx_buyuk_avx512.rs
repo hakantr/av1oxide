@@ -2148,57 +2148,6 @@ fn idct32_yaz_w16_from_coeff(dst: &mut [u8], stride: usize, x_off: usize, coeff:
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_dct_16x32_half(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    let mut d = hedef::<32, 16>(dst, stride, 0);
-    macro_rules! ld {
-        ($k:expr) => {
-            x16::mul_r2(yukle_i16x16(chunk(coeff, $k * 32)))
-        };
-    }
-    let (mut t0, mut t1, mut t2, mut t3, mut t4, mut t5, mut t6, mut t7) = (
-        ld!(0),
-        ld!(1),
-        ld!(2),
-        ld!(3),
-        ld!(4),
-        ld!(5),
-        ld!(6),
-        ld!(7),
-    );
-    let (mut t8, mut t9, mut t10, mut t11, mut t12, mut t13, mut t14, mut t15) = (
-        ld!(8),
-        ld!(9),
-        ld!(10),
-        ld!(11),
-        ld!(12),
-        ld!(13),
-        ld!(14),
-        ld!(15),
-    );
-    idct16_v!(
-        x16, t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15
-    );
-    round_shift16_v!(
-        x16, 1, t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15
-    );
-    transpose_16x16_ymm_v!(
-        t0, t1, t2, t3, t4, t5, t6, t7, t8, t9, t10, t11, t12, t13, t14, t15
-    );
-    idct16_half_v!(x16, t0, t2, t4, t6, t8, t10, t12, t14
-        => e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15);
-    sakla_ymm16!(
-        coeff, 0, 8, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15
-    );
-    idct32_half_odd_v!(x16, t1, t3, t5, t7, t9, t11, t13, t15
-        => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15);
-    kelebek_w16_32_yaz16!(
-        &mut d, coeff, 0, 8, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
-    );
-    sifirla_katsayi::<512>(coeff);
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
 fn dct_dct_16x32_full(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
     macro_rules! ldz {
         ($k:expr) => {
@@ -2296,7 +2245,7 @@ fn dct_dct_16x32_full(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn dct_dct_16x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob <= 150 {
-        dct_dct_16x32_half(dst, stride, coeff);
+        paket::dct_dct_16x32_yarim(dst, stride, coeff);
     } else {
         dct_dct_16x32_full(dst, stride, coeff);
     }
@@ -4979,6 +4928,9 @@ pub fn itx8_buyuk_avx512_fn(_token: Avx512IclToken, tx: TxSize, txtp: TxType) ->
         _ => None,
     }
 }
+
+// Paketli (iki-satır-paketli, dav1d tarzı) 16 şeritli dct16/dct32 çekirdekleri; makrolardan sonra tanımlanmalı.
+mod paket;
 
 #[cfg(test)]
 mod testler;
