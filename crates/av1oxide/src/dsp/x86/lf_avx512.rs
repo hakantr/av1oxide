@@ -1387,10 +1387,20 @@ fn lpf_v_sb_avx512_giris<const PLANE: usize>(
         let mut gx0 = 0usize;
         while gx0 < w4 {
             let n_units = (w4 - gx0).min(16);
+            let mseg = &mask[gy * mask_stride + gx0..gy * mask_stride + gx0 + n_units];
+            // Parçada hiç kenar yoksa (maske baytları sıfır) çağrı atlanır: çağrı
+            // da hemen `true` dönerdi (ccvb'de çağrıların çoğu).
+            if let Some(m16) = mseg.first_chunk::<16>() {
+                let m = mem::load_u8x16(m16);
+                if _mm_test_all_zeros(m, m) != 0 {
+                    gx0 += n_units;
+                    continue;
+                }
+            }
             if lpf_v_genis_avx512::<PLANE>(
                 dst,
                 stride,
-                &mask[gy * mask_stride + gx0..gy * mask_stride + gx0 + n_units],
+                mseg,
                 level,
                 gy * lvl_stride + gx0,
                 (gy - 1) * lvl_stride + gx0,
@@ -1876,6 +1886,50 @@ fn lpf_v_genis_avx512<const PLANE: usize>(
     let z = _mm512_setzero_si512();
     // Sabit indisli (açılmış) yükleme/saklama: dizi dinamik indisle erişilmediği için
     // yazmaçta kalır (yığına gidip gelme yazma→yükleme bekleyişi yaratıyordu).
+    // Tam genişlikli (64 piksel) parça: (geri, ileri) satır sayısına göre sabit
+    // gövde; satırlar `Pencere` ile tek denetimle ve genişlik dallanması olmadan
+    // yüklenir/saklanır (dav1d `FILTER 4/8/16` seçimi).
+    if n_px == 64 {
+        macro_rules! tam {
+            ($back:literal, $fwd:literal) => {{
+                const ILK: usize = 7 - $back;
+                const K: usize = $back + $fwd + 1;
+                let off = (row - $back) * stride + x0;
+                let Some(pw) = mem::Pencere::yeni(dst, off, stride, K, 64) else {
+                    return false;
+                };
+                let mut im = pw.imlec::<64>(0);
+                let rows = im.satirlar::<K, 64>();
+                let mut r = [z; 14];
+                for i in 0..K {
+                    r[ILK + i] = mem::load_u8x64(rows[i]);
+                }
+                let (w0, w1) = genis_suz!(PLANE, &mut r, e, iv, h, act, wide, w16);
+                let Some(mut pm) = mem::PencereMut::yeni(dst, off, stride, K, 64) else {
+                    return false;
+                };
+                let mut imm = pm.imlec::<64>(0);
+                for (i, d) in imm.satirlar_mut::<K, 64>().into_iter().enumerate() {
+                    if w0 <= ILK + i && ILK + i < w1 {
+                        mem::store_u8x64(d, r[ILK + i]);
+                    }
+                }
+                return true;
+            }};
+        }
+        if PLANE == 0 {
+            if back == 7 {
+                tam!(7, 6);
+            } else if back == 4 {
+                tam!(4, 3);
+            }
+        } else if back == 3 {
+            tam!(3, 2);
+        }
+        if back == 2 {
+            tam!(2, 1);
+        }
+    }
     let first = 7 - back;
     let last = 8 + fwd;
     let mut r = [z; 14];
@@ -1900,36 +1954,38 @@ fn lpf_v_genis_avx512<const PLANE: usize>(
 }
 
 /// Dört 128 bit şeritte aynı anda 16×16 bayt devrik (şerit içi; iki kez
-/// uygulanınca kimlik).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn devrik16(z: &mut [__m512i; 16]) {
-    let mut s1 = *z;
-    for i in 0..8 {
-        s1[i] = _mm512_unpacklo_epi8(z[2 * i], z[2 * i + 1]);
-        s1[i + 8] = _mm512_unpackhi_epi8(z[2 * i], z[2 * i + 1]);
-    }
-    let mut s2 = s1;
-    for g in 0..2 {
-        for j in 0..4 {
-            let (a, b) = (s1[8 * g + 2 * j], s1[8 * g + 2 * j + 1]);
-            s2[8 * g + j] = _mm512_unpacklo_epi16(a, b);
-            s2[8 * g + 4 + j] = _mm512_unpackhi_epi16(a, b);
+/// uygulanınca kimlik). Makro: işlev olarak derleyici satır dışı bırakınca
+/// 16 zmm'lik dizi yığına iniyordu (inline kararı çağıran sayısına bağlı).
+macro_rules! devrik16 {
+    ($z:expr) => {{
+        let z: &mut [__m512i; 16] = $z;
+        let mut s1 = *z;
+        for i in 0..8 {
+            s1[i] = _mm512_unpacklo_epi8(z[2 * i], z[2 * i + 1]);
+            s1[i + 8] = _mm512_unpackhi_epi8(z[2 * i], z[2 * i + 1]);
         }
-    }
-    let mut s3 = s2;
-    for q in 0..4 {
-        for k in 0..2 {
-            let (a, b) = (s2[4 * q + 2 * k], s2[4 * q + 2 * k + 1]);
-            s3[4 * q + k] = _mm512_unpacklo_epi32(a, b);
-            s3[4 * q + 2 + k] = _mm512_unpackhi_epi32(a, b);
+        let mut s2 = s1;
+        for g in 0..2 {
+            for j in 0..4 {
+                let (a, b) = (s1[8 * g + 2 * j], s1[8 * g + 2 * j + 1]);
+                s2[8 * g + j] = _mm512_unpacklo_epi16(a, b);
+                s2[8 * g + 4 + j] = _mm512_unpackhi_epi16(a, b);
+            }
         }
-    }
-    for p in 0..8 {
-        let (a, b) = (s3[2 * p], s3[2 * p + 1]);
-        z[2 * p] = _mm512_unpacklo_epi64(a, b);
-        z[2 * p + 1] = _mm512_unpackhi_epi64(a, b);
-    }
+        let mut s3 = s2;
+        for q in 0..4 {
+            for k in 0..2 {
+                let (a, b) = (s2[4 * q + 2 * k], s2[4 * q + 2 * k + 1]);
+                s3[4 * q + k] = _mm512_unpacklo_epi32(a, b);
+                s3[4 * q + 2 + k] = _mm512_unpackhi_epi32(a, b);
+            }
+        }
+        for p in 0..8 {
+            let (a, b) = (s3[2 * p], s3[2 * p + 1]);
+            z[2 * p] = _mm512_unpacklo_epi64(a, b);
+            z[2 * p + 1] = _mm512_unpackhi_epi64(a, b);
+        }
+    }};
 }
 
 /// `[0, 4, 8, …, 60]`: 16 hücrenin (4 bayt) `lvl_idx`'inci baytlarını seçen
@@ -1994,7 +2050,7 @@ pub(super) fn h_tile_topla(
         let v = _mm512_inserti32x4::<1>(v, _mm512_castsi512_si128(cur));
         zr[k] = _mm512_inserti32x4::<2>(v, _mm512_castsi512_si128(prv));
     }
-    devrik16(zr);
+    devrik16!(zr);
     true
 }
 
@@ -2215,7 +2271,7 @@ fn lpf_h_genis_govde_nl<const PLANE: usize, const NL: usize>(
             }
         }
     }
-    devrik16(&mut zr);
+    devrik16!(&mut zr);
     let Ok(sutun) = <&mut [__m512i; 14]>::try_from(&mut zr[1..15]) else {
         return false;
     };
@@ -2223,7 +2279,7 @@ fn lpf_h_genis_govde_nl<const PLANE: usize, const NL: usize>(
     if w0 >= w1 {
         return true;
     }
-    devrik16(&mut zr);
+    devrik16!(&mut zr);
     macro_rules! sakla_nl {
         ($nl:literal) => {{
             let Some(mut pw) = mem::PencereMut::yeni(dst, base, stride, 16 * $nl, 16) else {
