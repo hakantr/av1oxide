@@ -33,6 +33,8 @@
 
 #![allow(unsafe_code)]
 
+mod ceyrek;
+
 use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_adds_epi16, _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16,
     _mm_setzero_si128, _mm_unpacklo_epi64, _mm256_add_epi32, _mm256_adds_epi16,
@@ -2714,16 +2716,16 @@ fn gecis2_dct16_w32(
 }
 
 macro_rules! gecis2_dct32_govde {
-    ($fn_even:ident, $fn_ana:ident, $m:ident, $ld:ident, $st:ident, $yaz_kelebek:ident, $wb:literal $(, $x_bayt_arg:ident : usize)?) => {
+    ($fn_even:ident, $fn_ana:ident, $m:ident, $ld:ident, $ldq:ident, $st:ident, $yaz_kelebek:ident, $wb:literal $(, $x_bayt_arg:ident : usize)?) => {
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
         #[inline(never)]
         fn $fn_even(coeff: &mut [i32; 1024], g_off: usize, ceyrek: bool, yarim: bool) {
             let (e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15) = if ceyrek
             {
-                let i0 = $ld(coeff, g_off, 0, 32);
-                let i2 = $ld(coeff, g_off, 2, 32);
-                let i4 = $ld(coeff, g_off, 4, 32);
-                let i6 = $ld(coeff, g_off, 6, 32);
+                let i0 = $ldq(coeff, g_off, 0, 32);
+                let i2 = $ldq(coeff, g_off, 2, 32);
+                let i4 = $ldq(coeff, g_off, 4, 32);
+                let i6 = $ldq(coeff, g_off, 6, 32);
                 idct16_qtr_v!(
                     $m, i0, i2, i4, i6
                     => r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
@@ -2798,10 +2800,10 @@ macro_rules! gecis2_dct32_govde {
             let mut d = hedef_penceresi::<32, $wb>(dst, 0 $(+ $x_bayt_arg)?, stride);
             let (o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15) = if ceyrek
             {
-                let i1 = $ld(coeff, g_off, 1, 32);
-                let i3 = $ld(coeff, g_off, 3, 32);
-                let i5 = $ld(coeff, g_off, 5, 32);
-                let i7 = $ld(coeff, g_off, 7, 32);
+                let i1 = $ldq(coeff, g_off, 1, 32);
+                let i3 = $ldq(coeff, g_off, 3, 32);
+                let i5 = $ldq(coeff, g_off, 5, 32);
+                let i7 = $ldq(coeff, g_off, 7, 32);
                 idct32_qtr_odd_v!(
                     $m, i1, i3, i5, i7
                     => r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
@@ -2933,6 +2935,7 @@ gecis2_dct32_govde!(
     gecis2_dct32_w8,
     x8,
     yukle_i32x8_s,
+    yukle_i32x8_s,
     sakla_i32x8_s,
     ekle_yaz_w8_split_kelebek32,
     16
@@ -2941,6 +2944,7 @@ gecis2_dct32_govde!(
     gecis2_dct32_w16_even,
     gecis2_dct32_w16,
     x16,
+    yukle_i32x8_s,
     yukle_i32x8_s,
     sakla_i32x8_s,
     ekle_yaz_w16_kelebek32,
@@ -2952,6 +2956,26 @@ gecis2_dct32_govde!(
     gecis2_dct32_w32,
     z32,
     yukle_z32_s,
+    yukle_z32_s,
+    sakla_z32_s,
+    ekle_yaz_w32_kelebek32,
+    64,
+    x_bayt: usize
+);
+
+/// Çeyrek birinci geçişin 64 bayt/satır çıktısından (`P64_TABAN`) tek zmm yükler.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn yukle_z32_q(coeff: &[i32; 1024], _g_off: usize, y: usize, _sh: usize) -> __m512i {
+    yukle_i32x16(coeff, ceyrek::P64_TABAN + 16 * y)
+}
+
+gecis2_dct32_govde!(
+    gecis2_dct32_w32q_even,
+    gecis2_dct32_w32q,
+    z32,
+    yukle_z32_s,
+    yukle_z32_q,
     sakla_z32_s,
     ekle_yaz_w32_kelebek32,
     64,
@@ -3544,7 +3568,7 @@ fn dct_32x16(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize)
     let ceyrek = eob <= 35;
     let yarim = eob <= 150;
     if ceyrek {
-        gecis1_dct32_serit::<1, true>(coeff, 0, 16, true, yarim);
+        ceyrek::gecis1_dct32_ceyrek::<1, true, 0>(coeff, 16);
     } else {
         gecis1_dct32_serit_z::<1, true>(coeff, 0, 16, false, yarim);
     }
@@ -3569,7 +3593,7 @@ fn dct_32x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize)
         4
     };
     if ceyrek {
-        gecis1_dct32_serit::<2, false>(coeff, 0, 32, true, yarim);
+        ceyrek::gecis1_dct32_ceyrek::<2, false, { ceyrek::P64_TABAN }>(coeff, 32);
     } else {
         let mut y0 = 0;
         while y0 < y_blok * 8 {
@@ -3577,7 +3601,11 @@ fn dct_32x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize)
             y0 += 16;
         }
     }
-    gecis2_dct32_w32(dst, stride, coeff, 0, 0, ceyrek, yarim);
+    if ceyrek {
+        gecis2_dct32_w32q(dst, stride, coeff, 0, 0, ceyrek, yarim);
+    } else {
+        gecis2_dct32_w32(dst, stride, coeff, 0, 0, ceyrek, yarim);
+    }
     sifirla_katsayi::<1024>(coeff);
 }
 
@@ -3646,7 +3674,7 @@ fn dct_32x64(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize)
         4
     };
     if ceyrek {
-        gecis1_dct32_serit::<1, true>(coeff, 0, 32, true, yarim);
+        ceyrek::gecis1_dct32_ceyrek::<1, true, 0>(coeff, 32);
     } else {
         let mut y0 = 0;
         while y0 < y_blok * 8 {
