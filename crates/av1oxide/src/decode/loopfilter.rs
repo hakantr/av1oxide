@@ -555,9 +555,12 @@ impl LfFrame {
             for gy in y0..y1 {
                 let row_off = gy * self.bw;
                 let src_off = (gy - other.y_base) * other.stride_y + (x0 - other.x_base);
-                for dx in 0..w {
-                    self.level[row_off + x0 + dx][0] = other.level[src_off + dx][0];
-                    self.level[row_off + x0 + dx][1] = other.level[src_off + dx][1];
+                for (d, s) in self.level[row_off + x0..row_off + x1]
+                    .iter_mut()
+                    .zip(&other.level[src_off..src_off + w])
+                {
+                    d[0] = s[0];
+                    d[1] = s[1];
                 }
                 self.mask_y_col[row_off + x0..row_off + x1]
                     .copy_from_slice(&other.mask_y_col[src_off..src_off + w]);
@@ -577,9 +580,12 @@ impl LfFrame {
             for cgy in cy0..cy1 {
                 let lvl_off = cgy * self.bw;
                 let src_lvl_off = (cgy - other_cy_base) * other.stride_y + (cx0 - other_cx_base);
-                for dx in 0..cw_len {
-                    self.level[lvl_off + cx0 + dx][2] = other.level[src_lvl_off + dx][2];
-                    self.level[lvl_off + cx0 + dx][3] = other.level[src_lvl_off + dx][3];
+                for (d, s) in self.level[lvl_off + cx0..lvl_off + cx1]
+                    .iter_mut()
+                    .zip(&other.level[src_lvl_off..src_lvl_off + cw_len])
+                {
+                    d[2] = s[2];
+                    d[3] = s[3];
                 }
                 let uv_off = cgy * self.cw;
                 let src_uv_off = (cgy - other_cy_base) * other.stride_uv + (cx0 - other_cx_base);
