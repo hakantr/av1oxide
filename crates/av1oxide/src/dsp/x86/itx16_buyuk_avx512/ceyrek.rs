@@ -387,7 +387,11 @@ pub(super) const P64_TABAN_16: usize = 384;
 /// 8 satır = 64 `i32`) yazar.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-pub(super) fn gecis1_dct16_ceyrek<const SHIFT: u32, const RECT2: bool, const BASE: usize>(
+pub(in crate::dsp::x86) fn gecis1_dct16_ceyrek<
+    const SHIFT: u32,
+    const RECT2: bool,
+    const BASE: usize,
+>(
     coeff: &mut [i32; 1024],
     sh: usize,
 ) {
@@ -542,3 +546,6 @@ pub(super) fn gecis1_dct16_ceyrek<const SHIFT: u32, const RECT2: bool, const BAS
 /// Giriş (`< 232`) ve 2. geçiş yayma bölgesiyle (`< 296`) çakışmaz, `n = 512` içinde kalır;
 /// `sifirla_katsayi::<512>` bölgeyi temizler.
 pub(super) const P16_TABAN: usize = 448;
+
+/// 16x16 (`n = 256`) için aynı çıktı tabanı: giriş (`< 120`) ve `n` içinde kalır.
+pub(in crate::dsp::x86) const P16_TABAN_256: usize = 192;

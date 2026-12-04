@@ -1673,33 +1673,6 @@ fn blok_16x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 10
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn gecis1_16x16_yarim_x8(coeff: &[i32; 1024], yatay: Tx1dType, out: &mut [__m256i; 8]) {
-    let z = _mm256_setzero_si256();
-    let mut g = [
-        yukle_i32x8(coeff, 0),
-        yukle_i32x8(coeff, 16),
-        yukle_i32x8(coeff, 32),
-        yukle_i32x8(coeff, 48),
-        yukle_i32x8(coeff, 64),
-        yukle_i32x8(coeff, 80),
-        yukle_i32x8(coeff, 96),
-        yukle_i32x8(coeff, 112),
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-        z,
-    ];
-    gecis1_16_x8(&mut g, yatay, true);
-    *out = paketle_2sutun_x8::<2>(&g);
-    devrik_8x8_x16(out);
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
 fn gecis1_16x16_tam_z16(coeff: &[i32; 1024], yatay: Tx1dType, sutun: &mut [__m256i; 16]) {
     let mut g = [
         yukle_i32x16(coeff, 0),
@@ -1767,7 +1740,13 @@ fn blok_16x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1
 
     let mut sutun = [_mm256_setzero_si256(); 16];
     if yarim {
-        gecis1_16x16_yarim_x8(coeff, yatay, chunk_mut(&mut sutun, 0));
+        const TABAN: usize = super::itx16_buyuk_avx512::ceyrek::P16_TABAN_256;
+        super::itx16_buyuk_avx512::ceyrek::gecis1_dct16_ceyrek::<2, false, TABAN>(coeff, 16);
+        let mut y = 0;
+        while y < 8 {
+            sutun[y] = yukle_i32x8(coeff, TABAN + 8 * y);
+            y += 1;
+        }
     } else {
         gecis1_16x16_tam_z16(coeff, yatay, &mut sutun);
     }

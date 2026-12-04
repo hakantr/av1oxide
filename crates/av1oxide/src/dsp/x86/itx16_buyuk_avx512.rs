@@ -33,7 +33,7 @@
 
 #![allow(unsafe_code)]
 
-mod ceyrek;
+pub(super) mod ceyrek;
 
 use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_adds_epi16, _mm_max_epi16, _mm_min_epi16, _mm_set1_epi16,
