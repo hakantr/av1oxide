@@ -21,9 +21,11 @@
 //! - **Sütun önhesabı** (çağrı başına bir kez): her sütunun kaynak ofseti ve
 //!   filtresi (`u64`; alt piksel 0'da `[0, 0, 0, 64, 0, 0, 0, 0]`:
 //!   `(64·s + 2) >> 2 = s << 4`, skaler "filtre yok" yoluyla aynı).
-//! - **Yatay** (8-tap): 8 sütunluk grupta sütun başına 8 baytlık pencere ve
-//!   filtre `u64` olarak toplanır, `pmaddubsw` (komşu tap ikilileri) +
-//!   `pmaddwd(·, 1)` + `phaddd`, `(Σ + 2) >> 2`. Bilinear: sütun başına 2 bayt
+//! - **Yatay** (8-tap): 4 sütunluk alt grup için kaynaktan tek 16 baytlık
+//!   yükleme (alt gruptaki sütunların ofsetleri en çok 6 fark eder, `dx <= 2048`);
+//!   her sütunun 8 baytlık penceresi iki `pshufb` ile (bayt 0..3 / 4..7) ayrılır,
+//!   dizin ve süzgeç baytları çağrı başına bir kez hazırlanır; `pmaddubsw` +
+//!   `pmaddwd(·, 1)`, iki yarının toplamı, `(Σ + 2) >> 2`. Bilinear: sütun başına 2 bayt
 //!   ve `(16−m, m)` ağırlığı, `pmaddubsw` (kaydırmasız).
 //! - **Dikey**: 8-tap 8 satırlık halka (skalerle aynı döndürme), satır
 //!   ikilileri `punpck*wd` + `pmaddwd`; satır filtresi alt piksel 0'da
@@ -37,7 +39,8 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::mem::{
-    chunk, chunk_mut, load_i16x16, store_i16x8, store_i16x16, store_u8x8, store_u8x16,
+    chunk, chunk_mut, load_i16x16, load_u8x16, load_u8x32, store_i16x8, store_i16x16, store_u8x8,
+    store_u8x16,
 };
 use crate::cpu::Avx2Token;
 use crate::dsp::mc::{
@@ -50,11 +53,11 @@ use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi32, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32,
     _mm_cvtsi128_si64, _mm_madd_epi16, _mm_maddubs_epi16, _mm_packs_epi32, _mm_packus_epi16,
     _mm_set_epi64x, _mm_set1_epi32, _mm_setr_epi16, _mm_setzero_si128, _mm_srai_epi32,
-    _mm_unpackhi_epi16, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm256_add_epi32,
-    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_madd_epi16,
+    _mm_unpackhi_epi16, _mm_unpacklo_epi16, _mm256_add_epi32, _mm256_castsi128_si256,
+    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_madd_epi16,
     _mm256_maddubs_epi16, _mm256_packs_epi32, _mm256_packus_epi16, _mm256_permute4x64_epi64,
-    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16, _mm256_setr_epi64x, _mm256_srai_epi32,
-    _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16, _mm256_shuffle_epi8,
+    _mm256_srai_epi32, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
 };
 
 /// Bilinear yuva indeksi.
@@ -159,45 +162,46 @@ fn sakla<const PREP: bool>(
     }
 }
 
-/// 8 baytlık sütun penceresi (`u64` olarak).
-#[inline]
-fn oku8(src: &[u8], o: usize) -> i64 {
-    i64::from_le_bytes(*chunk(src, o))
+/// 16 baytlık kaynak penceresi: dilimin içindeyse tek yükleme, sonda (okuma
+/// bölgesinden artan baytlar dilimde yoksa) sıfırla tamamlanmış kopya. Sütun
+/// pencereleri yalnız bölge içindeki baytları kullanır; artan baytlar sonuca girmez.
+macro_rules! ld16 {
+    ($src:expr, $o:expr) => {{
+        let (src, o): (&[u8], usize) = ($src, $o);
+        if o + 16 <= src.len() {
+            load_u8x16(chunk::<u8, 16>(src, o))
+        } else {
+            let mut t = [0u8; 16];
+            let n = src.len().saturating_sub(o).min(16);
+            t[..n].copy_from_slice(&src[o..o + n]);
+            load_u8x16(&t)
+        }
+    }};
 }
 
-/// 8-tap yatay satır: `ara` ← dolgu satırı (bayt tabanı `taban`); `ofs`/`fil`
-/// sütun önhesabı (`gw` 8'in katı; `w` ötesi sütunlar son sütunun ofseti,
-/// filtre 0). **Makro:** gövde çağıranın döngüsüne açılır. `#[target_feature]`
-/// işlevi `#[inline(always)]` olamaz (Rust 1.99.1); P33'te satır başına çağrı ve
-/// yığın yüklemesi genel dalda (`dy` 1024/2048 dışı) iki kipli hıza yol açıyordu.
-macro_rules! yatay8_satir {
-    ($ara:expr, $src:expr, $taban:expr, $ofs:expr, $fil:expr, $gw:expr) => {{
-        let (ara, src, taban, ofs, fil, gw) = ($ara, $src, $taban, $ofs, $fil, $gw);
+/// 8-tap yatay satır, **pencereli sürüm**: 4 sütunluk alt grup için kaynaktan tek
+/// 16 baytlık yükleme, sütun pencereleri (4 bayt ×2) `pshufb` ile ayrılır, katsayı
+/// baytları çağrı başına bir kez hazırlanmıştır (`ia/ib` pshufb dizinleri,
+/// `fa/fb` süzgeç baytları). `(Σ + 2) >> 2`; her sütun için yük 8 bağımsız
+/// bellek yüklemesi yerine 1/4 yükleme + 2 `pshufb`. Gövde makroyla döngüye açılır.
+macro_rules! yatay8_pencere {
+    ($ara:expr, $src:expr, $taban:expr, $ob:expr, $ia:expr, $ib:expr, $fa:expr, $fb:expr, $gw:expr) => {{
+        let (ara, src, taban, ob, ia, ib, fa, fb, gw) =
+            ($ara, $src, $taban, $ob, $ia, $ib, $fa, $fb, $gw);
         let bir = _mm256_set1_epi16(1);
         let iki = _mm256_set1_epi32(2);
         let mut g = 0;
         while g < gw {
-            let s0 = _mm256_setr_epi64x(
-                oku8(src, taban + ofs[g]),
-                oku8(src, taban + ofs[g + 1]),
-                oku8(src, taban + ofs[g + 2]),
-                oku8(src, taban + ofs[g + 3]),
-            );
-            let s1 = _mm256_setr_epi64x(
-                oku8(src, taban + ofs[g + 4]),
-                oku8(src, taban + ofs[g + 5]),
-                oku8(src, taban + ofs[g + 6]),
-                oku8(src, taban + ofs[g + 7]),
-            );
-            let f0 = _mm256_setr_epi64x(fil[g], fil[g + 1], fil[g + 2], fil[g + 3]);
-            let f1 = _mm256_setr_epi64x(fil[g + 4], fil[g + 5], fil[g + 6], fil[g + 7]);
-            let a = _mm256_madd_epi16(_mm256_maddubs_epi16(s0, f0), bir);
-            let b = _mm256_madd_epi16(_mm256_maddubs_epi16(s1, f1), bir);
-            // [x0, x1, x4, x5 | x2, x3, x6, x7]
-            let t = _mm256_srai_epi32::<2>(_mm256_add_epi32(_mm256_hadd_epi32(a, b), iki));
-            let lo = _mm256_castsi256_si128(t);
-            let hi = _mm256_extracti128_si256::<1>(t);
-            let v = _mm_unpacklo_epi32(_mm_packs_epi32(lo, lo), _mm_packs_epi32(hi, hi));
+            let k = g / 4;
+            let lo = ld16!(src, taban + ob[k]);
+            let hi = ld16!(src, taban + ob[k + 1]);
+            let d = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi);
+            let a = _mm256_shuffle_epi8(d, load_u8x32(chunk(ia, 4 * g)));
+            let b = _mm256_shuffle_epi8(d, load_u8x32(chunk(ib, 4 * g)));
+            let sa = _mm256_madd_epi16(_mm256_maddubs_epi16(a, load_u8x32(chunk(fa, 4 * g))), bir);
+            let sb = _mm256_madd_epi16(_mm256_maddubs_epi16(b, load_u8x32(chunk(fb, 4 * g))), bir);
+            let t = _mm256_srai_epi32::<2>(_mm256_add_epi32(_mm256_add_epi32(sa, sb), iki));
+            let v = _mm_packs_epi32(_mm256_castsi256_si128(t), _mm256_extracti128_si256::<1>(t));
             store_i16x8(chunk_mut(ara, g), v);
             g += 8;
         }
@@ -213,7 +217,7 @@ pub(super) const fn kat_ikili(fv: i64, j: usize) -> i32 {
 }
 
 /// 8-tap dikey çıktı satırı `y`: halkanın `bas`'tan başlayan 8 satırı (en eski
-/// önce), katsayı ikilileri `k`; 16 sütunluk parçalar. **Makro** (bkz. `yatay8_satir`).
+/// önce), katsayı ikilileri `k`; 16 sütunluk parçalar. **Makro** (bkz. `yatay8_pencere`).
 macro_rules! dikey8_satir {
     ($prep:expr, $hd:expr, $y:expr, $w:expr, $halka:expr, $bas:expr, $k:expr) => {{
         let (hd, y, w, halka, bas, k) = (&mut *$hd, $y, $w, $halka, $bas, $k);
@@ -248,7 +252,7 @@ macro_rules! dikey8_satir {
 /// ekler (dav1d'nin ayrı dalları); genel `dy`'de filtre satır başına seçilir.
 /// Yatay ve dikey adım makroyla döngüye açılır: döngüde çağrı yok.
 #[target_feature(enable = "avx2")]
-fn olcekli8<const PREP: bool, const G: usize, const R: usize>(
+fn olcekli8<const PREP: bool, const G: usize, const R: usize, const Q: usize, const B: usize>(
     hd: &mut Hedef<'_>,
     src: &[u8],
     ss: usize,
@@ -262,15 +266,29 @@ fn olcekli8<const PREP: bool, const G: usize, const R: usize>(
 ) {
     let (th, tv) = tablolar(f, w, h);
     let gw = w.max(8);
-    let mut ofs = [0usize; G];
-    let mut fil = [0i64; G];
+    // Sütun önhesabı (çağrı başına bir kez): 4 sütunluk alt grup başına kaynak
+    // ofseti `ob`; alt grup içindeki sütunların göreli ofseti en çok 6'dır
+    // (`dx <= 2048`), böylece 16 baytlık tek yükleme `rel + 7 <= 13` bayta kadar
+    // kapsar. `ia/ib`: pshufb dizinleri (bayt 0..3 ve 4..7), `fa/fb`: süzgeç baytları.
+    let mut ob = [0usize; Q];
+    let mut ia = [0u8; B];
+    let mut ib = [0u8; B];
+    let mut fa = [0u8; B];
+    let mut fb = [0u8; B];
     for x in 0..gw {
-        if x < w {
-            let t = mx + x as i32 * dx;
-            ofs[x] = (t >> 10) as usize;
-            fil[x] = filtre(th, ((t & 1023) >> 6) as usize);
-        } else {
-            ofs[x] = ofs[w - 1];
+        let t = mx + x.min(w - 1) as i32 * dx;
+        let ofs = (t >> 10) as usize;
+        let k = x / 4;
+        if x % 4 == 0 {
+            ob[k] = ofs;
+        }
+        let rel = (ofs - ob[k]) as u8;
+        let fv = filtre(th, ((t & 1023) >> 6) as usize).to_le_bytes();
+        for j in 0..4 {
+            ia[4 * x + j] = rel + j as u8;
+            ib[4 * x + j] = rel + 4 + j as u8;
+            fa[4 * x + j] = fv[j];
+            fb[4 * x + j] = fv[4 + j];
         }
     }
     let mut halka = [[0i16; R]; 8];
@@ -299,12 +317,15 @@ fn olcekli8<const PREP: bool, const G: usize, const R: usize>(
             my >> 10
         };
         while in_y < hedef_y {
-            yatay8_satir!(
+            yatay8_pencere!(
                 &mut halka[bas],
                 src,
                 (in_y + 8) as usize * ss,
-                &ofs,
-                &fil,
+                &ob,
+                &ia,
+                &ib,
+                &fa,
+                &fb,
                 gw
             );
             bas = (bas + 1) & 7;
@@ -439,11 +460,11 @@ fn olcekli8_w<const PREP: bool>(
     f: Filter2d,
 ) {
     match w {
-        ..=8 => olcekli8::<PREP, 8, 24>(hd, src, ss, w, h, mx, my, dx, dy, f),
-        16 => olcekli8::<PREP, 16, 32>(hd, src, ss, w, h, mx, my, dx, dy, f),
-        32 => olcekli8::<PREP, 32, 48>(hd, src, ss, w, h, mx, my, dx, dy, f),
-        64 => olcekli8::<PREP, 64, 80>(hd, src, ss, w, h, mx, my, dx, dy, f),
-        _ => olcekli8::<PREP, 128, 144>(hd, src, ss, w, h, mx, my, dx, dy, f),
+        ..=8 => olcekli8::<PREP, 8, 24, 2, 32>(hd, src, ss, w, h, mx, my, dx, dy, f),
+        16 => olcekli8::<PREP, 16, 32, 4, 64>(hd, src, ss, w, h, mx, my, dx, dy, f),
+        32 => olcekli8::<PREP, 32, 48, 8, 128>(hd, src, ss, w, h, mx, my, dx, dy, f),
+        64 => olcekli8::<PREP, 64, 80, 16, 256>(hd, src, ss, w, h, mx, my, dx, dy, f),
+        _ => olcekli8::<PREP, 128, 144, 32, 512>(hd, src, ss, w, h, mx, my, dx, dy, f),
     }
 }
 
