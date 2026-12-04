@@ -474,6 +474,34 @@ macro_rules! idct16x32_end {
     }};
 }
 
+/// `coeff[k * STEP ..][..16]` (`k = 0..16`) bölgesini sıfırlar: `x < 16`, `y < 16` dolu katsayı satırları.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn sifirla_satirlar_16<const STEP: usize>(coeff: &mut [i32; 1024]) {
+    let z = _mm512_setzero_si512();
+    macro_rules! s {
+        ($k:literal) => {
+            store_i32x16(chunk_mut(coeff, $k * STEP), z)
+        };
+    }
+    s!(0);
+    s!(1);
+    s!(2);
+    s!(3);
+    s!(4);
+    s!(5);
+    s!(6);
+    s!(7);
+    s!(8);
+    s!(9);
+    s!(10);
+    s!(11);
+    s!(12);
+    s!(13);
+    s!(14);
+    s!(15);
+}
+
 /// `16×32` DCT_DCT, `eob ≤ 150` (sağ yarı sıfır): dav1d `inv_txfm_add_dct_dct_16x32_8bpc.fast`.
 #[allow(unused_assignments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -582,7 +610,8 @@ pub(super) fn dct_dct_16x32_yarim(dst: &mut [u8], stride: usize, coeff: &mut [i3
     idct16x32_end!(d, 20, m16, m17, c2048, perm, perm32);
     idct16x32_end!(d, 24, m18, m19, c2048, perm, perm32);
     idct16x32_end!(d, 28, m20, m21, c2048, perm, perm32);
-    sifirla_katsayi::<512>(coeff);
+    // Geçerli akışta yalnız `x < 16`, `y < 16` dolu (tarama öneki, eob <= 150): 16 satırın ilk 64 baytı.
+    sifirla_satirlar_16::<32>(coeff);
 }
 
 /// `i32` satırından her sözcüğü (`i16`) çift-kopya (`w, w`) dword'lere açar (`dup16_perm`).
@@ -706,9 +735,9 @@ fn gecis1_x16<const ROW: usize, const RECT2: bool, const OUT: usize>(coeff: &mut
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 pub(super) fn dct_dct_32x32_ceyrek(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    gecis1_x16::<32, false, 512>(coeff);
-    idct32_yaz_z32_half_from_coeff(dst, stride, 0, coeff, 512, 0);
-    sifirla_katsayi::<1024>(coeff);
+    gecis1_x16::<32, false, 256>(coeff);
+    idct32_yaz_z32_half_from_coeff(dst, stride, 0, coeff, 256, 0);
+    sifirla_katsayi::<512>(coeff);
 }
 
 /// `32×16` DCT_DCT, `eob <= 150` (`x >= 16` sıfır): dav1d `inv_txfm_add_dct_dct_32x16_8bpc.fast`.

@@ -41,6 +41,7 @@ use av1oxide::dsp::itx::{
 use av1oxide::dsp::itx_tables::LNZC_TABLES;
 use av1oxide::dsp::scalar::itx_1d::Tx1dType;
 use av1oxide::frame::BitDepth;
+use av1oxide::tables::decode as scan_t;
 use common::on_kosul::{self, Neden};
 use common::sentinel::SentinelBuffer;
 use std::fs::File;
@@ -83,6 +84,26 @@ fn avx512_yuvalari(test: &str) -> Option<(DspDispatch, Tablo)> {
         "[P43] 8 bpc WHT-dışı ITX AVX512ICL gövdeleri x86_64 AVX512ICL ister",
     );
     None
+}
+
+/// `src/decode/coef.rs::scan_table` ile aynı eşleme: `tx` için varsayılan (DCT_DCT) 2B tarama.
+fn tarama_tablosu(tx: TxSize) -> &'static [u16] {
+    match scan_t::SCAN_INDEX[tx.index()] {
+        0 => &scan_t::SCAN_4X4,
+        1 => &scan_t::SCAN_4X8,
+        2 => &scan_t::SCAN_4X16,
+        3 => &scan_t::SCAN_8X4,
+        4 => &scan_t::SCAN_8X8,
+        5 => &scan_t::SCAN_8X16,
+        6 => &scan_t::SCAN_8X32,
+        7 => &scan_t::SCAN_16X4,
+        8 => &scan_t::SCAN_16X8,
+        9 => &scan_t::SCAN_16X16,
+        10 => &scan_t::SCAN_16X32,
+        11 => &scan_t::SCAN_32X8,
+        12 => &scan_t::SCAN_32X16,
+        _ => &scan_t::SCAN_32X32,
+    }
 }
 
 fn desteklenen_155_yuva() -> Vec<(TxSize, TxType)> {
@@ -569,7 +590,18 @@ fn p43_itx8_avx512_katsayi_sifirlama_sozlesmesi_155_yuva() {
         eob_listesi.dedup();
 
         for eob in eob_listesi {
+            // Geçerli akışta DCT_DCT katsayıları yalnız tarama tablosunun ilk `eob + 1` konumundadır
+            // (kodlayıcı bunun ötesine yazmaz); çekirdekler temizliği bu bölgeye daraltabilir. Bu
+            // yüzden `coeff[..sw*sh]` içinde yalnız o konumlara sıfırdan farklı değer yazılır.
+            // Diğer türlerde (kimlik/ADST) tüm blok sıfırlanır; tamponun her yeri dolu kalır.
             let mut coeff = base;
+            if txtp == TxType::DctDct && eob > 0 {
+                coeff[..sw * sh].fill(0);
+                for &rc in &tarama_tablosu(tx)[..=eob] {
+                    let rc = usize::from(rc) & 0x3ff;
+                    coeff[rc] = base[rc];
+                }
+            }
             f(&mut dst, w, &mut coeff, eob, tx, txtp, BitDepth::Eight);
             assert!(
                 coeff[..sw * sh].iter().all(|&c| c == 0),
@@ -1000,6 +1032,19 @@ fn p43_itx8_avx512_bozuk_akis_katsayi_fuzz_paniksiz() {
                         }
                         _ => rng.aralik(-32768, 32767),
                     };
+                }
+                if txtp == TxType::DctDct && eob > 0 {
+                    // Bozuk akışta bile katsayılar yalnız tarama tablosunun ilk `eob + 1` konumuna
+                    // yazılır (konum eob'dan, tarama tablosundan gelir); gerisi sıfırdır.
+                    let mut gecerli = [false; 1024];
+                    for &rc in &tarama_tablosu(tx)[..=eob] {
+                        gecerli[usize::from(rc) & 0x3ff] = true;
+                    }
+                    for (v, &g) in coeff[..sw * sh].iter_mut().zip(&gecerli) {
+                        if !g {
+                            *v = 0;
+                        }
+                    }
                 }
                 let coeff_once = coeff;
 
