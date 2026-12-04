@@ -1346,7 +1346,7 @@ fn lpf_h_genis16<const BPC: u32, const PLANE: usize>(
 /// `n_units` bayt; sonrası sıfır). Erişim sınırın dışına taşacaksa `false`
 /// döner.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
+#[inline]
 fn lpf_h_genis16_govde<const BPC: u32, const PLANE: usize>(
     dst: &mut [u8],
     stride: usize,
@@ -1358,8 +1358,38 @@ fn lpf_h_genis16_govde<const BPC: u32, const PLANE: usize>(
     lc16: __m128i,
     lp16: __m128i,
 ) -> bool {
+    // Satır sayısı 8'in katı olan parçalar için sabit `NL`'li ayrı gövdeler
+    // (8 bit eşi gibi): yükleme/saklama dalları derleme zamanında çözülür.
+    macro_rules! cagri {
+        ($nl:literal) => {
+            lpf_h_genis16_govde_nl::<BPC, PLANE, $nl>(
+                dst, stride, tabs, gx, gy0, n_units, mv16, lc16, lp16,
+            )
+        };
+    }
+    match n_units {
+        4 => cagri!(2),
+        6 => cagri!(3),
+        8 => cagri!(4),
+        _ => cagri!(0),
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+fn lpf_h_genis16_govde_nl<const BPC: u32, const PLANE: usize, const NL: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    tabs: &GenisTablo16,
+    gx: usize,
+    gy0: usize,
+    n_units: usize,
+    mv16: __m128i,
+    lc16: __m128i,
+    lp16: __m128i,
+) -> bool {
     let x = 4 * gx;
-    let n_rows = 4 * n_units;
+    let n_rows = if NL == 0 { 4 * n_units } else { 8 * NL };
     let row0 = 4 * gy0;
     if stride > (1 << 40) || x < 8 || (row0 + n_rows - 1) * stride + 2 * (x + 8) > dst.len() {
         return false;
@@ -1422,35 +1452,51 @@ fn lpf_h_genis16_govde<const BPC: u32, const PLANE: usize>(
     // yoldan geçer.
     macro_rules! yukle_nl {
         ($nl:literal) => {{
-            let blk = &dst[base..base + (8 * $nl - 1) * stride + 32];
-            for r in 0..8 {
-                for (hh, dst_arr) in [(0usize, &mut lo), (1usize, &mut hi)] {
-                    let ld =
-                        |j: usize| mem::load_u8x16(mem::chunk::<u8, 16>(blk, j * stride + 16 * hh));
-                    let v = _mm512_castsi128_si512(ld(r));
-                    let v = if $nl > 1 {
-                        _mm512_inserti32x4::<1>(v, ld(8 + r))
-                    } else {
-                        v
-                    };
-                    let v = if $nl > 2 {
-                        _mm512_inserti32x4::<2>(v, ld(16 + r))
-                    } else {
-                        v
-                    };
-                    dst_arr[r] = if $nl > 3 {
-                        _mm512_inserti32x4::<3>(v, ld(24 + r))
-                    } else {
-                        v
-                    };
-                }
+            // Satırlar `Pencere` imleciyle dörder satırlık gruplar hâlinde sırayla
+            // tüketilir (satır başına çarpma yok); her satır 32 bayt = iki 16 baytlık yarı.
+            let Some(pw) = mem::Pencere::yeni(dst, base, stride, 8 * $nl, 32) else {
+                return false;
+            };
+            let mut im = pw.imlec::<32>(0);
+            macro_rules! lane {
+                ($l:literal) => {{
+                    macro_rules! grup {
+                        ($g:literal) => {{
+                            let rows = im.satirlar::<4, 32>();
+                            for (i, row) in rows.into_iter().enumerate() {
+                                let r = 4 * $g + i;
+                                let (a, b) = (
+                                    mem::load_u8x16(row.first_chunk::<16>().unwrap()),
+                                    mem::load_u8x16(row.last_chunk::<16>().unwrap()),
+                                );
+                                if $l == 0 {
+                                    lo[r] = _mm512_castsi128_si512(a);
+                                    hi[r] = _mm512_castsi128_si512(b);
+                                } else {
+                                    lo[r] = _mm512_inserti32x4::<$l>(lo[r], a);
+                                    hi[r] = _mm512_inserti32x4::<$l>(hi[r], b);
+                                }
+                            }
+                        }};
+                    }
+                    grup!(0);
+                    grup!(1);
+                }};
+            }
+            lane!(0);
+            lane!(1);
+            if $nl > 2 {
+                lane!(2);
+            }
+            if $nl > 3 {
+                lane!(3);
             }
         }};
     }
-    match n_rows {
-        16 => yukle_nl!(2),
-        24 => yukle_nl!(3),
-        32 => yukle_nl!(4),
+    match NL {
+        2 => yukle_nl!(2),
+        3 => yukle_nl!(3),
+        4 => yukle_nl!(4),
         _ => {
             for r in 0..8 {
                 for (hh, dst_arr) in [(0usize, &mut lo), (1usize, &mut hi)] {
@@ -1493,31 +1539,56 @@ fn lpf_h_genis16_govde<const BPC: u32, const PLANE: usize>(
     devrik8x16(&mut hi);
     macro_rules! sakla_nl {
         ($nl:literal) => {{
-            let blk = &mut dst[base..base + (8 * $nl - 1) * stride + 32];
-            for r in 0..8 {
-                for (hh, src_arr) in [(0usize, &lo), (1usize, &hi)] {
-                    let v = src_arr[r];
-                    let mut put = |j: usize, x: __m128i| {
-                        mem::store_u8x16(mem::chunk_mut::<u8, 16>(blk, j * stride + 16 * hh), x);
-                    };
-                    put(r, _mm512_castsi512_si128(v));
-                    if $nl > 1 {
-                        put(8 + r, _mm512_extracti32x4_epi32::<1>(v));
+            let Some(mut pw) = mem::PencereMut::yeni(dst, base, stride, 8 * $nl, 32) else {
+                return false;
+            };
+            let mut im = pw.imlec::<32>(0);
+            macro_rules! lane {
+                ($l:literal) => {{
+                    macro_rules! grup {
+                        ($g:literal) => {{
+                            let rows = im.satirlar_mut::<4, 32>();
+                            for (i, row) in rows.into_iter().enumerate() {
+                                let r = 4 * $g + i;
+                                let (va, vb) = (lo[r], hi[r]);
+                                let (a, b) = row.split_at_mut(16);
+                                mem::store_u8x16(
+                                    a.first_chunk_mut::<16>().unwrap(),
+                                    if $l == 0 {
+                                        _mm512_castsi512_si128(va)
+                                    } else {
+                                        _mm512_extracti32x4_epi32::<$l>(va)
+                                    },
+                                );
+                                mem::store_u8x16(
+                                    b.first_chunk_mut::<16>().unwrap(),
+                                    if $l == 0 {
+                                        _mm512_castsi512_si128(vb)
+                                    } else {
+                                        _mm512_extracti32x4_epi32::<$l>(vb)
+                                    },
+                                );
+                            }
+                        }};
                     }
-                    if $nl > 2 {
-                        put(16 + r, _mm512_extracti32x4_epi32::<2>(v));
-                    }
-                    if $nl > 3 {
-                        put(24 + r, _mm512_extracti32x4_epi32::<3>(v));
-                    }
-                }
+                    grup!(0);
+                    grup!(1);
+                }};
+            }
+            lane!(0);
+            lane!(1);
+            if $nl > 2 {
+                lane!(2);
+            }
+            if $nl > 3 {
+                lane!(3);
             }
         }};
     }
-    match n_rows {
-        16 => sakla_nl!(2),
-        24 => sakla_nl!(3),
-        32 => sakla_nl!(4),
+    match NL {
+        2 => sakla_nl!(2),
+        3 => sakla_nl!(3),
+        4 => sakla_nl!(4),
         _ => {
             for r in 0..8 {
                 for (hh, src_arr) in [(0usize, &lo), (1usize, &hi)] {
