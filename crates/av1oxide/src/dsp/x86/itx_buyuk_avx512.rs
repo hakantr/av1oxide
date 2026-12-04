@@ -3072,14 +3072,13 @@ fn pass1_ve_transpoz_32x32_z32<const SHIFT: u32, const RECT2: bool>(coeff: &mut 
 /// `dst` (`x_off`) üzerine yazar (`coeff[scr_base .. +256]` `even` scratch olarak kullanılır).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idct32_yaz_z32_half_from_coeff(
+fn idct32_yaz_z32_half_from_coeff<const IN_BASE: usize, const SCR_BASE: usize>(
     dst: &mut [u8],
     stride: usize,
     x_off: usize,
     coeff: &mut [i32; 1024],
-    in_base: usize,
-    scr_base: usize,
 ) {
+    let (in_base, scr_base) = (IN_BASE, SCR_BASE);
     let mut d = hedef::<32, 32>(dst, stride, x_off);
     idct16_half_v!(z32,
         oku_zmm(chunk(coeff, in_base)),

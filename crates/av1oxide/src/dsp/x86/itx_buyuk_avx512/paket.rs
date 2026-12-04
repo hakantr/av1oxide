@@ -736,7 +736,7 @@ fn gecis1_x16<const ROW: usize, const RECT2: bool, const OUT: usize>(coeff: &mut
 #[inline(never)]
 pub(super) fn dct_dct_32x32_ceyrek(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
     gecis1_x16::<32, false, 256>(coeff);
-    idct32_yaz_z32_half_from_coeff(dst, stride, 0, coeff, 256, 0);
+    idct32_yaz_z32_half_from_coeff::<256, 0>(dst, stride, 0, coeff);
     sifirla_katsayi::<512>(coeff);
 }
 
