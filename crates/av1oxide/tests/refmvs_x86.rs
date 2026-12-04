@@ -754,13 +754,35 @@ fn p46_refmvs_x86_oracle_ve_sentinel() {
                     *r2r = rng.aralik(1, 31) as u8;
                 }
             }
+            // Her ikinci tur: koşu yapılı veri (aynı mv'li ardışık hücreler, aynı mv'de
+            // farklı ref, geçersiz ref=0 aralıkları) — `proje_satir` koşu algılama yolu.
+            let kosulu = (tile_row_idx + n_mfmvs) % 2 == 1;
+            let mut son = TemporalBlock::default();
             let ref_buf: Vec<TemporalBlock> = (0..stride * ih8)
-                .map(|_| TemporalBlock {
-                    mv: Mv {
-                        y: rng.aralik(-5000, 5000) as i16,
-                        x: rng.aralik(-5000, 5000) as i16,
-                    },
-                    ref_: rng.aralik(0, 7) as u8,
+                .map(|i| {
+                    if kosulu {
+                        if i % stride == 0 || rng.aralik(0, 3) == 0 {
+                            son = TemporalBlock {
+                                mv: Mv {
+                                    y: rng.aralik(-40, 40) as i16,
+                                    x: rng.aralik(-40, 40) as i16,
+                                },
+                                ref_: rng.aralik(0, 7) as u8,
+                            };
+                        } else if rng.aralik(0, 4) == 0 {
+                            // aynı mv, farklı ref
+                            son.ref_ = rng.aralik(0, 7) as u8;
+                        }
+                        son
+                    } else {
+                        TemporalBlock {
+                            mv: Mv {
+                                y: rng.aralik(-5000, 5000) as i16,
+                                x: rng.aralik(-5000, 5000) as i16,
+                            },
+                            ref_: rng.aralik(0, 7) as u8,
+                        }
+                    }
                 })
                 .collect();
             let refs: [Option<&[TemporalBlock]>; 7] = [
