@@ -2679,6 +2679,7 @@ impl<'a> Dec<'a> {
         butce: &'a Butce,
         parallel_tiles: bool,
         strict_std_compliance: bool,
+        pool: Option<&crate::thread::WorkerPool>,
     ) -> Result<Self> {
         let bd = match seq.hbd {
             0 => BitDepth::Eight,
@@ -2986,7 +2987,7 @@ impl<'a> Dec<'a> {
                 core::mem::take(&mut work_bufs.refmvs_rp_proj),
                 butce,
             )?;
-            dec.refmvs.load_temporal(&ref_tmvs);
+            dec.refmvs.load_temporal(&ref_tmvs, pool);
         }
         Ok(dec)
     }
@@ -10911,6 +10912,7 @@ pub(crate) fn decode_frame(
         butce,
         parallel_tiles,
         strict_std_compliance,
+        Some(pool),
     )?;
     if hdr.primary_ref_frame != 7 {
         dec.tools.cdf_load = 1;
@@ -13590,6 +13592,7 @@ mod tests {
             &butce,
             false,
             false,
+            None,
         )
         .expect("Dec::new");
 

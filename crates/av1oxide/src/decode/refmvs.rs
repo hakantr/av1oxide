@@ -442,7 +442,11 @@ impl RefMvs {
     ///
     /// Tek tile satırı kullandığımız için projeksiyon tamponu tam karedir;
     /// 16 satırlık pencereler sırayla doldurulur (dav1d `tile_row_idx = 0`).
-    pub(crate) fn load_temporal(&mut self, refs: &[Option<&[TemporalBlock]>; 7]) {
+    pub(crate) fn load_temporal(
+        &mut self,
+        refs: &[Option<&[TemporalBlock]>; 7],
+        pool: Option<&crate::thread::WorkerPool>,
+    ) {
         if !self.use_ref_frame_mvs {
             return;
         }
@@ -451,28 +455,87 @@ impl RefMvs {
             let call = CALL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             trace::maybe_dump_refs(call, refs, self.rp_stride, self.iw4 >> 1);
         }
+        let rp_stride = self.rp_stride;
+        let iw8 = self.iw4 >> 1;
+        let load = self.dsp.load_tmvs;
+        let mfmv = self.mfmv;
         let rp_proj = alloc::sync::Arc::make_mut(&mut self.rp_proj);
-        let ih8 = rp_proj.len() / self.rp_stride.max(1);
+        let ih8 = rp_proj.len() / rp_stride.max(1);
+        // 16 satırlık pencereler birbirinden bağımsızdır (her pencere kendi
+        // dilimine yazar, kaynaklar salt okunur): büyük karelerde paralel.
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        if let Some(pool) = pool
+            && rp_stride > 0
+            && ih8 >= 64
+        {
+            let guard = pool.acquire_scope_workers(pool.n_threads().saturating_sub(1));
+            if guard.total_threads() > 1 {
+                let mut jobs: Vec<(usize, &mut [TemporalBlock])> = Vec::new();
+                let mut rem: &mut [TemporalBlock] = &mut rp_proj[..];
+                let mut row = 0usize;
+                while row < ih8 {
+                    let end = (row + 16).min(ih8);
+                    let take = if end >= ih8 {
+                        rem.len()
+                    } else {
+                        (end - row) * rp_stride
+                    };
+                    let (a, b) = rem.split_at_mut(take);
+                    rem = b;
+                    jobs.push((row, a));
+                    row = end;
+                }
+                jobs.reverse();
+                let queue = crate::sync::Mutex::new(jobs);
+                let run = || loop {
+                    let Some((row, win)) = queue.lock().pop() else {
+                        break;
+                    };
+                    let end = (row + 16).min(ih8);
+                    crate::dsp::profil_olc!(
+                        RefmvsLoadTmvs,
+                        load(
+                            win,
+                            rp_stride,
+                            iw8,
+                            ih8.max(1),
+                            &mfmv,
+                            refs,
+                            0,
+                            0,
+                            iw8,
+                            row,
+                            end,
+                        )
+                    );
+                };
+                let n_spawn = guard.total_threads().saturating_sub(1);
+                let panicked = pool.scoped_run(n_spawn, &run);
+                drop(queue);
+                drop(guard);
+                assert!(!panicked, "load_temporal işçisi panikledi");
+                return;
+            }
+        }
+        let _ = pool;
         let mut row = 0usize;
         while row < ih8 {
             let end = (row + 16).min(ih8);
             // `load_tmvs` 16 satırlık **pencere** yazar (`(py & 15)`); tam
             // kare tamponunda pencere başını dilime kaydırarak mutlak satıra
             // eşleriz. Aksi hâlde 16. satırdan sonrası 0..15'e yazılırdı.
-            let base = row * self.rp_stride;
+            let base = row * rp_stride;
             // dav1d iş parçacıksız yolda `col_start8=0`,
             // `col_end8 = bw >> 1` verir (`decode.c:3227-3228`); `iw8` de
-            // kare genişliğidir — hizalı `rp_stride` **değildir**. Hizalı
-            // değer sağ kenarda kaynak taramasını 13 sütun fazla yapar.
-            let iw8 = self.iw4 >> 1;
+            // kare genişliğidir — hizalı `rp_stride` **değildir**.
             crate::dsp::profil_olc!(
                 RefmvsLoadTmvs,
-                (self.dsp.load_tmvs)(
+                load(
                     &mut rp_proj[base..],
-                    self.rp_stride,
+                    rp_stride,
                     iw8,
                     ih8.max(1),
-                    &self.mfmv,
+                    &mfmv,
                     refs,
                     0,
                     0,
