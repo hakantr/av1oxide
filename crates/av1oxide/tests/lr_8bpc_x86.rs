@@ -493,6 +493,101 @@ fn run_tight_8bpc(c: &Case, cb: &CBufs, kernel: LrFilterFn) -> Result<Vec<u8>, S
     Ok(out)
 }
 
+/// AVX512ICL Wiener şerit yolu: `1..=100` ve geniş genişlikler × 16 kenar bayrağı × yükseklikler
+/// (1..=9, 17, 64 ve genel yola düşen 65): skaler gövdeyle bit düzeyinde eşitlik. Sağ kuyruk,
+/// şeritler arası taşıma (`carry`), üst/alt destek satırları ve `h ≤ 5` sözleşme tuhaflıkları.
+#[test]
+fn test_lr_8bpc_wiener_serit_tum_kenarlar() {
+    let Some(t) = lr8_tablolari("lr_8bpc_x86::test_lr_8bpc_wiener_serit_tum_kenarlar") else {
+        return;
+    };
+    let _kilit = SAYAC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut rng = Rng(0x2026_1204_0a11_ce55);
+    for func in 0..2usize {
+        let f_ref = kernel_of(&t.skaler, func);
+        let f_yeni = kernel_of(&t.avx512, func);
+        for w in (1usize..=100).chain([127, 128, 129, 191, 192, 193, 255, 256, 257, 383, 384]) {
+            for &h in &[1usize, 2, 3, 4, 5, 6, 7, 8, 9, 17, 64, 65] {
+                for e_bits in 0..16u8 {
+                    let edges = LrEdgeFlags::from_bits(e_bits);
+                    let have_left = edges.contains(LrEdgeFlags::HAVE_LEFT);
+                    let have_right = edges.contains(LrEdgeFlags::HAVE_RIGHT);
+                    let have_top = edges.contains(LrEdgeFlags::HAVE_TOP);
+                    let have_bottom = edges.contains(LrEdgeFlags::HAVE_BOTTOM);
+                    let rreach = if have_right { 3 } else { 0 };
+                    let lreach = if have_left { 3 } else { 0 };
+                    let stride = w + rreach + 1 + (e_bits as usize & 3);
+                    let dst_len = (h - 1) * stride + w + rreach;
+                    let desen = (rng.u64() % 5) as u32;
+                    let mut piksel = |i: usize| -> u8 {
+                        match desen {
+                            1 => {
+                                if i.is_multiple_of(2) {
+                                    0
+                                } else {
+                                    255
+                                }
+                            }
+                            2 => 255,
+                            3 => 0,
+                            _ => rng.aralik(0, 255) as u8,
+                        }
+                    };
+                    let orig: Vec<u8> = (0..dst_len).map(&mut piksel).collect();
+                    let left: Vec<u8> = (0..if have_left { h * 4 } else { 0 })
+                        .map(&mut piksel)
+                        .collect();
+                    let lpf_x = lreach;
+                    let lpf_stride = lpf_x + w + rreach + 2;
+                    let lpf_len = if have_bottom {
+                        7 * lpf_stride + lpf_x + w + rreach
+                    } else if have_top {
+                        lpf_stride + lpf_x + w + rreach
+                    } else {
+                        0
+                    };
+                    let lpf: Vec<u8> = (0..lpf_len).map(&mut piksel).collect();
+                    let params = ornek_params(&mut rng, func);
+                    let mut ref_dst = orig.clone();
+                    f_ref(
+                        &mut ref_dst,
+                        stride,
+                        &left,
+                        &lpf,
+                        lpf_stride,
+                        lpf_x,
+                        w,
+                        h,
+                        &params,
+                        edges,
+                        LrBitDepth::B8,
+                    );
+                    let mut out = orig.clone();
+                    f_yeni(
+                        &mut out,
+                        stride,
+                        &left,
+                        &lpf,
+                        lpf_stride,
+                        lpf_x,
+                        w,
+                        h,
+                        &params,
+                        edges,
+                        LrBitDepth::B8,
+                    );
+                    assert_eq!(
+                        out, ref_dst,
+                        "avx512icl Wiener şerit farkı (func={func} w={w} h={h} edges={e_bits:04b} desen={desen})"
+                    );
+                }
+            }
+        }
+    }
+}
+
 struct Rng(u64);
 
 impl Rng {

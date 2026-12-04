@@ -1,29 +1,29 @@
-//! 8 bpc Wiener (7 ve 5 dokunuşlu) AVX512ICL hızlı yolu — dav1d `wiener_filter7`
-//! yöntemi (`src/x86/looprestoration_avx512.asm:212-502`).
+//! 8 bpc Wiener (7 ve 5 dokunuşlu) AVX512ICL hızlı yolu.
 //!
-//! Satır başına tek geçiş: yeni yatay satır (`vpermb` + `vpdpbusd`) yazmaçta
-//! üretilir, halkadaki altı satırla birlikte dikey süzgece girer (`hv`); ara
-//! satır belleğe yalnız sonraki satırlar için bir kez yazılır. Sabitler
-//! (`vpdpbusd` dokunuşları, `vpermb` dizinleri) çağrı başına bir kez kurulur.
-//! Yatay dokunuşlar `i8`'e sığmaz ya da dikey süzgeç simetrik değilse çağıran
-//! eski genel yola düşer ([`WienerK::yeni`] `None`).
+//! **Şerit düzeni:** blok 32 sütunluk şeritlere bölünür; her şerit yukarıdan aşağıya
+//! yürür. Yeni kaynak satırın yatay süzgeci (`vpermb` + `vpdpbusd`) yazmaçta üretilir,
+//! yedi yazmaçlık pencere (adlar yedi adımda döner; bellek halkası yok) ile dikey
+//! süzgece girer (`vpdpwssd`, ağırlıklar 32 ile ölçekli: sonuç dword'ün üst sözcüğü,
+//! `vpackuswb` + `vpsrlw` + `vpmovwb`). Çıktı yerinde yazıldığından şeridin son üç
+//! kaynak piksel sütunu (sonraki şeridin sol komşuları) yazılmadan önce `carry`ye saklanır.
+//! Sol/sağ kenar parçaları maskeli yükleme, `vpermt2b` ve `vpblendmb` ile kurulur.
 //!
-//! Kaynak satır `pad` tamponuna kopyalanmaz: iç parçalar doğrudan satırdan
-//! (64 baytlık yükleme), sol/sağ kenar parçaları maskeli yükleme ve `vpermt2b`
-//! ile kurulur ([`pencere64`]).
+//! Yatay dokunuşlar `i8`'e sığmazsa, dikey süzgeç simetrik değilse ya da `h` şerit
+//! sınırını aşarsa çağıran eski genel yola düşer ([`WienerK::yeni`] `None`).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::x86_64::{
-    __m512i, _mm512_add_epi16, _mm512_cvtusepi16_epi8, _mm512_dpbusd_epi32, _mm512_dpwssd_epi32,
-    _mm512_max_epi16, _mm512_packs_epi32, _mm512_permutexvar_epi8, _mm512_set1_epi32,
-    _mm512_setzero_si512, _mm512_srai_epi16, _mm512_srai_epi32, _mm512_unpackhi_epi16,
+    __m256i, __m512i, _mm512_add_epi16, _mm512_cvtepi16_epi8, _mm512_dpbusd_epi32,
+    _mm512_dpwssd_epi32, _mm512_mask_blend_epi8, _mm512_packs_epi32, _mm512_packus_epi16,
+    _mm512_permutex2var_epi8, _mm512_permutexvar_epi8, _mm512_set1_epi8, _mm512_set1_epi32,
+    _mm512_setzero_si512, _mm512_srai_epi16, _mm512_srli_epi16, _mm512_unpackhi_epi16,
     _mm512_unpacklo_epi16,
 };
 
 use crate::dsp::lr::LrEdgeFlags;
-use crate::dsp::x86::lr_avx512_sgr::{Row8, pencere64, row8_at};
+use crate::dsp::x86::lr_avx512_sgr::{KAYDIR3, Row8, pencere64, row8_at};
 use crate::dsp::x86::lr_sse2::{LrCtx, RowRef};
 use crate::dsp::x86::mem;
 
@@ -56,11 +56,15 @@ impl WienerK {
         if !(fv[0] == fv[6] && fv[1] == fv[5] && fv[2] == fv[4]) {
             return None;
         }
+        // Dikey ağırlıklar 32 ile ölçeklenir (dav1d `psllw 5`): sonuç bayt, her 32 bitlik
+        // toplamın üst sözcüğündedir (`X >> 16 = toplam >> 11`).
+        let v = |i: usize| i16::try_from(i32::from(fv[i]) * 32).ok();
+        let (v0, v1, v2, v3) = (v(0)?, v(1)?, v(2)?, v(3)?);
         Some(Self {
             ka: i32::from_le_bytes([t0 as u8, t1 as u8, t2 as u8, 127]),
             kb: i32::from_le_bytes([t4 as u8, t5 as u8, t6 as u8, t3 as u8]),
-            k01: (i32::from(fv[0]) & 0xffff) | (i32::from(fv[1]) << 16),
-            k23: (i32::from(fv[2]) & 0xffff) | (i32::from(fv[3]) << 16),
+            k01: (i32::from(v0) & 0xffff) | (i32::from(v1) << 16),
+            k23: (i32::from(v2) & 0xffff) | (i32::from(v3) << 16),
         })
     }
 }
@@ -110,7 +114,7 @@ fn sabit(k: &WienerK) -> Sabit {
         idx: core::array::from_fn(|i| mem::load_u8x64(&YATAY_IDX[i])),
         k01: _mm512_set1_epi32(k.k01),
         k23: _mm512_set1_epi32(k.k23),
-        vbias: _mm512_set1_epi32(263168),
+        vbias: _mm512_set1_epi32(8421376),
     }
 }
 
@@ -140,17 +144,19 @@ fn dikey32(r: [__m512i; 7], c: &Sabit) -> core::arch::x86_64::__m256i {
     let s15 = _mm512_add_epi16(r[1], r[5]);
     let s24 = _mm512_add_epi16(r[2], r[4]);
     let lo = _mm512_dpwssd_epi32(
-        _mm512_dpwssd_epi32(c.vbias, _mm512_unpacklo_epi16(s06, s15), c.k01),
-        _mm512_unpacklo_epi16(s24, r[3]),
-        c.k23,
+        _mm512_dpwssd_epi32(c.vbias, _mm512_unpacklo_epi16(s24, r[3]), c.k23),
+        _mm512_unpacklo_epi16(s06, s15),
+        c.k01,
     );
     let hi = _mm512_dpwssd_epi32(
-        _mm512_dpwssd_epi32(c.vbias, _mm512_unpackhi_epi16(s06, s15), c.k01),
-        _mm512_unpackhi_epi16(s24, r[3]),
-        c.k23,
+        _mm512_dpwssd_epi32(c.vbias, _mm512_unpackhi_epi16(s24, r[3]), c.k23),
+        _mm512_unpackhi_epi16(s06, s15),
+        c.k01,
     );
-    let w16 = _mm512_packs_epi32(_mm512_srai_epi32::<11>(lo), _mm512_srai_epi32::<11>(hi));
-    _mm512_cvtusepi16_epi8(_mm512_max_epi16(w16, _mm512_setzero_si512()))
+    // Sonuç her dword'ün üst sözcüğündedir; `packuswb` iki sözcüğü de doyurur (alt sözcük
+    // çöp), tek baytlar (`>> 8`) sonuçtur.
+    let w = _mm512_srli_epi16::<8>(_mm512_packus_epi16(lo, hi));
+    _mm512_cvtepi16_epi8(w)
 }
 
 /// Halka yuva dizinleri: 7 girdi × 3 bit tek `u32`da (bellek yok: yazma→yükleme
@@ -207,371 +213,237 @@ impl Yuvalar {
 #[derive(Clone, Copy)]
 pub(crate) struct HSatir(pub(crate) [[i16; 32]; 13]);
 
-/// Yedi yuvalı yatay satır halkası.
-pub(crate) struct Halka {
-    hor: [HSatir; 7],
-    /// Canlı altı satırın yuvaları + yeni satır için boş yuva.
-    ptrs: Yuvalar,
-}
-
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 pub(crate) fn nch(w: usize) -> usize {
     w.div_ceil(32).min(13)
 }
 
-/// Yalnız yatay satır: sonucu `yuva`ya yazar.
+/// Şerit kipinin en çok satırı (`carry` dizisi boyu); daha yüksek çağrılar genel yola düşer.
+pub(crate) const SERIT_H_MAX: usize = 64;
+
+/// Üst (`Lpf(0)`, `Lpf(1)`) ve alt (`Lpf(6)`, `Lpf(7)`) destek satırları.
+type LpfCifti<'a> = Option<[Row8<'a>; 2]>;
+
+/// Tek 32 sütunluk şerit (`k`): kaynak satırlar yukarıdan aşağıya yatay süzülüp yedi
+/// yazmaçlık pencerede dikey süzgece girer (satır başına tek yatay + tek dikey, ara
+/// satır belleği yok). Şerit çıktısı ilk üç sütunu sonraki şeridin sol komşusu olan
+/// piksellerin üzerine yazar; bu üç piksel yazılmadan önce `carry`ye saklanır.
+///
+/// `FIRST`: sol komşular `left`/yineleme ile kurulur; `FILL`: satır sonunu aşan
+/// pencere son pikselle doldurulur; `LAST`: son şerit (kısmi çıktı, `carry` yok).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn yatay_satir(hor: &mut [HSatir; 7], yuva: usize, row: &Row8<'_>, w: usize, k: &Sabit) {
-    let c = k;
-    let o = &mut hor[yuva];
-    for kk in 0..nch(w) {
-        let r = yatay32(pencere64::<3>(row, kk), c);
-        mem::store_i16x32(&mut o.0[kk], r);
-    }
-}
+#[allow(unused_assignments)]
+#[inline(never)]
+fn serit<const FIRST: bool, const FILL: bool, const LAST: bool>(
+    pen: &mut mem::PencereRw<'_>,
+    c: &LrCtx<'_>,
+    h: usize,
+    k: usize,
+    sab: &Sabit,
+    carry: &mut [u32; SERIT_H_MAX],
+    ust: &LpfCifti<'_>,
+    alt: &LpfCifti<'_>,
+) {
+    let w = c.w;
+    let have_left = c.edges.contains(LrEdgeFlags::HAVE_LEFT);
+    let x = 32 * k;
+    let kay3 = mem::load_u8x64(&KAYDIR3);
+    // `FIRST` için pencere 0. sütundan, diğerlerinde `x - 3`ten başlar.
+    let off = if FIRST { 0 } else { x - 3 };
 
-/// Yalnız dikey: altı canlı satır (`p`) ve son satır tekrar (`p[5]`).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn dikey_satir(out: &mut [u8], hor: &[HSatir; 7], p: [usize; 6], w: usize, k: &Sabit) {
-    let c = k;
-    let r = p.map(|i| &hor[i]);
-    for kk in 0..nch(w) {
-        let v = [
-            mem::load_i16x32(&r[0].0[kk]),
-            mem::load_i16x32(&r[1].0[kk]),
-            mem::load_i16x32(&r[2].0[kk]),
-            mem::load_i16x32(&r[3].0[kk]),
-            mem::load_i16x32(&r[4].0[kk]),
-            mem::load_i16x32(&r[5].0[kk]),
-            mem::load_i16x32(&r[5].0[kk]),
-        ];
-        yaz(out, 32 * kk, w, dikey32(v, c));
-    }
-}
-
-/// Yatay + dikey tek geçiş (makro: çağrı yükü ve yığın taşıması olmasın diye satır içi
-/// genişler): yeni yatay satır `o`ya yazılır ve yedinci (en yeni) satır olarak
-/// kullanılır; `r` = altı canlı satır (paylaşılan).
-macro_rules! hv_satir {
-    ($out:expr, $o:expr, $r:expr, $row:expr, $w:expr, $c:expr) => {{
-        let (out, o, r, row, w, c): (
-            &mut [u8],
-            &mut HSatir,
-            [&HSatir; 6],
-            &Row8<'_>,
-            usize,
-            &Sabit,
-        ) = ($out, $o, $r, $row, $w, $c);
-        for kk in 0..nch(w) {
-            let h = yatay32(pencere64::<3>(row, kk), c);
-            let v = [
-                mem::load_i16x32(&r[0].0[kk]),
-                mem::load_i16x32(&r[1].0[kk]),
-                mem::load_i16x32(&r[2].0[kk]),
-                mem::load_i16x32(&r[3].0[kk]),
-                mem::load_i16x32(&r[4].0[kk]),
-                mem::load_i16x32(&r[5].0[kk]),
-                h,
-            ];
-            mem::store_i16x32(&mut o.0[kk], h);
-            yaz(out, 32 * kk, w, dikey32(v, c));
-        }
-    }};
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn yaz(out: &mut [u8], x: usize, w: usize, bytes: core::arch::x86_64::__m256i) {
-    if x + 32 <= w {
-        mem::store_u8x32(mem::chunk_mut::<u8, 32>(out, x), bytes);
-    } else {
-        mem::store_u8x32_kn(&mut out[x..], bytes, w - x);
-    }
-}
-
-impl Halka {
-    #[inline(always)]
-    fn yeni() -> Self {
-        Self {
-            hor: [HSatir([[0; 32]; 13]); 7],
-            ptrs: Yuvalar(0),
-        }
-    }
-
-    /// Kaynak satırı yatay süzüp `r` yuvasına yazar.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn h(&mut self, c: &LrCtx<'_>, dst: &[u8], row: RowRef, r: usize, k: &Sabit) {
-        let rw = row8_at::<3>(c, dst, row, 0);
-        yatay_satir(&mut self.hor, r, &rw, c.w, k);
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn v(&mut self, dst: &mut [u8], c: &LrCtx<'_>, p_row: usize, k: &Sabit) {
-        let p = [
-            self.ptrs.al(0),
-            self.ptrs.al(1),
-            self.ptrs.al(2),
-            self.ptrs.al(3),
-            self.ptrs.al(4),
-            self.ptrs.al(5),
-        ];
-        let off = p_row * c.stride;
-        dikey_satir(&mut dst[off..off + c.w], &self.hor, p, c.w, k);
-        self.ptrs.v_kaydir();
-    }
-
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn hv(&mut self, dst: &mut [u8], c: &LrCtx<'_>, p_row: usize, row: RowRef, k: &Sabit) {
-        self.hv_n(dst, c, p_row, row, 1, k);
-    }
-
-    /// `n` ardışık satır için `hv`; kaynak satır `row`dan başlar (`Main(r)` ise `r, r+1, ..`;
-    /// `Lpf` ise yalnız `n = 1`). Altı canlı satır ayrık yuvalardaysa (kararlı durum)
-    /// halka işaretçileri bir kez kurulur ve satır başına yalnız döndürülür (dav1d
-    /// `t0..t6` işaretçi döndürmesi); aksi hâlde (üstteki kopya satırlar) tek satır
-    /// genel yolla işlenir.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn hv_n(
-        &mut self,
-        dst: &mut [u8],
-        c: &LrCtx<'_>,
-        p_row: usize,
-        row: RowRef,
-        n: usize,
-        k: &Sabit,
-    ) {
-        let mut i = 0usize;
-        while i < n {
-            let canli = self.ptrs.canli_maske();
-            if canli.count_ones() == 6 {
-                let kalan = n - i;
-                let r = match row {
-                    RowRef::Main(r0) => RowRef::Main(r0 + i),
-                    l => l,
+    // Ana satır `r` için yatay süzgeç (32 çıktı sütunu, `i16`).
+    macro_rules! besle {
+        ($r:expr) => {{
+            let r: usize = $r;
+            let (raw, cn) = if FILL {
+                let s = pen.satir(r);
+                let cn = if LAST {
+                    0
+                } else {
+                    u32::from_le_bytes(*mem::chunk::<u8, 4>(s, x + 29))
                 };
-                self.hv_kararli(dst, c, p_row + i, r, kalan, k);
-                return;
+                (
+                    mem::load_u8x64_fill(s, off, _mm512_set1_epi8(s[w - 1] as i8)),
+                    cn,
+                )
+            } else {
+                let a = pen.oku::<64>(r, off);
+                let i = x + 29 - off;
+                (
+                    mem::load_u8x64(a),
+                    u32::from_le_bytes([a[i], a[i + 1], a[i + 2], a[i + 3]]),
+                )
+            };
+            let win = if FIRST {
+                let ext: u32 = if have_left {
+                    u32::from_le_bytes(*mem::chunk::<u8, 4>(c.left, 4 * r)) >> 8
+                } else {
+                    u32::from(pen.oku::<1>(r, 0)[0]) * 0x0001_0101
+                };
+                _mm512_permutex2var_epi8(raw, kay3, _mm512_set1_epi32(ext as i32))
+            } else {
+                _mm512_mask_blend_epi8(7, raw, _mm512_set1_epi32(carry[r & 63] as i32))
+            };
+            if !LAST {
+                carry[r & 63] = cn;
             }
-            self.hv_genel(dst, c, p_row + i, row, i, k);
-            i += 1;
-        }
+            yatay32(win, sab)
+        }};
+    }
+    // Destek satırı (şerit başına en çok dört kez).
+    macro_rules! besle_lpf {
+        ($row:expr) => {
+            yatay32(pencere64::<3>($row, k), sab)
+        };
+    }
+    macro_rules! cikis {
+        ($y:expr, $o:expr) => {{
+            let (y, o): (usize, __m256i) = ($y, $o);
+            if LAST {
+                mem::store_u8x32_kn(pen.yaz_dilim(y, x, w - x), o, w - x);
+            } else {
+                mem::store_u8x32(pen.yaz::<32>(y, x), o);
+            }
+        }};
     }
 
-    /// Altı canlı satır ayrık: `n` satır halka döndürmesiyle.
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn hv_kararli(
-        &mut self,
-        dst: &mut [u8],
-        c: &LrCtx<'_>,
-        p_row: usize,
-        row: RowRef,
-        n: usize,
-        k: &Sabit,
-    ) {
-        let canli = self.ptrs.canli_maske();
-        let bos = (!canli).trailing_zeros() as usize;
-        let sira = [
-            self.ptrs.al(0),
-            self.ptrs.al(1),
-            self.ptrs.al(2),
-            self.ptrs.al(3),
-            self.ptrs.al(4),
-            self.ptrs.al(5),
-            bos,
-        ];
-        let mut tut: [Option<&mut HSatir>; 7] = self.hor.each_mut().map(Some);
-        let [mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut o] =
-            core::array::from_fn::<&mut HSatir, 7, _>(|j| match tut[sira[j]].take() {
-                Some(x) => x,
-                None => unreachable!(),
-            });
-        let w = c.w;
-        for i in 0..n {
-            let off = (p_row + i) * c.stride;
-            let r = [&*r0, &*r1, &*r2, &*r3, &*r4, &*r5];
-            match row {
-                RowRef::Main(r0s) => {
-                    // Çıktı satırı (`p_row ≤ r − 3`) kaynak satırdan önce biter: dilimi böl.
-                    let kes = (r0s + i) * c.stride;
-                    let (bas, kuyruk) = dst.split_at_mut(kes);
-                    let rw = row8_at::<3>(c, kuyruk, RowRef::Main(r0s + i), kes);
-                    hv_satir!(&mut bas[off..off + w], &mut *o, r, &rw, w, k);
-                }
-                RowRef::Lpf(_) => {
-                    let rw = row8_at::<3>(c, &[], row, 0);
-                    hv_satir!(&mut dst[off..off + w], &mut *o, r, &rw, w, k);
-                }
+    let bottom_etkin = alt.is_some() && h >= if ust.is_some() { 4 } else { 6 };
+    // Başlangıç penceresi: `E(-3 ..= 2)`.
+    let (mut w0, mut w1, mut w2, mut w3, mut w4, mut w5);
+    {
+        let m0 = besle!(0);
+        let e1 = if h > 1 { besle!(1) } else { m0 };
+        let e2 = if h > 2 { besle!(2) } else { e1 };
+        match ust {
+            Some([l0, l1]) => {
+                let a = besle_lpf!(l0);
+                let b = besle_lpf!(l1);
+                (w0, w1, w2) = (a, a, b);
             }
-            // Halka döndürmesi: en eski satır boşalır, yeni satır en yeni olur.
-            let t = r0;
-            r0 = r1;
-            r1 = r2;
-            r2 = r3;
-            r3 = r4;
-            r4 = r5;
-            r5 = o;
-            o = t;
+            None => (w0, w1, w2) = (m0, m0, m0),
         }
-        let mut son = sira;
-        son.rotate_left(n % 7);
-        for j in 0..6 {
-            self.ptrs.koy(j, son[j]);
-        }
-        self.ptrs.koy(6, son[6]);
+        (w3, w4, w5) = (m0, e1, e2);
+    }
+    let mut w6 = _mm512_setzero_si512();
+
+    macro_rules! adim {
+        ($y:ident, $a0:ident, $a1:ident, $a2:ident, $a3:ident, $a4:ident, $a5:ident, $a6:ident) => {{
+            $a6 = besle!($y + 3);
+            let o = dikey32([$a0, $a1, $a2, $a3, $a4, $a5, $a6], sab);
+            cikis!($y, o);
+            $y += 1;
+        }};
+    }
+    // Alt satır adımı: yeni satır `$yeni` (destek satırı ya da son satırın yinelenmesi).
+    macro_rules! alt_adim {
+        ($y:ident, $yeni:expr, $a0:ident, $a1:ident, $a2:ident, $a3:ident, $a4:ident, $a5:ident, $a6:ident) => {{
+            $a6 = $yeni;
+            let o = dikey32([$a0, $a1, $a2, $a3, $a4, $a5, $a6], sab);
+            cikis!($y, o);
+            $y += 1;
+        }};
+    }
+    // Alt satırlar `E(h)`, `E(h+1)`, `E(h+2)`: etkinse `Lpf(6)`, `Lpf(7)`, `Lpf(7)`; değilse
+    // son satırın yinelenmesi. Yazmaç adları aşama başına sabittir.
+    macro_rules! alt_satirlar {
+        ($y:ident, $n:expr, $a0:ident, $a1:ident, $a2:ident, $a3:ident, $a4:ident, $a5:ident, $a6:ident) => {{
+            let n: usize = $n;
+            let (e0, e1) = match alt {
+                Some([l6, l7]) if bottom_etkin => (Some(besle_lpf!(l6)), Some(besle_lpf!(l7))),
+                _ => (None, None),
+            };
+            if n >= 1 {
+                alt_adim!($y, e0.unwrap_or($a5), $a0, $a1, $a2, $a3, $a4, $a5, $a6);
+            }
+            if n >= 2 {
+                alt_adim!($y, e1.unwrap_or($a6), $a1, $a2, $a3, $a4, $a5, $a6, $a0);
+            }
+            if n >= 3 {
+                alt_adim!($y, e1.unwrap_or($a0), $a2, $a3, $a4, $a5, $a6, $a0, $a1);
+            }
+        }};
     }
 
-    /// Genel yol: tek satır (kopya satırlar olabilir).
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-    #[inline]
-    fn hv_genel(
-        &mut self,
-        dst: &mut [u8],
-        c: &LrCtx<'_>,
-        p_row: usize,
-        row: RowRef,
-        i: usize,
-        k: &Sabit,
-    ) {
-        let canli = self.ptrs.canli_maske();
-        let yuva = (!canli).trailing_zeros() as usize;
-        let off = p_row * c.stride;
-        let w = c.w;
-        let p = [
-            self.ptrs.al(0),
-            self.ptrs.al(1),
-            self.ptrs.al(2),
-            self.ptrs.al(3),
-            self.ptrs.al(4),
-            self.ptrs.al(5),
-        ];
-        let mut halka: [Option<&mut HSatir>; 7] = self.hor.each_mut().map(Some);
-        let Some(o) = halka[yuva].take() else {
-            unreachable!()
-        };
-        let ok = |j: usize| -> &HSatir {
-            match halka[j].as_deref() {
-                Some(s) => s,
-                None => &HSatir([[0; 32]; 13]),
-            }
-        };
-        let r = p.map(ok);
-        match row {
-            RowRef::Main(r0s) => {
-                let kes = (r0s + i) * c.stride;
-                let (bas, kuyruk) = dst.split_at_mut(kes);
-                let rw = row8_at::<3>(c, kuyruk, RowRef::Main(r0s + i), kes);
-                hv_satir!(&mut bas[off..off + w], o, r, &rw, w, k);
-            }
-            RowRef::Lpf(_) => {
-                let rw = row8_at::<3>(c, &[], row, 0);
-                hv_satir!(&mut dst[off..off + w], o, r, &rw, w, k);
-            }
+    let sicak = h.saturating_sub(3);
+    let nalt = h - sicak;
+    let mut y = 0usize;
+    macro_rules! cik {
+        ($($a:ident),*) => {{ alt_satirlar!(y, nalt, $($a),*); return; }};
+    }
+    loop {
+        if y >= sicak {
+            cik!(w0, w1, w2, w3, w4, w5, w6);
         }
-        self.ptrs.hv_kaydir(yuva);
+        adim!(y, w0, w1, w2, w3, w4, w5, w6);
+        if y >= sicak {
+            cik!(w1, w2, w3, w4, w5, w6, w0);
+        }
+        adim!(y, w1, w2, w3, w4, w5, w6, w0);
+        if y >= sicak {
+            cik!(w2, w3, w4, w5, w6, w0, w1);
+        }
+        adim!(y, w2, w3, w4, w5, w6, w0, w1);
+        if y >= sicak {
+            cik!(w3, w4, w5, w6, w0, w1, w2);
+        }
+        adim!(y, w3, w4, w5, w6, w0, w1, w2);
+        if y >= sicak {
+            cik!(w4, w5, w6, w0, w1, w2, w3);
+        }
+        adim!(y, w4, w5, w6, w0, w1, w2, w3);
+        if y >= sicak {
+            cik!(w5, w6, w0, w1, w2, w3, w4);
+        }
+        adim!(y, w5, w6, w0, w1, w2, w3, w4);
+        if y >= sicak {
+            cik!(w6, w0, w1, w2, w3, w4, w5);
+        }
+        adim!(y, w6, w0, w1, w2, w3, w4, w5);
     }
 }
 
-/// Hızlı Wiener girişi (eski `wiener_avx512_giris` ile aynı akış).
+/// Hızlı Wiener girişi: 32 sütunluk şeritler soldan sağa; `h ≤` [`SERIT_H_MAX`].
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 pub(crate) fn wiener_hizli_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, kw: &WienerK) {
     let sb = sabit(kw);
-    let k = &sb;
-    let mut st = Halka::yeni();
-    let mut h = h;
-    let mut src_row = 0usize;
-    let mut p_row = 0usize;
-
-    let tail: usize = 'akis: {
-        if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
-            st.ptrs = Yuvalar::dizi(&[0, 0, 1, 2, 2, 2]);
-            st.h(c, dst, RowRef::Lpf(0), 0, k);
-            st.h(c, dst, RowRef::Lpf(1), 1, k);
-            st.h(c, dst, RowRef::Main(src_row), 2, k);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 1;
-            }
-            st.ptrs.koy(4, 3);
-            st.ptrs.koy(5, 3);
-            st.h(c, dst, RowRef::Main(src_row), 3, k);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 2;
-            }
-            st.ptrs.koy(5, 4);
-            st.h(c, dst, RowRef::Main(src_row), 4, k);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 3;
-            }
+    let have_top = c.edges.contains(LrEdgeFlags::HAVE_TOP);
+    let have_bottom = c.edges.contains(LrEdgeFlags::HAVE_BOTTOM);
+    let ust: LpfCifti<'_> = have_top.then(|| {
+        [
+            row8_at::<3>(c, &[], RowRef::Lpf(0), 0),
+            row8_at::<3>(c, &[], RowRef::Lpf(1), 0),
+        ]
+    });
+    let alt: LpfCifti<'_> = have_bottom.then(|| {
+        [
+            row8_at::<3>(c, &[], RowRef::Lpf(6), 0),
+            row8_at::<3>(c, &[], RowRef::Lpf(7), 0),
+        ]
+    });
+    let mut carry = [0u32; SERIT_H_MAX];
+    let rowlen = c.w
+        + if c.edges.contains(LrEdgeFlags::HAVE_RIGHT) {
+            3
         } else {
-            st.ptrs = Yuvalar::dizi(&[0; 6]);
-            st.h(c, dst, RowRef::Main(src_row), 0, k);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 1;
-            }
-            st.ptrs.koy(4, 1);
-            st.ptrs.koy(5, 1);
-            st.h(c, dst, RowRef::Main(src_row), 1, k);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 2;
-            }
-            st.ptrs.koy(5, 2);
-            st.h(c, dst, RowRef::Main(src_row), 2, k);
-            src_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 3;
-            }
-            st.ptrs.koy(6, 3);
-            st.hv(dst, c, p_row, RowRef::Main(src_row), k);
-            src_row += 1;
-            p_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 3;
-            }
-            st.ptrs.koy(6, 4);
-            st.hv(dst, c, p_row, RowRef::Main(src_row), k);
-            src_row += 1;
-            p_row += 1;
-            h -= 1;
-            if h == 0 {
-                break 'akis 3;
-            }
-        }
-
-        st.ptrs.koy(6, st.ptrs.al(5) + 1);
-        st.hv_n(dst, c, p_row, RowRef::Main(src_row), h, k);
-        p_row += h;
-
-        if !c.edges.contains(LrEdgeFlags::HAVE_BOTTOM) {
-            break 'akis 3;
-        }
-        st.hv(dst, c, p_row, RowRef::Lpf(6), k);
-        p_row += 1;
-        st.hv(dst, c, p_row, RowRef::Lpf(7), k);
-        p_row += 1;
-        1
+            0
+        };
+    let Some(mut pen) = mem::PencereRw::yeni(dst, c.stride, h, rowlen) else {
+        return;
     };
-
-    for _ in 0..tail {
-        st.v(dst, c, p_row, k);
-        p_row += 1;
+    let nsrt = c.w.div_ceil(32);
+    for k in 0..nsrt {
+        let off = if k == 0 { 0 } else { 32 * k - 3 };
+        let last = k + 1 == nsrt;
+        let fill = last || off + 64 > rowlen;
+        let (p, c, sb, cr, u, a) = (&mut pen, c, &sb, &mut carry, &ust, &alt);
+        match (k == 0, fill, last) {
+            (true, false, _) => serit::<true, false, false>(p, c, h, k, sb, cr, u, a),
+            (true, true, false) => serit::<true, true, false>(p, c, h, k, sb, cr, u, a),
+            (true, true, true) => serit::<true, true, true>(p, c, h, k, sb, cr, u, a),
+            (false, false, _) => serit::<false, false, false>(p, c, h, k, sb, cr, u, a),
+            (false, true, false) => serit::<false, true, false>(p, c, h, k, sb, cr, u, a),
+            (false, true, true) => serit::<false, true, true>(p, c, h, k, sb, cr, u, a),
+        }
     }
 }

@@ -175,7 +175,7 @@ pub(crate) fn pencere64<const R: usize>(row: &Row8<'_>, k: usize) -> __m512i {
 /// `vpermt2b` dizini: bayt `j < R` ← ikinci kaynağın `j`. baytı (sol komşular),
 /// aksi hâlde birinci kaynağın `j − R`. baytı.
 static KAYDIR2: [u8; 64] = kaydir_tablosu(2);
-static KAYDIR3: [u8; 64] = kaydir_tablosu(3);
+pub(crate) static KAYDIR3: [u8; 64] = kaydir_tablosu(3);
 
 const fn kaydir_tablosu(r: usize) -> [u8; 64] {
     let mut t = [0u8; 64];

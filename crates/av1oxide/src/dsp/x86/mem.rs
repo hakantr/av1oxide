@@ -275,6 +275,93 @@ impl<const W: usize> ImlecMut<'_, W> {
     }
 }
 
+/// `rows` satır × `w` bayt erişilebilir **okunur ve yazılır** pencere (aynı `&mut [u8]`'dan):
+/// denetim kurulurken bir kez yapılır; satır erişimleri yalnız `y < rows` (ve sütun) denetimi
+/// taşır. Okuma `&self`, yazma `&mut self` aldığından dönen referanslar çakışamaz.
+pub struct PencereRw<'a> {
+    p: *mut u8,
+    stride: usize,
+    rows: usize,
+    w: usize,
+    _m: core::marker::PhantomData<&'a mut [u8]>,
+}
+
+impl<'a> PencereRw<'a> {
+    /// `s` üzerinde `stride` adımlı `rows` satır × `w` bayt pencere; sığmıyorsa `None`.
+    #[inline(always)]
+    #[must_use]
+    pub fn yeni(s: &'a mut [u8], stride: usize, rows: usize, w: usize) -> Option<Self> {
+        let son = stride.checked_mul(rows.checked_sub(1)?)?.checked_add(w)?;
+        (s.len() >= son).then_some(Self {
+            p: s.as_mut_ptr(),
+            stride,
+            rows,
+            w,
+            _m: core::marker::PhantomData,
+        })
+    }
+
+    /// Satır `y`, sütun `c`'den başlayan `N` bayt (okuma); sınır aşımı panik.
+    #[inline(always)]
+    #[must_use]
+    pub fn oku<const N: usize>(&self, y: usize, c: usize) -> &[u8; N] {
+        assert!(
+            y < self.rows && c <= self.w && N <= self.w - c,
+            "PencereRw: okuma aralık dışı"
+        );
+        // SAFETY: (1) ISA: işaretçi aritmetiği ve okuma ek işlemci özelliği gerektirmez.
+        // (2) sınır: `yeni` `(rows - 1) * stride + w <= uzunluk` olduğunu taşmasız doğruladı;
+        // `y < rows` ve `c + N <= w` iken `y * stride + c + N` bu sınırın içindedir.
+        // (3) hizalama/takma ad: `[u8; N]` hizası 1'dir; `&self` ödüncü boyunca yazma
+        // (`&mut self`) olamaz, kaynak tek `&mut [u8]` ödüncünden gelir.
+        unsafe { &*self.p.add(y * self.stride + c).cast::<[u8; N]>() }
+    }
+
+    /// Satır `y`'nin sütun `c`'den başlayan `n` baytı (yazma, dilim); sınır aşımı panik.
+    #[inline(always)]
+    #[must_use]
+    pub fn yaz_dilim(&mut self, y: usize, c: usize, n: usize) -> &mut [u8] {
+        assert!(
+            y < self.rows && c <= self.w && n <= self.w - c,
+            "PencereRw: yazma aralık dışı"
+        );
+        // SAFETY: (1) ISA: işaretçi aritmetiği ve yazma ek işlemci özelliği gerektirmez.
+        // (2) sınır: `yeni` `(rows - 1) * stride + w <= uzunluk` olduğunu taşmasız doğruladı;
+        // `y < rows` ve `c + n <= w` iken `y * stride + c + n` bu sınırın içindedir.
+        // (3) hizalama/takma ad: `u8` hizası 1'dir; `&mut self` tek yazarı garanti eder ve
+        // dönen dilim `self`'in ödüncüne bağlıdır.
+        unsafe { core::slice::from_raw_parts_mut(self.p.add(y * self.stride + c), n) }
+    }
+
+    /// Satır `y`'nin sütun `c`'den başlayan `N` baytı (yazma, dizi); sınır aşımı panik.
+    #[inline(always)]
+    #[must_use]
+    pub fn yaz<const N: usize>(&mut self, y: usize, c: usize) -> &mut [u8; N] {
+        assert!(
+            y < self.rows && c <= self.w && N <= self.w - c,
+            "PencereRw: yazma aralık dışı"
+        );
+        // SAFETY: (1) ISA: işaretçi aritmetiği ve yazma ek işlemci özelliği gerektirmez.
+        // (2) sınır: `yeni` `(rows - 1) * stride + w <= uzunluk` olduğunu taşmasız doğruladı;
+        // `y < rows` ve `c + N <= w` iken `y * stride + c + N` bu sınırın içindedir.
+        // (3) hizalama/takma ad: `[u8; N]` hizası 1'dir; `&mut self` tek yazarı garanti eder ve
+        // dönen referans `self`'in ödüncüne bağlıdır.
+        unsafe { &mut *self.p.add(y * self.stride + c).cast::<[u8; N]>() }
+    }
+
+    /// Satır `y`'nin ilk `w` baytı (okuma, dilim); sınır aşımı panik.
+    #[inline(always)]
+    #[must_use]
+    pub fn satir(&self, y: usize) -> &[u8] {
+        assert!(y < self.rows, "PencereRw: satır aralık dışı");
+        // SAFETY: (1) ISA: işaretçi aritmetiği ve okuma ek işlemci özelliği gerektirmez.
+        // (2) sınır: `yeni` `(rows - 1) * stride + w <= uzunluk` olduğunu taşmasız doğruladı;
+        // `y < rows` iken `y * stride + w` bu sınırın içindedir. (3) hizalama/takma ad: `u8`
+        // hizası 1'dir; `&self` ödüncü boyunca yazma (`&mut self`) olamaz.
+        unsafe { core::slice::from_raw_parts(self.p.add(y * self.stride), self.w) }
+    }
+}
+
 /// 16 baytı hizasız yükler.
 #[target_feature(enable = "sse2")]
 #[inline]
