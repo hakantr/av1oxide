@@ -648,6 +648,7 @@ impl LfFrame {
     }
 
     /// `fill_levelcache_block` (`lf_mask.c:264-279`).
+    #[inline(always)]
     fn fill_level(&mut self, x: usize, y: usize, w: usize, h: usize, luma: bool, v0: u8, v1: u8) {
         let (xb, yb) = if luma {
             (self.x_base, self.y_base)
@@ -659,15 +660,21 @@ impl LfFrame {
         let stride = self.stride_y;
         let at = ly * stride + lx;
         let (i0, i1) = if luma { (0, 1) } else { (2, 3) };
-        for r in self.level[at..].chunks_mut(stride).take(h) {
-            for e in &mut r[..w] {
+        // `chunks_mut(stride).take(h)` parça sayısını bölmeyle hesaplıyordu
+        // (blok başına `div`); satır ofseti doğrudan ilerletilir.
+        let lv = &mut self.level[at..];
+        let mut o = 0;
+        for _ in 0..h {
+            for e in &mut lv[o..o + w] {
                 e[i0] = v0;
                 e[i1] = v1;
             }
+            o += stride;
         }
     }
 
     /// `mask_edges_intra` (`lf_mask.c:147-199`).
+    #[inline(always)]
     fn mask_edges_intra(
         &mut self,
         gx: usize,
@@ -688,8 +695,10 @@ impl LfFrame {
         let thl4c = thl4.min(2);
         let base = lgy * stride + lgx;
         let col = &mut self.mask_y_col[base..];
-        for (c, &lv) in col.chunks_mut(stride).zip(&l[..h4]) {
-            c[0] = twl4c.min(lv) + 1;
+        let mut o = 0;
+        for &lv in &l[..h4] {
+            col[o] = twl4c.min(lv) + 1;
+            o += stride;
         }
         let row = &mut self.mask_y_row[base..];
         for (r, &av) in row[..w4].iter_mut().zip(&a[..w4]) {
@@ -698,8 +707,10 @@ impl LfFrame {
         let hstep = usize::from(td[0]);
         let mut x = hstep;
         while x < w4 {
-            for c in col.chunks_mut(stride).take(h4) {
-                c[x] = twl4c + 1;
+            let mut o = x;
+            for _ in 0..h4 {
+                col[o] = twl4c + 1;
+                o += stride;
             }
             x += hstep;
         }
@@ -735,8 +746,10 @@ impl LfFrame {
             let thl4c = td[3].min(2);
             let base = lgy * stride + lgx;
             let col = &mut self.mask_y_col[base..];
-            for (c, &lv) in col.chunks_mut(stride).zip(&l[..h4]) {
-                c[0] = twl4c.min(lv) + 1;
+            let mut o = 0;
+            for &lv in &l[..h4] {
+                col[o] = twl4c.min(lv) + 1;
+                o += stride;
             }
             let row = &mut self.mask_y_row[base..];
             for (r, &av) in row[..w4].iter_mut().zip(&a[..w4]) {
@@ -746,8 +759,10 @@ impl LfFrame {
                 let hstep = usize::from(td[0]);
                 let mut x = hstep;
                 while x < w4 {
-                    for c in col.chunks_mut(stride).take(h4) {
-                        c[x] = twl4c + 1;
+                    let mut o = x;
+                    for _ in 0..h4 {
+                        col[o] = twl4c + 1;
+                        o += stride;
                     }
                     x += hstep;
                 }
@@ -822,6 +837,7 @@ impl LfFrame {
 
     /// `mask_edges_chroma` (`lf_mask.c:200-262`).
     #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
     fn mask_edges_chroma(
         &mut self,
         gx: usize,
@@ -847,8 +863,10 @@ impl LfFrame {
         // denetimi; eleman başına indis hesabı ve denetim yok).
         let base = cgy * stride_uv + cgx;
         let col = &mut self.mask_uv_col[base..];
-        for (c, &lv) in col.chunks_mut(stride_uv).zip(&l[..h4]) {
-            c[0] = twl4c.min(lv) + 1;
+        let mut o = 0;
+        for &lv in &l[..h4] {
+            col[o] = twl4c.min(lv) + 1;
+            o += stride_uv;
         }
         let row = &mut self.mask_uv_row[base..];
         for (r, &av) in row[..w4].iter_mut().zip(&a[..w4]) {
@@ -858,8 +876,10 @@ impl LfFrame {
             let hstep = usize::from(td[0]);
             let mut x = hstep;
             while x < w4 {
-                for c in col.chunks_mut(stride_uv).take(h4) {
-                    c[x] = twl4c + 1;
+                let mut o = x;
+                for _ in 0..h4 {
+                    col[o] = twl4c + 1;
+                    o += stride_uv;
                 }
                 x += hstep;
             }
