@@ -48,7 +48,7 @@ pub(crate) struct X16(pub(crate) [i16; ABL]);
 
 impl<const N: usize> Ab16<N> {
     #[inline(always)]
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             x: [X16([0; ABL]); N],
             b: [A32([0; ABL]); N],
@@ -785,7 +785,7 @@ pub(crate) struct Nb3 {
 
 impl Nb3 {
     #[inline(always)]
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             x222: X16([0; ABL]),
             x343: [X16([0; ABL]); 2],
@@ -803,11 +803,99 @@ pub(crate) struct Nb5 {
 
 impl Nb5 {
     #[inline(always)]
-    pub(crate) fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             x: X16([0; ABL]),
             b: A32([0; ABL]),
         }
+    }
+}
+
+/// 10/12 bpc SGR çalışma alanı (bkz. [`crate::dsp::x86::lr_avx512_sgr::SgrAra`]): iş
+/// parçacığı başına bir kez ayrılır, çağrılar arasında kirli yeniden kullanılır.
+pub(crate) struct SgrAra16 {
+    pub(crate) sums5: Sums<5>,
+    pub(crate) sums3: Sums<3>,
+    pub(crate) ab5: Ab16<1>,
+    pub(crate) ab3: Ab16<2>,
+    pub(crate) nb5: Nb5,
+    pub(crate) nb3: Nb3,
+}
+
+impl SgrAra16 {
+    pub(crate) const fn new() -> Self {
+        Self {
+            sums5: Sums::<5>::new(),
+            sums3: Sums::<3>::new(),
+            ab5: Ab16::<1>::new(),
+            ab3: Ab16::<2>::new(),
+            nb5: Nb5::new(),
+            nb3: Nb3::new(),
+        }
+    }
+}
+
+/// Test: sıfırdan farklıysa her çağrıda çalışma alanı bu bayt desenine zehirlenir.
+#[cfg(all(test, feature = "std"))]
+pub(crate) static SGR_ARA16_ZEHIR: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(all(test, feature = "std"))]
+impl SgrAra16 {
+    pub(crate) fn zehirle(&mut self, b: u8) {
+        let w16 = i16::from_ne_bytes([b, b]);
+        let w32 = i32::from_ne_bytes([b, b, b, b]);
+        for s in self.sums5.s.iter_mut().chain(self.sums3.s.iter_mut()) {
+            s.0.fill(w16);
+        }
+        for q in self.sums5.q.iter_mut().chain(self.sums3.q.iter_mut()) {
+            q.0.fill(w32);
+        }
+        for a in self.ab5.x.iter_mut().chain(self.ab3.x.iter_mut()) {
+            a.0.fill(w16);
+        }
+        for a in self.ab5.b.iter_mut().chain(self.ab3.b.iter_mut()) {
+            a.0.fill(w32);
+        }
+        self.nb5.x.0.fill(w16);
+        self.nb5.b.0.fill(w32);
+        self.nb3.x222.0.fill(w16);
+        for a in &mut self.nb3.x343 {
+            a.0.fill(w16);
+        }
+        self.nb3.b222.0.fill(w32);
+        for a in &mut self.nb3.b343 {
+            a.0.fill(w32);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static SGR_ARA16: core::cell::RefCell<SgrAra16> = const { core::cell::RefCell::new(SgrAra16::new()) };
+}
+
+/// Çalışma alanını ödünç verir (`std`: iş parçacığı yerel, kirli; `no_std`: yığın, sıfır).
+#[cfg_attr(feature = "std", inline)]
+#[cfg_attr(not(feature = "std"), inline(never))]
+pub(crate) fn sgr_ara16_ile(f: impl FnOnce(&mut SgrAra16)) {
+    #[cfg(feature = "std")]
+    {
+        SGR_ARA16.with_borrow_mut(|a| {
+            #[cfg(test)]
+            {
+                let z = SGR_ARA16_ZEHIR.load(core::sync::atomic::Ordering::Relaxed);
+                if z != 0 {
+                    a.zehirle(z);
+                }
+            }
+            f(a);
+        });
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        let mut ara = SgrAra16::new();
+        f(&mut ara);
     }
 }
 
@@ -1160,4 +1248,103 @@ fn karma_birlestir(t5: __m512i, t3: __m512i, wp: __m512i, rnd: __m512i) -> __m51
         rnd,
     ));
     _mm512_packs_epi32(lo, hi)
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::SGR_ARA16_ZEHIR;
+    use crate::cpu::CpuFlags;
+    use crate::dsp::DspDispatch;
+    use crate::dsp::lr::{LrBitDepth, LrDsp, LrEdgeFlags, LrParams};
+    use crate::dsp::lr_tables::SGR_PARAMS;
+    use crate::frame::BitDepth;
+    use core::sync::atomic::Ordering;
+
+    /// 10/12 bpc: kirli yeniden kullanılan SGR çalışma alanı üç bayt desenine zehirlendiğinde
+    /// çekirdekler skaler gövdeyle bit düzeyinde aynı kalır.
+    #[test]
+    fn sgr_ara16_kirli_tampon_zehirleme_ile_cikti_degistirmez() {
+        let d = DspDispatch::select(CpuFlags::detect());
+        if d.avx512icl_token().is_none() {
+            return;
+        }
+        let mut x: u64 = 0x2026_1204_16b1;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for (bd, lbd, bits) in [
+            (BitDepth::Ten, LrBitDepth::B10, 10u32),
+            (BitDepth::Twelve, LrBitDepth::B12, 12),
+        ] {
+            let skaler = match bits {
+                10 => LrDsp::scalar::<10>(),
+                _ => LrDsp::scalar::<12>(),
+            };
+            let yeni = *d.for_bit_depth(bd).lr();
+            let mask = (1u64 << bits) - 1;
+            for zehir in [0xA5u8, 0x55, 0xFF] {
+                SGR_ARA16_ZEHIR.store(zehir, Ordering::Relaxed);
+                for func in 0..3usize {
+                    for &w in &[1usize, 2, 31, 33, 64, 97, 129, 256, 384] {
+                        for &h in &[1usize, 2, 3, 6, 17, 64] {
+                            let e_bits = (rnd() & 15) as u8;
+                            let edges = LrEdgeFlags::from_bits(e_bits);
+                            let reach = if func == 1 { 2 } else { 3 };
+                            let rr = if edges.contains(LrEdgeFlags::HAVE_RIGHT) {
+                                reach
+                            } else {
+                                0
+                            };
+                            let lr = if edges.contains(LrEdgeFlags::HAVE_LEFT) {
+                                reach
+                            } else {
+                                0
+                            };
+                            let stride = 2 * (w + rr + 1);
+                            let mut px = |n: usize| -> Vec<u8> {
+                                (0..n)
+                                    .flat_map(|_| ((rnd() & mask) as u16).to_le_bytes())
+                                    .collect()
+                            };
+                            let orig = px((h - 1) * (w + rr + 1) + w + rr);
+                            let left = px(h * 4);
+                            let lpf_stride = 2 * (lr + w + rr + 2);
+                            let lpf = px(8 * (lr + w + rr + 2));
+                            let idx = match func {
+                                0 => 14 + (rnd() & 1) as usize,
+                                1 => 10 + (rnd() & 3) as usize,
+                                _ => (rnd() % 10) as usize,
+                            };
+                            let (s0, s1) =
+                                (u32::from(SGR_PARAMS[idx][0]), u32::from(SGR_PARAMS[idx][1]));
+                            let params = LrParams::Sgr {
+                                s0,
+                                s1,
+                                w0: if s0 != 0 { -20 } else { 0 },
+                                w1: if s1 != 0 { 60 } else { 128 },
+                            };
+                            let mut a = orig.clone();
+                            (skaler.sgr[func])(
+                                &mut a, stride, &left, &lpf, lpf_stride, lr, w, h, &params, edges,
+                                lbd,
+                            );
+                            let mut b = orig.clone();
+                            (yeni.sgr[func])(
+                                &mut b, stride, &left, &lpf, lpf_stride, lr, w, h, &params, edges,
+                                lbd,
+                            );
+                            assert_eq!(
+                                a, b,
+                                "bd={bits} zehir={zehir:#x} func={func} w={w} h={h} edges={e_bits:04b}"
+                            );
+                        }
+                    }
+                }
+            }
+            SGR_ARA16_ZEHIR.store(0, Ordering::Relaxed);
+        }
+    }
 }
