@@ -252,6 +252,20 @@ impl FgKern {
     }
 }
 
+impl GrainPrep {
+    /// Sıfırlanmış boş şablon; çağıranın yığınında yerinde kurulur.
+    #[inline(always)]
+    fn bos() -> Self {
+        GrainPrep {
+            luts: [EMPTY_LUT; 3],
+            scaling: [[0u8; SCALING_TABLO_BOYU]; 3],
+            l8: None,
+        }
+    }
+}
+
+/// [`prep_grain_into`]'nun değer döndüren sarmalayıcısı (dönüş taşıması yalnız
+/// sıcak olmayan çağıranlarda kalır).
 fn prep_grain(
     w: usize,
     h: usize,
@@ -261,6 +275,24 @@ fn prep_grain(
     dsp: &FgDsp,
     trace: Option<u64>,
 ) -> GrainPrep {
+    let mut prep = GrainPrep::bos();
+    prep_grain_into(&mut prep, w, h, bd, layout, data, dsp, trace);
+    prep
+}
+
+/// Şablonu çağıranın `prep`ine yerinde üretir (`prep` [`GrainPrep::bos`]tan gelir):
+/// dönüş değeriyle ~48 KB'lık `GrainPrep` taşıması (memcpy) kalkar.
+#[allow(clippy::too_many_arguments)]
+fn prep_grain_into(
+    prep: &mut GrainPrep,
+    w: usize,
+    h: usize,
+    bd: FgBitDepth,
+    layout: Option<FgLayout>,
+    data: &FilmGrainData,
+    dsp: &FgDsp,
+    trace: Option<u64>,
+) {
     if let Some(pic) = trace {
         crate::trace_eprintln!(
             "P {pic} {w} {h} {} {} {} {} {} {} {} {} {} {} {} {} {}",
@@ -281,18 +313,20 @@ fn prep_grain(
     }
 
     // --- `dav1d_prep_grain` (`src/fg_apply_tmpl.c:100-159`) ---------------
-    let mut luts: [GrainLut; 3] = [EMPTY_LUT; 3];
-    crate::dsp::profil_olc!(FgGrainY, (dsp.generate_grain_y)(&mut luts[0], data, bd));
+    crate::dsp::profil_olc!(
+        FgGrainY,
+        (dsp.generate_grain_y)(&mut prep.luts[0], data, bd)
+    );
     if let Some(pic) = trace {
         crate::trace_eprintln!(
             "G {pic} 0 {}",
-            lut_hash(&luts[0], GRAIN_WIDTH, GRAIN_HEIGHT)
+            lut_hash(&prep.luts[0], GRAIN_WIDTH, GRAIN_HEIGHT)
         );
     }
     if let Some(l) = layout {
         for pl in 0..2 {
             if data.num_uv_points[pl] != 0 || data.chroma_scaling_from_luma {
-                let (y, uv) = luts.split_at_mut(1);
+                let (y, uv) = prep.luts.split_at_mut(1);
                 crate::dsp::profil_olc!(
                     FgGrainUv,
                     (dsp.generate_grain_uv[l.index()])(&mut uv[pl], &y[0], data, pl, bd)
@@ -313,12 +347,11 @@ fn prep_grain(
             }
         }
     }
-    let mut scaling = [[0u8; SCALING_TABLO_BOYU]; 3];
     if data.num_y_points != 0 || data.chroma_scaling_from_luma {
         generate_scaling(
             bd,
             points(&data.y_points, data.num_y_points),
-            &mut scaling[0],
+            &mut prep.scaling[0],
         );
     }
     for pl in 0..2 {
@@ -326,14 +359,17 @@ fn prep_grain(
             generate_scaling(
                 bd,
                 points(&data.uv_points[pl], data.num_uv_points[pl]),
-                &mut scaling[1 + pl],
+                &mut prep.scaling[1 + pl],
             );
         }
     }
-    let l8 = dsp.fg8.map(|f| {
-        alloc::sync::Arc::new([(f.uret)(&luts[0]), (f.uret)(&luts[1]), (f.uret)(&luts[2])])
+    prep.l8 = dsp.fg8.map(|f| {
+        alloc::sync::Arc::new([
+            (f.uret)(&prep.luts[0]),
+            (f.uret)(&prep.luts[1]),
+            (f.uret)(&prep.luts[2]),
+        ])
     });
-    GrainPrep { luts, scaling, l8 }
 }
 
 /// Grain şablonlarını kare çözülürken (resim verisinden bağımsız) üretir.
@@ -469,7 +505,8 @@ pub(crate) fn apply_grain_in_place_onceden(
         None => {
             let bd = fg_bd(frame.bit_depth());
             let layout = fg_layout(frame.chroma_format());
-            let prep = prep_grain(w, h, bd, layout, data, dsp, trace);
+            let mut prep = GrainPrep::bos();
+            prep_grain_into(&mut prep, w, h, bd, layout, data, dsp, trace);
             apply_grain_in_place_prep(&prep, frame, data, is_id, dsp, trace, butce, pool)
         }
     }
@@ -1227,7 +1264,17 @@ fn apply_grain_into_out_slices(
             &prep, src_data, src_stride, out, data, is_id, dsp, bd, layout, trace, butce,
         ),
         None => {
-            let prep = prep_grain(out.width(), out.height(), bd, layout, data, dsp, trace);
+            let mut prep = GrainPrep::bos();
+            prep_grain_into(
+                &mut prep,
+                out.width(),
+                out.height(),
+                bd,
+                layout,
+                data,
+                dsp,
+                trace,
+            );
             apply_grain_into_out_slices_prep(
                 &prep, src_data, src_stride, out, data, is_id, dsp, bd, layout, trace, butce,
             )
