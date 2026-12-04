@@ -148,7 +148,7 @@ fn fg8_uret_ilk_80_sutun_i8_karsiligi() {
 
 fn fgy_dene(f8: &Fg8Dsp, r: &mut Rng, vaka: usize, pw: usize) {
     let sk = FgDsp::scalar_for(BD);
-    let uc = vaka % 5 == 0;
+    let uc = vaka.is_multiple_of(5);
     let kip = (vaka % 7) as u32;
     let (ov, clip) = (vaka % 2 == 1, vaka % 3 == 1);
     let row_num = r.sec(&[0, 1, 2, 7]);
@@ -307,8 +307,8 @@ fn fg8_tahil_uretimi_gauss_ve_ar_skalerle_bit_exact() {
             for c in &mut data.ar_coeffs_y {
                 *c = r.aralik(-128, 127) as i8;
             }
-            for p in 0..2 {
-                for c in &mut data.ar_coeffs_uv[p] {
+            for coeffs in &mut data.ar_coeffs_uv {
+                for c in coeffs {
                     *c = r.aralik(-128, 127) as i8;
                 }
             }
