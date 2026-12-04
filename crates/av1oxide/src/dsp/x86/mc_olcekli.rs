@@ -264,6 +264,9 @@ fn olcekli8<const PREP: bool, const G: usize, const R: usize, const Q: usize, co
     dy: i32,
     f: Filter2d,
 ) {
+    // `G` sütun kapasitesi sınıfı `w`'yi kapsar; sınırı tipe taşımak, halka satırı
+    // yüklemelerindeki dilim denetimlerini derleyiciye kaldırtır.
+    let w = w.min(G);
     let (th, tv) = tablolar(f, w, h);
     let gw = w.max(8);
     // Sütun önhesabı (çağrı başına bir kez): 4 sütunluk alt grup başına kaynak
@@ -282,14 +285,12 @@ fn olcekli8<const PREP: bool, const G: usize, const R: usize, const Q: usize, co
         if x % 4 == 0 {
             ob[k] = ofs;
         }
-        let rel = (ofs - ob[k]) as u8;
-        let fv = filtre(th, ((t & 1023) >> 6) as usize).to_le_bytes();
-        for j in 0..4 {
-            ia[4 * x + j] = rel + j as u8;
-            ib[4 * x + j] = rel + 4 + j as u8;
-            fa[4 * x + j] = fv[j];
-            fb[4 * x + j] = fv[4 + j];
-        }
+        let rel = (ofs - ob[k]) as u32 * 0x0101_0101;
+        let fv = filtre(th, ((t & 1023) >> 6) as usize) as u64;
+        ia[4 * x..4 * x + 4].copy_from_slice(&(0x0302_0100 + rel).to_le_bytes());
+        ib[4 * x..4 * x + 4].copy_from_slice(&(0x0706_0504 + rel).to_le_bytes());
+        fa[4 * x..4 * x + 4].copy_from_slice(&(fv as u32).to_le_bytes());
+        fb[4 * x..4 * x + 4].copy_from_slice(&((fv >> 32) as u32).to_le_bytes());
     }
     let mut halka = [[0i16; R]; 8];
     let mut bas = 0usize;
