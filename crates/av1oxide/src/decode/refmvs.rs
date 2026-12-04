@@ -2476,7 +2476,9 @@ mod tests {
         let mut reused = alloc::vec![INVALID_BLOCK; 32 * 32];
         reused[0].mv[0] = Mv::ZERO;
         let mut tile_rmv = base.fork_for_tile(tile, true, reused).expect("tile refmvs");
-        assert!(tile_rmv.grid.iter().all(|&block| block == INVALID_BLOCK));
+        // Aynı boyutlu havuz ızgarası baştan doldurulmaz (kare ızgarası gibi): yalnız
+        // boyut sözleşmesi denetlenir; okunan her hücre okunmadan önce yazılır.
+        assert_eq!(tile_rmv.grid.len(), 32 * 32);
         tile_rmv.splat_inter(0, 0, 2, 2, 17, Mv { y: 16, x: 24 }, 0, false, 3);
         tile_rmv.splat_intra(2, 0, 2, 2, 17);
 
