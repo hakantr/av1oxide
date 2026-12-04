@@ -50,11 +50,11 @@ use core::arch::x86_64::{
     _mm512_add_epi16, _mm512_adds_epi16, _mm512_adds_epu8, _mm512_castsi256_si512,
     _mm512_castsi512_si128, _mm512_castsi512_si256, _mm512_cvtepu8_epi16, _mm512_dpwssd_epi32,
     _mm512_extracti32x4_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_mulhrs_epi16,
-    _mm512_packs_epi32, _mm512_permutexvar_epi64, _mm512_set1_epi8, _mm512_set1_epi16,
-    _mm512_set1_epi32, _mm512_setr_epi32, _mm512_setr_epi64, _mm512_setzero_si512,
-    _mm512_srai_epi32, _mm512_subs_epi16, _mm512_subs_epu8, _mm512_unpackhi_epi16,
-    _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi16, _mm512_unpacklo_epi32,
-    _mm512_unpacklo_epi64,
+    _mm512_packs_epi32, _mm512_permutex2var_epi64, _mm512_permutexvar_epi64, _mm512_set_epi64,
+    _mm512_set1_epi8, _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setr_epi32, _mm512_setr_epi64,
+    _mm512_setzero_si512, _mm512_srai_epi32, _mm512_subs_epi16, _mm512_subs_epu8,
+    _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi16,
+    _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
 };
 
 use super::mem::{
@@ -797,6 +797,40 @@ macro_rules! transpose_16x16_ymm_v {
         $r13 = _mm256_permute2x128_si256::<0x31>(l5, h5);
         $r14 = _mm256_permute2x128_si256::<0x31>(l6, h6);
         $r15 = _mm256_permute2x128_si256::<0x31>(l7, h7);
+    }};
+}
+
+/// İki bağımsız `16×16` `i16` devriğini tek ZMM dizisinde yapar (dav1d `transpose_2x8x8` deseni):
+/// `rK` yazmacının alt YMM yarısı birinci blokun, üst yarısı ikinci blokun `K`. satırıdır; sonuçta
+/// yine alt yarı birinci, üst yarı ikinci blokun devriğinin `K`. satırıdır. İki ayrı YMM devriği
+/// (128 komut) yerine 48 `unpck` + 16 `vpermt2q` (64 komut).
+macro_rules! transpose_16x16_z2_v {
+    ($r0:ident, $r1:ident, $r2:ident, $r3:ident, $r4:ident, $r5:ident, $r6:ident, $r7:ident,
+     $r8:ident, $r9:ident, $r10:ident, $r11:ident, $r12:ident, $r13:ident, $r14:ident, $r15:ident) => {{
+        transpose_8x8_zmm_v!($r0, $r1, $r2, $r3, $r4, $r5, $r6, $r7);
+        transpose_8x8_zmm_v!($r8, $r9, $r10, $r11, $r12, $r13, $r14, $r15);
+        // Her 256 bitlik yarıda `[l.L0, h.L0 | l.L2, h.L2]` ve `[l.L1, h.L1 | l.L3, h.L3]`
+        // (`vperm2i128 0x20/0x31` karşılığı; `L` = 128 bitlik şerit).
+        let ia = _mm512_set_epi64(13, 12, 5, 4, 9, 8, 1, 0);
+        let ib = _mm512_set_epi64(15, 14, 7, 6, 11, 10, 3, 2);
+        let (l0, l1, l2, l3, l4, l5, l6, l7) = ($r0, $r1, $r2, $r3, $r4, $r5, $r6, $r7);
+        let (h0, h1, h2, h3, h4, h5, h6, h7) = ($r8, $r9, $r10, $r11, $r12, $r13, $r14, $r15);
+        $r0 = _mm512_permutex2var_epi64(l0, ia, h0);
+        $r1 = _mm512_permutex2var_epi64(l1, ia, h1);
+        $r2 = _mm512_permutex2var_epi64(l2, ia, h2);
+        $r3 = _mm512_permutex2var_epi64(l3, ia, h3);
+        $r4 = _mm512_permutex2var_epi64(l4, ia, h4);
+        $r5 = _mm512_permutex2var_epi64(l5, ia, h5);
+        $r6 = _mm512_permutex2var_epi64(l6, ia, h6);
+        $r7 = _mm512_permutex2var_epi64(l7, ia, h7);
+        $r8 = _mm512_permutex2var_epi64(l0, ib, h0);
+        $r9 = _mm512_permutex2var_epi64(l1, ib, h1);
+        $r10 = _mm512_permutex2var_epi64(l2, ib, h2);
+        $r11 = _mm512_permutex2var_epi64(l3, ib, h3);
+        $r12 = _mm512_permutex2var_epi64(l4, ib, h4);
+        $r13 = _mm512_permutex2var_epi64(l5, ib, h5);
+        $r14 = _mm512_permutex2var_epi64(l6, ib, h6);
+        $r15 = _mm512_permutex2var_epi64(l7, ib, h7);
     }};
 }
 
@@ -3847,42 +3881,52 @@ fn pass1_64_qtr_to_t<const SHIFT: u32, const RECT2: bool, const STR: usize, cons
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn qtr_transpoz_z<const P: usize>(t: &[__m256i; 64]) -> [__m512i; 16] {
-    macro_rules! ldt {
-        ($o0:expr, $o1:expr => $v0:ident, $v1:ident, $v2:ident, $v3:ident, $v4:ident, $v5:ident, $v6:ident, $v7:ident,
-         $v8:ident, $v9:ident, $v10:ident, $v11:ident, $v12:ident, $v13:ident, $v14:ident, $v15:ident) => {
-            let (o, q) = ($o0, $o1);
-            let (mut $v0, mut $v1, mut $v2, mut $v3) = (t[o], t[o + 1], t[o + 2], t[o + 3]);
-            let (mut $v4, mut $v5, mut $v6, mut $v7) = (t[o + 4], t[o + 5], t[o + 6], t[o + 7]);
-            let (mut $v8, mut $v9, mut $v10, mut $v11) = (t[q], t[q + 1], t[q + 2], t[q + 3]);
-            let (mut $v12, mut $v13, mut $v14, mut $v15) = (t[q + 4], t[q + 5], t[q + 6], t[q + 7]);
+    // Satır `k`: alt yarı `T[32P + k]` (ilk 16 konum bloku), üst yarı `T[32P + 16 + k]`.
+    macro_rules! pz {
+        ($k:literal) => {
+            birlestir_zmm(t[32 * P + $k], t[32 * P + 16 + $k])
         };
     }
-    let (m_a, m_b, n_a, n_b) = (32 * P, 32 * P + 8, 32 * P + 16, 32 * P + 24);
-    ldt!(m_a, m_b => m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
-    transpose_16x16_ymm_v!(
-        m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
-    );
-    ldt!(n_a, n_b => n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15);
-    transpose_16x16_ymm_v!(
-        n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15
+    let [
+        mut x0,
+        mut x1,
+        mut x2,
+        mut x3,
+        mut x4,
+        mut x5,
+        mut x6,
+        mut x7,
+        mut x8,
+        mut x9,
+        mut x10,
+        mut x11,
+        mut x12,
+        mut x13,
+        mut x14,
+        mut x15,
+    ] = [
+        pz!(0),
+        pz!(1),
+        pz!(2),
+        pz!(3),
+        pz!(4),
+        pz!(5),
+        pz!(6),
+        pz!(7),
+        pz!(8),
+        pz!(9),
+        pz!(10),
+        pz!(11),
+        pz!(12),
+        pz!(13),
+        pz!(14),
+        pz!(15),
+    ];
+    transpose_16x16_z2_v!(
+        x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
     );
     [
-        birlestir_zmm(m0, n0),
-        birlestir_zmm(m1, n1),
-        birlestir_zmm(m2, n2),
-        birlestir_zmm(m3, n3),
-        birlestir_zmm(m4, n4),
-        birlestir_zmm(m5, n5),
-        birlestir_zmm(m6, n6),
-        birlestir_zmm(m7, n7),
-        birlestir_zmm(m8, n8),
-        birlestir_zmm(m9, n9),
-        birlestir_zmm(m10, n10),
-        birlestir_zmm(m11, n11),
-        birlestir_zmm(m12, n12),
-        birlestir_zmm(m13, n13),
-        birlestir_zmm(m14, n14),
-        birlestir_zmm(m15, n15),
+        x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15,
     ]
 }
 
@@ -4065,27 +4109,81 @@ fn idct64_pass1_full_p1_z32<const G: usize, const RECT2: bool>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn transpozla_serit16_yerinde(coeff: &mut [i32; 1024], s: usize) {
-    let sub = s * 16;
-    for half_y in [0usize, 8] {
-        let base = sub + half_y;
-        yukle_ymm16!(coeff, base, 64 => m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
-        if s & 1 != 0 {
-            core::mem::swap(&mut m0, &mut m15);
-            core::mem::swap(&mut m1, &mut m14);
-            core::mem::swap(&mut m2, &mut m13);
-            core::mem::swap(&mut m3, &mut m12);
-            core::mem::swap(&mut m4, &mut m11);
-            core::mem::swap(&mut m5, &mut m10);
-            core::mem::swap(&mut m6, &mut m9);
-            core::mem::swap(&mut m7, &mut m8);
-        }
-        transpose_16x16_ymm_v!(
-            m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
-        );
-        sakla_ymm16!(
-            coeff, base, 64, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
-        );
+    // Bitişik iki `16×16` blok (`+0..8` ve `+8..16`) tek ZMM satırıdır: tek yükleme/saklama.
+    macro_rules! ld {
+        ($k:literal) => {
+            oku_zmm(chunk(coeff, $k * 64 + s * 16))
+        };
     }
+    macro_rules! st {
+        ($k:literal, $v:expr) => {
+            sakla_zmm(chunk_mut(coeff, $k * 64 + s * 16), $v)
+        };
+    }
+    let [
+        mut x0,
+        mut x1,
+        mut x2,
+        mut x3,
+        mut x4,
+        mut x5,
+        mut x6,
+        mut x7,
+        mut x8,
+        mut x9,
+        mut x10,
+        mut x11,
+        mut x12,
+        mut x13,
+        mut x14,
+        mut x15,
+    ] = [
+        ld!(0),
+        ld!(1),
+        ld!(2),
+        ld!(3),
+        ld!(4),
+        ld!(5),
+        ld!(6),
+        ld!(7),
+        ld!(8),
+        ld!(9),
+        ld!(10),
+        ld!(11),
+        ld!(12),
+        ld!(13),
+        ld!(14),
+        ld!(15),
+    ];
+    if s & 1 != 0 {
+        core::mem::swap(&mut x0, &mut x15);
+        core::mem::swap(&mut x1, &mut x14);
+        core::mem::swap(&mut x2, &mut x13);
+        core::mem::swap(&mut x3, &mut x12);
+        core::mem::swap(&mut x4, &mut x11);
+        core::mem::swap(&mut x5, &mut x10);
+        core::mem::swap(&mut x6, &mut x9);
+        core::mem::swap(&mut x7, &mut x8);
+    }
+    transpose_16x16_z2_v!(
+        x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15
+    );
+    st!(0, x0);
+    st!(1, x1);
+    st!(2, x2);
+    st!(3, x3);
+    st!(4, x4);
+    st!(5, x5);
+    st!(6, x6);
+    st!(7, x7);
+    st!(8, x8);
+    st!(9, x9);
+    st!(10, x10);
+    st!(11, x11);
+    st!(12, x12);
+    st!(13, x13);
+    st!(14, x14);
+    st!(15, x15);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
