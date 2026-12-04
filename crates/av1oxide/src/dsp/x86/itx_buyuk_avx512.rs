@@ -3015,41 +3015,6 @@ fn transpoz_cift_16x16_z(coeff: &mut [i32; 1024], dst: usize) {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_dct_32x32_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    idct16_half_v!(x16,
-        yukle_i16x16(chunk(coeff, 0)),
-        yukle_i16x16(chunk(coeff, 2 * 32)),
-        yukle_i16x16(chunk(coeff, 4 * 32)),
-        yukle_i16x16(chunk(coeff, 6 * 32)),
-        yukle_i16x16(chunk(coeff, 8 * 32)),
-        yukle_i16x16(chunk(coeff, 10 * 32)),
-        yukle_i16x16(chunk(coeff, 12 * 32)),
-        yukle_i16x16(chunk(coeff, 14 * 32))
-        => e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15);
-    sakla_ymm16!(
-        coeff, 512, 8, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15
-    );
-    idct32_half_odd_v!(x16,
-        yukle_i16x16(chunk(coeff, 32)),
-        yukle_i16x16(chunk(coeff, 3 * 32)),
-        yukle_i16x16(chunk(coeff, 5 * 32)),
-        yukle_i16x16(chunk(coeff, 7 * 32)),
-        yukle_i16x16(chunk(coeff, 9 * 32)),
-        yukle_i16x16(chunk(coeff, 11 * 32)),
-        yukle_i16x16(chunk(coeff, 13 * 32)),
-        yukle_i16x16(chunk(coeff, 15 * 32))
-        => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15);
-    kelebek_sakla_lo_hi16!(
-        x16, 2, coeff, 512, 8, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
-    );
-
-    transpoz_cift_16x16_z(coeff, 512);
-    idct32_yaz_z32_half_from_coeff(dst, stride, 0, coeff, 512, 0);
-    sifirla_katsayi::<1024>(coeff);
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
 fn dct_dct_32x32_full(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
     let mut d = hedef::<32, 32>(dst, stride, 0);
     pass1_ve_transpoz_32x32_z32::<2, false>(coeff);
@@ -3110,7 +3075,7 @@ fn dct_dct_32x32_full(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn dct_dct_32x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob < 136 {
-        dct_dct_32x32_qtr(dst, stride, coeff);
+        paket::dct_dct_32x32_ceyrek(dst, stride, coeff);
     } else {
         dct_dct_32x32_full(dst, stride, coeff);
     }

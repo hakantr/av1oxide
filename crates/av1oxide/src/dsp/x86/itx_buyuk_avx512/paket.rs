@@ -14,7 +14,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::{__m512i, chunk, hedef, load_u8x16, pair, sifirla_katsayi, store_u8x16};
+use super::{
+    __m512i, chunk, chunk_mut, hedef, idct32_yaz_z32_half_from_coeff, load_u8x16, pair,
+    sifirla_katsayi, store_i32x16, store_u8x16,
+};
 use crate::dsp::x86::mem::{load_i16x32, load_i32x16};
 use core::arch::x86_64::{
     __mmask64, _mm256_castsi128_si256, _mm256_inserti128_si256, _mm512_add_epi16,
@@ -354,6 +357,97 @@ macro_rules! oddhalf16_fast {
     }};
 }
 
+/// dav1d `32x16.transpose_round`: 16 çift-paketli satırı (`m0..m7`, `m14..m21`) 32 şeritli satırlara
+/// çevirir; `rc` her sözcüğe uygulanan `pmulhrsw` yuvarlama sabitidir. Çıktı: `m0..m7, m9, m14, m15,
+/// m17..m21` (dav1d yorumlarındaki `a0..dF` sırası).
+macro_rules! transpose_round {
+    ($rc:expr, $m0:ident, $m1:ident, $m2:ident, $m3:ident, $m4:ident, $m5:ident, $m6:ident,
+     $m7:ident, $m8:ident, $m9:ident, $m14:ident, $m15:ident, $m16:ident, $m17:ident, $m18:ident,
+     $m19:ident, $m20:ident, $m21:ident) => {{
+        let rc = $rc;
+        $m8 = _mm512_unpacklo_epi16($m0, $m2);
+        $m0 = _mm512_unpackhi_epi16($m0, $m2);
+        $m2 = _mm512_unpacklo_epi16($m1, $m3);
+        $m1 = _mm512_unpackhi_epi16($m1, $m3);
+        $m3 = _mm512_unpacklo_epi16($m4, $m6);
+        $m4 = _mm512_unpackhi_epi16($m4, $m6);
+        $m6 = _mm512_unpacklo_epi16($m5, $m7);
+        $m5 = _mm512_unpackhi_epi16($m5, $m7);
+        $m7 = _mm512_unpacklo_epi16($m14, $m16);
+        $m14 = _mm512_unpackhi_epi16($m14, $m16);
+        $m16 = _mm512_unpacklo_epi16($m15, $m17);
+        $m15 = _mm512_unpackhi_epi16($m15, $m17);
+        $m17 = _mm512_unpacklo_epi16($m19, $m21);
+        $m19 = _mm512_unpackhi_epi16($m19, $m21);
+        $m21 = _mm512_unpackhi_epi16($m18, $m20);
+        $m18 = _mm512_unpacklo_epi16($m18, $m20);
+        $m20 = _mm512_unpacklo_epi16($m8, $m1);
+        $m8 = _mm512_unpackhi_epi16($m8, $m1);
+        $m1 = _mm512_unpacklo_epi16($m0, $m2);
+        $m0 = _mm512_unpackhi_epi16($m0, $m2);
+        $m2 = _mm512_unpacklo_epi16($m3, $m5);
+        $m3 = _mm512_unpackhi_epi16($m3, $m5);
+        $m5 = _mm512_unpacklo_epi16($m4, $m6);
+        $m4 = _mm512_unpackhi_epi16($m4, $m6);
+        $m20 = _mm512_mulhrs_epi16($m20, rc);
+        $m8 = _mm512_mulhrs_epi16($m8, rc);
+        $m1 = _mm512_mulhrs_epi16($m1, rc);
+        $m0 = _mm512_mulhrs_epi16($m0, rc);
+        $m6 = _mm512_unpacklo_epi16($m7, $m15);
+        $m7 = _mm512_unpackhi_epi16($m7, $m15);
+        $m15 = _mm512_unpacklo_epi16($m14, $m16);
+        $m14 = _mm512_unpackhi_epi16($m14, $m16);
+        $m2 = _mm512_mulhrs_epi16($m2, rc);
+        $m3 = _mm512_mulhrs_epi16($m3, rc);
+        $m5 = _mm512_mulhrs_epi16($m5, rc);
+        $m4 = _mm512_mulhrs_epi16($m4, rc);
+        $m16 = _mm512_unpackhi_epi16($m18, $m19);
+        $m18 = _mm512_unpacklo_epi16($m18, $m19);
+        $m19 = _mm512_unpacklo_epi16($m21, $m17);
+        $m21 = _mm512_unpackhi_epi16($m21, $m17);
+        $m6 = _mm512_mulhrs_epi16($m6, rc);
+        $m7 = _mm512_mulhrs_epi16($m7, rc);
+        $m15 = _mm512_mulhrs_epi16($m15, rc);
+        $m14 = _mm512_mulhrs_epi16($m14, rc);
+        $m17 = _mm512_unpacklo_epi16($m8, $m0); // a2 a6 aa ae
+        $m8 = _mm512_unpackhi_epi16($m8, $m0); // a3 a7 ab af
+        $m0 = _mm512_unpacklo_epi16($m20, $m1); // a0 a4 a8 ac
+        $m20 = _mm512_unpackhi_epi16($m20, $m1); // a1 a5 a9 ad
+        $m16 = _mm512_mulhrs_epi16($m16, rc);
+        $m18 = _mm512_mulhrs_epi16($m18, rc);
+        $m19 = _mm512_mulhrs_epi16($m19, rc);
+        $m21 = _mm512_mulhrs_epi16($m21, rc);
+        $m1 = _mm512_unpacklo_epi16($m2, $m5); // b0 b4 b8 bc
+        $m2 = _mm512_unpackhi_epi16($m2, $m5); // b1 b5 b9 bd
+        $m5 = _mm512_unpacklo_epi16($m3, $m4); // b2 b6 ba be
+        $m3 = _mm512_unpackhi_epi16($m3, $m4); // b3 b7 bb bf
+        $m4 = _mm512_unpacklo_epi16($m6, $m15); // c0 c4 c8 cc
+        $m6 = _mm512_unpackhi_epi16($m6, $m15); // c1 c5 c9 cd
+        $m15 = _mm512_unpacklo_epi16($m7, $m14); // c2 c6 ca ce
+        $m7 = _mm512_unpackhi_epi16($m7, $m14); // c3 c7 cb cf
+        $m14 = _mm512_unpacklo_epi16($m18, $m19); // d0 d4 d8 dc
+        $m18 = _mm512_unpackhi_epi16($m18, $m19); // d1 d5 d9 dd
+        $m9 = _mm512_unpacklo_epi16($m16, $m21); // d2 d6 da de
+        $m16 = _mm512_unpackhi_epi16($m16, $m21); // d3 d7 db df
+        $m21 = _mm512_shuffle_i32x4::<0xEE>($m0, $m1); // a8 ac b8 bc
+        $m0 = _mm512_inserti64x4::<1>($m0, _mm512_castsi512_si256($m1)); // a0 a4 b0 b4
+        $m1 = _mm512_inserti64x4::<1>($m17, _mm512_castsi512_si256($m5)); // a2 a6 b2 b6
+        $m5 = _mm512_shuffle_i32x4::<0xEE>($m17, $m5); // aa ae ba be
+        $m17 = _mm512_inserti64x4::<1>($m8, _mm512_castsi512_si256($m3)); // a3 a7 b3 b7
+        $m19 = _mm512_shuffle_i32x4::<0xEE>($m8, $m3); // ab af bb bf
+        $m3 = _mm512_inserti64x4::<1>($m4, _mm512_castsi512_si256($m14)); // c0 c4 d0 d4
+        $m4 = _mm512_shuffle_i32x4::<0xEE>($m4, $m14); // c8 cc d8 dc
+        $m14 = _mm512_inserti64x4::<1>($m20, _mm512_castsi512_si256($m2)); // a1 a5 b1 b5
+        $m20 = _mm512_shuffle_i32x4::<0xEE>($m20, $m2); // a9 ad b9 bd
+        $m2 = _mm512_inserti64x4::<1>($m6, _mm512_castsi512_si256($m18)); // c1 c5 d1 d5
+        $m6 = _mm512_shuffle_i32x4::<0xEE>($m6, $m18); // c9 cd d9 dd
+        $m18 = _mm512_inserti64x4::<1>($m15, _mm512_castsi512_si256($m9)); // c2 c6 d2 d6
+        $m15 = _mm512_shuffle_i32x4::<0xEE>($m15, $m9); // ca ce da de
+        $m9 = _mm512_inserti64x4::<1>($m7, _mm512_castsi512_si256($m16)); // c3 c7 d3 d7
+        $m7 = _mm512_shuffle_i32x4::<0xEE>($m7, $m16); // cb cf db df
+    }};
+}
+
 /// `IDCT_16x32_END`: iki çıkış yazmacını (4 satır: `y, y+1, y+3, y+2` sırası) hedefe ekler.
 macro_rules! idct16x32_end {
     ($d:expr, $y:expr, $a:expr, $b:expr, $c2048:expr, $perm:expr, $perm32:expr) => {{
@@ -489,4 +583,117 @@ pub(super) fn dct_dct_16x32_yarim(dst: &mut [u8], stride: usize, coeff: &mut [i3
     idct16x32_end!(d, 24, m18, m19, c2048, perm, perm32);
     idct16x32_end!(d, 28, m20, m21, c2048, perm, perm32);
     sifirla_katsayi::<512>(coeff);
+}
+
+/// `i32` satırından her sözcüğü (`i16`) çift-kopya (`w, w`) dword'lere açar (`dup16_perm`).
+const DUP32_PERM: [u8; 64] = {
+    let mut t = [0u8; 64];
+    let mut j = 0;
+    while j < 16 {
+        t[4 * j] = (4 * j) as u8;
+        t[4 * j + 1] = (4 * j + 1) as u8;
+        t[4 * j + 2] = (4 * j) as u8;
+        t[4 * j + 3] = (4 * j + 1) as u8;
+        j += 1;
+    }
+    t
+};
+
+/// `32×32` / `32×64` DCT_DCT (`eob` küçük): 1. geçiş, `coeff[512..]` içine 16 ZMM (`m0..m7`, `m14..m21`) yazar.
+/// 16 şeritli çift-paketli: `idct16 main_fast` + `16x32.main_oddhalf_fast`.
+#[allow(unused_assignments)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn gecis1_32x32_ceyrek(coeff: &mut [i32; 1024]) {
+    let dup = yukle64(&DUP32_PERM);
+    macro_rules! satir {
+        ($x:literal) => {
+            load_i32x16(chunk(coeff, $x * 32))
+        };
+    }
+    macro_rules! cift {
+        ($x:literal) => {
+            _mm512_permutexvar_epi8(dup, satir!($x))
+        };
+    }
+    // çift yarı (`idct16 main_fast`), girdiler x0, x2, ..., x14
+    let mut m9 = _mm512_slli_epi32::<16>(satir!(0));
+    let mut m6 = _mm512_slli_epi32::<16>(satir!(8));
+    let mut m8 = cift!(2);
+    let mut m0 = cift!(14);
+    let mut m5 = cift!(10);
+    let mut m1 = cift!(6);
+    let mut m7 = cift!(4);
+    let mut m3 = cift!(12);
+    let mut m2: __m512i;
+    let mut m4: __m512i;
+    idct16_fast5!(m0, m1, m2, m3, m4, m5, m6, m7, m8, m9);
+    // tek yarı: x1, x3, ..., x15
+    let mut m21 = cift!(1);
+    let mut m17 = cift!(15);
+    let mut m20 = cift!(9);
+    let mut m15 = cift!(7);
+    let mut m18 = cift!(5);
+    let mut m16 = cift!(11);
+    let mut m19 = cift!(13);
+    let mut m14 = cift!(3);
+    oddhalf16_fast!(
+        m0, m1, m2, m3, m4, m5, m6, m7, m14, m15, m16, m17, m18, m19, m20, m21
+    );
+    let mut m8: __m512i;
+    let mut m9: __m512i;
+    transpose_round!(
+        _mm512_set1_epi16(8192),
+        m0,
+        m1,
+        m2,
+        m3,
+        m4,
+        m5,
+        m6,
+        m7,
+        m8,
+        m9,
+        m14,
+        m15,
+        m16,
+        m17,
+        m18,
+        m19,
+        m20,
+        m21
+    );
+    macro_rules! sk {
+        ($k:literal, $v:expr) => {
+            store_i32x16(chunk_mut(coeff, 512 + $k * 16), $v)
+        };
+    }
+    sk!(1, _mm512_shuffle_i32x4::<0x88>(m14, m2));
+    sk!(5, _mm512_shuffle_i32x4::<0xDD>(m14, m2));
+    sk!(3, _mm512_shuffle_i32x4::<0x88>(m17, m9));
+    sk!(7, _mm512_shuffle_i32x4::<0xDD>(m17, m9));
+    sk!(10, _mm512_shuffle_i32x4::<0x88>(m5, m15));
+    sk!(14, _mm512_shuffle_i32x4::<0xDD>(m5, m15));
+    sk!(2, _mm512_shuffle_i32x4::<0x88>(m1, m18));
+    sk!(6, _mm512_shuffle_i32x4::<0xDD>(m1, m18));
+    sk!(4, _mm512_shuffle_i32x4::<0xDD>(m0, m3));
+    sk!(0, _mm512_shuffle_i32x4::<0x88>(m0, m3));
+    sk!(12, _mm512_shuffle_i32x4::<0xDD>(m21, m4));
+    sk!(8, _mm512_shuffle_i32x4::<0x88>(m21, m4));
+    sk!(9, _mm512_shuffle_i32x4::<0x88>(m20, m6));
+    sk!(13, _mm512_shuffle_i32x4::<0xDD>(m20, m6));
+    sk!(11, _mm512_shuffle_i32x4::<0x88>(m19, m7));
+    sk!(15, _mm512_shuffle_i32x4::<0xDD>(m19, m7));
+}
+
+/// `32×32` DCT_DCT, `eob < 136` (alt/sağ yarılar sıfır): dav1d `inv_txfm_add_dct_dct_32x32_8bpc.fast`.
+///
+/// Birinci geçiş 16 şeritli çift-paketli + devrik yazmaçta ([`gecis1_32x32_ceyrek`]); ikinci geçiş 32 şeritli
+/// ZMM (`idct32_yaz_z32_half_from_coeff`).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+pub(super) fn dct_dct_32x32_ceyrek(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
+    gecis1_32x32_ceyrek(coeff);
+    idct32_yaz_z32_half_from_coeff(dst, stride, 0, coeff, 512, 0);
+    sifirla_katsayi::<1024>(coeff);
 }
