@@ -730,3 +730,63 @@ fn temporal_candidate_sayaci_zamansal_akista_korunur() {
     assert_eq!(t1, vec![0, 0, 0, 99, 138]);
     assert_eq!(t1, run(4));
 }
+
+/// `decode_stream`in kare gecikmesi (`max_frame_delay`) parametreli biçimi.
+fn decode_stream_mfd(
+    packets: &[Vec<u8>],
+    n_threads: usize,
+    max_frame_delay: usize,
+) -> Result<Vec<[u64; 3]>, Error> {
+    let mut decoder = Decoder::new(Config {
+        n_threads,
+        max_frame_delay,
+        apply_grain: true,
+        output_invisible_frames: true,
+        ..Config::default()
+    })?;
+    let mut digests = Vec::new();
+    for pkt in packets {
+        decoder.send_packet(&Packet::new(pkt))?;
+        while let Some(frame) = decoder.receive_frame()? {
+            digests.push(frame_digest(&frame));
+        }
+    }
+    decoder.flush();
+    while let Some(frame) = decoder.receive_frame()? {
+        digests.push(frame_digest(&frame));
+    }
+    Ok(digests)
+}
+
+/// Büyük (8K, çok karolu) karede karo piksel havuzu, ince taneli birleştirme ve
+/// paralel `load_temporal` yolları: 1/2/4/8/16 iş parçacığı × `max_frame_delay`
+/// 0/1/2/4 bit düzeyinde aynı çıktıyı verir. Kilitlenmeye karşı zaman aşımı vardır.
+#[test]
+fn buyuk_karede_is_parcacigi_ve_kare_gecikmesi_matrisi_bit_ayni_zaman_asimli() {
+    if std::env::var_os("AV1OXIDE_THREAD_TEST_QUICK").is_some() {
+        return;
+    }
+    let root = repo_root();
+    let test25 = root.join(
+        ".cache/argon/extracted/argon_coveragetool_av1_base_and_extended_profiles_v2.1/profile2_not_annexb_special/streams/test25.obu",
+    );
+    if !test25.exists() {
+        return;
+    }
+    let packets = read_packets(&test25);
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let ref_out = decode_stream_mfd(&packets, 1, 1).expect("n_threads=1");
+        assert!(!ref_out.is_empty());
+        for &n_threads in &[1usize, 2, 4, 8, 16] {
+            for &mfd in &[0usize, 1, 2, 4] {
+                let out = decode_stream_mfd(&packets, n_threads, mfd)
+                    .unwrap_or_else(|e| panic!("t={n_threads} mfd={mfd}: {e}"));
+                assert_eq!(out, ref_out, "t={n_threads} mfd={mfd} çıktısı farklı");
+            }
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(600))
+        .expect("matris zaman aşımı ya da panik (olası kilitlenme)");
+}

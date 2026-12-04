@@ -303,7 +303,10 @@ impl RefMvs {
                 lhs: s,
                 rhs: rows,
             })?;
-            if (len..=len.saturating_mul(2)).contains(&grid.capacity()) {
+            if grid.len() == len {
+                // Havuzdan dönen aynı boyutlu ızgara baştan doldurulmaz: kare ızgarası
+                // gibi, okunan her hücre bu karede okunmadan önce `splat` ile yazılır.
+            } else if (len..=len.saturating_mul(2)).contains(&grid.capacity()) {
                 grid.clear();
                 grid.resize(len, INVALID_BLOCK);
             } else {
@@ -574,6 +577,52 @@ impl RefMvs {
         if let Some(sub) = out.get_mut(offset..) {
             self.save_temporal_region(sub, stride, cols, rows);
         }
+    }
+
+    /// [`Self::save_tile_temporal`]'ın satır dilimi sürümü: `out`, kare `tmvs`
+    /// haritasının `out_y0`'dan (8×8 satır) başlayan bir diliminin tamamıdır; yalnız
+    /// dilimle kesişen karo satırları yazılır.
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn save_tile_temporal_dilim(
+        &self,
+        out: &mut [TemporalBlock],
+        stride: usize,
+        out_y0: usize,
+        row_end: usize,
+        col_end: usize,
+    ) {
+        let rows = row_end.min(self.ih4).saturating_sub(self.y_base) >> 1;
+        let cols = col_end.min(self.iw4).saturating_sub(self.x_base) >> 1;
+        if rows == 0 || cols == 0 || stride == 0 {
+            return;
+        }
+        let tile_y0 = self.y_base >> 1;
+        let chunk_rows = out.len().div_ceil(stride);
+        let lo = tile_y0.max(out_y0);
+        let hi = (tile_y0 + rows).min(out_y0 + chunk_rows);
+        if lo >= hi || self.grid.is_empty() || self.stride == 0 {
+            return;
+        }
+        let Some(sub) = out.get_mut((lo - out_y0) * stride + (self.x_base >> 1)..) else {
+            return;
+        };
+        crate::dsp::profil_olc!(
+            RefmvsSaveTmvs,
+            (self.dsp.save_tmvs)(
+                sub,
+                stride,
+                &self.grid,
+                self.stride,
+                &self.mfmv_sign,
+                cols,
+                hi - tile_y0,
+                0,
+                lo - tile_y0,
+            )
+        );
     }
 
     fn save_temporal_region(

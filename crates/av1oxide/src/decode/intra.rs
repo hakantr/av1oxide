@@ -408,7 +408,38 @@ impl PicBuf {
         col_end_4: usize,
         allow_intrabc: bool,
     ) -> Result<Self> {
+        self.fork_for_tile_havuzlu(
+            row_start_4,
+            row_end_4,
+            col_start_4,
+            col_end_4,
+            allow_intrabc,
+            None,
+        )
+    }
+
+    /// [`Self::fork_for_tile`]; `havuz` verilirse aynı uzunluktaki karo tamponları
+    /// sıfırlanmadan yeniden kullanılır (karo her pikseli okumadan önce yazar;
+    /// bellek bütçesiz ve büyük karelerde sayfa hatası + `memset` maliyetini kaldırır).
+    pub(crate) fn fork_for_tile_havuzlu(
+        &self,
+        row_start_4: usize,
+        row_end_4: usize,
+        col_start_4: usize,
+        col_end_4: usize,
+        allow_intrabc: bool,
+        havuz: Option<&DecodeBufPool>,
+    ) -> Result<Self> {
         use crate::frame::butce::zeroed_vec;
+        let tampon = |len: usize| -> Result<Vec<u8>> {
+            if let Some(h) = havuz {
+                let v = h.take_tile_px(len);
+                if v.len() == len {
+                    return Ok(v);
+                }
+            }
+            zeroed_vec(len)
+        };
         let pad = if allow_intrabc { 8 } else { 0 };
         let x0_y = (col_start_4 * 4).saturating_sub(pad);
         let y0_y = (row_start_4 * 4).saturating_sub(pad);
@@ -433,7 +464,7 @@ impl PicBuf {
             0
         };
         Ok(Self {
-            data: [zeroed_vec(y_len)?, zeroed_vec(uv_len)?, zeroed_vec(uv_len)?],
+            data: [tampon(y_len)?, tampon(uv_len)?, tampon(uv_len)?],
             stride: [y_stride, uv_stride, uv_stride],
             x_base: [x0_y, x0_uv, x0_uv],
             y_base: [y0_y, y0_uv, y0_uv],
@@ -1513,6 +1544,8 @@ struct BufPoolInner {
     segmap_vecs: Vec<Vec<u8>>,
     tmvs_vecs: Vec<Vec<TemporalBlock>>,
     tile_mv_grids: Vec<Vec<RefBlock>>,
+    /// Paralel karo çözümünün karo piksel tamponları (sıfırlanmadan yeniden kullanılır).
+    tile_px: Vec<Vec<u8>>,
 }
 
 /// Kareler arası sınırlı tampon geri dönüşüm havuzu (`F8b-1` / `4.A.1`, `%100 #![forbid(unsafe_code)]`).
@@ -1567,6 +1600,7 @@ impl DecodeBufPool {
                 segmap_vecs: Vec::new(),
                 tmvs_vecs: Vec::new(),
                 tile_mv_grids: Vec::new(),
+                tile_px: Vec::new(),
             }),
         }
     }
@@ -1578,6 +1612,37 @@ impl DecodeBufPool {
         g.segmap_vecs.clear();
         g.tmvs_vecs.clear();
         g.tile_mv_grids.clear();
+        g.tile_px.clear();
+    }
+
+    /// `len` uzunluklu karo piksel tamponu: havuzda aynı uzunlukta bir tampon varsa
+    /// **içeriği sıfırlanmadan** döner (çağıran tamamını yazmadan okumaz), yoksa boş.
+    fn take_tile_px(&self, len: usize) -> Vec<u8> {
+        if len == 0 {
+            return Vec::new();
+        }
+        let mut g = self.inner.lock();
+        if let Some(pos) = g.tile_px.iter().rposition(|v| v.len() == len) {
+            return g.tile_px.swap_remove(pos);
+        }
+        Vec::new()
+    }
+
+    /// Karo piksel tamponunu havuza iade eder (en çok `MAX_TILE_PX_BYTES` bayt tutulur).
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    fn put_tile_px(&self, v: Vec<u8>) {
+        const MAX_TILE_PX_BYTES: usize = 192 << 20;
+        if v.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock();
+        let held = g.tile_px.iter().map(Vec::capacity).sum::<usize>();
+        if held + v.capacity() <= MAX_TILE_PX_BYTES && g.tile_px.try_reserve(1).is_ok() {
+            g.tile_px.push(v);
+        }
     }
 
     fn take_tile_mv_grid(&self) -> Vec<RefBlock> {
@@ -11617,6 +11682,7 @@ fn decode_tiles_parallel(
         && n_rows == 2
         && n_cols == 2
         && (7680 * 4320..=8192 * 4320).contains(&pixels);
+    let reuse_tile_px = !butce.has_limit() && pixels >= 1920 * 1080;
     let save_tmvs = !tmvs.is_empty();
     let need_segmap = hdr.segmentation.enabled && hdr.segmentation.update_map;
     let max_sb_rows = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
@@ -11822,12 +11888,12 @@ fn decode_tiles_parallel(
             bpp: usize,
             sh: usize,
             sv: usize,
-            tiles: Vec<PicTileSrc>,
+            tiles: &'a [PicTileSrc],
         },
         TemporalMvStrip {
             dst: &'a mut [TemporalBlock],
             dst_y0: usize,
-            tiles: Vec<TemporalTileSrc>,
+            tiles: &'a [TemporalTileSrc],
         },
         Lf {
             lf: &'a mut crate::decode::loopfilter::LfFrame,
@@ -12106,15 +12172,17 @@ fn decode_tiles_parallel(
         let refmvs_meta_w = Arc::clone(&refmvs_meta);
         let tile_scratch_pool_w = Arc::clone(&tile_scratch_pool);
         let mv_pool = reuse_mv_grids.then(|| pool.handle());
+        let px_pool = reuse_tile_px.then(|| pool.handle());
 
         let decode_tile = move |_wid, _idx, w: &mut crate::frame::butce::Kutu<TileWork>| {
             let w: &mut TileWork = w;
-            let pic = pic_meta_w.fork_for_tile(
+            let pic = pic_meta_w.fork_for_tile_havuzlu(
                 w.row_start,
                 w.row_end_sb4,
                 w.col_start,
                 w.col_end_sb4,
                 allow_intrabc,
+                px_pool.as_ref().map(|p| p.buf_pool()),
             )?;
             let (scratch, blocks) = match tile_scratch_pool_w.lock().pop() {
                 Some((s, mut b)) => {
@@ -12450,7 +12518,16 @@ fn decode_tiles_parallel(
                     });
                 }
 
-                let tasks_cap = wave_r_count * 4 + 2;
+                // Görevler satır dilimleri hâlinde bölünür: 16 iş parçacığına yayılan ince
+                // taneli birleştirme (karo satırı başına tek görev, en uzun görevin süresiyle
+                // sınırlıydı).
+                const PIC_DILIM_SATIR: usize = 128;
+                const TMV_DILIM_SATIR: usize = 32;
+                let tasks_cap = wave_r_count * 4
+                    + 2
+                    + (dec.pic.height.div_ceil(PIC_DILIM_SATIR) + 2) * 2
+                    + dec.bh.div_ceil(TMV_DILIM_SATIR * 2) * usize::from(save_tmvs)
+                    + 8;
                 let mut tasks: Vec<ScopedMergeTask<'_>> = Vec::new();
                 tasks
                     .try_reserve_exact(tasks_cap)
@@ -12471,7 +12548,7 @@ fn decode_tiles_parallel(
                     let start_elem = wave_y0.saturating_mul(tmvs_stride).min(tmvs.len());
                     let mut rem = &mut tmvs[start_elem..];
                     let mut cur_y = wave_y0;
-                    for (local_r, row_tiles) in temporal_row_tiles.into_iter().enumerate() {
+                    for (local_r, row_tiles) in temporal_row_tiles.iter().enumerate() {
                         let r = wave_r_start + local_r;
                         let (_, _, r_end) = row_bounds_sb4[r];
                         let y1 = r_end.min(dec.bh) >> 1;
@@ -12482,19 +12559,26 @@ fn decode_tiles_parallel(
                                 .saturating_mul(tmvs_stride)
                                 .min(rem.len())
                         };
-                        let (band, rest) = rem.split_at_mut(take_elems);
+                        let (mut band, rest) = rem.split_at_mut(take_elems);
                         rem = rest;
-                        tasks.push(ScopedMergeTask::TemporalMvStrip {
-                            dst: band,
-                            dst_y0: cur_y,
-                            tiles: row_tiles,
-                        });
+                        let mut y = cur_y;
+                        while !band.is_empty() {
+                            let take = (TMV_DILIM_SATIR * tmvs_stride.max(1)).min(band.len());
+                            let (chunk, tail) = band.split_at_mut(take);
+                            band = tail;
+                            tasks.push(ScopedMergeTask::TemporalMvStrip {
+                                dst: chunk,
+                                dst_y0: y,
+                                tiles: row_tiles,
+                            });
+                            y += TMV_DILIM_SATIR;
+                        }
                         cur_y = y1;
                     }
                 }
 
                 let [y_plane, u_plane, v_plane] = &mut dec.pic.data;
-                let [y_tiles_by_row, u_tiles_by_row, v_tiles_by_row] = plane_row_tiles;
+                let [y_tiles_by_row, u_tiles_by_row, v_tiles_by_row] = &plane_row_tiles;
                 let bpp = dec.pic.bpp;
 
                 if dec.pic.has_chroma {
@@ -12509,7 +12593,7 @@ fn decode_tiles_parallel(
                         let start_byte = wave_y0.saturating_mul(dst_stride).min(plane_slice.len());
                         let mut rem = &mut plane_slice[start_byte..];
                         let mut cur_y = wave_y0;
-                        for (local_r, row_tiles) in row_buckets.into_iter().enumerate() {
+                        for (local_r, row_tiles) in row_buckets.iter().enumerate() {
                             let r = wave_r_start + local_r;
                             let (_, row_end_sb4, _) = row_bounds_sb4[r];
                             let y1 = (((row_end_sb4 * 4) + sv) >> sv).min(max_rows);
@@ -12520,17 +12604,25 @@ fn decode_tiles_parallel(
                                     .saturating_mul(dst_stride)
                                     .min(rem.len())
                             };
-                            let (band, rest) = rem.split_at_mut(take_bytes);
+                            let (mut band, rest) = rem.split_at_mut(take_bytes);
                             rem = rest;
-                            tasks.push(ScopedMergeTask::PicStrip {
-                                dst: band,
-                                dst_y0: cur_y,
-                                dst_stride,
-                                bpp,
-                                sh,
-                                sv,
-                                tiles: row_tiles,
-                            });
+                            let chunk_rows = (PIC_DILIM_SATIR >> sv).max(1);
+                            let mut y = cur_y;
+                            while !band.is_empty() {
+                                let take = (chunk_rows * dst_stride.max(1)).min(band.len());
+                                let (chunk, tail) = band.split_at_mut(take);
+                                band = tail;
+                                tasks.push(ScopedMergeTask::PicStrip {
+                                    dst: chunk,
+                                    dst_y0: y,
+                                    dst_stride,
+                                    bpp,
+                                    sh,
+                                    sv,
+                                    tiles: row_tiles,
+                                });
+                                y += chunk_rows;
+                            }
                             cur_y = y1;
                         }
                     }
@@ -12543,7 +12635,7 @@ fn decode_tiles_parallel(
                     let start_byte = wave_y0.saturating_mul(dst_stride).min(y_plane.len());
                     let mut rem = &mut y_plane[start_byte..];
                     let mut cur_y = wave_y0;
-                    for (local_r, row_tiles) in y_tiles_by_row.into_iter().enumerate() {
+                    for (local_r, row_tiles) in y_tiles_by_row.iter().enumerate() {
                         let r = wave_r_start + local_r;
                         let (_, row_end_sb4, _) = row_bounds_sb4[r];
                         let y1 = (row_end_sb4 * 4).min(max_rows);
@@ -12554,17 +12646,24 @@ fn decode_tiles_parallel(
                                 .saturating_mul(dst_stride)
                                 .min(rem.len())
                         };
-                        let (band, rest) = rem.split_at_mut(take_bytes);
+                        let (mut band, rest) = rem.split_at_mut(take_bytes);
                         rem = rest;
-                        tasks.push(ScopedMergeTask::PicStrip {
-                            dst: band,
-                            dst_y0: cur_y,
-                            dst_stride,
-                            bpp,
-                            sh: 0,
-                            sv: 0,
-                            tiles: row_tiles,
-                        });
+                        let mut y = cur_y;
+                        while !band.is_empty() {
+                            let take = (PIC_DILIM_SATIR * dst_stride.max(1)).min(band.len());
+                            let (chunk, tail) = band.split_at_mut(take);
+                            band = tail;
+                            tasks.push(ScopedMergeTask::PicStrip {
+                                dst: chunk,
+                                dst_y0: y,
+                                dst_stride,
+                                bpp,
+                                sh: 0,
+                                sv: 0,
+                                tiles: row_tiles,
+                            });
+                            y += PIC_DILIM_SATIR;
+                        }
                         cur_y = y1;
                     }
                 }
@@ -12621,16 +12720,13 @@ fn decode_tiles_parallel(
                         }
                         ScopedMergeTask::TemporalMvStrip { dst, dst_y0, tiles } => {
                             for t in tiles {
-                                t.rmv.save_tile_temporal(
+                                t.rmv.save_tile_temporal_dilim(
                                     dst,
                                     tmvs_stride,
                                     dst_y0,
                                     t.row_end,
                                     t.col_end,
                                 );
-                                if reuse_mv_grids {
-                                    pool.buf_pool().put_tile_mv_grid(t.rmv.grid);
-                                }
                             }
                         }
                         ScopedMergeTask::Lf { lf, w4, h4, tiles } => {
@@ -12695,6 +12791,23 @@ fn decode_tiles_parallel(
                 drop(guard);
                 if scope_failed {
                     return Err(Error::InvalidState("paralel işçi görevi panikledi"));
+                }
+                // Karo tamponları havuza döner (sonraki karenin `fork_for_tile`ı için).
+                if reuse_tile_px {
+                    for plane in &mut plane_row_tiles {
+                        for row in plane.drain(..) {
+                            for t in row {
+                                pool.buf_pool().put_tile_px(t.data);
+                            }
+                        }
+                    }
+                }
+                if reuse_mv_grids {
+                    for row in temporal_row_tiles.drain(..) {
+                        for t in row {
+                            pool.buf_pool().put_tile_mv_grid(t.rmv.grid);
+                        }
+                    }
                 }
             }
         }
