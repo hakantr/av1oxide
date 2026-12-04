@@ -15,8 +15,8 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    __m512i, chunk, chunk_mut, hedef, idct32_yaz_z32_half_from_coeff, load_u8x16, pair,
-    sifirla_katsayi, store_i32x16, store_u8x16,
+    __m512i, chunk, chunk_mut, ekle_yaz_z32_satir, hedef, idct32_yaz_z32_half_from_coeff,
+    load_u8x16, pair, sifirla_katsayi, store_i32x16, store_u8x16, z32,
 };
 use crate::dsp::x86::mem::{load_i16x32, load_i32x16};
 use core::arch::x86_64::{
@@ -599,26 +599,39 @@ const DUP32_PERM: [u8; 64] = {
     t
 };
 
-/// `32×32` / `32×64` DCT_DCT (`eob` küçük): 1. geçiş, `coeff[512..]` içine 16 ZMM (`m0..m7`, `m14..m21`) yazar.
-/// 16 şeritli çift-paketli: `idct16 main_fast` + `16x32.main_oddhalf_fast`.
+/// 32 noktalı satır dönüşümü (`x`, yalnız `x < 16` dolu) 16 şeritli çift-paketli ilk geçiş + devrik:
+/// `idct16 main_fast` + `16x32.main_oddhalf_fast`, ardından yazmaçta devrik (`transpose_round`); 16 satırı
+/// (`y = 0..16`, her biri 32 şeritli ZMM) `coeff[OUT + y * 16 ..]` içine yazar.
+///
+/// `ROW`: `x` başına katsayı adımı (`h`: 32 ya da 16); `RECT2`: 2:1 dikdörtgen ölçekleme (`2896/4096`) ve
+/// ara yuvarlama kaydırması (`>> 1` yerine `>> 2`).
 #[allow(unused_assignments)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn gecis1_32x32_ceyrek(coeff: &mut [i32; 1024]) {
+fn gecis1_x16<const ROW: usize, const RECT2: bool, const OUT: usize>(coeff: &mut [i32; 1024]) {
     let dup = yukle64(&DUP32_PERM);
+    macro_rules! olcekle {
+        ($v:expr) => {
+            if RECT2 {
+                _mm512_mulhrs_epi16($v, _mm512_set1_epi16(2896 * 8))
+            } else {
+                $v
+            }
+        };
+    }
     macro_rules! satir {
         ($x:literal) => {
-            load_i32x16(chunk(coeff, $x * 32))
+            load_i32x16(chunk(coeff, $x * ROW))
         };
     }
     macro_rules! cift {
         ($x:literal) => {
-            _mm512_permutexvar_epi8(dup, satir!($x))
+            olcekle!(_mm512_permutexvar_epi8(dup, satir!($x)))
         };
     }
     // çift yarı (`idct16 main_fast`), girdiler x0, x2, ..., x14
-    let mut m9 = _mm512_slli_epi32::<16>(satir!(0));
-    let mut m6 = _mm512_slli_epi32::<16>(satir!(8));
+    let mut m9 = olcekle!(_mm512_slli_epi32::<16>(satir!(0)));
+    let mut m6 = olcekle!(_mm512_slli_epi32::<16>(satir!(8)));
     let mut m8 = cift!(2);
     let mut m0 = cift!(14);
     let mut m5 = cift!(10);
@@ -643,7 +656,7 @@ fn gecis1_32x32_ceyrek(coeff: &mut [i32; 1024]) {
     let mut m8: __m512i;
     let mut m9: __m512i;
     transpose_round!(
-        _mm512_set1_epi16(8192),
+        _mm512_set1_epi16(if RECT2 { 16384 } else { 8192 }),
         m0,
         m1,
         m2,
@@ -665,7 +678,7 @@ fn gecis1_32x32_ceyrek(coeff: &mut [i32; 1024]) {
     );
     macro_rules! sk {
         ($k:literal, $v:expr) => {
-            store_i32x16(chunk_mut(coeff, 512 + $k * 16), $v)
+            store_i32x16(chunk_mut(coeff, OUT + $k * 16), $v)
         };
     }
     sk!(1, _mm512_shuffle_i32x4::<0x88>(m14, m2));
@@ -688,12 +701,57 @@ fn gecis1_32x32_ceyrek(coeff: &mut [i32; 1024]) {
 
 /// `32×32` DCT_DCT, `eob < 136` (alt/sağ yarılar sıfır): dav1d `inv_txfm_add_dct_dct_32x32_8bpc.fast`.
 ///
-/// Birinci geçiş 16 şeritli çift-paketli + devrik yazmaçta ([`gecis1_32x32_ceyrek`]); ikinci geçiş 32 şeritli
+/// Birinci geçiş 16 şeritli çift-paketli + devrik yazmaçta ([`gecis1_x16`]); ikinci geçiş 32 şeritli
 /// ZMM (`idct32_yaz_z32_half_from_coeff`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 pub(super) fn dct_dct_32x32_ceyrek(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    gecis1_32x32_ceyrek(coeff);
+    gecis1_x16::<32, false, 512>(coeff);
     idct32_yaz_z32_half_from_coeff(dst, stride, 0, coeff, 512, 0);
     sifirla_katsayi::<1024>(coeff);
+}
+
+/// `32×16` DCT_DCT, `eob <= 150` (`x >= 16` sıfır): dav1d `inv_txfm_add_dct_dct_32x16_8bpc.fast`.
+///
+/// Birinci geçiş [`gecis1_x16`] (16 şeritli çift-paketli + yazmaçta devrik), ikinci geçiş 32 şeritli ZMM
+/// `idct16` (`y`: 16 giriş, hepsi olası dolu).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+pub(super) fn dct_dct_32x16_yarim(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
+    gecis1_x16::<16, true, 256>(coeff);
+    let mut d = hedef::<16, 32>(dst, stride, 0);
+    macro_rules! ld {
+        ($k:literal) => {
+            load_i32x16(chunk(coeff, 256 + $k * 16))
+        };
+    }
+    let (mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7) = (
+        ld!(0),
+        ld!(1),
+        ld!(2),
+        ld!(3),
+        ld!(4),
+        ld!(5),
+        ld!(6),
+        ld!(7),
+    );
+    let (mut r8, mut r9, mut r10, mut r11, mut r12, mut r13, mut r14, mut r15) = (
+        ld!(8),
+        ld!(9),
+        ld!(10),
+        ld!(11),
+        ld!(12),
+        ld!(13),
+        ld!(14),
+        ld!(15),
+    );
+    idct16_v!(
+        z32, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
+    );
+    round_p2_16_v!(
+        z32, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
+    );
+    ekle_yaz_z32_8_v!(&mut d, 0, r0, r1, r2, r3, r4, r5, r6, r7);
+    ekle_yaz_z32_8_v!(&mut d, 8, r8, r9, r10, r11, r12, r13, r14, r15);
+    sifirla_katsayi::<512>(coeff);
 }

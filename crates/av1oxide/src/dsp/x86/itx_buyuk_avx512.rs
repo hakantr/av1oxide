@@ -2364,124 +2364,6 @@ fn idtx_16x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn transpoz_yerinde_16x16(coeff: &mut [i32; 1024], off: usize) {
-    yukle_ymm16!(coeff, off, 8 => m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
-    transpose_16x16_ymm_v!(
-        m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
-    );
-    sakla_ymm16!(
-        coeff, off, 8, m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
-    );
-}
-
-/// `coeff[base .. base+128]` (`lo16`) ve `coeff[base+128 .. base+256]` (`hi16`) içindeki `32×16` verisini
-/// transpozlayıp 2. geçiş ZMM `idct16` ile `dst` üzerine yazar.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
-fn dct_dct_32x16_bitir(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], base: usize) {
-    let mut d = hedef::<16, 32>(dst, stride, 0);
-    transpoz_yerinde_16x16(coeff, base);
-    transpoz_yerinde_16x16(coeff, base + 128);
-
-    let mut r0 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base)),
-        yukle_i32x8(chunk(coeff, base + 128)),
-    );
-    let mut r1 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 8)),
-        yukle_i32x8(chunk(coeff, base + 136)),
-    );
-    let mut r2 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 16)),
-        yukle_i32x8(chunk(coeff, base + 144)),
-    );
-    let mut r3 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 24)),
-        yukle_i32x8(chunk(coeff, base + 152)),
-    );
-    let mut r4 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 32)),
-        yukle_i32x8(chunk(coeff, base + 160)),
-    );
-    let mut r5 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 40)),
-        yukle_i32x8(chunk(coeff, base + 168)),
-    );
-    let mut r6 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 48)),
-        yukle_i32x8(chunk(coeff, base + 176)),
-    );
-    let mut r7 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 56)),
-        yukle_i32x8(chunk(coeff, base + 184)),
-    );
-    let mut r8 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 64)),
-        yukle_i32x8(chunk(coeff, base + 192)),
-    );
-    let mut r9 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 72)),
-        yukle_i32x8(chunk(coeff, base + 200)),
-    );
-    let mut r10 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 80)),
-        yukle_i32x8(chunk(coeff, base + 208)),
-    );
-    let mut r11 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 88)),
-        yukle_i32x8(chunk(coeff, base + 216)),
-    );
-    let mut r12 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 96)),
-        yukle_i32x8(chunk(coeff, base + 224)),
-    );
-    let mut r13 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 104)),
-        yukle_i32x8(chunk(coeff, base + 232)),
-    );
-    let mut r14 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 112)),
-        yukle_i32x8(chunk(coeff, base + 240)),
-    );
-    let mut r15 = birlestir_zmm(
-        yukle_i32x8(chunk(coeff, base + 120)),
-        yukle_i32x8(chunk(coeff, base + 248)),
-    );
-
-    idct16_v!(
-        z32, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
-    );
-    round_p2_16_v!(
-        z32, r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
-    );
-    ekle_yaz_z32_8_v!(&mut d, 0, r0, r1, r2, r3, r4, r5, r6, r7);
-    ekle_yaz_z32_8_v!(&mut d, 8, r8, r9, r10, r11, r12, r13, r14, r15);
-    sifirla_katsayi::<512>(coeff);
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
-fn dct_dct_32x16_half(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    macro_rules! ld {
-        ($k:expr) => {
-            x16::mul_r2(yukle_i16x16(chunk(coeff, $k * 16)))
-        };
-    }
-    idct16_half_v!(x16, ld!(0), ld!(2), ld!(4), ld!(6), ld!(8), ld!(10), ld!(12), ld!(14)
-        => e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15);
-    sakla_ymm16!(
-        coeff, 256, 8, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15
-    );
-    idct32_half_odd_v!(x16, ld!(1), ld!(3), ld!(5), ld!(7), ld!(9), ld!(11), ld!(13), ld!(15)
-        => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15);
-    kelebek_sakla_lo_hi16!(
-        x16, 1, coeff, 256, 8, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
-    );
-    dct_dct_32x16_bitir(dst, stride, coeff, 0);
-}
-
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
 fn dct_dct_32x16_full_even(coeff: &mut [i32; 1024]) {
     macro_rules! ld {
         ($k:expr) => {
@@ -2624,7 +2506,7 @@ fn dct_dct_32x16_full(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn dct_dct_32x16(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
     if eob <= 150 {
-        dct_dct_32x16_half(dst, stride, coeff);
+        paket::dct_dct_32x16_yarim(dst, stride, coeff);
     } else {
         dct_dct_32x16_full(dst, stride, coeff);
     }
