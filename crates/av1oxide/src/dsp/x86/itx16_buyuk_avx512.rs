@@ -1168,6 +1168,7 @@ macro_rules! idct64_odd_dis_qtr_stage1_v {
 idct64_odd_ic_yari_fn!(gecis1_dct64_odd_ic_yari, p1, __m256i);
 idct64_odd_ic_yari_fn!(gecis2_dct64_odd_ic_yari, x16, __m256i);
 idct64_odd_ic_yari_fn!(gecis2_dct64_odd_ic_yari_z, z32, __m512i);
+idct64_odd_ic_yari_fn!(gecis1_dct64_odd_ic_yari_z, p1z, __m512i);
 
 macro_rules! transpose_8x8_ymm_v {
     ($r0:ident, $r1:ident, $r2:ident, $r3:ident, $r4:ident, $r5:ident, $r6:ident, $r7:ident) => {{
@@ -2300,6 +2301,303 @@ fn gecis1_dct64_serit<const SHIFT: u32, const RECT2: bool>(
     gecis1_dct64_dis_ve_ic_devrik::<SHIFT>(coeff, y0, sh, &tek);
 }
 
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn gecis1_dct64_even_ust_z<const RECT2: bool>(
+    coeff: &mut [i32; 1024],
+    y0: usize,
+    sh: usize,
+    yarim: bool,
+    tek_sakla: &mut [__m512i; 16],
+) {
+    let mut k = 0;
+    while k < 16 {
+        tek_sakla[k] = p1z::yukle_opt::<RECT2>(coeff, y0 + (2 * k + 1) * sh);
+        k += 1;
+    }
+
+    let (e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15) = if yarim {
+        let i0 = p1z::yukle_opt::<RECT2>(coeff, y0);
+        let i4 = p1z::yukle_opt::<RECT2>(coeff, y0 + 4 * sh);
+        let i8 = p1z::yukle_opt::<RECT2>(coeff, y0 + 8 * sh);
+        let i12 = p1z::yukle_opt::<RECT2>(coeff, y0 + 12 * sh);
+        idct16_qtr_v!(
+            p1z, i0, i4, i8, i12
+            => r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
+        );
+        (
+            r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
+        )
+    } else {
+        let i0 = p1z::yukle_opt::<RECT2>(coeff, y0);
+        let i4 = p1z::yukle_opt::<RECT2>(coeff, y0 + 4 * sh);
+        let i8 = p1z::yukle_opt::<RECT2>(coeff, y0 + 8 * sh);
+        let i12 = p1z::yukle_opt::<RECT2>(coeff, y0 + 12 * sh);
+        let i16 = p1z::yukle_opt::<RECT2>(coeff, y0 + 16 * sh);
+        let i20 = p1z::yukle_opt::<RECT2>(coeff, y0 + 20 * sh);
+        let i24 = p1z::yukle_opt::<RECT2>(coeff, y0 + 24 * sh);
+        let i28 = p1z::yukle_opt::<RECT2>(coeff, y0 + 28 * sh);
+        idct16_half_v!(
+            p1z, i0, i4, i8, i12, i16, i20, i24, i28
+            => r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
+        );
+        (
+            r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
+        )
+    };
+
+    sakla_i32x16(coeff, y0 + slot_e64(0) * sh, e0);
+    sakla_i32x16(coeff, y0 + slot_e64(1) * sh, e1);
+    sakla_i32x16(coeff, y0 + slot_e64(2) * sh, e2);
+    sakla_i32x16(coeff, y0 + slot_e64(3) * sh, e3);
+    sakla_i32x16(coeff, y0 + slot_e64(4) * sh, e4);
+    sakla_i32x16(coeff, y0 + slot_e64(5) * sh, e5);
+    sakla_i32x16(coeff, y0 + slot_e64(6) * sh, e6);
+    sakla_i32x16(coeff, y0 + slot_e64(7) * sh, e7);
+    sakla_i32x16(coeff, y0 + slot_e64(8) * sh, e8);
+    sakla_i32x16(coeff, y0 + slot_e64(9) * sh, e9);
+    sakla_i32x16(coeff, y0 + slot_e64(10) * sh, e10);
+    sakla_i32x16(coeff, y0 + slot_e64(11) * sh, e11);
+    sakla_i32x16(coeff, y0 + slot_e64(12) * sh, e12);
+    sakla_i32x16(coeff, y0 + slot_e64(13) * sh, e13);
+    sakla_i32x16(coeff, y0 + slot_e64(14) * sh, e14);
+    sakla_i32x16(coeff, y0 + slot_e64(15) * sh, e15);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn gecis1_dct64_even_alt_z<const RECT2: bool>(
+    coeff: &mut [i32; 1024],
+    y0: usize,
+    sh: usize,
+    yarim: bool,
+) {
+    let (o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15) = if yarim {
+        let i2 = p1z::yukle_opt::<RECT2>(coeff, y0 + 2 * sh);
+        let i6 = p1z::yukle_opt::<RECT2>(coeff, y0 + 6 * sh);
+        let i10 = p1z::yukle_opt::<RECT2>(coeff, y0 + 10 * sh);
+        let i14 = p1z::yukle_opt::<RECT2>(coeff, y0 + 14 * sh);
+        idct32_qtr_odd_v!(
+            p1z, i2, i6, i10, i14
+            => r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
+        );
+        (
+            r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
+        )
+    } else {
+        let i2 = p1z::yukle_opt::<RECT2>(coeff, y0 + 2 * sh);
+        let i6 = p1z::yukle_opt::<RECT2>(coeff, y0 + 6 * sh);
+        let i10 = p1z::yukle_opt::<RECT2>(coeff, y0 + 10 * sh);
+        let i14 = p1z::yukle_opt::<RECT2>(coeff, y0 + 14 * sh);
+        let i18 = p1z::yukle_opt::<RECT2>(coeff, y0 + 18 * sh);
+        let i22 = p1z::yukle_opt::<RECT2>(coeff, y0 + 22 * sh);
+        let i26 = p1z::yukle_opt::<RECT2>(coeff, y0 + 26 * sh);
+        let i30 = p1z::yukle_opt::<RECT2>(coeff, y0 + 30 * sh);
+        idct32_half_odd_v!(
+            p1z, i2, i6, i10, i14, i18, i22, i26, i30
+            => r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
+        );
+        (
+            r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
+        )
+    };
+
+    macro_rules! sakla_e32 {
+        ($idx:literal, $ok:ident) => {{
+            let ek = yukle_i32x16(coeff, y0 + slot_e64($idx) * sh);
+            sakla_i32x16(coeff, y0 + ($idx) * sh, p1z::adds(ek, $ok));
+            sakla_i32x16(coeff, y0 + (31 - $idx) * sh, p1z::subs(ek, $ok));
+        }};
+    }
+    sakla_e32!(0, o0);
+    sakla_e32!(1, o1);
+    sakla_e32!(2, o2);
+    sakla_e32!(3, o3);
+    sakla_e32!(4, o4);
+    sakla_e32!(5, o5);
+    sakla_e32!(6, o6);
+    sakla_e32!(7, o7);
+    sakla_e32!(8, o8);
+    sakla_e32!(9, o9);
+    sakla_e32!(10, o10);
+    sakla_e32!(11, o11);
+    sakla_e32!(12, o12);
+    sakla_e32!(13, o13);
+    sakla_e32!(14, o14);
+    sakla_e32!(15, o15);
+}
+
+macro_rules! p1z_dis_ciftler_sakla {
+    ($SHIFT:ident, $coeff:ident, $y0:ident, $sh:ident, $tek:ident,
+     $t32:ident, $t33a:ident, $t34:ident, $t35a:ident, $t36:ident, $t37a:ident, $t38:ident, $t39a:ident,
+     $t56a:ident, $t57:ident, $t58a:ident, $t59:ident, $t60a:ident, $t61:ident, $t62a:ident, $t63:ident) => {{
+        macro_rules! cift_k {
+            ($k:literal, $m:literal, $tk:ident, $bk:ident, $tm:ident, $bm:ident) => {{
+                let ik_top = $tek[$m];
+                let ik_bot = $tek[8 + $k];
+                let im_top = $tek[$k];
+                let im_bot = $tek[15 - $k];
+
+                let hi_15_k = p1z::adds($tk, ik_top);
+                let lo_k = p1z::adds($bk, ik_bot);
+                let (hi_k, lo_15_k) = p1z::rot_r2(p1z::subs($bk, ik_bot), p1z::subs($tk, ik_top));
+
+                let hi_8_k = p1z::adds($tm, im_top);
+                let lo_m = p1z::adds($bm, im_bot);
+                let (hi_m, lo_8_k) = p1z::rot_r2(p1z::subs($bm, im_bot), p1z::subs($tm, im_top));
+
+                $tek[$k] = hi_k;
+                $tek[$m] = hi_m;
+                $tek[8 + $k] = hi_8_k;
+                $tek[15 - $k] = hi_15_k;
+
+                let ek = yukle_i32x16($coeff, $y0 + ($k) * $sh);
+                let ek8 = yukle_i32x16($coeff, $y0 + ($k + 8) * $sh);
+                let pk = p1z::paket_2col::<$SHIFT>(p1z::adds(ek, lo_k), p1z::adds(ek8, lo_8_k));
+                let wm = p1z::paket_2col::<$SHIFT>(p1z::subs(ek8, lo_8_k), p1z::subs(ek, lo_k));
+                sakla_i32x16($coeff, $y0 + ($k) * $sh, pk);
+                sakla_i32x16($coeff, $y0 + ($k + 8) * $sh, wm);
+
+                let em = yukle_i32x16($coeff, $y0 + ($m) * $sh);
+                let em8 = yukle_i32x16($coeff, $y0 + ($m + 8) * $sh);
+                let pm = p1z::paket_2col::<$SHIFT>(p1z::adds(em, lo_m), p1z::adds(em8, lo_15_k));
+                let wmm = p1z::paket_2col::<$SHIFT>(p1z::subs(em8, lo_15_k), p1z::subs(em, lo_m));
+                sakla_i32x16($coeff, $y0 + ($m) * $sh, pm);
+                sakla_i32x16($coeff, $y0 + ($m + 8) * $sh, wmm);
+            }};
+        }
+        cift_k!(0, 7, $t32, $t63, $t39a, $t56a);
+        cift_k!(1, 6, $t33a, $t62a, $t38, $t57);
+        cift_k!(2, 5, $t34, $t61, $t37a, $t58a);
+        cift_k!(3, 4, $t35a, $t60a, $t36, $t59);
+    }};
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn gecis1_dct64_odd_qtr_dis_z<const SHIFT: u32>(
+    coeff: &mut [i32; 1024],
+    y0: usize,
+    sh: usize,
+    dis_girdi: &[__m512i; 8],
+    tek: &mut [__m512i; 16],
+) {
+    idct64_odd_dis_qtr_stage1_v!(
+        p1z, dis_girdi
+        => t32, t33a, t34, t35a, t36, t37a, t38, t39a,
+           t56a, t57, t58a, t59, t60a, t61, t62a, t63
+    );
+    p1z_dis_ciftler_sakla!(
+        SHIFT, coeff, y0, sh, tek, t32, t33a, t34, t35a, t36, t37a, t38, t39a, t56a, t57, t58a,
+        t59, t60a, t61, t62a, t63
+    );
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn gecis1_dct64_odd_full_dis_z<const SHIFT: u32>(
+    coeff: &mut [i32; 1024],
+    y0: usize,
+    sh: usize,
+    dis_girdi: &[__m512i; 8],
+    tek: &mut [__m512i; 16],
+) {
+    idct64_odd_dis_full_stage1_v!(
+        p1z, dis_girdi
+        => t32, t33a, t34, t35a, t36, t37a, t38, t39a,
+           t56a, t57, t58a, t59, t60a, t61, t62a, t63
+    );
+    p1z_dis_ciftler_sakla!(
+        SHIFT, coeff, y0, sh, tek, t32, t33a, t34, t35a, t36, t37a, t38, t39a, t56a, t57, t58a,
+        t59, t60a, t61, t62a, t63
+    );
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn gecis1_dct64_dis_ve_ic_devrik_z<const SHIFT: u32>(
+    coeff: &mut [i32; 1024],
+    y0: usize,
+    sh: usize,
+    hi: &[__m512i; 16],
+) {
+    let mut g0_0 = yukle_i32x16(coeff, y0);
+    let mut g0_1 = yukle_i32x16(coeff, y0 + sh);
+    let mut g0_2 = yukle_i32x16(coeff, y0 + 2 * sh);
+    let mut g0_3 = yukle_i32x16(coeff, y0 + 3 * sh);
+    let mut g0_4 = yukle_i32x16(coeff, y0 + 4 * sh);
+    let mut g0_5 = yukle_i32x16(coeff, y0 + 5 * sh);
+    let mut g0_6 = yukle_i32x16(coeff, y0 + 6 * sh);
+    let mut g0_7 = yukle_i32x16(coeff, y0 + 7 * sh);
+    transpose_8x8_zmm_v!(g0_0, g0_1, g0_2, g0_3, g0_4, g0_5, g0_6, g0_7);
+    sakla_serit16!(
+        coeff, y0, sh, 0, g0_0, g0_1, g0_2, g0_3, g0_4, g0_5, g0_6, g0_7
+    );
+
+    macro_rules! ic_paket {
+        ($k:literal, $qk:ident, $rm:ident) => {
+            let ek = yukle_i32x16(coeff, y0 + (16 + $k) * sh);
+            let ek8 = yukle_i32x16(coeff, y0 + (24 + $k) * sh);
+            let mut $qk =
+                p1z::paket_2col::<SHIFT>(p1z::adds(ek, hi[$k]), p1z::adds(ek8, hi[$k + 8]));
+            let mut $rm =
+                p1z::paket_2col::<SHIFT>(p1z::subs(ek8, hi[$k + 8]), p1z::subs(ek, hi[$k]));
+        };
+    }
+    ic_paket!(0, g1_0, g2_7);
+    ic_paket!(1, g1_1, g2_6);
+    ic_paket!(2, g1_2, g2_5);
+    ic_paket!(3, g1_3, g2_4);
+    ic_paket!(4, g1_4, g2_3);
+    ic_paket!(5, g1_5, g2_2);
+    ic_paket!(6, g1_6, g2_1);
+    ic_paket!(7, g1_7, g2_0);
+
+    transpose_8x8_zmm_v!(g2_0, g2_1, g2_2, g2_3, g2_4, g2_5, g2_6, g2_7);
+    sakla_serit16!(
+        coeff, y0, sh, 16, g2_0, g2_1, g2_2, g2_3, g2_4, g2_5, g2_6, g2_7
+    );
+
+    let mut g3_7 = yukle_i32x16(coeff, y0 + 8 * sh);
+    let mut g3_6 = yukle_i32x16(coeff, y0 + 9 * sh);
+    let mut g3_5 = yukle_i32x16(coeff, y0 + 10 * sh);
+    let mut g3_4 = yukle_i32x16(coeff, y0 + 11 * sh);
+    let mut g3_3 = yukle_i32x16(coeff, y0 + 12 * sh);
+    let mut g3_2 = yukle_i32x16(coeff, y0 + 13 * sh);
+    let mut g3_1 = yukle_i32x16(coeff, y0 + 14 * sh);
+    let mut g3_0 = yukle_i32x16(coeff, y0 + 15 * sh);
+    transpose_8x8_zmm_v!(g3_0, g3_1, g3_2, g3_3, g3_4, g3_5, g3_6, g3_7);
+    sakla_serit16!(
+        coeff, y0, sh, 24, g3_0, g3_1, g3_2, g3_3, g3_4, g3_5, g3_6, g3_7
+    );
+
+    transpose_8x8_zmm_v!(g1_0, g1_1, g1_2, g1_3, g1_4, g1_5, g1_6, g1_7);
+    sakla_serit16!(
+        coeff, y0, sh, 8, g1_0, g1_1, g1_2, g1_3, g1_4, g1_5, g1_6, g1_7
+    );
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn gecis1_dct64_serit_z<const SHIFT: u32, const RECT2: bool>(
+    coeff: &mut [i32; 1024],
+    y0: usize,
+    sh: usize,
+    yarim: bool,
+) {
+    let mut tek = [_mm512_setzero_si512(); 16];
+    let mut dis_girdi = [_mm512_setzero_si512(); 8];
+    gecis1_dct64_even_ust_z::<RECT2>(coeff, y0, sh, yarim, &mut tek);
+    gecis1_dct64_even_alt_z::<RECT2>(coeff, y0, sh, yarim);
+    gecis1_dct64_odd_ic_yari_z(yarim, &mut tek, &mut dis_girdi);
+    if yarim {
+        gecis1_dct64_odd_qtr_dis_z::<SHIFT>(coeff, y0, sh, &dis_girdi, &mut tek);
+    } else {
+        gecis1_dct64_odd_full_dis_z::<SHIFT>(coeff, y0, sh, &dis_girdi, &mut tek);
+    }
+    gecis1_dct64_dis_ve_ic_devrik_z::<SHIFT>(coeff, y0, sh, &tek);
+}
+
 // ---------------------------------------------------------------------------
 // Pass 2 sütun dönüştürücüleri (`h ∈ {8, 16, 32, 64}`, `coeff` üzerinden)
 // ---------------------------------------------------------------------------
@@ -3321,11 +3619,10 @@ fn dct_64x16(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize)
     }
     let ceyrek = eob <= 35;
     let yarim = eob <= 150;
-    let y_blok = if ceyrek { 1 } else { 2 };
-    let mut yb = 0;
-    while yb < y_blok {
-        gecis1_dct64_serit::<2, false>(coeff, yb * 8, 16, yarim);
-        yb += 1;
+    if ceyrek {
+        gecis1_dct64_serit::<2, false>(coeff, 0, 16, yarim);
+    } else {
+        gecis1_dct64_serit_z::<2, false>(coeff, 0, 16, yarim);
     }
     gecis2_dct16_w32(dst, stride, coeff, 0, 0, ceyrek);
     gecis2_dct16_w32(dst, stride, coeff, 16, 64, ceyrek);
@@ -3377,10 +3674,14 @@ fn dct_64x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize)
     } else {
         4
     };
-    let mut yb = 0;
-    while yb < y_blok {
-        gecis1_dct64_serit::<1, true>(coeff, yb * 8, 32, yarim);
-        yb += 1;
+    if ceyrek {
+        gecis1_dct64_serit::<1, true>(coeff, 0, 32, yarim);
+    } else {
+        let mut y0 = 0;
+        while y0 < y_blok * 8 {
+            gecis1_dct64_serit_z::<1, true>(coeff, y0, 32, yarim);
+            y0 += 16;
+        }
     }
     let mut g = 0;
     while g < 2 {
@@ -3406,10 +3707,14 @@ fn dct_64x64(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize)
     } else {
         4
     };
-    let mut yb = 0;
-    while yb < y_blok {
-        gecis1_dct64_serit::<2, false>(coeff, yb * 8, 32, yarim);
-        yb += 1;
+    if ceyrek {
+        gecis1_dct64_serit::<2, false>(coeff, 0, 32, yarim);
+    } else {
+        let mut y0 = 0;
+        while y0 < y_blok * 8 {
+            gecis1_dct64_serit_z::<2, false>(coeff, y0, 32, yarim);
+            y0 += 16;
+        }
     }
     let mut g = 0;
     while g < 2 {

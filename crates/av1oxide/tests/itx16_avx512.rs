@@ -12,6 +12,7 @@ use av1oxide::dsp::itx::{
     is_supported, itx_skaler_devir_sayisi,
 };
 use av1oxide::frame::BitDepth;
+use av1oxide::tables::decode as scan_t;
 use common::on_kosul::{self, Neden};
 use common::sentinel::SentinelBuffer;
 use std::fs::File;
@@ -1014,8 +1015,11 @@ fn test_itx10_avx512_isa_boundary_no_gather_and_stack_frame_objdump() {
                     // İstisna: 64 noktalı 2. geçişin 32 şeritli (`z32`) gövdesi `tek` (16 zmm) ve
                     // `dis_girdi` (8 zmm) dizilerini (1,5 KB) yığında tutar; ymm karşılığının
                     // (`x16`) iki katıdır ve çağrı sayısı yarıya iner. Çerçeve 0x900'ün altında
-                    // kalmalıdır.
+                    // kalmalıdır. 16 şeritli
+                    // birinci geçiş son aşaması (`devrik_z`) dört 8x8 zmm devriğini ve 16 paketli
+                    // zmm'yi birlikte tutar.
                     let sinir = if aktif_ad.contains("gecis2_dct64_w32")
+                        || aktif_ad.contains("gecis1_dct64_dis_ve_ic_devrik_z")
                         || aktif_ad.contains("gecis1_dct64_serit_z")
                     {
                         0x900
@@ -1046,4 +1050,132 @@ fn test_itx10_avx512_isa_boundary_no_gather_and_stack_frame_objdump() {
     println!(
         "[P44 ITX10 AVX512ICL objdump] itx16_avx512={kucuk_sembol} sembol ({kucuk_zmm} %zmm), itx16_buyuk_avx512={buyuk_sembol} sembol ({buyuk_zmm} %zmm), gather/scatter=0, max_rsp_sub={max_rsp_sub:#x}"
     );
+}
+
+/// `src/decode/coef.rs::scan_table` ile aynı eşleme: `tx` için varsayılan (DCT_DCT) 2B tarama.
+fn tarama_tablosu(tx: TxSize) -> &'static [u16] {
+    match scan_t::SCAN_INDEX[tx.index()] {
+        0 => &scan_t::SCAN_4X4,
+        1 => &scan_t::SCAN_4X8,
+        2 => &scan_t::SCAN_4X16,
+        3 => &scan_t::SCAN_8X4,
+        4 => &scan_t::SCAN_8X8,
+        5 => &scan_t::SCAN_8X16,
+        6 => &scan_t::SCAN_8X32,
+        7 => &scan_t::SCAN_16X4,
+        8 => &scan_t::SCAN_16X8,
+        9 => &scan_t::SCAN_16X16,
+        10 => &scan_t::SCAN_16X32,
+        11 => &scan_t::SCAN_32X8,
+        12 => &scan_t::SCAN_32X16,
+        _ => &scan_t::SCAN_32X32,
+    }
+}
+
+/// 10 bpc AVX512ICL DCT_DCT çekirdekleri, eob eşiklerinin iki yanında (çeyrek/yarım/tam dolu
+/// birinci geçiş, 16 şeritli zmm yolları dahil) gerçek tarama önekiyle skalerle bit düzeyinde aynı.
+#[test]
+fn test_itx10_avx512_eob_esikleri_skaler_bit_duzeyi() {
+    const T: &str = "itx16_avx512::test_itx10_avx512_eob_esikleri_skaler_bit_duzeyi";
+    let Some((_, tablo)) = avx512_tablo(T) else {
+        return;
+    };
+    let _kilit = SAYAC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let skaler_tablo = ItxDsp::scalar_for(BitDepth::Ten).itxfm_add;
+    let mut rng = Rng(0x5044_0003_2026_1205);
+    let tipik: &[usize] = &[
+        1, 9, 10, 34, 35, 36, 60, 100, 134, 135, 136, 137, 149, 150, 151, 300,
+    ];
+    let esikler: [(TxSize, &[usize]); 11] = [
+        (TxSize::Tx16x16, &[1, 2, 3, 5, 9, 10, 20, 35, 36, 60, 255]),
+        (TxSize::Rtx8x32, &[1, 9, 41, 42, 43, 105, 106, 107, 255]),
+        (TxSize::Rtx32x8, &[1, 9, 41, 42, 43, 105, 106, 107, 255]),
+        (
+            TxSize::Rtx16x32,
+            &[1, 9, 34, 35, 36, 149, 150, 151, 300, 511],
+        ),
+        (
+            TxSize::Rtx32x16,
+            &[1, 9, 34, 35, 36, 149, 150, 151, 300, 511],
+        ),
+        (TxSize::Tx32x32, tipik),
+        (
+            TxSize::Rtx16x64,
+            &[1, 9, 34, 35, 36, 149, 150, 151, 300, 511],
+        ),
+        (
+            TxSize::Rtx64x16,
+            &[1, 9, 34, 35, 36, 149, 150, 151, 300, 511],
+        ),
+        (TxSize::Rtx32x64, tipik),
+        (TxSize::Rtx64x32, tipik),
+        (TxSize::Tx64x64, tipik),
+    ];
+    for (tx, eobler) in esikler {
+        let (w, h) = (tx.width(), tx.height());
+        let (sw, sh) = (w.min(32), h.min(32));
+        let f_avx512 = tablo[tx.index()][TxType::DctDct.index()];
+        let f_skaler = skaler_tablo[tx.index()][TxType::DctDct.index()];
+        let tarama = tarama_tablosu(tx);
+        for &eob in eobler {
+            if eob >= tarama.len() {
+                continue;
+            }
+            for tur in 0..4u8 {
+                let mut c_base = [0i32; 1024];
+                for &rc in &tarama[..=eob] {
+                    let mut v = rng.aralik(-900, 900);
+                    if tur == 1 {
+                        v = v.signum() * (v.abs() % 7 + 1);
+                    } else if tur == 2 {
+                        // Büyük ama uyumlu (ara değerler 8 + bit derinliği bite sığar) katsayılar.
+                        v *= 4;
+                    }
+                    c_base[usize::from(rc)] = v;
+                }
+                if c_base[0] == 0 {
+                    c_base[0] = 91;
+                }
+                for stride in [w * 2, w * 2 + 10] {
+                    let mut dst_ref = vec![0u8; (h - 1) * stride + w * 2];
+                    for p in dst_ref.chunks_exact_mut(2) {
+                        let v = rng.aralik(0, 1023) as u16;
+                        p.copy_from_slice(&v.to_le_bytes());
+                    }
+                    let mut dst_avx = dst_ref.clone();
+                    let mut c_ref = c_base;
+                    let mut c_avx = c_base;
+                    f_skaler(
+                        &mut dst_ref,
+                        stride,
+                        &mut c_ref,
+                        eob,
+                        tx,
+                        TxType::DctDct,
+                        BitDepth::Ten,
+                    );
+                    f_avx512(
+                        &mut dst_avx,
+                        stride,
+                        &mut c_avx,
+                        eob,
+                        tx,
+                        TxType::DctDct,
+                        BitDepth::Ten,
+                    );
+                    assert_eq!(
+                        dst_avx, dst_ref,
+                        "{tx:?} eob={eob} tur={tur} stride={stride}: piksel != skaler"
+                    );
+                    assert_eq!(
+                        &c_avx[..sw * sh],
+                        &c_ref[..sw * sh],
+                        "{tx:?} eob={eob} tur={tur}: coeff != skaler"
+                    );
+                }
+            }
+        }
+    }
 }
