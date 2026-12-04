@@ -4979,3 +4979,6 @@ pub fn itx8_buyuk_avx512_fn(_token: Avx512IclToken, tx: TxSize, txtp: TxType) ->
         _ => None,
     }
 }
+
+#[cfg(test)]
+mod testler;
