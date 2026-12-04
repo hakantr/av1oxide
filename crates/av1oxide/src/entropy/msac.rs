@@ -717,12 +717,12 @@ impl<'a> MsacContext<'a> {
         }
         #[cfg(feature = "msac-trace")]
         let (trace_c0, trace_cn) = (u32::from(cdf[0]), u32::from(cdf[1]));
+        // x86_64'te SSE2 taban özelliktir ve bool_adapt SSE komutu kullanmaz:
+        // ISA dağıtımı (karşılaştır + dal) yapılmaz; sonuç skaler yolla birebir aynıdır.
         #[cfg(target_arch = "x86_64")]
-        let bit = match (self.isa, cdf.first_chunk_mut::<2>()) {
-            (MsacIsa::Sse2(t) | MsacIsa::Avx2(t, _), Some(c2)) => {
-                crate::dsp::x86::msac::decode_bool_adapt_sse2(t, self, c2)
-            }
-            _ => self.decode_bool_adapt_scalar(cdf),
+        let bit = match cdf.first_chunk_mut::<2>() {
+            Some(c2) => crate::dsp::x86::msac::decode_bool_adapt_taban(self, c2),
+            None => self.decode_bool_adapt_scalar(cdf),
         };
         #[cfg(target_arch = "aarch64")]
         let bit = match (self.isa, cdf.first_chunk_mut::<2>()) {

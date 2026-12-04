@@ -308,35 +308,30 @@ fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
     tok
 }
 
-#[target_feature(enable = "sse2")]
-#[inline]
-fn bool_adapt_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u32 {
+#[inline(always)]
+fn bool_adapt_govde(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u32 {
     let c0 = u32::from(cdf[0]) & 0x7fff;
-    let v = (((s.rng >> 8).wrapping_mul(c0 >> 6)) >> 1) + 4;
+    let rng = s.rng;
+    let v = (((rng >> 8).wrapping_mul(c0 >> 6)) >> 1) + 4;
     let dif = s.dif;
     let vw = u64::from(v) << 48;
-    let ge = dif >= vw;
-    let bit = u32::from(!ge);
-    // Güncelleme (dav1d `msac_decode_bool_adapt`): `cdf` ve `bit` yazmaçları
-    // normalizasyondan önce serbest kalır (yazmaç baskısı, callee-saved push yok).
+    // `dif - vw` borcu = çözülen bit (dav1d `sub; setb; cmovb`): tek karşılaştırma.
+    let (dif_vw, borrow) = dif.overflowing_sub(vw);
+    let bit = u32::from(borrow);
+    let new_rng = if borrow { v } else { rng.wrapping_sub(v) };
+    let new_dif = if borrow { dif } else { dif_vw };
+    // Güncelleme (dav1d `msac_decode_bool_adapt`): bit yazmaçta, `imul` ile
+    // `bit ? c0 − 32769 : c0`; `cdf[0] = c0 − bit − (t >> rate)`.
     if s.allow_update_cdf {
         let count = u32::from(cdf[1]);
         // `count <= 32` olduğundan `rate <= 6`.
         let rate = 4 + (count >> 4);
-        // Dalsız güncelleme (çözülen bit tahmin edilemez): `bit = 1` →
-        // `c0 + ((32768 − c0) >> rate)`, `bit = 0` → `c0 − (c0 >> rate)`.
-        // `m = −bit`: `x = bit ? 32768 − c0 : c0` (ikisi de ≥ 0),
-        // `n = ¬m`: `(y ^ n) − n = bit ? y : −y`.
         let c0_i = c0 as i32;
-        let m = -(bit as i32);
-        let x = (c0_i ^ m) + (m & 32769);
-        let y = x >> rate;
-        let n = !m;
-        cdf[0] = (c0_i + ((y ^ n) - n)) as u16;
+        let b = bit as i32;
+        let t = c0_i.wrapping_add(b.wrapping_mul(-32769));
+        cdf[0] = (c0_i - b - (t >> rate)) as u16;
         cdf[1] = (count + u32::from(count < 32)) as u16;
     }
-    let new_dif = if ge { dif.wrapping_sub(vw) } else { dif };
-    let new_rng = if ge { s.rng.wrapping_sub(v) } else { v };
     ctx_norm_ctx(s, new_dif, new_rng);
     bit
 }
@@ -454,13 +449,14 @@ pub fn decode_bool_adapt_sse2(
     s: &mut MsacContext<'_>,
     cdf: &mut [u16; 2],
 ) -> u32 {
-    // SAFETY: (1) ISA: `_token` (`Sse2Token`) bu işlemcide SSE2'nin
-    // doğrulandığını kanıtlar; `bool_adapt_sse2` yalnız SSE2 `#[target_feature]` ister.
-    // (2) sınır: `cdf` sabit boyutlu `&mut [u16; 2]` dizisidir ve yalnız `cdf[0..2]`
-    // hücrelerine erişilir.
-    // (3) hizalama/takma ad: doğal `u16` hizalamalı `&mut [u16; 2]` referansı tek
-    // erişim yoludur.
-    unsafe { bool_adapt_sse2(s, cdf) }
+    bool_adapt_govde(s, cdf)
+}
+
+/// Belirteçsiz giriş: gövde SSE komutu içermez (yalnız tamsayı), bu yüzden ISA
+/// kanıtı gerekmez; üretim yolu ISA dağıtımı olmadan doğrudan buraya gelir.
+#[inline(always)]
+pub(crate) fn decode_bool_adapt_taban(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u32 {
+    bool_adapt_govde(s, cdf)
 }
 
 /// `dav1d_msac_decode_bool_equi_sse2` (`x86-msac-0002`).
