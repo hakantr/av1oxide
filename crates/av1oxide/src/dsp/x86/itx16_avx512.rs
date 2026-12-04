@@ -50,7 +50,9 @@ use core::arch::x86_64::{
     _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
 };
 
-use super::mem::{chunk, chunk_mut, load_u8x16, load_u8x32, store_i32x8, store_u8x16, store_u8x32};
+use super::mem::{
+    SatirlarMut, chunk, chunk_mut, load_u8x16, load_u8x32, store_i32x8, store_u8x16, store_u8x32,
+};
 use crate::cpu::Avx512IclToken;
 use crate::dsp::itx::{ItxFn, TxSize, TxType, is_supported, itx_skaler_devret, itx16_sozlesmesi};
 use crate::dsp::scalar::itx_1d::Tx1dType;
@@ -287,26 +289,47 @@ fn mul2_x16(a: __m256i, b: __m256i, c0: i16, c1: i16, d0: i16, d1: i16) -> (__m2
 // Hedef `u16` düzlem piksel ekleme + `[0, 1023]` doyurmalı yazma yardımcıları
 // ---------------------------------------------------------------------------
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn ekle_yaz_8x1(dst: &mut [u8], off: usize, r: __m128i) {
-    let d = load_u8x16(chunk::<u8, 16>(dst, off));
-    let s = _mm_min_epi16(
-        _mm_max_epi16(_mm_adds_epi16(d, r), _mm_setzero_si128()),
-        _mm_set1_epi16(1023),
-    );
-    store_u8x16(chunk_mut(dst, off), s);
+/// `R` satır × `W` bayt hedef penceresi: sınır denetimi kurulurken **bir kez** yapılır
+/// (`itx16_sozlesmesi` pencerenin sığdığını zaten garanti eder).
+#[inline(always)]
+fn hedef_penceresi<const R: usize, const W: usize>(
+    dst: &mut [u8],
+    stride: usize,
+) -> SatirlarMut<'_, R, W> {
+    assert!(stride <= 1 << 30, "itx: adım sözleşme dışı");
+    SatirlarMut::<R, W>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz")
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
-fn ekle_yaz_16x1(dst: &mut [u8], off: usize, r: __m256i) {
-    let d = load_u8x32(chunk::<u8, 32>(dst, off));
+fn ekle_yaz_8x1<const R: usize, const W: usize>(
+    d: &mut SatirlarMut<'_, R, W>,
+    y: usize,
+    r: __m128i,
+) {
+    let h = d.satir_mut::<16>(y);
+    let dv = load_u8x16(h);
+    let s = _mm_min_epi16(
+        _mm_max_epi16(_mm_adds_epi16(dv, r), _mm_setzero_si128()),
+        _mm_set1_epi16(1023),
+    );
+    store_u8x16(h, s);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn ekle_yaz_16x1<const R: usize, const W: usize>(
+    d: &mut SatirlarMut<'_, R, W>,
+    y: usize,
+    r: __m256i,
+) {
+    let h = d.satir_mut::<32>(y);
+    let dv = load_u8x32(h);
     let s = _mm256_min_epi16(
-        _mm256_max_epi16(_mm256_adds_epi16(d, r), _mm256_setzero_si256()),
+        _mm256_max_epi16(_mm256_adds_epi16(dv, r), _mm256_setzero_si256()),
         _mm256_set1_epi16(1023),
     );
-    store_u8x32(chunk_mut(dst, off), s);
+    store_u8x32(h, s);
 }
 
 /// `DCT_DCT` + `eob == 0` DC-only hızlı yolu (`coeff[0] = 0`; `coeff[1..]` korunur).
@@ -331,17 +354,19 @@ fn dc_yalniz<const W: usize, const H: usize, const SHIFT: u32, const RECT2: bool
     match W {
         8 => {
             let dc_v = _mm_set1_epi16(dc16);
+            let mut d = hedef_penceresi::<H, 16>(dst, stride);
             let mut y = 0;
             while y < H {
-                ekle_yaz_8x1(dst, y * stride, dc_v);
+                ekle_yaz_8x1(&mut d, y, dc_v);
                 y += 1;
             }
         }
         16 => {
             let dc_v = _mm256_set1_epi16(dc16);
+            let mut d = hedef_penceresi::<H, 32>(dst, stride);
             let mut y = 0;
             while y < H {
-                ekle_yaz_16x1(dst, y * stride, dc_v);
+                ekle_yaz_16x1(&mut d, y, dc_v);
                 y += 1;
             }
         }
@@ -1558,9 +1583,10 @@ fn blok_8x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 102
     let p1 = paketle_y8_to_x8::<8, 1>(gecis1_8_x8(giris, yatay));
     let t = devrik_8x8(p1);
     let cikis = gecis2_8_x8(t, dikey);
+    let mut d = hedef_penceresi::<8, 16>(dst, stride);
     let mut y = 0;
     while y < 8 {
-        ekle_yaz_8x1(dst, y * stride, cikis[y]);
+        ekle_yaz_8x1(&mut d, y, cikis[y]);
         y += 1;
     }
 }
@@ -1607,9 +1633,10 @@ fn blok_8x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 10
     };
     sifirla_katsayi::<128>(coeff);
     gecis2_16_x8(&mut t, dikey, yarim);
+    let mut d = hedef_penceresi::<16, 16>(dst, stride);
     let mut y = 0;
     while y < 16 {
-        ekle_yaz_8x1(dst, y * stride, t[y]);
+        ekle_yaz_8x1(&mut d, y, t[y]);
         y += 1;
     }
 }
@@ -1636,9 +1663,10 @@ fn blok_16x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 10
     let mut t = paketle_2sutun_x8::<1>(&g);
     devrik_8x8_x16(&mut t);
     let cikis = gecis2_8_x16(t, dikey);
+    let mut d = hedef_penceresi::<8, 32>(dst, stride);
     let mut y = 0;
     while y < 8 {
-        ekle_yaz_16x1(dst, y * stride, cikis[y]);
+        ekle_yaz_16x1(&mut d, y, cikis[y]);
         y += 1;
     }
 }
@@ -1746,9 +1774,10 @@ fn blok_16x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1
 
     sifirla_katsayi::<256>(coeff);
     gecis2_16_x16(&mut sutun, dikey, yarim);
+    let mut d = hedef_penceresi::<16, 32>(dst, stride);
     let mut y = 0;
     while y < 16 {
-        ekle_yaz_16x1(dst, y * stride, sutun[y]);
+        ekle_yaz_16x1(&mut d, y, sutun[y]);
         y += 1;
     }
 }
