@@ -1769,6 +1769,72 @@ macro_rules! sakla_serit16 {
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
+fn gecis1_dct16_serit_z<const SHIFT: u32, const RECT2: bool>(
+    coeff: &mut [i32; 1024],
+    y0: usize,
+    sh: usize,
+    yarim: bool,
+) {
+    let (mut p0, mut p1, mut p2, mut p3, mut p4, mut p5, mut p6, mut p7) = if yarim {
+        let i0 = p1z::yukle_opt::<RECT2>(coeff, y0);
+        let i1 = p1z::yukle_opt::<RECT2>(coeff, y0 + sh);
+        let i2 = p1z::yukle_opt::<RECT2>(coeff, y0 + 2 * sh);
+        let i3 = p1z::yukle_opt::<RECT2>(coeff, y0 + 3 * sh);
+        let i4 = p1z::yukle_opt::<RECT2>(coeff, y0 + 4 * sh);
+        let i5 = p1z::yukle_opt::<RECT2>(coeff, y0 + 5 * sh);
+        let i6 = p1z::yukle_opt::<RECT2>(coeff, y0 + 6 * sh);
+        let i7 = p1z::yukle_opt::<RECT2>(coeff, y0 + 7 * sh);
+        idct16_half_v!(
+            p1z, i0, i1, i2, i3, i4, i5, i6, i7
+            => c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15
+        );
+        (
+            p1z::paket_2col::<SHIFT>(c0, c8),
+            p1z::paket_2col::<SHIFT>(c1, c9),
+            p1z::paket_2col::<SHIFT>(c2, c10),
+            p1z::paket_2col::<SHIFT>(c3, c11),
+            p1z::paket_2col::<SHIFT>(c4, c12),
+            p1z::paket_2col::<SHIFT>(c5, c13),
+            p1z::paket_2col::<SHIFT>(c6, c14),
+            p1z::paket_2col::<SHIFT>(c7, c15),
+        )
+    } else {
+        let mut c0 = p1z::yukle_opt::<RECT2>(coeff, y0);
+        let mut c1 = p1z::yukle_opt::<RECT2>(coeff, y0 + sh);
+        let mut c2 = p1z::yukle_opt::<RECT2>(coeff, y0 + 2 * sh);
+        let mut c3 = p1z::yukle_opt::<RECT2>(coeff, y0 + 3 * sh);
+        let mut c4 = p1z::yukle_opt::<RECT2>(coeff, y0 + 4 * sh);
+        let mut c5 = p1z::yukle_opt::<RECT2>(coeff, y0 + 5 * sh);
+        let mut c6 = p1z::yukle_opt::<RECT2>(coeff, y0 + 6 * sh);
+        let mut c7 = p1z::yukle_opt::<RECT2>(coeff, y0 + 7 * sh);
+        let mut c8 = p1z::yukle_opt::<RECT2>(coeff, y0 + 8 * sh);
+        let mut c9 = p1z::yukle_opt::<RECT2>(coeff, y0 + 9 * sh);
+        let mut c10 = p1z::yukle_opt::<RECT2>(coeff, y0 + 10 * sh);
+        let mut c11 = p1z::yukle_opt::<RECT2>(coeff, y0 + 11 * sh);
+        let mut c12 = p1z::yukle_opt::<RECT2>(coeff, y0 + 12 * sh);
+        let mut c13 = p1z::yukle_opt::<RECT2>(coeff, y0 + 13 * sh);
+        let mut c14 = p1z::yukle_opt::<RECT2>(coeff, y0 + 14 * sh);
+        let mut c15 = p1z::yukle_opt::<RECT2>(coeff, y0 + 15 * sh);
+        idct16_v!(
+            p1z, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15
+        );
+        (
+            p1z::paket_2col::<SHIFT>(c0, c8),
+            p1z::paket_2col::<SHIFT>(c1, c9),
+            p1z::paket_2col::<SHIFT>(c2, c10),
+            p1z::paket_2col::<SHIFT>(c3, c11),
+            p1z::paket_2col::<SHIFT>(c4, c12),
+            p1z::paket_2col::<SHIFT>(c5, c13),
+            p1z::paket_2col::<SHIFT>(c6, c14),
+            p1z::paket_2col::<SHIFT>(c7, c15),
+        )
+    };
+    transpose_8x8_zmm_v!(p0, p1, p2, p3, p4, p5, p6, p7);
+    sakla_serit16!(coeff, y0, sh, 0, p0, p1, p2, p3, p4, p5, p6, p7);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
 fn gecis1_dct32_even_z<const RECT2: bool>(
     coeff: &mut [i32; 1024],
     y0: usize,
@@ -3115,10 +3181,14 @@ fn dct_16x32(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize)
     } else {
         4
     };
-    let mut yb = 0;
-    while yb < y_blok {
-        gecis1_dct16_serit::<1, true>(coeff, yb * 8, 32, ceyrek);
-        yb += 1;
+    if ceyrek {
+        gecis1_dct16_serit::<1, true>(coeff, 0, 32, true);
+    } else {
+        let mut y0 = 0;
+        while y0 < y_blok * 8 {
+            gecis1_dct16_serit_z::<1, true>(coeff, y0, 32, false);
+            y0 += 16;
+        }
     }
     gecis2_dct32_w16(dst, stride, coeff, 0, 0, ceyrek, yarim);
     sifirla_katsayi::<512>(coeff);
@@ -3187,10 +3257,14 @@ fn dct_16x64(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize)
     } else {
         4
     };
-    let mut yb = 0;
-    while yb < y_blok {
-        gecis1_dct16_serit::<2, false>(coeff, yb * 8, 32, ceyrek);
-        yb += 1;
+    if ceyrek {
+        gecis1_dct16_serit::<2, false>(coeff, 0, 32, true);
+    } else {
+        let mut y0 = 0;
+        while y0 < y_blok * 8 {
+            gecis1_dct16_serit_z::<2, false>(coeff, y0, 32, false);
+            y0 += 16;
+        }
     }
     gecis2_dct64_w16(dst, stride, coeff, 0, 0, yarim);
     sifirla_katsayi::<512>(coeff);
