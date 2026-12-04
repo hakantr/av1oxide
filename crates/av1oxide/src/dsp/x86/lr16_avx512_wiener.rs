@@ -584,12 +584,221 @@ fn wiener16_giris<const SIM: bool>(dst: &mut [u8], c: &LrCtx<'_>, h: usize, kw: 
     }
 }
 
+/// Şerit kipinin en çok satırı; daha yüksek çağrılar eski satır halkası yoluna düşer.
+const SERIT_H_MAX: usize = 64;
+
+/// Bir 32 sütunluk şeridin çıktısı: satır başına 64 bayt (şerit tamamlanana kadar `dst`ye
+/// yazılmaz: sonraki şerit sol üç komşusunu özgün hâliyle okur).
+#[repr(align(64))]
+struct Cikti([[i16; 32]; SERIT_H_MAX]);
+
+/// Üst (`Lpf(0)`, `Lpf(1)`) ve alt (`Lpf(6)`, `Lpf(7)`) destek satırları.
+type LpfCifti<'a> = Option<[Row16<'a>; 2]>;
+
+/// Tek 32 sütunluk şerit `k`: kaynak satırlar yukarıdan aşağıya yatay süzülüp yedi
+/// yazmaçlık pencerede dikey süzgece girer (halka belleği yok). Çıktı `buf`a yazılır.
+///
+/// `ARA`: şerit tamamen satır içi, sol/sağ kenar yok (yedi hizasız yükleme doğrudan `dst`den);
+/// aksi hâlde kenarlar [`taps16_7`] ile kurulur.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[allow(unused_assignments)]
+#[inline(never)]
+fn serit16<const SIM: bool, const ARA: bool>(
+    dst: &[u8],
+    c: &LrCtx<'_>,
+    h: usize,
+    k: usize,
+    sab: &Sabit,
+    ust: &LpfCifti<'_>,
+    alt: &LpfCifti<'_>,
+    buf: &mut Cikti,
+) {
+    // Ana satır `r` için yatay süzgeç (32 çıktı sütunu).
+    macro_rules! besle {
+        ($r:expr) => {{
+            let r: usize = $r;
+            if ARA {
+                let off = r * c.stride + 2 * (32 * k - 3);
+                let win = mem::chunk::<u8, 76>(dst, off);
+                let ld =
+                    |j: usize| -> __m512i { mem::load_u8x64(mem::chunk::<u8, 64>(win, 2 * j)) };
+                yatay32::<SIM>(&[ld(0), ld(1), ld(2), ld(3), ld(4), ld(5), ld(6)], sab)
+            } else {
+                let rw = row16_at::<3>(c, dst, RowRef::Main(r), 0);
+                yatay32::<SIM>(&taps16_7::<3>(&rw, k), sab)
+            }
+        }};
+    }
+    macro_rules! besle_lpf {
+        ($row:expr) => {
+            yatay32::<SIM>(&taps16_7::<3>($row, k), sab)
+        };
+    }
+    macro_rules! cikis {
+        ($y:expr, $o:expr) => {{
+            mem::store_i16x32(&mut buf.0[$y], $o);
+        }};
+    }
+
+    let bottom_etkin = alt.is_some() && h >= if ust.is_some() { 4 } else { 6 };
+    // Başlangıç penceresi: `E(-3 ..= 2)`.
+    let (mut w0, mut w1, mut w2, mut w3, mut w4, mut w5);
+    {
+        let m0 = besle!(0);
+        let e1 = if h > 1 { besle!(1) } else { m0 };
+        let e2 = if h > 2 { besle!(2) } else { e1 };
+        match ust {
+            Some([l0, l1]) => {
+                let a = besle_lpf!(l0);
+                let b = besle_lpf!(l1);
+                (w0, w1, w2) = (a, a, b);
+            }
+            None => (w0, w1, w2) = (m0, m0, m0),
+        }
+        (w3, w4, w5) = (m0, e1, e2);
+    }
+    let mut w6 = _mm512_setzero_si512();
+
+    macro_rules! adim {
+        ($y:ident, $a0:ident, $a1:ident, $a2:ident, $a3:ident, $a4:ident, $a5:ident, $a6:ident) => {{
+            $a6 = besle!($y + 3);
+            let o = dikey32::<SIM>([$a0, $a1, $a2, $a3, $a4, $a5, $a6], sab);
+            cikis!($y, o);
+            $y += 1;
+        }};
+    }
+    macro_rules! alt_adim {
+        ($y:ident, $yeni:expr, $a0:ident, $a1:ident, $a2:ident, $a3:ident, $a4:ident, $a5:ident, $a6:ident) => {{
+            $a6 = $yeni;
+            let o = dikey32::<SIM>([$a0, $a1, $a2, $a3, $a4, $a5, $a6], sab);
+            cikis!($y, o);
+            $y += 1;
+        }};
+    }
+    // Alt satırlar `E(h)`, `E(h+1)`, `E(h+2)`: etkinse `Lpf(6)`, `Lpf(7)`, `Lpf(7)`; değilse
+    // son satırın yinelenmesi. Yazmaç adları aşama başına sabittir.
+    macro_rules! alt_satirlar {
+        ($y:ident, $n:expr, $a0:ident, $a1:ident, $a2:ident, $a3:ident, $a4:ident, $a5:ident, $a6:ident) => {{
+            let n: usize = $n;
+            let (e0, e1) = match alt {
+                Some([l6, l7]) if bottom_etkin => (Some(besle_lpf!(l6)), Some(besle_lpf!(l7))),
+                _ => (None, None),
+            };
+            if n >= 1 {
+                alt_adim!($y, e0.unwrap_or($a5), $a0, $a1, $a2, $a3, $a4, $a5, $a6);
+            }
+            if n >= 2 {
+                alt_adim!($y, e1.unwrap_or($a6), $a1, $a2, $a3, $a4, $a5, $a6, $a0);
+            }
+            if n >= 3 {
+                alt_adim!($y, e1.unwrap_or($a0), $a2, $a3, $a4, $a5, $a6, $a0, $a1);
+            }
+        }};
+    }
+
+    let sicak = h.saturating_sub(3);
+    let nalt = h - sicak;
+    let mut y = 0usize;
+    macro_rules! cik {
+        ($($a:ident),*) => {{ alt_satirlar!(y, nalt, $($a),*); return; }};
+    }
+    loop {
+        if y >= sicak {
+            cik!(w0, w1, w2, w3, w4, w5, w6);
+        }
+        adim!(y, w0, w1, w2, w3, w4, w5, w6);
+        if y >= sicak {
+            cik!(w1, w2, w3, w4, w5, w6, w0);
+        }
+        adim!(y, w1, w2, w3, w4, w5, w6, w0);
+        if y >= sicak {
+            cik!(w2, w3, w4, w5, w6, w0, w1);
+        }
+        adim!(y, w2, w3, w4, w5, w6, w0, w1);
+        if y >= sicak {
+            cik!(w3, w4, w5, w6, w0, w1, w2);
+        }
+        adim!(y, w3, w4, w5, w6, w0, w1, w2);
+        if y >= sicak {
+            cik!(w4, w5, w6, w0, w1, w2, w3);
+        }
+        adim!(y, w4, w5, w6, w0, w1, w2, w3);
+        if y >= sicak {
+            cik!(w5, w6, w0, w1, w2, w3, w4);
+        }
+        adim!(y, w5, w6, w0, w1, w2, w3, w4);
+        if y >= sicak {
+            cik!(w6, w0, w1, w2, w3, w4, w5);
+        }
+        adim!(y, w6, w0, w1, w2, w3, w4, w5);
+    }
+}
+
+/// `buf`taki `h` satırlık şerit çıktısını `dst`nin `x` sütunundan (`n` piksel) başlayarak yazar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn bosalt(dst: &mut [u8], stride: usize, h: usize, x: usize, n: usize, buf: &Cikti) {
+    for y in 0..h {
+        let v = mem::load_i16x32(&buf.0[y]);
+        let o = y * stride + 2 * x;
+        if n >= 32 {
+            mem::store_u8x64(mem::chunk_mut::<u8, 64>(dst, o), v);
+        } else {
+            mem::store_u8x64_kn(&mut dst[o..], v, 2 * n);
+        }
+    }
+}
+
+/// Şerit düzeni (`h ≤ SERIT_H_MAX`): şeritler soldan sağa; şerit `k` tamamlanınca bir önceki
+/// şeridin çıktısı yazılır (sol komşu üç piksel `k` tarafından özgün hâliyle okunmuş olur).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn wiener16_serit_giris<const SIM: bool>(dst: &mut [u8], c: &LrCtx<'_>, h: usize, kw: &Wiener16K) {
+    let sb = sabit(kw);
+    let have_top = c.edges.contains(LrEdgeFlags::HAVE_TOP);
+    let have_bottom = c.edges.contains(LrEdgeFlags::HAVE_BOTTOM);
+    let ust: LpfCifti<'_> = have_top.then(|| {
+        [
+            row16_at::<3>(c, &[], RowRef::Lpf(0), 0),
+            row16_at::<3>(c, &[], RowRef::Lpf(1), 0),
+        ]
+    });
+    let alt: LpfCifti<'_> = have_bottom.then(|| {
+        [
+            row16_at::<3>(c, &[], RowRef::Lpf(6), 0),
+            row16_at::<3>(c, &[], RowRef::Lpf(7), 0),
+        ]
+    });
+    let rowlen = c.w
+        + if c.edges.contains(LrEdgeFlags::HAVE_RIGHT) {
+            3
+        } else {
+            0
+        };
+    let mut tampon = [Cikti([[0; 32]; SERIT_H_MAX]), Cikti([[0; 32]; SERIT_H_MAX])];
+    let nsrt = c.w.div_ceil(32);
+    for k in 0..nsrt {
+        let ara = k > 0 && 32 * k - 3 + 38 <= rowlen;
+        let buf = &mut tampon[k & 1];
+        if ara {
+            serit16::<SIM, true>(dst, c, h, k, &sb, &ust, &alt, buf);
+        } else {
+            serit16::<SIM, false>(dst, c, h, k, &sb, &ust, &alt, buf);
+        }
+        if k > 0 {
+            bosalt(dst, c.stride, h, 32 * (k - 1), 32, &tampon[(k - 1) & 1]);
+        }
+    }
+    let k = nsrt - 1;
+    bosalt(dst, c.stride, h, 32 * k, c.w - 32 * k, &tampon[k & 1]);
+}
+
 /// Hızlı 10/12 bpc Wiener girişi: simetrik süzgeçler çift toplama yolunu kullanır.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 pub(crate) fn wiener16_hizli_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, kw: &Wiener16K) {
-    if kw.simh && kw.simv {
-        wiener16_giris::<true>(dst, c, h, kw);
-    } else {
-        wiener16_giris::<false>(dst, c, h, kw);
+    match (kw.simh && kw.simv, h <= SERIT_H_MAX) {
+        (true, true) => wiener16_serit_giris::<true>(dst, c, h, kw),
+        (false, true) => wiener16_serit_giris::<false>(dst, c, h, kw),
+        (true, false) => wiener16_giris::<true>(dst, c, h, kw),
+        (false, false) => wiener16_giris::<false>(dst, c, h, kw),
     }
 }

@@ -1625,7 +1625,7 @@ fn test_lr_16bpc_wiener_avx512_genislik_ve_ucdeger_taramasi() {
                     }
                     let params = LrParams::Wiener { filter };
                     for w in (1usize..=100).chain([127, 129, 255, 257, 384]) {
-                        for &h in &[1usize, 2, 3, 4, 6, 9, 17] {
+                        for &h in &[1usize, 2, 3, 4, 5, 6, 7, 9, 17, 64, 65] {
                             for desen in 0..3u32 {
                                 let e_bits = (rng.u64() & 15) as u8;
                                 let edges = LrEdgeFlags::from_bits(e_bits);
