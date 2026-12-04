@@ -34,18 +34,20 @@
 
 use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_abs_epi16, _mm_add_epi16, _mm_blendv_epi8, _mm_bsrli_si128,
-    _mm_cmpeq_epi16, _mm_cmpgt_epi16, _mm_cvtsi64_si128, _mm_dpwssd_epi32, _mm_max_epi16,
-    _mm_min_epi16, _mm_mulhrs_epi16, _mm_packs_epi32, _mm_set1_epi16, _mm_set1_epi32,
-    _mm_setr_epi8, _mm_setr_epi16, _mm_setzero_si128, _mm_shuffle_epi8, _mm_srai_epi32,
-    _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
-    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi16, _mm256_blendv_epi8,
+    _mm_cmpeq_epi16, _mm_cmpgt_epi16, _mm_cvtsi64_si128, _mm_cvtsi128_si64, _mm_dpwssd_epi32,
+    _mm_insert_epi16, _mm_max_epi16, _mm_min_epi16, _mm_mulhrs_epi16, _mm_packs_epi32,
+    _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi8, _mm_setr_epi16, _mm_setzero_si128,
+    _mm_shuffle_epi8, _mm_srai_epi32, _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi32,
+    _mm_unpackhi_epi64, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+    _mm256_abs_epi16, _mm256_add_epi16, _mm256_blendv_epi8, _mm256_broadcastd_epi32,
     _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi16, _mm256_cmpgt_epi16,
     _mm256_cvtepi8_epi16, _mm256_cvtepu8_epi32, _mm256_dpwssd_epi32, _mm256_extracti128_si256,
-    _mm256_min_epi16, _mm256_mulhrs_epi16, _mm256_multishift_epi64_epi8, _mm256_packs_epi32,
-    _mm256_permutexvar_epi16, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
-    _mm256_setr_epi16, _mm256_shuffle_epi32, _mm256_srai_epi32, _mm256_srli_epi16,
-    _mm256_sub_epi16, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16, _mm512_abs_epi16,
-    _mm512_add_epi16, _mm512_broadcast_i32x4, _mm512_castsi512_si128, _mm512_castsi512_si256,
+    _mm256_min_epi16, _mm256_mulhrs_epi16, _mm256_multishift_epi64_epi8, _mm256_or_si256,
+    _mm256_packs_epi32, _mm256_permutexvar_epi16, _mm256_set1_epi16, _mm256_set1_epi32,
+    _mm256_set1_epi64x, _mm256_setr_epi16, _mm256_shuffle_epi32, _mm256_slli_epi32,
+    _mm256_srai_epi32, _mm256_srli_epi16, _mm256_srli_epi32, _mm256_sub_epi16,
+    _mm256_unpackhi_epi16, _mm256_unpacklo_epi16, _mm512_abs_epi16, _mm512_add_epi16,
+    _mm512_broadcast_i32x4, _mm512_castsi512_si128, _mm512_castsi512_si256,
     _mm512_cmpeq_epi16_mask, _mm512_cmpgt_epi16_mask, _mm512_cvtepu8_epi32, _mm512_dpwssd_epi32,
     _mm512_extracti32x4_epi32, _mm512_mask_blend_epi16, _mm512_mulhrs_epi16,
     _mm512_multishift_epi64_epi8, _mm512_packs_epi32, _mm512_permutexvar_epi16, _mm512_set1_epi16,
@@ -2673,88 +2675,58 @@ fn ipred_filter_16bpc_avx512_giris(
     filter_idx: usize,
     bitdepth_max: u16,
 ) {
-    let taps_raw = &FILTER_INTRA_TAPS[filter_idx];
-    let mut taps_u8 = [[0u8; 16]; 4];
-    for g in 0..4 {
-        for i in 0..16 {
-            taps_u8[g][i] = taps_raw[g * 16 + i] as u8;
-        }
-    }
-    let t01 = _mm256_cvtepi8_epi16(mem::load_u8x16(&taps_u8[0]));
-    let t23 = _mm256_cvtepi8_epi16(mem::load_u8x16(&taps_u8[1]));
-    let t45 = _mm256_cvtepi8_epi16(mem::load_u8x16(&taps_u8[2]));
-    let t67 = _mm256_cvtepi8_epi16(mem::load_u8x16(&taps_u8[3]));
-
+    let taps_raw = &FILTER_TAPS_U8[filter_idx];
+    // i8 katsayılar doğrudan işaret genişletilir (bayt dönüşüm döngüsü yok).
+    let tap = |g: usize| -> __m256i {
+        _mm256_cvtepi8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(taps_raw, g * 16)))
+    };
+    let t01 = tap(0);
+    let t23 = tap(1);
+    let t45 = tap(2);
+    let t67 = tap(3);
+    // Sol komşu (p5, p6) katkısı bağımsız toplamdan ayrılır: tc her şeritte
+    // (tap5, tap6) çiftidir; döngüye bağlı zincir yalnız
+    // dpwssd -> srai -> packs -> min/max -> pshufb -> yayın -> dpwssd olur.
+    let tc = _mm256_or_si256(_mm256_srli_epi32::<16>(t45), _mm256_slli_epi32::<16>(t67));
     let zero = _mm_setzero_si128();
     let max_v = _mm_set1_epi16(bitdepth_max as i16);
     let rnd = _mm256_set1_epi32(8);
+    // Çıktıdan sol komşu çifti: (satır y son sütunu, satır y+1 son sütunu).
+    let sol_maske = _mm_setr_epi8(6, 7, 14, 15, 6, 7, 14, 15, 6, 7, 14, 15, 6, 7, 14, 15);
     let tl_idx = edge.topleft;
 
-    for y in (0..height).step_by(2) {
-        for x in (0..width).step_by(4) {
+    // Her parça sütunu için üst satır (bir önceki satır çiftinin alt satırı, 4 piksel)
+    // yazmaçta/yığında tutulur: hedef bellekten yeniden yüklemek iletim bozulması üretir.
+    let mut ust_satir = [0u64; 8];
+    for (g, u) in ust_satir.iter_mut().enumerate().take(width / 4) {
+        *u = u64::from_le_bytes(*mem::chunk::<u8, 8>(edge.bytes, tl_idx + 2 + 8 * g));
+    }
+    let mut y = 0;
+    while y < height {
+        let mut p0 = read_px_16(edge.bytes, tl_idx - y * 2) as u16;
+        let sol0 = u32::from(read_px_16(edge.bytes, tl_idx - (y + 1) * 2) as u16)
+            | (u32::from(read_px_16(edge.bytes, tl_idx - (y + 2) * 2) as u16) << 16);
+        let mut vc = _mm256_set1_epi32(sol0 as i32);
+        let mut x = 0;
+        while x < width {
             let group = x / 4;
-            let (p0, p1, p2, p3, p4) = if y == 0 {
-                if group == 0 {
-                    (
-                        read_px_16(edge.bytes, tl_idx),
-                        read_px_16(edge.bytes, tl_idx + 2),
-                        read_px_16(edge.bytes, tl_idx + 4),
-                        read_px_16(edge.bytes, tl_idx + 6),
-                        read_px_16(edge.bytes, tl_idx + 8),
-                    )
-                } else {
-                    let col = x * 2;
-                    (
-                        read_px_16(edge.bytes, tl_idx + col),
-                        read_px_16(edge.bytes, tl_idx + col + 2),
-                        read_px_16(edge.bytes, tl_idx + col + 4),
-                        read_px_16(edge.bytes, tl_idx + col + 6),
-                        read_px_16(edge.bytes, tl_idx + col + 8),
-                    )
-                }
-            } else {
-                let top_row = (y - 1) * dst_stride;
-                let p0 = if group == 0 {
-                    read_px_16(edge.bytes, tl_idx - y * 2)
-                } else {
-                    read_px_16(dst, top_row + (x - 1) * 2)
-                };
-                (
-                    p0,
-                    read_px_16(dst, top_row + x * 2),
-                    read_px_16(dst, top_row + (x + 1) * 2),
-                    read_px_16(dst, top_row + (x + 2) * 2),
-                    read_px_16(dst, top_row + (x + 3) * 2),
-                )
-            };
-            let (p5, p6) = if group == 0 {
-                (
-                    read_px_16(edge.bytes, tl_idx - (y + 1) * 2),
-                    read_px_16(edge.bytes, tl_idx - (y + 2) * 2),
-                )
-            } else {
-                (
-                    read_px_16(dst, y * dst_stride + (x - 1) * 2),
-                    read_px_16(dst, (y + 1) * dst_stride + (x - 1) * 2),
-                )
-            };
-
-            let p128 = _mm_setr_epi16(p0, p1, p2, p3, p4, p5, p6, 0);
-            let p256 = _mm256_broadcastsi128_si256(p128);
+            let eski = ust_satir[group & 7];
+            // Sözcükler: [p0, t0, t1, t2, t3, 0, 0, 0]
+            let ust = _mm_insert_epi16::<0>(
+                _mm_slli_si128::<2>(_mm_cvtsi64_si128(eski as i64)),
+                i32::from(p0),
+            );
+            p0 = (eski >> 48) as u16;
+            let p256 = _mm256_broadcastsi128_si256(ust);
             let p01 = _mm256_shuffle_epi32::<0x00>(p256);
             let p23 = _mm256_shuffle_epi32::<0x55>(p256);
-            let p45 = _mm256_shuffle_epi32::<0xAA>(p256);
-            let p67 = _mm256_shuffle_epi32::<0xFF>(p256);
-
-            let acc = _mm256_dpwssd_epi32(
-                _mm256_dpwssd_epi32(
-                    _mm256_dpwssd_epi32(_mm256_dpwssd_epi32(rnd, t01, p01), t23, p23),
-                    t45,
-                    p45,
-                ),
-                t67,
-                p67,
+            let p4 = _mm256_shuffle_epi32::<0xAA>(p256);
+            let ind = _mm256_dpwssd_epi32(
+                _mm256_dpwssd_epi32(_mm256_dpwssd_epi32(rnd, t01, p01), t23, p23),
+                t45,
+                p4,
             );
+            let acc = _mm256_dpwssd_epi32(ind, tc, vc);
             let shifted = _mm256_srai_epi32::<4>(acc);
             let lo = _mm256_castsi256_si128(shifted);
             let hi = _mm256_extracti128_si256::<1>(shifted);
@@ -2762,13 +2734,30 @@ fn ipred_filter_16bpc_avx512_giris(
             let clipped = _mm_min_epi16(_mm_max_epi16(packed, zero), max_v);
 
             mem::store_u8x8(mem::chunk_mut(dst, y * dst_stride + x * 2), clipped);
-            mem::store_u8x8(
-                mem::chunk_mut(dst, (y + 1) * dst_stride + x * 2),
-                _mm_bsrli_si128::<8>(clipped),
-            );
+            let row1 = _mm_bsrli_si128::<8>(clipped);
+            mem::store_u8x8(mem::chunk_mut(dst, (y + 1) * dst_stride + x * 2), row1);
+            ust_satir[group & 7] = _mm_cvtsi128_si64(row1) as u64;
+            vc = _mm256_broadcastd_epi32(_mm_shuffle_epi8(clipped, sol_maske));
+            x += 4;
         }
+        y += 2;
     }
 }
+
+/// `FILTER_INTRA_TAPS` bayt görünümü (derleme zamanı; çalışma zamanı dönüşümü yok).
+const FILTER_TAPS_U8: [[u8; 64]; 5] = {
+    let mut o = [[0u8; 64]; 5];
+    let mut i = 0;
+    while i < 5 {
+        let mut j = 0;
+        while j < 64 {
+            o[i][j] = FILTER_INTRA_TAPS[i][j] as u8;
+            j += 1;
+        }
+        i += 1;
+    }
+    o
+};
 
 // ---------------------------------------------------------------------------
 // PAL_PRED
