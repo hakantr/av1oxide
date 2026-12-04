@@ -1003,7 +1003,7 @@ fn ipred_z1_16bpc_avx512(
     }
 }
 
-/// 16 bpc `z1`, `w + h ≤ 32`, `w + min(w, h) ≤ 31` (16×16 hariç), `w ≤ 16`, `w * h ≥ 32`: üst kenar dizisi (süzgeç /
+/// 16 bpc `z1`, `w + h ≤ 32`, `w + min(w, h) ≤ 32` (16×16 süzgeçte iki kaynaklı `vpermi2w`), `w ≤ 16`, `w * h ≥ 32`: üst kenar dizisi (süzgeç /
 /// yukarı örnekleme dahil) tek zmm yazmaçta kurulur; 32 pikselin dizin ve
 /// ağırlıkları vektörde, değerler tek `vpermw` ile alınır (`max_base_x`
 /// kıstırması dolgu değerini verir; dav1d `ipred_z1_c` ile aynı sonuç).
@@ -1048,7 +1048,12 @@ fn z1_yazmac_avx512(
             let ham = mem::load_u16x32_fill(edge.bytes, edge.topleft, sifir);
             let maske = (((1u64 << wh) - 1) & 0xffff_ffff) as u32;
             (
-                z2r_suz(ham, ramp, 1, (width + mn) as i16, maske, sg),
+                if width + mn > 31 {
+                    let hi = mem::load_u16x32_fill(edge.bytes, edge.topleft + 64, sifir);
+                    z2r_suz::<true>(ham, hi, ramp, 1, (width + mn) as i16, maske, sg)
+                } else {
+                    z2r_suz::<false>(ham, sifir, ramp, 1, (width + mn) as i16, maske, sg)
+                },
                 1i16,
                 (wh - 1) as i16,
             )
@@ -1086,7 +1091,7 @@ fn z1_yazmac_avx512(
     }
 }
 
-/// 16 bpc `z3`, `w + h ≤ 32`, `h + min(w, h) ≤ 31`, `w ≤ 16`, `w * h ≥ 32`: sol kenar dizisi
+/// 16 bpc `z3`, `w + h ≤ 32`, `h + min(w, h) ≤ 32`, `w ≤ 16`, `w * h ≥ 32`: sol kenar dizisi
 /// ters çevrilmiş sütun tamponu olarak tek zmm yazmaçta kurulur; konum
 /// `((x + 1) * dy >> 6) + y * inc` (dav1d `ipred_z3_c`), ağırlık parçalar
 /// arasında sabittir.
@@ -1132,7 +1137,14 @@ fn z3_yazmac_avx512(
             (z2r_ust(ham, ramp, ofs, son, bmax), 2 * wh - 2)
         } else {
             let maske = (((1u64 << wh) - 1) & 0xffff_ffff) as u32;
-            (z2r_suz(ham, ramp, ofs, son, maske, sg), wh - 1)
+            let y = if wh > 31 {
+                let hi =
+                    mem::load_u16x32_fill(edge.bytes, edge.topleft - 2 * wh + 2 * from + 64, sifir);
+                z2r_suz::<true>(ham, hi, ramp, ofs, son, maske, sg)
+            } else {
+                z2r_suz::<false>(ham, sifir, ramp, ofs, son, maske, sg)
+            };
+            (y, wh - 1)
         };
         let ters = _mm512_max_epi16(
             _mm512_sub_epi16(_mm512_set1_epi16(max_by as i16), ramp),
@@ -1191,7 +1203,7 @@ fn ipred_z1_16bpc_avx512_giris(
     bitdepth_max: u16,
 ) {
     if width + height <= 32
-        && width + height.min(width) <= 31
+        && width + height.min(width) <= 32
         && width <= 16
         && width * height >= 32
     {
@@ -1786,10 +1798,19 @@ fn z2_dongu_avx512(
 
 /// Kenar süzgeci (`filter_edge`) yazmaçta: `ham` şerit `j`'de `in[j]` taşır; çıktı
 /// şeridi `i`'nin dokunuşu `in[clip(i + t + ofs, 0, son)]`. `maske` şeritleri
-/// süzülür, diğerleri `ham`dan kopyalanır.
+/// süzülür, diğerleri `ham`dan kopyalanır. `IKI`: `son == 32` (33 şerit) için
+/// `in[32]` ikinci kaynaktan (`hi` şerit 0) okunur.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 #[inline]
-fn z2r_suz(ham: __m512i, ramp: __m512i, ofs: i16, son: i16, maske: u32, guc: usize) -> __m512i {
+fn z2r_suz<const IKI: bool>(
+    ham: __m512i,
+    hi: __m512i,
+    ramp: __m512i,
+    ofs: i16,
+    son: i16,
+    maske: u32,
+    guc: usize,
+) -> __m512i {
     let k = [[0i16, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]][guc - 1];
     let sifir = _mm512_setzero_si512();
     let ust = _mm512_set1_epi16(son);
@@ -1798,7 +1819,12 @@ fn z2r_suz(ham: __m512i, ramp: __m512i, ofs: i16, son: i16, maske: u32, guc: usi
             _mm512_max_epi16(_mm512_add_epi16(ramp, _mm512_set1_epi16(t + ofs)), sifir),
             ust,
         );
-        _mm512_permutexvar_epi16(j, ham)
+        if IKI {
+            // 33. şerit (`in[32]`) için ikinci kaynak: tek `vpermi2w`.
+            _mm512_permutex2var_epi16(ham, j, hi)
+        } else {
+            _mm512_permutexvar_epi16(j, ham)
+        }
     };
     let mut s = _mm512_add_epi16(
         _mm512_mullo_epi16(dok(0), _mm512_set1_epi16(k[2])),
@@ -1891,8 +1917,9 @@ fn z2_yazmac_avx512(
         z2r_ust(b_ham, ramp, 0, width as i16, bmax)
     } else if sa > 0 {
         let fe = width.min(max_width);
-        z2r_suz(
+        z2r_suz::<false>(
             b_ham,
+            sifir,
             ramp,
             0,
             width as i16,
@@ -1908,7 +1935,7 @@ fn z2_yazmac_avx512(
     } else if sl > 0 {
         let lf = height.saturating_sub(max_height);
         let m = (((1u64 << height) - 1) & !((1u64 << lf) - 1)) as u32;
-        z2r_suz(a_ham, ramp, 0, height as i16, m, sl)
+        z2r_suz::<false>(a_ham, sifir, ramp, 0, height as i16, m, sl)
     } else {
         a_ham
     };
@@ -2520,7 +2547,7 @@ fn ipred_z3_16bpc_avx512_giris(
     bitdepth_max: u16,
 ) {
     if width + height <= 32
-        && height + width.min(height) <= 31
+        && height + width.min(height) <= 32
         && width <= 16
         && width * height >= 32
         && z3_yazmac_avx512(dst, dst_stride, edge, width, height, angle, bitdepth_max)
