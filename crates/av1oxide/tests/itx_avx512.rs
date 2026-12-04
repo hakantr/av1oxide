@@ -813,6 +813,77 @@ fn p43_itx8_avx512_eob_esikleri_skaler_bit_duzeyi() {
     }
 }
 
+/// Dikdörtgen 64'lü boyutlarda (64x16, 16x64, 64x32, 32x64) eob eşiklerinin iki yanı: katsayılar
+/// gerçek tarama önekinin (`scan[..=eob]`) konumlarında üretilir (bellek düzeni tarama tablosuyla
+/// aynıdır); AVX512ICL çıktısı (piksel + sıfırlanan katsayı tamponu) skalerle bit düzeyinde aynı olmalı.
+#[test]
+fn p43_itx8_avx512_eob_esikleri_dikdortgen_64_skaler_bit_duzeyi() {
+    const T: &str = "itx_avx512::p43_itx8_avx512_eob_esikleri_dikdortgen_64_skaler_bit_duzeyi";
+    let Some((_, tablo)) = avx512_yuvalari(T) else {
+        return;
+    };
+    let _kilit = SAYAC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let skaler_tablo = ItxDsp::scalar_for(BitDepth::Eight).itxfm_add;
+    let mut rng = Rng(0x5043_0004_2026_1204);
+    let esikler: [(TxSize, &[usize]); 4] = [
+        (
+            TxSize::Rtx64x16,
+            &[1, 9, 10, 34, 35, 36, 60, 100, 149, 150, 151, 300, 511],
+        ),
+        (
+            TxSize::Rtx16x64,
+            &[1, 9, 10, 34, 35, 36, 60, 100, 149, 150, 151, 300, 511],
+        ),
+        (TxSize::Rtx64x32, &[1, 9, 35, 134, 135, 136, 137, 300, 1023]),
+        (TxSize::Rtx32x64, &[1, 9, 35, 134, 135, 136, 137, 300, 1023]),
+    ];
+    for (tx, eobler) in esikler {
+        let (w, h) = (tx.width(), tx.height());
+        let (sw, sh) = (w.min(32), h.min(32));
+        let f_avx512 = tablo[tx.index()][TxType::DctDct.index()];
+        let f_skaler = skaler_tablo[tx.index()][TxType::DctDct.index()];
+        for &eob in eobler {
+            for tur in 0..3u8 {
+                let mut c_base = [0i32; 1024];
+                for &rc in &tarama_tablosu(tx)[..=eob] {
+                    let mut v = rng.aralik(-300, 300);
+                    if tur == 1 {
+                        v = v.signum() * (v.abs() % 7 + 1);
+                    }
+                    c_base[usize::from(rc)] = v;
+                }
+                if c_base[0] == 0 {
+                    c_base[0] = 91;
+                }
+                for stride in [w, w + 5] {
+                    let mut dst_ref = vec![0u8; (h - 1) * stride + w];
+                    for (i, v) in dst_ref.iter_mut().enumerate() {
+                        *v = (rng.aralik(0, 255) as u8) ^ ((i as u8 & 1) * 17);
+                    }
+                    let mut dst_avx = dst_ref.clone();
+                    let mut c_ref = c_base;
+                    let mut c_avx = c_base;
+                    let a = (&mut dst_ref[..], &mut c_ref);
+                    f_skaler(a.0, stride, a.1, eob, tx, TxType::DctDct, BitDepth::Eight);
+                    let b = (&mut dst_avx[..], &mut c_avx);
+                    f_avx512(b.0, stride, b.1, eob, tx, TxType::DctDct, BitDepth::Eight);
+                    assert_eq!(
+                        dst_avx, dst_ref,
+                        "{tx:?} eob={eob} tur={tur} stride={stride}: piksel != skaler"
+                    );
+                    assert_eq!(
+                        &c_avx[..sw * sh],
+                        &c_ref[..sw * sh],
+                        "{tx:?} eob={eob} tur={tur}: coeff != skaler"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn p43_itx8_avx512_sozlesme_disi_skaler_devir() {
     const T: &str = "itx_avx512::p43_itx8_avx512_sozlesme_disi_skaler_devir";
@@ -1184,6 +1255,7 @@ fn p43_itx8_avx512_isa_ve_yigin_denetimi() {
                     let sinir = if aktif_ad.contains("dct_dct_64x64_qtr")
                         || aktif_ad.contains("dct_dct_64x32_qtr")
                         || aktif_ad.contains("dct_dct_32x64_qtr")
+                        || aktif_ad.contains("dct_dct_64x16_ceyrek")
                     {
                         // Çeyrek yolların aşamalı biçimi (dav1d yığın düzeni): 1. geçiş çıkışı
                         // (`T`, 2 KB), devrik girdi (`U`, 1 KB), çift parçalar (`ee`/`e`,
