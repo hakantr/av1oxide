@@ -3,6 +3,10 @@
 //! karşılaştırma, doyum (0/255 desenleri), tüm alt piksel konumları ve filtre türleri,
 //! hedef/`prep` ötesinde nöbetçi.
 
+#![cfg_attr(
+    not(target_arch = "x86_64"),
+    allow(unused_imports, dead_code, unused_variables)
+)]
 #![forbid(unsafe_code)]
 
 #[path = "common/helpers.rs"]
