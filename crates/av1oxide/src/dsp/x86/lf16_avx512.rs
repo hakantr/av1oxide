@@ -1141,17 +1141,23 @@ fn lpf_h_sb_16bpc_avx512_giris<const BPC: u32, const PLANE: usize>(
                     let gx = gx0 + c;
                     let ok = if tile {
                         let z = zr[c];
-                        lpf_h_genis16_govde::<BPC, PLANE>(
-                            dst,
-                            stride,
-                            tabs,
-                            gx,
-                            gy_chunk,
-                            n_units,
-                            _mm512_castsi512_si128(z),
-                            _mm512_extracti32x4_epi32::<1>(z),
-                            _mm512_extracti32x4_epi32::<2>(z),
-                        )
+                        // Maske kodu hep sıfırsa süzülecek kenar yok: çağrı atlanır.
+                        let m = _mm512_castsi512_si128(z);
+                        if _mm_test_all_zeros(m, m) != 0 {
+                            true
+                        } else {
+                            lpf_h_genis16_govde::<BPC, PLANE>(
+                                dst,
+                                stride,
+                                tabs,
+                                gx,
+                                gy_chunk,
+                                n_units,
+                                m,
+                                _mm512_extracti32x4_epi32::<1>(z),
+                                _mm512_extracti32x4_epi32::<2>(z),
+                            )
+                        }
                     } else {
                         n_units >= 4
                             && lpf_h_genis16::<BPC, PLANE>(
