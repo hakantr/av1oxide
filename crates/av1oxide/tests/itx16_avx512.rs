@@ -1180,3 +1180,114 @@ fn test_itx10_avx512_eob_esikleri_skaler_bit_duzeyi() {
         }
     }
 }
+
+/// Çeyrek yol (`eob <= 35`, sol-üst 8x8 sıfırdan farklı) çekirdekleri: 8x8 bölgenin tamamı uç
+/// değerler (tek yönlü doyurma, zıt işaret, dama tahtası, rastgele geniş) ve sınır eob'larıyla
+/// (`1`, `2`, `35`; `36` tam yola düşer) skalerle bit düzeyinde aynı. Yolun bütün 16/32 noktalı
+/// kırpma ve yuvarlama dallarını (yuva çifti düzeni, 64 bayt/satır girişler) sınar.
+#[test]
+fn test_itx10_avx512_ceyrek_8x8_uc_degerler_skaler_bit_duzeyi() {
+    const T: &str = "itx16_avx512::test_itx10_avx512_ceyrek_8x8_uc_degerler_skaler_bit_duzeyi";
+    let Some((_, tablo)) = avx512_tablo(T) else {
+        return;
+    };
+    let _kilit = SAYAC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let skaler_tablo = ItxDsp::scalar_for(BitDepth::Ten).itxfm_add;
+    let mut rng = Rng(0x5044_0003_2026_1206);
+    let boyutlar = [
+        TxSize::Tx16x16,
+        TxSize::Rtx16x32,
+        TxSize::Rtx32x16,
+        TxSize::Tx32x32,
+        TxSize::Rtx16x64,
+        TxSize::Rtx32x64,
+    ];
+    for tx in boyutlar {
+        let (w, h) = (tx.width(), tx.height());
+        let sh = h.min(32);
+        let f_avx512 = tablo[tx.index()][TxType::DctDct.index()];
+        let f_skaler = skaler_tablo[tx.index()][TxType::DctDct.index()];
+        let tarama = tarama_tablosu(tx);
+        for eob in [1usize, 2, 9, 20, 35] {
+            for kip in 0..8u8 {
+                let mut c_base = [0i32; 1024];
+                for (i, &rc) in tarama[..=eob].iter().enumerate() {
+                    let rc = usize::from(rc);
+                    let (x, y) = (rc / sh, rc % sh);
+                    assert!(x < 8 && y < 8, "{tx:?} eob={eob}: tarama 8x8 dışında");
+                    c_base[rc] = match kip {
+                        0 => 8_000,
+                        1 => -8_000,
+                        2 => {
+                            if i & 1 == 0 {
+                                8_000
+                            } else {
+                                -8_000
+                            }
+                        }
+                        3 => rng.aralik(-8_000, 8_000),
+                        4 => rng.aralik(-300, 300),
+                        5 => rng.aralik(-3, 3),
+                        6 => {
+                            if y == 0 {
+                                12_000
+                            } else {
+                                -12_000
+                            }
+                        }
+                        _ => {
+                            if x == 0 {
+                                -12_000
+                            } else {
+                                12_000
+                            }
+                        }
+                    };
+                }
+                if c_base[0] == 0 {
+                    c_base[0] = 5;
+                }
+                let stride = w * 2 + 6;
+                let mut dst_ref = vec![0u8; (h - 1) * stride + w * 2];
+                let (cift, _) = dst_ref.as_chunks_mut::<2>();
+                for p in cift {
+                    let v = rng.aralik(0, 1023) as u16;
+                    *p = v.to_le_bytes();
+                }
+                let mut dst_avx = dst_ref.clone();
+                let mut c_ref = c_base;
+                let mut c_avx = c_base;
+                f_skaler(
+                    &mut dst_ref,
+                    stride,
+                    &mut c_ref,
+                    eob,
+                    tx,
+                    TxType::DctDct,
+                    BitDepth::Ten,
+                );
+                f_avx512(
+                    &mut dst_avx,
+                    stride,
+                    &mut c_avx,
+                    eob,
+                    tx,
+                    TxType::DctDct,
+                    BitDepth::Ten,
+                );
+                let n = w.min(32) * sh;
+                assert_eq!(
+                    dst_avx, dst_ref,
+                    "{tx:?} eob={eob} kip={kip}: piksel != skaler"
+                );
+                assert_eq!(
+                    &c_avx[..n],
+                    &c_ref[..n],
+                    "{tx:?} eob={eob} kip={kip}: coeff != skaler"
+                );
+            }
+        }
+    }
+}
