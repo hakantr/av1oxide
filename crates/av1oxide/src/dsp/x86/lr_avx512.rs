@@ -672,12 +672,37 @@ fn serit_onceden_getir(dst: &[u8], stride: usize, w: usize, h: usize) {
     }
 }
 
+/// [`serit_onceden_getir`]'in sütun sıralı eşi: Wiener şeritleri sütun sırasıyla yürür, ilk
+/// şeridin satır başı çizgileri önce gelmelidir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn serit_onceden_getir_sutun(dst: &[u8], stride: usize, w: usize, h: usize) {
+    let p = dst.as_ptr();
+    let mut x = 0usize;
+    while x < w {
+        for r in 0..h {
+            _mm_prefetch::<{ _MM_HINT_T0 }>(p.wrapping_add(r * stride + x).cast());
+        }
+        x += 64;
+    }
+    // Sonraki birimin (sağdaki `w` sütun) satır başı çizgileri: sütun sıralı yürüyüş donanım
+    // akış önceden getiricisini kullanamaz; getirme bir çağrı öncesinden başlar.
+    for r in 0..h {
+        let mut x = w;
+        while x < 2 * w {
+            _mm_prefetch::<{ _MM_HINT_T0 }>(p.wrapping_add(r * stride + x).cast());
+            x += 64;
+        }
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 fn wiener_avx512_giris(dst: &mut [u8], c: &LrCtx<'_>, h: usize, filter: &[[i16; 8]; 2]) {
-    serit_onceden_getir(dst, c.stride, c.w, h);
     if let Some(k) = WienerK::yeni(filter).filter(|_| h <= SERIT_H_MAX) {
+        serit_onceden_getir_sutun(dst, c.stride, c.w, h);
         return wiener_hizli_giris(dst, c, h, &k);
     }
+    serit_onceden_getir(dst, c.stride, c.w, h);
     let fh = &filter[0];
     let fv = &filter[1];
     let mut st = WienerAvx512State {
