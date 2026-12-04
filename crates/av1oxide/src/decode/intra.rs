@@ -1548,6 +1548,17 @@ struct BufPoolInner {
     tile_px: Vec<Vec<u8>>,
 }
 
+/// Test kancası: sıfırdan farklıysa havuza iade edilen karo tamponları bu bayt
+/// desenine doldurulur (kirli yeniden kullanımın çıktıyı etkilemediğini kanıtlamak için).
+#[cfg(test)]
+pub(crate) static HAVUZ_ZEHIR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Test sayaçları: havuzdan gerçekten alınan karo piksel tamponu / refmvs ızgarası sayısı.
+#[cfg(test)]
+pub(crate) static HAVUZ_ISABET: [core::sync::atomic::AtomicUsize; 2] = [
+    core::sync::atomic::AtomicUsize::new(0),
+    core::sync::atomic::AtomicUsize::new(0),
+];
+
 /// Kareler arası sınırlı tampon geri dönüşüm havuzu (`F8b-1` / `4.A.1`, `%100 #![forbid(unsafe_code)]`).
 ///
 /// Kare çözümü sonunda düşen çalışma tamponlarını (`LfFrame`, `Blocks`, `CdefState`,
@@ -1623,6 +1634,8 @@ impl DecodeBufPool {
         }
         let mut g = self.inner.lock();
         if let Some(pos) = g.tile_px.iter().rposition(|v| v.len() == len) {
+            #[cfg(test)]
+            HAVUZ_ISABET[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             return g.tile_px.swap_remove(pos);
         }
         Vec::new()
@@ -1634,6 +1647,15 @@ impl DecodeBufPool {
         allow(dead_code)
     )]
     fn put_tile_px(&self, v: Vec<u8>) {
+        #[cfg(test)]
+        let v = {
+            let mut v = v;
+            let z = HAVUZ_ZEHIR.load(core::sync::atomic::Ordering::Relaxed);
+            if z != 0 {
+                v.fill(z);
+            }
+            v
+        };
         const MAX_TILE_PX_BYTES: usize = 192 << 20;
         if v.is_empty() {
             return;
@@ -1646,13 +1668,34 @@ impl DecodeBufPool {
     }
 
     fn take_tile_mv_grid(&self) -> Vec<RefBlock> {
-        self.inner.lock().tile_mv_grids.pop().unwrap_or_default()
+        let g = self.inner.lock().tile_mv_grids.pop().unwrap_or_default();
+        #[cfg(test)]
+        if !g.is_empty() {
+            HAVUZ_ISABET[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        g
     }
 
     fn put_tile_mv_grid(&self, grid: Vec<RefBlock>) {
         if grid.is_empty() {
             return;
         }
+        #[cfg(test)]
+        let grid = {
+            let mut grid = grid;
+            let z = HAVUZ_ZEHIR.load(core::sync::atomic::Ordering::Relaxed);
+            if z != 0 {
+                let b = z;
+                let w = i16::from_ne_bytes([b, b]);
+                grid.fill(RefBlock {
+                    mv: [Mv { y: w, x: w }; 2],
+                    ref_pair: [b as i8; 2],
+                    bs: b,
+                    mf: b,
+                });
+            }
+            grid
+        };
         // En çok dört boş karo ızgarası, toplamda bir 8K kare kadar 4×4 hücre.
         const MAX_CACHED_CELLS: usize = (8192 / 4) * (4352 / 4);
         let mut g = self.inner.lock();
@@ -11612,6 +11655,31 @@ fn boru_hatti_coz(
     Err(Error::Unsupported("SB satırı boru hattı bu hedefte yok"))
 }
 
+/// Karo birleştirme görevlerinin satır dilimi boyutları (piksel, tmvs). Üretimde
+/// sabit 128/32; birim testler küçük değer verip dilim sınırlarını zorlar.
+#[cfg(test)]
+pub(crate) static TEST_DILIM: [core::sync::atomic::AtomicUsize; 2] = [
+    core::sync::atomic::AtomicUsize::new(0),
+    core::sync::atomic::AtomicUsize::new(0),
+];
+
+#[inline]
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+fn birlestirme_dilimleri() -> (usize, usize) {
+    #[cfg(test)]
+    {
+        use core::sync::atomic::Ordering::Relaxed;
+        let (a, b) = (TEST_DILIM[0].load(Relaxed), TEST_DILIM[1].load(Relaxed));
+        if a != 0 && b != 0 {
+            return (a, b);
+        }
+    }
+    (128, 32)
+}
+
 /// Karedeki tüm `(tile_row, tile_col)` karolarını kalıcı `WorkerPool` üzerinde
 /// paralel çözer ve sonuçları deterministik `(tile_row, tile_col)` sırasıyla
 /// `dec`, `tile_cdfs` ve `tmvs` içine birleştirir (`ADR-0004` §3.1, `F8b-2`).
@@ -12521,12 +12589,11 @@ fn decode_tiles_parallel(
                 // Görevler satır dilimleri hâlinde bölünür: 16 iş parçacığına yayılan ince
                 // taneli birleştirme (karo satırı başına tek görev, en uzun görevin süresiyle
                 // sınırlıydı).
-                const PIC_DILIM_SATIR: usize = 128;
-                const TMV_DILIM_SATIR: usize = 32;
+                let (pic_dilim_satir, tmv_dilim_satir) = birlestirme_dilimleri();
                 let tasks_cap = wave_r_count * 4
                     + 2
-                    + (dec.pic.height.div_ceil(PIC_DILIM_SATIR) + 2) * 2
-                    + dec.bh.div_ceil(TMV_DILIM_SATIR * 2) * usize::from(save_tmvs)
+                    + (dec.pic.height.div_ceil(pic_dilim_satir) + 2) * 2
+                    + dec.bh.div_ceil(tmv_dilim_satir * 2) * usize::from(save_tmvs)
                     + 8;
                 let mut tasks: Vec<ScopedMergeTask<'_>> = Vec::new();
                 tasks
@@ -12563,7 +12630,7 @@ fn decode_tiles_parallel(
                         rem = rest;
                         let mut y = cur_y;
                         while !band.is_empty() {
-                            let take = (TMV_DILIM_SATIR * tmvs_stride.max(1)).min(band.len());
+                            let take = (tmv_dilim_satir * tmvs_stride.max(1)).min(band.len());
                             let (chunk, tail) = band.split_at_mut(take);
                             band = tail;
                             tasks.push(ScopedMergeTask::TemporalMvStrip {
@@ -12571,7 +12638,7 @@ fn decode_tiles_parallel(
                                 dst_y0: y,
                                 tiles: row_tiles,
                             });
-                            y += TMV_DILIM_SATIR;
+                            y += tmv_dilim_satir;
                         }
                         cur_y = y1;
                     }
@@ -12606,7 +12673,7 @@ fn decode_tiles_parallel(
                             };
                             let (mut band, rest) = rem.split_at_mut(take_bytes);
                             rem = rest;
-                            let chunk_rows = (PIC_DILIM_SATIR >> sv).max(1);
+                            let chunk_rows = (pic_dilim_satir >> sv).max(1);
                             let mut y = cur_y;
                             while !band.is_empty() {
                                 let take = (chunk_rows * dst_stride.max(1)).min(band.len());
@@ -12650,7 +12717,7 @@ fn decode_tiles_parallel(
                         rem = rest;
                         let mut y = cur_y;
                         while !band.is_empty() {
-                            let take = (PIC_DILIM_SATIR * dst_stride.max(1)).min(band.len());
+                            let take = (pic_dilim_satir * dst_stride.max(1)).min(band.len());
                             let (chunk, tail) = band.split_at_mut(take);
                             band = tail;
                             tasks.push(ScopedMergeTask::PicStrip {
@@ -12662,7 +12729,7 @@ fn decode_tiles_parallel(
                                 sv: 0,
                                 tiles: row_tiles,
                             });
-                            y += PIC_DILIM_SATIR;
+                            y += pic_dilim_satir;
                         }
                         cur_y = y1;
                     }

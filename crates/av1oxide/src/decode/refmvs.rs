@@ -2459,6 +2459,58 @@ mod tests {
         );
     }
 
+    /// Karo refmvs ızgarası kirli yeniden kullanılır (`fork_for_tile`, aynı boyutlu havuz ızgarası):
+    /// karo tamamen örtüldükten sonra `save_tile_temporal` çıktısı, ızgara 0xA5/0x55/0xFF ile
+    /// zehirlense de temiz (`INVALID_BLOCK`) ızgarayla aynıdır ve sağ dolgu (karo genişliği
+    /// dışındaki sütunlar) yazılmaz. (`karo_temporal_haritasi_sag_dolguyu_korur` testinin
+    /// gevşetilen "ızgara temiz" iddiasını telafi eder.)
+    #[test]
+    fn karo_izgarasi_zehirli_havuz_sag_dolgu_cikti_etkilemez() {
+        let sentinel = TemporalBlock {
+            mv: Mv { y: 123, x: -456 },
+            ref_: 6,
+        };
+        let tile = TileBounds {
+            row_start: 0,
+            row_end: 8,
+            col_start: 0,
+            col_end: 8,
+        };
+        let kos = |grid: Vec<RefBlock>| {
+            let mut base = RefMvs::new_empty(32, 32, crate::dsp::refmvs::RefmvsDsp::SCALAR);
+            base.mfmv_sign = [1; 7];
+            let mut t = base.fork_for_tile(tile, true, grid).expect("karo refmvs");
+            // Karo (8x8 4x4-birimi) tamamen örtülür: inter, intra, farklı ref karışımı.
+            t.splat_inter(0, 0, 4, 4, 17, Mv { y: 16, x: 24 }, 0, false, 3);
+            t.splat_intra(4, 0, 4, 4, 17);
+            t.splat_inter(0, 4, 4, 4, 17, Mv { y: -8, x: 40 }, 2, false, 1);
+            t.splat_inter(4, 4, 4, 4, 17, Mv { y: 8, x: -8 }, 1, false, 3);
+            let stride = 8usize;
+            let mut out = alloc::vec![sentinel; stride * 4];
+            t.save_tile_temporal(&mut out, stride, 0, tile.row_end, tile.col_end);
+            (t.grid.len(), out)
+        };
+        let temiz_grid = alloc::vec![INVALID_BLOCK; 32 * 32];
+        let (n, ref_out) = kos(temiz_grid);
+        assert_eq!(n, 32 * 32);
+        assert_eq!(ref_out[0].mv, Mv { y: 16, x: 24 });
+        // Karo 4 sütun (8x8 birimi) genişliğinde; sonrası sağ dolgu: yazılmaz.
+        assert!(ref_out[..4].iter().all(|b| *b != sentinel));
+        assert_eq!(ref_out[4], sentinel, "sağ dolgu yazılmamalı");
+        for z in [0xA5u8, 0x55, 0xFF] {
+            let w = i16::from_ne_bytes([z, z]);
+            let zehir = RefBlock {
+                mv: [Mv { y: w, x: w }; 2],
+                ref_pair: [z as i8; 2],
+                bs: z,
+                mf: z,
+            };
+            let (n, out) = kos(alloc::vec![zehir; 32 * 32]);
+            assert_eq!(n, 32 * 32);
+            assert_eq!(out, ref_out, "zehir {z:#x}: karo temporal çıktısı değişti");
+        }
+    }
+
     #[test]
     fn karo_temporal_haritasi_sag_dolguyu_korur() {
         let sentinel = TemporalBlock {
