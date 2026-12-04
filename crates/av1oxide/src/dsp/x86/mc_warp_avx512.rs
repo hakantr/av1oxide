@@ -15,7 +15,7 @@
 //! bir satırdaki 8 süzgeç tablonun birkaç **ardışık** girişinden gelir. Süzgeçler
 //! `vpgatherdq` ile toplanmaz: `K` (8/16/32) ardışık giriş yazmaçlara yüklenip
 //! `vpermq`/`vpermt2q`/`vpermd` ile seçilir ([`permuta`], `yatay` çift satır
-//! yolu). Yalnız `7·|a|` ≥ 31744 iken `vpgatherdq` kalır (dizin `& 255`, 256
+//! yolu). Yatay süzgeçte `7·|a| + |b|` ≥ 64512 (ve dikeyde `7·|c|` ≥ 31744) iken `vpgatherdq` kalır (dizin `& 255`, 256
 //! girişli [`super::mc_warp::WARP_V256`]).
 //!
 //! - **Yatay** (`govde`): iki kaynak satırı tek zmm'de (16 dword = 2 satır × 8
@@ -52,13 +52,13 @@ use core::arch::x86_64::{
     _mm256_set1_epi32, _mm256_setr_epi32, _mm256_srai_epi32, _mm256_sub_epi32, _mm512_add_epi32,
     _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepi32_epi16, _mm512_cvtepi64_epi16,
     _mm512_cvtepu32_epi64, _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32,
-    _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_mask_blend_epi64,
-    _mm512_maskz_permutex2var_epi8, _mm512_max_epi32, _mm512_mullo_epi32,
+    _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_mask_blend_epi32,
+    _mm512_mask_blend_epi64, _mm512_maskz_permutex2var_epi8, _mm512_max_epi32, _mm512_mullo_epi32,
     _mm512_permutex2var_epi32, _mm512_permutex2var_epi64, _mm512_permutexvar_epi8,
     _mm512_permutexvar_epi16, _mm512_permutexvar_epi32, _mm512_permutexvar_epi64,
     _mm512_set1_epi32, _mm512_set1_epi64, _mm512_setr_epi32, _mm512_setzero_si512,
-    _mm512_srai_epi32, _mm512_srli_epi64, _mm512_sub_epi32, _mm512_test_epi64_mask,
-    _mm512_zextsi128_si512, _mm512_zextsi256_si512,
+    _mm512_srai_epi32, _mm512_srli_epi64, _mm512_sub_epi32, _mm512_test_epi32_mask,
+    _mm512_test_epi64_mask, _mm512_zextsi128_si512, _mm512_zextsi256_si512,
 };
 
 /// Filtre indeksi `64 + ((t + 512) >> 10)`'un toplamsal sabiti (`t`'ye
@@ -322,7 +322,7 @@ macro_rules! warp_dikey {
 pub(super) use {warp_dikey_kur, warp_dikey_q, warp_pencere};
 
 /// Warp gövdesi: `T = false` → `warp8x8` (bayt), `true` → `warp8x8t` (`i16`).
-/// Yatay ve dikey süzgeç seçim kademeleri (`KH`: 16/32/0 = gather, `KV`: 8/32/0)
+/// Yatay ve dikey süzgeç seçim kademeleri (`KH`: 16/32/64/0 = gather, `KV`: 8/32/0)
 /// derleme zamanı parametresidir; her birleşim yatay ve dikey gövdeyi tek
 /// işlevde birleştirir (ara satır çiftleri yazmaçta kalır, bellek turu yok).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -353,6 +353,8 @@ fn warp_govde<const T: bool>(
         dikey_sec!(16)
     } else if ka < 31744 {
         dikey_sec!(32)
+    } else if ka < 64512 {
+        dikey_sec!(64)
     } else {
         dikey_sec!(0)
     }
@@ -427,6 +429,25 @@ fn govde<const KH: usize, const KV: usize>(
                     _mm512_permutexvar_epi32(idx, load_i32x16_d(chunk(&WARP_VL, tb))),
                     _mm512_permutexvar_epi32(idx, load_i32x16_d(chunk(&WARP_VH, tb))),
                 )
+            } else if KH == 64 {
+                // 64 giriş: iki `vpermt2d` (32'şer) + bit 5 ile seçim.
+                let m32 = _mm512_test_epi32_mask(idx, _mm512_set1_epi32(32));
+                let sec = |t: &[i32; 288]| {
+                    _mm512_mask_blend_epi32(
+                        m32,
+                        _mm512_permutex2var_epi32(
+                            load_i32x16_d(chunk(t, tb)),
+                            idx,
+                            load_i32x16_d(chunk(t, tb + 16)),
+                        ),
+                        _mm512_permutex2var_epi32(
+                            load_i32x16_d(chunk(t, tb + 32)),
+                            idx,
+                            load_i32x16_d(chunk(t, tb + 48)),
+                        ),
+                    )
+                };
+                (sec(&WARP_VL), sec(&WARP_VH))
             } else {
                 (
                     _mm512_permutex2var_epi32(
