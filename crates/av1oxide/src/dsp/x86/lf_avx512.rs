@@ -1534,6 +1534,246 @@ fn genis_yukle(src: &[u8], n: usize) -> __m512i {
     }
 }
 
+// Aşağıdaki süzgeç parçaları makrodur: `fn` olarak ayrı kalınca derleyici büyük
+// çağıranlara açmıyor ve 14 zmm'lik diziler her çağrıda yığına iniyordu.
+
+/// Dar süzgeç (dav1d `loop_filter` wd4 dalı): `use4` şeritlerinde `p1..q1`.
+macro_rules! genis_dar {
+    ($o:expr, $h:expr, $use4:expr) => {{
+        let o: &mut [__m512i; 14] = $o;
+        let (h, use4) = ($h, $use4);
+        let (p1, p0, q0, q1) = (o[5], o[6], o[7], o[8]);
+        let hev =
+            _mm512_cmpgt_epu8_mask(fark_u8(p1, p0), h) | _mm512_cmpgt_epu8_mask(fark_u8(q1, q0), h);
+        let sb = _mm512_set1_epi8(-128);
+        let (ps1, ps0) = (_mm512_xor_si512(p1, sb), _mm512_xor_si512(p0, sb));
+        let (qs0, qs1) = (_mm512_xor_si512(q0, sb), _mm512_xor_si512(q1, sb));
+        let mut f = _mm512_maskz_mov_epi8(hev, _mm512_subs_epi8(ps1, qs1));
+        let t = _mm512_subs_epi8(qs0, ps0);
+        f = _mm512_adds_epi8(f, t);
+        f = _mm512_adds_epi8(f, t);
+        f = _mm512_adds_epi8(f, t);
+        let f1 = sra3_i8(_mm512_adds_epi8(f, _mm512_set1_epi8(4)));
+        let f2 = sra3_i8(_mm512_adds_epi8(f, _mm512_set1_epi8(3)));
+        let np0 = _mm512_xor_si512(_mm512_adds_epi8(ps0, f2), sb);
+        let nq0 = _mm512_xor_si512(_mm512_subs_epi8(qs0, f1), sb);
+        let f3 = sra1_i8(_mm512_adds_epi8(f1, _mm512_set1_epi8(1)));
+        let np1 = _mm512_xor_si512(_mm512_adds_epi8(ps1, f3), sb);
+        let nq1 = _mm512_xor_si512(_mm512_subs_epi8(qs1, f3), sb);
+        o[6] = _mm512_mask_blend_epi8(use4, o[6], np0);
+        o[7] = _mm512_mask_blend_epi8(use4, o[7], nq0);
+        let nh = use4 & !hev;
+        o[5] = _mm512_mask_blend_epi8(nh, o[5], np1);
+        o[8] = _mm512_mask_blend_epi8(nh, o[8], nq1);
+    }};
+}
+
+/// Bir yarıda wd8 çıktıları (`p2..q2`).
+macro_rules! duz8_yari {
+    ($x:expr) => {{
+        let x: &[__m512i; 14] = $x;
+        let (p3, p2, p1, p0, q0, q1, q2, q3) = (x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10]);
+        [
+            yuv3(t16(t16(t16(k2(p3), p3), k2(p2)), t16(t16(p1, p0), q0))),
+            yuv3(t16(t16(k2(p3), p2), t16(t16(k2(p1), p0), t16(q0, q1)))),
+            yuv3(t16(t16(t16(p3, p2), t16(p1, k2(p0))), t16(t16(q0, q1), q2))),
+            yuv3(t16(t16(t16(p2, p1), t16(p0, k2(q0))), t16(t16(q1, q2), q3))),
+            yuv3(t16(t16(t16(p1, p0), t16(q0, k2(q1))), t16(q2, k2(q3)))),
+            yuv3(t16(t16(t16(p0, q0), t16(q1, k2(q2))), t16(k2(q3), q3))),
+        ]
+    }};
+}
+
+/// Bir yarıda wd6 çıktıları (`p1..q1`).
+macro_rules! duz6_yari {
+    ($x:expr) => {{
+        let x: &[__m512i; 14] = $x;
+        let (p2, p1, p0, q0, q1, q2) = (x[4], x[5], x[6], x[7], x[8], x[9]);
+        [
+            yuv3(t16(t16(t16(k2(p2), p2), k2(p1)), t16(k2(p0), q0))),
+            yuv3(t16(t16(p2, k2(p1)), t16(t16(k2(p0), k2(q0)), q1))),
+            yuv3(t16(t16(p1, k2(p0)), t16(t16(k2(q0), k2(q1)), q2))),
+            yuv3(t16(t16(p0, k2(q0)), t16(k2(q1), t16(k2(q2), q2)))),
+        ]
+    }};
+}
+
+/// Bir yarıda wd16 çıktıları (`p5..q5`): dav1d gibi kayan toplamla; her
+/// çıktı bir öncekinden dört terimlik farkla elde edilir.
+macro_rules! duz16_yari {
+    ($x:expr) => {{
+        let x: &[__m512i; 14] = $x;
+        let (p6, p5, p4, p3, p2, p1, p0) = (x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
+        let (q0, q1, q2, q3, q4, q5, q6) = (x[7], x[8], x[9], x[10], x[11], x[12], x[13]);
+        let sh = |v: __m512i| _mm512_srli_epi16::<4>(v);
+        // 7·p6 + 2·p5 + 2·p4 + p3 + p2 + p1 + p0 + q0 + 8
+        let p6x7 = _mm512_sub_epi16(_mm512_slli_epi16::<3>(p6), p6);
+        let mut s = t16(
+            t16(p6x7, k2(t16(p5, p4))),
+            t16(t16(t16(p3, p2), t16(p1, p0)), t16(q0, _mm512_set1_epi16(8))),
+        );
+        let mut o = [s; 12];
+        o[0] = sh(s);
+        s = kaydir16(s, p3, q1, p6, p6);
+        o[1] = sh(s);
+        s = kaydir16(s, p2, q2, p6, p5);
+        o[2] = sh(s);
+        s = kaydir16(s, p1, q3, p6, p4);
+        o[3] = sh(s);
+        s = kaydir16(s, p0, q4, p6, p3);
+        o[4] = sh(s);
+        s = kaydir16(s, q0, q5, p6, p2);
+        o[5] = sh(s);
+        s = kaydir16(s, q1, q6, p6, p1);
+        o[6] = sh(s);
+        s = kaydir16(s, q2, q6, p5, p0);
+        o[7] = sh(s);
+        s = kaydir16(s, q3, q6, p4, q0);
+        o[8] = sh(s);
+        s = kaydir16(s, q4, q6, p3, q1);
+        o[9] = sh(s);
+        s = kaydir16(s, q5, q6, p2, q2);
+        o[10] = sh(s);
+        s = kaydir16(s, q6, q6, p1, q3);
+        o[11] = sh(s);
+        o
+    }};
+}
+
+/// Luma wd8 düz süzgeci: `use_flat` şeritlerinde `p2..q2`.
+macro_rules! genis_duz8 {
+    ($o:expr, $m:expr) => {{
+        let o: &mut [__m512i; 14] = $o;
+        let m: u64 = $m;
+        let z = _mm512_setzero_si512();
+        let (mut lo, mut hi) = ([z; 14], [z; 14]);
+        for k in 0..14 {
+            lo[k] = _mm512_unpacklo_epi8(o[k], z);
+            hi[k] = _mm512_unpackhi_epi8(o[k], z);
+        }
+        let a = duz8_yari!(&lo);
+        let b = duz8_yari!(&hi);
+        for j in 0..6 {
+            o[4 + j] = _mm512_mask_blend_epi8(m, o[4 + j], _mm512_packus_epi16(a[j], b[j]));
+        }
+    }};
+}
+
+/// Kroma wd6 düz süzgeci: `use_flat` şeritlerinde `p1..q1`.
+macro_rules! genis_duz6 {
+    ($o:expr, $m:expr) => {{
+        let o: &mut [__m512i; 14] = $o;
+        let m: u64 = $m;
+        let z = _mm512_setzero_si512();
+        let (mut lo, mut hi) = ([z; 14], [z; 14]);
+        for k in 0..14 {
+            lo[k] = _mm512_unpacklo_epi8(o[k], z);
+            hi[k] = _mm512_unpackhi_epi8(o[k], z);
+        }
+        let a = duz6_yari!(&lo);
+        let b = duz6_yari!(&hi);
+        for j in 0..4 {
+            o[5 + j] = _mm512_mask_blend_epi8(m, o[5 + j], _mm512_packus_epi16(a[j], b[j]));
+        }
+    }};
+}
+
+/// Luma wd16 düz süzgeci: `use16` şeritlerinde `p5..q5`.
+macro_rules! genis_duz16 {
+    ($o:expr, $m:expr) => {{
+        let o: &mut [__m512i; 14] = $o;
+        let m: u64 = $m;
+        let z = _mm512_setzero_si512();
+        let (mut lo, mut hi) = ([z; 14], [z; 14]);
+        for k in 0..14 {
+            lo[k] = _mm512_unpacklo_epi8(o[k], z);
+            hi[k] = _mm512_unpackhi_epi8(o[k], z);
+        }
+        let a = duz16_yari!(&lo);
+        let b = duz16_yari!(&hi);
+        for j in 0..12 {
+            o[1 + j] = _mm512_mask_blend_epi8(m, o[1 + j], _mm512_packus_epi16(a[j], b[j]));
+        }
+    }};
+}
+
+/// Ortak süzgeç gövdesi (satır içi açılan makro; `fn` olarak ayrı kalınca
+/// çağrı sınırında 14 zmm yığına iniyordu): `$o` (`0 = p6 … 13 = q6`)
+/// yerel `[__m512i; 14]` dizisinden süzülmüş değerleri yerinde yazar;
+/// değişen aralığı `(w0, w1)` döndürür.
+macro_rules! genis_suz {
+    ($plane:expr, $o:expr, $e:expr, $iv:expr, $h:expr, $act:expr, $wide:expr, $w16:expr) => {{
+        let (e, iv, h, act, wide, w16) = ($e, $iv, $h, $act, $wide, $w16);
+        let o: &mut [__m512i; 14] = $o;
+        'suz: {
+        // Süzgeçler yalnız kendi (ayrık) şerit kümelerine yazar ve şerit bazında
+    // hesaplar; bu yüzden tek dizi üzerinde yerinde çalışmak sonucu değiştirmez.
+    let r = &*o;
+    let (p3, p2, p1, p0) = (r[3], r[4], r[5], r[6]);
+    let (q0, q1, q2, q3) = (r[7], r[8], r[9], r[10]);
+    let (p6, p5, p4, q4, q5, q6) = (r[0], r[1], r[2], r[11], r[12], r[13]);
+    let one = _mm512_set1_epi8(1);
+    let le = |a: __m512i, b: __m512i| _mm512_cmple_epu8_mask(a, b);
+    let ap1p0 = fark_u8(p1, p0);
+    let aq1q0 = fark_u8(q1, q0);
+    let ap0q0 = fark_u8(p0, q0);
+    let ap1q1 = fark_u8(p1, q1);
+    let half = _mm512_and_si512(_mm512_srli_epi16::<1>(ap1q1), _mm512_set1_epi8(0x7F));
+    let mut fm = le(ap1p0, iv)
+        & le(aq1q0, iv)
+        & le(_mm512_adds_epu8(_mm512_adds_epu8(ap0q0, ap0q0), half), e)
+        & act;
+    let mut flat8in = 0u64;
+    if wide != 0 {
+        let c6 = le(fark_u8(p2, p1), iv) & le(fark_u8(q2, q1), iv);
+        let mut f_in =
+            le(fark_u8(p2, p0), one) & le(ap1p0, one) & le(aq1q0, one) & le(fark_u8(q2, q0), one);
+        let c = if $plane == 0 {
+            f_in &= le(fark_u8(p3, p0), one) & le(fark_u8(q3, q0), one);
+            c6 & le(fark_u8(p3, p2), iv) & le(fark_u8(q3, q2), iv)
+        } else {
+            c6
+        };
+        fm &= !wide | c;
+        flat8in = f_in & wide;
+    }
+    if fm == 0 {
+        break 'suz (0, 0);
+    }
+    let mut use16 = 0u64;
+    if w16 != 0 {
+        let f_out = le(fark_u8(p6, p0), one)
+            & le(fark_u8(p5, p0), one)
+            & le(fark_u8(p4, p0), one)
+            & le(fark_u8(q4, q0), one)
+            & le(fark_u8(q5, q0), one)
+            & le(fark_u8(q6, q0), one);
+        use16 = fm & w16 & flat8in & f_out;
+    }
+    let use_flat = fm & wide & flat8in & !use16;
+    let use4 = fm & !use16 & !use_flat;
+    if use4 != 0 {
+        genis_dar!(o, h, use4);
+    }
+    if use_flat != 0 {
+        if $plane == 0 {
+            genis_duz8!(o, use_flat);
+        } else {
+            genis_duz6!(o, use_flat);
+        }
+    }
+    if use16 != 0 {
+        genis_duz16!(o, use16);
+        (1, 13)
+    } else if use_flat != 0 {
+        if $plane == 0 { (4, 10) } else { (5, 9) }
+    } else {
+        (5, 9)
+    }
+        }
+    }};
+}
+
 /// Bir kenar satırındaki en çok 16 birimi (64 piksel) süzer. Satır
 /// erişimleri sınırın dışına taşacaksa `false` döner (çağıran parçayı eski
 /// yoldan işler).
@@ -1640,7 +1880,7 @@ fn lpf_v_genis_avx512<const PLANE: usize>(
         )*};
     }
     yukle!(0 1 2 3 4 5 6 7 8 9 10 11 12 13);
-    let (w0, w1) = genis_suz::<PLANE>(&mut r, e, iv, h, act, wide, w16);
+    let (w0, w1) = genis_suz!(PLANE, &mut r, e, iv, h, act, wide, w16);
     macro_rules! sakla {
         ($($k:literal)*) => {$(
             if w0 <= $k && $k < w1 {
@@ -1650,87 +1890,6 @@ fn lpf_v_genis_avx512<const PLANE: usize>(
     }
     sakla!(0 1 2 3 4 5 6 7 8 9 10 11 12 13);
     true
-}
-
-/// Ortak süzgeç gövdesi: `r` (`0 = p6 … 13 = q6`) satır/sütun vektörlerinden
-/// süzülmüş değerleri `o`'ya yazar; değişen aralığı `(w0, w1)` döndürür
-/// (hiçbir şerit süzülmediyse boş aralık).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn genis_suz<const PLANE: usize>(
-    o: &mut [__m512i; 14],
-    e: __m512i,
-    iv: __m512i,
-    h: __m512i,
-    act: u64,
-    wide: u64,
-    w16: u64,
-) -> (usize, usize) {
-    // Süzgeçler yalnız kendi (ayrık) şerit kümelerine yazar ve şerit bazında
-    // hesaplar; bu yüzden tek dizi üzerinde yerinde çalışmak sonucu değiştirmez.
-    let r = &*o;
-    let (p3, p2, p1, p0) = (r[3], r[4], r[5], r[6]);
-    let (q0, q1, q2, q3) = (r[7], r[8], r[9], r[10]);
-    let (p6, p5, p4, q4, q5, q6) = (r[0], r[1], r[2], r[11], r[12], r[13]);
-    let one = _mm512_set1_epi8(1);
-    let le = |a: __m512i, b: __m512i| _mm512_cmple_epu8_mask(a, b);
-    let ap1p0 = fark_u8(p1, p0);
-    let aq1q0 = fark_u8(q1, q0);
-    let ap0q0 = fark_u8(p0, q0);
-    let ap1q1 = fark_u8(p1, q1);
-    let half = _mm512_and_si512(_mm512_srli_epi16::<1>(ap1q1), _mm512_set1_epi8(0x7F));
-    let mut fm = le(ap1p0, iv)
-        & le(aq1q0, iv)
-        & le(_mm512_adds_epu8(_mm512_adds_epu8(ap0q0, ap0q0), half), e)
-        & act;
-    let mut flat8in = 0u64;
-    if wide != 0 {
-        let c6 = le(fark_u8(p2, p1), iv) & le(fark_u8(q2, q1), iv);
-        let mut f_in =
-            le(fark_u8(p2, p0), one) & le(ap1p0, one) & le(aq1q0, one) & le(fark_u8(q2, q0), one);
-        let c = if PLANE == 0 {
-            f_in &= le(fark_u8(p3, p0), one) & le(fark_u8(q3, q0), one);
-            c6 & le(fark_u8(p3, p2), iv) & le(fark_u8(q3, q2), iv)
-        } else {
-            c6
-        };
-        fm &= !wide | c;
-        flat8in = f_in & wide;
-    }
-    if fm == 0 {
-        return (0, 0);
-    }
-    let mut use16 = 0u64;
-    if w16 != 0 {
-        let f_out = le(fark_u8(p6, p0), one)
-            & le(fark_u8(p5, p0), one)
-            & le(fark_u8(p4, p0), one)
-            & le(fark_u8(q4, q0), one)
-            & le(fark_u8(q5, q0), one)
-            & le(fark_u8(q6, q0), one);
-        use16 = fm & w16 & flat8in & f_out;
-    }
-    let use_flat = fm & wide & flat8in & !use16;
-    let use4 = fm & !use16 & !use_flat;
-    if use4 != 0 {
-        genis_dar(o, h, use4);
-    }
-    if use_flat != 0 {
-        if PLANE == 0 {
-            genis_duz8(o, use_flat);
-        } else {
-            genis_duz6(o, use_flat);
-        }
-    }
-    if use16 != 0 {
-        genis_duz16(o, use16);
-        (1, 13)
-    } else if use_flat != 0 {
-        if PLANE == 0 { (4, 10) } else { (5, 9) }
-    } else {
-        (5, 9)
-    }
 }
 
 /// Dört 128 bit şeritte aynı anda 16×16 bayt devrik (şerit içi; iki kez
@@ -1882,8 +2041,8 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
 /// seviyesi (ilk `n_units` bayt; sonrası sıfır). Erişim sınırın dışına
 /// taşacaksa `false` döner.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline(never)]
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[inline]
+#[allow(clippy::too_many_arguments)]
 fn lpf_h_genis_govde<const PLANE: usize>(
     dst: &mut [u8],
     stride: usize,
@@ -1895,8 +2054,41 @@ fn lpf_h_genis_govde<const PLANE: usize>(
     lc16: __m128i,
     lp16: __m128i,
 ) -> bool {
+    // Satır sayısı 16'nın katı olan (yaygın) parçalar için sabit `NL`'li ayrı
+    // gövdeler: yükleme/saklama dalları ve diziler derleme zamanında çözülür
+    // ve 16 sütun vektörü yazmaçta kalabilir.
+    macro_rules! cagri {
+        ($nl:literal) => {
+            lpf_h_genis_govde_nl::<PLANE, $nl>(
+                dst, stride, tabs, gx, gy0, n_units, mv16, lc16, lp16,
+            )
+        };
+    }
+    match n_units {
+        4 => cagri!(1),
+        8 => cagri!(2),
+        12 => cagri!(3),
+        16 => cagri!(4),
+        _ => cagri!(0),
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn lpf_h_genis_govde_nl<const PLANE: usize, const NL: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    tabs: &GenisTablo,
+    gx: usize,
+    gy0: usize,
+    n_units: usize,
+    mv16: __m128i,
+    lc16: __m128i,
+    lp16: __m128i,
+) -> bool {
     let x = 4 * gx;
-    let n_rows = 4 * n_units;
+    let n_rows = if NL == 0 { 4 * n_units } else { 16 * NL };
     let row0 = 4 * gy0;
     // `stride` sınırı: satır ofsetlerinin taşmadığını derleyiciye bildirir
     // (satır başına sınır denetimleri tek denetime iner).
@@ -1953,57 +2145,50 @@ fn lpf_h_genis_govde<const PLANE: usize>(
     // zmm'leri yığına taşırıyordu.
     macro_rules! yukle_nl {
         ($nl:literal) => {{
-            let blk = &dst[base..base + (16 * $nl - 1) * stride + 16];
-            macro_rules! ld {
-                ($j:expr) => {
-                    mem::load_u8x16(mem::chunk::<u8, 16>(blk, $j * stride))
-                };
-            }
-            macro_rules! dort {
-                ($r:expr) => {{
-                    let v = _mm512_castsi128_si512(ld!($r));
-                    let v = if $nl > 1 {
-                        _mm512_inserti32x4::<1>(v, ld!(16 + $r))
-                    } else {
-                        v
-                    };
-                    let v = if $nl > 2 {
-                        _mm512_inserti32x4::<2>(v, ld!(32 + $r))
-                    } else {
-                        v
-                    };
-                    if $nl > 3 {
-                        _mm512_inserti32x4::<3>(v, ld!(48 + $r))
-                    } else {
-                        v
+            // Satırlar `Pencere` imleciyle dört satırlık gruplar hâlinde sırayla
+            // tüketilir (adres: grup başına bir `lea`, satır başına çarpma yok).
+            let Some(pw) = mem::Pencere::yeni(dst, base, stride, 16 * $nl, 16) else {
+                return false;
+            };
+            let mut im = pw.imlec::<16>(0);
+            let mut s: [__m512i; 16] = [z0; 16];
+            macro_rules! lane {
+                ($l:literal) => {{
+                    let [a0, a1, a2, a3] = im.satirlar::<4, 16>();
+                    let [a4, a5, a6, a7] = im.satirlar::<4, 16>();
+                    let [a8, a9, a10, a11] = im.satirlar::<4, 16>();
+                    let [a12, a13, a14, a15] = im.satirlar::<4, 16>();
+                    let rows = [
+                        a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
+                    ];
+                    for r in 0..16 {
+                        let x = mem::load_u8x16(rows[r]);
+                        s[r] = if $l == 0 {
+                            _mm512_castsi128_si512(x)
+                        } else {
+                            _mm512_inserti32x4::<$l>(s[r], x)
+                        };
                     }
                 }};
             }
-            zr = [
-                dort!(0),
-                dort!(1),
-                dort!(2),
-                dort!(3),
-                dort!(4),
-                dort!(5),
-                dort!(6),
-                dort!(7),
-                dort!(8),
-                dort!(9),
-                dort!(10),
-                dort!(11),
-                dort!(12),
-                dort!(13),
-                dort!(14),
-                dort!(15),
-            ];
+            lane!(0);
+            if $nl > 1 {
+                lane!(1);
+            }
+            if $nl > 2 {
+                lane!(2);
+            }
+            if $nl > 3 {
+                lane!(3);
+            }
+            zr = s;
         }};
     }
-    match n_rows {
-        16 => yukle_nl!(1),
-        32 => yukle_nl!(2),
-        48 => yukle_nl!(3),
-        64 => yukle_nl!(4),
+    match NL {
+        1 => yukle_nl!(1),
+        2 => yukle_nl!(2),
+        3 => yukle_nl!(3),
+        4 => yukle_nl!(4),
         _ => {
             for (r, zv) in zr.iter_mut().enumerate() {
                 let mut v = z0;
@@ -2027,75 +2212,58 @@ fn lpf_h_genis_govde<const PLANE: usize>(
     let Ok(sutun) = <&mut [__m512i; 14]>::try_from(&mut zr[1..15]) else {
         return false;
     };
-    let (w0, w1) = genis_suz::<PLANE>(sutun, e, iv, h, act, wide, w16);
+    let (w0, w1) = genis_suz!(PLANE, sutun, e, iv, h, act, wide, w16);
     if w0 >= w1 {
         return true;
     }
     devrik16(&mut zr);
     macro_rules! sakla_nl {
         ($nl:literal) => {{
-            let blk = &mut dst[base..base + (16 * $nl - 1) * stride + 16];
-            macro_rules! put {
-                ($j:expr, $x:expr) => {
-                    mem::store_u8x16(mem::chunk_mut::<u8, 16>(blk, $j * stride), $x)
-                };
-            }
-            macro_rules! yaz {
-                ($r:expr, $v:expr) => {{
-                    let v = $v;
-                    put!($r, _mm512_castsi512_si128(v));
-                    if $nl > 1 {
-                        put!(16 + $r, _mm512_extracti32x4_epi32::<1>(v));
+            let Some(mut pw) = mem::PencereMut::yeni(dst, base, stride, 16 * $nl, 16) else {
+                return false;
+            };
+            let mut im = pw.imlec::<16>(0);
+            macro_rules! lane {
+                ($l:literal) => {{
+                    macro_rules! grup {
+                        ($g:literal) => {{
+                            let rows = im.satirlar_mut::<4, 16>();
+                            for (i, d) in rows.into_iter().enumerate() {
+                                let v = zr[4 * $g + i];
+                                mem::store_u8x16(
+                                    d,
+                                    if $l == 0 {
+                                        _mm512_castsi512_si128(v)
+                                    } else {
+                                        _mm512_extracti32x4_epi32::<$l>(v)
+                                    },
+                                );
+                            }
+                        }};
                     }
-                    if $nl > 2 {
-                        put!(32 + $r, _mm512_extracti32x4_epi32::<2>(v));
-                    }
-                    if $nl > 3 {
-                        put!(48 + $r, _mm512_extracti32x4_epi32::<3>(v));
-                    }
+                    grup!(0);
+                    grup!(1);
+                    grup!(2);
+                    grup!(3);
                 }};
             }
-            let [
-                z00,
-                z01,
-                z02,
-                z03,
-                z04,
-                z05,
-                z06,
-                z07,
-                z08,
-                z09,
-                z10,
-                z11,
-                z12,
-                z13,
-                z14,
-                z15,
-            ] = zr;
-            yaz!(0, z00);
-            yaz!(1, z01);
-            yaz!(2, z02);
-            yaz!(3, z03);
-            yaz!(4, z04);
-            yaz!(5, z05);
-            yaz!(6, z06);
-            yaz!(7, z07);
-            yaz!(8, z08);
-            yaz!(9, z09);
-            yaz!(10, z10);
-            yaz!(11, z11);
-            yaz!(12, z12);
-            yaz!(13, z13);
-            yaz!(14, z14);
-            yaz!(15, z15);
+            lane!(0);
+            if $nl > 1 {
+                lane!(1);
+            }
+            if $nl > 2 {
+                lane!(2);
+            }
+            if $nl > 3 {
+                lane!(3);
+            }
         }};
     }
-    match n_rows {
-        16 => sakla_nl!(1),
-        32 => sakla_nl!(2),
-        48 => sakla_nl!(3),
-        64 => sakla_nl!(4),
+    match NL {
+        1 => sakla_nl!(1),
+        2 => sakla_nl!(2),
+        3 => sakla_nl!(3),
+        4 => sakla_nl!(4),
         _ => {
             for (r, zv) in zr.iter().enumerate() {
                 let v = *zv;
@@ -2120,35 +2288,6 @@ fn lpf_h_genis_govde<const PLANE: usize>(
     true
 }
 
-/// Dar süzgeç (dav1d `loop_filter` wd4 dalı): `use4` şeritlerinde `p1..q1`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn genis_dar(o: &mut [__m512i; 14], h: __m512i, use4: u64) {
-    let (p1, p0, q0, q1) = (o[5], o[6], o[7], o[8]);
-    let hev =
-        _mm512_cmpgt_epu8_mask(fark_u8(p1, p0), h) | _mm512_cmpgt_epu8_mask(fark_u8(q1, q0), h);
-    let sb = _mm512_set1_epi8(-128);
-    let (ps1, ps0) = (_mm512_xor_si512(p1, sb), _mm512_xor_si512(p0, sb));
-    let (qs0, qs1) = (_mm512_xor_si512(q0, sb), _mm512_xor_si512(q1, sb));
-    let mut f = _mm512_maskz_mov_epi8(hev, _mm512_subs_epi8(ps1, qs1));
-    let t = _mm512_subs_epi8(qs0, ps0);
-    f = _mm512_adds_epi8(f, t);
-    f = _mm512_adds_epi8(f, t);
-    f = _mm512_adds_epi8(f, t);
-    let f1 = sra3_i8(_mm512_adds_epi8(f, _mm512_set1_epi8(4)));
-    let f2 = sra3_i8(_mm512_adds_epi8(f, _mm512_set1_epi8(3)));
-    let np0 = _mm512_xor_si512(_mm512_adds_epi8(ps0, f2), sb);
-    let nq0 = _mm512_xor_si512(_mm512_subs_epi8(qs0, f1), sb);
-    let f3 = sra1_i8(_mm512_adds_epi8(f1, _mm512_set1_epi8(1)));
-    let np1 = _mm512_xor_si512(_mm512_adds_epi8(ps1, f3), sb);
-    let nq1 = _mm512_xor_si512(_mm512_subs_epi8(qs1, f3), sb);
-    o[6] = _mm512_mask_blend_epi8(use4, o[6], np0);
-    o[7] = _mm512_mask_blend_epi8(use4, o[7], nq0);
-    let nh = use4 & !hev;
-    o[5] = _mm512_mask_blend_epi8(nh, o[5], np1);
-    o[8] = _mm512_mask_blend_epi8(nh, o[8], nq1);
-}
-
 /// `(a + b)`, 16 bit.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
@@ -2170,34 +2309,6 @@ fn yuv3(v: __m512i) -> __m512i {
     _mm512_srli_epi16::<3>(_mm512_add_epi16(v, _mm512_set1_epi16(4)))
 }
 
-/// Bir yarıda wd8 çıktıları (`p2..q2`).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn duz8_yari(x: &[__m512i; 14]) -> [__m512i; 6] {
-    let (p3, p2, p1, p0, q0, q1, q2, q3) = (x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10]);
-    [
-        yuv3(t16(t16(t16(k2(p3), p3), k2(p2)), t16(t16(p1, p0), q0))),
-        yuv3(t16(t16(k2(p3), p2), t16(t16(k2(p1), p0), t16(q0, q1)))),
-        yuv3(t16(t16(t16(p3, p2), t16(p1, k2(p0))), t16(t16(q0, q1), q2))),
-        yuv3(t16(t16(t16(p2, p1), t16(p0, k2(q0))), t16(t16(q1, q2), q3))),
-        yuv3(t16(t16(t16(p1, p0), t16(q0, k2(q1))), t16(q2, k2(q3)))),
-        yuv3(t16(t16(t16(p0, q0), t16(q1, k2(q2))), t16(k2(q3), q3))),
-    ]
-}
-
-/// Bir yarıda wd6 çıktıları (`p1..q1`).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn duz6_yari(x: &[__m512i; 14]) -> [__m512i; 4] {
-    let (p2, p1, p0, q0, q1, q2) = (x[4], x[5], x[6], x[7], x[8], x[9]);
-    [
-        yuv3(t16(t16(t16(k2(p2), p2), k2(p1)), t16(k2(p0), q0))),
-        yuv3(t16(t16(p2, k2(p1)), t16(t16(k2(p0), k2(q0)), q1))),
-        yuv3(t16(t16(p1, k2(p0)), t16(t16(k2(q0), k2(q1)), q2))),
-        yuv3(t16(t16(p0, k2(q0)), t16(k2(q1), t16(k2(q2), q2)))),
-    ]
-}
-
 /// `s + a + b − c − d` (16 bit kayan toplam adımı).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
@@ -2206,100 +2317,6 @@ fn kaydir16(s: __m512i, a: __m512i, b: __m512i, c: __m512i, d: __m512i) -> __m51
         _mm512_add_epi16(s, _mm512_add_epi16(a, b)),
         _mm512_add_epi16(c, d),
     )
-}
-
-/// Bir yarıda wd16 çıktıları (`p5..q5`): dav1d gibi kayan toplamla; her
-/// çıktı bir öncekinden dört terimlik farkla elde edilir.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn duz16_yari(x: &[__m512i; 14]) -> [__m512i; 12] {
-    let (p6, p5, p4, p3, p2, p1, p0) = (x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
-    let (q0, q1, q2, q3, q4, q5, q6) = (x[7], x[8], x[9], x[10], x[11], x[12], x[13]);
-    let sh = |v: __m512i| _mm512_srli_epi16::<4>(v);
-    // 7·p6 + 2·p5 + 2·p4 + p3 + p2 + p1 + p0 + q0 + 8
-    let p6x7 = _mm512_sub_epi16(_mm512_slli_epi16::<3>(p6), p6);
-    let mut s = t16(
-        t16(p6x7, k2(t16(p5, p4))),
-        t16(t16(t16(p3, p2), t16(p1, p0)), t16(q0, _mm512_set1_epi16(8))),
-    );
-    let mut o = [s; 12];
-    o[0] = sh(s);
-    s = kaydir16(s, p3, q1, p6, p6);
-    o[1] = sh(s);
-    s = kaydir16(s, p2, q2, p6, p5);
-    o[2] = sh(s);
-    s = kaydir16(s, p1, q3, p6, p4);
-    o[3] = sh(s);
-    s = kaydir16(s, p0, q4, p6, p3);
-    o[4] = sh(s);
-    s = kaydir16(s, q0, q5, p6, p2);
-    o[5] = sh(s);
-    s = kaydir16(s, q1, q6, p6, p1);
-    o[6] = sh(s);
-    s = kaydir16(s, q2, q6, p5, p0);
-    o[7] = sh(s);
-    s = kaydir16(s, q3, q6, p4, q0);
-    o[8] = sh(s);
-    s = kaydir16(s, q4, q6, p3, q1);
-    o[9] = sh(s);
-    s = kaydir16(s, q5, q6, p2, q2);
-    o[10] = sh(s);
-    s = kaydir16(s, q6, q6, p1, q3);
-    o[11] = sh(s);
-    o
-}
-
-/// Satırları 16 bit yarılara ayırır.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn genis_yarilar(r: &[__m512i; 14], lo: &mut [__m512i; 14], hi: &mut [__m512i; 14]) {
-    let z = _mm512_setzero_si512();
-    for k in 0..14 {
-        lo[k] = _mm512_unpacklo_epi8(r[k], z);
-        hi[k] = _mm512_unpackhi_epi8(r[k], z);
-    }
-}
-
-/// Luma wd8 düz süzgeci: `use_flat` şeritlerinde `p2..q2`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn genis_duz8(o: &mut [__m512i; 14], m: u64) {
-    let z = _mm512_setzero_si512();
-    let (mut lo, mut hi) = ([z; 14], [z; 14]);
-    genis_yarilar(o, &mut lo, &mut hi);
-    let a = duz8_yari(&lo);
-    let b = duz8_yari(&hi);
-    for j in 0..6 {
-        o[4 + j] = _mm512_mask_blend_epi8(m, o[4 + j], _mm512_packus_epi16(a[j], b[j]));
-    }
-}
-
-/// Kroma wd6 düz süzgeci: `use_flat` şeritlerinde `p1..q1`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn genis_duz6(o: &mut [__m512i; 14], m: u64) {
-    let z = _mm512_setzero_si512();
-    let (mut lo, mut hi) = ([z; 14], [z; 14]);
-    genis_yarilar(o, &mut lo, &mut hi);
-    let a = duz6_yari(&lo);
-    let b = duz6_yari(&hi);
-    for j in 0..4 {
-        o[5 + j] = _mm512_mask_blend_epi8(m, o[5 + j], _mm512_packus_epi16(a[j], b[j]));
-    }
-}
-
-/// Luma wd16 düz süzgeci: `use16` şeritlerinde `p5..q5`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn genis_duz16(o: &mut [__m512i; 14], m: u64) {
-    let z = _mm512_setzero_si512();
-    let (mut lo, mut hi) = ([z; 14], [z; 14]);
-    genis_yarilar(o, &mut lo, &mut hi);
-    let a = duz16_yari(&lo);
-    let b = duz16_yari(&hi);
-    for j in 0..12 {
-        o[1 + j] = _mm512_mask_blend_epi8(m, o[1 + j], _mm512_packus_epi16(a[j], b[j]));
-    }
 }
 
 /// `[0, 4, 8, …, 60]`: dört baytlık seviye hücrelerinden birini seçer.
