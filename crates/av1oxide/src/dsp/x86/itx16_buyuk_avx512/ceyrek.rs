@@ -372,3 +372,8 @@ pub(super) fn gecis1_dct32_ceyrek<const SHIFT: u32, const RECT2: bool, const BAS
 /// `y` satırı `P64_TABAN + 16 * y` konumunda 32 `i16`. 2. geçiş yayma bölgesi (`< 768`) ile
 /// çakışmaz; `sifirla_katsayi::<1024>` bölgeyi temizler.
 pub(super) const P64_TABAN: usize = 768;
+
+/// 16 satırlı blokların (`n = 512` `i32`) çeyrek birinci geçişi için 64 bayt/satır tabanı: giriş
+/// (`< 128`) ve 2. geçiş yayma bölgesiyle çakışmaz, `n` içinde kalır; `sifirla_katsayi::<512>`
+/// bölgeyi temizler. 512 sonrası dokunulmaz (sözleşme).
+pub(super) const P64_TABAN_16: usize = 384;
