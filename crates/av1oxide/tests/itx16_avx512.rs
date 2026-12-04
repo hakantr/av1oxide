@@ -1011,9 +1011,20 @@ fn test_itx10_avx512_isa_boundary_no_gather_and_stack_frame_objdump() {
                     && let Ok(bytes) = usize::from_str_radix(hex, 16)
                 {
                     max_rsp_sub = max_rsp_sub.max(bytes);
+                    // İstisna: 64 noktalı 2. geçişin 32 şeritli (`z32`) gövdesi `tek` (16 zmm) ve
+                    // `dis_girdi` (8 zmm) dizilerini (1,5 KB) yığında tutar; ymm karşılığının
+                    // (`x16`) iki katıdır ve çağrı sayısı yarıya iner. Çerçeve 0x900'ün altında
+                    // kalmalıdır.
+                    let sinir = if aktif_ad.contains("gecis2_dct64_w32")
+                        || aktif_ad.contains("gecis1_dct64_serit_z")
+                    {
+                        0x900
+                    } else {
+                        0x400
+                    };
                     assert!(
-                        bytes < 0x400,
-                        "{modul} aşırı yığın çerçevesi ({bytes:#x} >= 0x400): {aktif_ad}"
+                        bytes < sinir,
+                        "{modul} aşırı yığın çerçevesi ({bytes:#x} >= {sinir:#x}): {aktif_ad}"
                     );
                 }
             }
