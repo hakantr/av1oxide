@@ -1181,7 +1181,23 @@ fn p43_itx8_avx512_isa_ve_yigin_denetimi() {
                     // Hedef penceresi (`SatirlarMut`) satır başına denetimi kaldırdığı için bu
                     // işlevler tek temel blok olarak zamanlanır ve LLVM çıktı satırlarını erken
                     // hesaplar (daha çok taşma): çerçeve büyür ama komut sayısı ve tik düşer.
-                    let sinir = if aktif_ad.contains("_odd_yaz_z32") {
+                    let sinir = if aktif_ad.contains("dct_dct_64x64_qtr")
+                        || aktif_ad.contains("dct_dct_64x32_qtr")
+                        || aktif_ad.contains("dct_dct_32x64_qtr")
+                    {
+                        // Çeyrek yolların aşamalı biçimi (dav1d yığın düzeni): 1. geçiş çıkışı
+                        // (`T`, 2 KB), devrik girdi (`U`, 1 KB), çift parçalar (`ee`/`e`,
+                        // 1 + 2 KB) hizalı yığın dizileridir; ara değerler hizasız `coeff`
+                        // yerine bunlarda tutulur (STLI ve hizasız ZMM taşması azalır).
+                        0x1200
+                    } else if aktif_ad.contains("idct32_yaz_z32_half") {
+                        // 32 noktalı yarı dolu dönüşümün tek yarısı: 16 canlı ZMM + ara değerler
+                        // (çift yarı `ee` ayrı işlevden dizi olarak gelir).
+                        0x500
+                    } else if aktif_ad.contains("pass1_64_qtr_to_t") {
+                        // 1. geçişin ara dizileri: `ee` (0,5 KB) + `e` (1 KB) + `T` (2 KB) yığında.
+                        0x900
+                    } else if aktif_ad.contains("_odd_yaz_z32") {
                         0xd00
                     } else if aktif_ad.contains("dct_dct_64x64_tam")
                         || aktif_ad.contains("dct_dct_32x64_full")

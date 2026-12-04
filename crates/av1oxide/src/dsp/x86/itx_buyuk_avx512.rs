@@ -181,6 +181,19 @@ fn sifirla_katsayi<const N: usize>(coeff: &mut [i32; 1024]) {
     }
 }
 
+/// 32 sütun genişliğinde (`coeff[y * 32 + x]`) tamponun `y < 16`, `x < 16` köşesini (16 × 64 bayt)
+/// sıfırlar. Çeyrek (`eob < 136`) 32x32 tarama önekinde katsayılar yalnız bu köşededir; çağıran
+/// ara değerleri `coeff` içinde tutmamış olmalıdır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn sifirla_kose16(coeff: &mut [i32; 1024]) {
+    let z = _mm512_setzero_si512();
+    macro_rules! s {
+        ($($y:literal)*) => { $(store_i32x16(chunk_mut(coeff, $y * 32), z);)* };
+    }
+    s!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+}
+
 /// Şerit-paralel 1B yaprak yardımcılar (yalnız 1–2 skaler vektör değer döndürür, `0` yığın baytı):
 /// - `x8`: Split-YMM `__m256i` (`$HALF_LANE = true`, 8 şerit),
 /// - `x16`: YMM `__m256i` (`$HALF_LANE = false`, 16 şerit),
@@ -2704,6 +2717,38 @@ macro_rules! kelebek_z32_32_yaz16 {
     }};
 }
 
+/// [`kelebek_z32_32_yaz16`]'nin çift çıkışları hizalı ZMM dizisinden (`e[k]`) okuyan biçimi.
+macro_rules! kelebek_z32_32_yaz16_a {
+    ($d:expr, $e:expr,
+     $o0:expr, $o1:expr, $o2:expr, $o3:expr, $o4:expr, $o5:expr, $o6:expr, $o7:expr,
+     $o8:expr, $o9:expr, $o10:expr, $o11:expr, $o12:expr, $o13:expr, $o14:expr, $o15:expr) => {{
+        macro_rules! pair_z {
+            ($k:literal, $ok:expr) => {{
+                let ek = $e[$k];
+                let ok_v = $ok;
+                ekle_yaz_z32_satir($d, $k, z32::round_p2(z32::adds(ek, ok_v)));
+                ekle_yaz_z32_satir($d, 31 - $k, z32::round_p2(z32::subs(ek, ok_v)));
+            }};
+        }
+        pair_z!(0, $o0);
+        pair_z!(1, $o1);
+        pair_z!(2, $o2);
+        pair_z!(3, $o3);
+        pair_z!(4, $o4);
+        pair_z!(5, $o5);
+        pair_z!(6, $o6);
+        pair_z!(7, $o7);
+        pair_z!(8, $o8);
+        pair_z!(9, $o9);
+        pair_z!(10, $o10);
+        pair_z!(11, $o11);
+        pair_z!(12, $o12);
+        pair_z!(13, $o13);
+        pair_z!(14, $o14);
+        pair_z!(15, $o15);
+    }};
+}
+
 /// Tam yol 2. geçiş girdisi (`f` frekans satırı, ZMM). `L = 0`: 1. geçiş çıktısı `B` grubunun (şeritler
 /// `2B`, `2B + 1` = 32 sütun) transpozlanmış şeritlerinden iki YMM birleştirilir; `L = 1`: satırlar
 /// `coeff[512 + f·16 ..]` içinde hazır ZMM'dir (32 sütunlu dönüşümler).
@@ -2911,6 +2956,30 @@ fn idct32_yaz_z32_half_from_coeff(
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
+fn idct32_half_ee_z32(u: &[__m512i; 16]) -> [__m512i; 16] {
+    idct16_half_v!(z32, u[0], u[2], u[4], u[6], u[8], u[10], u[12], u[14]
+        => e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15);
+    [
+        e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15,
+    ]
+}
+
+/// 32 noktalı dönüşümün (`h = 32`, yarı dolu) 32 sütunluk (ZMM) bloğu: devrik girdi `u`, çift
+/// yarı `ee` (ayrı işlev: derleyici 16 + 16 değeri birlikte tutup taşırmaz) → hedefe yazım.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn idct32_yaz_z32_half(dst: &mut [u8], stride: usize, x_off: usize, u: &[__m512i; 16]) {
+    let ee = idct32_half_ee_z32(u);
+    let mut d = hedef::<32, 32>(dst, stride, x_off);
+    idct32_half_odd_v!(z32, u[1], u[3], u[5], u[7], u[9], u[11], u[13], u[15]
+        => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15);
+    kelebek_z32_32_yaz16_a!(
+        &mut d, ee, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
+    );
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
 fn transpoz_cift_16x16(coeff: &mut [i32; 1024], dst_lo: usize, dst_step: usize, dst_hi: usize) {
     yukle_ymm16!(coeff, 0, 8 => l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
     transpose_16x16_ymm_v!(
@@ -2936,7 +3005,7 @@ fn transpoz_cift_16x16(coeff: &mut [i32; 1024], dst_lo: usize, dst_step: usize, 
 /// yüklemesi iki ayrı 32 baytlık saklamadan iletim bozulması yaşamaz).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn transpoz_cift_16x16_z(coeff: &mut [i32; 1024], dst: usize) {
+fn transpoz_cift_16x16_z(coeff: &[i32; 1024]) -> [__m512i; 16] {
     yukle_ymm16!(coeff, 0, 8 => l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
     transpose_16x16_ymm_v!(
         l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15
@@ -2945,27 +3014,24 @@ fn transpoz_cift_16x16_z(coeff: &mut [i32; 1024], dst: usize) {
     transpose_16x16_ymm_v!(
         h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15
     );
-    macro_rules! s {
-        ($k:literal, $l:ident, $h:ident) => {
-            store_i32x16(chunk_mut(coeff, dst + $k * 16), birlestir_zmm($l, $h));
-        };
-    }
-    s!(0, l0, h0);
-    s!(1, l1, h1);
-    s!(2, l2, h2);
-    s!(3, l3, h3);
-    s!(4, l4, h4);
-    s!(5, l5, h5);
-    s!(6, l6, h6);
-    s!(7, l7, h7);
-    s!(8, l8, h8);
-    s!(9, l9, h9);
-    s!(10, l10, h10);
-    s!(11, l11, h11);
-    s!(12, l12, h12);
-    s!(13, l13, h13);
-    s!(14, l14, h14);
-    s!(15, l15, h15);
+    [
+        birlestir_zmm(l0, h0),
+        birlestir_zmm(l1, h1),
+        birlestir_zmm(l2, h2),
+        birlestir_zmm(l3, h3),
+        birlestir_zmm(l4, h4),
+        birlestir_zmm(l5, h5),
+        birlestir_zmm(l6, h6),
+        birlestir_zmm(l7, h7),
+        birlestir_zmm(l8, h8),
+        birlestir_zmm(l9, h9),
+        birlestir_zmm(l10, h10),
+        birlestir_zmm(l11, h11),
+        birlestir_zmm(l12, h12),
+        birlestir_zmm(l13, h13),
+        birlestir_zmm(l14, h14),
+        birlestir_zmm(l15, h15),
+    ]
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -4030,9 +4096,10 @@ fn dct_dct_32x64_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
         x16, 1, coeff, 512, 8, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
     );
 
-    transpoz_cift_16x16_z(coeff, 512);
-    idct64_qtr_even_z32(coeff, 512);
-    idct64_qtr_odd_yaz_z32(dst, stride, 0, coeff, 512);
+    let u = transpoz_cift_16x16_z(coeff);
+    let ee = idct64_qtr_even_ee_z32(&u);
+    let e = idct64_qtr_even_z32(&u, &ee);
+    idct64_qtr_odd_yaz_z32(dst, stride, 0, &u, &e);
     sifirla_katsayi::<1024>(coeff);
 }
 
@@ -4055,10 +4122,10 @@ fn dct_dct_32x64(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: us
     }
 }
 
+/// `pass1_64_qtr` çift parçasının 16 noktalı çift yarısı (`ee[k]`), 16 satır (`x16`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn pass1_64_qtr_even<const RECT2: bool>(coeff: &mut [i32; 1024]) {
-    let z = _mm256_setzero_si256();
+fn pass1_64_qtr_even_ee<const RECT2: bool>(coeff: &[i32; 1024]) -> [__m256i; 16] {
     macro_rules! ld16 {
         ($off:expr) => {{
             let v = yukle_i16x16(chunk(coeff, $off));
@@ -4067,19 +4134,32 @@ fn pass1_64_qtr_even<const RECT2: bool>(coeff: &mut [i32; 1024]) {
     }
     idct16_qtr_v!(x16, ld16!(0), ld16!(4 * 32), ld16!(8 * 32), ld16!(12 * 32)
         => ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13, ee14, ee15);
-    sakla_ymm16!(
-        coeff, 512, 8, ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13,
-        ee14, ee15
-    );
+    [
+        ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13, ee14, ee15,
+    ]
+}
 
+/// `pass1_64_qtr` çift (even) parçası, 16 satır (`x16`): 32 noktalı çift çıkışlar `e[k]` (doğal
+/// sıra) hizalı yığın dizisinde döner (katsayı tamponunun hizasından bağımsız).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn pass1_64_qtr_even<const RECT2: bool>(coeff: &[i32; 1024], ee: &[__m256i; 16]) -> [__m256i; 32] {
+    let z = _mm256_setzero_si256();
+    macro_rules! ld16 {
+        ($off:expr) => {{
+            let v = yukle_i16x16(chunk(coeff, $off));
+            if RECT2 { x16::mul_r2(v) } else { v }
+        }};
+    }
+    let mut e = [z; 32];
     idct32_half_odd_v!(x16, ld16!(2 * 32), ld16!(6 * 32), ld16!(10 * 32), ld16!(14 * 32), z, z, z, z
         => eo0, eo1, eo2, eo3, eo4, eo5, eo6, eo7, eo8, eo9, eo10, eo11, eo12, eo13, eo14, eo15);
     macro_rules! st_ev {
         ($k:literal, $ok:expr) => {{
-            let ek = yukle_i32x8(chunk(coeff, 512 + $k * 8));
+            let ek = ee[$k];
             let ok_v = $ok;
-            store_i32x8(chunk_mut(coeff, 512 + $k * 8), x16::adds(ek, ok_v));
-            store_i32x8(chunk_mut(coeff, 640 + $k * 8), x16::subs(ek, ok_v));
+            e[$k] = x16::adds(ek, ok_v);
+            e[31 - $k] = x16::subs(ek, ok_v);
         }};
     }
     st_ev!(0, eo0);
@@ -4098,107 +4178,82 @@ fn pass1_64_qtr_even<const RECT2: bool>(coeff: &mut [i32; 1024]) {
     st_ev!(13, eo13);
     st_ev!(14, eo14);
     st_ev!(15, eo15);
+    e
 }
 
-/// `pass1_64_qtr` tek parçasının 1. kademesi, `G`. grup (`x16`: 16 satır, dav1d `main_part1_fast`).
-/// Her grup ayrı işlevdir (bkz. [`idct64_qtr_p1_z32`]).
+/// `pass1_64_qtr` tek parçasının 1. kademesi, `G`. grup (`x16`: 16 satır, dav1d `main_part1_fast`):
+/// sekiz `t` ara değeri döner (bkz. [`idct64_qtr_p1_z32`]). Her grup ayrı işlevdir.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idct64_qtr_p1_x16<const G: usize, const RECT2: bool>(
-    coeff: &[i32; 1024],
-    s: &mut [__m256i; 32],
-) {
+fn idct64_qtr_p1_x16<const G: usize, const RECT2: bool>(coeff: &[i32; 1024]) -> [__m256i; 8] {
     macro_rules! q {
         ($m:literal) => {{
             let v = yukle_i16x16(chunk(coeff, (2 * $m + 1) * 32));
             if RECT2 { x16::mul_r2(v) } else { v }
         }};
     }
-    macro_rules! put {
-        ($lo:literal, $hi:literal, $g:expr) => {{
+    macro_rules! arr {
+        ($g:expr) => {{
             let g = $g;
-            s[$lo] = g.0;
-            s[$lo + 1] = g.1;
-            s[$lo + 2] = g.2;
-            s[$lo + 3] = g.3;
-            s[$hi] = g.4;
-            s[$hi + 1] = g.5;
-            s[$hi + 2] = g.6;
-            s[$hi + 3] = g.7;
+            [g.0, g.1, g.2, g.3, g.4, g.5, g.6, g.7]
         }};
     }
     match G {
         0 => {
             let (q0, q7) = (q!(0), q!(7));
-            put!(
-                0,
-                28,
-                idct64_p1_a!(
-                    x16,
-                    x16::mul12(q0, 101),
-                    x16::mul12(q7, -1474),
-                    x16::mul12(q7, 3822),
-                    x16::mul12(q0, 4095),
-                    401,
-                    4076,
-                    799,
-                    4017
-                )
-            );
+            arr!(idct64_p1_a!(
+                x16,
+                x16::mul12(q0, 101),
+                x16::mul12(q7, -1474),
+                x16::mul12(q7, 3822),
+                x16::mul12(q0, 4095),
+                401,
+                4076,
+                799,
+                4017
+            ))
         }
         1 => {
             let (q4, q3) = (q!(4), q!(3));
-            put!(
-                4,
-                24,
-                idct64_p1_b!(
-                    x16,
-                    x16::mul12(q4, 897),
-                    x16::mul12(q3, -700),
-                    x16::mul12(q3, 4036),
-                    x16::mul12(q4, 3996),
-                    3166,
-                    2598,
-                    -4017,
-                    799
-                )
-            );
+            arr!(idct64_p1_b!(
+                x16,
+                x16::mul12(q4, 897),
+                x16::mul12(q3, -700),
+                x16::mul12(q3, 4036),
+                x16::mul12(q4, 3996),
+                3166,
+                2598,
+                -4017,
+                799
+            ))
         }
         2 => {
             let (q2, q5) = (q!(2), q!(5));
-            put!(
-                8,
-                20,
-                idct64_p1_a!(
-                    x16,
-                    x16::mul12(q2, 501),
-                    x16::mul12(q5, -1092),
-                    x16::mul12(q5, 3948),
-                    x16::mul12(q2, 4065),
-                    1931,
-                    3612,
-                    3406,
-                    2276
-                )
-            );
+            arr!(idct64_p1_a!(
+                x16,
+                x16::mul12(q2, 501),
+                x16::mul12(q5, -1092),
+                x16::mul12(q5, 3948),
+                x16::mul12(q2, 4065),
+                1931,
+                3612,
+                3406,
+                2276
+            ))
         }
         _ => {
             let (q6, q1) = (q!(6), q!(1));
-            put!(
-                12,
-                16,
-                idct64_p1_b!(
-                    x16,
-                    x16::mul12(q6, 1285),
-                    x16::mul12(q1, -301),
-                    x16::mul12(q1, 4085),
-                    x16::mul12(q6, 3889),
-                    3920,
-                    1189,
-                    -2276,
-                    3406
-                )
-            );
+            arr!(idct64_p1_b!(
+                x16,
+                x16::mul12(q6, 1285),
+                x16::mul12(q1, -301),
+                x16::mul12(q1, 4085),
+                x16::mul12(q6, 3889),
+                3920,
+                1189,
+                -2276,
+                3406
+            ))
         }
     }
 }
@@ -4206,28 +4261,33 @@ fn idct64_qtr_p1_x16<const G: usize, const RECT2: bool>(
 /// [`idct64_p2_z32`]'nin 16 şeritli (`x16`) karşılığı.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idct64_p2_x16<const I: usize>(s: &mut [__m256i; 32]) {
+fn idct64_p2_x16<const I: usize>(
+    g0: &mut [__m256i; 8],
+    g1: &mut [__m256i; 8],
+    g2: &mut [__m256i; 8],
+    g3: &mut [__m256i; 8],
+) {
     macro_rules! it {
         ($i:literal) => {{
             let r = idct64_p2_v!(
                 x16,
-                s[$i],
-                s[7 - $i],
-                s[8 + $i],
-                s[15 - $i],
-                s[16 + $i],
-                s[23 - $i],
-                s[24 + $i],
-                s[31 - $i]
+                g0[$i],
+                g1[3 - $i],
+                g2[$i],
+                g3[3 - $i],
+                g3[4 + $i],
+                g2[7 - $i],
+                g1[4 + $i],
+                g0[7 - $i]
             );
-            s[$i] = r.0;
-            s[7 - $i] = r.1;
-            s[8 + $i] = r.2;
-            s[15 - $i] = r.3;
-            s[16 + $i] = r.4;
-            s[23 - $i] = r.5;
-            s[24 + $i] = r.6;
-            s[31 - $i] = r.7;
+            g0[$i] = r.0;
+            g1[3 - $i] = r.1;
+            g2[$i] = r.2;
+            g3[3 - $i] = r.3;
+            g3[4 + $i] = r.4;
+            g2[7 - $i] = r.5;
+            g1[4 + $i] = r.6;
+            g0[7 - $i] = r.7;
         }};
     }
     match I {
@@ -4239,66 +4299,92 @@ fn idct64_p2_x16<const I: usize>(s: &mut [__m256i; 32]) {
 }
 
 /// `pass1_64_qtr` tek parçası (`x16`): sekiz tek sütun girdisi (`(2m + 1)·32`, 16 satır) 4 grup +
-/// 4 yineleme kademesiyle (`t32..t63`) işlenir; çift parçayla birleşim 8 `i32`'lik (16 satır)
-/// yazımlarladır.
+/// 4 yineleme kademesiyle (`t32..t63`) işlenir; çift parça `e` ile birleşip 64 konumun (`x`, doğal
+/// sıra) 16 satırlık vektörü `T[x]` olarak (turlanmış) döner.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn pass1_64_qtr_odd_x16<const SHIFT: u32, const RECT2: bool>(coeff: &mut [i32; 1024]) {
-    let mut s = [_mm256_setzero_si256(); 32];
-    idct64_qtr_p1_x16::<0, RECT2>(coeff, &mut s);
-    idct64_qtr_p1_x16::<1, RECT2>(coeff, &mut s);
-    idct64_qtr_p1_x16::<2, RECT2>(coeff, &mut s);
-    idct64_qtr_p1_x16::<3, RECT2>(coeff, &mut s);
-    idct64_p2_x16::<0>(&mut s);
-    idct64_p2_x16::<1>(&mut s);
-    idct64_p2_x16::<2>(&mut s);
-    idct64_p2_x16::<3>(&mut s);
+fn pass1_64_qtr_odd_x16<const SHIFT: u32, const RECT2: bool>(
+    coeff: &[i32; 1024],
+    e: &[__m256i; 32],
+) -> [__m256i; 64] {
+    let mut g0 = idct64_qtr_p1_x16::<0, RECT2>(coeff);
+    let mut g1 = idct64_qtr_p1_x16::<1, RECT2>(coeff);
+    let mut g2 = idct64_qtr_p1_x16::<2, RECT2>(coeff);
+    let mut g3 = idct64_qtr_p1_x16::<3, RECT2>(coeff);
+    idct64_p2_x16::<0>(&mut g0, &mut g1, &mut g2, &mut g3);
+    idct64_p2_x16::<1>(&mut g0, &mut g1, &mut g2, &mut g3);
+    idct64_p2_x16::<2>(&mut g0, &mut g1, &mut g2, &mut g3);
+    idct64_p2_x16::<3>(&mut g0, &mut g1, &mut g2, &mut g3);
+    let mut t = [_mm256_setzero_si256(); 64];
+    // `O[y] = t(63 - y)`: `k = 4a + j` için `O[k] = g_a[7 - j]`, `O[31 - k] = g_a[j]`.
     macro_rules! c8 {
-        ($k:literal) => {{
-            let el = super::mem::load_i32x8(chunk(coeff, 512 + $k * 8));
-            let eh = super::mem::load_i32x8(chunk(coeff, 640 + $k * 8));
-            let (ol, oh) = (s[31 - $k], s[$k]);
-            super::mem::store_i32x8(
-                chunk_mut(coeff, $k * 32),
-                x16::round_one::<SHIFT>(x16::adds(el, ol)),
-            );
-            super::mem::store_i32x8(
-                chunk_mut(coeff, $k * 32 + 8),
-                x16::round_one::<SHIFT>(x16::adds(eh, oh)),
-            );
-            super::mem::store_i32x8(
-                chunk_mut(coeff, $k * 32 + 16),
-                x16::round_one::<SHIFT>(x16::subs(eh, oh)),
-            );
-            super::mem::store_i32x8(
-                chunk_mut(coeff, $k * 32 + 24),
-                x16::round_one::<SHIFT>(x16::subs(el, ol)),
-            );
-        }};
+        ($($k:literal $g:ident $j:literal),*) => {
+            $({
+                let (el, eh) = (e[$k], e[31 - $k]);
+                let (ol, oh) = ($g[7 - $j], $g[$j]);
+                t[$k] = x16::round_one::<SHIFT>(x16::adds(el, ol));
+                t[31 - $k] = x16::round_one::<SHIFT>(x16::adds(eh, oh));
+                t[32 + $k] = x16::round_one::<SHIFT>(x16::subs(eh, oh));
+                t[63 - $k] = x16::round_one::<SHIFT>(x16::subs(el, ol));
+            })*
+        };
     }
-    c8!(0);
-    c8!(1);
-    c8!(2);
-    c8!(3);
-    c8!(4);
-    c8!(5);
-    c8!(6);
-    c8!(7);
-    c8!(8);
-    c8!(9);
-    c8!(10);
-    c8!(11);
-    c8!(12);
-    c8!(13);
-    c8!(14);
-    c8!(15);
+    c8!(0 g0 0, 1 g0 1, 2 g0 2, 3 g0 3, 4 g1 0, 5 g1 1, 6 g1 2, 7 g1 3,
+        8 g2 0, 9 g2 1, 10 g2 2, 11 g2 3, 12 g3 0, 13 g3 1, 14 g3 2, 15 g3 3);
+    t
 }
 
+/// 64 genişlikli çeyrek yol 1. geçişi (16 satır): `T[x]` (`x = 0..64`) 16 satırlık vektörler.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline]
-fn pass1_64_qtr_to_coeff<const SHIFT: u32, const RECT2: bool>(coeff: &mut [i32; 1024]) {
-    pass1_64_qtr_even::<RECT2>(coeff);
-    pass1_64_qtr_odd_x16::<SHIFT, RECT2>(coeff);
+#[inline(never)]
+fn pass1_64_qtr_to_t<const SHIFT: u32, const RECT2: bool>(coeff: &[i32; 1024]) -> [__m256i; 64] {
+    let ee = pass1_64_qtr_even_ee::<RECT2>(coeff);
+    let e = pass1_64_qtr_even::<RECT2>(coeff, &ee);
+    pass1_64_qtr_odd_x16::<SHIFT, RECT2>(coeff, &e)
+}
+
+/// `T[32·P ..]` 32 konumunu (iki 16 konumlu blok) devirir: `U[r]` = `[T devriği (x = 32P..32P+16)
+/// || (x = 32P+16..32P+32)]` (satır `r`, 32 sütun, ZMM).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn qtr_transpoz_z<const P: usize>(t: &[__m256i; 64]) -> [__m512i; 16] {
+    macro_rules! ldt {
+        ($o0:expr, $o1:expr => $v0:ident, $v1:ident, $v2:ident, $v3:ident, $v4:ident, $v5:ident, $v6:ident, $v7:ident,
+         $v8:ident, $v9:ident, $v10:ident, $v11:ident, $v12:ident, $v13:ident, $v14:ident, $v15:ident) => {
+            let (o, q) = ($o0, $o1);
+            let (mut $v0, mut $v1, mut $v2, mut $v3) = (t[o], t[o + 1], t[o + 2], t[o + 3]);
+            let (mut $v4, mut $v5, mut $v6, mut $v7) = (t[o + 4], t[o + 5], t[o + 6], t[o + 7]);
+            let (mut $v8, mut $v9, mut $v10, mut $v11) = (t[q], t[q + 1], t[q + 2], t[q + 3]);
+            let (mut $v12, mut $v13, mut $v14, mut $v15) = (t[q + 4], t[q + 5], t[q + 6], t[q + 7]);
+        };
+    }
+    let (m_a, m_b, n_a, n_b) = (32 * P, 32 * P + 8, 32 * P + 16, 32 * P + 24);
+    ldt!(m_a, m_b => m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
+    transpose_16x16_ymm_v!(
+        m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
+    );
+    ldt!(n_a, n_b => n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15);
+    transpose_16x16_ymm_v!(
+        n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15
+    );
+    [
+        birlestir_zmm(m0, n0),
+        birlestir_zmm(m1, n1),
+        birlestir_zmm(m2, n2),
+        birlestir_zmm(m3, n3),
+        birlestir_zmm(m4, n4),
+        birlestir_zmm(m5, n5),
+        birlestir_zmm(m6, n6),
+        birlestir_zmm(m7, n7),
+        birlestir_zmm(m8, n8),
+        birlestir_zmm(m9, n9),
+        birlestir_zmm(m10, n10),
+        birlestir_zmm(m11, n11),
+        birlestir_zmm(m12, n12),
+        birlestir_zmm(m13, n13),
+        birlestir_zmm(m14, n14),
+        birlestir_zmm(m15, n15),
+    ]
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -4503,49 +4589,12 @@ fn transpozla_serit16_yerinde(coeff: &mut [i32; 1024], s: usize) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn dct_dct_64x32_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    pass1_64_qtr_to_coeff::<1, true>(coeff);
-    for half in 0..2usize {
-        let s0 = half * 2;
-        let s1 = s0 + 1;
-        yukle_ymm16!(coeff, s0 * 8, 32
-            => l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
-        transpose_16x16_ymm_v!(
-            l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15
-        );
-        sakla_ymm16!(
-            coeff, 512, 16, l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15
-        );
-
-        let (mut h0, mut h1, mut h2, mut h3, mut h4, mut h5, mut h6, mut h7) = (
-            yukle_i32x8(chunk(coeff, 15 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 14 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 13 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 12 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 11 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 10 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 9 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 8 * 32 + s1 * 8)),
-        );
-        let (mut h8, mut h9, mut h10, mut h11, mut h12, mut h13, mut h14, mut h15) = (
-            yukle_i32x8(chunk(coeff, 7 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 6 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 5 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 4 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 3 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 2 * 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, 32 + s1 * 8)),
-            yukle_i32x8(chunk(coeff, s1 * 8)),
-        );
-        transpose_16x16_ymm_v!(
-            h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15
-        );
-        sakla_ymm16!(
-            coeff, 520, 16, h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15
-        );
-
-        idct32_yaz_z32_half_from_coeff(dst, stride, half * 32, coeff, 512, 768);
-    }
-    sifirla_katsayi::<1024>(coeff);
+    let t = pass1_64_qtr_to_t::<1, true>(coeff);
+    let u = qtr_transpoz_z::<0>(&t);
+    idct32_yaz_z32_half(dst, stride, 0, &u);
+    let u = qtr_transpoz_z::<1>(&t);
+    idct32_yaz_z32_half(dst, stride, 32, &u);
+    sifirla_kose16(coeff);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
@@ -4641,82 +4690,32 @@ fn ekle_yaz_z32_kelebek64(d: &mut SatirlarMut<'_, 64, 32>, y: usize, ey: __m512i
     );
 }
 
-/// `64×64` qtr 2. geçişin 32 sütunluk (`ZMM`) devriği: iki 16 sütunluk şerit
-/// (`s0 = 2p`, `s1 = 2p + 1`) `[şerit0 || şerit1]` olarak birleştirilip `coeff[512 + p·256 ..]` içine
-/// `y = 0..16` ZMM satırı (16 `i32` aralıklı) yazılır (kaynak `coeff[0..512]` ezilmez).
+/// `h = 64` qtr çift parçasının 16 noktalı çift yarısı (`ee[k]`, `k = 0..16`), 32 sütun (ZMM).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn dct_dct_64x64_qtr_transpoz_z(coeff: &mut [i32; 1024], p: usize) {
-    yukle_ymm16!(coeff, 2 * p * 8, 32 => m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15);
-    transpose_16x16_ymm_v!(
-        m0, m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15
-    );
-    yukle_ymm16!(coeff, (2 * p + 1) * 8, 32 => n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15);
-    // Tek numaralı şeritte `x` sırası ters (bkz. `dct_dct_64x64_qtr_transpoz`).
-    core::mem::swap(&mut n0, &mut n15);
-    core::mem::swap(&mut n1, &mut n14);
-    core::mem::swap(&mut n2, &mut n13);
-    core::mem::swap(&mut n3, &mut n12);
-    core::mem::swap(&mut n4, &mut n11);
-    core::mem::swap(&mut n5, &mut n10);
-    core::mem::swap(&mut n6, &mut n9);
-    core::mem::swap(&mut n7, &mut n8);
-    transpose_16x16_ymm_v!(
-        n0, n1, n2, n3, n4, n5, n6, n7, n8, n9, n10, n11, n12, n13, n14, n15
-    );
-    macro_rules! s {
-        ($k:literal, $l:ident, $h:ident) => {
-            store_i32x16(
-                chunk_mut(coeff, 512 + p * 256 + $k * 16),
-                birlestir_zmm($l, $h),
-            );
-        };
-    }
-    s!(0, m0, n0);
-    s!(1, m1, n1);
-    s!(2, m2, n2);
-    s!(3, m3, n3);
-    s!(4, m4, n4);
-    s!(5, m5, n5);
-    s!(6, m6, n6);
-    s!(7, m7, n7);
-    s!(8, m8, n8);
-    s!(9, m9, n9);
-    s!(10, m10, n10);
-    s!(11, m11, n11);
-    s!(12, m12, n12);
-    s!(13, m13, n13);
-    s!(14, m14, n14);
-    s!(15, m15, n15);
+fn idct64_qtr_even_ee_z32(u: &[__m512i; 16]) -> [__m512i; 16] {
+    idct16_qtr_v!(z32, u[0], u[4], u[8], u[12]
+        => ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13, ee14, ee15);
+    [
+        ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13, ee14, ee15,
+    ]
 }
 
-/// `h = 64` qtr çift (even) parçası, 32 sütun (ZMM): `scr[0..512]` (`32` ZMM satırı) `coeff[0..512]`.
+/// `h = 64` qtr çift (even) parçası, 32 sütun (ZMM): `u[0..16]` devrik girdiden 32 noktalı çift
+/// çıkışlar `e[k]` (doğal sıra) hizalı yığın dizisinde döner. `ee` ayrı işlevden gelir: derleyici
+/// 16 `ee` + 16 `eo` değerini aynı anda yazmaçta tutup taşırmaz.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idct64_qtr_even_z32(coeff: &mut [i32; 1024], tin: usize) {
-    idct16_qtr_v!(z32,
-        oku_zmm(chunk(coeff, tin)),
-        oku_zmm(chunk(coeff, tin + 4 * 16)),
-        oku_zmm(chunk(coeff, tin + 8 * 16)),
-        oku_zmm(chunk(coeff, tin + 12 * 16))
-        => ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13, ee14, ee15);
-    sakla_zmm16!(
-        coeff, 0, 16, ee0, ee1, ee2, ee3, ee4, ee5, ee6, ee7, ee8, ee9, ee10, ee11, ee12, ee13,
-        ee14, ee15
-    );
-
-    idct32_qtr_odd_v!(z32,
-        oku_zmm(chunk(coeff, tin + 2 * 16)),
-        oku_zmm(chunk(coeff, tin + 6 * 16)),
-        oku_zmm(chunk(coeff, tin + 10 * 16)),
-        oku_zmm(chunk(coeff, tin + 14 * 16))
+fn idct64_qtr_even_z32(u: &[__m512i; 16], ee: &[__m512i; 16]) -> [__m512i; 32] {
+    let mut e = [_mm512_setzero_si512(); 32];
+    idct32_qtr_odd_v!(z32, u[2], u[6], u[10], u[14]
         => eo0, eo1, eo2, eo3, eo4, eo5, eo6, eo7, eo8, eo9, eo10, eo11, eo12, eo13, eo14, eo15);
     macro_rules! st_ev {
         ($k:literal, $ok:expr) => {{
-            let ek = oku_zmm(chunk(coeff, $k * 16));
+            let ek = ee[$k];
             let ok_v = $ok;
-            sakla_zmm(chunk_mut(coeff, $k * 16), z32::adds(ek, ok_v));
-            sakla_zmm(chunk_mut(coeff, 256 + (15 - $k) * 16), z32::subs(ek, ok_v));
+            e[$k] = z32::adds(ek, ok_v);
+            e[31 - $k] = z32::subs(ek, ok_v);
         }};
     }
     st_ev!(0, eo0);
@@ -4735,134 +4734,120 @@ fn idct64_qtr_even_z32(coeff: &mut [i32; 1024], tin: usize) {
     st_ev!(13, eo13);
     st_ev!(14, eo14);
     st_ev!(15, eo15);
+    e
 }
 
 /// `h = 64` qtr tek (odd) parçasının 1. kademesi, `G`. grup (dav1d `main_part1_fast`): iki tek
-/// girdiden sekiz `t` ara değeri (`s[j]` = `t(32 + j)`). Her grup ayrı işlevdir: derleyici
-/// grupları iç içe zamanlayıp 32 bit birikimleri yığına taşıramaz.
+/// girdiden sekiz `t` ara değeri `[t_b, t_b+1, t_b+2, t_b+3, t_h, t_h+1, t_h+2, t_h+3]`
+/// (`G = 0`: `t32..35`/`t60..63`, `1`: `t36..39`/`t56..59`, `2`: `t40..43`/`t52..55`, `3`:
+/// `t44..47`/`t48..51`). Her grup ayrı işlevdir: derleyici grupları iç içe zamanlayıp 32 bit
+/// birikimleri yığına taşıramaz.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idct64_qtr_p1_z32<const G: usize>(coeff: &[i32; 1024], tin: usize, s: &mut [__m512i; 32]) {
+fn idct64_qtr_p1_z32<const G: usize>(u: &[__m512i; 16]) -> [__m512i; 8] {
     macro_rules! q {
         ($m:literal) => {
-            oku_zmm(chunk(coeff, tin + (2 * $m + 1) * 16))
+            u[2 * $m + 1]
         };
     }
-    macro_rules! put {
-        ($lo:literal, $hi:literal, $g:expr) => {{
+    macro_rules! arr {
+        ($g:expr) => {{
             let g = $g;
-            s[$lo] = g.0;
-            s[$lo + 1] = g.1;
-            s[$lo + 2] = g.2;
-            s[$lo + 3] = g.3;
-            s[$hi] = g.4;
-            s[$hi + 1] = g.5;
-            s[$hi + 2] = g.6;
-            s[$hi + 3] = g.7;
+            [g.0, g.1, g.2, g.3, g.4, g.5, g.6, g.7]
         }};
     }
     match G {
         0 => {
             let (q0, q7) = (q!(0), q!(7));
-            put!(
-                0,
-                28,
-                idct64_p1_a!(
-                    z32,
-                    z32::mul12(q0, 101),
-                    z32::mul12(q7, -1474),
-                    z32::mul12(q7, 3822),
-                    z32::mul12(q0, 4095),
-                    401,
-                    4076,
-                    799,
-                    4017
-                )
-            );
+            arr!(idct64_p1_a!(
+                z32,
+                z32::mul12(q0, 101),
+                z32::mul12(q7, -1474),
+                z32::mul12(q7, 3822),
+                z32::mul12(q0, 4095),
+                401,
+                4076,
+                799,
+                4017
+            ))
         }
         1 => {
             let (q4, q3) = (q!(4), q!(3));
-            put!(
-                4,
-                24,
-                idct64_p1_b!(
-                    z32,
-                    z32::mul12(q4, 897),
-                    z32::mul12(q3, -700),
-                    z32::mul12(q3, 4036),
-                    z32::mul12(q4, 3996),
-                    3166,
-                    2598,
-                    -4017,
-                    799
-                )
-            );
+            arr!(idct64_p1_b!(
+                z32,
+                z32::mul12(q4, 897),
+                z32::mul12(q3, -700),
+                z32::mul12(q3, 4036),
+                z32::mul12(q4, 3996),
+                3166,
+                2598,
+                -4017,
+                799
+            ))
         }
         2 => {
             let (q2, q5) = (q!(2), q!(5));
-            put!(
-                8,
-                20,
-                idct64_p1_a!(
-                    z32,
-                    z32::mul12(q2, 501),
-                    z32::mul12(q5, -1092),
-                    z32::mul12(q5, 3948),
-                    z32::mul12(q2, 4065),
-                    1931,
-                    3612,
-                    3406,
-                    2276
-                )
-            );
+            arr!(idct64_p1_a!(
+                z32,
+                z32::mul12(q2, 501),
+                z32::mul12(q5, -1092),
+                z32::mul12(q5, 3948),
+                z32::mul12(q2, 4065),
+                1931,
+                3612,
+                3406,
+                2276
+            ))
         }
         _ => {
             let (q6, q1) = (q!(6), q!(1));
-            put!(
-                12,
-                16,
-                idct64_p1_b!(
-                    z32,
-                    z32::mul12(q6, 1285),
-                    z32::mul12(q1, -301),
-                    z32::mul12(q1, 4085),
-                    z32::mul12(q6, 3889),
-                    3920,
-                    1189,
-                    -2276,
-                    3406
-                )
-            );
+            arr!(idct64_p1_b!(
+                z32,
+                z32::mul12(q6, 1285),
+                z32::mul12(q1, -301),
+                z32::mul12(q1, 4085),
+                z32::mul12(q6, 3889),
+                3920,
+                1189,
+                -2276,
+                3406
+            ))
         }
     }
 }
 
 /// `h = 64` qtr tek parçasının 2. kademesi (dav1d `main_part2` döngü gövdesi, `I`. yineleme):
-/// `s` yerinde dönüştürülür.
+/// dört grup dizisi yerinde dönüştürülür (`t(32+I)`, `t(39-I)`, `t(40+I)`, `t(47-I)`, `t(48+I)`,
+/// `t(55-I)`, `t(56+I)`, `t(63-I)` sekizlisi kendi içinde kapalıdır).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
-fn idct64_p2_z32<const I: usize>(s: &mut [__m512i; 32]) {
+fn idct64_p2_z32<const I: usize>(
+    g0: &mut [__m512i; 8],
+    g1: &mut [__m512i; 8],
+    g2: &mut [__m512i; 8],
+    g3: &mut [__m512i; 8],
+) {
     macro_rules! it {
         ($i:literal) => {{
             let r = idct64_p2_v!(
                 z32,
-                s[$i],
-                s[7 - $i],
-                s[8 + $i],
-                s[15 - $i],
-                s[16 + $i],
-                s[23 - $i],
-                s[24 + $i],
-                s[31 - $i]
+                g0[$i],
+                g1[3 - $i],
+                g2[$i],
+                g3[3 - $i],
+                g3[4 + $i],
+                g2[7 - $i],
+                g1[4 + $i],
+                g0[7 - $i]
             );
-            s[$i] = r.0;
-            s[7 - $i] = r.1;
-            s[8 + $i] = r.2;
-            s[15 - $i] = r.3;
-            s[16 + $i] = r.4;
-            s[23 - $i] = r.5;
-            s[24 + $i] = r.6;
-            s[31 - $i] = r.7;
+            g0[$i] = r.0;
+            g1[3 - $i] = r.1;
+            g2[$i] = r.2;
+            g3[3 - $i] = r.3;
+            g3[4 + $i] = r.4;
+            g2[7 - $i] = r.5;
+            g1[4 + $i] = r.6;
+            g0[7 - $i] = r.7;
         }};
     }
     match I {
@@ -4873,46 +4858,64 @@ fn idct64_p2_z32<const I: usize>(s: &mut [__m512i; 32]) {
     }
 }
 
-/// `h = 64` qtr tek (odd) parçası + hedefe yazım, 32 sütun (ZMM); çift parça `coeff[0..512]`'te.
+/// `y = 0..32` çıkış satırı için tek taraf değerlerini (`O[y] = t(63 - y)`) sırayla `$m!`'e verir.
+macro_rules! idct64_odd_sirala {
+    ($m:ident, $g0:ident, $g1:ident, $g2:ident, $g3:ident) => {
+        $m!(0 $g0 7, 1 $g0 6, 2 $g0 5, 3 $g0 4, 4 $g1 7, 5 $g1 6, 6 $g1 5, 7 $g1 4,
+            8 $g2 7, 9 $g2 6, 10 $g2 5, 11 $g2 4, 12 $g3 7, 13 $g3 6, 14 $g3 5, 15 $g3 4,
+            16 $g3 3, 17 $g3 2, 18 $g3 1, 19 $g3 0, 20 $g2 3, 21 $g2 2, 22 $g2 1, 23 $g2 0,
+            24 $g1 3, 25 $g1 2, 26 $g1 1, 27 $g1 0, 28 $g0 3, 29 $g0 2, 30 $g0 1, 31 $g0 0)
+    };
+}
+
+/// `h = 64` qtr tek (odd) parçasının 1. ve 2. kademeleri (4 grup + 4 yineleme).
+macro_rules! idct64_qtr_odd_kademeler_z32 {
+    ($u:expr => $g0:ident, $g1:ident, $g2:ident, $g3:ident) => {
+        let u = $u;
+        let mut $g0 = idct64_qtr_p1_z32::<0>(u);
+        let mut $g1 = idct64_qtr_p1_z32::<1>(u);
+        let mut $g2 = idct64_qtr_p1_z32::<2>(u);
+        let mut $g3 = idct64_qtr_p1_z32::<3>(u);
+        idct64_p2_z32::<0>(&mut $g0, &mut $g1, &mut $g2, &mut $g3);
+        idct64_p2_z32::<1>(&mut $g0, &mut $g1, &mut $g2, &mut $g3);
+        idct64_p2_z32::<2>(&mut $g0, &mut $g1, &mut $g2, &mut $g3);
+        idct64_p2_z32::<3>(&mut $g0, &mut $g1, &mut $g2, &mut $g3);
+    };
+}
+
+/// `h = 64` qtr tek (odd) parçası + hedefe yazım, 32 sütun (ZMM); çift parça `e`'de.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn idct64_qtr_odd_yaz_z32(
     dst: &mut [u8],
     stride: usize,
     x_off: usize,
-    coeff: &[i32; 1024],
-    tin: usize,
+    u: &[__m512i; 16],
+    e: &[__m512i; 32],
 ) {
-    let mut s = [_mm512_setzero_si512(); 32];
-    idct64_qtr_p1_z32::<0>(coeff, tin, &mut s);
-    idct64_qtr_p1_z32::<1>(coeff, tin, &mut s);
-    idct64_qtr_p1_z32::<2>(coeff, tin, &mut s);
-    idct64_qtr_p1_z32::<3>(coeff, tin, &mut s);
-    idct64_p2_z32::<0>(&mut s);
-    idct64_p2_z32::<1>(&mut s);
-    idct64_p2_z32::<2>(&mut s);
-    idct64_p2_z32::<3>(&mut s);
+    idct64_qtr_odd_kademeler_z32!(u => g0, g1, g2, g3);
     let mut d = hedef::<64, 32>(dst, stride, x_off);
     macro_rules! yaz {
-        ($($y:literal)*) => {
-            $(ekle_yaz_z32_kelebek64(&mut d, $y, oku_zmm(chunk(coeff, $y * 16)), s[31 - $y]);)*
+        ($($y:literal $g:ident $i:literal),*) => {
+            $(ekle_yaz_z32_kelebek64(&mut d, $y, e[$y], $g[$i]);)*
         };
     }
-    yaz!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31);
+    idct64_odd_sirala!(yaz, g0, g1, g2, g3);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn dct_dct_64x64_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    pass1_64_qtr_to_coeff::<2, false>(coeff);
-    dct_dct_64x64_qtr_transpoz_z(coeff, 0);
-    dct_dct_64x64_qtr_transpoz_z(coeff, 1);
-    for p in 0..2usize {
-        let tin = 512 + p * 256;
-        idct64_qtr_even_z32(coeff, tin);
-        idct64_qtr_odd_yaz_z32(dst, stride, p * 32, coeff, tin);
-    }
-    sifirla_katsayi::<1024>(coeff);
+    let t = pass1_64_qtr_to_t::<2, false>(coeff);
+    let u = qtr_transpoz_z::<0>(&t);
+    let ee = idct64_qtr_even_ee_z32(&u);
+    let e = idct64_qtr_even_z32(&u, &ee);
+    idct64_qtr_odd_yaz_z32(dst, stride, 0, &u, &e);
+    let u = qtr_transpoz_z::<1>(&t);
+    let ee = idct64_qtr_even_ee_z32(&u);
+    let e = idct64_qtr_even_z32(&u, &ee);
+    idct64_qtr_odd_yaz_z32(dst, stride, 32, &u, &e);
+    sifirla_kose16(coeff);
 }
 
 /// 64x64 tam yol 2. geçişin çift (even) parçası, 32 sütun (ZMM): `ebuf[k·16 ..]` içine
