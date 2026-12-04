@@ -236,23 +236,19 @@ fn proje_satir(
     let m2 = _mm_set_epi64x(0, c.ref_sign);
     let m3 = _mm_set_epi64x(8192, 8192);
     let r2r_tablo = c.r2r_tablo;
-    let key = |t: &TemporalBlock| u64::from(t.mv.n() as u32) | (u64::from(t.ref_) << 32);
-    let n = src.len();
     let mut i = 0usize;
     loop {
-        // Kullanılabilir (`ref` 1..=7 ve `ref2ref != 0`) ilk hücreye atla; döngüde
-        // yalnız `i`, `n`, `r2r_tablo` canlıdır.
-        let mut r2r;
-        loop {
-            if i >= n {
-                return;
-            }
-            r2r = r2r_tablo[usize::from(src[i].ref_)];
-            if r2r != 0 {
-                break;
-            }
-            i += 1;
-        }
+        // Kullanılabilir (`ref` 1..=7 ve `ref2ref != 0`) ilk hücreye atla: dilim
+        // yineleyicisi tek işaretçi/sonu karşılaştırmasıyla ilerler (dört ayrı
+        // indüksiyon değişkeni ve sınır denetimi yok). Sonuçta yalnız `i` canlıdır.
+        let Some(p) = src[i..]
+            .iter()
+            .position(|t| r2r_tablo[usize::from(t.ref_)] != 0)
+        else {
+            return;
+        };
+        i += p;
+        let r2r = r2r_tablo[usize::from(src[i].ref_)];
         let rb = src[i];
         let b_mv = rb.mv;
         // `src/x86/refmvs.asm:504-520`:
@@ -275,11 +271,11 @@ fn proje_satir(
         let off_x = (mvxy >> 32) as i32;
         let pos_y = y.wrapping_add(off_y);
 
-        let k0 = key(&rb);
-        let mut run = 1usize;
-        while i + run < n && key(&src[i + run]) == k0 {
-            run += 1;
-        }
+        // Aynı (mv, ref) koşusu: `mv` 32 bit, `ref` 8 bit karşılaştırılır.
+        let run = 1 + src[i + 1..]
+            .iter()
+            .take_while(|t| t.mv == b_mv && t.ref_ == rb.ref_)
+            .count();
 
         if pos_y >= y_proj_start && pos_y < y_proj_end {
             let pos = c.base + ((pos_y as usize) & 15) * c.stride;
@@ -297,8 +293,14 @@ fn proje_satir(
             let lo_son = ((xx + run - 1) & !7).saturating_sub(8).max(c.col_start8) as i32;
             if pos_x0 >= lo_son && pos_x0 + run as i32 <= hi_ilk {
                 let bas = pos + pos_x0 as usize;
-                for hucre in &mut rp_proj[bas..bas + run] {
-                    *hucre = tmpl;
+                if run == 1 {
+                    // Tek hücre koşusu sık: açılmış kopya döngüsünün (6 baytlık
+                    // kayıt için `n / 6` kalan hesabı) giriş yükünü atlar.
+                    rp_proj[bas] = tmpl;
+                } else {
+                    for hucre in &mut rp_proj[bas..bas + run] {
+                        *hucre = tmpl;
+                    }
                 }
             } else {
                 for k in 0..run {

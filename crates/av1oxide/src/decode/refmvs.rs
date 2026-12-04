@@ -41,13 +41,22 @@ use crate::tables::decode as t;
 pub(crate) const INVALID_MV: i16 = i16::MIN;
 
 /// `union mv` (`dav1d/headers.h`): `y` alt 16 bit, `x` üst 16 bit.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Eq)]
 #[repr(C)]
 pub struct Mv {
     /// Dikey bileşen (1/8 piksel).
     pub y: i16,
     /// Yatay bileşen (1/8 piksel).
     pub x: i16,
+}
+
+/// Eşitlik tek 32 bitlik karşılaştırmadır (`union mv.n`): türetilen alan alan
+/// karşılaştırma bazı çağıranlarda vektör karşılaştırması + maske zincirine dönüşüyordu.
+impl PartialEq for Mv {
+    #[inline(always)]
+    fn eq(&self, other: &Self) -> bool {
+        self.n() == other.n()
+    }
 }
 
 impl Mv {
@@ -61,6 +70,7 @@ impl Mv {
 
     /// `union mv.n` — paketlenmiş 32-bit karşılaştırma anahtarı.
     #[must_use]
+    #[inline(always)]
     pub fn n(self) -> i32 {
         ((u32::from(self.x as u16) << 16) | u32::from(self.y as u16)) as i32
     }
