@@ -767,22 +767,34 @@ fn buyuk_karede_is_parcacigi_ve_kare_gecikmesi_matrisi_bit_ayni_zaman_asimli() {
         return;
     }
     let root = repo_root();
-    let test25 = root.join(
-        ".cache/argon/extracted/argon_coveragetool_av1_base_and_extended_profiles_v2.1/profile2_not_annexb_special/streams/test25.obu",
-    );
-    if !test25.exists() {
+    let argon =
+        root.join(".cache/argon/extracted/argon_coveragetool_av1_base_and_extended_profiles_v2.1");
+    // test25: çok karolu 12 bit 8K; test54: çok karo satırlı 8K (satır dilimli birleştirme).
+    let mut streams: Vec<Vec<Vec<u8>>> = Vec::new();
+    let t25 = argon.join("profile2_not_annexb_special/streams/test25.obu");
+    if t25.exists() {
+        streams.push(read_packets(&t25));
+    }
+    let t54 = argon.join("profile0_not_annexb/streams/test54.obu");
+    if t54.exists() {
+        let mut p = read_packets(&t54);
+        p.truncate(2);
+        streams.push(p);
+    }
+    if streams.is_empty() {
         return;
     }
-    let packets = read_packets(&test25);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let ref_out = decode_stream_mfd(&packets, 1, 1).expect("n_threads=1");
-        assert!(!ref_out.is_empty());
-        for &n_threads in &[1usize, 2, 4, 8, 16] {
-            for &mfd in &[0usize, 1, 2, 4] {
-                let out = decode_stream_mfd(&packets, n_threads, mfd)
-                    .unwrap_or_else(|e| panic!("t={n_threads} mfd={mfd}: {e}"));
-                assert_eq!(out, ref_out, "t={n_threads} mfd={mfd} çıktısı farklı");
+        for packets in &streams {
+            let ref_out = decode_stream_mfd(packets, 1, 1).expect("n_threads=1");
+            assert!(!ref_out.is_empty());
+            for &n_threads in &[1usize, 2, 4, 8, 16] {
+                for &mfd in &[0usize, 1, 2, 4] {
+                    let out = decode_stream_mfd(packets, n_threads, mfd)
+                        .unwrap_or_else(|e| panic!("t={n_threads} mfd={mfd}: {e}"));
+                    assert_eq!(out, ref_out, "t={n_threads} mfd={mfd} çıktısı farklı");
+                }
             }
         }
         let _ = tx.send(());
