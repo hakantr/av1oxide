@@ -665,17 +665,26 @@ impl LfFrame {
         let ly = y - yb;
         let stride = self.stride_y;
         let at = ly * stride + lx;
-        let (i0, i1) = if luma { (0, 1) } else { (2, 3) };
-        // `chunks_mut(stride).take(h)` parça sayısını bölmeyle hesaplıyordu
-        // (blok başına `div`); satır ofseti doğrudan ilerletilir.
+        // Hücre `[y_dikey, y_yatay, u, v]`: luma yarısı baytlar 0/1, kroma yarısı 2/3. Yalnız
+        // saklama (okuma yok); genişlik sabit olunca satır açılır (dav1d `fill_levelcache_block`).
+        let i0 = if luma { 0 } else { 2 };
         let lv = &mut self.level[at..];
-        let mut o = 0;
-        for _ in 0..h {
-            for e in &mut lv[o..o + w] {
-                e[i0] = v0;
-                e[i1] = v1;
+        match w {
+            1 => fill_satirlar::<1>(lv, stride, h, i0, v0, v1),
+            2 => fill_satirlar::<2>(lv, stride, h, i0, v0, v1),
+            4 => fill_satirlar::<4>(lv, stride, h, i0, v0, v1),
+            8 => fill_satirlar::<8>(lv, stride, h, i0, v0, v1),
+            16 => fill_satirlar::<16>(lv, stride, h, i0, v0, v1),
+            _ => {
+                let mut o = 0;
+                for _ in 0..h {
+                    for e in &mut lv[o..o + w] {
+                        e[i0] = v0;
+                        e[i0 + 1] = v1;
+                    }
+                    o += stride;
+                }
             }
-            o += stride;
         }
     }
 
@@ -702,13 +711,15 @@ impl LfFrame {
         let base = lgy * stride + lgx;
         let col = &mut self.mask_y_col[base..];
         let mut o = 0;
-        for &lv in &l[..h4] {
-            col[o] = twl4c.min(lv) + 1;
+        for lv in &mut l[..h4] {
+            col[o] = twl4c.min(*lv) + 1;
+            *lv = twl4c;
             o += stride;
         }
         let row = &mut self.mask_y_row[base..];
-        for (r, &av) in row[..w4].iter_mut().zip(&a[..w4]) {
-            *r = thl4c.min(av) + 1;
+        for (r, av) in row[..w4].iter_mut().zip(&mut a[..w4]) {
+            *r = thl4c.min(*av) + 1;
+            *av = thl4c;
         }
         let hstep = usize::from(td[0]);
         let mut x = hstep;
@@ -726,8 +737,6 @@ impl LfFrame {
             fill_kisa(&mut row[y * stride..y * stride + w4], thl4c + 1);
             y += vstep;
         }
-        fill_kisa(&mut l[..h4], twl4c);
-        fill_kisa(&mut a[..w4], thl4c);
     }
 
     /// `mask_edges_inter` (`lf_mask.c:79-145`).
@@ -753,13 +762,16 @@ impl LfFrame {
             let base = lgy * stride + lgx;
             let col = &mut self.mask_y_col[base..];
             let mut o = 0;
-            for &lv in &l[..h4] {
-                col[o] = twl4c.min(lv) + 1;
+            // Sol sınır maskesi okunur ve aynı turda bağlam (`l`) yazılır (ayrı doldurma turu yok).
+            for lv in &mut l[..h4] {
+                col[o] = twl4c.min(*lv) + 1;
+                *lv = twl4c;
                 o += stride;
             }
             let row = &mut self.mask_y_row[base..];
-            for (r, &av) in row[..w4].iter_mut().zip(&a[..w4]) {
-                *r = thl4c.min(av) + 1;
+            for (r, av) in row[..w4].iter_mut().zip(&mut a[..w4]) {
+                *r = thl4c.min(*av) + 1;
+                *av = thl4c;
             }
             if !skip {
                 let hstep = usize::from(td[0]);
@@ -779,8 +791,6 @@ impl LfFrame {
                     y += vstep;
                 }
             }
-            fill_kisa(&mut l[..h4], twl4c);
-            fill_kisa(&mut a[..w4], thl4c);
             return;
         }
         let mut map = TxMap::default();
@@ -870,13 +880,15 @@ impl LfFrame {
         let base = cgy * stride_uv + cgx;
         let col = &mut self.mask_uv_col[base..];
         let mut o = 0;
-        for &lv in &l[..h4] {
-            col[o] = twl4c.min(lv) + 1;
+        for lv in &mut l[..h4] {
+            col[o] = twl4c.min(*lv) + 1;
+            *lv = twl4c;
             o += stride_uv;
         }
         let row = &mut self.mask_uv_row[base..];
-        for (r, &av) in row[..w4].iter_mut().zip(&a[..w4]) {
-            *r = thl4c.min(av) + 1;
+        for (r, av) in row[..w4].iter_mut().zip(&mut a[..w4]) {
+            *r = thl4c.min(*av) + 1;
+            *av = thl4c;
         }
         if !skip_inter {
             let hstep = usize::from(td[0]);
@@ -896,8 +908,6 @@ impl LfFrame {
                 y += vstep;
             }
         }
-        fill_kisa(&mut l[..h4], twl4c);
-        fill_kisa(&mut a[..w4], thl4c);
     }
 
     /// `dav1d_create_lf_mask_intra` (`lf_mask.c:274-325`).
@@ -1014,6 +1024,27 @@ impl LfFrame {
             self.ss_hor,
             self.ss_ver,
         );
+    }
+}
+
+/// `fill_level` satırları: sabit `W` hücre genişliği (tam açılır; yalnız saklama).
+#[inline(always)]
+fn fill_satirlar<const W: usize>(
+    lv: &mut [[u8; 4]],
+    stride: usize,
+    h: usize,
+    i0: usize,
+    v0: u8,
+    v1: u8,
+) {
+    let mut o = 0;
+    for _ in 0..h {
+        let satir: &mut [[u8; 4]; W] = (&mut lv[o..o + W]).try_into().unwrap();
+        for e in satir.iter_mut() {
+            e[i0] = v0;
+            e[i0 + 1] = v1;
+        }
+        o += stride;
     }
 }
 
@@ -2407,14 +2438,22 @@ mod seviye_paketleme_testleri {
             (rng >> 16) as usize
         };
         for _ in 0..3000 {
-            let mut a = LfFrame::new(&h, 64, 64, 1, 1, false, &butce).expect("lf");
-            let mut b = LfFrame::new(&h, 64, 64, 1, 1, false, &butce).expect("lf");
+            let mut a = LfFrame::new(&h, 128, 128, 1, 1, false, &butce).expect("lf");
+            let mut b = LfFrame::new(&h, 128, 128, 1, 1, false, &butce).expect("lf");
+            // Hücrelerin dokunulmayan baytları korunmalı (luma/kroma yarıları ayrı yazılır):
+            // başlangıç seviyeleri rastgele.
+            for (ea, eb) in a.level.iter_mut().zip(b.level.iter_mut()) {
+                let v = rnd().to_le_bytes();
+                *ea = [v[0], v[1], v[2], v[3]];
+                *eb = *ea;
+            }
             let chroma = rnd() % 2 == 0;
             let intra = rnd() % 2 == 0;
             let skip = rnd() % 2 == 0;
             let tx = rnd() % 19;
             let td = t::TXFM_DIMENSIONS[tx];
-            let (w4, h4) = (1 + rnd() % 8, 1 + rnd() % 8);
+            // Genişlikler 1..=16 (sabit genişlikli 1/2/4/8/16 yolları ve genel yol).
+            let (w4, h4) = (1 + rnd() % 16, 1 + rnd() % 16);
             let (gx, gy) = (rnd() % 8, rnd() % 8);
             let mut al: Vec<u8> = (0..32).map(|_| (rnd() % 3) as u8).collect();
             let mut ll: Vec<u8> = (0..32).map(|_| (rnd() % 3) as u8).collect();
