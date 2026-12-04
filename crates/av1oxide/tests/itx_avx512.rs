@@ -1256,6 +1256,7 @@ fn p43_itx8_avx512_isa_ve_yigin_denetimi() {
                         || aktif_ad.contains("dct_dct_64x32_qtr")
                         || aktif_ad.contains("dct_dct_32x64_qtr")
                         || aktif_ad.contains("dct_dct_64x16_ceyrek")
+                        || aktif_ad.contains("dct_dct_32x64_ceyrek")
                     {
                         // Çeyrek yolların aşamalı biçimi (dav1d yığın düzeni): 1. geçiş çıkışı
                         // (`T`, 2 KB), devrik girdi (`U`, 1 KB), çift parçalar (`ee`/`e`,

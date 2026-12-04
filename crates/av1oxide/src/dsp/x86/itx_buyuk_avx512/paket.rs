@@ -1049,3 +1049,23 @@ pub(super) fn idct64_gecis1_ceyrek<const RECT2: bool, const SHIFT: u32, const ST
         8: 16 17, 9: 19 18, 10: 20 21, 11: 23 22, 12: 24 25, 13: 27 26, 14: 28 29, 15: 31 30);
     t
 }
+
+/// `32×64` DCT_DCT, `eob < 136` (alt/sağ yarılar sıfır): dav1d `inv_txfm_add_dct_dct_32x64_8bpc.fast`.
+///
+/// 1. geçiş [`gecis1_x16`] (16 şeritli çift-paketli `idct32` + yazmaçta devrik, 2:1 dikdörtgen ölçekleme),
+/// 2. geçiş 32 şeritli ZMM `idct64` çeyrek yolu.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+pub(super) fn dct_dct_32x64_ceyrek(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
+    gecis1_x16::<32, true, 512>(coeff);
+    macro_rules! u {
+        ($($y:literal)*) => {
+            [$(load_i32x16(chunk(coeff, 512 + $y * 16))),*]
+        };
+    }
+    let u: [__m512i; 16] = u!(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15);
+    let ee = super::idct64_qtr_even_ee_z32(&u);
+    let e = super::idct64_qtr_even_z32(&u, &ee);
+    super::idct64_qtr_odd_yaz_z32(dst, stride, 0, &u, &e);
+    sifirla_katsayi::<1024>(coeff);
+}

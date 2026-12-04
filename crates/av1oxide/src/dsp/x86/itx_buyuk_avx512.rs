@@ -2877,40 +2877,6 @@ fn transpoz_cift_16x16(coeff: &mut [i32; 1024], dst_lo: usize, dst_step: usize, 
     );
 }
 
-/// `transpoz_cift_16x16` ile aynı iki 16×16 devrik; `lo`/`hi` satırları `[lo_k || hi_k]` olarak
-/// birleştirilip `coeff[dst + k * 16 ..]` içine TEK 64 baytlık saklamayla yazılır (sonraki ZMM
-/// yüklemesi iki ayrı 32 baytlık saklamadan iletim bozulması yaşamaz).
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
-#[inline(never)]
-fn transpoz_cift_16x16_z(coeff: &[i32; 1024]) -> [__m512i; 16] {
-    yukle_ymm16!(coeff, 0, 8 => l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15);
-    transpose_16x16_ymm_v!(
-        l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15
-    );
-    yukle_ymm16!(coeff, 128, 8 => h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15);
-    transpose_16x16_ymm_v!(
-        h0, h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15
-    );
-    [
-        birlestir_zmm(l0, h0),
-        birlestir_zmm(l1, h1),
-        birlestir_zmm(l2, h2),
-        birlestir_zmm(l3, h3),
-        birlestir_zmm(l4, h4),
-        birlestir_zmm(l5, h5),
-        birlestir_zmm(l6, h6),
-        birlestir_zmm(l7, h7),
-        birlestir_zmm(l8, h8),
-        birlestir_zmm(l9, h9),
-        birlestir_zmm(l10, h10),
-        birlestir_zmm(l11, h11),
-        birlestir_zmm(l12, h12),
-        birlestir_zmm(l13, h13),
-        birlestir_zmm(l14, h14),
-        birlestir_zmm(l15, h15),
-    ]
-}
-
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn dct_dct_32x32_full(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
@@ -3516,27 +3482,7 @@ fn dct_dct_64x16(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: us
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline(never)]
 fn dct_dct_32x64_qtr(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024]) {
-    macro_rules! ld {
-        ($k:expr) => {
-            x16::mul_r2(yukle_i16x16(chunk(coeff, $k * 32)))
-        };
-    }
-    idct16_half_v!(x16, ld!(0), ld!(2), ld!(4), ld!(6), ld!(8), ld!(10), ld!(12), ld!(14)
-        => e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15);
-    sakla_ymm16!(
-        coeff, 512, 8, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15
-    );
-    idct32_half_odd_v!(x16, ld!(1), ld!(3), ld!(5), ld!(7), ld!(9), ld!(11), ld!(13), ld!(15)
-        => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15);
-    kelebek_sakla_lo_hi16!(
-        x16, 1, coeff, 512, 8, o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
-    );
-
-    let u = transpoz_cift_16x16_z(coeff);
-    let ee = idct64_qtr_even_ee_z32(&u);
-    let e = idct64_qtr_even_z32(&u, &ee);
-    idct64_qtr_odd_yaz_z32(dst, stride, 0, &u, &e);
-    sifirla_katsayi::<1024>(coeff);
+    paket::dct_dct_32x64_ceyrek(dst, stride, coeff);
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
