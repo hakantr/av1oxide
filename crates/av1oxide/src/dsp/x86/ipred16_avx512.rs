@@ -402,6 +402,24 @@ fn ipred_paeth_16bpc_avx512(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::Paeth,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx512IclToken` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe { ps_4x4_avx512::<0>(dst, dst_stride, edge) };
+    }
     if !angular_kontrol_16(
         IntraPredMode::Paeth,
         dst,
@@ -552,6 +570,24 @@ fn ipred_smooth_v_16bpc_avx512(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::SmoothV,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx512IclToken` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe { ps_4x4_avx512::<1>(dst, dst_stride, edge) };
+    }
     if !angular_kontrol_16(
         IntraPredMode::SmoothV,
         dst,
@@ -637,6 +673,24 @@ fn ipred_smooth_h_16bpc_avx512(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::SmoothH,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx512IclToken` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe { ps_4x4_avx512::<2>(dst, dst_stride, edge) };
+    }
     if !angular_kontrol_16(
         IntraPredMode::SmoothH,
         dst,
@@ -796,6 +850,24 @@ fn ipred_smooth_16bpc_avx512(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) {
+    if width == 4
+        && height == 4
+        && hizli_4x4_16(
+            IntraPredMode::Smooth,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: işlev yalnız `Avx512IclToken` ile kurulur. (2) sınır:
+        // `hizli_4x4_16` 4x4 kenar ve hedef sınırlarını `angular_sozlesmesi` ile
+        // aynı ölçüte göre doğruladı. (3) hizalama/takma ad: hizasız erişimler
+        // `mem` yardımcılarıyladır.
+        return unsafe { ps_4x4_avx512::<3>(dst, dst_stride, edge) };
+    }
     if !angular_kontrol_16(
         IntraPredMode::Smooth,
         dst,
@@ -941,6 +1013,112 @@ fn ipred_smooth_16bpc_avx512_giris(
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// 4x4 PAETH / SMOOTH / SMOOTH_V / SMOOTH_H: hafif sözleşme + dört satır tek vektörde
+// ---------------------------------------------------------------------------
+
+/// 4x4 ağırlık tabloları (`SM_WEIGHTS[4..8]`), bayt görünümü; `tur`:
+/// 0 = `w_y << 7` (satır başına 4 sözcük, 16 sözcük), 1 = `w_x << 7` (sütun),
+/// 2 = dword çifti `(w_y, 256 - w_y)` (16 dword), 3 = dword çifti `(w_x, 256 - w_x)`.
+const fn sm4_tablo(tur: usize) -> [u8; 64] {
+    let mut o = [0u8; 64];
+    if tur < 2 {
+        let mut k = 0;
+        while k < 16 {
+            let w = SM_WEIGHTS[4 + if tur == 0 { k / 4 } else { k % 4 }] as u16;
+            let v = (w << 7).to_le_bytes();
+            o[2 * k] = v[0];
+            o[2 * k + 1] = v[1];
+            k += 1;
+        }
+    } else {
+        let mut k = 0;
+        while k < 16 {
+            let w = SM_WEIGHTS[4 + if tur == 2 { k / 4 } else { k % 4 }] as u16;
+            let a = w.to_le_bytes();
+            let b = (256 - w).to_le_bytes();
+            o[4 * k] = a[0];
+            o[4 * k + 1] = a[1];
+            o[4 * k + 2] = b[0];
+            o[4 * k + 3] = b[1];
+            k += 1;
+        }
+    }
+    o
+}
+static SM4_WV7: [u8; 64] = sm4_tablo(0);
+static SM4_WH7: [u8; 64] = sm4_tablo(1);
+static SM4_WVP: [u8; 64] = sm4_tablo(2);
+static SM4_WHP: [u8; 64] = sm4_tablo(3);
+
+/// 16 sözcük = 4 satır x 4 piksel sonucunu `dst`'e dört 8 baytlık saklamayla yazar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn sakla_4x4_16(dst: &mut [u8], dst_stride: usize, out: __m256i) {
+    let Some(mut r) = mem::SatirlarMut::<4, 8>::yeni(dst, 0, dst_stride) else {
+        panic!("sakla_4x4_16: hedef pencere dışı");
+    };
+    let lo = _mm256_castsi256_si128(out);
+    let hi = _mm256_extracti128_si256::<1>(out);
+    mem::store_u8x8(r.satir_mut::<8>(0), lo);
+    mem::store_u8x8(r.satir_mut::<8>(1), _mm_bsrli_si128::<8>(lo));
+    mem::store_u8x8(r.satir_mut::<8>(2), hi);
+    mem::store_u8x8(r.satir_mut::<8>(3), _mm_bsrli_si128::<8>(hi));
+}
+
+/// 4x4 PAETH / SMOOTH_V / SMOOTH_H / SMOOTH (`M`: 0, 1, 2, 3). Kenar, `hizli_4x4_16`
+/// sözleşmesiyle (üst 5 + sol 4 sözcük) doğrulanmıştır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn ps_4x4_avx512<const M: u8>(dst: &mut [u8], dst_stride: usize, edge: Edge<'_>) {
+    use core::arch::x86_64::{
+        _mm256_broadcastq_epi64, _mm256_set_epi16, _mm512_broadcast_i32x4, _mm512_permutexvar_epi32,
+    };
+    let tl = edge.topleft;
+    // top = [t0..t3, 0...]; left = [L3, L2, L1, L0, ...] (E(-4) .. E(-1)); L_y = E(-1 - y).
+    let top = load_u8x8(mem::chunk::<u8, 8>(edge.bytes, tl + 2));
+    let left = load_u8x8(mem::chunk::<u8, 8>(edge.bytes, tl - 8));
+    let satir_idx = _mm256_set_epi16(0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3);
+    let left_p = _mm256_permutexvar_epi16(satir_idx, _mm256_castsi128_si256(left));
+    let top_p = _mm256_broadcastq_epi64(top);
+    let out = if M == 0 {
+        let tl_v = _mm256_set1_epi16(read_px_16(edge.bytes, tl));
+        let signed_ldiff = _mm256_sub_epi16(top_p, tl_v);
+        let ldiff = _mm256_abs_epi16(signed_ldiff);
+        paeth_vec_256_avx512(top_p, left_p, tl_v, signed_ldiff, ldiff)
+    } else if M == 1 {
+        let bottom = _mm256_set1_epi16(_mm_extract_epi16::<0>(left) as i16);
+        let wv = mem::load_u8x32(mem::chunk::<u8, 32>(&SM4_WV7, 0));
+        _mm256_add_epi16(
+            _mm256_mulhrs_epi16(_mm256_sub_epi16(top_p, bottom), wv),
+            bottom,
+        )
+    } else if M == 2 {
+        let right = _mm256_set1_epi16(_mm_extract_epi16::<3>(top) as i16);
+        let wh = mem::load_u8x32(mem::chunk::<u8, 32>(&SM4_WH7, 0));
+        _mm256_add_epi16(
+            _mm256_mulhrs_epi16(_mm256_sub_epi16(left_p, right), wh),
+            right,
+        )
+    } else {
+        let right = _mm_set1_epi16(_mm_extract_epi16::<3>(top) as i16);
+        let bottom = _mm_set1_epi16(_mm_extract_epi16::<0>(left) as i16);
+        let tb = _mm512_broadcast_i32x4(_mm_unpacklo_epi16(top, bottom));
+        let lr = _mm_unpacklo_epi16(left, right);
+        let lr_idx = _mm512_setr_epi32(3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0);
+        let lr_p =
+            _mm512_permutexvar_epi32(lr_idx, _mm512_castsi256_si512(_mm256_castsi128_si256(lr)));
+        let wvp = mem::load_u8x64(&SM4_WVP);
+        let whp = mem::load_u8x64(&SM4_WHP);
+        let sum = _mm512_dpwssd_epi32(
+            _mm512_dpwssd_epi32(_mm512_set1_epi32(256), tb, wvp),
+            lr_p,
+            whp,
+        );
+        _mm512_cvtepi32_epi16(_mm512_srai_epi32::<9>(sum))
+    };
+    sakla_4x4_16(dst, dst_stride, out);
 }
 
 // ---------------------------------------------------------------------------
