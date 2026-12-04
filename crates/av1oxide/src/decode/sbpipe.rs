@@ -122,6 +122,10 @@ pub(crate) struct Hat {
     /// Gönderilen toplam paket sayısı (tüketicinin kilitsiz kısa beklemesi için).
     gonderilen: AtomicUsize,
     kapali_bayrak: AtomicBool,
+    /// Tüketicinin art arda kaç kilitsiz beklemesinin süresi dolduğu (paket
+    /// gelmeden uykuya geçti). Üretici SB satırı başına [`KISA_BEKLEME`]'den
+    /// uzun sürüyorsa tam süreyi yakmak yalnız CPU harcar; sonraki bekleme kısalır.
+    ard_basarisiz: AtomicUsize,
 }
 
 /// Tüketicinin uykuya dalmadan önce kilitsiz bekleyeceği en uzun süre. Paketler
@@ -131,6 +135,12 @@ pub(crate) struct Hat {
 /// süresi -1,2 ms; 150 µs toplam CPU +%40 için ek -1,7 ms. 8K 12 bit akışta
 /// 25 µs 150 µs ile aynı kazancı verir (t25_12b_t16 -9 ms).
 const KISA_BEKLEME: core::time::Duration = core::time::Duration::from_micros(25);
+
+/// Art arda [`ARD_BASARISIZ_ESIK`] beklemenin süresi dolduktan sonra kullanılan
+/// kısa kilitsiz bekleme: üretici hızlanırsa (paket erken gelirse) tam süre
+/// yeniden açılır, yine de uyanma gecikmesinin kazancı korunur.
+const KISA_BEKLEME_YAVAS: core::time::Duration = core::time::Duration::from_micros(5);
+const ARD_BASARISIZ_ESIK: usize = 2;
 
 impl Hat {
     pub(crate) fn yeni(bos: Vec<Paket>) -> Self {
@@ -144,6 +154,7 @@ impl Hat {
             cv_bos: Condvar::new(),
             gonderilen: AtomicUsize::new(0),
             kapali_bayrak: AtomicBool::new(false),
+            ard_basarisiz: AtomicUsize::new(0),
         }
     }
 
@@ -171,16 +182,28 @@ impl Hat {
     /// Tüketici: dolu paket bekler; üretici bitti ve kuyruk boşsa `None`.
     fn al(&self, okunan: usize) -> Option<Paket> {
         // Kilitsiz kısa bekleme: yeni paket ya da kapanış gelene kadar.
+        let sure = if self.ard_basarisiz.load(Ordering::Relaxed) >= ARD_BASARISIZ_ESIK {
+            KISA_BEKLEME_YAVAS
+        } else {
+            KISA_BEKLEME
+        };
         let baslangic = std::time::Instant::now();
         let mut tur = 0u32;
+        let mut zaman_asimi = false;
         while self.gonderilen.load(Ordering::Acquire) <= okunan
             && !self.kapali_bayrak.load(Ordering::Acquire)
         {
             core::hint::spin_loop();
             tur += 1;
-            if tur.is_multiple_of(256) && baslangic.elapsed() > KISA_BEKLEME {
+            if tur.is_multiple_of(256) && baslangic.elapsed() > sure {
+                zaman_asimi = true;
                 break;
             }
+        }
+        if zaman_asimi {
+            self.ard_basarisiz.fetch_add(1, Ordering::Relaxed);
+        } else if tur != 0 {
+            self.ard_basarisiz.store(0, Ordering::Relaxed);
         }
         let mut g = self.m.lock();
         loop {
