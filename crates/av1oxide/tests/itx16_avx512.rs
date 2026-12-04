@@ -1140,9 +1140,10 @@ fn test_itx10_avx512_eob_esikleri_skaler_bit_duzeyi() {
                 }
                 for stride in [w * 2, w * 2 + 10] {
                     let mut dst_ref = vec![0u8; (h - 1) * stride + w * 2];
-                    for p in dst_ref.chunks_exact_mut(2) {
+                    let (cift, _) = dst_ref.as_chunks_mut::<2>();
+                    for p in cift {
                         let v = rng.aralik(0, 1023) as u16;
-                        p.copy_from_slice(&v.to_le_bytes());
+                        *p = v.to_le_bytes();
                     }
                     let mut dst_avx = dst_ref.clone();
                     let mut c_ref = c_base;
