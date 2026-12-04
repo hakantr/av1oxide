@@ -1029,15 +1029,25 @@ struct McGeo<'a> {
     /// Kesir maskesi (`15 >> (ss == 0)`) ve `put` ölçeği için sol kaydırma.
     mmx: i32,
     mmy: i32,
-    /// Düzlem alt örnekleme kaydırmaları.
-    sh: u32,
-    sv: u32,
+    /// `put` ölçeği için sol kaydırmalar (`ss == 0`).
     shx: u32,
     shy: u32,
+    /// Piksel başına 4 px'lik birimin genişliği/yüksekliği (`4 >> ss`) ve
+    /// MV'yi piksele çeviren kaydırma (`3 + ss`).
+    hm: usize,
+    vm: usize,
+    sx3: u32,
+    sy3: u32,
     /// Piksel başına bayt.
     bpp: u8,
     /// Sık yol kullanılabilir: ölçeksiz, iz kapalı, düzlem verisi var.
     ok: bool,
+    /// 8 bpc doğrudan çağrı için kaynak uzunluğu kanıtı: `bpp == 1`,
+    /// `w <= stride` ve `data.len() >= h * stride + MC_KUYRUK`. Süzgeç penceresi
+    /// düzlemin içindeyken (`dx >= 3`, `dy >= 3`, `dx + pw + 4 <= w`,
+    /// `dy + ph + 4 <= h`) blok başına `(ph + 6) * stride + pw + 7 + MC_KUYRUK`
+    /// denetimini gereksiz kılar.
+    kaynak8: bool,
 }
 
 /// [`McGeo`] tablosu: her `(referans, düzlem)` için geometri ve dilim.
@@ -1067,12 +1077,20 @@ fn mc_geo_kur<'a>(
                 stride: r.pic.stride[p],
                 mmx: 15 >> u32::from(sh == 0),
                 mmy: 15 >> u32::from(sv == 0),
-                sh: sh as u32,
-                sv: sv as u32,
                 shx: u32::from(sh == 0),
                 shy: u32::from(sv == 0),
+                hm: 4usize >> sh,
+                vm: 4usize >> sv,
+                sx3: 3 + sh as u32,
+                sy3: 3 + sv as u32,
                 bpp: r.pic.bpp as u8,
                 ok: hizli && !r.pic.data[p].is_empty(),
+                kaynak8: r.pic.bpp == 1
+                    && ((r.pic.width + sh) >> sh) <= r.pic.stride[p]
+                    && ((r.pic.height + sv) >> sv)
+                        .checked_mul(r.pic.stride[p])
+                        .and_then(|v| v.checked_add(crate::dsp::mc::MC_KUYRUK))
+                        .is_some_and(|v| v <= r.pic.data[p].len()),
             };
         }
     }
@@ -8754,17 +8772,17 @@ impl Dec<'_> {
         filter2d: u8,
         out: &mut McOut<'_>,
     ) -> bool {
-        let g = self.mc_geo[ref_idx][plane];
+        let g = &self.mc_geo[ref_idx][plane];
         if !g.ok | (filter2d > 9) {
             return false;
         }
-        let (hm, vm) = (4usize >> g.sh, 4usize >> g.sv);
+        let (hm, vm) = (g.hm, g.vm);
         let (pw, ph) = (bw4 * hm, bh4 * vm);
         let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
         let mx_put = ((mvx & g.mmx) << g.shx) as u8;
         let my_put = ((mvy & g.mmy) << g.shy) as u8;
-        let dx = (bx * hm) as i32 + (mvx >> (3 + g.sh));
-        let dy = (by * vm) as i32 + (mvy >> (3 + g.sv));
+        let dx = (bx * hm) as i32 + (mvx >> g.sx3);
+        let dy = (by * vm) as i32 + (mvy >> g.sy3);
         let (pwi, phi) = (pw as i32, ph as i32);
         let ss = g.stride;
         let data = g.data;
@@ -8807,62 +8825,89 @@ impl Dec<'_> {
         let bpp = usize::from(g.bpp);
         let dolgu_ofs = (dy as usize - 3) * ss + (dx as usize - 3) * bpp;
         let src = &data[dolgu_ofs..];
-        let (bd, bmax) = (self.bd, self.bd.max_sample() as u16);
-        let mc = self.bdsp.mc();
         let mcd = self.bdsp.mc_paketli8();
         let f = usize::from(filter2d);
         // 8 bpc AVX512ICL doğrudan çağrı: sözleşme (şekil, kaynak ve hedef
         // uzunluğu) burada açıkça sağlanıyorsa çekirdeğin giriş denetimi
         // atlanır (çekirdekler dilim denetimlidir: ihlal panik, bellek dışı
-        // erişim değil). Sağlanmıyorsa tam denetimli yol.
-        let onay = mcd.filter(|_| {
-            (bpp == 1)
-                & (pw.wrapping_sub(2) < 127)
-                & (pw & pw.wrapping_sub(1) == 0)
-                & (ph.wrapping_sub(2) < 127)
-                & (ph & 1 == 0)
-                & ((ph + 6).saturating_mul(ss) + pw + 7 + crate::dsp::mc::MC_KUYRUK <= src.len())
-        });
+        // erişim değil). Kaynak uzunluğu `g.kaynak8` ile kare başına kanıtlıdır
+        // (yukarıdaki süzgeç penceresi içeride denetiminden sonra). Sağlanmıyorsa
+        // `mc_sik_yedek` (tam denetimli yol).
+        if let Some(t) = mcd
+            && g.kaynak8
+            && (pw.wrapping_sub(2) < 127)
+            && (pw & pw.wrapping_sub(1) == 0)
+            && (ph.wrapping_sub(2) < 127)
+            && (ph & 1 == 0)
+        {
+            match out {
+                McOut::Pic { plane, x, y } => {
+                    let off = self.pic.off(*plane, *x, *y);
+                    let ds = self.pic.stride[*plane];
+                    let dst = &mut self.pic.data[*plane][off..];
+                    if (ds >= pw) && (ph - 1).saturating_mul(ds) + pw <= dst.len() {
+                        mc_put_onayli(t, f, dst, ds, src, ss, pw, ph, mx_put, my_put);
+                        return true;
+                    }
+                }
+                McOut::Bytes { dst, stride, off } => {
+                    let dst = &mut dst[*off..];
+                    if (*stride >= pw) && (ph - 1).saturating_mul(*stride) + pw <= dst.len() {
+                        mc_put_onayli(t, f, dst, *stride, src, ss, pw, ph, mx_put, my_put);
+                        return true;
+                    }
+                }
+                McOut::Prep { tmp } => {
+                    if pw * ph <= tmp.len() {
+                        mc_prep_onayli(t, f, tmp, src, ss, pw, ph, mx_put, my_put);
+                        return true;
+                    }
+                }
+            }
+        }
+        self.mc_sik_yedek(f, out, src, ss, pw, ph, mx_put, my_put);
+        true
+    }
+
+    /// [`Self::mc_sik`]'in tam denetimli yedeği (onaysız doğrudan çağrı ya da
+    /// işlev işaretçisi yuvası): sık yolun yazmaç baskısını artırmaması için
+    /// satır dışıdır.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[cold]
+    fn mc_sik_yedek(
+        &mut self,
+        f: usize,
+        out: &mut McOut<'_>,
+        src: &[u8],
+        ss: usize,
+        pw: usize,
+        ph: usize,
+        mx_put: u8,
+        my_put: u8,
+    ) {
+        let (bd, bmax) = (self.bd, self.bd.max_sample() as u16);
+        let mc = self.bdsp.mc();
+        let mcd = self.bdsp.mc_paketli8();
         match out {
             McOut::Pic { plane, x, y } => {
                 let off = self.pic.off(*plane, *x, *y);
                 let ds = self.pic.stride[*plane];
                 let dst = &mut self.pic.data[*plane][off..];
-                if let Some(t) = onay
-                    && (ds >= pw)
-                    && (ph - 1).saturating_mul(ds) + pw <= dst.len()
-                {
-                    mc_put_onayli(t, f, dst, ds, src, ss, pw, ph, mx_put, my_put);
-                } else {
-                    mc_put_cagir(
-                        mc, mcd, f, dst, ds, src, ss, pw, ph, mx_put, my_put, bd, bmax,
-                    );
-                }
+                mc_put_cagir(
+                    mc, mcd, f, dst, ds, src, ss, pw, ph, mx_put, my_put, bd, bmax,
+                );
             }
             McOut::Bytes { dst, stride, off } => {
                 let dst = &mut dst[*off..];
-                if let Some(t) = onay
-                    && (*stride >= pw)
-                    && (ph - 1).saturating_mul(*stride) + pw <= dst.len()
-                {
-                    mc_put_onayli(t, f, dst, *stride, src, ss, pw, ph, mx_put, my_put);
-                } else {
-                    mc_put_cagir(
-                        mc, mcd, f, dst, *stride, src, ss, pw, ph, mx_put, my_put, bd, bmax,
-                    );
-                }
+                mc_put_cagir(
+                    mc, mcd, f, dst, *stride, src, ss, pw, ph, mx_put, my_put, bd, bmax,
+                );
             }
             McOut::Prep { tmp } => {
-                if let Some(t) = onay
-                    && pw * ph <= tmp.len()
-                {
-                    mc_prep_onayli(t, f, tmp, src, ss, pw, ph, mx_put, my_put);
-                } else {
-                    mc_prep_cagir(mc, mcd, f, tmp, src, ss, pw, ph, mx_put, my_put, bd, bmax);
-                }
+                mc_prep_cagir(mc, mcd, f, tmp, src, ss, pw, ph, mx_put, my_put, bd, bmax);
             }
         }
-        true
     }
 
     /// `mc()` (`recon_tmpl.c:938-1048`) — tek blok MC; ölçekli referans dâhil.
