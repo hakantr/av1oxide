@@ -1,5 +1,5 @@
 [toolchain]
 # av1oxide — üretim toolchain kilidi
 channel = "1.100.1"
-components = ["rustfmt", "clippy"]
+components = ["rustfmt", "clippy", "rust-analyzer"]
 
