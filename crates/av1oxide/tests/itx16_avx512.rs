@@ -306,12 +306,19 @@ fn test_itx10_avx512_slot_install_and_12bpc_isolation() {
                 );
                 say_avx2_10 += 1;
             }
-            // S6a-3c: dav1d'de 12 bpc AVX512 kaydı yoktur; yalnız 3 DCT_DCT yuvası (16x32, 32x16,
-            // 32x32) Rust genişletmesi olarak avx512icl'dir, diğer 12 bpc yuvaları asla.
+            // S6a-3c: dav1d'de 12 bpc AVX512 kaydı yoktur; yalnız 8 DCT_DCT yuvası (16x32, 32x16,
+            // 32x32, 16x64, 32x64, 64x16, 64x32, 64x64) Rust genişletmesi olarak avx512icl'dir, diğer 12 bpc yuvaları asla.
             let on_iki_zmm = matches!(
                 (tx, txtp),
                 (
-                    TxSize::Rtx16x32 | TxSize::Rtx32x16 | TxSize::Tx32x32,
+                    TxSize::Rtx16x32
+                        | TxSize::Rtx32x16
+                        | TxSize::Tx32x32
+                        | TxSize::Rtx16x64
+                        | TxSize::Rtx32x64
+                        | TxSize::Rtx64x16
+                        | TxSize::Rtx64x32
+                        | TxSize::Tx64x64,
                     TxType::DctDct
                 )
             );
@@ -1039,6 +1046,18 @@ fn test_itx10_avx512_isa_boundary_no_gather_and_stack_frame_objdump() {
                     let sinir =
                         if aktif_ad.contains("itx126p1_w32") || aktif_ad.contains("itx126p2_h32") {
                             0xb00
+                        } else if aktif_ad.contains("dct12_zmm64") {
+                            // 64 genişlikli 12 bpc: birinci geçiş ara matrisi `lo` + `hi`
+                            // (2 x 4 KB `i32`), iki geçiş arasında yığında tutulur.
+                            0x2200
+                        } else if aktif_ad.contains("idct64_p12z")
+                            || aktif_ad.contains("idct64_p1z")
+                            || aktif_ad.contains("p1_w64")
+                            || aktif_ad.contains("p2_h64")
+                        {
+                            // 12 bpc 64 noktalı gövdeler 32 giriş + 64 çıkış zmm dizilerini
+                            // (6 KB) bellekte tutar (`idct64_*`).
+                            0x1c00
                         } else if aktif_ad.contains("gecis2_dct64_w32")
                             || aktif_ad.contains("gecis1_dct64_dis_ve_ic_devrik_z")
                             || aktif_ad.contains("gecis1_dct64_serit_z")
@@ -1330,16 +1349,25 @@ fn test_itx12_avx512_dct_skaler_bit_duzeyi() {
     let skaler = ItxDsp::scalar_for(BitDepth::Twelve).itxfm_add;
     let mut rng = Rng(0x5044_0003_2026_1207);
     let eobler: &[usize] = &[
-        1, 2, 9, 20, 34, 35, 36, 60, 100, 134, 135, 136, 150, 151, 300, 511,
+        1, 2, 9, 20, 34, 35, 36, 60, 100, 134, 135, 136, 150, 151, 300, 511, 700, 1023,
     ];
-    for tx in [TxSize::Rtx16x32, TxSize::Rtx32x16, TxSize::Tx32x32] {
+    for tx in [
+        TxSize::Rtx16x32,
+        TxSize::Rtx32x16,
+        TxSize::Tx32x32,
+        TxSize::Rtx16x64,
+        TxSize::Rtx32x64,
+        TxSize::Rtx64x16,
+        TxSize::Rtx64x32,
+        TxSize::Tx64x64,
+    ] {
         let (w, h) = (tx.width(), tx.height());
         let n = w * h;
         let f = tablo12[tx.index()][TxType::DctDct.index()];
         let f_ref = skaler[tx.index()][TxType::DctDct.index()];
         let tarama = tarama_tablosu(tx);
         let mut eob_listesi: Vec<usize> = eobler.to_vec();
-        eob_listesi.push(n - 1);
+        eob_listesi.push((n - 1).min(1023));
         for eob in eob_listesi {
             if eob >= tarama.len() {
                 continue;

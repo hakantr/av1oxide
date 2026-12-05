@@ -4276,7 +4276,7 @@ pub mod itx12 {
     /// 12 bpc 2. geçiş, `H = 16`: `xt` 16 sütunluk döşemesi.
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
     #[inline(never)]
-    fn p2_h16(dst: &mut [u8], stride: usize, coeff: &[i32; 1024], sh: usize, xt: usize) {
+    fn p2_h16(dst: &mut [u8], stride: usize, coeff: &[i32; 1024], sh: usize, xt: usize, xd: usize) {
         yukle_devir!(coeff, xt * 16 * sh, sh
         => c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15);
         let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) =
@@ -4286,7 +4286,7 @@ pub mod itx12 {
         idct16_v!(
             p1z, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15
         );
-        let mut d = hedef_penceresi::<16, 32>(dst, xt * 32, stride);
+        let mut d = hedef_penceresi::<16, 32>(dst, xd * 32, stride);
         ekle_yaz12(&mut d, 0, c0);
         ekle_yaz12(&mut d, 1, c1);
         ekle_yaz12(&mut d, 2, c2);
@@ -4309,7 +4309,14 @@ pub mod itx12 {
     /// sıfır olmayan satır döşemesi sayısıdır (1 ya da 2).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
     #[inline(never)]
-    fn p2_h32(dst: &mut [u8], stride: usize, coeff: &[i32; 1024], xt: usize, y_don: usize) {
+    fn p2_h32(
+        dst: &mut [u8],
+        stride: usize,
+        coeff: &[i32; 1024],
+        xt: usize,
+        xd: usize,
+        y_don: usize,
+    ) {
         yukle_devir!(coeff, xt * 16 * 32, 32
         => a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
         let z = _mm512_setzero_si512();
@@ -4333,7 +4340,7 @@ pub mod itx12 {
             p1z, a1, a3, a5, a7, a9, a11, a13, a15, b1, b3, b5, b7, b9, b11, b13, b15
             => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
         );
-        let mut d = hedef_penceresi::<32, 32>(dst, xt * 32, stride);
+        let mut d = hedef_penceresi::<32, 32>(dst, xd * 32, stride);
         macro_rules! kel {
             ($k:expr, $e:ident, $o:ident) => {
                 ekle_yaz12(&mut d, $k, p1z::adds($e, $o));
@@ -4413,9 +4420,9 @@ pub mod itx12 {
         let mut xt = 0;
         while xt < W / 16 {
             if H == 16 {
-                p2_h16(dst, stride, coeff, H, xt);
+                p2_h16(dst, stride, coeff, H, xt, xt);
             } else {
-                p2_h32(dst, stride, coeff, xt, y_don);
+                p2_h32(dst, stride, coeff, xt, xt, y_don);
             }
             xt += 1;
         }
@@ -4426,6 +4433,241 @@ pub mod itx12 {
                 sakla_i32x8(coeff, i, _mm256_setzero_si256());
                 i += 8;
             }
+        }
+    }
+
+    // ---------------------------------------------------------------------------
+    // 12 bpc 64 noktalı DCT (16x64, 32x64, 64x16, 64x32, 64x64): 32 sıfır olmayan giriş,
+    // 16 şeritli zmm i32. Birinci geçiş p12z (20 bit, taşmasız ortalama), ikinci geçiş p1z (18 bit).
+    // ---------------------------------------------------------------------------
+
+    idct64_odd_ic_yari_fn!(ic64_p12z, p12z, __m512i);
+
+    /// 64 noktalı ters DCT: `x[0..32]` sıfır olmayan girişler (`x[32..64]` = 0), `o[0..64]` çıkış.
+    /// Çift yarı: idct32 (16 sıfır olmayan: idct16 yarım + idct32 tek yarım) ; tek yarı: dav1d
+    /// `idct64` tek bölümü (`idct64_odd_*` makroları).
+    macro_rules! idct64_tam_fn {
+        ($ad:ident, $m:ident, $ic:ident) => {
+            #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+            #[inline(never)]
+            fn $ad(x: &[__m512i; 32], o: &mut [__m512i; 64]) {
+                let z = $m::zero();
+                let mut e = [z; 32];
+                {
+                    idct16_half_v!(
+                        $m, x[0], x[4], x[8], x[12], x[16], x[20], x[24], x[28]
+                        => r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15
+                    );
+                    let r = [
+                        r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15,
+                    ];
+                    idct32_half_odd_v!(
+                        $m, x[2], x[6], x[10], x[14], x[18], x[22], x[26], x[30]
+                        => q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15
+                    );
+                    let q = [
+                        q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15,
+                    ];
+                    let mut k = 0;
+                    while k < 16 {
+                        e[k] = $m::adds(r[k], q[k]);
+                        e[31 - k] = $m::subs(r[k], q[k]);
+                        k += 1;
+                    }
+                }
+                let mut tek = [z; 16];
+                let mut k = 0;
+                while k < 16 {
+                    tek[k] = x[2 * k + 1];
+                    k += 1;
+                }
+                let mut dis = [z; 8];
+                $ic(false, &mut tek, &mut dis);
+                idct64_odd_dis_full_stage1_v!(
+                    $m, dis
+                    => t32, t33a, t34, t35a, t36, t37a, t38, t39a,
+                       t56a, t57, t58a, t59, t60a, t61, t62a, t63
+                );
+                let mut od = [z; 32];
+                macro_rules! cift_k {
+                    ($kk:literal, $mm:literal, $tk:ident, $bk:ident, $tm:ident, $bm:ident) => {{
+                        let ik_top = tek[$mm];
+                        let ik_bot = tek[8 + $kk];
+                        let im_top = tek[$kk];
+                        let im_bot = tek[15 - $kk];
+                        let hi_15_k = $m::adds($tk, ik_top);
+                        let lo_k = $m::adds($bk, ik_bot);
+                        let (hi_k, lo_15_k) =
+                            $m::rot_r2($m::subs($bk, ik_bot), $m::subs($tk, ik_top));
+                        let hi_8_k = $m::adds($tm, im_top);
+                        let lo_m = $m::adds($bm, im_bot);
+                        let (hi_m, lo_8_k) =
+                            $m::rot_r2($m::subs($bm, im_bot), $m::subs($tm, im_top));
+                        tek[$kk] = hi_k;
+                        tek[$mm] = hi_m;
+                        tek[8 + $kk] = hi_8_k;
+                        tek[15 - $kk] = hi_15_k;
+                        od[$kk] = lo_k;
+                        od[8 + $kk] = lo_8_k;
+                        od[$mm] = lo_m;
+                        od[$mm + 8] = lo_15_k;
+                    }};
+                }
+                cift_k!(0, 7, t32, t63, t39a, t56a);
+                cift_k!(1, 6, t33a, t62a, t38, t57);
+                cift_k!(2, 5, t34, t61, t37a, t58a);
+                cift_k!(3, 4, t35a, t60a, t36, t59);
+                let mut k = 0;
+                while k < 16 {
+                    od[16 + k] = tek[k];
+                    k += 1;
+                }
+                let mut j = 0;
+                while j < 32 {
+                    o[j] = $m::adds(e[j], od[j]);
+                    o[63 - j] = $m::subs(e[j], od[j]);
+                    j += 1;
+                }
+            }
+        };
+    }
+    idct64_tam_fn!(idct64_p12z, p12z, ic64_p12z);
+    idct64_tam_fn!(idct64_p1z, p1z, gecis1_dct64_odd_ic_yari_z);
+
+    /// 12 bpc 64 noktalı birinci geçiş: 16 satırlık şerit; çıkış sütunları `0..32` -> `lo`,
+    /// `32..64` -> `hi` (`[sütun * sh + y]` düzeni).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    fn p1_w64<const SHIFT: u32, const RECT2: bool>(
+        coeff: &[i32; 1024],
+        sh: usize,
+        y0: usize,
+        lo: &mut [i32; 1024],
+        hi: &mut [i32; 1024],
+    ) {
+        let z = _mm512_setzero_si512();
+        let mut x = [z; 32];
+        let mut k = 0;
+        while k < 32 {
+            x[k] = yukle_rect(coeff, k * sh + y0, RECT2);
+            k += 1;
+        }
+        let mut o = [z; 64];
+        idct64_p12z(&x, &mut o);
+        let mut j = 0;
+        while j < 32 {
+            sakla_i32x16(lo, j * sh + y0, kaydir_kirp::<SHIFT>(o[j]));
+            sakla_i32x16(hi, j * sh + y0, kaydir_kirp::<SHIFT>(o[32 + j]));
+            j += 1;
+        }
+    }
+
+    /// 12 bpc 2. geçiş, `H = 64`: kaynak `xt` 16 sütunluk döşemesi (satır adımı 32), hedef `xd`
+    /// döşemesi; `y_don` 1 ise ikinci 16 satır sıfırdır.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    fn p2_h64(
+        dst: &mut [u8],
+        stride: usize,
+        coeff: &[i32; 1024],
+        xt: usize,
+        xd: usize,
+        y_don: usize,
+    ) {
+        let z = _mm512_setzero_si512();
+        let mut x = [z; 32];
+        {
+            yukle_devir!(coeff, xt * 16 * 32, 32
+            => a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+            let a = [
+                a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
+            ];
+            let mut k = 0;
+            while k < 16 {
+                x[k] = a[k];
+                k += 1;
+            }
+        }
+        if y_don > 1 {
+            yukle_devir!(coeff, xt * 16 * 32 + 16, 32
+            => b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15);
+            let b = [
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+            ];
+            let mut k = 0;
+            while k < 16 {
+                x[16 + k] = b[k];
+                k += 1;
+            }
+        }
+        let mut o = [z; 64];
+        idct64_p1z(&x, &mut o);
+        let mut d = hedef_penceresi::<64, 32>(dst, xd * 32, stride);
+        let mut y = 0;
+        while y < 64 {
+            ekle_yaz12(&mut d, y, o[y]);
+            y += 1;
+        }
+    }
+
+    /// 12 bpc `W x H` DCT_DCT, `max(W, H) = 64`, `eob > 0`; `y_don` sıfır olmayan 16 satırlık şerit
+    /// sayısı (`H = 16` için 1). Katsayı tamponu sonunda sıfırlanır.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    pub(in crate::dsp::x86) fn dct12_zmm64<
+        const W: usize,
+        const H: usize,
+        const SHIFT: u32,
+        const RECT2: bool,
+    >(
+        dst: &mut [u8],
+        stride: usize,
+        coeff: &mut [i32; 1024],
+        y_don: usize,
+    ) {
+        const { assert!((W == 64 && (H == 16 || H == 32 || H == 64)) || (H == 64 && W <= 32)) };
+        let sh = if H > 32 { 32 } else { H };
+        if W == 64 {
+            let mut lo = [0i32; 1024];
+            let mut hi = [0i32; 1024];
+            let mut s = 0;
+            while s < y_don {
+                p1_w64::<SHIFT, RECT2>(coeff, sh, s * 16, &mut lo, &mut hi);
+                s += 1;
+            }
+            let mut xd = 0;
+            while xd < 4 {
+                let kaynak = if xd < 2 { &lo } else { &hi };
+                if H == 16 {
+                    p2_h16(dst, stride, kaynak, 16, xd & 1, xd);
+                } else if H == 32 {
+                    p2_h32(dst, stride, kaynak, xd & 1, xd, y_don);
+                } else {
+                    p2_h64(dst, stride, kaynak, xd & 1, xd, y_don);
+                }
+                xd += 1;
+            }
+        } else {
+            let mut s = 0;
+            while s < y_don {
+                if W == 16 {
+                    p1_w16::<SHIFT, RECT2>(coeff, sh, s * 16);
+                } else {
+                    p1_w32::<SHIFT, RECT2>(coeff, sh, s * 16);
+                }
+                s += 1;
+            }
+            let mut xt = 0;
+            while xt < W / 16 {
+                p2_h64(dst, stride, coeff, xt, xt, y_don);
+                xt += 1;
+            }
+        }
+        sifirla_katsayi::<512>(coeff);
+        let mut i = 512;
+        while i < 1024 {
+            sakla_i32x8(coeff, i, _mm256_setzero_si256());
+            i += 8;
         }
     }
 
@@ -4463,6 +4705,40 @@ pub mod itx12 {
                     return false;
                 }
                 dct12_zmm::<32, 32, 2, false>(dst, stride, coeff, y_don);
+            }
+            TxSize::Rtx16x64 => {
+                let y_don = y_don.min(2);
+                if !girdi_uygun(coeff, 16, 32, y_don) {
+                    return false;
+                }
+                dct12_zmm64::<16, 64, 2, false>(dst, stride, coeff, y_don);
+            }
+            TxSize::Rtx32x64 => {
+                let y_don = y_don.min(2);
+                if !girdi_uygun(coeff, 32, 32, y_don) {
+                    return false;
+                }
+                dct12_zmm64::<32, 64, 1, true>(dst, stride, coeff, y_don);
+            }
+            TxSize::Rtx64x16 => {
+                if !girdi_uygun(coeff, 32, 16, 1) {
+                    return false;
+                }
+                dct12_zmm64::<64, 16, 2, false>(dst, stride, coeff, 1);
+            }
+            TxSize::Rtx64x32 => {
+                let y_don = y_don.min(2);
+                if !girdi_uygun(coeff, 32, 32, y_don) {
+                    return false;
+                }
+                dct12_zmm64::<64, 32, 1, true>(dst, stride, coeff, y_don);
+            }
+            TxSize::Tx64x64 => {
+                let y_don = y_don.min(2);
+                if !girdi_uygun(coeff, 32, 32, y_don) {
+                    return false;
+                }
+                dct12_zmm64::<64, 64, 2, false>(dst, stride, coeff, y_don);
             }
             _ => unreachable!(),
         }
@@ -4520,6 +4796,21 @@ pub mod itx12 {
             }
             (TxSize::Tx32x32, TxType::DctDct) => {
                 Some(itx12_avx512_giris::<{ TxSize::Tx32x32 as u8 }>)
+            }
+            (TxSize::Rtx16x64, TxType::DctDct) => {
+                Some(itx12_avx512_giris::<{ TxSize::Rtx16x64 as u8 }>)
+            }
+            (TxSize::Rtx32x64, TxType::DctDct) => {
+                Some(itx12_avx512_giris::<{ TxSize::Rtx32x64 as u8 }>)
+            }
+            (TxSize::Rtx64x16, TxType::DctDct) => {
+                Some(itx12_avx512_giris::<{ TxSize::Rtx64x16 as u8 }>)
+            }
+            (TxSize::Rtx64x32, TxType::DctDct) => {
+                Some(itx12_avx512_giris::<{ TxSize::Rtx64x32 as u8 }>)
+            }
+            (TxSize::Tx64x64, TxType::DctDct) => {
+                Some(itx12_avx512_giris::<{ TxSize::Tx64x64 as u8 }>)
             }
             _ => None,
         }
