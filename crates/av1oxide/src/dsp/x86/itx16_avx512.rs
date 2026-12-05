@@ -27,6 +27,10 @@
 //! - **Pass 2 (`i16`, AVX-512 VNNI):** Kelebek çarpımlarında ve `iadst4_gecis2`, `iidtx4_gecis2`,
 //!   `iidtx16_gecis2` dönüşümlerinde `_mm_dpwssd_epi32` / `_mm256_dpwssd_epi32` (`vpdpwssd`)
 //!   kullanılır; çıktılar `[0, 1023]` aralığına kırpılarak `u16` hedef düzleme eklenir.
+//! - **16x16 `DCT_DCT` tam yol (`eob > 35`):** ikinci geçiş iki satırı tek `__m512i`'de tutan
+//!   paketli düzende (`idct16_paketli`, 64 bit yarılı; 7 çift-kelebek çarpımı = 84 ZMM komutu) çalışır;
+//!   birinci geçiş yazmaçta (`idct16_z16_yuvarlamali`, `+2` yuvarlaması `e` terimlerine katılır) ve
+//!   devrik `permutex2var` / `shuffle_i32x4` ile paketli girişe çevrilir.
 //! - **Tek `unsafe` bloğu:** Modülde yalnızca [`itx10_avx512_giris`] içinde 1 adet `unsafe`
 //!   bloğu bulunur.
 
@@ -43,11 +47,14 @@ use core::arch::x86_64::{
     _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_srai_epi32,
     _mm256_sub_epi32, _mm256_subs_epi16, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32,
     _mm256_unpackhi_epi64, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
-    _mm512_add_epi32, _mm512_castsi512_si256, _mm512_extracti64x4_epi64, _mm512_max_epi32,
-    _mm512_min_epi32, _mm512_mullo_epi32, _mm512_packs_epi32, _mm512_set1_epi32, _mm512_setr_epi32,
-    _mm512_setzero_si512, _mm512_shuffle_i32x4, _mm512_srai_epi32, _mm512_sub_epi32,
-    _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi16,
-    _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
+    _mm512_add_epi32, _mm512_adds_epi16, _mm512_castpd_si512, _mm512_castsi512_pd,
+    _mm512_castsi512_si256, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_max_epi32,
+    _mm512_min_epi32, _mm512_mulhrs_epi16, _mm512_mullo_epi32, _mm512_packs_epi32,
+    _mm512_permutex2var_epi64, _mm512_permutexvar_epi64, _mm512_set1_epi16, _mm512_set1_epi32,
+    _mm512_setr_epi32, _mm512_setr_epi64, _mm512_setzero_si512, _mm512_shuffle_epi32,
+    _mm512_shuffle_i32x4, _mm512_shuffle_pd, _mm512_srai_epi32, _mm512_sub_epi32,
+    _mm512_subs_epi16, _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64,
+    _mm512_unpacklo_epi16, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
 };
 
 use super::mem::{
@@ -1741,6 +1748,340 @@ fn gecis1_16x16_tam_z16(coeff: &[i32; 1024], yatay: Tx1dType, sutun: &mut [__m25
     cikar_satir!(0, 1, 2, 3, 4, 5, 6, 7);
 }
 
+// ---------------------------------------------------------------------------
+// 16x16 DCT_DCT tam yol: iki-satırlı (`64 bit yarılı`) ZMM ikinci geçişi
+// ---------------------------------------------------------------------------
+//
+// Her `__m512i` iki satır tutar: her 128-bit şeritte alt 64 bit = satır `a` (4 sütun), üst 64 bit =
+// satır `b` (aynı 4 sütun); şerit `L` = sütun grubu `4L..4L+3`. `mul2_z` iki bağımsız `mul2`
+// işlemini (a / b yarısı; yarıya özgü katsayı) 12 ZMM komutuyla yapar (ymm sürümünde 24).
+// Yarılar arası birleştirmeler yalnız şerit-içi (gecikme 2) komutlarla yapılır.
+
+/// `(c0, c1)` çift katsayısını 16 `i32` şeride yayar.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn kz(c0: i16, c1: i16) -> __m512i {
+    _mm512_set1_epi32(cift_katsayi(c0, c1))
+}
+
+/// `u = (x·c0 + y·c1 + 2048) >> 12`, `v = (x·d0 + y·d1 + 2048) >> 12`; `a` yarısı `(kca, kda)`,
+/// `b` yarısı `(kcb, kdb)` katsayılarını kullanır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn mul2_z(
+    x: __m512i,
+    y: __m512i,
+    kca: __m512i,
+    kcb: __m512i,
+    kda: __m512i,
+    kdb: __m512i,
+) -> (__m512i, __m512i) {
+    let lo = _mm512_unpacklo_epi16(x, y);
+    let hi = _mm512_unpackhi_epi16(x, y);
+    let rnd = _mm512_set1_epi32(2048);
+    let u_lo = _mm512_srai_epi32::<12>(_mm512_dpwssd_epi32(rnd, lo, kca));
+    let u_hi = _mm512_srai_epi32::<12>(_mm512_dpwssd_epi32(rnd, hi, kcb));
+    let v_lo = _mm512_srai_epi32::<12>(_mm512_dpwssd_epi32(rnd, lo, kda));
+    let v_hi = _mm512_srai_epi32::<12>(_mm512_dpwssd_epi32(rnd, hi, kdb));
+    (
+        _mm512_packs_epi32(u_lo, u_hi),
+        _mm512_packs_epi32(v_lo, v_hi),
+    )
+}
+
+/// `(a.a | b.a)`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn yari_a(a: __m512i, b: __m512i) -> __m512i {
+    _mm512_unpacklo_epi64(a, b)
+}
+
+/// `(a.b | b.b)`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn yari_b(a: __m512i, b: __m512i) -> __m512i {
+    _mm512_unpackhi_epi64(a, b)
+}
+
+/// `(a.b | b.a)`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn yari_b_a(a: __m512i, b: __m512i) -> __m512i {
+    _mm512_castpd_si512(_mm512_shuffle_pd::<0x55>(
+        _mm512_castsi512_pd(a),
+        _mm512_castsi512_pd(b),
+    ))
+}
+
+/// Paketli 16 noktalı DCT (16 sütun). Girişler `(c0|c4) (c8|c12) (c2|c10) (c14|c6) (c1|c9) (c15|c7)
+/// (c13|c5) (c3|c11)`; çıkışlar (`mulhrs 2048` uygulanmış) `(r0|r1) (r15|r14) (r3|r2) (r12|r13)
+/// (r4|r5) (r11|r10) (r7|r6) (r8|r9)`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn idct16_paketli(g: [__m512i; 8]) -> [__m512i; 8] {
+    let [x_a, y_a, x_b, y_b, x_g, y_g, x_d, y_d] = g;
+    // Aşama 1: dört çift-çarpım (a yarısı / b yarısı).
+    let (ua, va) = mul2_z(
+        x_a,
+        y_a,
+        kz(2896, 2896),
+        kz(3784, 1567),
+        kz(2896, -2896),
+        kz(1567, -3784),
+    );
+    let (ub, vb) = mul2_z(
+        x_b,
+        y_b,
+        kz(799, -4017),
+        kz(3406, -2276),
+        kz(4017, 799),
+        kz(2276, 3406),
+    );
+    let (ug, vg) = mul2_z(
+        x_g,
+        y_g,
+        kz(401, -4076),
+        kz(3166, -2598),
+        kz(4076, 401),
+        kz(2598, 3166),
+    );
+    let (ud, vd) = mul2_z(
+        x_d,
+        y_d,
+        kz(3920, -1189),
+        kz(1931, -3612),
+        kz(1189, 3920),
+        kz(3612, 1931),
+    );
+    // Aşama 2.
+    let (m, n) = (yari_a(ua, va), yari_b(ua, va));
+    let a_al = _mm512_adds_epi16(m, n); // (f0|f1)
+    let b_al = _mm512_subs_epi16(m, n); // (f3|f2)
+    let (m, n) = (yari_a(ub, vb), yari_b(ub, vb));
+    let a_be = _mm512_adds_epi16(m, n); // (t4|t7)
+    let b_be = _mm512_subs_epi16(m, n); // (t5a|t6a)
+    let (m, n) = (yari_a(ug, vg), yari_b(ug, vg));
+    let a_ga = _mm512_adds_epi16(m, n); // (t8|t15)
+    let b_ga = _mm512_subs_epi16(m, n); // (t9|t14)
+    let (m, n) = (yari_a(ud, vd), yari_b(ud, vd));
+    let a_de = _mm512_adds_epi16(m, n); // (t11|t12)
+    let b_de = _mm512_subs_epi16(m, n); // (t10|t13)
+    // Aşama 3.
+    let x1 = yari_b(b_be, b_de); // (t6a|t13)
+    let y1 = yari_a(b_be, b_de); // (t5a|t10)
+    let (u1, v1) = mul2_z(
+        x1,
+        y1,
+        kz(2896, -2896),
+        kz(-3784, -1567),
+        kz(2896, 2896),
+        kz(1567, -3784),
+    ); // (t5|t10a) (t6|t13a)
+    let x2 = _mm512_shuffle_epi32::<0x4E>(b_ga); // (t14|t9)
+    let (u2, v2) = mul2_z(
+        x2,
+        b_ga,
+        kz(1567, -3784),
+        kz(1567, -3784),
+        kz(3784, 1567),
+        kz(3784, 1567),
+    ); // (t9a|-) (t14a|-)
+    // Aşama 4.
+    let w1 = yari_b_a(a_be, v1); // (t7|t6)
+    let e0 = _mm512_adds_epi16(a_al, w1); // (e0|e1)
+    let e7 = _mm512_subs_epi16(a_al, w1); // (e7|e6)
+    let w2 = yari_a(a_be, u1); // (t4|t5)
+    let e3 = _mm512_adds_epi16(b_al, w2); // (e3|e2)
+    let e4 = _mm512_subs_epi16(b_al, w2); // (e4|e5)
+    let h1 = _mm512_adds_epi16(a_ga, a_de); // (t8a|t15a)
+    let h2 = _mm512_subs_epi16(a_ga, a_de); // (t11a|t12a)
+    let x3 = yari_a(u2, v2); // (t9a|t14a)
+    let y3 = yari_b(u1, v1); // (t10a|t13a)
+    let h3 = _mm512_adds_epi16(x3, y3); // (t9|t14)
+    let h4 = _mm512_subs_epi16(x3, y3); // (t10|t13)
+    // Aşama 5.
+    let x5 = yari_b(h2, h4); // (t12a|t13)
+    let y5 = yari_a(h2, h4); // (t11a|t10)
+    let (u5, v5) = mul2_z(
+        x5,
+        y5,
+        kz(2896, -2896),
+        kz(2896, -2896),
+        kz(2896, 2896),
+        kz(2896, 2896),
+    ); // (t11|t10a) (t12|t13a)
+    // Aşama 6.
+    let k1 = yari_b(h1, h3); // (t15a|t14)
+    let k2 = yari_a(h1, h3); // (t8a|t9)
+    let m = _mm512_set1_epi16(2048);
+    [
+        _mm512_mulhrs_epi16(_mm512_adds_epi16(e0, k1), m),
+        _mm512_mulhrs_epi16(_mm512_subs_epi16(e0, k1), m),
+        _mm512_mulhrs_epi16(_mm512_adds_epi16(e3, v5), m),
+        _mm512_mulhrs_epi16(_mm512_subs_epi16(e3, v5), m),
+        _mm512_mulhrs_epi16(_mm512_adds_epi16(e4, u5), m),
+        _mm512_mulhrs_epi16(_mm512_subs_epi16(e4, u5), m),
+        _mm512_mulhrs_epi16(_mm512_adds_epi16(e7, k2), m),
+        _mm512_mulhrs_epi16(_mm512_subs_epi16(e7, k2), m),
+    ]
+}
+
+/// 16 noktalı birinci geçiş DCT (16 şerit `i32`), yazmaçta (diziyi belleğe indirmeden); çıktıya
+/// `+2` yuvarlama sabiti eklenmiştir (`(v + 2) >> 2` için yalnız `>> 2` kalır).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn idct16_z16_yuvarlamali(c: [__m512i; 16]) -> [__m512i; 16] {
+    let e = idct8_i32_z16([c[0], c[2], c[4], c[6], c[8], c[10], c[12], c[14]]);
+    let (t8a, t15a) = mul2_i32_z16(c[1], c[15], 401, -4076, 4076, 401);
+    let (t9a, t14a) = mul2_i32_z16(c[9], c[7], 3166, -2598, 2598, 3166);
+    let (t10a, t13a) = mul2_i32_z16(c[5], c[11], 1931, -3612, 3612, 1931);
+    let (t11a, t12a) = mul2_i32_z16(c[13], c[3], 3920, -1189, 1189, 3920);
+
+    let t8 = kirp_18b_z16(_mm512_add_epi32(t8a, t9a));
+    let t9 = kirp_18b_z16(_mm512_sub_epi32(t8a, t9a));
+    let t10 = kirp_18b_z16(_mm512_sub_epi32(t11a, t10a));
+    let t11 = kirp_18b_z16(_mm512_add_epi32(t11a, t10a));
+    let t12 = kirp_18b_z16(_mm512_add_epi32(t12a, t13a));
+    let t13 = kirp_18b_z16(_mm512_sub_epi32(t12a, t13a));
+    let t14 = kirp_18b_z16(_mm512_sub_epi32(t15a, t14a));
+    let t15 = kirp_18b_z16(_mm512_add_epi32(t15a, t14a));
+
+    let (t9a, t14a) = mul2_i32_z16(t14, t9, 1567, -3784, 3784, 1567);
+    let (t10a, t13a) = mul2_i32_z16(t13, t10, -3784, -1567, 1567, -3784);
+
+    let t8a = kirp_18b_z16(_mm512_add_epi32(t8, t11));
+    let t9 = kirp_18b_z16(_mm512_add_epi32(t9a, t10a));
+    let t10 = kirp_18b_z16(_mm512_sub_epi32(t9a, t10a));
+    let t11a = kirp_18b_z16(_mm512_sub_epi32(t8, t11));
+    let t12a = kirp_18b_z16(_mm512_sub_epi32(t15, t12));
+    let t13 = kirp_18b_z16(_mm512_sub_epi32(t14a, t13a));
+    let t14 = kirp_18b_z16(_mm512_add_epi32(t14a, t13a));
+    let t15a = kirp_18b_z16(_mm512_add_epi32(t15, t12));
+
+    let t10a = olcekle_181_i32_z16(_mm512_sub_epi32(t13, t10));
+    let t13a = olcekle_181_i32_z16(_mm512_add_epi32(t13, t10));
+    let t11 = olcekle_181_i32_z16(_mm512_sub_epi32(t12a, t11a));
+    let t12 = olcekle_181_i32_z16(_mm512_add_epi32(t12a, t11a));
+
+    // `+2`, çıktı toplamından önce `e` terimlerine eklenir (saturasyon öncesi tam sayı özdeşliği).
+    let r = _mm512_set1_epi32(2);
+    let e0 = _mm512_add_epi32(e[0], r);
+    let e1 = _mm512_add_epi32(e[1], r);
+    let e2 = _mm512_add_epi32(e[2], r);
+    let e3 = _mm512_add_epi32(e[3], r);
+    let e4 = _mm512_add_epi32(e[4], r);
+    let e5 = _mm512_add_epi32(e[5], r);
+    let e6 = _mm512_add_epi32(e[6], r);
+    let e7 = _mm512_add_epi32(e[7], r);
+    [
+        _mm512_add_epi32(e0, t15a),
+        _mm512_add_epi32(e1, t14),
+        _mm512_add_epi32(e2, t13a),
+        _mm512_add_epi32(e3, t12),
+        _mm512_add_epi32(e4, t11),
+        _mm512_add_epi32(e5, t10a),
+        _mm512_add_epi32(e6, t9),
+        _mm512_add_epi32(e7, t8a),
+        _mm512_sub_epi32(e7, t8a),
+        _mm512_sub_epi32(e6, t9),
+        _mm512_sub_epi32(e5, t10a),
+        _mm512_sub_epi32(e4, t11),
+        _mm512_sub_epi32(e3, t12),
+        _mm512_sub_epi32(e2, t13a),
+        _mm512_sub_epi32(e1, t14),
+        _mm512_sub_epi32(e0, t15a),
+    ]
+}
+
+/// 16x16 birinci geçiş (DCT) + paketli ikinci geçişin giriş devriği: sekiz ZMM çifti.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn gecis1_16x16_dct_paketli(coeff: &[i32; 1024], cikis: &mut [__m512i; 8]) {
+    let g = idct16_z16_yuvarlamali([
+        yukle_i32x16(coeff, 0),
+        yukle_i32x16(coeff, 16),
+        yukle_i32x16(coeff, 32),
+        yukle_i32x16(coeff, 48),
+        yukle_i32x16(coeff, 64),
+        yukle_i32x16(coeff, 80),
+        yukle_i32x16(coeff, 96),
+        yukle_i32x16(coeff, 112),
+        yukle_i32x16(coeff, 128),
+        yukle_i32x16(coeff, 144),
+        yukle_i32x16(coeff, 160),
+        yukle_i32x16(coeff, 176),
+        yukle_i32x16(coeff, 192),
+        yukle_i32x16(coeff, 208),
+        yukle_i32x16(coeff, 224),
+        yukle_i32x16(coeff, 240),
+    ]);
+
+    // w[j] şeridi: [g_j[4L..4L+3] | g_{j+8}[4L..4L+3]] (L = 128-bit şerit).
+    macro_rules! w {
+        ($j:literal) => {
+            _mm512_packs_epi32(
+                _mm512_srai_epi32::<2>(g[$j]),
+                _mm512_srai_epi32::<2>(g[$j + 8]),
+            )
+        };
+    }
+    let (w0, w1, w2, w3, w4, w5, w6, w7) = (w!(0), w!(1), w!(2), w!(3), w!(4), w!(5), w!(6), w!(7));
+    let lo01 = _mm512_unpacklo_epi16(w0, w1);
+    let hi01 = _mm512_unpackhi_epi16(w0, w1);
+    let lo23 = _mm512_unpacklo_epi16(w2, w3);
+    let hi23 = _mm512_unpackhi_epi16(w2, w3);
+    let lo45 = _mm512_unpacklo_epi16(w4, w5);
+    let hi45 = _mm512_unpackhi_epi16(w4, w5);
+    let lo67 = _mm512_unpacklo_epi16(w6, w7);
+    let hi67 = _mm512_unpackhi_epi16(w6, w7);
+    // q(G, r): şerit L = [T[4L+r][4G..4G+3] | T[4L+r+1][4G..4G+3]].
+    let q00 = _mm512_unpacklo_epi32(lo01, lo23);
+    let q02 = _mm512_unpackhi_epi32(lo01, lo23);
+    let q10 = _mm512_unpacklo_epi32(lo45, lo67);
+    let q12 = _mm512_unpackhi_epi32(lo45, lo67);
+    let q20 = _mm512_unpacklo_epi32(hi01, hi23);
+    let q22 = _mm512_unpackhi_epi32(hi01, hi23);
+    let q30 = _mm512_unpacklo_epi32(hi45, hi67);
+    let q32 = _mm512_unpackhi_epi32(hi45, hi67);
+
+    // Her şerit G yalnız q(G, r)'den beslenir: aşama 1 (şerit çiftleri) permutex2var, aşama 2
+    // (şeritleri birleştirme) shuffle_i32x4.
+    let ia0 = _mm512_setr_epi64(0, 2, 8, 10, 4, 6, 12, 14);
+    let ia2 = _mm512_setr_epi64(0, 4, 8, 12, 6, 2, 14, 10);
+    let ib = _mm512_setr_epi64(1, 5, 9, 13, 7, 3, 15, 11);
+    // r = 0 : (0|4) (8|12) / (1|9) (13|5)
+    let s01 = _mm512_permutex2var_epi64(q00, ia0, q10);
+    let s23 = _mm512_permutex2var_epi64(q20, ia0, q30);
+    let t01 = _mm512_permutex2var_epi64(q00, ib, q10);
+    let t23 = _mm512_permutex2var_epi64(q20, ib, q30);
+    cikis[0] = _mm512_shuffle_i32x4::<0x44>(s01, s23); // (c0|c4)
+    cikis[1] = _mm512_shuffle_i32x4::<0xEE>(s01, s23); // (c8|c12)
+    cikis[4] = _mm512_shuffle_i32x4::<0x44>(t01, t23); // (c1|c9)
+    cikis[6] = _mm512_shuffle_i32x4::<0xEE>(t01, t23); // (c13|c5)
+    // r = 2 : (2|10) (14|6) / (3|11) (15|7)
+    let s01 = _mm512_permutex2var_epi64(q02, ia2, q12);
+    let s23 = _mm512_permutex2var_epi64(q22, ia2, q32);
+    let t01 = _mm512_permutex2var_epi64(q02, ib, q12);
+    let t23 = _mm512_permutex2var_epi64(q22, ib, q32);
+    cikis[2] = _mm512_shuffle_i32x4::<0x44>(s01, s23); // (c2|c10)
+    cikis[3] = _mm512_shuffle_i32x4::<0xEE>(s01, s23); // (c14|c6)
+    cikis[7] = _mm512_shuffle_i32x4::<0x44>(t01, t23); // (c3|c11)
+    cikis[5] = _mm512_shuffle_i32x4::<0xEE>(t01, t23); // (c15|c7)
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline(never)]
+fn gecis2_16x16_dct_paketli(r: &mut [__m512i; 8]) {
+    let o = idct16_paketli(*r);
+    // 64 bit yarılı düzenden satır düzenine: [a (4 sütun grubu) | b (4 sütun grubu)].
+    let idx = _mm512_setr_epi64(0, 2, 4, 6, 1, 3, 5, 7);
+    let mut i = 0;
+    while i < 8 {
+        r[i] = _mm512_permutexvar_epi64(idx, o[i]);
+        i += 1;
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn blok_16x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1024], eob: usize) {
@@ -1751,6 +2092,29 @@ fn blok_16x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32; 1
     }
     let (yatay, dikey) = txtp.tx1d();
     let yarim = matches!(txtp, TxType::DctDct) && eob <= 35;
+
+    if matches!(txtp, TxType::DctDct) && !yarim {
+        let mut r = [_mm512_setzero_si512(); 8];
+        gecis1_16x16_dct_paketli(coeff, &mut r);
+        sifirla_katsayi::<256>(coeff);
+        gecis2_16x16_dct_paketli(&mut r);
+        let mut d = hedef_penceresi::<16, 32>(dst, stride);
+        macro_rules! yaz {
+            ($i:literal, $ya:literal, $yb:literal) => {
+                ekle_yaz_16x1(&mut d, $ya, _mm512_castsi512_si256(r[$i]));
+                ekle_yaz_16x1(&mut d, $yb, _mm512_extracti64x4_epi64::<1>(r[$i]));
+            };
+        }
+        yaz!(0, 0, 1);
+        yaz!(1, 15, 14);
+        yaz!(2, 3, 2);
+        yaz!(3, 12, 13);
+        yaz!(4, 4, 5);
+        yaz!(5, 11, 10);
+        yaz!(6, 7, 6);
+        yaz!(7, 8, 9);
+        return;
+    }
 
     let mut sutun = [_mm256_setzero_si256(); 16];
     if yarim {
