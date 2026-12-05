@@ -71,7 +71,12 @@ fn yukle_i32x8(coeff: &[i32], off: usize) -> __m256i {
 #[inline]
 fn sifirla_katsayi<const N: usize>(coeff: &mut [i32]) {
     const { assert!(N.is_multiple_of(8) && N <= 1024) };
-    let z = _mm256_setzero_si256();
+    // `black_box`: sıfır opak olur; LLVM `memset` çağrısına çeviremez.
+    let z = if (512..1024).contains(&N) {
+        core::hint::black_box(_mm256_setzero_si256())
+    } else {
+        _mm256_setzero_si256()
+    };
     let mut i = 0;
     while i < N {
         store_i32x8(chunk_mut(coeff, i), z);

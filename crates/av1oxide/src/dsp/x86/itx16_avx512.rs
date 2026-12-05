@@ -51,7 +51,8 @@ use core::arch::x86_64::{
 };
 
 use super::mem::{
-    SatirlarMut, chunk, chunk_mut, load_u8x16, load_u8x32, store_i32x8, store_u8x16, store_u8x32,
+    SatirlarMut, chunk, chunk_mut, load_u8x16, load_u8x32, store_i32x8, store_i32x16, store_u8x16,
+    store_u8x32,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::itx::{ItxFn, TxSize, TxType, is_supported, itx_skaler_devret, itx16_sozlesmesi};
@@ -69,11 +70,22 @@ const fn cift_katsayi(c0: i16, c1: i16) -> i32 {
 #[inline]
 fn sifirla_katsayi<const N: usize>(coeff: &mut [i32; 1024]) {
     const { assert!(N.is_multiple_of(8) && N <= 1024) };
-    let z = _mm256_setzero_si256();
+    // 512 <= N < 1024: `black_box` ile sıfır opak olur; LLVM saklamaları `memset` çağrısına
+    // çeviremez. N = 1024 (4 KB) libc `rep stosb` ile daha hızlıdır, değiştirilmez.
+    if !(512..1024).contains(&N) {
+        let z = _mm256_setzero_si256();
+        let mut i = 0;
+        while i < N {
+            store_i32x8(chunk_mut(coeff, i), z);
+            i += 8;
+        }
+        return;
+    }
+    let z = core::hint::black_box(_mm512_setzero_si512());
     let mut i = 0;
-    while i < N {
-        store_i32x8(chunk_mut(coeff, i), z);
-        i += 8;
+    while i + 16 <= N {
+        store_i32x16(chunk_mut(coeff, i), z);
+        i += 16;
     }
 }
 

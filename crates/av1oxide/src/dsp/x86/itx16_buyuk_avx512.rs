@@ -95,11 +95,27 @@ fn sakla_i32x8(coeff: &mut [i32; 1024], off: usize, v: __m256i) {
 #[inline]
 fn sifirla_katsayi<const N: usize>(coeff: &mut [i32; 1024]) {
     const { assert!(N.is_multiple_of(8) && N <= 1024) };
-    let z = _mm256_setzero_si256();
+    // 512 <= N < 1024: `black_box` ile sıfır opak olur; LLVM saklamaları `memset` çağrısına
+    // (libc, ~74 komut/çağrı) çeviremez. N = 1024 (4 KB) için libc `rep stosb` kullanır ve
+    // satır içi 64 zmm saklamasından ölçülü olarak hızlıdır (32x32: +%4 cycles), bu yüzden
+    // değiştirilmez.
+    if N < 512 || N >= 1024 {
+        let z = _mm256_setzero_si256();
+        let mut i = 0;
+        while i < N {
+            store_i32x8(chunk_mut(coeff, i), z);
+            i += 8;
+        }
+        return;
+    }
+    let z = core::hint::black_box(_mm512_setzero_si512());
     let mut i = 0;
-    while i < N {
-        store_i32x8(chunk_mut(coeff, i), z);
-        i += 8;
+    while i + 16 <= N {
+        store_i32x16(chunk_mut(coeff, i), z);
+        i += 16;
+    }
+    if i < N {
+        store_i32x8(chunk_mut(coeff, i), _mm512_castsi512_si256(z));
     }
 }
 

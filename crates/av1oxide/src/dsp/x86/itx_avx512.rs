@@ -129,7 +129,13 @@ fn sifirla_katsayi<const N: usize>(coeff: &mut [i32; 1024]) {
     const { assert!(N.is_multiple_of(8) && N <= 1024) };
     let mut i = 0;
     if N >= 16 {
-        let z = _mm512_setzero_si512();
+        // `black_box`: sıfır opak olur; LLVM saklamaları `memset` çağrısına (libc, ~74 komut)
+        // çeviremez, saklamalar satır içi kalır.
+        let z = if (512..1024).contains(&N) {
+            core::hint::black_box(_mm512_setzero_si512())
+        } else {
+            _mm512_setzero_si512()
+        };
         while i + 16 <= N {
             store_i32x16(chunk_mut(coeff, i), z);
             i += 16;
