@@ -266,7 +266,7 @@ pub const UNSAFE_EXEMPTIONS: &[UnsafeExemption] = &[
     },
     UnsafeExemption {
         module: "dsp/x86/itx16_buyuk_avx512.rs",
-        reason: "AVX512ICL 10 bpc büyük boyutlu (32/64 nokta, 15 kayıt) ters dönüşüm girişi (itx10_buyuk_avx512_giris): \
+        reason: "AVX512ICL 10 bpc büyük boyutlu (32/64 nokta, 15 kayıt) ve 12 bpc DCT_DCT (16x32, 32x16, 32x32, 3 kayıt) ters dönüşüm girişleri (itx10_buyuk_avx512_giris, itx12::itx12_avx512_giris): \
                  güvenli #[target_feature(enable = \"avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni\")] gövdesini AVX-512'siz bağlamdan çağırmak Rust 1.100.0'da \
                  unsafe gerektirir; tek çağrı yalnız Avx512IclToken ile verilen girişlerdedir, gövdeler unsafe içermez (P44).",
         phase: "P44",

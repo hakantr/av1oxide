@@ -7,6 +7,8 @@
 //! ve 8 şeritli (ymm) yola göre komut sayısı yarıya iner. Sonuç satır başına 32 `i16` (64 bayt)
 //! olarak, ikinci geçişin beklediği düzende yazılır.
 
+#![forbid(unsafe_code)]
+
 use core::arch::x86_64::{
     __m512i, _mm_setr_epi32, _mm512_add_epi32, _mm512_broadcast_i32x4, _mm512_castsi256_si512,
     _mm512_castsi512_si256, _mm512_extracti64x4_epi64, _mm512_mask_blend_epi64, _mm512_max_epi32,

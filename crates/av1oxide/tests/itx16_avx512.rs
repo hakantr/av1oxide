@@ -306,10 +306,26 @@ fn test_itx10_avx512_slot_install_and_12bpc_isolation() {
                 );
                 say_avx2_10 += 1;
             }
-            assert_ne!(
-                impl12, "avx512icl",
-                "{etiket}: 12 bpc {alan} asla avx512icl olmamalı"
+            // S6a-3c: dav1d'de 12 bpc AVX512 kaydı yoktur; yalnız 3 DCT_DCT yuvası (16x32, 32x16,
+            // 32x32) Rust genişletmesi olarak avx512icl'dir, diğer 12 bpc yuvaları asla.
+            let on_iki_zmm = matches!(
+                (tx, txtp),
+                (
+                    TxSize::Rtx16x32 | TxSize::Rtx32x16 | TxSize::Tx32x32,
+                    TxType::DctDct
+                )
             );
+            if on_iki_zmm {
+                assert_eq!(
+                    impl12, "avx512icl",
+                    "{etiket}: 12 bpc {alan} avx512icl olmalı"
+                );
+            } else {
+                assert_ne!(
+                    impl12, "avx512icl",
+                    "{etiket}: 12 bpc {alan} avx512icl olmamalı"
+                );
+            }
             let f10 = tablo10[tx.index()][txtp.index()] as usize;
             let f12 = tablo12[tx.index()][txtp.index()] as usize;
             assert_ne!(
@@ -1018,14 +1034,19 @@ fn test_itx10_avx512_isa_boundary_no_gather_and_stack_frame_objdump() {
                     // kalmalıdır. 16 şeritli
                     // birinci geçiş son aşaması (`devrik_z`) dört 8x8 zmm devriğini ve 16 paketli
                     // zmm'yi birlikte tutar.
-                    let sinir = if aktif_ad.contains("gecis2_dct64_w32")
-                        || aktif_ad.contains("gecis1_dct64_dis_ve_ic_devrik_z")
-                        || aktif_ad.contains("gecis1_dct64_serit_z")
-                    {
-                        0x900
-                    } else {
-                        0x400
-                    };
+                    // 12 bpc 32 noktalı (`itx12::p1_w32`, `p2_h32`) gövdeler 32 giriş + 16 çıkış
+                    // zmm'sini (idct16 + idct32 tek yarı) birlikte tutar; çerçeve 0xb00 altında kalır.
+                    let sinir =
+                        if aktif_ad.contains("itx126p1_w32") || aktif_ad.contains("itx126p2_h32") {
+                            0xb00
+                        } else if aktif_ad.contains("gecis2_dct64_w32")
+                            || aktif_ad.contains("gecis1_dct64_dis_ve_ic_devrik_z")
+                            || aktif_ad.contains("gecis1_dct64_serit_z")
+                        {
+                            0x900
+                        } else {
+                            0x400
+                        };
                     assert!(
                         bytes < sinir,
                         "{modul} aşırı yığın çerçevesi ({bytes:#x} >= {sinir:#x}): {aktif_ad}"
@@ -1286,6 +1307,104 @@ fn test_itx10_avx512_ceyrek_8x8_uc_degerler_skaler_bit_duzeyi() {
                     &c_avx[..n],
                     &c_ref[..n],
                     "{tx:?} eob={eob} kip={kip}: coeff != skaler"
+                );
+            }
+        }
+    }
+}
+
+/// 12 bpc DCT_DCT `RTX_16X32`, `RTX_32X16`, `TX_32X32` AVX512ICL yuvaları (dav1d'de AVX512 yok; Rust
+/// genişletmesi) skalerle bit düzeyinde aynı: eob eşiklerinin iki yanı, gerçek tarama öneki,
+/// satır kırpması sınırındaki (`±2^19`) katsayılar ve sınırın dışındaki (64 bit AVX2 yoluna devreden)
+/// girişler.
+#[test]
+fn test_itx12_avx512_dct_skaler_bit_duzeyi() {
+    const T: &str = "itx16_avx512::test_itx12_avx512_dct_skaler_bit_duzeyi";
+    let Some((dsp, _)) = avx512_tablo(T) else {
+        return;
+    };
+    let _kilit = SAYAC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tablo12 = dsp.for_bit_depth(BitDepth::Twelve).itx().itxfm_add;
+    let skaler = ItxDsp::scalar_for(BitDepth::Twelve).itxfm_add;
+    let mut rng = Rng(0x5044_0003_2026_1207);
+    let eobler: &[usize] = &[
+        1, 2, 9, 20, 34, 35, 36, 60, 100, 134, 135, 136, 150, 151, 300, 511,
+    ];
+    for tx in [TxSize::Rtx16x32, TxSize::Rtx32x16, TxSize::Tx32x32] {
+        let (w, h) = (tx.width(), tx.height());
+        let n = w * h;
+        let f = tablo12[tx.index()][TxType::DctDct.index()];
+        let f_ref = skaler[tx.index()][TxType::DctDct.index()];
+        let tarama = tarama_tablosu(tx);
+        let mut eob_listesi: Vec<usize> = eobler.to_vec();
+        eob_listesi.push(n - 1);
+        for eob in eob_listesi {
+            if eob >= tarama.len() {
+                continue;
+            }
+            for tur in 0..9u8 {
+                let mut c_base = [0i32; 1024];
+                for (i, &rc) in tarama[..=eob].iter().enumerate() {
+                    c_base[usize::from(rc)] = match tur {
+                        0 => rng.aralik(-3000, 3000),
+                        1 => rng.aralik(-524_288, 524_287),
+                        2 => 524_287,
+                        3 => -524_288,
+                        4 => {
+                            if i & 1 == 0 {
+                                524_287
+                            } else {
+                                -524_288
+                            }
+                        }
+                        5 => rng.aralik(-40_000, 40_000),
+                        // Sınırın dışı: 64 bit yoluna devir.
+                        6 => 524_288 + rng.aralik(0, 1000),
+                        7 => i32::MIN + rng.aralik(0, 1000),
+                        _ => rng.aralik(-9, 9),
+                    };
+                }
+                if c_base[0] == 0 {
+                    c_base[0] = 77;
+                }
+                let stride = w * 2 + 8;
+                let mut dst_ref = vec![0u8; (h - 1) * stride + w * 2];
+                let (cift, _) = dst_ref.as_chunks_mut::<2>();
+                for p in cift {
+                    let v = rng.aralik(0, 4095) as u16;
+                    *p = v.to_le_bytes();
+                }
+                let mut dst_avx = dst_ref.clone();
+                let mut c_ref = c_base;
+                let mut c_avx = c_base;
+                f_ref(
+                    &mut dst_ref,
+                    stride,
+                    &mut c_ref,
+                    eob,
+                    tx,
+                    TxType::DctDct,
+                    BitDepth::Twelve,
+                );
+                f(
+                    &mut dst_avx,
+                    stride,
+                    &mut c_avx,
+                    eob,
+                    tx,
+                    TxType::DctDct,
+                    BitDepth::Twelve,
+                );
+                assert_eq!(
+                    dst_avx, dst_ref,
+                    "{tx:?} eob={eob} tur={tur}: 12 bpc piksel != skaler"
+                );
+                assert_eq!(
+                    &c_avx[..],
+                    &c_ref[..],
+                    "{tx:?} eob={eob} tur={tur}: 12 bpc coeff != skaler"
                 );
             }
         }

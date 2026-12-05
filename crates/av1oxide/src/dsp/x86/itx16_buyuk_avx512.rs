@@ -3911,3 +3911,601 @@ pub const fn itx10_buyuk_avx512_lookup(
 ) -> Option<ItxFn> {
     itx10_buyuk_avx512_fn(token, tx, txtp)
 }
+
+/// 12 bpc DCT_DCT (`RTX_16X32`, `RTX_32X16`, `TX_32X32`) AVX512ICL çekirdekleri: dav1d 12 bpc için AVX512 kaydı
+/// taşımaz; bu üç yuva Rust genişletmesidir (16 şeritli ZMM `i32`, iki geçiş de `i32`).
+pub mod itx12 {
+    use super::*;
+    use crate::dsp::itx_tables::LNZC_TABLES;
+    use core::arch::x86_64::{
+        _mm256_add_epi16, _mm512_and_si512, _mm512_cvtsepi32_epi16, _mm512_reduce_max_epi32,
+        _mm512_reduce_min_epi32, _mm512_shuffle_i32x4, _mm512_xor_si512,
+    };
+
+    // ---------------------------------------------------------------------------
+    // 12 bpc DCT_DCT (16 / 32 boyutlu) AVX512ICL: 16 şeritli i32 zmm, her iki geçiş i32
+    // ---------------------------------------------------------------------------
+
+    /// 12 bpc birinci geçiş yaprakları: satır kırpması 20 bit (`±2^19`), çarpım çiftleri `i32`
+    /// toplamı taşabileceğinden `(a + b) / 2` taşmasız ortalamasıyla (`11` bit kaydırma) alınır.
+    #[allow(dead_code)]
+    mod p12z {
+        use super::*;
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn zero() -> __m512i {
+            _mm512_setzero_si512()
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn kirp(v: __m512i) -> __m512i {
+            _mm512_min_epi32(
+                _mm512_max_epi32(v, _mm512_set1_epi32(-524_288)),
+                _mm512_set1_epi32(524_287),
+            )
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn adds(a: __m512i, b: __m512i) -> __m512i {
+            kirp(_mm512_add_epi32(a, b))
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn subs(a: __m512i, b: __m512i) -> __m512i {
+            kirp(_mm512_sub_epi32(a, b))
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn olcekle_181(v: __m512i) -> __m512i {
+            p1z::olcekle_181(v)
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn mul_r2(v: __m512i) -> __m512i {
+            olcekle_181(v)
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn mul12(a: __m512i, k: i16) -> __m512i {
+            // |a| <= 2^19, |k| < 4096: çarpım ve yuvarlama `i32`'ye sığar.
+            p1z::mul12(a, k)
+        }
+
+        /// `(x + y) >> 12`, `x + y` taşabilir (`x = P + 2048`, `y` ayrı çarpım): `floor(floor((x + y) / 2) / 2^11)`.
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        fn ort11(x: __m512i, y: __m512i) -> __m512i {
+            let ort = _mm512_add_epi32(
+                _mm512_and_si512(x, y),
+                _mm512_srai_epi32::<1>(_mm512_xor_si512(x, y)),
+            );
+            _mm512_srai_epi32::<11>(ort)
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn mulsub(a: __m512i, b: __m512i, c1: i16, c2: i16) -> (__m512i, __m512i) {
+            let rnd = _mm512_set1_epi32(2048);
+            let k1 = _mm512_set1_epi32(i32::from(c1));
+            let k2 = _mm512_set1_epi32(i32::from(c2));
+            let u0 = _mm512_add_epi32(_mm512_mullo_epi32(a, k1), rnd);
+            let u1 = _mm512_sub_epi32(_mm512_setzero_si512(), _mm512_mullo_epi32(b, k2));
+            let v0 = _mm512_add_epi32(_mm512_mullo_epi32(a, k2), rnd);
+            let v1 = _mm512_mullo_epi32(b, k1);
+            (ort11(u0, u1), ort11(v0, v1))
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn rot_r2(a: __m512i, b: __m512i) -> (__m512i, __m512i) {
+            (
+                olcekle_181(_mm512_sub_epi32(a, b)),
+                olcekle_181(_mm512_add_epi32(a, b)),
+            )
+        }
+
+        #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+        #[inline]
+        pub(super) fn add_raw_r2(a: __m512i, b: __m512i) -> (__m512i, __m512i) {
+            rot_r2(a, b)
+        }
+    }
+
+    /// 16x16 `i32` devrik (64 işlem): `r[i][c]` -> `o[c][i]`.
+    macro_rules! devrik_16x16_i32 {
+    ($($r:ident),+ => $($o:ident),+) => {
+        devrik_16x16_i32!(@ [$($r),+] [$($o),+])
+    };
+    (@ [$r0:ident, $r1:ident, $r2:ident, $r3:ident, $r4:ident, $r5:ident, $r6:ident, $r7:ident,
+        $r8:ident, $r9:ident, $r10:ident, $r11:ident, $r12:ident, $r13:ident, $r14:ident, $r15:ident]
+       [$o0:ident, $o1:ident, $o2:ident, $o3:ident, $o4:ident, $o5:ident, $o6:ident, $o7:ident,
+        $o8:ident, $o9:ident, $o10:ident, $o11:ident, $o12:ident, $o13:ident, $o14:ident, $o15:ident]) => {
+        let t0 = _mm512_unpacklo_epi32($r0, $r1);
+        let t1 = _mm512_unpackhi_epi32($r0, $r1);
+        let t2 = _mm512_unpacklo_epi32($r2, $r3);
+        let t3 = _mm512_unpackhi_epi32($r2, $r3);
+        let t4 = _mm512_unpacklo_epi32($r4, $r5);
+        let t5 = _mm512_unpackhi_epi32($r4, $r5);
+        let t6 = _mm512_unpacklo_epi32($r6, $r7);
+        let t7 = _mm512_unpackhi_epi32($r6, $r7);
+        let t8 = _mm512_unpacklo_epi32($r8, $r9);
+        let t9 = _mm512_unpackhi_epi32($r8, $r9);
+        let t10 = _mm512_unpacklo_epi32($r10, $r11);
+        let t11 = _mm512_unpackhi_epi32($r10, $r11);
+        let t12 = _mm512_unpacklo_epi32($r12, $r13);
+        let t13 = _mm512_unpackhi_epi32($r12, $r13);
+        let t14 = _mm512_unpacklo_epi32($r14, $r15);
+        let t15 = _mm512_unpackhi_epi32($r14, $r15);
+        let u0 = _mm512_unpacklo_epi64(t0, t2);
+        let u1 = _mm512_unpackhi_epi64(t0, t2);
+        let u2 = _mm512_unpacklo_epi64(t1, t3);
+        let u3 = _mm512_unpackhi_epi64(t1, t3);
+        let u4 = _mm512_unpacklo_epi64(t4, t6);
+        let u5 = _mm512_unpackhi_epi64(t4, t6);
+        let u6 = _mm512_unpacklo_epi64(t5, t7);
+        let u7 = _mm512_unpackhi_epi64(t5, t7);
+        let u8 = _mm512_unpacklo_epi64(t8, t10);
+        let u9 = _mm512_unpackhi_epi64(t8, t10);
+        let u10 = _mm512_unpacklo_epi64(t9, t11);
+        let u11 = _mm512_unpackhi_epi64(t9, t11);
+        let u12 = _mm512_unpacklo_epi64(t12, t14);
+        let u13 = _mm512_unpackhi_epi64(t12, t14);
+        let u14 = _mm512_unpacklo_epi64(t13, t15);
+        let u15 = _mm512_unpackhi_epi64(t13, t15);
+        macro_rules! dort {
+            ($m:literal, $ua:ident, $ub:ident, $uc:ident, $ud:ident, $p0:ident, $p1:ident, $p2:ident, $p3:ident) => {
+                let a0 = _mm512_shuffle_i32x4::<0x88>($ua, $ub);
+                let a1 = _mm512_shuffle_i32x4::<0xDD>($ua, $ub);
+                let b0 = _mm512_shuffle_i32x4::<0x88>($uc, $ud);
+                let b1 = _mm512_shuffle_i32x4::<0xDD>($uc, $ud);
+                let $p0 = _mm512_shuffle_i32x4::<0x88>(a0, b0);
+                let $p1 = _mm512_shuffle_i32x4::<0x88>(a1, b1);
+                let $p2 = _mm512_shuffle_i32x4::<0xDD>(a0, b0);
+                let $p3 = _mm512_shuffle_i32x4::<0xDD>(a1, b1);
+            };
+        }
+        dort!(0, u0, u4, u8, u12, $o0, $o4, $o8, $o12);
+        dort!(1, u1, u5, u9, u13, $o1, $o5, $o9, $o13);
+        dort!(2, u2, u6, u10, u14, $o2, $o6, $o10, $o14);
+        dort!(3, u3, u7, u11, u15, $o3, $o7, $o11, $o15);
+    };
+}
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline]
+    fn yukle_rect(coeff: &[i32; 1024], off: usize, rect2: bool) -> __m512i {
+        let v = yukle_i32x16(coeff, off);
+        if rect2 { p1z::olcekle_181(v) } else { v }
+    }
+
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline]
+    fn kaydir_kirp<const SHIFT: u32>(v: __m512i) -> __m512i {
+        p1z::kirp(p1z::kaydir::<SHIFT>(v))
+    }
+
+    /// 12 bpc 16 noktalı birinci geçiş: 16 satırlık (`y0..y0+16`) şerit, yerinde.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    fn p1_w16<const SHIFT: u32, const RECT2: bool>(coeff: &mut [i32; 1024], sh: usize, y0: usize) {
+        macro_rules! y {
+            ($k:expr) => {
+                yukle_rect(coeff, $k * sh + y0, RECT2)
+            };
+        }
+        let mut c0 = y!(0);
+        let mut c1 = y!(1);
+        let mut c2 = y!(2);
+        let mut c3 = y!(3);
+        let mut c4 = y!(4);
+        let mut c5 = y!(5);
+        let mut c6 = y!(6);
+        let mut c7 = y!(7);
+        let mut c8 = y!(8);
+        let mut c9 = y!(9);
+        let mut c10 = y!(10);
+        let mut c11 = y!(11);
+        let mut c12 = y!(12);
+        let mut c13 = y!(13);
+        let mut c14 = y!(14);
+        let mut c15 = y!(15);
+        idct16_v!(
+            p12z, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15
+        );
+        macro_rules! s {
+            ($k:expr, $v:ident) => {
+                sakla_i32x16(coeff, $k * sh + y0, kaydir_kirp::<SHIFT>($v))
+            };
+        }
+        s!(0, c0);
+        s!(1, c1);
+        s!(2, c2);
+        s!(3, c3);
+        s!(4, c4);
+        s!(5, c5);
+        s!(6, c6);
+        s!(7, c7);
+        s!(8, c8);
+        s!(9, c9);
+        s!(10, c10);
+        s!(11, c11);
+        s!(12, c12);
+        s!(13, c13);
+        s!(14, c14);
+        s!(15, c15);
+    }
+
+    /// 12 bpc 32 noktalı birinci geçiş: 16 satırlık şerit, yerinde.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    fn p1_w32<const SHIFT: u32, const RECT2: bool>(coeff: &mut [i32; 1024], sh: usize, y0: usize) {
+        macro_rules! y {
+            ($k:expr) => {
+                yukle_rect(coeff, $k * sh + y0, RECT2)
+            };
+        }
+        let mut e0 = y!(0);
+        let mut e1 = y!(2);
+        let mut e2 = y!(4);
+        let mut e3 = y!(6);
+        let mut e4 = y!(8);
+        let mut e5 = y!(10);
+        let mut e6 = y!(12);
+        let mut e7 = y!(14);
+        let mut e8 = y!(16);
+        let mut e9 = y!(18);
+        let mut e10 = y!(20);
+        let mut e11 = y!(22);
+        let mut e12 = y!(24);
+        let mut e13 = y!(26);
+        let mut e14 = y!(28);
+        let mut e15 = y!(30);
+        idct16_v!(
+            p12z, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15
+        );
+        idct32_full_odd_v!(
+            p12z,
+            y!(1), y!(3), y!(5), y!(7), y!(9), y!(11), y!(13), y!(15),
+            y!(17), y!(19), y!(21), y!(23), y!(25), y!(27), y!(29), y!(31)
+            => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
+        );
+        macro_rules! kel {
+            ($k:expr, $e:ident, $o:ident) => {
+                sakla_i32x16(
+                    coeff,
+                    $k * sh + y0,
+                    kaydir_kirp::<SHIFT>(p12z::adds($e, $o)),
+                );
+                sakla_i32x16(
+                    coeff,
+                    (31 - $k) * sh + y0,
+                    kaydir_kirp::<SHIFT>(p12z::subs($e, $o)),
+                );
+            };
+        }
+        kel!(0, e0, o0);
+        kel!(1, e1, o1);
+        kel!(2, e2, o2);
+        kel!(3, e3, o3);
+        kel!(4, e4, o4);
+        kel!(5, e5, o5);
+        kel!(6, e6, o6);
+        kel!(7, e7, o7);
+        kel!(8, e8, o8);
+        kel!(9, e9, o9);
+        kel!(10, e10, o10);
+        kel!(11, e11, o11);
+        kel!(12, e12, o12);
+        kel!(13, e13, o13);
+        kel!(14, e14, o14);
+        kel!(15, e15, o15);
+    }
+
+    /// Kalıntıyı (`i32`, 2. geçiş çıktısı) 12 bpc hedef satırına ekler: `(v + 8) >> 4`, kalıntı `i16`
+    /// doyurmalı ve `[-4096, 4095]` kırpmalı, sonuç `[0, 4095]`.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline]
+    fn ekle_yaz12<const R: usize, const W: usize>(
+        d: &mut SatirlarMut<'_, R, W>,
+        y: usize,
+        v: __m512i,
+    ) {
+        let s = _mm512_srai_epi32::<4>(_mm512_add_epi32(v, _mm512_set1_epi32(8)));
+        let r = _mm256_min_epi16(
+            _mm256_max_epi16(_mm512_cvtsepi32_epi16(s), _mm256_set1_epi16(-4096)),
+            _mm256_set1_epi16(4095),
+        );
+        let h = d.satir_mut::<32>(y);
+        let dv = load_u8x32(h);
+        let out = _mm256_min_epi16(
+            _mm256_max_epi16(_mm256_add_epi16(dv, r), _mm256_setzero_si256()),
+            _mm256_set1_epi16(4095),
+        );
+        store_u8x32(h, out);
+    }
+
+    /// 16 satırlık `y` döşemesinin 16 sütunluk (`x` döşemesi) bloğunu yükler ve devirir.
+    macro_rules! yukle_devir {
+    ($coeff:expr, $taban:expr, $sh:expr => $($o:ident),+) => {
+        let t = $taban;
+        let s = $sh;
+        let q0 = yukle_i32x16($coeff, t);
+        let q1 = yukle_i32x16($coeff, t + s);
+        let q2 = yukle_i32x16($coeff, t + 2 * s);
+        let q3 = yukle_i32x16($coeff, t + 3 * s);
+        let q4 = yukle_i32x16($coeff, t + 4 * s);
+        let q5 = yukle_i32x16($coeff, t + 5 * s);
+        let q6 = yukle_i32x16($coeff, t + 6 * s);
+        let q7 = yukle_i32x16($coeff, t + 7 * s);
+        let q8 = yukle_i32x16($coeff, t + 8 * s);
+        let q9 = yukle_i32x16($coeff, t + 9 * s);
+        let q10 = yukle_i32x16($coeff, t + 10 * s);
+        let q11 = yukle_i32x16($coeff, t + 11 * s);
+        let q12 = yukle_i32x16($coeff, t + 12 * s);
+        let q13 = yukle_i32x16($coeff, t + 13 * s);
+        let q14 = yukle_i32x16($coeff, t + 14 * s);
+        let q15 = yukle_i32x16($coeff, t + 15 * s);
+        devrik_16x16_i32!(q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11, q12, q13, q14, q15
+            => $($o),+);
+    };
+}
+
+    /// 12 bpc 2. geçiş, `H = 16`: `xt` 16 sütunluk döşemesi.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    fn p2_h16(dst: &mut [u8], stride: usize, coeff: &[i32; 1024], sh: usize, xt: usize) {
+        yukle_devir!(coeff, xt * 16 * sh, sh
+        => c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15);
+        let (mut c0, mut c1, mut c2, mut c3, mut c4, mut c5, mut c6, mut c7) =
+            (c0, c1, c2, c3, c4, c5, c6, c7);
+        let (mut c8, mut c9, mut c10, mut c11, mut c12, mut c13, mut c14, mut c15) =
+            (c8, c9, c10, c11, c12, c13, c14, c15);
+        idct16_v!(
+            p1z, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15
+        );
+        let mut d = hedef_penceresi::<16, 32>(dst, xt * 32, stride);
+        ekle_yaz12(&mut d, 0, c0);
+        ekle_yaz12(&mut d, 1, c1);
+        ekle_yaz12(&mut d, 2, c2);
+        ekle_yaz12(&mut d, 3, c3);
+        ekle_yaz12(&mut d, 4, c4);
+        ekle_yaz12(&mut d, 5, c5);
+        ekle_yaz12(&mut d, 6, c6);
+        ekle_yaz12(&mut d, 7, c7);
+        ekle_yaz12(&mut d, 8, c8);
+        ekle_yaz12(&mut d, 9, c9);
+        ekle_yaz12(&mut d, 10, c10);
+        ekle_yaz12(&mut d, 11, c11);
+        ekle_yaz12(&mut d, 12, c12);
+        ekle_yaz12(&mut d, 13, c13);
+        ekle_yaz12(&mut d, 14, c14);
+        ekle_yaz12(&mut d, 15, c15);
+    }
+
+    /// 12 bpc 2. geçiş, `H = 32`: `xt` 16 sütunluk döşemesi; `y_don` birinci döşeme dışında
+    /// sıfır olmayan satır döşemesi sayısıdır (1 ya da 2).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    fn p2_h32(dst: &mut [u8], stride: usize, coeff: &[i32; 1024], xt: usize, y_don: usize) {
+        yukle_devir!(coeff, xt * 16 * 32, 32
+        => a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15);
+        let z = _mm512_setzero_si512();
+        let (b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15) = if y_don > 1 {
+            yukle_devir!(coeff, xt * 16 * 32 + 16, 32
+            => b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15);
+            (
+                b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15,
+            )
+        } else {
+            (z, z, z, z, z, z, z, z, z, z, z, z, z, z, z, z)
+        };
+        let (mut e0, mut e1, mut e2, mut e3, mut e4, mut e5, mut e6, mut e7) =
+            (a0, a2, a4, a6, a8, a10, a12, a14);
+        let (mut e8, mut e9, mut e10, mut e11, mut e12, mut e13, mut e14, mut e15) =
+            (b0, b2, b4, b6, b8, b10, b12, b14);
+        idct16_v!(
+            p1z, e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15
+        );
+        idct32_full_odd_v!(
+            p1z, a1, a3, a5, a7, a9, a11, a13, a15, b1, b3, b5, b7, b9, b11, b13, b15
+            => o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15
+        );
+        let mut d = hedef_penceresi::<32, 32>(dst, xt * 32, stride);
+        macro_rules! kel {
+            ($k:expr, $e:ident, $o:ident) => {
+                ekle_yaz12(&mut d, $k, p1z::adds($e, $o));
+                ekle_yaz12(&mut d, 31 - $k, p1z::subs($e, $o));
+            };
+        }
+        kel!(0, e0, o0);
+        kel!(1, e1, o1);
+        kel!(2, e2, o2);
+        kel!(3, e3, o3);
+        kel!(4, e4, o4);
+        kel!(5, e5, o5);
+        kel!(6, e6, o6);
+        kel!(7, e7, o7);
+        kel!(8, e8, o8);
+        kel!(9, e9, o9);
+        kel!(10, e10, o10);
+        kel!(11, e11, o11);
+        kel!(12, e12, o12);
+        kel!(13, e13, o13);
+        kel!(14, e14, o14);
+        kel!(15, e15, o15);
+    }
+
+    /// Birinci geçiş girişlerinin hepsi `[-2^19, 2^19 - 1]` içinde mi? (`i32` çarpım güvenliği:
+    /// bu aralıkta tek çarpım `i32`'ye sığar; dışarıda skaler/AVX2 64 bit yolu gerekir.)
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    pub(in crate::dsp::x86) fn girdi_uygun(
+        coeff: &[i32; 1024],
+        w: usize,
+        sh: usize,
+        y_don: usize,
+    ) -> bool {
+        let mut en_kucuk = _mm512_set1_epi32(0);
+        let mut en_buyuk = _mm512_set1_epi32(0);
+        let mut x = 0;
+        while x < w {
+            let mut s = 0;
+            while s < y_don {
+                let v = yukle_i32x16(coeff, x * sh + s * 16);
+                en_kucuk = _mm512_min_epi32(en_kucuk, v);
+                en_buyuk = _mm512_max_epi32(en_buyuk, v);
+                s += 1;
+            }
+            x += 1;
+        }
+        _mm512_reduce_min_epi32(en_kucuk) >= -524_288
+            && _mm512_reduce_max_epi32(en_buyuk) <= 524_287
+    }
+
+    /// 12 bpc `W x H` (`W, H ∈ {16, 32}`) DCT_DCT, `eob > 0`; `y_don` sıfır olmayan 16 satırlık
+    /// şerit sayısı. Katsayı tamponu (`W * H` öğe) sonunda sıfırlanır.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    pub(in crate::dsp::x86) fn dct12_zmm<
+        const W: usize,
+        const H: usize,
+        const SHIFT: u32,
+        const RECT2: bool,
+    >(
+        dst: &mut [u8],
+        stride: usize,
+        coeff: &mut [i32; 1024],
+        y_don: usize,
+    ) {
+        const { assert!((W == 16 || W == 32) && (H == 16 || H == 32)) };
+        let mut s = 0;
+        while s < y_don {
+            if W == 16 {
+                p1_w16::<SHIFT, RECT2>(coeff, H, s * 16);
+            } else {
+                p1_w32::<SHIFT, RECT2>(coeff, H, s * 16);
+            }
+            s += 1;
+        }
+        let mut xt = 0;
+        while xt < W / 16 {
+            if H == 16 {
+                p2_h16(dst, stride, coeff, H, xt);
+            } else {
+                p2_h32(dst, stride, coeff, xt, y_don);
+            }
+            xt += 1;
+        }
+        sifirla_katsayi::<512>(coeff);
+        if W * H > 512 {
+            let mut i = 512;
+            while i < 1024 {
+                sakla_i32x8(coeff, i, _mm256_setzero_si256());
+                i += 8;
+            }
+        }
+    }
+
+    /// `(TX, DCT_DCT)` 12 bpc çekirdeği: sıfırdan farklı `eob`, girişler `±2^19` içinde; aksi halde
+    /// `false` (çağıran 64 bit AVX2 yoluna düşer).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+    #[inline(never)]
+    fn itx12_avx512_cekirdek<const TX: u8>(
+        dst: &mut [u8],
+        stride: usize,
+        coeff: &mut [i32; 1024],
+        eob: usize,
+    ) -> bool {
+        let tx = TxSize::from_index(TX as usize).expect("geçerli tx");
+        let tx_idx = tx as usize;
+        let y_blok = (usize::from(LNZC_TABLES[tx_idx][eob]) >> 3) + 1;
+        let y_don = y_blok.div_ceil(2);
+        match tx {
+            TxSize::Rtx16x32 => {
+                let y_don = y_don.min(2);
+                if !girdi_uygun(coeff, 16, 32, y_don) {
+                    return false;
+                }
+                dct12_zmm::<16, 32, 1, true>(dst, stride, coeff, y_don);
+            }
+            TxSize::Rtx32x16 => {
+                if !girdi_uygun(coeff, 32, 16, 1) {
+                    return false;
+                }
+                dct12_zmm::<32, 16, 1, true>(dst, stride, coeff, 1);
+            }
+            TxSize::Tx32x32 => {
+                let y_don = y_don.min(2);
+                if !girdi_uygun(coeff, 32, 32, y_don) {
+                    return false;
+                }
+                dct12_zmm::<32, 32, 2, false>(dst, stride, coeff, y_don);
+            }
+            _ => unreachable!(),
+        }
+        true
+    }
+
+    /// `(TX, DCT_DCT)` çiftinin sözleşme denetimli güvenli 12 bpc AVX512ICL yuva girişi; sözleşme
+    /// dışı, `eob == 0` ya da `±2^19` dışı girişte AVX2 girişine devreder.
+    fn itx12_avx512_giris<const TX: u8>(
+        dst: &mut [u8],
+        dst_stride: usize,
+        coeff: &mut [i32],
+        eob: usize,
+        tx: TxSize,
+        txtp: TxType,
+        bit_depth: BitDepth,
+    ) {
+        let uygun = bit_depth == BitDepth::Twelve
+            && tx as u8 == TX
+            && matches!(txtp, TxType::DctDct)
+            && eob > 0
+            && itx16_sozlesmesi(dst.len(), dst_stride, coeff.len(), eob, tx, txtp);
+        if uygun {
+            let coeff1024 = chunk_mut::<i32, 1024>(coeff, 0);
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
+            // (`itx12_buyuk_avx512_fn`); belirteç AVX512ICL (F/BW/VL/VBMI/VNNI) tespiti ve maske
+            // izninin kanıtıdır. (2) sınır: `itx16_sozlesmesi` `dst_stride`'ın çift ve `≥ w·2`
+            // olduğunu, `dst`'nin `(h − 1)·dst_stride + w·2` baytı ve `coeff`'un `1024` öğeyi
+            // kapsadığını garanti eder; bütün bellek erişimleri sabit boyutlu `chunk`/`chunk_mut`
+            // dizileri ve pencereler üzerindendir. (3) hizalama/takma ad: `dst` ve `coeff` ayrık
+            // `&mut` referanslardır, hizasız erişim kullanılır.
+            let tamam = unsafe { itx12_avx512_cekirdek::<TX>(dst, dst_stride, coeff1024, eob) };
+            if tamam {
+                return;
+            }
+        }
+        crate::dsp::x86::itx16_12_buyuk::itx12_buyuk_avx2_giris::<TX, { TxType::DctDct as u8 }>(
+            dst, dst_stride, coeff, eob, tx, txtp, bit_depth,
+        );
+    }
+
+    /// 12 bpc AVX512ICL büyük DCT_DCT yuvaları: `RTX_16X32`, `RTX_32X16`, `TX_32X32`.
+    #[must_use]
+    pub const fn itx12_buyuk_avx512_fn(
+        _token: Avx512IclToken,
+        tx: TxSize,
+        txtp: TxType,
+    ) -> Option<ItxFn> {
+        match (tx, txtp) {
+            (TxSize::Rtx16x32, TxType::DctDct) => {
+                Some(itx12_avx512_giris::<{ TxSize::Rtx16x32 as u8 }>)
+            }
+            (TxSize::Rtx32x16, TxType::DctDct) => {
+                Some(itx12_avx512_giris::<{ TxSize::Rtx32x16 as u8 }>)
+            }
+            (TxSize::Tx32x32, TxType::DctDct) => {
+                Some(itx12_avx512_giris::<{ TxSize::Tx32x32 as u8 }>)
+            }
+            _ => None,
+        }
+    }
+}

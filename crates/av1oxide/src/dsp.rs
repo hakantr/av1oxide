@@ -1436,6 +1436,13 @@ impl DspDispatch {
                         .or_else(|| x86::itx16_buyuk_avx512::itx10_buyuk_avx512_fn(t, tx, txtp))?;
                     Some(IsaEntry::Itx(tx.index(), txtp.index(), f))
                 }
+                // S6a-3c: 3 adet 12 bpc DCT_DCT AVX512ICL ITX kaydı (`itx16_buyuk_avx512::itx12`).
+                ("avx512icl", "itx", field) if candidate.bit_depth == 12 => {
+                    let (tx, txtp) = itx_slot(field)?;
+                    let t = self.avx512icl?;
+                    let f = x86::itx16_buyuk_avx512::itx12::itx12_buyuk_avx512_fn(t, tx, txtp)?;
+                    Some(IsaEntry::Itx(tx.index(), txtp.index(), f))
+                }
                 // P45 Adım 1: Bit derinliğinden bağımsız `pal/pal_idx_finish` (`bit_depth == 0`;
                 // dav1d `src/x86/pal.h:34-50`: SSSE3, AVX2 ve AVX512ICL; `SLOW_GATHER` engeli yok).
                 ("ssse3", "pal", "pal_idx_finish") if candidate.bit_depth == 0 => self
@@ -2212,6 +2219,20 @@ const fn itx10_avx512_aday(field: &'static str, decision: &'static str) -> IsaCa
     }
 }
 
+/// S6a-3c: 12 bpc DCT_DCT `RTX_16X32`/`RTX_32X16`/`TX_32X32` AVX512ICL ITX aday kurucusu (dav1d'de
+/// 12 bpc için AVX512 kaydı yoktur; bu üç yuva dav1d'nin AVX2 kaydını aşan Rust genişletmesidir).
+const fn itx12_avx512_aday(field: &'static str, decision: &'static str) -> IsaCandidate {
+    IsaCandidate {
+        family: "itx",
+        field,
+        bit_depth: 12,
+        implementation: "avx512icl",
+        requires: CpuFlags::AVX512ICL,
+        default: true,
+        decision,
+    }
+}
+
 const ITX8_SSSE3_KARAR_KUCUK: &str = "P43: itx-bench 8 bpc w, h <= 16 59 hücre (7 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) Rust SSSE3 / skaler 0,02–0,25×, Rust / dav1d SSSE3 eşli oran 0,65–2,11× (ortanca 1,29×) / 0,65–2,19× (ortanca 1,27×; 58/59 hücre ≤ 2,00×); 16 bit pmaddwd/pmulhrsw 1B XMM çekirdekler + DC-only hızlı yolu (rust_method: core::arch)";
 const ITX8_SSSE3_KARAR_BUYUK: &str = "P43: itx-bench 8 bpc max(w, h) in {32, 64} 35 hücre (7 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) Rust SSSE3 / skaler 0,04–0,12×, Rust / dav1d SSSE3 eşli oran 0,56–1,69× (ortanca 1,22×) / 0,55–1,67× (ortanca 1,21×; 35/35 hücre ≤ 2,00×); DC-only + dav1d eob çeyrek/yarı-blok hızlı yolları + 16 bit XMM 1B çekirdekler (rust_method: core::arch)";
 const ITX8_AVX2_KARAR_KUCUK: &str = "P43: itx-bench 8 bpc w, h <= 16 59 hücre (7 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) Rust AVX2 / skaler 0,01–0,24×, Rust / dav1d AVX2 eşli oran 0,94–2,26× (ortanca 1,57×) / 0,90–2,34× (ortanca 1,58×); Split-YMM/YMM 16 bit vpmaddwd/vpmulhrsw 1B çekirdekler + DC-only hızlı yolu (rust_method: core::arch)";
@@ -2226,6 +2247,7 @@ const ITX10_AVX2_KARAR_BUYUK: &str = "P44: itx16-bench 10 bpc max(w, h) in {32, 
 const ITX12_AVX2_KARAR_KUCUK: &str = "P44: itx16-bench 12 bpc w, h <= 16 59 hücre (7 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) Rust AVX2 / skaler 0,03–0,23× (ortanca 0,09×), Rust / dav1d AVX2 eşli oran 0,86–5,44× (ortanca 2,44×, 13/59 ≤ 2,00×) / 0,93–5,51× (ortanca 2,42×, 13/59 ≤ 2,00×); iki geçişli 32 bit i32 (Pass 1 clip_20b 64 bit vpmuldq + Pass 2 clip_18b 32 bit vpmulld) XMM/YMM 1B çekirdekler + DC-only ve yarı-sıfır hızlı yolları (rust_method: core::arch)";
 const ITX12_AVX2_KARAR_BUYUK: &str = "P44: itx16-bench 12 bpc max(w, h) == 32 11 hücre / 7 kayıt (RTX_8X32/RTX_32X8 DCT_DCT+IDTX ve RTX_16X32/RTX_32X16/TX_32X32 IDTX; dav1d src/x86/itx.h:249-263 paritesiyle en büyük 8 DCT_DCT 12 bpc'de skalerde kalır) (7 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) Rust AVX2 / skaler 0,05–0,15×, Rust / dav1d AVX2 eşli oran 1,03–7,01× (ortanca 2,16×) / 1,02–7,10× (ortanca 2,16×); iki geçişli 32 bit i32 (Pass 1 clip_20b + Pass 2 clip_18b vpmulld) YMM çekirdekler + DC-only ve eob hızlı yolları (rust_method: core::arch)";
 const ITX10_AVX512_KARAR_KUCUK: &str = "P44: itx16-bench 10 bpc 8 <= w, h <= 16 27 hücre / 60 kayıt (7 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) Rust AVX512ICL / dav1d-c 0,05–0,35× (ortanca 0,09×, Rust AVX512ICL / AVX2 0,81–1,09×, ortanca 0,96×), Rust / dav1d AVX512ICL eşli oran 0,95–2,41× (ortanca 1,36×, 16/27 ≤ 1,50×, 24/27 ≤ 2,00×) / 0,97–2,36× (ortanca 1,38×, 16/27 ≤ 1,50×, 24/27 ≤ 2,00×); dav1d src/x86/itx.h:289-295 paritesiyle yalnız 10 bpc ve w, h >= 8; SLOW_GATHER'da da kurulur (0 gather/scatter), Pass 1 32 bit clip_18b + vpackssdw col_clip + Pass 2 16 bit vpdpwssd (VNNI) / vpmulhrsw çekirdekler + DC-only hızlı yolu (rust_method: core::arch)";
+const ITX12_AVX512_KARAR: &str = "S6a-3c: 12 bpc DCT_DCT 16x32/32x16/32x32 (dav1d 12 bpc için AVX512 kaydı yok, AVX2 de yok: bu üç yuva dav1d C'sidir); 16 şeritli ZMM i32 çekirdekler: Pass 1 clip_20b (çarpım çiftleri taşmasız ortalama ile 11 bit kaydırma, girişler ±2^19 dışındaysa 64 bit AVX2 yoluna devir) + Pass 2 clip_18b vpmulld; ITX mikro (ns/çağrı, AVX2 -> ZMM) 16x32 225->119, 32x16 276->157, 32x32 447->248 (rust_method: core::arch)";
 const ITX10_AVX512_KARAR_BUYUK: &str = "P44: itx16-bench 10 bpc max(w, h) in {32, 64} 35 hücre / 15 kayıt (7 dönüşümlü tur, ccd0 çekirdek 6 / ccd1 çekirdek 10) Rust AVX512ICL / dav1d-c 0,04–0,23× (ortanca 0,07×, Rust AVX512ICL / AVX2 0,81–1,13× / 0,83–1,14×, ortanca 0,97× / 0,98×), Rust / dav1d AVX512ICL eşli oran 0,92–3,19× (ortanca 1,51×, 17/35 ≤ 1,50×, 28/35 ≤ 2,00×) / 0,96–3,22× (ortanca 1,51×, 17/35 ≤ 1,50×, 28/35 ≤ 2,00×); dav1d src/x86/itx.h:292-304 paritesiyle yalnız 10 bpc; SLOW_GATHER'da da kurulur (0 gather/scatter), Pass 1 32 bit YMM clip_18b + vpackssdw col_clip + Pass 2 512 bit ZMM (z32) / YMM (x16) vpdpwssd (VNNI) 1B çekirdekler + DC-only ve dav1d eob hızlı yolları (rust_method: core::arch)";
 
 const IPRED8_SSSE3_KARAR: &str = "varsayılan (P45 Adım 2, 8 bpc IPRED 22/22 SSSE3 — D01592..D01700): 128-bit SSSE3 `psadbw`/`pshufb`/`pmaddubsw`/`pmulhrsw`/`pavgb`/`psignw` (`src/x86/ipred_ssse3.asm`, 0 SSE4.1+/VEX/EVEX); iki CCD'de (çekirdek 6/14, 142 hücre) Rust SSSE3 / skaler 0,07–1,71× / 0,07–1,73× (ortanca 0,27× / 0,27×), Rust / dav1d SSSE3 eşli oran 0,95–8,33× (ortanca 2,31×) / 0,95–8,53× (ortanca 2,33×) (rust_method: core::arch)";
@@ -8431,6 +8453,9 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
     itx10_avx512_aday("itxfm_add[RTX_32X64][DCT_DCT]", ITX10_AVX512_KARAR_BUYUK),
     itx10_avx512_aday("itxfm_add[RTX_64X32][DCT_DCT]", ITX10_AVX512_KARAR_BUYUK),
     itx10_avx512_aday("itxfm_add[TX_64X64][DCT_DCT]", ITX10_AVX512_KARAR_BUYUK),
+    itx12_avx512_aday("itxfm_add[RTX_16X32][DCT_DCT]", ITX12_AVX512_KARAR),
+    itx12_avx512_aday("itxfm_add[RTX_32X16][DCT_DCT]", ITX12_AVX512_KARAR),
+    itx12_avx512_aday("itxfm_add[TX_32X32][DCT_DCT]", ITX12_AVX512_KARAR),
     // -------------------------------------------------------------------------
     // P45 Adım 1: Bit derinliğinden bağımsız `pal/pal_idx_finish` (6 matris kaydı:
     // D03040/D03041 SSSE3, D03036/D03037 AVX2, D03038/D03039 AVX512ICL; `bit_depth == 0`).
