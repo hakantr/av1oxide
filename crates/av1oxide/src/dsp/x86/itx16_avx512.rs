@@ -725,22 +725,24 @@ macro_rules! impl_gecis1_i32 {
             let t11 = $olcekle_181($sub(t12a, t11a));
             let t12 = $olcekle_181($add(t12a, t11a));
 
-            c[0] = $kirp($add(e[0], t15a));
-            c[1] = $kirp($add(e[1], t14));
-            c[2] = $kirp($add(e[2], t13a));
-            c[3] = $kirp($add(e[3], t12));
-            c[4] = $kirp($add(e[4], t11));
-            c[5] = $kirp($add(e[5], t10a));
-            c[6] = $kirp($add(e[6], t9));
-            c[7] = $kirp($add(e[7], t8a));
-            c[8] = $kirp($sub(e[7], t8a));
-            c[9] = $kirp($sub(e[6], t9));
-            c[10] = $kirp($sub(e[5], t10a));
-            c[11] = $kirp($sub(e[4], t11));
-            c[12] = $kirp($sub(e[3], t12));
-            c[13] = $kirp($sub(e[2], t13a));
-            c[14] = $kirp($sub(e[1], t14));
-            c[15] = $kirp($sub(e[0], t15a));
+            // Son aşama kırpması yok: çıktı (v + r) >> SHIFT sonrası doyurmalı i16'ya paketlenir; kırpılmış ve
+            // kırpılmamış değerler aynı doyurulmuş sonucu verir (+-2^17 >> 1, 2 = +-2^16, +-2^15 sınırı).
+            c[0] = $add(e[0], t15a);
+            c[1] = $add(e[1], t14);
+            c[2] = $add(e[2], t13a);
+            c[3] = $add(e[3], t12);
+            c[4] = $add(e[4], t11);
+            c[5] = $add(e[5], t10a);
+            c[6] = $add(e[6], t9);
+            c[7] = $add(e[7], t8a);
+            c[8] = $sub(e[7], t8a);
+            c[9] = $sub(e[6], t9);
+            c[10] = $sub(e[5], t10a);
+            c[11] = $sub(e[4], t11);
+            c[12] = $sub(e[3], t12);
+            c[13] = $sub(e[2], t13a);
+            c[14] = $sub(e[1], t14);
+            c[15] = $sub(e[0], t15a);
         }
 
         #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
