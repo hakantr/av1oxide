@@ -49,6 +49,12 @@ redundant_explicit_links = "allow"
 [profile.release]
 opt-level = 3
 lto = "thin"
+# Tek kod üretim birimi: 16 birimlik bölümleme, ThinLTO içe aktarma ve satır içi
+# açma kararlarını koddaki ilgisiz değişikliklere (ör. 10/12 bpc yuvaları) bağlı
+# kılıyordu; 8 bit sıcak yollarda 0,5-2,9 M komutluk (çözüm başına) kayma
+# üretiyordu. codegen-units = 1 ile 8 bit akışlarda komut sayısı bu tür
+# değişikliklerden bağımsız ve birebir sabittir (bkz. av1oxide_planlar kaydı, D1).
+codegen-units = 1
 strip = "none"
 incremental = false
 
