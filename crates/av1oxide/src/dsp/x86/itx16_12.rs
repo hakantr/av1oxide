@@ -39,11 +39,11 @@ use core::arch::x86_64::{
     _mm256_add_epi16, _mm256_add_epi32, _mm256_add_epi64, _mm256_and_si256, _mm256_blend_epi32,
     _mm256_blendv_epi8, _mm256_castsi256_si128, _mm256_cmpgt_epi64, _mm256_extracti128_si256,
     _mm256_max_epi16, _mm256_max_epi32, _mm256_min_epi16, _mm256_min_epi32, _mm256_mul_epi32,
-    _mm256_mullo_epi32, _mm256_permute2x128_si256, _mm256_set_m128i, _mm256_set1_epi16,
-    _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi32, _mm256_setzero_si256,
-    _mm256_slli_epi64, _mm256_srai_epi32, _mm256_srli_epi64, _mm256_sub_epi32, _mm256_sub_epi64,
-    _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
-    _mm256_xor_si256,
+    _mm256_mullo_epi32, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set_m128i,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi32,
+    _mm256_setzero_si256, _mm256_slli_epi64, _mm256_srai_epi32, _mm256_srli_epi64,
+    _mm256_sub_epi32, _mm256_sub_epi64, _mm256_testz_si256, _mm256_unpackhi_epi32,
+    _mm256_unpackhi_epi64, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm256_xor_si256,
 };
 
 use super::mem::{
@@ -342,8 +342,8 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn kirp_64<const MIN: i32, const MAX: i32>(x: I64) -> $V {
-                if MIN >= -131_072 {
+            pub(super) fn kirp_64<const MIN: i32, const MAX: i32, const DAR: bool>(x: I64) -> $V {
+                if MIN >= -131_072 || DAR {
                     return kirp::<MIN, MAX>(x.ev);
                 }
                 let min_v = $set1_64(i64::from(MIN));
@@ -355,11 +355,11 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn add_sub_kirp_64<const MIN: i32, const MAX: i32>(
+            pub(super) fn add_sub_kirp_64<const MIN: i32, const MAX: i32, const DAR: bool>(
                 u: I64,
                 v: I64,
             ) -> ($V, $V) {
-                if MIN >= -131_072 {
+                if MIN >= -131_072 || DAR {
                     return (
                         kirp::<MIN, MAX>($add32(u.ev, v.ev)),
                         kirp::<MIN, MAX>($sub32(u.ev, v.ev)),
@@ -373,16 +373,19 @@ macro_rules! itx12_1d_impl {
                     ev: $sub64(u.ev, v.ev),
                     od: $sub64(u.od, v.od),
                 };
-                (kirp_64::<MIN, MAX>(sum), kirp_64::<MIN, MAX>(diff))
+                (
+                    kirp_64::<MIN, MAX, DAR>(sum),
+                    kirp_64::<MIN, MAX, DAR>(diff),
+                )
             }
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn sub_add_kirp_64<const MIN: i32, const MAX: i32>(
+            pub(super) fn sub_add_kirp_64<const MIN: i32, const MAX: i32, const DAR: bool>(
                 u: I64,
                 v: I64,
             ) -> ($V, $V) {
-                if MIN >= -131_072 {
+                if MIN >= -131_072 || DAR {
                     return (
                         kirp::<MIN, MAX>($sub32(u.ev, v.ev)),
                         kirp::<MIN, MAX>($add32(u.ev, v.ev)),
@@ -396,17 +399,20 @@ macro_rules! itx12_1d_impl {
                     ev: $add64(u.ev, v.ev),
                     od: $add64(u.od, v.od),
                 };
-                (kirp_64::<MIN, MAX>(diff), kirp_64::<MIN, MAX>(sum))
+                (
+                    kirp_64::<MIN, MAX, DAR>(diff),
+                    kirp_64::<MIN, MAX, DAR>(sum),
+                )
             }
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn mul1_64<const SHIFT: i32, const MIN: i32>(
+            pub(super) fn mul1_64<const SHIFT: i32, const MIN: i32, const DAR: bool>(
                 a: $V,
                 c0: i32,
                 rnd: i64,
             ) -> I64 {
-                if MIN >= -131_072 {
+                if MIN >= -131_072 || DAR {
                     let ev =
                         $srai32::<SHIFT>($add32($mullo32(a, $set1_32(c0)), $set1_32(rnd as i32)));
                     return I64 { ev, od: $zero() };
@@ -421,7 +427,17 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn mul2_64<const SHIFT: i32, const MIN: i32>(
+            fn kaydir_bir_az<const SHIFT: i32>(v: $V) -> $V {
+                match SHIFT {
+                    8 => $srai32::<7>(v),
+                    11 => $srai32::<10>(v),
+                    _ => $srai32::<11>(v),
+                }
+            }
+
+            #[target_feature(enable = "avx2")]
+            #[inline]
+            pub(super) fn mul2_64<const SHIFT: i32, const MIN: i32, const DAR: bool>(
                 a: $V,
                 b: $V,
                 c0: i32,
@@ -430,12 +446,33 @@ macro_rules! itx12_1d_impl {
                 d1: i32,
                 rnd: i64,
             ) -> (I64, I64) {
-                if MIN >= -131_072 {
+                if MIN >= -131_072 || DAR {
                     let kc0 = $set1_32(c0);
                     let kc1 = $set1_32(c1);
                     let kd0 = $set1_32(d0);
                     let kd1 = $set1_32(d1);
                     let rnd_v = $set1_32(rnd as i32);
+                    let buyuk = c0.abs().max(c1.abs()).max(d0.abs()).max(d1.abs()) > 2047;
+                    if MIN < -131_072 && buyuk {
+                        // 20 bitlik (`|x| < 2^19`) girdi: tek çarpımlar i32'ye sığar, çift toplamı
+                        // taşabilir; taşmasız ortalama + `SHIFT - 1` kaydırma bit düzeyinde tam.
+                        let u0 = $add32($mullo32(a, kc0), rnd_v);
+                        let u1 = $mullo32(b, kc1);
+                        let v0 = $add32($mullo32(a, kd0), rnd_v);
+                        let v1 = $mullo32(b, kd1);
+                        let u_avg = $add32($and(u0, u1), $srai32::<1>($xor(u0, u1)));
+                        let v_avg = $add32($and(v0, v1), $srai32::<1>($xor(v0, v1)));
+                        return (
+                            I64 {
+                                ev: kaydir_bir_az::<SHIFT>(u_avg),
+                                od: $zero(),
+                            },
+                            I64 {
+                                ev: kaydir_bir_az::<SHIFT>(v_avg),
+                                od: $zero(),
+                            },
+                        );
+                    }
                     let u =
                         $srai32::<SHIFT>($add32($add32($mullo32(a, kc0), $mullo32(b, kc1)), rnd_v));
                     let v =
@@ -539,21 +576,26 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn idct4<const MIN: i32, const MAX: i32>(c: [$V; 4]) -> [$V; 4] {
-                let (t0, t1) = mul2_64::<8, MIN>(c[0], c[2], 181, 181, 181, -181, 128);
-                let (t2, t3) = mul2_64::<12, MIN>(c[1], c[3], 1567, -3784, 3784, 1567, 2048);
-                let (o0, o3) = add_sub_kirp_64::<MIN, MAX>(t0, t3);
-                let (o1, o2) = add_sub_kirp_64::<MIN, MAX>(t1, t2);
+            pub(super) fn idct4<const MIN: i32, const MAX: i32, const DAR: bool>(
+                c: [$V; 4],
+            ) -> [$V; 4] {
+                let (t0, t1) = mul2_64::<8, MIN, DAR>(c[0], c[2], 181, 181, 181, -181, 128);
+                let (t2, t3) = mul2_64::<12, MIN, DAR>(c[1], c[3], 1567, -3784, 3784, 1567, 2048);
+                let (o0, o3) = add_sub_kirp_64::<MIN, MAX, DAR>(t0, t3);
+                let (o1, o2) = add_sub_kirp_64::<MIN, MAX, DAR>(t1, t2);
                 [o0, o1, o2, o3]
             }
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn idct4_yarim<const MIN: i32, const MAX: i32>(c0: $V, c1: $V) -> [$V; 4] {
-                let t0 = mul1_64::<8, MIN>(c0, 181, 128);
-                let (t2, t3) = mul2_64::<12, MIN>(c1, $zero(), 1567, 0, 3784, 0, 2048);
-                let (o0, o3) = add_sub_kirp_64::<MIN, MAX>(t0, t3);
-                let (o1, o2) = add_sub_kirp_64::<MIN, MAX>(t0, t2);
+            pub(super) fn idct4_yarim<const MIN: i32, const MAX: i32, const DAR: bool>(
+                c0: $V,
+                c1: $V,
+            ) -> [$V; 4] {
+                let t0 = mul1_64::<8, MIN, DAR>(c0, 181, 128);
+                let (t2, t3) = mul2_64::<12, MIN, DAR>(c1, $zero(), 1567, 0, 3784, 0, 2048);
+                let (o0, o3) = add_sub_kirp_64::<MIN, MAX, DAR>(t0, t3);
+                let (o1, o2) = add_sub_kirp_64::<MIN, MAX, DAR>(t0, t2);
                 [o0, o1, o2, o3]
             }
 
@@ -617,7 +659,7 @@ macro_rules! itx12_1d_impl {
                     $add64($mul32(c0_od, k1321), $mul32(c2_od, k3803)),
                     $add64(m1_od, $add64($mul32(c3_od, k2482), rnd12)),
                 );
-                let o0 = kirp_64::<-16_777_216, 16_777_215>(I64 {
+                let o0 = kirp_64::<-16_777_216, 16_777_215, false>(I64 {
                     ev: srai64::<12>(s0_ev),
                     od: srai64::<12>(s0_od),
                 });
@@ -630,7 +672,7 @@ macro_rules! itx12_1d_impl {
                     $sub64($mul32(c0_od, k2482), $mul32(c2_od, k1321)),
                     $add64($sub64(m1_od, $mul32(c3_od, k3803)), rnd12),
                 );
-                let o1 = kirp_64::<-16_777_216, 16_777_215>(I64 {
+                let o1 = kirp_64::<-16_777_216, 16_777_215, false>(I64 {
                     ev: srai64::<12>(s1_ev),
                     od: srai64::<12>(s1_od),
                 });
@@ -649,7 +691,7 @@ macro_rules! itx12_1d_impl {
                     ),
                     rnd8,
                 );
-                let o2 = kirp_64::<-16_777_216, 16_777_215>(I64 {
+                let o2 = kirp_64::<-16_777_216, 16_777_215, false>(I64 {
                     ev: srai64::<8>(s2_ev),
                     od: srai64::<8>(s2_od),
                 });
@@ -668,7 +710,7 @@ macro_rules! itx12_1d_impl {
                     ),
                     rnd12,
                 );
-                let o3 = kirp_64::<-16_777_216, 16_777_215>(I64 {
+                let o3 = kirp_64::<-16_777_216, 16_777_215, false>(I64 {
                     ev: srai64::<12>(s3_ev),
                     od: srai64::<12>(s3_od),
                 });
@@ -682,7 +724,7 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn gecis_4<const MIN: i32, const MAX: i32>(
+            pub(super) fn gecis_4<const MIN: i32, const MAX: i32, const DAR: bool>(
                 c: [$V; 4],
                 kind: Tx1dType,
             ) -> [$V; 4] {
@@ -699,22 +741,22 @@ macro_rules! itx12_1d_impl {
                             ]
                         } else {
                             [
-                                kirp_64::<-16_777_216, 16_777_215>(mul1_64::<12, MIN>(
-                                    c[0], 5793, 2048,
-                                )),
-                                kirp_64::<-16_777_216, 16_777_215>(mul1_64::<12, MIN>(
-                                    c[1], 5793, 2048,
-                                )),
-                                kirp_64::<-16_777_216, 16_777_215>(mul1_64::<12, MIN>(
-                                    c[2], 5793, 2048,
-                                )),
-                                kirp_64::<-16_777_216, 16_777_215>(mul1_64::<12, MIN>(
-                                    c[3], 5793, 2048,
-                                )),
+                                kirp_64::<-16_777_216, 16_777_215, false>(
+                                    mul1_64::<12, MIN, false>(c[0], 5793, 2048),
+                                ),
+                                kirp_64::<-16_777_216, 16_777_215, false>(
+                                    mul1_64::<12, MIN, false>(c[1], 5793, 2048),
+                                ),
+                                kirp_64::<-16_777_216, 16_777_215, false>(
+                                    mul1_64::<12, MIN, false>(c[2], 5793, 2048),
+                                ),
+                                kirp_64::<-16_777_216, 16_777_215, false>(
+                                    mul1_64::<12, MIN, false>(c[3], 5793, 2048),
+                                ),
                             ]
                         }
                     }
-                    Tx1dType::Dct => idct4::<MIN, MAX>(c),
+                    Tx1dType::Dct => idct4::<MIN, MAX, DAR>(c),
                     Tx1dType::Adst | Tx1dType::FlipAdst => {
                         iadst4::<MIN>(c, matches!(kind, Tx1dType::FlipAdst))
                     }
@@ -723,12 +765,14 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline(never)]
-            pub(super) fn idct8<const MIN: i32, const MAX: i32>(c: [$V; 8]) -> [$V; 8] {
-                let [t0, t1, t2, t3] = idct4::<MIN, MAX>([c[0], c[2], c[4], c[6]]);
-                let (t4a, t7a) = mul2_64::<12, MIN>(c[1], c[7], 799, -4017, 4017, 799, 2048);
-                let (t5a, t6a) = mul2_64::<11, MIN>(c[5], c[3], 1703, -1138, 1138, 1703, 1024);
-                let (t4, t5a) = add_sub_kirp_64::<MIN, MAX>(t4a, t5a);
-                let (t7, t6a) = add_sub_kirp_64::<MIN, MAX>(t7a, t6a);
+            pub(super) fn idct8<const MIN: i32, const MAX: i32, const DAR: bool>(
+                c: [$V; 8],
+            ) -> [$V; 8] {
+                let [t0, t1, t2, t3] = idct4::<MIN, MAX, DAR>([c[0], c[2], c[4], c[6]]);
+                let (t4a, t7a) = mul2_64::<12, MIN, DAR>(c[1], c[7], 799, -4017, 4017, 799, 2048);
+                let (t5a, t6a) = mul2_64::<11, MIN, DAR>(c[5], c[3], 1703, -1138, 1138, 1703, 1024);
+                let (t4, t5a) = add_sub_kirp_64::<MIN, MAX, DAR>(t4a, t5a);
+                let (t7, t6a) = add_sub_kirp_64::<MIN, MAX, DAR>(t7a, t6a);
                 let t5 = olcekle_181_ic($sub32(t6a, t5a));
                 let t6 = olcekle_181_ic($add32(t6a, t5a));
                 [
@@ -745,12 +789,14 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn idct8_yarim<const MIN: i32, const MAX: i32>(c: [$V; 4]) -> [$V; 8] {
-                let [t0, t1, t2, t3] = idct4_yarim::<MIN, MAX>(c[0], c[2]);
-                let (t4a, t7a) = mul2_64::<12, MIN>(c[1], $zero(), 799, 0, 4017, 0, 2048);
-                let (t5a, t6a) = mul2_64::<12, MIN>(c[3], $zero(), -2276, 0, 3406, 0, 2048);
-                let (t4, t5a) = add_sub_kirp_64::<MIN, MAX>(t4a, t5a);
-                let (t7, t6a) = add_sub_kirp_64::<MIN, MAX>(t7a, t6a);
+            pub(super) fn idct8_yarim<const MIN: i32, const MAX: i32, const DAR: bool>(
+                c: [$V; 4],
+            ) -> [$V; 8] {
+                let [t0, t1, t2, t3] = idct4_yarim::<MIN, MAX, DAR>(c[0], c[2]);
+                let (t4a, t7a) = mul2_64::<12, MIN, DAR>(c[1], $zero(), 799, 0, 4017, 0, 2048);
+                let (t5a, t6a) = mul2_64::<12, MIN, DAR>(c[3], $zero(), -2276, 0, 3406, 0, 2048);
+                let (t4, t5a) = add_sub_kirp_64::<MIN, MAX, DAR>(t4a, t5a);
+                let (t7, t6a) = add_sub_kirp_64::<MIN, MAX, DAR>(t7a, t6a);
                 let t5 = olcekle_181_ic($sub32(t6a, t5a));
                 let t6 = olcekle_181_ic($add32(t6a, t5a));
                 [
@@ -767,19 +813,19 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline(never)]
-            pub(super) fn iadst8<const MIN: i32, const MAX: i32>(
+            pub(super) fn iadst8<const MIN: i32, const MAX: i32, const DAR: bool>(
                 c: [$V; 8],
                 flip: bool,
             ) -> [$V; 8] {
-                let (t0a, t1a) = mul2_64::<12, MIN>(c[7], c[0], 4076, 401, 401, -4076, 2048);
-                let (t2a, t3a) = mul2_64::<12, MIN>(c[5], c[2], 3612, 1931, 1931, -3612, 2048);
-                let (t4a, t5a) = mul2_64::<11, MIN>(c[3], c[4], 1299, 1583, 1583, -1299, 1024);
-                let (t6a, t7a) = mul2_64::<12, MIN>(c[1], c[6], 1189, 3920, 3920, -1189, 2048);
+                let (t0a, t1a) = mul2_64::<12, MIN, DAR>(c[7], c[0], 4076, 401, 401, -4076, 2048);
+                let (t2a, t3a) = mul2_64::<12, MIN, DAR>(c[5], c[2], 3612, 1931, 1931, -3612, 2048);
+                let (t4a, t5a) = mul2_64::<11, MIN, DAR>(c[3], c[4], 1299, 1583, 1583, -1299, 1024);
+                let (t6a, t7a) = mul2_64::<12, MIN, DAR>(c[1], c[6], 1189, 3920, 3920, -1189, 2048);
 
-                let (t0, t4) = add_sub_kirp_64::<MIN, MAX>(t0a, t4a);
-                let (t1, t5) = add_sub_kirp_64::<MIN, MAX>(t1a, t5a);
-                let (t2, t6) = add_sub_kirp_64::<MIN, MAX>(t2a, t6a);
-                let (t3, t7) = add_sub_kirp_64::<MIN, MAX>(t3a, t7a);
+                let (t0, t4) = add_sub_kirp_64::<MIN, MAX, DAR>(t0a, t4a);
+                let (t1, t5) = add_sub_kirp_64::<MIN, MAX, DAR>(t1a, t5a);
+                let (t2, t6) = add_sub_kirp_64::<MIN, MAX, DAR>(t2a, t6a);
+                let (t3, t7) = add_sub_kirp_64::<MIN, MAX, DAR>(t3a, t7a);
 
                 let (t4a, t5a) = mul2::<MIN>(t4, t5, 3784, 1567, 1567, -3784);
                 let (t6a, t7a) = mul2::<MIN>(t7, t6, 3784, -1567, 1567, 3784);
@@ -808,7 +854,7 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn gecis_8<const MIN: i32, const MAX: i32>(
+            pub(super) fn gecis_8<const MIN: i32, const MAX: i32, const DAR: bool>(
                 c: [$V; 8],
                 kind: Tx1dType,
             ) -> [$V; 8] {
@@ -827,16 +873,16 @@ macro_rules! itx12_1d_impl {
                         }
                         o
                     }
-                    Tx1dType::Dct => idct8::<MIN, MAX>(c),
+                    Tx1dType::Dct => idct8::<MIN, MAX, DAR>(c),
                     Tx1dType::Adst | Tx1dType::FlipAdst => {
-                        iadst8::<MIN, MAX>(c, matches!(kind, Tx1dType::FlipAdst))
+                        iadst8::<MIN, MAX, DAR>(c, matches!(kind, Tx1dType::FlipAdst))
                     }
                 }
             }
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            fn idct16_ortak_son<const MIN: i32, const MAX: i32>(
+            fn idct16_ortak_son<const MIN: i32, const MAX: i32, const DAR: bool>(
                 c: &mut [$V; 16],
                 e: [$V; 8],
                 [t8, t9, t10, t11, t12, t13, t14, t15]: [$V; 8],
@@ -878,50 +924,61 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline(never)]
-            pub(super) fn idct16<const MIN: i32, const MAX: i32>(c: &mut [$V; 16]) {
-                let e = idct8::<MIN, MAX>([c[0], c[2], c[4], c[6], c[8], c[10], c[12], c[14]]);
-                let (t8a, t15a) = mul2_64::<12, MIN>(c[1], c[15], 401, -4076, 4076, 401, 2048);
-                let (t9a, t14a) = mul2_64::<11, MIN>(c[9], c[7], 1583, -1299, 1299, 1583, 1024);
-                let (t8, t9) = add_sub_kirp_64::<MIN, MAX>(t8a, t9a);
-                let (t14, t15) = sub_add_kirp_64::<MIN, MAX>(t15a, t14a);
+            pub(super) fn idct16<const MIN: i32, const MAX: i32, const DAR: bool>(
+                c: &mut [$V; 16],
+            ) {
+                let e = idct8::<MIN, MAX, DAR>([c[0], c[2], c[4], c[6], c[8], c[10], c[12], c[14]]);
+                let (t8a, t15a) = mul2_64::<12, MIN, DAR>(c[1], c[15], 401, -4076, 4076, 401, 2048);
+                let (t9a, t14a) =
+                    mul2_64::<11, MIN, DAR>(c[9], c[7], 1583, -1299, 1299, 1583, 1024);
+                let (t8, t9) = add_sub_kirp_64::<MIN, MAX, DAR>(t8a, t9a);
+                let (t14, t15) = sub_add_kirp_64::<MIN, MAX, DAR>(t15a, t14a);
 
-                let (t10a, t13a) = mul2_64::<12, MIN>(c[5], c[11], 1931, -3612, 3612, 1931, 2048);
-                let (t11a, t12a) = mul2_64::<12, MIN>(c[13], c[3], 3920, -1189, 1189, 3920, 2048);
-                let (t10, t11) = sub_add_kirp_64::<MIN, MAX>(t11a, t10a);
-                let (t12, t13) = add_sub_kirp_64::<MIN, MAX>(t12a, t13a);
-                idct16_ortak_son::<MIN, MAX>(c, e, [t8, t9, t10, t11, t12, t13, t14, t15]);
+                let (t10a, t13a) =
+                    mul2_64::<12, MIN, DAR>(c[5], c[11], 1931, -3612, 3612, 1931, 2048);
+                let (t11a, t12a) =
+                    mul2_64::<12, MIN, DAR>(c[13], c[3], 3920, -1189, 1189, 3920, 2048);
+                let (t10, t11) = sub_add_kirp_64::<MIN, MAX, DAR>(t11a, t10a);
+                let (t12, t13) = add_sub_kirp_64::<MIN, MAX, DAR>(t12a, t13a);
+                idct16_ortak_son::<MIN, MAX, DAR>(c, e, [t8, t9, t10, t11, t12, t13, t14, t15]);
             }
 
             #[target_feature(enable = "avx2")]
             #[inline(never)]
-            pub(super) fn idct16_yarim<const MIN: i32, const MAX: i32>(c: &mut [$V; 16]) {
-                let e = idct8_yarim::<MIN, MAX>([c[0], c[2], c[4], c[6]]);
+            pub(super) fn idct16_yarim<const MIN: i32, const MAX: i32, const DAR: bool>(
+                c: &mut [$V; 16],
+            ) {
+                let e = idct8_yarim::<MIN, MAX, DAR>([c[0], c[2], c[4], c[6]]);
                 let z = $zero();
-                let (t8a, t15a) = mul2_64::<12, MIN>(c[1], z, 401, 0, 4076, 0, 2048);
-                let (t9a, t14a) = mul2_64::<12, MIN>(c[7], z, -2598, 0, 3166, 0, 2048);
-                let (t8, t9) = add_sub_kirp_64::<MIN, MAX>(t8a, t9a);
-                let (t14, t15) = sub_add_kirp_64::<MIN, MAX>(t15a, t14a);
+                let (t8a, t15a) = mul2_64::<12, MIN, DAR>(c[1], z, 401, 0, 4076, 0, 2048);
+                let (t9a, t14a) = mul2_64::<12, MIN, DAR>(c[7], z, -2598, 0, 3166, 0, 2048);
+                let (t8, t9) = add_sub_kirp_64::<MIN, MAX, DAR>(t8a, t9a);
+                let (t14, t15) = sub_add_kirp_64::<MIN, MAX, DAR>(t15a, t14a);
 
-                let (t10a, t13a) = mul2_64::<12, MIN>(c[5], z, 1931, 0, 3612, 0, 2048);
-                let (t11a, t12a) = mul2_64::<12, MIN>(c[3], z, -1189, 0, 3920, 0, 2048);
-                let (t10, t11) = sub_add_kirp_64::<MIN, MAX>(t11a, t10a);
-                let (t12, t13) = add_sub_kirp_64::<MIN, MAX>(t12a, t13a);
-                idct16_ortak_son::<MIN, MAX>(c, e, [t8, t9, t10, t11, t12, t13, t14, t15]);
+                let (t10a, t13a) = mul2_64::<12, MIN, DAR>(c[5], z, 1931, 0, 3612, 0, 2048);
+                let (t11a, t12a) = mul2_64::<12, MIN, DAR>(c[3], z, -1189, 0, 3920, 0, 2048);
+                let (t10, t11) = sub_add_kirp_64::<MIN, MAX, DAR>(t11a, t10a);
+                let (t12, t13) = add_sub_kirp_64::<MIN, MAX, DAR>(t12a, t13a);
+                idct16_ortak_son::<MIN, MAX, DAR>(c, e, [t8, t9, t10, t11, t12, t13, t14, t15]);
             }
 
             #[target_feature(enable = "avx2")]
             #[inline(never)]
-            pub(super) fn iadst16<const MIN: i32, const MAX: i32>(c: &mut [$V; 16], flip: bool) {
-                let (t0, t1) = mul2_64::<12, MIN>(c[15], c[0], 4091, 201, 201, -4091, 2048);
-                let (t8, t9) = mul2_64::<12, MIN>(c[7], c[8], 2751, 3035, 3035, -2751, 2048);
-                let (t0a, t8a) = add_sub_kirp_64::<MIN, MAX>(t0, t8);
-                let (t1a, t9a) = add_sub_kirp_64::<MIN, MAX>(t1, t9);
+            pub(super) fn iadst16<const MIN: i32, const MAX: i32, const DAR: bool>(
+                c: &mut [$V; 16],
+                flip: bool,
+            ) {
+                let (t0, t1) = mul2_64::<12, MIN, DAR>(c[15], c[0], 4091, 201, 201, -4091, 2048);
+                let (t8, t9) = mul2_64::<12, MIN, DAR>(c[7], c[8], 2751, 3035, 3035, -2751, 2048);
+                let (t0a, t8a) = add_sub_kirp_64::<MIN, MAX, DAR>(t0, t8);
+                let (t1a, t9a) = add_sub_kirp_64::<MIN, MAX, DAR>(t1, t9);
                 let (t8, t9) = mul2::<MIN>(t8a, t9a, 4017, 799, 799, -4017);
 
-                let (t4, t5) = mul2_64::<12, MIN>(c[11], c[4], 3703, 1751, 1751, -3703, 2048);
-                let (t12, t13) = mul2_64::<12, MIN>(c[3], c[12], 1380, 3857, 3857, -1380, 2048);
-                let (t4a, t12a) = add_sub_kirp_64::<MIN, MAX>(t4, t12);
-                let (t5a, t13a) = add_sub_kirp_64::<MIN, MAX>(t5, t13);
+                let (t4, t5) = mul2_64::<12, MIN, DAR>(c[11], c[4], 3703, 1751, 1751, -3703, 2048);
+                let (t12, t13) =
+                    mul2_64::<12, MIN, DAR>(c[3], c[12], 1380, 3857, 3857, -1380, 2048);
+                let (t4a, t12a) = add_sub_kirp_64::<MIN, MAX, DAR>(t4, t12);
+                let (t5a, t13a) = add_sub_kirp_64::<MIN, MAX, DAR>(t5, t13);
                 let (t12, t13) = mul2::<MIN>(t13a, t12a, 4017, -799, 799, 4017);
 
                 let t0 = kirp::<MIN, MAX>($add32(t0a, t4a));
@@ -933,16 +990,17 @@ macro_rules! itx12_1d_impl {
                 let t12a = kirp::<MIN, MAX>($sub32(t8, t12));
                 let t13a = kirp::<MIN, MAX>($sub32(t9, t13));
 
-                let (t2, t3) = mul2_64::<12, MIN>(c[13], c[2], 3973, 995, 995, -3973, 2048);
-                let (t10, t11) = mul2_64::<12, MIN>(c[5], c[10], 2106, 3513, 3513, -2106, 2048);
-                let (t2a, t10a) = add_sub_kirp_64::<MIN, MAX>(t2, t10);
-                let (t3a, t11a) = add_sub_kirp_64::<MIN, MAX>(t3, t11);
+                let (t2, t3) = mul2_64::<12, MIN, DAR>(c[13], c[2], 3973, 995, 995, -3973, 2048);
+                let (t10, t11) =
+                    mul2_64::<12, MIN, DAR>(c[5], c[10], 2106, 3513, 3513, -2106, 2048);
+                let (t2a, t10a) = add_sub_kirp_64::<MIN, MAX, DAR>(t2, t10);
+                let (t3a, t11a) = add_sub_kirp_64::<MIN, MAX, DAR>(t3, t11);
                 let (t10, t11) = mul2::<MIN>(t10a, t11a, 2276, 3406, 3406, -2276);
 
-                let (t6, t7) = mul2_64::<11, MIN>(c[9], c[6], 1645, 1220, 1220, -1645, 1024);
-                let (t14, t15) = mul2_64::<12, MIN>(c[1], c[14], 601, 4052, 4052, -601, 2048);
-                let (t6a, t14a) = add_sub_kirp_64::<MIN, MAX>(t6, t14);
-                let (t7a, t15a) = add_sub_kirp_64::<MIN, MAX>(t7, t15);
+                let (t6, t7) = mul2_64::<11, MIN, DAR>(c[9], c[6], 1645, 1220, 1220, -1645, 1024);
+                let (t14, t15) = mul2_64::<12, MIN, DAR>(c[1], c[14], 601, 4052, 4052, -601, 2048);
+                let (t6a, t14a) = add_sub_kirp_64::<MIN, MAX, DAR>(t6, t14);
+                let (t7a, t15a) = add_sub_kirp_64::<MIN, MAX, DAR>(t7, t15);
                 let (t14, t15) = mul2::<MIN>(t15a, t14a, 2276, -3406, 3406, 2276);
 
                 let t2 = kirp::<MIN, MAX>($add32(t2a, t6a));
@@ -1025,7 +1083,7 @@ macro_rules! itx12_1d_impl {
 
             #[target_feature(enable = "avx2")]
             #[inline]
-            pub(super) fn gecis_16<const MIN: i32, const MAX: i32>(
+            pub(super) fn gecis_16<const MIN: i32, const MAX: i32, const DAR: bool>(
                 c: &mut [$V; 16],
                 kind: Tx1dType,
                 yarim_sifir: bool,
@@ -1043,7 +1101,11 @@ macro_rules! itx12_1d_impl {
                         } else {
                             let mut i = 0;
                             while i < 16 {
-                                c[i] = kirp_64::<-16_777_216, 16_777_215>(mul1_64::<11, MIN>(
+                                c[i] = kirp_64::<-16_777_216, 16_777_215, false>(mul1_64::<
+                                    11,
+                                    MIN,
+                                    false,
+                                >(
                                     c[i], 5793, 1024,
                                 ));
                                 i += 1;
@@ -1052,13 +1114,13 @@ macro_rules! itx12_1d_impl {
                     }
                     Tx1dType::Dct => {
                         if yarim_sifir {
-                            idct16_yarim::<MIN, MAX>(c);
+                            idct16_yarim::<MIN, MAX, DAR>(c);
                         } else {
-                            idct16::<MIN, MAX>(c);
+                            idct16::<MIN, MAX, DAR>(c);
                         }
                     }
                     Tx1dType::Adst | Tx1dType::FlipAdst => {
-                        iadst16::<MIN, MAX>(c, matches!(kind, Tx1dType::FlipAdst));
+                        iadst16::<MIN, MAX, DAR>(c, matches!(kind, Tx1dType::FlipAdst));
                     }
                 }
             }
@@ -1125,6 +1187,35 @@ const ROW_MAX: i32 = 524_287;
 const COL_MIN: i32 = -131_072;
 const COL_MAX: i32 = 131_071;
 
+/// `dar` ise `$d = true`, değilse `$d = false` sabitiyle `$e` ifadesini değerlendirir (birinci geçiş
+/// 32-bit hızlı yolu / 64-bit tam yol seçimi; iki gövde de yalnız bir kez çalışır).
+macro_rules! dar_dal {
+    ($dar:expr, $d:ident, $e:expr) => {
+        if $dar {
+            const $d: bool = true;
+            $e
+        } else {
+            const $d: bool = false;
+            $e
+        }
+    };
+}
+
+/// `coeff[..n]` (`n` 8'in katı) içindeki her değer `[-524288, +524287]` içinde mi? Evetse birinci
+/// geçişin 32-bit (taşmasız ortalamalı) hızlı yolu bit düzeyinde aynı sonucu verir; hayırsa 64-bit yol.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn girdi_dar(coeff: &[i32], n: usize) -> bool {
+    let kay = _mm256_set1_epi32(524_288);
+    let mut or = _mm256_setzero_si256();
+    let mut i = 0;
+    while i < n {
+        or = _mm256_or_si256(or, _mm256_add_epi32(yukle_i32x8(coeff, i), kay));
+        i += 8;
+    }
+    _mm256_testz_si256(or, _mm256_set1_epi32(-1_048_576)) != 0
+}
+
 #[target_feature(enable = "avx2")]
 #[inline]
 fn blok_4x4<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eob: usize) {
@@ -1140,10 +1231,15 @@ fn blok_4x4<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eo
         yukle_i32x4(coeff, 8),
         yukle_i32x4(coeff, 12),
     ];
+    let dar = girdi_dar(coeff, 16);
     sifirla_katsayi::<16>(coeff);
-    let p1 = x4::kaydir_dizi_18b::<4, 0>(x4::gecis_4::<ROW_MIN, ROW_MAX>(giris, yatay));
+    let p1 = dar_dal!(
+        dar,
+        D,
+        x4::kaydir_dizi_18b::<4, 0>(x4::gecis_4::<ROW_MIN, ROW_MAX, D>(giris, yatay))
+    );
     let t = devrik_4x4_i32(p1);
-    let cikis = x4::gecis_4::<COL_MIN, COL_MAX>(t, dikey);
+    let cikis = x4::gecis_4::<COL_MIN, COL_MAX, false>(t, dikey);
     ekle_yaz_4x2(dst, stride, 0, cikis[0], cikis[1]);
     ekle_yaz_4x2(dst, stride, 2, cikis[2], cikis[3]);
 }
@@ -1157,16 +1253,25 @@ fn blok_4x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eo
         return;
     }
     let (yatay, dikey) = txtp.tx1d();
-    let giris = [
-        x8::olcekle_181(yukle_i32x8(coeff, 0)),
-        x8::olcekle_181(yukle_i32x8(coeff, 8)),
-        x8::olcekle_181(yukle_i32x8(coeff, 16)),
-        x8::olcekle_181(yukle_i32x8(coeff, 24)),
-    ];
+    let dar = girdi_dar(coeff, 32);
+    macro_rules! ol {
+        ($o:expr) => {
+            if dar {
+                x8::olcekle_181_ic(yukle_i32x8(coeff, $o))
+            } else {
+                x8::olcekle_181(yukle_i32x8(coeff, $o))
+            }
+        };
+    }
+    let giris = [ol!(0), ol!(8), ol!(16), ol!(24)];
     sifirla_katsayi::<32>(coeff);
-    let p1 = x8::kaydir_dizi_18b::<4, 0>(x8::gecis_4::<ROW_MIN, ROW_MAX>(giris, yatay));
+    let p1 = dar_dal!(
+        dar,
+        D,
+        x8::kaydir_dizi_18b::<4, 0>(x8::gecis_4::<ROW_MIN, ROW_MAX, D>(giris, yatay))
+    );
     let t = devrik_4x8_i32(p1);
-    let cikis = x4::gecis_8::<COL_MIN, COL_MAX>(t, dikey);
+    let cikis = x4::gecis_8::<COL_MIN, COL_MAX, false>(t, dikey);
     ekle_yaz_4x2(dst, stride, 0, cikis[0], cikis[1]);
     ekle_yaz_4x2(dst, stride, 2, cikis[2], cikis[3]);
     ekle_yaz_4x2(dst, stride, 4, cikis[4], cikis[5]);
@@ -1182,20 +1287,34 @@ fn blok_8x4<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eo
         return;
     }
     let (yatay, dikey) = txtp.tx1d();
+    let dar = girdi_dar(coeff, 32);
+    macro_rules! ol {
+        ($o:expr) => {
+            if dar {
+                x4::olcekle_181_ic(yukle_i32x4(coeff, $o))
+            } else {
+                x4::olcekle_181(yukle_i32x4(coeff, $o))
+            }
+        };
+    }
     let giris = [
-        x4::olcekle_181(yukle_i32x4(coeff, 0)),
-        x4::olcekle_181(yukle_i32x4(coeff, 4)),
-        x4::olcekle_181(yukle_i32x4(coeff, 8)),
-        x4::olcekle_181(yukle_i32x4(coeff, 12)),
-        x4::olcekle_181(yukle_i32x4(coeff, 16)),
-        x4::olcekle_181(yukle_i32x4(coeff, 20)),
-        x4::olcekle_181(yukle_i32x4(coeff, 24)),
-        x4::olcekle_181(yukle_i32x4(coeff, 28)),
+        ol!(0),
+        ol!(4),
+        ol!(8),
+        ol!(12),
+        ol!(16),
+        ol!(20),
+        ol!(24),
+        ol!(28),
     ];
     sifirla_katsayi::<32>(coeff);
-    let p1 = x4::kaydir_dizi_18b::<8, 0>(x4::gecis_8::<ROW_MIN, ROW_MAX>(giris, yatay));
+    let p1 = dar_dal!(
+        dar,
+        D,
+        x4::kaydir_dizi_18b::<8, 0>(x4::gecis_8::<ROW_MIN, ROW_MAX, D>(giris, yatay))
+    );
     let t = devrik_8x4_i32(p1);
-    let cikis = x8::gecis_4::<COL_MIN, COL_MAX>(t, dikey);
+    let cikis = x8::gecis_4::<COL_MIN, COL_MAX, false>(t, dikey);
     ekle_yaz_8x1(dst, 0, cikis[0]);
     ekle_yaz_8x1(dst, stride, cikis[1]);
     ekle_yaz_8x1(dst, stride * 2, cikis[2]);
@@ -1221,10 +1340,15 @@ fn blok_8x8<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], eo
         yukle_i32x8(coeff, 48),
         yukle_i32x8(coeff, 56),
     ];
+    let dar = girdi_dar(coeff, 64);
     sifirla_katsayi::<64>(coeff);
-    let p1 = x8::kaydir_dizi_18b::<8, 1>(x8::gecis_8::<ROW_MIN, ROW_MAX>(giris, yatay));
+    let p1 = if dar {
+        x8::kaydir_dizi_18b::<8, 1>(x8::gecis_8::<ROW_MIN, ROW_MAX, true>(giris, yatay))
+    } else {
+        x8::kaydir_dizi_18b::<8, 1>(x8::gecis_8::<ROW_MIN, ROW_MAX, false>(giris, yatay))
+    };
     let t = devrik_8x8_i32(p1);
-    let cikis = x8::gecis_8::<COL_MIN, COL_MAX>(t, dikey);
+    let cikis = x8::gecis_8::<COL_MIN, COL_MAX, false>(t, dikey);
     let mut y = 0;
     while y < 8 {
         ekle_yaz_8x1(dst, y * stride, cikis[y]);
@@ -1241,9 +1365,11 @@ fn blok_4x16_gecis1(coeff: &mut [i32], yatay: Tx1dType, yarim: bool) -> [__m128i
         yukle_i32x8(coeff, 32),
         yukle_i32x8(coeff, 48),
     ];
-    let t_ust = devrik_4x8_i32(x8::kaydir_dizi_18b::<4, 1>(
-        x8::gecis_4::<ROW_MIN, ROW_MAX>(g_ust, yatay),
-    ));
+    let t_ust = devrik_4x8_i32(x8::kaydir_dizi_18b::<4, 1>(x8::gecis_4::<
+        ROW_MIN,
+        ROW_MAX,
+        false,
+    >(g_ust, yatay)));
     let mut t = [_mm_setzero_si128(); 16];
     let mut i = 0;
     while i < 8 {
@@ -1257,9 +1383,11 @@ fn blok_4x16_gecis1(coeff: &mut [i32], yatay: Tx1dType, yarim: bool) -> [__m128i
             yukle_i32x8(coeff, 40),
             yukle_i32x8(coeff, 56),
         ];
-        let t_alt = devrik_4x8_i32(x8::kaydir_dizi_18b::<4, 1>(
-            x8::gecis_4::<ROW_MIN, ROW_MAX>(g_alt, yatay),
-        ));
+        let t_alt = devrik_4x8_i32(x8::kaydir_dizi_18b::<4, 1>(x8::gecis_4::<
+            ROW_MIN,
+            ROW_MAX,
+            false,
+        >(g_alt, yatay)));
         let mut j = 0;
         while j < 8 {
             t[8 + j] = t_alt[j];
@@ -1281,7 +1409,7 @@ fn blok_4x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], e
     let (yatay, dikey) = txtp.tx1d();
     let yarim = matches!(txtp, TxType::DctDct) && eob <= 28;
     let mut t = blok_4x16_gecis1(coeff, yatay, yarim);
-    x4::gecis_16::<COL_MIN, COL_MAX>(&mut t, dikey, yarim);
+    x4::gecis_16::<COL_MIN, COL_MAX, false>(&mut t, dikey, yarim);
     let mut y = 0;
     while y < 16 {
         ekle_yaz_4x2(dst, stride, y, t[y], t[y + 1]);
@@ -1299,7 +1427,12 @@ fn blok_16x4_gecis1(coeff: &mut [i32], yatay: Tx1dType, yarim: bool) {
         giris[x] = yukle_i32x4(coeff, x * 4);
         x += 1;
     }
-    x4::gecis_16::<ROW_MIN, ROW_MAX>(&mut giris, yatay, yarim);
+    let dar = girdi_dar(coeff, 64);
+    dar_dal!(
+        dar,
+        D,
+        x4::gecis_16::<ROW_MIN, ROW_MAX, D>(&mut giris, yatay, yarim)
+    );
     let t_sol = devrik_8x4_i32([
         x4::kaydir_kirp_18b::<1>(giris[0]),
         x4::kaydir_kirp_18b::<1>(giris[1]),
@@ -1358,7 +1491,7 @@ fn blok_16x4<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], e
         store_i32x8(chunk_mut(coeff, taban + 8), z);
         store_i32x8(chunk_mut(coeff, taban + 16), z);
         store_i32x8(chunk_mut(coeff, taban + 24), z);
-        let c = x8::gecis_4::<COL_MIN, COL_MAX>(t, dikey);
+        let c = x8::gecis_4::<COL_MIN, COL_MAX, false>(t, dikey);
         let mut y = 0;
         while y < 4 {
             ekle_yaz_8x1(dst, y * stride + x_bayt, c[y]);
@@ -1372,22 +1505,48 @@ fn blok_16x4<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], e
 #[inline(never)]
 fn blok_8x16_gecis1(coeff: &mut [i32], yatay: Tx1dType, yarim: bool) {
     let yb_sinir = if yarim { 1 } else { 2 };
+    let dar = girdi_dar(coeff, 128);
     let mut yb = 0;
     while yb < yb_sinir {
         let y0 = yb * 8;
-        let g = [
-            x8::olcekle_181(yukle_i32x8(coeff, y0)),
-            x8::olcekle_181(yukle_i32x8(coeff, y0 + 16)),
-            x8::olcekle_181(yukle_i32x8(coeff, y0 + 32)),
-            x8::olcekle_181(yukle_i32x8(coeff, y0 + 48)),
-            x8::olcekle_181(yukle_i32x8(coeff, y0 + 64)),
-            x8::olcekle_181(yukle_i32x8(coeff, y0 + 80)),
-            x8::olcekle_181(yukle_i32x8(coeff, y0 + 96)),
-            x8::olcekle_181(yukle_i32x8(coeff, y0 + 112)),
-        ];
-        let t = devrik_8x8_i32(x8::kaydir_dizi_18b::<8, 1>(
-            x8::gecis_8::<ROW_MIN, ROW_MAX>(g, yatay),
-        ));
+        macro_rules! yuk {
+            ($f:path, $o:expr) => {
+                $f(yukle_i32x8(coeff, y0 + $o))
+            };
+        }
+        let t = if dar {
+            let g = [
+                yuk!(x8::olcekle_181_ic, 0),
+                yuk!(x8::olcekle_181_ic, 16),
+                yuk!(x8::olcekle_181_ic, 32),
+                yuk!(x8::olcekle_181_ic, 48),
+                yuk!(x8::olcekle_181_ic, 64),
+                yuk!(x8::olcekle_181_ic, 80),
+                yuk!(x8::olcekle_181_ic, 96),
+                yuk!(x8::olcekle_181_ic, 112),
+            ];
+            devrik_8x8_i32(x8::kaydir_dizi_18b::<8, 1>(x8::gecis_8::<
+                ROW_MIN,
+                ROW_MAX,
+                true,
+            >(g, yatay)))
+        } else {
+            let g = [
+                yuk!(x8::olcekle_181, 0),
+                yuk!(x8::olcekle_181, 16),
+                yuk!(x8::olcekle_181, 32),
+                yuk!(x8::olcekle_181, 48),
+                yuk!(x8::olcekle_181, 64),
+                yuk!(x8::olcekle_181, 80),
+                yuk!(x8::olcekle_181, 96),
+                yuk!(x8::olcekle_181, 112),
+            ];
+            devrik_8x8_i32(x8::kaydir_dizi_18b::<8, 1>(x8::gecis_8::<
+                ROW_MIN,
+                ROW_MAX,
+                false,
+            >(g, yatay)))
+        };
         let mut dy = 0;
         while dy < 8 {
             store_i32x8(chunk_mut(coeff, y0 + dy * 16), t[dy]);
@@ -1418,7 +1577,7 @@ fn blok_8x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], e
         y += 1;
     }
     sifirla_katsayi::<128>(coeff);
-    x8::gecis_16::<COL_MIN, COL_MAX>(&mut t, dikey, yarim);
+    x8::gecis_16::<COL_MIN, COL_MAX, false>(&mut t, dikey, yarim);
     let mut y = 0;
     while y < 16 {
         ekle_yaz_8x1(dst, y * stride, t[y]);
@@ -1431,12 +1590,22 @@ fn blok_8x16<const TXTP: u8>(dst: &mut [u8], stride: usize, coeff: &mut [i32], e
 fn blok_16x8_gecis1(coeff: &mut [i32], yatay: Tx1dType, yarim: bool) {
     let mut g = [_mm256_setzero_si256(); 16];
     let sinir = if yarim { 8 } else { 16 };
+    let dar = girdi_dar(coeff, 128);
     let mut x = 0;
     while x < sinir {
-        g[x] = x8::olcekle_181(yukle_i32x8(coeff, x * 8));
+        let v = yukle_i32x8(coeff, x * 8);
+        g[x] = if dar {
+            x8::olcekle_181_ic(v)
+        } else {
+            x8::olcekle_181(v)
+        };
         x += 1;
     }
-    x8::gecis_16::<ROW_MIN, ROW_MAX>(&mut g, yatay, yarim);
+    if dar {
+        x8::gecis_16::<ROW_MIN, ROW_MAX, true>(&mut g, yatay, yarim);
+    } else {
+        x8::gecis_16::<ROW_MIN, ROW_MAX, false>(&mut g, yatay, yarim);
+    }
     let mut x = 0;
     while x < 16 {
         store_i32x8(chunk_mut(coeff, x * 8), x8::kaydir_kirp_18b::<1>(g[x]));
@@ -1471,7 +1640,7 @@ fn blok_16x8_gecis2_yari(
         store_i32x8(chunk_mut(coeff, taban + i), z);
         i += 8;
     }
-    let c = x8::gecis_8::<COL_MIN, COL_MAX>(devrik_8x8_i32(p), dikey);
+    let c = x8::gecis_8::<COL_MIN, COL_MAX, false>(devrik_8x8_i32(p), dikey);
     let mut y = 0;
     while y < 8 {
         ekle_yaz_8x1(dst, y * stride + x_bayt, c[y]);
@@ -1504,7 +1673,12 @@ fn blok_16x16_gecis1_yari(coeff: &mut [i32], y0: usize, yatay: Tx1dType, yarim: 
         g[x] = yukle_i32x8(coeff, y0 + x * 16);
         x += 1;
     }
-    x8::gecis_16::<ROW_MIN, ROW_MAX>(&mut g, yatay, yarim);
+    let dar = girdi_dar(coeff, 256);
+    dar_dal!(
+        dar,
+        D,
+        x8::gecis_16::<ROW_MIN, ROW_MAX, D>(&mut g, yatay, yarim)
+    );
     let tl = devrik_8x8_i32([
         x8::kaydir_kirp_18b::<2>(g[0]),
         x8::kaydir_kirp_18b::<2>(g[1]),
@@ -1564,7 +1738,7 @@ fn blok_16x16_gecis2_yari(
         store_i32x8(chunk_mut(coeff, taban + i), z);
         i += 8;
     }
-    x8::gecis_16::<COL_MIN, COL_MAX>(&mut sutun, dikey, yarim);
+    x8::gecis_16::<COL_MIN, COL_MAX, false>(&mut sutun, dikey, yarim);
     let mut y = 0;
     while y < 16 {
         ekle_yaz_8x1(dst, y * stride + x_bayt, sutun[y]);

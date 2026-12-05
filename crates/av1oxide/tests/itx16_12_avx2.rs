@@ -927,6 +927,88 @@ fn test_itx12_avx2_extreme_saturation_parity() {
     }
 }
 
+/// Birinci geçiş 32-bit hızlı yolunun (`girdi_dar`, `|v| < 2^19`) sınır testi: tek bir katsayı
+/// `[-524288, +524287]` aralığının hemen içinde/dışında iken (tüm küçük boyut x tür hücreleri) AVX2
+/// çıktısı skalerle bit düzeyinde aynı olmalıdır (aralık dışı -> 64-bit tam yol).
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn test_itx12_avx2_dar_yol_siniri_skaler_bit_duzeyi() {
+    const T: &str = "itx16_12_avx2::test_itx12_avx2_dar_yol_siniri_skaler_bit_duzeyi";
+    let Some((dsp, _)) = avx2_12_tablo(T) else {
+        return;
+    };
+    let token = dsp.avx2_token().expect("Avx2Token olmalı");
+    let skaler12 = ItxDsp::scalar::<12>().itxfm_add;
+    let mut rng = Rng(0x0DAD_0BAD_2026_1255);
+    let mut kosu = 0usize;
+    for (tx, txtp) in wht_disi_155_hucre() {
+        if tx.width() > 16 || tx.height() > 16 {
+            continue;
+        }
+        let Some(f) = itx12_avx2_lookup(token, tx, txtp) else {
+            continue;
+        };
+        let f_ref = skaler12[tx.index()][txtp.index()];
+        let (w, h) = (tx.width(), tx.height());
+        let n = w.min(32) * h.min(32);
+        let row_bytes = w * 2;
+        let stride = row_bytes + 6;
+        let data_len = (h - 1) * stride + row_bytes;
+        for taban in 0..3u8 {
+            for &uc in &[524_287i32, -524_288, 524_288, -524_289, 1 << 22, i32::MIN] {
+                for pos in [0usize, n / 2, n - 1] {
+                    let mut coeff_simd = [0i32; 1024];
+                    for v in coeff_simd.iter_mut().take(n) {
+                        *v = match taban {
+                            0 => 524_287,
+                            1 => -524_288,
+                            _ => rng.aralik(-524_288, 524_287),
+                        };
+                    }
+                    coeff_simd[pos] = uc;
+                    let eob = n - 1;
+                    let mut coeff_ref = coeff_simd;
+                    let mut sb_simd = SentinelBuffer::with_defaults(data_len);
+                    let mut sb_ref = SentinelBuffer::with_defaults(data_len);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let px = rng.aralik(0, 4095) as u16;
+                            let off = y * stride + x * 2;
+                            sb_simd.data_mut()[off..off + 2].copy_from_slice(&px.to_le_bytes());
+                            sb_ref.data_mut()[off..off + 2].copy_from_slice(&px.to_le_bytes());
+                        }
+                    }
+                    f(
+                        sb_simd.data_mut(),
+                        stride,
+                        &mut coeff_simd,
+                        eob,
+                        tx,
+                        txtp,
+                        BitDepth::Twelve,
+                    );
+                    f_ref(
+                        sb_ref.data_mut(),
+                        stride,
+                        &mut coeff_ref,
+                        eob,
+                        tx,
+                        txtp,
+                        BitDepth::Twelve,
+                    );
+                    assert_eq!(
+                        sb_simd.data(),
+                        sb_ref.data(),
+                        "{tx:?}/{txtp:?} taban={taban} uc={uc} pos={pos}: AVX2 != skaler"
+                    );
+                    kosu += 1;
+                }
+            }
+        }
+    }
+    assert!(kosu >= 500, "dar yol sınır testi az koştu: {kosu}");
+}
+
 #[cfg(target_arch = "x86_64")]
 #[test]
 fn test_itx12_avx2_isa_boundary_and_stack_frame_objdump() {
