@@ -440,7 +440,7 @@ Katsayı ayrıştırma artık dav1d'den hızlı; entropi çözme, blok ayrışt�
 
 ### Derleme yapılandırması
 
-- Sürüm profili ince (thin) LTO kullanır. Tam LTO ve `codegen-units = 1`, kod yerleşimi rastgeleleştirilmiş derlemelerle ölçüldü ve daha hızlı değildi; tam LTO `ccvb_film_grain` ve `film_grain-50`'de 0,4–0,9 ms yavaştı.
+- Sürüm profili ince (thin) LTO ve `codegen-units = 1` kullanır. Tek kod üretim birimi, satır içi açma ve LTO içe aktarma kararlarını ilgisiz kod değişikliklerinden bağımsız kılar (16 birimde 10/12 bit yollarındaki değişiklikler 8 bit sıcak yolları çözüm başına 0,5–2,9 M komut kaydırıyordu); kod yerleşimi rastgeleleştirilmiş derlemelerde genel olarak daha yavaş değildi (`vq002` ve 12 bit film grain akışı daha hızlı, `ccvb_film_grain` değişmedi). Tam LTO daha önce ölçüldü ve `ccvb_film_grain` ile `film_grain-50`'de 0,4–0,9 ms yavaştı.
 - Profil güdümlü derleme (PGO), ölçüm kümesi dışındaki akışlarla eğitildiğinde `test10755`'i yaklaşık 1,3 ms, 4:2:2 ve 4:4:4 film grain akışlarını %3,6–6,0 hızlandırdı, ama `vq002`'yi yaklaşık %0,5 yavaşlattı. Yukarıdaki sayılar PGO'suz varsayılan derlemeyle alındı.
 
 ### `0.6.1`'den bu yana değişenler

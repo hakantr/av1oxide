@@ -440,7 +440,7 @@ Coefficient parsing is now faster than in dav1d, and entropy decoding, block par
 
 ### Build configuration
 
-- The release profile uses thin LTO. Fat LTO and `codegen-units = 1` were measured with layout-randomized builds and were not faster; fat LTO was 0.4–0.9 ms slower on `ccvb_film_grain` and `film_grain-50`.
+- The release profile uses thin LTO with `codegen-units = 1`. A single code-generation unit makes inlining and LTO import decisions independent of unrelated code changes (with 16 units, edits to the 10/12-bit paths shifted the 8-bit hot paths by 0.5–2.9 M instructions per decode); in layout-randomized builds it was not slower overall (`vq002` and the 12-bit film-grain stream faster, `ccvb_film_grain` unchanged). Fat LTO was measured earlier and was 0.4–0.9 ms slower on `ccvb_film_grain` and `film_grain-50`.
 - Profile-guided optimization (PGO), trained on streams outside the benchmark set, made `test10755` about 1.3 ms faster and the 4:2:2 and 4:4:4 film-grain streams 3.6–6.0% faster, but `vq002` about 0.5% slower. The numbers above use the default build without PGO.
 
 ### Changes since `0.6.1`
