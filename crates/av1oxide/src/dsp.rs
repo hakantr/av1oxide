@@ -8453,6 +8453,7 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
     itx10_avx512_aday("itxfm_add[RTX_32X64][DCT_DCT]", ITX10_AVX512_KARAR_BUYUK),
     itx10_avx512_aday("itxfm_add[RTX_64X32][DCT_DCT]", ITX10_AVX512_KARAR_BUYUK),
     itx10_avx512_aday("itxfm_add[TX_64X64][DCT_DCT]", ITX10_AVX512_KARAR_BUYUK),
+    itx12_avx512_aday("itxfm_add[TX_16X16][DCT_DCT]", ITX12_AVX512_KARAR),
     itx12_avx512_aday("itxfm_add[RTX_16X32][DCT_DCT]", ITX12_AVX512_KARAR),
     itx12_avx512_aday("itxfm_add[RTX_32X16][DCT_DCT]", ITX12_AVX512_KARAR),
     itx12_avx512_aday("itxfm_add[TX_32X32][DCT_DCT]", ITX12_AVX512_KARAR),

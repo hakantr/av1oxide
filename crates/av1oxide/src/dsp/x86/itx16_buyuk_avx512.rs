@@ -4426,6 +4426,10 @@ pub mod itx12 {
             }
             xt += 1;
         }
+        if W * H == 256 {
+            sifirla_katsayi::<256>(coeff);
+            return;
+        }
         sifirla_katsayi::<512>(coeff);
         if W * H > 512 {
             let mut i = 512;
@@ -4686,6 +4690,12 @@ pub mod itx12 {
         let y_blok = (usize::from(LNZC_TABLES[tx_idx][eob]) >> 3) + 1;
         let y_don = y_blok.div_ceil(2);
         match tx {
+            TxSize::Tx16x16 => {
+                if !girdi_uygun(coeff, 16, 16, 1) {
+                    return false;
+                }
+                dct12_zmm::<16, 16, 2, false>(dst, stride, coeff, 1);
+            }
             TxSize::Rtx16x32 => {
                 let y_don = y_don.min(2);
                 if !girdi_uygun(coeff, 16, 32, y_don) {
@@ -4775,6 +4785,12 @@ pub mod itx12 {
                 return;
             }
         }
+        if TX == TxSize::Tx16x16 as u8 {
+            crate::dsp::x86::itx16_12::itx12_avx2_giris::<TX, { TxType::DctDct as u8 }>(
+                dst, dst_stride, coeff, eob, tx, txtp, bit_depth,
+            );
+            return;
+        }
         crate::dsp::x86::itx16_12_buyuk::itx12_buyuk_avx2_giris::<TX, { TxType::DctDct as u8 }>(
             dst, dst_stride, coeff, eob, tx, txtp, bit_depth,
         );
@@ -4788,6 +4804,9 @@ pub mod itx12 {
         txtp: TxType,
     ) -> Option<ItxFn> {
         match (tx, txtp) {
+            (TxSize::Tx16x16, TxType::DctDct) => {
+                Some(itx12_avx512_giris::<{ TxSize::Tx16x16 as u8 }>)
+            }
             (TxSize::Rtx16x32, TxType::DctDct) => {
                 Some(itx12_avx512_giris::<{ TxSize::Rtx16x32 as u8 }>)
             }

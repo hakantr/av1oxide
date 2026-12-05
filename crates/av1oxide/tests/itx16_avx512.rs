@@ -311,7 +311,8 @@ fn test_itx10_avx512_slot_install_and_12bpc_isolation() {
             let on_iki_zmm = matches!(
                 (tx, txtp),
                 (
-                    TxSize::Rtx16x32
+                    TxSize::Tx16x16
+                        | TxSize::Rtx16x32
                         | TxSize::Rtx32x16
                         | TxSize::Tx32x32
                         | TxSize::Rtx16x64
@@ -1352,6 +1353,7 @@ fn test_itx12_avx512_dct_skaler_bit_duzeyi() {
         1, 2, 9, 20, 34, 35, 36, 60, 100, 134, 135, 136, 150, 151, 300, 511, 700, 1023,
     ];
     for tx in [
+        TxSize::Tx16x16,
         TxSize::Rtx16x32,
         TxSize::Rtx32x16,
         TxSize::Tx32x32,

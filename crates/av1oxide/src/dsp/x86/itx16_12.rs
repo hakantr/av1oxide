@@ -1614,7 +1614,7 @@ fn itx12_avx2_cekirdek<const TX: u8, const TXTP: u8>(
 }
 
 /// `(TX, TXTP)` çiftinin sözleşme denetimli güvenli 12 bpc AVX2 yuva girişi.
-fn itx12_avx2_giris<const TX: u8, const TXTP: u8>(
+pub(super) fn itx12_avx2_giris<const TX: u8, const TXTP: u8>(
     dst: &mut [u8],
     dst_stride: usize,
     coeff: &mut [i32],
