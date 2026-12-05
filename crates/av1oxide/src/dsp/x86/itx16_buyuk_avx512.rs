@@ -45,12 +45,13 @@ use core::arch::x86_64::{
     _mm256_srli_si256, _mm256_sub_epi32, _mm256_subs_epi16, _mm256_unpackhi_epi16,
     _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
     _mm256_unpacklo_epi64, _mm512_add_epi32, _mm512_adds_epi16, _mm512_castsi256_si512,
-    _mm512_castsi512_si256, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
-    _mm512_max_epi16, _mm512_max_epi32, _mm512_min_epi16, _mm512_min_epi32, _mm512_mulhrs_epi16,
-    _mm512_mullo_epi32, _mm512_packs_epi32, _mm512_permutex2var_epi64, _mm512_set1_epi16,
-    _mm512_set1_epi32, _mm512_setr_epi64, _mm512_setzero_si512, _mm512_srai_epi32,
-    _mm512_sub_epi32, _mm512_subs_epi16, _mm512_unpackhi_epi16, _mm512_unpackhi_epi32,
-    _mm512_unpackhi_epi64, _mm512_unpacklo_epi16, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
+    _mm512_castsi512_si256, _mm512_cvtsepi32_epi16, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64,
+    _mm512_inserti64x4, _mm512_max_epi16, _mm512_max_epi32, _mm512_min_epi16, _mm512_min_epi32,
+    _mm512_mulhrs_epi16, _mm512_mullo_epi32, _mm512_packs_epi32, _mm512_permutex2var_epi16,
+    _mm512_permutex2var_epi64, _mm512_set_epi16, _mm512_set1_epi16, _mm512_set1_epi32,
+    _mm512_setr_epi64, _mm512_setzero_si512, _mm512_srai_epi32, _mm512_sub_epi32,
+    _mm512_subs_epi16, _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64,
+    _mm512_unpacklo_epi16, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
 };
 
 use super::mem::{
@@ -60,6 +61,17 @@ use super::mem::{
 use crate::cpu::Avx512IclToken;
 use crate::dsp::itx::{ItxFn, TxSize, TxType, itx_skaler_devret, itx16_sozlesmesi};
 use crate::frame::BitDepth;
+
+/// `dword[i] = (a[i], b[i])` (alt sözcük `a`): iki 16 şeritli `i16` YMM'den 16 çiftlik ZMM.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn cift_z(a: __m256i, b: __m256i) -> __m512i {
+    let idx = _mm512_set_epi16(
+        47, 15, 46, 14, 45, 13, 44, 12, 43, 11, 42, 10, 41, 9, 40, 8, 39, 7, 38, 6, 37, 5, 36, 4,
+        35, 3, 34, 2, 33, 1, 32, 0,
+    );
+    _mm512_permutex2var_epi16(_mm512_castsi256_si512(a), idx, _mm512_castsi256_si512(b))
+}
 
 #[inline(always)]
 const fn cift_katsayi(c0: i16, c1: i16) -> i32 {
@@ -407,6 +419,17 @@ macro_rules! p2_yaprak {
             #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
             #[inline]
             pub(super) fn mulsub(a: __m256i, b: __m256i, c1: i16, c2: i16) -> (__m256i, __m256i) {
+                if !$HALF_LANE {
+                    // Tam 16 şerit: 16 `(b, a)` çifti tek ZMM'de; iki `vpdpwssd` + doyurmalı daraltma
+                    // (YMM `unpack` + 4 `vpdpwssd` + 4 toplama + 2 `packs` yerine).
+                    let p = cift_z(b, a);
+                    let rnd = _mm512_set1_epi32(2048);
+                    let k1 = _mm512_set1_epi32(cift_katsayi(c2.wrapping_neg(), c1));
+                    let k2 = _mm512_set1_epi32(cift_katsayi(c1, c2));
+                    let r1 = _mm512_srai_epi32::<12>(_mm512_dpwssd_epi32(rnd, p, k1));
+                    let r2 = _mm512_srai_epi32::<12>(_mm512_dpwssd_epi32(rnd, p, k2));
+                    return (_mm512_cvtsepi32_epi16(r1), _mm512_cvtsepi32_epi16(r2));
+                }
                 let lo = _mm256_unpacklo_epi16(b, a);
                 let k1 = _mm256_set1_epi32(cift_katsayi(c2.wrapping_neg(), c1));
                 let k2 = _mm256_set1_epi32(cift_katsayi(c1, c2));
