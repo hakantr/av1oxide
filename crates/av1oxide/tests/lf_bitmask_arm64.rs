@@ -371,3 +371,101 @@ fn bit_maskeli_giris_sozlesme_disi_skaler_devir() {
         "sözleşme dışı girdi skaler devre düşmeli"
     );
 }
+
+/// LF-2 (8 bpc 16 piksel şerit grupları): düz/basamaklı veri (6/8/16 dokunuşlu süzgeçler ve
+/// `flat8in`/`flat8out` sık doğru) ve sıkı tampon (`stride == genişlik`, ek satır yok: grup
+/// sınır denetimi kenar başı yola düşer). Bit maskeli NEON = bayt maskeli skaler.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn lf2_serit_duz_veri_ve_siki_tampon() {
+    let d = DspDispatch::select(CpuFlags::detect());
+    let neon = *d.for_bit_depth(BitDepth::Eight).lf();
+    let skaler = LoopFilterDsp::scalar_for(BitDepth::Eight);
+    let mut rng = Rng(0xD1B5_4A32_D192_ED03);
+    let (w4, h4) = (72usize, 70usize);
+    for deneme in 0..48u64 {
+        let ss = [(1u32, 1u32), (1, 0), (0, 0)][(deneme % 3) as usize];
+        let siki = deneme % 2 == 1;
+        let yogun = [0, 1, 3][(deneme % 3) as usize];
+        let m = maske_kur(&mut rng, w4, h4, yogun, ss);
+        let mut level = vec![[0u8; 4]; w4 * (h4 + 1)];
+        for e in level.iter_mut() {
+            for b in e.iter_mut() {
+                *b = if rng.aralik(8) == 0 {
+                    0
+                } else {
+                    1 + rng.aralik(63) as u8
+                };
+            }
+        }
+        let lut = calc_eih(rng.aralik(8) as u8);
+        let (stride, rows) = if siki {
+            (w4 * 4, h4 * 4)
+        } else {
+            (w4 * 4 + 16, h4 * 4 + 16)
+        };
+        // 8×8 bloklar sabit taban (komşu bloklar küçük basamak), piksel başı seyrek ±1 gürültü.
+        let bw = stride.div_ceil(8);
+        let mut taban = vec![0i32; bw * rows.div_ceil(8)];
+        let mut t = 128i32;
+        for b in taban.iter_mut() {
+            t = (t + rng.aralik(9) as i32 - 4).clamp(16, 239);
+            *b = t;
+        }
+        let gurultu = [0u64, 4, 16][(deneme % 3) as usize];
+        let mut dst0 = vec![0u8; stride * rows];
+        for y in 0..rows {
+            for x in 0..stride {
+                let mut v = taban[(y / 8) * bw + x / 8];
+                if gurultu != 0 && rng.aralik(gurultu) == 0 {
+                    v += rng.aralik(3) as i32 - 1;
+                }
+                dst0[y * stride + x] = v.clamp(0, 255) as u8;
+            }
+        }
+        for plane in 0..2usize {
+            for dir in 0..2usize {
+                let (wv, hv, mask_bayt, lvl_idx, maske) = if plane == 0 {
+                    (w4, h4, &m.luma_bayt[dir], dir, LfMask::luma(&m.luma, m.nrx))
+                } else {
+                    (
+                        m.cw,
+                        m.ch,
+                        &m.kroma_bayt[dir],
+                        2 + (deneme % 2) as usize,
+                        LfMask::kroma(&m.kroma, m.nrx, ss.0, ss.1),
+                    )
+                };
+                let birim = if plane == 0 { 16 } else { 16 >> ss.1 };
+                let mut y0 = 0usize;
+                while y0 < hv {
+                    let count = (hv - y0).min(birim);
+                    let mut ref_dst = dst0.clone();
+                    (skaler.loop_filter_sb[plane][dir])(
+                        &mut ref_dst,
+                        stride,
+                        mask_bayt,
+                        wv,
+                        &level,
+                        w4,
+                        lvl_idx,
+                        &lut,
+                        wv,
+                        y0,
+                        count,
+                    );
+                    let mut got = dst0.clone();
+                    neon.run(
+                        plane, dir, &mut got, stride, maske, &level, w4, lvl_idx, &lut, wv, y0,
+                        count,
+                    );
+                    assert!(
+                        got == ref_dst,
+                        "LF-2 siki={siki} ss={ss:?} plane={plane} dir={dir} y0={y0} count={count} deneme={deneme}"
+                    );
+                    y0 += birim;
+                }
+            }
+        }
+    }
+}

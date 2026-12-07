@@ -972,6 +972,23 @@ fn sinif_kodu(b: &[u32; 3], i: u32) -> u8 {
     }
 }
 
+/// `i..i+4` bitlerinin sınıf kodları (`0` = kenar yok); 8 bpc şerit grubu (LF-2) için.
+#[inline(always)]
+fn dort_kod(b: &[u32; 3], i: u32) -> [u8; 4] {
+    let mut k = [0u8; 4];
+    for (j, kj) in k.iter_mut().enumerate() {
+        let s = i + j as u32;
+        *kj = if (b[2] >> s) & 1 != 0 {
+            3
+        } else if (b[1] >> s) & 1 != 0 {
+            2
+        } else {
+            ((b[0] >> s) & 1) as u8
+        };
+    }
+    k
+}
+
 /// Bit maskeli çekirdek ([`LoopFilterBitsFn`] gövdesi): bayt maskeli
 /// [`lpf_sb_neon`] ile aynı kenarları aynı sırayla süzer (sütun kenarlarında `gx`
 /// dış, `gy` artan; satır kenarlarında `gy` dış, `gx` artan). Kenar bitleri bölge
@@ -1001,6 +1018,23 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
+                    if BPC == 8
+                        && i as usize + 4 <= n
+                        && super::lf8::grup_h::<PLANE>(
+                            dst,
+                            stride,
+                            level,
+                            lvl_stride,
+                            lvl_idx,
+                            lut,
+                            gx,
+                            rs + i as usize,
+                            dort_kod(&b, i),
+                        )
+                    {
+                        hepsi &= !(0xf << i);
+                        continue;
+                    }
                     hepsi &= hepsi - 1;
                     kenar_h::<BPC, PLANE>(
                         dst,
@@ -1022,10 +1056,28 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
         for gy in y0.max(1)..end {
             let mut gx0 = 0usize;
             while gx0 < w4 {
-                let b = mask.satir_bitleri(gy, gx0, (w4 - gx0).min(wr));
+                let n = (w4 - gx0).min(wr);
+                let b = mask.satir_bitleri(gy, gx0, n);
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
+                    if BPC == 8
+                        && i as usize + 4 <= n
+                        && super::lf8::grup_v::<PLANE>(
+                            dst,
+                            stride,
+                            level,
+                            lvl_stride,
+                            lvl_idx,
+                            lut,
+                            gx0 + i as usize,
+                            gy,
+                            dort_kod(&b, i),
+                        )
+                    {
+                        hepsi &= !(0xf << i);
+                        continue;
+                    }
                     hepsi &= hepsi - 1;
                     kenar_v::<BPC, PLANE>(
                         dst,
