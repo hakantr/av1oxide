@@ -612,7 +612,7 @@ pub(crate) fn put_dogrudan_icl(
 /// (`mc_sik`: blok boyutları sabit tablolardan, kaynak/hedef uzunlukları açıkça
 /// denetlenir). Çekirdekler dilim denetimlidir: koşul ihlali bellek dışı erişim
 /// değil panik olur.
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn put_dogrudan_onayli(
     t: Avx512IclToken,
     f: usize,
@@ -719,7 +719,7 @@ pub(crate) fn prep_dogrudan_icl(
 }
 
 /// [`prep_dogrudan_icl`]'in denetimsiz gövdesi ([`put_dogrudan_onayli`] gibi).
-#[inline(never)]
+#[inline(always)]
 pub(crate) fn prep_dogrudan_onayli(
     t: Avx512IclToken,
     f: usize,
