@@ -2087,41 +2087,54 @@ fn d2(a: __m512i) -> __m512i {
     _mm512_slli_epi16::<1>(a)
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn yuv3_16(v: __m512i) -> __m512i {
-    _mm512_srli_epi16::<3>(_mm512_add_epi16(v, _mm512_set1_epi16(4)))
-}
-
-/// Luma wd8 (`p2..q2`).
+/// Luma wd8 (`p2..q2`), kayan toplam (her çıktı bir öncekinden dört terimlik
+/// farkla; yuvarlama sabiti 4 ilk toplamda).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn genis16_duz8(o: &mut [__m512i; 14], m: u32) {
     let (p3, p2, p1, p0, q0, q1, q2, q3) = (o[3], o[4], o[5], o[6], o[7], o[8], o[9], o[10]);
-    let v = [
-        yuv3_16(a16(a16(a16(d2(p3), p3), d2(p2)), a16(a16(p1, p0), q0))),
-        yuv3_16(a16(a16(d2(p3), p2), a16(a16(d2(p1), p0), a16(q0, q1)))),
-        yuv3_16(a16(a16(a16(p3, p2), a16(p1, d2(p0))), a16(a16(q0, q1), q2))),
-        yuv3_16(a16(a16(a16(p2, p1), a16(p0, d2(q0))), a16(a16(q1, q2), q3))),
-        yuv3_16(a16(a16(a16(p1, p0), a16(q0, d2(q1))), a16(q2, d2(q3)))),
-        yuv3_16(a16(a16(a16(p0, q0), a16(q1, d2(q2))), a16(d2(q3), q3))),
-    ];
+    let sh = |v: __m512i| _mm512_srli_epi16::<3>(v);
+    // 3·p3 + 2·p2 + p1 + p0 + q0 + 4
+    let mut s = a16(
+        a16(a16(d2(p3), p3), d2(p2)),
+        a16(a16(p1, p0), a16(q0, _mm512_set1_epi16(4))),
+    );
+    let mut v = [s; 6];
+    v[0] = sh(s);
+    s = kaydir16b(s, p1, q1, p3, p2);
+    v[1] = sh(s);
+    s = kaydir16b(s, p0, q2, p3, p1);
+    v[2] = sh(s);
+    s = kaydir16b(s, q0, q3, p3, p0);
+    v[3] = sh(s);
+    s = kaydir16b(s, q1, q3, p2, q0);
+    v[4] = sh(s);
+    s = kaydir16b(s, q2, q3, p1, q1);
+    v[5] = sh(s);
     for j in 0..6 {
         o[4 + j] = _mm512_mask_blend_epi16(m, o[4 + j], v[j]);
     }
 }
 
-/// Kroma wd6 (`p1..q1`).
+/// Kroma wd6 (`p1..q1`), kayan toplam.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn genis16_duz6(o: &mut [__m512i; 14], m: u32) {
     let (p2, p1, p0, q0, q1, q2) = (o[4], o[5], o[6], o[7], o[8], o[9]);
-    let v = [
-        yuv3_16(a16(a16(a16(d2(p2), p2), d2(p1)), a16(d2(p0), q0))),
-        yuv3_16(a16(a16(p2, d2(p1)), a16(a16(d2(p0), d2(q0)), q1))),
-        yuv3_16(a16(a16(p1, d2(p0)), a16(a16(d2(q0), d2(q1)), q2))),
-        yuv3_16(a16(a16(p0, d2(q0)), a16(d2(q1), a16(d2(q2), q2)))),
-    ];
+    let sh = |v: __m512i| _mm512_srli_epi16::<3>(v);
+    // 3·p2 + 2·p1 + 2·p0 + q0 + 4
+    let mut s = a16(
+        a16(a16(d2(p2), p2), a16(d2(p1), d2(p0))),
+        a16(q0, _mm512_set1_epi16(4)),
+    );
+    let mut v = [s; 4];
+    v[0] = sh(s);
+    s = kaydir16b(s, q0, q1, p2, p2);
+    v[1] = sh(s);
+    s = kaydir16b(s, q1, q2, p2, p1);
+    v[2] = sh(s);
+    s = kaydir16b(s, q2, q2, p1, p0);
+    v[3] = sh(s);
     for j in 0..4 {
         o[5 + j] = _mm512_mask_blend_epi16(m, o[5 + j], v[j]);
     }
