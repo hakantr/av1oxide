@@ -842,6 +842,42 @@ pub fn olcekleme16_dogrudan_512<const MASK: u32, const N: usize>(
     _mm512_maskz_permutex2var_epi8(0x5555_5555_5555_5555, gl, load_u8x64(&KONTROL), gh)
 }
 
+/// `h` satır × `B` bayt kopya: satır `y` için `dst[y·ds ..][..B] = src[s0 + y·ss ..][..B]`. Tüm bölge
+/// döngüden önce bir kez denetlenir (satır başına sınır denetimi yok); `dst` ve `src` ayrı (`&mut` / `&`)
+/// olduğundan çakışmaz.
+#[inline]
+pub fn kopya_satirlar<const B: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    src: &[u8],
+    s0: usize,
+    ss: usize,
+    h: usize,
+) {
+    if h == 0 {
+        return;
+    }
+    let son = h - 1;
+    let d_son = son.checked_mul(ds).and_then(|v| v.checked_add(B));
+    let s_son = son
+        .checked_mul(ss)
+        .and_then(|v| v.checked_add(s0))
+        .and_then(|v| v.checked_add(B));
+    assert!(
+        d_son.is_some_and(|v| v <= dst.len()) && s_son.is_some_and(|v| v <= src.len()),
+        "kopya_satirlar: bölge dilim dışında"
+    );
+    let (dp, sp) = (dst.as_mut_ptr(), src.as_ptr());
+    for y in 0..h {
+        // SAFETY: (1) ISA: yalnız `copy_nonoverlapping` (özel komut yok). (2) sınır: yukarıdaki
+        // `assert!` en son satırın (`y = h − 1`) `dst[(h−1)·ds ..][..B]` ve `src[s0 + (h−1)·ss ..][..B]`
+        // aralıklarının dilim içinde olduğunu doğrular (toplamalar taşmasız); `y ≤ h − 1` için
+        // `y·ds ≤ (h−1)·ds` ve `y·ss ≤ (h−1)·ss` olduğundan her satır da içeridedir. (3) hizalama/takma ad:
+        // bayt kopyası (hizalama 1); `dst` tek `&mut`, `src` paylaşılan referans, çakışmazlar.
+        unsafe { core::ptr::copy_nonoverlapping(sp.add(s0 + y * ss), dp.add(y * ds), B) };
+    }
+}
+
 /// P42: `N` (`1024` ya da `4096`) baytlık 16 bpc film grain ölçekleme
 /// tablosundan 16 `u16` dizin için 16 ölçekleme baytı (`0..=255`, aynı sıra).
 ///

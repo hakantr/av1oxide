@@ -50,8 +50,8 @@
 
 use super::mc::{BILIN, filtre_satiri, prep_skaler, put_skaler};
 use super::mem::{
-    chunk, chunk_mut, load_u8x16, load_u8x32, store_i16x8, store_i16x16, store_u8x4, store_u8x8,
-    store_u8x16, store_u8x32,
+    chunk, chunk_mut, kopya_satirlar, load_u8x16, load_u8x32, store_i16x8, store_i16x16,
+    store_u8x4, store_u8x8, store_u8x16, store_u8x32,
 };
 use crate::cpu::Avx2Token;
 use crate::dsp::mc::{McPrepFn, McPutFn, simd16_sozlesmesi, skaler_devri_say};
@@ -473,10 +473,14 @@ fn kat128(k: [i32; 4]) -> [__m128i; 4] {
 /// Kopya: `put` satır kopyası, `prep` `(p << ib) − 8192`.
 #[target_feature(enable = "avx2")]
 fn kopya<const PREP: bool>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize, ib: i32) {
+    if !PREP {
+        // put: genişlik dalı satır döngüsünün dışında (`kopya_put`).
+        return kopya_put(hd, src, ss, w, h);
+    }
     let ibv = _mm_cvtsi32_si128(ib);
     for y in 0..h {
         let s0 = (y + 3) * ss + 6;
-        if PREP {
+        {
             let bias = _mm256_set1_epi16(PREP_BIAS as i16);
             let o = y * w;
             if w >= 16 {
@@ -504,33 +508,28 @@ fn kopya<const PREP: bool>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, 
                     }
                 }
             }
-        } else {
-            let d0 = y * hd.ds;
-            match w {
-                2 => *chunk_mut::<u8, 4>(hd.dst, d0) = *chunk(src, s0),
-                4 => *chunk_mut::<u8, 8>(hd.dst, d0) = *chunk(src, s0),
-                8 => store_u8x16(chunk_mut(hd.dst, d0), load_u8x16(chunk(src, s0))),
-                16 => kopya_satir::<32>(hd.dst, d0, src, s0),
-                32 => kopya_satir::<64>(hd.dst, d0, src, s0),
-                64 => kopya_satir::<128>(hd.dst, d0, src, s0),
-                _ => kopya_satir::<256>(hd.dst, d0, src, s0),
-            }
         }
     }
 }
 
-/// `put` kopyasının bir satırı: `B` bayt (32'nin katı), satır başına tek sınır
-/// denetimi, içte sabit ofsetli 32 baytlık parçalar.
+/// Tam piksel `put`: `w` (2, 4, 8, 16, 32, 64, 128 piksel) için sabit bayt genişlikli satır döngüsü.
+#[target_feature(enable = "avx2")]
+fn kopya_put(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize) {
+    match w {
+        2 => kopya_put_b::<4>(hd, src, ss, h),
+        4 => kopya_put_b::<8>(hd, src, ss, h),
+        8 => kopya_put_b::<16>(hd, src, ss, h),
+        16 => kopya_put_b::<32>(hd, src, ss, h),
+        32 => kopya_put_b::<64>(hd, src, ss, h),
+        64 => kopya_put_b::<128>(hd, src, ss, h),
+        _ => kopya_put_b::<256>(hd, src, ss, h),
+    }
+}
+
 #[target_feature(enable = "avx2")]
 #[inline]
-fn kopya_satir<const B: usize>(dst: &mut [u8], d0: usize, src: &[u8], s0: usize) {
-    let d: &mut [u8; B] = chunk_mut(dst, d0);
-    let s: &[u8; B] = chunk(src, s0);
-    let mut i = 0;
-    while i < B {
-        store_u8x32(chunk_mut(d, i), load_u8x32(chunk(s, i)));
-        i += 32;
-    }
+fn kopya_put_b<const B: usize>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, h: usize) {
+    kopya_satirlar::<B>(hd.dst, hd.ds, src, 3 * ss + 6, ss, h);
 }
 
 /// Yalnız yatay: dolgu satırı `y + 3`.
