@@ -76,13 +76,20 @@ pub(super) fn emu_govde_icl<const NCH: usize>(
         n_out[j] = (bw - 64 * j).min(64);
     }
     // Bir kaynak satırından üretilen çıkış satırı parçaları.
+    // Yatay uzantı yoksa (`sol = sağ = 0`) çıkış satırı kaynağın düz kopyasıdır:
+    // `vpermb` atlanır.
+    let duz = g.sol == 0 && g.mw == bw;
     macro_rules! uret {
         ($so:expr) => {{
             let so: usize = $so;
             let mut v = [z; NCH];
             for j in 0..NCH {
                 let w = load_u8_kn(&src[so + taban[j]..], n_in[j]);
-                v[j] = _mm512_permutexvar_epi8(idx[j], w);
+                v[j] = if duz {
+                    w
+                } else {
+                    _mm512_permutexvar_epi8(idx[j], w)
+                };
             }
             v
         }};
