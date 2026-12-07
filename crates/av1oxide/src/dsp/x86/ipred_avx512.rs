@@ -32,27 +32,30 @@
 use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_abs_epi16, _mm_add_epi16, _mm_add_epi32, _mm_and_si128,
     _mm_andnot_si128, _mm_avg_epu16, _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
-    _mm_cvtsi128_si32, _mm_maddubs_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128,
-    _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8,
-    _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_srai_epi16, _mm_srli_epi16,
-    _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
+    _mm_cvtsi128_si32, _mm_extract_epi16, _mm_maddubs_epi16, _mm_mask_blend_epi16,
+    _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8,
+    _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32,
+    _mm_slli_si128, _mm_srai_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_sub_epi16,
+    _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
     _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm256_abs_epi16, _mm256_add_epi16, _mm256_add_epi32,
-    _mm256_and_si256, _mm256_andnot_si256, _mm256_avg_epu16, _mm256_castsi256_si128,
-    _mm256_cmpgt_epi16, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_maddubs_epi16,
-    _mm256_mulhrs_epi16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16,
-    _mm256_permute4x64_epi64, _mm256_sad_epu8, _mm256_set1_epi8, _mm256_set1_epi16,
-    _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
-    _mm256_srli_epi16, _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
-    _mm512_abs_epi16, _mm512_add_epi8, _mm512_add_epi16, _mm512_add_epi32, _mm512_and_si512,
-    _mm512_avg_epu16, _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cmpgt_epi16_mask,
-    _mm512_cvtepi16_epi8, _mm512_cvtepi32_epi16, _mm512_cvtepu8_epi16, _mm512_cvtusepi16_epi8,
-    _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_maddubs_epi16, _mm512_mask_blend_epi8,
-    _mm512_mask_blend_epi16, _mm512_max_epi8, _mm512_min_epi8, _mm512_mulhrs_epi16,
-    _mm512_mullo_epi16, _mm512_mullo_epi32, _mm512_or_si512, _mm512_packus_epi16,
-    _mm512_permutex2var_epi8, _mm512_permutexvar_epi8, _mm512_set_epi32, _mm512_set1_epi8,
-    _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512, _mm512_slli_epi32,
-    _mm512_srai_epi16, _mm512_srai_epi32, _mm512_srli_epi16, _mm512_sub_epi8, _mm512_sub_epi16,
-    _mm512_sub_epi32, _mm512_unpackhi_epi8, _mm512_unpacklo_epi8,
+    _mm256_and_si256, _mm256_andnot_si256, _mm256_avg_epu16, _mm256_castsi128_si256,
+    _mm256_castsi256_si128, _mm256_cmpgt_epi16, _mm256_cvtepi16_epi8, _mm256_cvtepu8_epi16,
+    _mm256_extracti128_si256, _mm256_maddubs_epi16, _mm256_mask_blend_epi16, _mm256_min_epi16,
+    _mm256_movepi16_mask, _mm256_mulhrs_epi16, _mm256_mullo_epi16, _mm256_or_si256,
+    _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_sad_epu8, _mm256_set1_epi8,
+    _mm256_set1_epi16, _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setzero_si256,
+    _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srli_epi16, _mm256_sub_epi16,
+    _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm512_abs_epi16, _mm512_add_epi8,
+    _mm512_add_epi16, _mm512_add_epi32, _mm512_and_si512, _mm512_avg_epu16, _mm512_castsi256_si512,
+    _mm512_castsi512_si256, _mm512_cmpgt_epi16_mask, _mm512_cvtepi16_epi8, _mm512_cvtepi32_epi16,
+    _mm512_cvtepu8_epi16, _mm512_cvtusepi16_epi8, _mm512_extracti64x4_epi64, _mm512_inserti32x4,
+    _mm512_inserti64x4, _mm512_maddubs_epi16, _mm512_mask_blend_epi8, _mm512_mask_blend_epi16,
+    _mm512_max_epi8, _mm512_min_epi8, _mm512_mulhrs_epi16, _mm512_mullo_epi16, _mm512_mullo_epi32,
+    _mm512_or_si512, _mm512_packus_epi16, _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
+    _mm512_permutexvar_epi16, _mm512_set_epi32, _mm512_set1_epi8, _mm512_set1_epi16,
+    _mm512_set1_epi32, _mm512_setzero_si512, _mm512_slli_epi32, _mm512_srai_epi16,
+    _mm512_srai_epi32, _mm512_srli_epi16, _mm512_sub_epi8, _mm512_sub_epi16, _mm512_sub_epi32,
+    _mm512_unpackhi_epi8, _mm512_unpacklo_epi8, _mm512_zextsi256_si512,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -61,6 +64,10 @@ use crate::dsp::ipred::{
     pal_pred_skaler_devret, pal_pred_sozlesmesi,
 };
 use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS, SM_WEIGHTS};
+use crate::dsp::x86::ipred16_avx512::{
+    Z2S_IDX, Z2S_UST, Z2S_X, Z2S_Y, Z3S_TERS, Z13S_A, Z13S_B, Z13S_C, Z13S_D, z2s_perm, z2s_suz,
+    z2s_yukari, z13s_yukari,
+};
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
 
@@ -1265,6 +1272,9 @@ fn ipred_z1_avx512_giris(
     height: usize,
     angle: usize,
 ) {
+    if width == 4 && height == 4 && edge.bytes.len() >= edge.topleft + 16 {
+        return z1_4x4_8bpc_avx512(dst, stride, edge, angle);
+    }
     let is_sm = (angle >> 9) & 1 == 1;
     let enable = (angle >> 10) != 0;
     let base_angle = angle & 511;
@@ -1433,6 +1443,9 @@ fn ipred_z2_avx512_giris(
     max_width: usize,
     max_height: usize,
 ) {
+    if width == 4 && height == 4 && edge.topleft >= 8 && edge.bytes.len() >= edge.topleft + 12 {
+        return z2_4x4_8bpc_avx512(dst, stride, edge, angle, max_width, max_height);
+    }
     let is_sm = (angle >> 9) & 1 == 1;
     let enable = (angle >> 10) != 0;
     let base_angle = angle & 511;
@@ -1525,6 +1538,295 @@ fn ipred_z2_avx512_giris(
         dy,
         upsample_above,
         upsample_left,
+    );
+}
+
+/// 8 bpc `z2` 4×4 (dav1d `ipred_z2_c` ile aynı sonuç): kenar yukarı örnekleme /
+/// süzgeç ve satır hesabı yazmaçlarda, ara tampon bellek yok (16 bpc
+/// `z2_4x4_avx512`'in bayt kenarlı karşılığı). Çağıran `angular_sozlesmesi::<8>`
+/// ve `edge.bytes.len() >= edge.topleft + 12` denetlemiştir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn z2_4x4_8bpc_avx512(
+    dst: &mut [u8],
+    dst_stride: usize,
+    edge: Edge<'_>,
+    angle: usize,
+    max_width: usize,
+    max_height: usize,
+) {
+    let base_angle = angle & 511;
+    let is_sm = ((angle >> 9) & 1) != 0;
+    let enable = (angle >> 10) != 0;
+    let mut dy = i32::from(DR_INTRA_DERIVATIVE[(base_angle - 90) >> 1]);
+    let mut dx = i32::from(DR_INTRA_DERIVATIVE[(180 - base_angle) >> 1]);
+    let ul = enable && get_upsample(8, 180 - base_angle, is_sm);
+    let ua = enable && get_upsample(8, base_angle - 90, is_sm);
+    let g_ust = if enable && !ua {
+        get_filter_strength(8, base_angle - 90, is_sm)
+    } else {
+        0
+    };
+    let g_sol = if enable && !ul {
+        get_filter_strength(8, 180 - base_angle, is_sm)
+    } else {
+        0
+    };
+    // e[k] = E(k - 4), k = 0..8 (E(-4) .. E(4)).
+    let e = _mm512_zextsi256_si512(_mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(
+        edge.bytes,
+        edge.topleft - 4,
+    ))));
+    let bmax = 255i32;
+
+    // --- üst kenar: sözcük 0 = E(0) ---------------------------------------
+    let (ua_a, ua_b, ua_c, ua_d) = (
+        z2s_perm(e, &Z2S_IDX[4]),
+        z2s_perm(e, &Z2S_IDX[5]),
+        z2s_perm(e, &Z2S_IDX[6]),
+        z2s_perm(e, &Z2S_IDX[7]),
+    );
+    let ust_yukari = z2s_yukari(ua_a, ua_b, ua_c, ua_d, bmax);
+    // Süzgeçsiz/süzgeçli: lane 0 = E(0), lane 1..4 = süzülmüş üst[0..4].
+    let ust_l = z2s_perm(e, &Z2S_IDX[8]);
+    let ust_c = z2s_perm(e, &Z2S_UST[0]);
+    let ust_r = z2s_perm(e, &Z2S_UST[1]);
+    let lim_w = max_width.min(4);
+    let ust_mask: u8 = if g_ust > 0 {
+        (((1u32 << lim_w) - 1) << 1) as u8
+    } else {
+        0
+    };
+    let ust_n = z2s_suz(ust_l, ust_c, ust_r, g_ust, ust_mask);
+    let ust_v = _mm_mask_blend_epi16(if ua { 0xff } else { 0 }, ust_n, ust_yukari);
+    let ust_8 = z2s_perm(e, &Z2S_IDX[7]); // lane 2 = e[8] (üst yukarı son örnek)
+    let ust_son = _mm_set1_epi16(_mm_extract_epi16::<2>(ust_8) as i16);
+
+    // --- sol kenar: sözcükler 4..8 (yukarı örneklenmişse 0..8) ----------------
+    let (sa, sb, sc, sd) = (
+        z2s_perm(e, &Z2S_IDX[0]),
+        z2s_perm(e, &Z2S_IDX[1]),
+        z2s_perm(e, &Z2S_IDX[2]),
+        z2s_perm(e, &Z2S_IDX[3]),
+    );
+    let sol_yukari = z2s_yukari(sa, sb, sc, sd, bmax);
+    let lim_from = 4usize.saturating_sub(max_height);
+    let sol_mask: u8 = if g_sol > 0 {
+        (0x0f_u32 & !((1u32 << lim_from) - 1)) as u8
+    } else {
+        0
+    };
+    let sol_n = z2s_suz(sa, sb, sc, g_sol, sol_mask);
+    // süzülmüş sol[0..4] kelime 4..8'e yerleşir.
+    let sol_n = _mm_slli_si128::<8>(sol_n);
+    let sol_v = _mm_mask_blend_epi16(if ul { 0xff } else { 0 }, sol_n, sol_yukari);
+
+    // buf: sözcük 8..16 = sol, 16..24 = üst, 24 = üst sonu (B = 16).
+    let buf = _mm512_inserti32x4::<3>(
+        _mm512_inserti32x4::<2>(
+            _mm512_inserti32x4::<1>(_mm512_setzero_si512(), sol_v),
+            ust_v,
+        ),
+        ust_son,
+    );
+
+    if ua {
+        dx <<= 1;
+    }
+    if ul {
+        dy <<= 1;
+    }
+    let binc = 1 + i16::from(ua);
+    let xs = mem::load_i16x16(&Z2S_X);
+    let ys = mem::load_i16x16(&Z2S_Y);
+    let xpos = _mm256_sub_epi16(
+        _mm256_set1_epi16(binc << 6),
+        _mm256_mullo_epi16(
+            _mm256_set1_epi16(dx as i16),
+            _mm256_add_epi16(ys, _mm256_set1_epi16(1)),
+        ),
+    );
+    let base_x = _mm256_add_epi16(
+        _mm256_srai_epi16::<6>(xpos),
+        _mm256_mullo_epi16(xs, _mm256_set1_epi16(binc)),
+    );
+    let fx = _mm256_slli_epi16::<9>(_mm256_and_si256(xpos, _mm256_set1_epi16(0x3e)));
+    let ypos = _mm256_sub_epi16(
+        _mm256_mullo_epi16(ys, _mm256_set1_epi16(64 << u32::from(ul))),
+        _mm256_mullo_epi16(
+            _mm256_set1_epi16(dy as i16),
+            _mm256_add_epi16(xs, _mm256_set1_epi16(1)),
+        ),
+    );
+    let base_y = _mm256_srai_epi16::<6>(ypos);
+    let fy = _mm256_slli_epi16::<9>(_mm256_and_si256(ypos, _mm256_set1_epi16(0x3e)));
+    let sol_lane = _mm256_movepi16_mask(base_x);
+    let t0 = _mm256_add_epi16(base_x, _mm256_set1_epi16(16));
+    let l0 = _mm256_sub_epi16(_mm256_set1_epi16(15 - i16::from(ul)), base_y);
+    let i0 = _mm256_mask_blend_epi16(sol_lane, t0, l0);
+    let i1 = _mm256_mask_blend_epi16(
+        sol_lane,
+        _mm256_add_epi16(t0, _mm256_set1_epi16(1)),
+        _mm256_sub_epi16(l0, _mm256_set1_epi16(1)),
+    );
+    let f = _mm256_mask_blend_epi16(sol_lane, fx, fy);
+    let v0 = _mm512_castsi512_si256(_mm512_permutexvar_epi16(_mm512_castsi256_si512(i0), buf));
+    let v1 = _mm512_castsi512_si256(_mm512_permutexvar_epi16(_mm512_castsi256_si512(i1), buf));
+    let out = _mm256_add_epi16(v0, _mm256_mulhrs_epi16(_mm256_sub_epi16(v1, v0), f));
+    // 16 sözcük (`lane = 4y + x`) -> 16 bayt; 4 satır x 4 piksel.
+    let o = _mm256_cvtepi16_epi8(out);
+    mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, 0), o);
+    mem::store_u8x4(
+        mem::chunk_mut::<u8, 4>(dst, dst_stride),
+        _mm_srli_si128::<4>(o),
+    );
+    mem::store_u8x4(
+        mem::chunk_mut::<u8, 4>(dst, 2 * dst_stride),
+        _mm_srli_si128::<8>(o),
+    );
+    mem::store_u8x4(
+        mem::chunk_mut::<u8, 4>(dst, 3 * dst_stride),
+        _mm_srli_si128::<12>(o),
+    );
+}
+
+/// 16 `i16` (`lane = 4y + x`, değerler 0..255) → 4 satır × 4 bayt.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn z4x4_sakla8(dst: &mut [u8], dst_stride: usize, out: __m256i) {
+    let o = _mm256_cvtepi16_epi8(out);
+    mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, 0), o);
+    mem::store_u8x4(
+        mem::chunk_mut::<u8, 4>(dst, dst_stride),
+        _mm_srli_si128::<4>(o),
+    );
+    mem::store_u8x4(
+        mem::chunk_mut::<u8, 4>(dst, 2 * dst_stride),
+        _mm_srli_si128::<8>(o),
+    );
+    mem::store_u8x4(
+        mem::chunk_mut::<u8, 4>(dst, 3 * dst_stride),
+        _mm_srli_si128::<12>(o),
+    );
+}
+
+/// 8 bpc `z1` 4×4 (16 bpc `z1_4x4_avx512`'in bayt kenarlı karşılığı): kenar
+/// yazmaçlarda hazırlanır, 16 piksel tek vektörde. Çağıran `angular_sozlesmesi::<8>`
+/// ve `edge.bytes.len() >= edge.topleft + 16` denetlemiştir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn z1_4x4_8bpc_avx512(dst: &mut [u8], dst_stride: usize, edge: Edge<'_>, angle: usize) {
+    let base_angle = angle & 511;
+    let is_sm = ((angle >> 9) & 1) != 0;
+    let enable = (angle >> 10) != 0;
+    let mut dx = i32::from(DR_INTRA_DERIVATIVE[base_angle >> 1]);
+    let ua = enable && get_upsample(8, 90 - base_angle, is_sm);
+    let guc = if enable && !ua {
+        get_filter_strength(8, 90 - base_angle, is_sm)
+    } else {
+        0
+    };
+    // in[j] = E(j), j = 0..8.
+    let e = _mm512_zextsi256_si512(_mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(
+        edge.bytes,
+        edge.topleft,
+    ))));
+    let yukari = z13s_yukari(e, 255, true);
+    let c = z2s_perm(e, &Z13S_C);
+    let nonups = if guc > 0 {
+        z2s_suz(z2s_perm(e, &Z13S_B), c, z2s_perm(e, &Z13S_D), guc, 0xff)
+    } else {
+        c
+    };
+    let buf = _mm512_castsi256_si512(_mm256_mask_blend_epi16(
+        if ua { 0xffff } else { 0 },
+        _mm256_castsi128_si256(nonups),
+        yukari,
+    ));
+    let (m, binc) = if ua { (14i16, 2i16) } else { (7, 1) };
+    if ua {
+        dx <<= 1;
+    }
+    let xs = mem::load_i16x16(&Z2S_X);
+    let ys = mem::load_i16x16(&Z2S_Y);
+    let xpos = _mm256_mullo_epi16(
+        _mm256_set1_epi16(dx as i16),
+        _mm256_add_epi16(ys, _mm256_set1_epi16(1)),
+    );
+    let base = _mm256_add_epi16(
+        _mm256_srai_epi16::<6>(xpos),
+        _mm256_mullo_epi16(xs, _mm256_set1_epi16(binc)),
+    );
+    let mx = _mm256_set1_epi16(m);
+    let i0 = _mm256_min_epi16(base, mx);
+    let i1 = _mm256_min_epi16(_mm256_add_epi16(base, _mm256_set1_epi16(1)), mx);
+    let f = _mm256_slli_epi16::<9>(_mm256_and_si256(xpos, _mm256_set1_epi16(0x3e)));
+    let v0 = _mm512_castsi512_si256(_mm512_permutexvar_epi16(_mm512_castsi256_si512(i0), buf));
+    let v1 = _mm512_castsi512_si256(_mm512_permutexvar_epi16(_mm512_castsi256_si512(i1), buf));
+    z4x4_sakla8(
+        dst,
+        dst_stride,
+        _mm256_add_epi16(v0, _mm256_mulhrs_epi16(_mm256_sub_epi16(v1, v0), f)),
+    );
+}
+
+/// 8 bpc `z3` 4×4 (16 bpc `z3_4x4_avx512`'in bayt kenarlı karşılığı). Çağıran
+/// `angular_sozlesmesi::<8>`, `edge.topleft >= 8` ve
+/// `edge.bytes.len() >= edge.topleft + 8` denetlemiştir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+fn z3_4x4_8bpc_avx512(dst: &mut [u8], dst_stride: usize, edge: Edge<'_>, angle: usize) {
+    let base_angle = angle & 511;
+    let is_sm = ((angle >> 9) & 1) != 0;
+    let enable = (angle >> 10) != 0;
+    let a = base_angle - 180;
+    let mut dy = i32::from(DR_INTRA_DERIVATIVE[(270 - base_angle) >> 1]);
+    let ua = enable && get_upsample(8, a, is_sm);
+    let guc = if enable && !ua {
+        get_filter_strength(8, a, is_sm)
+    } else {
+        0
+    };
+    // in[j] = E(-8 + j), j = 0..8.
+    let e = _mm512_zextsi256_si512(_mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(
+        edge.bytes,
+        edge.topleft - 8,
+    ))));
+    let yukari = z13s_yukari(e, 255, false);
+    let b = z2s_perm(e, &Z13S_B);
+    let nonups = if guc > 0 {
+        z2s_suz(z2s_perm(e, &Z13S_A), b, z2s_perm(e, &Z13S_C), guc, 0xff)
+    } else {
+        b
+    };
+    let ileri = _mm256_mask_blend_epi16(
+        if ua { 0xffff } else { 0 },
+        _mm256_castsi128_si256(nonups),
+        yukari,
+    );
+    let ters = mem::load_i16x32(&Z3S_TERS[usize::from(ua)]);
+    let buf = _mm512_permutexvar_epi16(ters, _mm512_castsi256_si512(ileri));
+    let (m, binc) = if ua { (14i16, 2i16) } else { (7, 1) };
+    if ua {
+        dy <<= 1;
+    }
+    let xs = mem::load_i16x16(&Z2S_X);
+    let ys = mem::load_i16x16(&Z2S_Y);
+    let ypos = _mm256_mullo_epi16(
+        _mm256_set1_epi16(dy as i16),
+        _mm256_add_epi16(xs, _mm256_set1_epi16(1)),
+    );
+    let base = _mm256_add_epi16(
+        _mm256_srai_epi16::<6>(ypos),
+        _mm256_mullo_epi16(ys, _mm256_set1_epi16(binc)),
+    );
+    let mx = _mm256_set1_epi16(m);
+    let i0 = _mm256_min_epi16(base, mx);
+    let i1 = _mm256_min_epi16(_mm256_add_epi16(base, _mm256_set1_epi16(1)), mx);
+    let f = _mm256_slli_epi16::<9>(_mm256_and_si256(ypos, _mm256_set1_epi16(0x3e)));
+    let v0 = _mm512_castsi512_si256(_mm512_permutexvar_epi16(_mm512_castsi256_si512(i0), buf));
+    let v1 = _mm512_castsi512_si256(_mm512_permutexvar_epi16(_mm512_castsi256_si512(i1), buf));
+    z4x4_sakla8(
+        dst,
+        dst_stride,
+        _mm256_add_epi16(v0, _mm256_mulhrs_epi16(_mm256_sub_epi16(v1, v0), f)),
     );
 }
 
@@ -1795,6 +2097,9 @@ fn ipred_z3_avx512_giris(
     height: usize,
     angle: usize,
 ) {
+    if width == 4 && height == 4 && edge.topleft >= 8 && edge.bytes.len() >= edge.topleft + 8 {
+        return z3_4x4_8bpc_avx512(dst, stride, edge, angle);
+    }
     let is_sm = (angle >> 9) & 1 == 1;
     let enable = (angle >> 10) != 0;
     let base_angle = angle & 511;

@@ -1582,7 +1582,7 @@ fn ipred_z2_16bpc_avx512(
 
 /// `z2` 4×4 için kenar penceresi dizinleri: `e[k] = E(k - 4)` (kelime `k`),
 /// `E(r)` sol-üstten `r` kelime ötedeki kenar örneğidir.
-static Z2S_IDX: [[i16; 32]; 9] = {
+pub(super) static Z2S_IDX: [[i16; 32]; 9] = {
     const fn d(v: [i16; 8]) -> [i16; 32] {
         let mut o = [0i16; 32];
         let mut i = 0;
@@ -1605,7 +1605,7 @@ static Z2S_IDX: [[i16; 32]; 9] = {
     ]
 };
 /// Üst süzgeç orta / sağ (lane 0 = sol-üst kopyası).
-static Z2S_UST: [[i16; 32]; 2] = {
+pub(super) static Z2S_UST: [[i16; 32]; 2] = {
     const fn d(v: [i16; 8]) -> [i16; 32] {
         let mut o = [0i16; 32];
         let mut i = 0;
@@ -1618,20 +1618,26 @@ static Z2S_UST: [[i16; 32]; 2] = {
     [d([4, 5, 6, 7, 8, 0, 0, 0]), d([5, 6, 7, 8, 8, 0, 0, 0])]
 };
 /// 4×4'ün 16 lane'i: `lane = 4y + x`.
-static Z2S_X: [i16; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
-static Z2S_Y: [i16; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+pub(super) static Z2S_X: [i16; 16] = [0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3];
+pub(super) static Z2S_Y: [i16; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
 
 /// Kenar dizisi `i16x8`'in ilk `n` kelimesi (üst yarı sıfır).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn z2s_perm(e: __m512i, idx: &[i16; 32]) -> __m128i {
+pub(super) fn z2s_perm(e: __m512i, idx: &[i16; 32]) -> __m128i {
     _mm512_castsi512_si128(_mm512_permutexvar_epi16(mem::load_i16x32(idx), e))
 }
 
 /// dav1d `upsample_edge` (4 çıktı + son örnek): `[b0 f0 b1 f1 b2 f2 b3 f3]`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn z2s_yukari(a: __m128i, b: __m128i, c: __m128i, d: __m128i, bitdepth_max: i32) -> __m128i {
+pub(super) fn z2s_yukari(
+    a: __m128i,
+    b: __m128i,
+    c: __m128i,
+    d: __m128i,
+    bitdepth_max: i32,
+) -> __m128i {
     let (a, b32, c, d) = (
         _mm_cvtepu16_epi32(a),
         _mm_cvtepu16_epi32(b),
@@ -1654,7 +1660,7 @@ fn z2s_yukari(a: __m128i, b: __m128i, c: __m128i, d: __m128i, bitdepth_max: i32)
 /// `süz` lane'lerinde süzülür, diğerlerinde `c` kalır.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn z2s_suz(l: __m128i, c: __m128i, r: __m128i, guc: usize, suz: u8) -> __m128i {
+pub(super) fn z2s_suz(l: __m128i, c: __m128i, r: __m128i, guc: usize, suz: u8) -> __m128i {
     let (k1, k0) = if guc == 2 { (5, 6) } else { (4, 8) };
     let s = _mm_add_epi16(
         _mm_mullo_epi16(_mm_add_epi16(l, r), _mm_set1_epi16(k1)),
@@ -2456,17 +2462,17 @@ const fn z13s_idx(v: [i16; 8]) -> [i16; 32] {
     }
     o
 }
-static Z13S_A: [i16; 32] = z13s_idx([0, 0, 1, 2, 3, 4, 5, 6]);
-static Z13S_B: [i16; 32] = z13s_idx([0, 1, 2, 3, 4, 5, 6, 7]);
-static Z13S_C: [i16; 32] = z13s_idx([1, 2, 3, 4, 5, 6, 7, 8]);
-static Z13S_D: [i16; 32] = z13s_idx([2, 3, 4, 5, 6, 7, 8, 8]);
+pub(super) static Z13S_A: [i16; 32] = z13s_idx([0, 0, 1, 2, 3, 4, 5, 6]);
+pub(super) static Z13S_B: [i16; 32] = z13s_idx([0, 1, 2, 3, 4, 5, 6, 7]);
+pub(super) static Z13S_C: [i16; 32] = z13s_idx([1, 2, 3, 4, 5, 6, 7, 8]);
+pub(super) static Z13S_D: [i16; 32] = z13s_idx([2, 3, 4, 5, 6, 7, 8, 8]);
 /// `z1` yukarı örneklemesi `from = -1` olduğundan merkez bir kelime kayar.
 static Z1S_A: [i16; 32] = z13s_idx([0, 1, 2, 3, 4, 5, 6, 7]);
 static Z1S_B: [i16; 32] = z13s_idx([1, 2, 3, 4, 5, 6, 7, 8]);
 static Z1S_C: [i16; 32] = z13s_idx([2, 3, 4, 5, 6, 7, 8, 8]);
 static Z1S_D: [i16; 32] = z13s_idx([3, 4, 5, 6, 7, 8, 8, 8]);
 /// Ters çevirme: `rev[b] = 14 - b` (yukarı örnekli) ve `7 - b`.
-static Z3S_TERS: [[i16; 32]; 2] = {
+pub(super) static Z3S_TERS: [[i16; 32]; 2] = {
     let mut o = [[0i16; 32]; 2];
     let mut b = 0;
     while b < 32 {
@@ -2480,7 +2486,7 @@ static Z3S_TERS: [[i16; 32]; 2] = {
 /// 8 çıktılık dav1d `upsample_edge`: `[b0 f0 b1 f1 … b7 f7]` (16 kelime).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
-fn z13s_yukari(e: __m512i, bitdepth_max: i32, z1: bool) -> __m256i {
+pub(super) fn z13s_yukari(e: __m512i, bitdepth_max: i32, z1: bool) -> __m256i {
     let g = |idx: &[i16; 32]| _mm256_cvtepu16_epi32(z2s_perm(e, idx));
     let (a, b, c, d) = if z1 {
         (g(&Z1S_A), g(&Z1S_B), g(&Z1S_C), g(&Z1S_D))
