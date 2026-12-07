@@ -16,11 +16,13 @@
 //! | [`LfFrame::apply`] | `lf_apply_tmpl.c:317-520` |
 //! | `dsp::scalar::lf::loop_filter` (F3c: yuva gövdesi, [`crate::dsp::lf`]) | `loopfilter_tmpl.c:37-163` |
 //!
-//! Maske bitleri dav1d'de 32×32 4×4'lük SB başına üç filtre boyu bankasına
-//! yazılır; burada **kare geneli** tek bayt (filtre indeksi + 1, 0 = yok)
-//! olarak tutulur. Bit bankası → indeks dönüşümü `min(2, …)` olduğundan ve
-//! tile sınırı düzeltmesi bitleri temizleyip tek banka yazdığından bu
-//! gösterim birebir eşdeğerdir.
+//! Kenar maskeleri dav1d'deki gibi 128×128 piksellik bölge başına bit
+//! maskeleridir ([`Av1Filter`]): sütun kenarları için `[sınıf][x]` kelimeleri
+//! (bit = bölge içi satır), satır kenarları için `[sınıf][y]` kelimeleri
+//! (bit = sütun). Blok kenarları hücre hücre bayt yazmak yerine bağlam
+//! ([`LpfCtx`]: sol/üst `tx_lpf` bit kümeleri) ile sınıflanıp bu kelimelere
+//! OR'lanır; iç dönüşüm kenarları tek OR'dur. Çekirdekler bitleri
+//! [`LfMask`] görünümüyle okur (`LoopFilterDsp::run`).
 
 #![forbid(unsafe_code)]
 #![allow(
@@ -31,15 +33,14 @@
 )]
 
 use crate::bitstream::frame_header::{FrameHeader, MAX_SEGMENTS};
-use crate::kisa::fill_kisa;
 use crate::tables::decode as t;
 use alloc::format;
 use alloc::vec::Vec;
 #[cfg(feature = "std")]
 use std::sync::OnceLock;
 
-pub(crate) use crate::dsp::lf::LimLut;
-use crate::dsp::lf::LoopFilterDsp;
+pub(crate) use crate::dsp::lf::{Av1Filter, LimLut};
+use crate::dsp::lf::{LfMask, LoopFilterDsp};
 
 /// `calc_lf_value` çıktısı: `[düzlem/yön 0=y-dikey,1=y-yatay,2=u,3=v][ref][mode]`.
 pub(crate) type LfLvl = [[[u8; 2]; 8]; 4];
@@ -262,10 +263,8 @@ pub(crate) struct LfSatir {
     /// Kroma seviyeleri (`level[..][2..4]`): kroma hücre `(cy, cx)` düzeni luma
     /// ızgarasının sol üst köşesinde, `bw` adımıyla tutulur (`fill_level`).
     pub(crate) level_uv: Vec<[u8; 2]>,
-    pub(crate) mask_y_col: Vec<u8>,
-    pub(crate) mask_y_row: Vec<u8>,
-    pub(crate) mask_uv_col: Vec<u8>,
-    pub(crate) mask_uv_row: Vec<u8>,
+    /// Bölge satırı: SB satırının kapsadığı `Av1Filter` bölgeleri.
+    pub(crate) sbm: Vec<Av1Filter>,
 }
 
 /// Deblocking kare durumu: seviye önbelleği, kenar maskeleri, tile bağlamları.
@@ -289,14 +288,13 @@ pub(crate) struct LfFrame {
     pub tile_local: bool,
     /// `level[y][x] = [y_dikey, y_yatay, u, v]` (luma 4×4 ızgarası).
     pub level: Vec<[u8; 4]>,
-    /// Sütun (dikey) kenar maskeleri; değer = filtre indeksi + 1, 0 = yok.
-    pub mask_y_col: Vec<u8>,
-    /// Satır (yatay) kenar maskeleri.
-    pub mask_y_row: Vec<u8>,
-    /// Kroma sütun (dikey) kenar maskeleri.
-    pub mask_uv_col: Vec<u8>,
-    /// Kroma satır (yatay) kenar maskeleri.
-    pub mask_uv_row: Vec<u8>,
+    /// dav1d bit maskeleri: 128×128 bölge başına `Av1Filter`.
+    pub sbm: Vec<Av1Filter>,
+    /// `sbm` ızgarasının ilk bölge sütunu/satırı (kare geneli 0).
+    pub sbm_x0: usize,
+    pub sbm_y0: usize,
+    /// `sbm` ızgarasının bölge sütunu sayısı.
+    pub sbm_w: usize,
     /// `tx_lpf_right_edge[0]`, tile sütunu başına `align_h` bayt.
     pub tx_right_y: Vec<u8>,
     /// `tx_lpf_right_edge[1]`, tile sütunu başına `align_h >> ss_ver` bayt.
@@ -347,37 +345,29 @@ impl LfFrame {
         skip_grid_fill: bool,
     ) -> crate::error::Result<Self> {
         let cw = (bw + ss_hor) >> ss_hor;
-        let ch = (bh + ss_ver) >> ss_ver;
         let sb_step = if sb128 { 32 } else { 16 };
         let align_h = (bh + 31) & !31;
         let n_cols = usize::from(hdr.tiling.cols);
         let n_rows = usize::from(hdr.tiling.rows);
         let sb128w = (bw + 31) >> 5;
-        let (old_level, old_myc, old_myr, old_muc, old_mur, old_try, old_truv, old_rly, old_rluv) =
-            match old {
-                Some(o) => (
-                    o.level,
-                    o.mask_y_col,
-                    o.mask_y_row,
-                    o.mask_uv_col,
-                    o.mask_uv_row,
-                    o.tx_right_y,
-                    o.tx_right_uv,
-                    o.row_lpf_y,
-                    o.row_lpf_uv,
-                ),
-                None => (
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                    Vec::new(),
-                ),
-            };
+        let (old_level, old_try, old_truv, old_rly, old_rluv, old_sbm) = match old {
+            Some(o) => (
+                o.level,
+                o.tx_right_y,
+                o.tx_right_uv,
+                o.row_lpf_y,
+                o.row_lpf_uv,
+                o.sbm,
+            ),
+            None => (
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+            ),
+        };
         Ok(Self {
             bw,
             bh,
@@ -396,30 +386,15 @@ impl LfFrame {
             n_rows,
             tile_local: false,
             level: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_level, bw * bh)?.0
+                butce.reuse_vec_dirty(old_level, bw * (bh + 1))?.0
             } else {
-                butce.reuse_vec(old_level, bw * bh, [0u8; 4])?
+                // Bir tampon satır: `fill_level` tam satır adımlı parçalara bölünür.
+                butce.reuse_vec(old_level, bw * (bh + 1), [0u8; 4])?
             },
-            mask_y_col: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_myc, bw * bh)?.0
-            } else {
-                butce.reuse_vec(old_myc, bw * bh, 0u8)?
-            },
-            mask_y_row: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_myr, bw * bh)?.0
-            } else {
-                butce.reuse_vec(old_myr, bw * bh, 0u8)?
-            },
-            mask_uv_col: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_muc, cw * ch)?.0
-            } else {
-                butce.reuse_vec(old_muc, cw * ch, 0u8)?
-            },
-            mask_uv_row: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_mur, cw * ch)?.0
-            } else {
-                butce.reuse_vec(old_mur, cw * ch, 0u8)?
-            },
+            sbm: butce.reuse_vec(old_sbm, sb128w * ((bh + 31) >> 5), Av1Filter::SIFIR)?,
+            sbm_x0: 0,
+            sbm_y0: 0,
+            sbm_w: sb128w,
             tx_right_y: butce.reuse_vec(old_try, n_cols * align_h, 0u8)?,
             tx_right_uv: butce.reuse_vec(old_truv, n_cols * (align_h >> ss_ver), 0u8)?,
             row_lpf_y: butce.reuse_vec(old_rly, n_rows * sb128w, [2u8; 32])?,
@@ -456,10 +431,10 @@ impl LfFrame {
             n_rows: self.n_rows,
             tile_local: false,
             level: Vec::new(),
-            mask_y_col: Vec::new(),
-            mask_y_row: Vec::new(),
-            mask_uv_col: Vec::new(),
-            mask_uv_row: Vec::new(),
+            sbm: Vec::new(),
+            sbm_x0: self.sbm_x0,
+            sbm_y0: self.sbm_y0,
+            sbm_w: self.sbm_w,
             tx_right_y: Vec::new(),
             tx_right_uv: Vec::new(),
             row_lpf_y: Vec::new(),
@@ -491,15 +466,14 @@ impl LfFrame {
         let rows_y = ((row_end.min(self.bh).saturating_sub(y_base).max(32) + 31) & !31).max(32);
         let stride_uv = (stride_y + self.ss_hor) >> self.ss_hor;
         let rows_uv = ((rows_y + self.ss_ver) >> self.ss_ver).max(16);
+        let sbm_x0 = x_base >> 5;
+        let sbm_y0 = y_base >> 5;
+        let sbm_w = ((x_base + stride_y + 31) >> 5) - sbm_x0;
+        let sbm_h = ((y_base + rows_y + 31) >> 5) - sbm_y0;
         let len_y = stride_y.checked_mul(rows_y).ok_or(Error::SizeOverflow {
             stage: SizeStage::PlaneArea,
             lhs: stride_y,
             rhs: rows_y,
-        })?;
-        let len_uv = stride_uv.checked_mul(rows_uv).ok_or(Error::SizeOverflow {
-            stage: SizeStage::PlaneArea,
-            lhs: stride_uv,
-            rhs: rows_uv,
         })?;
         Ok(Self {
             bw: self.bw,
@@ -518,11 +492,11 @@ impl LfFrame {
             n_cols: self.n_cols,
             n_rows: self.n_rows,
             tile_local: true,
-            level: dolu_vec(len_y, [0u8; 4])?,
-            mask_y_col: dolu_vec(len_y, 0u8)?,
-            mask_y_row: dolu_vec(len_y, 0u8)?,
-            mask_uv_col: dolu_vec(len_uv, 0u8)?,
-            mask_uv_row: dolu_vec(len_uv, 0u8)?,
+            level: dolu_vec(len_y + stride_y, [0u8; 4])?,
+            sbm: dolu_vec(sbm_w * sbm_h, Av1Filter::SIFIR)?,
+            sbm_x0,
+            sbm_y0,
+            sbm_w,
             tx_right_y: dolu_vec(rows_y, 0u8)?,
             tx_right_uv: dolu_vec(rows_uv, 0u8)?,
             row_lpf_y: dolu_vec(self.sb128w, [2u8; 32])?,
@@ -550,6 +524,29 @@ impl LfFrame {
         let y1 = row_end.min(self.bh);
         let x0 = col_start.min(self.bw);
         let x1 = col_end.min(self.bw);
+        if x0 < x1 && y0 < y1 {
+            // Bit maskeleri: karo yerel bölgeler yalnız kendi bloklarının bitlerini taşır;
+            // kare bölgelerine OR'lanır (sb64 karolar bir 128×128 bölgeyi paylaşabilir).
+            let (ox, oy) = (other.sbm_x0, other.sbm_y0);
+            for (i, src) in other.sbm.iter().enumerate() {
+                let rx = ox + i % other.sbm_w;
+                let ry = oy + i / other.sbm_w;
+                if rx >= self.sbm_w || ry * self.sbm_w + rx >= self.sbm.len() {
+                    continue;
+                }
+                let d = &mut self.sbm[ry * self.sbm_w + rx];
+                for dir in 0..2 {
+                    for p in 0..32 {
+                        for k in 0..3 {
+                            d.y[dir][k][p] |= src.y[dir][k][p];
+                        }
+                        for k in 0..2 {
+                            d.uv[dir][k][p] |= src.uv[dir][k][p];
+                        }
+                    }
+                }
+            }
+        }
         if x0 < x1 {
             let w = x1 - x0;
             for gy in y0..y1 {
@@ -562,10 +559,6 @@ impl LfFrame {
                     d[0] = s[0];
                     d[1] = s[1];
                 }
-                self.mask_y_col[row_off + x0..row_off + x1]
-                    .copy_from_slice(&other.mask_y_col[src_off..src_off + w]);
-                self.mask_y_row[row_off + x0..row_off + x1]
-                    .copy_from_slice(&other.mask_y_row[src_off..src_off + w]);
             }
         }
         let ch = (self.bh + self.ss_ver) >> self.ss_ver;
@@ -587,12 +580,6 @@ impl LfFrame {
                     d[2] = s[2];
                     d[3] = s[3];
                 }
-                let uv_off = cgy * self.cw;
-                let src_uv_off = (cgy - other_cy_base) * other.stride_uv + (cx0 - other_cx_base);
-                self.mask_uv_col[uv_off + cx0..uv_off + cx1]
-                    .copy_from_slice(&other.mask_uv_col[src_uv_off..src_uv_off + cw_len]);
-                self.mask_uv_row[uv_off + cx0..uv_off + cx1]
-                    .copy_from_slice(&other.mask_uv_row[src_uv_off..src_uv_off + cw_len]);
             }
         }
         // `tx_right_y` ve `tx_right_uv`: bu `tile_col` ve `[y0..y1)` satırları.
@@ -688,228 +675,6 @@ impl LfFrame {
         }
     }
 
-    /// `mask_edges_intra` (`lf_mask.c:147-199`).
-    #[inline(always)]
-    fn mask_edges_intra(
-        &mut self,
-        gx: usize,
-        gy: usize,
-        w4: usize,
-        h4: usize,
-        tx: usize,
-        a: &mut [u8],
-        l: &mut [u8],
-    ) {
-        let lgx = gx - self.x_base;
-        let lgy = gy - self.y_base;
-        let stride = self.stride_y;
-        let td = &t::TXFM_DIMENSIONS[tx];
-        let twl4 = td[2];
-        let thl4 = td[3];
-        let twl4c = twl4.min(2);
-        let thl4c = thl4.min(2);
-        let base = lgy * stride + lgx;
-        let col = &mut self.mask_y_col[base..];
-        let mut o = 0;
-        for lv in &mut l[..h4] {
-            col[o] = twl4c.min(*lv) + 1;
-            *lv = twl4c;
-            o += stride;
-        }
-        let row = &mut self.mask_y_row[base..];
-        for (r, av) in row[..w4].iter_mut().zip(&mut a[..w4]) {
-            *r = thl4c.min(*av) + 1;
-            *av = thl4c;
-        }
-        let hstep = usize::from(td[0]);
-        let mut x = hstep;
-        while x < w4 {
-            let mut o = x;
-            for _ in 0..h4 {
-                col[o] = twl4c + 1;
-                o += stride;
-            }
-            x += hstep;
-        }
-        let vstep = usize::from(td[1]);
-        let mut y = vstep;
-        while y < h4 {
-            fill_kisa(&mut row[y * stride..y * stride + w4], thl4c + 1);
-            y += vstep;
-        }
-    }
-
-    /// `mask_edges_inter` (`lf_mask.c:79-145`).
-    fn mask_edges_inter(
-        &mut self,
-        gx: usize,
-        gy: usize,
-        w4: usize,
-        h4: usize,
-        skip: bool,
-        max_tx: usize,
-        tx_masks: &[u16; 2],
-        a: &mut [u8],
-        l: &mut [u8],
-    ) {
-        let lgx = gx - self.x_base;
-        let lgy = gy - self.y_base;
-        let stride = self.stride_y;
-        let td = &t::TXFM_DIMENSIONS[max_tx];
-        if (tx_masks[0] | tx_masks[1]) == 0 {
-            let twl4c = td[2].min(2);
-            let thl4c = td[3].min(2);
-            let base = lgy * stride + lgx;
-            let col = &mut self.mask_y_col[base..];
-            let mut o = 0;
-            // Sol sınır maskesi okunur ve aynı turda bağlam (`l`) yazılır (ayrı doldurma turu yok).
-            for lv in &mut l[..h4] {
-                col[o] = twl4c.min(*lv) + 1;
-                *lv = twl4c;
-                o += stride;
-            }
-            let row = &mut self.mask_y_row[base..];
-            for (r, av) in row[..w4].iter_mut().zip(&mut a[..w4]) {
-                *r = thl4c.min(*av) + 1;
-                *av = thl4c;
-            }
-            if !skip {
-                let hstep = usize::from(td[0]);
-                let mut x = hstep;
-                while x < w4 {
-                    let mut o = x;
-                    for _ in 0..h4 {
-                        col[o] = twl4c + 1;
-                        o += stride;
-                    }
-                    x += hstep;
-                }
-                let vstep = usize::from(td[1]);
-                let mut y = vstep;
-                while y < h4 {
-                    fill_kisa(&mut row[y * stride..y * stride + w4], thl4c + 1);
-                    y += vstep;
-                }
-            }
-            return;
-        }
-        let mut map = TxMap::default();
-        let mut y_off = 0;
-        let mut y = 0;
-        while y < h4 {
-            let mut x_off = 0;
-            let mut x = 0;
-            while x < w4 {
-                decomp_tx(&mut map, max_tx, 0, y, x, y_off, x_off, tx_masks);
-                x += usize::from(td[0]);
-                x_off += 1;
-            }
-            y += usize::from(td[1]);
-            y_off += 1;
-        }
-        for y in 0..h4 {
-            let idx = usize::from(map.tx0[y][0]).min(usize::from(l[y]));
-            self.mask_y_col[(lgy + y) * stride + lgx] = idx as u8 + 1;
-        }
-        for x in 0..w4 {
-            let idx = usize::from(map.tx1[0][x]).min(usize::from(a[x]));
-            self.mask_y_row[lgy * stride + lgx + x] = idx as u8 + 1;
-        }
-        if !skip {
-            for y in 0..h4 {
-                let mut ltx = usize::from(map.tx0[y][0]);
-                let mut step = usize::from(map.step0[y][0]);
-                let mut x = step;
-                while x < w4 && step > 0 {
-                    let rtx = usize::from(map.tx0[y][x]);
-                    let idx = rtx.min(ltx);
-                    self.mask_y_col[(lgy + y) * stride + lgx + x] = idx as u8 + 1;
-                    ltx = rtx;
-                    step = usize::from(map.step0[y][x]);
-                    x += step;
-                }
-            }
-            for x in 0..w4 {
-                let mut ttx = usize::from(map.tx1[0][x]);
-                let mut step = usize::from(map.step1[0][x]);
-                let mut y = step;
-                while y < h4 && step > 0 {
-                    let btx = usize::from(map.tx1[y][x]);
-                    let idx = ttx.min(btx);
-                    self.mask_y_row[(lgy + y) * stride + lgx + x] = idx as u8 + 1;
-                    ttx = btx;
-                    step = usize::from(map.step1[y][x]);
-                    y += step;
-                }
-            }
-        }
-        for y in 0..h4 {
-            l[y] = map.tx0[y][w4 - 1];
-        }
-        for x in 0..w4 {
-            a[x] = map.tx1[h4 - 1][x];
-        }
-    }
-
-    /// `mask_edges_chroma` (`lf_mask.c:200-262`).
-    #[allow(clippy::too_many_arguments)]
-    #[inline(always)]
-    fn mask_edges_chroma(
-        &mut self,
-        gx: usize,
-        gy: usize,
-        w4: usize,
-        h4: usize,
-        skip_inter: bool,
-        tx: usize,
-        a: &mut [u8],
-        l: &mut [u8],
-        ss_hor: usize,
-        ss_ver: usize,
-    ) {
-        let cgx = (gx >> ss_hor) - (self.x_base >> ss_hor);
-        let cgy = (gy >> ss_ver) - (self.y_base >> ss_ver);
-        let stride_uv = self.stride_uv;
-        let td = &t::TXFM_DIMENSIONS[tx];
-        let twl4 = td[2];
-        let thl4 = td[3];
-        let twl4c = u8::from(twl4 != 0);
-        let thl4c = u8::from(thl4 != 0);
-        // Satır/sütun yazımları dilim yineleyicileriyle (blok başına tek sınır
-        // denetimi; eleman başına indis hesabı ve denetim yok).
-        let base = cgy * stride_uv + cgx;
-        let col = &mut self.mask_uv_col[base..];
-        let mut o = 0;
-        for lv in &mut l[..h4] {
-            col[o] = twl4c.min(*lv) + 1;
-            *lv = twl4c;
-            o += stride_uv;
-        }
-        let row = &mut self.mask_uv_row[base..];
-        for (r, av) in row[..w4].iter_mut().zip(&mut a[..w4]) {
-            *r = thl4c.min(*av) + 1;
-            *av = thl4c;
-        }
-        if !skip_inter {
-            let hstep = usize::from(td[0]);
-            let mut x = hstep;
-            while x < w4 {
-                let mut o = x;
-                for _ in 0..h4 {
-                    col[o] = twl4c + 1;
-                    o += stride_uv;
-                }
-                x += hstep;
-            }
-            let vstep = usize::from(td[1]);
-            let mut y = vstep;
-            while y < h4 {
-                fill_kisa(&mut row[y * stride_uv..y * stride_uv + w4], thl4c + 1);
-                y += vstep;
-            }
-        }
-    }
-
     /// `dav1d_create_lf_mask_intra` (`lf_mask.c:274-325`).
     ///
     /// `lv` seçili segmentin/yönün dört seviyesidir (bayt 0..3, küçük uçlu):
@@ -926,20 +691,23 @@ impl LfFrame {
         ytx: usize,
         uvtx: usize,
         lv: u32,
-        ay: &mut [u8],
-        ly: &mut [u8],
-        auv: Option<(&mut [u8], &mut [u8])>,
+        ay: &mut LpfCtx,
+        ly: &mut LpfCtx,
+        chroma: bool,
     ) {
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
         let bw4 = usize::from(b_dim[0]).min(iw - bx);
         let bh4 = usize::from(b_dim[1]).min(ih - by);
+        let ri = self.sbm_dizin(bx, by);
         // C yalnız luma dalını `if (bw4 && bh4)` ile korur; kroma dalı
         // `auv` varsa **bw4/bh4 sıfır olsa da** çalışır (`lf_mask.c:299-315`).
         if bw4 > 0 && bh4 > 0 {
             self.fill_level(bx, by, bw4, bh4, true, lv as u8, (lv >> 8) as u8);
-            self.mask_edges_intra(bx, by, bw4, bh4, ytx, ay, ly);
+            bit_kenar(&mut self.sbm[ri], bx, by, bw4, bh4, true, ytx, ay, ly);
         }
-        let Some((auv, luv)) = auv else { return };
+        if !chroma {
+            return;
+        }
         let cbw4 = ((iw + self.ss_hor) >> self.ss_hor) - (bx >> self.ss_hor);
         let cbw4 = cbw4.min((usize::from(b_dim[0]) + self.ss_hor) >> self.ss_hor);
         let cbh4 = ((ih + self.ss_ver) >> self.ss_ver) - (by >> self.ss_ver);
@@ -956,18 +724,8 @@ impl LfFrame {
             (lv >> 16) as u8,
             (lv >> 24) as u8,
         );
-        self.mask_edges_chroma(
-            bx,
-            by,
-            cbw4,
-            cbh4,
-            false,
-            uvtx,
-            auv,
-            luv,
-            self.ss_hor,
-            self.ss_ver,
-        );
+        let (cx, cy) = ((bx & 31) >> self.ss_hor, (by & 31) >> self.ss_ver);
+        bit_kenar_kroma(&mut self.sbm[ri], cx, cy, cbw4, cbh4, false, uvtx, ay, ly);
     }
 
     /// `dav1d_create_lf_mask_inter` (`lf_mask.c:327-380`).
@@ -984,18 +742,25 @@ impl LfFrame {
         tx_masks: &[u16; 2],
         uvtx: usize,
         lv: u32,
-        ay: &mut [u8],
-        ly: &mut [u8],
-        auv: Option<(&mut [u8], &mut [u8])>,
+        ay: &mut LpfCtx,
+        ly: &mut LpfCtx,
+        chroma: bool,
     ) {
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
         let bw4 = usize::from(b_dim[0]).min(iw - bx);
         let bh4 = usize::from(b_dim[1]).min(ih - by);
+        let ri = self.sbm_dizin(bx, by);
         if bw4 > 0 && bh4 > 0 {
             self.fill_level(bx, by, bw4, bh4, true, lv as u8, (lv >> 8) as u8);
-            self.mask_edges_inter(bx, by, bw4, bh4, skip, max_ytx, tx_masks, ay, ly);
+            if (tx_masks[0] | tx_masks[1]) == 0 {
+                bit_kenar(&mut self.sbm[ri], bx, by, bw4, bh4, !skip, max_ytx, ay, ly);
+            } else {
+                self.bit_kenar_bolunmus(bx, by, bw4, bh4, skip, max_ytx, tx_masks, ay, ly);
+            }
         }
-        let Some((auv, luv)) = auv else { return };
+        if !chroma {
+            return;
+        }
         let cbw4 = ((iw + self.ss_hor) >> self.ss_hor) - (bx >> self.ss_hor);
         let cbw4 = cbw4.min((usize::from(b_dim[0]) + self.ss_hor) >> self.ss_hor);
         let cbh4 = ((ih + self.ss_ver) >> self.ss_ver) - (by >> self.ss_ver);
@@ -1012,18 +777,323 @@ impl LfFrame {
             (lv >> 16) as u8,
             (lv >> 24) as u8,
         );
-        self.mask_edges_chroma(
-            bx,
-            by,
-            cbw4,
-            cbh4,
-            skip,
-            uvtx,
-            auv,
-            luv,
-            self.ss_hor,
-            self.ss_ver,
-        );
+        let (cx, cy) = ((bx & 31) >> self.ss_hor, (by & 31) >> self.ss_ver);
+        bit_kenar_kroma(&mut self.sbm[ri], cx, cy, cbw4, cbh4, skip, uvtx, ay, ly);
+    }
+}
+
+/// `tx_lpf_y`/`tx_lpf_uv` bağlamı (`env.h:52-53`) bit kümesi olarak: bit `i` = 4×4
+/// konum `i`. Luma değeri 0..=2: `y1` = değer ≥ 1, `y2` = değer ≥ 2; kroma değeri
+/// 0..=1: `uv1`. Bayt dizisi yerine bit kümesi, blok kenarı sınıflandırmasını
+/// birkaç mantıksal işleme indirir (dav1d `memset_likely_pow2` + bayt döngüsü yok).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LpfCtx {
+    pub y1: u32,
+    pub y2: u32,
+    pub uv1: u32,
+}
+
+impl LpfCtx {
+    /// Yeniden kurulum değeri: luma 2, kroma 1.
+    pub const BASLANGIC: Self = Self {
+        y1: !0,
+        y2: !0,
+        uv1: !0,
+    };
+
+    /// Luma bağlamı `off..off + out.len()` konumlarını bayt olarak yazar.
+    pub fn y_bayt(&self, off: usize, out: &mut [u8]) {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = (((self.y1 >> (off + i)) & 1) + ((self.y2 >> (off + i)) & 1)) as u8;
+        }
+    }
+
+    /// Kroma bağlamı `off..off + out.len()` konumlarını bayt olarak yazar.
+    pub fn uv_bayt(&self, off: usize, out: &mut [u8]) {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = ((self.uv1 >> (off + i)) & 1) as u8;
+        }
+    }
+
+    #[inline(always)]
+    fn y_deger(&self, i: usize) -> usize {
+        (((self.y1 >> i) & 1) + ((self.y2 >> i) & 1)) as usize
+    }
+
+    /// `i` konumuna luma değeri `v` (0..=2) yazar.
+    #[inline(always)]
+    fn y_yaz(&mut self, i: usize, v: usize) {
+        let b = 1u32 << i;
+        self.y1 = (self.y1 & !b) | (b * u32::from(v >= 1));
+        self.y2 = (self.y2 & !b) | (b * u32::from(v >= 2));
+    }
+}
+
+/// `n` bitlik düşük küme (`n` 0..=32).
+#[inline(always)]
+fn alt_bitler(n: usize) -> u32 {
+    ((1u64 << n) - 1) as u32
+}
+
+impl LfFrame {
+    /// `gx, gy` (4×4, mutlak) konumunu içeren bölgenin `sbm` dizini.
+    #[inline(always)]
+    fn sbm_dizin(&self, gx: usize, gy: usize) -> usize {
+        ((gy >> 5) - self.sbm_y0) * self.sbm_w + ((gx >> 5) - self.sbm_x0)
+    }
+
+    /// Bölünmüş dönüşümlü inter blok (`decomp_tx` haritası): dav1d döngüleriyle bit yazımı.
+    #[inline(never)]
+    fn bit_kenar_bolunmus(
+        &mut self,
+        gx: usize,
+        gy: usize,
+        w4: usize,
+        h4: usize,
+        skip: bool,
+        max_tx: usize,
+        tx_masks: &[u16; 2],
+        a: &mut LpfCtx,
+        l: &mut LpfCtx,
+    ) {
+        let (bx4, by4) = (gx & 31, gy & 31);
+        let ri = self.sbm_dizin(gx, gy);
+        let td = &t::TXFM_DIMENSIONS[max_tx];
+        let mut map = TxMap::default();
+        let mut y_off = 0;
+        let mut y = 0;
+        while y < h4 {
+            let mut x_off = 0;
+            let mut x = 0;
+            while x < w4 {
+                decomp_tx(&mut map, max_tx, 0, y, x, y_off, x_off, tx_masks);
+                x += usize::from(td[0]);
+                x_off += 1;
+            }
+            y += usize::from(td[1]);
+            y_off += 1;
+        }
+        let r = &mut self.sbm[ri];
+        for y in 0..h4 {
+            let idx = usize::from(map.tx0[y][0]).min(l.y_deger(by4 + y));
+            r.y[0][idx][bx4] |= 1 << (by4 + y);
+        }
+        for x in 0..w4 {
+            let idx = usize::from(map.tx1[0][x]).min(a.y_deger(bx4 + x));
+            r.y[1][idx][by4] |= 1 << (bx4 + x);
+        }
+        if !skip {
+            for y in 0..h4 {
+                let mut ltx = usize::from(map.tx0[y][0]);
+                let mut step = usize::from(map.step0[y][0]);
+                let mut x = step;
+                while x < w4 && step > 0 {
+                    let rtx = usize::from(map.tx0[y][x]);
+                    r.y[0][rtx.min(ltx)][bx4 + x] |= 1 << (by4 + y);
+                    ltx = rtx;
+                    step = usize::from(map.step0[y][x]);
+                    x += step;
+                }
+            }
+            for x in 0..w4 {
+                let mut ttx = usize::from(map.tx1[0][x]);
+                let mut step = usize::from(map.step1[0][x]);
+                let mut y = step;
+                while y < h4 && step > 0 {
+                    let btx = usize::from(map.tx1[y][x]);
+                    r.y[1][ttx.min(btx)][by4 + y] |= 1 << (bx4 + x);
+                    ttx = btx;
+                    step = usize::from(map.step1[y][x]);
+                    y += step;
+                }
+            }
+        }
+        for y in 0..h4 {
+            l.y_yaz(by4 + y, usize::from(map.tx0[y][w4 - 1]));
+        }
+        for x in 0..w4 {
+            a.y_yaz(bx4 + x, usize::from(map.tx1[h4 - 1][x]));
+        }
+    }
+}
+
+/// dönüşüm boyu başına sabitler (`TXFM_DIMENSIONS` + sınıf kısıtlamaları).
+#[derive(Clone, Copy)]
+struct LfTx {
+    /// Luma sınıfı `min(lw, 2)` ve `min(lh, 2)`.
+    tw: u8,
+    th: u8,
+    /// Kroma sınıfı `lw != 0`, `lh != 0`.
+    ctw: u8,
+    cth: u8,
+    /// 4×4 adımları (`w`, `h`).
+    hs: u8,
+    vs: u8,
+    /// Sınıf >= 1 / >= 2 tam maskeleri (sol/üst kenar).
+    mw1: u32,
+    mw2: u32,
+    mh1: u32,
+    mh2: u32,
+    cmw: u32,
+    cmh: u32,
+}
+
+const fn lf_tx_tablo() -> [LfTx; 32] {
+    const D: [[u8; 4]; 19] = [
+        [1, 1, 0, 0],
+        [2, 2, 1, 1],
+        [4, 4, 2, 2],
+        [8, 8, 3, 3],
+        [16, 16, 4, 4],
+        [1, 2, 0, 1],
+        [2, 1, 1, 0],
+        [2, 4, 1, 2],
+        [4, 2, 2, 1],
+        [4, 8, 2, 3],
+        [8, 4, 3, 2],
+        [8, 16, 3, 4],
+        [16, 8, 4, 3],
+        [1, 4, 0, 2],
+        [4, 1, 2, 0],
+        [2, 8, 1, 3],
+        [8, 2, 3, 1],
+        [4, 16, 2, 4],
+        [16, 4, 4, 2],
+    ];
+    let z = LfTx {
+        tw: 0,
+        th: 0,
+        ctw: 0,
+        cth: 0,
+        hs: 1,
+        vs: 1,
+        mw1: 0,
+        mw2: 0,
+        mh1: 0,
+        mh2: 0,
+        cmw: 0,
+        cmh: 0,
+    };
+    let mut o = [z; 32];
+    let mut i = 0;
+    while i < 19 {
+        let (w, h, lw, lh) = (D[i][0], D[i][1], D[i][2], D[i][3]);
+        let tw = if lw < 2 { lw } else { 2 };
+        let th = if lh < 2 { lh } else { 2 };
+        o[i] = LfTx {
+            tw,
+            th,
+            ctw: (lw != 0) as u8,
+            cth: (lh != 0) as u8,
+            hs: w,
+            vs: h,
+            mw1: if tw >= 1 { !0 } else { 0 },
+            mw2: if tw >= 2 { !0 } else { 0 },
+            mh1: if th >= 1 { !0 } else { 0 },
+            mh2: if th >= 2 { !0 } else { 0 },
+            cmw: if lw != 0 { !0 } else { 0 },
+            cmh: if lh != 0 { !0 } else { 0 },
+        };
+        i += 1;
+    }
+    o
+}
+
+static LFTX: [LfTx; 32] = lf_tx_tablo();
+
+/// `mask_edges_intra` + `mask_edges_inter` (bölünmemiş) bit maskeleri
+/// (`lf_mask.c:79-199`): blok kenarları bağlam bit kümelerinden sınıflandırılıp bölge
+/// maskelerine OR'lanır; iç kenarlar tek OR'dur; bağlam tek maskeli güncellenir.
+#[inline(always)]
+fn bit_kenar(
+    r: &mut Av1Filter,
+    gx: usize,
+    gy: usize,
+    w4: usize,
+    h4: usize,
+    ic: bool,
+    tx: usize,
+    a: &mut LpfCtx,
+    l: &mut LpfCtx,
+) {
+    let (bx4, by4) = (gx & 31, gy & 31);
+    let td = &LFTX[tx & 31];
+    let rows = alt_bitler(h4) << by4;
+    let cols = alt_bitler(w4) << bx4;
+    // sol kenar
+    let g1 = l.y1 & rows & td.mw1;
+    let g2 = l.y2 & rows & td.mw2;
+    r.y[0][0][bx4] |= rows & !g1;
+    r.y[0][1][bx4] |= g1 & !g2;
+    r.y[0][2][bx4] |= g2;
+    l.y1 = (l.y1 & !rows) | (rows & td.mw1);
+    l.y2 = (l.y2 & !rows) | (rows & td.mw2);
+    // üst kenar
+    let g1 = a.y1 & cols & td.mh1;
+    let g2 = a.y2 & cols & td.mh2;
+    r.y[1][0][by4] |= cols & !g1;
+    r.y[1][1][by4] |= g1 & !g2;
+    r.y[1][2][by4] |= g2;
+    a.y1 = (a.y1 & !cols) | (cols & td.mh1);
+    a.y2 = (a.y2 & !cols) | (cols & td.mh2);
+    if ic {
+        let hstep = usize::from(td.hs);
+        let tw = usize::from(td.tw);
+        let mut x = hstep;
+        while x < w4 {
+            r.y[0][tw][(bx4 + x) & 31] |= rows;
+            x += hstep;
+        }
+        let vstep = usize::from(td.vs);
+        let th = usize::from(td.th);
+        let mut y = vstep;
+        while y < h4 {
+            r.y[1][th][(by4 + y) & 31] |= cols;
+            y += vstep;
+        }
+    }
+}
+
+/// `mask_edges_chroma` bit maskeleri (`lf_mask.c:200-262`); `cbx4/cby4` bölge içi
+/// kroma 4×4 konumudur.
+#[inline(always)]
+fn bit_kenar_kroma(
+    r: &mut Av1Filter,
+    cbx4: usize,
+    cby4: usize,
+    w4: usize,
+    h4: usize,
+    skip_inter: bool,
+    tx: usize,
+    a: &mut LpfCtx,
+    l: &mut LpfCtx,
+) {
+    let td = &LFTX[tx & 31];
+    let rows = alt_bitler(h4) << cby4;
+    let cols = alt_bitler(w4) << cbx4;
+    let g = l.uv1 & rows & td.cmw;
+    r.uv[0][0][cbx4 & 31] |= rows & !g;
+    r.uv[0][1][cbx4 & 31] |= g;
+    l.uv1 = (l.uv1 & !rows) | (rows & td.cmw);
+    let g = a.uv1 & cols & td.cmh;
+    r.uv[1][0][cby4 & 31] |= cols & !g;
+    r.uv[1][1][cby4 & 31] |= g;
+    a.uv1 = (a.uv1 & !cols) | (cols & td.cmh);
+    if !skip_inter {
+        let hstep = usize::from(td.hs);
+        let tw = usize::from(td.ctw);
+        let mut x = hstep;
+        while x < w4 {
+            r.uv[0][tw][(cbx4 + x) & 31] |= rows;
+            x += hstep;
+        }
+        let vstep = usize::from(td.vs);
+        let th = usize::from(td.cth);
+        let mut y = vstep;
+        while y < h4 {
+            r.uv[1][th][(cby4 + y) & 31] |= cols;
+            y += vstep;
+        }
     }
 }
 
@@ -1037,14 +1107,12 @@ fn fill_satirlar<const W: usize>(
     v0: u8,
     v1: u8,
 ) {
-    let mut o = 0;
-    for _ in 0..h {
-        let satir: &mut [[u8; 4]; W] = (&mut lv[o..o + W]).try_into().unwrap();
+    for row in lv[..h * stride].chunks_exact_mut(stride) {
+        let satir: &mut [[u8; 4]; W] = (&mut row[..W]).try_into().unwrap();
         for e in satir.iter_mut() {
             e[i0] = v0;
             e[i0 + 1] = v1;
         }
-        o += stride;
     }
 }
 
@@ -1102,16 +1170,22 @@ impl LfFrame {
     }
 
     fn trace_masks(&self, y0: usize, count: usize) -> u64 {
+        let m = self.luma_maske();
         let mut acc = 0xcbf2_9ce4_8422_2325u64;
         for gy in y0..y0 + count {
             for gx in 1..self.bw {
-                acc = fnv_bytes(acc, &[self.mask_y_col[gy * self.bw + gx]]);
+                acc = fnv_bytes(acc, &[m.code(0, gy, gx)]);
             }
             for gx in 0..self.bw {
-                acc = fnv_bytes(acc, &[self.mask_y_row[gy * self.bw + gx]]);
+                acc = fnv_bytes(acc, &[m.code(1, gy, gx)]);
             }
         }
         acc
+    }
+
+    /// Luma bit maskesi görünümü (kare geneli).
+    fn luma_maske(&self) -> LfMask<'_> {
+        LfMask::luma(&self.sbm, self.sbm_w)
     }
 
     fn trace_level(&self, y0: usize, count: usize) -> u64 {
@@ -1147,7 +1221,7 @@ impl LfFrame {
                 for gx in 1..self.bw {
                     let _ = core::fmt::Write::write_fmt(
                         &mut line,
-                        format_args!(" {}", self.mask_y_col[gy * self.bw + gx]),
+                        format_args!(" {}", self.luma_maske().code(0, gy, gx)),
                     );
                 }
                 crate::trace_eprintln!("{line}");
@@ -1155,7 +1229,7 @@ impl LfFrame {
                 for gx in 0..self.bw {
                     let _ = core::fmt::Write::write_fmt(
                         &mut line,
-                        format_args!(" {}", self.mask_y_row[gy * self.bw + gx]),
+                        format_args!(" {}", self.luma_maske().code(1, gy, gx)),
                     );
                 }
                 crate::trace_eprintln!("{line}");
@@ -1216,21 +1290,6 @@ impl LfFrame {
         let start_of_tile_row = self.karo_satiri_baslari(hdr, butce)?;
         let has_chroma = pic.has_chroma;
         let uv_lvl = hdr.loopfilter.level_u != 0 || hdr.loopfilter.level_v != 0;
-        #[cfg(feature = "std")]
-        {
-            static MASKCNT: OnceLock<bool> = OnceLock::new();
-            if *MASKCNT.get_or_init(|| std::env::var_os("AV1OXIDE_LF_MASKCNT").is_some()) {
-                let nc = self.mask_uv_col.iter().filter(|&&v| v != 0).count();
-                let nr = self.mask_uv_row.iter().filter(|&&v| v != 0).count();
-                let lc = self.level.iter().filter(|e| e[2] != 0 || e[3] != 0).count();
-                crate::trace_eprintln!(
-                    "MASKCNT off={} uv_lvl={} has={} col={nc} row={nr} lvl={lc}",
-                    hdr.frame_offset,
-                    uv_lvl,
-                    has_chroma
-                );
-            }
-        }
         let trace = trace_on() && frame_no < 12;
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         if pool.is_parallel()
@@ -1278,27 +1337,38 @@ impl LfFrame {
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    /// SB satırı `sby`nin seviye/maske hücre aralıkları: (luma, kroma).
-    fn satir_hucreleri(&self, sby: usize) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
+    /// SB satırı `sby`nin seviye hücre aralıkları (luma, kroma satırları) ve kapsadığı
+    /// `sbm` bölge satırı aralığı.
+    fn satir_hucreleri(
+        &self,
+        sby: usize,
+    ) -> (
+        core::ops::Range<usize>,
+        core::ops::Range<usize>,
+        core::ops::Range<usize>,
+    ) {
         let y0 = sby * self.sb_step;
         let count = (self.bh.saturating_sub(y0)).min(self.sb_step);
         let cy0 = y0 >> self.ss_ver;
         let cy1 = (y0 + count + self.ss_ver) >> self.ss_ver;
+        let r0 = y0 >> 5;
+        let r1 = ((y0 + count).max(y0 + 1) - 1) >> 5;
         (
             y0 * self.bw..(y0 + count) * self.bw,
             cy0 * self.cw..cy1 * self.cw,
+            r0 * self.sbm_w..(r1 + 1) * self.sbm_w,
         )
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    /// SB satırı `sby`nin seviye ve kenar maskelerini `hedef`e kopyalar
+    /// SB satırı `sby`nin seviyelerini ve bit maskesi bölgelerini `hedef`e kopyalar
     /// (SB satırı boru hattı: tüketici kendi `LfFrame`ine [`Self::satir_koy`] ile yükler).
     pub(crate) fn satir_al(&self, sby: usize, hedef: &mut LfSatir) {
-        let (l, c) = self.satir_hucreleri(sby);
+        let (l, c, r) = self.satir_hucreleri(sby);
         hedef.level_y.clear();
         hedef
             .level_y
-            .extend(self.level[l.clone()].iter().map(|e| [e[0], e[1]]));
+            .extend(self.level[l].iter().map(|e| [e[0], e[1]]));
         // Kroma seviyeleri luma ızgarasında `bw` adımlı, `cw` sütunlu satırlardır.
         hedef.level_uv.clear();
         for r in c.start / self.cw.max(1)..c.end / self.cw.max(1) {
@@ -1307,25 +1377,15 @@ impl LfFrame {
                 .level_uv
                 .extend(self.level[t..t + self.cw].iter().map(|e| [e[2], e[3]]));
         }
-        hedef.mask_y_col.clear();
-        hedef
-            .mask_y_col
-            .extend_from_slice(&self.mask_y_col[l.clone()]);
-        hedef.mask_y_row.clear();
-        hedef.mask_y_row.extend_from_slice(&self.mask_y_row[l]);
-        hedef.mask_uv_col.clear();
-        hedef
-            .mask_uv_col
-            .extend_from_slice(&self.mask_uv_col[c.clone()]);
-        hedef.mask_uv_row.clear();
-        hedef.mask_uv_row.extend_from_slice(&self.mask_uv_row[c]);
+        hedef.sbm.clear();
+        hedef.sbm.extend_from_slice(&self.sbm[r]);
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     /// [`Self::satir_al`]ın tersi: `kaynak`taki SB satırı verisini bu çerçeveye yazar.
     pub(crate) fn satir_koy(&mut self, sby: usize, kaynak: &LfSatir) {
-        let (l, c) = self.satir_hucreleri(sby);
-        for (e, k) in self.level[l.clone()].iter_mut().zip(&kaynak.level_y) {
+        let (l, c, r) = self.satir_hucreleri(sby);
+        for (e, k) in self.level[l].iter_mut().zip(&kaynak.level_y) {
             e[0] = k[0];
             e[1] = k[1];
         }
@@ -1340,17 +1400,119 @@ impl LfFrame {
                 e[3] = k[1];
             }
         }
-        self.mask_y_col[l.clone()].copy_from_slice(&kaynak.mask_y_col);
-        self.mask_y_row[l].copy_from_slice(&kaynak.mask_y_row);
-        self.mask_uv_col[c.clone()].copy_from_slice(&kaynak.mask_uv_col);
-        self.mask_uv_row[c].copy_from_slice(&kaynak.mask_uv_row);
+        self.sbm[r].copy_from_slice(&kaynak.sbm);
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    /// Bir SB satırının hücre sayıları (`level`/luma maske, kroma maske): tampon ayırmada.
-    pub(crate) fn satir_hucre_sayilari(&self) -> (usize, usize) {
-        let (l, c) = self.satir_hucreleri(0);
-        (l.len(), c.len())
+    /// Bir SB satırının hücre sayıları (`level`, kroma `level`, `sbm` bölgesi): tampon ayırmada.
+    pub(crate) fn satir_hucre_sayilari(&self) -> (usize, usize, usize) {
+        let (l, c, r) = self.satir_hucreleri(0);
+        // sb64'te bir bölge satırı iki SB satırını kapsar: en çok iki bölge satırı.
+        (l.len(), c.len(), r.len().max(self.sbm_w) * 2)
+    }
+
+    /// Karo sütun sınırında (`gx`) sütun kenarı sınıflarını `min(sınıf, lp)` yapar:
+    /// `r0..r0 + n` bölge-yerel satırları (`lp[i]` = soldaki karonun sağ kenar sınıfı).
+    fn tile_sutun_duzelt(&mut self, uv: bool, pos: usize, ri: usize, r0: usize, lp: &[u8]) {
+        let (mut l0, mut l1, mut rows) = (0u32, 0u32, 0u32);
+        for (i, &v) in lp.iter().enumerate() {
+            let b = 1u32 << (r0 + i);
+            rows |= b;
+            l0 |= b * u32::from(v == 0);
+            l1 |= b * u32::from(v == 1);
+        }
+        let r = &mut self.sbm[ri];
+        if uv {
+            let w = &mut r.uv[0];
+            let (a, b) = (w[0][pos], w[1][pos]);
+            let o1 = b & rows;
+            let n1 = o1 & !l0;
+            w[0][pos] = (a & !rows) | (rows & !n1);
+            w[1][pos] = (b & !rows) | n1;
+        } else {
+            let w = &mut r.y[0];
+            let (a, b, c) = (w[0][pos], w[1][pos], w[2][pos]);
+            let o1 = b & rows;
+            let o2 = c & rows;
+            let n2 = o2 & !(l0 | l1);
+            let n1 = (o1 & !l0) | (o2 & l1);
+            w[0][pos] = (a & !rows) | (rows & !(n1 | n2));
+            w[1][pos] = (b & !rows) | n1;
+            w[2][pos] = (c & !rows) | n2;
+        }
+    }
+
+    /// Karo satırı başı üst kenarı (`row_lpf` ile) düzeltir: bölge-yerel sütunlar
+    /// `c0..c0 + lp.len()`, satır konumu `pos`.
+    fn tile_satir_duzelt(&mut self, uv: bool, pos: usize, ri: usize, c0: usize, lp: &[u8]) {
+        let (mut l0, mut l1, mut cols) = (0u32, 0u32, 0u32);
+        for (i, &v) in lp.iter().enumerate() {
+            let b = 1u32 << (c0 + i);
+            cols |= b;
+            l0 |= b * u32::from(v == 0);
+            l1 |= b * u32::from(v == 1);
+        }
+        let r = &mut self.sbm[ri];
+        if uv {
+            let w = &mut r.uv[1];
+            let (a, b) = (w[0][pos], w[1][pos]);
+            let n1 = (b & cols) & !l0;
+            w[0][pos] = (a & !cols) | (cols & !n1);
+            w[1][pos] = (b & !cols) | n1;
+        } else {
+            let w = &mut r.y[1];
+            let (a, b, c) = (w[0][pos], w[1][pos], w[2][pos]);
+            let o1 = b & cols;
+            let o2 = c & cols;
+            let n2 = o2 & !(l0 | l1);
+            let n1 = (o1 & !l0) | (o2 & l1);
+            w[0][pos] = (a & !cols) | (cols & !(n1 | n2));
+            w[1][pos] = (b & !cols) | n1;
+            w[2][pos] = (c & !cols) | n2;
+        }
+    }
+
+    /// SB satırı `sby` için karo sınırı süzgeç boyu düzeltmeleri (sütun ve satır).
+    fn karo_duzelt(&mut self, hdr: &FrameHeader, sby: usize, tr: usize, has_chroma: bool) {
+        let y0 = sby * self.sb_step;
+        let count = (self.bh - y0).min(self.sb_step);
+        // --- tile sütun sınırlarında filtre boyunu düzelt -----------------
+        for tile_col in 1..self.n_cols {
+            let gx = usize::from(hdr.tiling.col_start_sb[tile_col]) * self.sb_step;
+            if gx >= self.bw {
+                break;
+            }
+            let base = (tile_col - 1) * self.align_h + y0;
+            let lp: Vec<u8> = self.tx_right_y[base..base + count].to_vec();
+            let ri = self.sbm_dizin(gx, y0);
+            self.tile_sutun_duzelt(false, gx & 31, ri, y0 & 31, &lp);
+            if has_chroma {
+                let cgx = gx >> self.ss_hor;
+                let cy0 = y0 >> self.ss_ver;
+                let ccount = ((y0 + count + self.ss_ver) >> self.ss_ver) - cy0;
+                let base = (tile_col - 1) * (self.align_h >> self.ss_ver) + cy0;
+                let lp: Vec<u8> = self.tx_right_uv[base..base + ccount].to_vec();
+                let ri = self.sbm_dizin(gx, y0);
+                let my = (32 >> self.ss_ver) - 1;
+                self.tile_sutun_duzelt(true, cgx & ((32 >> self.ss_hor) - 1), ri, cy0 & my, &lp);
+            }
+        }
+        // --- tile satırı başında üst kenarı düzelt -----------------------
+        if tr != 0 {
+            let prev = (tr - 1) * self.sb128w;
+            for x in 0..self.sb128w {
+                let w = 32.min(self.bw - x * 32);
+                let ri = self.sbm_dizin(x * 32, y0);
+                let lp: Vec<u8> = self.row_lpf_y[prev + x][..w].to_vec();
+                self.tile_satir_duzelt(false, y0 & 31, ri, 0, &lp);
+                if has_chroma {
+                    let cw = (w + self.ss_hor) >> self.ss_hor;
+                    let cgy = y0 >> self.ss_ver;
+                    let lp: Vec<u8> = self.row_lpf_uv[prev + x][..cw].to_vec();
+                    self.tile_satir_duzelt(true, cgy & ((32 >> self.ss_ver) - 1), ri, 0, &lp);
+                }
+            }
+        }
     }
 
     /// Bir SB satırının (`sby`) deblocking'i: karo sınırı maske düzeltmeleri,
@@ -1375,60 +1537,8 @@ impl LfFrame {
         if trace {
             self.trace_dump(pic, frame_no, sby, "pre-cols", y0, count);
         }
-        // --- tile sütun sınırlarında filtre boyunu düzelt -----------------
-        for tile_col in 1..self.n_cols {
-            let gx = usize::from(hdr.tiling.col_start_sb[tile_col]) * self.sb_step;
-            if gx >= self.bw {
-                break;
-            }
-            let base = (tile_col - 1) * self.align_h + y0;
-            for i in 0..count {
-                let gy = y0 + i;
-                let v = self.mask_y_col[gy * self.bw + gx];
-                let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                let lp = usize::from(self.tx_right_y[base + i]);
-                self.mask_y_col[gy * self.bw + gx] = idx.min(lp) as u8 + 1;
-            }
-            if has_chroma {
-                let cgx = gx >> self.ss_hor;
-                let cy0 = y0 >> self.ss_ver;
-                let ccount = ((y0 + count + self.ss_ver) >> self.ss_ver) - cy0;
-                let base = (tile_col - 1) * (self.align_h >> self.ss_ver) + cy0;
-                for i in 0..ccount {
-                    let cy = cy0 + i;
-                    let v = self.mask_uv_col[cy * self.cw + cgx];
-                    let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                    let lp = usize::from(self.tx_right_uv[base + i]);
-                    self.mask_uv_col[cy * self.cw + cgx] = idx.min(lp) as u8 + 1;
-                }
-            }
-        }
-        // --- tile satırı başında üst kenarı düzelt -----------------------
-        let tr = usize::from(start_of_tile_row[sby]);
-        if tr != 0 {
-            let prev = (tr - 1) * self.sb128w;
-            for x in 0..self.sb128w {
-                let w = 32.min(self.bw - x * 32);
-                for i in 0..w {
-                    let gx = x * 32 + i;
-                    let v = self.mask_y_row[y0 * self.bw + gx];
-                    let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                    let lp = usize::from(self.row_lpf_y[prev + x][i]);
-                    self.mask_y_row[y0 * self.bw + gx] = idx.min(lp) as u8 + 1;
-                }
-                if has_chroma {
-                    let cw = (w + self.ss_hor) >> self.ss_hor;
-                    let cgy = y0 >> self.ss_ver;
-                    let cbx = (x * 32) >> self.ss_hor;
-                    for i in 0..cw {
-                        let cgx = cbx + i;
-                        let v = self.mask_uv_row[cgy * self.cw + cgx];
-                        let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                        let lp = usize::from(self.row_lpf_uv[prev + x][i]);
-                        self.mask_uv_row[cgy * self.cw + cgx] = idx.min(lp) as u8 + 1;
-                    }
-                }
-            }
+        if self.n_cols > 1 || usize::from(start_of_tile_row[sby]) != 0 {
+            self.karo_duzelt(hdr, sby, usize::from(start_of_tile_row[sby]), has_chroma);
         }
         // --- sütun (dikey) kenarlar, Y -----------------------------------
         if trace {
@@ -1436,15 +1546,22 @@ impl LfFrame {
         }
         // F3c: kenar kümeleri `loop_filter_sb[düzlem][yön]` yuvalarından
         // süzülür (dav1d `lf_apply_tmpl.c` `filter_plane_{cols,rows}_{y,uv}`).
-        let [[h_y, v_y], [h_uv, v_uv]] = dsp.loop_filter_sb;
         let (bw, cw) = (self.bw, self.cw);
+        let ym = LfMask::luma(&self.sbm, self.sbm_w);
+        let uvm = LfMask::kroma(
+            &self.sbm,
+            self.sbm_w,
+            self.ss_hor as u32,
+            self.ss_ver as u32,
+        );
         crate::dsp::profil_olc!(
             LoopFilterSb,
-            h_y(
+            dsp.run(
+                0,
+                0,
                 &mut pic.data[0],
                 pic.stride[0],
-                &self.mask_y_col,
-                bw,
+                ym,
                 &self.level,
                 bw,
                 0,
@@ -1459,11 +1576,12 @@ impl LfFrame {
         }
         crate::dsp::profil_olc!(
             LoopFilterSb,
-            v_y(
+            dsp.run(
+                0,
+                1,
                 &mut pic.data[0],
                 pic.stride[0],
-                &self.mask_y_row,
-                bw,
+                ym,
                 &self.level,
                 bw,
                 1,
@@ -1487,11 +1605,12 @@ impl LfFrame {
         for pl in 1..3 {
             crate::dsp::profil_olc!(
                 LoopFilterSb,
-                h_uv(
+                dsp.run(
+                    1,
+                    0,
                     &mut pic.data[pl],
                     pic.stride[1],
-                    &self.mask_uv_col,
-                    cw,
+                    uvm,
                     &self.level,
                     bw,
                     pl + 1,
@@ -1505,11 +1624,12 @@ impl LfFrame {
         for pl in 1..3 {
             crate::dsp::profil_olc!(
                 LoopFilterSb,
-                v_uv(
+                dsp.run(
+                    1,
+                    1,
                     &mut pic.data[pl],
                     pic.stride[1],
-                    &self.mask_uv_row,
-                    cw,
+                    uvm,
                     &self.level,
                     bw,
                     pl + 1,
@@ -1559,61 +1679,7 @@ impl LfFrame {
             return;
         }
         for (sby, &tr_raw) in start_of_tile_row.iter().enumerate().take(self.sbh) {
-            let y0 = sby * self.sb_step;
-            let count = (self.bh - y0).min(self.sb_step);
-            for tile_col in 1..self.n_cols {
-                let gx = usize::from(hdr.tiling.col_start_sb[tile_col]) * self.sb_step;
-                if gx >= self.bw {
-                    break;
-                }
-                let base = (tile_col - 1) * self.align_h + y0;
-                for i in 0..count {
-                    let gy = y0 + i;
-                    let v = self.mask_y_col[gy * self.bw + gx];
-                    let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                    let lp = usize::from(self.tx_right_y[base + i]);
-                    self.mask_y_col[gy * self.bw + gx] = idx.min(lp) as u8 + 1;
-                }
-                if has_chroma {
-                    let cgx = gx >> self.ss_hor;
-                    let cy0 = y0 >> self.ss_ver;
-                    let ccount = ((y0 + count + self.ss_ver) >> self.ss_ver) - cy0;
-                    let base = (tile_col - 1) * (self.align_h >> self.ss_ver) + cy0;
-                    for i in 0..ccount {
-                        let cy = cy0 + i;
-                        let v = self.mask_uv_col[cy * self.cw + cgx];
-                        let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                        let lp = usize::from(self.tx_right_uv[base + i]);
-                        self.mask_uv_col[cy * self.cw + cgx] = idx.min(lp) as u8 + 1;
-                    }
-                }
-            }
-            let tr = usize::from(tr_raw);
-            if tr != 0 {
-                let prev = (tr - 1) * self.sb128w;
-                for x in 0..self.sb128w {
-                    let w = 32.min(self.bw - x * 32);
-                    for i in 0..w {
-                        let gx = x * 32 + i;
-                        let v = self.mask_y_row[y0 * self.bw + gx];
-                        let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                        let lp = usize::from(self.row_lpf_y[prev + x][i]);
-                        self.mask_y_row[y0 * self.bw + gx] = idx.min(lp) as u8 + 1;
-                    }
-                    if has_chroma {
-                        let cw = (w + self.ss_hor) >> self.ss_hor;
-                        let cgy = y0 >> self.ss_ver;
-                        let cbx = (x * 32) >> self.ss_hor;
-                        for i in 0..cw {
-                            let cgx = cbx + i;
-                            let v = self.mask_uv_row[cgy * self.cw + cgx];
-                            let idx = if v > 0 { usize::from(v - 1) } else { 0 };
-                            let lp = usize::from(self.row_lpf_uv[prev + x][i]);
-                            self.mask_uv_row[cgy * self.cw + cgx] = idx.min(lp) as u8 + 1;
-                        }
-                    }
-                }
-            }
+            self.karo_duzelt(hdr, sby, usize::from(tr_raw), has_chroma);
         }
     }
 
@@ -1674,7 +1740,6 @@ impl LfFrame {
         let cw = self.cw;
         let ss_ver = self.ss_ver;
         let lim = self.lim;
-        let [[h_y, v_y], [h_uv, v_uv]] = dsp.loop_filter_sb;
 
         let y_bands = (sbh / 2).clamp(2, (total_threads * 2).min(sbh));
         let uv_bands = (sbh / 4).clamp(2, total_threads.min(sbh));
@@ -1804,10 +1869,13 @@ impl LfFrame {
         }
 
         let level = self.level.as_slice();
-        let mask_y_col = self.mask_y_col.as_slice();
-        let mask_y_row = self.mask_y_row.as_slice();
-        let mask_uv_col = self.mask_uv_col.as_slice();
-        let mask_uv_row = self.mask_uv_row.as_slice();
+        let ym = LfMask::luma(&self.sbm, self.sbm_w);
+        let uvm = LfMask::kroma(
+            &self.sbm,
+            self.sbm_w,
+            self.ss_hor as u32,
+            self.ss_ver as u32,
+        );
 
         let n_jobs = jobs.len();
         let queue = crate::sync::Mutex::new(jobs);
@@ -1816,24 +1884,24 @@ impl LfFrame {
                 break;
             };
             if job.pl == 0 {
-                let mask_c = &mask_y_col[job.y0 * bw..];
-                let mask_r = &mask_y_row[job.y0 * bw..];
+                let mask = ym.tabanli(job.y0);
                 let lvl = &level[job.y0 * bw..];
                 crate::dsp::profil_olc!(
                     LoopFilterSb,
-                    h_y(
-                        job.dst, job.stride, mask_c, bw, lvl, bw, 0, &lim, bw, 0, job.rows
+                    dsp.run(
+                        0, 0, job.dst, job.stride, mask, lvl, bw, 0, &lim, bw, 0, job.rows
                     )
                 );
                 let skip = if job.y0 == 0 { 0 } else { 2 };
                 if job.rows > skip {
                     crate::dsp::profil_olc!(
                         LoopFilterSb,
-                        v_y(
+                        dsp.run(
+                            0,
+                            1,
                             job.dst,
                             job.stride,
-                            mask_r,
-                            bw,
+                            mask,
                             lvl,
                             bw,
                             1,
@@ -1845,16 +1913,16 @@ impl LfFrame {
                     );
                 }
             } else {
-                let mask_c = &mask_uv_col[job.y0 * cw..];
-                let mask_r = &mask_uv_row[job.y0 * cw..];
+                let mask = uvm.tabanli(job.y0);
                 let lvl = &level[job.y0 * bw..];
                 crate::dsp::profil_olc!(
                     LoopFilterSb,
-                    h_uv(
+                    dsp.run(
+                        1,
+                        0,
                         job.dst,
                         job.stride,
-                        mask_c,
-                        cw,
+                        mask,
                         lvl,
                         bw,
                         job.pl + 1,
@@ -1868,11 +1936,12 @@ impl LfFrame {
                 if job.rows > skip {
                     crate::dsp::profil_olc!(
                         LoopFilterSb,
-                        v_uv(
+                        dsp.run(
+                            1,
+                            1,
                             job.dst,
                             job.stride,
-                            mask_r,
-                            cw,
+                            mask,
                             lvl,
                             bw,
                             job.pl + 1,
@@ -1900,11 +1969,12 @@ impl LfFrame {
         for &(sy, scount) in &y_seams {
             crate::dsp::profil_olc!(
                 LoopFilterSb,
-                v_y(
+                dsp.run(
+                    0,
+                    1,
                     &mut pic.data[0],
                     y_stride,
-                    &self.mask_y_row,
-                    bw,
+                    LfMask::luma(&self.sbm, self.sbm_w),
                     &self.level,
                     bw,
                     1,
@@ -1920,11 +1990,17 @@ impl LfFrame {
                 for &(scy, scount) in &uv_seams {
                     crate::dsp::profil_olc!(
                         LoopFilterSb,
-                        v_uv(
+                        dsp.run(
+                            1,
+                            1,
                             &mut pic.data[pl],
                             uv_stride,
-                            &self.mask_uv_row,
-                            cw,
+                            LfMask::kroma(
+                                &self.sbm,
+                                self.sbm_w,
+                                self.ss_hor as u32,
+                                self.ss_ver as u32,
+                            ),
                             &self.level,
                             bw,
                             pl + 1,
@@ -2003,34 +2079,31 @@ impl LfFrame {
         });
 
         let level_arc = Arc::new(core::mem::take(&mut self.level));
-        let myc_arc = Arc::new(core::mem::take(&mut self.mask_y_col));
-        let myr_arc = Arc::new(core::mem::take(&mut self.mask_y_row));
-        let muc_arc = Arc::new(core::mem::take(&mut self.mask_uv_col));
-        let mur_arc = Arc::new(core::mem::take(&mut self.mask_uv_row));
-
-        let [[h_y, v_y], [h_uv, v_uv]] = dsp.loop_filter_sb;
+        let sbm_arc = Arc::new(core::mem::take(&mut self.sbm));
+        let dsp_w = *dsp;
+        let (sbm_w, ss_hor) = (self.sbm_w, self.ss_hor as u32);
         let (bw, bh, cw) = (self.bw, self.bh, self.cw);
         let (sbh, sb_step, ss_ver) = (self.sbh, self.sb_step, self.ss_ver);
         let lim = self.lim;
 
         let lvl_w = Arc::clone(&level_arc);
-        let myc_w = Arc::clone(&myc_arc);
-        let myr_w = Arc::clone(&myr_arc);
-        let muc_w = Arc::clone(&muc_arc);
-        let mur_w = Arc::clone(&mur_arc);
+        let sbm_w_arc = Arc::clone(&sbm_arc);
 
         let res = pool.execute_tasks(&mut jobs, move |_wid, _idx, job: &mut PlaneLfJob| {
+            let ym = LfMask::luma(&sbm_w_arc, sbm_w);
+            let uvm = LfMask::kroma(&sbm_w_arc, sbm_w, ss_hor, ss_ver as u32);
             if job.pl == 0 {
                 for sby in 0..sbh {
                     let y0 = sby * sb_step;
                     let count = (bh - y0).min(sb_step);
                     crate::dsp::profil_olc!(
                         LoopFilterSb,
-                        h_y(
+                        dsp_w.run(
+                            0,
+                            0,
                             &mut job.data,
                             job.stride,
-                            &myc_w,
-                            bw,
+                            ym,
                             &lvl_w,
                             bw,
                             0,
@@ -2042,11 +2115,12 @@ impl LfFrame {
                     );
                     crate::dsp::profil_olc!(
                         LoopFilterSb,
-                        v_y(
+                        dsp_w.run(
+                            0,
+                            1,
                             &mut job.data,
                             job.stride,
-                            &myr_w,
-                            bw,
+                            ym,
                             &lvl_w,
                             bw,
                             1,
@@ -2066,11 +2140,12 @@ impl LfFrame {
                     let ccount = ((y0 + count + ss_ver) >> ss_ver) - cy0;
                     crate::dsp::profil_olc!(
                         LoopFilterSb,
-                        h_uv(
+                        dsp_w.run(
+                            1,
+                            0,
                             &mut job.data,
                             job.stride,
-                            &muc_w,
-                            cw,
+                            uvm,
                             &lvl_w,
                             bw,
                             pl + 1,
@@ -2082,11 +2157,12 @@ impl LfFrame {
                     );
                     crate::dsp::profil_olc!(
                         LoopFilterSb,
-                        v_uv(
+                        dsp_w.run(
+                            1,
+                            1,
                             &mut job.data,
                             job.stride,
-                            &mur_w,
-                            cw,
+                            uvm,
                             &lvl_w,
                             bw,
                             pl + 1,
@@ -2109,24 +2185,9 @@ impl LfFrame {
                 "paralel loopfilter level referansı serbest bırakılmadı",
             )
         })?;
-        self.mask_y_col = Arc::try_unwrap(myc_arc).map_err(|_| {
+        self.sbm = Arc::try_unwrap(sbm_arc).map_err(|_| {
             crate::error::Error::InvalidState(
-                "paralel loopfilter myc referansı serbest bırakılmadı",
-            )
-        })?;
-        self.mask_y_row = Arc::try_unwrap(myr_arc).map_err(|_| {
-            crate::error::Error::InvalidState(
-                "paralel loopfilter myr referansı serbest bırakılmadı",
-            )
-        })?;
-        self.mask_uv_col = Arc::try_unwrap(muc_arc).map_err(|_| {
-            crate::error::Error::InvalidState(
-                "paralel loopfilter muc referansı serbest bırakılmadı",
-            )
-        })?;
-        self.mask_uv_row = Arc::try_unwrap(mur_arc).map_err(|_| {
-            crate::error::Error::InvalidState(
-                "paralel loopfilter mur referansı serbest bırakılmadı",
+                "paralel loopfilter sbm referansı serbest bırakılmadı",
             )
         })?;
         res
@@ -2307,6 +2368,8 @@ mod loopfilter_oracle_tests {
 #[cfg(test)]
 mod seviye_paketleme_testleri {
     use super::*;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     /// `create_mask_intra/inter` paketli `u32` seviyeyi doğru açar: luma hücreleri
     /// bayt 0/1, kroma hücreleri bayt 2/3 (`create_lf_mask` paketlemesinin sözleşmesi).
@@ -2317,8 +2380,7 @@ mod seviye_paketleme_testleri {
         let lv = u32::from_le_bytes([11, 22, 33, 44]);
         for inter in [false, true] {
             let mut lf = LfFrame::new(&h, 16, 16, 1, 1, false, &butce).expect("lf");
-            let (mut ay, mut ly) = ([0u8; 32], [0u8; 32]);
-            let (mut auv, mut luv) = ([0u8; 32], [0u8; 32]);
+            let (mut ay, mut ly) = (LpfCtx::BASLANGIC, LpfCtx::BASLANGIC);
             // 8x8 blok (4x4 birim cinsinden 2x2).
             let bs = (0..22u8)
                 .find(|&k| t::BLOCK_DIMENSIONS[usize::from(k)][..2] == [2, 2])
@@ -2340,22 +2402,10 @@ mod seviye_paketleme_testleri {
                     lv,
                     &mut ay,
                     &mut ly,
-                    Some((&mut auv, &mut luv)),
+                    true,
                 );
             } else {
-                lf.create_mask_intra(
-                    0,
-                    0,
-                    16,
-                    16,
-                    bs,
-                    0,
-                    0,
-                    lv,
-                    &mut ay,
-                    &mut ly,
-                    Some((&mut auv, &mut luv)),
-                );
+                lf.create_mask_intra(0, 0, 16, 16, bs, 0, 0, lv, &mut ay, &mut ly, true);
             }
             for y in 0..h4 {
                 for x in 0..w4 {
@@ -2366,68 +2416,328 @@ mod seviye_paketleme_testleri {
         }
     }
 
-    /// Eleman başına indisli referans (dilim yineleyicili yazımların öncesindeki
-    /// biçim): dört yazıcı da aynı sonucu üretmeli.
-    fn ref_mask(
-        f: &mut LfFrame,
-        gx: usize,
-        gy: usize,
+    /// Bayt maskesi modeli (bit maskelerinden önceki yazıcıların birebir kopyası): eleman
+    /// başına indisli, açık ve basit. Bit yazıcıları bunun `bayta_ac` çıktısıyla karşılaştırılır.
+    #[allow(dead_code)]
+    struct BaytModel {
         w4: usize,
         h4: usize,
-        td: &[u8],
-        skip: bool,
-        chroma: bool,
-        intra: bool,
-        a: &mut [u8],
-        l: &mut [u8],
-    ) {
-        let (col, row, stride) = if chroma {
-            (&mut f.mask_uv_col, &mut f.mask_uv_row, f.stride_uv)
-        } else {
-            (&mut f.mask_y_col, &mut f.mask_y_row, f.stride_y)
-        };
-        let (lgx, lgy) = if chroma {
-            ((gx >> 1) - (f.x_base >> 1), (gy >> 1) - (f.y_base >> 1))
-        } else {
-            (gx - f.x_base, gy - f.y_base)
-        };
-        let (twl4c, thl4c) = if chroma {
-            (u8::from(td[2] != 0), u8::from(td[3] != 0))
-        } else {
-            (td[2].min(2), td[3].min(2))
-        };
-        for y in 0..h4 {
-            col[(lgy + y) * stride + lgx] = twl4c.min(l[y]) + 1;
-        }
-        for x in 0..w4 {
-            row[lgy * stride + lgx + x] = thl4c.min(a[x]) + 1;
-        }
-        if intra || !skip {
-            let hstep = usize::from(td[0]);
-            let mut x = hstep;
-            while x < w4 {
-                for y in 0..h4 {
-                    col[(lgy + y) * stride + lgx + x] = twl4c + 1;
-                }
-                x += hstep;
-            }
-            let vstep = usize::from(td[1]);
-            let mut y = vstep;
-            while y < h4 {
-                for x in 0..w4 {
-                    row[(lgy + y) * stride + lgx + x] = thl4c + 1;
-                }
-                y += vstep;
-            }
-        }
-        fill_kisa(&mut l[..h4], twl4c);
-        fill_kisa(&mut a[..w4], thl4c);
+        ycol: Vec<u8>,
+        yrow: Vec<u8>,
+        ucol: Vec<u8>,
+        urow: Vec<u8>,
+        cw: usize,
     }
 
-    /// `mask_edges_{intra,inter(basit),chroma}` yazıcıları ve `fill_level`
-    /// referansla bit düzeyinde aynı (rastgele blok/tx/skip/bağlam).
+    impl BaytModel {
+        fn new(w4: usize, h4: usize, ss: usize) -> Self {
+            let (cw, ch) = ((w4 + ss) >> ss, (h4 + ss) >> ss);
+            Self {
+                w4,
+                h4,
+                ycol: vec![0; w4 * h4],
+                yrow: vec![0; w4 * h4],
+                ucol: vec![0; cw * ch],
+                urow: vec![0; cw * ch],
+                cw,
+            }
+        }
+
+        /// `mask_edges_intra` / `mask_edges_inter` (bölünmüş dâhil) bayt modeli.
+        fn luma(
+            &mut self,
+            gx: usize,
+            gy: usize,
+            w4: usize,
+            h4: usize,
+            intra: bool,
+            skip: bool,
+            max_tx: usize,
+            tx_masks: &[u16; 2],
+            a: &mut [u8; 32],
+            l: &mut [u8; 32],
+        ) {
+            let (bx4, by4) = (gx & 31, gy & 31);
+            let td = &t::TXFM_DIMENSIONS[max_tx];
+            let stride = self.w4;
+            if intra || (tx_masks[0] | tx_masks[1]) == 0 {
+                let (twl4c, thl4c) = (td[2].min(2), td[3].min(2));
+                for y in 0..h4 {
+                    self.ycol[(gy + y) * stride + gx] = twl4c.min(l[by4 + y]) + 1;
+                    l[by4 + y] = twl4c;
+                }
+                for x in 0..w4 {
+                    self.yrow[gy * stride + gx + x] = thl4c.min(a[bx4 + x]) + 1;
+                    a[bx4 + x] = thl4c;
+                }
+                if intra || !skip {
+                    let hstep = usize::from(td[0]);
+                    let mut x = hstep;
+                    while x < w4 {
+                        for y in 0..h4 {
+                            self.ycol[(gy + y) * stride + gx + x] = twl4c + 1;
+                        }
+                        x += hstep;
+                    }
+                    let vstep = usize::from(td[1]);
+                    let mut y = vstep;
+                    while y < h4 {
+                        for x in 0..w4 {
+                            self.yrow[(gy + y) * stride + gx + x] = thl4c + 1;
+                        }
+                        y += vstep;
+                    }
+                }
+                return;
+            }
+            let mut map = TxMap::default();
+            let mut y_off = 0;
+            let mut y = 0;
+            while y < h4 {
+                let mut x_off = 0;
+                let mut x = 0;
+                while x < w4 {
+                    decomp_tx(&mut map, max_tx, 0, y, x, y_off, x_off, tx_masks);
+                    x += usize::from(td[0]);
+                    x_off += 1;
+                }
+                y += usize::from(td[1]);
+                y_off += 1;
+            }
+            for y in 0..h4 {
+                let idx = usize::from(map.tx0[y][0]).min(usize::from(l[by4 + y]));
+                self.ycol[(gy + y) * stride + gx] = idx as u8 + 1;
+            }
+            for x in 0..w4 {
+                let idx = usize::from(map.tx1[0][x]).min(usize::from(a[bx4 + x]));
+                self.yrow[gy * stride + gx + x] = idx as u8 + 1;
+            }
+            if !skip {
+                for y in 0..h4 {
+                    let mut ltx = usize::from(map.tx0[y][0]);
+                    let mut step = usize::from(map.step0[y][0]);
+                    let mut x = step;
+                    while x < w4 && step > 0 {
+                        let rtx = usize::from(map.tx0[y][x]);
+                        self.ycol[(gy + y) * stride + gx + x] = rtx.min(ltx) as u8 + 1;
+                        ltx = rtx;
+                        step = usize::from(map.step0[y][x]);
+                        x += step;
+                    }
+                }
+                for x in 0..w4 {
+                    let mut ttx = usize::from(map.tx1[0][x]);
+                    let mut step = usize::from(map.step1[0][x]);
+                    let mut y = step;
+                    while y < h4 && step > 0 {
+                        let btx = usize::from(map.tx1[y][x]);
+                        self.yrow[(gy + y) * stride + gx + x] = ttx.min(btx) as u8 + 1;
+                        ttx = btx;
+                        step = usize::from(map.step1[y][x]);
+                        y += step;
+                    }
+                }
+            }
+            for y in 0..h4 {
+                l[by4 + y] = map.tx0[y][w4 - 1];
+            }
+            for x in 0..w4 {
+                a[bx4 + x] = map.tx1[h4 - 1][x];
+            }
+        }
+
+        /// `mask_edges_chroma` bayt modeli (`cgx/cgy`: kroma 4×4 mutlak konum).
+        fn kroma(
+            &mut self,
+            cgx: usize,
+            cgy: usize,
+            w4: usize,
+            h4: usize,
+            skip_inter: bool,
+            tx: usize,
+            a: &mut [u8; 32],
+            l: &mut [u8; 32],
+            cbx4: usize,
+            cby4: usize,
+        ) {
+            let td = &t::TXFM_DIMENSIONS[tx];
+            let (twl4c, thl4c) = (u8::from(td[2] != 0), u8::from(td[3] != 0));
+            let stride = self.cw;
+            for y in 0..h4 {
+                self.ucol[(cgy + y) * stride + cgx] = twl4c.min(l[cby4 + y]) + 1;
+                l[cby4 + y] = twl4c;
+            }
+            for x in 0..w4 {
+                self.urow[cgy * stride + cgx + x] = thl4c.min(a[cbx4 + x]) + 1;
+                a[cbx4 + x] = thl4c;
+            }
+            if !skip_inter {
+                let hstep = usize::from(td[0]);
+                let mut x = hstep;
+                while x < w4 {
+                    for y in 0..h4 {
+                        self.ucol[(cgy + y) * stride + cgx + x] = twl4c + 1;
+                    }
+                    x += hstep;
+                }
+                let vstep = usize::from(td[1]);
+                let mut y = vstep;
+                while y < h4 {
+                    for x in 0..w4 {
+                        self.urow[(cgy + y) * stride + cgx + x] = thl4c + 1;
+                    }
+                    y += vstep;
+                }
+            }
+        }
+    }
+
+    /// Rastgele blok bölümlemesi (kare/yarım/dörtlü bölme, intra/inter, atlama, bölünmüş
+    /// dönüşüm, kroma, kırpılmış kare sınırları): bit maskesi yazıcıları ve bağlam bit
+    /// kümeleri bayt modeliyle bit düzeyinde aynı; seviye hücreleri eleman başına referansla aynı.
     #[test]
-    fn maske_yazicilari_referansla_ayni() {
+    fn maske_yazicilari_bayt_modeliyle_ayni() {
+        struct Ortam<'a> {
+            lf: &'a mut LfFrame,
+            m: &'a mut BaytModel,
+            ay: LpfCtx,
+            ly: LpfCtx,
+            ab: [u8; 32],
+            lb: [u8; 32],
+            au: [u8; 32],
+            lu: [u8; 32],
+            lvl_ref: Vec<[u8; 4]>,
+            ss: (usize, usize),
+            iw: usize,
+            ih: usize,
+        }
+        fn yaprak(
+            o: &mut Ortam<'_>,
+            rnd: &mut dyn FnMut() -> usize,
+            gx: usize,
+            gy: usize,
+            bw4: usize,
+            bh4: usize,
+        ) {
+            if gx >= o.iw || gy >= o.ih {
+                return;
+            }
+            let (ss_hor, ss_ver) = o.ss;
+            let intra = rnd().is_multiple_of(2);
+            let skip = rnd().is_multiple_of(2);
+            // Blok boyutuna sığan rastgele dönüşüm (en çok 64 piksel = 16 birim).
+            let adaylar: Vec<usize> = (0..19)
+                .filter(|&k| {
+                    let td = t::TXFM_DIMENSIONS[k];
+                    usize::from(td[0]) <= bw4 && usize::from(td[1]) <= bh4
+                })
+                .collect();
+            let tx = adaylar[rnd() % adaylar.len()];
+            let txm: [u16; 2] = if !intra && rnd().is_multiple_of(3) {
+                [(rnd() & 0xffff) as u16, (rnd() & 0xffff) as u16]
+            } else {
+                [0, 0]
+            };
+            let lv = rnd() as u32;
+            let (v0, v1, v2, v3) = (
+                lv as u8,
+                (lv >> 8) as u8,
+                (lv >> 16) as u8,
+                (lv >> 24) as u8,
+            );
+            let bs = (0..22u8)
+                .find(|&k| {
+                    let d = t::BLOCK_DIMENSIONS[usize::from(k)];
+                    usize::from(d[0]) == bw4 && usize::from(d[1]) == bh4
+                })
+                .expect("blok boyutu");
+            let has_chroma = (bw4 > ss_hor || gx & 1 != 0) && (bh4 > ss_ver || gy & 1 != 0);
+            // Kroma dönüşümü kroma bloğuna sığmalı.
+            let (cbw_tam, cbh_tam) = ((bw4 + ss_hor) >> ss_hor, (bh4 + ss_ver) >> ss_ver);
+            let uvc: Vec<usize> = (0..19)
+                .filter(|&k| {
+                    let td = t::TXFM_DIMENSIONS[k];
+                    usize::from(td[0]) <= cbw_tam.max(1) && usize::from(td[1]) <= cbh_tam.max(1)
+                })
+                .collect();
+            let uvtx = uvc[rnd() % uvc.len()];
+            // Gerçek yazıcı.
+            if intra {
+                o.lf.create_mask_intra(
+                    gx, gy, o.iw, o.ih, bs, tx, uvtx, lv, &mut o.ay, &mut o.ly, has_chroma,
+                );
+            } else {
+                o.lf.create_mask_inter(
+                    gx, gy, o.iw, o.ih, bs, skip, tx, &txm, uvtx, lv, &mut o.ay, &mut o.ly,
+                    has_chroma,
+                );
+            }
+            // Model.
+            let (bw4c, bh4c) = (bw4.min(o.iw - gx), bh4.min(o.ih - gy));
+            for y in 0..bh4c {
+                for x in 0..bw4c {
+                    o.lvl_ref[(gy + y) * o.m.w4 + gx + x][..2].copy_from_slice(&[v0, v1]);
+                }
+            }
+            let (bx4, by4) = (gx & 31, gy & 31);
+            let _ = (bx4, by4);
+            o.m.luma(
+                gx, gy, bw4c, bh4c, intra, skip, tx, &txm, &mut o.ab, &mut o.lb,
+            );
+            if has_chroma {
+                let cbw4 = ((o.iw + ss_hor) >> ss_hor) - (gx >> ss_hor);
+                let cbw4 = cbw4.min(cbw_tam);
+                let cbh4 = ((o.ih + ss_ver) >> ss_ver) - (gy >> ss_ver);
+                let cbh4 = cbh4.min(cbh_tam);
+                if cbw4 > 0 && cbh4 > 0 {
+                    for y in 0..cbh4 {
+                        for x in 0..cbw4 {
+                            let (cx, cy) = ((gx >> ss_hor) + x, (gy >> ss_ver) + y);
+                            o.lvl_ref[cy * o.m.w4 + cx][2..].copy_from_slice(&[v2, v3]);
+                        }
+                    }
+                    let (cbx4, cby4) = ((gx & 31) >> ss_hor, (gy & 31) >> ss_ver);
+                    o.m.kroma(
+                        gx >> ss_hor,
+                        gy >> ss_ver,
+                        cbw4,
+                        cbh4,
+                        !intra && skip,
+                        uvtx,
+                        &mut o.au,
+                        &mut o.lu,
+                        cbx4,
+                        cby4,
+                    );
+                }
+            }
+        }
+        fn bol(o: &mut Ortam<'_>, rnd: &mut dyn FnMut() -> usize, gx: usize, gy: usize, n: usize) {
+            if gx >= o.iw || gy >= o.ih {
+                return;
+            }
+            match if n == 1 { 0 } else { rnd() % 5 } {
+                0 | 1 if n <= 32 => yaprak(o, rnd, gx, gy, n, n),
+                2 if n >= 2 => {
+                    // yatay ikiye bölme
+                    yaprak(o, rnd, gx, gy, n, n / 2);
+                    yaprak(o, rnd, gx, gy + n / 2, n, n / 2);
+                }
+                3 if n >= 2 => {
+                    // dikey ikiye bölme
+                    yaprak(o, rnd, gx, gy, n / 2, n);
+                    yaprak(o, rnd, gx + n / 2, gy, n / 2, n);
+                }
+                _ if n >= 2 => {
+                    let h = n / 2;
+                    bol(o, rnd, gx, gy, h);
+                    bol(o, rnd, gx + h, gy, h);
+                    bol(o, rnd, gx, gy + h, h);
+                    bol(o, rnd, gx + h, gy + h, h);
+                }
+                _ => yaprak(o, rnd, gx, gy, n, n),
+            }
+        }
         let butce = crate::frame::butce::Butce::sinirsiz();
         let h = FrameHeader::default();
         let mut rng = 0x1357_9BDF_2468_ACE0u64;
@@ -2437,76 +2747,103 @@ mod seviye_paketleme_testleri {
             rng ^= rng << 17;
             (rng >> 16) as usize
         };
-        for _ in 0..3000 {
-            let mut a = LfFrame::new(&h, 128, 128, 1, 1, false, &butce).expect("lf");
-            let mut b = LfFrame::new(&h, 128, 128, 1, 1, false, &butce).expect("lf");
-            // Hücrelerin dokunulmayan baytları korunmalı (luma/kroma yarıları ayrı yazılır):
-            // başlangıç seviyeleri rastgele.
-            for (ea, eb) in a.level.iter_mut().zip(b.level.iter_mut()) {
-                let v = rnd().to_le_bytes();
-                *ea = [v[0], v[1], v[2], v[3]];
-                *eb = *ea;
-            }
-            let chroma = rnd() % 2 == 0;
-            let intra = rnd() % 2 == 0;
-            let skip = rnd() % 2 == 0;
-            let tx = rnd() % 19;
-            let td = t::TXFM_DIMENSIONS[tx];
-            // Genişlikler 1..=16 (sabit genişlikli 1/2/4/8/16 yolları ve genel yol).
-            let (w4, h4) = (1 + rnd() % 16, 1 + rnd() % 16);
-            let (gx, gy) = (rnd() % 8, rnd() % 8);
-            let mut al: Vec<u8> = (0..32).map(|_| (rnd() % 3) as u8).collect();
-            let mut ll: Vec<u8> = (0..32).map(|_| (rnd() % 3) as u8).collect();
-            let (mut a2, mut l2) = (al.clone(), ll.clone());
-            // Baytlar 0..: yazıcıya, önceki yazımlarla karışmasın diye aynı başlangıç.
-            let (v0, v1) = ((rnd() % 64) as u8, (rnd() % 64) as u8);
-            let (cgx, cgy) = if chroma { (gx >> 1, gy >> 1) } else { (gx, gy) };
-            a.fill_level(cgx, cgy, w4, h4, !chroma, v0, v1);
-            if chroma {
-                a.mask_edges_chroma(gx, gy, w4, h4, !intra && skip, tx, &mut al, &mut ll, 1, 1);
-            } else if intra {
-                a.mask_edges_intra(gx, gy, w4, h4, tx, &mut al, &mut ll);
-            } else {
-                a.mask_edges_inter(gx, gy, w4, h4, skip, tx, &[0, 0], &mut al, &mut ll);
-            }
-            // Referans: fill_level (eleman başına) + ref_mask.
-            let (xb, yb) = if chroma {
-                (b.x_base >> 1, b.y_base >> 1)
-            } else {
-                (b.x_base, b.y_base)
-            };
-            let st = b.stride_y;
-            for yy in 0..h4 {
-                for xx in 0..w4 {
-                    let e = &mut b.level[(cgy - yb + yy) * st + cgx - xb + xx];
-                    if chroma {
-                        e[2] = v0;
-                        e[3] = v1;
-                    } else {
-                        e[0] = v0;
-                        e[1] = v1;
+        for (ss_hor, ss_ver) in [(1usize, 1usize), (1, 0), (0, 0)] {
+            for deneme in 0..600usize {
+                let (iw, ih) = if deneme % 3 == 0 {
+                    (32, 32)
+                } else {
+                    (9 + rnd() % 23, 9 + rnd() % 23)
+                };
+                let mut lf = LfFrame::new(&h, iw, ih, ss_hor, ss_ver, false, &butce).expect("lf");
+                // Rastgele başlangıç seviyeleri: dokunulmayan baytlar korunmalı.
+                let mut lvl_ref = vec![[0u8; 4]; iw * (ih + 1)];
+                for (e, r) in lf.level.iter_mut().zip(lvl_ref.iter_mut()) {
+                    let v = rnd().to_le_bytes();
+                    *e = [v[0], v[1], v[2], v[3]];
+                    *r = *e;
+                }
+                let mut m = BaytModel::new(iw, ih, 0);
+                let (cw, ch) = ((iw + ss_hor) >> ss_hor, (ih + ss_ver) >> ss_ver);
+                m.cw = cw;
+                m.ucol = vec![0; cw * ch];
+                m.urow = vec![0; cw * ch];
+                let mut o = Ortam {
+                    lf: &mut lf,
+                    m: &mut m,
+                    ay: LpfCtx::BASLANGIC,
+                    ly: LpfCtx::BASLANGIC,
+                    ab: [2; 32],
+                    lb: [2; 32],
+                    au: [1; 32],
+                    lu: [1; 32],
+                    lvl_ref,
+                    ss: (ss_hor, ss_ver),
+                    iw,
+                    ih,
+                };
+                bol(&mut o, &mut rnd, 0, 0, 32);
+                let Ortam {
+                    lf,
+                    m,
+                    ay,
+                    ly,
+                    ab,
+                    lb,
+                    au,
+                    lu,
+                    lvl_ref,
+                    ..
+                } = o;
+                // Her hücrede en çok bir sınıf biti (sınıflar ayrık).
+                for r in &lf.sbm {
+                    for dir in 0..2 {
+                        for p in 0..32 {
+                            let (a, b, c) = (r.y[dir][0][p], r.y[dir][1][p], r.y[dir][2][p]);
+                            assert!(
+                                a & b == 0 && a & c == 0 && b & c == 0,
+                                "luma sınıflar ayrık"
+                            );
+                            assert!(
+                                r.uv[dir][0][p] & r.uv[dir][1][p] == 0,
+                                "kroma sınıflar ayrık"
+                            );
+                        }
                     }
                 }
+                // maskeler
+                let ym = LfMask::luma(&lf.sbm, lf.sbm_w);
+                let uvm = LfMask::kroma(&lf.sbm, lf.sbm_w, ss_hor as u32, ss_ver as u32);
+                for dir in 0..2 {
+                    let mut got = vec![0u8; iw * ih];
+                    ym.bayta_ac(dir, 0, ih, iw, &mut got, iw);
+                    let beklenen = if dir == 0 { &m.ycol } else { &m.yrow };
+                    assert!(
+                        &got == beklenen,
+                        "luma dir={dir} ss=({ss_hor},{ss_ver}) deneme={deneme}"
+                    );
+                    let mut got = vec![0u8; cw * ch];
+                    uvm.bayta_ac(dir, 0, ch, cw, &mut got, cw);
+                    let beklenen = if dir == 0 { &m.ucol } else { &m.urow };
+                    assert!(
+                        &got == beklenen,
+                        "kroma dir={dir} ss=({ss_hor},{ss_ver}) deneme={deneme}"
+                    );
+                }
+                // bağlamlar
+                let (mut yb, mut lyb) = ([0u8; 32], [0u8; 32]);
+                ay.y_bayt(0, &mut yb);
+                ly.y_bayt(0, &mut lyb);
+                assert_eq!((yb, lyb), (ab, lb), "luma bağlam deneme={deneme}");
+                let (mut ub, mut lub) = ([0u8; 32], [0u8; 32]);
+                ay.uv_bayt(0, &mut ub);
+                ly.uv_bayt(0, &mut lub);
+                // Yalnız kroma bloğu olan konumlar yazılır; dokunulmayanlar başlangıç değerinde (1).
+                assert_eq!((ub, lub), (au, lu), "kroma bağlam deneme={deneme}");
+                assert!(
+                    lf.level[..iw * ih] == lvl_ref[..iw * ih],
+                    "seviye deneme={deneme}"
+                );
             }
-            ref_mask(
-                &mut b,
-                gx,
-                gy,
-                w4,
-                h4,
-                &td[..],
-                skip,
-                chroma,
-                intra,
-                &mut a2,
-                &mut l2,
-            );
-            assert!(a.mask_y_col == b.mask_y_col, "y col");
-            assert!(a.mask_y_row == b.mask_y_row, "y row");
-            assert!(a.mask_uv_col == b.mask_uv_col, "uv col");
-            assert!(a.mask_uv_row == b.mask_uv_row, "uv row");
-            assert!(a.level == b.level, "level");
-            assert_eq!((al, ll), (a2, l2), "baglam");
         }
     }
 }

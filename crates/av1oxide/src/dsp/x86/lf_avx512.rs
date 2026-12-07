@@ -29,13 +29,14 @@
 
 use core::arch::x86_64::{
     __m128i, __m256i, _MM_HINT_T0, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_extract_epi32,
-    _mm_prefetch, _mm_setr_epi8, _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8,
-    _mm_test_all_zeros, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi32,
-    _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi16, _mm256_cmpeq_epi16_mask,
-    _mm256_cmpgt_epi16_mask, _mm256_cvtepu8_epi16, _mm256_cvtusepi16_epi8, _mm256_mask_mov_epi16,
-    _mm256_maskz_mov_epi16, _mm256_max_epi16, _mm256_min_epi16, _mm256_mullo_epi16,
-    _mm256_set1_epi16, _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setzero_si256,
-    _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srli_epi16, _mm256_sub_epi16,
+    _mm_mask_mov_epi8, _mm_maskz_mov_epi8, _mm_prefetch, _mm_set1_epi8, _mm_setr_epi8,
+    _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_test_all_zeros, _mm_unpackhi_epi32,
+    _mm_unpackhi_epi64, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi16,
+    _mm256_cmpeq_epi16_mask, _mm256_cmpgt_epi16_mask, _mm256_cvtepu8_epi16, _mm256_cvtusepi16_epi8,
+    _mm256_mask_mov_epi16, _mm256_maskz_mov_epi16, _mm256_max_epi16, _mm256_min_epi16,
+    _mm256_mullo_epi16, _mm256_set1_epi16, _mm256_set1_epi64x, _mm256_setr_epi8,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srai_epi16,
+    _mm256_srli_epi16, _mm256_sub_epi16,
 };
 use core::arch::x86_64::{
     __m512i, _mm512_add_epi8, _mm512_add_epi16, _mm512_adds_epi8, _mm512_adds_epu8,
@@ -52,8 +53,60 @@ use core::arch::x86_64::{
 };
 
 use crate::cpu::Avx512IclToken;
-use crate::dsp::lf::{LimLut, LoopFilterSbFn, lpf_sb_skaler_devret, lpf_sb_sozlesmesi};
+use crate::dsp::lf::{
+    LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, lpf_sb_skaler_devret,
+    lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
+};
 use crate::dsp::x86::mem;
+
+/// Kenar maskesi kaynağı: bayt maskesi (kayıtlı `loop_filter_sb` girişleri) ya da dav1d
+/// bit maskeleri ([`LoopFilterBitsFn`] girişleri). Sıcak yollar `bit` doluyken bit
+/// kümelerini doğrudan okur; yavaş yollar [`MaskKaynak::kod`] ile hücre başına okur.
+#[derive(Clone, Copy)]
+pub(super) struct MaskKaynak<'a> {
+    /// Bayt maskesi (`bit` yokken).
+    pub bayt: &'a [u8],
+    /// Bayt maskesi satır adımı.
+    pub adim: usize,
+    /// Bit maskeleri.
+    pub bit: Option<LfMask<'a>>,
+}
+
+impl<'a> MaskKaynak<'a> {
+    pub(super) const fn baytlar(bayt: &'a [u8], adim: usize) -> Self {
+        Self {
+            bayt,
+            adim,
+            bit: None,
+        }
+    }
+
+    pub(super) const fn bitler(m: LfMask<'a>) -> Self {
+        Self {
+            bayt: &[],
+            adim: 0,
+            bit: Some(m),
+        }
+    }
+
+    /// `dir` (0 sütun, 1 satır kenarı) için `(gy, gx)` hücresinin kenar kodu.
+    #[inline(always)]
+    pub(super) fn kod(&self, dir: usize, gy: usize, gx: usize) -> u8 {
+        match &self.bit {
+            Some(m) => m.code(dir, gy, gx),
+            None => self.bayt[gy * self.adim + gx],
+        }
+    }
+}
+
+/// Üç sınıf bit kümesinden (bit i = birim i) 16 baytlık kenar kodu vektörü (0, 1, 2, 3).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+pub(super) fn kod128(w: [u32; 3]) -> __m128i {
+    let v = _mm_maskz_mov_epi8(w[0] as u16, _mm_set1_epi8(1));
+    let v = _mm_mask_mov_epi8(v, w[1] as u16, _mm_set1_epi8(2));
+    _mm_mask_mov_epi8(v, w[2] as u16, _mm_set1_epi8(3))
+}
 
 /// 8 bpc `loop_filter_sb[plane][dir]` AVX512ICL kurucusu (`D02705`, `D02711`,
 /// `D02717`, `D02723`).
@@ -229,6 +282,82 @@ fn lpf_sb_8bpc_avx512<const PLANE: usize, const DIR: usize>(
         );
         return;
     }
+    lpf_sb_8bpc_govde::<PLANE, DIR>(
+        dst,
+        stride,
+        MaskKaynak::baytlar(mask, mask_stride),
+        level,
+        lvl_stride,
+        lvl_idx,
+        lut,
+        w4,
+        y0,
+        count,
+    );
+}
+
+/// Bit maskeli giriş ([`LoopFilterBitsFn`]): sözleşme `mask.kapsar` ile denetlenir.
+fn lpf_sb_8bpc_avx512_bit<const PLANE: usize, const DIR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
+    // Bayt maskesi sözleşmesi bit maskesinde yerini `kapsar` denetimine bırakır
+    // (`mask_len`/`mask_stride` kısıtları sağlanmış sayılır).
+    if !mask.kapsar(w4, y0 + count)
+        || !lpf_sb_sozlesmesi::<8>(
+            PLANE,
+            DIR,
+            dst.len(),
+            stride,
+            (y0 + count) * w4.max(1),
+            w4.max(1),
+            level.len(),
+            lvl_stride,
+            lvl_idx,
+            w4,
+            y0,
+            count,
+        )
+    {
+        lpf_sb_skaler_devret_bit::<8>(
+            PLANE, DIR, dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+        );
+        return;
+    }
+    lpf_sb_8bpc_govde::<PLANE, DIR>(
+        dst,
+        stride,
+        MaskKaynak::bitler(mask),
+        level,
+        lvl_stride,
+        lvl_idx,
+        lut,
+        w4,
+        y0,
+        count,
+    );
+}
+
+fn lpf_sb_8bpc_govde<const PLANE: usize, const DIR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mk: MaskKaynak<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
     if count == 0 || w4 == 0 || (DIR == 0 && w4 <= 1) || (DIR == 1 && y0 == 0 && count == 1) {
         return;
     }
@@ -242,34 +371,29 @@ fn lpf_sb_8bpc_avx512<const PLANE: usize, const DIR: usize>(
     unsafe {
         if DIR == 0 {
             lpf_h_sb_avx512_giris::<PLANE>(
-                dst,
-                stride,
-                mask,
-                mask_stride,
-                level,
-                lvl_stride,
-                lvl_idx,
-                lut,
-                w4,
-                y0,
-                count,
+                dst, stride, mk, level, lvl_stride, lvl_idx, lut, w4, y0, count,
             );
         } else {
             lpf_v_sb_avx512_giris::<PLANE>(
-                dst,
-                stride,
-                mask,
-                mask_stride,
-                level,
-                lvl_stride,
-                lvl_idx,
-                lut,
-                w4,
-                y0,
-                count,
+                dst, stride, mk, level, lvl_stride, lvl_idx, lut, w4, y0, count,
             );
         }
     }
+}
+
+/// Bit maskeli `loop_filter_sb` girişleri (`[plane][dir]`); belirteç AVX512ICL kanıtıdır.
+#[must_use]
+pub const fn loop_filter_bits_table(_token: Avx512IclToken) -> [[LoopFilterBitsFn; 2]; 2] {
+    [
+        [
+            lpf_sb_8bpc_avx512_bit::<0, 0>,
+            lpf_sb_8bpc_avx512_bit::<0, 1>,
+        ],
+        [
+            lpf_sb_8bpc_avx512_bit::<1, 0>,
+            lpf_sb_8bpc_avx512_bit::<1, 1>,
+        ],
+    ]
 }
 
 #[inline(always)]
@@ -1200,8 +1324,7 @@ fn flush_v_batch_wide_avx512<const PLANE: usize>(
 fn lpf_h_sb_avx512_giris<const PLANE: usize>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: MaskKaynak<'_>,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -1220,7 +1343,7 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
         ($gx:expr, $gy0:expr, $n_units:expr) => {{
             let (gx, gy0, n_units) = ($gx, $gy0, $n_units);
             for gy in gy0..gy0 + n_units {
-                let v = mask[gy * mask_stride + gx];
+                let v = mk.kod(0, gy, gx);
                 if v == 0 || v > max_v {
                     continue;
                 }
@@ -1268,7 +1391,19 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
             let n_units = (y0 + count - gy0).min(16);
             let mut gx0 = 1;
             while gx0 < w4 {
-                let ncols = (w4 - gx0).min(16);
+                // Karolar 16 sütuna hizalıdır (ilk karo 1..16): bölge sınırını aşmazlar.
+                let ncols = (w4 - gx0).min(16 - (gx0 & 15));
+                // Bit maskesi: karonun sütun kodu bitleri bir kez okunur; kenar taşıyan
+                // sütun yoksa seviye toplama, devrik ve önceden getirme de atlanır.
+                let mut kw = [[0u32; 16]; 3];
+                let mut nz = (1u32 << ncols) - 1;
+                if let Some(bm) = &mk.bit {
+                    nz &= bm.sutun_karo(gx0, gy0, n_units, &mut kw);
+                    if nz == 0 {
+                        gx0 += ncols;
+                        continue;
+                    }
+                }
                 // Bir sonraki karonun (64 piksel sağda) satırlarını önceden getir:
                 // 8K karede süzgeç aşamaları kare boyunca ayrı yürüdüğünden veri
                 // önbellekte değil ve 64 satırın ilk dokunuşu art arda bekleniyordu.
@@ -1285,24 +1420,24 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
                 // 1 KiB'lık bir `memcpy` üretiyordu.
                 let mut zr = [_mm512_setzero_si512(); 16];
                 let tile = n_units >= 4
-                    && h_tile_topla(
-                        mask,
-                        mask_stride,
-                        level,
-                        lvl_stride,
-                        lvl_idx,
-                        gx0,
-                        gy0,
-                        n_units,
-                        &mut zr,
-                    );
-                for c in 0..ncols {
+                    && h_tile_topla(&mk, level, lvl_stride, lvl_idx, gx0, gy0, n_units, &mut zr);
+                let mut it = if mk.bit.is_some() {
+                    nz
+                } else {
+                    (1u32 << ncols) - 1
+                };
+                while it != 0 {
+                    let c = it.trailing_zeros() as usize;
+                    it &= it - 1;
                     let gx = gx0 + c;
                     let ok = if tile {
                         let z = zr[c];
                         // Maske kodu hep sıfırsa (ccvb'de sütunların ~%68'i) bu sütunda
                         // süzülecek kenar yok: çağrı ve 12 argümanı atlanır.
-                        let m = _mm512_castsi512_si128(z);
+                        let m = match &mk.bit {
+                            Some(_) => kod128([kw[0][c], kw[1][c], kw[2][c]]),
+                            None => _mm512_castsi512_si128(z),
+                        };
                         if _mm_test_all_zeros(m, m) != 0 {
                             true
                         } else {
@@ -1321,16 +1456,7 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
                     } else {
                         n_units >= 4
                             && lpf_h_genis_avx512::<PLANE>(
-                                dst,
-                                stride,
-                                mask,
-                                mask_stride,
-                                level,
-                                lvl_stride,
-                                lvl_idx,
-                                tabs,
-                                gx,
-                                gy0,
+                                dst, stride, &mk, level, lvl_stride, lvl_idx, tabs, gx, gy0,
                                 n_units,
                             )
                     };
@@ -1344,7 +1470,7 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
                         max_wd = 0;
                     }
                 }
-                gx0 += 16;
+                gx0 += ncols;
             }
             gy0 += n_units;
         }
@@ -1368,8 +1494,7 @@ fn lpf_h_sb_avx512_giris<const PLANE: usize>(
 fn lpf_v_sb_avx512_giris<const PLANE: usize>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: MaskKaynak<'_>,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -1386,22 +1511,49 @@ fn lpf_v_sb_avx512_giris<const PLANE: usize>(
             continue;
         }
         let mut gx0 = 0usize;
+        // Bölge sütununun sınıf bitleri (satır `gy`): bölge başına bir kez okunur.
+        let mut bolge: (usize, [u32; 3]) = (usize::MAX, [0; 3]);
         while gx0 < w4 {
             let n_units = (w4 - gx0).min(16);
-            let mseg = &mask[gy * mask_stride + gx0..gy * mask_stride + gx0 + n_units];
-            // Parçada hiç kenar yoksa (maske baytları sıfır) çağrı atlanır: çağrı
+            // Parçada hiç kenar yoksa (maske kodları sıfır) çağrı atlanır: çağrı
             // da hemen `true` dönerdi (ccvb'de çağrıların çoğu).
-            if let Some(m16) = mseg.first_chunk::<16>() {
-                let m = mem::load_u8x16(m16);
+            let m128 = if let Some(bm) = &mk.bit {
+                let rx = gx0 >> bm.shx;
+                if bolge.0 != rx {
+                    bolge = (rx, bm.satir_bolge(gy, rx));
+                }
+                if bolge.1[0] | bolge.1[1] | bolge.1[2] == 0 {
+                    // Bölge satırında hiç kenar yok: bölgenin kalanı atlanır.
+                    gx0 = (rx + 1) << bm.shx;
+                    continue;
+                }
+                let sh = gx0 & ((1usize << bm.shx) - 1);
+                let valid = (1u32 << n_units) - 1;
+                let w = [
+                    (bolge.1[0] >> sh) & valid,
+                    (bolge.1[1] >> sh) & valid,
+                    (bolge.1[2] >> sh) & valid,
+                ];
+                if w[0] | w[1] | w[2] == 0 {
+                    gx0 += n_units;
+                    continue;
+                }
+                kod128(w)
+            } else {
+                let mseg = &mk.bayt[gy * mk.adim + gx0..gy * mk.adim + gx0 + n_units];
+                let mut b = [0u8; 16];
+                b[..n_units].copy_from_slice(mseg);
+                let m = mem::load_u8x16(&b);
                 if _mm_test_all_zeros(m, m) != 0 {
                     gx0 += n_units;
                     continue;
                 }
-            }
+                m
+            };
             if lpf_v_genis_avx512::<PLANE>(
                 dst,
                 stride,
-                mseg,
+                m128,
                 level,
                 gy * lvl_stride + gx0,
                 (gy - 1) * lvl_stride + gx0,
@@ -1417,7 +1569,7 @@ fn lpf_v_sb_avx512_giris<const PLANE: usize>(
             let mut n = 0usize;
             let mut max_wd = 0usize;
             for gx in gx0..gx0 + n_units {
-                let v = mask[gy * mask_stride + gx];
+                let v = mk.kod(1, gy, gx);
                 if v == 0 || v > max_v {
                     continue;
                 }
@@ -1857,7 +2009,7 @@ macro_rules! genis_suz {
 fn lpf_v_genis_avx512<const PLANE: usize>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
+    m128: __m128i,
     level: &[[u8; 4]],
     lvl_cur: usize,
     lvl_prev: usize,
@@ -1870,7 +2022,7 @@ fn lpf_v_genis_avx512<const PLANE: usize>(
     let n_px = 4 * n_units;
     let unit_mask: u64 = (1u64 << n_units) - 1;
     // --- birim değerleri (ilk 16 bayt) ---------------------------------------
-    let m = mem::load_u8_kn(mask, n_units);
+    let m = _mm512_zextsi128_si512(m128);
     let max_v: i8 = if PLANE == 0 { 3 } else { 2 };
     let nz = _mm512_cmpneq_epi8_mask(m, _mm512_setzero_si512());
     if nz & unit_mask == 0 {
@@ -2076,8 +2228,7 @@ fn hucre16_yukle(level: &[[u8; 4]], at: usize) -> __m512i {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 pub(super) fn h_tile_topla(
-    mask: &[u8],
-    mask_stride: usize,
+    mk: &MaskKaynak<'_>,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -2088,7 +2239,7 @@ pub(super) fn h_tile_topla(
 ) -> bool {
     let gl = gy0 + n_units - 1;
     if gx0 == 0
-        || mask.len() < gl * mask_stride + gx0 + 16
+        || (mk.bit.is_none() && mk.bayt.len() < gl * mk.adim + gx0 + 16)
         || level.len() < gl * lvl_stride + gx0 + 16
     {
         return false;
@@ -2101,7 +2252,12 @@ pub(super) fn h_tile_topla(
     *zr = [z; 16];
     for k in 0..n_units {
         let gy = gy0 + k;
-        let m = mem::load_u8x16(mem::chunk::<u8, 16>(mask, gy * mask_stride + gx0));
+        // Bit maskesinde maske şeridi sıfır kalır (sütun kodları bitlerden gelir).
+        let m = if mk.bit.is_some() {
+            _mm_setzero_si128()
+        } else {
+            mem::load_u8x16(mem::chunk::<u8, 16>(mk.bayt, gy * mk.adim + gx0))
+        };
         let cur = _mm512_permutexvar_epi8(idx, hucre16_yukle(level, gy * lvl_stride + gx0));
         let prv = _mm512_permutexvar_epi8(idx, hucre16_yukle(level, gy * lvl_stride + gx0 - 1));
         let v = _mm512_zextsi128_si512(m);
@@ -2122,8 +2278,7 @@ pub(super) fn h_tile_topla(
 fn lpf_h_genis_avx512<const PLANE: usize>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: &MaskKaynak<'_>,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -2137,7 +2292,7 @@ fn lpf_h_genis_avx512<const PLANE: usize>(
     let mut pb = [0u8; 16];
     for k in 0..n_units {
         let gy = gy0 + k;
-        mb[k] = mask[gy * mask_stride + gx];
+        mb[k] = mk.kod(0, gy, gx);
         let lv = &level[gy * lvl_stride + gx - 1..gy * lvl_stride + gx + 1];
         pb[k] = lv[0][lvl_idx];
         cb[k] = lv[1][lvl_idx];

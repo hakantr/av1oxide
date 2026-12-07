@@ -272,7 +272,7 @@ pub(crate) fn paket_ayir<'b>(
             .max()
             .unwrap_or(0);
     }
-    let (lf_l, lf_c) = lf.map_or((0, 0), LfFrame::satir_hucre_sayilari);
+    let (lf_l, lf_c, lf_b) = lf.map_or((0, 0, 0), LfFrame::satir_hucre_sayilari);
     let (n_noskip, n_idx) = cdef.satir_sayilari(geo.sb_px);
     let n_lr = lr.map_or(0, LrState::satir_birim_sayisi);
     let mut paketler = Vec::new();
@@ -287,14 +287,12 @@ pub(crate) fn paket_ayir<'b>(
             kap(px_kap[pl], 1)?;
             p.px[pl] = tampon(px_kap[pl])?;
         }
-        kap(lf_l, 2 + 1 + 1)?;
-        kap(lf_c, 2 + 1 + 1)?;
+        kap(lf_l, 2)?;
+        kap(lf_c, 2)?;
+        kap(lf_b, core::mem::size_of::<crate::dsp::lf::Av1Filter>())?;
         p.lf.level_y = tampon(lf_l)?;
         p.lf.level_uv = tampon(lf_c)?;
-        p.lf.mask_y_col = tampon(lf_l)?;
-        p.lf.mask_y_row = tampon(lf_l)?;
-        p.lf.mask_uv_col = tampon(lf_c)?;
-        p.lf.mask_uv_row = tampon(lf_c)?;
+        p.lf.sbm = tampon(lf_b)?;
         kap(n_noskip, 1)?;
         kap(n_idx, core::mem::size_of::<i32>())?;
         kap(n_lr, core::mem::size_of::<[[LrUnit; 4]; 3]>())?;

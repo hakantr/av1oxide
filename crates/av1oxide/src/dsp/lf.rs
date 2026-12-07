@@ -8,9 +8,11 @@
 //!
 //! ## İmza (F3c)
 //!
-//! dav1d girişi SB başına bit maskesi alır (`vmask[3]`); bu port kare geneli
-//! **bayt** maskesi tutar (filtre indeksi + 1, 0 = kenar yok; bkz.
-//! [`crate::decode::loopfilter`] modül belgesi). Giriş bir düzlemin bir yöndeki
+//! Kayıtlı `loop_filter_sb` çekirdekleri **bayt** maskesi alır (filtre indeksi + 1,
+//! 0 = kenar yok); çözücü ise dav1d düzeninde bit maskeleri ([`Av1Filter`]) üretir ve
+//! [`LoopFilterDsp::run`] ile çağırır: AVX512ICL'de bitleri doğrudan okuyan yerel
+//! girişler ([`LoopFilterBitsFn`]), diğer ISA'larda satırların bayt maskesine açılması
+//! ve kayıtlı çekirdeğin çağrılması. Giriş bir düzlemin bir yöndeki
 //! kenarlarını `y0..y0+count` 4×4 satırı ve `w4` 4×4 sütunu için işler:
 //!
 //! - `dst`/`stride`: düzlem dilimi ve bayt satır adımı;
@@ -77,6 +79,319 @@ pub fn calc_eih(sharp: u8) -> LimLut {
     lut
 }
 
+/// dav1d `Av1Filter` (`src/lf_mask.h`): 128×128 piksellik bölge başına kenar bit
+/// maskeleri. `y[yön][sınıf][konum]`: yön 0 = sütun (dikey) kenarlar, konum = 4×4
+/// sütun `x`, bit `i` = bölge içi 4×4 satır `i`; yön 1 = satır kenarlar, konum =
+/// satır `y`, bit `i` = sütun `i`. Sınıf = süzgeç indeksi (0: 4, 1: 8/6, 2: 16).
+/// Kroma (`uv`) iki sınıflıdır; konum/bit kroma 4×4 birimidir. Sınıf öncelikli düzen,
+/// ardışık konumların (16 sütun) bir sınıftaki bitlerini bitişik tutar.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Av1Filter {
+    /// Luma: `[yön][sınıf][konum]` bit kümeleri.
+    pub y: [[[u32; 32]; 3]; 2],
+    /// Kroma: `[yön][sınıf][konum]` bit kümeleri.
+    pub uv: [[[u32; 32]; 2]; 2],
+}
+
+impl Av1Filter {
+    /// Hiç kenar yok.
+    pub const SIFIR: Self = Self {
+        y: [[[0; 32]; 3]; 2],
+        uv: [[[0; 32]; 2]; 2],
+    };
+}
+
+/// Bit maskesi görünümü: kare (ya da karo) bölgeleri üzerinde `Av1Filter` dizisi.
+///
+/// `gy`/`gx` kerneldeki 4×4 (kroma için kroma 4×4) konumlarıdır; `y_ofs` kernel
+/// yerel satırını bölge ızgarasına taşır (paralel şeritlerde yeniden tabanlama).
+#[derive(Clone, Copy, Debug)]
+pub struct LfMask<'a> {
+    /// Bölgeler (satır öncelikli, `w` bölge sütunu).
+    pub sb: &'a [Av1Filter],
+    /// Bölge sütunu sayısı.
+    pub w: usize,
+    /// Kroma maskesi (`Av1Filter::uv`) mi?
+    pub uv: bool,
+    /// Bölge içi sütun konumu için log2 genişlik (luma 5; kroma 5 - `ss_hor`).
+    pub shx: u32,
+    /// Bölge içi satır konumu için log2 yükseklik (luma 5; kroma 5 - `ss_ver`).
+    pub shy: u32,
+    /// Kernel yerel satırına eklenen tabanlama (4×4 satır).
+    pub y_ofs: usize,
+}
+
+impl<'a> LfMask<'a> {
+    /// Luma görünümü.
+    #[must_use]
+    pub const fn luma(sb: &'a [Av1Filter], w: usize) -> Self {
+        Self {
+            sb,
+            w,
+            uv: false,
+            shx: 5,
+            shy: 5,
+            y_ofs: 0,
+        }
+    }
+
+    /// Kroma görünümü (`ss_hor`/`ss_ver` ∈ {0, 1}).
+    #[must_use]
+    pub const fn kroma(sb: &'a [Av1Filter], w: usize, ss_hor: u32, ss_ver: u32) -> Self {
+        Self {
+            sb,
+            w,
+            uv: true,
+            shx: 5 - ss_hor,
+            shy: 5 - ss_ver,
+            y_ofs: 0,
+        }
+    }
+
+    /// Satır tabanlı görünüm (`y` 4×4 satırı yeni sıfır olur).
+    #[must_use]
+    pub const fn tabanli(self, y: usize) -> Self {
+        Self {
+            y_ofs: self.y_ofs + y,
+            ..self
+        }
+    }
+
+    /// Kernel yerel `gy` satırı için `y_end` (hariç) satırına kadar bölgeler var mı?
+    #[must_use]
+    pub fn kapsar(&self, w4: usize, y_end: usize) -> bool {
+        if w4 == 0 || y_end == 0 {
+            return true;
+        }
+        let ry = (y_end - 1 + self.y_ofs) >> self.shy;
+        let rx = (w4 - 1) >> self.shx;
+        rx < self.w && ry * self.w + rx < self.sb.len()
+    }
+
+    /// Bölge `(gy, gx)` ve bölge içi konumları: (bölge, sütun konumu, satır konumu).
+    #[inline(always)]
+    fn bolge(&self, gy: usize, gx: usize) -> Option<(&'a Av1Filter, usize, usize)> {
+        let gy = gy + self.y_ofs;
+        let (mx, my) = ((1usize << self.shx) - 1, (1usize << self.shy) - 1);
+        self.sb
+            .get((gy >> self.shy) * self.w + (gx >> self.shx))
+            .map(|r| (r, gx & mx, gy & my))
+    }
+
+    /// Kenar kodu (0 = yok, `k + 1` = sınıf `k`): `dir` 0 sütun, 1 satır kenarı.
+    /// Kapsam dışı konum 0 döner (güvenli).
+    #[inline]
+    #[must_use]
+    pub fn code(&self, dir: usize, gy: usize, gx: usize) -> u8 {
+        let Some((r, px, py)) = self.bolge(gy, gx) else {
+            return 0;
+        };
+        let (pos, bit) = if dir == 0 { (px, py) } else { (py, px) };
+        let nc = if self.uv { 2 } else { 3 };
+        for k in 0..nc {
+            let w = if self.uv {
+                r.uv[dir][k][pos]
+            } else {
+                r.y[dir][k][pos]
+            };
+            if (w >> bit) & 1 != 0 {
+                return k as u8 + 1;
+            }
+        }
+        0
+    }
+
+    /// Sütun (dikey) kenarları: `gx` sütununda `gy0..gy0 + n` satırlarının sınıf bit
+    /// kümeleri (`bit i` = satır `gy0 + i`, `n <= 32`).
+    #[inline]
+    #[must_use]
+    pub fn sutun_bitleri(&self, gx: usize, gy0: usize, n: usize) -> [u32; 3] {
+        let Some((r, px, py)) = self.bolge(gy0, gx) else {
+            return [0; 3];
+        };
+        if py + n > (1usize << self.shy) {
+            // Bölge sınırını aşan parça (yalnız sözleşme dışı çağrılar): bit bit.
+            let mut o = [0u32; 3];
+            for i in 0..n {
+                let c = self.code(0, gy0 + i, gx);
+                if c != 0 {
+                    o[usize::from(c - 1)] |= 1 << i;
+                }
+            }
+            return o;
+        }
+        let valid = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+        if self.uv {
+            [
+                (r.uv[0][0][px] >> py) & valid,
+                (r.uv[0][1][px] >> py) & valid,
+                0,
+            ]
+        } else {
+            [
+                (r.y[0][0][px] >> py) & valid,
+                (r.y[0][1][px] >> py) & valid,
+                (r.y[0][2][px] >> py) & valid,
+            ]
+        }
+    }
+
+    /// `gx0` sütunundan başlayan 16 sütunun (tek bölge içinde: `gx0 & mx <= 16`)
+    /// `gy0..gy0 + n` satırlarındaki sütun kenarı bitlerini sınıf başına `out[k][c]`ye
+    /// yazar ve sütunu kenar taşıyanların maskesini (bit `c`) döndürür. Bölge sınırını
+    /// aşan çağrılar sözleşme dışıdır (yanlış kodlar; bellek güvenliği bozulmaz).
+    #[inline]
+    pub fn sutun_karo(&self, gx0: usize, gy0: usize, n: usize, out: &mut [[u32; 16]; 3]) -> u32 {
+        let Some((r, px, py)) = self.bolge(gy0, gx0) else {
+            *out = [[0; 16]; 3];
+            return 0;
+        };
+        if py + n > (1usize << self.shy) || px > 16 {
+            // Bölge satır sınırını aşan parça (ör. kroma şeridinde 8. satırdan 16 satır): sütun sütun.
+            let mut nz = 0u32;
+            for c in 0..16 {
+                let w = self.sutun_bitleri(gx0 + c, gy0, n);
+                out[0][c] = w[0];
+                out[1][c] = w[1];
+                out[2][c] = w[2];
+                nz |= u32::from((w[0] | w[1] | w[2]) != 0) << c;
+            }
+            return nz;
+        }
+        let valid = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+        let mut nz = 0u32;
+        if self.uv {
+            let (a0, a1) = (&r.uv[0][0][px..px + 16], &r.uv[0][1][px..px + 16]);
+            for c in 0..16 {
+                let (w0, w1) = ((a0[c] >> py) & valid, (a1[c] >> py) & valid);
+                out[0][c] = w0;
+                out[1][c] = w1;
+                out[2][c] = 0;
+                nz |= u32::from((w0 | w1) != 0) << c;
+            }
+        } else {
+            let (a0, a1, a2) = (
+                &r.y[0][0][px..px + 16],
+                &r.y[0][1][px..px + 16],
+                &r.y[0][2][px..px + 16],
+            );
+            for c in 0..16 {
+                let (w0, w1, w2) = (
+                    (a0[c] >> py) & valid,
+                    (a1[c] >> py) & valid,
+                    (a2[c] >> py) & valid,
+                );
+                out[0][c] = w0;
+                out[1][c] = w1;
+                out[2][c] = w2;
+                nz |= u32::from((w0 | w1 | w2) != 0) << c;
+            }
+        }
+        nz
+    }
+
+    /// Satır (yatay) kenarları: `gy` satırının bölge sütunu `rx`teki sınıf başına tüm
+    /// sütun bitleri (bölgenin genişliği kadar bit).
+    #[inline(always)]
+    #[must_use]
+    pub fn satir_bolge(&self, gy: usize, rx: usize) -> [u32; 3] {
+        let gy = gy + self.y_ofs;
+        let my = (1usize << self.shy) - 1;
+        let Some(r) = self.sb.get((gy >> self.shy) * self.w + rx) else {
+            return [0; 3];
+        };
+        let py = gy & my;
+        if self.uv {
+            [r.uv[1][0][py], r.uv[1][1][py], 0]
+        } else {
+            [r.y[1][0][py], r.y[1][1][py], r.y[1][2][py]]
+        }
+    }
+
+    /// Satır (yatay) kenarları: `gy` satırında `gx0..gx0 + n` sütunlarının sınıf bit
+    /// kümeleri (`bit i` = sütun `gx0 + i`, `n <= 32`).
+    #[inline]
+    #[must_use]
+    pub fn satir_bitleri(&self, gy: usize, gx0: usize, n: usize) -> [u32; 3] {
+        let Some((r, px, py)) = self.bolge(gy, gx0) else {
+            return [0; 3];
+        };
+        if px + n > (1usize << self.shx) {
+            let mut o = [0u32; 3];
+            for i in 0..n {
+                let c = self.code(1, gy, gx0 + i);
+                if c != 0 {
+                    o[usize::from(c - 1)] |= 1 << i;
+                }
+            }
+            return o;
+        }
+        let valid = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+        if self.uv {
+            [
+                (r.uv[1][0][py] >> px) & valid,
+                (r.uv[1][1][py] >> px) & valid,
+                0,
+            ]
+        } else {
+            [
+                (r.y[1][0][py] >> px) & valid,
+                (r.y[1][1][py] >> px) & valid,
+                (r.y[1][2][py] >> px) & valid,
+            ]
+        }
+    }
+
+    /// Bit maskesini bayt maskesine açar: `rows` satırlık (`satır r` = kernel yerel
+    /// `y_ofs`'tan `r`) `w4` sütunlu, `stride` adımlı çıktı. Çıktı önceden sıfırlanmış
+    /// olmalıdır; yalnız kurulu bitler yazılır.
+    pub fn bayta_ac(
+        &self,
+        dir: usize,
+        row0: usize,
+        rows: usize,
+        w4: usize,
+        out: &mut [u8],
+        stride: usize,
+    ) {
+        if dir == 1 {
+            for r in row0..row0 + rows {
+                for gx0 in (0..w4).step_by(1 << self.shx) {
+                    let nw = (w4 - gx0).min(1 << self.shx);
+                    let w = self.satir_bitleri(r, gx0, nw);
+                    for (k, mut b) in w.into_iter().enumerate() {
+                        while b != 0 {
+                            let x = b.trailing_zeros() as usize;
+                            b &= b - 1;
+                            out[r * stride + gx0 + x] = k as u8 + 1;
+                        }
+                    }
+                }
+            }
+        } else {
+            for gx in 0..w4 {
+                let mut rs = row0;
+                while rs < row0 + rows {
+                    let Some((_, _, py)) = self.bolge(rs, gx) else {
+                        rs += 1;
+                        continue;
+                    };
+                    let n = (row0 + rows - rs).min((1usize << self.shy) - py);
+                    let w = self.sutun_bitleri(gx, rs, n);
+                    for (k, mut b) in w.into_iter().enumerate() {
+                        while b != 0 {
+                            let y = b.trailing_zeros() as usize;
+                            b &= b - 1;
+                            out[(rs + y) * stride + gx] = k as u8 + 1;
+                        }
+                    }
+                    rs += n;
+                }
+            }
+        }
+    }
+}
+
 /// `loop_filter_sb` giriş imzası (modül belgesi).
 pub type LoopFilterSbFn = fn(
     dst: &mut [u8],
@@ -92,11 +407,29 @@ pub type LoopFilterSbFn = fn(
     count: usize,
 );
 
+/// Bit maskeli `loop_filter_sb` giriş imzası: [`LoopFilterSbFn`] ile aynı, kenar maskesi
+/// bayt dizisi yerine [`LfMask`] bit görünümüdür (`mask_stride` yok).
+pub type LoopFilterBitsFn = fn(
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+);
+
 /// Loop filter çekirdek ailesi — dav1d `Dav1dLoopFilterDSPContext`.
 #[derive(Clone, Copy)]
 pub struct LoopFilterDsp {
     /// `loop_filter_sb[düzlem: 0 = luma, 1 = kroma][yön: 0 = h, 1 = v]`.
     pub loop_filter_sb: [[LoopFilterSbFn; 2]; 2],
+    /// Bit maskelerini doğrudan okuyan yerel çekirdekler (AVX512ICL); `None` ise
+    /// [`LoopFilterDsp::run`] bayt maskesine açıp `loop_filter_sb` çağırır.
+    pub bits: Option<[[LoopFilterBitsFn; 2]; 2]>,
 }
 
 impl LoopFilterDsp {
@@ -108,6 +441,7 @@ impl LoopFilterDsp {
                 [scalar::lpf_h_sb_y::<BPC>, scalar::lpf_v_sb_y::<BPC>],
                 [scalar::lpf_h_sb_uv::<BPC>, scalar::lpf_v_sb_uv::<BPC>],
             ],
+            bits: None,
         }
     }
 
@@ -119,6 +453,56 @@ impl LoopFilterDsp {
             crate::frame::BitDepth::Ten => Self::scalar::<10>(),
             crate::frame::BitDepth::Twelve => Self::scalar::<12>(),
         }
+    }
+}
+
+impl LoopFilterDsp {
+    /// Bit maskeli giriş: `loop_filter_sb[plane][dir]` çekirdeğini çalıştırır.
+    ///
+    /// Bit maskelerini yalnız yerel olarak okuyan bir çekirdek yoksa, `y0..y0 + count`
+    /// satırlarının bayt maskesi küçük bir geçici tampona açılır (kernel yerel
+    /// satırları `min(y0, 2)` üst satırla birlikte yeniden tabanlanır) ve bayt
+    /// maskeli çekirdek çağrılır.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run(
+        &self,
+        plane: usize,
+        dir: usize,
+        dst: &mut [u8],
+        stride: usize,
+        mask: LfMask<'_>,
+        level: &[[u8; 4]],
+        lvl_stride: usize,
+        lvl_idx: usize,
+        lut: &LimLut,
+        w4: usize,
+        y0: usize,
+        count: usize,
+    ) {
+        if w4 == 0 || count == 0 {
+            return;
+        }
+        if let Some(b) = &self.bits {
+            b[plane][dir](
+                dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+            );
+            return;
+        }
+        let f = self.loop_filter_sb[plane][dir];
+        let up = y0.min(2);
+        let base = y0 - up;
+        let mut scratch = alloc::vec![0u8; (up + count) * w4];
+        mask.tabanli(base)
+            .bayta_ac(dir, up, count, w4, &mut scratch, w4);
+        let (Some(d), Some(l)) = (
+            dst.get_mut(base * 4 * stride..),
+            level.get(base * lvl_stride..),
+        ) else {
+            return;
+        };
+        f(
+            d, stride, &scratch, w4, l, lvl_stride, lvl_idx, lut, w4, up, count,
+        );
     }
 }
 
@@ -269,6 +653,61 @@ pub fn lpf_sb_skaler_devret<const BPC: u32>(
             stride,
             mask,
             mask_stride,
+            level,
+            lvl_stride,
+            lvl_idx,
+            lut,
+            w4,
+            y0,
+            count,
+        );
+    }
+}
+
+/// Sözleşme dışı bit maskeli girdide skaler devir (bayt maskesine açarak).
+#[cold]
+#[allow(clippy::too_many_arguments)]
+pub fn lpf_sb_skaler_devret_bit<const BPC: u32>(
+    plane: usize,
+    dir: usize,
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
+    lf_skaler_devri_say();
+    if !mask.kapsar(w4, y0 + count) {
+        return;
+    }
+    // Bayt maskesi sözleşmesi: `mask_len >= (y0 + count - 1) * w4 + w4`.
+    let mut scratch = alloc::vec![0u8; (y0 + count) * w4.max(1)];
+    mask.bayta_ac(dir, y0, count, w4, &mut scratch, w4.max(1));
+    if lpf_sb_sozlesmesi::<BPC>(
+        plane,
+        dir,
+        dst.len(),
+        stride,
+        scratch.len(),
+        w4.max(1),
+        level.len(),
+        lvl_stride,
+        lvl_idx,
+        w4,
+        y0,
+        count,
+    ) {
+        let f = LoopFilterDsp::scalar::<BPC>().loop_filter_sb[plane][dir];
+        f(
+            dst,
+            stride,
+            &scratch,
+            w4.max(1),
             level,
             lvl_stride,
             lvl_idx,

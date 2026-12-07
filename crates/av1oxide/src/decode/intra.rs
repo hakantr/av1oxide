@@ -48,6 +48,7 @@ use crate::decode::edge_tree::{
 use crate::decode::ipred_prepare::{
     EdgeCtx, chroma_edge_masks, prepare_intra_edges, prepare_intra_edges_ctx,
 };
+use crate::decode::loopfilter::LpfCtx;
 use crate::decode::probe;
 use crate::decode::refmvs::{Candidate, Mv, RefBlock, RefMvs, TileBounds, get_gmv_2d};
 use crate::decode::refmvs_tmvs::TemporalBlock;
@@ -661,10 +662,8 @@ struct BlockContext {
     ref_pair: [[i8; 32]; 2],
     /// `filter[0]`/`filter[1]` (3 = atanmamış).
     filter: [[u8; 32]; 2],
-    /// `tx_lpf_y` (`env.h:52`): sol/sağ kenar tx log2 boyu.
-    tx_lpf_y: [u8; 32],
-    /// `tx_lpf_uv` (`env.h:53`).
-    tx_lpf_uv: [u8; 32],
+    /// `tx_lpf_y`/`tx_lpf_uv` (`env.h:52-53`): sol/sağ kenar tx log2 boyu, bit kümeleri.
+    lpf: LpfCtx,
 }
 
 impl Default for BlockContext {
@@ -685,8 +684,7 @@ impl Default for BlockContext {
             comp_type: [0; 32],
             ref_pair: [[-1; 32]; 2],
             filter: [[3; 32]; 2],
-            tx_lpf_y: [2; 32],
-            tx_lpf_uv: [1; 32],
+            lpf: LpfCtx::BASLANGIC,
         }
     }
 }
@@ -905,8 +903,7 @@ fn reset_context(ctx: &mut BlockContext, keyframe: bool) {
     ctx.pal_sz.fill(0);
     ctx.filter[0].fill(N_SWITCHABLE_FILTERS);
     ctx.filter[1].fill(N_SWITCHABLE_FILTERS);
-    ctx.tx_lpf_y.fill(2);
-    ctx.tx_lpf_uv.fill(1);
+    ctx.lpf = LpfCtx::BASLANGIC;
     if !keyframe {
         ctx.ref_pair[0].fill(-1);
         ctx.ref_pair[1].fill(-1);
@@ -3140,8 +3137,6 @@ impl<'a> Dec<'a> {
         let b_dim = t::BLOCK_DIMENSIONS[usize::from(bs)];
         let bw4 = usize::from(b_dim[0]);
         let bh4 = usize::from(b_dim[1]);
-        let bx4 = self.bx & 31;
-        let by4 = self.by & 31;
         let ss_hor = self.ss_hor;
         let ss_ver = self.ss_ver;
         let has_chroma = self.has_chroma
@@ -3199,13 +3194,9 @@ impl<'a> Dec<'a> {
         let lf = self.lf.as_mut().expect("lf");
         let above = &mut self.blocks.above[above_idx];
         let left = &mut self.blocks.left;
-        let ay = &mut above.tx_lpf_y[bx4..];
-        let ly = &mut left.tx_lpf_y[by4..];
+        let ay = &mut above.lpf;
+        let ly = &mut left.lpf;
         if has_chroma {
-            let cbx4 = bx4 >> ss_hor;
-            let cby4 = by4 >> ss_ver;
-            let auv = &mut above.tx_lpf_uv[cbx4..];
-            let luv = &mut left.tx_lpf_uv[cby4..];
             if intra {
                 lf.create_mask_intra(
                     self.bx,
@@ -3218,7 +3209,7 @@ impl<'a> Dec<'a> {
                     lv,
                     ay,
                     ly,
-                    Some((auv, luv)),
+                    true,
                 );
             } else {
                 lf.create_mask_inter(
@@ -3234,7 +3225,7 @@ impl<'a> Dec<'a> {
                     lv,
                     ay,
                     ly,
-                    Some((auv, luv)),
+                    true,
                 );
             }
         } else if intra {
@@ -3249,7 +3240,7 @@ impl<'a> Dec<'a> {
                 lv,
                 ay,
                 ly,
-                None,
+                false,
             );
         } else {
             lf.create_mask_inter(
@@ -3265,7 +3256,7 @@ impl<'a> Dec<'a> {
                 lv,
                 ay,
                 ly,
-                None,
+                false,
             );
         }
     }
@@ -3394,8 +3385,10 @@ impl<'a> Dec<'a> {
                 } else {
                     tile_col * lf.align_h + by
                 };
-                lf.tx_right_y[dst..dst + step]
-                    .copy_from_slice(&self.blocks.left.tx_lpf_y[yoff..yoff + step]);
+                self.blocks
+                    .left
+                    .lpf
+                    .y_bayt(yoff, &mut lf.tx_right_y[dst..dst + step]);
                 let uvoff = yoff >> self.ss_ver;
                 let uvn = step >> self.ss_ver;
                 let uvdst = if lf.tile_local {
@@ -3403,8 +3396,10 @@ impl<'a> Dec<'a> {
                 } else {
                     tile_col * (lf.align_h >> self.ss_ver) + (by >> self.ss_ver)
                 };
-                lf.tx_right_uv[uvdst..uvdst + uvn]
-                    .copy_from_slice(&self.blocks.left.tx_lpf_uv[uvoff..uvoff + uvn]);
+                self.blocks
+                    .left
+                    .lpf
+                    .uv_bayt(uvoff, &mut lf.tx_right_uv[uvdst..uvdst + uvn]);
             }
             // SB satırı boru hattı: satır bitti (süzgeç verisi dâhil).
             if let Some(kanca) = satir_bitti.as_deref_mut() {
@@ -3442,8 +3437,9 @@ impl<'a> Dec<'a> {
                 let lx0 = col_start.saturating_sub(sbx * 32).min(32);
                 let lx1 = col_end.saturating_sub(sbx * 32).min(32);
                 if lx0 < lx1 {
-                    lf.row_lpf_y[dst_base + sbx][lx0..lx1]
-                        .copy_from_slice(&self.blocks.above[src_base + sbx].tx_lpf_y[lx0..lx1]);
+                    self.blocks.above[src_base + sbx]
+                        .lpf
+                        .y_bayt(lx0, &mut lf.row_lpf_y[dst_base + sbx][lx0..lx1]);
                 }
                 let uv_step = 32 >> self.ss_hor;
                 let uv_x0 = (col_start >> self.ss_hor)
@@ -3453,9 +3449,9 @@ impl<'a> Dec<'a> {
                     .saturating_sub(sbx * uv_step)
                     .min(32);
                 if uv_x0 < uv_x1 {
-                    lf.row_lpf_uv[dst_base + sbx][uv_x0..uv_x1].copy_from_slice(
-                        &self.blocks.above[src_base + sbx].tx_lpf_uv[uv_x0..uv_x1],
-                    );
+                    self.blocks.above[src_base + sbx]
+                        .lpf
+                        .uv_bayt(uv_x0, &mut lf.row_lpf_uv[dst_base + sbx][uv_x0..uv_x1]);
                 }
             }
         }
@@ -13568,11 +13564,11 @@ mod tests {
         h.tiling.cols = 64;
         h.tiling.rows = 64;
         let lf = crate::decode::loopfilter::LfFrame::new(&h, 16_384, 16_384, 0, 0, true, &b).err();
-        assert_eq!(lf, Some(butce_hatasi(16_384 * 16_384 * 4)));
+        assert_eq!(lf, Some(butce_hatasi(16_384 * 16_385 * 4)));
         let mv = RefMvs::new(65536, 65536, crate::dsp::refmvs::RefmvsDsp::SCALAR, &b).err();
         assert_eq!(mv, Some(butce_hatasi(16_384 * 16_384 * 12)));
         let bloklar = Blocks::new(512, 64, &b).err();
-        assert_eq!(bloklar, Some(butce_hatasi(512 * 64 * 624)));
+        assert_eq!(bloklar, Some(butce_hatasi(512 * 64 * 572)));
         // `usize` sınırında: taşma hatası, panik yok.
         for (w, h) in [
             (usize::MAX - 64, 64),

@@ -610,6 +610,8 @@ impl DspDispatch {
         let mut mc_icl8 = 0u32;
         // 8 bpc AVX512ICL ile kurulan `fgy` + `fguv[0..3]` yuvası sayısı (4 = hepsi).
         let mut fg_icl8 = 0u32;
+        // Bit derinliği başına AVX512ICL ile kurulan `loop_filter_sb` yuvası sayısı (4 = hepsi).
+        let mut lf_icl = [0u32; 3];
         for &(rank, index, yuva) in kurulum_sirasi() {
             let (index, yuva) = (usize::from(index), usize::from(yuva));
             if !self.duzey_belirteci(rank) || dolu[yuva / 64] & (1u64 << (yuva % 64)) != 0 {
@@ -686,7 +688,16 @@ impl DspDispatch {
                         IsaEntry::IpredCflAc(i, f) => t.ipred.cfl_ac[i] = f,
                         IsaEntry::IpredCflPred(i, f) => t.ipred.cfl_pred[i] = f,
                         IsaEntry::IpredPalPred(f) => t.ipred.pal_pred = f,
-                        IsaEntry::LfSb(plane, dir, f) => t.lf.loop_filter_sb[plane][dir] = f,
+                        IsaEntry::LfSb(plane, dir, f) => {
+                            t.lf.loop_filter_sb[plane][dir] = f;
+                            if candidate.implementation == "avx512icl" {
+                                lf_icl[match candidate.bit_depth {
+                                    8 => 0,
+                                    10 => 1,
+                                    _ => 2,
+                                }] += 1;
+                            }
+                        }
                         IsaEntry::LrWiener(i, f) => t.lr.wiener[i] = f,
                         IsaEntry::LrSgr(i, f) => t.lr.sgr[i] = f,
                         IsaEntry::PalIdxFinish(_)
@@ -701,6 +712,18 @@ impl DspDispatch {
             self.installed[index / 64] |= 1u64 << (index % 64);
         }
         self.tables[0].mc_paketli8 = if mc_icl8 == 20 { self.avx512icl } else { None };
+        #[cfg(target_arch = "x86_64")]
+        if let Some(tok) = self.avx512icl {
+            if lf_icl[0] == 4 {
+                self.tables[0].lf.bits = Some(x86::lf_avx512::loop_filter_bits_table(tok));
+            }
+            if lf_icl[1] == 4 {
+                self.tables[1].lf.bits = Some(x86::lf16_avx512::loop_filter_bits_table::<10>(tok));
+            }
+            if lf_icl[2] == 4 {
+                self.tables[2].lf.bits = Some(x86::lf16_avx512::loop_filter_bits_table::<12>(tok));
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         {
             self.tables[0].fg.fg8 = match self.avx512icl {
