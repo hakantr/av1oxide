@@ -26,7 +26,24 @@ use core::arch::aarch64::{
 
 use super::mem::{chunk, chunk_mut};
 use crate::cpu::NeonToken;
-use crate::dsp::lf::{LimLut, LoopFilterSbFn};
+use crate::dsp::lf::{LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn};
+
+/// Bit maskeli `loop_filter_sb` girişleri (`[plane][dir]`, dav1d `vmask` düzeni):
+/// kenar bitleri [`LfMask`]'ten doğrudan okunur, bayt maskesine açma ve geçici tampon
+/// yoktur. `NeonToken` NEON tespitinin kanıtıdır.
+#[must_use]
+pub fn loop_filter_bits_table<const BPC: u32>(_neon: NeonToken) -> [[LoopFilterBitsFn; 2]; 2] {
+    [
+        [
+            super::giris::lf_sb_bit::<BPC, 0, 0>,
+            super::giris::lf_sb_bit::<BPC, 0, 1>,
+        ],
+        [
+            super::giris::lf_sb_bit::<BPC, 1, 0>,
+            super::giris::lf_sb_bit::<BPC, 1, 1>,
+        ],
+    ]
+}
 
 /// `loop_filter_sb[PLANE][DIR]` için `NeonToken`-kapılı giriş fonksiyonu döndürür.
 #[must_use]
@@ -843,7 +860,6 @@ pub(super) fn lpf_sb_neon<const BPC: u32, const PLANE: usize, const DIR: usize>(
     y0: usize,
     count: usize,
 ) {
-    let bpp = if BPC == 8 { 1 } else { 2 };
     let max_v = if PLANE == 0 { 3 } else { 2 };
     if DIR == 0 {
         for gx in 1..w4 {
@@ -852,25 +868,7 @@ pub(super) fn lpf_sb_neon<const BPC: u32, const PLANE: usize, const DIR: usize>(
                 if v == 0 || v > max_v {
                     continue;
                 }
-                let l = level_or(
-                    level,
-                    gy * lvl_stride + gx,
-                    gy * lvl_stride + gx - 1,
-                    lvl_idx,
-                );
-                if l == 0 || l >= 64 {
-                    continue;
-                }
-                let off = gy * 4 * stride + gx * 4 * bpp;
-                let wd = if PLANE == 0 {
-                    4 << (v - 1)
-                } else {
-                    4 + 2 * usize::from(v - 1)
-                };
-                if (gx == 1 && wd > 8) || (wd >= 16 && off + 3 * stride + 7 * bpp > dst.len()) {
-                    continue;
-                }
-                filter_h_edge::<BPC>(dst, off, stride, wd, l, lut);
+                kenar_h::<BPC, PLANE>(dst, stride, level, lvl_stride, lvl_idx, lut, gx, gy, v);
             }
         }
     } else {
@@ -883,25 +881,165 @@ pub(super) fn lpf_sb_neon<const BPC: u32, const PLANE: usize, const DIR: usize>(
                 if v == 0 || v > max_v {
                     continue;
                 }
-                let l = level_or(
-                    level,
-                    gy * lvl_stride + gx,
-                    (gy - 1) * lvl_stride + gx,
-                    lvl_idx,
-                );
-                if l == 0 || l >= 64 {
-                    continue;
+                kenar_v::<BPC, PLANE>(dst, stride, level, lvl_stride, lvl_idx, lut, gx, gy, v);
+            }
+        }
+    }
+}
+
+/// Sütun kenarı `(gx, gy)` (`dir == 0`, yatay süzme), sınıf kodu `v` (`1..=3`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn kenar_h<const BPC: u32, const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    gx: usize,
+    gy: usize,
+    v: u8,
+) {
+    let bpp = if BPC == 8 { 1 } else { 2 };
+    let l = level_or(
+        level,
+        gy * lvl_stride + gx,
+        gy * lvl_stride + gx - 1,
+        lvl_idx,
+    );
+    if l == 0 || l >= 64 {
+        return;
+    }
+    let off = gy * 4 * stride + gx * 4 * bpp;
+    let wd = if PLANE == 0 {
+        4 << (v - 1)
+    } else {
+        4 + 2 * usize::from(v - 1)
+    };
+    if (gx == 1 && wd > 8) || (wd >= 16 && off + 3 * stride + 7 * bpp > dst.len()) {
+        return;
+    }
+    filter_h_edge::<BPC>(dst, off, stride, wd, l, lut);
+}
+
+/// Satır kenarı `(gx, gy)` (`dir == 1`, dikey süzme, `gy >= 1`), sınıf kodu `v` (`1..=3`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn kenar_v<const BPC: u32, const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    gx: usize,
+    gy: usize,
+    v: u8,
+) {
+    let bpp = if BPC == 8 { 1 } else { 2 };
+    let l = level_or(
+        level,
+        gy * lvl_stride + gx,
+        (gy - 1) * lvl_stride + gx,
+        lvl_idx,
+    );
+    if l == 0 || l >= 64 {
+        return;
+    }
+    let off = gy * 4 * stride + gx * 4 * bpp;
+    let wd = if PLANE == 0 {
+        4 << (v - 1)
+    } else {
+        4 + 2 * usize::from(v - 1)
+    };
+    if (gy == 1 && wd > 8) || (wd >= 16 && off + 6 * stride + 4 * bpp > dst.len()) {
+        return;
+    }
+    filter_v_edge::<BPC>(dst, off, stride, wd, l, lut);
+}
+
+/// Bit kümesinin en yüksek sınıfı (`b[2]` > `b[1]` > `b[0]`; bayt açmadaki ve dav1d
+/// `vmask[0] |= vmask[1] |= vmask[2]` önceliğiyle aynı) → sınıf kodu `1..=3`.
+#[inline(always)]
+fn sinif_kodu(b: &[u32; 3], i: u32) -> u8 {
+    if (b[2] >> i) & 1 != 0 {
+        3
+    } else if (b[1] >> i) & 1 != 0 {
+        2
+    } else {
+        1
+    }
+}
+
+/// Bit maskeli çekirdek ([`LoopFilterBitsFn`] gövdesi): bayt maskeli
+/// [`lpf_sb_neon`] ile aynı kenarları aynı sırayla süzer (sütun kenarlarında `gx`
+/// dış, `gy` artan; satır kenarlarında `gy` dış, `gx` artan). Kenar bitleri bölge
+/// sınırında parçalanarak sınıf kelimelerinden okunur; kurulu bitler
+/// `trailing_zeros` ile yürünür.
+#[target_feature(enable = "neon")]
+pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
+    let end = y0 + count;
+    if DIR == 0 {
+        let my = (1usize << mask.shy) - 1;
+        for gx in 1..w4 {
+            let mut rs = y0;
+            while rs < end {
+                let n = (end - rs).min(my + 1 - ((rs + mask.y_ofs) & my));
+                let b = mask.sutun_bitleri(gx, rs, n);
+                let mut hepsi = b[0] | b[1] | b[2];
+                while hepsi != 0 {
+                    let i = hepsi.trailing_zeros();
+                    hepsi &= hepsi - 1;
+                    kenar_h::<BPC, PLANE>(
+                        dst,
+                        stride,
+                        level,
+                        lvl_stride,
+                        lvl_idx,
+                        lut,
+                        gx,
+                        rs + i as usize,
+                        sinif_kodu(&b, i),
+                    );
                 }
-                let off = gy * 4 * stride + gx * 4 * bpp;
-                let wd = if PLANE == 0 {
-                    4 << (v - 1)
-                } else {
-                    4 + 2 * usize::from(v - 1)
-                };
-                if (gy == 1 && wd > 8) || (wd >= 16 && off + 6 * stride + 4 * bpp > dst.len()) {
-                    continue;
+                rs += n;
+            }
+        }
+    } else {
+        let wr = 1usize << mask.shx;
+        for gy in y0.max(1)..end {
+            let mut gx0 = 0usize;
+            while gx0 < w4 {
+                let b = mask.satir_bitleri(gy, gx0, (w4 - gx0).min(wr));
+                let mut hepsi = b[0] | b[1] | b[2];
+                while hepsi != 0 {
+                    let i = hepsi.trailing_zeros();
+                    hepsi &= hepsi - 1;
+                    kenar_v::<BPC, PLANE>(
+                        dst,
+                        stride,
+                        level,
+                        lvl_stride,
+                        lvl_idx,
+                        lut,
+                        gx0 + i as usize,
+                        gy,
+                        sinif_kodu(&b, i),
+                    );
                 }
-                filter_v_edge::<BPC>(dst, off, stride, wd, l, lut);
+                gx0 += wr;
             }
         }
     }

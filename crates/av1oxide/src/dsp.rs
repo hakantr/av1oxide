@@ -614,6 +614,9 @@ impl DspDispatch {
         // (0 = yok, 1 = SSSE3, 2 = AVX2, 3 = AVX512ICL): bit maskeli girişler yuvayı kuran
         // düzeyden seçilir.
         let mut lf_kazanan = [[[0u8; 2]; 2]; 3];
+        // Bit derinliği başına NEON ile kurulan `loop_filter_sb` yuvası sayısı (4 = hepsi).
+        #[cfg(target_arch = "aarch64")]
+        let mut lf_neon = [0u32; 3];
         for &(rank, index, yuva) in kurulum_sirasi() {
             let (index, yuva) = (usize::from(index), usize::from(yuva));
             if !self.duzey_belirteci(rank) || dolu[yuva / 64] & (1u64 << (yuva % 64)) != 0 {
@@ -702,6 +705,14 @@ impl DspDispatch {
                                 "avx512icl" => 3,
                                 _ => 0,
                             };
+                            #[cfg(target_arch = "aarch64")]
+                            if candidate.implementation == "neon" {
+                                lf_neon[match candidate.bit_depth {
+                                    8 => 0,
+                                    10 => 1,
+                                    _ => 2,
+                                }] += 1;
+                            }
                         }
                         IsaEntry::LrWiener(i, f) => t.lr.wiener[i] = f,
                         IsaEntry::LrSgr(i, f) => t.lr.sgr[i] = f,
@@ -720,6 +731,20 @@ impl DspDispatch {
         #[cfg(target_arch = "x86_64")]
         for bd in 0..3 {
             self.tables[bd].lf.bits = self.lf_bit_tablosu(bd, &lf_kazanan[bd]);
+        }
+        // NEON: dört `loop_filter_sb` yuvası NEON ile kurulduysa bit maskeli girişler
+        // (bayt maskesine açma ve geçici tampon olmadan, dav1d `vmask` düzeni).
+        #[cfg(target_arch = "aarch64")]
+        if let Some(tok) = self.neon_token() {
+            if lf_neon[0] == 4 {
+                self.tables[0].lf.bits = Some(arm::lf::loop_filter_bits_table::<8>(tok));
+            }
+            if lf_neon[1] == 4 {
+                self.tables[1].lf.bits = Some(arm::lf::loop_filter_bits_table::<10>(tok));
+            }
+            if lf_neon[2] == 4 {
+                self.tables[2].lf.bits = Some(arm::lf::loop_filter_bits_table::<12>(tok));
+            }
         }
         #[cfg(target_arch = "x86_64")]
         {

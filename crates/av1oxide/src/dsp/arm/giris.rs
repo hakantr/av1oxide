@@ -36,7 +36,9 @@ use crate::dsp::ipred::{
     pal_pred_skaler_devret, pal_pred_sozlesmesi,
 };
 use crate::dsp::itx::{TxSize, TxType, itx_skaler_devret, itx8_sozlesmesi, itx16_sozlesmesi};
-use crate::dsp::lf::{LimLut, lpf_sb_skaler_devret, lpf_sb_sozlesmesi};
+use crate::dsp::lf::{
+    LfMask, LimLut, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
+};
 use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrParams, sgr_skaler_devret, sgr_sozlesmesi, wiener_skaler_devret,
     wiener_sozlesmesi,
@@ -986,6 +988,53 @@ pub(super) fn lf_sb<const BPC: u32, const PLANE: usize, const DIR: usize>(
             w4,
             y0,
             count,
+        )
+    }
+}
+
+/// Bit maskeli `loop_filter_sb[PLANE][DIR]` NEON girişi ([`LoopFilterBitsFn`]):
+/// sözleşme `mask.kapsar` + bayt maskesinin yerine konan `lpf_sb_sozlesmesi` ile
+/// (x86 AVX512ICL bit girişiyle aynı); sözleşme dışı girdide skaler devir.
+///
+/// [`LoopFilterBitsFn`]: crate::dsp::lf::LoopFilterBitsFn
+pub(super) fn lf_sb_bit<const BPC: u32, const PLANE: usize, const DIR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
+    // Bayt maskesi sözleşmesi bit maskesinde yerini `kapsar` denetimine bırakır
+    // (`mask_len`/`mask_stride` kısıtları sağlanmış sayılır).
+    if !mask.kapsar(w4, y0 + count)
+        || !lpf_sb_sozlesmesi::<BPC>(
+            PLANE,
+            DIR,
+            dst.len(),
+            stride,
+            (y0 + count) * w4.max(1),
+            w4.max(1),
+            level.len(),
+            lvl_stride,
+            lvl_idx,
+            w4,
+            y0,
+            count,
+        )
+    {
+        return lpf_sb_skaler_devret_bit::<BPC>(
+            PLANE, DIR, dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+        );
+    }
+    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`lf::loop_filter_bits_table`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: `mask.kapsar` bölge erişimlerini, `lpf_sb_sozlesmesi` `dst` ve `level` boyutlarını O(1) denetledi; erişimler dilim denetimlidir. (3) hizalama/takma ad: `dst` tek `&mut`, `mask`/`level`/`lut` `&`.
+    unsafe {
+        super::lf::lpf_sb_neon_bit::<BPC, PLANE, DIR>(
+            dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
         )
     }
 }
