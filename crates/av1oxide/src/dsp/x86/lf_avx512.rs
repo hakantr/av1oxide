@@ -41,13 +41,14 @@ use core::arch::x86_64::{
     __m512i, _mm512_add_epi8, _mm512_add_epi16, _mm512_adds_epi8, _mm512_adds_epu8,
     _mm512_and_si512, _mm512_castsi128_si512, _mm512_castsi512_si128, _mm512_cmpeq_epi8_mask,
     _mm512_cmpge_epu8_mask, _mm512_cmpgt_epu8_mask, _mm512_cmple_epu8_mask, _mm512_cmplt_epu8_mask,
-    _mm512_cmpneq_epi8_mask, _mm512_extracti32x4_epi32, _mm512_inserti32x4, _mm512_mask_blend_epi8,
-    _mm512_maskz_mov_epi8, _mm512_or_si512, _mm512_packus_epi16, _mm512_permutexvar_epi8,
-    _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_slli_epi16,
-    _mm512_srai_epi16, _mm512_srli_epi16, _mm512_sub_epi16, _mm512_subs_epi8, _mm512_subs_epu8,
-    _mm512_unpackhi_epi8, _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64,
-    _mm512_unpacklo_epi8, _mm512_unpacklo_epi16, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
-    _mm512_xor_si512, _mm512_zextsi128_si512,
+    _mm512_cmpneq_epi8_mask, _mm512_extracti32x4_epi32, _mm512_inserti32x4, _mm512_maddubs_epi16,
+    _mm512_mask_blend_epi8, _mm512_maskz_mov_epi8, _mm512_mulhrs_epi16, _mm512_or_si512,
+    _mm512_packus_epi16, _mm512_permutexvar_epi8, _mm512_set1_epi8, _mm512_set1_epi16,
+    _mm512_setzero_si512, _mm512_slli_epi16, _mm512_srai_epi16, _mm512_srli_epi16,
+    _mm512_sub_epi16, _mm512_subs_epi8, _mm512_subs_epu8, _mm512_unpackhi_epi8,
+    _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpackhi_epi64, _mm512_unpacklo_epi8,
+    _mm512_unpacklo_epi16, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64, _mm512_xor_si512,
+    _mm512_zextsi128_si512,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -1585,74 +1586,53 @@ macro_rules! genis_dar {
     }};
 }
 
-/// Bir yarıda wd8 çıktıları (`p2..q2`).
+/// Bir yarıda wd8 çıktıları (`p2..q2`): kayan toplam (her çıktı bir
+/// öncekinden dört terimlik farkla; ilk toplama yuvarlama sabiti 4 katılır).
 macro_rules! duz8_yari {
     ($x:expr) => {{
         let x: &[__m512i; 14] = $x;
         let (p3, p2, p1, p0, q0, q1, q2, q3) = (x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10]);
-        [
-            yuv3(t16(t16(t16(k2(p3), p3), k2(p2)), t16(t16(p1, p0), q0))),
-            yuv3(t16(t16(k2(p3), p2), t16(t16(k2(p1), p0), t16(q0, q1)))),
-            yuv3(t16(t16(t16(p3, p2), t16(p1, k2(p0))), t16(t16(q0, q1), q2))),
-            yuv3(t16(t16(t16(p2, p1), t16(p0, k2(q0))), t16(t16(q1, q2), q3))),
-            yuv3(t16(t16(t16(p1, p0), t16(q0, k2(q1))), t16(q2, k2(q3)))),
-            yuv3(t16(t16(t16(p0, q0), t16(q1, k2(q2))), t16(k2(q3), q3))),
-        ]
+        let sh = |v: __m512i| _mm512_srli_epi16::<3>(v);
+        // 3·p3 + 2·p2 + p1 + p0 + q0 + 4
+        let mut s = t16(
+            t16(t16(k2(p3), p3), k2(p2)),
+            t16(t16(p1, p0), t16(q0, _mm512_set1_epi16(4))),
+        );
+        let mut o = [s; 6];
+        o[0] = sh(s);
+        s = kaydir16(s, p1, q1, p3, p2);
+        o[1] = sh(s);
+        s = kaydir16(s, p0, q2, p3, p1);
+        o[2] = sh(s);
+        s = kaydir16(s, q0, q3, p3, p0);
+        o[3] = sh(s);
+        s = kaydir16(s, q1, q3, p2, q0);
+        o[4] = sh(s);
+        s = kaydir16(s, q2, q3, p1, q1);
+        o[5] = sh(s);
+        o
     }};
 }
 
-/// Bir yarıda wd6 çıktıları (`p1..q1`).
+/// Bir yarıda wd6 çıktıları (`p1..q1`): kayan toplam.
 macro_rules! duz6_yari {
     ($x:expr) => {{
         let x: &[__m512i; 14] = $x;
         let (p2, p1, p0, q0, q1, q2) = (x[4], x[5], x[6], x[7], x[8], x[9]);
-        [
-            yuv3(t16(t16(t16(k2(p2), p2), k2(p1)), t16(k2(p0), q0))),
-            yuv3(t16(t16(p2, k2(p1)), t16(t16(k2(p0), k2(q0)), q1))),
-            yuv3(t16(t16(p1, k2(p0)), t16(t16(k2(q0), k2(q1)), q2))),
-            yuv3(t16(t16(p0, k2(q0)), t16(k2(q1), t16(k2(q2), q2)))),
-        ]
-    }};
-}
-
-/// Bir yarıda wd16 çıktıları (`p5..q5`): dav1d gibi kayan toplamla; her
-/// çıktı bir öncekinden dört terimlik farkla elde edilir.
-macro_rules! duz16_yari {
-    ($x:expr) => {{
-        let x: &[__m512i; 14] = $x;
-        let (p6, p5, p4, p3, p2, p1, p0) = (x[0], x[1], x[2], x[3], x[4], x[5], x[6]);
-        let (q0, q1, q2, q3, q4, q5, q6) = (x[7], x[8], x[9], x[10], x[11], x[12], x[13]);
-        let sh = |v: __m512i| _mm512_srli_epi16::<4>(v);
-        // 7·p6 + 2·p5 + 2·p4 + p3 + p2 + p1 + p0 + q0 + 8
-        let p6x7 = _mm512_sub_epi16(_mm512_slli_epi16::<3>(p6), p6);
+        let sh = |v: __m512i| _mm512_srli_epi16::<3>(v);
+        // 3·p2 + 2·p1 + 2·p0 + q0 + 4
         let mut s = t16(
-            t16(p6x7, k2(t16(p5, p4))),
-            t16(t16(t16(p3, p2), t16(p1, p0)), t16(q0, _mm512_set1_epi16(8))),
+            t16(t16(k2(p2), p2), t16(k2(p1), k2(p0))),
+            t16(q0, _mm512_set1_epi16(4)),
         );
-        let mut o = [s; 12];
+        let mut o = [s; 4];
         o[0] = sh(s);
-        s = kaydir16(s, p3, q1, p6, p6);
+        s = kaydir16(s, q0, q1, p2, p2);
         o[1] = sh(s);
-        s = kaydir16(s, p2, q2, p6, p5);
+        s = kaydir16(s, q1, q2, p2, p1);
         o[2] = sh(s);
-        s = kaydir16(s, p1, q3, p6, p4);
+        s = kaydir16(s, q2, q2, p1, p0);
         o[3] = sh(s);
-        s = kaydir16(s, p0, q4, p6, p3);
-        o[4] = sh(s);
-        s = kaydir16(s, q0, q5, p6, p2);
-        o[5] = sh(s);
-        s = kaydir16(s, q1, q6, p6, p1);
-        o[6] = sh(s);
-        s = kaydir16(s, q2, q6, p5, p0);
-        o[7] = sh(s);
-        s = kaydir16(s, q3, q6, p4, q0);
-        o[8] = sh(s);
-        s = kaydir16(s, q4, q6, p3, q1);
-        o[9] = sh(s);
-        s = kaydir16(s, q5, q6, p2, q2);
-        o[10] = sh(s);
-        s = kaydir16(s, q6, q6, p1, q3);
-        o[11] = sh(s);
         o
     }};
 }
@@ -1695,21 +1675,99 @@ macro_rules! genis_duz6 {
     }};
 }
 
-/// Luma wd16 düz süzgeci: `use16` şeritlerinde `p5..q5`.
+/// Luma wd16 düz süzgeci: `use16` şeritlerinde `p5..q5` (dav1d yöntemi: iki
+/// girdi baytı `punpck` ile eşlenip `pmaddubsw` ile ağırlıklı toplanır; kayan
+/// toplam yalnız iki 16 bit yazmaçta (lo/hi) tutulur, çıktı `pmulhrsw` ile
+/// `(s + 8) >> 4` yuvarlanır).
 macro_rules! genis_duz16 {
     ($o:expr, $m:expr) => {{
         let o: &mut [__m512i; 14] = $o;
         let m: u64 = $m;
-        let z = _mm512_setzero_si512();
-        let (mut lo, mut hi) = ([z; 14], [z; 14]);
-        for k in 0..14 {
-            lo[k] = _mm512_unpacklo_epi8(o[k], z);
-            hi[k] = _mm512_unpackhi_epi8(o[k], z);
+        let (p6, p5, p4, p3, p2, p1, p0) = (o[0], o[1], o[2], o[3], o[4], o[5], o[6]);
+        let (q0, q1, q2, q3, q4, q5, q6) = (o[7], o[8], o[9], o[10], o[11], o[12], o[13]);
+        // Bayt çifti ağırlıkları (alt bayt ilk girdinin, üst bayt ikincinin).
+        let w71 = _mm512_set1_epi16(0x0107);
+        let w22 = _mm512_set1_epi16(0x0202);
+        let w11 = _mm512_set1_epi16(0x0101);
+        let wm1 = _mm512_set1_epi16(0x01FF); // (-1, +1)
+        let r2048 = _mm512_set1_epi16(2048);
+        macro_rules! cift {
+            ($a:expr, $b:expr) => {{
+                let (a, b) = ($a, $b);
+                (_mm512_unpacklo_epi8(a, b), _mm512_unpackhi_epi8(a, b))
+            }};
         }
-        let a = duz16_yari!(&lo);
-        let b = duz16_yari!(&hi);
+        macro_rules! topla {
+            ($s:expr, $c:expr, $w:expr) => {{
+                let (c, w) = ($c, $w);
+                (
+                    _mm512_add_epi16($s.0, _mm512_maddubs_epi16(c.0, w)),
+                    _mm512_add_epi16($s.1, _mm512_maddubs_epi16(c.1, w)),
+                )
+            }};
+        }
+        macro_rules! cikti {
+            ($s:expr) => {{
+                let s = $s;
+                _mm512_packus_epi16(
+                    _mm512_mulhrs_epi16(s.0, r2048),
+                    _mm512_mulhrs_epi16(s.1, r2048),
+                )
+            }};
+        }
+        // p6·7 + p5·2 + p4·2 + p3 + p2 + p1 + p0 + q0
+        let c63 = cift!(p6, p3);
+        let mut s = (
+            _mm512_maddubs_epi16(c63.0, w71),
+            _mm512_maddubs_epi16(c63.1, w71),
+        );
+        s = topla!(s, cift!(p5, p4), w22);
+        s = topla!(s, cift!(p2, p1), w11);
+        s = topla!(s, cift!(p0, q0), w11);
+        let mut r = [p5; 12];
+        r[0] = cikti!(s);
+        // Her adım: iki (çıkan, giren) çifti; ağırlık (-1, +1).
+        s = topla!(s, c63, wm1);
+        let c61 = cift!(p6, q1);
+        s = topla!(s, c61, wm1);
+        r[1] = cikti!(s);
+        s = topla!(s, cift!(p6, p2), wm1);
+        let c52 = cift!(p5, q2);
+        s = topla!(s, c52, wm1);
+        r[2] = cikti!(s);
+        s = topla!(s, cift!(p6, p1), wm1);
+        let c43 = cift!(p4, q3);
+        s = topla!(s, c43, wm1);
+        r[3] = cikti!(s);
+        s = topla!(s, cift!(p6, p0), wm1);
+        let c34 = cift!(p3, q4);
+        s = topla!(s, c34, wm1);
+        r[4] = cikti!(s);
+        s = topla!(s, cift!(p6, q0), wm1);
+        let c25 = cift!(p2, q5);
+        s = topla!(s, c25, wm1);
+        r[5] = cikti!(s);
+        let c16 = cift!(p1, q6);
+        s = topla!(s, c61, wm1);
+        s = topla!(s, c16, wm1);
+        r[6] = cikti!(s);
+        s = topla!(s, c52, wm1);
+        s = topla!(s, cift!(p0, q6), wm1);
+        r[7] = cikti!(s);
+        s = topla!(s, c43, wm1);
+        s = topla!(s, cift!(q0, q6), wm1);
+        r[8] = cikti!(s);
+        s = topla!(s, c34, wm1);
+        s = topla!(s, cift!(q1, q6), wm1);
+        r[9] = cikti!(s);
+        s = topla!(s, c25, wm1);
+        s = topla!(s, cift!(q2, q6), wm1);
+        r[10] = cikti!(s);
+        s = topla!(s, c16, wm1);
+        s = topla!(s, cift!(q3, q6), wm1);
+        r[11] = cikti!(s);
         for j in 0..12 {
-            o[1 + j] = _mm512_mask_blend_epi8(m, o[1 + j], _mm512_packus_epi16(a[j], b[j]));
+            o[1 + j] = _mm512_mask_blend_epi8(m, o[1 + j], r[j]);
         }
     }};
 }
@@ -2363,13 +2421,6 @@ fn t16(a: __m512i, b: __m512i) -> __m512i {
 #[inline]
 fn k2(a: __m512i) -> __m512i {
     _mm512_slli_epi16::<1>(a)
-}
-
-/// `(v + 4) >> 3`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-#[inline]
-fn yuv3(v: __m512i) -> __m512i {
-    _mm512_srli_epi16::<3>(_mm512_add_epi16(v, _mm512_set1_epi16(4)))
 }
 
 /// `s + a + b − c − d` (16 bit kayan toplam adımı).
