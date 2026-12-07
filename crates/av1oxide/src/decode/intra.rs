@@ -1050,6 +1050,10 @@ struct McGeo<'a> {
     /// içindeyken `simd16_sozlesmesi` kaynak koşulları blok başına denetim
     /// gerektirmez.
     kaynak16: bool,
+    /// Yalnız düzlem 1 girdisinde anlamlı: düzlem 2 (V) ile geometri, bayrak ve
+    /// kaynak kanıtları birebir aynı (veri dilimi hariç) -> `mc_sik_uv` ortak
+    /// hesabı bir kez yapar.
+    uv_ayni: bool,
 }
 
 /// [`McGeo`] tablosu: her `(referans, düzlem)` için geometri ve dilim.
@@ -1099,8 +1103,16 @@ fn mc_geo_kur<'a>(
                         .checked_mul(r.pic.stride[p])
                         .and_then(|v| v.checked_add(crate::dsp::mc::MC_KUYRUK))
                         .is_some_and(|v| v <= r.pic.data[p].len()),
+                uv_ayni: false,
             };
         }
+        let (u, v) = (satir[1], satir[2]);
+        satir[1].uv_ayni = u.ok
+            && v.ok
+            && (u.w, u.h, u.stride, u.mmx, u.mmy, u.shx, u.shy)
+                == (v.w, v.h, v.stride, v.mmx, v.mmy, v.shx, v.shy)
+            && (u.hm, u.vm, u.sx3, u.sy3, u.bpp, u.kaynak8, u.kaynak16)
+                == (v.hm, v.vm, v.sx3, v.sy3, v.bpp, v.kaynak8, v.kaynak16);
     }
     geo
 }
@@ -8959,6 +8971,162 @@ impl Dec<'_> {
         true
     }
 
+    /// Tek referanslı, OBMC'siz kroma çifti (U ve V) için [`Self::mc_sik`]:
+    /// iki düzlemin geometrisi aynıysa (`McGeo::uv_ayni`) vektör/ofset hesabı,
+    /// pencere ve sözleşme denetimleri bir kez yapılır; iki düzlem için çekirdek
+    /// çağrısı ayrı ayrı yapılır. Her iki hedef de denetlendikten sonra yazılır;
+    /// işi yaptıysa `true`, aksi hâlde yan etki yoktur ve çağıran düzlem düzlem
+    /// [`Self::mc_block`]'a düşer.
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn mc_sik_uv(
+        &mut self,
+        ref_idx: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        bh4: usize,
+        mv: Mv,
+        filter2d: u8,
+        x: usize,
+        y: usize,
+    ) -> bool {
+        let g = &self.mc_geo[ref_idx][1];
+        if !g.ok | !g.uv_ayni | (filter2d > 9) {
+            return false;
+        }
+        let ds = self.pic.stride[1];
+        if self.pic.stride[2] != ds {
+            return false;
+        }
+        let (hm, vm) = (g.hm, g.vm);
+        let (pw, ph) = (bw4 * hm, bh4 * vm);
+        let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
+        let mx_put = ((mvx & g.mmx) << g.shx) as u8;
+        let my_put = ((mvy & g.mmy) << g.shy) as u8;
+        let dx = (bx * hm) as i32 + (mvx >> g.sx3);
+        let dy = (by * vm) as i32 + (mvy >> g.sy3);
+        let (pwi, phi) = (pw as i32, ph as i32);
+        let ss = g.stride;
+        let (d1, d2) = (g.data, self.mc_geo[ref_idx][2].data);
+        let (off1, off2) = (self.pic.off(1, x, y), self.pic.off(2, x, y));
+        if (mx_put | my_put) == 0
+            && g.bpp == 1
+            && (dx >= 0)
+            && (dy >= 0)
+            && (dx + pwi <= g.w)
+            && (dy + phi <= g.h)
+        {
+            let so = dy as usize * ss + dx as usize;
+            macro_rules! satirlar {
+                ($n:literal) => {{
+                    for (pl, off, data) in [(1usize, off1, d1), (2usize, off2, d2)] {
+                        let dst = &mut self.pic.data[pl];
+                        for r in 0..ph {
+                            let sr = so + r * ss;
+                            let dr = off + r * ds;
+                            dst[dr..dr + $n].copy_from_slice(&data[sr..sr + $n]);
+                        }
+                    }
+                }};
+            }
+            match pw {
+                2 => satirlar!(2),
+                4 => satirlar!(4),
+                8 => satirlar!(8),
+                16 => satirlar!(16),
+                32 => satirlar!(32),
+                64 => satirlar!(64),
+                128 => satirlar!(128),
+                _ => return false,
+            }
+            return true;
+        }
+        if !((dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h)) {
+            return false;
+        }
+        let bpp = usize::from(g.bpp);
+        let dolgu_ofs = (dy as usize - 3) * ss + (dx as usize - 3) * bpp;
+        let (s1, s2) = (&d1[dolgu_ofs..], &d2[dolgu_ofs..]);
+        let f = usize::from(filter2d);
+        let sekil_ok = (pw.wrapping_sub(2) < 127)
+            && (pw & pw.wrapping_sub(1) == 0)
+            && (ph.wrapping_sub(2) < 127)
+            && (ph & 1 == 0);
+        if !sekil_ok {
+            return false;
+        }
+        let bayt = pw * bpp;
+        let hedef_ok = ds >= bayt
+            && (ph - 1).saturating_mul(ds) + bayt <= self.pic.data[1][off1..].len()
+            && (ph - 1).saturating_mul(ds) + bayt <= self.pic.data[2][off2..].len();
+        if !hedef_ok {
+            return false;
+        }
+        if let Some(t) = self.bdsp.mc_paketli8()
+            && g.kaynak8
+        {
+            mc_put_onayli(
+                t,
+                f,
+                &mut self.pic.data[1][off1..],
+                ds,
+                s1,
+                ss,
+                pw,
+                ph,
+                mx_put,
+                my_put,
+            );
+            mc_put_onayli(
+                t,
+                f,
+                &mut self.pic.data[2][off2..],
+                ds,
+                s2,
+                ss,
+                pw,
+                ph,
+                mx_put,
+                my_put,
+            );
+            return true;
+        }
+        if let Some(t) = self.bdsp.mc_paketli16()
+            && g.kaynak16
+        {
+            let bmax = self.bd.max_sample() as u16;
+            mc_put16_onayli(
+                t,
+                f,
+                &mut self.pic.data[1][off1..],
+                ds,
+                s1,
+                ss,
+                pw,
+                ph,
+                mx_put,
+                my_put,
+                bmax,
+            );
+            mc_put16_onayli(
+                t,
+                f,
+                &mut self.pic.data[2][off2..],
+                ds,
+                s2,
+                ss,
+                pw,
+                ph,
+                mx_put,
+                my_put,
+                bmax,
+            );
+            return true;
+        }
+        false
+    }
+
     /// [`Self::mc_sik`]'in tam denetimli yedeği (onaysız doğrudan çağrı ya da
     /// işlev işaretçisi yuvası): sık yolun yazmaç baskısını artırmaması için
     /// satır dışıdır.
@@ -10771,7 +10939,25 @@ impl Dec<'_> {
                 && (((b.inter_mode == GLOBALMV)
                     && self.gmv_warp_allowed[usize::from(b.ref0 as u8)])
                     || (b.motion_mode == MM_WARP && b.warp.is_some()));
+            // U ve V aynı vektör/süzgeç/geometriyle: OBMC ve warp yoksa ortak
+            // hesaplı çift çağrı; sağlanmazsa düzlem düzlem yol.
+            let uv_yapildi = !cwarp_ok
+                && b.motion_mode != MM_OBMC
+                && self.mc_sik_uv(
+                    usize::from(b.ref0 as u8),
+                    self.bx & !ss_hor,
+                    self.by & !ss_ver,
+                    cbw4,
+                    cbh4,
+                    b.mv[0],
+                    b.filter2d,
+                    (self.bx >> ss_hor) * 4,
+                    (self.by >> ss_ver) * 4,
+                );
             for pl in 1..3 {
+                if uv_yapildi {
+                    break;
+                }
                 if cwarp_ok {
                     let wp = warp_params.ok_or(Error::InvalidData("warp parametresi yok"))?;
                     self.warp_affine_block(
