@@ -34,6 +34,8 @@ pub mod itx_alanlari;
 #[cfg(target_arch = "aarch64")]
 pub mod lf;
 #[cfg(target_arch = "aarch64")]
+mod lf16;
+#[cfg(target_arch = "aarch64")]
 mod lf8;
 #[cfg(target_arch = "aarch64")]
 pub mod lr;

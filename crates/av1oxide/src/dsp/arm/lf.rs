@@ -975,7 +975,13 @@ fn sinif_kodu(b: &[u32; 3], i: u32) -> u8 {
 /// `i..i+4` bitlerinin sınıf kodları (`0` = kenar yok); 8 bpc şerit grubu (LF-2) için.
 #[inline(always)]
 fn dort_kod(b: &[u32; 3], i: u32) -> [u8; 4] {
-    let mut k = [0u8; 4];
+    dort_kod_n::<4>(b, i)
+}
+
+/// `i..i+N` bitlerinin sınıf kodları (`0` = kenar yok).
+#[inline(always)]
+fn dort_kod_n<const N: usize>(b: &[u32; 3], i: u32) -> [u8; N] {
+    let mut k = [0u8; N];
     for (j, kj) in k.iter_mut().enumerate() {
         let s = i + j as u32;
         *kj = if (b[2] >> s) & 1 != 0 {
@@ -987,6 +993,13 @@ fn dort_kod(b: &[u32; 3], i: u32) -> [u8; 4] {
         };
     }
     k
+}
+
+/// `i..i+2` bitlerinin sınıf kodları; 10/12 bpc şerit grubu (LF-3) için.
+#[inline(always)]
+fn iki_kod(b: &[u32; 3], i: u32) -> [u8; 2] {
+    let k = dort_kod_n::<2>(b, i);
+    [k[0], k[1]]
 }
 
 /// Bit maskeli çekirdek ([`LoopFilterBitsFn`] gövdesi): bayt maskeli
@@ -1033,6 +1046,24 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
                         )
                     {
                         hepsi &= !(0xf << i);
+                        continue;
+                    }
+                    if BPC != 8
+                        && i as usize + 2 <= n
+                        && (hepsi >> i) & 0x3 == 0x3
+                        && super::lf16::grup_h::<BPC, PLANE>(
+                            dst,
+                            stride,
+                            level,
+                            lvl_stride,
+                            lvl_idx,
+                            lut,
+                            gx,
+                            rs + i as usize,
+                            iki_kod(&b, i),
+                        )
+                    {
+                        hepsi &= !(0x3 << i);
                         continue;
                     }
                     hepsi &= hepsi - 1;
