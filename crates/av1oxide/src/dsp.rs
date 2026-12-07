@@ -744,6 +744,7 @@ impl DspDispatch {
     /// düzeyin bit girişini alır; herhangi bir yuvanın kazananı yoksa (ya da düzey
     /// belirteci yoksa) `None` (bayt maskesine açma yolu).
     #[cfg(target_arch = "x86_64")]
+    #[allow(clippy::needless_range_loop)]
     fn lf_bit_tablosu(
         &self,
         bd: usize,
