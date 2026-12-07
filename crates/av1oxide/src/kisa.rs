@@ -44,6 +44,7 @@ pub(crate) fn fill_kisa<T: Copy>(dst: &mut [T], val: T) {
 
 /// `dst.copy_from_slice(src)` (uzunluklar eşit olmalı; değilse panik) — 128 bayta
 /// kadar `memcpy` çağrısız.
+#[cfg(any(test, target_arch = "x86_64"))]
 #[inline(always)]
 pub(crate) fn kopya_kisa(dst: &mut [u8], src: &[u8]) {
     let n = dst.len();

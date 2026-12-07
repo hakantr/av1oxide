@@ -77,7 +77,6 @@ fn a2_yalniz_yatay_ve_dikey_avx512_skalerle_bit_exact() {
     #[cfg(not(target_arch = "x86_64"))]
     {
         on_kosul::eksik("mc_yatay_dikey_avx512", Neden::isa(), "x86_64 gerekir");
-        return;
     }
     #[cfg(target_arch = "x86_64")]
     {

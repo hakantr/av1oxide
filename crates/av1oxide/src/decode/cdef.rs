@@ -993,6 +993,8 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
         n_bands: _,
     } = *o;
     let (bpp, ss_hor, ss_ver) = (BPP, SSH, SSV);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = paketli16;
     let plane_stride = |p: usize| if p == 0 { y_stride } else { uv_stride };
     let plane_y = |p: usize, by4: usize| {
         if p == 0 { by4 * 4 } else { (by4 * 4) >> ss_ver }

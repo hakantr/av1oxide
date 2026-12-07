@@ -485,6 +485,7 @@ const fn gecerli_blok_boyutu(width: usize, height: usize, max_dim: usize) -> boo
 /// yalnız uçtaki birkaç örnek kesmeli okunur. Çağıranın SIMD özellikleriyle
 /// derlenmesi için satır içine alınır.
 #[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn filter_edge_u8(
     out: &mut [u8],
@@ -558,6 +559,7 @@ pub(crate) fn filter_edge_u8(
 }
 
 /// 8 bpc yönlü tahmin kenar yukarı örneklemesi (dav1d `upsample_edge`).
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn upsample_edge_u8(
     out: &mut [u8],
@@ -602,6 +604,7 @@ pub(crate) fn upsample_edge_u8(
 }
 
 /// 16 bpc kenar okuma: `in[k] = u16(edge.bytes[topleft + 2 (in_base + k)])`.
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 fn kenar16(edge: Edge<'_>, base: isize, k: isize) -> u32 {
     let o = (edge.topleft as isize + 2 * (base + k)) as usize;
@@ -612,6 +615,7 @@ fn kenar16(edge: Edge<'_>, base: isize, k: isize) -> u32 {
 /// [`filter_edge_u8`]. Kesmenin gerekmediği orta bölge yerel diziye alınıp
 /// kaydırılmış dilimlerle süzülür.
 #[allow(clippy::too_many_arguments)]
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn filter_edge_u16(
     out: &mut [i16],
@@ -693,6 +697,7 @@ pub(crate) fn filter_edge_u16(
 }
 
 /// 16 bpc yönlü tahmin kenar yukarı örneklemesi (dav1d `upsample_edge`).
+#[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn upsample_edge_u16(
     out: &mut [i16],
