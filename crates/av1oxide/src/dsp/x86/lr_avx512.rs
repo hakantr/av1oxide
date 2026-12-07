@@ -47,8 +47,8 @@ use crate::dsp::lr::{
     wiener_skaler_devret, wiener_sozlesmesi,
 };
 use crate::dsp::x86::lr_avx512_sgr::{
-    SgrAra, fin_mix_n, fin3n, fin5n, h3_satir, h5_satir, h35_satir, prep3, prep5, row8,
-    sgr_ara_ile, vert3, vert5,
+    SgrAra, fin_mix_n_m, fin3n, fin3n_m, fin5n, fin5n_m, h3_satir_m, h5_satir_m, h35_satir_m,
+    prep3, prep5, row8, sgr_ara_ile, vert3_m, vert5_m,
 };
 use crate::dsp::x86::lr_avx512_wiener::{SERIT_H_MAX, WienerK, wiener_hizli_giris};
 use crate::dsp::x86::lr_sse2::{HOR_STRIDE, LrCtx, PAD_ROW_LEN, RowRef, pad_row_8bpc};
@@ -841,28 +841,28 @@ fn sgr_3x3_govde(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s1: u32, w1: i32, ara:
     macro_rules! row_h {
         ($row:expr, $r:expr) => {{
             let rw = row8::<2>(c, dst, $row);
-            h3_satir(sums, $r, &rw, w);
+            h3_satir_m!(&mut *sums, $r, &rw, w);
         }};
     }
     // Akışın ilk `a|b` satırı (`ab[-1]`).
     macro_rules! e0 {
         () => {{
-            vert3::<2>(sums, &mut sp, ab, 0, w, s1);
+            vert3_m!(&*sums, &mut sp, &mut *ab, 0, w, s1);
         }};
     }
     // İkinci satır (`ab[0]`): komşu durumu kurulur.
     macro_rules! e1 {
         () => {{
-            vert3::<2>(sums, &mut sp, ab, 1, w, s1);
+            vert3_m!(&*sums, &mut sp, &mut *ab, 1, w, s1);
             prep3(nb, &ab.p[0], &ab.p[1], w);
         }};
     }
     // Sonraki her satır (`ab[y+1]`): çıktı satırı `y`.
     macro_rules! ef {
         () => {{
-            vert3::<2>(sums, &mut sp, ab, ob, w, s1);
+            vert3_m!(&*sums, &mut sp, &mut *ab, ob, w, s1);
             if let Some(t) = bek {
-                fin3n(dst, dr * c.stride, nb, cur, &ab.p[t], w, w1);
+                fin3n_m!(&mut *dst, dr * c.stride, &mut *nb, cur, &ab.p[t], w, w1);
                 dr += 1;
                 cur ^= 1;
             }
@@ -987,23 +987,32 @@ fn sgr_5x5_govde(dst: &mut [u8], c: &LrCtx<'_>, h: usize, s0: u32, w0: i32, ara:
     macro_rules! row_h {
         ($row:expr, $r:expr) => {{
             let rw = row8::<3>(c, dst, $row);
-            h5_satir(sums, $r, &rw, w);
+            h5_satir_m!(&mut *sums, $r, &rw, w);
         }};
     }
 
     // Akışın ilk `a|b` satırı: `565` durumu kurulur.
     macro_rules! e0 {
         () => {{
-            vert5::<2>(sums, &mut sp, ab, 0, w, s0);
+            vert5_m!(&*sums, &mut sp, &mut *ab, 0, w, s0);
             prep5(nb, &ab.p[0], w);
         }};
     }
     // Sonraki satır: çıktı satırları (`h` = 2 ya da 1).
     macro_rules! ef {
         ($h:expr) => {{
-            vert5::<2>(sums, &mut sp, ab, ob, w, s0);
+            vert5_m!(&*sums, &mut sp, &mut *ab, ob, w, s0);
             if let Some((t, n)) = bek {
-                fin5n(dst, dr * c.stride, c.stride, nb, &ab.p[t], w, n, w0);
+                fin5n_m!(
+                    &mut *dst,
+                    dr * c.stride,
+                    c.stride,
+                    &mut *nb,
+                    &ab.p[t],
+                    w,
+                    n,
+                    w0
+                );
                 dr += n;
             }
             bek = Some((ob, $h));
@@ -1175,7 +1184,7 @@ fn sgr_mix_govde(
     macro_rules! row_h35 {
         ($row:expr, $r3:expr, $r5:expr) => {{
             let rw = row8::<3>(c, dst, $row);
-            h35_satir(sums3, $r3, sums5, $r5, &rw, w);
+            h35_satir_m!(&mut *sums3, $r3, &mut *sums5, $r5, &rw, w);
         }};
     }
 
@@ -1184,7 +1193,7 @@ fn sgr_mix_govde(
     macro_rules! p1 {
         () => {{
             let sl = usize::from(n3 == 1);
-            vert3::<2>(sums3, &mut sp3, ab3, sl, w, s1);
+            vert3_m!(&*sums3, &mut sp3, &mut *ab3, sl, w, s1);
             if n3 == 1 {
                 prep3(nb3, &ab3.p[0], &ab3.p[1], w);
             }
@@ -1194,7 +1203,7 @@ fn sgr_mix_govde(
     // 5×5 akışının ilk satırı: `565` durumu.
     macro_rules! e5 {
         () => {{
-            vert5::<2>(sums5, &mut sp5, ab5, 0, w, s0);
+            vert5_m!(&*sums5, &mut sp5, &mut *ab5, 0, w, s0);
             prep5(nb5, &ab5.p[0], w);
         }};
     }
@@ -1202,15 +1211,15 @@ fn sgr_mix_govde(
     // İki çıktı satırı: yeni 5×5 satırı + ikinci yeni 3×3 satırı (yuva 1).
     macro_rules! g2 {
         () => {{
-            vert5::<2>(sums5, &mut sp5, ab5, 0, w, s0);
-            vert3::<2>(sums3, &mut sp3, ab3, 1, w, s1);
-            fin_mix_n(
-                dst,
+            vert5_m!(&*sums5, &mut sp5, &mut *ab5, 0, w, s0);
+            vert3_m!(&*sums3, &mut sp3, &mut *ab3, 1, w, s1);
+            fin_mix_n_m!(
+                &mut *dst,
                 dr * c.stride,
                 c.stride,
-                nb5,
+                &mut *nb5,
                 &ab5.p[0],
-                nb3,
+                &mut *nb3,
                 cur,
                 &ab3.p[0],
                 &ab3.p[1],
@@ -1225,15 +1234,15 @@ fn sgr_mix_govde(
     // Tek çıktı satırı: yeni 5×5 ve 3×3 satırları (yuva 0).
     macro_rules! g1 {
         () => {{
-            vert5::<2>(sums5, &mut sp5, ab5, 0, w, s0);
-            vert3::<2>(sums3, &mut sp3, ab3, 0, w, s1);
-            fin_mix_n(
-                dst,
+            vert5_m!(&*sums5, &mut sp5, &mut *ab5, 0, w, s0);
+            vert3_m!(&*sums3, &mut sp3, &mut *ab3, 0, w, s1);
+            fin_mix_n_m!(
+                &mut *dst,
                 dr * c.stride,
                 c.stride,
-                nb5,
+                &mut *nb5,
                 &ab5.p[0],
-                nb3,
+                &mut *nb3,
                 cur,
                 &ab3.p[0],
                 &ab3.p[0],
