@@ -38,7 +38,10 @@ use core::arch::x86_64::{
 };
 
 use crate::cpu::Avx2Token;
-use crate::dsp::lf::{LimLut, LoopFilterSbFn, lpf_sb_skaler_devret, lpf_sb_sozlesmesi};
+use crate::dsp::lf::{
+    BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
+    SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
+};
 use crate::dsp::x86::mem;
 
 /// 8 bpc `loop_filter_sb[plane][dir]` AVX2 kurucusu (`D02703`, `D02709`,
@@ -227,11 +230,13 @@ fn lpf_sb_8bpc_avx2<const PLANE: usize, const DIR: usize>(
     // boyutlu dizi sarmalayıcılarıyla yapılır; `dst` `&mut` tek yazma yoludur.
     unsafe {
         if DIR == 0 {
-            lpf_h_sb_avx2_giris::<PLANE>(
+            lpf_h_sb_avx2_giris::<PLANE, BaytMaske<'_>>(
                 dst,
                 stride,
-                mask,
-                mask_stride,
+                BaytMaske {
+                    m: mask,
+                    adim: mask_stride,
+                },
                 level,
                 lvl_stride,
                 lvl_idx,
@@ -241,11 +246,13 @@ fn lpf_sb_8bpc_avx2<const PLANE: usize, const DIR: usize>(
                 count,
             );
         } else {
-            lpf_v_sb_avx2_giris::<PLANE>(
+            lpf_v_sb_avx2_giris::<PLANE, BaytMaske<'_>>(
                 dst,
                 stride,
-                mask,
-                mask_stride,
+                BaytMaske {
+                    m: mask,
+                    adim: mask_stride,
+                },
                 level,
                 lvl_stride,
                 lvl_idx,
@@ -1234,11 +1241,10 @@ fn flush_v_batch_wide_avx2<const PLANE: usize>(
 }
 
 #[target_feature(enable = "avx2")]
-fn lpf_h_sb_avx2_giris<const PLANE: usize>(
+fn lpf_h_sb_avx2_giris<const PLANE: usize, K: MaskeKaynagi>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: K,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -1251,9 +1257,14 @@ fn lpf_h_sb_avx2_giris<const PLANE: usize>(
     let mut n = 0usize;
     let mut max_wd = 0usize;
     let max_v = if PLANE == 0 { 3 } else { 2 };
-    for gx in 1..w4 {
-        for gy in y0..y0 + count {
-            let v = mask[gy * mask_stride + gx];
+    let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
+    while let Some((gx, gy0, _, kd)) = gezgin.sonraki() {
+        let mut bitler = kd.hepsi();
+        while bitler != 0 {
+            let r = bitler.trailing_zeros() as usize;
+            bitler &= bitler - 1;
+            let gy = gy0 + r;
+            let v = kd.kod(r);
             if v == 0 || v > max_v {
                 continue;
             }
@@ -1302,11 +1313,10 @@ fn lpf_h_sb_avx2_giris<const PLANE: usize>(
 }
 
 #[target_feature(enable = "avx2")]
-fn lpf_v_sb_avx2_giris<const PLANE: usize>(
+fn lpf_v_sb_avx2_giris<const PLANE: usize, K: MaskeKaynagi>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: K,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -1323,40 +1333,114 @@ fn lpf_v_sb_avx2_giris<const PLANE: usize>(
         }
         let mut n = 0usize;
         let mut max_wd = 0usize;
-        for gx in 0..w4 {
-            let v = mask[gy * mask_stride + gx];
-            if v == 0 || v > max_v {
-                continue;
-            }
-            let l = level_or(
-                level,
-                gy * lvl_stride + gx,
-                (gy - 1) * lvl_stride + gx,
-                lvl_idx,
-            );
-            if l == 0 || l >= 64 {
-                continue;
-            }
-            let wd = edge_wd::<PLANE>(v);
-            let off = gy * 4 * stride + gx * 4;
-            if (gy == 1 && wd > 8) || (wd >= 16 && off + 6 * stride + 4 > dst.len()) {
-                continue;
-            }
-            batch.push(n, off, wd, lut.e[l], lut.i[l], l >> 4);
-            if wd > max_wd {
-                max_wd = wd;
-            }
-            n += 1;
-            if n == 4 {
-                flush_v_batch_avx2::<PLANE>(dst, stride, &batch, 4, max_wd);
-                batch.reset();
-                n = 0;
-                max_wd = 0;
+        let mut pencere = PencereGezgini::yeni(mk.pencere_log2(), w4);
+        while let Some((gx0, _, kd)) = pencere.sonraki(&mk, gy) {
+            let mut bitler = kd.hepsi();
+            while bitler != 0 {
+                let x = bitler.trailing_zeros() as usize;
+                bitler &= bitler - 1;
+                let gx = gx0 + x;
+                let v = kd.kod(x);
+                if v == 0 || v > max_v {
+                    continue;
+                }
+                let l = level_or(
+                    level,
+                    gy * lvl_stride + gx,
+                    (gy - 1) * lvl_stride + gx,
+                    lvl_idx,
+                );
+                if l == 0 || l >= 64 {
+                    continue;
+                }
+                let wd = edge_wd::<PLANE>(v);
+                let off = gy * 4 * stride + gx * 4;
+                if (gy == 1 && wd > 8) || (wd >= 16 && off + 6 * stride + 4 > dst.len()) {
+                    continue;
+                }
+                batch.push(n, off, wd, lut.e[l], lut.i[l], l >> 4);
+                if wd > max_wd {
+                    max_wd = wd;
+                }
+                n += 1;
+                if n == 4 {
+                    flush_v_batch_avx2::<PLANE>(dst, stride, &batch, 4, max_wd);
+                    batch.reset();
+                    n = 0;
+                    max_wd = 0;
+                }
             }
         }
         if n > 0 {
             flush_v_batch_avx2::<PLANE>(dst, stride, &batch, n, max_wd);
             batch.reset();
+        }
+    }
+}
+
+/// Bit maskeli `loop_filter_sb` girişleri (`[plane][dir]`); belirteç AVX2 kanıtıdır.
+#[must_use]
+pub const fn loop_filter_bits_table(_token: Avx2Token) -> [[LoopFilterBitsFn; 2]; 2] {
+    [
+        [lpf_sb_8bpc_avx2_bit::<0, 0>, lpf_sb_8bpc_avx2_bit::<0, 1>],
+        [lpf_sb_8bpc_avx2_bit::<1, 0>, lpf_sb_8bpc_avx2_bit::<1, 1>],
+    ]
+}
+
+/// Bit maskeli giriş ([`LoopFilterBitsFn`]): sözleşme `mask.kapsar` ile denetlenir.
+fn lpf_sb_8bpc_avx2_bit<const PLANE: usize, const DIR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
+    // Bayt maskesi sözleşmesi bit maskesinde yerini `kapsar` denetimine bırakır.
+    if !mask.kapsar(w4, y0 + count)
+        || !lpf_sb_sozlesmesi::<8>(
+            PLANE,
+            DIR,
+            dst.len(),
+            stride,
+            (y0 + count) * w4.max(1),
+            w4.max(1),
+            level.len(),
+            lvl_stride,
+            lvl_idx,
+            w4,
+            y0,
+            count,
+        )
+    {
+        lpf_sb_skaler_devret_bit::<8>(
+            PLANE, DIR, dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+        );
+        return;
+    }
+    if count == 0 || w4 == 0 || (DIR == 0 && w4 <= 1) || (DIR == 1 && y0 == 0 && count == 1) {
+        return;
+    }
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir
+    // (`loop_filter_bits_table`); belirteç AVX2 tespiti + maske izninin kanıtıdır.
+    // (2) sınır: `mask.kapsar` ve `lpf_sb_sozlesmesi::<8>` `dst`, bit maskesi ve `level`
+    // sınırlarını O(1) doğruladı; çekirdek yalnız etkin kenarların kendi `wd`
+    // penceresini sınır denetimli dizi yardımcılarıyla okur ve yazar.
+    // (3) hizalama/takma ad: tüm vektör erişimleri `mem` içindeki hizasız sabit
+    // boyutlu dizi sarmalayıcılarıyla yapılır; `dst` `&mut` tek yazma yoludur.
+    unsafe {
+        if DIR == 0 {
+            lpf_h_sb_avx2_giris::<PLANE, LfMask<'_>>(
+                dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+            );
+        } else {
+            lpf_v_sb_avx2_giris::<PLANE, LfMask<'_>>(
+                dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+            );
         }
     }
 }

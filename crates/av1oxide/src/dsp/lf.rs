@@ -392,6 +392,251 @@ impl<'a> LfMask<'a> {
     }
 }
 
+/// Bir sütun ya da satır parçasının hücre kodları: sınıf başına bit kümesi
+/// (`bit i` = parçadaki `i`. hücre). Sınıf kümeleri ayrıktır; kod 1/2/3 = sınıf 0/1/2.
+#[derive(Clone, Copy, Debug)]
+pub struct Kodlar(pub [u32; 3]);
+
+impl Kodlar {
+    /// Kenarı olan hücrelerin bit kümesi.
+    #[inline(always)]
+    #[must_use]
+    pub const fn hepsi(self) -> u32 {
+        self.0[0] | self.0[1] | self.0[2]
+    }
+
+    /// `i` (< 32). hücrenin kenar kodu (0 = kenar yok, `k + 1` = sınıf `k`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn kod(self, i: usize) -> u8 {
+        let b0 = (self.0[0] >> i) & 1;
+        let b1 = (self.0[1] >> i) & 1;
+        let b2 = (self.0[2] >> i) & 1;
+        (b0 | (b1 << 1) | (b2 * 3)) as u8
+    }
+}
+
+/// Kenar maskesi kaynağı: kerneller sütun karoları ve satır pencereleri ister; kaynak
+/// bit maskesi ([`LfMask`]) ya da bayt maskesi ([`BaytMaske`]) olabilir.
+pub trait MaskeKaynagi: Copy {
+    /// Satır penceresi hizası: bölge genişliğinin log2'si (en çok 5).
+    fn pencere_log2(&self) -> u32;
+
+    /// Kernel yerel `gy` satırından bölgenin (en çok 32) alt sınırına kadar satır sayısı.
+    fn satir_siniri(&self, gy: usize) -> usize;
+
+    /// Sütun (dikey) kenarlar: `gx0..gx0 + ncols` (`<= 16`) sütunlarının `gy0..gy0 + n`
+    /// satırlarındaki sınıf bitlerini `out[sınıf][sütun]`a yazar; kenarlı sütunların
+    /// maskesini (bit `c`) döndürür (`ncols` ötesi bitler anlamsız olabilir).
+    fn karo_sutun(
+        &self,
+        gx0: usize,
+        gy0: usize,
+        n: usize,
+        ncols: usize,
+        out: &mut [[u32; 16]; 3],
+    ) -> u32;
+
+    /// Satır (yatay) kenarlar: `gy` satırında `gx0..gx0 + n` (`<= 32`) sütunlarının kodları.
+    fn karo_satir(&self, gy: usize, gx0: usize, n: usize) -> Kodlar;
+}
+
+impl MaskeKaynagi for LfMask<'_> {
+    #[inline(always)]
+    fn pencere_log2(&self) -> u32 {
+        self.shx
+    }
+
+    #[inline(always)]
+    fn satir_siniri(&self, gy: usize) -> usize {
+        (1usize << self.shy) - ((gy + self.y_ofs) & ((1usize << self.shy) - 1))
+    }
+
+    #[inline(always)]
+    fn karo_sutun(
+        &self,
+        gx0: usize,
+        gy0: usize,
+        n: usize,
+        _ncols: usize,
+        out: &mut [[u32; 16]; 3],
+    ) -> u32 {
+        self.sutun_karo(gx0, gy0, n, out)
+    }
+
+    #[inline(always)]
+    fn karo_satir(&self, gy: usize, gx0: usize, n: usize) -> Kodlar {
+        Kodlar(self.satir_bitleri(gy, gx0, n))
+    }
+}
+
+/// Bayt maskesi (`kod = sınıf + 1`, 0 = kenar yok) kaynağı: kayıtlı `loop_filter_sb`
+/// girişleri.
+#[derive(Clone, Copy, Debug)]
+pub struct BaytMaske<'a> {
+    /// Bayt maskesi.
+    pub m: &'a [u8],
+    /// Satır adımı.
+    pub adim: usize,
+}
+
+impl MaskeKaynagi for BaytMaske<'_> {
+    #[inline(always)]
+    fn pencere_log2(&self) -> u32 {
+        5
+    }
+
+    #[inline(always)]
+    fn satir_siniri(&self, _gy: usize) -> usize {
+        32
+    }
+
+    fn karo_sutun(
+        &self,
+        gx0: usize,
+        gy0: usize,
+        n: usize,
+        ncols: usize,
+        out: &mut [[u32; 16]; 3],
+    ) -> u32 {
+        *out = [[0; 16]; 3];
+        let mut nz = 0u32;
+        for c in 0..ncols.min(16) {
+            for r in 0..n.min(32) {
+                let v = self.m[(gy0 + r) * self.adim + gx0 + c];
+                if (1..=3).contains(&v) {
+                    out[usize::from(v - 1)][c] |= 1 << r;
+                    nz |= 1 << c;
+                }
+            }
+        }
+        nz
+    }
+
+    fn karo_satir(&self, gy: usize, gx0: usize, n: usize) -> Kodlar {
+        let mut w = [0u32; 3];
+        let satir = &self.m[gy * self.adim + gx0..gy * self.adim + gx0 + n.min(32)];
+        for (i, &v) in satir.iter().enumerate() {
+            if (1..=3).contains(&v) {
+                w[usize::from(v - 1)] |= 1 << i;
+            }
+        }
+        Kodlar(w)
+    }
+}
+
+/// Sütun kenarları için gezgin: `gx = 1..w4` sütunlarını 16'lık karolarda, `y0..y0 + count`
+/// satırlarını bölge sınırına uyan parçalarda dolaşır; yalnız kenarı olan sütunları verir
+/// (`gx`, parça ilk satırı, parça satır sayısı, kodlar). Parçalar birbirinden bağımsızdır
+/// (dikey kenarlar yalnız kendi 4 satırını değiştirir); her parçada sütunlar soldan sağa.
+pub struct SutunGezgini<K: MaskeKaynagi> {
+    k: K,
+    w4: usize,
+    y_end: usize,
+    gy0: usize,
+    n: usize,
+    gx_sonraki: usize,
+    gx0: usize,
+    kw: [[u32; 16]; 3],
+    it: u32,
+}
+
+impl<K: MaskeKaynagi> SutunGezgini<K> {
+    /// `y0..y0 + count` satırları, `1..w4` sütunları için gezgin.
+    #[inline(always)]
+    pub fn yeni(k: K, w4: usize, y0: usize, count: usize) -> Self {
+        let n = if count == 0 {
+            0
+        } else {
+            count.min(k.satir_siniri(y0)).min(32)
+        };
+        Self {
+            k,
+            w4,
+            y_end: y0 + count,
+            gy0: y0,
+            n,
+            gx_sonraki: 1,
+            gx0: 1,
+            kw: [[0; 16]; 3],
+            it: 0,
+        }
+    }
+
+    /// Sıradaki kenarlı sütun.
+    #[inline(always)]
+    pub fn sonraki(&mut self) -> Option<(usize, usize, usize, Kodlar)> {
+        loop {
+            if self.it != 0 {
+                let c = self.it.trailing_zeros() as usize;
+                self.it &= self.it - 1;
+                return Some((
+                    self.gx0 + c,
+                    self.gy0,
+                    self.n,
+                    Kodlar([self.kw[0][c], self.kw[1][c], self.kw[2][c]]),
+                ));
+            }
+            if self.n == 0 {
+                return None;
+            }
+            if self.gx_sonraki >= self.w4 {
+                self.gy0 += self.n;
+                if self.gy0 >= self.y_end {
+                    self.n = 0;
+                    return None;
+                }
+                self.n = (self.y_end - self.gy0)
+                    .min(self.k.satir_siniri(self.gy0))
+                    .min(32);
+                self.gx_sonraki = 1;
+            }
+            // Karolar 16 sütuna hizalıdır (ilk karo 1..16): bölge sınırını aşmazlar.
+            self.gx0 = self.gx_sonraki;
+            let ncols = (self.w4 - self.gx0).min(16 - (self.gx0 & 15));
+            self.gx_sonraki = self.gx0 + ncols;
+            self.it = self
+                .k
+                .karo_sutun(self.gx0, self.gy0, self.n, ncols, &mut self.kw)
+                & ((1u32 << ncols) - 1);
+        }
+    }
+}
+
+/// Satır kenarları için gezgin: bir `gy` satırında `0..w4` sütunlarını bölge genişliğinde
+/// pencereler halinde dolaşır; yalnız kenarlı pencereleri verir (ilk sütun, sütun sayısı,
+/// kodlar).
+pub struct PencereGezgini {
+    gx0: usize,
+    w4: usize,
+    lg: u32,
+}
+
+impl PencereGezgini {
+    /// `0..w4` sütunları, `lg` = [`MaskeKaynagi::pencere_log2`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn yeni(lg: u32, w4: usize) -> Self {
+        Self { gx0: 0, w4, lg }
+    }
+
+    /// `gy` satırının sıradaki kenarlı penceresi.
+    #[inline(always)]
+    pub fn sonraki<K: MaskeKaynagi>(&mut self, k: &K, gy: usize) -> Option<(usize, usize, Kodlar)> {
+        let wsz = 1usize << self.lg;
+        while self.gx0 < self.w4 {
+            let b = self.gx0;
+            let ncols = (self.w4 - b).min(wsz - (b & (wsz - 1)));
+            self.gx0 = b + ncols;
+            let kd = k.karo_satir(gy, b, ncols);
+            if kd.hepsi() != 0 {
+                return Some((b, ncols, kd));
+            }
+        }
+        None
+    }
+}
+
 /// `loop_filter_sb` giriş imzası (modül belgesi).
 pub type LoopFilterSbFn = fn(
     dst: &mut [u8],
@@ -489,6 +734,43 @@ impl LoopFilterDsp {
             return;
         }
         let f = self.loop_filter_sb[plane][dir];
+        // Bayt maskesine açma: SB satırı parçaları sabit boyutlu yığın tamponunda
+        // (ayırma yok); kernel yerel satırları `min(y0, 2)` üst satırla yeniden tabanlanır.
+        const KAP: usize = 4096;
+        if 3 * w4 <= KAP {
+            let mut tampon = [0u8; KAP];
+            let mut yapilan = 0usize;
+            while yapilan < count {
+                let up = (y0 + yapilan).min(2);
+                let base = y0 + yapilan - up;
+                let rows = (count - yapilan).min(KAP / w4 - up);
+                let kullanilan = (up + rows) * w4;
+                tampon[up * w4..kullanilan].fill(0);
+                mask.tabanli(base)
+                    .bayta_ac(dir, up, rows, w4, &mut tampon[..kullanilan], w4);
+                let (Some(d), Some(l)) = (
+                    dst.get_mut(base * 4 * stride..),
+                    level.get(base * lvl_stride..),
+                ) else {
+                    return;
+                };
+                f(
+                    d,
+                    stride,
+                    &tampon[..kullanilan],
+                    w4,
+                    l,
+                    lvl_stride,
+                    lvl_idx,
+                    lut,
+                    w4,
+                    up,
+                    rows,
+                );
+                yapilan += rows;
+            }
+            return;
+        }
         let up = y0.min(2);
         let base = y0 - up;
         let mut scratch = alloc::vec![0u8; (up + count) * w4];

@@ -76,8 +76,9 @@ fn kenar_dizisi(rng: &mut Rng, n: usize, kroma: bool, yogun: u64) -> Vec<u8> {
     o
 }
 
-fn maske_kur(rng: &mut Rng, w4: usize, h4: usize, yogun: u64) -> Maskeler {
-    let (cw, ch) = (w4.div_ceil(2), h4.div_ceil(2));
+fn maske_kur(rng: &mut Rng, w4: usize, h4: usize, yogun: u64, ssx: u32, ssy: u32) -> Maskeler {
+    let (cw, ch) = (w4.div_ceil(1 << ssx), h4.div_ceil(1 << ssy));
+    let (rw, rh) = (32usize >> ssx, 32usize >> ssy);
     let nrx = w4.div_ceil(32);
     let nry = h4.div_ceil(32);
     let mut luma = vec![Av1Filter::SIFIR; nrx * nry];
@@ -115,11 +116,11 @@ fn maske_kur(rng: &mut Rng, w4: usize, h4: usize, yogun: u64) -> Maskeler {
                 let (cx, cy) = if dir == 0 { (i, d) } else { (d, i) };
                 let c = dz[i];
                 kroma_bayt[dir][cy * cw + cx] = c;
-                let r = &mut kroma[(cy >> 4) * nrx + (cx >> 4)];
+                let r = &mut kroma[(cy / rh) * nrx + (cx / rw)];
                 let (pos, bit) = if dir == 0 {
-                    (cx & 15, cy & 15)
+                    (cx % rw, cy % rh)
                 } else {
-                    (cy & 15, cx & 15)
+                    (cy % rh, cx % rw)
                 };
                 r.uv[dir][usize::from(c - 1)][pos] |= 1 << bit;
             }
@@ -166,12 +167,14 @@ fn bit_maskeli_giris_bayt_maskeli_skalerle_ayni() {
     let tablolar = tablolar();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (w4, h4) = (72usize, 70usize);
-    let (cw, ch) = (w4.div_ceil(2), h4.div_ceil(2));
-    for deneme in 0..40u64 {
+    for deneme in 0..48u64 {
+        // Kroma düzeni: 4:2:0, 4:2:2, 4:4:4, 4:4:0.
+        let (ssx, ssy) = [(1u32, 1u32), (1, 0), (0, 0), (0, 1)][(deneme / 4 % 4) as usize];
+        let (cw, ch) = (w4.div_ceil(1 << ssx), h4.div_ceil(1 << ssy));
         for (bi, bpc) in [8u32, 10, 12].into_iter().enumerate() {
             let bpp = if bpc == 8 { 1 } else { 2 };
             let yogun = [1, 2, 3, 6][(deneme % 4) as usize];
-            let m = maske_kur(&mut rng, w4, h4, yogun);
+            let m = maske_kur(&mut rng, w4, h4, yogun, ssx, ssy);
             // Seviye ızgarası: luma [y_dikey, y_yatay] baytları 0/1, kroma baytları 2/3
             // (kroma konumları luma ızgarasının sol üst köşesinde).
             let mut level = vec![[0u8; 4]; w4 * (h4 + 1)];
@@ -209,10 +212,10 @@ fn bit_maskeli_giris_bayt_maskeli_skalerle_ayni() {
                             ch,
                             &m.kroma_bayt[dir],
                             2 + (deneme % 2) as usize,
-                            LfMask::kroma(&m.kroma, m.nrx, 1, 1),
+                            LfMask::kroma(&m.kroma, m.nrx, ssx, ssy),
                         )
                     };
-                    let birim = if plane == 0 { 16 } else { 8 };
+                    let birim = if plane == 0 { 16 } else { 16 >> ssy };
                     let mut y0 = 0usize;
                     while y0 < hv {
                         let count = (hv - y0).min(birim);
@@ -248,6 +251,19 @@ fn bit_maskeli_giris_bayt_maskeli_skalerle_ayni() {
                                     t[bi].bits.is_some(),
                                     "AVX512ICL bit maskeli yerel giriş kurulu olmalı"
                                 );
+                            }
+                            if *ad == "avx2" || *ad == "ssse3" {
+                                let flag = if *ad == "avx2" {
+                                    CpuFlags::AVX2
+                                } else {
+                                    CpuFlags::SSSE3
+                                };
+                                if CpuFlags::detect().contains(flag) {
+                                    assert!(
+                                        t[bi].bits.is_some(),
+                                        "{ad} bit maskeli yerel giriş kurulu olmalı"
+                                    );
+                                }
                             }
                             let mut bk = dst0.clone();
                             (t[bi].loop_filter_sb[plane][dir])(

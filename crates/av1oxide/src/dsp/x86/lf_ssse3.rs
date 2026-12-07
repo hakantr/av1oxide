@@ -34,7 +34,10 @@ use core::arch::x86_64::{
 };
 
 use crate::cpu::Ssse3Token;
-use crate::dsp::lf::{LimLut, LoopFilterSbFn, lpf_sb_skaler_devret, lpf_sb_sozlesmesi};
+use crate::dsp::lf::{
+    BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
+    SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
+};
 use crate::dsp::x86::mem;
 
 /// 8 bpc `loop_filter_sb[plane][dir]` SSSE3 kurucusu (`D02707`, `D02713`,
@@ -223,11 +226,13 @@ fn lpf_sb_8bpc_ssse3<const PLANE: usize, const DIR: usize>(
     // boyutlu dizi sarmalayıcılarıyla yapılır; `dst` `&mut` tek yazma yoludur.
     unsafe {
         if DIR == 0 {
-            lpf_h_sb_ssse3_giris::<PLANE>(
+            lpf_h_sb_ssse3_giris::<PLANE, BaytMaske<'_>>(
                 dst,
                 stride,
-                mask,
-                mask_stride,
+                BaytMaske {
+                    m: mask,
+                    adim: mask_stride,
+                },
                 level,
                 lvl_stride,
                 lvl_idx,
@@ -237,11 +242,13 @@ fn lpf_sb_8bpc_ssse3<const PLANE: usize, const DIR: usize>(
                 count,
             );
         } else {
-            lpf_v_sb_ssse3_giris::<PLANE>(
+            lpf_v_sb_ssse3_giris::<PLANE, BaytMaske<'_>>(
                 dst,
                 stride,
-                mask,
-                mask_stride,
+                BaytMaske {
+                    m: mask,
+                    adim: mask_stride,
+                },
                 level,
                 lvl_stride,
                 lvl_idx,
@@ -833,11 +840,10 @@ fn flush_v_batch_ssse3<const PLANE: usize>(
 }
 
 #[target_feature(enable = "ssse3")]
-fn lpf_h_sb_ssse3_giris<const PLANE: usize>(
+fn lpf_h_sb_ssse3_giris<const PLANE: usize, K: MaskeKaynagi>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: K,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -847,12 +853,17 @@ fn lpf_h_sb_ssse3_giris<const PLANE: usize>(
     count: usize,
 ) {
     let max_v = if PLANE == 0 { 3 } else { 2 };
-    for gx in 1..w4 {
+    let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
+    while let Some((gx, gy0, _, kd)) = gezgin.sonraki() {
         let mut batch = [EdgeSlot::default(); 2];
         let mut n = 0usize;
         let mut max_wd = 0usize;
-        for gy in y0..y0 + count {
-            let v = mask[gy * mask_stride + gx];
+        let mut bitler = kd.hepsi();
+        while bitler != 0 {
+            let r = bitler.trailing_zeros() as usize;
+            bitler &= bitler - 1;
+            let gy = gy0 + r;
+            let v = kd.kod(r);
             if v == 0 || v > max_v {
                 continue;
             }
@@ -894,11 +905,10 @@ fn lpf_h_sb_ssse3_giris<const PLANE: usize>(
 }
 
 #[target_feature(enable = "ssse3")]
-fn lpf_v_sb_ssse3_giris<const PLANE: usize>(
+fn lpf_v_sb_ssse3_giris<const PLANE: usize, K: MaskeKaynagi>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: K,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -915,44 +925,118 @@ fn lpf_v_sb_ssse3_giris<const PLANE: usize>(
         let mut batch = [EdgeSlot::default(); 2];
         let mut n = 0usize;
         let mut max_wd = 0usize;
-        for gx in 0..w4 {
-            let v = mask[gy * mask_stride + gx];
-            if v == 0 || v > max_v {
-                continue;
-            }
-            let l = level_or(
-                level,
-                gy * lvl_stride + gx,
-                (gy - 1) * lvl_stride + gx,
-                lvl_idx,
-            );
-            if l == 0 || l >= 64 {
-                continue;
-            }
-            let wd = edge_wd::<PLANE>(v);
-            let off = gy * 4 * stride + gx * 4;
-            if (gy == 1 && wd > 8) || (wd >= 16 && off + 6 * stride + 4 > dst.len()) {
-                continue;
-            }
-            batch[n] = EdgeSlot {
-                off,
-                wd,
-                e: lut.e[l] as i16,
-                i: lut.i[l] as i16,
-                h: (l >> 4) as i16,
-            };
-            if wd > max_wd {
-                max_wd = wd;
-            }
-            n += 1;
-            if n == 2 {
-                flush_v_batch_ssse3::<PLANE>(dst, stride, &batch, 2, max_wd);
-                n = 0;
-                max_wd = 0;
+        let mut pencere = PencereGezgini::yeni(mk.pencere_log2(), w4);
+        while let Some((gx0, _, kd)) = pencere.sonraki(&mk, gy) {
+            let mut bitler = kd.hepsi();
+            while bitler != 0 {
+                let x = bitler.trailing_zeros() as usize;
+                bitler &= bitler - 1;
+                let gx = gx0 + x;
+                let v = kd.kod(x);
+                if v == 0 || v > max_v {
+                    continue;
+                }
+                let l = level_or(
+                    level,
+                    gy * lvl_stride + gx,
+                    (gy - 1) * lvl_stride + gx,
+                    lvl_idx,
+                );
+                if l == 0 || l >= 64 {
+                    continue;
+                }
+                let wd = edge_wd::<PLANE>(v);
+                let off = gy * 4 * stride + gx * 4;
+                if (gy == 1 && wd > 8) || (wd >= 16 && off + 6 * stride + 4 > dst.len()) {
+                    continue;
+                }
+                batch[n] = EdgeSlot {
+                    off,
+                    wd,
+                    e: lut.e[l] as i16,
+                    i: lut.i[l] as i16,
+                    h: (l >> 4) as i16,
+                };
+                if wd > max_wd {
+                    max_wd = wd;
+                }
+                n += 1;
+                if n == 2 {
+                    flush_v_batch_ssse3::<PLANE>(dst, stride, &batch, 2, max_wd);
+                    n = 0;
+                    max_wd = 0;
+                }
             }
         }
         if n > 0 {
             flush_v_batch_ssse3::<PLANE>(dst, stride, &batch, n, max_wd);
+        }
+    }
+}
+
+/// Bit maskeli `loop_filter_sb` girişleri (`[plane][dir]`); belirteç SSSE3 kanıtıdır.
+#[must_use]
+pub const fn loop_filter_bits_table(_token: Ssse3Token) -> [[LoopFilterBitsFn; 2]; 2] {
+    [
+        [lpf_sb_8bpc_ssse3_bit::<0, 0>, lpf_sb_8bpc_ssse3_bit::<0, 1>],
+        [lpf_sb_8bpc_ssse3_bit::<1, 0>, lpf_sb_8bpc_ssse3_bit::<1, 1>],
+    ]
+}
+
+/// Bit maskeli giriş ([`LoopFilterBitsFn`]): sözleşme `mask.kapsar` ile denetlenir.
+fn lpf_sb_8bpc_ssse3_bit<const PLANE: usize, const DIR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
+    // Bayt maskesi sözleşmesi bit maskesinde yerini `kapsar` denetimine bırakır.
+    if !mask.kapsar(w4, y0 + count)
+        || !lpf_sb_sozlesmesi::<8>(
+            PLANE,
+            DIR,
+            dst.len(),
+            stride,
+            (y0 + count) * w4.max(1),
+            w4.max(1),
+            level.len(),
+            lvl_stride,
+            lvl_idx,
+            w4,
+            y0,
+            count,
+        )
+    {
+        lpf_sb_skaler_devret_bit::<8>(
+            PLANE, DIR, dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+        );
+        return;
+    }
+    if count == 0 || w4 == 0 || (DIR == 0 && w4 <= 1) || (DIR == 1 && y0 == 0 && count == 1) {
+        return;
+    }
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir
+    // (`loop_filter_bits_table`); belirteç SSSE3 tespiti + maske izninin kanıtıdır.
+    // (2) sınır: `mask.kapsar` ve `lpf_sb_sozlesmesi::<8>` `dst`, bit maskesi ve `level`
+    // sınırlarını O(1) doğruladı; çekirdek yalnız etkin kenarların kendi `wd`
+    // penceresini sınır denetimli dizi yardımcılarıyla okur ve yazar.
+    // (3) hizalama/takma ad: tüm vektör erişimleri `mem` içindeki hizasız sabit
+    // boyutlu dizi sarmalayıcılarıyla yapılır; `dst` `&mut` tek yazma yoludur.
+    unsafe {
+        if DIR == 0 {
+            lpf_h_sb_ssse3_giris::<PLANE, LfMask<'_>>(
+                dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+            );
+        } else {
+            lpf_v_sb_ssse3_giris::<PLANE, LfMask<'_>>(
+                dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+            );
         }
     }
 }

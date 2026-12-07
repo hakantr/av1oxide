@@ -35,7 +35,10 @@ use core::arch::x86_64::{
 };
 
 use crate::cpu::Avx2Token;
-use crate::dsp::lf::{LimLut, LoopFilterSbFn, lpf_sb_skaler_devret, lpf_sb_sozlesmesi};
+use crate::dsp::lf::{
+    BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
+    SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
+};
 use crate::dsp::x86::mem;
 
 /// `loop_filter_sb[plane][dir]` 16-bpc (`BPC ∈ {10, 12}`) AVX2 yuva kurucusu.
@@ -1018,11 +1021,10 @@ fn edge_v_pair_avx2<const BPC: u32>(
 }
 
 #[target_feature(enable = "avx2")]
-fn lpf_h_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize>(
+fn lpf_h_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: K,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -1032,15 +1034,14 @@ fn lpf_h_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize>(
     count: usize,
 ) {
     let shift = BPC - 8;
-    let y_end = y0 + count;
-    for gx in 1..w4 {
-        let mut gy = y0;
-        while gy < y_end {
-            let v0 = mask[gy * mask_stride + gx];
-            if v0 == 0 {
-                gy += 1;
-                continue;
-            }
+    let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
+    while let Some((gx, gy0, nrows, kd)) = gezgin.sonraki() {
+        let mut bitler = kd.hepsi();
+        while bitler != 0 {
+            let r = bitler.trailing_zeros() as usize;
+            bitler &= bitler - 1;
+            let gy = gy0 + r;
+            let v0 = kd.kod(r);
             let l0 = level_or(
                 level,
                 gy * lvl_stride + gx,
@@ -1048,36 +1049,31 @@ fn lpf_h_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize>(
                 lvl_idx,
             );
             if l0 == 0 || l0 >= 64 {
-                gy += 1;
                 continue;
             }
             let wd0 = if PLANE == 0 {
                 if v0 > 3 {
-                    gy += 1;
                     continue;
                 }
                 4usize << (v0 - 1)
             } else {
                 if v0 > 2 {
-                    gy += 1;
                     continue;
                 }
                 4 + 2 * usize::from(v0 - 1)
             };
             if gx == 1 && wd0 > 8 {
-                gy += 1;
                 continue;
             }
             let off0 = gy * 4 * stride + gx * 8;
             if wd0 >= 16 && off0 + 3 * stride + 14 > dst.len() {
-                gy += 1;
                 continue;
             }
             let e0 = (lut.e[l0] << shift) as i16;
             let i0 = (lut.i[l0] << shift) as i16;
             let h0 = (((l0 >> 4) as i32) << shift) as i16;
 
-            if wd0 == 4 && gy + 1 < y_end && mask[(gy + 1) * mask_stride + gx] == v0 {
+            if wd0 == 4 && r + 1 < nrows && kd.kod(r + 1) == v0 {
                 let l1 = level_or(
                     level,
                     (gy + 1) * lvl_stride + gx,
@@ -1090,23 +1086,21 @@ fn lpf_h_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize>(
                     let i1 = (lut.i[l1] << shift) as i16;
                     let h1 = (((l1 >> 4) as i32) << shift) as i16;
                     edge_h_pair_avx2::<BPC>(dst, off0, off1, stride, 4, e0, i0, h0, e1, i1, h1);
-                    gy += 2;
+                    bitler &= !(1u32 << (r + 1));
                     continue;
                 }
             }
 
             edge_h_avx2::<BPC>(dst, off0, stride, wd0, e0, i0, h0);
-            gy += 1;
         }
     }
 }
 
 #[target_feature(enable = "avx2")]
-fn lpf_v_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize>(
+fn lpf_v_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: K,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -1120,120 +1114,116 @@ fn lpf_v_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize>(
         if gy == 0 {
             continue;
         }
-        let mut gx = 0usize;
-        while gx < w4 {
-            let v0 = mask[gy * mask_stride + gx];
-            if v0 == 0 {
-                gx += 1;
-                continue;
-            }
-            let l0 = level_or(
-                level,
-                gy * lvl_stride + gx,
-                (gy - 1) * lvl_stride + gx,
-                lvl_idx,
-            );
-            if l0 == 0 || l0 >= 64 {
-                gx += 1;
-                continue;
-            }
-            let wd0 = if PLANE == 0 {
-                if v0 > 3 {
-                    gx += 1;
+        let mut pencere = PencereGezgini::yeni(mk.pencere_log2(), w4);
+        while let Some((gx0, ncols, kd)) = pencere.sonraki(&mk, gy) {
+            let mut bitler = kd.hepsi();
+            while bitler != 0 {
+                let x = bitler.trailing_zeros() as usize;
+                bitler &= bitler - 1;
+                let gx = gx0 + x;
+                let v0 = kd.kod(x);
+                let l0 = level_or(
+                    level,
+                    gy * lvl_stride + gx,
+                    (gy - 1) * lvl_stride + gx,
+                    lvl_idx,
+                );
+                if l0 == 0 || l0 >= 64 {
                     continue;
                 }
-                4usize << (v0 - 1)
-            } else {
-                if v0 > 2 {
-                    gx += 1;
+                let wd0 = if PLANE == 0 {
+                    if v0 > 3 {
+                        continue;
+                    }
+                    4usize << (v0 - 1)
+                } else {
+                    if v0 > 2 {
+                        continue;
+                    }
+                    4 + 2 * usize::from(v0 - 1)
+                };
+                if gy == 1 && wd0 > 8 {
                     continue;
                 }
-                4 + 2 * usize::from(v0 - 1)
-            };
-            if gy == 1 && wd0 > 8 {
-                gx += 1;
-                continue;
-            }
-            let off0 = gy * 4 * stride + gx * 8;
-            if wd0 >= 16 && off0 + 6 * stride + 8 > dst.len() {
-                gx += 1;
-                continue;
-            }
-            let e0 = (lut.e[l0] << shift) as i16;
-            let i0 = (lut.i[l0] << shift) as i16;
-            let h0 = (((l0 >> 4) as i32) << shift) as i16;
+                let off0 = gy * 4 * stride + gx * 8;
+                if wd0 >= 16 && off0 + 6 * stride + 8 > dst.len() {
+                    continue;
+                }
+                let e0 = (lut.e[l0] << shift) as i16;
+                let i0 = (lut.i[l0] << shift) as i16;
+                let h0 = (((l0 >> 4) as i32) << shift) as i16;
 
-            if wd0 == 4
-                && gx + 3 < w4
-                && mask[gy * mask_stride + gx + 1] == v0
-                && mask[gy * mask_stride + gx + 2] == v0
-                && mask[gy * mask_stride + gx + 3] == v0
-            {
-                let l1 = level_or(
-                    level,
-                    gy * lvl_stride + gx + 1,
-                    (gy - 1) * lvl_stride + gx + 1,
-                    lvl_idx,
-                );
-                let l2 = level_or(
-                    level,
-                    gy * lvl_stride + gx + 2,
-                    (gy - 1) * lvl_stride + gx + 2,
-                    lvl_idx,
-                );
-                let l3 = level_or(
-                    level,
-                    gy * lvl_stride + gx + 3,
-                    (gy - 1) * lvl_stride + gx + 3,
-                    lvl_idx,
-                );
-                if l1 > 0 && l1 < 64 && l2 > 0 && l2 < 64 && l3 > 0 && l3 < 64 {
-                    let e = [
-                        e0,
-                        (lut.e[l1] << shift) as i16,
-                        (lut.e[l2] << shift) as i16,
-                        (lut.e[l3] << shift) as i16,
-                    ];
-                    let i = [
-                        i0,
-                        (lut.i[l1] << shift) as i16,
-                        (lut.i[l2] << shift) as i16,
-                        (lut.i[l3] << shift) as i16,
-                    ];
-                    let h = [
-                        h0,
-                        (((l1 >> 4) as i32) << shift) as i16,
-                        (((l2 >> 4) as i32) << shift) as i16,
-                        (((l3 >> 4) as i32) << shift) as i16,
-                    ];
-                    edge_v_quad_wd4_avx2::<BPC>(dst, off0, stride, e, i, h);
-                    gx += 4;
-                    continue;
+                if wd0 == 4
+                    && x + 3 < ncols
+                    && kd.kod(x + 1) == v0
+                    && kd.kod(x + 2) == v0
+                    && kd.kod(x + 3) == v0
+                {
+                    let l1 = level_or(
+                        level,
+                        gy * lvl_stride + gx + 1,
+                        (gy - 1) * lvl_stride + gx + 1,
+                        lvl_idx,
+                    );
+                    let l2 = level_or(
+                        level,
+                        gy * lvl_stride + gx + 2,
+                        (gy - 1) * lvl_stride + gx + 2,
+                        lvl_idx,
+                    );
+                    let l3 = level_or(
+                        level,
+                        gy * lvl_stride + gx + 3,
+                        (gy - 1) * lvl_stride + gx + 3,
+                        lvl_idx,
+                    );
+                    if l1 > 0 && l1 < 64 && l2 > 0 && l2 < 64 && l3 > 0 && l3 < 64 {
+                        let e = [
+                            e0,
+                            (lut.e[l1] << shift) as i16,
+                            (lut.e[l2] << shift) as i16,
+                            (lut.e[l3] << shift) as i16,
+                        ];
+                        let i = [
+                            i0,
+                            (lut.i[l1] << shift) as i16,
+                            (lut.i[l2] << shift) as i16,
+                            (lut.i[l3] << shift) as i16,
+                        ];
+                        let h = [
+                            h0,
+                            (((l1 >> 4) as i32) << shift) as i16,
+                            (((l2 >> 4) as i32) << shift) as i16,
+                            (((l3 >> 4) as i32) << shift) as i16,
+                        ];
+                        edge_v_quad_wd4_avx2::<BPC>(dst, off0, stride, e, i, h);
+                        bitler &= !(0b1110u32 << x);
+                        continue;
+                    }
                 }
-            }
 
-            if gx + 1 < w4
-                && mask[gy * mask_stride + gx + 1] == v0
-                && (wd0 < 16 || off0 + 6 * stride + 16 <= dst.len())
-            {
-                let l1 = level_or(
-                    level,
-                    gy * lvl_stride + gx + 1,
-                    (gy - 1) * lvl_stride + gx + 1,
-                    lvl_idx,
-                );
-                if l1 > 0 && l1 < 64 {
-                    let e1 = (lut.e[l1] << shift) as i16;
-                    let i1 = (lut.i[l1] << shift) as i16;
-                    let h1 = (((l1 >> 4) as i32) << shift) as i16;
-                    edge_v_pair_avx2::<BPC>(dst, off0, stride, wd0, e0, i0, h0, e1, i1, h1);
-                    gx += 2;
-                    continue;
+                if x + 1 < ncols
+                    && kd.kod(x + 1) == v0
+                    && (wd0 < 16 || off0 + 6 * stride + 16 <= dst.len())
+                {
+                    let l1 = level_or(
+                        level,
+                        gy * lvl_stride + gx + 1,
+                        (gy - 1) * lvl_stride + gx + 1,
+                        lvl_idx,
+                    );
+                    if l1 > 0 && l1 < 64 {
+                        let e1 = (lut.e[l1] << shift) as i16;
+                        let i1 = (lut.i[l1] << shift) as i16;
+                        let h1 = (((l1 >> 4) as i32) << shift) as i16;
+                        edge_v_pair_avx2::<BPC>(dst, off0, stride, wd0, e0, i0, h0, e1, i1, h1);
+                        bitler &= !(1u32 << (x + 1));
+                        continue;
+                    }
                 }
-            }
 
-            edge_v_avx2::<BPC>(dst, off0, stride, wd0, e0, i0, h0);
-            gx += 1;
+                edge_v_avx2::<BPC>(dst, off0, stride, wd0, e0, i0, h0);
+            }
         }
     }
 }
@@ -1286,11 +1276,13 @@ fn lpf_h_sb_y_16bpc_avx2<const BPC: u32>(
     // (2) sınır: `lpf_sb_sozlesmesi` `dst`, `mask` ve `level` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
     unsafe {
-        lpf_h_sb_16bpc_avx2_giris::<BPC, 0>(
+        lpf_h_sb_16bpc_avx2_giris::<BPC, 0, BaytMaske<'_>>(
             dst,
             stride,
-            mask,
-            mask_stride,
+            BaytMaske {
+                m: mask,
+                adim: mask_stride,
+            },
             level,
             lvl_stride,
             lvl_idx,
@@ -1350,11 +1342,13 @@ fn lpf_v_sb_y_16bpc_avx2<const BPC: u32>(
     // (2) sınır: `lpf_sb_sozlesmesi` `dst`, `mask` ve `level` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
     unsafe {
-        lpf_v_sb_16bpc_avx2_giris::<BPC, 0>(
+        lpf_v_sb_16bpc_avx2_giris::<BPC, 0, BaytMaske<'_>>(
             dst,
             stride,
-            mask,
-            mask_stride,
+            BaytMaske {
+                m: mask,
+                adim: mask_stride,
+            },
             level,
             lvl_stride,
             lvl_idx,
@@ -1414,11 +1408,13 @@ fn lpf_h_sb_uv_16bpc_avx2<const BPC: u32>(
     // (2) sınır: `lpf_sb_sozlesmesi` `dst`, `mask` ve `level` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
     unsafe {
-        lpf_h_sb_16bpc_avx2_giris::<BPC, 1>(
+        lpf_h_sb_16bpc_avx2_giris::<BPC, 1, BaytMaske<'_>>(
             dst,
             stride,
-            mask,
-            mask_stride,
+            BaytMaske {
+                m: mask,
+                adim: mask_stride,
+            },
             level,
             lvl_stride,
             lvl_idx,
@@ -1478,11 +1474,13 @@ fn lpf_v_sb_uv_16bpc_avx2<const BPC: u32>(
     // (2) sınır: `lpf_sb_sozlesmesi` `dst`, `mask` ve `level` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
     unsafe {
-        lpf_v_sb_16bpc_avx2_giris::<BPC, 1>(
+        lpf_v_sb_16bpc_avx2_giris::<BPC, 1, BaytMaske<'_>>(
             dst,
             stride,
-            mask,
-            mask_stride,
+            BaytMaske {
+                m: mask,
+                adim: mask_stride,
+            },
             level,
             lvl_stride,
             lvl_idx,
@@ -1491,5 +1489,73 @@ fn lpf_v_sb_uv_16bpc_avx2<const BPC: u32>(
             y0,
             count,
         )
+    }
+}
+
+/// Bit maskeli `loop_filter_sb` girişleri (`[plane][dir]`); belirteç AVX2 kanıtıdır.
+#[must_use]
+pub const fn loop_filter_bits_table<const BPC: u32>(
+    _token: Avx2Token,
+) -> [[LoopFilterBitsFn; 2]; 2] {
+    [
+        [
+            lpf_sb_16bpc_avx2_bit::<BPC, 0, 0>,
+            lpf_sb_16bpc_avx2_bit::<BPC, 0, 1>,
+        ],
+        [
+            lpf_sb_16bpc_avx2_bit::<BPC, 1, 0>,
+            lpf_sb_16bpc_avx2_bit::<BPC, 1, 1>,
+        ],
+    ]
+}
+
+/// Bit maskeli giriş ([`LoopFilterBitsFn`]): sözleşme `mask.kapsar` ile denetlenir.
+fn lpf_sb_16bpc_avx2_bit<const BPC: u32, const PLANE: usize, const DIR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
+    // Bayt maskesi sözleşmesi bit maskesinde yerini `kapsar` denetimine bırakır.
+    if !mask.kapsar(w4, y0 + count)
+        || !lpf_sb_sozlesmesi::<BPC>(
+            PLANE,
+            DIR,
+            dst.len(),
+            stride,
+            (y0 + count) * w4.max(1),
+            w4.max(1),
+            level.len(),
+            lvl_stride,
+            lvl_idx,
+            w4,
+            y0,
+            count,
+        )
+    {
+        lpf_sb_skaler_devret_bit::<BPC>(
+            PLANE, DIR, dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+        );
+        return;
+    }
+    // SAFETY: (1) ISA: bu işlev yalnız `Avx2Token` ile kurulur (`loop_filter_bits_table`).
+    // (2) sınır: `mask.kapsar` ve `lpf_sb_sozlesmesi` `dst`, bit maskesi ve `level` sınırlarını O(1) doğruladı.
+    // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
+    unsafe {
+        if DIR == 0 {
+            lpf_h_sb_16bpc_avx2_giris::<BPC, PLANE, LfMask<'_>>(
+                dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+            );
+        } else {
+            lpf_v_sb_16bpc_avx2_giris::<BPC, PLANE, LfMask<'_>>(
+                dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+            );
+        }
     }
 }

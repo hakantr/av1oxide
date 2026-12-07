@@ -32,7 +32,10 @@ use core::arch::x86_64::{
 };
 
 use crate::cpu::Ssse3Token;
-use crate::dsp::lf::{LimLut, LoopFilterSbFn, lpf_sb_skaler_devret, lpf_sb_sozlesmesi};
+use crate::dsp::lf::{
+    BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
+    SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
+};
 use crate::dsp::x86::mem;
 
 /// `loop_filter_sb[plane][dir]` 16-bpc (`BPC ∈ {10, 12}`) SSSE3 yuva kurucusu.
@@ -737,11 +740,10 @@ fn edge_v_ssse3<const BPC: u32>(
 }
 
 #[target_feature(enable = "ssse3")]
-fn lpf_h_sb_16bpc_ssse3_giris<const BPC: u32, const PLANE: usize>(
+fn lpf_h_sb_16bpc_ssse3_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: K,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -751,12 +753,14 @@ fn lpf_h_sb_16bpc_ssse3_giris<const BPC: u32, const PLANE: usize>(
     count: usize,
 ) {
     let shift = BPC - 8;
-    for gx in 1..w4 {
-        for gy in y0..y0 + count {
-            let v = mask[gy * mask_stride + gx];
-            if v == 0 {
-                continue;
-            }
+    let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
+    while let Some((gx, gy0, _, kd)) = gezgin.sonraki() {
+        let mut bitler = kd.hepsi();
+        while bitler != 0 {
+            let r = bitler.trailing_zeros() as usize;
+            bitler &= bitler - 1;
+            let gy = gy0 + r;
+            let v = kd.kod(r);
             let l = level_or(
                 level,
                 gy * lvl_stride + gx,
@@ -793,11 +797,10 @@ fn lpf_h_sb_16bpc_ssse3_giris<const BPC: u32, const PLANE: usize>(
 }
 
 #[target_feature(enable = "ssse3")]
-fn lpf_v_sb_16bpc_ssse3_giris<const BPC: u32, const PLANE: usize>(
+fn lpf_v_sb_16bpc_ssse3_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi>(
     dst: &mut [u8],
     stride: usize,
-    mask: &[u8],
-    mask_stride: usize,
+    mk: K,
     level: &[[u8; 4]],
     lvl_stride: usize,
     lvl_idx: usize,
@@ -811,42 +814,46 @@ fn lpf_v_sb_16bpc_ssse3_giris<const BPC: u32, const PLANE: usize>(
         if gy == 0 {
             continue;
         }
-        for gx in 0..w4 {
-            let v = mask[gy * mask_stride + gx];
-            if v == 0 {
-                continue;
-            }
-            let l = level_or(
-                level,
-                gy * lvl_stride + gx,
-                (gy - 1) * lvl_stride + gx,
-                lvl_idx,
-            );
-            if l == 0 || l >= 64 {
-                continue;
-            }
-            let wd = if PLANE == 0 {
-                if v > 3 {
+        let mut pencere = PencereGezgini::yeni(mk.pencere_log2(), w4);
+        while let Some((gx0, _, kd)) = pencere.sonraki(&mk, gy) {
+            let mut bitler = kd.hepsi();
+            while bitler != 0 {
+                let x = bitler.trailing_zeros() as usize;
+                bitler &= bitler - 1;
+                let gx = gx0 + x;
+                let v = kd.kod(x);
+                let l = level_or(
+                    level,
+                    gy * lvl_stride + gx,
+                    (gy - 1) * lvl_stride + gx,
+                    lvl_idx,
+                );
+                if l == 0 || l >= 64 {
                     continue;
                 }
-                4usize << (v - 1)
-            } else {
-                if v > 2 {
+                let wd = if PLANE == 0 {
+                    if v > 3 {
+                        continue;
+                    }
+                    4usize << (v - 1)
+                } else {
+                    if v > 2 {
+                        continue;
+                    }
+                    4 + 2 * usize::from(v - 1)
+                };
+                if gy == 1 && wd > 8 {
                     continue;
                 }
-                4 + 2 * usize::from(v - 1)
-            };
-            if gy == 1 && wd > 8 {
-                continue;
+                let off = gy * 4 * stride + gx * 8;
+                if wd >= 16 && off + 6 * stride + 8 > dst.len() {
+                    continue;
+                }
+                let e = (lut.e[l] << shift) as i16;
+                let i = (lut.i[l] << shift) as i16;
+                let h = (((l >> 4) as i32) << shift) as i16;
+                edge_v_ssse3::<BPC>(dst, off, stride, wd, e, i, h);
             }
-            let off = gy * 4 * stride + gx * 8;
-            if wd >= 16 && off + 6 * stride + 8 > dst.len() {
-                continue;
-            }
-            let e = (lut.e[l] << shift) as i16;
-            let i = (lut.i[l] << shift) as i16;
-            let h = (((l >> 4) as i32) << shift) as i16;
-            edge_v_ssse3::<BPC>(dst, off, stride, wd, e, i, h);
         }
     }
 }
@@ -899,11 +906,13 @@ fn lpf_h_sb_y_16bpc_ssse3<const BPC: u32>(
     // (2) sınır: `lpf_sb_sozlesmesi` `dst`, `mask` ve `level` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
     unsafe {
-        lpf_h_sb_16bpc_ssse3_giris::<BPC, 0>(
+        lpf_h_sb_16bpc_ssse3_giris::<BPC, 0, BaytMaske<'_>>(
             dst,
             stride,
-            mask,
-            mask_stride,
+            BaytMaske {
+                m: mask,
+                adim: mask_stride,
+            },
             level,
             lvl_stride,
             lvl_idx,
@@ -963,11 +972,13 @@ fn lpf_v_sb_y_16bpc_ssse3<const BPC: u32>(
     // (2) sınır: `lpf_sb_sozlesmesi` `dst`, `mask` ve `level` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
     unsafe {
-        lpf_v_sb_16bpc_ssse3_giris::<BPC, 0>(
+        lpf_v_sb_16bpc_ssse3_giris::<BPC, 0, BaytMaske<'_>>(
             dst,
             stride,
-            mask,
-            mask_stride,
+            BaytMaske {
+                m: mask,
+                adim: mask_stride,
+            },
             level,
             lvl_stride,
             lvl_idx,
@@ -1027,11 +1038,13 @@ fn lpf_h_sb_uv_16bpc_ssse3<const BPC: u32>(
     // (2) sınır: `lpf_sb_sozlesmesi` `dst`, `mask` ve `level` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
     unsafe {
-        lpf_h_sb_16bpc_ssse3_giris::<BPC, 1>(
+        lpf_h_sb_16bpc_ssse3_giris::<BPC, 1, BaytMaske<'_>>(
             dst,
             stride,
-            mask,
-            mask_stride,
+            BaytMaske {
+                m: mask,
+                adim: mask_stride,
+            },
             level,
             lvl_stride,
             lvl_idx,
@@ -1091,11 +1104,13 @@ fn lpf_v_sb_uv_16bpc_ssse3<const BPC: u32>(
     // (2) sınır: `lpf_sb_sozlesmesi` `dst`, `mask` ve `level` dilim sınırlarını O(1) doğruladı.
     // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
     unsafe {
-        lpf_v_sb_16bpc_ssse3_giris::<BPC, 1>(
+        lpf_v_sb_16bpc_ssse3_giris::<BPC, 1, BaytMaske<'_>>(
             dst,
             stride,
-            mask,
-            mask_stride,
+            BaytMaske {
+                m: mask,
+                adim: mask_stride,
+            },
             level,
             lvl_stride,
             lvl_idx,
@@ -1104,5 +1119,73 @@ fn lpf_v_sb_uv_16bpc_ssse3<const BPC: u32>(
             y0,
             count,
         )
+    }
+}
+
+/// Bit maskeli `loop_filter_sb` girişleri (`[plane][dir]`); belirteç SSSE3 kanıtıdır.
+#[must_use]
+pub const fn loop_filter_bits_table<const BPC: u32>(
+    _token: Ssse3Token,
+) -> [[LoopFilterBitsFn; 2]; 2] {
+    [
+        [
+            lpf_sb_16bpc_ssse3_bit::<BPC, 0, 0>,
+            lpf_sb_16bpc_ssse3_bit::<BPC, 0, 1>,
+        ],
+        [
+            lpf_sb_16bpc_ssse3_bit::<BPC, 1, 0>,
+            lpf_sb_16bpc_ssse3_bit::<BPC, 1, 1>,
+        ],
+    ]
+}
+
+/// Bit maskeli giriş ([`LoopFilterBitsFn`]): sözleşme `mask.kapsar` ile denetlenir.
+fn lpf_sb_16bpc_ssse3_bit<const BPC: u32, const PLANE: usize, const DIR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
+    // Bayt maskesi sözleşmesi bit maskesinde yerini `kapsar` denetimine bırakır.
+    if !mask.kapsar(w4, y0 + count)
+        || !lpf_sb_sozlesmesi::<BPC>(
+            PLANE,
+            DIR,
+            dst.len(),
+            stride,
+            (y0 + count) * w4.max(1),
+            w4.max(1),
+            level.len(),
+            lvl_stride,
+            lvl_idx,
+            w4,
+            y0,
+            count,
+        )
+    {
+        lpf_sb_skaler_devret_bit::<BPC>(
+            PLANE, DIR, dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+        );
+        return;
+    }
+    // SAFETY: (1) ISA: bu işlev yalnız `Ssse3Token` ile kurulur (`loop_filter_bits_table`).
+    // (2) sınır: `mask.kapsar` ve `lpf_sb_sozlesmesi` `dst`, bit maskesi ve `level` sınırlarını O(1) doğruladı.
+    // (3) hizalama/takma ad: tüm bellek erişimleri `mem::chunk` ve `mem::chunk_mut` üzerinden hizasızdır; `&mut` tek erişim yoludur.
+    unsafe {
+        if DIR == 0 {
+            lpf_h_sb_16bpc_ssse3_giris::<BPC, PLANE, LfMask<'_>>(
+                dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+            );
+        } else {
+            lpf_v_sb_16bpc_ssse3_giris::<BPC, PLANE, LfMask<'_>>(
+                dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+            );
+        }
     }
 }
