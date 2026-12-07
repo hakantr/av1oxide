@@ -706,6 +706,82 @@ pub fn kenar_sozlesmesi(
             .is_some_and(|need| src_len >= need)
 }
 
+/// [`kenar_sozlesmesi`]'nin kenar geometrisi: sözleşme sağlanıyorsa uzantı
+/// boyutları ve kırpılmış kaynak satırının bayt ofseti (çekirdek aynı clamp
+/// hesabını yeniden yapmaz).
+#[derive(Clone, Copy)]
+pub struct KenarGeo {
+    /// Sol uzantı (piksel).
+    pub sol: usize,
+    /// Üst uzantı (satır).
+    pub ust: usize,
+    /// Alt uzantı (satır).
+    pub alt: usize,
+    /// Merkez (kaynaktan okunan) genişlik.
+    pub mw: usize,
+    /// Merkez (kaynaktan okunan) yükseklik.
+    pub mh: usize,
+    /// Kırpılmış ilk kaynak satırının, kırpılmış sütundaki bayt ofseti.
+    pub ref_row: usize,
+}
+
+/// [`kenar_sozlesmesi`] ile aynı koşul; sağlanıyorsa geometriyi de döndürür.
+#[must_use]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn kenar_geo(
+    bw: usize,
+    bh: usize,
+    iw: usize,
+    ih: usize,
+    x: i32,
+    y: i32,
+    dst_len: usize,
+    dst_stride: usize,
+    src_len: usize,
+    src_stride: usize,
+) -> Option<KenarGeo> {
+    let sinir = 1..=65_536usize;
+    if !(sinir.contains(&bw)
+        && sinir.contains(&bh)
+        && sinir.contains(&iw)
+        && sinir.contains(&ih)
+        && src_stride <= i64::MAX as usize
+        && dst_stride <= i64::MAX as usize)
+    {
+        return None;
+    }
+    let [bw_i, bh_i, iw_i, ih_i] = [bw, bh, iw, ih].map(|v| v as i64);
+    let (x, y) = (i64::from(x), i64::from(y));
+    let sol = (-x).clamp(0, bw_i - 1);
+    let sag = (x + bw_i - iw_i).clamp(0, bw_i - 1);
+    let ust = (-y).clamp(0, bh_i - 1);
+    let alt = (y + bh_i - ih_i).clamp(0, bh_i - 1);
+    let (mw, mh) = (bw_i - sol - sag, bh_i - ust - alt);
+    if mw < 1 || mh < 1 || dst_stride < bw {
+        return None;
+    }
+    let (cx, cy) = (x.clamp(0, iw_i - 1) as usize, y.clamp(0, ih_i - 1) as usize);
+    let (mw_u, mh_u) = (mw as usize, mh as usize);
+    let ref_row = cy.checked_mul(src_stride)?.checked_add(cx)?;
+    ((bh - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(bw))
+        .is_some_and(|need| dst_len >= need)
+        && (cy + mh_u - 1)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add(cx + mw_u))
+            .is_some_and(|need| src_len >= need))
+    .then_some(KenarGeo {
+        sol: sol as usize,
+        ust: ust as usize,
+        alt: alt as usize,
+        mw: mw_u,
+        mh: mh_u,
+        ref_row,
+    })
+}
+
 /// SIMD 16 bpc `emu_edge` girişinin O(1) sözleşme denetimi (10/12 bit, P34):
 /// [`bd16_tutarli`] ve [`kenar_sozlesmesi`]'nin piksel başına 2 baytlık
 /// karşılığı (`dst_stride ≥ 2·bw` bayt, hedef `(bh−1)·ds + 2·bw` bayt, okuma
@@ -1836,6 +1912,53 @@ mod tests {
             1,
             McBitDepth::B8
         ));
+    }
+
+    /// `kenar_geo`, `kenar_sozlesmesi` ile aynı koşulda `Some` döner ve geometri
+    /// kenar uzantılarıyla (sol/üst/alt/merkez) tutarlıdır.
+    #[test]
+    fn kenar_geo_sozlesmeyle_ayni_ve_tutarli() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut r = move |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        let mut some = 0;
+        for _ in 0..200_000 {
+            let bw = 1 + r(200) as usize;
+            let bh = 1 + r(80) as usize;
+            let iw = 1 + r(120) as usize;
+            let ih = 1 + r(120) as usize;
+            let x = r(400) as i32 - 200;
+            let y = r(400) as i32 - 200;
+            let ds = bw + r(40) as usize;
+            let ss = iw + r(40) as usize;
+            let dst_len = r(((bh - 1) * ds + bw) as u64 + 8) as usize + (bh - 1) * ds / 2;
+            let src_len = r((ih * ss + 8) as u64) as usize;
+            let g = super::kenar_geo(bw, bh, iw, ih, x, y, dst_len, ds, src_len, ss);
+            assert_eq!(
+                g.is_some(),
+                super::kenar_sozlesmesi(bw, bh, iw, ih, x, y, dst_len, ds, src_len, ss)
+            );
+            if let Some(g) = g {
+                some += 1;
+                let sag = bw - g.sol - g.mw;
+                assert_eq!(g.sol, (-i64::from(x)).clamp(0, bw as i64 - 1) as usize);
+                assert_eq!(
+                    sag,
+                    (i64::from(x) + bw as i64 - iw as i64).clamp(0, bw as i64 - 1) as usize
+                );
+                assert_eq!(g.ust + g.mh + g.alt, bh);
+                let (cx, cy) = (
+                    i64::from(x).clamp(0, iw as i64 - 1) as usize,
+                    i64::from(y).clamp(0, ih as i64 - 1) as usize,
+                );
+                assert_eq!(g.ref_row, cy * ss + cx);
+            }
+        }
+        assert!(some > 1000, "sağlanan vaka sayısı düşük: {some}");
     }
 
     #[test]

@@ -24,7 +24,7 @@
 
 use super::mem::{chunk, chunk_mut, load_u8x16, store_u8x4, store_u8x8, store_u8x16, store_u8x32};
 use crate::cpu::{Avx2Token, Avx512IclToken};
-use crate::dsp::mc::{EmuEdgeFn, kenar_sozlesmesi, skaler_devri_say};
+use crate::dsp::mc::{EmuEdgeFn, kenar_geo, kenar_sozlesmesi, skaler_devri_say};
 use crate::dsp::scalar::mc as scalar;
 use crate::frame::BitDepth;
 use core::arch::x86_64::{_mm_set1_epi8, _mm256_set_m128i, _mm256_set1_epi8};
@@ -308,26 +308,29 @@ fn emu_edge_icl_giris(
     bd: BitDepth,
     bdmax: u16,
 ) {
-    if bd != BitDepth::Eight
-        || bw > 192
-        || !kenar_sozlesmesi(bw, bh, iw, ih, x, y, dst.len(), ds, src.len(), ss)
-    {
+    let geo = if bd == BitDepth::Eight && bw <= 192 {
+        kenar_geo(bw, bh, iw, ih, x, y, dst.len(), ds, src.len(), ss)
+    } else {
+        None
+    };
+    let Some(g) = geo else {
         return emu_edge_giris(bw, bh, iw, ih, x, y, dst, ds, src, ss, bd, bdmax);
-    }
+    };
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
     // (`emu_edge_icl_fn`); belirteç AVX512ICL (VBMI dahil) tespiti + maske
-    // izninin kanıtıdır. (2) sınır: `kenar_sozlesmesi` kırpılmış okuma
-    // penceresini kaynak diliminde ve hedefte `bh` satır × `bw` baytı kapsar;
-    // erişimler maskeli yükleme/saklama yardımcılarıyla denetimlidir. (3)
-    // hizalama/takma ad: hizasız erişim; `dst` tek `&mut`, `src` `&`.
+    // izninin kanıtıdır. (2) sınır: `kenar_geo` (= `kenar_sozlesmesi`) kırpılmış
+    // okuma penceresini kaynak diliminde ve hedefte `bh` satır × `bw` baytı
+    // kapsar; erişimler maskeli yükleme/saklama yardımcılarıyla ve dilim
+    // denetimlidir. (3) hizalama/takma ad: hizasız erişim; `dst` tek `&mut`,
+    // `src` `&`.
     unsafe {
         use super::mc_kenar_avx512::emu_govde_icl;
         if bw <= 64 {
-            emu_govde_icl::<1>(bw, bh, iw, ih, x, y, dst, ds, src, ss)
+            emu_govde_icl::<1>(bw, g, dst, ds, src, ss)
         } else if bw <= 128 {
-            emu_govde_icl::<2>(bw, bh, iw, ih, x, y, dst, ds, src, ss)
+            emu_govde_icl::<2>(bw, g, dst, ds, src, ss)
         } else {
-            emu_govde_icl::<3>(bw, bh, iw, ih, x, y, dst, ds, src, ss)
+            emu_govde_icl::<3>(bw, g, dst, ds, src, ss)
         }
     }
 }
