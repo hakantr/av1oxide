@@ -43,14 +43,16 @@ use core::arch::x86_64::{
     _mm256_permute4x64_epi64, _mm256_sad_epu8, _mm256_set1_epi8, _mm256_set1_epi16,
     _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
     _mm256_srli_epi16, _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
-    _mm512_abs_epi16, _mm512_add_epi8, _mm512_add_epi16, _mm512_avg_epu16, _mm512_castsi512_si256,
-    _mm512_cmpgt_epi16_mask, _mm512_cvtepi16_epi8, _mm512_cvtepu8_epi16, _mm512_cvtusepi16_epi8,
-    _mm512_extracti64x4_epi64, _mm512_maddubs_epi16, _mm512_mask_blend_epi8,
+    _mm512_abs_epi16, _mm512_add_epi8, _mm512_add_epi16, _mm512_add_epi32, _mm512_and_si512,
+    _mm512_avg_epu16, _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cmpgt_epi16_mask,
+    _mm512_cvtepi16_epi8, _mm512_cvtepi32_epi16, _mm512_cvtepu8_epi16, _mm512_cvtusepi16_epi8,
+    _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_maddubs_epi16, _mm512_mask_blend_epi8,
     _mm512_mask_blend_epi16, _mm512_max_epi8, _mm512_min_epi8, _mm512_mulhrs_epi16,
-    _mm512_mullo_epi16, _mm512_packus_epi16, _mm512_permutex2var_epi8, _mm512_permutexvar_epi8,
-    _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512, _mm512_srai_epi16,
-    _mm512_srli_epi16, _mm512_sub_epi8, _mm512_sub_epi16, _mm512_unpackhi_epi8,
-    _mm512_unpacklo_epi8,
+    _mm512_mullo_epi16, _mm512_mullo_epi32, _mm512_or_si512, _mm512_packus_epi16,
+    _mm512_permutex2var_epi8, _mm512_permutexvar_epi8, _mm512_set_epi32, _mm512_set1_epi8,
+    _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512, _mm512_slli_epi32,
+    _mm512_srai_epi16, _mm512_srai_epi32, _mm512_srli_epi16, _mm512_sub_epi8, _mm512_sub_epi16,
+    _mm512_sub_epi32, _mm512_unpackhi_epi8, _mm512_unpacklo_epi8,
 };
 
 use crate::cpu::Avx512IclToken;
@@ -1552,6 +1554,59 @@ const fn z2_pair_inc2() -> [u8; 64] {
 static Z2_PAIR_INC1: [u8; 64] = z2_pair_inc1();
 static Z2_PAIR_INC2: [u8; 64] = z2_pair_inc2();
 
+/// Sütun `col` (0-tabanlı) için `ypos0 = -(col + 1) * dy`; parça `c` 32 sütun,
+/// iki `i32` yazmaçta (16'şar lane).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn z2_sol_ypos(dy: i32, c: usize, yari: usize) -> __m512i {
+    let sutun = _mm512_add_epi32(
+        _mm512_set_epi32(16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1),
+        _mm512_set1_epi32((32 * c + 16 * yari) as i32),
+    );
+    _mm512_mullo_epi32(sutun, _mm512_set1_epi32(-dy))
+}
+
+/// İki `i32` yazmacın düşük 16 bitlerini tek `i16x32` yazmaçta birleştirir.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn z2_dar16(lo: __m512i, hi: __m512i) -> __m512i {
+    _mm512_inserti64x4::<1>(
+        _mm512_castsi256_si512(_mm512_cvtepi32_epi16(lo)),
+        _mm512_cvtepi32_epi16(hi),
+    )
+}
+
+/// Sol çift dizinleri: bayt `2x` = `rel`, bayt `2x + 1` = `rel − 1`, `rel = left − (ypos0 >> 6) − 1`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn z2_sol_dizin(dy: i32, left: isize, c: usize) -> __m512i {
+    let f = |yari: usize| {
+        let by = _mm512_srai_epi32::<6>(z2_sol_ypos(dy, c, yari));
+        let rel = _mm512_sub_epi32(_mm512_set1_epi32(left as i32 - 1), by);
+        let lo = _mm512_and_si512(rel, _mm512_set1_epi32(0xFF));
+        let hi = _mm512_and_si512(
+            _mm512_sub_epi32(rel, _mm512_set1_epi32(1)),
+            _mm512_set1_epi32(0xFF),
+        );
+        _mm512_or_si512(lo, _mm512_slli_epi32::<8>(hi))
+    };
+    z2_dar16(f(0), f(1))
+}
+
+/// Sol çift ağırlıkları: bayt `2x` = `64 − fy`, bayt `2x + 1` = `fy`, `fy = ypos0 & 0x3E`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
+#[inline]
+fn z2_sol_agirlik(dy: i32, c: usize) -> __m512i {
+    let f = |yari: usize| {
+        let fy = _mm512_and_si512(z2_sol_ypos(dy, c, yari), _mm512_set1_epi32(0x3E));
+        _mm512_or_si512(
+            _mm512_sub_epi32(_mm512_set1_epi32(64), fy),
+            _mm512_slli_epi32::<8>(fy),
+        )
+    };
+    z2_dar16(f(0), f(1))
+}
+
 /// Z2 satır çekirdeği (8 bpc): 32 sütunluk her parçada üst ve sol kenar
 /// çiftleri tek `vpermb`/`vpermt2b` ile toplanır, maske ile harmanlanır ve
 /// tek `maddubs` ile süzülür (dav1d `ipred_z2_8bpc_avx512icl` yöntemi).
@@ -1586,23 +1641,20 @@ fn z2_rows_avx512(
     let mul512 = _mm512_set1_epi16(512);
     let n_chunks = width.div_ceil(32);
 
-    // Satırdan bağımsız sol çift dizinleri ve ağırlıkları (parça başına).
-    let mut left_idx = [[0u8; 64]; 2];
-    let mut left_w = [[0u8; 64]; 2];
-    let mut ypos0 = -(dy as isize);
-    for col in 0..width {
-        let by = ypos0 >> 6;
-        let fy = (ypos0 & 0x3E) as u8;
-        let rel = (left - by - 1) as u8;
-        let (c, x) = (col / 32, col % 32);
-        left_idx[c][2 * x] = rel;
-        left_idx[c][2 * x + 1] = rel.wrapping_sub(1);
-        left_w[c][2 * x] = 64 - fy;
-        left_w[c][2 * x + 1] = fy;
-        ypos0 -= dy as isize;
-    }
-    let left_idx_v = [mem::load_u8x64(&left_idx[0]), mem::load_u8x64(&left_idx[1])];
-    let left_w_v = [mem::load_u8x64(&left_w[0]), mem::load_u8x64(&left_w[1])];
+    // Satırdan bağımsız sol çift dizinleri ve ağırlıkları (parça başına):
+    // sütun başına skaler bayt saklamaları yerine doğrudan vektörde hesaplanır
+    // (bayt saklamaları ardından 64 baytlık yükleme yazma→yükleme iletimini
+    // bozuyordu ve sütun başına ~12 komut harcıyordu).
+    let z = _mm512_setzero_si512();
+    let ikinci = n_chunks > 1;
+    let left_idx_v = [
+        z2_sol_dizin(dy, left, 0),
+        if ikinci { z2_sol_dizin(dy, left, 1) } else { z },
+    ];
+    let left_w_v = [
+        z2_sol_agirlik(dy, 0),
+        if ikinci { z2_sol_agirlik(dy, 1) } else { z },
+    ];
 
     let mut xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
     for y in 0..height {
