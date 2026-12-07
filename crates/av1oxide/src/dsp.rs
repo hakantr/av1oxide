@@ -206,6 +206,12 @@ pub struct BitDepthDsp {
     /// `x86::mc::put_dogrudan_icl`/`prep_dogrudan_icl`'i çağırır. Yuvaları
     /// değiştiren test erişimi bunu temizler.
     mc_paketli8: Option<Avx512IclToken>,
+    /// 10/12 bpc `mc[0..10]` ve `mct[0..10]` yuvalarının hepsi AVX512ICL
+    /// gövdesiyle kurulduysa belirteci: `mc_sik` işlev işaretçisi ve giriş
+    /// sözleşme katmanı yerine `x86::mc16::put16_dogrudan_onayli` /
+    /// `prep16_dogrudan_onayli`'yi çağırır. Yuvaları değiştiren test erişimi
+    /// bunu temizlemelidir.
+    mc_paketli16: Option<Avx512IclToken>,
 }
 
 impl BitDepthDsp {
@@ -231,6 +237,7 @@ impl BitDepthDsp {
             cdef_paketli8: None,
             cdef_paketli16: None,
             mc_paketli8: None,
+            mc_paketli16: None,
             lr: LrDsp::scalar::<BPC>(),
             fg: FgDsp::scalar::<BPC>(),
         }
@@ -301,6 +308,11 @@ impl BitDepthDsp {
     #[must_use]
     pub(crate) const fn mc_paketli8(&self) -> Option<Avx512IclToken> {
         self.mc_paketli8
+    }
+
+    /// 10/12 bpc `mc`/`mct` yuvaları AVX512ICL ise belirteç (`mc_paketli16` alanı).
+    pub(crate) const fn mc_paketli16(&self) -> Option<Avx512IclToken> {
+        self.mc_paketli16
     }
 
     /// Loop restoration ailesi (`Dav1dLoopRestorationDSPContext`).
@@ -608,6 +620,8 @@ impl DspDispatch {
         let mut dolu = [0u64; KURULU_KELIME];
         // 8 bpc AVX512ICL ile kurulan `mc`/`mct` yuvası sayısı (20 = hepsi).
         let mut mc_icl8 = 0u32;
+        // 10 ve 12 bpc AVX512ICL ile kurulan `mc`/`mct` yuvası sayısı (20 = hepsi).
+        let mut mc_icl16 = [0u32; 2];
         // 8 bpc AVX512ICL ile kurulan `fgy` + `fguv[0..3]` yuvası sayısı (4 = hepsi).
         let mut fg_icl8 = 0u32;
         // Bit derinliği ve `[düzlem][yön]` başına `loop_filter_sb` yuvasını kuran düzey
@@ -654,12 +668,18 @@ impl DspDispatch {
                             mc_icl8 += u32::from(
                                 candidate.bit_depth == 8 && candidate.implementation == "avx512icl",
                             );
+                            if candidate.bit_depth != 8 && candidate.implementation == "avx512icl" {
+                                mc_icl16[usize::from(candidate.bit_depth == 12)] += 1;
+                            }
                         }
                         IsaEntry::Mct(i, f) => {
                             t.mc.mct[i] = f;
                             mc_icl8 += u32::from(
                                 candidate.bit_depth == 8 && candidate.implementation == "avx512icl",
                             );
+                            if candidate.bit_depth != 8 && candidate.implementation == "avx512icl" {
+                                mc_icl16[usize::from(candidate.bit_depth == 12)] += 1;
+                            }
                         }
                         IsaEntry::Avg(f) => t.mc.avg = f,
                         IsaEntry::WAvg(f) => t.mc.w_avg = f,
@@ -728,6 +748,16 @@ impl DspDispatch {
             self.installed[index / 64] |= 1u64 << (index % 64);
         }
         self.tables[0].mc_paketli8 = if mc_icl8 == 20 { self.avx512icl } else { None };
+        self.tables[1].mc_paketli16 = if mc_icl16[0] == 20 {
+            self.avx512icl
+        } else {
+            None
+        };
+        self.tables[2].mc_paketli16 = if mc_icl16[1] == 20 {
+            self.avx512icl
+        } else {
+            None
+        };
         #[cfg(target_arch = "x86_64")]
         for bd in 0..3 {
             self.tables[bd].lf.bits = self.lf_bit_tablosu(bd, &lf_kazanan[bd]);

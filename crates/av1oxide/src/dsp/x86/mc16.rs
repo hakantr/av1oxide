@@ -877,6 +877,127 @@ pub(super) fn put16_giris_icl<const FH: usize, const FV: usize>(
     }
 }
 
+/// Filtre indeksi (`Filter2d` sırası) → `(FH, FV)`; `$m!(FH, FV)` her birleşim için açılır.
+macro_rules! filtre_ac16 {
+    ($f:expr, $m:ident) => {
+        match $f {
+            0 => $m!(0, 0),
+            1 => $m!(0, 1),
+            2 => $m!(0, 2),
+            3 => $m!(2, 0),
+            4 => $m!(2, 1),
+            5 => $m!(2, 2),
+            6 => $m!(1, 0),
+            7 => $m!(1, 1),
+            8 => $m!(1, 2),
+            _ => $m!(BILIN, BILIN),
+        }
+    };
+}
+
+/// Çözücünün 10/12 bpc doğrudan `put` çağrısı (`decode::intra::mc_sik`):
+/// [`put16_giris_icl`]'in sözleşme denetiminden sonraki gövdesi; çağıran
+/// `simd16_sozlesmesi` koşullarını (şekil, kaynak/hedef uzunluğu, `bitdepth_max`
+/// bit derinliğiyle tutarlı) kendi değişmezleriyle sağlamıştır. `f` ≤ 9
+/// (`Filter2d` indeksi). Çekirdekler dilim denetimlidir: koşul ihlali bellek
+/// dışı erişim değil panik olur.
+#[inline(never)]
+pub(crate) fn put16_dogrudan_onayli(
+    _t: crate::cpu::Avx512IclToken,
+    f: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+    bitdepth_max: u16,
+) {
+    macro_rules! yol {
+        ($fh:expr, $fv:expr) => {{
+            const FH: usize = $fh;
+            const FV: usize = $fv;
+            // SAFETY: (1) ISA: `_t` (`Avx512IclToken`) AVX512ICL (AVX2'yi kapsar)
+            // tespiti + maske izninin kanıtıdır. (2) sınır: çağıran
+            // `simd16_sozlesmesi` koşullarını sağladı (kaynak bölgesi + `MC_KUYRUK`,
+            // hedefte `h` satır × `2w` bayt); erişimler dilim/dizi denetimlidir.
+            // (3) hizalama/takma ad: hizasız erişim; `dst` tek `&mut`, `src` `&`.
+            unsafe {
+                let mut hd = Hedef {
+                    dst,
+                    ds: dst_stride,
+                    tmp: &mut [],
+                };
+                if w < 32 || (mx == 0 && my == 0) {
+                    govde::<FH, FV, false>(&mut hd, src, src_stride, w, h, mx, my, bitdepth_max);
+                } else {
+                    super::mc16_avx512::govde::<FH, FV, false>(
+                        &mut hd,
+                        src,
+                        src_stride,
+                        w,
+                        h,
+                        mx,
+                        my,
+                        bitdepth_max,
+                    );
+                }
+            }
+        }};
+    }
+    filtre_ac16!(f, yol)
+}
+
+/// [`put16_dogrudan_onayli`]'nin `prep` karşılığı (`mct[f]` yuvası; `tmp`'de `w·h` öğe).
+#[inline(never)]
+pub(crate) fn prep16_dogrudan_onayli(
+    _t: crate::cpu::Avx512IclToken,
+    f: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+    bitdepth_max: u16,
+) {
+    macro_rules! yol {
+        ($fh:expr, $fv:expr) => {{
+            const FH: usize = $fh;
+            const FV: usize = $fv;
+            // SAFETY: (1) ISA: `_t` AVX512ICL tespiti + maske izninin kanıtıdır.
+            // (2) sınır: çağıran `simd16_sozlesmesi` koşullarını sağladı (kaynak
+            // bölgesi + `MC_KUYRUK`, `tmp`'de `w·h` öğe); erişimler denetimlidir.
+            // (3) hizalama/takma ad: hizasız erişim; `tmp` tek `&mut`, `src` `&`.
+            unsafe {
+                let mut hd = Hedef {
+                    dst: &mut [],
+                    ds: 0,
+                    tmp,
+                };
+                if w < 32 {
+                    govde::<FH, FV, true>(&mut hd, src, src_stride, w, h, mx, my, bitdepth_max);
+                } else {
+                    super::mc16_avx512::govde::<FH, FV, true>(
+                        &mut hd,
+                        src,
+                        src_stride,
+                        w,
+                        h,
+                        mx,
+                        my,
+                        bitdepth_max,
+                    );
+                }
+            }
+        }};
+    }
+    filtre_ac16!(f, yol)
+}
+
 /// `prep` girişi: [`put16_giris`] gibi (`w < 32` AVX2 gövdesi).
 pub(super) fn prep16_giris_icl<const FH: usize, const FV: usize>(
     tmp: &mut [i16],
@@ -940,5 +1061,70 @@ pub(super) fn prep16_giris_icl<const FH: usize, const FV: usize>(
                 bitdepth_max,
             );
         }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod dogrudan_testi {
+    use crate::cpu::CpuFlags;
+    use crate::dsp::DspDispatch;
+    use crate::dsp::mc::MC_KUYRUK;
+    use crate::frame::BitDepth;
+
+    /// `put16_dogrudan_onayli` / `prep16_dogrudan_onayli` skaler yuvayla
+    /// (`mc[f]`, `mct[f]`) 10 ve 12 bpc, tüm süzgeçler, tüm genişlik/yükseklik,
+    /// tüm kesir konumlarında birebir aynıdır.
+    #[test]
+    fn dogrudan_put_prep_skalerle_ayni() {
+        let skaler = DspDispatch::select(CpuFlags::NONE);
+        let aktif = DspDispatch::select(CpuFlags::detect());
+        let mut s = 0x1234_5678_9abc_def1u64;
+        let mut r = move |n: u64| {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s % n
+        };
+        let mut sinanan = 0usize;
+        for bd in [BitDepth::Ten, BitDepth::Twelve] {
+            let Some(t) = aktif.for_bit_depth(bd).mc_paketli16() else {
+                continue;
+            };
+            let bmax = bd.max_sample() as u16;
+            for _ in 0..1500 {
+                let w = 2usize << r(7); // 2..128
+                let h = 2 * (1 + r(64) as usize).min(64); // 2..128 çift
+                let h = h.min(128);
+                let f = r(10) as usize;
+                let (mx, my) = (r(16) as u8, r(16) as u8);
+                let ss = (w + 7) * 2 + 2 * r(8) as usize;
+                let src_len = ((h + 6) * ss + (w + 7) * 2 + MC_KUYRUK + r(4) as usize) & !1;
+                let mut src = vec![0u8; src_len];
+                for c in src.chunks_mut(2) {
+                    let v = r(u64::from(bmax) + 1) as u16;
+                    c.copy_from_slice(&v.to_le_bytes());
+                }
+                let ds = 2 * w + 2 * r(8) as usize;
+                let mut d1 = vec![0xA5u8; (h - 1) * ds + 2 * w + 5];
+                let mut d2 = d1.clone();
+                (skaler.for_bit_depth(bd).mc().mc[f])(
+                    &mut d1, ds, &src, ss, w, h, mx, my, bd, bmax,
+                );
+                crate::dsp::x86::mc16::put16_dogrudan_onayli(
+                    t, f, &mut d2, ds, &src, ss, w, h, mx, my, bmax,
+                );
+                assert_eq!(d1, d2, "put bd={bd:?} f={f} w={w} h={h} mx={mx} my={my}");
+                let mut t1 = vec![0x55i16; w * h + 3];
+                let mut t2 = t1.clone();
+                (skaler.for_bit_depth(bd).mc().mct[f])(&mut t1, &src, ss, w, h, mx, my, bd, bmax);
+                crate::dsp::x86::mc16::prep16_dogrudan_onayli(
+                    t, f, &mut t2, &src, ss, w, h, mx, my, bmax,
+                );
+                assert_eq!(t1, t2, "prep bd={bd:?} f={f} w={w} h={h} mx={mx} my={my}");
+                sinanan += 1;
+            }
+        }
+        // AVX512ICL olmayan makinede (belirteç yok) test boştur.
+        let _ = sinanan;
     }
 }

@@ -1045,6 +1045,11 @@ struct McGeo<'a> {
     /// `dy + ph + 4 <= h`) blok başına `(ph + 6) * stride + pw + 7 + MC_KUYRUK`
     /// denetimini gereksiz kılar.
     kaynak8: bool,
+    /// 10/12 bpc doğrudan çağrı için aynı kanıt (`bpp == 2`, `2·w <= stride`,
+    /// `data.len() >= h * stride + MC_KUYRUK`): süzgeç penceresi düzlemin
+    /// içindeyken `simd16_sozlesmesi` kaynak koşulları blok başına denetim
+    /// gerektirmez.
+    kaynak16: bool,
 }
 
 /// [`McGeo`] tablosu: her `(referans, düzlem)` için geometri ve dilim.
@@ -1084,6 +1089,12 @@ fn mc_geo_kur<'a>(
                 ok: hizli && !r.pic.data[p].is_empty(),
                 kaynak8: r.pic.bpp == 1
                     && ((r.pic.width + sh) >> sh) <= r.pic.stride[p]
+                    && ((r.pic.height + sv) >> sv)
+                        .checked_mul(r.pic.stride[p])
+                        .and_then(|v| v.checked_add(crate::dsp::mc::MC_KUYRUK))
+                        .is_some_and(|v| v <= r.pic.data[p].len()),
+                kaynak16: r.pic.bpp == 2
+                    && ((r.pic.width + sh) >> sh) * 2 <= r.pic.stride[p]
                     && ((r.pic.height + sv) >> sv)
                         .checked_mul(r.pic.stride[p])
                         .and_then(|v| v.checked_add(crate::dsp::mc::MC_KUYRUK))
@@ -1174,6 +1185,53 @@ fn mc_put_onayli(
     );
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (t, f, dst, dst_stride, src, src_stride, w, h, mx, my);
+}
+
+/// 10/12 bpc AVX512ICL doğrudan `put`: çağıran `simd16_sozlesmesi` koşullarını
+/// sağlamıştır (`x86::mc16::put16_dogrudan_onayli`). x86 dışında erişilmez
+/// (`mc_paketli16` boş).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_put16_onayli(
+    t: crate::cpu::Avx512IclToken,
+    f: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+    bmax: u16,
+) {
+    #[cfg(target_arch = "x86_64")]
+    crate::dsp::x86::mc16::put16_dogrudan_onayli(
+        t, f, dst, dst_stride, src, src_stride, w, h, mx, my, bmax,
+    );
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (t, f, dst, dst_stride, src, src_stride, w, h, mx, my, bmax);
+}
+
+/// [`mc_put16_onayli`]'nin `prep` karşılığı.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn mc_prep16_onayli(
+    t: crate::cpu::Avx512IclToken,
+    f: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+    bmax: u16,
+) {
+    #[cfg(target_arch = "x86_64")]
+    crate::dsp::x86::mc16::prep16_dogrudan_onayli(t, f, tmp, src, src_stride, w, h, mx, my, bmax);
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = (t, f, tmp, src, src_stride, w, h, mx, my, bmax);
 }
 
 /// [`mc_put_onayli`]'nin `prep` karşılığı.
@@ -8856,6 +8914,42 @@ impl Dec<'_> {
                 McOut::Prep { tmp } => {
                     if pw * ph <= tmp.len() {
                         mc_prep_onayli(t, f, tmp, src, ss, pw, ph, mx_put, my_put);
+                        return true;
+                    }
+                }
+            }
+        }
+        // 10/12 bpc AVX512ICL doğrudan çağrı: aynı sözleşme mantığı (`g.kaynak16`;
+        // hedef/`tmp` uzunluğu burada açıkça denetlenir); aksi hâlde yedek yol.
+        if let Some(t) = self.bdsp.mc_paketli16()
+            && g.kaynak16
+            && (pw.wrapping_sub(2) < 127)
+            && (pw & pw.wrapping_sub(1) == 0)
+            && (ph.wrapping_sub(2) < 127)
+            && (ph & 1 == 0)
+        {
+            let bmax = self.bd.max_sample() as u16;
+            match out {
+                McOut::Pic { plane, x, y } => {
+                    let off = self.pic.off(*plane, *x, *y);
+                    let ds = self.pic.stride[*plane];
+                    let dst = &mut self.pic.data[*plane][off..];
+                    if (ds >= 2 * pw) && (ph - 1).saturating_mul(ds) + 2 * pw <= dst.len() {
+                        mc_put16_onayli(t, f, dst, ds, src, ss, pw, ph, mx_put, my_put, bmax);
+                        return true;
+                    }
+                }
+                McOut::Bytes { dst, stride, off } => {
+                    let dst = &mut dst[*off..];
+                    if (*stride >= 2 * pw) && (ph - 1).saturating_mul(*stride) + 2 * pw <= dst.len()
+                    {
+                        mc_put16_onayli(t, f, dst, *stride, src, ss, pw, ph, mx_put, my_put, bmax);
+                        return true;
+                    }
+                }
+                McOut::Prep { tmp } => {
+                    if pw * ph <= tmp.len() {
+                        mc_prep16_onayli(t, f, tmp, src, ss, pw, ph, mx_put, my_put, bmax);
                         return true;
                     }
                 }
