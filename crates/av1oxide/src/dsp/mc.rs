@@ -327,7 +327,17 @@ pub fn skaler_devir_sayisi() -> u64 {
 /// Skaler devri sayar (yalnız SIMD girişlerinin soğuk yolu).
 #[cold]
 pub fn skaler_devri_say() {
-    SKALER_DEVIR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    let _n = SKALER_DEVIR.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    // Tanı: `AV1OXIDE_MC_DEVIR_IZ` ayarlıysa ilk üç devrin çağrı yığınını (işlev adları ve sabit
+    // üretici değerleriyle: bit derinliği, filtre dizini) `stderr`'e yazar; bench'in
+    // `mc_devir == 0` doğrulaması düştüğünde hangi yuvanın düştüğünü gösterir. Devir soğuk yoldur.
+    #[cfg(feature = "std")]
+    if _n < 3 && std::env::var_os("AV1OXIDE_MC_DEVIR_IZ").is_some() {
+        std::eprintln!(
+            "MC_DEVIR #{_n}\n{}",
+            std::backtrace::Backtrace::force_capture()
+        );
+    }
 }
 
 /// SIMD `put`/`prep` girişinin O(1) sözleşme denetimi (8 bpc, P32).
