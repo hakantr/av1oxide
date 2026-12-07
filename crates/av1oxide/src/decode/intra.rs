@@ -9023,9 +9023,13 @@ impl Dec<'_> {
                 || dy < 3 * myn0
                 || dx + pw as i32 + 4 * mxn0 > w
                 || dy + ph as i32 + 4 * myn0 > h);
+            // SIMD `put`/`prep` sözleşmesi satır adımının `(pw + 7) · bpp` bayttan az olmamasını da
+            // ister; kare genişliği bloğa yakın küçük karelerde (ör. 128 piksel genişliğinde kare ve
+            // 128 genişliğinde blok) adım daha küçüktür ve doğrudan çağrı skaler devre düşerdi.
             let dogrudan = interior
                 || (dav1d_ic
                     && dolgu_ofs >= 0
+                    && ss >= (pw + 7) * bpp
                     && (ph + 6)
                         .checked_mul(ss)
                         .and_then(|v| v.checked_add((pw + 7) * bpp + crate::dsp::mc::MC_KUYRUK))
