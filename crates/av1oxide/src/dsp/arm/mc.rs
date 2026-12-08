@@ -534,23 +534,18 @@ fn kopya<const BPP: usize>(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, w: 
 }
 
 /// [`kopya`] kolu: satır başı `N` bayt (derleme zamanı boyutu; yükleme/saklama çiftleri).
-/// Satırlar `split_at` ile ayrılır: `ds, ss ≥ N` döngü öncesi bir kez denetlenir, iç
-/// döngüde satır başına yalnız bölme denetimi kalır.
+/// dav1d `put_neon` düzeni: satır çifti başına bir yineleme (sözleşme `h`'yi çift tutar),
+/// satırlar konumla ([`chunk`]: erişim başına tek karşılaştırma).
 #[inline(always)]
 fn kopya_n<const N: usize>(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, s0: usize, h: usize) {
-    if ds < N || ss < N || h == 0 {
-        return kopya_genel(dst, ds, src, ss, s0, h, N);
+    debug_assert!(h.is_multiple_of(2));
+    let (mut d, mut o) = (0, s0);
+    for _ in 0..h / 2 {
+        *chunk_mut::<u8, N>(dst, d) = *chunk::<u8, N>(src, o);
+        *chunk_mut::<u8, N>(dst, d + ds) = *chunk::<u8, N>(src, o + ss);
+        d += 2 * ds;
+        o += 2 * ss;
     }
-    let mut d = dst;
-    let mut s = &src[s0..];
-    for _ in 1..h {
-        let (dr, dn) = core::mem::take(&mut d).split_at_mut(ds);
-        let (sr, sn) = s.split_at(ss);
-        *chunk_mut::<u8, N>(dr, 0) = *chunk::<u8, N>(sr, 0);
-        d = dn;
-        s = sn;
-    }
-    *chunk_mut::<u8, N>(d, 0) = *chunk::<u8, N>(s, 0);
 }
 
 /// [`kopya`]'nın sözleşme dışı genişlik yolu (sözleşme `w·bpp`'yi 2'nin kuvveti
@@ -565,62 +560,102 @@ fn kopya_genel(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, s0: usize, h: u
     }
 }
 
-/// 8 bpc `prep` kopyası (dav1d `prep_neon`): `tmp = p << 4`, genişliğe göre kollar
-/// (w = 4'te iki satır tek vektörde, w ≥ 16'da 16 piksel / adım). Kaynak satırları
-/// `split_at` ile ayrılır (satır başına tek bölme denetimi), `tmp` sabit genişlikli
-/// parçalarla gezilir.
+/// [`prep_kopya8`] / [`prep_kopya16`] iskeleti (dav1d `prep_neon` düzeni): satır çifti başına
+/// bir yineleme (sözleşme `h`'yi çift tutar). `tmp` `T = 2·w`'lik parçalarla gezilir
+/// (denetimsiz), kaynak satırları `o` ve `o + ss`'den `B` bayt, tek karşılaştırmalı
+/// [`chunk`] ile.
+#[inline(always)]
+fn prep_cift<const B: usize, const T: usize>(
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    s0: usize,
+    n: usize,
+    mut cift: impl FnMut(&mut [i16; T], &[u8; B], &[u8; B]),
+) {
+    let mut o = s0;
+    for t in tmp[..n].as_chunks_mut::<T>().0 {
+        cift(t, chunk::<u8, B>(src, o), chunk::<u8, B>(src, o + ss));
+        o += 2 * ss;
+    }
+}
+
+/// 8 bpc `prep` satırı: `B` piksel `<< 4`, `t[o..o + B]`'ye (16 piksel / adım).
+#[target_feature(enable = "neon")]
+#[inline]
+fn prep8_satir<const B: usize, const T: usize>(t: &mut [i16; T], o: usize, s: &[u8; B]) {
+    let mut k = 0;
+    while k < B {
+        let v = load_u8x16(chunk(s, k));
+        store_i16x8(
+            chunk_mut(t, o + k),
+            vreinterpretq_s16_u16(vshll_n_u8::<4>(vget_low_u8(v))),
+        );
+        store_i16x8(
+            chunk_mut(t, o + k + 8),
+            vreinterpretq_s16_u16(vshll_high_n_u8::<4>(v)),
+        );
+        k += 16;
+    }
+}
+
+/// 8 bpc `prep` kopyası (dav1d `prep_neon`): `tmp = p << 4`, genişliğe göre sabit
+/// boyutlu kollar ([`prep_cift`]; w = 4'te iki satır tek vektörde).
 #[target_feature(enable = "neon")]
 fn prep_kopya8(tmp: &mut [i16], src: &[u8], ss: usize, w: usize, h: usize) {
-    let mut s = &src[3 * ss + 3..];
-    let tmp = &mut tmp[..w * h];
-    // Bir sonraki kaynak satırı (son satır kalan dilimin tamamı).
-    let mut satir = || {
-        if s.len() > ss {
-            let (a, b) = s.split_at(ss);
-            s = b;
-            a
-        } else {
-            core::mem::take(&mut s)
-        }
-    };
+    debug_assert!(h.is_multiple_of(2));
+    let (s0, n) = (3 * ss + 3, w * h);
+    let p8 = |v: uint8x8_t| vreinterpretq_s16_u16(vshll_n_u8::<4>(v));
     match w {
-        2 => {
-            for t in tmp.as_chunks_mut::<2>().0 {
-                let p = chunk::<u8, 2>(satir(), 0);
-                *t = [i16::from(p[0]) << 4, i16::from(p[1]) << 4];
-            }
-        }
-        4 => {
-            // `h` çift (sözleşme): satır çiftleri.
-            for t in tmp.as_chunks_mut::<8>().0 {
-                let a = u32::from_ne_bytes(*chunk::<u8, 4>(satir(), 0));
-                let b = u32::from_ne_bytes(*chunk::<u8, 4>(satir(), 0));
-                let v = vcreate_u8(u64::from(a) | (u64::from(b) << 32));
-                store_i16x8(t, vreinterpretq_s16_u16(vshll_n_u8::<4>(v)));
-            }
-        }
-        8 => {
-            for t in tmp.as_chunks_mut::<8>().0 {
-                let v = load_u8x8(chunk(satir(), 0));
-                store_i16x8(t, vreinterpretq_s16_u16(vshll_n_u8::<4>(v)));
-            }
-        }
-        _ => {
-            for t in tmp.chunks_exact_mut(w) {
-                let r = &satir()[..w];
-                for (t16, s16) in t
-                    .as_chunks_mut::<16>()
-                    .0
-                    .iter_mut()
-                    .zip(r.as_chunks::<16>().0)
-                {
-                    let v = load_u8x16(s16);
-                    let lo = vshll_n_u8::<4>(vget_low_u8(v));
-                    let hi = vshll_high_n_u8::<4>(v);
-                    store_i16x8(chunk_mut(t16, 0), vreinterpretq_s16_u16(lo));
-                    store_i16x8(chunk_mut(t16, 8), vreinterpretq_s16_u16(hi));
-                }
-            }
+        2 => prep_cift::<2, 4>(tmp, src, ss, s0, n, |t, a, b| {
+            *t = [a[0], a[1], b[0], b[1]].map(|p| i16::from(p) << 4);
+        }),
+        4 => prep_cift::<4, 8>(tmp, src, ss, s0, n, |t, a, b| {
+            let v = u64::from(u32::from_ne_bytes(*a)) | (u64::from(u32::from_ne_bytes(*b)) << 32);
+            store_i16x8(t, p8(vcreate_u8(v)));
+        }),
+        8 => prep_cift::<8, 16>(tmp, src, ss, s0, n, |t, a, b| {
+            store_i16x8(chunk_mut(t, 0), p8(load_u8x8(a)));
+            store_i16x8(chunk_mut(t, 8), p8(load_u8x8(b)));
+        }),
+        16 => prep_cift::<16, 32>(tmp, src, ss, s0, n, |t, a, b| {
+            prep8_satir(t, 0, a);
+            prep8_satir(t, 16, b);
+        }),
+        32 => prep_cift::<32, 64>(tmp, src, ss, s0, n, |t, a, b| {
+            prep8_satir(t, 0, a);
+            prep8_satir(t, 32, b);
+        }),
+        64 => prep_cift::<64, 128>(tmp, src, ss, s0, n, |t, a, b| {
+            prep8_satir(t, 0, a);
+            prep8_satir(t, 64, b);
+        }),
+        128 => prep_cift::<128, 256>(tmp, src, ss, s0, n, |t, a, b| {
+            prep8_satir(t, 0, a);
+            prep8_satir(t, 128, b);
+        }),
+        _ => prep_kopya_genel(tmp, src, ss, s0, w, h, |p, _| i16::from(p[0]) << 4, 1),
+    }
+}
+
+/// [`prep_kopya8`] / [`prep_kopya16`]'nın sözleşme dışı genişlik yolu (sözleşme `w`'yi 2'nin
+/// kuvveti `2..=128` tutar; soğuk ve ayrı).
+#[cold]
+#[inline(never)]
+fn prep_kopya_genel(
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    s0: usize,
+    w: usize,
+    h: usize,
+    donus: impl Fn(&[u8], usize) -> i16,
+    bpp: usize,
+) {
+    for y in 0..h {
+        for x in 0..w {
+            let o = s0 + y * ss + x * bpp;
+            tmp[y * w + x] = donus(&src[o..o + bpp], 0);
         }
     }
 }
@@ -1655,95 +1690,82 @@ fn sekiz_tap16<const BPC: u32, const PREP: bool>(
 }
 
 /// 10/12 bpc `prep` kopyası (dav1d `prep_neon`): `tmp = (p << ib) − 8192`, genişliğe göre
-/// kollar ([`prep_kopya8`] düzeni: w = 2 / w = 4'te iki satır tek vektörde, w ≥ 16'da
-/// 16 piksel / adım; kaynak satırları `split_at` ile ayrılır, iç döngüde sınır denetimi
-/// yok).
+/// sabit boyutlu kollar ([`prep_cift`] düzeni; w = 2 / w = 4'te iki satır tek vektörde).
 #[target_feature(enable = "neon")]
 #[inline(never)]
 fn prep_kopya16<const BPC: u32>(tmp: &mut [i16], src: &[u8], ss: usize, w: usize, h: usize) {
+    debug_assert!(h.is_multiple_of(2));
     let ib = vdupq_n_s16(14 - BPC as i16);
     let b16 = vdupq_n_s16(8192);
     let donus = |p: int16x8_t| vsubq_s16(vshlq_s16(p, ib), b16);
-    let mut s = &src[3 * ss + 6..];
-    let tmp = &mut tmp[..w * h];
-    // Bir sonraki kaynak satırı (son satır kalan dilimin tamamı).
-    let mut satir = || {
-        if s.len() > ss {
-            let (a, b) = s.split_at(ss);
-            s = b;
-            a
-        } else {
-            core::mem::take(&mut s)
-        }
-    };
+    let (s0, n) = (3 * ss + 6, w * h);
     match w {
-        2 => {
-            // `h` çift (sözleşme): satır çiftleri, 4 `i16`.
-            for t in tmp.as_chunks_mut::<4>().0 {
-                let a = u32::from_ne_bytes(*chunk::<u8, 4>(satir(), 0));
-                let b = u32::from_ne_bytes(*chunk::<u8, 4>(satir(), 0));
-                let p = vcreate_s16(u64::from(a) | (u64::from(b) << 32));
-                let v = vsub_s16(vshl_s16(p, vget_low_s16(ib)), vget_low_s16(b16));
-                let u = vget_lane_u64::<0>(vreinterpret_u64_s16(v));
-                *t = [
-                    u as i16,
-                    (u >> 16) as i16,
-                    (u >> 32) as i16,
-                    (u >> 48) as i16,
-                ];
-            }
-        }
-        4 => {
-            for t in tmp.as_chunks_mut::<8>().0 {
-                let a = u64::from_ne_bytes(*chunk::<u8, 8>(satir(), 0));
-                let b = u64::from_ne_bytes(*chunk::<u8, 8>(satir(), 0));
-                let p = vcombine_s16(vcreate_s16(a), vcreate_s16(b));
-                store_i16x8(t, donus(p));
-            }
-        }
-        8 => {
-            for t in tmp.as_chunks_mut::<8>().0 {
-                store_i16x8(t, donus(oku_p16(satir(), 0)));
-            }
-        }
-        16 => prep_kopya16_n::<16, 32>(tmp, &mut satir, ib, b16),
-        32 => prep_kopya16_n::<32, 64>(tmp, &mut satir, ib, b16),
-        64 => prep_kopya16_n::<64, 128>(tmp, &mut satir, ib, b16),
-        128 => prep_kopya16_n::<128, 256>(tmp, &mut satir, ib, b16),
-        _ => {
-            for t in tmp.chunks_exact_mut(w) {
-                let r = &satir()[..2 * w];
-                for (t8, s16) in t
-                    .as_chunks_mut::<8>()
-                    .0
-                    .iter_mut()
-                    .zip(r.as_chunks::<16>().0)
-                {
-                    store_i16x8(t8, donus(oku_p16(s16, 0)));
-                }
-            }
-        }
+        2 => prep_cift::<4, 4>(tmp, src, ss, s0, n, |t, a, b| {
+            let p = vcreate_s16(
+                u64::from(u32::from_ne_bytes(*a)) | (u64::from(u32::from_ne_bytes(*b)) << 32),
+            );
+            let v = vsub_s16(vshl_s16(p, vget_low_s16(ib)), vget_low_s16(b16));
+            let u = vget_lane_u64::<0>(vreinterpret_u64_s16(v));
+            *t = [
+                u as i16,
+                (u >> 16) as i16,
+                (u >> 32) as i16,
+                (u >> 48) as i16,
+            ];
+        }),
+        4 => prep_cift::<8, 8>(tmp, src, ss, s0, n, |t, a, b| {
+            let p = vcombine_s16(
+                vcreate_s16(u64::from_ne_bytes(*a)),
+                vcreate_s16(u64::from_ne_bytes(*b)),
+            );
+            store_i16x8(t, donus(p));
+        }),
+        8 => prep_cift::<16, 16>(tmp, src, ss, s0, n, |t, a, b| {
+            store_i16x8(chunk_mut(t, 0), donus(oku_p16(a, 0)));
+            store_i16x8(chunk_mut(t, 8), donus(oku_p16(b, 0)));
+        }),
+        16 => prep_cift::<32, 32>(tmp, src, ss, s0, n, |t, a, b| {
+            prep16_satir(t, 0, a, donus);
+            prep16_satir(t, 16, b, donus);
+        }),
+        32 => prep_cift::<64, 64>(tmp, src, ss, s0, n, |t, a, b| {
+            prep16_satir(t, 0, a, donus);
+            prep16_satir(t, 32, b, donus);
+        }),
+        64 => prep_cift::<128, 128>(tmp, src, ss, s0, n, |t, a, b| {
+            prep16_satir(t, 0, a, donus);
+            prep16_satir(t, 64, b, donus);
+        }),
+        128 => prep_cift::<256, 256>(tmp, src, ss, s0, n, |t, a, b| {
+            prep16_satir(t, 0, a, donus);
+            prep16_satir(t, 128, b, donus);
+        }),
+        _ => prep_kopya_genel(
+            tmp,
+            src,
+            ss,
+            s0,
+            w,
+            h,
+            |p, _| ((i32::from(u16::from_ne_bytes([p[0], p[1]])) << (14 - BPC)) - 8192) as i16,
+            2,
+        ),
     }
 }
 
-/// [`prep_kopya16`] kolu: satır başı `N` piksel (`B = 2N` bayt) derleme zamanında, satır
-/// tam açılmış (sabit boyutlu parçalar; satır içinde sınır denetimi ve döngü sayacı yok).
+/// 10/12 bpc `prep` satırı: `B` bayt (`B / 2` piksel) dönüşümle `t[o..o + B / 2]`'ye.
 #[target_feature(enable = "neon")]
 #[inline]
-fn prep_kopya16_n<'a, const N: usize, const B: usize>(
-    tmp: &mut [i16],
-    satir: &mut impl FnMut() -> &'a [u8],
-    ib: int16x8_t,
-    b16: int16x8_t,
+fn prep16_satir<const B: usize, const T: usize>(
+    t: &mut [i16; T],
+    o: usize,
+    s: &[u8; B],
+    donus: impl Fn(int16x8_t) -> int16x8_t,
 ) {
-    for t in tmp.as_chunks_mut::<N>().0 {
-        let r = chunk::<u8, B>(satir(), 0);
-        let mut k = 0;
-        while k < N {
-            let p = oku_p16(r, 2 * k);
-            store_i16x8(chunk_mut(t, k), vsubq_s16(vshlq_s16(p, ib), b16));
-            k += 8;
-        }
+    let mut k = 0;
+    while k < B {
+        store_i16x8(chunk_mut(t, o + k / 2), donus(oku_p16(s, k)));
+        k += 16;
     }
 }
 
