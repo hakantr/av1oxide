@@ -343,14 +343,113 @@ fn kaydir(p: &mut [int16x8_t; 8]) {
     p.copy_within(1.., 0);
 }
 
-/// `put` kopyası (`put_c`): `h` satır × `w·bpp` bayt.
+/// `put` kopyası (dav1d `put_neon`): `h` satır × `w·BPP` bayt; satır genişliğine
+/// göre sabit boyutlu kollar (satır başı `memcpy` çağrısı ve çağrı çerçevesi yok).
 #[inline]
-fn kopya(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, w: usize, h: usize, bpp: usize) {
-    let n = w * bpp;
+fn kopya<const BPP: usize>(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, w: usize, h: usize) {
+    let s0 = 3 * ss + 3 * BPP;
+    match w * BPP {
+        2 => kopya_n::<2>(dst, ds, src, ss, s0, h),
+        4 => kopya_n::<4>(dst, ds, src, ss, s0, h),
+        8 => kopya_n::<8>(dst, ds, src, ss, s0, h),
+        16 => kopya_n::<16>(dst, ds, src, ss, s0, h),
+        32 => kopya_n::<32>(dst, ds, src, ss, s0, h),
+        64 => kopya_n::<64>(dst, ds, src, ss, s0, h),
+        128 => kopya_n::<128>(dst, ds, src, ss, s0, h),
+        256 => kopya_n::<256>(dst, ds, src, ss, s0, h),
+        n => kopya_genel(dst, ds, src, ss, s0, h, n),
+    }
+}
+
+/// [`kopya`] kolu: satır başı `N` bayt (derleme zamanı boyutu; yükleme/saklama çiftleri).
+/// Satırlar `split_at` ile ayrılır: `ds, ss ≥ N` döngü öncesi bir kez denetlenir, iç
+/// döngüde satır başına yalnız bölme denetimi kalır.
+#[inline(always)]
+fn kopya_n<const N: usize>(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, s0: usize, h: usize) {
+    if ds < N || ss < N || h == 0 {
+        return kopya_genel(dst, ds, src, ss, s0, h, N);
+    }
+    let mut d = dst;
+    let mut s = &src[s0..];
+    for _ in 1..h {
+        let (dr, dn) = core::mem::take(&mut d).split_at_mut(ds);
+        let (sr, sn) = s.split_at(ss);
+        *chunk_mut::<u8, N>(dr, 0) = *chunk::<u8, N>(sr, 0);
+        d = dn;
+        s = sn;
+    }
+    *chunk_mut::<u8, N>(d, 0) = *chunk::<u8, N>(s, 0);
+}
+
+/// [`kopya`]'nın sözleşme dışı genişlik yolu (sözleşme `w·bpp`'yi 2'nin kuvveti
+/// `2..=256` tutar; soğuk ve ayrı tutulur ki sıcak yolda çerçeve kurulmasın).
+#[cold]
+#[inline(never)]
+fn kopya_genel(dst: &mut [u8], ds: usize, src: &[u8], ss: usize, s0: usize, h: usize, n: usize) {
     for y in 0..h {
-        let s = (y + 3) * ss + 3 * bpp;
+        let s = s0 + y * ss;
         let d = y * ds;
         dst[d..d + n].copy_from_slice(&src[s..s + n]);
+    }
+}
+
+/// 8 bpc `prep` kopyası (dav1d `prep_neon`): `tmp = p << 4`, genişliğe göre kollar
+/// (w = 4'te iki satır tek vektörde, w ≥ 16'da 16 piksel / adım). Kaynak satırları
+/// `split_at` ile ayrılır (satır başına tek bölme denetimi), `tmp` sabit genişlikli
+/// parçalarla gezilir.
+#[target_feature(enable = "neon")]
+fn prep_kopya8(tmp: &mut [i16], src: &[u8], ss: usize, w: usize, h: usize) {
+    let mut s = &src[3 * ss + 3..];
+    let tmp = &mut tmp[..w * h];
+    // Bir sonraki kaynak satırı (son satır kalan dilimin tamamı).
+    let mut satir = || {
+        if s.len() > ss {
+            let (a, b) = s.split_at(ss);
+            s = b;
+            a
+        } else {
+            core::mem::take(&mut s)
+        }
+    };
+    match w {
+        2 => {
+            for t in tmp.as_chunks_mut::<2>().0 {
+                let p = chunk::<u8, 2>(satir(), 0);
+                *t = [i16::from(p[0]) << 4, i16::from(p[1]) << 4];
+            }
+        }
+        4 => {
+            // `h` çift (sözleşme): satır çiftleri.
+            for t in tmp.as_chunks_mut::<8>().0 {
+                let a = u32::from_ne_bytes(*chunk::<u8, 4>(satir(), 0));
+                let b = u32::from_ne_bytes(*chunk::<u8, 4>(satir(), 0));
+                let v = vcreate_u8(u64::from(a) | (u64::from(b) << 32));
+                store_i16x8(t, vreinterpretq_s16_u16(vshll_n_u8::<4>(v)));
+            }
+        }
+        8 => {
+            for t in tmp.as_chunks_mut::<8>().0 {
+                let v = load_u8x8(chunk(satir(), 0));
+                store_i16x8(t, vreinterpretq_s16_u16(vshll_n_u8::<4>(v)));
+            }
+        }
+        _ => {
+            for t in tmp.chunks_exact_mut(w) {
+                let r = &satir()[..w];
+                for (t16, s16) in t
+                    .as_chunks_mut::<16>()
+                    .0
+                    .iter_mut()
+                    .zip(r.as_chunks::<16>().0)
+                {
+                    let v = load_u8x16(s16);
+                    let lo = vshll_n_u8::<4>(vget_low_u8(v));
+                    let hi = vshll_high_n_u8::<4>(v);
+                    store_i16x8(chunk_mut(t16, 0), vreinterpretq_s16_u16(lo));
+                    store_i16x8(chunk_mut(t16, 8), vreinterpretq_s16_u16(hi));
+                }
+            }
+        }
     }
 }
 
@@ -501,17 +600,9 @@ fn sekiz_tap8_dikey_kopya<const PREP: bool>(
 ) {
     if my == 0 {
         if PREP {
-            for y in 0..h {
-                let so = (y + 3) * ss + 3;
-                let mut x = 0;
-                while x < w {
-                    let p = vshlq_n_s16::<4>(oku_p8(src, so + x));
-                    yaz_i16(tmp, y * w + x, p, w - x);
-                    x += 8;
-                }
-            }
+            prep_kopya8(tmp, src, ss, w, h);
         } else {
-            kopya(dst, ds, src, ss, w, h, 1);
+            kopya::<1>(dst, ds, src, ss, w, h);
         }
         return;
     }
@@ -728,7 +819,7 @@ fn sekiz_tap16<const BPC: u32, const PREP: bool>(
                     }
                 }
             } else {
-                kopya(dst, ds, src, ss, w, h, 2);
+                kopya::<2>(dst, ds, src, ss, w, h);
             }
         }
         (true, false) => {
@@ -1025,6 +1116,10 @@ pub(super) fn put_neon<const BPC: u32, const FI: usize>(
 ) {
     let mut bos: [i16; 0] = [];
     if BPC == 8 {
+        // dav1d `put_8tap`: `mx == my == 0` ise çekirdeğe girmeden kopya.
+        if mx == 0 && my == 0 {
+            return kopya::<1>(dst, ds, src, ss, w, h);
+        }
         if FI == BILIN {
             bilin8::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my);
         } else {
@@ -1050,6 +1145,9 @@ pub(super) fn prep_neon<const BPC: u32, const FI: usize>(
 ) {
     let mut bos: [u8; 0] = [];
     if BPC == 8 {
+        if mx == 0 && my == 0 {
+            return prep_kopya8(tmp, src, ss, w, h);
+        }
         if FI == BILIN {
             bilin8::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my);
         } else {
@@ -1074,6 +1172,9 @@ pub(super) fn put_dot<const FI: usize>(
     mx: u8,
     my: u8,
 ) {
+    if mx == 0 && my == 0 {
+        return kopya::<1>(dst, ds, src, ss, w, h);
+    }
     let mut bos: [i16; 0] = [];
     sekiz_tap8_dot::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
 }
@@ -1089,6 +1190,9 @@ pub(super) fn prep_dot<const FI: usize>(
     mx: u8,
     my: u8,
 ) {
+    if mx == 0 && my == 0 {
+        return prep_kopya8(tmp, src, ss, w, h);
+    }
     let mut bos: [u8; 0] = [];
     sekiz_tap8_dot::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
 }

@@ -276,6 +276,76 @@ mod arm {
         assert!(sayac >= 3 * 27 * 10);
     }
 
+    /// Kopya yolu (`mx = my = 0`): tüm genişlikler × çift yükseklikler, en küçük kaynak
+    /// uzunluğu, tekil satır adımları, 8/10/12 bpc, tüm süzgeç yuvaları; `put` hedefinde
+    /// koruyucu baytlar ve satır adımı dolgusu, `prep`'te `tmp` sonrası dokunulmamalı.
+    #[test]
+    fn kopya_tum_genislikler_bit_exact_sentinel() {
+        let (neon, tam, skaler) = tablolar();
+        let devir0 = skaler_devir_sayisi();
+        let mut r = Rng(0x0BAD_C0DE_1357_9BDF);
+        let mut sayac = 0usize;
+        for bd in BDLER {
+            let b = bpp(bd);
+            let (tn, tt, ts) = (
+                *neon.for_bit_depth(bd).mc(),
+                *tam.for_bit_depth(bd).mc(),
+                *skaler.for_bit_depth(bd).mc(),
+            );
+            for w in [2usize, 4, 8, 16, 32, 64, 128] {
+                for h in [2usize, 4, 6, 8, 12, 16, 32, 64, 128] {
+                    for fi in 0..10 {
+                        let ss = (w + 7) * b + b * r.aralik(9) as usize;
+                        let src_len = (h + 6) * ss + (w + 7) * b + MC_KUYRUK;
+                        let src = pikseller(&mut r, bd, src_len.div_ceil(b));
+                        let src = &src[..src_len];
+                        let ds = w * b + b * r.aralik(5) as usize;
+                        let dlen = (h - 1) * ds + w * b;
+                        let mut d_ref = vec![0u8; dlen];
+                        (ts.mc[fi])(&mut d_ref, ds, src, ss, w, h, 0, 0, bd, maxv(bd));
+                        let mut t_ref = vec![0i16; w * h];
+                        (ts.mct[fi])(&mut t_ref, src, ss, w, h, 0, 0, bd, maxv(bd));
+                        for tablo in [&tn, &tt] {
+                            let mut sb = SentinelBuffer::new(dlen, KORUMA, SENTINEL);
+                            sb.data_mut().fill(0x3C);
+                            (tablo.mc[fi])(sb.data_mut(), ds, src, ss, w, h, 0, 0, bd, maxv(bd));
+                            sb.verify().expect("kopya put sentinel");
+                            for y in 0..h {
+                                let o = y * ds;
+                                assert_eq!(
+                                    &sb.data()[o..o + w * b],
+                                    &d_ref[o..o + w * b],
+                                    "kopya put bd={bd:?} {w}x{h} fi={fi} ss={ss} ds={ds} satır {y}"
+                                );
+                                if y + 1 < h {
+                                    assert!(
+                                        sb.data()[o + w * b..o + ds].iter().all(|&v| v == 0x3C),
+                                        "kopya put satır adımı dolgusu yazıldı {w}x{h} satır {y}"
+                                    );
+                                }
+                            }
+                            let mut t = vec![0x5A5Ai16; w * h + 16];
+                            (tablo.mct[fi])(&mut t[..w * h], src, ss, w, h, 0, 0, bd, maxv(bd));
+                            assert_eq!(
+                                &t[..w * h],
+                                &t_ref[..],
+                                "kopya prep bd={bd:?} {w}x{h} fi={fi} ss={ss}"
+                            );
+                            assert!(t[w * h..].iter().all(|&v| v == 0x5A5A), "kopya prep taşma");
+                        }
+                        sayac += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            skaler_devir_sayisi(),
+            devir0,
+            "sözleşme içi kopyada skaler devir"
+        );
+        assert_eq!(sayac, 3 * 7 * 9 * 10);
+    }
+
     /// Bütün `mx × my` birleşimleri (dar ve geniş bloklarda tüm 1/16 konumlar).
     #[test]
     fn p52_put_prep_tum_alt_piksel_konumlari() {
