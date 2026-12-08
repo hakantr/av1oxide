@@ -385,6 +385,7 @@ pub struct Decoder {
 impl Drop for Decoder {
     fn drop(&mut self) {
         self.cancel_and_drain_in_flight();
+        crate::decode::zaman::bosalt();
     }
 }
 
@@ -1809,6 +1810,8 @@ impl Decoder {
                 self.config.apply_grain
                     && want_output
                     && crate::decode::filmgrain::has_grain(&header.film_grain.data),
+                Some(&self.cancel_flag),
+                None,
             )
         });
         self.tepe_kat(&butce);
@@ -2396,6 +2399,8 @@ impl Decoder {
 
         self.pool.spawn_async(move || {
             task_worker.started.store(true, Ordering::Release);
+            crate::decode::zaman::gorev_ayarla(task_worker.task_id);
+            crate::decode::zaman::olay("basla", 0, u64::from(hdr_w.show_frame));
             let help_while_waiting = task_worker.out_slot.chroma == ChromaFormat::C444;
             struct TaskRefsCleanupGuard<'a> {
                 task: &'a InFlightDecodeTask,
@@ -2446,11 +2451,14 @@ impl Decoder {
                                     "referans çözülmedi: inter referans",
                                 ));
                             };
-                            let Some(rf) = promise.wait_with_help(&cancel_worker, &pool_w) else {
+                            let t0 = crate::decode::zaman::simdi();
+                            let Some(rf) = promise.wait_early_with_help(&cancel_worker, &pool_w)
+                            else {
                                 return Err(Error::Unsupported(
                                     "referans çözülmedi: inter referans",
                                 ));
                             };
+                            crate::decode::zaman::bekleme("bekle_slot", rf.origin_task_id, 0, t0);
                             let mut input_refs = task_worker.input_refs.lock();
                             input_refs.active[slot] = Some(Arc::clone(&rf));
                             input_refs.slots[slot] = None;
@@ -2468,11 +2476,13 @@ impl Decoder {
                                 "referans çözülmedi: primary_ref_frame",
                             ));
                         };
-                        let Some(rf) = promise.wait_with_help(&cancel_worker, &pool_w) else {
+                        let t0 = crate::decode::zaman::simdi();
+                        let Some(rf) = promise.wait_early_with_help(&cancel_worker, &pool_w) else {
                             return Err(Error::Unsupported(
                                 "referans çözülmedi: primary_ref_frame",
                             ));
                         };
+                        crate::decode::zaman::bekleme("bekle_slot", rf.origin_task_id, 1, t0);
                         let mut input_refs = task_worker.input_refs.lock();
                         input_refs.active[slot] = Some(Arc::clone(&rf));
                         input_refs.slots[slot] = None;
@@ -2485,6 +2495,7 @@ impl Decoder {
 
                 let frame_butce = Butce::alt_defter(&pipeline_butce_w);
                 let tiles = split_tile_groups(&groups_w, &hdr_w, &frame_butce)?;
+                let mc_identity = seq_w.mtrx == 0;
                 let decoded = decode_frame(
                     &seq_w,
                     &hdr_w,
@@ -2496,12 +2507,22 @@ impl Decoder {
                     inloop_filters_w,
                     strict_w,
                     false,
+                    Some(&cancel_worker),
+                    // İlerlemeli referans iskeleti: bütçe sınırı varken kapalı (klasik yayın).
+                    (!has_allocation_limit).then(|| crate::decode::intra::ErkenIstegi {
+                        slot: &task_worker.out_slot,
+                        mc_identity,
+                        capi_pic_id: prealloc_id,
+                        event_flags: frame_event_flags,
+                        seq_hdr: seq_arc_w.clone(),
+                        origin_task_id: task_worker.task_id,
+                    }),
                 )?;
                 drop(tiles);
                 drop(resolved_refs);
                 cleanup_guard.clear();
+                let mut decoded = decoded;
                 let decoded_tools = decoded.tools;
-                let mc_identity = seq_w.mtrx == 0;
 
                 // `4.A.1`: Referans olarak saklanmayan (`refresh_frame_flags == 0`) boru hattı
                 // karelerinde `RefFrame` tutulmaz; `segmap`/`tmvs` anında havuza iade edilir
@@ -2573,15 +2594,23 @@ impl Decoder {
                 let ref_tutucu = frame_butce.devret(decoded_bytes);
                 drop(frame_butce);
 
-                let ref_frame = Arc::new(RefFrame::from_decoded(
-                    decoded,
-                    hdr_w.clone(),
-                    mc_identity,
-                    prealloc_id,
-                    frame_event_flags,
-                    seq_arc_w,
-                    task_worker.task_id,
-                ));
+                let ref_frame = if let Some(rf) = decoded.early.take() {
+                    // İskelet zaten yayınlandı ve tüm hücreleri tamamlandı; çalışma düzlemi boştur.
+                    pool_w
+                        .buf_pool()
+                        .recycle_pic(decoded.pic, has_allocation_limit);
+                    rf
+                } else {
+                    Arc::new(RefFrame::from_decoded(
+                        decoded,
+                        hdr_w.clone(),
+                        mc_identity,
+                        prealloc_id,
+                        frame_event_flags,
+                        seq_arc_w,
+                        task_worker.task_id,
+                    ))
+                };
 
                 // Gecikmeli Film Grain örtüşmesi (`dav1d` `DAV1D_TASK_TYPE_FG_APPLY`):
                 // Loop Restoration biter bitmez grain'siz `RefFrame` anında `out_slot`'a
@@ -2651,6 +2680,7 @@ impl Decoder {
             #[cfg(not(feature = "std"))]
             let run_res: Result<CompletedFrame> = body();
 
+            crate::decode::zaman::olay("bitis", 0, u64::from(run_res.is_err()));
             // Emeklilik, sonuç yayınlandıktan sonra canlı girdi referansı görmemeli.
             drop(cleanup_guard);
             if run_res.is_err() {
@@ -4027,10 +4057,7 @@ struct SharedRefPlanes {
 impl crate::frame::SharedPlanes for SharedRefPlanes {
     #[inline]
     fn plane_bytes(&self, idx: usize) -> &[u8] {
-        self.rf
-            .as_ref()
-            .and_then(|r| r.pic.data.get(idx))
-            .map_or(&[], Vec::as_slice)
+        self.rf.as_ref().map_or(&[], |r| r.pic.plane_done(idx))
     }
 }
 
@@ -4130,7 +4157,7 @@ fn build_output_frame_from_ref(
             rf.chroma,
             rf.bd,
             rf,
-            |r, idx| (r.pic.data[idx].as_slice(), r.pic.stride[idx]),
+            |r, idx| (r.pic.plane_done(idx), r.pic.stride[idx]),
             bufs,
             butce,
             pool,

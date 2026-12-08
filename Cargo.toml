@@ -38,6 +38,7 @@ undocumented_unsafe_blocks = "deny"
 
 [workspace.lints.rust]
 missing_docs = "warn"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 unsafe_op_in_unsafe_fn = "deny"
 unused_imports = "deny"
 unused_must_use = "deny"

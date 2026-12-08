@@ -517,7 +517,7 @@ impl Frame {
         height: usize,
         chroma_format: ChromaFormat,
         bit_depth: BitDepth,
-        pic_data: &[Vec<u8>; 3],
+        pic_data: [&[u8]; 3],
         pic_stride: [usize; 3],
         write_mask: [bool; 3],
         mut recycled: [Vec<u8>; 3],
@@ -538,7 +538,7 @@ impl Frame {
                     plane,
                     layout,
                     buf,
-                    &pic_data[i],
+                    pic_data[i],
                     pic_stride[i],
                     allow_reuse,
                 )

@@ -526,18 +526,21 @@ impl PicBuf {
 /// dav1d `Dav1dThreadPicture` + `c->refs[i]` (piksel, `frame_hdr`, `cdf`,
 /// `segmap`, `refmvs`, `refpoc`) alanlarının Rust karşılığıdır.
 pub(crate) struct RefFrame {
-    /// 128'e hizalanmış yeniden kurulum tamponu (MC ve `show_existing_frame` kaynağı).
-    pub pic: PicBuf,
+    /// 128'e hizalanmış yeniden kurulum tamponu (MC ve `show_existing_frame` kaynağı);
+    /// ilerlemeli paylaşılan düzlemler (bkz. [`crate::decode::progress`]).
+    pub pic: Arc<crate::decode::progress::PixShared>,
     /// Kare başlığı (referans doğrulama, `svc`, `gmv`).
     pub hdr: FrameHeader,
-    /// Kare sonu CDF'si (`refresh_context` güncellemesiyle).
-    pub cdf: CdfContext,
-    /// Segment haritası (`segmentation.update_map` sonrası).
-    pub segmap: Vec<u8>,
-    /// Kaydedilmiş 8×8 temporal MV ızgarası (`save_tmvs`).
-    pub tmvs: Vec<TemporalBlock>,
+    /// Kare sonu CDF'si (`refresh_context` güncellemesiyle); ilerlemeli karede geç yazılır.
+    pub cdf: crate::decode::progress::Late<CdfContext>,
+    /// Segment haritası (`segmentation.update_map` sonrası); ilerlemeli karede geç yazılır.
+    pub segmap: crate::decode::progress::Late<Vec<u8>>,
+    /// Kaydedilmiş 8×8 temporal MV ızgarası (`save_tmvs`); ilerlemeli karede satır satır yayınlanır.
+    pub tmvs: Arc<crate::decode::progress::TmvsShared>,
     /// Temporal ızgara satır adımı.
     pub tmvs_stride: usize,
+    /// Segment haritasının bayt uzunluğu (geç yazılan hücrede de başından bilinir).
+    pub segmap_bayt: usize,
     /// Bu karenin 7 referansının `frame_offset`'ı (`refpoc`).
     pub refpoc: [u8; 7],
     /// Blok ızgarası yüksekliği (8 piksele yuvarlanmış 4×4 biriminde).
@@ -562,6 +565,83 @@ pub(crate) struct RefFrame {
     pub origin_task_id: u64,
 }
 
+/// Kare çözülürken ilerlemeli referans iskeleti yayınlama isteği (görevden `decode_frame`e).
+pub(crate) struct ErkenIstegi<'a> {
+    /// İskeletin yayınlanacağı yuva (`Pending` → `Early`).
+    pub slot: &'a crate::thread::FrameSlot,
+    /// `RefFrame` meta alanları (`from_decoded` ile aynı).
+    pub mc_identity: bool,
+    pub capi_pic_id: u64,
+    pub event_flags: u32,
+    pub seq_hdr: Option<Arc<SequenceHeader>>,
+    pub origin_task_id: u64,
+}
+
+/// İskelet yayınlandıktan sonra çözüm hatası/panik olursa bağımlıları serbest bırakır.
+struct ErkenBekci(Arc<RefFrame>);
+
+impl Drop for ErkenBekci {
+    fn drop(&mut self) {
+        // Tamamlanmış hücrelere dokunmaz; bitmemişleri hata ile uyandırır.
+        self.0.fail_all();
+    }
+}
+
+/// Boru hattı çözümünün erken yayın girdileri: paylaşılan iskelet ve tek yazar jetonları.
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+struct ErkenYayin {
+    rf: Arc<RefFrame>,
+    pix: crate::decode::progress::PixWriter,
+    tmvs: Option<crate::decode::progress::TmvsWriter>,
+}
+
+/// SB satırı `sby` için (kare tamamlanınca ek olarak kalan satırlar) temporal ızgarayı yayınlar.
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+fn tmvs_satir_yayinla(
+    tw: &mut crate::decode::progress::TmvsWriter,
+    scratch: &mut Vec<TemporalBlock>,
+    refmvs: &RefMvs,
+    stride: usize,
+    r1: usize,
+) {
+    let r0 = tw.published();
+    let r1 = r1.min(tw.total_rows());
+    if r0 >= r1 {
+        return;
+    }
+    scratch.clear();
+    scratch.resize((r1 - r0) * stride, TemporalBlock::default());
+    refmvs.save_temporal_rows(scratch, stride, r0, r1);
+    tw.publish_rows(r0, scratch);
+}
+
+/// Kare sonu CDF'si (`refresh_context` güncellemesiyle) — `decode.c:3317-3320`.
+fn kare_sonu_cdf(
+    hdr: &FrameHeader,
+    cdf_in: &CdfContext,
+    tile_cdfs: &[CdfContext],
+) -> Result<CdfContext> {
+    if hdr.refresh_context {
+        let mut out = cdf_in.clone();
+        let Some(upd_cdf) = tile_cdfs.last() else {
+            return Err(Error::InvalidData("karo bağlamı eksik"));
+        };
+        out.update(
+            upd_cdf,
+            crate::entropy::cdf::FrameKind::from_frame_type(hdr.frame_type.raw()),
+        );
+        Ok(out)
+    } else {
+        Ok(cdf_in.clone())
+    }
+}
+
 impl RefFrame {
     /// dav1d `dav1d_thread_picture_ref` + `c->refs[i]`: çözülen karenin
     /// durumu yuvaya **taşınır** (P38 / `4.A.1`: ikincil `Frame` kopyası yok).
@@ -576,11 +656,17 @@ impl RefFrame {
         origin_task_id: u64,
     ) -> Self {
         Self {
-            pic: decoded.pic,
+            pic: Arc::new(crate::decode::progress::PixShared::new(decoded.pic, true)),
             hdr,
-            cdf: decoded.cdf,
-            segmap: decoded.segmap,
-            tmvs: decoded.tmvs,
+            cdf: crate::decode::progress::Late::set_new(decoded.cdf.expect(
+                "tamamlanmış karede CDF bulunur (erken yayın karesi from_decoded kullanmaz)",
+            )),
+            segmap_bayt: decoded.segmap.len(),
+            segmap: crate::decode::progress::Late::set_new(decoded.segmap),
+            tmvs: Arc::new(crate::decode::progress::TmvsShared::new_done(
+                decoded.tmvs,
+                decoded.tmvs_stride,
+            )),
             tmvs_stride: decoded.tmvs_stride,
             refpoc: decoded.refpoc,
             bh: decoded.bh,
@@ -594,19 +680,28 @@ impl RefFrame {
         }
     }
 
+    /// İlerlemeli kareyi başarısız işaretler: bağımlı karelerin piksel/tmvs/CDF/segmap
+    /// beklemelerini hata ile uyandırır (tamamlanmış hücrelere dokunmaz).
+    pub(crate) fn fail_all(&self) {
+        self.pic.fail();
+        self.tmvs.fail();
+        self.cdf.fail();
+        self.segmap.fail();
+    }
+
     /// Bütçe defterinde sayılan bayt: yapının kendisi (CDF ve başlık dâhil,
     /// `Arc` ayırması) + piksel, segment ve temporal MV depoları.
     pub(crate) fn bayt(&self) -> usize {
-        core::mem::size_of::<Self>()
-            + self.pic.bayt()
-            + self.segmap.len()
-            + core::mem::size_of_val(self.tmvs.as_slice())
+        core::mem::size_of::<Self>() + self.pic.bayt() + self.segmap_bayt + self.tmvs.bayt()
     }
 }
 
 impl DecodedFrame {
     /// Yuvaya taşınınca [`RefFrame::bayt`] ile aynı sayıyı verir.
     pub(crate) fn bayt(&self) -> usize {
+        if let Some(rf) = &self.early {
+            return rf.bayt();
+        }
         core::mem::size_of::<RefFrame>()
             + self.pic.bayt()
             + self.segmap.len()
@@ -623,7 +718,7 @@ pub(crate) struct DecodedFrame {
     /// Bit derinliği.
     pub bd: BitDepth,
     /// Kare sonu CDF'si.
-    pub cdf: CdfContext,
+    pub cdf: Option<CdfContext>,
     /// Segment haritası.
     pub segmap: Vec<u8>,
     /// Temporal MV ızgarası (yalnız inter/switch karelerde dolu).
@@ -639,6 +734,9 @@ pub(crate) struct DecodedFrame {
     /// Çıktı karesinin film grain şablonları (SB satırı boru hattının boşta
     /// tüketicisinde kare çözülürken üretildiyse; aksi hâlde `None`).
     pub grain_prep: Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
+    /// Erken yayınlanmış (ilerlemeli) referans karesi: piksel, tmvs, CDF ve segmap zaten
+    /// buraya yazıldı; `pic`/`segmap`/`tmvs` boştur ve `cdf` `None`'dır.
+    pub early: Option<Arc<RefFrame>>,
 }
 
 /// dav1d `BlockContext` — yalnız intra kare yolunda kullanılan alanlar.
@@ -1058,6 +1156,47 @@ struct McGeo<'a> {
     /// kaynak kanıtları birebir aynı (veri dilimi hariç) -> `mc_sik_uv` ortak
     /// hesabı bir kez yapar.
     uv_ayni: bool,
+    /// Ölçeksiz ve iz kapalı (düzlem verisi henüz yayınlanmamış olabilir).
+    hizli: bool,
+}
+
+/// Referanslardan biri tamamlanmamışsa (`mc_avail != i32::MAX`) `true`.
+fn mc_avail_ilerlemeli(avail: &[[i32; 3]; 7]) -> bool {
+    avail.iter().flatten().any(|&a| a != i32::MAX)
+}
+
+impl McGeo<'_> {
+    /// `data` diliminin **şu anki uzunluğuna** göre sık yol bayrakları. Tamamlanmış
+    /// referansta dilim tüm düzlemdir; ilerlemeli (henüz bitmemiş) referansta dilim
+    /// yalnız yayınlanmış önektir ve `kaynak8`/`kaynak16` kanıtı (`h * stride + MC_KUYRUK`)
+    /// doğal olarak sağlanmaz: o durumda denetimli yol kullanılır.
+    fn bayraklar(&mut self) {
+        let n = self.data.len();
+        let tam = (self.h as usize)
+            .checked_mul(self.stride)
+            .and_then(|v| v.checked_add(crate::dsp::mc::MC_KUYRUK))
+            .is_some_and(|v| v <= n);
+        let w = self.w as usize;
+        self.ok = self.hizli && n != 0;
+        self.kaynak8 = self.bpp == 1 && w <= self.stride && tam;
+        self.kaynak16 = self.bpp == 2 && w * 2 <= self.stride && tam;
+        self.hizli8 = self.ok && self.kaynak8;
+        self.hizli16 = self.ok && self.kaynak16;
+    }
+
+    /// Bir referansın üç düzlemi için bayrakları ve `uv_ayni`yi yeniden hesaplar.
+    fn satir_bayraklari(satir: &mut [McGeo<'_>; 3]) {
+        for g in satir.iter_mut() {
+            g.bayraklar();
+        }
+        let (u, v) = (satir[1], satir[2]);
+        satir[1].uv_ayni = u.ok
+            && v.ok
+            && (u.w, u.h, u.stride, u.mmx, u.mmy, u.shx, u.shy)
+                == (v.w, v.h, v.stride, v.mmx, v.mmy, v.shx, v.shy)
+            && (u.hm, u.vm, u.sx3, u.sy3, u.bpp, u.kaynak8, u.kaynak16)
+                == (v.hm, v.vm, v.sx3, v.sy3, v.bpp, v.kaynak8, v.kaynak16);
+    }
 }
 
 /// [`McGeo`] tablosu: her `(referans, düzlem)` için geometri ve dilim.
@@ -1067,8 +1206,9 @@ fn mc_geo_kur<'a>(
     svc: &[[ScalableMotionParams; 2]; 7],
     ss_hor: usize,
     ss_ver: usize,
-) -> [[McGeo<'a>; 3]; 7] {
+) -> ([[McGeo<'a>; 3]; 7], [[i32; 3]; 7]) {
     let mut geo = [[McGeo::default(); 3]; 7];
+    let mut avail = [[i32::MAX; 3]; 7];
     let iz_kapali = !dsp_trace().on;
     for (i, satir) in geo.iter_mut().enumerate() {
         let Some(r) = refs
@@ -1080,8 +1220,10 @@ fn mc_geo_kur<'a>(
         let hizli = iz_kapali && svc[i][0].scale == 0 && svc[i][1].scale == 0;
         for (p, g) in satir.iter_mut().enumerate() {
             let (sh, sv) = if p == 0 { (0, 0) } else { (ss_hor, ss_ver) };
+            let (data, av) = r.pic.plane_snapshot(p);
+            avail[i][p] = av;
             *g = McGeo {
-                data: &r.pic.data[p],
+                data,
                 w: ((r.pic.width + sh) >> sh) as i32,
                 h: ((r.pic.height + sv) >> sv) as i32,
                 stride: r.pic.stride[p],
@@ -1094,36 +1236,22 @@ fn mc_geo_kur<'a>(
                 sx3: 3 + sh as u32,
                 sy3: 3 + sv as u32,
                 bpp: r.pic.bpp as u8,
-                ok: hizli && !r.pic.data[p].is_empty(),
-                kaynak8: r.pic.bpp == 1
-                    && ((r.pic.width + sh) >> sh) <= r.pic.stride[p]
-                    && ((r.pic.height + sv) >> sv)
-                        .checked_mul(r.pic.stride[p])
-                        .and_then(|v| v.checked_add(crate::dsp::mc::MC_KUYRUK))
-                        .is_some_and(|v| v <= r.pic.data[p].len()),
-                kaynak16: r.pic.bpp == 2
-                    && ((r.pic.width + sh) >> sh) * 2 <= r.pic.stride[p]
-                    && ((r.pic.height + sv) >> sv)
-                        .checked_mul(r.pic.stride[p])
-                        .and_then(|v| v.checked_add(crate::dsp::mc::MC_KUYRUK))
-                        .is_some_and(|v| v <= r.pic.data[p].len()),
-                uv_ayni: false,
+                ok: false,
+                kaynak8: false,
+                kaynak16: false,
                 hizli8: false,
                 hizli16: false,
+                uv_ayni: false,
+                hizli,
             };
-            g.hizli8 = g.ok && g.kaynak8;
-            g.hizli16 = g.ok && g.kaynak16;
         }
-        let (u, v) = (satir[1], satir[2]);
-        satir[1].uv_ayni = u.ok
-            && v.ok
-            && (u.w, u.h, u.stride, u.mmx, u.mmy, u.shx, u.shy)
-                == (v.w, v.h, v.stride, v.mmx, v.mmy, v.shx, v.shy)
-            && (u.hm, u.vm, u.sx3, u.sy3, u.bpp, u.kaynak8, u.kaynak16)
-                == (v.hm, v.vm, v.sx3, v.sy3, v.bpp, v.kaynak8, v.kaynak16);
+        McGeo::satir_bayraklari(satir);
     }
-    geo
+    (geo, avail)
 }
+
+/// İptal bayrağı verilmeyen çağrılar için hiç kurulmayan bayrak.
+static NEVER_IPTAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// `mc.mc[f]` çağrısı; 8 bpc AVX512ICL'de işlev işaretçisi yerine doğrudan
 /// `x86::mc::put_dogrudan_icl`.
@@ -2040,17 +2168,33 @@ impl DecodeBufPool {
         if has_limit {
             return;
         }
+        // Yazar jetonları görev bitince düşer; paylaşım başka tutucuda kaldıysa geri dönüşüm atlanır.
+        let pic = Arc::try_unwrap(rf.pic)
+            .ok()
+            .map(crate::decode::progress::PixShared::into_pic);
+        let tmvs = Arc::try_unwrap(rf.tmvs)
+            .ok()
+            .map(crate::decode::progress::TmvsShared::into_vec);
+        let segmap = rf.segmap.into_inner();
         let mut g = self.inner.lock();
-        for v in rf.pic.data {
-            if v.capacity() > 0 && g.u8_vecs.len() < self.max_u8_vecs {
-                g.u8_vecs.push(v);
+        if let Some(pic) = pic {
+            for v in pic.data {
+                if v.capacity() > 0 && g.u8_vecs.len() < self.max_u8_vecs {
+                    g.u8_vecs.push(v);
+                }
             }
         }
-        if rf.segmap.capacity() > 0 && g.segmap_vecs.len() < self.max_segmap_vecs {
-            g.segmap_vecs.push(rf.segmap);
+        if let Some(segmap) = segmap
+            && segmap.capacity() > 0
+            && g.segmap_vecs.len() < self.max_segmap_vecs
+        {
+            g.segmap_vecs.push(segmap);
         }
-        if rf.tmvs.capacity() > 0 && g.tmvs_vecs.len() < self.max_tmvs_vecs {
-            g.tmvs_vecs.push(rf.tmvs);
+        if let Some(tmvs) = tmvs
+            && tmvs.capacity() > 0
+            && g.tmvs_vecs.len() < self.max_tmvs_vecs
+        {
+            g.tmvs_vecs.push(tmvs);
         }
     }
 }
@@ -2324,6 +2468,13 @@ struct Dec<'a> {
     svc: [[ScalableMotionParams; 2]; 7],
     /// Kare başına `[referans][düzlem]` MC geometrisi ([`McGeo`]).
     mc_geo: [[McGeo<'a>; 3]; 7],
+    /// `[referans][düzlem]` için `mc_geo` diliminde okunabilir (kesinleşmiş) düzlem satırı
+    /// (tamamlanmış referansta `i32::MAX`); ilerlemeli referans bekleme denetimi.
+    mc_avail: [[i32; 3]; 7],
+    /// Referanslardan en az biri tamamlanmamış (ilerlemeli); MC okumaları bekleme denetler.
+    ilerlemeli_ref: bool,
+    /// Çözücü iptal bayrağı (ilerleme beklemelerini keser).
+    cancel: Option<&'a core::sync::atomic::AtomicBool>,
     /// `f->gmv_warp_allowed[7]`.
     gmv_warp_allowed: [bool; 7],
     /// Global motion shear parametreleri (`u.abcd`).
@@ -2991,6 +3142,7 @@ impl<'a> Dec<'a> {
         parallel_tiles: bool,
         strict_std_compliance: bool,
         pool: Option<&crate::thread::WorkerPool>,
+        cancel: Option<&'a core::sync::atomic::AtomicBool>,
     ) -> Result<Self> {
         let bd = match seq.hbd {
             0 => BitDepth::Eight,
@@ -3156,6 +3308,9 @@ impl<'a> Dec<'a> {
             tl_4x4_filter: 0,
             svc: [[ScalableMotionParams::default(); 2]; 7],
             mc_geo: [[McGeo::default(); 3]; 7],
+            mc_avail: [[i32::MAX; 3]; 7],
+            ilerlemeli_ref: false,
+            cancel,
             gmv_warp_allowed: [false; 7],
             gmv_warp: [[0; 4]; 7],
             jnt_weights: [[0; 7]; 7],
@@ -3180,6 +3335,10 @@ impl<'a> Dec<'a> {
             let mut refpoc = [0u8; 7];
             let mut refrefpoc = [[0u8; 7]; 7];
             let mut ref_tmvs: [Option<&[TemporalBlock]>; 7] = [None; 7];
+            // İlerlemeli (henüz bitmemiş) referansların temporal ızgaraları: satırlar kesinleştikçe
+            // 16 satırlık pencereler yüklenir (`load_temporal_ilerlemeli`).
+            let mut ref_tmvs_pg: [Option<&crate::decode::progress::TmvsShared>; 7] = [None; 7];
+            let mut ilerlemeli_tmvs = false;
             for i in 0..7 {
                 let slot = usize::from(hdr.refidx[i] as u8);
                 let Some(r) = refs.get(slot).and_then(|r| r.as_ref()) else {
@@ -3207,9 +3366,17 @@ impl<'a> Dec<'a> {
                 if ref_has_mvs
                     && ref_w == dec.bw
                     && r.bh == dec.bh
-                    && r.tmvs.len() == r.tmvs_stride * (r.bh / 2)
+                    && r.tmvs.total_len() == r.tmvs_stride * (r.bh / 2)
                 {
-                    ref_tmvs[i] = Some(&r.tmvs[..]);
+                    if r.tmvs.is_done() {
+                        ref_tmvs[i] = Some(r.tmvs.done_slice());
+                    } else {
+                        // Yer tutucu: `init_frame` yalnız varlığa bakar; gerçek dilimler
+                        // pencere başına `load_temporal_ilerlemeli` içinde alınır.
+                        ref_tmvs[i] = Some(&[]);
+                        ref_tmvs_pg[i] = Some(&r.tmvs);
+                        ilerlemeli_tmvs = true;
+                    }
                 }
             }
             dec.refpoc = refpoc;
@@ -3249,7 +3416,8 @@ impl<'a> Dec<'a> {
                     && shear.is_some()
                     && dec.svc[i][0].scale == 0;
             }
-            dec.mc_geo = mc_geo_kur(refs, &hdr.refidx, &dec.svc, ss_hor, ss_ver);
+            (dec.mc_geo, dec.mc_avail) = mc_geo_kur(refs, &hdr.refidx, &dec.svc, ss_hor, ss_ver);
+            dec.ilerlemeli_ref = mc_avail_ilerlemeli(&dec.mc_avail);
             // Mesafe ağırlıklı compound ağırlıkları (`decode.c:3098-3131`).
             if hdr.switchable_comp_refs {
                 const QUANT_DIST_WEIGHT: [[i32; 2]; 3] = [[2, 3], [2, 5], [2, 7]];
@@ -3298,7 +3466,17 @@ impl<'a> Dec<'a> {
                 core::mem::take(&mut work_bufs.refmvs_rp_proj),
                 butce,
             )?;
-            dec.refmvs.load_temporal(&ref_tmvs, pool);
+            if ilerlemeli_tmvs {
+                dec.refmvs
+                    .load_temporal_ilerlemeli(
+                        &ref_tmvs,
+                        &ref_tmvs_pg,
+                        cancel.unwrap_or(&NEVER_IPTAL),
+                    )
+                    .map_err(|_| Error::Unsupported("referans çözülmedi: inter referans"))?;
+            } else {
+                dec.refmvs.load_temporal(&ref_tmvs, pool);
+            }
         }
         Ok(dec)
     }
@@ -7861,7 +8039,7 @@ impl<'a> Dec<'a> {
 /// özellikleri. P17 araçları (compound, skip mode, interintra, OBMC, yerel
 /// warp, çeviri dışı global motion, ölçekli referans) **sembol okunduktan
 /// hemen sonra** [`Error::Unsupported`] döner.
-impl Dec<'_> {
+impl<'a> Dec<'a> {
     /// `get_intra_ctx` (`env.h:59-73`).
     fn get_intra_ctx(&self, bx4: usize, by4: usize, have_top: bool, have_left: bool) -> usize {
         let a = self.blocks.above[self.above_base + (self.bx >> 5)].intra[bx4];
@@ -9239,6 +9417,10 @@ impl Dec<'_> {
         x: usize,
         y: usize,
     ) -> bool {
+        if self.ilerlemeli_ref && self.mc_bekle(1, ref_idx, by, bh4, mv).is_err() {
+            // Hata/iptal: düzlem düzlem yol aynı beklemeyi yapıp hatayı yayar.
+            return false;
+        }
         let g = &self.mc_geo[ref_idx][1];
         if !g.ok | !g.uv_ayni | (filter2d > 9) {
             return false;
@@ -9440,10 +9622,72 @@ impl Dec<'_> {
         filter2d: u8,
         mut out: McOut<'_>,
     ) -> Result<()> {
+        // İlerlemeli referans: pencerenin en alt satırı kesinleşmemişse bekle (dav1d
+        // `mc_lowest_px` + `thread_picture_wait`). Tüm referanslar tamamlandıysa
+        // (`ilerlemeli_ref == false`, ST ve çoğu MT kare) maliyet tek öngörülebilir dal.
+        if self.ilerlemeli_ref {
+            self.mc_bekle(plane, ref_idx, by, bh4, mv)?;
+        }
         if self.mc_sik::<ICL>(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, &mut out) {
             return Ok(());
         }
         self.mc_block_genel(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
+    }
+
+    /// Bu MC okumasının ihtiyaç duyduğu referans düzlem satırı sınırı (dışlayıcı).
+    /// dav1d `mc_lowest_px`: `(by4 + bh4) * v_mul + (mvy >> (3 + ss_ver)) + 4 * (kesir != 0)`;
+    /// burada kesir için her zaman 4 ve MC çekirdeklerinin `MC_KUYRUK` taşması için 1 satır pay.
+    /// Ölçekli referansta tüm kare beklenir.
+    #[inline]
+    fn mc_lowest_row(&self, plane: usize, ref_idx: usize, by: usize, bh4: usize, mv: Mv) -> i32 {
+        if (self.svc[ref_idx][0].scale | self.svc[ref_idx][1].scale) != 0 {
+            return i32::MAX;
+        }
+        let sv = if plane != 0 { self.ss_ver } else { 0 };
+        let vm = 4usize >> sv;
+        (((by + bh4) * vm) as i32).saturating_add((i32::from(mv.y) >> (3 + sv)) + 5)
+    }
+
+    /// İlerlemeli referansta bu MC okumasının satırları kesinleşmemişse bekler.
+    #[inline(always)]
+    fn mc_bekle(
+        &mut self,
+        plane: usize,
+        ref_idx: usize,
+        by: usize,
+        bh4: usize,
+        mv: Mv,
+    ) -> Result<()> {
+        let need = self.mc_lowest_row(plane, ref_idx, by, bh4, mv);
+        if need > self.mc_avail[ref_idx][plane] {
+            self.ref_bekle(ref_idx, plane, need)?;
+        }
+        Ok(())
+    }
+
+    /// Referans düzleminde `need` satırı kesinleşene dek bekler ve `mc_geo` dilimlerini tazeler.
+    #[cold]
+    #[inline(never)]
+    fn ref_bekle(&mut self, ref_idx: usize, plane: usize, need: i32) -> Result<()> {
+        let refs: &'a [Option<Arc<RefFrame>>; 8] = self.refs;
+        let slot = usize::from(self.hdr.refidx[ref_idx] as u8);
+        let rf = refs
+            .get(slot)
+            .and_then(|r| r.as_deref())
+            .ok_or(Error::Unsupported("referans çözülmedi: inter referans"))?;
+        let cancel = self.cancel.unwrap_or(&NEVER_IPTAL);
+        let t0 = crate::decode::zaman::simdi();
+        rf.pic
+            .wait_plane_rows(plane, need.max(0) as usize, cancel)
+            .map_err(|_| Error::Unsupported("referans çözülmedi: inter referans"))?;
+        crate::decode::zaman::bekleme("bekle_px", rf.origin_task_id, need.max(0) as u64, t0);
+        for p in 0..3 {
+            let (data, av) = rf.pic.plane_snapshot(p);
+            self.mc_geo[ref_idx][p].data = data;
+            self.mc_avail[ref_idx][p] = av;
+        }
+        McGeo::satir_bayraklari(&mut self.mc_geo[ref_idx]);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9547,11 +9791,11 @@ impl Dec<'_> {
                         .checked_mul(ss)
                         .and_then(|v| v.checked_add((pw + 7) * bpp + crate::dsp::mc::MC_KUYRUK))
                         .and_then(|v| v.checked_add(dolgu_ofs as usize))
-                        .is_some_and(|son| son <= refp.data[plane].len()));
+                        .is_some_and(|son| son <= refp.plane(plane).len()));
             // Filtre penceresi referansın içindeyse ve iz kapalıysa
             // doğrudan aynı DSP yuvasına geç.
             if dogrudan && !trace_on {
-                let src = &refp.data[plane][dolgu_ofs as usize..];
+                let src = &refp.plane(plane)[dolgu_ofs as usize..];
                 match out {
                     McOut::Pic { plane, x, y } => {
                         let off = self.pic.off(plane, x, y);
@@ -9647,7 +9891,7 @@ impl Dec<'_> {
                         dy - 3,
                         &mut buf,
                         192 * bpp,
-                        &refp.data[plane],
+                        refp.plane(plane),
                         refp.stride[plane],
                         bd,
                         bmax,
@@ -9705,7 +9949,7 @@ impl Dec<'_> {
                         top - 3,
                         &mut buf,
                         320 * bpp,
-                        &refp.data[plane],
+                        refp.plane(plane),
                         refp.stride[plane],
                         bd,
                         bmax,
@@ -9724,7 +9968,7 @@ impl Dec<'_> {
         }
         let src: &[u8] = match &emu {
             Some(buf) => buf,
-            None => &refp.data[plane][src_off..],
+            None => &refp.plane(plane)[src_off..],
         };
         // `scripts/oracle/dsp_trace.c` `D` satırıyla aynı alanlar: kare,
         // işlev, filtre, blok (4x4), w, h, subpel/ölçek parametreleri,
@@ -10000,6 +10244,28 @@ impl Dec<'_> {
         let bd = self.bd;
         let mc = self.bdsp.mc();
         let mat = &wp.matrix;
+        // İlerlemeli referans: en alt 8×8 alt bloğun (en sol ve en sağ sütun) kaynak penceresine
+        // kadar bekle (dav1d `affine_lowest_px`); pencere `dy - 3 .. dy + 12`, +1 satır pay.
+        if self.ilerlemeli_ref {
+            let wpx = bw4 * h_mul;
+            let y_low = bh4 * v_mul - 8;
+            let src_y = by * 4 + ((y_low + 4) << ss_ver);
+            let mat5_y = i64::from(mat[5]) * src_y as i64 + i64::from(mat[1]);
+            let mut need = 0i32;
+            let mut x = 0usize;
+            while x < wpx {
+                let src_x = bx * 4 + ((x + 4) << ss_hor);
+                let mvy = (i64::from(mat[4]) * src_x as i64 + mat5_y) >> ss_ver;
+                need = need.max(((mvy >> 16) as i32).saturating_add(8 + 1));
+                x += 8.max(wpx.saturating_sub(8));
+            }
+            refp.wait_plane_rows(
+                plane,
+                need.max(0) as usize,
+                self.cancel.unwrap_or(&NEVER_IPTAL),
+            )
+            .map_err(|_| Error::Unsupported("referans çözülmedi: inter referans"))?;
+        }
         let mut src_stride;
         let mut src_off = 0usize;
         let (alpha, beta, gamma, delta) = (
@@ -10037,7 +10303,7 @@ impl Dec<'_> {
                             dy - 3,
                             &mut buf,
                             32 * bpp,
-                            &refp.data[plane],
+                            refp.plane(plane),
                             refp.stride[plane],
                             bd,
                             bmax,
@@ -10066,7 +10332,7 @@ impl Dec<'_> {
                 }
                 let src: &[u8] = match &emu {
                     Some(buf) => buf,
-                    None => &refp.data[plane][src_off..],
+                    None => &refp.plane(plane)[src_off..],
                 };
                 // `dsp_trace.c` `W`: `trace_ref_slot` referans yuvasını ve
                 // kaynak **merkez** konumunu yazar; emu tamponunda yuva 255.
@@ -12025,6 +12291,8 @@ pub(crate) fn decode_frame(
     inloop_filters: crate::api::InloopFilters,
     strict_std_compliance: bool,
     grain_hazirla: bool,
+    cancel: Option<&Arc<core::sync::atomic::AtomicBool>>,
+    erken: Option<ErkenIstegi<'_>>,
 ) -> Result<DecodedFrame> {
     if hdr.show_existing_frame {
         return Err(Error::Unsupported("show_existing_frame"));
@@ -12061,10 +12329,18 @@ pub(crate) fn decode_frame(
     } else {
         let pr = usize::from(hdr.primary_ref_frame);
         let slot = usize::from(hdr.refidx[pr] as u8);
-        refs.get(slot)
+        let r = refs
+            .get(slot)
             .and_then(|r| r.as_ref())
-            .map(|r| r.cdf.clone())
-            .ok_or(Error::Unsupported("referans çözülmedi: primary_ref_frame"))?
+            .ok_or(Error::Unsupported("referans çözülmedi: primary_ref_frame"))?;
+        // İlerlemeli referansta CDF karenin son karosu bitince yazılır (dav1d `in_cdf.progress`).
+        let t0 = crate::decode::zaman::simdi();
+        let cdf = r
+            .cdf
+            .get(cancel.map_or(&NEVER_IPTAL, |c| &**c))
+            .map_err(|_| Error::Unsupported("referans çözülmedi: primary_ref_frame"))?;
+        crate::decode::zaman::bekleme("bekle_cdf", r.origin_task_id, 0, t0);
+        (*cdf).clone()
     };
 
     // --- önceki segment haritası (dav1d `decode.c:3617-3651`) -------------
@@ -12084,11 +12360,17 @@ pub(crate) fn decode_frame(
             // dav1d `decode.c:3629-3631`: uygunluk referansın **kodlanan**
             // genişliğiyle (`ref_coded_width`, superres öncesi) sınanır.
             let ref_w = ((r.hdr.width[0] as usize + 7) >> 3) << 1;
-            if ref_w == bw && r.bh == bh && r.segmap.len() >= stride * height {
-                let old_prev = buf_pool.take_segmap_vec(stride * height, has_limit);
-                prev_segmap = Some(Arc::new(
-                    butce.reuse_kopya(old_prev, &r.segmap[..stride * height])?,
-                ));
+            if ref_w == bw && r.bh == bh && r.segmap_bayt >= stride * height {
+                let seg = r
+                    .segmap
+                    .get(cancel.map_or(&NEVER_IPTAL, |c| &**c))
+                    .map_err(|_| Error::Unsupported("referans çözülmedi: primary_ref_frame"))?;
+                if seg.len() >= stride * height {
+                    let old_prev = buf_pool.take_segmap_vec(stride * height, has_limit);
+                    prev_segmap = Some(Arc::new(
+                        butce.reuse_kopya(old_prev, &seg[..stride * height])?,
+                    ));
+                }
             }
         }
     }
@@ -12109,6 +12391,7 @@ pub(crate) fn decode_frame(
         parallel_tiles,
         strict_std_compliance,
         Some(pool),
+        cancel.map(|c| &**c),
     )?;
     if hdr.primary_ref_frame != 7 {
         dec.tools.cdf_load = 1;
@@ -12150,6 +12433,73 @@ pub(crate) fn decode_frame(
     let (boru_lf, boru_cdef, boru_lr) = boru
         .as_ref()
         .map_or((false, false, false), |b| (b.lf, b.cdef, b.lr));
+    // İlerlemeli (erken yayınlanan) referans: yalnız satır satır kesinleşen kareler (SB satırı
+    // boru hattı) için; aksi hâlde kare tamamlanınca klasik yayın. Bütçe sınırı varken kapalı.
+    let mut erken_bekci: Option<ErkenBekci> = None;
+    let mut erken_yayin: Option<ErkenYayin> = None;
+    if let (Some(istek), true) = (
+        erken.as_ref(),
+        boru.is_some() && hdr.refresh_frame_flags != 0 && !has_limit,
+    ) {
+        let pic_lens = PicBuf::plane_byte_lens(dec.pic.width, dec.pic.height, chroma, bd)?;
+        let pix_pic = PicBuf::new_with_reuse(
+            dec.pic.width,
+            dec.pic.height,
+            chroma,
+            bd,
+            buf_pool.take_u8_triple(pic_lens, has_limit),
+            butce,
+        )?;
+        let (tmvs_cell, tmvs_w) = if save_tmvs {
+            let t = Arc::new(crate::decode::progress::TmvsShared::new_pending(
+                allocate_tmvs()?,
+                tmvs_stride,
+            ));
+            let w = t.writer();
+            (t, w)
+        } else {
+            (
+                Arc::new(crate::decode::progress::TmvsShared::new_done(
+                    Vec::new(),
+                    tmvs_stride,
+                )),
+                None,
+            )
+        };
+        let pix = Arc::new(crate::decode::progress::PixShared::new(pix_pic, false));
+        let pix_w = pix
+            .writer()
+            .ok_or(Error::InvalidState("piksel yazarı alınamadı"))?;
+        let rf = Arc::new(RefFrame {
+            pic: pix,
+            hdr: hdr.clone(),
+            cdf: crate::decode::progress::Late::empty(),
+            segmap: crate::decode::progress::Late::empty(),
+            tmvs: tmvs_cell,
+            tmvs_stride,
+            segmap_bayt: dec.segmap.len(),
+            refpoc: dec.refpoc,
+            bh: dec.bh,
+            chroma,
+            bd,
+            mc_identity: istek.mc_identity,
+            capi_pic_id: istek.capi_pic_id,
+            event_flags: istek.event_flags,
+            seq_hdr: istek.seq_hdr.clone(),
+            origin_task_id: istek.origin_task_id,
+        });
+        // Bekçi yayından ÖNCE kurulur: bundan sonraki her hata/panik bağımlıları uyandırır.
+        erken_bekci = Some(ErkenBekci(Arc::clone(&rf)));
+        istek.slot.publish_early(Arc::clone(&rf));
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        crate::decode::sbpipe::erken_kare_say();
+        crate::decode::zaman::olay("iskelet", 0, 0);
+        erken_yayin = Some(ErkenYayin {
+            rf,
+            pix: pix_w,
+            tmvs: tmvs_w,
+        });
+    }
     let mut boru_pre: Option<crate::decode::lr::LrCdefBackup> = None;
     let mut grain_prep: Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>> = None;
     // Kare sonu bağlamı yalnız `tiling.update` karosundan türetilir; diğer
@@ -12169,6 +12519,7 @@ pub(crate) fn decode_frame(
             tmvs_stride,
             butce,
             pool,
+            cancel.cloned(),
         )?;
     } else if let Some(boru) = boru {
         (boru_pre, grain_prep) = boru_hatti_coz(
@@ -12183,6 +12534,7 @@ pub(crate) fn decode_frame(
             buf_pool,
             &mut work_bufs,
             grain_hazirla,
+            erken_yayin.take(),
         )?;
     } else {
         dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, None)?;
@@ -12326,21 +12678,13 @@ pub(crate) fn decode_frame(
         }
     }
     // --- kare sonu CDF (dav1d `decode.c:3317-3320`) -----------------------
-    let cdf_out = if hdr.refresh_context {
-        let mut out = cdf_in.clone();
-        let Some(upd_cdf) = tile_cdfs.last() else {
-            return Err(Error::InvalidData("karo bağlamı eksik"));
-        };
-        out.update(
-            upd_cdf,
-            crate::entropy::cdf::FrameKind::from_frame_type(hdr.frame_type.raw()),
-        );
-        out
+    let cdf_out = if erken_bekci.is_some() {
+        None
     } else {
-        cdf_in.clone()
+        Some(kare_sonu_cdf(hdr, &cdf_in, &tile_cdfs)?)
     };
     // --- temporal MV ızgarası (dav1d `decode.c:2766, 3230-3236, 3720-3742`) --
-    if save_tmvs && !parallel_tiles {
+    if save_tmvs && !parallel_tiles && erken_bekci.is_none() {
         tmvs = allocate_tmvs()?;
         dec.refmvs.save_temporal(&mut tmvs, tmvs_stride);
     }
@@ -12404,7 +12748,23 @@ pub(crate) fn decode_frame(
     }
     buf_pool.put_work_bufs(work_bufs, has_limit);
     let segmap = dec.segmap;
-    let (refpoc, bh, pic, chroma, bd) = (dec.refpoc, dec.bh, dec.pic, dec.chroma, dec.bd);
+    let (refpoc, bh, mut pic, chroma, bd) = (dec.refpoc, dec.bh, dec.pic, dec.chroma, dec.bd);
+    // İlerlemeli kare: her hücre tamamlanmış olmalı (aksi hâlde bağımlılar sonsuza dek beklerdi).
+    let early = match erken_bekci.as_ref() {
+        Some(b) => {
+            let rf = &b.0;
+            if !(rf.pic.is_done() && rf.tmvs.is_done() && rf.cdf.is_set() && rf.segmap.is_set()) {
+                return Err(Error::InvalidState("erken yayınlanan kare tamamlanmadı"));
+            }
+            // Çalışma düzlemi artık gereksiz (kesin pikseller paylaşılan düzlemlerde).
+            butce.birak(pic.bayt());
+            for v in &mut pic.data {
+                buf_pool.put_u8_vec(core::mem::take(v), has_limit);
+            }
+            Some(Arc::clone(rf))
+        }
+        None => None,
+    };
     Ok(DecodedFrame {
         pic,
         chroma,
@@ -12417,6 +12777,7 @@ pub(crate) fn decode_frame(
         bh,
         tools,
         grain_prep,
+        early,
     })
 }
 
@@ -12513,6 +12874,7 @@ fn boru_hatti_coz(
     buf_pool: &DecodeBufPool,
     work_bufs: &mut WorkFrameBufs,
     grain_hazirla: bool,
+    erken: Option<ErkenYayin>,
 ) -> Result<(
     Option<crate::decode::lr::LrCdefBackup>,
     Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
@@ -12610,6 +12972,15 @@ fn boru_hatti_coz(
     let hat = Hat::yeni(paketler);
     let uretici = Uretici { hat: &hat, geo };
     let uv_lvl = hdr.loopfilter.level_u != 0 || hdr.loopfilter.level_v != 0;
+    // Erken yayın: piksel yazarı tüketiciye, tmvs yazarı üreticiye gider; CDF/segmap hücreleri
+    // üretici bitince (karo çözümü sonu) yazılır.
+    let (erken_pix, erken_rf, mut erken_tmvs) = match erken {
+        Some(e) => (Some(e.pix), Some(e.rf), e.tmvs),
+        None => (None, None, None),
+    };
+    let tmvs_stride = erken_rf.as_ref().map_or(0, |r| r.tmvs_stride);
+    let sb8 = sb_px / 8;
+    let mut tmvs_scratch: Vec<TemporalBlock> = Vec::new();
     let tuketici = Tuketici {
         hat: &hat,
         golge: Golge {
@@ -12633,6 +13004,7 @@ fn boru_hatti_coz(
         bd,
         sb128: dec.sb128,
         butce,
+        yayin: erken_pix,
         grain: if grain_hazirla
             && crate::decode::filmgrain::has_grain(&hdr.film_grain.data)
             && !crate::decode::filmgrain::iz_ayarli()
@@ -12657,10 +13029,39 @@ fn boru_hatti_coz(
         },
         || {
             let _kapat = KapatBekcisi(&hat);
-            let mut kanca = |d: &Dec<'_>, sby: usize| {
-                uretici.satir(&d.pic, d.lf.as_ref(), &d.cdef_state, d.lr.as_ref(), sby);
+            let r = {
+                let mut kanca = |d: &Dec<'_>, sby: usize| {
+                    uretici.satir(&d.pic, d.lf.as_ref(), &d.cdef_state, d.lr.as_ref(), sby);
+                    if let Some(tw) = erken_tmvs.as_mut() {
+                        tmvs_satir_yayinla(
+                            tw,
+                            &mut tmvs_scratch,
+                            &d.refmvs,
+                            tmvs_stride,
+                            (sby + 1) * sb8,
+                        );
+                    }
+                };
+                dec.decode_tiles_sirali(hdr, tiles, cdf_in, tile_cdfs, Some(&mut kanca))
             };
-            dec.decode_tiles_sirali(hdr, tiles, cdf_in, tile_cdfs, Some(&mut kanca))
+            // Karo çözümü bitti: tmvs'nin kalan satırları, kare sonu CDF'si ve segmap kesinleşti
+            // (süzgeç kuyruğu sürerken bağımlı kare bunları hemen kullanabilir).
+            if r.is_ok()
+                && let Some(rf) = erken_rf.as_ref()
+            {
+                if let Some(tw) = erken_tmvs.as_mut() {
+                    tmvs_satir_yayinla(tw, &mut tmvs_scratch, &dec.refmvs, tmvs_stride, usize::MAX);
+                }
+                crate::decode::zaman::olay("cozum_bitti", 0, 0);
+                match kare_sonu_cdf(hdr, cdf_in, tile_cdfs) {
+                    Ok(c) => {
+                        rf.cdf.set(c);
+                        rf.segmap.set(core::mem::take(&mut dec.segmap));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            r
         },
     );
     let Some(cozum) = cozum else {
@@ -12736,6 +13137,7 @@ fn boru_hatti_coz(
     _buf_pool: &DecodeBufPool,
     _work_bufs: &mut WorkFrameBufs,
     _grain_hazirla: bool,
+    _erken: Option<ErkenYayin>,
 ) -> Result<(
     Option<crate::decode::lr::LrCdefBackup>,
     Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
@@ -12782,6 +13184,7 @@ fn decode_tiles_parallel(
     tmvs_stride: usize,
     butce: &Butce,
     pool: &crate::thread::WorkerPool,
+    cancel: Option<Arc<core::sync::atomic::AtomicBool>>,
 ) -> Result<()> {
     use crate::sync::Mutex;
 
@@ -13329,6 +13732,7 @@ fn decode_tiles_parallel(
         let tile_scratch_pool_w = Arc::clone(&tile_scratch_pool);
         let mv_pool = reuse_mv_grids.then(|| pool.handle());
         let px_pool = reuse_tile_px.then(|| pool.handle());
+        let cancel_w = cancel.clone();
 
         let decode_tile = move |_wid, _idx, w: &mut crate::frame::butce::Kutu<TileWork>| {
             let w: &mut TileWork = w;
@@ -13385,6 +13789,8 @@ fn decode_tiles_parallel(
                 need_refmvs,
                 old_grid,
             )?;
+            let (mc_geo, mc_avail) = mc_geo_kur(&refs_w, &hdr_w.refidx, &svc, ss_hor, ss_ver);
+            let ilerlemeli_ref = mc_avail_ilerlemeli(&mc_avail);
             let mut tdec = Dec {
                 seq: &seq_w,
                 hdr: &hdr_w,
@@ -13438,7 +13844,10 @@ fn decode_tiles_parallel(
                 refrefpoc,
                 tl_4x4_filter: 0,
                 svc,
-                mc_geo: mc_geo_kur(&refs_w, &hdr_w.refidx, &svc, ss_hor, ss_ver),
+                mc_geo,
+                mc_avail,
+                ilerlemeli_ref,
+                cancel: cancel_w.as_deref(),
                 gmv_warp_allowed,
                 gmv_warp,
                 jnt_weights,
@@ -14860,6 +15269,7 @@ mod tests {
             &butce,
             false,
             false,
+            None,
             None,
         )
         .expect("Dec::new");

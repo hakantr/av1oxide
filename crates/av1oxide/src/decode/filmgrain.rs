@@ -1085,7 +1085,7 @@ pub(crate) fn apply_grain_from_pic_mut(
         pic.height,
         chroma,
         bd_in,
-        &pic.data,
+        [&pic.data[0], &pic.data[1], &pic.data[2]],
         pic.stride,
         [do_y, do_u, do_v],
         recycled,
@@ -1186,7 +1186,7 @@ pub(crate) fn apply_grain_from_ref_pic(
         pic.height,
         rf.chroma,
         rf.bd,
-        &pic.data,
+        [pic.plane_done(0), pic.plane_done(1), pic.plane_done(2)],
         pic.stride,
         [do_y, do_u, do_v],
         recycled,
@@ -1198,7 +1198,7 @@ pub(crate) fn apply_grain_from_ref_pic(
         let prep = prep_grain(pic.width, pic.height, bd, layout, data, dsp, None);
         apply_grain_parallel_waves_shared(
             rf,
-            |r, idx| (r.pic.data[idx].as_slice(), r.pic.stride[idx]),
+            |r, idx| (r.pic.plane_done(idx), r.pic.stride[idx]),
             &mut out,
             data,
             is_id,
@@ -1217,11 +1217,7 @@ pub(crate) fn apply_grain_from_ref_pic(
         return Ok(out);
     }
 
-    let src_data = [
-        pic.data[0].as_slice(),
-        pic.data[1].as_slice(),
-        pic.data[2].as_slice(),
-    ];
+    let src_data = [pic.plane_done(0), pic.plane_done(1), pic.plane_done(2)];
     apply_grain_into_out_slices(
         src_data, pic.stride, &mut out, data, is_id, dsp, bd, layout, trace, butce, None,
     )?;

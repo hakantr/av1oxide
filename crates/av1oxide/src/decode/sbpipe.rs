@@ -57,6 +57,22 @@ pub fn kare_sayisi() -> u64 {
     KARE_SAYISI.load(Ordering::Relaxed)
 }
 
+/// Erken yayınlanan (ilerlemeli iskeletle çözülen) kare sayısı (tanılama).
+static ERKEN_KARE_SAYISI: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Süreç boyunca erken yayınlanmış (ilerlemeli referans iskeletiyle çözülmüş) kare sayısı
+/// (tanılama; testler bağımlı karelerin gerçekten ilerlemeli referansı kullandığını bununla doğrular).
+#[doc(hidden)]
+#[must_use]
+pub fn erken_kare_sayisi() -> u64 {
+    ERKEN_KARE_SAYISI.load(Ordering::Relaxed)
+}
+
+/// Bir karenin erken yayınlandığını kaydeder.
+pub(crate) fn erken_kare_say() {
+    ERKEN_KARE_SAYISI.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Bir karenin boru hattıyla çözüldüğünü kaydeder.
 pub(crate) fn kare_say() {
     KARE_SAYISI.fetch_add(1, Ordering::Relaxed);
@@ -395,6 +411,9 @@ pub(crate) struct Tuketici<'a> {
     pub(crate) butce: &'a Butce,
     /// Film grain şablonları: kare başında, ilk paket gelmeden önce üretilir.
     pub(crate) grain: Option<GrainIstegi<'a>>,
+    /// İlerlemeli (erken yayınlanmış) referans karesi: kesinleşen satırlar bu yazarla paylaşılan
+    /// düzlemlere kopyalanıp yayınlanır (`None`: kare tamamlanınca klasik yayın).
+    pub(crate) yayin: Option<crate::decode::progress::PixWriter>,
 }
 
 /// Tüketicinin çıktısı.
@@ -422,19 +441,57 @@ impl Tuketici<'_> {
         let mut okunan = 0usize;
         while let Some(p) = self.hat.al(okunan) {
             okunan += 1;
-            if hata.is_none()
-                && let Err(e) = self.paket_isle(&p, &mut tools)
-            {
-                hata = Some(e);
+            if hata.is_none() {
+                match self.paket_isle(&p, &mut tools) {
+                    Ok(()) => self.yayinla(p.sby),
+                    Err(e) => hata = Some(e),
+                }
             }
             self.hat.iade(p);
         }
+        if hata.is_none() {
+            // Hiç paket gelmediyse bile kare burada tamamlanır (yazar düşerse bağımlılar hata alır).
+            self.yayinla(self.geo.sbh.saturating_sub(1));
+        }
+        // Hata varsa yazar burada düşer ve bağımlı kareleri hata ile uyandırır.
+        self.yayin = None;
         Cikti {
             golge: self.golge,
             pre: self.pre,
             tools,
             hata,
             grain,
+        }
+    }
+
+    /// SB satırı `s` işlendikten sonra kesinleşen satırları paylaşılan düzlemlere yayınlar.
+    ///
+    /// Kesinleşme: LF(`s`) `s − 1`in alt altı pikselini, CDEF bandı `s`nin son bandının altındaki
+    /// iki satırı bir sonraki satıra bırakır; LR(`s`) penceresi `[sb_px·s − 8, sb_px·(s + 1) − 8)`.
+    /// Üç durumda da `sb_px·(s + 1) − 8` luma satırı (kroma: `>> ss_ver`) kesindir; son satırda
+    /// kare tamamen kesinleşir. Doğrulama kipinde (`AV1OXIDE_M4_DOGRULA`) erken yayınlanan önek
+    /// son gölge kareyle bayt bayt karşılaştırılır.
+    fn yayinla(&mut self, s: usize) {
+        let Some(w) = self.yayin.as_mut() else {
+            return;
+        };
+        let son = s + 1 >= self.geo.sbh;
+        let rows = if son {
+            self.golge.pic.height
+        } else {
+            ((s + 1) * self.geo.sb_px).saturating_sub(8)
+        };
+        let rows = u32::try_from(rows).unwrap_or(u32::MAX);
+        if son || rows > w.published() {
+            let pic = &self.golge.pic;
+            let src = [&pic.data[0][..], &pic.data[1][..], &pic.data[2][..]];
+            if son && crate::decode::progress::dogrulama_acik() {
+                assert!(
+                    w.onek_ayni_mi(src),
+                    "erken yayınlanan satırlar süzgeç sonrası değişti (kesinleşme hesabı yanlış)"
+                );
+            }
+            w.publish_rows(src, rows);
         }
     }
 

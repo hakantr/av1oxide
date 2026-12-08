@@ -551,9 +551,98 @@ impl RefMvs {
         }
     }
 
+    /// [`Self::load_temporal`]'ın ilerlemeli referans sürümü: her 16 satırlık pencere için,
+    /// pencerede kullanılan referansların temporal ızgarasında pencere sonuna kadar olan 8×8
+    /// satırlar kesinleşene dek bekler (dav1d `load_tmvs` + `entropy_progress`), sonra yalnız
+    /// kesinleşmiş önek dilimleriyle projeksiyonu yapar. Tek iş parçacığında sırayla çalışır
+    /// (bekleyen işçiler havuzu tutmasın). `refs[i]`, `Some` iken referansın varlığını bildirir;
+    /// `pg[i]` doluysa gerçek (ilerlemeli) ızgaradır, değilse `refs[i]` tamamlanmış dilimdir.
+    pub(crate) fn load_temporal_ilerlemeli(
+        &mut self,
+        refs: &[Option<&[TemporalBlock]>; 7],
+        pg: &[Option<&crate::decode::progress::TmvsShared>; 7],
+        cancel: &core::sync::atomic::AtomicBool,
+    ) -> core::result::Result<(), crate::decode::progress::Iptal> {
+        if !self.use_ref_frame_mvs {
+            return Ok(());
+        }
+        let rp_stride = self.rp_stride;
+        let iw8 = self.iw4 >> 1;
+        let load = self.dsp.load_tmvs;
+        let mfmv = self.mfmv;
+        let rp_proj = alloc::sync::Arc::make_mut(&mut self.rp_proj);
+        let ih8 = rp_proj.len() / rp_stride.max(1);
+        let mut row = 0usize;
+        while row < ih8 {
+            let end = (row + 16).min(ih8);
+            let mut win_refs: [Option<&[TemporalBlock]>; 7] = *refs;
+            for &mref in mfmv.mfmv_ref.iter().take(mfmv.n_mfmvs.min(3)) {
+                let r = usize::from(mref);
+                if let Some(Some(t)) = pg.get(r) {
+                    // Pencere satırları `[row, end)`: kaynak da aynı satırlardan okunur.
+                    let t0 = crate::decode::zaman::simdi();
+                    t.wait_rows(end, cancel)?;
+                    crate::decode::zaman::bekleme("bekle_tmvs", 0, end as u64, t0);
+                    win_refs[r] = Some(t.prefix());
+                }
+            }
+            let base = row * rp_stride;
+            crate::dsp::profil_olc!(
+                RefmvsLoadTmvs,
+                load(
+                    &mut rp_proj[base..],
+                    rp_stride,
+                    iw8,
+                    ih8.max(1),
+                    &mfmv,
+                    &win_refs,
+                    0,
+                    0,
+                    iw8,
+                    row,
+                    end,
+                )
+            );
+            row = end;
+        }
+        Ok(())
+    }
+
     /// `dav1d_refmvs_save_tmvs` (`refmvs.h:141-159`) — kare sonunda 8×8 ızgara.
     pub(crate) fn save_temporal(&self, out: &mut [TemporalBlock], stride: usize) {
         self.save_temporal_region(out, stride, self.iw4 >> 1, (self.ih4 >> 1).max(1));
+    }
+
+    /// Tek karolu karede 8×8 satırlar `[row0, row1)` için temporal ızgarayı `out`a yazar
+    /// (`out`, `(row1 - row0) * stride` öğelik, **varsayılanla doldurulmuş** satır dilimidir).
+    /// Kare tamamlanınca [`Self::save_temporal`] ile aynı bayt dizisini üretir.
+    pub(crate) fn save_temporal_rows(
+        &self,
+        out: &mut [TemporalBlock],
+        stride: usize,
+        row0: usize,
+        row1: usize,
+    ) {
+        let cols = self.iw4 >> 1;
+        let rows = (self.ih4 >> 1).max(1);
+        let hi = row1.min(rows);
+        if self.grid.is_empty() || self.stride == 0 || cols == 0 || row0 >= hi {
+            return;
+        }
+        crate::dsp::profil_olc!(
+            RefmvsSaveTmvs,
+            (self.dsp.save_tmvs)(
+                out,
+                stride,
+                &self.grid,
+                self.stride,
+                &self.mfmv_sign,
+                cols,
+                hi,
+                0,
+                row0,
+            )
+        );
     }
 
     /// Tile yerel `RefMvs` ızgarasını doğrudan kare `tmvs` haritasındaki

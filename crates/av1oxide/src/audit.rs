@@ -59,6 +59,15 @@ pub struct UnsafeExemption {
 /// `#![forbid(unsafe_code)]` (ya da `deny`) taşır.
 pub const UNSAFE_EXEMPTIONS: &[UnsafeExemption] = &[
     UnsafeExemption {
+        module: "decode/progress.rs",
+        reason: "Alan M4: ilerlemeli paylaşılan referans düzlemleri (dav1d `Dav1dThreadPicture::progress`). Bir kare bitmeden bağımlı karelere \
+                 yayınlanır; yazar benzersiz jetonla yalnız yayınlanmamış bölgeye ham işaretçiyle yazar, okuyucu Acquire ile gördüğü yayınlanmış \
+                 öneki dilim olarak okur. 2 `unsafe` blok (yazma kopyası, önek dilimi); `unsafe impl`/`extern` yoktur, `Send`/`Sync` `AtomicPtr` ile otomatiktir. \
+                 Gerekçe: MC çekirdekleri sürekli düzlem + adım bekler; bant başına sahiplik (`split_at_mut`) 8-tap pencere sınırını aşan okuma ve \
+                 `Arc<RefFrame>` ömrü nedeniyle uygulanamaz (tasarım belgesi `mt_yeniden_tasarim.md` §4.2).",
+        phase: "M4",
+    },
+    UnsafeExemption {
         module: "capi/ffi.rs",
         reason: "libdav1d (7.0.0) C-ABI uyumluluk katmanı FFI sınır dosyası: 19 adet `#[cfg_attr(feature = \"capi\", unsafe(no_mangle))]` \
                  ile dışa aktarılan `pub unsafe extern \"C\" fn` C giriş noktası + 1 adet `unsafe extern \"C\" fn` VaList köprüsü \
@@ -739,15 +748,16 @@ mod tests {
         // Yalnız capi/ffi.rs ile dsp/x86/ ve dsp/arm/ ISA backend'i muaf; her kayıt gerekçe + faz taşır.
         assert_eq!(
             UNSAFE_EXEMPTIONS.len(),
-            89,
-            "seksen dokuz muafiyet beklenir (capi/ffi.rs + dsp/arm/mem + dsp/arm/giris + 86 dsp/x86/*)"
+            90,
+            "doksan muafiyet beklenir (capi/ffi.rs + decode/progress.rs + dsp/arm/mem + dsp/arm/giris + 86 dsp/x86/*)"
         );
         for exemption in UNSAFE_EXEMPTIONS {
             assert!(
                 exemption.module == "capi/ffi.rs"
+                    || exemption.module == "decode/progress.rs"
                     || exemption.module.starts_with("dsp/x86/")
                     || exemption.module.starts_with("dsp/arm/"),
-                "unsafe yalnız capi/ffi.rs veya dsp/<isa>/ altında: {}",
+                "unsafe yalnız capi/ffi.rs, decode/progress.rs veya dsp/<isa>/ altında: {}",
                 exemption.module
             );
         }

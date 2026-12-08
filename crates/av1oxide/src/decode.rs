@@ -19,7 +19,9 @@
 //! referans durumu ([`refs`]) eklendi. Piksel düzeyi referans yönetimi,
 //! yeniden kurulum ve kare üretimi F2b–F2d'nin işidir.
 
-#![forbid(unsafe_code)]
+// `deny` (forbid değil): `unsafe` yalnız [`progress`] içinde, `#![allow(unsafe_code)]` ile açılır
+// (ilerlemeli paylaşılan referans düzlemleri; SAFETY sözleşmesi o dosyanın başında).
+#![deny(unsafe_code)]
 
 pub mod cdef;
 pub mod coef;
@@ -32,6 +34,7 @@ pub mod lr;
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
 mod mt_testleri;
 pub mod probe;
+pub(crate) mod progress;
 pub mod refmvs;
 pub mod refmvs_tmvs;
 pub mod refs;
@@ -40,5 +43,6 @@ pub mod sbpipe;
 pub mod superres;
 pub mod warpv;
 pub mod wedge;
+pub(crate) mod zaman;
 
 pub use refs::HeaderReferenceState;

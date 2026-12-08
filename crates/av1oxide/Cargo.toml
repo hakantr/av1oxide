@@ -67,6 +67,10 @@ rustc-hash.workspace = true
 parking_lot = { workspace = true, optional = true }
 rayon-core = { workspace = true, optional = true }
 
+# `loom` protokol modeli (`RUSTFLAGS="--cfg loom"`; yalnız test): decode/progress.rs.
+[target.'cfg(loom)'.dev-dependencies]
+loom = "0.7"
+
 # Özellik yapılandırması: varsayılan `std` açıktır; `--no-default-features` ile `#![no_std] + alloc` derlenir.
 [features]
 default = ["std"]

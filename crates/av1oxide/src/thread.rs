@@ -348,6 +348,10 @@ impl QueueState {
 enum SlotState {
     /// Kare henüz uçuştadır (`in_flight`).
     Pending,
+    /// Kare çözülüyor ama referans iskeleti yayınlandı: başlık, boyutlar ve ilerlemeli
+    /// hücreler (piksel/tmvs satır sayaçları, CDF, segmap) okunabilir; kare tamamlanmadı
+    /// (dav1d `thread_picture` + `progress[]`). `wait`/`is_done_nonblocking` bunu hâlâ bekleyen sayar.
+    Early(Arc<RefFrame>),
     /// Kare `Loop Restoration` adımını tamamlamış ve grain'siz `RefFrame`'i yayınlamıştır.
     Ready(Arc<RefFrame>),
     /// Kare geç hata üretmiş veya `reset()` / `drop()` ile iptal edilmiştir.
@@ -424,8 +428,18 @@ impl FrameSlot {
     /// grain'siz `Arc<RefFrame>`'i yayınlar ve bekleyen bağımlı kareleri uyandırır.
     pub(crate) fn publish_ready(&self, rf: Arc<RefFrame>) {
         let mut st = self.state.lock();
-        if matches!(*st, SlotState::Pending) {
+        if matches!(*st, SlotState::Pending | SlotState::Early(_)) {
             *st = SlotState::Ready(rf);
+            self.cv.notify_all();
+        }
+    }
+
+    /// Kare çözülürken ilerlemeli `RefFrame` iskeletini yayınlar: bağımlı kareler
+    /// [`Self::wait_early`] ile hemen alır, ilerlemeli hücrelerde satır bazında bekler.
+    pub(crate) fn publish_early(&self, rf: Arc<RefFrame>) {
+        let mut st = self.state.lock();
+        if matches!(*st, SlotState::Pending) {
+            *st = SlotState::Early(rf);
             self.cv.notify_all();
         }
     }
@@ -434,9 +448,18 @@ impl FrameSlot {
     /// bekleyen bağımlı kareleri kilitlenmeden uyandırır.
     pub(crate) fn mark_failed(&self) {
         let mut st = self.state.lock();
-        if matches!(*st, SlotState::Pending) {
-            *st = SlotState::Failed;
-            self.cv.notify_all();
+        match &*st {
+            SlotState::Pending => {
+                *st = SlotState::Failed;
+                self.cv.notify_all();
+            }
+            SlotState::Early(rf) => {
+                // İskeleti bekleyen bağımlı kareler piksel/tmvs/CDF hücrelerinde takılı olabilir.
+                rf.fail_all();
+                *st = SlotState::Failed;
+                self.cv.notify_all();
+            }
+            _ => {}
         }
     }
 
@@ -453,7 +476,7 @@ impl FrameSlot {
     /// Bloklamadan yuvanın `Ready` veya `Failed` (yani `Pending` dışı) olup olmadığını döndürür.
     pub(crate) fn is_done_nonblocking(&self) -> bool {
         let st = self.state.lock();
-        !matches!(*st, SlotState::Pending)
+        !matches!(*st, SlotState::Pending | SlotState::Early(_))
     }
 
     /// Bloklamadan yuvadaki hazır `Arc<RefFrame>` referansını (varsa) döndürür.
@@ -463,20 +486,6 @@ impl FrameSlot {
             SlotState::Ready(rf) => Some(Arc::clone(rf)),
             _ => None,
         }
-    }
-
-    /// 4:4:4 referansı beklerken hazır işleri çalıştırır.
-    pub(crate) fn wait_with_help(
-        &self,
-        cancelled: &AtomicBool,
-        pool: &WorkerPool,
-    ) -> Option<Arc<RefFrame>> {
-        if self.chroma == ChromaFormat::C444 && !self.is_done_nonblocking() {
-            pool.help_batches_until(|| {
-                cancelled.load(Ordering::Acquire) || self.is_done_nonblocking()
-            });
-        }
-        self.wait(cancelled)
     }
 
     /// Yuvadaki `RefFrame` tamamlanana (veya hata/iptal olana) kadar `Condvar`
@@ -491,11 +500,51 @@ impl FrameSlot {
             match &*st {
                 SlotState::Ready(rf) => return Some(Arc::clone(rf)),
                 SlotState::Failed => return None,
+                SlotState::Pending | SlotState::Early(_) => {
+                    st = self.cv.wait(st);
+                }
+            }
+        }
+    }
+
+    /// Referans iskeleti (ya da tamamlanmış kare) yayınlanana dek bekler; `Early` ve `Ready`
+    /// ikisi de döner. Dönen `RefFrame`in piksel/tmvs/CDF/segmap hücreleri ilerlemelidir;
+    /// okuyucular onların kendi satır beklemelerini kullanır.
+    pub(crate) fn wait_early(&self, cancelled: &AtomicBool) -> Option<Arc<RefFrame>> {
+        let mut st = self.state.lock();
+        loop {
+            // ORDERING: İptal bayrağı (`Release`) gözlemi.
+            if cancelled.load(Ordering::Acquire) {
+                return None;
+            }
+            match &*st {
+                SlotState::Ready(rf) | SlotState::Early(rf) => return Some(Arc::clone(rf)),
+                SlotState::Failed => return None,
                 SlotState::Pending => {
                     st = self.cv.wait(st);
                 }
             }
         }
+    }
+
+    /// [`Self::wait_early`]'nin 4:4:4 için hazır işlere yardım eden biçimi.
+    pub(crate) fn wait_early_with_help(
+        &self,
+        cancelled: &AtomicBool,
+        pool: &WorkerPool,
+    ) -> Option<Arc<RefFrame>> {
+        if self.chroma == ChromaFormat::C444 {
+            let hazir = || {
+                matches!(
+                    *self.state.lock(),
+                    SlotState::Early(_) | SlotState::Ready(_) | SlotState::Failed
+                )
+            };
+            if !hazir() {
+                pool.help_batches_until(|| cancelled.load(Ordering::Acquire) || hazir());
+            }
+        }
+        self.wait_early(cancelled)
     }
 }
 
