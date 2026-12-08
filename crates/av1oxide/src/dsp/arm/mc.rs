@@ -122,8 +122,22 @@ fn katsayi(tablo: usize, boyut: usize, m: u8) -> [i16; 8] {
 #[target_feature(enable = "neon")]
 #[inline]
 fn katsayi_v(tablo: usize, boyut: usize, m: u8) -> int16x8_t {
+    satir_katsayi(suzgec_satiri(tablo, boyut, m))
+}
+
+/// dav1d `GET_H_FILTER` / `GET_V_FILTER` süzgeç satırı (boyut ≤ 4'te 4-tap tablosu).
+/// Girişte sabit `FI` ile çağrılır: tablo seçimi derlemede çözülür, `m` sınırı girişin
+/// sözleşme denetiminden bilinir; gövdeye tek yazmaçta satır başvurusu geçer.
+#[inline(always)]
+fn suzgec_satiri(tablo: usize, boyut: usize, m: u8) -> &'static [i8; 8] {
     let t = if boyut > 4 { tablo } else { 3 + (tablo & 1) };
-    let k = MC_SUBPEL_FILTERS[t][usize::from(m) - 1];
+    &MC_SUBPEL_FILTERS[t][usize::from(m) - 1]
+}
+
+/// Süzgeç satırı tek `int16x8` yazmaçta (tek 8 bayt yükleme + `sxtl`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn satir_katsayi(k: &[i8; 8]) -> int16x8_t {
     vmovl_s8(vcreate_s8(u64::from_ne_bytes(k.map(|x| x as u8))))
 }
 
@@ -874,36 +888,43 @@ fn sekiz_tap8_dikey_kopya<const PREP: bool>(
     }
 }
 
-/// 8 bpc yalnız-dikey dağıtımı (`mx == 0`, `my != 0`): giriş gövdelerinden çağrılır,
-/// böylece yatay / hv gövdesinin yığın çerçevesi bu yolda kurulmaz.
-#[target_feature(enable = "neon")]
-#[inline]
-fn dikey8<const PREP: bool>(
-    dst: &mut [u8],
-    ds: usize,
-    tmp: &mut [i16],
-    src: &[u8],
-    ss: usize,
-    w: usize,
-    h: usize,
-    my: u8,
-    filt: Filter2d,
-) {
-    if w >= 16 {
-        if PREP {
-            dikey8_16px::<i16>(tmp, (), src, ss, w, h, my, filt);
+/// 8 bpc yalnız-dikey dağıtımı (`mx == 0`, `my != 0`), giriş gövdelerinde açılır: yatay /
+/// hv gövdesinin yığın çerçevesi bu yolda kurulmaz. İşlev değil makro: prep'te ayrı işlev
+/// kalınca w = 8 gövdesini içine alıp w = 4 / w >= 16 yollarına 12 yazmaç kaydı ve büyük
+/// çerçeve taşıyordu (`#[inline(always)]` `target_feature` ile kullanılamıyor).
+macro_rules! dikey8 {
+    (put, $dst:expr, $ds:expr, $tmp:expr, $src:expr, $ss:expr, $w:expr, $h:expr, $my:expr, $filt:expr) => {
+        if $w >= 16 {
+            dikey8_16px::<u8>($dst, $ds, $src, $ss, $w, $h, $my, $filt)
+        } else if $w == 4 {
+            dikey8_w4::<u8>(
+                $dst,
+                $ds,
+                $src,
+                $ss,
+                $h,
+                suzgec_satiri($filt.vertical_table(), $h, $my),
+            )
         } else {
-            dikey8_16px::<u8>(dst, ds, src, ss, w, h, my, filt);
+            sekiz_tap8_dikey_kopya::<false>($dst, $ds, $tmp, $src, $ss, $w, $h, $my, $filt)
         }
-    } else if w == 4 {
-        if PREP {
-            dikey8_w4::<i16>(tmp, (), src, ss, h, my, filt);
+    };
+    (prep, $dst:expr, $tmp:expr, $src:expr, $ss:expr, $w:expr, $h:expr, $my:expr, $filt:expr) => {
+        if $w >= 16 {
+            dikey8_16px::<i16>($tmp, (), $src, $ss, $w, $h, $my, $filt)
+        } else if $w == 4 {
+            dikey8_w4::<i16>(
+                $tmp,
+                (),
+                $src,
+                $ss,
+                $h,
+                suzgec_satiri($filt.vertical_table(), $h, $my),
+            )
         } else {
-            dikey8_w4::<u8>(dst, ds, src, ss, h, my, filt);
+            sekiz_tap8_dikey_kopya::<true>($dst, 0, $tmp, $src, $ss, $w, $h, $my, $filt)
         }
-    } else {
-        sekiz_tap8_dikey_kopya::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
-    }
+    };
 }
 
 /// 16 piksel 8 bpc okur, iki `i16` yarıya genişletir.
@@ -1090,11 +1111,10 @@ fn dikey8_w4<T: Hedef8>(
     src: &[u8],
     ss: usize,
     h: usize,
-    my: u8,
-    filt: Filter2d,
+    fv: &'static [i8; 8],
 ) {
     let os = T::adim(os);
-    let f = katsayi_v(filt.vertical_table(), h, my);
+    let f = satir_katsayi(fv);
     let mut y = 0;
     if h <= 4 {
         // Durum: P(y+2), P(y+3), r(y+4); P(j) = [r(j), r(j+1)].
@@ -2650,7 +2670,7 @@ pub(super) fn put_neon<const BPC: u32, const FI: usize>(
             bilin8::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my);
         } else {
             if mx == 0 {
-                return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
+                return dikey8!(put, dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
             }
             if my == 0 && w >= 8 {
                 return yatay8_yalniz::<u8>(dst, ds, src, ss, w, h, mx, filtre(FI));
@@ -2689,7 +2709,7 @@ pub(super) fn prep_neon<const BPC: u32, const FI: usize>(
             bilin8::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my);
         } else {
             if mx == 0 {
-                return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
+                return dikey8!(prep, &mut bos, tmp, src, ss, w, h, my, filtre(FI));
             }
             if my == 0 && w >= 8 {
                 return yatay8_yalniz::<i16>(tmp, (), src, ss, w, h, mx, filtre(FI));
@@ -2725,7 +2745,7 @@ pub(super) fn put_dot<const FI: usize>(
     }
     let mut bos: [i16; 0] = [];
     if mx == 0 {
-        return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
+        return dikey8!(put, dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
     }
     if my == 0 && w >= 8 {
         return yatay8_yalniz_dot::<u8>(dst, ds, src, ss, w, h, mx, filtre(FI));
@@ -2752,7 +2772,7 @@ pub(super) fn prep_dot<const FI: usize>(
     }
     let mut bos: [u8; 0] = [];
     if mx == 0 {
-        return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
+        return dikey8!(prep, &mut bos, tmp, src, ss, w, h, my, filtre(FI));
     }
     if my == 0 && w >= 8 {
         return yatay8_yalniz_dot::<i16>(tmp, (), src, ss, w, h, mx, filtre(FI));
