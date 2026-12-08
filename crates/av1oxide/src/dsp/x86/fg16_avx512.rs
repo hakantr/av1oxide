@@ -354,13 +354,41 @@ fn olcek256<const BPC: u32, const N: usize>(scaling: &[u8; N], v: __m256i) -> __
     }
 }
 
+/// 10/12 bpc ölçekleme aramasının gather'sız karşılığı: tablo `W` pencereye (128 bayt;
+/// 10 bpc: 8, 12 bpc: 32) bölünür; her pencere iki yazmaçlı `vpermi2b` ile aranır (bayt
+/// dizini = dizinin düşük 7 biti), dizinin 7. bitten başlayan bitlerine göre ikili ağaç
+/// `vpblendmw` ile doğru pencere seçilir. Sonuç bayt 0'dadır, bayt 1 sıfırdır (gather yolu
+/// ile aynı sözleşme). Zen 5'te zmm `vpgatherdd` ~22–32 çevrim sürer; 10 bpc'de bu yol 8
+/// `vpermi2b` + 7 harman (tablo yüklemeleri L1'den bellek işleneni). Dizinler `< 128·W`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+#[inline]
+fn olcek512_permute<const N: usize, const W: usize>(scaling: &[u8; N], v: __m512i) -> __m512i {
+    const { assert!(N >= 128 * W && W.is_power_of_two() && W >= 2) };
+    let t = |j: usize| load_u8x64(chunk::<u8, 64>(scaling, 64 * j));
+    let mut r = [_mm512_setzero_si512(); W];
+    for w in 0..W {
+        r[w] = _mm512_permutex2var_epi8(t(2 * w), v, t(2 * w + 1));
+    }
+    let mut n = W;
+    let mut bit = 0x80i16;
+    while n > 1 {
+        let k = _mm512_test_epi16_mask(v, _mm512_set1_epi16(bit));
+        for i in 0..n / 2 {
+            r[i] = _mm512_mask_blend_epi16(k, r[2 * i], r[2 * i + 1]);
+        }
+        n /= 2;
+        bit <<= 1;
+    }
+    _mm512_and_si512(r[0], _mm512_set1_epi16(0x00FF))
+}
+
 /// Bayt adresli (doğrudan) gather: 10 bpc dizinler `<= 1023`, 12 bpc `<= 4095`; tablo
 /// `TABLO_N` baytlık dolgulu dizidir (`SCALING_TABLO_BOYU`).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
 #[inline]
 fn olcek512<const BPC: u32, const N: usize>(scaling: &[u8; N], v: __m512i) -> __m512i {
     if BPC == 10 {
-        olcekleme16_dogrudan_512::<1023, N>(scaling, v)
+        olcek512_permute::<N, 8>(scaling, v)
     } else {
         olcekleme16_dogrudan_512::<4095, N>(scaling, v)
     }
