@@ -1495,9 +1495,6 @@ fn sekiz_tap16<const BPC: u32, const PREP: bool>(
                 kopya::<2>(dst, ds, src, ss, w, h);
             }
         }
-        (true, false) if w <= 4 => yatay16_w4::<BPC, PREP>(dst, ds, tmp, src, ss, w, h, mx, filt),
-        (false, true) if w <= 4 => dikey16_w4::<BPC, PREP>(dst, ds, tmp, src, ss, w, h, my, filt),
-        (true, true) if w <= 4 => hv16_w4::<BPC, PREP>(dst, ds, tmp, src, ss, w, h, mx, my, filt),
         (true, false) => yatay16_yol::<BPC, PREP>(dst, ds, tmp, src, ss, w, h, mx, filt),
         (false, true) => dikey16_yol::<BPC, PREP>(dst, ds, tmp, src, ss, w, h, my, filt),
         (true, true) => hv16_yol::<BPC, PREP>(dst, ds, tmp, src, ss, w, h, mx, my, filt),
@@ -1919,9 +1916,35 @@ fn yaz_i16_x2(tmp: &mut [i16], y: usize, v: int16x8_t, w: usize) {
     }
 }
 
+/// 10/12 bpc w <= 4 dağıtımı (`mx | my != 0`; girişte [`sekiz_tap16`]'dan önce seçilir):
+/// üç yol tek ayrı işlevde, böylece [`sekiz_tap16`] girişlere satır içi alınacak kadar
+/// küçük kalır.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dar16_yol<const BPC: u32, const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+    filt: Filter2d,
+) {
+    if my == 0 {
+        yatay16_w4::<BPC, PREP>(dst, ds, tmp, src, ss, w, h, mx, filt)
+    } else if mx == 0 {
+        dikey16_w4::<BPC, PREP>(dst, ds, tmp, src, ss, w, h, my, filt)
+    } else {
+        hv16_w4::<BPC, PREP>(dst, ds, tmp, src, ss, w, h, mx, my, filt)
+    }
+}
+
 /// 10/12 bpc w <= 4 yalnız-yatay: iki satır / vektör, 4 musluk.
 #[target_feature(enable = "neon")]
-#[inline(never)]
+#[inline]
 fn yatay16_w4<const BPC: u32, const PREP: bool>(
     dst: &mut [u8],
     ds: usize,
@@ -1983,7 +2006,7 @@ fn dikey16_yaz_x2<const BPC: u32, const PREP: bool>(
 /// 10/12 bpc w <= 4 yalnız-dikey: satır başı 8 baytlık yükleme (`i16x4` penceresi), iki
 /// satır / adım; h <= 4'te 4 musluk (2..5), sharp dışında 6 (1..6), diğerlerinde 8.
 #[target_feature(enable = "neon")]
-#[inline(never)]
+#[inline]
 fn dikey16_w4<const BPC: u32, const PREP: bool>(
     dst: &mut [u8],
     ds: usize,
@@ -2061,7 +2084,7 @@ fn hv16_yaz_x2<const BPC: u32, const PREP: bool>(
 /// 10/12 bpc w <= 4 yatay + dikey: yatay iki satır / vektör (4 musluk), dikey satır başı
 /// `i16x4` penceresi (h <= 4'te 4 musluk, sharp dışında 6, diğerlerinde 8).
 #[target_feature(enable = "neon")]
-#[inline(never)]
+#[inline]
 fn hv16_w4<const BPC: u32, const PREP: bool>(
     dst: &mut [u8],
     ds: usize,
@@ -2370,6 +2393,8 @@ pub(super) fn put_neon<const BPC: u32, const FI: usize>(
         }
     } else if FI == BILIN {
         bilin16::<BPC, false>(dst, ds, &mut bos, src, ss, w, h, mx, my);
+    } else if w <= 4 && (mx | my) != 0 {
+        dar16_yol::<BPC, false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
     } else {
         sekiz_tap16::<BPC, false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
     }
@@ -2407,6 +2432,8 @@ pub(super) fn prep_neon<const BPC: u32, const FI: usize>(
         }
     } else if FI == BILIN {
         bilin16::<BPC, true>(&mut bos, 0, tmp, src, ss, w, h, mx, my);
+    } else if w <= 4 && (mx | my) != 0 {
+        dar16_yol::<BPC, true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
     } else {
         sekiz_tap16::<BPC, true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
     }
