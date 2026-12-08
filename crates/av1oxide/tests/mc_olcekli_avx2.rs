@@ -7,7 +7,8 @@
 //!   rastgele) × kaynak satır adımı × piksel deseni için AVX2 çıktısı skaler
 //!   gövdeyle bit-exact.
 //! - **Sentinel:** kaynak dilimi okuma bölgesinin son baytında biter (8-tap:
-//!   dolgu satırı `son_y + 7`, sütunu `son_x + 7`; bilinear `+ 4`); `put`
+//!   dolgu satırı `son_y + 7`, sütunu `son_x + 7`; bilinear de dav1d gibi 8-tap
+//!   gövdesiyle (tablo 5) çalıştığından aynı bölge); `put`
 //!   hedefinde satır aralarına ve sona, `prep` `tmp`'nin `w·h` sonrasına nöbetçi.
 //! - **Devir sayacı:** sözleşmedeki çağrılarda skaler devir 0; sözleşme dışı
 //!   girdi (`dy > 2048`) skalere devreder ve sayılır.
@@ -70,7 +71,10 @@ fn bolge_sonu(bilin: bool, ss: usize, w: usize, h: usize, p: (i32, i32, i32, i32
     let (mx, my, dx, dy) = p;
     let son_y = ((my + dy * (h as i32 - 1)) >> 10) as usize;
     let son_x = ((mx + dx * (w as i32 - 1)) >> 10) as usize;
-    let ek = if bilin { 4 } else { 7 };
+    // AVX2 gövdesi bilineari 8-tap gövdesiyle (dav1d `bilin_scaled`) yaptığından okuma
+    // bölgesi 8-tap ile aynıdır (`bilin` yalnız çağıranla uyum için tutulur).
+    let _ = bilin;
+    let ek = 7;
     (son_y + ek) * ss + son_x + ek + 1
 }
 
