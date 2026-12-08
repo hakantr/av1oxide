@@ -340,6 +340,69 @@ pub fn skaler_devri_say() {
     }
 }
 
+const _: () = assert!(usize::BITS >= 32, "bolge_sigar gerekçesi B >= 32 varsayar");
+
+/// [`bolge_sigar`] ve kesin yolu; tür parametreli metin (testte `u32` örneği 32 bit
+/// `usize` aritmetiğini 64 bit konakta doğrular).
+macro_rules! bolge_sigar_tanimla {
+    ($vis:vis $ad:ident, $t:ty) => {
+        /// `n · adim + ek <= uzunluk` (tam sayılarda; ara sonuç türe sığmazsa `false`).
+        ///
+        /// Ön koşul: `n < 2^8` ve `ek < 2^(B−8)` (`B` türün bit sayısı, ≥ 32). Ön koşul
+        /// tutmazsa sonuç belirsizdir (panik yok, sarmalı aritmetik); sözleşme
+        /// denetimleri bu durumda `false` döndüren boyut koşuluyla birlikte kullanır.
+        /// Sözleşme çağrılarında `n ≤ 134` (`h + 6`, `h ≤ 128`; `put` hedefinde
+        /// `h − 1 ≤ 127`) ve `ek ≤ 286` (`(w + 7)·2 + K`).
+        ///
+        /// Taşma gerekçesi: `adim`'in üst 8 biti boşsa `adim ≤ 2^(B−8) − 1`, dolayısıyla
+        /// `n · adim ≤ 255 · (2^(B−8) − 1) = 2^B − 2^(B−8) − 255` ve
+        /// `n · adim + ek ≤ 2^B − 256 < 2^B`: çarpım ve toplam taşmaz, sonuç tam
+        /// aritmetikle aynıdır (B = 32'de `adim < 2^24`, B = 64'te `adim < 2^56`).
+        /// Üst 8 bit doluysa (gerçek tamponlarda olmaz) kesin yol taşma denetimli
+        /// hesabı yapar (satır içi, çağrısız: sıcak yolda yazmaç saklama olmasın).
+        #[inline(always)]
+        #[must_use]
+        $vis fn $ad(uzunluk: $t, adim: $t, n: $t, ek: $t) -> bool {
+            /// Kesin yol: soğuk (dal olasılığı düşük, koşulsuz hesaplanmaz) ama
+            /// satır içi (çağrı yok, sıcak yolda yazmaç saklama yok).
+            #[cold]
+            #[inline]
+            fn kesin(uzunluk: $t, adim: $t, n: $t, ek: $t) -> bool {
+                n.checked_mul(adim)
+                    .and_then(|v| v.checked_add(ek))
+                    .is_some_and(|t| t <= uzunluk)
+            }
+            if adim & !(<$t>::MAX >> 8) == 0 {
+                n.wrapping_mul(adim).wrapping_add(ek) <= uzunluk
+            } else {
+                kesin(uzunluk, adim, n, ek)
+            }
+        }
+    };
+}
+
+bolge_sigar_tanimla!(pub bolge_sigar, usize);
+#[cfg(test)]
+bolge_sigar_tanimla!(bolge_sigar_u32, u32);
+
+/// `w`, `h`, `mx`, `my` koşulları: `w` ∈ {2, 4, …, 128}, `h` çift ve `2..=128`,
+/// `mx, my < 16`.
+///
+/// `w`, `h` denetimleri bilerek eski biçimde (`is_power_of_two`, aralık): derleyici
+/// `w ≠ 0` ve `w`, `h` değer aralığını buradan çıkarıp çağrılan gövdelere taşır;
+/// bit hileli birleşik biçim (`w & (w − 1)`, `(w − 2) | (h − 2)`) bu bilgiyi
+/// kaybettirir ve gövdelerde denetim artar (ölçüm: put hv 16x16 +24 instr).
+/// `mx | my < 16` ⇔ ikisinde de 4..7. bitler boş (`& 0xF0 == 0`): iki karşılaştırma
+/// yerine bir.
+#[inline(always)]
+fn boyut_uygun(w: usize, h: usize, mx: u8, my: u8) -> bool {
+    w.is_power_of_two()
+        && (2..=MC_MAX_W).contains(&w)
+        && h.is_multiple_of(2)
+        && (2..=MC_MAX_H).contains(&h)
+        && (mx | my) & 0xF0 == 0
+}
+
 /// SIMD `put`/`prep` girişinin O(1) sözleşme denetimi (8 bpc, P32).
 ///
 /// `w` ∈ {2, 4, …, 128} (2'nin kuvveti), `h` çift ve `2..=128`, `mx, my < 16`;
@@ -347,6 +410,10 @@ pub fn skaler_devri_say() {
 /// bayt; hedef (`put`) `h` satır × `w` bayt ya da `tmp` (`prep`) `w·h` öğe.
 /// `dst_gerekli` hedef diliminin gereken en küçük uzunluğudur (çağıran
 /// `put`/`prep`'e göre hesaplar) ve `dst_len` gerçek uzunluk.
+///
+/// Kodlama: birleşik boyut testleri ([`boyut_uygun`]) ve taşma denetimsiz çarpım
+/// ([`bolge_sigar`]); yüklem eski biçimle birebir aynıdır (testler
+/// `sozlesme_esdegerlik::*`).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn simd_sozlesmesi(
@@ -359,18 +426,12 @@ pub fn simd_sozlesmesi(
     dst_len: usize,
     dst_gerekli: usize,
 ) -> bool {
-    w.is_power_of_two()
-        && (2..=MC_MAX_W).contains(&w)
-        && h.is_multiple_of(2)
-        && (2..=MC_MAX_H).contains(&h)
-        && mx < MC_SUBPEL_POSITIONS
-        && my < MC_SUBPEL_POSITIONS
+    // `boyut_uygun` önce: sonraki `w + 7`, `h + 6` taşmaz ve `bolge_sigar` ön
+    // koşulu (`n ≤ 134 < 2^8`, `ek ≤ 151`) tutar.
+    boyut_uygun(w, h, mx, my)
         && src_stride >= w + 7
-        && (h + 6)
-            .checked_mul(src_stride)
-            .and_then(|v| v.checked_add(w + 7 + MC_KUYRUK))
-            .is_some_and(|need| src_len >= need)
         && dst_len >= dst_gerekli
+        && bolge_sigar(src_len, src_stride, h + 6, w + 7 + MC_KUYRUK)
 }
 
 /// 16 bpc SIMD gövdelerinin bit derinliği ön koşulu (P34): 10 ya da 12 bit ve
@@ -391,7 +452,8 @@ pub fn bd16_tutarli(bit_depth: crate::frame::BitDepth, bitdepth_max: u16) -> boo
 /// kaynak satır adımı `>= (w+7)·2`, kaynak dilimi **bölge sonu +
 /// [`MC_KUYRUK`]** bayt (`(h+6)·ss + (w+7)·2 + K`); bit derinliği 10 ya da 12 ve
 /// `bitdepth_max` onunla tutarlı (1023 / 4095). Hedef uzunluğu çağıranda
-/// (`dst_gerekli`).
+/// (`dst_gerekli`). Kodlama [`simd_sozlesmesi`] ile aynı (testler
+/// `sozlesme_esdegerlik::*`).
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn simd16_sozlesmesi(
@@ -406,19 +468,12 @@ pub fn simd16_sozlesmesi(
     dst_len: usize,
     dst_gerekli: usize,
 ) -> bool {
+    // Sıra ve taşmazlık [`simd_sozlesmesi`] ile aynı (`ek ≤ 286`).
     bd16_tutarli(bit_depth, bitdepth_max)
-        && w.is_power_of_two()
-        && (2..=MC_MAX_W).contains(&w)
-        && h.is_multiple_of(2)
-        && (2..=MC_MAX_H).contains(&h)
-        && mx < MC_SUBPEL_POSITIONS
-        && my < MC_SUBPEL_POSITIONS
+        && boyut_uygun(w, h, mx, my)
         && src_stride >= (w + 7) * 2
-        && (h + 6)
-            .checked_mul(src_stride)
-            .and_then(|v| v.checked_add((w + 7) * 2 + MC_KUYRUK))
-            .is_some_and(|need| src_len >= need)
         && dst_len >= dst_gerekli
+        && bolge_sigar(src_len, src_stride, h + 6, (w + 7) * 2 + MC_KUYRUK)
 }
 
 /// SIMD bileşik (`avg`/`w_avg`/`mask`/`w_mask`) girişinin O(1) sözleşme
@@ -1828,6 +1883,364 @@ mod mac_wrap {
     const _: [Warp8x8Fn; 0] = [];
     const _: [Warp8x8tFn; 0] = [];
     const _: [EmuEdgeFn; 0] = [];
+}
+
+/// Sözleşme denetimlerinin eski biçimleri (eşdeğerlik testlerinin oracle'ı).
+#[cfg(test)]
+pub(crate) mod sozlesme_eski {
+    use super::{MC_KUYRUK, MC_MAX_H, MC_MAX_W, MC_SUBPEL_POSITIONS, bd16_tutarli};
+
+    /// Test oracle'ı: [`simd_sozlesmesi`]'nin eski (dallı, `checked_mul`) biçimi.
+    ///
+    /// `w` ∈ {2, 4, …, 128} (2'nin kuvveti), `h` çift ve `2..=128`, `mx, my < 16`;
+    /// kaynak satır adımı `>= w+7`, kaynak dilimi **bölge sonu + [`MC_KUYRUK`]**
+    /// bayt; hedef (`put`) `h` satır × `w` bayt ya da `tmp` (`prep`) `w·h` öğe.
+    /// `dst_gerekli` hedef diliminin gereken en küçük uzunluğudur (çağıran
+    /// `put`/`prep`'e göre hesaplar) ve `dst_len` gerçek uzunluk.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn simd_sozlesmesi_eski(
+        src_len: usize,
+        src_stride: usize,
+        w: usize,
+        h: usize,
+        mx: u8,
+        my: u8,
+        dst_len: usize,
+        dst_gerekli: usize,
+    ) -> bool {
+        w.is_power_of_two()
+            && (2..=MC_MAX_W).contains(&w)
+            && h.is_multiple_of(2)
+            && (2..=MC_MAX_H).contains(&h)
+            && mx < MC_SUBPEL_POSITIONS
+            && my < MC_SUBPEL_POSITIONS
+            && src_stride >= w + 7
+            && (h + 6)
+                .checked_mul(src_stride)
+                .and_then(|v| v.checked_add(w + 7 + MC_KUYRUK))
+                .is_some_and(|need| src_len >= need)
+            && dst_len >= dst_gerekli
+    }
+
+    /// Test oracle'ı: [`simd16_sozlesmesi`]'nin eski (dallı, `checked_mul`) biçimi.
+    ///
+    /// [`simd_sozlesmesi`]'nin 16 bpc karşılığı: pikseller `u16` (2 bayt), satır
+    /// adımları **bayt**. `w` ∈ {2, 4, …, 128}, `h` çift `2..=128`, `mx, my < 16`;
+    /// kaynak satır adımı `>= (w+7)·2`, kaynak dilimi **bölge sonu +
+    /// [`MC_KUYRUK`]** bayt (`(h+6)·ss + (w+7)·2 + K`); bit derinliği 10 ya da 12 ve
+    /// `bitdepth_max` onunla tutarlı (1023 / 4095). Hedef uzunluğu çağıranda
+    /// (`dst_gerekli`).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn simd16_sozlesmesi_eski(
+        src_len: usize,
+        src_stride: usize,
+        w: usize,
+        h: usize,
+        mx: u8,
+        my: u8,
+        bit_depth: crate::frame::BitDepth,
+        bitdepth_max: u16,
+        dst_len: usize,
+        dst_gerekli: usize,
+    ) -> bool {
+        bd16_tutarli(bit_depth, bitdepth_max)
+            && w.is_power_of_two()
+            && (2..=MC_MAX_W).contains(&w)
+            && h.is_multiple_of(2)
+            && (2..=MC_MAX_H).contains(&h)
+            && mx < MC_SUBPEL_POSITIONS
+            && my < MC_SUBPEL_POSITIONS
+            && src_stride >= (w + 7) * 2
+            && (h + 6)
+                .checked_mul(src_stride)
+                .and_then(|v| v.checked_add((w + 7) * 2 + MC_KUYRUK))
+                .is_some_and(|need| src_len >= need)
+            && dst_len >= dst_gerekli
+    }
+}
+
+/// Sözleşme kodlamasının eski biçimle eşdeğerliği (ARM6 S1; ortak kod).
+#[cfg(test)]
+mod sozlesme_esdegerlik {
+    use super::sozlesme_eski::{simd_sozlesmesi_eski, simd16_sozlesmesi_eski};
+    use super::{MC_KUYRUK, bolge_sigar, bolge_sigar_u32, simd_sozlesmesi, simd16_sozlesmesi};
+    use crate::frame::BitDepth;
+
+    /// [`bolge_sigar`] hızlı yol eşiği (`adim`'in üst 8 biti).
+    const UST8: usize = !(usize::MAX >> 8);
+
+    /// `n · adim + ek` tam aritmetikte (u128), `usize`'a sığmıyorsa `None`.
+    fn tam(n: usize, adim: usize, ek: usize) -> Option<usize> {
+        usize::try_from(n as u128 * adim as u128 + ek as u128).ok()
+    }
+
+    /// Satır adımı uç değerleri (`taban` = gereken en küçük adım).
+    fn adimlar(taban: usize, n: usize) -> alloc::vec::Vec<usize> {
+        let mut v = alloc::vec![
+            0,
+            1,
+            2,
+            7,
+            8,
+            taban.wrapping_sub(1),
+            taban,
+            taban + 1,
+            2 * taban
+        ];
+        for x in [
+            UST8 - 1,
+            UST8,
+            UST8 + 1,
+            usize::MAX >> 1,
+            usize::MAX - 1,
+            usize::MAX,
+        ] {
+            v.push(x);
+        }
+        // Çarpım taşma eşiği: n · adim + ek'nin `usize::MAX`'ı geçtiği komşuluk.
+        if let Some(e) = usize::MAX.checked_div(n) {
+            v.extend([e - 1, e, e.saturating_add(1)]);
+        }
+        v
+    }
+
+    /// Uzunluk uç değerleri (`gerek` = gereken en küçük uzunluk, `None` = taşar).
+    fn uzunluklar(gerek: Option<usize>) -> alloc::vec::Vec<usize> {
+        let mut v = alloc::vec![0, 1, usize::MAX >> 1, usize::MAX];
+        if let Some(g) = gerek {
+            v.extend([g.wrapping_sub(1), g, g.saturating_add(1)]);
+        }
+        v
+    }
+
+    #[test]
+    fn bolge_sigar_tam_aritmetikle_ayni() {
+        for n in 0..256usize {
+            for ek in [0usize, 1, 23, 151, 286, (1 << (usize::BITS - 8)) - 1] {
+                for adim in adimlar(1, n) {
+                    let g = tam(n, adim, ek);
+                    for u in uzunluklar(g) {
+                        assert_eq!(
+                            bolge_sigar(u, adim, n, ek),
+                            g.is_some_and(|g| g <= u),
+                            "n={n} adim={adim} ek={ek} u={u}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// 32 bit `usize` aritmetiği (aynı metnin `u32` örneği): eşik `2^24`, çarpım
+    /// taşma eşiği ve `u32::MAX` komşulukları tam aritmetikle karşılaştırılır.
+    #[test]
+    fn bolge_sigar_32_bit_uclari() {
+        let u8x = !(u32::MAX >> 8);
+        for n in 0..256u32 {
+            for ek in [0u32, 1, 23, 151, 286, (1 << 24) - 1] {
+                let mut adimlar =
+                    alloc::vec![0u32, 1, 7, 8, 135, u8x - 1, u8x, u8x + 1, u32::MAX >> 1];
+                adimlar.extend([u32::MAX - 1, u32::MAX]);
+                if let Some(e) = u32::MAX.checked_div(n) {
+                    adimlar.extend([e - 1, e, e.saturating_add(1)]);
+                }
+                for adim in adimlar {
+                    let g = u32::try_from(u64::from(n) * u64::from(adim) + u64::from(ek)).ok();
+                    let mut uz = alloc::vec![0u32, 1, u32::MAX >> 1, u32::MAX];
+                    if let Some(g) = g {
+                        uz.extend([g.wrapping_sub(1), g, g.saturating_add(1)]);
+                    }
+                    for u in uz {
+                        assert_eq!(
+                            bolge_sigar_u32(u, adim, n, ek),
+                            g.is_some_and(|g| g <= u),
+                            "n={n} adim={adim} ek={ek} u={u}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `w`, `h` ∈ 0..=256 ve `mx`, `my` ∈ 0..=17 tamamı (uzunluklar geniş).
+    #[test]
+    fn simd_sozlesmesi_boyut_ve_alt_piksel_tamami() {
+        for w in 0..=256usize {
+            for h in 0..=256usize {
+                let ss = w + 7;
+                let src = (h + 6) * ss + ss + MC_KUYRUK;
+                let src16 = (h + 6) * 2 * ss + 2 * ss + MC_KUYRUK;
+                for mx in 0..=17u8 {
+                    for my in 0..=17u8 {
+                        assert_eq!(
+                            simd_sozlesmesi(src, ss, w, h, mx, my, 0, 0),
+                            simd_sozlesmesi_eski(src, ss, w, h, mx, my, 0, 0),
+                            "w={w} h={h} mx={mx} my={my}"
+                        );
+                        assert_eq!(
+                            simd16_sozlesmesi(
+                                src16,
+                                2 * ss,
+                                w,
+                                h,
+                                mx,
+                                my,
+                                BitDepth::Ten,
+                                1023,
+                                0,
+                                0
+                            ),
+                            simd16_sozlesmesi_eski(
+                                src16,
+                                2 * ss,
+                                w,
+                                h,
+                                mx,
+                                my,
+                                BitDepth::Ten,
+                                1023,
+                                0,
+                                0
+                            ),
+                            "16 bpc w={w} h={h} mx={mx} my={my}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// `w`, `h` ∈ 0..=256 tamamı × satır adımı / kaynak / hedef uç değerleri.
+    #[test]
+    fn simd_sozlesmesi_uzunluk_uclari() {
+        for w in 0..=256usize {
+            for h in 0..=256usize {
+                for bpp in [1usize, 2] {
+                    let taban = (w + 7) * bpp;
+                    let ek = taban + MC_KUYRUK;
+                    for ss in adimlar(taban, h + 6) {
+                        for src in uzunluklar(tam(h + 6, ss, ek)) {
+                            for (dl, dg) in
+                                [(0, 0), (5, 6), (6, 6), (7, 6), (usize::MAX, usize::MAX)]
+                            {
+                                let (yeni, eski) = if bpp == 1 {
+                                    (
+                                        simd_sozlesmesi(src, ss, w, h, 3, 5, dl, dg),
+                                        simd_sozlesmesi_eski(src, ss, w, h, 3, 5, dl, dg),
+                                    )
+                                } else {
+                                    (
+                                        simd16_sozlesmesi(
+                                            src,
+                                            ss,
+                                            w,
+                                            h,
+                                            3,
+                                            5,
+                                            BitDepth::Twelve,
+                                            4095,
+                                            dl,
+                                            dg,
+                                        ),
+                                        simd16_sozlesmesi_eski(
+                                            src,
+                                            ss,
+                                            w,
+                                            h,
+                                            3,
+                                            5,
+                                            BitDepth::Twelve,
+                                            4095,
+                                            dl,
+                                            dg,
+                                        ),
+                                    )
+                                };
+                                assert_eq!(
+                                    yeni, eski,
+                                    "bpp={bpp} w={w} h={h} ss={ss} src={src} dl={dl} dg={dg}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 16 bpc bit derinliği / `bitdepth_max` birleşimleri.
+    #[test]
+    fn simd16_sozlesmesi_bit_derinligi() {
+        for bd in [BitDepth::Eight, BitDepth::Ten, BitDepth::Twelve] {
+            for bdmax in [0u16, 255, 1023, 1024, 4095, 4096, u16::MAX] {
+                for w in [2usize, 4, 128] {
+                    let ss = (w + 7) * 2;
+                    let src = 134 * ss + ss + MC_KUYRUK;
+                    assert_eq!(
+                        simd16_sozlesmesi(src, ss, w, 8, 1, 2, bd, bdmax, 9, 9),
+                        simd16_sozlesmesi_eski(src, ss, w, 8, 1, 2, bd, bdmax, 9, 9)
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rastgele 10 M vaka (xorshift; değerler sınır komşuluklarına çekilir).
+    #[test]
+    fn simd_sozlesmesi_rastgele() {
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        let mut r = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..10_000_000u32 {
+            let a = r();
+            let w = (a & 0x1ff) as usize;
+            let h = ((a >> 9) & 0x1ff) as usize;
+            let mx = ((a >> 18) % 20) as u8;
+            let my = ((a >> 23) % 20) as u8;
+            let bpp = 1 + ((a >> 28) & 1) as usize;
+            let b = r();
+            let taban = (w + 7) * bpp;
+            // Adım: çoğunlukla sınıra yakın, bazen tüm aralık.
+            let ss = match b & 7 {
+                0 => r() as usize,
+                1 => UST8.wrapping_add((r() & 0xff) as usize).wrapping_sub(0x80),
+                _ => taban
+                    .wrapping_add((b >> 3 & 0x1f) as usize)
+                    .wrapping_sub(0x10),
+            };
+            let gerek = tam(h + 6, ss, taban + MC_KUYRUK);
+            let src = match b >> 8 & 3 {
+                0 => r() as usize,
+                _ => gerek
+                    .unwrap_or(usize::MAX)
+                    .wrapping_add((b >> 10 & 3) as usize)
+                    .wrapping_sub(2),
+            };
+            let dg = (b >> 12 & 0xffff) as usize;
+            let dl = dg.wrapping_add((b >> 28 & 3) as usize).wrapping_sub(2);
+            let (yeni, eski) = if bpp == 1 {
+                (
+                    simd_sozlesmesi(src, ss, w, h, mx, my, dl, dg),
+                    simd_sozlesmesi_eski(src, ss, w, h, mx, my, dl, dg),
+                )
+            } else {
+                (
+                    simd16_sozlesmesi(src, ss, w, h, mx, my, BitDepth::Ten, 1023, dl, dg),
+                    simd16_sozlesmesi_eski(src, ss, w, h, mx, my, BitDepth::Ten, 1023, dl, dg),
+                )
+            };
+            assert_eq!(
+                yeni, eski,
+                "bpp={bpp} w={w} h={h} mx={mx} my={my} ss={ss} src={src} dl={dl} dg={dg}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
