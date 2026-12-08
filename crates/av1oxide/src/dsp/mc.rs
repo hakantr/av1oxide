@@ -725,6 +725,65 @@ pub struct KenarGeo {
     pub ref_row: usize,
 }
 
+/// 16 bpc (`u16` piksel, bayt adımlı) [`kenar_geo`]: sol/üst/alt/merkez piksel
+/// birimindedir; `ref_row` kırpılmış ilk satırın **bayt** ofseti
+/// (`cy·src_stride + 2·cx`); hedef `h` satır × `2·bw` bayt, kaynak merkez
+/// pencere `2·mw` bayt denetlenir.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn kenar_geo16(
+    bw: usize,
+    bh: usize,
+    iw: usize,
+    ih: usize,
+    x: i32,
+    y: i32,
+    dst_len: usize,
+    dst_stride: usize,
+    src_len: usize,
+    src_stride: usize,
+) -> Option<KenarGeo> {
+    let sinir = 1..=65_536usize;
+    if !(sinir.contains(&bw)
+        && sinir.contains(&bh)
+        && sinir.contains(&iw)
+        && sinir.contains(&ih)
+        && src_stride <= i64::MAX as usize
+        && dst_stride <= i64::MAX as usize)
+    {
+        return None;
+    }
+    let [bw_i, bh_i, iw_i, ih_i] = [bw, bh, iw, ih].map(|v| v as i64);
+    let (x, y) = (i64::from(x), i64::from(y));
+    let sol = (-x).clamp(0, bw_i - 1);
+    let sag = (x + bw_i - iw_i).clamp(0, bw_i - 1);
+    let ust = (-y).clamp(0, bh_i - 1);
+    let alt = (y + bh_i - ih_i).clamp(0, bh_i - 1);
+    let (mw, mh) = (bw_i - sol - sag, bh_i - ust - alt);
+    if mw < 1 || mh < 1 || dst_stride < bw * 2 {
+        return None;
+    }
+    let (cx, cy) = (x.clamp(0, iw_i - 1) as usize, y.clamp(0, ih_i - 1) as usize);
+    let (mw_u, mh_u) = (mw as usize, mh as usize);
+    let ref_row = cy.checked_mul(src_stride)?.checked_add(2 * cx)?;
+    ((bh - 1)
+        .checked_mul(dst_stride)
+        .and_then(|v| v.checked_add(bw * 2))
+        .is_some_and(|need| dst_len >= need)
+        && (cy + mh_u - 1)
+            .checked_mul(src_stride)
+            .and_then(|v| v.checked_add((cx + mw_u) * 2))
+            .is_some_and(|need| src_len >= need))
+    .then_some(KenarGeo {
+        sol: sol as usize,
+        ust: ust as usize,
+        alt: alt as usize,
+        mw: mw_u,
+        mh: mh_u,
+        ref_row,
+    })
+}
+
 /// [`kenar_sozlesmesi`] ile aynı koşul; sağlanıyorsa geometriyi de döndürür.
 #[must_use]
 #[inline]

@@ -28,8 +28,8 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::mem::{chunk, chunk_mut, load_u8x16, store_u8x4, store_u8x8, store_u8x16, store_u8x32};
-use crate::cpu::Avx2Token;
-use crate::dsp::mc::{EmuEdgeFn, kenar16_sozlesmesi, skaler_devri_say};
+use crate::cpu::{Avx2Token, Avx512IclToken};
+use crate::dsp::mc::{EmuEdgeFn, bd16_tutarli, kenar_geo16, kenar16_sozlesmesi, skaler_devri_say};
 use crate::dsp::scalar::mc as scalar;
 use crate::frame::BitDepth;
 use core::arch::x86_64::{_mm_set1_epi16, _mm256_set_m128i, _mm256_set1_epi16};
@@ -310,4 +310,54 @@ fn emu_edge16_giris(
 #[must_use]
 pub fn emu_edge_fn(_avx2: Avx2Token) -> EmuEdgeFn {
     emu_edge16_giris
+}
+
+/// AVX512ICL 16 bpc `emu_edge` girişi: [`emu_edge16_giris`] ile aynı sözleşme
+/// (kenar geometrisi [`kenar_geo16`]); `bw ≤ 160` bloklar
+/// [`super::mc_kenar_avx512::emu_govde_icl16`] gövdesine (parça sayısı sabit),
+/// daha genişler AVX2 gövdesine gider.
+fn emu_edge16_icl_giris(
+    bw: usize,
+    bh: usize,
+    iw: usize,
+    ih: usize,
+    x: i32,
+    y: i32,
+    dst: &mut [u8],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
+    bd: BitDepth,
+    bdmax: u16,
+) {
+    let geo = if bw <= 160 && bd16_tutarli(bd, bdmax) {
+        kenar_geo16(bw, bh, iw, ih, x, y, dst.len(), ds, src.len(), ss)
+    } else {
+        None
+    };
+    let Some(g) = geo else {
+        return emu_edge16_giris(bw, bh, iw, ih, x, y, dst, ds, src, ss, bd, bdmax);
+    };
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx512IclToken` ile verilir
+    // (`emu_edge_icl_fn`); belirteç AVX512ICL (VBMI dahil) tespiti + maske
+    // izninin kanıtıdır. (2) sınır: `kenar_geo16` kırpılmış okuma penceresini
+    // kaynak diliminde ve hedefte `bh` satır × `2·bw` baytı kapsar; erişimler
+    // maskeli yükleme/saklama yardımcılarıyla ve dilim denetimlidir. (3)
+    // hizalama/takma ad: hizasız erişim; `dst` tek `&mut`, `src` `&`.
+    unsafe {
+        use super::mc_kenar_avx512::emu_govde_icl16;
+        match bw {
+            0..=32 => emu_govde_icl16::<1>(bw, g, dst, ds, src, ss),
+            33..=64 => emu_govde_icl16::<2>(bw, g, dst, ds, src, ss),
+            65..=96 => emu_govde_icl16::<3>(bw, g, dst, ds, src, ss),
+            97..=128 => emu_govde_icl16::<4>(bw, g, dst, ds, src, ss),
+            _ => emu_govde_icl16::<5>(bw, g, dst, ds, src, ss),
+        }
+    }
+}
+
+/// 16 bpc `emu_edge` AVX512ICL yuvası (yalnız belirteçle).
+#[must_use]
+pub fn emu_edge_icl_fn(_avx512: Avx512IclToken) -> EmuEdgeFn {
+    emu_edge16_icl_giris
 }

@@ -965,6 +965,11 @@ impl DspDispatch {
                 ("avx512icl", "mc", "emu_edge") if !hbd => self
                     .avx512icl
                     .map(|t| IsaEntry::EmuEdge(x86::mc_kenar::emu_edge_icl_fn(t))),
+                // 16 bpc `emu_edge`: aynı maskeli yükleme + `vpermb` gövdesi, bayt
+                // eşliği korunan kırpma (X-M1).
+                ("avx512icl", "mc", "emu_edge") if hbd => self
+                    .avx512icl
+                    .map(|t| IsaEntry::EmuEdge(x86::mc16_kenar::emu_edge_icl_fn(t))),
                 ("avx512icl", "mc", "avg") => self.avx512icl.map(|t| {
                     IsaEntry::Avg(if hbd {
                         x86::mc16_bilesik_avx512::avg_fn(t)
@@ -5959,6 +5964,24 @@ pub const X86_ISA_CANDIDATES: &[IsaCandidate] = &[
         requires: CpuFlags::AVX512ICL,
         default: true,
         decision: "Adım 2b: emu_edge satır gövdesi blok başına kurulan dizinle maskeli yükleme + vpermb + maskeli saklama (bw <= 192; AVX2 gövdesi satır başına kenar dolgusu ve sınıf dallarıyla çağrı başına ~1500 komut); varsayılan",
+    },
+    IsaCandidate {
+        family: "mc",
+        field: "emu_edge",
+        bit_depth: 10,
+        implementation: "avx512icl",
+        requires: CpuFlags::AVX512ICL,
+        default: true,
+        decision: "X-M1: 16 bpc emu_edge, 8 bpc gövdesinin yöntemi (blok başına kurulan i16 hesaplı bayt dizini, maskeli yükleme + vpermb + maskeli saklama, bayt eşliği korunan kırpma; bw <= 160); emu_edge satır gövdesi blok başına kurulan dizinle maskeli yükleme + vpermb + maskeli saklama (bw <= 192; AVX2 gövdesi satır başına kenar dolgusu ve sınıf dallarıyla çağrı başına ~1500 komut); varsayılan",
+    },
+    IsaCandidate {
+        family: "mc",
+        field: "emu_edge",
+        bit_depth: 12,
+        implementation: "avx512icl",
+        requires: CpuFlags::AVX512ICL,
+        default: true,
+        decision: "X-M1: 16 bpc emu_edge (12 bit: gövde bit derinliğinden bağımsız), 8 bpc gövdesinin yöntemi; emu_edge satır gövdesi blok başına kurulan dizinle maskeli yükleme + vpermb + maskeli saklama (bw <= 192; AVX2 gövdesi satır başına kenar dolgusu ve sınıf dallarıyla çağrı başına ~1500 komut); varsayılan",
     },
     IsaCandidate {
         family: "mc",
