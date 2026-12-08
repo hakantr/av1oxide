@@ -76,6 +76,16 @@ fn katsayi(tablo: usize, boyut: usize, m: u8) -> [i16; 8] {
     MC_SUBPEL_FILTERS[t][usize::from(m) - 1].map(i16::from)
 }
 
+/// Dikey katsayılar tek `int16x8` yazmaçta: 8 baytlık `i8` satırı tek yükleme + `sxtl`
+/// (öğe öğe skaler çıkarma ve 8 ayrı yazmaç yok).
+#[target_feature(enable = "neon")]
+#[inline]
+fn katsayi_v(tablo: usize, boyut: usize, m: u8) -> int16x8_t {
+    let t = if boyut > 4 { tablo } else { 3 + (tablo & 1) };
+    let k = MC_SUBPEL_FILTERS[t][usize::from(m) - 1];
+    vmovl_s8(vcreate_s8(u64::from_ne_bytes(k.map(|x| x as u8))))
+}
+
 /// Yuvanın bit derinliği ile çağrının uyumu (10 ve 12 bit farklı kaydırma kullanır).
 #[inline]
 fn bd_uyumlu<const BPC: u32>(bd: BitDepth, bdmax: u16) -> bool {
@@ -612,7 +622,7 @@ fn sekiz_tap8_dot<const PREP: bool>(
         }
         return;
     }
-    let fv = load_i16x8(&katsayi(filt.vertical_table(), h, my));
+    let fv = katsayi_v(filt.vertical_table(), h, my);
     let mut x = 0;
     while x < w {
         // Pencere yazmaçta (dav1d `hv8`): 7 önek satır, satır başı bir yeni satır.
@@ -662,7 +672,7 @@ fn sekiz_tap8_dikey_kopya<const PREP: bool>(
         }
         return;
     }
-    let f = load_i16x8(&katsayi(filt.vertical_table(), h, my));
+    let f = katsayi_v(filt.vertical_table(), h, my);
     let mut x = 0;
     while x < w {
         // Pencere yazmaçta: 7 önek satır, satır başı bir yeni satır.
@@ -724,7 +734,7 @@ fn sekiz_tap8<const PREP: bool>(
         }
         return;
     }
-    let fv = load_i16x8(&katsayi(filt.vertical_table(), h, my));
+    let fv = katsayi_v(filt.vertical_table(), h, my);
     let mut x = 0;
     while x < w {
         // Pencere yazmaçta: 7 önek satır, satır başı bir yeni satır.
