@@ -392,6 +392,86 @@ mod arm {
         }
     }
 
+    /// 10/12 bpc w <= 4 (iki satır / vektör gövdeleri): w ∈ {2, 4} × tüm yükseklikler × tüm
+    /// süzgeçler × tüm alt piksel konumları; tekil satır adımları, `put` satır dolgusu ve
+    /// koruyucu baytlar, `prep` sonrası dokunulmamalı.
+    #[test]
+    fn mc16_dar_bloklar_tum_alt_piksel_ve_yukseklikler() {
+        let (neon, tam, skaler) = tablolar();
+        let mut r = Rng(0x5EED_0A4C_16B9_2D31);
+        for bd in [BitDepth::Ten, BitDepth::Twelve] {
+            let b = bpp(bd);
+            let (tn, tt, ts) = (
+                *neon.for_bit_depth(bd).mc(),
+                *tam.for_bit_depth(bd).mc(),
+                *skaler.for_bit_depth(bd).mc(),
+            );
+            for (w, hs) in [(2usize, &[2usize, 4, 8][..]), (4, &[2, 4, 8, 16][..])] {
+                for &h in hs {
+                    let ss = (w + 7) * b + b * r.aralik(5) as usize;
+                    let src_len = (h + 6) * ss + (w + 7) * b + MC_KUYRUK;
+                    let src = pikseller(&mut r, bd, src_len.div_ceil(b));
+                    let src = &src[..src_len];
+                    let ds = w * b + b * r.aralik(3) as usize;
+                    let dlen = (h - 1) * ds + w * b;
+                    for fi in 0..10 {
+                        for mx in 0..16u8 {
+                            for my in 0..16u8 {
+                                let mut d_ref = vec![0x3Cu8; dlen];
+                                (ts.mc[fi])(&mut d_ref, ds, src, ss, w, h, mx, my, bd, maxv(bd));
+                                let mut t_ref = vec![0i16; w * h];
+                                (ts.mct[fi])(&mut t_ref, src, ss, w, h, mx, my, bd, maxv(bd));
+                                for tablo in [&tn, &tt] {
+                                    let mut sb = SentinelBuffer::new(dlen, KORUMA, SENTINEL);
+                                    sb.data_mut().fill(0x3C);
+                                    (tablo.mc[fi])(
+                                        sb.data_mut(),
+                                        ds,
+                                        src,
+                                        ss,
+                                        w,
+                                        h,
+                                        mx,
+                                        my,
+                                        bd,
+                                        maxv(bd),
+                                    );
+                                    sb.verify().expect("dar put sentinel");
+                                    assert_eq!(
+                                        sb.data(),
+                                        &d_ref[..],
+                                        "dar put bd={bd:?} {w}x{h} fi={fi} mx={mx} my={my}"
+                                    );
+                                    let mut t = vec![0x5A5Ai16; w * h + 16];
+                                    (tablo.mct[fi])(
+                                        &mut t[..w * h],
+                                        src,
+                                        ss,
+                                        w,
+                                        h,
+                                        mx,
+                                        my,
+                                        bd,
+                                        maxv(bd),
+                                    );
+                                    assert_eq!(
+                                        &t[..w * h],
+                                        &t_ref[..],
+                                        "dar prep bd={bd:?} {w}x{h} fi={fi} mx={mx} my={my}"
+                                    );
+                                    assert!(
+                                        t[w * h..].iter().all(|&v| v == 0x5A5A),
+                                        "dar prep taşma"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn ara_degerler(r: &mut Rng, n: usize, bd: BitDepth) -> Vec<i16> {
         // `prep` çıktısı aralığı (8 bpc: ~[-2^13, 2^14); 16 bpc: PREP_BIAS'lı).
         let (lo, hi) = if bd == BitDepth::Eight {
