@@ -714,6 +714,8 @@ fn dikey8<const PREP: bool>(
 ) {
     if w >= 16 {
         dikey8_16px::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
+    } else if w == 4 {
+        dikey8_w4::<PREP>(dst, ds, tmp, src, ss, h, my, filt);
     } else {
         sekiz_tap8_dikey_kopya::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
     }
@@ -776,6 +778,298 @@ fn dikey8_16px<const PREP: bool>(
         x += 16;
     }
 }
+
+// ---------------------------------------------------------------------------
+// 8 bpc w = 4 gövdeleri (dav1d 4xN düzeni): yatay 4 musluk (w <= 4 tabloları 3 / 4,
+// dış musluklar sıfır), iki satır bir vektörde; dikey h <= 4'te 4 musluk.
+// ---------------------------------------------------------------------------
+
+/// Bir satırın 4 baytı (`u32`).
+#[inline]
+fn satir4(s: &[u8], off: usize) -> u32 {
+    u32::from_ne_bytes(*chunk::<u8, 4>(s, off))
+}
+
+/// İki satırın 4'er pikseli bir `i16x8`'de: alt yarı `a`, üst yarı `b`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn cift4(a: u32, b: u32) -> int16x8_t {
+    vreinterpretq_s16_u16(vmovl_u8(vcreate_u8(u64::from(a) | (u64::from(b) << 32))))
+}
+
+/// `u8x8`'in alt 4 baytı `o0`'a, üst 4 baytı `o1`'e (iki satır × 4 piksel).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yaz_4x2(dst: &mut [u8], o0: usize, o1: usize, v: uint8x8_t) {
+    let u = vreinterpret_u32_u8(v);
+    *chunk_mut::<u8, 4>(dst, o0) = vget_lane_u32::<0>(u).to_ne_bytes();
+    *chunk_mut::<u8, 4>(dst, o1) = vget_lane_u32::<1>(u).to_ne_bytes();
+}
+
+/// Dikey 8 musluk, 4 piksel (`i32`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn dikey_x4_8(p: [int16x4_t; 8], f: int16x8_t) -> int32x4_t {
+    let mut s = vmull_laneq_s16::<0>(p[0], f);
+    s = vmlal_laneq_s16::<1>(s, p[1], f);
+    s = vmlal_laneq_s16::<2>(s, p[2], f);
+    s = vmlal_laneq_s16::<3>(s, p[3], f);
+    s = vmlal_laneq_s16::<4>(s, p[4], f);
+    s = vmlal_laneq_s16::<5>(s, p[5], f);
+    s = vmlal_laneq_s16::<6>(s, p[6], f);
+    vmlal_laneq_s16::<7>(s, p[7], f)
+}
+
+/// Dikey 4 musluk (2..5), 4 piksel (`i32`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn dikey_x4_4(p: [int16x4_t; 4], f: int16x8_t) -> int32x4_t {
+    let mut s = vmull_laneq_s16::<2>(p[0], f);
+    s = vmlal_laneq_s16::<3>(s, p[1], f);
+    s = vmlal_laneq_s16::<4>(s, p[2], f);
+    vmlal_laneq_s16::<5>(s, p[3], f)
+}
+
+/// 8 bpc yalnız-dikey, w = 4: iki satır bir `i16x8`'de (alt = y, üst = y + 1), satır
+/// başı 4 baytlık skaler yükleme; h <= 4'te 4 musluk (2..5), diğerlerinde 8 musluk.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn dikey8_w4<const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    my: u8,
+    filt: Filter2d,
+) {
+    let f = katsayi_v(filt.vertical_table(), h, my);
+    let mut y = 0;
+    if h <= 4 {
+        // Durum: P(y+2), P(y+3), r(y+4); P(j) = [r(j), r(j+1)].
+        let r3 = satir4(src, 3 * ss + 3);
+        let mut r = satir4(src, 4 * ss + 3);
+        let mut p2 = cift4(satir4(src, 2 * ss + 3), r3);
+        let mut p3 = cift4(r3, r);
+        while y < h {
+            let r5 = satir4(src, (y + 5) * ss + 3);
+            let r6 = satir4(src, (y + 6) * ss + 3);
+            let p4 = cift4(r, r5);
+            let p5 = cift4(r5, r6);
+            let mut t = vmulq_laneq_s16::<2>(p2, f);
+            t = vmlaq_laneq_s16::<3>(t, p3, f);
+            t = vmlaq_laneq_s16::<4>(t, p4, f);
+            t = vmlaq_laneq_s16::<5>(t, p5, f);
+            if PREP {
+                store_i16x8(chunk_mut(tmp, y * 4), vrshrq_n_s16::<2>(t));
+            } else {
+                yaz_4x2(dst, y * ds, (y + 1) * ds, vqrshrun_n_s16::<6>(t));
+            }
+            (p2, p3, r) = (p4, p5, r6);
+            y += 2;
+        }
+        return;
+    }
+    // Durum: P(y)..P(y+5), r(y+6).
+    let r1 = satir4(src, ss + 3);
+    let r2 = satir4(src, 2 * ss + 3);
+    let r3 = satir4(src, 3 * ss + 3);
+    let r4 = satir4(src, 4 * ss + 3);
+    let r5 = satir4(src, 5 * ss + 3);
+    let mut r = satir4(src, 6 * ss + 3);
+    let mut p = [
+        cift4(satir4(src, 3), r1),
+        cift4(r1, r2),
+        cift4(r2, r3),
+        cift4(r3, r4),
+        cift4(r4, r5),
+        cift4(r5, r),
+    ];
+    while y < h {
+        let r7 = satir4(src, (y + 7) * ss + 3);
+        let r8 = satir4(src, (y + 8) * ss + 3);
+        let p6 = cift4(r, r7);
+        let p7 = cift4(r7, r8);
+        let t = dikey_i16_y([p[0], p[1], p[2], p[3], p[4], p[5], p6, p7], f);
+        if PREP {
+            store_i16x8(chunk_mut(tmp, y * 4), vrshrq_n_s16::<2>(t));
+        } else {
+            yaz_4x2(dst, y * ds, (y + 1) * ds, vqrshrun_n_s16::<6>(t));
+        }
+        p = [p[2], p[3], p[4], p[5], p6, p7];
+        r = r8;
+        y += 2;
+    }
+}
+
+/// `sdot` 4 musluk dizinleri: çıktı `j` için baytlar `j..j + 4`.
+const DOT4_IDX: [u8; 16] = [0, 1, 2, 3, 1, 2, 3, 4, 2, 3, 4, 5, 3, 4, 5, 6];
+
+/// DOTPROD 4 musluk yatay katsayı / dizin kümesi (w = 4).
+#[derive(Clone, Copy)]
+struct Dot4 {
+    f: int8x16_t,
+    i0: uint8x16_t,
+    i1: uint8x16_t,
+}
+
+/// w = 4 yatay katsayılar (4 musluklu tablo, 2..5): `sdot` için 4 kez yinelenmiş.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dot4_hazirla(tablo: usize, m: u8) -> Dot4 {
+    let k = MC_SUBPEL_FILTERS[3 + (tablo & 1)][usize::from(m) - 1];
+    let b = u32::from_ne_bytes([k[2] as u8, k[3] as u8, k[4] as u8, k[5] as u8]);
+    let i0 = load_u8x16(&DOT4_IDX);
+    Dot4 {
+        f: vreinterpretq_s8_u32(vdupq_n_u32(b)),
+        i0,
+        i1: vaddq_u8(i0, vdupq_n_u8(8)),
+    }
+}
+
+/// İki satırın 4'er çıktısı, 4 musluk `sdot` (alt yarı `o0` satırı, üst yarı `o1`;
+/// `o*` 0. çıktının 2. musluk baytı). [`yatay8_dot`] ile aynı ölçek ve sonuç.
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+fn yatay4x2_dot(s: &[u8], o0: usize, o1: usize, d: &Dot4) -> int16x8_t {
+    let a = vcombine_u8(load_u8x8(chunk(s, o0)), load_u8x8(chunk(s, o1)));
+    let v = vreinterpretq_s8_u8(veorq_u8(a, vdupq_n_u8(0x80)));
+    let sapma = vdupq_n_s32(8192);
+    let lo = vdotq_s32(sapma, vqtbl1q_s8(v, d.i0), d.f);
+    let hi = vdotq_s32(sapma, vqtbl1q_s8(v, d.i1), d.f);
+    dar16(lo, hi)
+}
+
+/// NEON 4 musluk dizinleri: musluk `k` için iki satırın 4'er baytı.
+const N4_IDX: [[u8; 8]; 4] = [
+    [0, 1, 2, 3, 8, 9, 10, 11],
+    [1, 2, 3, 4, 9, 10, 11, 12],
+    [2, 3, 4, 5, 10, 11, 12, 13],
+    [3, 4, 5, 6, 11, 12, 13, 14],
+];
+
+/// w = 4 yatay katsayılar (NEON; `i16` şeritleri 2..5).
+#[target_feature(enable = "neon")]
+#[inline]
+fn n4_hazirla(tablo: usize, m: u8) -> int16x8_t {
+    katsayi_v(tablo, 4, m)
+}
+
+/// İki satırın 4'er çıktısı, 4 musluk `i16` `mla` (NEON; [`yatay8`] ile aynı sonuç).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay4x2(s: &[u8], o0: usize, o1: usize, f: &int16x8_t) -> int16x8_t {
+    let a = vcombine_u8(load_u8x8(chunk(s, o0)), load_u8x8(chunk(s, o1)));
+    let s0 = vreinterpretq_s16_u16(vmovl_u8(vqtbl1_u8(a, load_u8x8(&N4_IDX[0]))));
+    let s1 = vreinterpretq_s16_u16(vmovl_u8(vqtbl1_u8(a, load_u8x8(&N4_IDX[1]))));
+    let s2 = vreinterpretq_s16_u16(vmovl_u8(vqtbl1_u8(a, load_u8x8(&N4_IDX[2]))));
+    let s3 = vreinterpretq_s16_u16(vmovl_u8(vqtbl1_u8(a, load_u8x8(&N4_IDX[3]))));
+    let mut t = vmulq_laneq_s16::<2>(s0, *f);
+    t = vmlaq_laneq_s16::<3>(t, s1, *f);
+    t = vmlaq_laneq_s16::<4>(t, s2, *f);
+    vmlaq_laneq_s16::<5>(t, s3, *f)
+}
+
+/// w = 4 yatay ve yatay + dikey gövdesi (`mx != 0`); yatay işlem ISA'ya göre.
+macro_rules! w4_govdesi {
+    ($ad:ident, $tf:tt, $hazirla:ident, $yatay:ident) => {
+        /// 8 bpc w = 4, `mx != 0`: yatay iki satır / vektör; hv dikeyi satır başı
+        /// `int16x4` penceresi (h <= 4'te 4 musluk, diğerlerinde 8).
+        #[target_feature(enable = $tf)]
+        #[inline(never)]
+        fn $ad<const PREP: bool>(
+            dst: &mut [u8],
+            ds: usize,
+            tmp: &mut [i16],
+            src: &[u8],
+            ss: usize,
+            h: usize,
+            mx: u8,
+            my: u8,
+            filt: Filter2d,
+        ) {
+            let k = $hazirla(filt.horizontal_table(), mx);
+            let mut y = 0;
+            if my == 0 {
+                while y < h {
+                    let t = $yatay(src, (y + 3) * ss + 2, (y + 4) * ss + 2, &k);
+                    if PREP {
+                        store_i16x8(chunk_mut(tmp, y * 4), vrshrq_n_s16::<2>(t));
+                    } else {
+                        let r = vqrshrun_n_s16::<6>(vaddq_s16(t, vdupq_n_s16(2)));
+                        yaz_4x2(dst, y * ds, (y + 1) * ds, r);
+                    }
+                    y += 2;
+                }
+                return;
+            }
+            let fv = katsayi_v(filt.vertical_table(), h, my);
+            if h <= 4 {
+                // Durum: yatay satırlar y+2, y+3, y+4.
+                let a = vrshrq_n_s16::<2>($yatay(src, 2 * ss + 2, 3 * ss + 2, &k));
+                let b = vrshrq_n_s16::<2>($yatay(src, 4 * ss + 2, 5 * ss + 2, &k));
+                let mut q = [vget_low_s16(a), vget_high_s16(a), vget_low_s16(b)];
+                while y < h {
+                    let n = vrshrq_n_s16::<2>($yatay(src, (y + 5) * ss + 2, (y + 6) * ss + 2, &k));
+                    let (r5, r6) = (vget_low_s16(n), vget_high_s16(n));
+                    let a = dikey_x4_4([q[0], q[1], q[2], r5], fv);
+                    let b = dikey_x4_4([q[1], q[2], r5, r6], fv);
+                    w4_yaz::<PREP>(dst, ds, tmp, y, a, b);
+                    q = [q[2], r5, r6];
+                    y += 2;
+                }
+                return;
+            }
+            // Durum: yatay satırlar y..y+6 (h >= 8: 6. çiftin 7. satırı aralıkta).
+            let a = vrshrq_n_s16::<2>($yatay(src, 2, ss + 2, &k));
+            let b = vrshrq_n_s16::<2>($yatay(src, 2 * ss + 2, 3 * ss + 2, &k));
+            let c = vrshrq_n_s16::<2>($yatay(src, 4 * ss + 2, 5 * ss + 2, &k));
+            let d = vrshrq_n_s16::<2>($yatay(src, 6 * ss + 2, 7 * ss + 2, &k));
+            let mut p = [
+                vget_low_s16(a),
+                vget_high_s16(a),
+                vget_low_s16(b),
+                vget_high_s16(b),
+                vget_low_s16(c),
+                vget_high_s16(c),
+                vget_low_s16(d),
+            ];
+            while y < h {
+                let n = vrshrq_n_s16::<2>($yatay(src, (y + 7) * ss + 2, (y + 8) * ss + 2, &k));
+                let (r7, r8) = (vget_low_s16(n), vget_high_s16(n));
+                let a = dikey_x4_8([p[0], p[1], p[2], p[3], p[4], p[5], p[6], r7], fv);
+                let b = dikey_x4_8([p[1], p[2], p[3], p[4], p[5], p[6], r7, r8], fv);
+                w4_yaz::<PREP>(dst, ds, tmp, y, a, b);
+                p = [p[2], p[3], p[4], p[5], p[6], r7, r8];
+                y += 2;
+            }
+        }
+    };
+}
+
+/// hv w = 4 iki satır yazımı (`a` = y, `b` = y + 1; `i32` dikey toplamlar).
+#[target_feature(enable = "neon")]
+#[inline]
+fn w4_yaz<const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    y: usize,
+    a: int32x4_t,
+    b: int32x4_t,
+) {
+    if PREP {
+        let t = vcombine_s16(vrshrn_n_s32::<6>(a), vrshrn_n_s32::<6>(b));
+        store_i16x8(chunk_mut(tmp, y * 4), t);
+    } else {
+        let u = vcombine_u16(vqrshrun_n_s32::<10>(a), vqrshrun_n_s32::<10>(b));
+        yaz_4x2(dst, y * ds, (y + 1) * ds, vqmovn_u16(u));
+    }
+}
+
+w4_govdesi!(w4_dot, "neon,dotprod", dot4_hazirla, yatay4x2_dot);
+w4_govdesi!(w4_neon, "neon", n4_hazirla, yatay4x2);
 
 /// 8 bpc 8-tap gövdesi (yalnız NEON).
 #[target_feature(enable = "neon")]
@@ -1323,6 +1617,9 @@ pub(super) fn put_neon<const BPC: u32, const FI: usize>(
             if mx == 0 {
                 return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
             }
+            if w == 4 {
+                return w4_neon::<false>(dst, ds, &mut bos, src, ss, h, mx, my, filtre(FI));
+            }
             sekiz_tap8::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
         }
     } else if FI == BILIN {
@@ -1354,6 +1651,9 @@ pub(super) fn prep_neon<const BPC: u32, const FI: usize>(
             if mx == 0 {
                 return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
             }
+            if w == 4 {
+                return w4_neon::<true>(&mut bos, 0, tmp, src, ss, h, mx, my, filtre(FI));
+            }
             sekiz_tap8::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
         }
     } else if FI == BILIN {
@@ -1382,6 +1682,9 @@ pub(super) fn put_dot<const FI: usize>(
     if mx == 0 {
         return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
     }
+    if w == 4 {
+        return w4_dot::<false>(dst, ds, &mut bos, src, ss, h, mx, my, filtre(FI));
+    }
     sekiz_tap8_dot::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
 }
 
@@ -1402,6 +1705,9 @@ pub(super) fn prep_dot<const FI: usize>(
     let mut bos: [u8; 0] = [];
     if mx == 0 {
         return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
+    }
+    if w == 4 {
+        return w4_dot::<true>(&mut bos, 0, tmp, src, ss, h, mx, my, filtre(FI));
     }
     sekiz_tap8_dot::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
 }
