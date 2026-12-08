@@ -1163,6 +1163,9 @@ struct McGeo<'a> {
     uv_ayni: bool,
     /// Ölçeksiz ve iz kapalı (düzlem verisi henüz yayınlanmamış olabilir).
     hizli: bool,
+    /// Referans düzlemi tamamlandı (`data` tüm düzlem). Tamamlanmamış (ilerlemeli) referansta sık
+    /// yol kapalıdır (`ok == false`): bloklar `mc_block_genel`e düşer ve orada satır beklenir.
+    tam: bool,
 }
 
 /// Referanslardan biri tamamlanmamışsa (`mc_avail != i32::MAX`) `true`.
@@ -1182,9 +1185,10 @@ impl McGeo<'_> {
             .and_then(|v| v.checked_add(crate::dsp::mc::MC_KUYRUK))
             .is_some_and(|v| v <= n);
         let w = self.w as usize;
-        self.ok = self.hizli && n != 0;
-        self.kaynak8 = self.bpp == 1 && w <= self.stride && tam;
-        self.kaynak16 = self.bpp == 2 && w * 2 <= self.stride && tam;
+        let kuyruk_tam = tam;
+        self.ok = self.hizli && n != 0 && self.tam;
+        self.kaynak8 = self.bpp == 1 && w <= self.stride && kuyruk_tam;
+        self.kaynak16 = self.bpp == 2 && w * 2 <= self.stride && kuyruk_tam;
         self.hizli8 = self.ok && self.kaynak8;
         self.hizli16 = self.ok && self.kaynak16;
     }
@@ -1248,6 +1252,7 @@ fn mc_geo_kur<'a>(
                 hizli16: false,
                 uv_ayni: false,
                 hizli,
+                tam: av == i32::MAX,
             };
         }
         McGeo::satir_bayraklari(satir);
@@ -9462,10 +9467,6 @@ impl<'a> Dec<'a> {
         x: usize,
         y: usize,
     ) -> bool {
-        if self.ilerlemeli_ref && self.mc_bekle(1, ref_idx, by, bh4, mv).is_err() {
-            // Hata/iptal: düzlem düzlem yol aynı beklemeyi yapıp hatayı yayar.
-            return false;
-        }
         let g = &self.mc_geo[ref_idx][1];
         if !g.ok | !g.uv_ayni | (filter2d > 9) {
             return false;
@@ -9667,12 +9668,10 @@ impl<'a> Dec<'a> {
         filter2d: u8,
         mut out: McOut<'_>,
     ) -> Result<()> {
-        // İlerlemeli referans: pencerenin en alt satırı kesinleşmemişse bekle (dav1d
-        // `mc_lowest_px` + `thread_picture_wait`). Tüm referanslar tamamlandıysa
-        // (`ilerlemeli_ref == false`, ST ve çoğu MT kare) maliyet tek öngörülebilir dal.
-        if self.ilerlemeli_ref {
-            self.mc_bekle(plane, ref_idx, by, bh4, mv)?;
-        }
+        // Sık yol yalnız tamamlanmış referansta açıktır (`McGeo::ok`); tamamlanmamış (ilerlemeli)
+        // referansta blok `mc_block_genel`e düşer ve pencerenin en alt satırı kesinleşene dek
+        // orada bekler (dav1d `mc_lowest_px` + `thread_picture_wait`). Böylece ST ve tamamlanmış
+        // referanslarda sık yola hiçbir komut eklenmez.
         if self.mc_sik::<ICL>(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, &mut out) {
             return Ok(());
         }
@@ -9691,10 +9690,9 @@ impl<'a> Dec<'a> {
         mc_alt_satir(if plane != 0 { self.ss_ver } else { 0 }, by, bh4, mv.y)
     }
 
-    /// İlerlemeli referansta bu MC okumasının satırları kesinleşmemişse bekler. Satır dışı:
-    /// `mc_block` çok sayıda yerde satır içi açıldığından sık yolda yalnız `ilerlemeli_ref` dalı
-    /// ve bu çağrı kalır (ST ve tamamlanmış referans: dal hiç alınmaz).
-    #[inline(never)]
+    /// İlerlemeli referansta bu MC okumasının satırları kesinleşmemişse bekler (yalnız
+    /// `mc_block_genel` çağırır; sık yolda yoktur).
+    #[inline(always)]
     fn mc_bekle(
         &mut self,
         plane: usize,
@@ -9729,6 +9727,7 @@ impl<'a> Dec<'a> {
         for p in 0..3 {
             let (data, av) = rf.pic.plane_snapshot(p);
             self.mc_geo[ref_idx][p].data = data;
+            self.mc_geo[ref_idx][p].tam = av == i32::MAX;
             self.mc_avail[ref_idx][p] = av;
         }
         McGeo::satir_bayraklari(&mut self.mc_geo[ref_idx]);
@@ -9749,6 +9748,9 @@ impl<'a> Dec<'a> {
         filter2d: u8,
         out: McOut<'_>,
     ) -> Result<()> {
+        if self.ilerlemeli_ref {
+            self.mc_bekle(plane, ref_idx, by, bh4, mv)?;
+        }
         let ref_slot = usize::from(self.hdr.refidx[ref_idx] as u8);
         let ref_frame = self
             .refs
