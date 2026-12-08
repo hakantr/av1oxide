@@ -735,6 +735,9 @@ fn yatay8_dot_s(s: &[u8], off: usize, d: &DotFiltre, sapma: int32x4_t) -> int16x
     dar16(lo, hi)
 }
 
+/// `i32` çiftinden `x >> 8`'in `i16` baytları (dav1d `OFFSET_CVT_32_8`).
+const KES_32_8: [u8; 16] = [1, 2, 5, 6, 9, 10, 13, 14, 17, 18, 21, 22, 25, 26, 29, 30];
+
 /// 8 bpc hv şeritleri (dav1d `hv6` / `hv8`: 8 sütunluk şeritler, dikey pencere yazmaçta),
 /// satır çifti açılımı (sözleşme `h`'yi çift tutar). `TAM`: w >= 8, satır başı tam 8 piksel
 /// saklama (kısmi genişlik dağıtımı yok); değilse w = 2 (`w` sabit 2 geçilir). `ALTI`: dış
@@ -754,6 +757,7 @@ fn hv_seritler<const PREP: bool, const TAM: bool, const ALTI: bool, const CIFT: 
 ) {
     debug_assert!(h.is_multiple_of(2));
     let ara = |o: usize| vrshrq_n_s16::<2>(yatay(src, o));
+    let kes = load_u8x16(&KES_32_8);
     let mut yaz = |y: usize, x: usize, (lo, hi): (int32x4_t, int32x4_t)| {
         if PREP {
             let t = vcombine_s16(vrshrn_n_s32::<6>(lo), vrshrn_n_s32::<6>(hi));
@@ -763,13 +767,21 @@ fn hv_seritler<const PREP: bool, const TAM: bool, const ALTI: bool, const CIFT: 
                 yaz_i16(tmp, y * w + x, t, w - x);
             }
         } else {
-            let u = vqmovn_u16(vcombine_u16(
-                vqrshrun_n_s32::<10>(lo),
-                vqrshrun_n_s32::<10>(hi),
-            ));
+            // dav1d `OFFSET_CVT_32_8`: `tbl` her `i32`'nin 8..23. bitlerini (`x >> 8`, `i16`'ya
+            // sığar: |x| < 2^23) alır, `sqrshrun #2` ile `(x + 512) >> 10` doygun `u8`
+            // (`⌊(⌊x / 256⌋ + 2) / 4⌋ = ⌊(x + 512) / 1024⌋`); 3 yerine 2 NEON işlemi (w >= 8).
             if TAM {
+                let u = vqrshrun_n_s16::<2>(vreinterpretq_s16_u8(vqtbl2q_u8(
+                    uint8x16x2_t(vreinterpretq_u8_s32(lo), vreinterpretq_u8_s32(hi)),
+                    kes,
+                )));
                 store_u8x8(chunk_mut(dst, y * ds + x), u);
             } else {
+                // w = 2: çağrı başı `tbl` dizin yüklemesi kazancı aşar; doğrudan daraltma.
+                let u = vqmovn_u16(vcombine_u16(
+                    vqrshrun_n_s32::<10>(lo),
+                    vqrshrun_n_s32::<10>(hi),
+                ));
                 yaz_u8(dst, y * ds + x, u, w - x);
             }
         }
