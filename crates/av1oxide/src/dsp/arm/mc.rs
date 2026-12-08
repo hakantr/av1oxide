@@ -1541,10 +1541,62 @@ fn yatay16_y(s: &[u8], off: usize, f: int16x8_t) -> (int32x4_t, int32x4_t) {
     (lo, hi)
 }
 
-/// 10/12 bpc yalnız-yatay.
+/// 10/12 bpc yatay 6 musluk (1..6; dış muslukları sıfır olan tablolar), katsayılar tek
+/// yazmaçta.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay16_y6(s: &[u8], off: usize, f: int16x8_t) -> (int32x4_t, int32x4_t) {
+    let a = oku_p16(s, off);
+    let b = oku_p16(s, off + 16);
+    let e = vextq_s16::<1>(a, b);
+    let mut lo = vmull_laneq_s16::<1>(vget_low_s16(e), f);
+    let mut hi = vmull_high_laneq_s16::<1>(e, f);
+    yatay_adim16_y!(lo, hi, a, b, f, 2 3 4 5 6);
+    (lo, hi)
+}
+
+/// Yatay 8 ya da 6 musluk (`H6`: dış musluklar sıfır).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay16_s<const H6: bool>(s: &[u8], off: usize, f: int16x8_t) -> (int32x4_t, int32x4_t) {
+    if H6 {
+        yatay16_y6(s, off, f)
+    } else {
+        yatay16_y(s, off, f)
+    }
+}
+
+/// Yatay süzgeç 6 musluklu mu (sharp dışı tablolar ya da `w ≤ 4`'teki 4 musluk tablosu)?
+#[inline]
+const fn yatay_alti(filt: Filter2d, w: usize) -> bool {
+    filt.horizontal_table() != 2 || w <= 4
+}
+
+/// 10/12 bpc yalnız-yatay dağıtımı (musluk sayısı derleme zamanına taşınır).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay16_yol<const BPC: u32, const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    filt: Filter2d,
+) {
+    if yatay_alti(filt, w) {
+        yatay16_govde::<BPC, PREP, true>(dst, ds, tmp, src, ss, w, h, mx, filt);
+    } else {
+        yatay16_govde::<BPC, PREP, false>(dst, ds, tmp, src, ss, w, h, mx, filt);
+    }
+}
+
+/// 10/12 bpc yalnız-yatay gövdesi.
 #[target_feature(enable = "neon")]
 #[inline(never)]
-fn yatay16_yol<const BPC: u32, const PREP: bool>(
+fn yatay16_govde<const BPC: u32, const PREP: bool, const H6: bool>(
     dst: &mut [u8],
     ds: usize,
     tmp: &mut [i16],
@@ -1565,7 +1617,7 @@ fn yatay16_yol<const BPC: u32, const PREP: bool>(
         let so = (y + 3) * ss;
         let mut x = 0;
         while x < w {
-            let (lo, hi) = yatay16_y(src, so + 2 * x, f);
+            let (lo, hi) = yatay16_s::<H6>(src, so + 2 * x, f);
             if PREP {
                 let lo = vsubq_s32(vrshlq_s32(lo, nsh), bias);
                 let hi = vsubq_s32(vrshlq_s32(hi, nsh), bias);
@@ -1580,10 +1632,9 @@ fn yatay16_yol<const BPC: u32, const PREP: bool>(
     }
 }
 
-/// 10/12 bpc yalnız-dikey: 8 satırlık piksel penceresi yazmaçta (satır başı tek yükleme),
-/// katsayılar tek yazmaçta.
+/// 10/12 bpc yalnız-dikey dağıtımı.
 #[target_feature(enable = "neon")]
-#[inline(never)]
+#[inline]
 fn dikey16_yol<const BPC: u32, const PREP: bool>(
     dst: &mut [u8],
     ds: usize,
@@ -1595,44 +1646,97 @@ fn dikey16_yol<const BPC: u32, const PREP: bool>(
     my: u8,
     filt: Filter2d,
 ) {
-    let sh = BPC as i32 - 8;
-    let maxv = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
-    let bias = vdupq_n_s32(8192);
-    let nsh = vdupq_n_s32(-sh);
+    if dikey_alti(filt, h) {
+        dikey16_govde::<BPC, PREP, true>(dst, ds, tmp, src, ss, w, h, my, filt);
+    } else {
+        dikey16_govde::<BPC, PREP, false>(dst, ds, tmp, src, ss, w, h, my, filt);
+    }
+}
+
+/// 10/12 bpc dikey çıktı aşaması (yalnız-dikey yol).
+#[target_feature(enable = "neon")]
+#[inline]
+fn dikey16_yaz<const BPC: u32, const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    w: usize,
+    x: usize,
+    y: usize,
+    lo: int32x4_t,
+    hi: int32x4_t,
+) {
+    if PREP {
+        let nsh = vdupq_n_s32(8 - BPC as i32);
+        let bias = vdupq_n_s32(8192);
+        let lo = vsubq_s32(vrshlq_s32(lo, nsh), bias);
+        let hi = vsubq_s32(vrshlq_s32(hi, nsh), bias);
+        yaz_i16(tmp, y * w + x, dar16(lo, hi), w - x);
+    } else {
+        let maxv = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
+        let v = kirp16(vrshrq_n_s32::<6>(lo), vrshrq_n_s32::<6>(hi), maxv);
+        yaz_u16(dst, y * ds + 2 * x, v, w - x);
+    }
+}
+
+/// 10/12 bpc yalnız-dikey gövdesi: piksel penceresi yazmaçta (satır başı tek yükleme),
+/// katsayılar tek yazmaçta; `V6`'da 6 musluk (5 önek satır, 6 çarpım).
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn dikey16_govde<const BPC: u32, const PREP: bool, const V6: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    my: u8,
+    filt: Filter2d,
+) {
     let f = katsayi_v(filt.vertical_table(), h, my);
     let mut x = 0;
     while x < w {
         let o = 2 * (x + 3);
-        let mut p = [
-            vdupq_n_s16(0),
-            oku_p16(src, o),
-            oku_p16(src, ss + o),
-            oku_p16(src, 2 * ss + o),
-            oku_p16(src, 3 * ss + o),
-            oku_p16(src, 4 * ss + o),
-            oku_p16(src, 5 * ss + o),
-            oku_p16(src, 6 * ss + o),
-        ];
-        for y in 0..h {
-            p = kaydir_y(p, oku_p16(src, (y + 7) * ss + o));
-            let (lo, hi) = dikey_i32_y(p, f);
-            if PREP {
-                let lo = vsubq_s32(vrshlq_s32(lo, nsh), bias);
-                let hi = vsubq_s32(vrshlq_s32(hi, nsh), bias);
-                yaz_i16(tmp, y * w + x, dar16(lo, hi), w - x);
-            } else {
-                let v = kirp16(vrshrq_n_s32::<6>(lo), vrshrq_n_s32::<6>(hi), maxv);
-                yaz_u16(dst, y * ds + 2 * x, v, w - x);
+        if V6 {
+            let mut p = [
+                vdupq_n_s16(0),
+                oku_p16(src, ss + o),
+                oku_p16(src, 2 * ss + o),
+                oku_p16(src, 3 * ss + o),
+                oku_p16(src, 4 * ss + o),
+                oku_p16(src, 5 * ss + o),
+            ];
+            for y in 0..h {
+                let n = oku_p16(src, (y + 6) * ss + o);
+                p = [p[1], p[2], p[3], p[4], p[5], n];
+                let (lo, hi) = dikey_i32_y6(p, f);
+                dikey16_yaz::<BPC, PREP>(dst, ds, tmp, w, x, y, lo, hi);
+            }
+        } else {
+            let mut p = [
+                vdupq_n_s16(0),
+                oku_p16(src, o),
+                oku_p16(src, ss + o),
+                oku_p16(src, 2 * ss + o),
+                oku_p16(src, 3 * ss + o),
+                oku_p16(src, 4 * ss + o),
+                oku_p16(src, 5 * ss + o),
+                oku_p16(src, 6 * ss + o),
+            ];
+            for y in 0..h {
+                p = kaydir_y(p, oku_p16(src, (y + 7) * ss + o));
+                let (lo, hi) = dikey_i32_y(p, f);
+                dikey16_yaz::<BPC, PREP>(dst, ds, tmp, w, x, y, lo, hi);
             }
         }
         x += 8;
     }
 }
 
-/// 10/12 bpc yatay + dikey: ara satır penceresi (`i16`) yazmaçta, satır başı bir yeni
-/// yatay satır; iki geçişin katsayıları tek yazmaçlarda.
+/// 10/12 bpc yatay + dikey dağıtımı (iki geçişin musluk sayısı derleme zamanına taşınır).
 #[target_feature(enable = "neon")]
-#[inline(never)]
+#[inline]
 fn hv16_yol<const BPC: u32, const PREP: bool>(
     dst: &mut [u8],
     ds: usize,
@@ -1645,41 +1749,104 @@ fn hv16_yol<const BPC: u32, const PREP: bool>(
     my: u8,
     filt: Filter2d,
 ) {
-    let sh = BPC as i32 - 8;
-    let ib = 14 - BPC as i32;
-    let maxv = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
-    let bias = vdupq_n_s32(8192);
-    let nsh = vdupq_n_s32(-sh);
-    let nsv = vdupq_n_s32(-(6 + ib));
+    match (yatay_alti(filt, w), dikey_alti(filt, h)) {
+        (true, true) => {
+            hv16_govde::<BPC, PREP, true, true>(dst, ds, tmp, src, ss, w, h, mx, my, filt)
+        }
+        (true, false) => {
+            hv16_govde::<BPC, PREP, true, false>(dst, ds, tmp, src, ss, w, h, mx, my, filt)
+        }
+        (false, true) => {
+            hv16_govde::<BPC, PREP, false, true>(dst, ds, tmp, src, ss, w, h, mx, my, filt)
+        }
+        (false, false) => {
+            hv16_govde::<BPC, PREP, false, false>(dst, ds, tmp, src, ss, w, h, mx, my, filt)
+        }
+    }
+}
+
+/// 10/12 bpc hv çıktı aşaması.
+#[target_feature(enable = "neon")]
+#[inline]
+fn hv16_yaz<const BPC: u32, const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    w: usize,
+    x: usize,
+    y: usize,
+    lo: int32x4_t,
+    hi: int32x4_t,
+) {
+    if PREP {
+        let bias = vdupq_n_s32(8192);
+        let lo = vsubq_s32(vrshrq_n_s32::<6>(lo), bias);
+        let hi = vsubq_s32(vrshrq_n_s32::<6>(hi), bias);
+        yaz_i16(tmp, y * w + x, dar16(lo, hi), w - x);
+    } else {
+        let maxv = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
+        let nsv = vdupq_n_s32(-(6 + 14 - BPC as i32));
+        let v = kirp16(vrshlq_s32(lo, nsv), vrshlq_s32(hi, nsv), maxv);
+        yaz_u16(dst, y * ds + 2 * x, v, w - x);
+    }
+}
+
+/// 10/12 bpc yatay + dikey gövdesi: ara satır penceresi (`i16`) yazmaçta, satır başı bir
+/// yeni yatay satır; `H6` / `V6`'da yatay / dikey 6 musluk (dav1d `6tap_hv`).
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn hv16_govde<const BPC: u32, const PREP: bool, const H6: bool, const V6: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+    filt: Filter2d,
+) {
+    let nsh = vdupq_n_s32(8 - BPC as i32);
     let fh = katsayi_v(filt.horizontal_table(), w, mx);
     let fv = katsayi_v(filt.vertical_table(), h, my);
     let ara = |o: usize| {
-        let (lo, hi) = yatay16_y(src, o, fh);
+        let (lo, hi) = yatay16_s::<H6>(src, o, fh);
         dar16(vrshlq_s32(lo, nsh), vrshlq_s32(hi, nsh))
     };
     let mut x = 0;
     while x < w {
         let o = 2 * x;
-        let mut p = [
-            vdupq_n_s16(0),
-            ara(o),
-            ara(ss + o),
-            ara(2 * ss + o),
-            ara(3 * ss + o),
-            ara(4 * ss + o),
-            ara(5 * ss + o),
-            ara(6 * ss + o),
-        ];
-        for y in 0..h {
-            p = kaydir_y(p, ara((y + 7) * ss + o));
-            let (lo, hi) = dikey_i32_y(p, fv);
-            if PREP {
-                let lo = vsubq_s32(vrshrq_n_s32::<6>(lo), bias);
-                let hi = vsubq_s32(vrshrq_n_s32::<6>(hi), bias);
-                yaz_i16(tmp, y * w + x, dar16(lo, hi), w - x);
-            } else {
-                let v = kirp16(vrshlq_s32(lo, nsv), vrshlq_s32(hi, nsv), maxv);
-                yaz_u16(dst, y * ds + 2 * x, v, w - x);
+        if V6 {
+            let mut p = [
+                vdupq_n_s16(0),
+                ara(ss + o),
+                ara(2 * ss + o),
+                ara(3 * ss + o),
+                ara(4 * ss + o),
+                ara(5 * ss + o),
+            ];
+            for y in 0..h {
+                let n = ara((y + 6) * ss + o);
+                p = [p[1], p[2], p[3], p[4], p[5], n];
+                let (lo, hi) = dikey_i32_y6(p, fv);
+                hv16_yaz::<BPC, PREP>(dst, ds, tmp, w, x, y, lo, hi);
+            }
+        } else {
+            let mut p = [
+                vdupq_n_s16(0),
+                ara(o),
+                ara(ss + o),
+                ara(2 * ss + o),
+                ara(3 * ss + o),
+                ara(4 * ss + o),
+                ara(5 * ss + o),
+                ara(6 * ss + o),
+            ];
+            for y in 0..h {
+                p = kaydir_y(p, ara((y + 7) * ss + o));
+                let (lo, hi) = dikey_i32_y(p, fv);
+                hv16_yaz::<BPC, PREP>(dst, ds, tmp, w, x, y, lo, hi);
             }
         }
         x += 8;
