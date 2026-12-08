@@ -58,13 +58,17 @@ use core::sync::atomic::AtomicPtr;
 use crate::decode::intra::PicBuf;
 use crate::decode::refmvs_tmvs::TemporalBlock;
 
+// İptal bayrağı ve `writer_taken` çözücünün geri kalanıyla paylaşılan gerçek atomiklerdir
+// (`loom` altında da); yalnız ilerleme sayacı ve kilit/koşul değişkeni `loom` ilkelleridir.
+use core::sync::atomic::AtomicBool;
+
 #[cfg(not(loom))]
 use crate::sync::{Condvar, Mutex};
 #[cfg(not(loom))]
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicU32, Ordering};
 
 #[cfg(loom)]
-use loom::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use loom::sync::atomic::{AtomicU32, Ordering};
 #[cfg(loom)]
 use loom_sarmal::{Condvar, Mutex};
 
@@ -79,6 +83,10 @@ mod loom_sarmal {
         }
         pub(super) fn lock(&self) -> loom::sync::MutexGuard<'_, T> {
             self.0.lock().unwrap()
+        }
+        #[allow(dead_code)]
+        pub(super) fn into_inner(self) -> T {
+            self.0.into_inner().unwrap()
         }
     }
     pub(super) struct Condvar(loom::sync::Condvar);
@@ -100,15 +108,41 @@ mod loom_sarmal {
 
 /// Doğrulama kipi (`AV1OXIDE_M4_DOGRULA` ortam değişkeni, süreçte bir kez okunur): erken
 /// yayınlanan satırlar kare bitince kesin sonuçla karşılaştırılır (tanılama; üretimde kapalı).
-#[cfg(all(feature = "std", not(loom)))]
+#[cfg(feature = "std")]
 pub(crate) fn dogrulama_acik() -> bool {
     use std::sync::OnceLock;
     static ACIK: OnceLock<bool> = OnceLock::new();
-    *ACIK.get_or_init(|| std::env::var_os("AV1OXIDE_M4_DOGRULA").is_some())
+    DOGRULA_ZORLA.load(Ordering::Relaxed)
+        || *ACIK.get_or_init(|| std::env::var_os("AV1OXIDE_M4_DOGRULA").is_some())
+}
+
+/// Testler doğrulama kipini ortam değişkenine (güvenli olmayan `set_var`) başvurmadan açar.
+#[cfg(feature = "std")]
+static DOGRULA_ZORLA: AtomicBool = AtomicBool::new(false);
+
+/// Doğrulama kipini açar (tanılama/test; süreç boyunca kalır).
+#[cfg(feature = "std")]
+pub(crate) fn dogrulama_zorla() {
+    DOGRULA_ZORLA.store(true, Ordering::Relaxed);
+}
+
+/// Erken yayın (ilerlemeli iskelet) etkin mi? Varsayılan açık; `AV1OXIDE_M4_ERKEN=0` kapatır
+/// (A/B ölçümü ve tanılama için; süreçte bir kez okunur).
+#[cfg(feature = "std")]
+pub(crate) fn erken_acik() -> bool {
+    use std::sync::OnceLock;
+    static ACIK: OnceLock<bool> = OnceLock::new();
+    *ACIK.get_or_init(|| std::env::var("AV1OXIDE_M4_ERKEN").map_or(true, |v| v != "0"))
+}
+
+/// `std` dışında (ya da `loom`) erken yayın yoktur.
+#[cfg(not(feature = "std"))]
+pub(crate) fn erken_acik() -> bool {
+    false
 }
 
 /// `std` dışında (ya da `loom`) doğrulama kipi yoktur.
-#[cfg(not(all(feature = "std", not(loom))))]
+#[cfg(not(feature = "std"))]
 pub(crate) fn dogrulama_acik() -> bool {
     false
 }
@@ -295,7 +329,6 @@ impl<T> Late<T> {
     }
 
     /// Hücreyi tüketip benzersiz sahiplikte değeri verir (geri dönüşüm).
-    #[cfg(not(loom))]
     pub(crate) fn into_inner(self) -> Option<T> {
         match self.st.into_inner() {
             LateSt::Set(a) => Arc::try_unwrap(a).ok(),

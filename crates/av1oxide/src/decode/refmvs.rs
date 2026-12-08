@@ -2600,6 +2600,80 @@ mod tests {
         }
     }
 
+    /// İlerlemeli referansla temporal yükleme (`load_temporal_ilerlemeli`): referansın 8×8
+    /// satırları tek tek (gecikmeyle) yayınlanırken yapılan projeksiyon, tamamlanmış referansla
+    /// yapılanla bayt bayt aynı olmalı. Pencere beklemesi bir satır eksik olursa (`end - 1`)
+    /// okuyucu henüz yayınlanmamış son satırı varsayılan okur ve test düşer.
+    #[cfg(feature = "std")]
+    #[test]
+    fn load_temporal_ilerlemeli_tam_referansla_ayni() {
+        use crate::decode::progress::TmvsShared;
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        let (w, h) = (256usize, 256usize);
+        let rp_stride = w / 8;
+        let ih8 = h / 8;
+        let kur = || {
+            let mut r = RefMvs::new_empty(w, h, crate::dsp::refmvs::RefmvsDsp::SCALAR);
+            r.use_ref_frame_mvs = true;
+            r.rp_stride = rp_stride;
+            r.rp_proj = Arc::new(alloc::vec![TemporalBlock::default(); rp_stride * ih8]);
+            r.mfmv = MfmvPlan {
+                n_mfmvs: 1,
+                mfmv_ref: [4, 0, 0],
+                mfmv_ref2cur: [1, 0, 0],
+                mfmv_ref2ref: [[1; 7]; 3],
+            };
+            r
+        };
+        // Her hücre geçerli ve kendi satırına izdüşer (küçük mv): eksik satır varsayılan kalır.
+        let ref_izgara: Vec<TemporalBlock> = (0..rp_stride * ih8)
+            .map(|i| TemporalBlock {
+                mv: Mv {
+                    y: (i / rp_stride) as i16 % 5,
+                    x: 3,
+                },
+                ref_: 1,
+            })
+            .collect();
+        let mut tam = kur();
+        {
+            let mut refs: [Option<&[TemporalBlock]>; 7] = [None; 7];
+            refs[4] = Some(&ref_izgara[..]);
+            tam.load_temporal(&refs, None);
+        }
+        let t = Arc::new(TmvsShared::new_pending(
+            alloc::vec![TemporalBlock::default(); rp_stride * ih8],
+            rp_stride,
+        ));
+        let mut yazar = t.writer().expect("yazar");
+        let kaynak = ref_izgara.clone();
+        let th = std::thread::spawn(move || {
+            for r in 0..ih8 {
+                std::thread::sleep(core::time::Duration::from_millis(3));
+                yazar.publish_rows(r, &kaynak[r * rp_stride..(r + 1) * rp_stride]);
+            }
+        });
+        let mut il = kur();
+        {
+            let mut refs: [Option<&[TemporalBlock]>; 7] = [None; 7];
+            refs[4] = Some(&[]);
+            let mut pg: [Option<&TmvsShared>; 7] = [None; 7];
+            pg[4] = Some(&t);
+            il.load_temporal_ilerlemeli(&refs, &pg, &AtomicBool::new(false))
+                .expect("yükleme");
+        }
+        th.join().expect("yazar iş parçacığı");
+        assert_eq!(
+            &**il.rp_proj, &**tam.rp_proj,
+            "ilerlemeli yükleme tam referanstan farklı"
+        );
+        assert!(
+            tam.rp_proj.iter().any(|b| b.ref_ != 0),
+            "test projeksiyonu boş: veri içermiyor"
+        );
+    }
+
     #[test]
     fn karo_temporal_haritasi_sag_dolguyu_korur() {
         let sentinel = TemporalBlock {

@@ -68,6 +68,13 @@ pub fn erken_kare_sayisi() -> u64 {
     ERKEN_KARE_SAYISI.load(Ordering::Relaxed)
 }
 
+/// Erken yayınlanan satırların kare bitince kesin sonuçla karşılaştırılmasını açar (test/tanılama;
+/// `AV1OXIDE_M4_DOGRULA` ortam değişkeniyle eşdeğer). Kesinleşme hesabı yanlışsa panik olur.
+#[doc(hidden)]
+pub fn erken_dogrulama_ac() {
+    crate::decode::progress::dogrulama_zorla();
+}
+
 /// Bir karenin erken yayınlandığını kaydeder.
 pub(crate) fn erken_kare_say() {
     ERKEN_KARE_SAYISI.fetch_add(1, Ordering::Relaxed);

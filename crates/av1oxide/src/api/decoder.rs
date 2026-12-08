@@ -2440,6 +2440,11 @@ impl Decoder {
                 }
                 let mut resolved_refs: [Option<Arc<RefFrame>>; 8] =
                     [None, None, None, None, None, None, None, None];
+                // Henüz tamamlanmamış (ilerlemeli) referansların yuvaları: çözüm bitince nihai
+                // durumları (Ready/Failed) beklenir. Referans sonradan hata verirse bu kare de hata
+                // alır; böylece çıktı, referansın tamamlanmasını bekleyen klasik davranışla aynı ve
+                // zamanlamadan bağımsız kalır (kısmi satırlardan başarılı görünen kare olmaz).
+                let mut bekleyen_yuvalar: Vec<Arc<FrameSlot>> = Vec::new();
                 let is_inter = matches!(hdr_w.frame_type, FrameType::Inter | FrameType::Switch);
                 if is_inter {
                     for &ridx in &hdr_w.refidx {
@@ -2459,6 +2464,9 @@ impl Decoder {
                                 ));
                             };
                             crate::decode::zaman::bekleme("bekle_slot", rf.origin_task_id, 0, t0);
+                            if !rf.tamam_mi() {
+                                bekleyen_yuvalar.push(Arc::clone(&promise));
+                            }
                             let mut input_refs = task_worker.input_refs.lock();
                             input_refs.active[slot] = Some(Arc::clone(&rf));
                             input_refs.slots[slot] = None;
@@ -2483,6 +2491,9 @@ impl Decoder {
                             ));
                         };
                         crate::decode::zaman::bekleme("bekle_slot", rf.origin_task_id, 1, t0);
+                        if !rf.tamam_mi() {
+                            bekleyen_yuvalar.push(Arc::clone(&promise));
+                        }
                         let mut input_refs = task_worker.input_refs.lock();
                         input_refs.active[slot] = Some(Arc::clone(&rf));
                         input_refs.slots[slot] = None;
@@ -2520,6 +2531,19 @@ impl Decoder {
                 )?;
                 drop(tiles);
                 drop(resolved_refs);
+                for yuva in &bekleyen_yuvalar {
+                    let t0 = crate::decode::zaman::simdi();
+                    let tamam = yuva.wait(&cancel_worker);
+                    crate::decode::zaman::bekleme(
+                        "bekle_son",
+                        tamam.as_ref().map_or(0, |r| r.origin_task_id),
+                        0,
+                        t0,
+                    );
+                    if tamam.is_none() {
+                        return Err(Error::Unsupported("referans çözülmedi: inter referans"));
+                    }
+                }
                 cleanup_guard.clear();
                 let mut decoded = decoded;
                 let decoded_tools = decoded.tools;

@@ -680,6 +680,11 @@ impl RefFrame {
         }
     }
 
+    /// Tüm ilerlemeli hücreler tamamlandı mı (tamamlanmış kare)?
+    pub(crate) fn tamam_mi(&self) -> bool {
+        self.pic.is_done() && self.tmvs.is_done() && self.cdf.is_set() && self.segmap.is_set()
+    }
+
     /// İlerlemeli kareyi başarısız işaretler: bağımlı karelerin piksel/tmvs/CDF/segmap
     /// beklemelerini hata ile uyandırır (tamamlanmış hücrelere dokunmaz).
     pub(crate) fn fail_all(&self) {
@@ -1252,6 +1257,46 @@ fn mc_geo_kur<'a>(
 
 /// İptal bayrağı verilmeyen çağrılar için hiç kurulmayan bayrak.
 static NEVER_IPTAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Bir MC okumasının ihtiyaç duyduğu referans düzlem satırı sınırı (dışlayıcı).
+///
+/// dav1d `mc_lowest_px`: `(by4 + bh4) * v_mul + (mvy >> (3 + ss_ver)) + 4 * (kesir != 0)`;
+/// burada kesir için her zaman 4 (8 musluklu süzgeç son çıktı satırının 4 altını okur) ve
+/// MC çekirdeklerinin `MC_KUYRUK` taşması için 1 satır pay bırakılır. Yayınlanan satırlar süzgeç
+/// sonrası **kesin** olduğundan dav1d'nin `+ 8` süzgeç gecikmesi eklenmez.
+#[inline]
+fn mc_alt_satir(ss_ver: usize, by: usize, bh4: usize, mvy: i16) -> i32 {
+    let vm = 4usize >> ss_ver;
+    (((by + bh4) * vm) as i32).saturating_add((i32::from(mvy) >> (3 + ss_ver)) + 5)
+}
+
+/// Yerel/global warp okumasının ihtiyaç duyduğu referans düzlem satırı sınırı (dışlayıcı):
+/// dav1d `affine_lowest_px`. En alt 8×8 alt bloğun en sol ve en sağ sütununun kaynak penceresi
+/// (`dy - 3 .. dy + 12`, `dy = (mvy >> 16) - 4`) + 1 satır pay.
+fn warp_alt_satir(
+    mat: &[i32; 6],
+    bx: usize,
+    by: usize,
+    bw4: usize,
+    bh4: usize,
+    ss_hor: usize,
+    ss_ver: usize,
+) -> i32 {
+    let (h_mul, v_mul) = (4usize >> ss_hor, 4usize >> ss_ver);
+    let wpx = bw4 * h_mul;
+    let y_low = (bh4 * v_mul).saturating_sub(8);
+    let src_y = by * 4 + ((y_low + 4) << ss_ver);
+    let mat5_y = i64::from(mat[5]) * src_y as i64 + i64::from(mat[1]);
+    let mut need = 0i32;
+    let mut x = 0usize;
+    while x < wpx {
+        let src_x = bx * 4 + ((x + 4) << ss_hor);
+        let mvy = (i64::from(mat[4]) * src_x as i64 + mat5_y) >> ss_ver;
+        need = need.max(((mvy >> 16) as i32).saturating_add(8 + 1));
+        x += 8.max(wpx.saturating_sub(8));
+    }
+    need
+}
 
 /// `mc.mc[f]` çağrısı; 8 bpc AVX512ICL'de işlev işaretçisi yerine doğrudan
 /// `x86::mc::put_dogrudan_icl`.
@@ -9643,13 +9688,13 @@ impl<'a> Dec<'a> {
         if (self.svc[ref_idx][0].scale | self.svc[ref_idx][1].scale) != 0 {
             return i32::MAX;
         }
-        let sv = if plane != 0 { self.ss_ver } else { 0 };
-        let vm = 4usize >> sv;
-        (((by + bh4) * vm) as i32).saturating_add((i32::from(mv.y) >> (3 + sv)) + 5)
+        mc_alt_satir(if plane != 0 { self.ss_ver } else { 0 }, by, bh4, mv.y)
     }
 
-    /// İlerlemeli referansta bu MC okumasının satırları kesinleşmemişse bekler.
-    #[inline(always)]
+    /// İlerlemeli referansta bu MC okumasının satırları kesinleşmemişse bekler. Satır dışı:
+    /// `mc_block` çok sayıda yerde satır içi açıldığından sık yolda yalnız `ilerlemeli_ref` dalı
+    /// ve bu çağrı kalır (ST ve tamamlanmış referans: dal hiç alınmaz).
+    #[inline(never)]
     fn mc_bekle(
         &mut self,
         plane: usize,
@@ -10247,18 +10292,7 @@ impl<'a> Dec<'a> {
         // İlerlemeli referans: en alt 8×8 alt bloğun (en sol ve en sağ sütun) kaynak penceresine
         // kadar bekle (dav1d `affine_lowest_px`); pencere `dy - 3 .. dy + 12`, +1 satır pay.
         if self.ilerlemeli_ref {
-            let wpx = bw4 * h_mul;
-            let y_low = bh4 * v_mul - 8;
-            let src_y = by * 4 + ((y_low + 4) << ss_ver);
-            let mat5_y = i64::from(mat[5]) * src_y as i64 + i64::from(mat[1]);
-            let mut need = 0i32;
-            let mut x = 0usize;
-            while x < wpx {
-                let src_x = bx * 4 + ((x + 4) << ss_hor);
-                let mvy = (i64::from(mat[4]) * src_x as i64 + mat5_y) >> ss_ver;
-                need = need.max(((mvy >> 16) as i32).saturating_add(8 + 1));
-                x += 8.max(wpx.saturating_sub(8));
-            }
+            let need = warp_alt_satir(mat, bx, by, bw4, bh4, ss_hor, ss_ver);
             refp.wait_plane_rows(
                 plane,
                 need.max(0) as usize,
@@ -12439,7 +12473,10 @@ pub(crate) fn decode_frame(
     let mut erken_yayin: Option<ErkenYayin> = None;
     if let (Some(istek), true) = (
         erken.as_ref(),
-        boru.is_some() && hdr.refresh_frame_flags != 0 && !has_limit,
+        boru.is_some()
+            && hdr.refresh_frame_flags != 0
+            && !has_limit
+            && crate::decode::progress::erken_acik(),
     ) {
         let pic_lens = PicBuf::plane_byte_lens(dec.pic.width, dec.pic.height, chroma, bd)?;
         let pix_pic = PicBuf::new_with_reuse(
@@ -12753,7 +12790,7 @@ pub(crate) fn decode_frame(
     let early = match erken_bekci.as_ref() {
         Some(b) => {
             let rf = &b.0;
-            if !(rf.pic.is_done() && rf.tmvs.is_done() && rf.cdf.is_set() && rf.segmap.is_set()) {
+            if !rf.tamam_mi() {
                 return Err(Error::InvalidState("erken yayınlanan kare tamamlanmadı"));
             }
             // Çalışma düzlemi artık gereksiz (kesin pikseller paylaşılan düzlemlerde).
@@ -14686,6 +14723,76 @@ impl Dec<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// MC bekleme formülü: gerçek okuma penceresinin son satırını (8 musluk: çıktı satırının 4
+    /// altı) her zaman kapsar; mutasyonda (`+ 5` → `+ 3`) düşer.
+    #[test]
+    fn mc_alt_satir_okunan_son_satiri_kapsar() {
+        for ss in 0..=1usize {
+            let vm = 4usize >> ss;
+            for by in (0..64usize).step_by(3) {
+                for bh4 in [1usize, 2, 4, 8, 16, 32] {
+                    for mvy in (-4096i16..4096).step_by(5) {
+                        let dy = (by * vm) as i32 + (i32::from(mvy) >> (3 + ss));
+                        let ph = (bh4 * vm) as i32;
+                        // Son çıktı satırı `dy + ph - 1`; süzgeç 4 satır aşağıyı okur.
+                        let son_okunan_dislayici = dy + ph + 4;
+                        assert!(
+                            mc_alt_satir(ss, by, bh4, mvy) >= son_okunan_dislayici,
+                            "ss={ss} by={by} bh4={bh4} mvy={mvy}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Warp bekleme formülü: gerçek 8×8 alt blok döngüsünün (`warp_affine_block`) okuduğu son
+    /// satırı (`dy + 12`, `dy = (mvy >> 16) - 4`) her matriste kapsar.
+    #[test]
+    fn warp_alt_satir_alt_bloklarin_okudugu_son_satiri_kapsar() {
+        let mut durum = 0x1234_5678_9abc_def0u64;
+        let mut rnd = |lo: i32, hi: i32| -> i32 {
+            durum = durum
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            lo + ((durum >> 33) as i32).rem_euclid(hi - lo + 1)
+        };
+        for _ in 0..4000 {
+            let mat = [
+                rnd(-(1 << 20), 1 << 20),
+                rnd(-(1 << 20), 1 << 20),
+                rnd(60000, 71000),
+                rnd(-6000, 6000),
+                rnd(-6000, 6000),
+                rnd(60000, 71000),
+            ];
+            let (ss_hor, ss_ver) = [(0usize, 0usize), (1, 1), (1, 0)][rnd(0, 2) as usize];
+            let bw4 = [2usize, 4, 8, 16][rnd(0, 3) as usize];
+            let bh4 = [2usize, 4, 8, 16][rnd(0, 3) as usize];
+            let (bx, by) = (rnd(0, 200) as usize * 2, rnd(0, 200) as usize * 2);
+            let (h_mul, v_mul) = (4usize >> ss_hor, 4usize >> ss_ver);
+            let mut en_cok = i32::MIN;
+            let mut y = 0usize;
+            while y < bh4 * v_mul {
+                let src_y = by * 4 + ((y + 4) << ss_ver);
+                let mat5_y = i64::from(mat[5]) * src_y as i64 + i64::from(mat[1]);
+                let mut x = 0usize;
+                while x < bw4 * h_mul {
+                    let src_x = bx * 4 + ((x + 4) << ss_hor);
+                    let mvy = (i64::from(mat[4]) * src_x as i64 + mat5_y) >> ss_ver;
+                    let dy = ((mvy >> 16) as i32) - 4;
+                    en_cok = en_cok.max(dy + 12);
+                    x += 8;
+                }
+                y += 8;
+            }
+            assert!(
+                warp_alt_satir(&mat, bx, by, bw4, bh4, ss_hor, ss_ver) >= en_cok,
+                "mat={mat:?} bx={bx} by={by} bw4={bw4} bh4={bh4} ss=({ss_hor},{ss_ver})"
+            );
+        }
+    }
 
     /// Boru hattı eşiği: `BORU_EN_AZ_SB_SATIRI - 1` satırlı kare hatta girmez,
     /// eşikte ve üstünde girer (432x240, 128'lik SB = 2 satır → kapalı).

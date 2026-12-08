@@ -60,9 +60,10 @@ pub struct UnsafeExemption {
 pub const UNSAFE_EXEMPTIONS: &[UnsafeExemption] = &[
     UnsafeExemption {
         module: "decode/progress.rs",
-        reason: "Alan M4: ilerlemeli paylaşılan referans düzlemleri (dav1d `Dav1dThreadPicture::progress`). Bir kare bitmeden bağımlı karelere \
-                 yayınlanır; yazar benzersiz jetonla yalnız yayınlanmamış bölgeye ham işaretçiyle yazar, okuyucu Acquire ile gördüğü yayınlanmış \
-                 öneki dilim olarak okur. 2 `unsafe` blok (yazma kopyası, önek dilimi); `unsafe impl`/`extern` yoktur, `Send`/`Sync` `AtomicPtr` ile otomatiktir. \
+        reason: "Alan M4: ilerlemeli paylaşılan referans verisi (dav1d `Dav1dThreadPicture::progress`): piksel düzlemleri ve 8x8 temporal MV ızgarası. \
+                 Bir kare bitmeden bağımlı karelere yayınlanır; yazar benzersiz jetonla yalnız yayınlanmamış bölgeye ham işaretçiyle yazar, okuyucu \
+                 Acquire ile gördüğü yayınlanmış öneki dilim olarak okur. Tek `ProgBuf<T>` içinde 2 `unsafe` blok (yazma kopyası, önek dilimi); \
+                 `unsafe impl`/`extern` yoktur, `Send`/`Sync` `AtomicPtr` ile otomatiktir. Protokol `loom`, `miri` ve TSan ile denetlenir. \
                  Gerekçe: MC çekirdekleri sürekli düzlem + adım bekler; bant başına sahiplik (`split_at_mut`) 8-tap pencere sınırını aşan okuma ve \
                  `Arc<RefFrame>` ömrü nedeniyle uygulanamaz (tasarım belgesi `mt_yeniden_tasarim.md` §4.2).",
         phase: "M4",

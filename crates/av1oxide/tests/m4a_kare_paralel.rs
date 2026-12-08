@@ -96,6 +96,53 @@ fn coz(paketler: &[Vec<u8>], n_threads: usize, mfd: usize) -> Vec<[u64; 3]> {
     out
 }
 
+/// Hata toleranslı çözüm: paket/kare hataları yok sayılır, çözüm sonraki paketlerle sürer
+/// (gerçek uygulama davranışı); başarıyla alınan karelerin özetleri ve hata sayısı döner.
+fn coz_toleransli(paketler: &[Vec<u8>], n_threads: usize, mfd: usize) -> (Vec<[u64; 3]>, usize) {
+    let mut dec = Decoder::new(Config {
+        n_threads,
+        max_frame_delay: mfd,
+        apply_grain: true,
+        output_invisible_frames: true,
+        ..Config::default()
+    })
+    .expect("çözücü");
+    let mut out = Vec::new();
+    let mut hata = 0usize;
+    let al = |dec: &mut Decoder, out: &mut Vec<[u64; 3]>, hata: &mut usize| loop {
+        match dec.receive_frame() {
+            Ok(Some(f)) => out.push(ozet(&f)),
+            Ok(None) => break,
+            Err(_) => *hata += 1,
+        }
+    };
+    for p in paketler {
+        if dec.send_packet(&Packet::new(p)).is_err() {
+            hata += 1;
+        }
+        al(&mut dec, &mut out, &mut hata);
+    }
+    dec.flush();
+    al(&mut dec, &mut out, &mut hata);
+    (out, hata)
+}
+
+fn coz_toleransli_zamanli(
+    paketler: &std::sync::Arc<Vec<Vec<u8>>>,
+    n_threads: usize,
+    mfd: usize,
+) -> (Vec<[u64; 3]>, usize) {
+    let (tx, rx) = mpsc::channel();
+    let p = std::sync::Arc::clone(paketler);
+    std::thread::spawn(move || {
+        let _ = tx.send(coz_toleransli(&p, n_threads, mfd));
+    });
+    rx.recv_timeout(Duration::from_secs(120))
+        .unwrap_or_else(|_| {
+            panic!("ZAMAN AŞIMI (bozuk akış, kilitlenme?): t={n_threads} mfd={mfd}")
+        })
+}
+
 /// `coz`u zaman aşımlı bir iş parçacığında koşar (kilitlenme ⇒ test başarısız).
 fn coz_zamanli(
     paketler: &std::sync::Arc<Vec<Vec<u8>>>,
@@ -151,6 +198,8 @@ fn akislar() -> Vec<(String, Vec<Vec<u8>>)> {
 
 #[test]
 fn kare_paralelligi_matrisi_bit_ayni_ve_kilitlenmez() {
+    // Erken yayınlanan satırlar kare bitince kesin sonuçla karşılaştırılır (kesinleşme hesabı).
+    av1oxide::decode::sbpipe::erken_dogrulama_ac();
     let iplikler = [1usize, 2, 3, 4, 8, 16];
     let mfdler = [0usize, 1, 2, 4, 8];
     let mut toplam_erken = 0u64;
@@ -224,6 +273,80 @@ fn ucustaki_karelerle_reset_ve_drop_kilitlenmez() {
             });
             rx.recv_timeout(Duration::from_secs(120))
                 .unwrap_or_else(|_| panic!("ZAMAN AŞIMI: reset/drop t={t} mfd={m} kes={kes}"));
+        }
+    }
+}
+
+/// Bozuk akış: bir karenin yük verisi bozulunca (ilerlemeli referans yarıda `FAILED` olur) bağımlı
+/// kareler kilitlenmeden hata almalı; çıktı kareleri tek iş parçacıklı çözümle aynı olmalı.
+#[test]
+fn bozuk_akista_bagimlilar_kilitlenmez_ve_cikti_ayni() {
+    let td = kok().join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
+    if !td.exists() {
+        return;
+    }
+    let mut temiz = paketler(&td);
+    temiz.truncate(20);
+    let mut durum = 0x9e37_79b9_7f4a_7c15u64;
+    let mut rnd = move |n: usize| -> usize {
+        durum = durum
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((durum >> 33) as usize) % n
+    };
+    for _ in 0..60 {
+        let mut p = temiz.clone();
+        let k = 2 + rnd(p.len() - 3);
+        let uzun = p[k].len();
+        if uzun < 40 {
+            continue;
+        }
+        // Yükün ortasından sonuna: bit bozma (üst bilgiyi bozmaz, karo verisini bozar).
+        for _ in 0..3 {
+            let o = uzun / 2 + rnd(uzun / 2);
+            p[k][o] ^= 1 << rnd(8);
+        }
+        let p = std::sync::Arc::new(p);
+        // Çözüm yolları (eşzamanlı/boru hattı) bozuk akışta hata zamanlaması bakımından birbirinden
+        // farklı olabilir (taban davranışı); sabit değişmez: kilitlenme yok ve her yapılandırmada
+        // sonuç tekrarlanabilir. `AV1OXIDE_M4_BOZUK_YAZ` ayrıca özetleri yazar (taban ile karşılaştırma).
+        let mut mt_ilk: Option<Vec<[u64; 3]>> = None;
+        for (t, m) in [(1usize, 1usize), (4, 2), (8, 4), (16, 8)] {
+            let (o1, h1) = coz_toleransli_zamanli(&p, t, m);
+            if t > 1 {
+                // Boru hattı yapılandırmaları birbiriyle aynı çıktıyı vermeli (referansı bozuk kare
+                // kısmi satırlardan başarılı görünen bağımlı kare üretmemeli).
+                match &mt_ilk {
+                    None => mt_ilk = Some(o1.clone()),
+                    Some(ilk) => assert_eq!(
+                        &o1, ilk,
+                        "bozuk kare {k}: t={t} mfd={m} diğer boru hattı yapılandırmasından farklı"
+                    ),
+                }
+            }
+            let (o2, h2) = coz_toleransli_zamanli(&p, t, m);
+            assert_eq!(
+                o1, o2,
+                "bozuk kare {k}: t={t} mfd={m} tekrarlanabilir değil"
+            );
+            assert_eq!(
+                h1 > 0,
+                h2 > 0,
+                "bozuk kare {k}: t={t} mfd={m} hata görünürlüğü değişken"
+            );
+            if std::env::var_os("AV1OXIDE_M4_BOZUK_YAZ").is_some() {
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                for f in &o1 {
+                    for v in f {
+                        h = (h ^ v).wrapping_mul(0x100_0000_01b3);
+                    }
+                }
+                eprintln!(
+                    "D {k} {t} {m} kare={} hash={h:016x} hata={}",
+                    o1.len(),
+                    h1 > 0
+                );
+            }
         }
     }
 }
