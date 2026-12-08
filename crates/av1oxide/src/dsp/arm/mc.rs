@@ -767,16 +767,8 @@ fn bilin_yatay8(s: &[u8], off: usize, m: u8) -> uint16x8_t {
     vmlal_u8(vmull_u8(a, vdup_n_u8(16 - m)), b, vdup_n_u8(m))
 }
 
-/// `(16 − m)·a + m·b` iki satır (8 bpc, `u16`).
-#[target_feature(enable = "neon")]
-#[inline]
-fn bilin_dikey8(s: &[u8], off: usize, ss: usize, m: u8) -> uint16x8_t {
-    let a = load_u8x8(chunk(s, off));
-    let b = load_u8x8(chunk(s, off + ss));
-    vmlal_u8(vmull_u8(a, vdup_n_u8(16 - m)), b, vdup_n_u8(m))
-}
-
-/// 8 bpc bilinear `put`/`prep` (dav1d `put_bilin_c` / `prep_bilin_c`).
+/// 8 bpc bilinear `put`/`prep` (dav1d `put_bilin_c` / `prep_bilin_c`). Her yol ayrı
+/// işlevde: yazmaç ayırımı yollar arasında paylaşılmaz (iç döngüler yığına taşmaz).
 #[target_feature(enable = "neon")]
 fn bilin8<const PREP: bool>(
     dst: &mut [u8],
@@ -793,59 +785,106 @@ fn bilin8<const PREP: bool>(
         (false, false) => {
             sekiz_tap8_dikey_kopya::<PREP>(dst, ds, tmp, src, ss, w, h, 0, Filter2d::Regular)
         }
-        (true, false) => {
-            for y in 0..h {
-                let so = (y + 3) * ss + 3;
-                let mut x = 0;
-                while x < w {
-                    let v = bilin_yatay8(src, so + x, mx);
-                    if PREP {
-                        yaz_i16(tmp, y * w + x, vreinterpretq_s16_u16(v), w - x);
-                    } else {
-                        yaz_u8(dst, y * ds + x, vrshrn_n_u16::<4>(v), w - x);
-                    }
-                    x += 8;
-                }
+        (true, false) => bilin8_h::<PREP>(dst, ds, tmp, src, ss, w, h, mx),
+        (false, true) => bilin8_v::<PREP>(dst, ds, tmp, src, ss, w, h, my),
+        (true, true) => bilin8_hv::<PREP>(dst, ds, tmp, src, ss, w, h, mx, my),
+    }
+}
+
+/// 8 bpc bilinear yalnız-yatay.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn bilin8_h<const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+) {
+    // Sütun şeridi dışta, satır içte (hv düzeni): iç döngü yazmaçta kalır.
+    let mut x = 0;
+    while x < w {
+        for y in 0..h {
+            let v = bilin_yatay8(src, (y + 3) * ss + 3 + x, mx);
+            if PREP {
+                yaz_i16(tmp, y * w + x, vreinterpretq_s16_u16(v), w - x);
+            } else {
+                yaz_u8(dst, y * ds + x, vrshrn_n_u16::<4>(v), w - x);
             }
         }
-        (false, true) => {
-            for y in 0..h {
-                let so = (y + 3) * ss + 3;
-                let mut x = 0;
-                while x < w {
-                    let v = bilin_dikey8(src, so + x, ss, my);
-                    if PREP {
-                        yaz_i16(tmp, y * w + x, vreinterpretq_s16_u16(v), w - x);
-                    } else {
-                        yaz_u8(dst, y * ds + x, vrshrn_n_u16::<4>(v), w - x);
-                    }
-                    x += 8;
-                }
+        x += 8;
+    }
+}
+
+/// 8 bpc bilinear yalnız-dikey.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn bilin8_v<const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    my: u8,
+) {
+    // Sütun şeridi dışta; önceki satır yazmaçta taşınır (satır başı tek yükleme).
+    let (a, b) = (vdup_n_u8(16 - my), vdup_n_u8(my));
+    let mut x = 0;
+    while x < w {
+        let mut r0 = load_u8x8(chunk(src, 3 * ss + 3 + x));
+        for y in 0..h {
+            let r1 = load_u8x8(chunk(src, (y + 4) * ss + 3 + x));
+            let v = vmlal_u8(vmull_u8(r0, a), r1, b);
+            if PREP {
+                yaz_i16(tmp, y * w + x, vreinterpretq_s16_u16(v), w - x);
+            } else {
+                yaz_u8(dst, y * ds + x, vrshrn_n_u16::<4>(v), w - x);
             }
+            r0 = r1;
         }
-        (true, true) => {
-            let (a, b) = (u16::from(16 - my), u16::from(my));
-            let mut x = 0;
-            while x < w {
-                let mut m0 = bilin_yatay8(src, 3 * ss + 3 + x, mx);
-                for y in 0..h {
-                    let m1 = bilin_yatay8(src, (y + 4) * ss + 3 + x, mx);
-                    let v = vmlaq_n_u16(vmulq_n_u16(m0, a), m1, b);
-                    if PREP {
-                        yaz_i16(
-                            tmp,
-                            y * w + x,
-                            vreinterpretq_s16_u16(vrshrq_n_u16::<4>(v)),
-                            w - x,
-                        );
-                    } else {
-                        yaz_u8(dst, y * ds + x, vmovn_u16(vrshrq_n_u16::<8>(v)), w - x);
-                    }
-                    m0 = m1;
-                }
-                x += 8;
+        x += 8;
+    }
+}
+
+/// 8 bpc bilinear yatay + dikey (sık yol; [`bilin8`] içine açılır).
+#[target_feature(enable = "neon")]
+#[inline]
+fn bilin8_hv<const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    let (a, b) = (u16::from(16 - my), u16::from(my));
+    let mut x = 0;
+    while x < w {
+        let mut m0 = bilin_yatay8(src, 3 * ss + 3 + x, mx);
+        for y in 0..h {
+            let m1 = bilin_yatay8(src, (y + 4) * ss + 3 + x, mx);
+            let v = vmlaq_n_u16(vmulq_n_u16(m0, a), m1, b);
+            if PREP {
+                yaz_i16(
+                    tmp,
+                    y * w + x,
+                    vreinterpretq_s16_u16(vrshrq_n_u16::<4>(v)),
+                    w - x,
+                );
+            } else {
+                yaz_u8(dst, y * ds + x, vmovn_u16(vrshrq_n_u16::<8>(v)), w - x);
             }
+            m0 = m1;
         }
+        x += 8;
     }
 }
 
