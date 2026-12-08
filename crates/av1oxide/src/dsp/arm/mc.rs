@@ -163,38 +163,47 @@ fn yaz_u8_kisa(dst: &mut [u8], off: usize, v: uint8x8_t, n: usize) {
     }
 }
 
-/// `n ≤ 8` adet 16 bpc pikseli (`2n` bayt) yazar (`_memcpy` çağrısız sabit boyutlu kollar).
+/// `n ≤ 8` adet 16 bpc pikseli (`2n` bayt) yazar. Tam vektör, `n == 4` ve `n == 2`
+/// (w = 4 / w = 2 bloklar) kolları satır içi kalır; diğer kısa kollar ayrı (çağıranın
+/// gövdesi küçük kalsın, sıcak döngüde çağrı olmasın).
 #[target_feature(enable = "neon")]
 #[inline]
 fn yaz_u16(dst: &mut [u8], off: usize, v: uint16x8_t, n: usize) {
     if n >= 8 {
         store_u8x16(chunk_mut(dst, off), vreinterpretq_u8_u16(v));
+    } else if n == 4 {
+        let lo = vgetq_lane_u64::<0>(vreinterpretq_u64_u16(v));
+        *chunk_mut::<u8, 8>(dst, off) = lo.to_ne_bytes();
+    } else if n == 2 {
+        let lo = vgetq_lane_u32::<0>(vreinterpretq_u32_u16(v));
+        *chunk_mut::<u8, 4>(dst, off) = lo.to_ne_bytes();
     } else {
-        let lo = vget_lane_u64::<0>(vreinterpret_u64_u16(vget_low_u16(v)));
-        match n {
-            6 => {
-                let hi = vget_lane_u64::<0>(vreinterpret_u64_u16(vget_high_u16(v)));
-                *chunk_mut::<u8, 8>(dst, off) = lo.to_ne_bytes();
-                *chunk_mut::<u8, 4>(dst, off + 8) = (hi as u32).to_ne_bytes();
-            }
-            4 => {
-                *chunk_mut::<u8, 8>(dst, off) = lo.to_ne_bytes();
-            }
-            3 => {
-                *chunk_mut::<u8, 4>(dst, off) = (lo as u32).to_ne_bytes();
-                *chunk_mut::<u8, 2>(dst, off + 4) = ((lo >> 32) as u16).to_ne_bytes();
-            }
-            2 => {
-                *chunk_mut::<u8, 4>(dst, off) = (lo as u32).to_ne_bytes();
-            }
-            1 => {
-                *chunk_mut::<u8, 2>(dst, off) = (lo as u16).to_ne_bytes();
-            }
-            _ => {
-                let mut t = [0u8; 16];
-                store_u8x16(&mut t, vreinterpretq_u8_u16(v));
-                dst[off..off + 2 * n].copy_from_slice(&t[..2 * n]);
-            }
+        yaz_u16_kisa(dst, off, v, n);
+    }
+}
+
+/// [`yaz_u16`]'nın `n ∉ {2, 4, ≥ 8}` kolları (sözleşme içi MC'de yalnız karışım kalan sütunları).
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn yaz_u16_kisa(dst: &mut [u8], off: usize, v: uint16x8_t, n: usize) {
+    let lo = vget_lane_u64::<0>(vreinterpret_u64_u16(vget_low_u16(v)));
+    match n {
+        6 => {
+            let hi = vget_lane_u64::<0>(vreinterpret_u64_u16(vget_high_u16(v)));
+            *chunk_mut::<u8, 8>(dst, off) = lo.to_ne_bytes();
+            *chunk_mut::<u8, 4>(dst, off + 8) = (hi as u32).to_ne_bytes();
+        }
+        3 => {
+            *chunk_mut::<u8, 4>(dst, off) = (lo as u32).to_ne_bytes();
+            *chunk_mut::<u8, 2>(dst, off + 4) = ((lo >> 32) as u16).to_ne_bytes();
+        }
+        1 => {
+            *chunk_mut::<u8, 2>(dst, off) = (lo as u16).to_ne_bytes();
+        }
+        _ => {
+            let mut t = [0u8; 16];
+            store_u8x16(&mut t, vreinterpretq_u8_u16(v));
+            dst[off..off + 2 * n].copy_from_slice(&t[..2 * n]);
         }
     }
 }
