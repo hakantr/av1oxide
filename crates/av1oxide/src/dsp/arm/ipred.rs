@@ -1090,7 +1090,7 @@ fn smooth_h_neon<const BPC: u32>(
 // ============================================================================
 
 #[inline(always)]
-fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
+pub(super) fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
     if is_sm {
         if wh <= 8 {
             if angle >= 64 {
@@ -1146,7 +1146,7 @@ fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
 }
 
 #[inline(always)]
-fn get_upsample(wh: usize, angle: usize, is_sm: bool) -> bool {
+pub(super) fn get_upsample(wh: usize, angle: usize, is_sm: bool) -> bool {
     angle < 40 && wh <= (16 >> usize::from(is_sm))
 }
 
@@ -2069,6 +2069,11 @@ pub(super) fn angular_neon<const BPC: u32, const MODE: usize>(
         3 => splat_dc_neon::<BPC>(dst, stride, w, h, dc_gen_left_neon::<BPC>(edge, h) as u16),
         4 => splat_dc_neon::<BPC>(dst, stride, w, h, dc_gen_top_neon::<BPC>(edge, w) as u16),
         5 => splat_dc_neon::<BPC>(dst, stride, w, h, 1u16 << (BPC - 1)),
+        // 8 bpc yönlü: u8x16 çekirdekleri (ipred8). Z3 4×N, 4 sütunluk gövde
+        // gelene kadar i16 yolunda kalır (u8 sütun+devrik düzeni 4x4'te daha yavaş).
+        6 if BPC == 8 => super::ipred8::z1(dst, stride, edge, w, h, angle),
+        7 if BPC == 8 => super::ipred8::z2(dst, stride, edge, w, h, angle, max_width, max_height),
+        8 if BPC == 8 && w > 4 => super::ipred8::z3(dst, stride, edge, w, h, angle),
         6 => z1_neon::<BPC>(dst, stride, edge, w, h, angle),
         7 => z2_neon::<BPC>(dst, stride, edge, w, h, angle, max_width, max_height),
         8 => z3_neon::<BPC>(dst, stride, edge, w, h, angle),
