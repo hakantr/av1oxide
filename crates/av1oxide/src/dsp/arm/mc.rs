@@ -1187,8 +1187,7 @@ struct Dot4 {
 /// w = 4 yatay katsayılar (4 musluklu tablo, 2..5): `sdot` için 4 kez yinelenmiş.
 #[target_feature(enable = "neon")]
 #[inline]
-fn dot4_hazirla(tablo: usize, m: u8) -> Dot4 {
-    let k = MC_SUBPEL_FILTERS[3 + (tablo & 1)][usize::from(m) - 1];
+fn dot4_hazirla(k: &[i8; 8]) -> Dot4 {
     let b = u32::from_ne_bytes([k[2] as u8, k[3] as u8, k[4] as u8, k[5] as u8]);
     let i0 = load_u8x16(&DOT4_IDX);
     Dot4 {
@@ -1222,8 +1221,8 @@ const N4_IDX: [[u8; 8]; 4] = [
 /// w = 4 yatay katsayılar (NEON; `i16` şeritleri 2..5).
 #[target_feature(enable = "neon")]
 #[inline]
-fn n4_hazirla(tablo: usize, m: u8) -> int16x8_t {
-    katsayi_v(tablo, 4, m)
+fn n4_hazirla(k: &[i8; 8]) -> int16x8_t {
+    satir_katsayi(k)
 }
 
 /// İki satırın 4'er çıktısı, 4 musluk `i16` `mla` (NEON; [`yatay8`] ile aynı sonuç).
@@ -1241,6 +1240,45 @@ fn yatay4x2(s: &[u8], o0: usize, o1: usize, f: &int16x8_t) -> int16x8_t {
     vmlaq_laneq_s16::<5>(t, s3, *f)
 }
 
+/// w = 4 gövdesinin süzgeç satırları tek yazmaçta: düz [`MC_SUBPEL_FILTERS`] satır
+/// dizinleri, bit 0..8 yatay, bit 8..16 dikey + 1 (0: yalnız yatay). İki satır başvurusu
+/// put'ta 9. argümanı yığına itip girişe çerçeve ve `bl` getiriyordu.
+#[derive(Clone, Copy)]
+struct W4Suzgec(u32);
+
+impl W4Suzgec {
+    /// `tablo` / `m` ([`suzgec_satiri`] düzeni); `my == 0` ise yalnız yatay.
+    #[inline(always)]
+    fn yeni(yatay_tablo: usize, mx: u8, dikey_tablo: usize, h: usize, my: u8) -> Self {
+        let yatay = W4Suzgec::dizin(yatay_tablo, 4, mx);
+        let dikey = if my == 0 {
+            0
+        } else {
+            W4Suzgec::dizin(dikey_tablo, h, my) + 1
+        };
+        Self(yatay | (dikey << 8))
+    }
+
+    #[inline(always)]
+    fn dizin(tablo: usize, boyut: usize, m: u8) -> u32 {
+        let t = if boyut > 4 { tablo } else { 3 + (tablo & 1) };
+        (t * 15 + usize::from(m) - 1) as u32
+    }
+
+    #[inline(always)]
+    fn yatay(self) -> &'static [i8; 8] {
+        &MC_SUBPEL_FILTERS.as_flattened()[(self.0 & 0xFF) as usize]
+    }
+
+    #[inline(always)]
+    fn dikey(self) -> Option<&'static [i8; 8]> {
+        match (self.0 >> 8) & 0xFF {
+            0 => None,
+            d => Some(&MC_SUBPEL_FILTERS.as_flattened()[d as usize - 1]),
+        }
+    }
+}
+
 /// w = 4 yatay ve yatay + dikey gövdesi (`mx != 0`); yatay işlem ISA'ya göre.
 macro_rules! w4_govdesi {
     ($ad:ident, $tf:tt, $hazirla:ident, $yatay:ident) => {
@@ -1254,14 +1292,12 @@ macro_rules! w4_govdesi {
             src: &[u8],
             ss: usize,
             h: usize,
-            mx: u8,
-            my: u8,
-            filt: Filter2d,
+            suzgec: W4Suzgec,
         ) {
             let os = T::adim(os);
-            let k = $hazirla(filt.horizontal_table(), mx);
+            let k = $hazirla(suzgec.yatay());
             let mut y = 0;
-            if my == 0 {
+            let Some(fv_satir) = suzgec.dikey() else {
                 while y < h {
                     let t = $yatay(src, (y + 3) * ss + 2, (y + 4) * ss + 2, &k);
                     if T::PREP {
@@ -1273,8 +1309,8 @@ macro_rules! w4_govdesi {
                     y += 2;
                 }
                 return;
-            }
-            let fv = katsayi_v(filt.vertical_table(), h, my);
+            };
+            let fv = satir_katsayi(fv_satir);
             if h <= 4 {
                 // Durum: yatay satırlar y+2, y+3, y+4.
                 let a = vrshrq_n_s16::<2>($yatay(src, 2 * ss + 2, 3 * ss + 2, &k));
@@ -1291,8 +1327,10 @@ macro_rules! w4_govdesi {
                 }
                 return;
             }
-            if dikey_alti(filt, h) {
-                // 6 musluk (1..6). Durum: yatay satırlar y+1..y+5.
+            if fv_satir[0] == 0 && fv_satir[7] == 0 {
+                // 6 musluk (1..6; dış musluklar sıfır: sharp dışı tablolar ve sharp'ın
+                // dış muslukları sıfır satırları, sonuç 8 muslukla aynı). Durum: yatay
+                // satırlar y+1..y+5.
                 let a = vrshrq_n_s16::<2>($yatay(src, ss + 2, 2 * ss + 2, &k));
                 let b = vrshrq_n_s16::<2>($yatay(src, 3 * ss + 2, 4 * ss + 2, &k));
                 let c = vrshrq_n_s16::<2>($yatay(src, 5 * ss + 2, 6 * ss + 2, &k));
@@ -2676,7 +2714,20 @@ pub(super) fn put_neon<const BPC: u32, const FI: usize>(
                 return yatay8_yalniz::<u8>(dst, ds, src, ss, w, h, mx, filtre(FI));
             }
             if w == 4 {
-                return w4_neon::<u8>(dst, ds, src, ss, h, mx, my, filtre(FI));
+                return w4_neon::<u8>(
+                    dst,
+                    ds,
+                    src,
+                    ss,
+                    h,
+                    W4Suzgec::yeni(
+                        filtre(FI).horizontal_table(),
+                        mx,
+                        filtre(FI).vertical_table(),
+                        h,
+                        my,
+                    ),
+                );
             }
             sekiz_tap8::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
         }
@@ -2715,7 +2766,20 @@ pub(super) fn prep_neon<const BPC: u32, const FI: usize>(
                 return yatay8_yalniz::<i16>(tmp, (), src, ss, w, h, mx, filtre(FI));
             }
             if w == 4 {
-                return w4_neon::<i16>(tmp, (), src, ss, h, mx, my, filtre(FI));
+                return w4_neon::<i16>(
+                    tmp,
+                    (),
+                    src,
+                    ss,
+                    h,
+                    W4Suzgec::yeni(
+                        filtre(FI).horizontal_table(),
+                        mx,
+                        filtre(FI).vertical_table(),
+                        h,
+                        my,
+                    ),
+                );
             }
             sekiz_tap8::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
         }
@@ -2751,7 +2815,20 @@ pub(super) fn put_dot<const FI: usize>(
         return yatay8_yalniz_dot::<u8>(dst, ds, src, ss, w, h, mx, filtre(FI));
     }
     if w == 4 {
-        return w4_dot::<u8>(dst, ds, src, ss, h, mx, my, filtre(FI));
+        return w4_dot::<u8>(
+            dst,
+            ds,
+            src,
+            ss,
+            h,
+            W4Suzgec::yeni(
+                filtre(FI).horizontal_table(),
+                mx,
+                filtre(FI).vertical_table(),
+                h,
+                my,
+            ),
+        );
     }
     sekiz_tap8_dot::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
 }
@@ -2778,7 +2855,20 @@ pub(super) fn prep_dot<const FI: usize>(
         return yatay8_yalniz_dot::<i16>(tmp, (), src, ss, w, h, mx, filtre(FI));
     }
     if w == 4 {
-        return w4_dot::<i16>(tmp, (), src, ss, h, mx, my, filtre(FI));
+        return w4_dot::<i16>(
+            tmp,
+            (),
+            src,
+            ss,
+            h,
+            W4Suzgec::yeni(
+                filtre(FI).horizontal_table(),
+                mx,
+                filtre(FI).vertical_table(),
+                h,
+                my,
+            ),
+        );
     }
     sekiz_tap8_dot::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
 }
