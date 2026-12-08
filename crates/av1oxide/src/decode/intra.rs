@@ -1047,6 +1047,8 @@ struct McGeo<'a> {
     kaynak8: bool,
     /// `ok && kaynak8`: 8 bpc AVX512ICL OBMC komşu hızlı yolu tek bayrakla denetlenir.
     hizli8: bool,
+    /// `ok && kaynak16`: 10/12 bpc AVX512ICL OBMC komşu hızlı yolu tek bayrakla denetlenir.
+    hizli16: bool,
     /// 10/12 bpc doğrudan çağrı için aynı kanıt (`bpp == 2`, `2·w <= stride`,
     /// `data.len() >= h * stride + MC_KUYRUK`): süzgeç penceresi düzlemin
     /// içindeyken `simd16_sozlesmesi` kaynak koşulları blok başına denetim
@@ -1107,8 +1109,10 @@ fn mc_geo_kur<'a>(
                         .is_some_and(|v| v <= r.pic.data[p].len()),
                 uv_ayni: false,
                 hizli8: false,
+                hizli16: false,
             };
             g.hizli8 = g.ok && g.kaynak8;
+            g.hizli16 = g.ok && g.kaynak16;
         }
         let (u, v) = (satir[1], satir[2]);
         satir[1].uv_ayni = u.ok
@@ -1299,8 +1303,9 @@ fn mc_prep_onayli(
 /// olmaksızın `false` döner ve çağıran satır dışı yedeğe düşer.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-fn obmc_nb_hizli<const YATAY: bool, const NPL: usize>(
+fn obmc_nb_hizli<const YATAY: bool, const NPL: usize, const B16: bool>(
     t: crate::cpu::Avx512IclToken,
+    bmax: u16,
     geo: &[McGeo<'_>; 3],
     plane0: usize,
     lap: &mut [u8],
@@ -1316,7 +1321,7 @@ fn obmc_nb_hizli<const YATAY: bool, const NPL: usize>(
     ds: usize,
 ) -> bool {
     let g = &geo[plane0];
-    if !g.hizli8 | (f > 9) | ((NPL == 2) & !g.uv_ayni) {
+    if !(if B16 { g.hizli16 } else { g.hizli8 }) | (f > 9) | ((NPL == 2) & !g.uv_ayni) {
         return false;
     }
     let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
@@ -1326,7 +1331,8 @@ fn obmc_nb_hizli<const YATAY: bool, const NPL: usize>(
         return false;
     }
     let satir = if YATAY { (bh * 3) >> 2 } else { bh };
-    let son = dst_off + (satir - 1) * ds + pw;
+    let bpp = 1 + usize::from(B16);
+    let son = dst_off + (satir - 1) * ds + pw * bpp;
     for d in dsts.iter() {
         if son > d.len() {
             return false;
@@ -1336,22 +1342,44 @@ fn obmc_nb_hizli<const YATAY: bool, const NPL: usize>(
     {
         let mx_put = ((mvx & g.mmx) << g.shx) as u8;
         let my_put = ((mvy & g.mmy) << g.shy) as u8;
-        let dolgu = (dy as usize - 3) * g.stride + (dx as usize - 3);
+        let dolgu = (dy as usize - 3) * g.stride + (dx as usize - 3) * bpp;
         let fi = usize::from(f);
         for (p, d) in dsts.iter_mut().enumerate() {
             let src = &geo[plane0 + p].data[dolgu..];
-            mc_put_onayli(t, fi, lap, pw, src, g.stride, pw, ph, mx_put, my_put);
-            if YATAY {
-                crate::dsp::x86::mc_avx512::blend_h_onayli(t, &mut d[dst_off..], ds, lap, pw, bh);
+            let d = &mut d[dst_off..];
+            if B16 {
+                mc_put16_onayli(
+                    t,
+                    fi,
+                    lap,
+                    pw * 2,
+                    src,
+                    g.stride,
+                    pw,
+                    ph,
+                    mx_put,
+                    my_put,
+                    bmax,
+                );
+                if YATAY {
+                    crate::dsp::x86::mc16_karisim::blend_h16_onayli(t, d, ds, lap, pw, bh);
+                } else {
+                    crate::dsp::x86::mc16_karisim::blend_v16_onayli(t, d, ds, lap, pw, bh);
+                }
             } else {
-                crate::dsp::x86::mc_avx512::blend_v_onayli(t, &mut d[dst_off..], ds, lap, pw, bh);
+                mc_put_onayli(t, fi, lap, pw, src, g.stride, pw, ph, mx_put, my_put);
+                if YATAY {
+                    crate::dsp::x86::mc_avx512::blend_h_onayli(t, d, ds, lap, pw, bh);
+                } else {
+                    crate::dsp::x86::mc_avx512::blend_v_onayli(t, d, ds, lap, pw, bh);
+                }
             }
         }
         true
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (t, mvx, mvy, dsts, dst_off, lap, ds);
+        let _ = (t, mvx, mvy, dsts, dst_off, lap, ds, bmax, bpp);
         false
     }
 }
@@ -8976,7 +9004,12 @@ impl Dec<'_> {
         if !((dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h)) {
             // Sınır bloğu: 8 bpc AVX512ICL'de `mc_block_genel`'in yeniden türetmesi yerine
             // satır dışı kenar yolu (dav1d penceresi + `emu_edge`).
-            return ICL && self.mc_kenar_icl8(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out);
+            return ICL
+                && if g.bpp == 2 {
+                    self.mc_kenar_icl::<true>(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
+                } else {
+                    self.mc_kenar_icl::<false>(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
+                };
         }
         let bpp = usize::from(g.bpp);
         let dolgu_ofs = (dy as usize - 3) * ss + (dx as usize - 3) * bpp;
@@ -9062,15 +9095,15 @@ impl Dec<'_> {
         true
     }
 
-    /// [`Self::mc_sik`] sınır bloğu yolu (8 bpc AVX512ICL, ölçeksiz, iz kapalı): süzgeç
-    /// penceresi referans düzleminin dışına taşıyorsa dav1d `mc()` koşuluyla
+    /// [`Self::mc_sik`] sınır bloğu yolu (AVX512ICL, ölçeksiz, iz kapalı; `B16` = 10/12 bpc):
+    /// süzgeç penceresi referans düzleminin dışına taşıyorsa dav1d `mc()` koşuluyla
     /// (`recon_tmpl.c:966-990`; kesri sıfır eksende pay gerekmez) ya referansı doğrudan
     /// okur ya da `emu_edge` ile dolgu tamponu kurup çekirdeği ona uygular. Sonuç
     /// [`Self::mc_block_genel`] ile aynıdır; sağlanmayan koşulda yan etki (dolgu tamponu
     /// dışında) olmadan `false` döner ve çağıran genel yola düşer.
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn mc_kenar_icl8(
+    fn mc_kenar_icl<const B16: bool>(
         &mut self,
         plane: usize,
         ref_idx: usize,
@@ -9082,11 +9115,15 @@ impl Dec<'_> {
         filter2d: u8,
         out: &mut McOut<'_>,
     ) -> bool {
-        let Some(t) = self.bdsp.mc_paketli8() else {
+        let Some(t) = (if B16 {
+            self.bdsp.mc_paketli16()
+        } else {
+            self.bdsp.mc_paketli8()
+        }) else {
             return false;
         };
         let g = self.mc_geo[ref_idx][plane];
-        if !g.hizli8 | (filter2d > 9) {
+        if !(if B16 { g.hizli16 } else { g.hizli8 }) | (filter2d > 9) {
             return false;
         }
         let (pw, ph) = (bw4 * g.hm, bh4 * g.vm);
@@ -9097,6 +9134,7 @@ impl Dec<'_> {
         {
             return false;
         }
+        let bpp = 1 + usize::from(B16);
         let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
         let mx_put = ((mvx & g.mmx) << g.shx) as u8;
         let my_put = ((mvy & g.mmy) << g.shy) as u8;
@@ -9105,16 +9143,16 @@ impl Dec<'_> {
         let (pwi, phi) = (pw as i32, ph as i32);
         let (mxn, myn) = (i32::from(mx_put != 0), i32::from(my_put != 0));
         let ss = g.stride;
-        let dolgu_ofs = (i64::from(dy) - 3) * ss as i64 + (i64::from(dx) - 3);
+        let dolgu_ofs = (i64::from(dy) - 3) * ss as i64 + (i64::from(dx) - 3) * bpp as i64;
         let dogrudan = !((dx < 3 * mxn)
             | (dy < 3 * myn)
             | (dx + pwi + 4 * mxn > g.w)
             | (dy + phi + 4 * myn > g.h))
             && dolgu_ofs >= 0
-            && ss >= pw + 7
+            && ss >= (pw + 7) * bpp
             && (ph + 6)
                 .checked_mul(ss)
-                .and_then(|v| v.checked_add(pw + 7 + crate::dsp::mc::MC_KUYRUK))
+                .and_then(|v| v.checked_add((pw + 7) * bpp + crate::dsp::mc::MC_KUYRUK))
                 .and_then(|v| v.checked_add(dolgu_ofs as usize))
                 .is_some_and(|son| son <= g.data.len());
         let f = usize::from(filter2d);
@@ -9131,34 +9169,49 @@ impl Dec<'_> {
                 dx - 3,
                 dy - 3,
                 &mut self.scratch.emu_edge,
-                192,
+                192 * bpp,
                 g.data,
                 ss,
                 bd,
                 bmax,
             );
-            (&self.scratch.emu_edge, 192)
+            (&self.scratch.emu_edge, 192 * bpp)
         };
         match out {
             McOut::Pic { plane, x, y } => {
                 let off = self.pic.off(*plane, *x, *y);
                 let ds = self.pic.stride[*plane];
                 let dst = &mut self.pic.data[*plane][off..];
-                if (ds >= pw) && (ph - 1).saturating_mul(ds) + pw <= dst.len() {
-                    mc_put_onayli(t, f, dst, ds, src, sstride, pw, ph, mx_put, my_put);
+                if (ds >= pw * bpp) && (ph - 1).saturating_mul(ds) + pw * bpp <= dst.len() {
+                    if B16 {
+                        mc_put16_onayli(t, f, dst, ds, src, sstride, pw, ph, mx_put, my_put, bmax);
+                    } else {
+                        mc_put_onayli(t, f, dst, ds, src, sstride, pw, ph, mx_put, my_put);
+                    }
                     return true;
                 }
             }
             McOut::Bytes { dst, stride, off } => {
                 let dst = &mut dst[*off..];
-                if (*stride >= pw) && (ph - 1).saturating_mul(*stride) + pw <= dst.len() {
-                    mc_put_onayli(t, f, dst, *stride, src, sstride, pw, ph, mx_put, my_put);
+                if (*stride >= pw * bpp) && (ph - 1).saturating_mul(*stride) + pw * bpp <= dst.len()
+                {
+                    if B16 {
+                        mc_put16_onayli(
+                            t, f, dst, *stride, src, sstride, pw, ph, mx_put, my_put, bmax,
+                        );
+                    } else {
+                        mc_put_onayli(t, f, dst, *stride, src, sstride, pw, ph, mx_put, my_put);
+                    }
                     return true;
                 }
             }
             McOut::Prep { tmp } => {
                 if pw * ph <= tmp.len() {
-                    mc_prep_onayli(t, f, tmp, src, sstride, pw, ph, mx_put, my_put);
+                    if B16 {
+                        mc_prep16_onayli(t, f, tmp, src, sstride, pw, ph, mx_put, my_put, bmax);
+                    } else {
+                        mc_prep_onayli(t, f, tmp, src, sstride, pw, ph, mx_put, my_put);
+                    }
                     return true;
                 }
             }
@@ -10181,11 +10234,35 @@ impl Dec<'_> {
         h4: usize,
     ) -> Result<()> {
         if ICL
-            && let Some(tok) = self.bdsp.mc_paketli8()
             && t::BLOCK_DIMENSIONS[usize::from(bs)][0] >= 2
             && t::BLOCK_DIMENSIONS[usize::from(bs)][1] >= 2
         {
-            return self.obmc_icl8::<1>(tok, plane, [dst], dst_stride, bs, bx4, by4, w4, h4);
+            if let Some(tok) = self.bdsp.mc_paketli8() {
+                return self.obmc_icl8::<1, false>(
+                    tok,
+                    plane,
+                    [dst],
+                    dst_stride,
+                    bs,
+                    bx4,
+                    by4,
+                    w4,
+                    h4,
+                );
+            }
+            if let Some(tok) = self.bdsp.mc_paketli16() {
+                return self.obmc_icl8::<1, true>(
+                    tok,
+                    plane,
+                    [dst],
+                    dst_stride,
+                    bs,
+                    bx4,
+                    by4,
+                    w4,
+                    h4,
+                );
+            }
         }
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
         let ss_hor = if plane != 0 { self.ss_hor } else { 0 };
@@ -10342,7 +10419,7 @@ impl Dec<'_> {
     /// baskısı kendi değişmezleriyle sınırlı kalır); kroma çiftinde (`NPL = 2`) komşu
     /// geometrisi U ve V için ortaktır.
     #[allow(clippy::too_many_arguments)]
-    fn obmc_icl8<const NPL: usize>(
+    fn obmc_icl8<const NPL: usize, const B16: bool>(
         &mut self,
         tok: crate::cpu::Avx512IclToken,
         plane0: usize,
@@ -10363,7 +10440,7 @@ impl Dec<'_> {
         };
         let (h_mul, v_mul) = (4 >> ss_hor, 4 >> ss_ver);
         if self.by > self.row_start && (plane0 == 0 || bw * h_mul + bh * v_mul >= 16) {
-            self.obmc_ust::<NPL>(
+            self.obmc_ust::<NPL, B16>(
                 tok,
                 plane0,
                 &mut dsts,
@@ -10375,7 +10452,7 @@ impl Dec<'_> {
             )?;
         }
         if self.bx > self.col_start {
-            self.obmc_sol::<NPL>(
+            self.obmc_sol::<NPL, B16>(
                 tok,
                 plane0,
                 &mut dsts,
@@ -10392,7 +10469,7 @@ impl Dec<'_> {
     /// [`Self::obmc_icl8`] üst komşular (`blend_h`).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn obmc_ust<const NPL: usize>(
+    fn obmc_ust<const NPL: usize, const B16: bool>(
         &mut self,
         tok: crate::cpu::Avx512IclToken,
         plane0: usize,
@@ -10404,6 +10481,8 @@ impl Dec<'_> {
         w4: usize,
     ) -> Result<()> {
         let (sbx, sby) = (self.bx, self.by);
+        let bpp = 1 + usize::from(B16);
+        let bmax = self.bd.max_sample() as u16;
         let oh4 = bh.min(16) >> 1;
         let mc_h4 = (oh4 * 3 + 3) >> 2;
         let (ph, bhh) = (mc_h4 * v_mul, v_mul * oh4);
@@ -10420,8 +10499,9 @@ impl Dec<'_> {
                 let f2d = t::FILTER_2D[usize::from(ab.filter[1][bx4 + x + 1])]
                     [usize::from(ab.filter[0][bx4 + x + 1])];
                 let ref_i = usize::from(a_r.ref_pair[0] as u8 - 1);
-                if !obmc_nb_hizli::<true, NPL>(
+                if !obmc_nb_hizli::<true, NPL, B16>(
                     tok,
+                    bmax,
                     &self.mc_geo[ref_i],
                     plane0,
                     &mut self.scratch.lap,
@@ -10433,7 +10513,7 @@ impl Dec<'_> {
                     ph,
                     bhh,
                     dsts,
-                    x * h_mul,
+                    x * h_mul * bpp,
                     dst_stride,
                 ) {
                     for (p, d) in dsts.iter_mut().enumerate() {
@@ -10446,7 +10526,7 @@ impl Dec<'_> {
                             mc_h4,
                             a_r.mv[0],
                             f2d,
-                            &mut d[x * h_mul..],
+                            &mut d[x * h_mul * bpp..],
                             dst_stride,
                             h_mul * ow4,
                             bhh,
@@ -10464,7 +10544,7 @@ impl Dec<'_> {
     /// (dav1d `recon_tmpl.c:1093`; `f2d` de `by4 + y + 1`'den gelir).
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
-    fn obmc_sol<const NPL: usize>(
+    fn obmc_sol<const NPL: usize, const B16: bool>(
         &mut self,
         tok: crate::cpu::Avx512IclToken,
         plane0: usize,
@@ -10476,6 +10556,7 @@ impl Dec<'_> {
         h4: usize,
     ) -> Result<()> {
         let (sbx, sby) = (self.bx, self.by);
+        let bmax = self.bd.max_sample() as u16;
         let ow4 = bw.min(16) >> 1;
         let (pw, bw_px) = (ow4 * h_mul, h_mul * ow4);
         let (mut y, mut i, max_i) = (0usize, 0usize, max_n.min(4));
@@ -10490,8 +10571,9 @@ impl Dec<'_> {
                 let f2d = t::FILTER_2D[usize::from(lf.filter[1][by4 + y + 1])]
                     [usize::from(lf.filter[0][by4 + y + 1])];
                 let ref_i = usize::from(l_r.ref_pair[0] as u8 - 1);
-                if !obmc_nb_hizli::<false, NPL>(
+                if !obmc_nb_hizli::<false, NPL, B16>(
                     tok,
+                    bmax,
                     &self.mc_geo[ref_i],
                     plane0,
                     &mut self.scratch.lap,
@@ -10636,17 +10718,12 @@ impl Dec<'_> {
         let stride = self.pic.stride[1];
         let mut d1 = core::mem::take(&mut self.pic.data[1]);
         let mut d2 = core::mem::take(&mut self.pic.data[2]);
-        let r = self.obmc_icl8::<2>(
-            tok,
-            1,
-            [&mut d1[off1..], &mut d2[off2..]],
-            stride,
-            bs,
-            bx4,
-            by4,
-            w4,
-            h4,
-        );
+        let dsts = [&mut d1[off1..], &mut d2[off2..]];
+        let r = if self.pic.bpp == 1 {
+            self.obmc_icl8::<2, false>(tok, 1, dsts, stride, bs, bx4, by4, w4, h4)
+        } else {
+            self.obmc_icl8::<2, true>(tok, 1, dsts, stride, bs, bx4, by4, w4, h4)
+        };
         self.pic.data[1] = d1;
         self.pic.data[2] = d2;
         r
@@ -10715,7 +10792,11 @@ impl Dec<'_> {
         let off = self.pic.off(0, bx * 4, by * 4);
         let stride = self.pic.stride[0];
         let mut dst = core::mem::take(&mut self.pic.data[0]);
-        let r = self.obmc_icl8::<1>(tok, 0, [&mut dst[off..]], stride, bs, bx4, by4, w4, h4);
+        let r = if self.pic.bpp == 1 {
+            self.obmc_icl8::<1, false>(tok, 0, [&mut dst[off..]], stride, bs, bx4, by4, w4, h4)
+        } else {
+            self.obmc_icl8::<1, true>(tok, 0, [&mut dst[off..]], stride, bs, bx4, by4, w4, h4)
+        };
         self.pic.data[0] = dst;
         r?;
         if self.pic.stride[1] == self.pic.stride[2] {
@@ -10924,11 +11005,12 @@ impl Dec<'_> {
         if b.comp_type != COMP_INTER_NONE {
             self.recon_b_inter_compound::<ICL>(bs, b)
         } else {
-            let hizli = if ICL && let Some(tok) = self.bdsp.mc_paketli8() {
-                self.recon_single_icl8(tok, bs, b)?
-            } else {
-                false
-            };
+            let hizli =
+                if ICL && let Some(tok) = self.bdsp.mc_paketli8().or(self.bdsp.mc_paketli16()) {
+                    self.recon_single_icl8(tok, bs, b)?
+                } else {
+                    false
+                };
             if !hizli {
                 self.recon_b_inter_single::<ICL>(bs, b)?;
             }
@@ -11631,7 +11713,7 @@ impl Dec<'_> {
                 && b_dim[1] >= 2
                 && self.pic.stride[1] == self.pic.stride[2]
             {
-                self.bdsp.mc_paketli8()
+                self.bdsp.mc_paketli8().or(self.bdsp.mc_paketli16())
             } else {
                 None
             };

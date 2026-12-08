@@ -36,7 +36,7 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::mem::{chunk, chunk_mut, load_u8x16, load_u8x32, store_u8x8, store_u8x16, store_u8x32};
-use crate::cpu::Avx2Token;
+use crate::cpu::{Avx2Token, Avx512IclToken};
 use crate::dsp::mc::{BlendDirFn, BlendFn, karisim16_sozlesmesi, skaler_devri_say};
 use crate::dsp::mc_tables::OBMC_MASKS;
 use crate::dsp::scalar::mc as scalar;
@@ -423,6 +423,62 @@ fn blend_h16_giris(
             32 => blend_h_govde::<32>(dst, ds, tmp, h),
             64 => blend_h_govde::<64>(dst, ds, tmp, h),
             _ => blend_h_govde::<128>(dst, ds, tmp, h),
+        }
+    }
+}
+
+/// 16 bpc `blend_h` doğrudan çağrısı (OBMC, AVX512ICL): çağıran
+/// [`karisim16_sozlesmesi`] koşullarını (şekil, `tmp`/hedef uzunluğu; sözleşme dışı
+/// `bdmax` OBMC çağrılarında oluşmaz) kendi değişmezleriyle sağlamıştır; belirteç
+/// AVX512ICL tespitinin kanıtıdır. Gövdeler dilim denetimlidir (ihlal panik).
+pub fn blend_h16_onayli(
+    _t: Avx512IclToken,
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &[u8],
+    w: usize,
+    h: usize,
+) {
+    if w == 2 {
+        return blend_h_iki(dst, ds, tmp, h);
+    }
+    // SAFETY: (1) ISA: belirteç AVX512ICL (AVX2'yi kapsar) tespitinin kanıtıdır. (2) sınır:
+    // çağıran `tmp`'nin `w·h` pikselini ve hedefte yazılan `(h·3) >> 2` satır × `2w`
+    // baytı doğruladı; erişimler denetimlidir (ihlal panik). (3) hizalama/takma ad: `dst`
+    // tek `&mut`, `tmp` `&`.
+    unsafe {
+        match w {
+            4 => blend_h_govde::<4>(dst, ds, tmp, h),
+            8 => blend_h_govde::<8>(dst, ds, tmp, h),
+            16 => super::mc16_karisim_avx512::blend_h_govde::<16>(dst, ds, tmp, h),
+            32 => super::mc16_karisim_avx512::blend_h_govde::<32>(dst, ds, tmp, h),
+            64 => super::mc16_karisim_avx512::blend_h_govde::<64>(dst, ds, tmp, h),
+            _ => super::mc16_karisim_avx512::blend_h_govde::<128>(dst, ds, tmp, h),
+        }
+    }
+}
+
+/// 16 bpc `blend_v` doğrudan çağrısı ([`blend_h16_onayli`] gibi).
+pub fn blend_v16_onayli(
+    _t: Avx512IclToken,
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &[u8],
+    w: usize,
+    h: usize,
+) {
+    if w == 2 {
+        return blend_v_iki(dst, ds, tmp, h);
+    }
+    // SAFETY: (1) ISA: belirteç AVX512ICL (AVX2'yi kapsar) tespitinin kanıtıdır. (2) sınır:
+    // çağıran `tmp`'nin `w·h` pikselini ve hedefte `h` satır × `2w` baytı doğruladı;
+    // erişimler denetimlidir (ihlal panik). (3) hizalama/takma ad: `dst` tek `&mut`, `tmp` `&`.
+    unsafe {
+        match w {
+            4 => blend_v_govde::<4>(dst, ds, tmp, h),
+            8 => blend_v_govde::<8>(dst, ds, tmp, h),
+            16 => super::mc16_karisim_avx512::blend_v_govde::<16>(dst, ds, tmp, h),
+            _ => super::mc16_karisim_avx512::blend_v_govde::<32>(dst, ds, tmp, h),
         }
     }
 }

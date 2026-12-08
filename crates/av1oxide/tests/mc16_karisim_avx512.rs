@@ -251,3 +251,60 @@ fn p36_karisim16_avx512_sozlesme_disi_skalere_devreder() {
         "üç sözleşme dışı çağrı sayılmalı"
     );
 }
+
+/// OBMC doğrudan (onaylı) 16 bpc karışım: giriş sözleşmesi denetimi olmadan çağrılan
+/// `blend_v16_onayli` / `blend_h16_onayli` sözleşmedeki her şekil için skalerle bit-exact
+/// olmalı ve hedefte yazılan satırların ötesine yazmamalı.
+#[test]
+fn blend16_onayli_skalerle_bit_exact_ve_sentinel() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use av1oxide::dsp::x86::mc16_karisim::{blend_h16_onayli, blend_v16_onayli};
+        let Some(t) =
+            av1oxide::dsp::DspDispatch::select(av1oxide::cpu::CpuFlags::detect()).avx512icl_token()
+        else {
+            on_kosul::eksik(
+                "mc16_karisim_avx512::blend16_onayli_skalerle_bit_exact_ve_sentinel",
+                Neden::isa(),
+                "16 bpc OBMC doğrudan karışım AVX512ICL ister",
+            );
+            return;
+        };
+        let mut rng = Rng(0x0bad_5eed_1234_9a11);
+        let mut cagri = 0usize;
+        for (bd, max) in [(BitDepth::Ten, 1023u16), (BitDepth::Twelve, 4095)] {
+            let sk = McDsp::scalar_for(bd);
+            // (yatay mı, w aralığı, h aralığı)
+            for (yatay, wa, ha) in [(false, (2, 32), (2, 128)), (true, (2, 128), (2, 32))] {
+                let mut w = wa.0;
+                while w <= wa.1 {
+                    let mut h = ha.0;
+                    while h <= ha.1 {
+                        for &ds in &[2 * w, 2 * w + 10, 2 * w + 64] {
+                            for desen in 0..3u8 {
+                                let tmp = pikseller(&mut rng, desen, w * h, true, max);
+                                let d0 = hedef(&mut rng, desen, w, h, ds, max);
+                                let (mut a, mut b) = (d0.clone(), d0.clone());
+                                if yatay {
+                                    blend_h16_onayli(t, &mut a, ds, &tmp, w, h);
+                                    (sk.blend_h)(&mut b, ds, &tmp, w, h, bd, max);
+                                } else {
+                                    blend_v16_onayli(t, &mut a, ds, &tmp, w, h);
+                                    (sk.blend_v)(&mut b, ds, &tmp, w, h, bd, max);
+                                }
+                                let ctx =
+                                    format!("{bd:?} yatay={yatay} {w}x{h} ds={ds} desen={desen}");
+                                assert_eq!(a, b, "{ctx}");
+                                assert!(nobetci_saglam(&a, w, h, ds), "{ctx} nöbetçi");
+                                cagri += 1;
+                            }
+                        }
+                        h *= 2;
+                    }
+                    w *= 2;
+                }
+            }
+        }
+        println!("16 bpc OBMC doğrudan karışım: {cagri} çağrı skalerle bit-exact");
+    }
+}
