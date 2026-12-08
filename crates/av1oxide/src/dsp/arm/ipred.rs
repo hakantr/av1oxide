@@ -2069,11 +2069,11 @@ pub(super) fn angular_neon<const BPC: u32, const MODE: usize>(
         3 => splat_dc_neon::<BPC>(dst, stride, w, h, dc_gen_left_neon::<BPC>(edge, h) as u16),
         4 => splat_dc_neon::<BPC>(dst, stride, w, h, dc_gen_top_neon::<BPC>(edge, w) as u16),
         5 => splat_dc_neon::<BPC>(dst, stride, w, h, 1u16 << (BPC - 1)),
-        // 8 bpc yönlü: u8x16 çekirdekleri (ipred8). Z3 4×N, 4 sütunluk gövde
-        // gelene kadar i16 yolunda kalır (u8 sütun+devrik düzeni 4x4'te daha yavaş).
+        // 8 bpc yönlü: u8x16 çekirdekleri (ipred8). Z3 4x8 / 4x16 i16 yolunda
+        // kalır (u8 sütun+devrik düzeni w = 4'te daha yavaş; 4x4 ayrı gövdede).
         6 if BPC == 8 => super::ipred8::z1(dst, stride, edge, w, h, angle),
         7 if BPC == 8 => super::ipred8::z2(dst, stride, edge, w, h, angle, max_width, max_height),
-        8 if BPC == 8 && w > 4 => super::ipred8::z3(dst, stride, edge, w, h, angle),
+        8 if BPC == 8 && (w > 4 || h == 4) => super::ipred8::z3(dst, stride, edge, w, h, angle),
         6 => z1_neon::<BPC>(dst, stride, edge, w, h, angle),
         7 => z2_neon::<BPC>(dst, stride, edge, w, h, angle, max_width, max_height),
         8 => z3_neon::<BPC>(dst, stride, edge, w, h, angle),

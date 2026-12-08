@@ -1,8 +1,10 @@
 //! aarch64 NEON 8 bpc yönlü tahmin (`Z1` / `Z2` / `Z3`, `u8x16` şerit
 //! çekirdekleri): tüm blok boyutları ve açılar, kenar süzgeci / yukarı
 //! örnekleme bayrakları (`enable`, `is_sm`), `max_width` / `max_height`
-//! kırpmaları, tam sığan kenar tamponu ve tekil stride ile skaler gövdeyle bit
-//! düzeyinde aynı sonuç (blok dışı baytlar dahil).
+//! kırpmaları, tekil stride ve iki tür kenar tamponu ile skaler gövdeyle bit
+//! düzeyinde aynı sonuç (blok dışı baytlar dahil). Kenar tamponu ya tam sığar
+//! (genel yol) ya da iki yanı rastgele baytlarla genişletilir (4x4 gövdelerinin
+//! tek `16` baytlık yükleme yolu; okuma aralığı dışı baytlar sonucu etkilememeli).
 //!
 //! Kenar dağılımları: düzgün, ikili uç (0/255), yüksek / düşük bölge (yukarı
 //! örneklemenin 0..255 kıstırması), sert basamak ve rampa (süzgeç yuvarlaması).
@@ -78,7 +80,8 @@ fn z1_z2_z3_8bpc_tum_boyut_ve_acilar_skalerle_bit_ayni() {
         (7, IntraPredMode::Z2, 93..180),
         (8, IntraPredMode::Z3, 183..270),
     ] {
-        for a in acilar.step_by(3) {
+        // Tüm açılar (1'er adım): süzgeç gücü / yukarı örnekleme eşikleri dahil.
+        for a in acilar.clone() {
             for &w in &boyutlar {
                 for &h in &boyutlar {
                     if w > 4 * h || h > 4 * w {
@@ -91,8 +94,21 @@ fn z1_z2_z3_8bpc_tum_boyut_ve_acilar_skalerle_bit_ayni() {
                         };
                         for tur in 0..12u64 {
                             // Tam sığan kenar: [topleft − back, topleft + front].
-                            let mut edge = vec![0u8; back + front + 1];
-                            kenar_doldur(&mut rng, &mut edge, tur);
+                            let mut ic = vec![0u8; back + front + 1];
+                            kenar_doldur(&mut rng, &mut ic, tur);
+                            // Tek turlarda kenarın iki yanı rastgele baytlarla
+                            // genişletilir (geniş yükleme yolları; okuma aralığı
+                            // dışındaki baytlar sonucu etkilememeli).
+                            let pay = if tur % 2 == 1 {
+                                16 + rng.below(9) as usize
+                            } else {
+                                0
+                            };
+                            let mut edge: Vec<u8> =
+                                (0..pay).map(|_| rng.below(256) as u8).collect();
+                            edge.extend_from_slice(&ic);
+                            edge.extend((0..pay).map(|_| rng.below(256) as u8));
+                            let back = back + pay;
                             let (mw, mh) = match tur % 3 {
                                 0 => (w, h),
                                 1 => (
