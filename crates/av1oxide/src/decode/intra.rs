@@ -10652,6 +10652,127 @@ impl Dec<'_> {
         r
     }
 
+    /// Tek referanslı blok, 8 bpc AVX512ICL hızlı gövdesi: warp, interintra, alt-8x8 kroma
+    /// ve kromasız blok yok. [`Self::recon_b_inter_single`] ile aynı çıktı; o işlevin bu
+    /// durumlar için taşıdığı kollar (ve yazmaç baskısı) burada yoktur. Koşullar
+    /// sağlanmazsa yan etkisiz `Ok(false)`; çağıran genel gövdeye düşer.
+    fn recon_single_icl8(
+        &mut self,
+        tok: crate::cpu::Avx512IclToken,
+        bs: u8,
+        b: &Av1Block,
+    ) -> Result<bool> {
+        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
+        let (bw4, bh4) = (usize::from(b_dim[0]), usize::from(b_dim[1]));
+        let (ss_hor, ss_ver) = (self.ss_hor, self.ss_ver);
+        let ref0 = usize::from(b.ref0 as u8);
+        if !self.has_chroma
+            || bw4 <= ss_hor
+            || bh4 <= ss_ver
+            || b.interintra_type != 0
+            || b.motion_mode == MM_WARP
+            || (b.inter_mode == GLOBALMV && self.gmv_warp_allowed[ref0])
+        {
+            return Ok(false);
+        }
+        let (bx, by) = (self.bx, self.by);
+        let obmc = b.motion_mode == MM_OBMC;
+        self.mc_block::<true>(
+            0,
+            ref0,
+            bx,
+            by,
+            bw4,
+            bh4,
+            b.mv[0],
+            b.filter2d,
+            McOut::Pic {
+                plane: 0,
+                x: bx * 4,
+                y: by * 4,
+            },
+        )?;
+        let (cx, cy) = ((bx >> ss_hor) * 4, (by >> ss_ver) * 4);
+        if !obmc {
+            if self.mc_sik_uv(
+                ref0,
+                bx & !ss_hor,
+                by & !ss_ver,
+                bw4,
+                bh4,
+                b.mv[0],
+                b.filter2d,
+                cx,
+                cy,
+            ) {
+                return Ok(true);
+            }
+            self.uv_yedek(b, bs, bw4, bh4, false)?;
+            return Ok(true);
+        }
+        let (bx4, by4) = (bx & 31, by & 31);
+        let (w4, h4) = (bw4.min(self.bw - bx), bh4.min(self.bh - by));
+        let off = self.pic.off(0, bx * 4, by * 4);
+        let stride = self.pic.stride[0];
+        let mut dst = core::mem::take(&mut self.pic.data[0]);
+        let r = self.obmc_icl8::<1>(tok, 0, [&mut dst[off..]], stride, bs, bx4, by4, w4, h4);
+        self.pic.data[0] = dst;
+        r?;
+        if self.pic.stride[1] == self.pic.stride[2] {
+            self.uv_obmc_icl8(tok, b, bs, bw4, bh4, bx4, by4, w4, h4)?;
+        } else {
+            self.uv_yedek(b, bs, bw4, bh4, true)?;
+        }
+        Ok(true)
+    }
+
+    /// [`Self::recon_single_icl8`] kroma yedeği: düzlem düzlem [`Self::mc_block`] (+ OBMC).
+    /// Satır dışı; sık yolun yazmaç baskısını artırmaz.
+    #[inline(never)]
+    #[cold]
+    fn uv_yedek(
+        &mut self,
+        b: &Av1Block,
+        bs: u8,
+        cbw4: usize,
+        cbh4: usize,
+        obmc: bool,
+    ) -> Result<()> {
+        let (ss_hor, ss_ver) = (self.ss_hor, self.ss_ver);
+        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
+        let (bx4, by4) = (self.bx & 31, self.by & 31);
+        let w4 = usize::from(b_dim[0]).min(self.bw - self.bx);
+        let h4 = usize::from(b_dim[1]).min(self.bh - self.by);
+        let (dst_x, dst_y) = ((self.bx >> ss_hor) * 4, (self.by >> ss_ver) * 4);
+        for pl in 1..3 {
+            self.mc_block::<true>(
+                pl,
+                usize::from(b.ref0 as u8),
+                self.bx & !ss_hor,
+                self.by & !ss_ver,
+                cbw4,
+                cbh4,
+                b.mv[0],
+                b.filter2d,
+                McOut::Pic {
+                    plane: pl,
+                    x: dst_x,
+                    y: dst_y,
+                },
+            )?;
+            if obmc {
+                let dst_off = self.pic.off(pl, dst_x, dst_y);
+                let stride = self.pic.stride[pl];
+                let mut dst = core::mem::take(&mut self.pic.data[pl]);
+                let r =
+                    self.obmc_block::<true>(pl, &mut dst[dst_off..], stride, bs, bx4, by4, w4, h4);
+                self.pic.data[pl] = dst;
+                r?;
+            }
+        }
+        Ok(())
+    }
+
     /// Interintra birleştirme (`recon_tmpl.c:1665-1703` / `1860-1900`).
     #[allow(clippy::too_many_arguments)]
     fn interintra_plane(
@@ -10803,7 +10924,14 @@ impl Dec<'_> {
         if b.comp_type != COMP_INTER_NONE {
             self.recon_b_inter_compound::<ICL>(bs, b)
         } else {
-            self.recon_b_inter_single::<ICL>(bs, b)?;
+            let hizli = if ICL && let Some(tok) = self.bdsp.mc_paketli8() {
+                self.recon_single_icl8(tok, bs, b)?
+            } else {
+                false
+            };
+            if !hizli {
+                self.recon_b_inter_single::<ICL>(bs, b)?;
+            }
             self.tl_4x4_filter = b.filter2d;
             Ok(())
         }
