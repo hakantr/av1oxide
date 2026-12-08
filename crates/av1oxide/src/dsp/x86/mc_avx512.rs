@@ -39,8 +39,8 @@ pub(crate) use super::mc::{
 /// Çözücünün doğrudan çağrıları (`decode::intra`): gövde AVX2 modülündedir.
 pub(crate) use super::mc_karisim::{blend_h_onayli, blend_v_onayli};
 use super::mem::{
-    chunk, chunk_mut, load_u8_kz, load_u8x16, load_u8x32, load_u8x64, store_i16x16, store_i16x32,
-    store_u8x16, store_u8x32, store_u8x64,
+    chunk, chunk_mut, kopya_satirlar, load_u8_kz, load_u8x16, load_u8x32, load_u8x64, store_i16x16,
+    store_i16x32, store_u8x16, store_u8x32, store_u8x64,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Filter2d, McPrepFn, McPutFn};
@@ -1585,4 +1585,21 @@ fn iki<const NH: usize, const NV: usize, const PREP: bool, const BIL: bool>(
             m = kaydir(m, NV, m[NV - 1]);
         }
     }
+}
+
+/// Tam piksel `put` blok kopyası (kesirsiz MV, blok kaynak düzleminin içinde):
+/// `ph` satır × `N` bayt; sınır denetimi bir kez yapılır, satır döngüsü
+/// denetimsizdir ([`kopya_satirlar`]). Doğrudan `put`'a dağıtım katmanlarını
+/// atlar (dav1d `mc()` kesirsiz kopyası).
+#[inline(always)]
+pub fn kopya_blok<const N: usize>(
+    dst: &mut [u8],
+    doff: usize,
+    ds: usize,
+    src: &[u8],
+    soff: usize,
+    ss: usize,
+    ph: usize,
+) {
+    kopya_satirlar::<N>(&mut dst[doff..], ds, src, soff, ss, ph);
 }

@@ -1175,6 +1175,26 @@ fn mc_prep_cagir(
     (mc.mct[f])(tmp, src, src_stride, w, h, mx, my, bd, bmax);
 }
 
+/// Tam piksel `put` blok kopyası: `ph` satır × `N` bayt (sınır denetimi bir kez).
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn tam_kopya<const N: usize>(
+    dst: &mut [u8],
+    doff: usize,
+    ds: usize,
+    src: &[u8],
+    soff: usize,
+    ss: usize,
+    ph: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    crate::dsp::x86::mc_avx512::kopya_blok::<N>(dst, doff, ds, src, soff, ss, ph);
+    #[cfg(not(target_arch = "x86_64"))]
+    for r in 0..ph {
+        dst[doff + r * ds..][..N].copy_from_slice(&src[soff + r * ss..][..N]);
+    }
+}
+
 /// 8 bpc AVX512ICL doğrudan `put`: çağıran sözleşmeyi sağlamıştır
 /// (`x86::mc::put_dogrudan_onayli`). x86 dışında erişilmez (`mc_paketli8` boş).
 #[inline(always)]
@@ -8854,26 +8874,23 @@ impl Dec<'_> {
         let data = g.data;
         if let McOut::Pic { plane: dp, x, y } = *out
             && (mx_put | my_put) == 0
-            && g.bpp == 1
+            && (g.bpp == 1 || g.bpp == 2)
             && (dx >= 0)
             && (dy >= 0)
             && (dx + pwi <= g.w)
             && (dy + phi <= g.h)
         {
-            let so = dy as usize * ss + dx as usize;
+            let bpp = usize::from(g.bpp);
+            let so = dy as usize * ss + dx as usize * bpp;
             let off = self.pic.off(dp, x, y);
             let ds = self.pic.stride[dp];
             let dst = &mut self.pic.data[dp];
             macro_rules! satirlar {
                 ($n:literal) => {
-                    for r in 0..ph {
-                        let sr = so + r * ss;
-                        let dr = off + r * ds;
-                        dst[dr..dr + $n].copy_from_slice(&data[sr..sr + $n]);
-                    }
+                    tam_kopya::<$n>(dst, off, ds, data, so, ss, ph)
                 };
             }
-            match pw {
+            match pw * bpp {
                 2 => satirlar!(2),
                 4 => satirlar!(4),
                 8 => satirlar!(8),
@@ -8881,6 +8898,7 @@ impl Dec<'_> {
                 32 => satirlar!(32),
                 64 => satirlar!(64),
                 128 => satirlar!(128),
+                256 => satirlar!(256),
                 _ => return false,
             }
             return true;
@@ -9012,26 +9030,22 @@ impl Dec<'_> {
         let (d1, d2) = (g.data, self.mc_geo[ref_idx][2].data);
         let (off1, off2) = (self.pic.off(1, x, y), self.pic.off(2, x, y));
         if (mx_put | my_put) == 0
-            && g.bpp == 1
+            && (g.bpp == 1 || g.bpp == 2)
             && (dx >= 0)
             && (dy >= 0)
             && (dx + pwi <= g.w)
             && (dy + phi <= g.h)
         {
-            let so = dy as usize * ss + dx as usize;
+            let bpp = usize::from(g.bpp);
+            let so = dy as usize * ss + dx as usize * bpp;
             macro_rules! satirlar {
                 ($n:literal) => {{
                     for (pl, off, data) in [(1usize, off1, d1), (2usize, off2, d2)] {
-                        let dst = &mut self.pic.data[pl];
-                        for r in 0..ph {
-                            let sr = so + r * ss;
-                            let dr = off + r * ds;
-                            dst[dr..dr + $n].copy_from_slice(&data[sr..sr + $n]);
-                        }
+                        tam_kopya::<$n>(&mut self.pic.data[pl], off, ds, data, so, ss, ph);
                     }
                 }};
             }
-            match pw {
+            match pw * bpp {
                 2 => satirlar!(2),
                 4 => satirlar!(4),
                 8 => satirlar!(8),
@@ -9039,6 +9053,7 @@ impl Dec<'_> {
                 32 => satirlar!(32),
                 64 => satirlar!(64),
                 128 => satirlar!(128),
+                256 => satirlar!(256),
                 _ => return false,
             }
             return true;
