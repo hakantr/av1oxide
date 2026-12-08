@@ -46,9 +46,7 @@ use core::arch::aarch64::*;
 
 use crate::cpu::{DotprodToken, NeonToken};
 use crate::dsp::arm::giris::{self, store_i16x8};
-use crate::dsp::arm::mem::{
-    chunk, chunk_mut, load_i16x8, load_u8x8, load_u8x16, store_u8x8, store_u8x16,
-};
+use crate::dsp::arm::mem::{load_i16x8, load_u8x8, load_u8x16, store_u8x8, store_u8x16};
 use crate::dsp::mc::{
     AvgFn, BlendDirFn, BlendFn, EmuEdgeFn, Filter2d, MaskFn, McDsp, McPrepFn, McPutFn, WAvgFn,
     WMaskFn, Warp8x8Fn, Warp8x8tFn, bilesik_sozlesmesi, bilesik16_sozlesmesi, karisim_sozlesmesi,
@@ -57,6 +55,49 @@ use crate::dsp::mc::{
 };
 use crate::dsp::mc_tables::{MC_SUBPEL_FILTERS, MC_WARP_FILTER, OBMC_MASKS};
 use crate::frame::BitDepth;
+
+/// `s[at .. at + N]` sabit boyutlu dizi referansı; aşımda panik ([`crate::dsp::arm::mem`]
+/// biçimiyle aynı anlam). Sınır tek karşılaştırmayla yazılır: `len >= N` dilim döngüde
+/// değişmediğinde bir kez kalır, erişim başına yalnız `at <= len - N` denetlenir
+/// (`s[at..]` ve `first_chunk` denetimleri bundan türer ve düşer). Güvenliği ikinci
+/// denetim (`first_chunk`) taşır; ilki yalnız kod üretimi ipucudur (ARM6 S1b: put v 4x4
+/// döngüsü 48 → 34 instr, `len >= N` döngü dışında).
+#[inline(always)]
+#[must_use]
+fn chunk<T, const N: usize>(s: &[T], at: usize) -> &[T; N] {
+    match s.len().checked_sub(N) {
+        Some(son) if at <= son => {}
+        _ => yukleme_siniri(),
+    }
+    s[at..]
+        .first_chunk::<N>()
+        .unwrap_or_else(|| yukleme_siniri())
+}
+
+/// [`chunk`]'ın değiştirilebilir eşi.
+#[inline(always)]
+#[must_use]
+fn chunk_mut<T, const N: usize>(s: &mut [T], at: usize) -> &mut [T; N] {
+    match s.len().checked_sub(N) {
+        Some(son) if at <= son => {}
+        _ => saklama_siniri(),
+    }
+    s[at..]
+        .first_chunk_mut::<N>()
+        .unwrap_or_else(|| saklama_siniri())
+}
+
+#[cold]
+#[inline(never)]
+fn yukleme_siniri() -> ! {
+    panic!("ARM64 NEON yüklemesi dilim sınırını aşıyor")
+}
+
+#[cold]
+#[inline(never)]
+fn saklama_siniri() -> ! {
+    panic!("ARM64 NEON saklaması dilim sınırını aşıyor")
+}
 
 /// Bilinear yuvasının filtre dizini (`FILTER_2D_BILINEAR`).
 pub(super) const BILIN: usize = 9;
@@ -3945,5 +3986,56 @@ mod tests {
                 assert!(255 * negatif >= i32::from(i16::MIN), "{f:?}");
             }
         }
+    }
+}
+
+/// Yerel tek karşılaştırmalı [`chunk`] / [`chunk_mut`]'ın sınır anlamı
+/// [`crate::dsp::arm::mem`] biçimiyle aynı: içerideyse doğru dilim, dışarıdaysa panik.
+#[cfg(test)]
+mod chunk_sinir {
+    use super::{chunk, chunk_mut};
+    use crate::dsp::arm::mem;
+
+    fn ayni_mi(len: usize, at: usize) -> bool {
+        let v: Vec<u8> = (0..len).map(|i| i as u8).collect();
+        let yeni = std::panic::catch_unwind(|| *chunk::<u8, 4>(&v, at));
+        let eski = std::panic::catch_unwind(|| *mem::chunk::<u8, 4>(&v, at));
+        let mut a = v.clone();
+        let mut b = v.clone();
+        let yeni_m = std::panic::catch_unwind(move || {
+            *chunk_mut::<u8, 4>(&mut a, at) = [9; 4];
+            a
+        });
+        let eski_m = std::panic::catch_unwind(move || {
+            *mem::chunk_mut::<u8, 4>(&mut b, at) = [9; 4];
+            b
+        });
+        yeni.ok() == eski.ok() && yeni_m.ok() == eski_m.ok()
+    }
+
+    #[test]
+    fn eski_chunk_ile_ayni_sinir() {
+        let onceki = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let mut hepsi = true;
+        for len in 0..12 {
+            for at in (0..16).chain([usize::MAX - 4, usize::MAX - 3, usize::MAX]) {
+                hepsi &= ayni_mi(len, at);
+            }
+        }
+        std::panic::set_hook(onceki);
+        assert!(hepsi);
+    }
+
+    #[test]
+    fn sinirda_icerde_bir_otesi_panik() {
+        let v = [1u8, 2, 3, 4, 5, 6];
+        assert_eq!(*chunk::<u8, 4>(&v, 2), [3, 4, 5, 6]);
+        assert!(std::panic::catch_unwind(|| *chunk::<u8, 4>(&v, 3)).is_err());
+        assert!(std::panic::catch_unwind(|| *chunk::<u8, 4>(&v[..3], 0)).is_err());
+        let mut w = [0u8; 6];
+        *chunk_mut::<u8, 4>(&mut w, 2) = [7; 4];
+        assert_eq!(w, [0, 0, 7, 7, 7, 7]);
+        assert!(std::panic::catch_unwind(move || *chunk_mut::<u8, 4>(&mut w, 3) = [0; 4]).is_err());
     }
 }
