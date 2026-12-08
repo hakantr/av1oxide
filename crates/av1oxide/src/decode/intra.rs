@@ -10490,9 +10490,7 @@ impl Dec<'_> {
         let (mut x, mut i, max_i) = (0usize, 0usize, max_n.min(4));
         while x < w4 && i < max_i {
             let a_r = self.refmvs.block_at(sbx + x + 1, sby - 1);
-            let step4 = usize::from(t::BLOCK_DIMENSIONS[usize::from(a_r.bs)][0])
-                .max(2)
-                .min(16);
+            let step4 = usize::from(t::BLOCK_DIMENSIONS[usize::from(a_r.bs)][0]).clamp(2, 16);
             if a_r.ref_pair[0] > 0 {
                 let ow4 = step4.min(bw);
                 let ab = &self.blocks.above[ai];
@@ -10562,9 +10560,7 @@ impl Dec<'_> {
         let (mut y, mut i, max_i) = (0usize, 0usize, max_n.min(4));
         while y < h4 && i < max_i {
             let l_r = self.refmvs.block_at(sbx - 1, sby + y + 1);
-            let step4 = usize::from(t::BLOCK_DIMENSIONS[usize::from(l_r.bs)][1])
-                .max(2)
-                .min(16);
+            let step4 = usize::from(t::BLOCK_DIMENSIONS[usize::from(l_r.bs)][1]).clamp(2, 16);
             if l_r.ref_pair[0] > 0 {
                 let oh4 = step4.min(bh);
                 let lf = &self.blocks.left;
