@@ -1135,8 +1135,10 @@ pub(super) fn prep_kabul<const BPC: u32>(
         })
 }
 
-/// Sözleşme dışı `put`: skaler devir.
+/// Sözleşme dışı `put`: skaler devir. Satır içine alınmaz: giriş köprüsü çerçevesiz
+/// kalır ve gövdeye kuyruk çağrısıyla geçer.
 #[cold]
+#[inline(never)]
 pub(super) fn put_skaler<const FI: usize>(
     dst: &mut [u8],
     ds: usize,
@@ -1153,8 +1155,10 @@ pub(super) fn put_skaler<const FI: usize>(
     (McDsp::scalar_for(bd).mc[FI])(dst, ds, src, ss, w, h, mx, my, bd, bdmax);
 }
 
-/// Sözleşme dışı `prep`: skaler devir.
+/// Sözleşme dışı `prep`: skaler devir. Satır içine alınmaz: giriş köprüsü çerçevesiz
+/// kalır ve gövdeye kuyruk çağrısıyla geçer.
 #[cold]
+#[inline(never)]
 pub(super) fn prep_skaler<const FI: usize>(
     tmp: &mut [i16],
     src: &[u8],
