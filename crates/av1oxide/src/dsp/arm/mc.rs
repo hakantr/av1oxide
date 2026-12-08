@@ -601,9 +601,7 @@ fn sekiz_tap8_dot<const PREP: bool>(
     my: u8,
     filt: Filter2d,
 ) {
-    if mx == 0 {
-        return sekiz_tap8_dikey_kopya::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
-    }
+    debug_assert!(mx != 0, "yalnız-dikey yol girişte dağıtılır");
     let d = dot_filtre(&katsayi(filt.horizontal_table(), w, mx));
     if my == 0 {
         for y in 0..h {
@@ -699,6 +697,24 @@ fn sekiz_tap8_dikey_kopya<const PREP: bool>(
     }
 }
 
+/// 8 bpc yalnız-dikey dağıtımı (`mx == 0`, `my != 0`): giriş gövdelerinden çağrılır,
+/// böylece yatay / hv gövdesinin yığın çerçevesi bu yolda kurulmaz.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dikey8<const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    my: u8,
+    filt: Filter2d,
+) {
+    sekiz_tap8_dikey_kopya::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
+}
+
 /// 8 bpc 8-tap gövdesi (yalnız NEON).
 #[target_feature(enable = "neon")]
 fn sekiz_tap8<const PREP: bool>(
@@ -713,9 +729,7 @@ fn sekiz_tap8<const PREP: bool>(
     my: u8,
     filt: Filter2d,
 ) {
-    if mx == 0 {
-        return sekiz_tap8_dikey_kopya::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
-    }
+    debug_assert!(mx != 0, "yalnız-dikey yol girişte dağıtılır");
     let fh = katsayi(filt.horizontal_table(), w, mx);
     if my == 0 {
         for y in 0..h {
@@ -1244,6 +1258,9 @@ pub(super) fn put_neon<const BPC: u32, const FI: usize>(
         if FI == BILIN {
             bilin8::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my);
         } else {
+            if mx == 0 {
+                return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
+            }
             sekiz_tap8::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
         }
     } else if FI == BILIN {
@@ -1272,6 +1289,9 @@ pub(super) fn prep_neon<const BPC: u32, const FI: usize>(
         if FI == BILIN {
             bilin8::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my);
         } else {
+            if mx == 0 {
+                return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
+            }
             sekiz_tap8::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
         }
     } else if FI == BILIN {
@@ -1297,6 +1317,9 @@ pub(super) fn put_dot<const FI: usize>(
         return kopya::<1>(dst, ds, src, ss, w, h);
     }
     let mut bos: [i16; 0] = [];
+    if mx == 0 {
+        return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
+    }
     sekiz_tap8_dot::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
 }
 
@@ -1315,6 +1338,9 @@ pub(super) fn prep_dot<const FI: usize>(
         return prep_kopya8(tmp, src, ss, w, h);
     }
     let mut bos: [u8; 0] = [];
+    if mx == 0 {
+        return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
+    }
     sekiz_tap8_dot::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
 }
 
