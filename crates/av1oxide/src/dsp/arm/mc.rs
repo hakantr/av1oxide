@@ -2435,6 +2435,10 @@ fn bilin16<const BPC: u32, const PREP: bool>(
 // ---------------------------------------------------------------------------
 
 /// `put` sözleşmesi (8 / 10 / 12 bpc).
+///
+/// Hedef sınırı bilerek taşma denetimli (`checked_mul`): bu biçimden çıkan değer
+/// bilgisi gövdelere taşınır; [`crate::dsp::mc::bolge_sigar`] biçimi put hv 16x16'da +45 instr
+/// getirdi (ARM6 S1 ölçümü).
 #[inline]
 pub(super) fn put_kabul<const BPC: u32>(
     dst_len: usize,
@@ -2466,7 +2470,9 @@ pub(super) fn put_kabul<const BPC: u32>(
         })
 }
 
-/// `prep` sözleşmesi (8 / 10 / 12 bpc).
+/// `prep` sözleşmesi (8 / 10 / 12 bpc). `w·h` sarmalı çarpılır: taşarsa `w` ya da
+/// `h` 128'i aşar ve boyut koşulu yüklemi zaten yanlış yapar (eski biçimdeki
+/// `checked_mul` ile aynı sonuç; test `kabul_esdegerlik`).
 #[inline]
 pub(super) fn prep_kabul<const BPC: u32>(
     tmp_len: usize,
@@ -2479,14 +2485,13 @@ pub(super) fn prep_kabul<const BPC: u32>(
     bd: BitDepth,
     bdmax: u16,
 ) -> bool {
+    let wh = w.wrapping_mul(h);
     bd_uyumlu::<BPC>(bd, bdmax)
-        && w.checked_mul(h).is_some_and(|wh| {
-            if BPC == 8 {
-                simd_sozlesmesi(src_len, ss, w, h, mx, my, tmp_len, wh)
-            } else {
-                simd16_sozlesmesi(src_len, ss, w, h, mx, my, bd, bdmax, tmp_len, wh)
-            }
-        })
+        && if BPC == 8 {
+            simd_sozlesmesi(src_len, ss, w, h, mx, my, tmp_len, wh)
+        } else {
+            simd16_sozlesmesi(src_len, ss, w, h, mx, my, bd, bdmax, tmp_len, wh)
+        }
 }
 
 /// Sözleşme dışı `put`: skaler devir. Satır içine alınmaz: giriş köprüsü çerçevesiz
@@ -3680,6 +3685,194 @@ pub(super) fn emu_edge_kabul<const BPC: u32>(
 #[must_use]
 pub const fn emu_edge_fn<const BPC: u32>(_neon: NeonToken) -> EmuEdgeFn {
     giris::mc_emu_edge::<BPC>
+}
+
+/// Giriş sözleşmesi kodlamasının eski biçimle eşdeğerliği (ARM6 S1).
+#[cfg(test)]
+mod kabul_esdegerlik {
+    use super::{bd_uyumlu, prep_kabul, put_kabul};
+    use crate::dsp::mc::{MC_KUYRUK, simd_sozlesmesi, simd16_sozlesmesi};
+    use crate::frame::BitDepth;
+
+    /// `put` sözleşmesi (8 / 10 / 12 bpc).
+    pub(super) fn put_kabul_eski<const BPC: u32>(
+        dst_len: usize,
+        ds: usize,
+        src_len: usize,
+        ss: usize,
+        w: usize,
+        h: usize,
+        mx: u8,
+        my: u8,
+        bd: BitDepth,
+        bdmax: u16,
+    ) -> bool {
+        let bpp = if BPC == 8 { 1 } else { 2 };
+        bd_uyumlu::<BPC>(bd, bdmax)
+            && h >= 1
+            && w.checked_mul(bpp).is_some_and(|wb| {
+                ds >= wb
+                    && (h - 1)
+                        .checked_mul(ds)
+                        .and_then(|v| v.checked_add(wb))
+                        .is_some_and(|son| {
+                            if BPC == 8 {
+                                simd_sozlesmesi(src_len, ss, w, h, mx, my, dst_len, son)
+                            } else {
+                                simd16_sozlesmesi(
+                                    src_len, ss, w, h, mx, my, bd, bdmax, dst_len, son,
+                                )
+                            }
+                        })
+            })
+    }
+
+    /// `prep` sözleşmesi (8 / 10 / 12 bpc).
+    pub(super) fn prep_kabul_eski<const BPC: u32>(
+        tmp_len: usize,
+        src_len: usize,
+        ss: usize,
+        w: usize,
+        h: usize,
+        mx: u8,
+        my: u8,
+        bd: BitDepth,
+        bdmax: u16,
+    ) -> bool {
+        bd_uyumlu::<BPC>(bd, bdmax)
+            && w.checked_mul(h).is_some_and(|wh| {
+                if BPC == 8 {
+                    simd_sozlesmesi(src_len, ss, w, h, mx, my, tmp_len, wh)
+                } else {
+                    simd16_sozlesmesi(src_len, ss, w, h, mx, my, bd, bdmax, tmp_len, wh)
+                }
+            })
+    }
+
+    const BDLER: [(BitDepth, u16); 5] = [
+        (BitDepth::Eight, 255),
+        (BitDepth::Ten, 1023),
+        (BitDepth::Twelve, 4095),
+        (BitDepth::Ten, 255),
+        (BitDepth::Eight, 1023),
+    ];
+
+    /// Bir vakayı üç bit derinliği yuvasında karşılaştırır.
+    fn karsilastir(dl: usize, ds: usize, sl: usize, ss: usize, w: usize, h: usize, mx: u8, my: u8) {
+        for (bd, bdmax) in BDLER {
+            assert_eq!(
+                put_kabul::<8>(dl, ds, sl, ss, w, h, mx, my, bd, bdmax),
+                put_kabul_eski::<8>(dl, ds, sl, ss, w, h, mx, my, bd, bdmax),
+                "put 8 dl={dl} ds={ds} sl={sl} ss={ss} w={w} h={h} mx={mx} my={my} {bd:?}/{bdmax}"
+            );
+            assert_eq!(
+                put_kabul::<10>(dl, ds, sl, ss, w, h, mx, my, bd, bdmax),
+                put_kabul_eski::<10>(dl, ds, sl, ss, w, h, mx, my, bd, bdmax),
+                "put 10 dl={dl} ds={ds} sl={sl} ss={ss} w={w} h={h} {bd:?}/{bdmax}"
+            );
+            assert_eq!(
+                put_kabul::<12>(dl, ds, sl, ss, w, h, mx, my, bd, bdmax),
+                put_kabul_eski::<12>(dl, ds, sl, ss, w, h, mx, my, bd, bdmax),
+                "put 12 dl={dl} ds={ds} sl={sl} ss={ss} w={w} h={h} {bd:?}/{bdmax}"
+            );
+            assert_eq!(
+                prep_kabul::<8>(dl, sl, ss, w, h, mx, my, bd, bdmax),
+                prep_kabul_eski::<8>(dl, sl, ss, w, h, mx, my, bd, bdmax),
+                "prep 8 dl={dl} sl={sl} ss={ss} w={w} h={h} {bd:?}/{bdmax}"
+            );
+            assert_eq!(
+                prep_kabul::<10>(dl, sl, ss, w, h, mx, my, bd, bdmax),
+                prep_kabul_eski::<10>(dl, sl, ss, w, h, mx, my, bd, bdmax),
+                "prep 10 dl={dl} sl={sl} ss={ss} w={w} h={h} {bd:?}/{bdmax}"
+            );
+        }
+    }
+
+    /// Hedef adımı / uzunluğu uç değerleri: `w`, `h` ∈ 0..=256 tamamı.
+    #[test]
+    fn put_prep_kabul_uc_degerler() {
+        let ust8 = !(usize::MAX >> 8);
+        for w in 0..=256usize {
+            for h in 0..=256usize {
+                let ss = (w + 7) * 2;
+                let sl = (h + 6) * ss + ss + MC_KUYRUK;
+                let wb = 2 * w;
+                let mut adimlar =
+                    alloc::vec![0, 1, w.wrapping_sub(1), w, wb.wrapping_sub(1), wb, wb + 1];
+                adimlar.extend([ust8 - 1, ust8, ust8 + 1, usize::MAX >> 1, usize::MAX]);
+                if let Some(e) = usize::MAX.checked_div(h.wrapping_sub(1)) {
+                    adimlar.extend([e - 1, e, e.saturating_add(1)]);
+                }
+                for ds in adimlar {
+                    let mut uz = alloc::vec![0usize, 1, usize::MAX >> 1, usize::MAX];
+                    for b in [w, wb] {
+                        let g = h.wrapping_sub(1) as u128 * ds as u128 + b as u128;
+                        if let Ok(g) = usize::try_from(g) {
+                            uz.extend([g.wrapping_sub(1), g, g.saturating_add(1)]);
+                        }
+                    }
+                    uz.extend([w * h, (w * h).wrapping_sub(1)]);
+                    for dl in uz {
+                        karsilastir(dl, ds, sl, ss, w, h, 3, 9);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Rastgele 2 M vaka × 5 bit derinliği × 5 yuva = 50 M karşılaştırma (sınır komşuluklarına çekilmiş).
+    #[test]
+    fn put_prep_kabul_rastgele() {
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut r = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for _ in 0..2_000_000u32 {
+            let a = r();
+            let w = (a & 0x1ff) as usize;
+            let h = ((a >> 9) & 0x1ff) as usize;
+            let mx = ((a >> 18) % 20) as u8;
+            let my = ((a >> 23) % 20) as u8;
+            let b = r();
+            let ss = match b & 3 {
+                0 => r() as usize,
+                _ => ((w + 7) * 2)
+                    .wrapping_add((b >> 2 & 0x1f) as usize)
+                    .wrapping_sub(0x14),
+            };
+            let sl = match b >> 8 & 3 {
+                0 => r() as usize,
+                _ => (h + 6)
+                    .wrapping_mul(ss)
+                    .wrapping_add((w + 7) * 2 + MC_KUYRUK)
+                    .wrapping_add((b >> 10 & 7) as usize)
+                    .wrapping_sub(4),
+            };
+            let ds = match b >> 13 & 3 {
+                0 => r() as usize,
+                1 => (!(usize::MAX >> 8))
+                    .wrapping_add((b >> 15 & 0xff) as usize)
+                    .wrapping_sub(0x80),
+                _ => (2 * w)
+                    .wrapping_add((b >> 15 & 0x1f) as usize)
+                    .wrapping_sub(0x10),
+            };
+            let dl = match b >> 20 & 3 {
+                0 => r() as usize,
+                1 => (w * h).wrapping_add((b >> 22 & 3) as usize).wrapping_sub(2),
+                _ => h
+                    .wrapping_sub(1)
+                    .wrapping_mul(ds)
+                    .wrapping_add(w << (b >> 22 & 1))
+                    .wrapping_add((b >> 23 & 3) as usize)
+                    .wrapping_sub(2),
+            };
+            karsilastir(dl, ds, sl, ss, w, h, mx, my);
+        }
+    }
 }
 
 #[cfg(test)]
