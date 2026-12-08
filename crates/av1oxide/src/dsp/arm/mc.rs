@@ -313,17 +313,6 @@ fn yatay16(s: &[u8], off: usize, f: &[i16; 8]) -> (int32x4_t, int32x4_t) {
     (lo, hi)
 }
 
-/// Dikey 8-tap (`i16` toplam; 8 bpc piksel penceresi).
-#[target_feature(enable = "neon")]
-#[inline]
-fn dikey_i16(p: &[int16x8_t; 8], f: &[i16; 8]) -> int16x8_t {
-    let mut t = vmulq_n_s16(p[0], f[0]);
-    for k in 1..8 {
-        t = vmlaq_n_s16(t, p[k], f[k]);
-    }
-    t
-}
-
 /// Dikey 8-tap (`i32` toplam; `i16` ara satır ya da 16 bpc piksel penceresi).
 #[target_feature(enable = "neon")]
 #[inline]
@@ -335,6 +324,50 @@ fn dikey_i32(p: &[int16x8_t; 8], f: &[i16; 8]) -> (int32x4_t, int32x4_t) {
         hi = vmlal_high_n_s16(hi, p[k], f[k]);
     }
     (lo, hi)
+}
+
+/// Dikey 8-tap (`i16` toplam; 8 bpc piksel penceresi). Pencere değerle, katsayılar
+/// tek yazmaçta (`f` şeridi `k` = musluk `k`): sabit indeksler, yığın kopyası yok.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dikey_i16_y(p: [int16x8_t; 8], f: int16x8_t) -> int16x8_t {
+    let mut t = vmulq_laneq_s16::<0>(p[0], f);
+    t = vmlaq_laneq_s16::<1>(t, p[1], f);
+    t = vmlaq_laneq_s16::<2>(t, p[2], f);
+    t = vmlaq_laneq_s16::<3>(t, p[3], f);
+    t = vmlaq_laneq_s16::<4>(t, p[4], f);
+    t = vmlaq_laneq_s16::<5>(t, p[5], f);
+    t = vmlaq_laneq_s16::<6>(t, p[6], f);
+    vmlaq_laneq_s16::<7>(t, p[7], f)
+}
+
+/// Dikey 8-tap (`i32` toplam; `i16` ara satır penceresi), [`dikey_i16_y`] düzeninde.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dikey_i32_y(p: [int16x8_t; 8], f: int16x8_t) -> (int32x4_t, int32x4_t) {
+    let mut lo = vmull_laneq_s16::<0>(vget_low_s16(p[0]), f);
+    let mut hi = vmull_high_laneq_s16::<0>(p[0], f);
+    lo = vmlal_laneq_s16::<1>(lo, vget_low_s16(p[1]), f);
+    hi = vmlal_high_laneq_s16::<1>(hi, p[1], f);
+    lo = vmlal_laneq_s16::<2>(lo, vget_low_s16(p[2]), f);
+    hi = vmlal_high_laneq_s16::<2>(hi, p[2], f);
+    lo = vmlal_laneq_s16::<3>(lo, vget_low_s16(p[3]), f);
+    hi = vmlal_high_laneq_s16::<3>(hi, p[3], f);
+    lo = vmlal_laneq_s16::<4>(lo, vget_low_s16(p[4]), f);
+    hi = vmlal_high_laneq_s16::<4>(hi, p[4], f);
+    lo = vmlal_laneq_s16::<5>(lo, vget_low_s16(p[5]), f);
+    hi = vmlal_high_laneq_s16::<5>(hi, p[5], f);
+    lo = vmlal_laneq_s16::<6>(lo, vget_low_s16(p[6]), f);
+    hi = vmlal_high_laneq_s16::<6>(hi, p[6], f);
+    lo = vmlal_laneq_s16::<7>(lo, vget_low_s16(p[7]), f);
+    hi = vmlal_high_laneq_s16::<7>(hi, p[7], f);
+    (lo, hi)
+}
+
+/// Pencereyi değerle bir satır kaydırır, `yeni` en alta girer (sabit indeksler).
+#[inline(always)]
+fn kaydir_y(p: [int16x8_t; 8], yeni: int16x8_t) -> [int16x8_t; 8] {
+    [p[1], p[2], p[3], p[4], p[5], p[6], p[7], yeni]
 }
 
 /// Pencereyi bir satır kaydırır (`p[0..7] ← p[1..8]`).
@@ -562,16 +595,23 @@ fn sekiz_tap8_dot<const PREP: bool>(
         }
         return;
     }
-    let fv = katsayi(filt.vertical_table(), h, my);
+    let fv = load_i16x8(&katsayi(filt.vertical_table(), h, my));
     let mut x = 0;
     while x < w {
-        let mut p = [vdupq_n_s16(0); 8];
-        for (k, pk) in p.iter_mut().take(7).enumerate() {
-            *pk = vrshrq_n_s16::<2>(yatay8_dot(src, k * ss + x, &d));
-        }
+        // Pencere yazmaçta (dav1d `hv8`): 7 önek satır, satır başı bir yeni satır.
+        let mut p = [
+            vdupq_n_s16(0),
+            vrshrq_n_s16::<2>(yatay8_dot(src, x, &d)),
+            vrshrq_n_s16::<2>(yatay8_dot(src, ss + x, &d)),
+            vrshrq_n_s16::<2>(yatay8_dot(src, 2 * ss + x, &d)),
+            vrshrq_n_s16::<2>(yatay8_dot(src, 3 * ss + x, &d)),
+            vrshrq_n_s16::<2>(yatay8_dot(src, 4 * ss + x, &d)),
+            vrshrq_n_s16::<2>(yatay8_dot(src, 5 * ss + x, &d)),
+            vrshrq_n_s16::<2>(yatay8_dot(src, 6 * ss + x, &d)),
+        ];
         for y in 0..h {
-            p[7] = vrshrq_n_s16::<2>(yatay8_dot(src, (y + 7) * ss + x, &d));
-            let (lo, hi) = dikey_i32(&p, &fv);
+            p = kaydir_y(p, vrshrq_n_s16::<2>(yatay8_dot(src, (y + 7) * ss + x, &d)));
+            let (lo, hi) = dikey_i32_y(p, fv);
             if PREP {
                 let t = vcombine_s16(vrshrn_n_s32::<6>(lo), vrshrn_n_s32::<6>(hi));
                 yaz_i16(tmp, y * w + x, t, w - x);
@@ -579,7 +619,6 @@ fn sekiz_tap8_dot<const PREP: bool>(
                 let u = vcombine_u16(vqrshrun_n_s32::<10>(lo), vqrshrun_n_s32::<10>(hi));
                 yaz_u8(dst, y * ds + x, vqmovn_u16(u), w - x);
             }
-            kaydir(&mut p);
         }
         x += 8;
     }
@@ -606,22 +645,28 @@ fn sekiz_tap8_dikey_kopya<const PREP: bool>(
         }
         return;
     }
-    let f = katsayi(filt.vertical_table(), h, my);
+    let f = load_i16x8(&katsayi(filt.vertical_table(), h, my));
     let mut x = 0;
     while x < w {
-        let mut p = [vdupq_n_s16(0); 8];
-        for (k, pk) in p.iter_mut().take(7).enumerate() {
-            *pk = oku_p8(src, k * ss + x + 3);
-        }
+        // Pencere yazmaçta: 7 önek satır, satır başı bir yeni satır.
+        let mut p = [
+            vdupq_n_s16(0),
+            oku_p8(src, x + 3),
+            oku_p8(src, ss + x + 3),
+            oku_p8(src, 2 * ss + x + 3),
+            oku_p8(src, 3 * ss + x + 3),
+            oku_p8(src, 4 * ss + x + 3),
+            oku_p8(src, 5 * ss + x + 3),
+            oku_p8(src, 6 * ss + x + 3),
+        ];
         for y in 0..h {
-            p[7] = oku_p8(src, (y + 7) * ss + x + 3);
-            let t = dikey_i16(&p, &f);
+            p = kaydir_y(p, oku_p8(src, (y + 7) * ss + x + 3));
+            let t = dikey_i16_y(p, f);
             if PREP {
                 yaz_i16(tmp, y * w + x, vrshrq_n_s16::<2>(t), w - x);
             } else {
                 yaz_u8(dst, y * ds + x, vqrshrun_n_s16::<6>(t), w - x);
             }
-            kaydir(&mut p);
         }
         x += 8;
     }
@@ -662,16 +707,23 @@ fn sekiz_tap8<const PREP: bool>(
         }
         return;
     }
-    let fv = katsayi(filt.vertical_table(), h, my);
+    let fv = load_i16x8(&katsayi(filt.vertical_table(), h, my));
     let mut x = 0;
     while x < w {
-        let mut p = [vdupq_n_s16(0); 8];
-        for (k, pk) in p.iter_mut().take(7).enumerate() {
-            *pk = vrshrq_n_s16::<2>(yatay8(src, k * ss + x, &fh));
-        }
+        // Pencere yazmaçta: 7 önek satır, satır başı bir yeni satır.
+        let mut p = [
+            vdupq_n_s16(0),
+            vrshrq_n_s16::<2>(yatay8(src, x, &fh)),
+            vrshrq_n_s16::<2>(yatay8(src, ss + x, &fh)),
+            vrshrq_n_s16::<2>(yatay8(src, 2 * ss + x, &fh)),
+            vrshrq_n_s16::<2>(yatay8(src, 3 * ss + x, &fh)),
+            vrshrq_n_s16::<2>(yatay8(src, 4 * ss + x, &fh)),
+            vrshrq_n_s16::<2>(yatay8(src, 5 * ss + x, &fh)),
+            vrshrq_n_s16::<2>(yatay8(src, 6 * ss + x, &fh)),
+        ];
         for y in 0..h {
-            p[7] = vrshrq_n_s16::<2>(yatay8(src, (y + 7) * ss + x, &fh));
-            let (lo, hi) = dikey_i32(&p, &fv);
+            p = kaydir_y(p, vrshrq_n_s16::<2>(yatay8(src, (y + 7) * ss + x, &fh)));
+            let (lo, hi) = dikey_i32_y(p, fv);
             if PREP {
                 let t = vcombine_s16(vrshrn_n_s32::<6>(lo), vrshrn_n_s32::<6>(hi));
                 yaz_i16(tmp, y * w + x, t, w - x);
@@ -679,7 +731,6 @@ fn sekiz_tap8<const PREP: bool>(
                 let u = vcombine_u16(vqrshrun_n_s32::<10>(lo), vqrshrun_n_s32::<10>(hi));
                 yaz_u8(dst, y * ds + x, vqmovn_u16(u), w - x);
             }
-            kaydir(&mut p);
         }
         x += 8;
     }
