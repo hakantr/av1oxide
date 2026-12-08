@@ -2464,7 +2464,7 @@ impl Decoder {
                                 ));
                             };
                             crate::decode::zaman::bekleme("bekle_slot", rf.origin_task_id, 0, t0);
-                            if !rf.tamam_mi() {
+                            if !promise.is_done_nonblocking() {
                                 bekleyen_yuvalar.push(Arc::clone(&promise));
                             }
                             let mut input_refs = task_worker.input_refs.lock();
@@ -2491,7 +2491,7 @@ impl Decoder {
                             ));
                         };
                         crate::decode::zaman::bekleme("bekle_slot", rf.origin_task_id, 1, t0);
-                        if !rf.tamam_mi() {
+                        if !promise.is_done_nonblocking() {
                             bekleyen_yuvalar.push(Arc::clone(&promise));
                         }
                         let mut input_refs = task_worker.input_refs.lock();

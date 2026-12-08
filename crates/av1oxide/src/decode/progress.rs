@@ -34,9 +34,10 @@
 //!
 //! ## İlerleme protokolü
 //!
-//! Sayaç (`AtomicU32`): kesinleşen satır sayısı; [`DONE`] = tamamı yazıldı; [`FAILED`] =
-//! hata/iptal (bekleyenler uyandırılır, okuma reddedilir). Beklemeler `Mutex`+`Condvar`
-//! üzerindedir (dönmeli bekleme yok); hızlı yol tek Acquire yüklemesidir.
+//! Sayaç (`AtomicU32`): kesinleşen satır sayısı; [`DONE`] = tamamı yazıldı. Hata/iptal ayrı bir
+//! bayraktır (`err`): yayınlanmış satırlar okunabilir kalır, bekleyenler uyandırılır ve `wait`
+//! `Err` döner. Beklemeler `Mutex`+`Condvar` üzerindedir (dönmeli bekleme yok); hızlı yol iki
+//! Acquire yüklemesidir.
 //!
 //! ## Model denetimi
 //!
@@ -149,16 +150,20 @@ pub(crate) fn dogrulama_acik() -> bool {
 
 /// Veri tamamen yazıldı.
 pub(crate) const DONE: u32 = u32::MAX;
-/// Veri hata verdi ya da iptal edildi.
-pub(crate) const FAILED: u32 = u32::MAX - 1;
 
 /// Bekleme sonucu: üretici başarısız oldu ya da çağıran iptal etti.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Iptal;
 
-/// Satır ilerleme kapısı: atomik sayaç + bloklayan bekleme.
+/// Satır ilerleme kapısı: atomik sayaç + hata bayrağı + bloklayan bekleme.
+///
+/// Hata (`fail`) sayacı **ezmez**: o ana dek yayınlanmış satırlar bellekte geçerli kalır ve
+/// okunabilir (okuyucu hatayı bir sonraki beklemede görür). Böylece bir referans yarıda bozulduğunda
+/// bağımlı kare, daha önce yayınlanmış satırları okurken boş dilim görüp panik etmez; hata her
+/// zaman `wait` üzerinden ve deterministik biçimde `Err` olarak gelir.
 pub(crate) struct RowGate {
     rows: AtomicU32,
+    err: AtomicBool,
     m: Mutex<()>,
     cv: Condvar,
 }
@@ -167,23 +172,24 @@ impl RowGate {
     pub(crate) fn new(rows: u32) -> Self {
         Self {
             rows: AtomicU32::new(rows),
+            err: AtomicBool::new(false),
             m: Mutex::new(()),
             cv: Condvar::new(),
         }
     }
 
-    /// Şu anki ilerleme (Acquire).
+    /// Şu anki ilerleme (Acquire): yayınlanan satır sayısı ya da [`DONE`].
     #[inline]
     pub(crate) fn load(&self) -> u32 {
         self.rows.load(Ordering::Acquire)
     }
 
-    /// İlerlemeyi ilerletir (yalnız ileri; `DONE`/`FAILED` sonrası değişmez) ve bekleyenleri uyandırır.
+    /// İlerlemeyi ilerletir (yalnız ileri; `DONE` sonrası değişmez) ve bekleyenleri uyandırır.
     pub(crate) fn publish(&self, rows: u32) {
         // Release: bu satırlara dair tüm yazımlar, Acquire ile `rows`'u gören okuyucuya görünür.
         let mut cur = self.rows.load(Ordering::Relaxed);
         loop {
-            if cur == FAILED || cur == DONE || (rows != DONE && rows <= cur) {
+            if cur == DONE || (rows != DONE && rows <= cur) {
                 break;
             }
             match self
@@ -199,43 +205,34 @@ impl RowGate {
 
     /// Başarısız olarak işaretler (bekleyenleri uyandırır). `DONE` sonrası etkisizdir.
     pub(crate) fn fail(&self) {
-        let mut cur = self.rows.load(Ordering::Relaxed);
-        while cur != DONE && cur != FAILED {
-            match self
-                .rows
-                .compare_exchange_weak(cur, FAILED, Ordering::Release, Ordering::Relaxed)
-            {
-                Ok(_) => break,
-                Err(c) => cur = c,
-            }
+        if self.rows.load(Ordering::Acquire) != DONE {
+            self.err.store(true, Ordering::Release);
         }
         self.uyandir();
     }
 
-    /// Bekleyenleri uyandırır (kilit altında bildirim: bekleyen kilit altında sayaç ve iptali
+    /// Bekleyenleri uyandırır (kilit altında bildirim: bekleyen kilit altında sayaç, hata ve iptali
     /// yeniden okuduğundan uyandırma kaybolmaz). İptal bayrağı kurulduktan sonra da çağrılır.
     pub(crate) fn uyandir(&self) {
         let _g = self.m.lock();
         self.cv.notify_all();
     }
 
-    /// İlerleme `>= need` (ya da `DONE`) olana dek bekler. `FAILED` ya da iptal: `Err`.
+    /// İlerleme `>= need` (ya da `DONE`) olana dek bekler. Hata ya da iptal: `Err`.
     pub(crate) fn wait(&self, need: u32, cancelled: &AtomicBool) -> Result<(), Iptal> {
-        let ok = |r: u32| r >= need && r != FAILED;
         let r = self.rows.load(Ordering::Acquire);
-        if ok(r) {
-            return Ok(());
-        }
-        if r == FAILED {
+        if self.err.load(Ordering::Acquire) {
             return Err(Iptal);
+        }
+        if r >= need {
+            return Ok(());
         }
         let mut g = self.m.lock();
         loop {
-            let r = self.rows.load(Ordering::Acquire);
-            if r == FAILED || cancelled.load(Ordering::Acquire) {
+            if self.err.load(Ordering::Acquire) || cancelled.load(Ordering::Acquire) {
                 return Err(Iptal);
             }
-            if r >= need {
+            if self.rows.load(Ordering::Acquire) >= need {
                 return Ok(());
             }
             g = self.cv.wait(g);
@@ -510,8 +507,6 @@ impl PixShared {
         let ss = if p == 0 { 0 } else { self.ss_ver };
         let (n, avail) = if r == DONE {
             (self.planes[p].len, i32::MAX)
-        } else if r == FAILED {
-            (0, 0)
         } else {
             let rows = (r as usize) >> ss;
             (rows.saturating_mul(self.stride[p]), rows as i32)
@@ -666,7 +661,6 @@ impl TmvsShared {
     pub(crate) fn rows_ready(&self) -> usize {
         match self.gate.load() {
             DONE => self.rows,
-            FAILED => 0,
             r => (r as usize).min(self.rows),
         }
     }
@@ -686,7 +680,6 @@ impl TmvsShared {
         let r = self.gate.load();
         let n = match r {
             DONE => self.buf.len,
-            FAILED => 0,
             r => (r as usize).saturating_mul(self.stride).min(self.buf.len),
         };
         self.buf.prefix(n)
@@ -841,6 +834,43 @@ mod tests {
         let iptal = AtomicBool::new(false);
         drop(w);
         assert_eq!(pix.wait_plane_rows(0, 8, &iptal), Err(Iptal));
+    }
+
+    /// Hata sayacı ezmez: yarıda düşen yazarın yayınladığı satırlar okunabilir kalır (bağımlı
+    /// kare boş dilim görüp panik etmez), beklemeler ise deterministik olarak `Err` döner.
+    #[test]
+    fn hatadan_sonra_yayinlanmis_satirlar_okunur_bekleme_hata_verir() {
+        let mut src = pic(128, 128);
+        dolu(&mut src);
+        let stride = src.stride;
+        let pix = Arc::new(PixShared::new(pic(128, 128), false));
+        let mut w = pix.writer().unwrap();
+        w.publish_rows([&src.data[0], &src.data[1], &src.data[2]], 64);
+        drop(w);
+        let (d0, a0) = pix.plane_snapshot(0);
+        assert_eq!(
+            (d0.len(), a0),
+            (64 * stride[0], 64),
+            "yayınlanmış önek korunur"
+        );
+        assert_eq!(d0, &src.data[0][..64 * stride[0]]);
+        let iptal = AtomicBool::new(false);
+        assert_eq!(pix.wait_plane_rows(0, 8, &iptal), Err(Iptal));
+        assert_eq!(pix.wait_plane_rows(0, 100, &iptal), Err(Iptal));
+
+        let t = Arc::new(TmvsShared::new_pending(
+            alloc::vec![TemporalBlock::default(); 8 * 6],
+            8,
+        ));
+        let mut tw = t.writer().unwrap();
+        tw.publish_rows(0, &alloc::vec![TemporalBlock::default(); 8 * 2]);
+        drop(tw);
+        assert_eq!(
+            t.prefix().len(),
+            2 * 8,
+            "yayınlanmış tmvs satırları korunur"
+        );
+        assert_eq!(t.wait_rows(1, &iptal), Err(Iptal));
     }
 
     #[test]
