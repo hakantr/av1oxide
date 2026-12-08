@@ -121,13 +121,16 @@ fn oku_u16(s: &[u8], off: usize) -> uint16x8_t {
 #[target_feature(enable = "neon")]
 #[inline]
 fn yaz_u8(dst: &mut [u8], off: usize, v: uint8x8_t, n: usize) {
-    // Tam vektör ve `n == 4` (w=4 bloklar) kolları satır içi kalır; diğer kısa kollar ayrı
+    // Tam vektör, `n == 4` ve `n == 2` (w = 4 / w = 2 bloklar) kolları satır içi kalır; diğer kısa kollar ayrı
     // (çağıranın gövdesi küçük kalsın).
     if n >= 8 {
         store_u8x8(chunk_mut(dst, off), v);
     } else if n == 4 {
         let w = vget_lane_u32::<0>(vreinterpret_u32_u8(v));
         *chunk_mut::<u8, 4>(dst, off) = w.to_ne_bytes();
+    } else if n == 2 {
+        let w = vget_lane_u16::<0>(vreinterpret_u16_u8(v));
+        *chunk_mut::<u8, 2>(dst, off) = w.to_ne_bytes();
     } else {
         yaz_u8_kisa(dst, off, v, n);
     }
@@ -200,7 +203,7 @@ fn yaz_u16(dst: &mut [u8], off: usize, v: uint16x8_t, n: usize) {
 #[target_feature(enable = "neon")]
 #[inline]
 fn yaz_i16(tmp: &mut [i16], off: usize, v: int16x8_t, n: usize) {
-    // Tam vektör ve `n == 4` kolları satır içi kalır; diğer kısa kollar ayrı.
+    // Tam vektör, `n == 4` ve `n == 2` kolları satır içi kalır; diğer kısa kollar ayrı.
     if n >= 8 {
         store_i16x8(chunk_mut(tmp, off), v);
     } else if n == 4 {
@@ -210,6 +213,11 @@ fn yaz_i16(tmp: &mut [i16], off: usize, v: int16x8_t, n: usize) {
         d[1] = (lo >> 16) as i16;
         d[2] = (lo >> 32) as i16;
         d[3] = (lo >> 48) as i16;
+    } else if n == 2 {
+        let lo = vget_lane_u32::<0>(vreinterpret_u32_s16(vget_low_s16(v)));
+        let d = chunk_mut::<i16, 2>(tmp, off);
+        d[0] = lo as i16;
+        d[1] = (lo >> 16) as i16;
     } else {
         yaz_i16_kisa(tmp, off, v, n);
     }
