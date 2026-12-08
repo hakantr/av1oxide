@@ -318,6 +318,62 @@ fn yatay8(s: &[u8], off: usize, f: &[i16; 8]) -> int16x8_t {
     t
 }
 
+/// [`yatay8`], toplam `bas` ile başlar (put'un `+ 2` yuvarlaması ilk `mla`'da).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay8_b(s: &[u8], off: usize, f: &[i16; 8], bas: int16x8_t) -> int16x8_t {
+    let v = load_u8x16(chunk(s, off));
+    let a = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v)));
+    let b = vreinterpretq_s16_u16(vmovl_high_u8(v));
+    let mut t = vmlaq_n_s16(bas, a, f[0]);
+    yatay_adim8!(t, a, b, f, 1 2 3 4 5 6 7);
+    t
+}
+
+/// 8 bpc yalnız-yatay, w >= 8, NEON: [`yatay8_yalniz_dot`] düzeni (16 piksel / adım).
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn yatay8_yalniz<const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    filt: Filter2d,
+) {
+    let f = &katsayi(filt.horizontal_table(), w, mx);
+    let bas = vdupq_n_s16(if PREP { 0 } else { 2 });
+    for y in 0..h {
+        let so = (y + 3) * ss;
+        if w == 8 {
+            let t = yatay8_b(src, so, f, bas);
+            if PREP {
+                store_i16x8(chunk_mut(tmp, y * 8), vrshrq_n_s16::<2>(t));
+            } else {
+                store_u8x8(chunk_mut(dst, y * ds), vqrshrun_n_s16::<6>(t));
+            }
+            continue;
+        }
+        let mut x = 0;
+        while x < w {
+            let t0 = yatay8_b(src, so + x, f, bas);
+            let t1 = yatay8_b(src, so + x + 8, f, bas);
+            if PREP {
+                let o = y * w + x;
+                store_i16x8(chunk_mut(tmp, o), vrshrq_n_s16::<2>(t0));
+                store_i16x8(chunk_mut(tmp, o + 8), vrshrq_n_s16::<2>(t1));
+            } else {
+                let r = vcombine_u8(vqrshrun_n_s16::<6>(t0), vqrshrun_n_s16::<6>(t1));
+                store_u8x16(chunk_mut(dst, y * ds + x), r);
+            }
+            x += 16;
+        }
+    }
+}
+
 macro_rules! yatay_adim16 {
     ($lo:ident, $hi:ident, $a:ident, $b:ident, $f:ident, $($k:literal)*) => {
         $(
@@ -597,14 +653,65 @@ fn dot_filtre(f: &[i16; 8]) -> DotFiltre {
 #[target_feature(enable = "neon,dotprod")]
 #[inline]
 fn yatay8_dot(s: &[u8], off: usize, d: &DotFiltre) -> int16x8_t {
+    yatay8_dot_s(s, off, d, vdupq_n_s32(8192))
+}
+
+/// [`yatay8_dot`], akümülatör başlangıcı `sapma` (8192 + ek yuvarlama sabiti).
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+fn yatay8_dot_s(s: &[u8], off: usize, d: &DotFiltre, sapma: int32x4_t) -> int16x8_t {
     let v = vreinterpretq_s8_u8(veorq_u8(load_u8x16(chunk(s, off)), vdupq_n_u8(0x80)));
     let pa = vqtbl1q_s8(v, d.ia);
     let pb = vqtbl1q_s8(v, d.ib);
     let pc = vqtbl1q_s8(v, d.ic);
-    let sapma = vdupq_n_s32(8192);
     let lo = vdotq_s32(vdotq_s32(sapma, pa, d.lo), pb, d.hi);
     let hi = vdotq_s32(vdotq_s32(sapma, pb, d.lo), pc, d.hi);
     dar16(lo, hi)
+}
+
+/// 8 bpc yalnız-yatay, w >= 8, DOTPROD (dav1d `put_8tap_h` 16 piksel düzeni): satır başı
+/// 16 piksel / adım, tek 16 bayt yazım; put'un `+ 2` yuvarlaması akümülatör başlangıcında.
+#[target_feature(enable = "neon,dotprod")]
+#[inline(never)]
+fn yatay8_yalniz_dot<const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    filt: Filter2d,
+) {
+    let d = &dot_filtre(&katsayi(filt.horizontal_table(), w, mx));
+    let sapma = vdupq_n_s32(if PREP { 8192 } else { 8194 });
+    for y in 0..h {
+        let so = (y + 3) * ss;
+        if w == 8 {
+            let t = yatay8_dot_s(src, so, d, sapma);
+            if PREP {
+                store_i16x8(chunk_mut(tmp, y * 8), vrshrq_n_s16::<2>(t));
+            } else {
+                store_u8x8(chunk_mut(dst, y * ds), vqrshrun_n_s16::<6>(t));
+            }
+            continue;
+        }
+        let mut x = 0;
+        while x < w {
+            let t0 = yatay8_dot_s(src, so + x, d, sapma);
+            let t1 = yatay8_dot_s(src, so + x + 8, d, sapma);
+            if PREP {
+                let o = y * w + x;
+                store_i16x8(chunk_mut(tmp, o), vrshrq_n_s16::<2>(t0));
+                store_i16x8(chunk_mut(tmp, o + 8), vrshrq_n_s16::<2>(t1));
+            } else {
+                let r = vcombine_u8(vqrshrun_n_s16::<6>(t0), vqrshrun_n_s16::<6>(t1));
+                store_u8x16(chunk_mut(dst, y * ds + x), r);
+            }
+            x += 16;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1733,6 +1840,9 @@ pub(super) fn put_neon<const BPC: u32, const FI: usize>(
             if mx == 0 {
                 return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
             }
+            if my == 0 && w >= 8 {
+                return yatay8_yalniz::<false>(dst, ds, &mut bos, src, ss, w, h, mx, filtre(FI));
+            }
             if w == 4 {
                 return w4_neon::<false>(dst, ds, &mut bos, src, ss, h, mx, my, filtre(FI));
             }
@@ -1767,6 +1877,9 @@ pub(super) fn prep_neon<const BPC: u32, const FI: usize>(
             if mx == 0 {
                 return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
             }
+            if my == 0 && w >= 8 {
+                return yatay8_yalniz::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, filtre(FI));
+            }
             if w == 4 {
                 return w4_neon::<true>(&mut bos, 0, tmp, src, ss, h, mx, my, filtre(FI));
             }
@@ -1798,6 +1911,9 @@ pub(super) fn put_dot<const FI: usize>(
     if mx == 0 {
         return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
     }
+    if my == 0 && w >= 8 {
+        return yatay8_yalniz_dot::<false>(dst, ds, &mut bos, src, ss, w, h, mx, filtre(FI));
+    }
     if w == 4 {
         return w4_dot::<false>(dst, ds, &mut bos, src, ss, h, mx, my, filtre(FI));
     }
@@ -1821,6 +1937,9 @@ pub(super) fn prep_dot<const FI: usize>(
     let mut bos: [u8; 0] = [];
     if mx == 0 {
         return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
+    }
+    if my == 0 && w >= 8 {
+        return yatay8_yalniz_dot::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, filtre(FI));
     }
     if w == 4 {
         return w4_dot::<true>(&mut bos, 0, tmp, src, ss, h, mx, my, filtre(FI));
