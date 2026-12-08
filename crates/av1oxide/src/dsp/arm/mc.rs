@@ -1609,8 +1609,13 @@ macro_rules! yatay_adim16_y {
 #[target_feature(enable = "neon")]
 #[inline]
 fn yatay16_y(s: &[u8], off: usize, f: int16x8_t) -> (int32x4_t, int32x4_t) {
-    let a = oku_p16(s, off);
-    let b = oku_p16(s, off + 16);
+    yatay16_ab8(oku_p16(s, off), oku_p16(s, off + 16), f)
+}
+
+/// [`yatay16_y`] çekirdeği: `a` = pikseller 0..7, `b` = 8..15.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay16_ab8(a: int16x8_t, b: int16x8_t, f: int16x8_t) -> (int32x4_t, int32x4_t) {
     let mut lo = vmull_laneq_s16::<0>(vget_low_s16(a), f);
     let mut hi = vmull_high_laneq_s16::<0>(a, f);
     yatay_adim16_y!(lo, hi, a, b, f, 1 2 3 4 5 6 7);
@@ -1622,8 +1627,13 @@ fn yatay16_y(s: &[u8], off: usize, f: int16x8_t) -> (int32x4_t, int32x4_t) {
 #[target_feature(enable = "neon")]
 #[inline]
 fn yatay16_y6(s: &[u8], off: usize, f: int16x8_t) -> (int32x4_t, int32x4_t) {
-    let a = oku_p16(s, off);
-    let b = oku_p16(s, off + 16);
+    yatay16_ab6(oku_p16(s, off), oku_p16(s, off + 16), f)
+}
+
+/// [`yatay16_y6`] çekirdeği: `a` = pikseller 0..7, `b` = 8..15.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay16_ab6(a: int16x8_t, b: int16x8_t, f: int16x8_t) -> (int32x4_t, int32x4_t) {
     let e = vextq_s16::<1>(a, b);
     let mut lo = vmull_laneq_s16::<1>(vget_low_s16(e), f);
     let mut hi = vmull_high_laneq_s16::<1>(e, f);
@@ -1639,6 +1649,17 @@ fn yatay16_s<const H6: bool>(s: &[u8], off: usize, f: int16x8_t) -> (int32x4_t, 
         yatay16_y6(s, off, f)
     } else {
         yatay16_y(s, off, f)
+    }
+}
+
+/// [`yatay16_s`] çekirdeği (yüklenmiş iki vektör).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay16_ab<const H6: bool>(a: int16x8_t, b: int16x8_t, f: int16x8_t) -> (int32x4_t, int32x4_t) {
+    if H6 {
+        yatay16_ab6(a, b, f)
+    } else {
+        yatay16_ab8(a, b, f)
     }
 }
 
@@ -1669,7 +1690,9 @@ fn yatay16_yol<const BPC: u32, const PREP: bool>(
     }
 }
 
-/// 10/12 bpc yalnız-yatay gövdesi.
+/// 10/12 bpc yalnız-yatay gövdesi (w ≥ 8): satır dilimleri bir kez ayrılır, kaynak 16
+/// baytlık parçalar (`windows(2)` ile ardışık çift), hedef 8 piksellik sabit parçalar;
+/// iç döngüde sınır denetimi ve kısmi yazım dalı yok.
 #[target_feature(enable = "neon")]
 #[inline(never)]
 fn yatay16_govde<const BPC: u32, const PREP: bool, const H6: bool>(
@@ -1689,21 +1712,26 @@ fn yatay16_govde<const BPC: u32, const PREP: bool, const H6: bool>(
     let nsh = vdupq_n_s32(-sh);
     let f = katsayi_v(filt.horizontal_table(), w, mx);
     let c = vdupq_n_s32(32 + ((1 << sh) >> 1));
+    debug_assert!(w >= 8 && w % 8 == 0, "w <= 4 girişte dar yola dağıtılır");
     for y in 0..h {
         let so = (y + 3) * ss;
-        let mut x = 0;
-        while x < w {
-            let (lo, hi) = yatay16_s::<H6>(src, so + 2 * x, f);
-            if PREP {
+        let r = src[so..so + 2 * w + 16].as_chunks::<16>().0;
+        if PREP {
+            let t = tmp[y * w..y * w + w].as_chunks_mut::<8>().0;
+            for (t8, ab) in t.iter_mut().zip(r.windows(2)) {
+                let (lo, hi) = yatay16_ab::<H6>(oku_p16(&ab[0], 0), oku_p16(&ab[1], 0), f);
                 let lo = vsubq_s32(vrshlq_s32(lo, nsh), bias);
                 let hi = vsubq_s32(vrshlq_s32(hi, nsh), bias);
-                yaz_i16(tmp, y * w + x, dar16(lo, hi), w - x);
-            } else {
+                store_i16x8(t8, dar16(lo, hi));
+            }
+        } else {
+            let d = dst[y * ds..y * ds + 2 * w].as_chunks_mut::<16>().0;
+            for (d16, ab) in d.iter_mut().zip(r.windows(2)) {
+                let (lo, hi) = yatay16_ab::<H6>(oku_p16(&ab[0], 0), oku_p16(&ab[1], 0), f);
                 let lo = vshrq_n_s32::<6>(vaddq_s32(lo, c));
                 let hi = vshrq_n_s32::<6>(vaddq_s32(hi, c));
-                yaz_u16(dst, y * ds + 2 * x, kirp16(lo, hi, maxv), w - x);
+                store_u8x16(d16, vreinterpretq_u8_u16(kirp16(lo, hi, maxv)));
             }
-            x += 8;
         }
     }
 }
