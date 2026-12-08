@@ -9042,6 +9042,15 @@ impl Dec<'_> {
             }
             return true;
         }
+        // Paketli (AVX512ICL) doğrudan çekirdek yoksa (AVX2/SSSE3/skaler) bu işlev
+        // tam piksel kopyasından başka iş yapamaz: pencere, şekil ve hedef
+        // denetimlerini yapıp sonunda `false` dönmek çağıranın düzlem düzlem
+        // yolunda çift iş olur.
+        if !((self.bdsp.mc_paketli8().is_some() && g.kaynak8)
+            || (self.bdsp.mc_paketli16().is_some() && g.kaynak16))
+        {
+            return false;
+        }
         if !((dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h)) {
             return false;
         }
