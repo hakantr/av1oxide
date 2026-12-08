@@ -798,6 +798,11 @@ mod tests {
         w.publish_rows([&src.data[0], &src.data[1], &src.data[2]], 64);
         assert_eq!(pix.plane(0).len(), 64 * stride[0]);
         assert_eq!(pix.plane(1).len(), 32 * stride[1]);
+        // Dilim ve kesinleşen satır sayısı aynı yüklemeden türer ve birbiriyle tutarlıdır.
+        let (d0, a0) = pix.plane_snapshot(0);
+        let (d1, a1) = pix.plane_snapshot(1);
+        assert_eq!((d0.len(), a0), (64 * stride[0], 64));
+        assert_eq!((d1.len(), a1), (32 * stride[1], 32));
         assert_eq!(pix.plane(0), &exp[0][..64 * stride[0]]);
         assert!(w.onek_ayni_mi([&src.data[0], &src.data[1], &src.data[2]]));
         w.publish_rows([&src.data[0], &src.data[1], &src.data[2]], 128);
