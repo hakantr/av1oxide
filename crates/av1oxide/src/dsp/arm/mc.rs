@@ -350,10 +350,9 @@ fn yatay8_b(s: &[u8], off: usize, f: &[i16; 8], bas: int16x8_t) -> int16x8_t {
 /// 8 bpc yalnız-yatay, w >= 8, NEON: [`yatay8_yalniz_dot`] düzeni (16 piksel / adım).
 #[target_feature(enable = "neon")]
 #[inline(never)]
-fn yatay8_yalniz<const PREP: bool>(
-    dst: &mut [u8],
-    ds: usize,
-    tmp: &mut [i16],
+fn yatay8_yalniz<T: Hedef8>(
+    out: &mut [T],
+    os: T::Adim,
     src: &[u8],
     ss: usize,
     w: usize,
@@ -361,16 +360,17 @@ fn yatay8_yalniz<const PREP: bool>(
     mx: u8,
     filt: Filter2d,
 ) {
+    let os = T::adim(os);
     let f = &katsayi(filt.horizontal_table(), w, mx);
-    let bas = vdupq_n_s16(if PREP { 0 } else { 2 });
+    let bas = vdupq_n_s16(if T::PREP { 0 } else { 2 });
     for y in 0..h {
         let so = (y + 3) * ss;
         if w == 8 {
             let t = yatay8_b(src, so, f, bas);
-            if PREP {
-                store_i16x8(chunk_mut(tmp, y * 8), vrshrq_n_s16::<2>(t));
+            if T::PREP {
+                store_i16x8(chunk_mut(T::ara(out), y * 8), vrshrq_n_s16::<2>(t));
             } else {
-                store_u8x8(chunk_mut(dst, y * ds), vqrshrun_n_s16::<6>(t));
+                store_u8x8(chunk_mut(T::piksel(out), y * os), vqrshrun_n_s16::<6>(t));
             }
             continue;
         }
@@ -378,13 +378,13 @@ fn yatay8_yalniz<const PREP: bool>(
         while x < w {
             let t0 = yatay8_b(src, so + x, f, bas);
             let t1 = yatay8_b(src, so + x + 8, f, bas);
-            if PREP {
+            if T::PREP {
                 let o = y * w + x;
-                store_i16x8(chunk_mut(tmp, o), vrshrq_n_s16::<2>(t0));
-                store_i16x8(chunk_mut(tmp, o + 8), vrshrq_n_s16::<2>(t1));
+                store_i16x8(chunk_mut(T::ara(out), o), vrshrq_n_s16::<2>(t0));
+                store_i16x8(chunk_mut(T::ara(out), o + 8), vrshrq_n_s16::<2>(t1));
             } else {
                 let r = vcombine_u8(vqrshrun_n_s16::<6>(t0), vqrshrun_n_s16::<6>(t1));
-                store_u8x16(chunk_mut(dst, y * ds + x), r);
+                store_u8x16(chunk_mut(T::piksel(out), y * os + x), r);
             }
             x += 16;
         }
@@ -649,10 +649,9 @@ fn yatay8_dot_s(s: &[u8], off: usize, d: &DotFiltre, sapma: int32x4_t) -> int16x
 /// 16 piksel / adım, tek 16 bayt yazım; put'un `+ 2` yuvarlaması akümülatör başlangıcında.
 #[target_feature(enable = "neon,dotprod")]
 #[inline(never)]
-fn yatay8_yalniz_dot<const PREP: bool>(
-    dst: &mut [u8],
-    ds: usize,
-    tmp: &mut [i16],
+fn yatay8_yalniz_dot<T: Hedef8>(
+    out: &mut [T],
+    os: T::Adim,
     src: &[u8],
     ss: usize,
     w: usize,
@@ -660,16 +659,17 @@ fn yatay8_yalniz_dot<const PREP: bool>(
     mx: u8,
     filt: Filter2d,
 ) {
+    let os = T::adim(os);
     let d = &dot_filtre(&katsayi(filt.horizontal_table(), w, mx));
-    let sapma = vdupq_n_s32(if PREP { 8192 } else { 8194 });
+    let sapma = vdupq_n_s32(if T::PREP { 8192 } else { 8194 });
     for y in 0..h {
         let so = (y + 3) * ss;
         if w == 8 {
             let t = yatay8_dot_s(src, so, d, sapma);
-            if PREP {
-                store_i16x8(chunk_mut(tmp, y * 8), vrshrq_n_s16::<2>(t));
+            if T::PREP {
+                store_i16x8(chunk_mut(T::ara(out), y * 8), vrshrq_n_s16::<2>(t));
             } else {
-                store_u8x8(chunk_mut(dst, y * ds), vqrshrun_n_s16::<6>(t));
+                store_u8x8(chunk_mut(T::piksel(out), y * os), vqrshrun_n_s16::<6>(t));
             }
             continue;
         }
@@ -677,13 +677,13 @@ fn yatay8_yalniz_dot<const PREP: bool>(
         while x < w {
             let t0 = yatay8_dot_s(src, so + x, d, sapma);
             let t1 = yatay8_dot_s(src, so + x + 8, d, sapma);
-            if PREP {
+            if T::PREP {
                 let o = y * w + x;
-                store_i16x8(chunk_mut(tmp, o), vrshrq_n_s16::<2>(t0));
-                store_i16x8(chunk_mut(tmp, o + 8), vrshrq_n_s16::<2>(t1));
+                store_i16x8(chunk_mut(T::ara(out), o), vrshrq_n_s16::<2>(t0));
+                store_i16x8(chunk_mut(T::ara(out), o + 8), vrshrq_n_s16::<2>(t1));
             } else {
                 let r = vcombine_u8(vqrshrun_n_s16::<6>(t0), vqrshrun_n_s16::<6>(t1));
-                store_u8x16(chunk_mut(dst, y * ds + x), r);
+                store_u8x16(chunk_mut(T::piksel(out), y * os + x), r);
             }
             x += 16;
         }
@@ -849,9 +849,17 @@ fn dikey8<const PREP: bool>(
     filt: Filter2d,
 ) {
     if w >= 16 {
-        dikey8_16px::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
+        if PREP {
+            dikey8_16px::<i16>(tmp, (), src, ss, w, h, my, filt);
+        } else {
+            dikey8_16px::<u8>(dst, ds, src, ss, w, h, my, filt);
+        }
     } else if w == 4 {
-        dikey8_w4::<PREP>(dst, ds, tmp, src, ss, h, my, filt);
+        if PREP {
+            dikey8_w4::<i16>(tmp, (), src, ss, h, my, filt);
+        } else {
+            dikey8_w4::<u8>(dst, ds, src, ss, h, my, filt);
+        }
     } else {
         sekiz_tap8_dikey_kopya::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
     }
@@ -872,10 +880,9 @@ fn oku_p8x16(s: &[u8], off: usize) -> (int16x8_t, int16x8_t) {
 /// 16 piksel, iki yarı pencere (8 + 8 satır) yazmaçta, satır başı tek 16 bayt yükleme.
 #[target_feature(enable = "neon")]
 #[inline(never)]
-fn dikey8_16px<const PREP: bool>(
-    dst: &mut [u8],
-    ds: usize,
-    tmp: &mut [i16],
+fn dikey8_16px<T: Hedef8>(
+    out: &mut [T],
+    os: T::Adim,
     src: &[u8],
     ss: usize,
     w: usize,
@@ -883,6 +890,7 @@ fn dikey8_16px<const PREP: bool>(
     my: u8,
     filt: Filter2d,
 ) {
+    let os = T::adim(os);
     let f = katsayi_v(filt.vertical_table(), h, my);
     let mut x = 0;
     while x < w {
@@ -902,13 +910,13 @@ fn dikey8_16px<const PREP: bool>(
             hi = kaydir_y(hi, yh);
             let tl = dikey_i16_y(lo, f);
             let th = dikey_i16_y(hi, f);
-            if PREP {
+            if T::PREP {
                 let o = y * w + x;
-                store_i16x8(chunk_mut(tmp, o), vrshrq_n_s16::<2>(tl));
-                store_i16x8(chunk_mut(tmp, o + 8), vrshrq_n_s16::<2>(th));
+                store_i16x8(chunk_mut(T::ara(out), o), vrshrq_n_s16::<2>(tl));
+                store_i16x8(chunk_mut(T::ara(out), o + 8), vrshrq_n_s16::<2>(th));
             } else {
                 let r = vcombine_u8(vqrshrun_n_s16::<6>(tl), vqrshrun_n_s16::<6>(th));
-                store_u8x16(chunk_mut(dst, y * ds + x), r);
+                store_u8x16(chunk_mut(T::piksel(out), y * os + x), r);
             }
         }
         x += 16;
@@ -919,6 +927,59 @@ fn dikey8_16px<const PREP: bool>(
 // 8 bpc w = 4 gövdeleri (dav1d 4xN düzeni): yatay 4 musluk (w <= 4 tabloları 3 / 4,
 // dış musluklar sıfır), iki satır bir vektörde; dikey h <= 4'te 4 musluk.
 // ---------------------------------------------------------------------------
+
+/// 8 bpc gövde hedefi: `put` için `u8` pikseller (satır adımı `ds`), `prep` için
+/// `i16` ara değerler (satır adımı blok genişliği, gövdede sabit / `w`). Gövdeye tek
+/// dilim + adım geçer: boş karşı dilim iki yazmaç tutmaz, argümanlar 8 yazmaca sığar
+/// ve giriş köprüsü gövdeye yığın argümansız (kuyruk çağrısıyla, çerçevesiz) geçer.
+/// `prep`'in adımı sıfır boyutlu (`()`): yazmaç tutmaz, `prep` köprüsünün argüman
+/// sırası (`tmp, src, ss, w, h, …`) gövdeye kaydırmasız geçer.
+trait Hedef8: Sized {
+    /// `prep` (`i16` ara değer) hedefi mi.
+    const PREP: bool;
+    /// Hedef satır adımı türü (`put`: `usize`, `prep`: `()`).
+    type Adim: Copy;
+    /// `put` satır adımı (`prep`'te 0; yalnız `!PREP` dalında kullanılır).
+    fn adim(os: Self::Adim) -> usize;
+    /// `put` hedefinin piksel dilimi (`prep`'te boş; yalnız `!PREP` dalında çağrılır).
+    fn piksel(s: &mut [Self]) -> &mut [u8];
+    /// `prep` hedefinin ara değer dilimi (`put`'ta boş; yalnız `PREP` dalında çağrılır).
+    fn ara(s: &mut [Self]) -> &mut [i16];
+}
+
+impl Hedef8 for u8 {
+    const PREP: bool = false;
+    type Adim = usize;
+    #[inline(always)]
+    fn adim(os: usize) -> usize {
+        os
+    }
+    #[inline(always)]
+    fn piksel(s: &mut [u8]) -> &mut [u8] {
+        s
+    }
+    #[inline(always)]
+    fn ara(_: &mut [u8]) -> &mut [i16] {
+        &mut []
+    }
+}
+
+impl Hedef8 for i16 {
+    const PREP: bool = true;
+    type Adim = ();
+    #[inline(always)]
+    fn adim((): ()) -> usize {
+        0
+    }
+    #[inline(always)]
+    fn piksel(_: &mut [i16]) -> &mut [u8] {
+        &mut []
+    }
+    #[inline(always)]
+    fn ara(s: &mut [i16]) -> &mut [i16] {
+        s
+    }
+}
 
 /// Bir satırın 4 baytı (`u32`).
 #[inline]
@@ -982,16 +1043,16 @@ fn dikey_x4_4(p: [int16x4_t; 4], f: int16x8_t) -> int32x4_t {
 /// başı 4 baytlık skaler yükleme; h <= 4'te 4 musluk (2..5), diğerlerinde 8 musluk.
 #[target_feature(enable = "neon")]
 #[inline(never)]
-fn dikey8_w4<const PREP: bool>(
-    dst: &mut [u8],
-    ds: usize,
-    tmp: &mut [i16],
+fn dikey8_w4<T: Hedef8>(
+    out: &mut [T],
+    os: T::Adim,
     src: &[u8],
     ss: usize,
     h: usize,
     my: u8,
     filt: Filter2d,
 ) {
+    let os = T::adim(os);
     let f = katsayi_v(filt.vertical_table(), h, my);
     let mut y = 0;
     if h <= 4 {
@@ -1009,10 +1070,10 @@ fn dikey8_w4<const PREP: bool>(
             t = vmlaq_laneq_s16::<3>(t, p3, f);
             t = vmlaq_laneq_s16::<4>(t, p4, f);
             t = vmlaq_laneq_s16::<5>(t, p5, f);
-            if PREP {
-                store_i16x8(chunk_mut(tmp, y * 4), vrshrq_n_s16::<2>(t));
+            if T::PREP {
+                store_i16x8(chunk_mut(T::ara(out), y * 4), vrshrq_n_s16::<2>(t));
             } else {
-                yaz_4x2(dst, y * ds, (y + 1) * ds, vqrshrun_n_s16::<6>(t));
+                yaz_4x2(T::piksel(out), y * os, (y + 1) * os, vqrshrun_n_s16::<6>(t));
             }
             (p2, p3, r) = (p4, p5, r6);
             y += 2;
@@ -1040,10 +1101,10 @@ fn dikey8_w4<const PREP: bool>(
         let p6 = cift4(r, r7);
         let p7 = cift4(r7, r8);
         let t = dikey_i16_y([p[0], p[1], p[2], p[3], p[4], p[5], p6, p7], f);
-        if PREP {
-            store_i16x8(chunk_mut(tmp, y * 4), vrshrq_n_s16::<2>(t));
+        if T::PREP {
+            store_i16x8(chunk_mut(T::ara(out), y * 4), vrshrq_n_s16::<2>(t));
         } else {
-            yaz_4x2(dst, y * ds, (y + 1) * ds, vqrshrun_n_s16::<6>(t));
+            yaz_4x2(T::piksel(out), y * os, (y + 1) * os, vqrshrun_n_s16::<6>(t));
         }
         p = [p[2], p[3], p[4], p[5], p6, p7];
         r = r8;
@@ -1126,10 +1187,9 @@ macro_rules! w4_govdesi {
         /// `int16x4` penceresi (h <= 4'te 4 musluk, diğerlerinde 8).
         #[target_feature(enable = $tf)]
         #[inline(never)]
-        fn $ad<const PREP: bool>(
-            dst: &mut [u8],
-            ds: usize,
-            tmp: &mut [i16],
+        fn $ad<T: Hedef8>(
+            out: &mut [T],
+            os: T::Adim,
             src: &[u8],
             ss: usize,
             h: usize,
@@ -1137,16 +1197,17 @@ macro_rules! w4_govdesi {
             my: u8,
             filt: Filter2d,
         ) {
+            let os = T::adim(os);
             let k = $hazirla(filt.horizontal_table(), mx);
             let mut y = 0;
             if my == 0 {
                 while y < h {
                     let t = $yatay(src, (y + 3) * ss + 2, (y + 4) * ss + 2, &k);
-                    if PREP {
-                        store_i16x8(chunk_mut(tmp, y * 4), vrshrq_n_s16::<2>(t));
+                    if T::PREP {
+                        store_i16x8(chunk_mut(T::ara(out), y * 4), vrshrq_n_s16::<2>(t));
                     } else {
                         let r = vqrshrun_n_s16::<6>(vaddq_s16(t, vdupq_n_s16(2)));
-                        yaz_4x2(dst, y * ds, (y + 1) * ds, r);
+                        yaz_4x2(T::piksel(out), y * os, (y + 1) * os, r);
                     }
                     y += 2;
                 }
@@ -1163,7 +1224,7 @@ macro_rules! w4_govdesi {
                     let (r5, r6) = (vget_low_s16(n), vget_high_s16(n));
                     let a = dikey_x4_4([q[0], q[1], q[2], r5], fv);
                     let b = dikey_x4_4([q[1], q[2], r5, r6], fv);
-                    w4_yaz::<PREP>(dst, ds, tmp, y, a, b);
+                    w4_yaz::<T>(out, os, y, a, b);
                     q = [q[2], r5, r6];
                     y += 2;
                 }
@@ -1186,7 +1247,7 @@ macro_rules! w4_govdesi {
                     let (r6, r7) = (vget_low_s16(n), vget_high_s16(n));
                     let a = dikey_x4_6([p[0], p[1], p[2], p[3], p[4], r6], fv);
                     let b = dikey_x4_6([p[1], p[2], p[3], p[4], r6, r7], fv);
-                    w4_yaz::<PREP>(dst, ds, tmp, y, a, b);
+                    w4_yaz::<T>(out, os, y, a, b);
                     p = [p[2], p[3], p[4], r6, r7];
                     y += 2;
                 }
@@ -1211,7 +1272,7 @@ macro_rules! w4_govdesi {
                 let (r7, r8) = (vget_low_s16(n), vget_high_s16(n));
                 let a = dikey_x4_8([p[0], p[1], p[2], p[3], p[4], p[5], p[6], r7], fv);
                 let b = dikey_x4_8([p[1], p[2], p[3], p[4], p[5], p[6], r7, r8], fv);
-                w4_yaz::<PREP>(dst, ds, tmp, y, a, b);
+                w4_yaz::<T>(out, os, y, a, b);
                 p = [p[2], p[3], p[4], p[5], p[6], r7, r8];
                 y += 2;
             }
@@ -1222,20 +1283,13 @@ macro_rules! w4_govdesi {
 /// hv w = 4 iki satır yazımı (`a` = y, `b` = y + 1; `i32` dikey toplamlar).
 #[target_feature(enable = "neon")]
 #[inline]
-fn w4_yaz<const PREP: bool>(
-    dst: &mut [u8],
-    ds: usize,
-    tmp: &mut [i16],
-    y: usize,
-    a: int32x4_t,
-    b: int32x4_t,
-) {
-    if PREP {
+fn w4_yaz<T: Hedef8>(out: &mut [T], os: usize, y: usize, a: int32x4_t, b: int32x4_t) {
+    if T::PREP {
         let t = vcombine_s16(vrshrn_n_s32::<6>(a), vrshrn_n_s32::<6>(b));
-        store_i16x8(chunk_mut(tmp, y * 4), t);
+        store_i16x8(chunk_mut(T::ara(out), y * 4), t);
     } else {
         let u = vcombine_u16(vqrshrun_n_s32::<10>(a), vqrshrun_n_s32::<10>(b));
-        yaz_4x2(dst, y * ds, (y + 1) * ds, vqmovn_u16(u));
+        yaz_4x2(T::piksel(out), y * os, (y + 1) * os, vqmovn_u16(u));
     }
 }
 
@@ -2558,10 +2612,10 @@ pub(super) fn put_neon<const BPC: u32, const FI: usize>(
                 return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
             }
             if my == 0 && w >= 8 {
-                return yatay8_yalniz::<false>(dst, ds, &mut bos, src, ss, w, h, mx, filtre(FI));
+                return yatay8_yalniz::<u8>(dst, ds, src, ss, w, h, mx, filtre(FI));
             }
             if w == 4 {
-                return w4_neon::<false>(dst, ds, &mut bos, src, ss, h, mx, my, filtre(FI));
+                return w4_neon::<u8>(dst, ds, src, ss, h, mx, my, filtre(FI));
             }
             sekiz_tap8::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
         }
@@ -2597,10 +2651,10 @@ pub(super) fn prep_neon<const BPC: u32, const FI: usize>(
                 return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
             }
             if my == 0 && w >= 8 {
-                return yatay8_yalniz::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, filtre(FI));
+                return yatay8_yalniz::<i16>(tmp, (), src, ss, w, h, mx, filtre(FI));
             }
             if w == 4 {
-                return w4_neon::<true>(&mut bos, 0, tmp, src, ss, h, mx, my, filtre(FI));
+                return w4_neon::<i16>(tmp, (), src, ss, h, mx, my, filtre(FI));
             }
             sekiz_tap8::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
         }
@@ -2633,10 +2687,10 @@ pub(super) fn put_dot<const FI: usize>(
         return dikey8::<false>(dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
     }
     if my == 0 && w >= 8 {
-        return yatay8_yalniz_dot::<false>(dst, ds, &mut bos, src, ss, w, h, mx, filtre(FI));
+        return yatay8_yalniz_dot::<u8>(dst, ds, src, ss, w, h, mx, filtre(FI));
     }
     if w == 4 {
-        return w4_dot::<false>(dst, ds, &mut bos, src, ss, h, mx, my, filtre(FI));
+        return w4_dot::<u8>(dst, ds, src, ss, h, mx, my, filtre(FI));
     }
     sekiz_tap8_dot::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my, filtre(FI));
 }
@@ -2660,10 +2714,10 @@ pub(super) fn prep_dot<const FI: usize>(
         return dikey8::<true>(&mut bos, 0, tmp, src, ss, w, h, my, filtre(FI));
     }
     if my == 0 && w >= 8 {
-        return yatay8_yalniz_dot::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, filtre(FI));
+        return yatay8_yalniz_dot::<i16>(tmp, (), src, ss, w, h, mx, filtre(FI));
     }
     if w == 4 {
-        return w4_dot::<true>(&mut bos, 0, tmp, src, ss, h, mx, my, filtre(FI));
+        return w4_dot::<i16>(tmp, (), src, ss, h, mx, my, filtre(FI));
     }
     sekiz_tap8_dot::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my, filtre(FI));
 }
