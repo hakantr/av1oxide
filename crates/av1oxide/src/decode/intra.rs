@@ -1045,6 +1045,8 @@ struct McGeo<'a> {
     /// `dy + ph + 4 <= h`) blok başına `(ph + 6) * stride + pw + 7 + MC_KUYRUK`
     /// denetimini gereksiz kılar.
     kaynak8: bool,
+    /// `ok && kaynak8`: 8 bpc AVX512ICL OBMC komşu hızlı yolu tek bayrakla denetlenir.
+    hizli8: bool,
     /// 10/12 bpc doğrudan çağrı için aynı kanıt (`bpp == 2`, `2·w <= stride`,
     /// `data.len() >= h * stride + MC_KUYRUK`): süzgeç penceresi düzlemin
     /// içindeyken `simd16_sozlesmesi` kaynak koşulları blok başına denetim
@@ -1104,7 +1106,9 @@ fn mc_geo_kur<'a>(
                         .and_then(|v| v.checked_add(crate::dsp::mc::MC_KUYRUK))
                         .is_some_and(|v| v <= r.pic.data[p].len()),
                 uv_ayni: false,
+                hizli8: false,
             };
+            g.hizli8 = g.ok && g.kaynak8;
         }
         let (u, v) = (satir[1], satir[2]);
         satir[1].uv_ayni = u.ok
@@ -1284,6 +1288,72 @@ fn mc_prep_onayli(
     crate::dsp::x86::mc_avx512::prep_dogrudan_onayli(t, f, tmp, src, src_stride, w, h, mx, my);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = (t, f, tmp, src, src_stride, w, h, mx, my);
+}
+
+/// OBMC komşu tahmini + karışımı, 8 bpc AVX512ICL hızlı yolu (`NPL` düzlem: luma için 1,
+/// `McGeo::uv_ayni` kroma çifti için 2). Çağıran blok boyutunun `bw4, bh4 >= 2` olduğunu
+/// (OBMC'nin 8x8 alt sınırı) denetlemiştir; bu durumda komşu MC ve karışım boyutları
+/// (`pw` ∈ 2…64 ve 2'nin kuvveti, `ph` çift, `bh` 2'nin kuvveti ≤ 32 / ≤ 64)
+/// `mc_sik`/[`mc_blend_cagir`] şekil sözleşmesini her zaman sağlar; burada yalnız veriye
+/// bağlı koşullar (süzgeç penceresi, hedef uzunluğu) denetlenir. Sağlanmazsa yan etki
+/// olmaksızın `false` döner ve çağıran satır dışı yedeğe düşer.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn obmc_nb_hizli<const YATAY: bool, const NPL: usize>(
+    t: crate::cpu::Avx512IclToken,
+    geo: &[McGeo<'_>; 3],
+    plane0: usize,
+    lap: &mut [u8],
+    mv: Mv,
+    f: u8,
+    bx: usize,
+    by: usize,
+    pw: usize,
+    ph: usize,
+    bh: usize,
+    dsts: &mut [&mut [u8]; NPL],
+    dst_off: usize,
+    ds: usize,
+) -> bool {
+    let g = &geo[plane0];
+    if !g.hizli8 | (f > 9) | ((NPL == 2) & !g.uv_ayni) {
+        return false;
+    }
+    let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
+    let dx = (bx * g.hm) as i32 + (mvx >> g.sx3);
+    let dy = (by * g.vm) as i32 + (mvy >> g.sy3);
+    if !((dx >= 3) & (dy >= 3) & (dx + pw as i32 + 4 <= g.w) & (dy + ph as i32 + 4 <= g.h)) {
+        return false;
+    }
+    let satir = if YATAY { (bh * 3) >> 2 } else { bh };
+    let son = dst_off + (satir - 1) * ds + pw;
+    for d in dsts.iter() {
+        if son > d.len() {
+            return false;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mx_put = ((mvx & g.mmx) << g.shx) as u8;
+        let my_put = ((mvy & g.mmy) << g.shy) as u8;
+        let dolgu = (dy as usize - 3) * g.stride + (dx as usize - 3);
+        let fi = usize::from(f);
+        for (p, d) in dsts.iter_mut().enumerate() {
+            let src = &geo[plane0 + p].data[dolgu..];
+            mc_put_onayli(t, fi, lap, pw, src, g.stride, pw, ph, mx_put, my_put);
+            if YATAY {
+                crate::dsp::x86::mc_avx512::blend_h_onayli(t, &mut d[dst_off..], ds, lap, pw, bh);
+            } else {
+                crate::dsp::x86::mc_avx512::blend_v_onayli(t, &mut d[dst_off..], ds, lap, pw, bh);
+            }
+        }
+        true
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (t, mvx, mvy, dsts, dst_off, lap, ds);
+        false
+    }
 }
 
 /// OBMC karışımı (`blend_h` ya da `blend_v`): 8 bpc AVX512ICL'de çağıranın
@@ -10004,6 +10074,13 @@ impl Dec<'_> {
         w4: usize,
         h4: usize,
     ) -> Result<()> {
+        if ICL
+            && let Some(tok) = self.bdsp.mc_paketli8()
+            && t::BLOCK_DIMENSIONS[usize::from(bs)][0] >= 2
+            && t::BLOCK_DIMENSIONS[usize::from(bs)][1] >= 2
+        {
+            return self.obmc_icl8::<1>(tok, plane, [dst], dst_stride, bs, bx4, by4, w4, h4);
+        }
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
         let ss_hor = if plane != 0 { self.ss_hor } else { 0 };
         let ss_ver = if plane != 0 { self.ss_ver } else { 0 };
@@ -10152,6 +10229,321 @@ impl Dec<'_> {
         self.scratch.lap = lap;
         let _ = (lw, bpp);
         Ok(())
+    }
+
+    /// OBMC, 8 bpc AVX512ICL (dav1d `obmc()`, `recon_tmpl.c:1052-1117`, ile aynı sıra ve
+    /// çıktı): üst ve sol komşu döngüleri ayrı satır dışı işlevlerdedir (her birinin yazmaç
+    /// baskısı kendi değişmezleriyle sınırlı kalır); kroma çiftinde (`NPL = 2`) komşu
+    /// geometrisi U ve V için ortaktır.
+    #[allow(clippy::too_many_arguments)]
+    fn obmc_icl8<const NPL: usize>(
+        &mut self,
+        tok: crate::cpu::Avx512IclToken,
+        plane0: usize,
+        mut dsts: [&mut [u8]; NPL],
+        dst_stride: usize,
+        bs: u8,
+        bx4: usize,
+        by4: usize,
+        w4: usize,
+        h4: usize,
+    ) -> Result<()> {
+        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
+        let (bw, bh) = (usize::from(b_dim[0]), usize::from(b_dim[1]));
+        let (ss_hor, ss_ver) = if plane0 != 0 {
+            (self.ss_hor, self.ss_ver)
+        } else {
+            (0, 0)
+        };
+        let (h_mul, v_mul) = (4 >> ss_hor, 4 >> ss_ver);
+        if self.by > self.row_start && (plane0 == 0 || bw * h_mul + bh * v_mul >= 16) {
+            self.obmc_ust::<NPL>(
+                tok,
+                plane0,
+                &mut dsts,
+                dst_stride,
+                (bw, bh, usize::from(b_dim[2])),
+                (h_mul, v_mul),
+                bx4,
+                w4,
+            )?;
+        }
+        if self.bx > self.col_start {
+            self.obmc_sol::<NPL>(
+                tok,
+                plane0,
+                &mut dsts,
+                dst_stride,
+                (bw, bh, usize::from(b_dim[3])),
+                (h_mul, v_mul),
+                by4,
+                h4,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// [`Self::obmc_icl8`] üst komşular (`blend_h`).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn obmc_ust<const NPL: usize>(
+        &mut self,
+        tok: crate::cpu::Avx512IclToken,
+        plane0: usize,
+        dsts: &mut [&mut [u8]; NPL],
+        dst_stride: usize,
+        (bw, bh, max_n): (usize, usize, usize),
+        (h_mul, v_mul): (usize, usize),
+        bx4: usize,
+        w4: usize,
+    ) -> Result<()> {
+        let (sbx, sby) = (self.bx, self.by);
+        let oh4 = bh.min(16) >> 1;
+        let mc_h4 = (oh4 * 3 + 3) >> 2;
+        let (ph, bhh) = (mc_h4 * v_mul, v_mul * oh4);
+        let ai = self.above_base + (sbx >> 5);
+        let (mut x, mut i, max_i) = (0usize, 0usize, max_n.min(4));
+        while x < w4 && i < max_i {
+            let a_r = self.refmvs.block_at(sbx + x + 1, sby - 1);
+            let step4 = usize::from(t::BLOCK_DIMENSIONS[usize::from(a_r.bs)][0])
+                .max(2)
+                .min(16);
+            if a_r.ref_pair[0] > 0 {
+                let ow4 = step4.min(bw);
+                let ab = &self.blocks.above[ai];
+                let f2d = t::FILTER_2D[usize::from(ab.filter[1][bx4 + x + 1])]
+                    [usize::from(ab.filter[0][bx4 + x + 1])];
+                let ref_i = usize::from(a_r.ref_pair[0] as u8 - 1);
+                if !obmc_nb_hizli::<true, NPL>(
+                    tok,
+                    &self.mc_geo[ref_i],
+                    plane0,
+                    &mut self.scratch.lap,
+                    a_r.mv[0],
+                    f2d,
+                    sbx + x,
+                    sby,
+                    ow4 * h_mul,
+                    ph,
+                    bhh,
+                    dsts,
+                    x * h_mul,
+                    dst_stride,
+                ) {
+                    for (p, d) in dsts.iter_mut().enumerate() {
+                        self.obmc_nb_yedek::<true>(
+                            plane0 + p,
+                            ref_i,
+                            sbx + x,
+                            sby,
+                            ow4,
+                            mc_h4,
+                            a_r.mv[0],
+                            f2d,
+                            &mut d[x * h_mul..],
+                            dst_stride,
+                            h_mul * ow4,
+                            bhh,
+                        )?;
+                    }
+                }
+                i += 1;
+            }
+            x += step4;
+        }
+        Ok(())
+    }
+
+    /// [`Self::obmc_icl8`] sol komşular (`blend_v`); komşu bir satır aşağıdan okunur
+    /// (dav1d `recon_tmpl.c:1093`; `f2d` de `by4 + y + 1`'den gelir).
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn obmc_sol<const NPL: usize>(
+        &mut self,
+        tok: crate::cpu::Avx512IclToken,
+        plane0: usize,
+        dsts: &mut [&mut [u8]; NPL],
+        dst_stride: usize,
+        (bw, bh, max_n): (usize, usize, usize),
+        (h_mul, v_mul): (usize, usize),
+        by4: usize,
+        h4: usize,
+    ) -> Result<()> {
+        let (sbx, sby) = (self.bx, self.by);
+        let ow4 = bw.min(16) >> 1;
+        let (pw, bw_px) = (ow4 * h_mul, h_mul * ow4);
+        let (mut y, mut i, max_i) = (0usize, 0usize, max_n.min(4));
+        while y < h4 && i < max_i {
+            let l_r = self.refmvs.block_at(sbx - 1, sby + y + 1);
+            let step4 = usize::from(t::BLOCK_DIMENSIONS[usize::from(l_r.bs)][1])
+                .max(2)
+                .min(16);
+            if l_r.ref_pair[0] > 0 {
+                let oh4 = step4.min(bh);
+                let lf = &self.blocks.left;
+                let f2d = t::FILTER_2D[usize::from(lf.filter[1][by4 + y + 1])]
+                    [usize::from(lf.filter[0][by4 + y + 1])];
+                let ref_i = usize::from(l_r.ref_pair[0] as u8 - 1);
+                if !obmc_nb_hizli::<false, NPL>(
+                    tok,
+                    &self.mc_geo[ref_i],
+                    plane0,
+                    &mut self.scratch.lap,
+                    l_r.mv[0],
+                    f2d,
+                    sbx,
+                    sby + y,
+                    pw,
+                    oh4 * v_mul,
+                    v_mul * oh4,
+                    dsts,
+                    y * v_mul * dst_stride,
+                    dst_stride,
+                ) {
+                    for (p, d) in dsts.iter_mut().enumerate() {
+                        self.obmc_nb_yedek::<false>(
+                            plane0 + p,
+                            ref_i,
+                            sbx,
+                            sby + y,
+                            ow4,
+                            oh4,
+                            l_r.mv[0],
+                            f2d,
+                            &mut d[y * v_mul * dst_stride..],
+                            dst_stride,
+                            bw_px,
+                            v_mul * oh4,
+                        )?;
+                    }
+                }
+                i += 1;
+            }
+            y += step4;
+        }
+        Ok(())
+    }
+
+    /// OBMC komşu yedeği: genel [`Self::mc_block`] + karışım (sınır dışı pencere /
+    /// `emu_edge`, iz açık). Satır dışıdır; sık yolun yazmaç baskısını artırmaz.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    #[cold]
+    fn obmc_nb_yedek<const YATAY: bool>(
+        &mut self,
+        plane: usize,
+        ref_i: usize,
+        bx: usize,
+        by: usize,
+        ow4: usize,
+        mc_h4: usize,
+        mv: Mv,
+        f2d: u8,
+        dst: &mut [u8],
+        ds: usize,
+        w: usize,
+        h: usize,
+    ) -> Result<()> {
+        let h_mul = if plane != 0 { 4 >> self.ss_hor } else { 4 };
+        let bpp = self.bd.bytes_per_sample();
+        let mut lap = core::mem::take(&mut self.scratch.lap);
+        let r = self.mc_block::<true>(
+            plane,
+            ref_i,
+            bx,
+            by,
+            ow4,
+            mc_h4,
+            mv,
+            f2d,
+            McOut::Bytes {
+                dst: &mut lap,
+                stride: ow4 * h_mul * bpp,
+                off: 0,
+            },
+        );
+        if r.is_ok() {
+            mc_blend_cagir::<YATAY>(
+                self.bdsp.mc(),
+                self.bdsp.mc_paketli8(),
+                dst,
+                ds,
+                &lap,
+                w,
+                h,
+                self.bd,
+            );
+            if dsp_trace().frame_ok(self.frame_no) {
+                let hash = pred_hash(dst, 0, ds, w, h, bpp);
+                blend_trace_line(
+                    self.frame_no,
+                    if YATAY { "blendh" } else { "blendv" },
+                    self.bx,
+                    self.by,
+                    w,
+                    h,
+                    hash,
+                );
+            }
+        }
+        self.scratch.lap = lap;
+        r
+    }
+
+    /// Kroma çifti OBMC (8 bpc AVX512ICL): U ve V tahminleri, ardından
+    /// [`Self::obmc_icl8`]`::<2>` ile ortak karışım. Çağıran `bw4, bh4 >= 2` ve eşit
+    /// U/V satır adımını doğrulamıştır.
+    #[allow(clippy::too_many_arguments)]
+    fn uv_obmc_icl8(
+        &mut self,
+        tok: crate::cpu::Avx512IclToken,
+        b: &Av1Block,
+        bs: u8,
+        cbw4: usize,
+        cbh4: usize,
+        bx4: usize,
+        by4: usize,
+        w4: usize,
+        h4: usize,
+    ) -> Result<()> {
+        let (ss_hor, ss_ver) = (self.ss_hor, self.ss_ver);
+        let dst_x = (self.bx >> ss_hor) * 4;
+        let dst_y = (self.by >> ss_ver) * 4;
+        for pl in 1..3 {
+            self.mc_block::<true>(
+                pl,
+                usize::from(b.ref0 as u8),
+                self.bx & !ss_hor,
+                self.by & !ss_ver,
+                cbw4,
+                cbh4,
+                b.mv[0],
+                b.filter2d,
+                McOut::Pic {
+                    plane: pl,
+                    x: dst_x,
+                    y: dst_y,
+                },
+            )?;
+        }
+        let (off1, off2) = (self.pic.off(1, dst_x, dst_y), self.pic.off(2, dst_x, dst_y));
+        let stride = self.pic.stride[1];
+        let mut d1 = core::mem::take(&mut self.pic.data[1]);
+        let mut d2 = core::mem::take(&mut self.pic.data[2]);
+        let r = self.obmc_icl8::<2>(
+            tok,
+            1,
+            [&mut d1[off1..], &mut d2[off2..]],
+            stride,
+            bs,
+            bx4,
+            by4,
+            w4,
+            h4,
+        );
+        self.pic.data[1] = d1;
+        self.pic.data[2] = d2;
+        r
     }
 
     /// Interintra birleştirme (`recon_tmpl.c:1665-1703` / `1860-1900`).
@@ -10995,8 +11387,26 @@ impl Dec<'_> {
                     (self.bx >> ss_hor) * 4,
                     (self.by >> ss_ver) * 4,
                 );
+            // 8 bpc AVX512ICL OBMC: U ve V tahminleri önce, karışım kroma çifti için
+            // tek `obmc_icl8::<2>` çağrısıyla (komşu geometrisi ortak).
+            let uv_tok = if !uv_yapildi
+                && !cwarp_ok
+                && b.motion_mode == MM_OBMC
+                && ICL
+                && b_dim[0] >= 2
+                && b_dim[1] >= 2
+                && self.pic.stride[1] == self.pic.stride[2]
+            {
+                self.bdsp.mc_paketli8()
+            } else {
+                None
+            };
+            let uv_obmc = uv_tok.is_some();
+            if let Some(tok) = uv_tok {
+                self.uv_obmc_icl8(tok, b, bs, cbw4, cbh4, bx4, by4, w4, h4)?;
+            }
             for pl in 1..3 {
-                if uv_yapildi {
+                if uv_yapildi || uv_obmc {
                     break;
                 }
                 if cwarp_ok {
