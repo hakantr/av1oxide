@@ -483,8 +483,7 @@ pub(super) fn ipred_angular<const BPC: u32, const MODE: usize>(
         bit_depth,
         bitdepth_max,
     ) {
-        return angular_skaler_devret::<BPC>(
-            mode,
+        return ipred_angular_devret::<BPC, MODE>(
             dst,
             dst_stride,
             edge,
@@ -503,6 +502,42 @@ pub(super) fn ipred_angular<const BPC: u32, const MODE: usize>(
             dst, dst_stride, edge, width, height, angle, max_width, max_height,
         )
     }
+}
+
+/// `ipred_angular` sözleşme dışı yolu: skaler devir. Girişle aynı imza ve
+/// soğuk / satır dışı olduğundan giriş, iki yolda da kuyruk çağrısıyla biter
+/// (sıcak yolda yığın çerçevesi ve argüman kaydırması yok).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn ipred_angular_devret<const BPC: u32, const MODE: usize>(
+    dst: &mut [u8],
+    dst_stride: usize,
+    edge: Edge<'_>,
+    width: usize,
+    height: usize,
+    angle: usize,
+    max_width: usize,
+    max_height: usize,
+    bit_depth: BitDepth,
+    bitdepth_max: u16,
+) {
+    let Some(mode) = IntraPredMode::from_index(MODE) else {
+        return;
+    };
+    angular_skaler_devret::<BPC>(
+        mode,
+        dst,
+        dst_stride,
+        edge,
+        width,
+        height,
+        angle,
+        max_width,
+        max_height,
+        bit_depth,
+        bitdepth_max,
+    );
 }
 
 /// `cfl_ac[LAYOUT]` NEON girişi (`BPC` = 8 / 10 / 12).
@@ -527,8 +562,8 @@ pub(super) fn ipred_cfl_ac<const BPC: u32, const LAYOUT: usize>(
         ch,
         bit_depth,
     ) {
-        return cfl_ac_skaler_devret::<BPC>(
-            LAYOUT, ac, y, y_stride, w_pad, h_pad, cw, ch, bit_depth,
+        return ipred_cfl_ac_devret::<BPC, LAYOUT>(
+            ac, y, y_stride, w_pad, h_pad, cw, ch, bit_depth,
         );
     }
     // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`ipred::cfl_ac_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: `cfl_ac_sozlesmesi` `ac` (`cw·ch`) ve `y` luma bölgesini O(1) denetledi; erişimler denetimlidir. (3) hizalama/takma ad: `ac` tek `&mut`, `y` `&`.
@@ -560,8 +595,7 @@ pub(super) fn ipred_cfl_pred<const BPC: u32, const MODE: usize>(
         bit_depth,
         bitdepth_max,
     ) {
-        return cfl_pred_skaler_devret::<BPC>(
-            mode,
+        return ipred_cfl_pred_devret::<BPC, MODE>(
             dst,
             dst_stride,
             edge,
@@ -577,6 +611,54 @@ pub(super) fn ipred_cfl_pred<const BPC: u32, const MODE: usize>(
     unsafe {
         super::ipred::cfl_pred_neon::<BPC, MODE>(dst, dst_stride, edge, width, height, ac, alpha)
     }
+}
+
+/// `ipred_cfl_ac` sözleşme dışı yolu (soğuk, girişle aynı imza; bkz.
+/// `ipred_angular_devret`).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn ipred_cfl_ac_devret<const BPC: u32, const LAYOUT: usize>(
+    ac: &mut [i16],
+    y: &[u8],
+    y_stride: usize,
+    w_pad: usize,
+    h_pad: usize,
+    cw: usize,
+    ch: usize,
+    bit_depth: BitDepth,
+) {
+    cfl_ac_skaler_devret::<BPC>(LAYOUT, ac, y, y_stride, w_pad, h_pad, cw, ch, bit_depth);
+}
+
+/// `ipred_cfl_pred` sözleşme dışı yolu (soğuk, girişle aynı imza; bkz.
+/// `ipred_angular_devret`).
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn ipred_cfl_pred_devret<const BPC: u32, const MODE: usize>(
+    dst: &mut [u8],
+    dst_stride: usize,
+    edge: Edge<'_>,
+    width: usize,
+    height: usize,
+    ac: &[i16],
+    alpha: i32,
+    bit_depth: BitDepth,
+    bitdepth_max: u16,
+) {
+    cfl_pred_skaler_devret::<BPC>(
+        CflPredMode::ALL[MODE.min(3)],
+        dst,
+        dst_stride,
+        edge,
+        width,
+        height,
+        ac,
+        alpha,
+        bit_depth,
+        bitdepth_max,
+    );
 }
 
 /// `pal_pred` NEON girişi (`BPC` = 8 / 10 / 12).
