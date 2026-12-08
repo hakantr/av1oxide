@@ -8974,7 +8974,9 @@ impl Dec<'_> {
             return true;
         }
         if !((dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h)) {
-            return false;
+            // Sınır bloğu: 8 bpc AVX512ICL'de `mc_block_genel`'in yeniden türetmesi yerine
+            // satır dışı kenar yolu (dav1d penceresi + `emu_edge`).
+            return ICL && self.mc_kenar_icl8(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out);
         }
         let bpp = usize::from(g.bpp);
         let dolgu_ofs = (dy as usize - 3) * ss + (dx as usize - 3) * bpp;
@@ -9058,6 +9060,110 @@ impl Dec<'_> {
         }
         self.mc_sik_yedek(f, out, src, ss, pw, ph, mx_put, my_put);
         true
+    }
+
+    /// [`Self::mc_sik`] sınır bloğu yolu (8 bpc AVX512ICL, ölçeksiz, iz kapalı): süzgeç
+    /// penceresi referans düzleminin dışına taşıyorsa dav1d `mc()` koşuluyla
+    /// (`recon_tmpl.c:966-990`; kesri sıfır eksende pay gerekmez) ya referansı doğrudan
+    /// okur ya da `emu_edge` ile dolgu tamponu kurup çekirdeği ona uygular. Sonuç
+    /// [`Self::mc_block_genel`] ile aynıdır; sağlanmayan koşulda yan etki (dolgu tamponu
+    /// dışında) olmadan `false` döner ve çağıran genel yola düşer.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn mc_kenar_icl8(
+        &mut self,
+        plane: usize,
+        ref_idx: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        bh4: usize,
+        mv: Mv,
+        filter2d: u8,
+        out: &mut McOut<'_>,
+    ) -> bool {
+        let Some(t) = self.bdsp.mc_paketli8() else {
+            return false;
+        };
+        let g = self.mc_geo[ref_idx][plane];
+        if !g.hizli8 | (filter2d > 9) {
+            return false;
+        }
+        let (pw, ph) = (bw4 * g.hm, bh4 * g.vm);
+        if !((pw.wrapping_sub(2) < 127)
+            & (pw & pw.wrapping_sub(1) == 0)
+            & (ph.wrapping_sub(2) < 127)
+            & (ph & 1 == 0))
+        {
+            return false;
+        }
+        let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
+        let mx_put = ((mvx & g.mmx) << g.shx) as u8;
+        let my_put = ((mvy & g.mmy) << g.shy) as u8;
+        let dx = (bx * g.hm) as i32 + (mvx >> g.sx3);
+        let dy = (by * g.vm) as i32 + (mvy >> g.sy3);
+        let (pwi, phi) = (pw as i32, ph as i32);
+        let (mxn, myn) = (i32::from(mx_put != 0), i32::from(my_put != 0));
+        let ss = g.stride;
+        let dolgu_ofs = (i64::from(dy) - 3) * ss as i64 + (i64::from(dx) - 3);
+        let dogrudan = !((dx < 3 * mxn)
+            | (dy < 3 * myn)
+            | (dx + pwi + 4 * mxn > g.w)
+            | (dy + phi + 4 * myn > g.h))
+            && dolgu_ofs >= 0
+            && ss >= pw + 7
+            && (ph + 6)
+                .checked_mul(ss)
+                .and_then(|v| v.checked_add(pw + 7 + crate::dsp::mc::MC_KUYRUK))
+                .and_then(|v| v.checked_add(dolgu_ofs as usize))
+                .is_some_and(|son| son <= g.data.len());
+        let f = usize::from(filter2d);
+        let (bd, bmax) = (self.bd, self.bd.max_sample() as u16);
+        let emu = self.bdsp.mc().emu_edge;
+        let (src, sstride): (&[u8], usize) = if dogrudan {
+            (&g.data[dolgu_ofs as usize..], ss)
+        } else {
+            emu(
+                pw + 7,
+                ph + 7,
+                g.w as usize,
+                g.h as usize,
+                dx - 3,
+                dy - 3,
+                &mut self.scratch.emu_edge,
+                192,
+                g.data,
+                ss,
+                bd,
+                bmax,
+            );
+            (&self.scratch.emu_edge, 192)
+        };
+        match out {
+            McOut::Pic { plane, x, y } => {
+                let off = self.pic.off(*plane, *x, *y);
+                let ds = self.pic.stride[*plane];
+                let dst = &mut self.pic.data[*plane][off..];
+                if (ds >= pw) && (ph - 1).saturating_mul(ds) + pw <= dst.len() {
+                    mc_put_onayli(t, f, dst, ds, src, sstride, pw, ph, mx_put, my_put);
+                    return true;
+                }
+            }
+            McOut::Bytes { dst, stride, off } => {
+                let dst = &mut dst[*off..];
+                if (*stride >= pw) && (ph - 1).saturating_mul(*stride) + pw <= dst.len() {
+                    mc_put_onayli(t, f, dst, *stride, src, sstride, pw, ph, mx_put, my_put);
+                    return true;
+                }
+            }
+            McOut::Prep { tmp } => {
+                if pw * ph <= tmp.len() {
+                    mc_prep_onayli(t, f, tmp, src, sstride, pw, ph, mx_put, my_put);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Tek referanslı, OBMC'siz kroma çifti (U ve V) için [`Self::mc_sik`]:
