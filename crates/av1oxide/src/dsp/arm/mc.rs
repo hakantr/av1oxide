@@ -111,32 +111,41 @@ fn oku_u16(s: &[u8], off: usize) -> uint16x8_t {
 #[target_feature(enable = "neon")]
 #[inline]
 fn yaz_u8(dst: &mut [u8], off: usize, v: uint8x8_t, n: usize) {
+    // Tam vektör ve `n == 4` (w=4 bloklar) kolları satır içi kalır; diğer kısa kollar ayrı
+    // (çağıranın gövdesi küçük kalsın).
     if n >= 8 {
         store_u8x8(chunk_mut(dst, off), v);
+    } else if n == 4 {
+        let w = vget_lane_u32::<0>(vreinterpret_u32_u8(v));
+        *chunk_mut::<u8, 4>(dst, off) = w.to_ne_bytes();
     } else {
-        let w = vget_lane_u64::<0>(vreinterpret_u64_u8(v));
-        match n {
-            6 => {
-                *chunk_mut::<u8, 4>(dst, off) = (w as u32).to_ne_bytes();
-                *chunk_mut::<u8, 2>(dst, off + 4) = ((w >> 32) as u16).to_ne_bytes();
-            }
-            4 => {
-                *chunk_mut::<u8, 4>(dst, off) = (w as u32).to_ne_bytes();
-            }
-            3 => {
-                *chunk_mut::<u8, 2>(dst, off) = (w as u16).to_ne_bytes();
-                dst[off + 2] = (w >> 16) as u8;
-            }
-            2 => {
-                *chunk_mut::<u8, 2>(dst, off) = (w as u16).to_ne_bytes();
-            }
-            1 => {
-                dst[off] = w as u8;
-            }
-            _ => {
-                let t = w.to_ne_bytes();
-                dst[off..off + n].copy_from_slice(&t[..n]);
-            }
+        yaz_u8_kisa(dst, off, v, n);
+    }
+}
+
+/// [`yaz_u8`]'in `n < 8` kolları.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn yaz_u8_kisa(dst: &mut [u8], off: usize, v: uint8x8_t, n: usize) {
+    let w = vget_lane_u64::<0>(vreinterpret_u64_u8(v));
+    match n {
+        6 => {
+            *chunk_mut::<u8, 4>(dst, off) = (w as u32).to_ne_bytes();
+            *chunk_mut::<u8, 2>(dst, off + 4) = ((w >> 32) as u16).to_ne_bytes();
+        }
+        3 => {
+            *chunk_mut::<u8, 2>(dst, off) = (w as u16).to_ne_bytes();
+            dst[off + 2] = (w >> 16) as u8;
+        }
+        2 => {
+            *chunk_mut::<u8, 2>(dst, off) = (w as u16).to_ne_bytes();
+        }
+        1 => {
+            dst[off] = w as u8;
+        }
+        _ => {
+            let t = w.to_ne_bytes();
+            dst[off..off + n].copy_from_slice(&t[..n]);
         }
     }
 }
@@ -181,6 +190,7 @@ fn yaz_u16(dst: &mut [u8], off: usize, v: uint16x8_t, n: usize) {
 #[target_feature(enable = "neon")]
 #[inline]
 fn yaz_i16(tmp: &mut [i16], off: usize, v: int16x8_t, n: usize) {
+    // Tam vektör ve `n == 4` kolları satır içi kalır; diğer kısa kollar ayrı.
     if n >= 8 {
         store_i16x8(chunk_mut(tmp, off), v);
     } else if n == 4 {
@@ -191,10 +201,17 @@ fn yaz_i16(tmp: &mut [i16], off: usize, v: int16x8_t, n: usize) {
         d[2] = (lo >> 32) as i16;
         d[3] = (lo >> 48) as i16;
     } else {
-        let mut t = [0i16; 8];
-        store_i16x8(&mut t, v);
-        tmp[off..off + n].copy_from_slice(&t[..n]);
+        yaz_i16_kisa(tmp, off, v, n);
     }
+}
+
+/// [`yaz_i16`]'nın `n < 8` kolları.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn yaz_i16_kisa(tmp: &mut [i16], off: usize, v: int16x8_t, n: usize) {
+    let mut t = [0i16; 8];
+    store_i16x8(&mut t, v);
+    tmp[off..off + n].copy_from_slice(&t[..n]);
 }
 
 /// `n ≤ 8` öğeyi sıfır dolgulu okur (`_memcpy` çağrısız; dar bloklarda okuma `n`'de kalır).
