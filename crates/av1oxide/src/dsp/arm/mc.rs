@@ -712,7 +712,69 @@ fn dikey8<const PREP: bool>(
     my: u8,
     filt: Filter2d,
 ) {
-    sekiz_tap8_dikey_kopya::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
+    if w >= 16 {
+        dikey8_16px::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
+    } else {
+        sekiz_tap8_dikey_kopya::<PREP>(dst, ds, tmp, src, ss, w, h, my, filt);
+    }
+}
+
+/// 16 piksel 8 bpc okur, iki `i16` yarıya genişletir.
+#[target_feature(enable = "neon")]
+#[inline]
+fn oku_p8x16(s: &[u8], off: usize) -> (int16x8_t, int16x8_t) {
+    let v = load_u8x16(chunk(s, off));
+    (
+        vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))),
+        vreinterpretq_s16_u16(vmovl_high_u8(v)),
+    )
+}
+
+/// 8 bpc yalnız-dikey, `w >= 16` (dav1d `put_8tap_v` neon 16 piksel düzeni): adım başı
+/// 16 piksel, iki yarı pencere (8 + 8 satır) yazmaçta, satır başı tek 16 bayt yükleme.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn dikey8_16px<const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    my: u8,
+    filt: Filter2d,
+) {
+    let f = katsayi_v(filt.vertical_table(), h, my);
+    let mut x = 0;
+    while x < w {
+        let (a1, b1) = oku_p8x16(src, x + 3);
+        let (a2, b2) = oku_p8x16(src, ss + x + 3);
+        let (a3, b3) = oku_p8x16(src, 2 * ss + x + 3);
+        let (a4, b4) = oku_p8x16(src, 3 * ss + x + 3);
+        let (a5, b5) = oku_p8x16(src, 4 * ss + x + 3);
+        let (a6, b6) = oku_p8x16(src, 5 * ss + x + 3);
+        let (a7, b7) = oku_p8x16(src, 6 * ss + x + 3);
+        let s0 = vdupq_n_s16(0);
+        let mut lo = [s0, a1, a2, a3, a4, a5, a6, a7];
+        let mut hi = [s0, b1, b2, b3, b4, b5, b6, b7];
+        for y in 0..h {
+            let (yl, yh) = oku_p8x16(src, (y + 7) * ss + x + 3);
+            lo = kaydir_y(lo, yl);
+            hi = kaydir_y(hi, yh);
+            let tl = dikey_i16_y(lo, f);
+            let th = dikey_i16_y(hi, f);
+            if PREP {
+                let o = y * w + x;
+                store_i16x8(chunk_mut(tmp, o), vrshrq_n_s16::<2>(tl));
+                store_i16x8(chunk_mut(tmp, o + 8), vrshrq_n_s16::<2>(th));
+            } else {
+                let r = vcombine_u8(vqrshrun_n_s16::<6>(tl), vqrshrun_n_s16::<6>(th));
+                store_u8x16(chunk_mut(dst, y * ds + x), r);
+            }
+        }
+        x += 16;
+    }
 }
 
 /// 8 bpc 8-tap gövdesi (yalnız NEON).
