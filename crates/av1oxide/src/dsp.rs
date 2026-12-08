@@ -315,6 +315,14 @@ impl BitDepthDsp {
         self.mc_paketli16
     }
 
+    /// 8 ya da 10/12 bpc doğrudan MC belirteçlerinden biri varsa `true` (AVX512ICL
+    /// MC yolu; bit derinliği başına yalnız biri dolu olabilir).
+    #[must_use]
+    #[inline(always)]
+    pub(crate) const fn mc_icl(&self) -> bool {
+        self.mc_paketli8.is_some() | self.mc_paketli16.is_some()
+    }
+
     /// Loop restoration ailesi (`Dav1dLoopRestorationDSPContext`).
     #[must_use]
     pub const fn lr(&self) -> &LrDsp {

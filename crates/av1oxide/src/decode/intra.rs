@@ -8825,8 +8825,8 @@ impl Dec<'_> {
     /// `mc()` koşulu). İşi yaptıysa `true`; aksi hâlde yan etki yoktur ve
     /// çağıran genel yola düşer.
     #[allow(clippy::too_many_arguments)]
-    #[inline]
-    fn mc_sik(
+    #[inline(always)]
+    fn mc_sik<const ICL: bool>(
         &mut self,
         plane: usize,
         ref_idx: usize,
@@ -8891,7 +8891,6 @@ impl Dec<'_> {
         let bpp = usize::from(g.bpp);
         let dolgu_ofs = (dy as usize - 3) * ss + (dx as usize - 3) * bpp;
         let src = &data[dolgu_ofs..];
-        let mcd = self.bdsp.mc_paketli8();
         let f = usize::from(filter2d);
         // 8 bpc AVX512ICL doğrudan çağrı: sözleşme (şekil, kaynak ve hedef
         // uzunluğu) burada açıkça sağlanıyorsa çekirdeğin giriş denetimi
@@ -8899,7 +8898,8 @@ impl Dec<'_> {
         // erişim değil). Kaynak uzunluğu `g.kaynak8` ile kare başına kanıtlıdır
         // (yukarıdaki süzgeç penceresi içeride denetiminden sonra). Sağlanmıyorsa
         // `mc_sik_yedek` (tam denetimli yol).
-        if let Some(t) = mcd
+        if ICL
+            && let Some(t) = self.bdsp.mc_paketli8()
             && g.kaynak8
             && (pw.wrapping_sub(2) < 127)
             && (pw & pw.wrapping_sub(1) == 0)
@@ -8933,7 +8933,8 @@ impl Dec<'_> {
         }
         // 10/12 bpc AVX512ICL doğrudan çağrı: aynı sözleşme mantığı (`g.kaynak16`;
         // hedef/`tmp` uzunluğu burada açıkça denetlenir); aksi hâlde yedek yol.
-        if let Some(t) = self.bdsp.mc_paketli16()
+        if ICL
+            && let Some(t) = self.bdsp.mc_paketli16()
             && g.kaynak16
             && (pw.wrapping_sub(2) < 127)
             && (pw & pw.wrapping_sub(1) == 0)
@@ -9182,7 +9183,8 @@ impl Dec<'_> {
     /// `out` hedefi seçer: kare düzlemi (`dst8`), ham bayt dilimi (OBMC
     /// `lap`) ya da `i16` ara tampon (`tmp`, compound).
     #[allow(clippy::too_many_arguments)]
-    fn mc_block(
+    #[inline(always)]
+    fn mc_block<const ICL: bool>(
         &mut self,
         plane: usize,
         ref_idx: usize,
@@ -9194,7 +9196,7 @@ impl Dec<'_> {
         filter2d: u8,
         mut out: McOut<'_>,
     ) -> Result<()> {
-        if self.mc_sik(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, &mut out) {
+        if self.mc_sik::<ICL>(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, &mut out) {
             return Ok(());
         }
         self.mc_block_genel(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
@@ -9694,7 +9696,7 @@ impl Dec<'_> {
 
     /// Alt-8×8 kroma için komşu referanslı MC (`recon_tmpl.c:1636-1690`).
     #[allow(clippy::too_many_arguments)]
-    fn mc_chroma_ref(
+    fn mc_chroma_ref<const ICL: bool>(
         &mut self,
         plane: usize,
         ref_idx: i8,
@@ -9707,7 +9709,7 @@ impl Dec<'_> {
         dst_x: usize,
         dst_y: usize,
     ) -> Result<()> {
-        self.mc_block(
+        self.mc_block::<ICL>(
             plane,
             usize::from(ref_idx as u8),
             bx,
@@ -9976,7 +9978,7 @@ impl Dec<'_> {
 
     /// `obmc()` (`recon_tmpl.c:1052-1113`).
     #[allow(clippy::too_many_arguments)]
-    fn obmc_block(
+    fn obmc_block<const ICL: bool>(
         &mut self,
         plane: usize,
         dst: &mut [u8],
@@ -10012,7 +10014,7 @@ impl Dec<'_> {
                     let f2d = t::FILTER_2D[usize::from(
                         self.blocks.above[self.above_base + ai].filter[1][bx4 + x + 1],
                     )][usize::from(self.blocks.above[self.above_base + ai].filter[0][bx4 + x + 1])];
-                    if let Err(e) = self.mc_block(
+                    if let Err(e) = self.mc_block::<ICL>(
                         plane,
                         usize::from(a_r.ref_pair[0] as u8 - 1),
                         self.bx + x,
@@ -10080,7 +10082,7 @@ impl Dec<'_> {
                     let oh4 = step4.min(usize::from(b_dim[1]));
                     let f2d = t::FILTER_2D[usize::from(self.blocks.left.filter[1][by4 + y + 1])]
                         [usize::from(self.blocks.left.filter[0][by4 + y + 1])];
-                    if let Err(e) = self.mc_block(
+                    if let Err(e) = self.mc_block::<ICL>(
                         plane,
                         usize::from(l_r.ref_pair[0] as u8 - 1),
                         self.bx,
@@ -10282,6 +10284,18 @@ impl Dec<'_> {
         Ok(())
     }
 
+    /// [`Self::recon_b_inter_real`]'in tahmin kısmı (compound ya da tek referans).
+    #[inline(always)]
+    fn recon_b_inter_tahmin<const ICL: bool>(&mut self, bs: u8, b: &Av1Block) -> Result<()> {
+        if b.comp_type != COMP_INTER_NONE {
+            self.recon_b_inter_compound::<ICL>(bs, b)
+        } else {
+            self.recon_b_inter_single::<ICL>(bs, b)?;
+            self.tl_4x4_filter = b.filter2d;
+            Ok(())
+        }
+    }
+
     /// `recon_b_inter` (`recon_tmpl.c:1557-2040`) — tahmin + katsayılar.
     fn recon_b_inter_real(
         &mut self,
@@ -10293,17 +10307,19 @@ impl Dec<'_> {
         if dsp_trace().frame_ok(self.frame_no) {
             block_trace_line(self.frame_no, self.bx, self.by, bs, b);
         }
-        if b.comp_type != COMP_INTER_NONE {
-            self.recon_b_inter_compound(bs, b)?;
+        // ISA'ya göre ayrık tahmin gövdeleri: AVX512ICL doğrudan put/prep gövdeleri
+        // yalnız `ICL = true` kopyalarına satır içi açılır; AVX2/SSSE3/skaler
+        // yol onların yazmaç baskısını ve çerçeve büyümesini taşımaz.
+        if self.bdsp.mc_icl() {
+            self.recon_b_inter_tahmin::<true>(bs, b)?;
         } else {
-            self.recon_b_inter_single(bs, b)?;
-            self.tl_4x4_filter = b.filter2d;
+            self.recon_b_inter_tahmin::<false>(bs, b)?;
         }
         self.recon_b_inter_coefs(msac, cdf, bs, b)
     }
 
     /// Compound tahmin (`recon_tmpl.c:1780-1905`).
-    fn recon_b_inter_compound(&mut self, bs: u8, b: &Av1Block) -> Result<()> {
+    fn recon_b_inter_compound<const ICL: bool>(&mut self, bs: u8, b: &Av1Block) -> Result<()> {
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
         let bw4 = usize::from(b_dim[0]);
         let bh4 = usize::from(b_dim[1]);
@@ -10342,7 +10358,7 @@ impl Dec<'_> {
                     },
                 )
             } else {
-                self.mc_block(
+                self.mc_block::<ICL>(
                     0,
                     usize::from(ref_idx as u8),
                     self.bx,
@@ -10567,7 +10583,7 @@ impl Dec<'_> {
                             },
                         )
                     } else {
-                        self.mc_block(
+                        self.mc_block::<ICL>(
                             pl,
                             usize::from(ref_idx as u8),
                             self.bx,
@@ -10752,7 +10768,7 @@ impl Dec<'_> {
     }
 
     /// Tek referans tahmini + interintra/OBMC/warp (`recon_tmpl.c:1567-1780`).
-    fn recon_b_inter_single(&mut self, bs: u8, b: &Av1Block) -> Result<()> {
+    fn recon_b_inter_single<const ICL: bool>(&mut self, bs: u8, b: &Av1Block) -> Result<()> {
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
         let bw4 = usize::from(b_dim[0]);
         let bh4 = usize::from(b_dim[1]);
@@ -10802,7 +10818,7 @@ impl Dec<'_> {
         } else {
             let dst_x = self.bx * 4;
             let dst_y = self.by * 4;
-            self.mc_block(
+            self.mc_block::<ICL>(
                 0,
                 usize::from(b.ref0 as u8),
                 self.bx,
@@ -10822,7 +10838,7 @@ impl Dec<'_> {
                 let stride = self.pic.stride[0];
                 let mut dst = core::mem::take(&mut self.pic.data[0]);
                 let dst_slice = &mut dst[dst_off..];
-                self.obmc_block(0, dst_slice, stride, bs, bx4, by4, w4, h4)?;
+                self.obmc_block::<ICL>(0, dst_slice, stride, bs, bx4, by4, w4, h4)?;
                 self.pic.data[0] = dst;
             }
         }
@@ -10859,7 +10875,7 @@ impl Dec<'_> {
             if bw4 == 1 && bh4 == ss_ver {
                 let nb = self.refmvs.block_at(self.bx - 1, self.by - 1);
                 for pl in 1..3 {
-                    self.mc_chroma_ref(
+                    self.mc_chroma_ref::<ICL>(
                         pl,
                         nb.ref_pair[0] - 1,
                         self.bx - 1,
@@ -10880,7 +10896,7 @@ impl Dec<'_> {
                 let left_filter = t::FILTER_2D[usize::from(self.blocks.left.filter[1][by4])]
                     [usize::from(self.blocks.left.filter[0][by4])];
                 for pl in 1..3 {
-                    self.mc_chroma_ref(
+                    self.mc_chroma_ref::<ICL>(
                         pl,
                         nb.ref_pair[0] - 1,
                         self.bx - 1,
@@ -10902,7 +10918,7 @@ impl Dec<'_> {
                     [usize::from(self.blocks.above[self.above_base + ai].filter[1][bx4])]
                     [usize::from(self.blocks.above[self.above_base + ai].filter[0][bx4])];
                 for pl in 1..3 {
-                    self.mc_chroma_ref(
+                    self.mc_chroma_ref::<ICL>(
                         pl,
                         nb.ref_pair[0] - 1,
                         self.bx,
@@ -10918,7 +10934,7 @@ impl Dec<'_> {
                 v_off = 2;
             }
             for pl in 1..3 {
-                self.mc_block(
+                self.mc_block::<ICL>(
                     pl,
                     usize::from(b.ref0 as u8),
                     self.bx,
@@ -10952,6 +10968,7 @@ impl Dec<'_> {
             // hesaplı çift çağrı; sağlanmazsa düzlem düzlem yol.
             let uv_yapildi = !cwarp_ok
                 && b.motion_mode != MM_OBMC
+                && ICL
                 && self.mc_sik_uv(
                     usize::from(b.ref0 as u8),
                     self.bx & !ss_hor,
@@ -10986,7 +11003,7 @@ impl Dec<'_> {
                 } else {
                     let dst_x = (self.bx >> ss_hor) * 4;
                     let dst_y = (self.by >> ss_ver) * 4;
-                    self.mc_block(
+                    self.mc_block::<ICL>(
                         pl,
                         usize::from(b.ref0 as u8),
                         self.bx & !ss_hor,
@@ -11006,7 +11023,7 @@ impl Dec<'_> {
                         let stride = self.pic.stride[pl];
                         let mut dst = core::mem::take(&mut self.pic.data[pl]);
                         let dst_slice = &mut dst[dst_off..];
-                        self.obmc_block(pl, dst_slice, stride, bs, bx4, by4, w4, h4)?;
+                        self.obmc_block::<ICL>(pl, dst_slice, stride, bs, bx4, by4, w4, h4)?;
                         self.pic.data[pl] = dst;
                     }
                 }
