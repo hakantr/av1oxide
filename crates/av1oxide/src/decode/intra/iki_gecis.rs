@@ -741,6 +741,7 @@ pub(crate) static BANT_ENCOK_BAYT: core::sync::atomic::AtomicUsize =
 /// İki geçişli çözüm kipi (`AV1OXIDE_M4_IKIGECIS`: `0` kapalı, `1` her yolda zorla, aksi
 /// hâlde otomatik = çok karolu + kare paralelliği).
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) enum Kip {
     Kapali,
     Zorla,
@@ -775,6 +776,7 @@ pub(crate) static IKI_GECIS_KARO: core::sync::atomic::AtomicUsize =
 
 /// Test/tanılama: kipi ortam değişkeninden bağımsız zorlar (`0` kapalı, `1` zorla, `2` otomatik,
 /// `255` zorlama yok = ortam).
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) static KIP_ZORLA: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(255);
 
 #[cfg(test)]
