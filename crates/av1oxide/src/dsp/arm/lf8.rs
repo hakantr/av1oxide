@@ -426,6 +426,30 @@ fn suz_luma<const UZUN: bool>(r: &mut [uint8x16_t; 14], g: &Grup) -> Option<(usi
     })
 }
 
+/// Dar şerit süzgeci (LF-4 L2; dav1d `lpf_16_wd4`): grupta geniş sınıflı şerit yok
+/// (`genis == 0`), `r` = `p1, p0, q0, q1`. `suz_luma` / `suz_kroma`'nın `genis == 0`
+/// özel durumu. Süzülen şerit yoksa `false` (saklama yok).
+#[target_feature(enable = "neon")]
+#[inline]
+fn suz_dar(r: &mut [uint8x16_t; 4], g: &Grup) -> bool {
+    let [p1, p0, q0, q1] = *r;
+    let ap0q0 = vabdq_u8(p0, q0);
+    let edge = vqaddq_u8(vqaddq_u8(ap0q0, ap0q0), vshrq_n_u8::<1>(vabdq_u8(p1, q1)));
+    let max_ic = vmaxq_u8(vabdq_u8(p1, p0), vabdq_u8(q1, q0));
+    let fm = vandq_u8(g.var, vandq_u8(vcleq_u8(max_ic, g.i), vcleq_u8(edge, g.e)));
+    if vmaxvq_u8(fm) == 0 {
+        return false;
+    }
+    let (np1, np0, nq0, nq1) = dar(p1, p0, q0, q1, vcgtq_u8(max_ic, g.h));
+    *r = [
+        vbslq_u8(fm, np1, p1),
+        vbslq_u8(fm, np0, p0),
+        vbslq_u8(fm, nq0, q0),
+        vbslq_u8(fm, nq1, q1),
+    ];
+    true
+}
+
 /// Kroma şerit süzgeci (`wd` 4/6). `r[4..=9]` = `p2..q2`.
 #[target_feature(enable = "neon")]
 #[inline]
@@ -564,6 +588,23 @@ pub(super) fn grup_v<const PLANE: usize>(
         return true;
     }
     let off = gy * 4 * stride + gx0 * 4;
+    if d.1 == 0 {
+        // Yalnız wd4 şeritleri: `p1..q1` dört satır (dav1d `lpf_v_4_16`).
+        if off < 2 * stride || off + stride + 16 > dst.len() {
+            return false;
+        }
+        let at = |k: usize| off + k * stride - 2 * stride;
+        let mut r = [vdupq_n_u8(0); 4];
+        for k in 0..4 {
+            r[k] = load_u8x16(chunk::<u8, 16>(dst, at(k)));
+        }
+        if suz_dar(&mut r, &g) {
+            for k in 0..4 {
+                store_u8x16(chunk_mut::<u8, 16>(dst, at(k)), r[k]);
+            }
+        }
+        return true;
+    }
     let uzun = d.2 != 0;
     // Satır `i` (`r` dizini) = `off + (i - 7) * stride`.
     let (ilk, son) = if uzun {
@@ -659,17 +700,26 @@ pub(super) fn grup_h<const PLANE: usize>(
         }
         let mut c = devrik8(a);
         // c[0..8] = p3..q3 → r[3..=10].
-        let mut r = [vdupq_n_u8(0); 14];
-        r[3..11].copy_from_slice(&c);
-        let aralik = if PLANE == 1 {
-            suz_kroma(&mut r, &g)
+        if d.1 == 0 {
+            // Yalnız wd4 şeritleri: dar süzgeç `c[2..6]` = `p1..q1` üzerinde.
+            let mut r = [c[2], c[3], c[4], c[5]];
+            if !suz_dar(&mut r, &g) {
+                return true;
+            }
+            c[2..6].copy_from_slice(&r);
         } else {
-            suz_luma::<false>(&mut r, &g)
-        };
-        if aralik.is_none() {
-            return true;
+            let mut r = [vdupq_n_u8(0); 14];
+            r[3..11].copy_from_slice(&c);
+            let aralik = if PLANE == 1 {
+                suz_kroma(&mut r, &g)
+            } else {
+                suz_luma::<false>(&mut r, &g)
+            };
+            if aralik.is_none() {
+                return true;
+            }
+            c.copy_from_slice(&r[3..11]);
         }
-        c.copy_from_slice(&r[3..11]);
         let a = devrik8(c);
         for i in 0..8 {
             store_u8x8(chunk_mut::<u8, 8>(dst, at(i)), vget_low_u8(a[i]));
