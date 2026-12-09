@@ -1138,6 +1138,25 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
                         hepsi &= !(0xf << i);
                         continue;
                     }
+                    if BPC != 8
+                        && PLANE == 1
+                        && i as usize + 2 <= n
+                        && (hepsi >> i) & 0x3 == 0x3
+                        && super::lf16::grup_v::<BPC, PLANE>(
+                            dst,
+                            stride,
+                            level,
+                            lvl_stride,
+                            lvl_idx,
+                            lut,
+                            gx0 + i as usize,
+                            gy,
+                            iki_kod(&b, i),
+                        )
+                    {
+                        hepsi &= !(0x3 << i);
+                        continue;
+                    }
                     hepsi &= hepsi - 1;
                     kenar_v::<BPC, PLANE>(
                         dst,

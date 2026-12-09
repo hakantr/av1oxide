@@ -7,8 +7,11 @@
 //! 6/8/16 dokunuşlu süzgeçler 16 bit kayan toplamla (`Σ ≤ 16 · 4095 < 2^16`) hesaplanır.
 //! Sonuç kenar başı NEON çekirdeğiyle (ve skaler başvuruyla) bit düzeyinde aynıdır.
 //!
-//! - Satır kenarları (`dir == 1`) grup yolu kullanmaz: ölçümde (komut sayısı) kenar başı
-//!   `i32x4` yol daha ucuzdu (grup kurulumu iki kenara bölünemiyor).
+//! - Satır kenarları (`dir == 1`, LF-4 L4): yalnız kroma; iki ardışık sütun kenarı = satır
+//!   başına 8 piksel, yüklenen satırlar grubun en yüksek sınıfına göre (dav1d
+//!   `lpf_v_{4,6}_8`): dar sınıf `p1..q1`, wd6 `p2..q2`. Luma satır kenarlarında grup yolu
+//!   ölçümde kenar başı `i32x4` yoldan pahalıydı (ARM2 dört varyant; LF-4 sınıfa özgü
+//!   yükleme ile wd8 / wd16 çiftlerinde mikro +%37…+%50); luma kenar başı yolda kalır.
 //! - Sütun kenarları (`dir == 0`): iki ardışık satır kenarı = 8 piksel satırı; `wd <= 8`
 //!   için satır başına 8 piksel (`x-4..x+4`) 8×8, `wd == 16` için 16 piksel (`x-8..x+8`)
 //!   iki 8×8 16 bit devriğiyle sütun şeritlerine çevrilir.
@@ -348,6 +351,34 @@ fn suz_luma<const BPC: u32, const UZUN: bool>(
     })
 }
 
+/// Dar şerit süzgeci (grupta geniş sınıflı şerit yok): `r` = `p1, p0, q0, q1`;
+/// `suz_luma` / `suz_kroma`'nın `genis == 0` özel durumu. Süzülen şerit yoksa `false`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn suz_dar<const BPC: u32>(r: &mut [uint16x8_t; 4], g: &Grup) -> bool {
+    let [p1, p0, q0, q1] = *r;
+    let edge = vaddq_u16(
+        vshlq_n_u16::<1>(vabdq_u16(p0, q0)),
+        vshrq_n_u16::<1>(vabdq_u16(p1, q1)),
+    );
+    let max_ic = vmaxq_u16(vabdq_u16(p1, p0), vabdq_u16(q1, q0));
+    let fm = vandq_u16(
+        g.var,
+        vandq_u16(vcleq_u16(max_ic, g.i), vcleq_u16(edge, g.e)),
+    );
+    if vmaxvq_u16(fm) == 0 {
+        return false;
+    }
+    let (np1, np0, nq0, nq1) = dar::<BPC>(p1, p0, q0, q1, vcgtq_u16(max_ic, g.h));
+    *r = [
+        vbslq_u16(fm, np1, p1),
+        vbslq_u16(fm, np0, p0),
+        vbslq_u16(fm, nq0, q0),
+        vbslq_u16(fm, nq1, q1),
+    ];
+    true
+}
+
 /// Kroma şerit süzgeci (`wd` 4/6). `r[4..=9]` = `p2..q2`.
 #[target_feature(enable = "neon")]
 #[inline]
@@ -466,6 +497,72 @@ fn seritler<const PLANE: usize>(
         wd[k] = w;
     }
     (l, wd)
+}
+
+/// Kroma satır kenarı grubu (`dir == 1`, LF-4 L4): `gy` satırında `gx0..gx0+2` sütun
+/// kenarları (satır başına 8 piksel). `false`: grup yolu uygun değil (luma ya da kenar başı
+/// yol). Luma: wd8 / wd16 çiftlerinde mikro +%37…+%50 (satır dışı biçim daha kötü).
+#[target_feature(enable = "neon")]
+pub(super) fn grup_v<const BPC: u32, const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    gx0: usize,
+    gy: usize,
+    kod: [u8; 2],
+) -> bool {
+    if PLANE != 1 || kod.iter().any(|&k| k > 2) {
+        return false;
+    }
+    let (l, wd) = seritler::<PLANE>(
+        kod,
+        |k| {
+            level_or8(
+                level,
+                gy * lvl_stride + gx0 + k,
+                (gy - 1) * lvl_stride + gx0 + k,
+                lvl_idx,
+            )
+        },
+        |w| !(gy == 1 && w > 8),
+    );
+    if l == [0; 2] {
+        return true;
+    }
+    let g = Grup::kur::<BPC, PLANE>(l, wd, lut);
+    let genis = wd.contains(&6);
+    let off = gy * 4 * stride + gx0 * 8;
+    // Satır `i` (`r` dizini) = `off + (i - 7) * stride`.
+    let (ilk, son) = if genis { (4, 9) } else { (5, 8) };
+    if off + ilk * stride < 7 * stride || off + (son - 7) * stride + 16 > dst.len() {
+        return false;
+    }
+    let at = |i: usize| off + i * stride - 7 * stride;
+    if !genis {
+        let mut r = [vdupq_n_u16(0); 4];
+        for k in 0..4 {
+            r[k] = yukle(dst, at(5 + k));
+        }
+        if suz_dar::<BPC>(&mut r, &g) {
+            for k in 0..4 {
+                yaz(dst, at(5 + k), r[k]);
+            }
+        }
+        return true;
+    }
+    let mut r = [vdupq_n_u16(0); 14];
+    for i in ilk..=son {
+        r[i] = yukle(dst, at(i));
+    }
+    if let Some((a, b)) = suz_kroma::<BPC>(&mut r, &g) {
+        for i in a..=b {
+            yaz(dst, at(i), r[i]);
+        }
+    }
+    true
 }
 
 /// Sütun kenarı grubu (`dir == 0`): `gx` sütununda `gy0..gy0+2` satır kenarları (8 piksel
