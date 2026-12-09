@@ -344,6 +344,19 @@ fn h_px<const BPC: u32>(
     }
 }
 
+/// `p(i .. i + 8)` (iç bölge, `i + 8 <= avail`): taşınan pencerenin yeni yarısı
+/// (dav1d `ld1 {v4.16b}` + `uxtl`; 8 pikselde bir tek yükleme).
+#[target_feature(enable = "neon")]
+#[inline]
+fn h_yeni8<const BPC: u32>(src: Src<'_>, i: usize) -> int16x8_t {
+    let o = src.base + i * bpp_of(BPC);
+    if BPC == 8 {
+        vreinterpretq_s16_u16(vmovl_u8(load_u8x8(chunk::<u8, 8>(src.buf, o))))
+    } else {
+        vreinterpretq_s16_u16(load_px8_u16::<BPC>(src.buf, o))
+    }
+}
+
 /// Yatay süzgeç girdisi `p(x - 3 .. x + 13)`: `(p(x-3 .. x+5), p(x+5 .. x+13))`.
 /// Bellek sözleşmesi her satırda `base`'ten `avail` pikseli (`lpf` satırında `HAVE_LEFT`'te
 /// solda 3 pikseli de) garanti eder; bütün yüklemeler bu aralıkta kalır.
@@ -644,18 +657,27 @@ const fn wiener_v_init(bpc: u32) -> i32 {
     -round_offset + rounding_off_v
 }
 
-/// 8 çıkış pikselini `dst[off ..]`'a yazar; `n < 8` ise yalnız ilk `n` piksel (sağ kenar).
+/// 8 çıkış pikselini `dst[off ..]`'a yazar; `n < 8` ise yalnız ilk `n` piksel (sağ kenar,
+/// [`wiener_sakla_kuyruk`]).
 #[target_feature(enable = "neon")]
 #[inline]
 fn wiener_sakla<const BPC: u32>(dst: &mut [u8], off: usize, v: uint16x8_t, n: usize) {
     if n >= 8 {
         store_px8_u16::<BPC>(dst, off, v);
     } else {
-        let mut t = [0u16; 8];
-        store_u16x8(&mut t, v);
-        for (k, &p) in t.iter().take(n).enumerate() {
-            put::<BPC>(dst, off + k * bpp_of(BPC), i32::from(p));
-        }
+        wiener_sakla_kuyruk::<BPC>(dst, off, v, n);
+    }
+}
+
+/// [`wiener_sakla`]'nın satır sonu parçası (satır başına en çok bir kez).
+#[target_feature(enable = "neon")]
+#[inline(never)]
+#[cold]
+fn wiener_sakla_kuyruk<const BPC: u32>(dst: &mut [u8], off: usize, v: uint16x8_t, n: usize) {
+    let mut t = [0u16; 8];
+    store_u16x8(&mut t, v);
+    for (k, &p) in t.iter().take(n).enumerate() {
+        put::<BPC>(dst, off + k * bpp_of(BPC), i32::from(p));
     }
 }
 
@@ -691,11 +713,28 @@ impl WienerState {
             };
         let (hk, edges, w) = (self.hk, c.edges, c.w.min(LR_MAX_W));
         let out = &mut self.hor[r];
+        let (mut a, mut b) = h_pencere::<BPC>(left, src, 0, avail, edges);
         let mut x = 0usize;
+        loop {
+            let xs = x.min(LR_MAX_W - 8);
+            store_u16x8(
+                chunk_mut::<u16, 8>(out, xs),
+                wiener_h8::<BPC, FIVE>(a, b, &hk),
+            );
+            x += 8;
+            if x >= w || x + 13 > avail {
+                break;
+            }
+            a = b;
+            b = h_yeni8::<BPC>(src, x + 5);
+        }
         while x < w {
-            let (p0, p1) = h_pencere::<BPC>(left, src, x, avail, edges);
-            let hn = wiener_h8::<BPC, FIVE>(p0, p1, &hk);
-            store_u16x8(chunk_mut::<u16, 8>(out, x), hn);
+            let (a, b) = h_pencere::<BPC>(left, src, x, avail, edges);
+            let xs = x.min(LR_MAX_W - 8);
+            store_u16x8(
+                chunk_mut::<u16, 8>(out, xs),
+                wiener_h8::<BPC, FIVE>(a, b, &hk),
+            );
             x += 8;
         }
     }
@@ -767,14 +806,37 @@ impl WienerState {
         let p = self.ptrs;
         let o = p.map(|i| i.min(5) * HALKA);
         let hor = self.hor.as_flattened_mut();
+        // 8 piksellik parça: yeni satırın yatayı (`(a, b)` = `p(x-3 .. x+13)`), halkadan 6 satır
+        // + yeni satırla dikey, yeni satır halkaya (okumadan sonra; `o[6]` = `o[0]` olabilir).
+        macro_rules! parca {
+            ($x:expr, $a:expr, $b:expr) => {{
+                // `x < w <= 384`, 8'in katı → `x <= 376`: `min` etkisiz, halka sınırını kanıtlar.
+                let x = ($x).min(LR_MAX_W - 8);
+                let hn = wiener_h8::<BPC, FIVE>($a, $b, &hk);
+                let r = |k: usize| load_u16x8(chunk::<u16, 8>(hor, o[k] + x));
+                let v = wiener_v8::<BPC, FIVE>([r(0), r(1), r(2), r(3), r(4), r(5), hn], &vk);
+                store_u16x8(chunk_mut::<u16, 8>(hor, o[6] + x), hn);
+                wiener_sakla::<BPC>(alt, out_off + x * bpp, v, w - x);
+            }};
+        }
+        // Pencere taşınır (dav1d `mov v2, v4` + tek yükleme): iç bölgede parça başına yalnız
+        // `p(x+5 .. x+13)` yüklenir. Kenar pencereleri ([`h_pencere`]) iç döngünün dışında:
+        // döngüde çağrı kalmaz, sabit vektörler yazmaçta tutulur. (16 piksel / tur açılımı
+        // ölçüldü: yazmaç taşması arttı, 8 piksel / turdan yavaş.)
+        let (mut a, mut b) = h_pencere::<BPC>(left, src, 0, avail, edges);
         let mut x = 0usize;
+        loop {
+            parca!(x, a, b);
+            x += 8;
+            if x >= w || x + 13 > avail {
+                break;
+            }
+            a = b;
+            b = h_yeni8::<BPC>(src, x + 5);
+        }
         while x < w {
-            let (p0, p1) = h_pencere::<BPC>(left, src, x, avail, edges);
-            let hn = wiener_h8::<BPC, FIVE>(p0, p1, &hk);
-            let r = |k: usize| load_u16x8(chunk::<u16, 8>(hor, o[k] + x));
-            let v = wiener_v8::<BPC, FIVE>([r(0), r(1), r(2), r(3), r(4), r(5), hn], &vk);
-            store_u16x8(chunk_mut::<u16, 8>(hor, o[6] + x), hn);
-            wiener_sakla::<BPC>(alt, out_off + x * bpp, v, w - x);
+            let (a, b) = h_pencere::<BPC>(left, src, x, avail, edges);
+            parca!(x, a, b);
             x += 8;
         }
         self.ptrs.copy_within(1..7, 0);
