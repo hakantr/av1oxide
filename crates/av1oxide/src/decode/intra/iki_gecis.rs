@@ -82,6 +82,9 @@ impl TileTape {
     }
 }
 
+/// Geçiş 1 sonu kancası (kare sonu CDF'sini yayınlamak için).
+pub(super) type P1Kancasi<'k> = dyn FnMut(&CdfContext) -> Result<()> + 'k;
+
 fn bellek_hatasi(bayt: usize) -> Error {
     Error::AllocationFailed { requested: bayt }
 }
@@ -141,7 +144,7 @@ pub(super) fn coef_oku(coefs: &[i32], rd: &mut usize, cf: &mut [i32]) -> Option<
         let n = *coefs.get(*rd)? as usize;
         *rd += 1;
         let src = coefs.get(*rd..rd.checked_add(n.checked_mul(2)?)?)?;
-        for p in src.chunks_exact(2) {
+        for p in src.as_chunks::<2>().0 {
             *cf.get_mut(p[0] as usize)? = p[1];
         }
         *rd += 2 * n;
@@ -545,10 +548,10 @@ impl<'a> Dec<'a> {
         };
         let off = rec.pal_off as usize;
         let src = tape.pal.get(off..off + 48 + n_y + n_uv).ok_or_else(bozuk)?;
-        for pl in 0..3 {
-            for c in 0..8 {
+        for (pl, renkler) in self.pal.iter_mut().enumerate() {
+            for (c, renk) in renkler.iter_mut().enumerate() {
                 let i = (pl * 8 + c) * 2;
-                self.pal[pl][c] = u16::from_le_bytes([src[i], src[i + 1]]);
+                *renk = u16::from_le_bytes([src[i], src[i + 1]]);
             }
         }
         self.scratch.pal_idx_y[..n_y].copy_from_slice(&src[48..48 + n_y]);
@@ -629,7 +632,7 @@ impl<'a> Dec<'a> {
         tile_col: usize,
         data: &[u8],
         cdf: &mut CdfContext,
-        p1_bitti: Option<&mut dyn FnMut(&CdfContext) -> Result<()>>,
+        p1_bitti: Option<&mut P1Kancasi<'_>>,
     ) -> Result<()> {
         IKI_GECIS_KARO.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.tape = Some(TileTape::new());
@@ -808,6 +811,17 @@ mod testler {
             }
         }
         assert_eq!(rd, coefs.len());
+    }
+
+    #[test]
+    fn kayit_boyutu_sinirli() {
+        // Blok başına kayıt (bellek bütçesi: kare başına blok sayısı x bu boyut).
+        let n = core::mem::size_of::<BlkRec>();
+        eprintln!(
+            "BlkRec = {n} bayt, Av1Block = {} bayt",
+            core::mem::size_of::<Av1Block>()
+        );
+        assert!(n <= 160, "BlkRec büyüdü: {n}");
     }
 
     #[test]
