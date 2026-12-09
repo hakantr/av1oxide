@@ -761,9 +761,10 @@ fn hv_seritler<const PREP: bool, const TAM: bool, const ALTI: bool, const CIFT: 
                 yaz_i16(tmp, y * w + x, t, w - x);
             }
         } else {
-            // dav1d `OFFSET_CVT_32_8`: `tbl` her `i32`'nin 8..23. bitlerini (`x >> 8`, `i16`'ya
-            // sığar: |x| < 2^23) alır, `sqrshrun #2` ile `(x + 512) >> 10` doygun `u8`
-            // (`⌊(⌊x / 256⌋ + 2) / 4⌋ = ⌊(x + 512) / 1024⌋`); 3 yerine 2 NEON işlemi (w >= 8).
+            // dav1d `OFFSET_CVT_32_8`: `tbl` her `i32`'nin 8..23. bitlerini (`x >> 8`; dikey
+            // toplam |x| ≤ 589 560 < 2^23, `i16`'ya sığar) alır, `sqrshrun #2` ile
+            // `(x + 512) >> 10` doygun `u8` (`⌊(⌊x / 256⌋ + 2) / 4⌋ = ⌊(x + 512) / 1024⌋`);
+            // 3 yerine 2 NEON işlemi (w >= 8).
             if TAM {
                 let u = vqrshrun_n_s16::<2>(vreinterpretq_s16_u8(vqtbl2q_u8(
                     uint8x16x2_t(vreinterpretq_u8_s32(lo), vreinterpretq_u8_s32(hi)),
@@ -930,6 +931,7 @@ fn yatay8_yalniz_dot<T: Hedef8>(
     let d = &dot_filtre(suzgec_satiri(filt.horizontal_table(), w, mx));
     // 8192 (eor 0x80 düzeltmesi) + 2: put'ta sqrshrun #6'nın üstüne yuvarlama, prep'te
     // vrshr #2 yerine sshr #2'nin yuvarlaması (Apple'da yuvarlamalı kaydırma pahalı).
+    // Toplam [-7140, 23460] (katsayı toplamı 64, u8 girdi): + 2 i16 daraltmada taşmaz.
     let sapma = vdupq_n_s32(8194);
     // w = 8 (bu yolda w >= 8) eşleşmeden önce tek karşılaştırmayla: `w == 8` yazılırsa LLVM
     // onu 2'nin kuvveti `match`'ine katıp `ctz` + karşılaştırma zincirine indirir; en kısa
@@ -1022,7 +1024,8 @@ fn sekiz_tap8_dot<const PREP: bool>(
         fv,
         dikey_alti(filt, h),
         // + 2 yuvarlaması sapmada (8192 + 2), sshr #2 (dav1d hv `0x2002`); Apple'da
-        // yuvarlamalı kaydırma pahalı.
+        // yuvarlamalı kaydırma pahalı. Toplam [-7140, 23460] (katsayı toplamı 64, u8
+        // girdi): + 2 i16 daraltmada taşmaz, ara değer `vrshr #2` ile bit-birebir.
         |s, o| vshrq_n_s16::<2>(yatay8_dot_s(s, o, &d, vdupq_n_s32(8194))),
     );
 }
