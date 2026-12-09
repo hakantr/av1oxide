@@ -1888,6 +1888,30 @@ fn bilin8_yaz16<const PREP: bool, const HV: bool>(
     }
 }
 
+/// Bilinear 8 piksel sonucu tam yazar ([`bilin8_yaz16`] düzeni; `hv` çağrı yerinde sabit).
+#[target_feature(enable = "neon")]
+#[inline]
+fn bilin8_yaz8<const PREP: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    d: usize,
+    t: usize,
+    v: uint16x8_t,
+    hv: bool,
+) {
+    if PREP {
+        let v = if hv { vrshrq_n_u16::<4>(v) } else { v };
+        store_i16x8(chunk_mut(tmp, t), vreinterpretq_s16_u16(v));
+    } else {
+        let r = if hv {
+            vrshrn_n_u16::<8>(v)
+        } else {
+            vrshrn_n_u16::<4>(v)
+        };
+        store_u8x8(chunk_mut(dst, d), r);
+    }
+}
+
 /// 8 bpc bilinear `put`/`prep` (dav1d `put_bilin_c` / `prep_bilin_c`). Her yol ayrı
 /// işlevde: yazmaç ayırımı yollar arasında paylaşılmaz (iç döngüler yığına taşmaz).
 #[target_feature(enable = "neon")]
@@ -1935,6 +1959,14 @@ fn bilin8_h<const PREP: bool>(
                 bilin8_yaz16::<PREP, false>(dst, tmp, y * ds + x, y * w + x, v);
             }
             x += 16;
+        }
+        return;
+    }
+    if w == 8 {
+        // Tam 8 öğe saklama (kısmi genişlik dağıtımı yok).
+        for y in 0..h {
+            let v = bilin_yatay8(src, (y + 3) * ss + 3, mx);
+            bilin8_yaz8::<PREP>(dst, tmp, y * ds, y * 8, v, false);
         }
         return;
     }
@@ -1989,6 +2021,17 @@ fn bilin8_v<const PREP: bool>(
     }
     // Sütun şeridi dışta; önceki satır yazmaçta taşınır (satır başı tek yükleme).
     let (a, b) = (vdup_n_u8(16 - my), vdup_n_u8(my));
+    if w == 8 {
+        // Tam 8 öğe saklama.
+        let mut r0 = load_u8x8(chunk(src, 3 * ss + 3));
+        for y in 0..h {
+            let r1 = load_u8x8(chunk(src, (y + 4) * ss + 3));
+            let v = vmlal_u8(vmull_u8(r0, a), r1, b);
+            bilin8_yaz8::<PREP>(dst, tmp, y * ds, y * 8, v, false);
+            r0 = r1;
+        }
+        return;
+    }
     let mut x = 0;
     while x < w {
         let mut r0 = load_u8x8(chunk(src, 3 * ss + 3 + x));
@@ -2038,6 +2081,17 @@ fn bilin8_hv<const PREP: bool>(
                 m0 = m1;
             }
             x += 16;
+        }
+        return;
+    }
+    if w == 8 {
+        // Tam 8 öğe saklama.
+        let mut m0 = bilin_yatay8(src, 3 * ss + 3, mx);
+        for y in 0..h {
+            let m1 = bilin_yatay8(src, (y + 4) * ss + 3, mx);
+            let v = vmlaq_n_u16(vmulq_n_u16(m0, a), m1, b);
+            bilin8_yaz8::<PREP>(dst, tmp, y * ds, y * 8, v, true);
+            m0 = m1;
         }
         return;
     }
