@@ -23,5 +23,7 @@
 pub mod cdef_fixture;
 pub mod ipred_slots;
 pub mod mc_fixture;
+pub mod mc_kapsam;
+pub mod md5;
 pub mod on_kosul;
 pub mod sentinel;

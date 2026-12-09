@@ -116,6 +116,8 @@ pub mod mc_avx512;
 pub mod mc_bilesik;
 pub mod mc_bilesik_avx512;
 pub mod mc_bilesik_ssse3;
+#[cfg(all(test, feature = "std"))]
+mod mc_dogrudan_testi;
 pub mod mc_karisim;
 pub mod mc_karisim_avx512;
 pub mod mc_karisim_ssse3;
