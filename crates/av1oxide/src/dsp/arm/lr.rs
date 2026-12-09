@@ -11,9 +11,9 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::aarch64::{
-    int16x8_t, int32x4_t, uint16x8_t, vaddq_s32, vaddq_u16, vaddq_u32, vdupq_n_s32, vdupq_n_u32,
-    vextq_s16, vextq_u16, vget_high_u16, vget_low_s16, vget_low_u8, vget_low_u16, vmaxq_s32,
-    vminq_s32, vminq_u32, vmlal_high_u16, vmlal_u16, vmovl_high_u8, vmovl_u8, vmovl_u16,
+    int16x8_t, int32x4_t, uint16x8_t, vaddq_s32, vaddq_u16, vaddq_u32, vdupq_n_s32, vdupq_n_u16,
+    vdupq_n_u32, vextq_s16, vextq_u16, vget_high_u16, vget_low_s16, vget_low_u8, vget_low_u16,
+    vmaxq_s32, vminq_u32, vmlal_high_u16, vmlal_u16, vmovl_high_u8, vmovl_u8, vmovl_u16,
     vmovn_high_u32, vmovn_u16, vmovn_u32, vmull_high_u16, vmull_u16, vmulq_n_s32, vmulq_n_u32,
     vmulq_s32, vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16,
     vreinterpretq_u16_u8, vreinterpretq_u32_s32, vshrq_n_s32, vshrq_n_u32, vsubq_s32,
@@ -30,9 +30,9 @@ use core::arch::aarch64::{
 
 use core::arch::aarch64::{
     uint8x16_t, uint16x4_t, uint32x4_t, vadd_u8, vaddl_high_u16, vaddl_u16, vand_u8, vcnt_u8,
-    vdup_n_u8, vmaxq_s16, vmovl_high_u16, vmulq_n_u16, vmulq_u32, vqshrn_high_n_s32, vqshrn_n_s32,
-    vqshrun_high_n_s32, vqshrun_n_s32, vqtbl1_u8, vqtbl2_u8, vreinterpret_s8_u8, vshl_u8,
-    vshlq_n_u16, vshr_n_u8,
+    vdup_n_u8, vmaxq_s16, vmlaq_n_s32, vmovl_high_u16, vmulq_n_u16, vmulq_u32, vqshrn_high_n_s32,
+    vqshrn_n_s32, vqshrun_high_n_s32, vqshrun_n_s32, vqtbl1_u8, vqtbl2_u8, vreinterpret_s8_u8,
+    vrshrn_high_n_s32, vrshrn_n_s32, vshl_u8, vshlq_n_u16, vshr_n_u8, vsqaddq_u16,
 };
 
 use super::giris::{load_i32x4, store_i32x4};
@@ -1685,39 +1685,27 @@ fn finish_filter2_neon<const BPC: u32>(
     }
 }
 
+/// SGR karışımı (8 piksel): `iclip_pixel(d + ((v + 2^10) >> 11))`, `v = (v0, v1)` (dav1d
+/// `rshrn #11` + `usqadd` + `umin`). Sınır: `|t| <= 2^16` (12 bpc en kötü: `|b - a·src| <=
+/// 2^25`, `>> 9`), `|w0| + |w1| <= 96 + 256` → `|v| < 2^25`, `|(v + 2^10) >> 11| < 2^14`:
+/// `rshrn` i16'ya kayıpsız. `usqadd` alt sınırı 0'da doyurur (`d + c < 2^16`), `umin` üstü.
+#[target_feature(enable = "neon")]
+#[inline]
+fn karistir8(d: uint16x8_t, v0: int32x4_t, v1: int32x4_t, ust: uint16x8_t) -> uint16x8_t {
+    let c = vrshrn_high_n_s32::<11>(vrshrn_n_s32::<11>(v0), v1);
+    vminq_u16(vsqaddq_u16(d, c), ust)
+}
+
 #[target_feature(enable = "neon")]
 fn weighted_row1_neon<const BPC: u32>(dst: &mut [u8], off: usize, t1: &[i32], w: usize, w1: i32) {
     let bpp = bpp_of(BPC);
-    let r1024 = vdupq_n_s32(1 << 10);
-    let zero = vdupq_n_s32(0);
-    let max_v = vdupq_n_s32((1 << BPC) - 1);
-
+    let ust = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
     let mut i = 0usize;
     while i + 8 <= w {
-        let d_u16 = load_px8_u16::<BPC>(dst, off + i * bpp);
-        let d_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(d_u16)));
-        let d_hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(d_u16)));
-        let t_lo = vmulq_n_s32(load_i32x4(chunk::<i32, 4>(t1, i)), w1);
-        let t_hi = vmulq_n_s32(load_i32x4(chunk::<i32, 4>(t1, i + 4)), w1);
-        let o_lo = vminq_s32(
-            vmaxq_s32(
-                vaddq_s32(d_lo, vshrq_n_s32::<11>(vaddq_s32(t_lo, r1024))),
-                zero,
-            ),
-            max_v,
-        );
-        let o_hi = vminq_s32(
-            vmaxq_s32(
-                vaddq_s32(d_hi, vshrq_n_s32::<11>(vaddq_s32(t_hi, r1024))),
-                zero,
-            ),
-            max_v,
-        );
-        let out = vmovn_high_u32(
-            vmovn_u32(vreinterpretq_u32_s32(o_lo)),
-            vreinterpretq_u32_s32(o_hi),
-        );
-        store_px8_u16::<BPC>(dst, off + i * bpp, out);
+        let d = load_px8_u16::<BPC>(dst, off + i * bpp);
+        let v0 = vmulq_n_s32(load_i32x4(chunk::<i32, 4>(t1, i)), w1);
+        let v1 = vmulq_n_s32(load_i32x4(chunk::<i32, 4>(t1, i + 4)), w1);
+        store_px8_u16::<BPC>(dst, off + i * bpp, karistir8(d, v0, v1, ust));
         i += 8;
     }
     while i < w {
@@ -1742,45 +1730,18 @@ fn weighted2_neon<const BPC: u32>(
     w1: i32,
 ) {
     let bpp = bpp_of(BPC);
-    let r1024 = vdupq_n_s32(1 << 10);
-    let zero = vdupq_n_s32(0);
-    let max_v = vdupq_n_s32((1 << BPC) - 1);
-
+    let ust = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
     for j in 0..h {
         let row = off + j * stride;
         let t = j * FILTER_OUT_STRIDE;
         let mut i = 0usize;
         while i + 8 <= w {
-            let d_u16 = load_px8_u16::<BPC>(dst, row + i * bpp);
-            let d_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(d_u16)));
-            let d_hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(d_u16)));
-            let v_lo = vaddq_s32(
-                vmulq_n_s32(load_i32x4(chunk::<i32, 4>(t1, t + i)), w0),
-                vmulq_n_s32(load_i32x4(chunk::<i32, 4>(t2, t + i)), w1),
-            );
-            let v_hi = vaddq_s32(
-                vmulq_n_s32(load_i32x4(chunk::<i32, 4>(t1, t + i + 4)), w0),
-                vmulq_n_s32(load_i32x4(chunk::<i32, 4>(t2, t + i + 4)), w1),
-            );
-            let o_lo = vminq_s32(
-                vmaxq_s32(
-                    vaddq_s32(d_lo, vshrq_n_s32::<11>(vaddq_s32(v_lo, r1024))),
-                    zero,
-                ),
-                max_v,
-            );
-            let o_hi = vminq_s32(
-                vmaxq_s32(
-                    vaddq_s32(d_hi, vshrq_n_s32::<11>(vaddq_s32(v_hi, r1024))),
-                    zero,
-                ),
-                max_v,
-            );
-            let out = vmovn_high_u32(
-                vmovn_u32(vreinterpretq_u32_s32(o_lo)),
-                vreinterpretq_u32_s32(o_hi),
-            );
-            store_px8_u16::<BPC>(dst, row + i * bpp, out);
+            let d = load_px8_u16::<BPC>(dst, row + i * bpp);
+            let l =
+                |a: &[i32; 2 * FILTER_OUT_STRIDE], k: usize| load_i32x4(chunk::<i32, 4>(a, t + k));
+            let v0 = vmlaq_n_s32(vmulq_n_s32(l(t1, i), w0), l(t2, i), w1);
+            let v1 = vmlaq_n_s32(vmulq_n_s32(l(t1, i + 4), w0), l(t2, i + 4), w1);
+            store_px8_u16::<BPC>(dst, row + i * bpp, karistir8(d, v0, v1, ust));
             i += 8;
         }
         while i < w {
