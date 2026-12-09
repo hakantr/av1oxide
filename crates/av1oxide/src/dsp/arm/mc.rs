@@ -1103,14 +1103,12 @@ macro_rules! dikey8 {
                 suzgec_satiri($filt.vertical_table(), $h, $my),
             )
         } else if $w == 8 {
-            dikey8_w8::<u8>(
-                $dst,
-                $ds,
-                $src,
-                $ss,
-                $h,
-                suzgec_satiri($filt.vertical_table(), $h, $my),
-            )
+            let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
+            if dikey_alti($filt, $h) {
+                dikey8_w8::<u8, true>($dst, $ds, $src, $ss, $h, fv)
+            } else {
+                dikey8_w8::<u8, false>($dst, $ds, $src, $ss, $h, fv)
+            }
         } else {
             sekiz_tap8_dikey_kopya::<false>($dst, $ds, $tmp, $src, $ss, $w, $h, $my, $filt)
         }
@@ -1128,14 +1126,12 @@ macro_rules! dikey8 {
                 suzgec_satiri($filt.vertical_table(), $h, $my),
             )
         } else if $w == 8 {
-            dikey8_w8::<i16>(
-                $tmp,
-                (),
-                $src,
-                $ss,
-                $h,
-                suzgec_satiri($filt.vertical_table(), $h, $my),
-            )
+            let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
+            if dikey_alti($filt, $h) {
+                dikey8_w8::<i16, true>($tmp, (), $src, $ss, $h, fv)
+            } else {
+                dikey8_w8::<i16, false>($tmp, (), $src, $ss, $h, fv)
+            }
         } else {
             sekiz_tap8_dikey_kopya::<true>($dst, 0, $tmp, $src, $ss, $w, $h, $my, $filt)
         }
@@ -1390,10 +1386,12 @@ fn dikey8_w4<T: Hedef8>(
 
 /// 8 bpc yalnız-dikey, w = 8 (dav1d `put_8tap_v` 8xN düzeni): satır başı tek 8 baytlık
 /// yükleme, pencere yazmaçta, tam 8 öğe saklama (kısmi genişlik dağıtımı yok); h <= 4'te
-/// 4 musluk (2..5; 4 musluk tablosu), diğerlerinde 8 musluk.
+/// 4 musluk (2..5; 4 musluk tablosu); `ALTI` ([`dikey_alti`]; girişte sabit `FI` ile
+/// derlemede çözülür, sharp dışı tablolarda çalışma zamanı denetimi yok) ise 6 musluk (1..6;
+/// dav1d `6tap`), değilse 8 musluk (sharp, h > 4).
 #[target_feature(enable = "neon")]
 #[inline(never)]
-fn dikey8_w8<T: Hedef8>(
+fn dikey8_w8<T: Hedef8, const ALTI: bool>(
     out: &mut [T],
     os: T::Adim,
     src: &[u8],
@@ -1411,7 +1409,7 @@ fn dikey8_w8<T: Hedef8>(
             store_u8x8(chunk_mut(T::piksel(out), y * os), vqrshrun_n_s16::<6>(t));
         }
     };
-    if h <= 4 {
+    if ALTI && h <= 4 {
         // Durum: satırlar y+2, y+3, y+4.
         let mut p = [oku(2 * ss + 3), oku(3 * ss + 3), oku(4 * ss + 3)];
         for y in 0..h {
@@ -1422,6 +1420,28 @@ fn dikey8_w8<T: Hedef8>(
             t = vmlaq_laneq_s16::<5>(t, n, f);
             yaz(y, t);
             p = [p[1], p[2], n];
+        }
+        return;
+    }
+    if ALTI {
+        // Durum: satırlar y+1..y+5.
+        let mut p = [
+            oku(ss + 3),
+            oku(2 * ss + 3),
+            oku(3 * ss + 3),
+            oku(4 * ss + 3),
+            oku(5 * ss + 3),
+        ];
+        for y in 0..h {
+            let n = oku((y + 6) * ss + 3);
+            let mut t = vmulq_laneq_s16::<1>(p[0], f);
+            t = vmlaq_laneq_s16::<2>(t, p[1], f);
+            t = vmlaq_laneq_s16::<3>(t, p[2], f);
+            t = vmlaq_laneq_s16::<4>(t, p[3], f);
+            t = vmlaq_laneq_s16::<5>(t, p[4], f);
+            t = vmlaq_laneq_s16::<6>(t, n, f);
+            yaz(y, t);
+            p = [p[1], p[2], p[3], p[4], n];
         }
         return;
     }
