@@ -25,6 +25,8 @@
 //! `try_reserve` ile yapılır ve [`BANT_KATSAYI_TAVANI`] kelimeyi aşamaz (hata:
 //! `AllocationFailed`).
 
+#![forbid(unsafe_code)]
+
 use super::*;
 
 /// Kayıt türü: intra blok.
