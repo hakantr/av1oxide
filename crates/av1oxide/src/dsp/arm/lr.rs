@@ -1474,6 +1474,90 @@ fn finish_filter_row1_neon<const BPC: u32, const K: usize>(
     }
 }
 
+/// mix 3×3 `finish`, 2 satır / çağrı (dav1d `sgr_finish_filter1_2rows`): satır 0 `A/B`
+/// satırları `ap[0..3]`, satır 1 `ap[1..4]`; ortadaki iki satırın yüklemeleri paylaşılır.
+/// B tarafı u16 (`≤ 8192`, [`finish_filter_row1_neon`]). `h <= 1` ise yalnız satır 0.
+#[target_feature(enable = "neon")]
+fn finish_filter3_2satir_neon<const BPC: u32>(
+    tmp: &mut [i32; 2 * FILTER_OUT_STRIDE],
+    src0: Src<'_>,
+    src1: Src<'_>,
+    ab: &Rows<4>,
+    ap: [usize; 4],
+    w: usize,
+    h: usize,
+) {
+    let b = [&ab.s[ap[0]], &ab.s[ap[1]], &ab.s[ap[2]], &ab.s[ap[3]]];
+    let a = [&ab.sq[ap[0]], &ab.sq[ap[1]], &ab.sq[ap[2]], &ab.sq[ap[3]]];
+    let r256 = vdupq_n_s32(1 << 8);
+    let bpp = bpp_of(BPC);
+    let iki = h > 1;
+    let mut i = 0usize;
+    while i + 8 <= w {
+        let j = i + 1;
+        let u = |k: usize, o: usize| load_u16x8(chunk::<u16, 8>(b[k], o));
+        let ub = [0, 1, 2, 3].map(|k| (u(k, j - 1), u(k, j), u(k, j + 1)));
+        // Satır `t` (üst `t`, orta `t + 1`, alt `t + 2`): `4·çapraz + 3·köşe`.
+        let bsum = |t: usize| {
+            let (u0, m, d) = (ub[t], ub[t + 1], ub[t + 2]);
+            let cap = vaddq_u16(vaddq_u16(m.0, m.1), vaddq_u16(m.2, vaddq_u16(u0.1, d.1)));
+            let kose = vaddq_u16(vaddq_u16(u0.0, u0.2), vaddq_u16(d.0, d.2));
+            vaddq_u16(vshlq_n_u16::<2>(cap), vmulq_n_u16(kose, 3))
+        };
+        let s0 = load_px8_u16::<BPC>(src0.buf, src0.base + i * bpp);
+        let b0 = bsum(0);
+        let (s1, b1) = if iki {
+            (load_px8_u16::<BPC>(src1.buf, src1.base + i * bpp), bsum(1))
+        } else {
+            (s0, b0)
+        };
+        for half in 0..2 {
+            let k = i + half * 4;
+            let j = k + 1;
+            let l = |r: usize, o: usize| load_i32x4(chunk::<i32, 4>(a[r], o));
+            let ua = [0, 1, 2, 3].map(|r| (l(r, j - 1), l(r, j), l(r, j + 1)));
+            let asum = |t: usize| {
+                let (u0, m, d) = (ua[t], ua[t + 1], ua[t + 2]);
+                let cap = vaddq_s32(vaddq_s32(m.0, m.1), vaddq_s32(m.2, vaddq_s32(u0.1, d.1)));
+                let kose = vaddq_s32(vaddq_s32(u0.0, u0.2), vaddq_s32(d.0, d.2));
+                vaddq_s32(vmulq_n_s32(cap, 4), vmulq_n_s32(kose, 3))
+            };
+            let cik = |bs: uint16x8_t, sv: uint16x8_t, asm: int32x4_t| {
+                let carp = if half == 0 {
+                    vmull_u16(vget_low_u16(bs), vget_low_u16(sv))
+                } else {
+                    vmull_high_u16(bs, sv)
+                };
+                vshrq_n_s32::<9>(vaddq_s32(vsubq_s32(asm, vreinterpretq_s32_u32(carp)), r256))
+            };
+            store_i32x4(chunk_mut::<i32, 4>(tmp, k), cik(b0, s0, asum(0)));
+            if iki {
+                store_i32x4(
+                    chunk_mut::<i32, 4>(tmp, FILTER_OUT_STRIDE + k),
+                    cik(b1, s1, asum(1)),
+                );
+            }
+        }
+        i += 8;
+    }
+    let g = |r: &[u16; BUF_STRIDE], k: usize| i32::from(r[k]);
+    while i < w {
+        let j = i + 1;
+        for t in 0..if iki { 2 } else { 1 } {
+            let (b0, b1, b2) = (b[t], b[t + 1], b[t + 2]);
+            let (a0, a1, a2) = (a[t], a[t + 1], a[t + 2]);
+            let x = (g(b1, j) + g(b1, j - 1) + g(b1, j + 1) + g(b0, j) + g(b2, j)) * 4
+                + (g(b0, j - 1) + g(b2, j - 1) + g(b0, j + 1) + g(b2, j + 1)) * 3;
+            let y = (a1[j] + a1[j - 1] + a1[j + 1] + a0[j] + a2[j]) * 4
+                + (a0[j - 1] + a2[j - 1] + a0[j + 1] + a2[j + 1]) * 3;
+            let src = if t == 0 { src0 } else { src1 };
+            tmp[t * FILTER_OUT_STRIDE + i] =
+                coef::<BPC>((y - x * src.at::<BPC>(i as isize) + (1 << 8)) >> 9);
+        }
+        i += 1;
+    }
+}
+
 #[target_feature(enable = "neon")]
 fn finish_filter2_neon<const BPC: u32>(
     tmp: &mut [i32; 2 * FILTER_OUT_STRIDE],
@@ -1713,15 +1797,48 @@ fn finish1_neon<const BPC: u32>(
     dst: &mut [u8],
     c: &Ctx<'_>,
     dst_row: &mut usize,
-    ab: &Rows<3>,
-    ap: &mut [usize; 3],
+    ab: &Rows<4>,
+    ap: &mut [usize; 4],
     tmp: &mut [i32; 2 * FILTER_OUT_STRIDE],
     w1: i32,
 ) {
-    finish_filter_row1_neon::<BPC, 3>(tmp, dst_src(dst, c, *dst_row), ab, *ap, c.w);
+    finish_filter_row1_neon::<BPC, 4>(
+        tmp,
+        dst_src(dst, c, *dst_row),
+        ab,
+        [ap[0], ap[1], ap[2]],
+        c.w,
+    );
     weighted_row1_neon::<BPC>(dst, *dst_row * c.stride, &tmp[..], c.w, w1);
     *dst_row += 1;
     ap.rotate_left(1);
+}
+
+/// 3×3 iki satır: `ap[0..3]` ve `ap[1..4]` ([`finish_filter3_2satir_neon`]), ağırlık, `ap` 2 döner.
+#[target_feature(enable = "neon")]
+fn finish1_2satir_neon<const BPC: u32>(
+    dst: &mut [u8],
+    c: &Ctx<'_>,
+    dst_row: &mut usize,
+    ab: &Rows<4>,
+    ap: &mut [usize; 4],
+    tmp: &mut [i32; 2 * FILTER_OUT_STRIDE],
+    w1: i32,
+) {
+    let r = *dst_row;
+    finish_filter3_2satir_neon::<BPC>(
+        tmp,
+        dst_src(dst, c, r),
+        dst_src(dst, c, r + 1),
+        ab,
+        *ap,
+        c.w,
+        2,
+    );
+    weighted_row1_neon::<BPC>(dst, r * c.stride, &tmp[..], c.w, w1);
+    weighted_row1_neon::<BPC>(dst, (r + 1) * c.stride, &tmp[FILTER_OUT_STRIDE..], c.w, w1);
+    *dst_row += 2;
+    ap.rotate_left(2);
 }
 
 #[target_feature(enable = "neon")]
@@ -1781,22 +1898,15 @@ fn finish_mix_neon<const BPC: u32>(
         c.w,
         h,
     );
-    finish_filter_row1_neon::<BPC, 4>(
-        &mut tmp3[..],
+    finish_filter3_2satir_neon::<BPC>(
+        tmp3,
         dst_src(dst, c, r),
+        dst_src(dst, c, r1),
         ab3,
-        [ap3[0], ap3[1], ap3[2]],
+        *ap3,
         c.w,
+        h,
     );
-    if h > 1 {
-        finish_filter_row1_neon::<BPC, 4>(
-            &mut tmp3[FILTER_OUT_STRIDE..],
-            dst_src(dst, c, r + 1),
-            ab3,
-            [ap3[1], ap3[2], ap3[3]],
-            c.w,
-        );
-    }
     weighted2_neon::<BPC>(dst, r * c.stride, c.stride, tmp5, tmp3, c.w, h, w0, w1);
     *dst_row += h;
     ap5.rotate_left(1);
@@ -1812,9 +1922,9 @@ fn sgr_3x3_impl<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, 
     }
     let w = c.w;
     let mut sums = Toplam::<3>::new();
-    let mut ab = Rows::<3>::new();
+    let mut ab = Rows::<4>::new();
     let mut sp: [usize; 3];
-    let mut ap = [0usize, 1, 2];
+    let mut ap = [0usize, 1, 2, 3];
     let mut tmp = [0i32; 2 * FILTER_OUT_STRIDE];
     let mut h = h;
     let mut sr = 0usize;
@@ -1831,7 +1941,7 @@ fn sgr_3x3_impl<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, 
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
                 box3_row_h_neon::<BPC>(&mut sums.sq[sp[2]], &mut sums.s[sp[2]], l, s, w, c.edges);
             }
-            box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1842,7 +1952,7 @@ fn sgr_3x3_impl<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, 
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
                 box3_row_h_neon::<BPC>(&mut sums.sq[sp[2]], &mut sums.s[sp[2]], l, s, w, c.edges);
             }
-            box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1856,7 +1966,7 @@ fn sgr_3x3_impl<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, 
                 box3_row_h_neon::<BPC>(&mut sums.sq[0], &mut sums.s[0], l, s, w, c.edges);
             }
             sr += 1;
-            box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1867,7 +1977,7 @@ fn sgr_3x3_impl<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, 
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
                 box3_row_h_neon::<BPC>(&mut sums.sq[sp[2]], &mut sums.s[sp[2]], l, s, w, c.edges);
             }
-            box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1877,35 +1987,36 @@ fn sgr_3x3_impl<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, 
             sp[2] = 2;
         }
 
-        loop {
+        // İki satır / tur: iki satırın kutu toplamı (`A/B` → `ap[2]`, `ap[3]`), sonra tek
+        // `finish` ([`finish_filter3_2satir_neon`]). Tek satır kalırsa satır satır.
+        while h >= 2 {
+            for k in 2..4 {
+                let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
+                box3_row_h_neon::<BPC>(&mut sums.sq[sp[2]], &mut sums.s[sp[2]], l, s, w, c.edges);
+                box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[k], w, s1);
+                sr += 1;
+            }
+            finish1_2satir_neon::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+            h -= 2;
+        }
+        if h == 1 {
             {
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
                 box3_row_h_neon::<BPC>(&mut sums.sq[sp[2]], &mut sums.s[sp[2]], l, s, w, c.edges);
             }
-            box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-            sr += 1;
+            box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             finish1_neon::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
-            h -= 1;
-            if h == 0 {
-                break;
-            }
         }
 
         if !c.edges.contains(LrEdgeFlags::HAVE_BOTTOM) {
             break 'akis Kuyruk::Vert2;
         }
-        {
-            let (l, s) = c.row::<BPC>(dst, RowRef::Lpf(6));
+        for (k, r) in [(2, 6), (3, 7)] {
+            let (l, s) = c.row::<BPC>(dst, RowRef::Lpf(r));
             box3_row_h_neon::<BPC>(&mut sums.sq[sp[2]], &mut sums.s[sp[2]], l, s, w, c.edges);
+            box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[k], w, s1);
         }
-        box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1_neon::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
-        {
-            let (l, s) = c.row::<BPC>(dst, RowRef::Lpf(7));
-            box3_row_h_neon::<BPC>(&mut sums.sq[sp[2]], &mut sums.s[sp[2]], l, s, w, c.edges);
-        }
-        box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1_neon::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+        finish1_2satir_neon::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
         Kuyruk::Bitti
     };
 
@@ -1913,17 +2024,17 @@ fn sgr_3x3_impl<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, 
         Kuyruk::Bitti => return,
         Kuyruk::Vert2 => {
             sp[2] = sp[1];
-            box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             finish1_neon::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
         }
         Kuyruk::Vert1 => {
             sp[2] = sp[1];
-            box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             ap.rotate_left(1);
         }
     }
     sp[2] = sp[1];
-    box3_vert_neon::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+    box3_vert_neon::<BPC, 4>(&sums, &mut sp, &mut ab, ap[2], w, s1);
     finish1_neon::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
 }
 
