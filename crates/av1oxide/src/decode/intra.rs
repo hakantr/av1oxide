@@ -14487,25 +14487,19 @@ fn decode_tiles_parallel(
                                 .get(usize::from(hdr.refidx[i] as u8))
                                 .and_then(|r| r.as_deref())
                             {
-                                // Beklerken hazır parti görevlerine (öteki karelerin geçiş 1'i,
-                                // süzgeçler) yardım edilir: kare iş parçacığı boşta uyumaz.
-                                loop {
-                                    if r.pic.is_done() {
-                                        break;
-                                    }
-                                    if r.pic.is_failed()
-                                        || cancel.as_deref().is_some_and(|c| {
-                                            c.load(core::sync::atomic::Ordering::Acquire)
-                                        })
-                                    {
-                                        return Err(Error::Unsupported(
-                                            "referans çözülmedi: inter referans",
-                                        ));
-                                    }
-                                    if !pool.help_active_batch() {
-                                        std::thread::sleep(core::time::Duration::from_micros(100));
-                                    }
-                                }
+                                // Beklerken parti görevlerine YARDIM EDİLMEZ: yardım eden kare
+                                // iş parçacığı, bu karenin tamamlanmasını bekleyen daha genç bir
+                                // karenin (klasik kip) karo görevini alıp kendi beklediği
+                                // referansa kilitlenebilir (ölçümde kilitlenme görüldü).
+                                r.pic
+                                    .wait_plane_rows(
+                                        0,
+                                        usize::MAX,
+                                        cancel.as_deref().unwrap_or(&NEVER_IPTAL),
+                                    )
+                                    .map_err(|_| {
+                                        Error::Unsupported("referans çözülmedi: inter referans")
+                                    })?;
                             }
                         }
                         crate::decode::zaman::bekleme("bekle_ref_p2", 0, 0, t0);
