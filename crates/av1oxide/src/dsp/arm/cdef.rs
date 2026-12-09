@@ -21,15 +21,17 @@
 #![forbid(unsafe_code)]
 
 use core::arch::aarch64::{
-    int8x16_t, int16x8_t, uint8x16_t, uint16x8_t, uint32x4_t, vabdq_u8, vaddq_s16, vaddq_s32,
-    vaddq_u32, vaddvq_s32, vaddvq_u32, vbslq_s8, vbslq_u8, vcgtq_u8, vcltzq_s8, vcombine_s16,
-    vcombine_u8, vcreate_u8, vdup_n_s16, vdup_n_u8, vdupq_n_s8, vdupq_n_s16, vdupq_n_u8,
-    vdupq_n_u16, vextq_s16, vextq_u8, vget_high_s16, vget_high_u8, vget_lane_u64, vget_low_s16,
-    vget_low_u8, vget_low_u16, vhaddq_s8, vmaxq_u8, vminq_u8, vmlal_high_s16, vmlal_s16, vmlaq_u8,
-    vmovl_high_u16, vmovl_u8, vmovl_u16, vmovn_u16, vmull_high_s16, vmull_s16, vmulq_u32, vnegq_s8,
-    vpaddq_s16, vqsubq_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8, vreinterpretq_s16_u16,
-    vreinterpretq_u8_s8, vreinterpretq_u8_u16, vreinterpretq_u16_s16, vreinterpretq_u32_s32,
-    vrev64_s16, vrev64q_s16, vrhaddq_s8, vrshrq_n_s8, vshlq_u8, vsqaddq_u8, vsubl_u8,
+    int8x16_t, int16x8_t, uint8x16_t, uint8x16x4_t, uint16x8_t, uint32x4_t, vabdq_u8, vaddq_s16,
+    vaddq_s32, vaddq_u8, vaddq_u32, vaddvq_s32, vaddvq_u32, vbslq_s8, vbslq_u8, vcgtq_u8,
+    vcltzq_s8, vcombine_s16, vcombine_u8, vcreate_u8, vdup_n_s16, vdup_n_u8, vdupq_n_s8,
+    vdupq_n_s16, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vextq_s16, vextq_u8, vget_high_s16,
+    vget_high_u8, vget_lane_u64, vget_low_s16, vget_low_u8, vget_low_u16, vgetq_lane_u32,
+    vhaddq_s8, vmaxq_u8, vminq_u8, vmlal_high_s16, vmlal_s16, vmlaq_u8, vmovl_high_u16, vmovl_u8,
+    vmovl_u16, vmovn_u16, vmull_high_s16, vmull_s16, vmulq_u32, vnegq_s8, vpaddq_s16, vqsubq_u8,
+    vqtbl4q_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8, vreinterpretq_s16_u16,
+    vreinterpretq_u8_s8, vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u16_s16,
+    vreinterpretq_u32_s32, vreinterpretq_u32_u8, vrev64_s16, vrev64q_s16, vrhaddq_s8, vrshrq_n_s8,
+    vsetq_lane_u32, vshlq_u8, vsqaddq_u8, vsubl_u8,
 };
 
 use super::giris::store_i16x8;
@@ -1022,6 +1024,74 @@ fn t8_sinirla(
     vmlaq_u8(acc, c, tap)
 }
 
+/// Yön çiftinin (`±d[0]`, `±d[1]`) `N` baytlık pencereleri; `merkez + o` sınır denetimi
+/// burada (çağrı başına bir kez) yapılır.
+#[inline(always)]
+fn t_pencereler<'a, const N: usize>(
+    t: &'a [u8],
+    merkez: isize,
+    d: &[isize; 2],
+) -> [[&'a [u8; N]; 2]; 2] {
+    let pen = |o: isize| mem::chunk::<u8, N>(t, (merkez + o) as usize);
+    [[pen(d[0]), pen(-d[0])], [pen(d[1]), pen(-d[1])]]
+}
+
+/// Süzgeç adımı (dav1d `filter_func_8` gövdesi): `px` ve yön komşuları (`p[k][±]`,
+/// `s0[k][±]`, `s1[k][±]`) yüklenmiş olarak verilir; sonuç [0, 255] u8 kulvarları.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[target_feature(enable = "neon")]
+fn t8_cekirdek<const PRI: bool, const SEC: bool>(
+    px: uint8x16_t,
+    p: [[uint8x16_t; 2]; 2],
+    s0: [[uint8x16_t; 2]; 2],
+    s1: [[uint8x16_t; 2]; 2],
+    pri_taps: [uint8x16_t; 2],
+    pri_esik: uint8x16_t,
+    pri_kay: int8x16_t,
+    sec_esik: uint8x16_t,
+    sec_kay: int8x16_t,
+) -> uint8x16_t {
+    let sec_taps = [vdupq_n_u8(2), vdupq_n_u8(1)];
+    let mut a1 = vdupq_n_u8(255);
+    let mut a2 = vdupq_n_u8(0);
+    let mut mn = px;
+    let mut mx = px;
+    for k in 0..2 {
+        if PRI {
+            let [p0, p1] = p[k];
+            if SEC {
+                mn = vminq_u8(vminq_u8(mn, p0), p1);
+                mx = vmaxq_u8(vmaxq_u8(mx, p0), p1);
+            }
+            a1 = t8_sinirla(px, p0, pri_esik, pri_kay, pri_taps[k], a1);
+            a2 = t8_sinirla(px, p1, pri_esik, pri_kay, pri_taps[k], a2);
+        }
+        if SEC {
+            let [q0, q1] = s0[k];
+            let [q2, q3] = s1[k];
+            if PRI {
+                mn = vminq_u8(vminq_u8(vminq_u8(mn, q0), vminq_u8(q1, q2)), q3);
+                mx = vmaxq_u8(vmaxq_u8(vmaxq_u8(mx, q0), vmaxq_u8(q1, q2)), q3);
+            }
+            a1 = t8_sinirla(px, q0, sec_esik, sec_kay, sec_taps[k], a1);
+            a2 = t8_sinirla(px, q1, sec_esik, sec_kay, sec_taps[k], a2);
+            a1 = t8_sinirla(px, q2, sec_esik, sec_kay, sec_taps[k], a1);
+            a2 = t8_sinirla(px, q3, sec_esik, sec_kay, sec_taps[k], a2);
+        }
+    }
+    let (s1, s2) = (vreinterpretq_s8_u8(a1), vreinterpretq_s8_u8(a2));
+    let yuv = vrhaddq_s8(s1, s2);
+    let asg = vhaddq_s8(s1, s2);
+    let yarim = vbslq_s8(vcltzq_s8(yuv), asg, yuv);
+    let out = vsqaddq_u8(px, vrshrq_n_s8::<3>(yarim));
+    if PRI && SEC {
+        vmaxq_u8(vminq_u8(out, mx), mn)
+    } else {
+        out
+    }
+}
+
 /// 8 bpc tam kenarlı 8×8 süzgeç (dav1d `cdef_padding8_edged` + `cdef_filter8_*_edged_8bpc`).
 ///
 /// - Ara tampon u8, satır çifti tek `u8x16`.
@@ -1065,20 +1135,26 @@ fn tam8_w8<const PRI: bool, const SEC: bool>(
         );
     }
     let t = t.as_flattened();
-    let pen = |o: isize| mem::chunk::<u8, T8_PENCERE>(t, (T8_MERKEZ + o) as usize);
-    let d_pri = &CDEF_DIRECTIONS_16[dir + 2];
-    let d_s0 = &CDEF_DIRECTIONS_16[dir + 4];
-    let d_s1 = &CDEF_DIRECTIONS_16[dir];
-    let w_px = pen(0);
-    let w_p = [
-        [pen(d_pri[0]), pen(-d_pri[0])],
-        [pen(d_pri[1]), pen(-d_pri[1])],
-    ];
-    let w_s0 = [[pen(d_s0[0]), pen(-d_s0[0])], [pen(d_s0[1]), pen(-d_s0[1])]];
-    let w_s1 = [[pen(d_s1[0]), pen(-d_s1[0])], [pen(d_s1[1]), pen(-d_s1[1])]];
+    let w_px = mem::chunk::<u8, T8_PENCERE>(t, T8_MERKEZ as usize);
+    let bos = [[w_px; 2]; 2];
+    let pw = |d: &[isize; 2]| t_pencereler::<T8_PENCERE>(t, T8_MERKEZ, d);
+    let w_p = if PRI {
+        pw(&CDEF_DIRECTIONS_16[dir + 2])
+    } else {
+        bos
+    };
+    let w_s0 = if SEC {
+        pw(&CDEF_DIRECTIONS_16[dir + 4])
+    } else {
+        bos
+    };
+    let w_s1 = if SEC {
+        pw(&CDEF_DIRECTIONS_16[dir])
+    } else {
+        bos
+    };
     let pri_tap0 = 4 - (pri & 1);
     let pri_taps = [vdupq_n_u8(pri_tap0), vdupq_n_u8((pri_tap0 & 3) | 2)];
-    let sec_taps = [vdupq_n_u8(2), vdupq_n_u8(1)];
     let pri_esik = vdupq_n_u8(pri);
     let sec_esik = vdupq_n_u8(sec);
     let pri_kay = vdupq_n_s8(-(pri_shift as i8));
@@ -1087,49 +1163,294 @@ fn tam8_w8<const PRI: bool, const SEC: bool>(
     for c in 0..4usize {
         let y = 2 * c;
         let i = y * T8_ADIM;
-        let px = t8_cift(w_px, i);
-        let mut a1 = vdupq_n_u8(255);
-        let mut a2 = vdupq_n_u8(0);
-        let mut mn = px;
-        let mut mx = px;
-        for k in 0..2 {
+        let yk = |w: [[&[u8; T8_PENCERE]; 2]; 2]| {
+            [
+                [t8_cift(w[0][0], i), t8_cift(w[0][1], i)],
+                [t8_cift(w[1][0], i), t8_cift(w[1][1], i)],
+            ]
+        };
+        let out = t8_cekirdek::<PRI, SEC>(
+            t8_cift(w_px, i),
             if PRI {
-                let p0 = t8_cift(w_p[k][0], i);
-                let p1 = t8_cift(w_p[k][1], i);
-                if SEC {
-                    mn = vminq_u8(vminq_u8(mn, p0), p1);
-                    mx = vmaxq_u8(vmaxq_u8(mx, p0), p1);
-                }
-                a1 = t8_sinirla(px, p0, pri_esik, pri_kay, pri_taps[k], a1);
-                a2 = t8_sinirla(px, p1, pri_esik, pri_kay, pri_taps[k], a2);
-            }
+                yk(w_p)
+            } else {
+                [[vdupq_n_u8(0); 2]; 2]
+            },
             if SEC {
-                let s0 = t8_cift(w_s0[k][0], i);
-                let s1 = t8_cift(w_s0[k][1], i);
-                let s2 = t8_cift(w_s1[k][0], i);
-                let s3 = t8_cift(w_s1[k][1], i);
-                if PRI {
-                    mn = vminq_u8(vminq_u8(vminq_u8(mn, s0), vminq_u8(s1, s2)), s3);
-                    mx = vmaxq_u8(vmaxq_u8(vmaxq_u8(mx, s0), vmaxq_u8(s1, s2)), s3);
-                }
-                a1 = t8_sinirla(px, s0, sec_esik, sec_kay, sec_taps[k], a1);
-                a2 = t8_sinirla(px, s1, sec_esik, sec_kay, sec_taps[k], a2);
-                a1 = t8_sinirla(px, s2, sec_esik, sec_kay, sec_taps[k], a1);
-                a2 = t8_sinirla(px, s3, sec_esik, sec_kay, sec_taps[k], a2);
-            }
-        }
-        let (s1, s2) = (vreinterpretq_s8_u8(a1), vreinterpretq_s8_u8(a2));
-        let yuv = vrhaddq_s8(s1, s2);
-        let asg = vhaddq_s8(s1, s2);
-        let yarim = vbslq_s8(vcltzq_s8(yuv), asg, yuv);
-        let mut out = vsqaddq_u8(px, vrshrq_n_s8::<3>(yarim));
-        if PRI && SEC {
-            out = vmaxq_u8(vminq_u8(out, mx), mn);
-        }
+                yk(w_s0)
+            } else {
+                [[vdupq_n_u8(0); 2]; 2]
+            },
+            if SEC {
+                yk(w_s1)
+            } else {
+                [[vdupq_n_u8(0); 2]; 2]
+            },
+            pri_taps,
+            pri_esik,
+            pri_kay,
+            sec_esik,
+            sec_kay,
+        );
         mem::store_u8x8(mem::chunk_mut::<u8, 8>(dst, y * stride), vget_low_u8(out));
         mem::store_u8x8(
             mem::chunk_mut::<u8, 8>(dst, (y + 1) * stride),
             vget_high_u8(out),
+        );
+    }
+}
+
+/// Tam kenarlı 4×H yolunun satır adımı: dav1d `cdef_padding4_edged_8bpc` düzeni (satır başına
+/// 8 bayt, sütun 0 = `x − 2`). Burada satırlar bellek tamponu yerine yazmaçlarda tutulur.
+const T4_ADIM: usize = 8;
+/// Merkez pikselin 8 satırlık (64 bayt) pencerede yeri; yön kaydırmaları `|o| ≤ 2·8 + 2 = 18`,
+/// dizin `18 + o + {0..3, 8..11, 16..19, 24..27} ∈ [0, 63]`.
+const T4_MERKEZ: isize = 2 * T4_ADIM as isize + 2;
+/// 4 satır × 4 baytlık kulvar dizinleri (`tbl` tabanı).
+const T4_TABAN: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27];
+
+/// 8 bpc tam kenarlı 4×4 süzgeç (dav1d `cdef_filter4_*_edged_8bpc` hesabı): 8 dolgu satırı
+/// (64 bayt) dört yazmaçta tutulur, her komşu tek `tbl` ile alınır; bellek tamponu yoktur.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "neon")]
+fn tam8_w4x4<const PRI: bool, const SEC: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    dir: usize,
+    pri: u8,
+    sec: u8,
+    pri_shift: u32,
+    sec_shift: u32,
+) {
+    const H: usize = 4;
+    // Satırlar (`H + 4` adet, 8 bayt): 0–1 üst, 2..H+2 sol + dst + sağ, H+2.. alt. dst
+    // satırı dav1d `padding4_edged` gibi 4 + 2 bayt okunur (önceki 4 baytlık `dst`
+    // depolarıyla hizalı; depodan yüklemeye aktarım bozulmaz).
+    let sol = &left[..2 * H];
+    let satir = |s: &[u8], at: usize| u64::from_le_bytes(*mem::chunk::<u8, 8>(s, at));
+    let orta = |y: usize| {
+        let d = u32::from_le_bytes(*mem::chunk::<u8, 4>(dst, y * stride));
+        let r = u16::from_le_bytes(*mem::chunk::<u8, 2>(dst, y * stride + 4));
+        let l = u16::from_le_bytes([sol[2 * y], sol[2 * y + 1]]);
+        u64::from(l) | u64::from(d) << 16 | u64::from(r) << 48
+    };
+    let cift = |a: u64, b: u64| vcombine_u8(vcreate_u8(a), vcreate_u8(b));
+    // 8 satır = 64 bayt = 4 yazmaç (`tbl` tablosu): üst, dst 0–1, dst 2–3, alt.
+    let tablo = uint8x16x4_t(
+        cift(satir(top, 0), satir(top, stride)),
+        cift(orta(0), orta(1)),
+        cift(orta(2), orta(3)),
+        cift(satir(bottom, 0), satir(bottom, stride)),
+    );
+    let taban = mem::load_u8x16(&T4_TABAN);
+    let dizin = |o: isize| vaddq_u8(taban, vdupq_n_u8((T4_MERKEZ + o) as u8));
+    let dizinler = |d: &[isize; 2]| [[dizin(d[0]), dizin(-d[0])], [dizin(d[1]), dizin(-d[1])]];
+    let bos = [[taban; 2]; 2];
+    let i_px = dizin(0);
+    let i_p = if PRI {
+        dizinler(&CDEF_DIRECTIONS_8[dir + 2])
+    } else {
+        bos
+    };
+    let i_s0 = if SEC {
+        dizinler(&CDEF_DIRECTIONS_8[dir + 4])
+    } else {
+        bos
+    };
+    let i_s1 = if SEC {
+        dizinler(&CDEF_DIRECTIONS_8[dir])
+    } else {
+        bos
+    };
+    let pri_tap0 = 4 - (pri & 1);
+    let pri_taps = [vdupq_n_u8(pri_tap0), vdupq_n_u8((pri_tap0 & 3) | 2)];
+    let pri_esik = vdupq_n_u8(pri);
+    let sec_esik = vdupq_n_u8(sec);
+    let pri_kay = vdupq_n_s8(-(pri_shift as i8));
+    let sec_kay = vdupq_n_s8(-(sec_shift as i8));
+
+    let o = {
+        let al = |i: uint8x16_t| vqtbl4q_u8(tablo, i);
+        let yk = |i: [[uint8x16_t; 2]; 2]| [[al(i[0][0]), al(i[0][1])], [al(i[1][0]), al(i[1][1])]];
+        vreinterpretq_u32_u8(t8_cekirdek::<PRI, SEC>(
+            al(i_px),
+            if PRI {
+                yk(i_p)
+            } else {
+                [[vdupq_n_u8(0); 2]; 2]
+            },
+            if SEC {
+                yk(i_s0)
+            } else {
+                [[vdupq_n_u8(0); 2]; 2]
+            },
+            if SEC {
+                yk(i_s1)
+            } else {
+                [[vdupq_n_u8(0); 2]; 2]
+            },
+            pri_taps,
+            pri_esik,
+            pri_kay,
+            sec_esik,
+            sec_kay,
+        ))
+    };
+    let sat = |v: u32| v.to_le_bytes();
+    *mem::chunk_mut::<u8, 4>(dst, 0) = sat(vgetq_lane_u32::<0>(o));
+    *mem::chunk_mut::<u8, 4>(dst, stride) = sat(vgetq_lane_u32::<1>(o));
+    *mem::chunk_mut::<u8, 4>(dst, 2 * stride) = sat(vgetq_lane_u32::<2>(o));
+    *mem::chunk_mut::<u8, 4>(dst, 3 * stride) = sat(vgetq_lane_u32::<3>(o));
+}
+
+/// 4×8 kaydırma penceresi: iki 4'lü grup (`i ∈ {0, 32}`) × satır başına 4 baytlık şerit
+/// (`i + 3·8 + 4 ≤ 60`). Pencere çağrı başına bir kez sınır denetimiyle alınır
+/// (`18 + o ∈ [0, 36]`, `36 + 60 = 96 = 12 · 8`); döngüdeki dizinler sabittir.
+const T4_PENCERE: usize = 3 * T4_ADIM + 4 + 32;
+/// 4×8 tampon satır sayısı (`8 + 4`).
+const T4_SATIR: usize = 8 + 4;
+
+/// 4 satırı (adım 8, her satırın ilk 4 baytı) tek `u8x16`'ya alır. Satır başına 4 baytlık
+/// şerit yüklemesi, tampona 8 baytlık satır depolarıyla yazılan veriyi tek depodan okur
+/// (32 baytlık `ldp q` + `uzp1` birden çok depoyu aştığı için aktarım beklemesine yol açar).
+#[inline]
+#[target_feature(enable = "neon")]
+fn t4_dortlu(w: &[u8; T4_PENCERE], i: usize) -> uint8x16_t {
+    let s = |k: usize| u32::from_le_bytes(*mem::chunk::<u8, 4>(w, i + k * T4_ADIM));
+    let v = vdupq_n_u32(s(0));
+    let v = vsetq_lane_u32::<1>(s(1), v);
+    let v = vsetq_lane_u32::<2>(s(2), v);
+    vreinterpretq_u8_u32(vsetq_lane_u32::<3>(s(3), v))
+}
+
+/// 8 bpc tam kenarlı 4×8 süzgeç (dav1d `cdef_padding4_edged` + `cdef_filter4_*_edged_8bpc`):
+/// vektör başına 4 satır, satırlar 8 baytlık bellek tamponunda (4×8\'de 12 satır `tbl` için
+/// yazmaç baskısı yaratır).
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "neon")]
+fn tam8_w4x8<const PRI: bool, const SEC: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    dir: usize,
+    pri: u8,
+    sec: u8,
+    pri_shift: u32,
+    sec_shift: u32,
+) {
+    const H: usize = 8;
+    // Satır 0–1 üst, 2..H+2 sol + dst + sağ, H+2..H+4 alt: her satır tek 8 baytlık yazımla
+    // tam üstüne yazılır. Sıfır kalanlar: kuyruk satırı ve `H = 4`'te 9–11 (yalnız atılan
+    // kulvarlara ya da kullanılmayan pencere sonuna düşer).
+    let mut t = [[0u8; T4_ADIM]; T4_SATIR];
+    for r in 0..2 {
+        t[r] = *mem::chunk::<u8, 8>(top, r * stride);
+        t[H + 2 + r] = *mem::chunk::<u8, 8>(bottom, r * stride);
+    }
+    let sol = &left[..2 * H];
+    // dst satırı dav1d `padding4_edged` gibi 4 + 2 bayt okunur (`ldr s` + `ldr h`): önceki
+    // 4 baytlık `dst` depolarıyla hizalı kalır (depodan yüklemeye aktarım bozulmaz).
+    for y in 0..H {
+        let d = u32::from_le_bytes(*mem::chunk::<u8, 4>(dst, y * stride));
+        let r = u16::from_le_bytes(*mem::chunk::<u8, 2>(dst, y * stride + 4));
+        let l = u16::from_le_bytes([sol[2 * y], sol[2 * y + 1]]);
+        t[2 + y] = (u64::from(l) | u64::from(d) << 16 | u64::from(r) << 48).to_le_bytes();
+    }
+    let t = t.as_flattened();
+    let w_px = mem::chunk::<u8, T4_PENCERE>(t, T4_MERKEZ as usize);
+    let bos = [[w_px; 2]; 2];
+    let pw = |d: &[isize; 2]| t_pencereler::<T4_PENCERE>(t, T4_MERKEZ, d);
+    let w_p = if PRI {
+        pw(&CDEF_DIRECTIONS_8[dir + 2])
+    } else {
+        bos
+    };
+    let w_s0 = if SEC {
+        pw(&CDEF_DIRECTIONS_8[dir + 4])
+    } else {
+        bos
+    };
+    let w_s1 = if SEC {
+        pw(&CDEF_DIRECTIONS_8[dir])
+    } else {
+        bos
+    };
+    let pri_tap0 = 4 - (pri & 1);
+    let pri_taps = [vdupq_n_u8(pri_tap0), vdupq_n_u8((pri_tap0 & 3) | 2)];
+    let pri_esik = vdupq_n_u8(pri);
+    let sec_esik = vdupq_n_u8(sec);
+    let pri_kay = vdupq_n_s8(-(pri_shift as i8));
+    let sec_kay = vdupq_n_s8(-(sec_shift as i8));
+
+    for g in 0..H / 4 {
+        let i = 4 * g * T4_ADIM;
+        let yk = |w: [[&[u8; T4_PENCERE]; 2]; 2]| {
+            [
+                [t4_dortlu(w[0][0], i), t4_dortlu(w[0][1], i)],
+                [t4_dortlu(w[1][0], i), t4_dortlu(w[1][1], i)],
+            ]
+        };
+        let out = t8_cekirdek::<PRI, SEC>(
+            t4_dortlu(w_px, i),
+            if PRI {
+                yk(w_p)
+            } else {
+                [[vdupq_n_u8(0); 2]; 2]
+            },
+            if SEC {
+                yk(w_s0)
+            } else {
+                [[vdupq_n_u8(0); 2]; 2]
+            },
+            if SEC {
+                yk(w_s1)
+            } else {
+                [[vdupq_n_u8(0); 2]; 2]
+            },
+            pri_taps,
+            pri_esik,
+            pri_kay,
+            sec_esik,
+            sec_kay,
+        );
+        let o = vreinterpretq_u32_u8(out);
+        let y = 4 * g;
+        let sat = |v: u32| v.to_le_bytes();
+        *mem::chunk_mut::<u8, 4>(dst, y * stride) = sat(vgetq_lane_u32::<0>(o));
+        *mem::chunk_mut::<u8, 4>(dst, (y + 1) * stride) = sat(vgetq_lane_u32::<1>(o));
+        *mem::chunk_mut::<u8, 4>(dst, (y + 2) * stride) = sat(vgetq_lane_u32::<2>(o));
+        *mem::chunk_mut::<u8, 4>(dst, (y + 3) * stride) = sat(vgetq_lane_u32::<3>(o));
+    }
+}
+
+/// 4×H tam kenarlı yol seçimi: 4×4 `tbl`, 4×8 bellek tamponu.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[target_feature(enable = "neon")]
+fn tam8_w4_sec<const H: usize, const PRI: bool, const SEC: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    dir: usize,
+    pri: u8,
+    sec: u8,
+    pri_shift: u32,
+    sec_shift: u32,
+) {
+    if H == 4 {
+        tam8_w4x4::<PRI, SEC>(
+            dst, stride, left, top, bottom, dir, pri, sec, pri_shift, sec_shift,
+        );
+    } else {
+        tam8_w4x8::<PRI, SEC>(
+            dst, stride, left, top, bottom, dir, pri, sec, pri_shift, sec_shift,
         );
     }
 }
@@ -1165,6 +1486,20 @@ fn cdef_filter_8bpc_neon<const W: usize, const H: usize>(
     } else {
         0
     };
+    if W == 4 && params.edges == CdefEdgeFlags::ALL {
+        let (p, q) = (params.pri_strength, params.sec_strength);
+        return match (p != 0, q != 0) {
+            (true, true) => tam8_w4_sec::<H, true, true>(
+                dst, stride, left, top, bottom, dir, p, q, pri_shift, sec_shift,
+            ),
+            (true, false) => tam8_w4_sec::<H, true, false>(
+                dst, stride, left, top, bottom, dir, p, q, pri_shift, sec_shift,
+            ),
+            _ => tam8_w4_sec::<H, false, true>(
+                dst, stride, left, top, bottom, dir, p, q, pri_shift, sec_shift,
+            ),
+        };
+    }
     if W == 8 && params.edges == CdefEdgeFlags::ALL {
         let (p, q) = (params.pri_strength, params.sec_strength);
         return match (p != 0, q != 0) {
