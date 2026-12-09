@@ -200,6 +200,37 @@ pub(super) fn filter_8bpc_entry<const W: usize, const H: usize>(
     }
 }
 
+/// CDEF süper blok döngüsü köprüsü (yalnız `cdef_sb::sb420` / `sb422` / `sb444` / `sb16`
+/// `NeonToken` ile çağırır).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(super) fn cdef_sb_entry<
+    const SSH: usize,
+    const SSV: usize,
+    const BPC: u32,
+    const BPP: usize,
+    const B2: usize,
+>(
+    data: &mut [alloc::vec::Vec<u8>; 3],
+    tops: &[&[u8]; 3],
+    lr: &mut [[[u8; 32]; 3]; 2],
+    durum: &mut super::cdef_sb::Sb420Durum,
+    p: &super::cdef_sb::Sb420Par,
+    say: &mut super::cdef_sb::Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
+    // SAFETY: (1) ISA: Bu köprü yalnız `NeonToken` kanıtı alan `cdef_sb::sb420` / `sb422` / `sb444` / `sb16` içinden çağrılır; `aarch64` üzerinde NEON etkinliği doğrulanmıştır. (2) sınır: `cdef_sb::sb_govde` `%100 #![forbid(unsafe_code)]` güvenli Rust dilim sözleşmesiyle çalışır ve her bloğun pencerelerini süzmeden önce denetler. (3) hizalama/takma ad: Yalnız güvenli `&mut` ve `&` referansları iletilir; düzlemler tek `&mut` diziden ayrık alınır.
+    unsafe {
+        super::cdef_sb::sb_govde::<SSH, SSV, BPC, BPP, B2>(
+            data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        )
+    }
+}
+
 /// 16-bpc `cdef/dir` giriş köprüsü (yalnız `cdef16::find_dir_neon_fn(NeonToken)` ile verilir).
 pub(super) fn find_dir_16bpc_entry<const BPC: u32>(
     img: &[u8],

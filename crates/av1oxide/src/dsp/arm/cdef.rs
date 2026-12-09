@@ -1482,7 +1482,7 @@ fn tam8_w4_sec<const H: usize, const PRI: bool, const SEC: bool>(
 /// Çağıran `edges == ALL`, `damping ≤ 6`, `dir < 8` ve dilim aralıklarını denetlemiştir.
 #[inline]
 #[target_feature(enable = "neon")]
-fn tam8_dagit<const W: usize, const H: usize>(
+pub(super) fn tam8_dagit<const W: usize, const H: usize>(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],

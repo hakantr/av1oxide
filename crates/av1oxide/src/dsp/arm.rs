@@ -21,6 +21,8 @@ pub mod cdef;
 #[cfg(target_arch = "aarch64")]
 pub mod cdef16;
 #[cfg(target_arch = "aarch64")]
+pub(crate) mod cdef_sb;
+#[cfg(target_arch = "aarch64")]
 pub mod fg;
 #[cfg(target_arch = "aarch64")]
 pub mod giris;

@@ -41,7 +41,13 @@ use crate::dsp::cdef::{
 };
 use crate::frame::{BitDepth, ChromaFormat};
 
+#[cfg(target_arch = "aarch64")]
+use crate::dsp::arm::cdef_sb;
 /// `uv_dirs[2][8]` (`cdef_apply_tmpl.c:120-121`): satır 1 yalnız 4:2:2.
+/// Süper blok döngüsü modülü (`x86_64` AVX512ICL, `aarch64` NEON; aynı sözleşme).
+#[cfg(target_arch = "x86_64")]
+use crate::dsp::x86::cdef_avx512 as cdef_sb;
+
 const UV_DIRS: [[u8; 8]; 2] = [[0, 1, 2, 3, 4, 5, 6, 7], [7, 0, 2, 4, 5, 6, 6, 6]];
 
 /// CDEF çağrı izi (tanılama; varsayılan kapalı).
@@ -440,7 +446,7 @@ impl CdefState {
 fn filter_plane(
     pic: &mut PicBuf,
     filter_fn: CdefFilterFn,
-    paketli8: Option<crate::cpu::Avx512IclToken>,
+    paketli8: Option<crate::dsp::CdefSbToken>,
     p: usize,
     bpp: usize,
     bit_depth: CdefBitDepth,
@@ -593,8 +599,8 @@ pub(crate) fn apply(
     chroma: ChromaFormat,
     bd: BitDepth,
     dsp: &CdefDsp,
-    paketli8: Option<crate::cpu::Avx512IclToken>,
-    paketli16: Option<crate::cpu::Avx512IclToken>,
+    paketli8: Option<crate::dsp::CdefSbToken>,
+    paketli16: Option<crate::dsp::CdefSbToken>,
     state: &CdefState,
     tools: &mut ToolCounts,
     frame_no: u32,
@@ -758,8 +764,8 @@ struct SiraliOrtak<'a> {
     dir_fn: crate::dsp::cdef::CdefDirFn,
     fb_y: CdefFilterFn,
     fb_uv: CdefFilterFn,
-    paketli8: Option<crate::cpu::Avx512IclToken>,
-    paketli16: Option<crate::cpu::Avx512IclToken>,
+    paketli8: Option<crate::dsp::CdefSbToken>,
+    paketli16: Option<crate::dsp::CdefSbToken>,
     bw: usize,
     bh: usize,
     n_planes: usize,
@@ -831,8 +837,8 @@ impl<'a> CdefAkis<'a> {
         chroma: ChromaFormat,
         bd: BitDepth,
         dsp: &CdefDsp,
-        paketli8: Option<crate::cpu::Avx512IclToken>,
-        paketli16: Option<crate::cpu::Avx512IclToken>,
+        paketli8: Option<crate::dsp::CdefSbToken>,
+        paketli16: Option<crate::dsp::CdefSbToken>,
         butce: &'a crate::frame::butce::Butce,
     ) -> crate::error::Result<Option<Self>> {
         let cdef = &hdr.cdef;
@@ -1043,7 +1049,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
             band_edges = band_edges.union(CdefEdgeFlags::HAVE_BOTTOM);
         }
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         let tops: [&[u8]; 3] = [&top_cur[0], &top_cur[1], &top_cur[2]];
         let sb64y = by >> 4;
         // `prev_flag` bandın tamamı boyunca yaşar (`cdef_apply_tmpl.c:143`);
@@ -1114,7 +1120,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
             // 8 bpc 4:2:0 AVX512ICL: süzülen blokların tamamı `sb420` döngüsünde
             // (luma + iki kroma tek gövde, sağ yedek çekirdekten); kenar blokları
             // ve pencereleri yetmeyen bloklar aşağıdaki genel yoldan geçer.
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let sb_hizli = if BPP == 1
                 && SSH == 1
                 && SSV == 1
@@ -1124,7 +1130,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
             {
                 Some((
                     t,
-                    crate::dsp::x86::cdef_avx512::Sb420Par {
+                    cdef_sb::Sb420Par {
                         ys: y_stride,
                         uvs: uv_stride,
                         y_row: plane_y(0, by) * y_stride,
@@ -1145,7 +1151,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                 None
             };
             // 8 bpc 4:4:4: üç düzlem de 8×8, aynı döngü (`sb444`).
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let sb_hizli444 = if BPP == 1
                 && SSH == 0
                 && SSV == 0
@@ -1154,7 +1160,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
             {
                 Some((
                     t,
-                    crate::dsp::x86::cdef_avx512::Sb420Par {
+                    cdef_sb::Sb420Par {
                         ys: y_stride,
                         uvs: uv_stride,
                         y_row: plane_y(0, by) * y_stride,
@@ -1175,7 +1181,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                 None
             };
             // 8 bpc 4:2:2: luma 8×8 ve iki kroma 4×8, aynı döngü (`sb422`).
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let sb_hizli422 = if BPP == 1
                 && SSH == 1
                 && SSV == 0
@@ -1185,7 +1191,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
             {
                 Some((
                     t,
-                    crate::dsp::x86::cdef_avx512::Sb420Par {
+                    cdef_sb::Sb420Par {
                         ys: y_stride,
                         uvs: uv_stride,
                         y_row: plane_y(0, by) * y_stride,
@@ -1206,7 +1212,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                 None
             };
             // 10/12 bpc 4:2:0 / tek renk: aynı döngü, paketli 16 bpc çekirdeklerle.
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             let sb_hizli16 = if BPP == 2
                 && ((SSH == 1 && SSV == 1 && has_chroma) || !has_chroma)
                 && trace.is_none()
@@ -1214,7 +1220,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
             {
                 Some((
                     t,
-                    crate::dsp::x86::cdef_avx512::Sb16Par {
+                    cdef_sb::Sb16Par {
                         bit_depth,
                         ys: y_stride,
                         uvs: uv_stride,
@@ -1237,11 +1243,11 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
             };
             let mut bx = sbx << 4;
             while bx < bx_end {
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 if let Some((t, par)) = &sb_hizli {
-                    let mut durum = crate::dsp::x86::cdef_avx512::Sb420Durum { bit, prev_saved };
-                    let mut say = crate::dsp::x86::cdef_avx512::Sb420Say::default();
-                    bx = crate::dsp::x86::cdef_avx512::sb420(
+                    let mut durum = cdef_sb::Sb420Durum { bit, prev_saved };
+                    let mut say = cdef_sb::Sb420Say::default();
+                    bx = cdef_sb::sb420(
                         *t,
                         &mut pic.data,
                         &tops,
@@ -1272,11 +1278,11 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                         break;
                     }
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 if let Some((t, par)) = &sb_hizli444 {
-                    let mut durum = crate::dsp::x86::cdef_avx512::Sb420Durum { bit, prev_saved };
-                    let mut say = crate::dsp::x86::cdef_avx512::Sb420Say::default();
-                    bx = crate::dsp::x86::cdef_avx512::sb444(
+                    let mut durum = cdef_sb::Sb420Durum { bit, prev_saved };
+                    let mut say = cdef_sb::Sb420Say::default();
+                    bx = cdef_sb::sb444(
                         *t,
                         &mut pic.data,
                         &tops,
@@ -1304,11 +1310,11 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                         break;
                     }
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 if let Some((t, par)) = &sb_hizli422 {
-                    let mut durum = crate::dsp::x86::cdef_avx512::Sb420Durum { bit, prev_saved };
-                    let mut say = crate::dsp::x86::cdef_avx512::Sb420Say::default();
-                    bx = crate::dsp::x86::cdef_avx512::sb422(
+                    let mut durum = cdef_sb::Sb420Durum { bit, prev_saved };
+                    let mut say = cdef_sb::Sb420Say::default();
+                    bx = cdef_sb::sb422(
                         *t,
                         &mut pic.data,
                         &tops,
@@ -1337,11 +1343,11 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                         break;
                     }
                 }
-                #[cfg(target_arch = "x86_64")]
+                #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 if let Some((t, par)) = &sb_hizli16 {
-                    let mut durum = crate::dsp::x86::cdef_avx512::Sb420Durum { bit, prev_saved };
-                    let mut say = crate::dsp::x86::cdef_avx512::Sb420Say::default();
-                    bx = crate::dsp::x86::cdef_avx512::sb16(
+                    let mut durum = cdef_sb::Sb420Durum { bit, prev_saved };
+                    let mut say = cdef_sb::Sb420Say::default();
+                    bx = cdef_sb::sb16(
                         *t,
                         &mut pic.data,
                         &tops,
@@ -1583,7 +1589,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
 #[allow(clippy::too_many_arguments)]
 fn fb_cagir(
     fb: CdefFilterFn,
-    paketli8: Option<crate::cpu::Avx512IclToken>,
+    paketli8: Option<crate::dsp::CdefSbToken>,
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -1609,7 +1615,7 @@ fn fb_cagir(
 #[allow(clippy::too_many_arguments)]
 fn filter_block_inplace(
     fb: CdefFilterFn,
-    paketli8: Option<crate::cpu::Avx512IclToken>,
+    paketli8: Option<crate::dsp::CdefSbToken>,
     dst_slice: &mut [u8],
     stride: usize,
     left_s: &[u8],
@@ -1746,7 +1752,7 @@ fn apply_parallel_inplace(
     dir_fn: crate::dsp::cdef::CdefDirFn,
     fb_y: CdefFilterFn,
     fb_uv: CdefFilterFn,
-    paketli8: Option<crate::cpu::Avx512IclToken>,
+    paketli8: Option<crate::dsp::CdefSbToken>,
     bw: usize,
     bh: usize,
     n_planes: usize,
@@ -2448,7 +2454,7 @@ fn apply_parallel_bands(
     dir_fn: crate::dsp::cdef::CdefDirFn,
     fb_y: CdefFilterFn,
     fb_uv: CdefFilterFn,
-    paketli8: Option<crate::cpu::Avx512IclToken>,
+    paketli8: Option<crate::dsp::CdefSbToken>,
     bw: usize,
     bh: usize,
     n_planes: usize,
@@ -3073,13 +3079,14 @@ mod tests {
     /// (kenar blokları genel yoldan) ve skaler yol aynı kareyi bit düzeyinde aynı
     /// üretmeli; sayaçlar da aynı olmalı. Rastgele boyut, `noskip`, `cdef_idx`,
     /// güç, sönümleme ve piksel aralıklarıyla.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn sb420_dongusu_genel_yolla_ayni() {
         use crate::bitstream::frame_header::CdefParams;
-        use crate::cpu::{Avx512IclToken, CpuFlags};
+        use crate::cpu::CpuFlags;
+        use crate::dsp::CdefSbToken;
         use alloc::vec;
-        let Some(tok) = Avx512IclToken::new(CpuFlags::detect()) else {
+        let Some(tok) = CdefSbToken::new(CpuFlags::detect()) else {
             return;
         };
         let butce = crate::frame::butce::Butce::sinirsiz();
@@ -3178,12 +3185,13 @@ mod tests {
     /// (kenar blokları genel yoldan) ve skaler yol aynı kareyi bit düzeyinde aynı
     /// üretmeli; sayaçlar da aynı olmalı. Rastgele boyut, `noskip`, `cdef_idx`,
     /// güç, sönümleme ve piksel aralıklarıyla.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn sb422_dongusu_genel_yolla_ayni() {
         use crate::bitstream::frame_header::CdefParams;
-        use crate::cpu::{Avx512IclToken, CpuFlags};
-        let Some(tok) = Avx512IclToken::new(CpuFlags::detect()) else {
+        use crate::cpu::CpuFlags;
+        use crate::dsp::CdefSbToken;
+        let Some(tok) = CdefSbToken::new(CpuFlags::detect()) else {
             return;
         };
         let butce = crate::frame::butce::Butce::sinirsiz();
@@ -3280,12 +3288,13 @@ mod tests {
     /// 10/12 bpc 4:2:0 ve tek renk AVX512ICL `sb16` döngüsü ([`apply_sirali`]):
     /// paketli yol ile skaler yol aynı kareyi bit düzeyinde ve sayaç düzeyinde
     /// aynı üretmeli.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn sb16_dongusu_genel_yolla_ayni() {
         use crate::bitstream::frame_header::CdefParams;
-        use crate::cpu::{Avx512IclToken, CpuFlags};
-        let Some(tok) = Avx512IclToken::new(CpuFlags::detect()) else {
+        use crate::cpu::CpuFlags;
+        use crate::dsp::CdefSbToken;
+        let Some(tok) = CdefSbToken::new(CpuFlags::detect()) else {
             return;
         };
         let butce = crate::frame::butce::Butce::sinirsiz();
@@ -3414,12 +3423,13 @@ mod tests {
     }
 
     /// 8 bpc 4:4:4 AVX512ICL `sb444` döngüsü: paketli yol ile skaler yol aynı.
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     fn sb444_dongusu_genel_yolla_ayni() {
         use crate::bitstream::frame_header::CdefParams;
-        use crate::cpu::{Avx512IclToken, CpuFlags};
-        let Some(tok) = Avx512IclToken::new(CpuFlags::detect()) else {
+        use crate::cpu::CpuFlags;
+        use crate::dsp::CdefSbToken;
+        let Some(tok) = CdefSbToken::new(CpuFlags::detect()) else {
             return;
         };
         let butce = crate::frame::butce::Butce::sinirsiz();

@@ -621,7 +621,7 @@ fn run_w4_16bpc_loop<const H: usize, const PRI: bool, const SEC: bool>(
 }
 
 #[target_feature(enable = "neon")]
-fn cdef_filter_16bpc_neon<const BPC: u32, const W: usize, const H: usize>(
+pub(super) fn cdef_filter_16bpc_neon<const BPC: u32, const W: usize, const H: usize>(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
