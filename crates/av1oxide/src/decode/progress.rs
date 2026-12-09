@@ -17,7 +17,10 @@
 //! ## SAFETY sözleşmesi (modülün tüm `unsafe` blokları buna dayanır)
 //!
 //! 1. **Tek yazar.** [`PixWriter`] ve [`TmvsWriter`] benzersiz birer jetondur (`Clone`
-//!    değil, yazma `&mut self` ister); bir veri için yalnız bir kez alınabilir.
+//!    değil, yazma `&mut self` ister); bir veri için yalnız bir kez alınabilir. Jeton sahibi bir
+//!    yayın çağrısında yazılacak bölgeyi **ayrık parçalara** bölüp farklı iş parçacıklarında
+//!    yazdırabilir (`publish_rows_par`): parçalar tek `[a, b)` aralığının ardışık dilimleridir
+//!    (örtüşme yok) ve çağrı, `kos` döndüğünde (tüm parçalar bitince) yayın yapar.
 //! 2. **Yalnız yayınlanmamış bölgeye yazım.** Yazılan öğe aralığı daima
 //!    `>= yayınlanan_satır * adım` ve `publish` yazımdan **sonra** (Release) gelir; ihlal
 //!    çalışma zamanında `assert!` ile reddedilir.
@@ -409,6 +412,9 @@ impl<T: Copy> ProgBuf<T> {
     }
 }
 
+/// Paralel yayın yürütücüsü: `kos(n, f)` `f(0..n)`'i (eşzamanlı) tam bir kez çağırıp hepsi bitince döner.
+pub(crate) type ParalelKos<'a> = dyn Fn(usize, &(dyn Fn(usize) + Sync)) + 'a;
+
 /// Paylaşılan kare düzlemleri (ilerlemeli).
 pub(crate) struct PixShared {
     pub(crate) width: usize,
@@ -598,6 +604,60 @@ impl PixWriter {
             }
             assert!(s.len() >= b, "kaynak düzlem kısa");
             pix.planes[p].write(a, &s[a..b]);
+        }
+        self.next = rows;
+        pix.gate.publish(if last { DONE } else { rows });
+    }
+
+    /// [`Self::publish_rows`]'un paralel biçimi: kopyalanacak bayt aralıkları `chunk` baytlık ayrık
+    /// parçalara bölünür ve parçalar `kos` ile (çağıranın seçtiği iş parçacıklarında) yazılır; `kos(n, f)`
+    /// `f(0..n)`'in her indeksini tam bir kez, herhangi bir sırada ve eşzamanlı çağırıp hepsi bitince
+    /// dönmelidir. Parçalar ayrık aralıklardır ve hepsi yayınlanmamış bölgededir (tek yazar jetonu
+    /// bu çağrıyla parçaları dağıtır), yayın `kos` döndükten sonra yapılır.
+    pub(crate) fn publish_rows_par(
+        &mut self,
+        src: [&[u8]; 3],
+        rows: u32,
+        chunk: usize,
+        kos: &ParalelKos<'_>,
+    ) {
+        let pix = &*self.pix;
+        let last = rows as usize >= pix.height;
+        let rows = if last { pix.height as u32 } else { rows };
+        assert!(rows >= self.next, "ilerleme geri alınamaz");
+        let n_planes = if pix.has_chroma { 3 } else { 1 };
+        let chunk = chunk.max(1);
+        let mut jobs: Vec<(usize, usize, usize)> = Vec::new();
+        for (p, s) in src.iter().enumerate().take(n_planes) {
+            let ss = if p == 0 { 0 } else { pix.ss_ver };
+            let a = ((self.next as usize) >> ss) * pix.stride[p];
+            let b = if last {
+                pix.planes[p].len
+            } else {
+                (((rows as usize) >> ss) * pix.stride[p]).min(pix.planes[p].len)
+            };
+            let a = a.min(b);
+            if a == b {
+                continue;
+            }
+            assert!(s.len() >= b, "kaynak düzlem kısa");
+            let mut at = a;
+            while at < b {
+                let e = (at + chunk).min(b);
+                jobs.push((p, at, e));
+                at = e;
+            }
+        }
+        if jobs.len() <= 1 {
+            for &(p, at, e) in &jobs {
+                pix.planes[p].write(at, &src[p][at..e]);
+            }
+        } else {
+            let jobs_ref = &jobs;
+            kos(jobs.len(), &|i| {
+                let (p, at, e) = jobs_ref[i];
+                pix.planes[p].write(at, &src[p][at..e]);
+            });
         }
         self.next = rows;
         pix.gate.publish(if last { DONE } else { rows });
@@ -846,6 +906,54 @@ mod tests {
         assert!(pix.is_done());
         for (p, e) in exp.iter().enumerate() {
             assert_eq!(pix.plane(p), &e[..]);
+        }
+    }
+
+    /// Parçalı paralel yayın, sıralı yayınla bayt bayt aynıdır (parça boyutları ve iş parçacığı
+    /// sayıları değişse de); art arda yayınlar ilerleme sayacını bozmaz.
+    #[test]
+    fn paralel_yayin_sirali_yayinla_ayni() {
+        let mut src = pic(256, 128);
+        dolu(&mut src);
+        let exp = src.data.clone();
+        let stride = src.stride;
+        for chunk in [1usize, 7, 1000, 64 * 1024] {
+            for n_th in [1usize, 3] {
+                let pix = Arc::new(PixShared::new(pic(256, 128), false));
+                let mut w = pix.writer().unwrap();
+                let kos = |n: usize, f: &(dyn Fn(usize) + Sync)| {
+                    let sayac = core::sync::atomic::AtomicUsize::new(0);
+                    let run = || {
+                        loop {
+                            let i = sayac.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                            if i >= n {
+                                break;
+                            }
+                            f(i);
+                        }
+                    };
+                    std::thread::scope(|sc| {
+                        for _ in 1..n_th {
+                            sc.spawn(run);
+                        }
+                        run();
+                    });
+                };
+                let s3 = [&src.data[0][..], &src.data[1][..], &src.data[2][..]];
+                w.publish_rows_par(s3, 40, chunk, &kos);
+                assert_eq!(pix.plane(0).len(), 40 * stride[0]);
+                assert_eq!(pix.plane(0), &exp[0][..40 * stride[0]]);
+                assert_eq!(pix.plane(2), &exp[2][..20 * stride[2]]);
+                w.publish_rows_par(s3, 128, chunk, &kos);
+                assert!(pix.is_done());
+                for (p, e) in exp.iter().enumerate() {
+                    assert_eq!(
+                        pix.plane(p),
+                        &e[..],
+                        "düzlem {p} chunk {chunk} iş parçacığı {n_th}"
+                    );
+                }
+            }
         }
     }
 

@@ -101,8 +101,9 @@ pub fn iki_gecis_karo_sayisi() -> usize {
     crate::decode::intra::iki_gecis_karo_sayisi()
 }
 
-/// Çok karolu SB satırı akışı (M4b-2) etkin mi? `AV1OXIDE_M4_AKIS=0` kapatır (tanılama/A-B);
-/// testler [`akis_kipi_ayarla`] ile ortam değişkeninden bağımsız ayarlar.
+/// Çok karolu SB satırı akışı (M4b-2) etkin mi? Varsayılan KAPALI: gölge kareye yerleştirme ve yayın
+/// kopyaları CPU'yu ~%30 artırır ve ölçülen 8K fps kazancı yoktur (bkz. `ajan_kayit.md` M4b-2);
+/// `AV1OXIDE_M4_AKIS=1` açar. Testler [`akis_kipi_ayarla`] ile ortam değişkeninden bağımsız ayarlar.
 pub(crate) fn akis_acik() -> bool {
     match AKIS_ZORLA.load(Ordering::Relaxed) {
         0 => return false,
@@ -112,11 +113,11 @@ pub(crate) fn akis_acik() -> bool {
     #[cfg(feature = "std")]
     {
         static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *K.get_or_init(|| std::env::var("AV1OXIDE_M4_AKIS").as_deref() != Ok("0"))
+        *K.get_or_init(|| std::env::var("AV1OXIDE_M4_AKIS").as_deref() == Ok("1"))
     }
     #[cfg(not(feature = "std"))]
     {
-        true
+        false
     }
 }
 
@@ -152,6 +153,13 @@ pub(crate) fn erken_kare_say() {
 pub(crate) fn kare_say() {
     KARE_SAYISI.fetch_add(1, Ordering::Relaxed);
 }
+
+/// Çok karolu akışta bir seferde birlikte işlenen en çok SB satırı (gölgeye yerleştirme ve yayın
+/// kopyalarının paralel yapılabilmesi için; hazır satır yoksa tek satırla ilerlenir).
+pub(crate) const GRUP_SATIRI: usize = 4;
+
+/// Paralel kopyanın başlayacağı en küçük toplam bayt (altında eşzamanlama maliyeti kazancı aşar).
+const PARALEL_KOPYA_ESIGI: usize = 512 * 1024;
 
 /// Hatta aynı anda bulunabilecek en çok paket (geri dönüşümlü).
 pub(crate) const PAKET_SAYISI: usize = 4;
@@ -539,11 +547,7 @@ impl Girdi {
             let x0 = (x0_px * bpp).min(dst_stride);
             let x1 = (x1_px * bpp).min(dst_stride);
             let src_stride = tile.stride[pl];
-            let src_rows = if src_stride == 0 {
-                0
-            } else {
-                tile.data[pl].len() / src_stride
-            };
+            let src_rows = tile.data[pl].len().checked_div(src_stride).unwrap_or(0);
             // Karo yerel düzlemin satır aralığı: `y_base .. y_base + src_rows`.
             let y0 = a.max(tile.y_base[pl]);
             let y1 = b.min(tile.y_base[pl] + src_rows);
@@ -573,18 +577,25 @@ impl Girdi {
         }
     }
 
-    /// SB satırı `sby`nin bütün parçaları gelene kadar bekler; üretici kapandı ve satır eksikse `None`.
-    fn bekle(&self, sby: usize) -> Option<Vec<Parca>> {
+    /// SB satırı `sby` ve (beklemeden) ardışık, tamamlanmış sonraki satırlar (en çok `en_cok`).
+    fn bekle_grup(&self, sby: usize, en_cok: usize) -> Option<Vec<(usize, Vec<Parca>)>> {
         let mut g = self.m.lock();
         loop {
             if g.satirlar[sby].len() >= self.n_parca {
-                return Some(core::mem::take(&mut g.satirlar[sby]));
+                break;
             }
             if g.kapali {
                 return None;
             }
             g = self.cv.wait(g);
         }
+        let mut cikti = Vec::new();
+        let mut r = sby;
+        while r < g.satirlar.len() && cikti.len() < en_cok && g.satirlar[r].len() >= self.n_parca {
+            cikti.push((r, core::mem::take(&mut g.satirlar[r])));
+            r += 1;
+        }
+        Some(cikti)
     }
 
     fn iade(&self, parcalar: Vec<Parca>) {
@@ -646,6 +657,36 @@ pub(crate) struct Tuketici<'a> {
     /// İlerlemeli (erken yayınlanmış) referans karesi: kesinleşen satırlar bu yazarla paylaşılan
     /// düzlemlere kopyalanıp yayınlanır (`None`: kare tamamlanınca klasik yayın).
     pub(crate) yayin: Option<crate::decode::progress::PixWriter>,
+    /// Çok karolu akışta büyük kopyaları (gölgeye yerleştirme, yayın) paralel yapmak için havuz.
+    pub(crate) pool: Option<&'a crate::thread::WorkerPool>,
+}
+
+/// `f(0..n)` indekslerini havuzdaki boş işçilerle paralel (en az çağıran iş parçacığıyla) çalıştırır.
+pub(crate) fn paralel_calistir(
+    pool: Option<&crate::thread::WorkerPool>,
+    n: usize,
+    f: &(dyn Fn(usize) + Sync),
+) {
+    let sayac = AtomicUsize::new(0);
+    let run = || {
+        loop {
+            let i = sayac.fetch_add(1, Ordering::Relaxed);
+            if i >= n {
+                break;
+            }
+            f(i);
+        }
+    };
+    match pool {
+        Some(pool) if n > 1 => {
+            let guard = pool.acquire_scope_workers(n - 1);
+            let n_spawn = guard.total_threads().min(n).saturating_sub(1);
+            let panikledi = pool.scoped_run(n_spawn, &run);
+            drop(guard);
+            assert!(!panikledi, "paralel kopya görevi panikledi");
+        }
+        _ => run(),
+    }
 }
 
 /// Tüketicinin çıktısı.
@@ -698,44 +739,43 @@ impl Tuketici<'_> {
 
     /// Çok karolu akış: SB satırlarını sırayla gelen kutusundan alır (bir satırın tüm karo sütunu
     /// parçaları gelince), gölge kareye yerleştirir ve süzgeçleri koşturur. Gölge karenin süzgeç
-    /// üst verisi (`golge.lf/cdef/lr`) çağıranın birleştirdiği kare düzeyi durumdur.
+    /// üst verisi (`golge.lf/cdef/lr`) çağıranın birleştirdiği kare düzeyi durumdur. Hazır olan
+    /// ardışık satırlar (en çok [`GRUP_SATIRI`]) birlikte alınır: gölgeye yerleştirme ve yayın kopyaları
+    /// paralel yapılır, süzgeçler satır sırasıyla sürer.
     pub(crate) fn cok_karo_calis(mut self, girdi: &Girdi) -> Cikti {
         let mut tools = ToolCounts::default();
         if let Some(lr) = self.golge.lr.as_ref().filter(|_| self.pre.is_some()) {
             lr.sayac_baslat(&mut tools);
         }
         let mut hata: Option<Error> = None;
-        for s in 0..self.geo.sbh {
-            let Some(parcalar) = girdi.bekle(s) else {
+        let mut s = 0usize;
+        while s < self.geo.sbh {
+            let Some(grup) = girdi.bekle_grup(s, GRUP_SATIRI) else {
                 hata = Some(Error::InvalidState("karo parçası eksik (üretici bitti)"));
                 break;
             };
-            if hata.is_none() {
-                for p in &parcalar {
-                    for pl in 0..self.geo.n_planes {
-                        let w = p.w[pl];
-                        if w == 0 {
-                            continue;
-                        }
-                        let (a, b) = self.geo.satir_araligi(pl, s);
-                        let stride = self.geo.stride[pl];
-                        for y in a..b {
-                            let d = y * stride + p.x0[pl];
-                            let so = (y - a) * w;
-                            self.golge.pic.data[pl][d..d + w]
-                                .copy_from_slice(&p.px[pl][so..so + w]);
-                        }
-                    }
-                }
-                match self.satir_suz_ve_sonrasi(s, &mut tools) {
-                    Ok(()) => self.yayinla(s),
-                    Err(e) => hata = Some(e),
+            let t_kopya = crate::decode::zaman::simdi();
+            self.grup_yerlestir(&grup);
+            crate::decode::zaman::bekleme("s_kopya", 0, s as u64, t_kopya);
+            let son_satir = grup.last().map_or(s, |g| g.0);
+            for (r, _) in &grup {
+                if let Err(e) = self.satir_suz_ve_sonrasi(*r, &mut tools) {
+                    hata = Some(e);
+                    break;
                 }
             }
-            girdi.iade(parcalar);
+            if hata.is_none() {
+                let t_y = crate::decode::zaman::simdi();
+                self.yayinla(son_satir);
+                crate::decode::zaman::bekleme("s_yay", 0, son_satir as u64, t_y);
+            }
+            for (_, p) in grup {
+                girdi.iade(p);
+            }
             if hata.is_some() {
                 break;
             }
+            s = son_satir + 1;
         }
         // Hata varsa yazar burada düşer ve bağımlı kareleri hata ile uyandırır.
         self.yayin = None;
@@ -746,6 +786,79 @@ impl Tuketici<'_> {
             hata,
             grain: None,
         }
+    }
+
+    /// Bir grup ardışık SB satırının karo parçalarını gölge kareye yerleştirir (satır aralıkları
+    /// ayrık dilimlere bölünüp paralel).
+    fn grup_yerlestir(&mut self, grup: &[(usize, Vec<Parca>)]) {
+        let (Some(&(ilk, _)), Some(&(son, _))) = (grup.first(), grup.last()) else {
+            return;
+        };
+        struct Is<'a> {
+            pl: usize,
+            y0: usize,
+            dst: &'a mut [u8],
+        }
+        let geo = self.geo;
+        let n_th = self.pool.map_or(1, |p| p.n_threads()).max(1);
+        let mut isler: Vec<Is<'_>> = Vec::new();
+        let [dy, du, dv] = &mut self.golge.pic.data;
+        for (pl, plane) in [dy, du, dv].into_iter().enumerate().take(geo.n_planes) {
+            let stride = geo.stride[pl];
+            let (a0, _) = geo.satir_araligi(pl, ilk);
+            let (_, b1) = geo.satir_araligi(pl, son);
+            let toplam = b1.saturating_sub(a0);
+            if toplam == 0 || stride == 0 {
+                continue;
+            }
+            let a_bayt = a0 * stride;
+            let b_bayt = (b1 * stride).min(plane.len());
+            let win = &mut plane[a_bayt..b_bayt];
+            let dilim = (toplam / (2 * n_th)).clamp(4, 64);
+            let mut y = a0;
+            for c in win.chunks_mut(dilim * stride) {
+                let rows = c.len() / stride;
+                isler.push(Is { pl, y0: y, dst: c });
+                y += rows;
+            }
+        }
+        let kuyruk = Mutex::new(isler);
+        let n = kuyruk.lock().len();
+        let calistir = |_i: usize| {
+            let Some(is) = kuyruk.lock().pop() else {
+                return;
+            };
+            let stride = geo.stride[is.pl];
+            let rows = is.dst.len() / stride;
+            for (r, parcalar) in grup {
+                let (a, b) = geo.satir_araligi(is.pl, *r);
+                let (lo, hi) = (a.max(is.y0), b.min(is.y0 + rows));
+                if lo >= hi {
+                    continue;
+                }
+                for p in parcalar {
+                    let w = p.w[is.pl];
+                    if w == 0 {
+                        continue;
+                    }
+                    for y in lo..hi {
+                        let d = (y - is.y0) * stride + p.x0[is.pl];
+                        let so = (y - a) * w;
+                        is.dst[d..d + w].copy_from_slice(&p.px[is.pl][so..so + w]);
+                    }
+                }
+            }
+        };
+        // Küçük gruplarda (ya da havuz yokken) sıralı: eşzamanlama maliyeti kazancı aşar.
+        let boy: usize = (0..geo.n_planes)
+            .map(|pl| {
+                let (a0, _) = geo.satir_araligi(pl, ilk);
+                let (_, b1) = geo.satir_araligi(pl, son);
+                b1.saturating_sub(a0) * geo.stride[pl]
+            })
+            .sum();
+        let pool = self.pool.filter(|_| boy >= PARALEL_KOPYA_ESIGI);
+        paralel_calistir(pool, n, &calistir);
     }
 
     /// SB satırı `s` işlendikten sonra kesinleşen satırları paylaşılan düzlemlere yayınlar.
@@ -775,7 +888,15 @@ impl Tuketici<'_> {
                     "erken yayınlanan satırlar süzgeç sonrası değişti (kesinleşme hesabı yanlış)"
                 );
             }
-            w.publish_rows(src, rows);
+            match self.pool {
+                Some(pool) => {
+                    let kos = |n: usize, f: &(dyn Fn(usize) + Sync)| {
+                        paralel_calistir(Some(pool), n, f);
+                    };
+                    w.publish_rows_par(src, rows, 256 * 1024, &kos);
+                }
+                None => w.publish_rows(src, rows),
+            }
         }
     }
 
@@ -804,6 +925,7 @@ impl Tuketici<'_> {
         if let (Some(lf), Some(starts)) = (self.golge.lf.as_mut(), self.lf_baslari.as_ref())
             && k < lf.sbh
         {
+            let t0 = crate::decode::zaman::simdi();
             lf.satir_suz(
                 &mut self.golge.pic,
                 self.hdr,
@@ -814,6 +936,7 @@ impl Tuketici<'_> {
                 self.geo.n_planes > 1,
                 self.uv_lvl,
             );
+            crate::decode::zaman::bekleme("s_lf", 0, k as u64, t0);
         }
         self.satir_sonrasi(k, tools)
     }
@@ -834,6 +957,7 @@ impl Tuketici<'_> {
         if let Some(pre) = self.pre.as_mut() {
             pre.yakala(&self.golge.pic, s * sb_px, (s + 1) * sb_px);
         }
+        let t_cdef = crate::decode::zaman::simdi();
         if let Some(cdef) = self.cdef.as_mut() {
             let bant = sb_px / 8;
             let n = cdef.bant_sayisi();
@@ -847,6 +971,8 @@ impl Tuketici<'_> {
                 b0.min(n)..b1.min(n),
             )?;
         }
+        crate::decode::zaman::bekleme("s_cdef", 0, s as u64, t_cdef);
+        let t_lr = crate::decode::zaman::simdi();
         if let (Some(lr), Some(pre)) = (self.golge.lr.as_ref(), self.pre.as_ref())
             && s < crate::decode::lr::sb_satir_sayisi(lr, self.sb128)
         {
@@ -863,6 +989,7 @@ impl Tuketici<'_> {
                 s,
             )?;
         }
+        crate::decode::zaman::bekleme("s_lr", 0, s as u64, t_lr);
         Ok(())
     }
 }

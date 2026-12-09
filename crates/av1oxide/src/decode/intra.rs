@@ -12707,7 +12707,7 @@ pub(crate) fn decode_frame(
         let mut akis_alani = (iki_gecis
             && !has_limit
             && hdr.width[0] == hdr.width[1]
-            && crate::decode::sbpipe::akis_acik()
+            && akis_acik()
             && erken_yayin.as_ref().is_some_and(|e| e.pix.is_some()))
         .then(|| AkisAlani {
             buf_pool,
@@ -13092,6 +13092,25 @@ fn suzgec_sayaclari_birlestir(d: &mut ToolCounts, t: &ToolCounts) {
     }
 }
 
+/// Geçiş 2 görevlerinin SB satırı parçalarını bıraktığı gelen kutusu ve geometrisi (akış kapalıyken `None`).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+type AkisHucre = Option<(
+    Arc<crate::decode::sbpipe::Girdi>,
+    crate::decode::sbpipe::Geo,
+)>;
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+type AkisHucre = Option<Arc<()>>;
+
+/// Çok karolu SB satırı akışı etkin mi (yalnız `std` hedeflerinde)?
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn akis_acik() -> bool {
+    crate::decode::sbpipe::akis_acik()
+}
+#[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+fn akis_acik() -> bool {
+    false
+}
+
 /// Çok karolu SB satırı akışı (M4b-2): çağıranın verdiği kaynaklar ve akışın sonucu.
 #[cfg_attr(
     not(all(feature = "std", not(target_arch = "wasm32"))),
@@ -13346,6 +13365,7 @@ fn boru_hatti_coz(
         } else {
             None
         },
+        pool: None,
     };
     // --- eşzamanlı çalıştırma ---------------------------------------------
     let cikti_yuvasi: crate::sync::Mutex<Option<std::thread::Result<Cikti>>> =
@@ -14163,14 +14183,7 @@ fn decode_tiles_parallel(
         let cdf_yayinlandi_w = Arc::clone(&cdf_yayinlandi);
         // Çok karolu satır akışı (M4b-2): geçiş 1 bitince kurulur; geçiş 2 görevleri SB satırı
         // parçalarını buraya bırakır.
-        let akis_hucre: Arc<
-            Mutex<
-                Option<(
-                    Arc<crate::decode::sbpipe::Girdi>,
-                    crate::decode::sbpipe::Geo,
-                )>,
-            >,
-        > = Arc::new(Mutex::new(None));
+        let akis_hucre: Arc<Mutex<AkisHucre>> = Arc::new(Mutex::new(None));
         let akis_hucre_w = Arc::clone(&akis_hucre);
 
         let decode_tile = move |_wid, _idx, w: &mut crate::frame::butce::Kutu<TileWork>| {
@@ -14316,16 +14329,24 @@ fn decode_tiles_parallel(
                 tdec.tape = c.tape;
                 crate::decode::zaman::gorev_ayarla(zaman_gorev);
                 let akis_g = akis_hucre_w.lock().clone();
-                let (ck0, ck1) = (w.col_start, w.col_end_sb4);
-                let res = match akis_g {
-                    Some((girdi, geo)) => {
-                        let mut k = |pic: &PicBuf, sby: usize| -> Result<()> {
-                            girdi.ver(&geo, pic, sby, ck0, ck1);
-                            Ok(())
-                        };
-                        tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf, Some(&mut k))
+                #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+                let res = {
+                    let (ck0, ck1) = (w.col_start, w.col_end_sb4);
+                    match akis_g {
+                        Some((girdi, geo)) => {
+                            let mut k = |pic: &PicBuf, sby: usize| -> Result<()> {
+                                girdi.ver(&geo, pic, sby, ck0, ck1);
+                                Ok(())
+                            };
+                            tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf, Some(&mut k))
+                        }
+                        None => tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf, None),
                     }
-                    None => tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf, None),
+                };
+                #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+                let res = {
+                    let _ = &akis_g;
+                    tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf, None)
                 };
                 let Dec {
                     pic,
@@ -14707,6 +14728,7 @@ fn decode_tiles_parallel(
                         butce,
                         grain: None,
                         yayin: a.pix.take(),
+                        pool: Some(pool),
                     };
                     // Karo satırları sırayla (satır içinde karo sütunları paralel): kesinleşen satırlar
                     // yukarıdan aşağıya aksın.
@@ -14720,8 +14742,9 @@ fn decode_tiles_parallel(
                     crate::decode::zaman::olay("akis_basla", 0, 0);
                     let cikti_yuvasi: Mutex<Option<std::thread::Result<Cikti>>> = Mutex::new(None);
                     let p2_fn = decode_tile_p2.clone();
-                    let cozum = pool.boru_calistir(
+                    let cozum = pool.akis_calistir(
                         || {
+                            crate::decode::zaman::gorev_ayarla(zaman_gorev);
                             let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                                 tuketici.cok_karo_calis(&girdi)
                             }));

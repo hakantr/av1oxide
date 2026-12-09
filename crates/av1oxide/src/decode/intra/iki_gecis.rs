@@ -735,7 +735,7 @@ impl<'a> Dec<'a> {
             let sby = rec.by as usize >> self.sb_shift;
             if sby != cur_sby {
                 if cur_sby != usize::MAX
-                    && let Some(k) = kanca.as_deref_mut()
+                    && let Some(k) = kanca.as_mut()
                     && let Err(e) = k(&self.pic, cur_sby)
                 {
                     sonuc = Err(e);
@@ -757,7 +757,7 @@ impl<'a> Dec<'a> {
         }
         if sonuc.is_ok()
             && cur_sby != usize::MAX
-            && let Some(k) = kanca.as_deref_mut()
+            && let Some(k) = kanca.as_mut()
         {
             sonuc = k(&self.pic, cur_sby);
         }

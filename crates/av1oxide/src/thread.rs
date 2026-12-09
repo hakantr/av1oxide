@@ -956,6 +956,30 @@ impl WorkerPool {
         }))
     }
 
+    /// [`Self::boru_calistir`]'ın özel iş parçacıklı biçimi: `tuketici` kalıcı havuzda değil, bu çağrı
+    /// için açılan ayrı bir iş parçacığında koşar. Tüketici kendi içinde [`Self::scoped_run`] ile
+    /// kopya/süzgeç işlerini paralel yapabilir: havuz iş parçacıkları bu işleri beklerken tüketicilerin
+    /// (bloklayan) görevlerini çalmaz, böylece kare tüketicileri arasında kilitlenme olmaz.
+    /// İş parçacığı açılamazsa `None` (tüketici hiç koşmaz).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn akis_calistir<R>(
+        &self,
+        tuketici: impl FnOnce() + Send,
+        uretici: impl FnOnce() -> R,
+    ) -> Option<R> {
+        std::thread::scope(|s| {
+            let h = thread::Builder::new()
+                .name(alloc::string::String::from("av1oxide-akis"))
+                .stack_size(WORKER_STACK_SIZE)
+                .spawn_scoped(s, tuketici)
+                .ok()?;
+            let r = uretici();
+            // Tüketici bir panik sonucunu çağıranın yuvasına kendisi yazar; join hatası yoksayılır.
+            let _ = h.join();
+            Some(r)
+        })
+    }
+
     /// [`Self::scoped_run`]'ın işçi başına değiştirilebilir durumlu biçimi: `rest`'teki her
     /// öğe bir yardımcıda, `first` çağıranda `run`'a verilir.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
