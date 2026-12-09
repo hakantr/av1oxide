@@ -1388,16 +1388,39 @@ fn dot4_hazirla(k: &[i8; 8]) -> Dot4 {
 }
 
 /// İki satırın 4'er çıktısı, 4 musluk `sdot` (alt yarı `o0` satırı, üst yarı `o1`;
-/// `o*` 0. çıktının 2. musluk baytı). [`yatay8_dot`] ile aynı ölçek ve sonuç.
+/// `o*` 0. çıktının 2. musluk baytı; akümülatör başlangıcı `sapma`: 8192 + ek yuvarlama).
 #[target_feature(enable = "neon,dotprod")]
 #[inline]
-fn yatay4x2_dot(s: &[u8], o0: usize, o1: usize, d: &Dot4) -> int16x8_t {
+fn yatay4x2_dot(s: &[u8], o0: usize, o1: usize, d: &Dot4, sapma: int32x4_t) -> int16x8_t {
     let a = vcombine_u8(load_u8x8(chunk(s, o0)), load_u8x8(chunk(s, o1)));
     let v = vreinterpretq_s8_u8(veorq_u8(a, vdupq_n_u8(0x80)));
-    let sapma = vdupq_n_s32(8192);
     let lo = vdotq_s32(sapma, vqtbl1q_s8(v, d.i0), d.f);
     let hi = vdotq_s32(sapma, vqtbl1q_s8(v, d.i1), d.f);
     dar16(lo, hi)
+}
+
+/// w = 4 ara değer (iki satır), DOTPROD: `+ 2` yuvarlaması sapmada (8192 + 2), `sshr #2`
+/// (Apple'da yuvarlamalı kaydırma pahalı; toplam [-7140, 23460], + 2 i16'da taşmaz).
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+fn ara4x2_dot(s: &[u8], o0: usize, o1: usize, d: &Dot4) -> int16x8_t {
+    vshrq_n_s16::<2>(yatay4x2_dot(s, o0, o1, d, vdupq_n_s32(8194)))
+}
+
+/// [`ara4x2_dot`]'ın kısa blok (h <= 4) biçimi: 8192 sapması tek `movi`, `vrshr #2`.
+/// `0x2002` `movi` ile kodlanamaz (`mov` + `dup`, genel yazmaçtan aktarım); gecikmesi
+/// birkaç satırlık blokta kritik yolda kalıyor (put hv 4x4 +1,3 cyc).
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+fn ara4x2_dot_kisa(s: &[u8], o0: usize, o1: usize, d: &Dot4) -> int16x8_t {
+    vrshrq_n_s16::<2>(yatay4x2_dot(s, o0, o1, d, vdupq_n_s32(8192)))
+}
+
+/// w = 4 yalnız-yatay put (iki satır), DOTPROD: `+ 2` sapmada, `sqrshrun #6`.
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+fn put4x2_dot(s: &[u8], o0: usize, o1: usize, d: &Dot4) -> uint8x8_t {
+    vqrshrun_n_s16::<6>(yatay4x2_dot(s, o0, o1, d, vdupq_n_s32(8194)))
 }
 
 /// NEON 4 musluk dizinleri: musluk `k` için iki satırın 4'er baytı.
@@ -1428,6 +1451,21 @@ fn yatay4x2(s: &[u8], o0: usize, o1: usize, f: &int16x8_t) -> int16x8_t {
     t = vmlaq_laneq_s16::<3>(t, s1, *f);
     t = vmlaq_laneq_s16::<4>(t, s2, *f);
     vmlaq_laneq_s16::<5>(t, s3, *f)
+}
+
+/// w = 4 ara değer (iki satır), NEON: `vrshr #2` (sapmalı `mla` başlangıcı NEON'da
+/// `mul`'u `mla`'ya çevirip yavaşlatır; bkz. [`yatay8_yalniz`]).
+#[target_feature(enable = "neon")]
+#[inline]
+fn ara4x2(s: &[u8], o0: usize, o1: usize, f: &int16x8_t) -> int16x8_t {
+    vrshrq_n_s16::<2>(yatay4x2(s, o0, o1, f))
+}
+
+/// w = 4 yalnız-yatay put (iki satır), NEON.
+#[target_feature(enable = "neon")]
+#[inline]
+fn put4x2(s: &[u8], o0: usize, o1: usize, f: &int16x8_t) -> uint8x8_t {
+    vqrshrun_n_s16::<6>(vaddq_s16(yatay4x2(s, o0, o1, f), vdupq_n_s16(2)))
 }
 
 /// w = 4 gövdesinin süzgeç satırları tek yazmaçta: düz [`MC_SUBPEL_FILTERS`] satır
@@ -1471,7 +1509,7 @@ impl W4Suzgec {
 
 /// w = 4 yatay ve yatay + dikey gövdesi (`mx != 0`); yatay işlem ISA'ya göre.
 macro_rules! w4_govdesi {
-    ($ad:ident, $tf:tt, $hazirla:ident, $yatay:ident) => {
+    ($ad:ident, $tf:tt, $hazirla:ident, $ara:ident, $ara_kisa:ident, $put:ident) => {
         /// 8 bpc w = 4, `mx != 0`: yatay iki satır / vektör; hv dikeyi satır başı
         /// `int16x4` penceresi (h <= 4'te 4 musluk, diğerlerinde 8).
         #[target_feature(enable = $tf)]
@@ -1489,11 +1527,11 @@ macro_rules! w4_govdesi {
             let mut y = 0;
             let Some(fv_satir) = suzgec.dikey() else {
                 while y < h {
-                    let t = $yatay(src, (y + 3) * ss + 2, (y + 4) * ss + 2, &k);
+                    let (o0, o1) = ((y + 3) * ss + 2, (y + 4) * ss + 2);
                     if T::PREP {
-                        store_i16x8(chunk_mut(T::ara(out), y * 4), vrshrq_n_s16::<2>(t));
+                        store_i16x8(chunk_mut(T::ara(out), y * 4), $ara(src, o0, o1, &k));
                     } else {
-                        let r = vqrshrun_n_s16::<6>(vaddq_s16(t, vdupq_n_s16(2)));
+                        let r = $put(src, o0, o1, &k);
                         yaz_4x2(T::piksel(out), y * os, (y + 1) * os, r);
                     }
                     y += 2;
@@ -1503,11 +1541,11 @@ macro_rules! w4_govdesi {
             let fv = satir_katsayi(fv_satir);
             if h <= 4 {
                 // Durum: yatay satırlar y+2, y+3, y+4.
-                let a = vrshrq_n_s16::<2>($yatay(src, 2 * ss + 2, 3 * ss + 2, &k));
-                let b = vrshrq_n_s16::<2>($yatay(src, 4 * ss + 2, 5 * ss + 2, &k));
+                let a = $ara_kisa(src, 2 * ss + 2, 3 * ss + 2, &k);
+                let b = $ara_kisa(src, 4 * ss + 2, 5 * ss + 2, &k);
                 let mut q = [vget_low_s16(a), vget_high_s16(a), vget_low_s16(b)];
                 while y < h {
-                    let n = vrshrq_n_s16::<2>($yatay(src, (y + 5) * ss + 2, (y + 6) * ss + 2, &k));
+                    let n = $ara_kisa(src, (y + 5) * ss + 2, (y + 6) * ss + 2, &k);
                     let (r5, r6) = (vget_low_s16(n), vget_high_s16(n));
                     let a = dikey_x4_4([q[0], q[1], q[2], r5], fv);
                     let b = dikey_x4_4([q[1], q[2], r5, r6], fv);
@@ -1521,9 +1559,9 @@ macro_rules! w4_govdesi {
                 // 6 musluk (1..6; dış musluklar sıfır: sharp dışı tablolar ve sharp'ın
                 // dış muslukları sıfır satırları, sonuç 8 muslukla aynı). Durum: yatay
                 // satırlar y+1..y+5.
-                let a = vrshrq_n_s16::<2>($yatay(src, ss + 2, 2 * ss + 2, &k));
-                let b = vrshrq_n_s16::<2>($yatay(src, 3 * ss + 2, 4 * ss + 2, &k));
-                let c = vrshrq_n_s16::<2>($yatay(src, 5 * ss + 2, 6 * ss + 2, &k));
+                let a = $ara(src, ss + 2, 2 * ss + 2, &k);
+                let b = $ara(src, 3 * ss + 2, 4 * ss + 2, &k);
+                let c = $ara(src, 5 * ss + 2, 6 * ss + 2, &k);
                 let mut p = [
                     vget_low_s16(a),
                     vget_high_s16(a),
@@ -1532,7 +1570,7 @@ macro_rules! w4_govdesi {
                     vget_low_s16(c),
                 ];
                 while y < h {
-                    let n = vrshrq_n_s16::<2>($yatay(src, (y + 6) * ss + 2, (y + 7) * ss + 2, &k));
+                    let n = $ara(src, (y + 6) * ss + 2, (y + 7) * ss + 2, &k);
                     let (r6, r7) = (vget_low_s16(n), vget_high_s16(n));
                     let a = dikey_x4_6([p[0], p[1], p[2], p[3], p[4], r6], fv);
                     let b = dikey_x4_6([p[1], p[2], p[3], p[4], r6, r7], fv);
@@ -1543,10 +1581,10 @@ macro_rules! w4_govdesi {
                 return;
             }
             // Durum: yatay satırlar y..y+6 (h >= 8: 6. çiftin 7. satırı aralıkta).
-            let a = vrshrq_n_s16::<2>($yatay(src, 2, ss + 2, &k));
-            let b = vrshrq_n_s16::<2>($yatay(src, 2 * ss + 2, 3 * ss + 2, &k));
-            let c = vrshrq_n_s16::<2>($yatay(src, 4 * ss + 2, 5 * ss + 2, &k));
-            let d = vrshrq_n_s16::<2>($yatay(src, 6 * ss + 2, 7 * ss + 2, &k));
+            let a = $ara(src, 2, ss + 2, &k);
+            let b = $ara(src, 2 * ss + 2, 3 * ss + 2, &k);
+            let c = $ara(src, 4 * ss + 2, 5 * ss + 2, &k);
+            let d = $ara(src, 6 * ss + 2, 7 * ss + 2, &k);
             let mut p = [
                 vget_low_s16(a),
                 vget_high_s16(a),
@@ -1557,7 +1595,7 @@ macro_rules! w4_govdesi {
                 vget_low_s16(d),
             ];
             while y < h {
-                let n = vrshrq_n_s16::<2>($yatay(src, (y + 7) * ss + 2, (y + 8) * ss + 2, &k));
+                let n = $ara(src, (y + 7) * ss + 2, (y + 8) * ss + 2, &k);
                 let (r7, r8) = (vget_low_s16(n), vget_high_s16(n));
                 let a = dikey_x4_8([p[0], p[1], p[2], p[3], p[4], p[5], p[6], r7], fv);
                 let b = dikey_x4_8([p[1], p[2], p[3], p[4], p[5], p[6], r7, r8], fv);
@@ -1582,8 +1620,15 @@ fn w4_yaz<T: Hedef8>(out: &mut [T], os: usize, y: usize, a: int32x4_t, b: int32x
     }
 }
 
-w4_govdesi!(w4_dot, "neon,dotprod", dot4_hazirla, yatay4x2_dot);
-w4_govdesi!(w4_neon, "neon", n4_hazirla, yatay4x2);
+w4_govdesi!(
+    w4_dot,
+    "neon,dotprod",
+    dot4_hazirla,
+    ara4x2_dot,
+    ara4x2_dot_kisa,
+    put4x2_dot
+);
+w4_govdesi!(w4_neon, "neon", n4_hazirla, ara4x2, ara4x2, put4x2);
 
 /// 8 bpc 8-tap gövdesi (yalnız NEON).
 #[target_feature(enable = "neon")]
