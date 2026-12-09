@@ -417,6 +417,8 @@ fn yatay8_yalniz<T: Hedef8>(
 ) {
     let os = T::adim(os);
     let f = &katsayi(filt.horizontal_table(), w, mx);
+    // prep'te + 2 sapma ve sshr #2 (DOTPROD yolu gibi) burada ölçüldü: mul → mla ile
+    // komut +2,7%, cyc +4%; NEON yolu vrshr #2'de kalır.
     let bas = vdupq_n_s16(if T::PREP { 0 } else { 2 });
     for y in 0..h {
         let so = (y + 3) * ss;
@@ -892,8 +894,8 @@ fn yatay_satirlar_dot<T: Hedef8, const W: usize, const R: usize>(
             let mut x = 0;
             while x < W {
                 let (a, b) = yatay16_dot(r, x, d, sapma);
-                store_i16x8(chunk_mut(t, x), vrshrq_n_s16::<2>(a));
-                store_i16x8(chunk_mut(t, x + 8), vrshrq_n_s16::<2>(b));
+                store_i16x8(chunk_mut(t, x), vshrq_n_s16::<2>(a));
+                store_i16x8(chunk_mut(t, x + 8), vshrq_n_s16::<2>(b));
                 x += 16;
             }
         } else {
@@ -925,7 +927,9 @@ fn yatay8_yalniz_dot<T: Hedef8>(
 ) {
     let os = T::adim(os);
     let d = &dot_filtre(suzgec_satiri(filt.horizontal_table(), w, mx));
-    let sapma = vdupq_n_s32(if T::PREP { 8192 } else { 8194 });
+    // 8192 (eor 0x80 düzeltmesi) + 2: put'ta sqrshrun #6'nın üstüne yuvarlama, prep'te
+    // vrshr #2 yerine sshr #2'nin yuvarlaması (Apple'da yuvarlamalı kaydırma pahalı).
+    let sapma = vdupq_n_s32(8194);
     // w = 8 (bu yolda w >= 8) eşleşmeden önce tek karşılaştırmayla: `w == 8` yazılırsa LLVM
     // onu 2'nin kuvveti `match`'ine katıp `ctz` + karşılaştırma zincirine indirir; en kısa
     // (ve en sık) kola sabit maliyet eklenmesin.
@@ -933,7 +937,7 @@ fn yatay8_yalniz_dot<T: Hedef8>(
         for y in 0..h {
             let t = yatay8_dot_s(src, (y + 3) * ss, d, sapma);
             if T::PREP {
-                store_i16x8(chunk_mut(T::ara(out), y * 8), vrshrq_n_s16::<2>(t));
+                store_i16x8(chunk_mut(T::ara(out), y * 8), vshrq_n_s16::<2>(t));
             } else {
                 store_u8x8(chunk_mut(T::piksel(out), y * os), vqrshrun_n_s16::<6>(t));
             }
@@ -956,8 +960,8 @@ fn yatay8_yalniz_dot<T: Hedef8>(
             let t1 = yatay8_dot_s(src, so + x + 8, d, sapma);
             if T::PREP {
                 let o = y * w + x;
-                store_i16x8(chunk_mut(T::ara(out), o), vrshrq_n_s16::<2>(t0));
-                store_i16x8(chunk_mut(T::ara(out), o + 8), vrshrq_n_s16::<2>(t1));
+                store_i16x8(chunk_mut(T::ara(out), o), vshrq_n_s16::<2>(t0));
+                store_i16x8(chunk_mut(T::ara(out), o + 8), vshrq_n_s16::<2>(t1));
             } else {
                 let r = vcombine_u8(vqrshrun_n_s16::<6>(t0), vqrshrun_n_s16::<6>(t1));
                 store_u8x16(chunk_mut(T::piksel(out), y * os + x), r);
