@@ -1091,15 +1091,15 @@ fn sekiz_tap8_dikey_kopya<const PREP: bool>(
 /// çerçeve taşıyordu (`#[inline(always)]` `target_feature` ile kullanılamıyor).
 macro_rules! dikey8 {
     (put, $dst:expr, $ds:expr, $tmp:expr, $src:expr, $ss:expr, $w:expr, $h:expr, $my:expr, $filt:expr) => {
-        if $w >= 16 {
-            dikey8_16px::<u8>($dst, $ds, $src, $ss, $w, $h, $my, $filt)
-        } else if $w == 4 {
+        if $w == 4 {
             let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
             if $filt.vertical_table() != 2 {
                 dikey8_w4::<u8, true>($dst, $ds, $src, $ss, $h, fv)
             } else {
                 dikey8_w4::<u8, false>($dst, $ds, $src, $ss, $h, fv)
             }
+        } else if $w >= 16 {
+            dikey8_16px::<u8>($dst, $ds, $src, $ss, $w, $h, $my, $filt)
         } else if $w == 8 {
             let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
             if $filt.vertical_table() != 2 {
@@ -1112,15 +1112,15 @@ macro_rules! dikey8 {
         }
     };
     (prep, $dst:expr, $tmp:expr, $src:expr, $ss:expr, $w:expr, $h:expr, $my:expr, $filt:expr) => {
-        if $w >= 16 {
-            dikey8_16px::<i16>($tmp, (), $src, $ss, $w, $h, $my, $filt)
-        } else if $w == 4 {
+        if $w == 4 {
             let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
             if $filt.vertical_table() != 2 {
                 dikey8_w4::<i16, true>($tmp, (), $src, $ss, $h, fv)
             } else {
                 dikey8_w4::<i16, false>($tmp, (), $src, $ss, $h, fv)
             }
+        } else if $w >= 16 {
+            dikey8_16px::<i16>($tmp, (), $src, $ss, $w, $h, $my, $filt)
         } else if $w == 8 {
             let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
             if $filt.vertical_table() != 2 {
