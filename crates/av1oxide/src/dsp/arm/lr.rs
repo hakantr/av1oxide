@@ -396,10 +396,10 @@ fn h_pencere<const BPC: u32>(
     h_pencere_vek::<BPC>(left, src, x, avail, edges)
 }
 
-/// [`h_pencere`]'nin sol / sağ parçası (satır başına iki kez; satır dışı tutulur, iç döngünün
-/// yazmaç düzenini bozmasın).
+/// [`h_pencere`]'nin sol / sağ parçası (satır başına iki kez, iç döngünün dışında; satır içi:
+/// çağrı çevresinde yazmaç kaydetme / geri yükleme olmasın).
 #[target_feature(enable = "neon")]
-#[inline(never)]
+#[inline]
 fn h_pencere_vek<const BPC: u32>(
     left: Option<Src<'_>>,
     src: Src<'_>,
@@ -766,14 +766,17 @@ impl WienerState {
 
     /// Kaynaşık yatay + dikey (dav1d `wiener_filter7_hv`): aynı x döngüsünde yeni satırın
     /// yatayı ve çıkış satırının dikeyi; yatay sonuç halkaya doğrudan yazılır (kopya yok).
-    /// `ptrs[6]` = `ptrs[0]` olabilir: her parçada önce okunur, sonra yazılır.
+    /// `ptrs[6]` = `ptrs[0]` olabilir: her parçada önce okunur, sonra yazılır. `row0`'dan
+    /// başlayan `n` ardışık satır tek çağrıda (satır başı kurulum ve sabitler satırlar boyunca
+    /// yazmaçta; dav1d'de tek işlev içindeki satır döngüsünün eşi).
     #[target_feature(enable = "neon")]
     fn filter_hv<const BPC: u32, const FIVE: bool>(
         &mut self,
         dst: &mut [u8],
         c: &Ctx<'_>,
-        p_row: usize,
-        row: RowRef,
+        p_row0: usize,
+        row0: RowRef,
+        n: usize,
     ) {
         let bpp = bpp_of(BPC);
         let avail = c.w
@@ -782,33 +785,41 @@ impl WienerState {
             } else {
                 0
             };
-        let out_off = p_row * c.stride;
-        // Kaynak ana satır `src_row >= p_row + 3`: çıkış satırı (`out_off + w * bpp <=
-        // (p_row + 1) * stride`) bölmenin altında, kaynak üstünde kalır.
-        let bol = match row {
-            RowRef::Main(r) => r * c.stride,
-            RowRef::Lpf(_) => dst.len(),
-        };
-        let (alt, ust) = dst.split_at_mut(bol);
-        let (left, src) = match row {
-            RowRef::Main(r) => (
-                c.edges.contains(LrEdgeFlags::HAVE_LEFT).then_some(Src {
-                    buf: c.left,
-                    base: r * 4 * bpp,
-                }),
-                Src { buf: ust, base: 0 },
-            ),
-            RowRef::Lpf(_) => c.row::<BPC>(ust, row),
-        };
         // `w <= LR_MAX_W` sözleşmeden; derleyiciye halka sınırını kanıtlar.
         let (hk, vk, edges, w) = (self.hk, self.vk, c.edges, c.w.min(LR_MAX_W));
-        // Halka satırları düz dizide: satır `k` = `o[k] .. o[k] + HALKA`.
-        let p = self.ptrs;
-        let o = p.map(|i| i.min(5) * HALKA);
+        // Halka satırları düz dizide: satır `k` = `o[k] .. o[k] + HALKA`; satır dizinleri `p`
+        // satırlar boyunca yazmaçta döndürülür, sonda `ptrs`'e yazılır.
+        let mut p = self.ptrs;
         let hor = self.hor.as_flattened_mut();
-        // 8 piksellik parça: yeni satırın yatayı (`(a, b)` = `p(x-3 .. x+13)`), halkadan 6 satır
-        // + yeni satırla dikey, yeni satır halkaya (okumadan sonra; `o[6]` = `o[0]` olabilir).
-        macro_rules! parca {
+        for i in 0..n {
+            let p_row = p_row0 + i;
+            let row = match row0 {
+                RowRef::Main(r) => RowRef::Main(r + i),
+                RowRef::Lpf(r) => RowRef::Lpf(r + i),
+            };
+            let out_off = p_row * c.stride;
+            // Her satırda `min` ile: `o[k] <= 5 * HALKA` derleyiciye görünür (sınır denetimi yok).
+            let o = p.map(|i| i.min(5) * HALKA);
+            // Kaynak ana satır `src_row >= p_row + 3`: çıkış satırı (`out_off + w * bpp <=
+            // (p_row + 1) * stride`) bölmenin altında, kaynak üstünde kalır.
+            let bol = match row {
+                RowRef::Main(r) => r * c.stride,
+                RowRef::Lpf(_) => dst.len(),
+            };
+            let (alt, ust) = dst.split_at_mut(bol);
+            let (left, src) = match row {
+                RowRef::Main(r) => (
+                    c.edges.contains(LrEdgeFlags::HAVE_LEFT).then_some(Src {
+                        buf: c.left,
+                        base: r * 4 * bpp,
+                    }),
+                    Src { buf: ust, base: 0 },
+                ),
+                RowRef::Lpf(_) => c.row::<BPC>(ust, row),
+            };
+            // 8 piksellik parça: yeni satırın yatayı (`(a, b)` = `p(x-3 .. x+13)`), halkadan 6 satır
+            // + yeni satırla dikey, yeni satır halkaya (okumadan sonra; `o[6]` = `o[0]` olabilir).
+            macro_rules! parca {
             ($x:expr, $a:expr, $b:expr) => {{
                 // `x < w <= 384`, 8'in katı → `x <= 376`: `min` etkisiz, halka sınırını kanıtlar.
                 let x = ($x).min(LR_MAX_W - 8);
@@ -819,28 +830,30 @@ impl WienerState {
                 wiener_sakla::<BPC>(alt, out_off + x * bpp, v, w - x);
             }};
         }
-        // Pencere taşınır (dav1d `mov v2, v4` + tek yükleme): iç bölgede parça başına yalnız
-        // `p(x+5 .. x+13)` yüklenir. Kenar pencereleri ([`h_pencere`]) iç döngünün dışında:
-        // döngüde çağrı kalmaz, sabit vektörler yazmaçta tutulur. (16 piksel / tur açılımı
-        // ölçüldü: yazmaç taşması arttı, 8 piksel / turdan yavaş.)
-        let (mut a, mut b) = h_pencere::<BPC>(left, src, 0, avail, edges);
-        let mut x = 0usize;
-        loop {
-            parca!(x, a, b);
-            x += 8;
-            if x >= w || x + 13 > avail {
-                break;
+            // Pencere taşınır (dav1d `mov v2, v4` + tek yükleme): iç bölgede parça başına yalnız
+            // `p(x+5 .. x+13)` yüklenir. Kenar pencereleri ([`h_pencere`]) iç döngünün dışında:
+            // döngüde çağrı kalmaz, sabit vektörler yazmaçta tutulur. (16 piksel / tur açılımı
+            // ölçüldü: yazmaç taşması arttı, 8 piksel / turdan yavaş.)
+            let (mut a, mut b) = h_pencere::<BPC>(left, src, 0, avail, edges);
+            let mut x = 0usize;
+            loop {
+                parca!(x, a, b);
+                x += 8;
+                if x >= w || x + 13 > avail {
+                    break;
+                }
+                a = b;
+                b = h_yeni8::<BPC>(src, x + 5);
             }
-            a = b;
-            b = h_yeni8::<BPC>(src, x + 5);
+            while x < w {
+                let (a, b) = h_pencere::<BPC>(left, src, x, avail, edges);
+                parca!(x, a, b);
+                x += 8;
+            }
+            p.copy_within(1..7, 0);
+            p[6] = p[0];
         }
-        while x < w {
-            let (a, b) = h_pencere::<BPC>(left, src, x, avail, edges);
-            parca!(x, a, b);
-            x += 8;
-        }
-        self.ptrs.copy_within(1..7, 0);
-        self.ptrs[6] = self.ptrs[0];
+        self.ptrs = p;
     }
 }
 
@@ -926,7 +939,7 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
                 break 'akis 3;
             }
             st.ptrs[6] = 3;
-            st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Main(src_row));
+            st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Main(src_row), 1);
             src_row += 1;
             p_row += 1;
             h -= 1;
@@ -934,7 +947,7 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
                 break 'akis 3;
             }
             st.ptrs[6] = 4;
-            st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Main(src_row));
+            st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Main(src_row), 1);
             src_row += 1;
             p_row += 1;
             h -= 1;
@@ -944,23 +957,14 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
         }
 
         st.ptrs[6] = st.ptrs[5] + 1;
-        loop {
-            st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Main(src_row));
-            src_row += 1;
-            p_row += 1;
-            h -= 1;
-            if h == 0 {
-                break;
-            }
-        }
+        st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Main(src_row), h);
+        p_row += h;
 
         if !c.edges.contains(LrEdgeFlags::HAVE_BOTTOM) {
             break 'akis 3;
         }
-        st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Lpf(6));
-        p_row += 1;
-        st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Lpf(7));
-        p_row += 1;
+        st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Lpf(6), 2);
+        p_row += 2;
         1
     };
 
