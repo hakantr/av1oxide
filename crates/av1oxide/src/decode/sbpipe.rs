@@ -75,6 +75,19 @@ pub fn erken_dogrulama_ac() {
     crate::decode::progress::dogrulama_zorla();
 }
 
+/// İki geçişli karo çözümünü ortam değişkeninden bağımsız ayarlar (test/tanılama): `0` kapalı,
+/// `1` her yolda zorla, `2` otomatik, `255` ortam değişkenine dön.
+#[doc(hidden)]
+pub fn iki_gecis_kipi_ayarla(kip: u8) {
+    crate::decode::intra::iki_gecis_kipi_ayarla(kip);
+}
+
+/// Şimdiye dek iki geçişli çözülen karo sayısı (test/tanılama).
+#[doc(hidden)]
+pub fn iki_gecis_karo_sayisi() -> usize {
+    crate::decode::intra::iki_gecis_karo_sayisi()
+}
+
 /// Bir karenin erken yayınlandığını kaydeder.
 pub(crate) fn erken_kare_say() {
     ERKEN_KARE_SAYISI.fetch_add(1, Ordering::Relaxed);

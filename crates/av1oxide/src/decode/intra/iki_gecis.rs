@@ -86,6 +86,69 @@ fn bellek_hatasi(bayt: usize) -> Error {
     Error::AllocationFailed { requested: bayt }
 }
 
+/// Bir dönüşüm bloğunu banda yazar: `[hdr, n, (rc, değer) * n]` (eob < 0 ise yalnız `hdr`;
+/// `hdr = (eob + 1) | txtp << 16`). `cf[..area]` içindeki sıfırdan farklı katsayılar yazılır ve
+/// sıfırlanır. Bant [`BANT_KATSAYI_TAVANI`] kelimeyi aşamaz.
+pub(super) fn coef_yaz(
+    coefs: &mut Vec<i32>,
+    cf: &mut [i32],
+    area: usize,
+    eob: i32,
+    txtp: u8,
+) -> Result<()> {
+    coef_yaz_tavanli(coefs, cf, area, eob, txtp, BANT_KATSAYI_TAVANI)
+}
+
+fn coef_yaz_tavanli(
+    coefs: &mut Vec<i32>,
+    cf: &mut [i32],
+    area: usize,
+    eob: i32,
+    txtp: u8,
+    tavan: usize,
+) -> Result<()> {
+    let ek = if eob >= 0 { 2 + 2 * area } else { 1 };
+    if coefs.len().saturating_add(ek) > tavan {
+        return Err(bellek_hatasi(ek * 4));
+    }
+    coefs.try_reserve(ek).map_err(|_| bellek_hatasi(ek * 4))?;
+    coefs.push(((eob + 1) as u32 | (u32::from(txtp) << 16)) as i32);
+    if eob >= 0 {
+        let n_pos = coefs.len();
+        coefs.push(0);
+        let mut n = 0i32;
+        for (rc, v) in cf[..area].iter_mut().enumerate() {
+            if *v != 0 {
+                coefs.push(rc as i32);
+                coefs.push(*v);
+                *v = 0;
+                n += 1;
+            }
+        }
+        coefs[n_pos] = n;
+    }
+    Ok(())
+}
+
+/// [`coef_yaz`]ın tersi: `rd` imlecinden bir blok okur, katsayıları `cf`'ye serper. Bant
+/// tutarsızsa (`rd` taşar, `rc >= cf.len()`) `None`.
+pub(super) fn coef_oku(coefs: &[i32], rd: &mut usize, cf: &mut [i32]) -> Option<(i32, u8)> {
+    let hdr = *coefs.get(*rd)? as u32;
+    *rd += 1;
+    let eob = (hdr & 0xffff) as i32 - 1;
+    let txtp = (hdr >> 16) as u8;
+    if eob >= 0 {
+        let n = *coefs.get(*rd)? as usize;
+        *rd += 1;
+        let src = coefs.get(*rd..rd.checked_add(n.checked_mul(2)?)?)?;
+        for p in src.chunks_exact(2) {
+            *cf.get_mut(p[0] as usize)? = p[1];
+        }
+        *rd += 2 * n;
+    }
+    Some((eob, txtp))
+}
+
 impl<'a> Dec<'a> {
     /// Geçiş 1: bloğun geri çatım girdisini banda yazar (tahmin/itx yok).
     pub(super) fn p1_kayit(&mut self, kind: u8, bs: u8, edge: u8, b: &Av1Block) -> Result<()> {
@@ -153,30 +216,7 @@ impl<'a> Dec<'a> {
         let Some(tape) = self.tape.as_mut() else {
             return Err(Error::InvalidData("iki geçiş: bant yok"));
         };
-        let ek = if eob >= 0 { 2 + 2 * area } else { 1 };
-        if tape.coefs.len().saturating_add(ek) > BANT_KATSAYI_TAVANI {
-            return Err(bellek_hatasi(ek * 4));
-        }
-        tape.coefs
-            .try_reserve(ek)
-            .map_err(|_| bellek_hatasi(ek * 4))?;
-        tape.coefs
-            .push(((eob + 1) as u32 | (u32::from(txtp) << 16)) as i32);
-        if eob >= 0 {
-            let n_pos = tape.coefs.len();
-            tape.coefs.push(0);
-            let mut n = 0i32;
-            for (rc, v) in self.scratch.cf[..area].iter_mut().enumerate() {
-                if *v != 0 {
-                    tape.coefs.push(rc as i32);
-                    tape.coefs.push(*v);
-                    *v = 0;
-                    n += 1;
-                }
-            }
-            tape.coefs[n_pos] = n;
-        }
-        Ok(())
+        coef_yaz(&mut tape.coefs, &mut self.scratch.cf, area, eob, txtp)
     }
 
     /// Geçiş 2: bir dönüşüm bloğunun katsayılarını banttan `cf`'ye yükler.
@@ -185,22 +225,8 @@ impl<'a> Dec<'a> {
         let Some(tape) = self.tape.as_mut() else {
             return Err(Error::InvalidData("iki geçiş: bant yok"));
         };
-        let bozuk = || Error::InvalidData("iki geçiş: katsayı bandı tutarsız");
-        let hdr = *tape.coefs.get(tape.rd).ok_or_else(bozuk)? as u32;
-        tape.rd += 1;
-        let eob = (hdr & 0xffff) as i32 - 1;
-        let txtp = (hdr >> 16) as u8;
-        if eob >= 0 {
-            let n = *tape.coefs.get(tape.rd).ok_or_else(bozuk)? as usize;
-            tape.rd += 1;
-            let src = tape.coefs.get(tape.rd..tape.rd + 2 * n).ok_or_else(bozuk)?;
-            let cf = &mut self.scratch.cf;
-            for p in src.chunks_exact(2) {
-                *cf.get_mut(p[0] as usize).ok_or_else(bozuk)? = p[1];
-            }
-            tape.rd += 2 * n;
-        }
-        Ok((eob, txtp))
+        coef_oku(&tape.coefs, &mut tape.rd, &mut self.scratch.cf)
+            .ok_or(Error::InvalidData("iki geçiş: katsayı bandı tutarsız"))
     }
 
     /// Intra hızlı katsayı yolunun iki geçişli gövdesi (`decode_tx_coefs_fast` yerine).
@@ -605,6 +631,7 @@ impl<'a> Dec<'a> {
         cdf: &mut CdfContext,
         p1_bitti: Option<&mut dyn FnMut(&CdfContext) -> Result<()>>,
     ) -> Result<()> {
+        IKI_GECIS_KARO.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         self.tape = Some(TileTape::new());
         self.pass = 1;
         let t0 = crate::decode::zaman::simdi();
@@ -623,6 +650,11 @@ impl<'a> Dec<'a> {
         // Bant karo bitince bırakılır (bir sonraki karo/kare yeniden tahsis eder).
         if let Some(tape) = self.tape.take() {
             BANT_ENCOK_BAYT.fetch_max(tape.bayt(), core::sync::atomic::Ordering::Relaxed);
+            crate::decode::zaman::olay(
+                "bant_bayt",
+                tile_row as u64 * 16 + tile_col as u64,
+                tape.bayt() as u64,
+            );
         }
         r2
     }
@@ -704,6 +736,12 @@ pub(crate) enum Kip {
 pub(crate) fn kip() -> Kip {
     use std::sync::OnceLock;
     static K: OnceLock<Kip> = OnceLock::new();
+    match KIP_ZORLA.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => return Kip::Kapali,
+        1 => return Kip::Zorla,
+        2 => return Kip::Otomatik,
+        _ => {}
+    }
     *K.get_or_init(|| match std::env::var("AV1OXIDE_M4_IKIGECIS").as_deref() {
         Ok("0") => Kip::Kapali,
         Ok("1") => Kip::Zorla,
@@ -714,4 +752,93 @@ pub(crate) fn kip() -> Kip {
 #[cfg(not(feature = "std"))]
 pub(crate) fn kip() -> Kip {
     Kip::Kapali
+}
+
+/// Karo başına iki geçişli çözülen karo sayısı (test/tanılama).
+pub(crate) static IKI_GECIS_KARO: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Test/tanılama: kipi ortam değişkeninden bağımsız zorlar (`0` kapalı, `1` zorla, `2` otomatik,
+/// `255` zorlama yok = ortam).
+pub(crate) static KIP_ZORLA: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(255);
+
+#[cfg(test)]
+mod testler {
+    use super::*;
+
+    fn rastgele(durum: &mut u64) -> u64 {
+        *durum ^= *durum << 13;
+        *durum ^= *durum >> 7;
+        *durum ^= *durum << 17;
+        *durum
+    }
+
+    #[test]
+    fn bant_gidis_donus_seyrek_ve_yogun_bloklar() {
+        let mut d = 0x1234_5678_9abc_def1u64;
+        let mut coefs = Vec::new();
+        let mut beklenen: Vec<(i32, u8, Vec<i32>)> = Vec::new();
+        for _ in 0..500 {
+            let area = [16usize, 64, 256, 1024][(rastgele(&mut d) % 4) as usize];
+            let eob = (rastgele(&mut d) % (area as u64 + 1)) as i32 - 1;
+            let txtp = (rastgele(&mut d) % 17) as u8;
+            let mut cf = vec![0i32; 1024];
+            if eob >= 0 {
+                let n = rastgele(&mut d) % (area as u64 + 1);
+                for _ in 0..n {
+                    let rc = (rastgele(&mut d) % area as u64) as usize;
+                    let v = (rastgele(&mut d) % 2001) as i32 - 1000;
+                    cf[rc] = v;
+                }
+            }
+            let kopya = cf.clone();
+            coef_yaz(&mut coefs, &mut cf, area, eob, txtp).unwrap();
+            assert!(cf.iter().all(|&v| v == 0), "yazım cf'yi sıfırlamalı");
+            beklenen.push((eob, txtp, kopya));
+        }
+        let mut rd = 0;
+        for (eob, txtp, kopya) in &beklenen {
+            let mut cf = vec![0i32; 1024];
+            let (e, t) = coef_oku(&coefs, &mut rd, &mut cf).unwrap();
+            assert_eq!((e, t), (*eob, *txtp));
+            if *eob >= 0 {
+                assert_eq!(&cf, kopya);
+            } else {
+                assert!(cf.iter().all(|&v| v == 0));
+            }
+        }
+        assert_eq!(rd, coefs.len());
+    }
+
+    #[test]
+    fn bant_tutarsizligi_hata_verir() {
+        let mut cf = vec![0i32; 16];
+        let mut rd = 0;
+        assert!(coef_oku(&[], &mut rd, &mut cf).is_none());
+        // eob = 3 (hdr = 4), n = 2 ama yalnız bir çift var.
+        let mut rd = 0;
+        assert!(coef_oku(&[4, 2, 1, 7], &mut rd, &mut cf).is_none());
+        // rc cf'nin dışında.
+        let mut rd = 0;
+        assert!(coef_oku(&[4, 1, 99, 7], &mut rd, &mut cf).is_none());
+        // n taşması.
+        let mut rd = 0;
+        assert!(coef_oku(&[4, i32::MAX, 1, 7], &mut rd, &mut cf).is_none());
+    }
+
+    #[test]
+    fn bant_tavani_asilirsa_hata() {
+        let mut coefs = Vec::new();
+        let mut cf = vec![0i32; 1024];
+        cf[3] = 9;
+        // area 16 -> ek = 34; tavan 36: ilk blok sığar (0 + 34), ikincisi sığmaz (4 + 34).
+        assert!(coef_yaz_tavanli(&mut coefs, &mut cf, 16, 5, 0, 36).is_ok());
+        cf[3] = 9;
+        let uzunluk = coefs.len();
+        assert!(coef_yaz_tavanli(&mut coefs, &mut cf, 16, 5, 0, 36).is_err());
+        assert_eq!(coefs.len(), uzunluk, "hatada bant değişmemeli");
+        assert_eq!(cf[3], 9, "hatada cf değişmemeli");
+        // eob < 0: yalnız bir kelime.
+        assert!(coef_yaz_tavanli(&mut coefs, &mut cf, 16, -1, 0, 36).is_ok());
+    }
 }

@@ -72,6 +72,16 @@ use alloc::vec::Vec;
 
 mod iki_gecis;
 
+/// İki geçişli karo çözüm kipini ortam değişkeninden bağımsız ayarlar (test/tanılama).
+pub(crate) fn iki_gecis_kipi_ayarla(kip: u8) {
+    iki_gecis::KIP_ZORLA.store(kip, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// İki geçişli çözülen karo sayısı (test/tanılama).
+pub(crate) fn iki_gecis_karo_sayisi() -> usize {
+    iki_gecis::IKI_GECIS_KARO.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 // --- kare düzeyi sabitler -------------------------------------------------
 
 /// `BL_128X128`.
