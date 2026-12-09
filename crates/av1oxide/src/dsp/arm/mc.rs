@@ -110,13 +110,6 @@ const fn filtre(fi: usize) -> Filter2d {
     }
 }
 
-/// dav1d `GET_H_FILTER` / `GET_V_FILTER`: boyut ≤ 4'te 4-tap tablosu.
-#[inline]
-fn katsayi(tablo: usize, boyut: usize, m: u8) -> [i16; 8] {
-    let t = if boyut > 4 { tablo } else { 3 + (tablo & 1) };
-    MC_SUBPEL_FILTERS[t][usize::from(m) - 1].map(i16::from)
-}
-
 /// Dikey katsayılar tek `int16x8` yazmaçta: 8 baytlık `i8` satırı tek yükleme + `sxtl`
 /// (öğe öğe skaler çıkarma ve 8 ayrı yazmaç yok).
 #[target_feature(enable = "neon")]
@@ -372,37 +365,49 @@ fn oku_kismi_u16(s: &[u8], off: usize, n: usize) -> uint16x8_t {
 // 8-tap filtre yardımcıları
 // ---------------------------------------------------------------------------
 
-macro_rules! yatay_adim8 {
-    ($t:ident, $a:ident, $b:ident, $f:ident, $($k:literal)*) => {
-        $( $t = vmlaq_n_s16($t, vextq_s16::<$k>($a, $b), $f[$k]); )*
-    };
+/// `u8 → i16` genişletme sıfırla `zip1` ile (küçük sonlu: bayt, `u16`'nın alt yarısı). LLVM
+/// `uxtl` / `umull ×1`'i zext olarak görüp ardından gelen `ext` karıştırmalarının içine
+/// itiyor, musluk başına ayrı `ushll` üretiyordu (8 piksel başına +7 komut); `zip`
+/// karıştırması bu birleştirmeye kapalı.
+#[target_feature(enable = "neon")]
+#[inline]
+fn genislet_lo(v: uint8x16_t) -> int16x8_t {
+    vreinterpretq_s16_u8(vzip1q_u8(v, vdupq_n_u8(0)))
+}
+
+/// [`genislet_lo`]'nun yüksek yarı eşi (`zip2`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn genislet_hi(v: uint8x16_t) -> int16x8_t {
+    vreinterpretq_s16_u8(vzip2q_u8(v, vdupq_n_u8(0)))
+}
+
+/// NEON 8-tap yatay toplam: `a` = pikseller `0..8`, `b` = `8..16`; katsayılar tek
+/// yazmaçta (`mla` by-lane), toplam `bas` ile başlar.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay8_ab(a: int16x8_t, b: int16x8_t, f: int16x8_t, bas: int16x8_t) -> int16x8_t {
+    let mut t = vmlaq_laneq_s16::<0>(bas, a, f);
+    t = vmlaq_laneq_s16::<1>(t, vextq_s16::<1>(a, b), f);
+    t = vmlaq_laneq_s16::<2>(t, vextq_s16::<2>(a, b), f);
+    t = vmlaq_laneq_s16::<3>(t, vextq_s16::<3>(a, b), f);
+    t = vmlaq_laneq_s16::<4>(t, vextq_s16::<4>(a, b), f);
+    t = vmlaq_laneq_s16::<5>(t, vextq_s16::<5>(a, b), f);
+    t = vmlaq_laneq_s16::<6>(t, vextq_s16::<6>(a, b), f);
+    vmlaq_laneq_s16::<7>(t, vextq_s16::<7>(a, b), f)
 }
 
 /// 8 bpc yatay 8-tap: `off` 0. çıktının 0. tap'idir; 8 çıktı (`i16`, taşmasız).
 #[target_feature(enable = "neon")]
 #[inline]
-fn yatay8(s: &[u8], off: usize, f: &[i16; 8]) -> int16x8_t {
+fn yatay8(s: &[u8], off: usize, f: int16x8_t) -> int16x8_t {
     let v = load_u8x16(chunk(s, off));
-    let a = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v)));
-    let b = vreinterpretq_s16_u16(vmovl_high_u8(v));
-    let mut t = vmulq_n_s16(a, f[0]);
-    yatay_adim8!(t, a, b, f, 1 2 3 4 5 6 7);
-    t
-}
-
-/// [`yatay8`], toplam `bas` ile başlar (put'un `+ 2` yuvarlaması ilk `mla`'da).
-#[target_feature(enable = "neon")]
-#[inline]
-fn yatay8_b(s: &[u8], off: usize, f: &[i16; 8], bas: int16x8_t) -> int16x8_t {
-    let v = load_u8x16(chunk(s, off));
-    let a = vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v)));
-    let b = vreinterpretq_s16_u16(vmovl_high_u8(v));
-    let mut t = vmlaq_n_s16(bas, a, f[0]);
-    yatay_adim8!(t, a, b, f, 1 2 3 4 5 6 7);
-    t
+    yatay8_ab(genislet_lo(v), genislet_hi(v), f, vdupq_n_s16(0))
 }
 
 /// 8 bpc yalnız-yatay, w >= 8, NEON: [`yatay8_yalniz_dot`] düzeni (16 piksel / adım).
+/// dav1d `put_8tap_h` NEON düzeni: 16 piksel için 24 bayt (16 + 8) okunur, üç `i16x8`
+/// iki çıktı arasında paylaşılır; katsayılar tek yazmaçta.
 #[target_feature(enable = "neon")]
 #[inline(never)]
 fn yatay8_yalniz<T: Hedef8>(
@@ -416,14 +421,15 @@ fn yatay8_yalniz<T: Hedef8>(
     filt: Filter2d,
 ) {
     let os = T::adim(os);
-    let f = &katsayi(filt.horizontal_table(), w, mx);
+    let f = satir_katsayi(suzgec_satiri(filt.horizontal_table(), w, mx));
     // prep'te + 2 sapma ve sshr #2 (DOTPROD yolu gibi) burada ölçüldü: mul → mla ile
     // komut +2,7%, cyc +4%; NEON yolu vrshr #2'de kalır.
     let bas = vdupq_n_s16(if T::PREP { 0 } else { 2 });
     for y in 0..h {
         let so = (y + 3) * ss;
         if w == 8 {
-            let t = yatay8_b(src, so, f, bas);
+            let v = load_u8x16(chunk(src, so));
+            let t = yatay8_ab(genislet_lo(v), genislet_hi(v), f, bas);
             if T::PREP {
                 store_i16x8(chunk_mut(T::ara(out), y * 8), vrshrq_n_s16::<2>(t));
             } else {
@@ -433,8 +439,12 @@ fn yatay8_yalniz<T: Hedef8>(
         }
         let mut x = 0;
         while x < w {
-            let t0 = yatay8_b(src, so + x, f, bas);
-            let t1 = yatay8_b(src, so + x + 8, f, bas);
+            let v = load_u8x16(chunk(src, so + x));
+            let u = load_u8x8(chunk(src, so + x + 16));
+            let (a, b) = (genislet_lo(v), genislet_hi(v));
+            let c = genislet_lo(vcombine_u8(u, u));
+            let t0 = yatay8_ab(a, b, f, bas);
+            let t1 = yatay8_ab(b, c, f, bas);
             if T::PREP {
                 let o = y * w + x;
                 store_i16x8(chunk_mut(T::ara(out), o), vrshrq_n_s16::<2>(t0));
@@ -1779,13 +1789,13 @@ fn sekiz_tap8<const PREP: bool>(
     filt: Filter2d,
 ) {
     debug_assert!(mx != 0, "yalnız-dikey yol girişte dağıtılır");
-    let fh = katsayi(filt.horizontal_table(), w, mx);
+    let fh = satir_katsayi(suzgec_satiri(filt.horizontal_table(), w, mx));
     if my == 0 {
         for y in 0..h {
             let so = (y + 3) * ss;
             let mut x = 0;
             while x < w {
-                let t = yatay8(src, so + x, &fh);
+                let t = yatay8(src, so + x, fh);
                 if PREP {
                     yaz_i16(tmp, y * w + x, vrshrq_n_s16::<2>(t), w - x);
                 } else {
@@ -1808,8 +1818,8 @@ fn sekiz_tap8<const PREP: bool>(
         h,
         fv,
         dikey_alti(filt, h),
-        |s, o| vrshrq_n_s16::<2>(yatay8(s, o, &fh)),
-        |s, o| vrshrq_n_s16::<2>(yatay8(s, o, &fh)),
+        |s, o| vrshrq_n_s16::<2>(yatay8(s, o, fh)),
+        |s, o| vrshrq_n_s16::<2>(yatay8(s, o, fh)),
     );
 }
 
