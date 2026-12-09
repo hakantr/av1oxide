@@ -20,7 +20,7 @@
 //!
 //! Çekirdekler her ISA düzeyi için doğrudan tablolardan (`put_fn`, `prep_fn`, `put16_fn`,
 //! `prep16_fn`) alınır; tespit edilmeyen düzey ön koşul ilkesiyle atlanır.
-
+#![cfg(target_arch = "x86_64")]
 #![forbid(unsafe_code)]
 
 #[path = "common/helpers.rs"]

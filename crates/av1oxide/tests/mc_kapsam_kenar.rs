@@ -7,7 +7,7 @@
 //! Hedefe koruyucu bayt konur; kaynak dilimi kırpılmış okuma penceresinin son baytında biter.
 //! Kenar yolunun kolları (merkez genişlik sınıfı 1/4/8/16/32, yatay uzantı yokken düz kopya,
 //! yalnız üst/alt dikey kopya) her uzantı büyüklüğünde çalışır.
-
+#![cfg(target_arch = "x86_64")]
 #![forbid(unsafe_code)]
 
 #[path = "common/helpers.rs"]

@@ -12,7 +12,7 @@
 //! `w` ∈ {2, 4, 8, 16} × `h` ∈ {1…32 temsilcileri, 6/12/24 dahil} × 10 süzgeç birleşimi
 //! (süzgeç tablosu `w ≤ 4` / `h ≤ 4` ayrımı 4 ve 5/8 sınırlarında); w ≥ 32'de temsilciler.
 //! Hedefe koruyucu bayt konur; kaynak dilimi okuma bölgesinin son baytında biter.
-
+#![cfg(target_arch = "x86_64")]
 #![forbid(unsafe_code)]
 
 #[path = "common/helpers.rs"]

@@ -8,7 +8,7 @@
 //! aynı olmalı; hedefte koruyucu bayt satır aralarında ve yazılan satırların ötesinde bozulmaz
 //! (`blend_h` yalnız ilk `(h·3) >> 2` satıra, `blend_v` her satırın ilk `(w·3) >> 2` sütununa
 //! yazar). 16 bpc'de doğrudan (`*_onayli`, AVX512ICL) gövdeler de taranır.
-
+#![cfg(target_arch = "x86_64")]
 #![forbid(unsafe_code)]
 
 #[path = "common/helpers.rs"]
