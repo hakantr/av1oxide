@@ -1,0 +1,717 @@
+//! İki geçişli karo çözümü (M4c1): ayrıştırma (geçiş 1) / geri çatım (geçiş 2) ayrımı.
+//!
+//! dav1d çok iş parçacıklı çözümde (`frame_thread.pass` 1 ve 2) bloğu önce yalnız
+//! **ayrıştırır** (`decode_b` geçiş 1: blok bilgisi `f->frame_thread.b`, katsayılar
+//! `f->frame_thread.cf`, palet indeksleri `pal_idx`), sonra kare düzeyi tamponlardan okuyarak
+//! tahmin + ters dönüşüm yapar (geçiş 2). CDF, tmvs ve segmap geçiş 1 sonunda kesinleşir.
+//!
+//! Bu modül aynı düzeni **karo başına bant** olarak kurar:
+//!
+//! * Geçiş 1 (`Dec::pass == 1`): `decode_b` bugünkü gibi bütün bağlamları (above/left, refmvs,
+//!   segmap, cdef, lf maskesi, palet önbelleği, CDF) günceller; **piksele dokunmaz**. Her bloğun
+//!   [`Av1Block`]'u ve tahmin için gereken yan durumu (`tl_4x4_filter`, palet) [`BlkRec`]
+//!   olarak, her dönüşüm bloğunun **dekuantize edilmiş katsayıları** seyrek biçimde
+//!   [`TileTape::coefs`] bandına yazılır. Katsayı çözümü (`decode_coefs`) ve bağlam
+//!   güncellemesi geçiş 1'dedir; itx yoktur.
+//! * Geçiş 2 (`Dec::pass == 2`): kayıtlar çözüm sırasıyla yeniden oynatılır. msac/CDF
+//!   dokunulmaz; katsayılar banttan okunur; tahmin ve itx bugünkü kodla (`recon_b_intra`,
+//!   `recon_b_inter_real`) yapılır. Tahminin okuduğu komşu bağlamı (`mode`, `intra`,
+//!   `uvmode`, `filter`) dav1d'nin geçiş 2'si gibi küçük bir alt küme olarak yeniden kurulur;
+//!   OBMC komşu MV/ref bilgisi karo boyunca kalıcı `refmvs` ızgarasından okunur.
+//!
+//! Tek iş parçacığı ve `mfd == 1` yolu bu modülü hiç çağırmaz (`pass == 0`).
+//!
+//! Bellek: bant yalnız tahsis bütçesiz (`Butce` sınırsız) karelerde açılır; büyüme
+//! `try_reserve` ile yapılır ve [`BANT_KATSAYI_TAVANI`] kelimeyi aşamaz (hata:
+//! `AllocationFailed`).
+
+use super::*;
+
+/// Kayıt türü: intra blok.
+pub(super) const KIND_INTRA: u8 = 0;
+/// Kayıt türü: inter blok.
+pub(super) const KIND_INTER: u8 = 1;
+/// Kayıt türü: intrabc bloğu.
+pub(super) const KIND_INTRABC: u8 = 2;
+
+/// Bir karonun katsayı bandı için üst sınır (i32 kelime; 256 Mi kelime = 1 GiB).
+pub(super) const BANT_KATSAYI_TAVANI: usize = 256 << 20;
+
+/// Geçiş 1'in bir bloğa ait kaydı (dav1d `f->frame_thread.b[]` karşılığı).
+#[derive(Clone, Copy)]
+pub(super) struct BlkRec {
+    pub bx: u32,
+    pub by: u32,
+    pub bs: u8,
+    pub kind: u8,
+    pub edge: u8,
+    /// Bloğun geri çatımında geçerli `t->tl_4x4_filter`.
+    pub tl: u8,
+    /// Palet bandındaki başlangıç (`u32::MAX` = paletsiz).
+    pub pal_off: u32,
+    pub b: Av1Block,
+}
+
+/// Bir karonun geçiş 1 çıktısı.
+pub(super) struct TileTape {
+    pub recs: Vec<BlkRec>,
+    /// Dönüşüm bloğu başına: `[hdr, n, (rc, değer) * n]` (eob < 0 ise yalnız `hdr`);
+    /// `hdr = (eob + 1) | txtp << 16`.
+    pub coefs: Vec<i32>,
+    /// Palet bloğu başına: 3 x 8 `u16` renk (LE, 48 bayt) + luma indeksleri + kroma indeksleri.
+    pub pal: Vec<u8>,
+    /// Geçiş 2 okuma imleci (`coefs`).
+    pub rd: usize,
+}
+
+impl TileTape {
+    pub(super) fn new() -> Self {
+        Self {
+            recs: Vec::new(),
+            coefs: Vec::new(),
+            pal: Vec::new(),
+            rd: 0,
+        }
+    }
+
+    /// Bant ayak izi (bayt).
+    pub(super) fn bayt(&self) -> usize {
+        self.recs.capacity() * core::mem::size_of::<BlkRec>()
+            + self.coefs.capacity() * 4
+            + self.pal.capacity()
+    }
+}
+
+fn bellek_hatasi(bayt: usize) -> Error {
+    Error::AllocationFailed { requested: bayt }
+}
+
+impl<'a> Dec<'a> {
+    /// Geçiş 1: bloğun geri çatım girdisini banda yazar (tahmin/itx yok).
+    pub(super) fn p1_kayit(&mut self, kind: u8, bs: u8, edge: u8, b: &Av1Block) -> Result<()> {
+        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
+        let bw4 = usize::from(b_dim[0]);
+        let bh4 = usize::from(b_dim[1]);
+        let (ss_hor, ss_ver) = (self.ss_hor, self.ss_ver);
+        let has_chroma = self.has_chroma
+            && (bw4 > ss_hor || self.bx & 1 != 0)
+            && (bh4 > ss_ver || self.by & 1 != 0);
+        let tl = self.tl_4x4_filter;
+        let (bx, by) = (self.bx, self.by);
+        let mut pal_off = u32::MAX;
+        let pal = self.pal;
+        let Some(tape) = self.tape.as_mut() else {
+            return Err(Error::InvalidData("iki geçiş: bant yok"));
+        };
+        if kind == KIND_INTRA && (b.pal_sz[0] != 0 || (has_chroma && b.pal_sz[1] != 0)) {
+            let n_y = if b.pal_sz[0] != 0 {
+                (bw4 * 4) * (bh4 * 4) / 2
+            } else {
+                0
+            };
+            let n_uv = if has_chroma && b.pal_sz[1] != 0 {
+                let cbw4 = (bw4 + ss_hor) >> ss_hor;
+                let cbh4 = (bh4 + ss_ver) >> ss_ver;
+                (cbw4 * 4) * (cbh4 * 4) / 2
+            } else {
+                0
+            };
+            let toplam = 48 + n_y + n_uv;
+            tape.pal
+                .try_reserve(toplam)
+                .map_err(|_| bellek_hatasi(toplam))?;
+            pal_off = u32::try_from(tape.pal.len()).map_err(|_| bellek_hatasi(toplam))?;
+            for plane in &pal {
+                for c in plane {
+                    tape.pal.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            tape.pal.extend_from_slice(&self.scratch.pal_idx_y[..n_y]);
+            tape.pal.extend_from_slice(&self.scratch.pal_idx_uv[..n_uv]);
+        }
+        tape.recs
+            .try_reserve(1)
+            .map_err(|_| bellek_hatasi(core::mem::size_of::<BlkRec>()))?;
+        tape.recs.push(BlkRec {
+            bx: bx as u32,
+            by: by as u32,
+            bs,
+            kind,
+            edge,
+            tl,
+            pal_off,
+            b: *b,
+        });
+        Ok(())
+    }
+
+    /// Geçiş 1: `cf` içindeki dekuantize katsayıları seyrek biçimde banda yazar ve `cf`'yi
+    /// sıfırlar (geçiş 2'de itx sıfırlar; burada itx yok).
+    fn tape_coef_yaz(&mut self, eob: i32, txtp: u8, tx: u8) -> Result<()> {
+        let dim = &t::TXFM_DIMENSIONS[usize::from(tx)];
+        let area = (usize::from(dim[0]) * 4).min(32) * (usize::from(dim[1]) * 4).min(32);
+        let Some(tape) = self.tape.as_mut() else {
+            return Err(Error::InvalidData("iki geçiş: bant yok"));
+        };
+        let ek = if eob >= 0 { 2 + 2 * area } else { 1 };
+        if tape.coefs.len().saturating_add(ek) > BANT_KATSAYI_TAVANI {
+            return Err(bellek_hatasi(ek * 4));
+        }
+        tape.coefs
+            .try_reserve(ek)
+            .map_err(|_| bellek_hatasi(ek * 4))?;
+        tape.coefs
+            .push(((eob + 1) as u32 | (u32::from(txtp) << 16)) as i32);
+        if eob >= 0 {
+            let n_pos = tape.coefs.len();
+            tape.coefs.push(0);
+            let mut n = 0i32;
+            for (rc, v) in self.scratch.cf[..area].iter_mut().enumerate() {
+                if *v != 0 {
+                    tape.coefs.push(rc as i32);
+                    tape.coefs.push(*v);
+                    *v = 0;
+                    n += 1;
+                }
+            }
+            tape.coefs[n_pos] = n;
+        }
+        Ok(())
+    }
+
+    /// Geçiş 2: bir dönüşüm bloğunun katsayılarını banttan `cf`'ye yükler.
+    /// `(eob, txtp)` döner.
+    fn tape_coef_oku(&mut self) -> Result<(i32, u8)> {
+        let Some(tape) = self.tape.as_mut() else {
+            return Err(Error::InvalidData("iki geçiş: bant yok"));
+        };
+        let bozuk = || Error::InvalidData("iki geçiş: katsayı bandı tutarsız");
+        let hdr = *tape.coefs.get(tape.rd).ok_or_else(bozuk)? as u32;
+        tape.rd += 1;
+        let eob = (hdr & 0xffff) as i32 - 1;
+        let txtp = (hdr >> 16) as u8;
+        if eob >= 0 {
+            let n = *tape.coefs.get(tape.rd).ok_or_else(bozuk)? as usize;
+            tape.rd += 1;
+            let src = tape.coefs.get(tape.rd..tape.rd + 2 * n).ok_or_else(bozuk)?;
+            let cf = &mut self.scratch.cf;
+            for p in src.chunks_exact(2) {
+                *cf.get_mut(p[0] as usize).ok_or_else(bozuk)? = p[1];
+            }
+            tape.rd += 2 * n;
+        }
+        Ok((eob, txtp))
+    }
+
+    /// Intra hızlı katsayı yolunun iki geçişli gövdesi (`decode_tx_coefs_fast` yerine).
+    #[cold]
+    #[inline(never)]
+    pub(super) fn tx_coefs_fast_iki(
+        &mut self,
+        msac: &mut MsacContext<'_>,
+        cdf: &mut CdfContext,
+        ctx: &TxLoopCtx<'_>,
+        dst_off: usize,
+        bx: usize,
+        by: usize,
+    ) -> Result<()> {
+        if self.pass == 2 {
+            let (eob, txtp) = self.tape_coef_oku()?;
+            return self.tx_itx_p2(ctx.plane, ctx.tx_size, eob, txtp, dst_off);
+        }
+        let bx4 = bx & 31;
+        let by4 = by & 31;
+        let ai = bx >> 5;
+        let plane = ctx.plane;
+        let chroma = plane != 0;
+        let (ctw, cth, cbx4, cby4) = if chroma {
+            (
+                ctx.txw.min((self.bw - bx + self.ss_hor) >> self.ss_hor),
+                ctx.txh.min((self.bh - by + self.ss_ver) >> self.ss_ver),
+                chroma_ctx4(bx4, self.ss_hor),
+                chroma_ctx4(by4, self.ss_ver),
+            )
+        } else {
+            (
+                ctx.txw.min(self.bw - bx),
+                ctx.txh.min(self.bh - by),
+                bx4,
+                by4,
+            )
+        };
+        let (a, l): (&[u8], &[u8]) = if chroma {
+            let pl = plane - 1;
+            (
+                &self.blocks.above[self.above_base + ai].ccoef[pl][cbx4..],
+                &self.blocks.left.ccoef[pl][cby4..],
+            )
+        } else {
+            (
+                &self.blocks.above[self.above_base + ai].lcoef[bx4..],
+                &self.blocks.left.lcoef[by4..],
+            )
+        };
+        let result = crate::decode::coef::decode_coefs(
+            msac,
+            cdf,
+            &ctx.env,
+            ctx.tx,
+            ctx.bs,
+            ctx.y_mode_nofilt,
+            ctx.uv_mode,
+            plane,
+            a,
+            l,
+            &mut self.scratch.cf,
+            &mut self.scratch.levels,
+        );
+        let res_ctx = result.res_ctx;
+        if chroma {
+            let pl = plane - 1;
+            let above_idx = self.above_base + ai;
+            fill_small(
+                &mut self.blocks.above[above_idx].ccoef[pl],
+                cbx4,
+                ctw,
+                res_ctx,
+            );
+            fill_small(&mut self.blocks.left.ccoef[pl], cby4, cth, res_ctx);
+        } else {
+            let above_idx = self.above_base + ai;
+            fill_small(&mut self.blocks.above[above_idx].lcoef, bx4, ctw, res_ctx);
+            fill_small(&mut self.blocks.left.lcoef, by4, cth, res_ctx);
+        }
+        self.tape_coef_yaz(result.eob, result.txtp, ctx.tx)
+    }
+
+    /// Geçiş 1: inter yaprağın katsayılarını yazar (`decode_coefs` + bağlam sonrası).
+    pub(super) fn leaf_p1_yaz(&mut self, eob: i32, txtp: u8, tx: u8) -> Result<()> {
+        self.tape_coef_yaz(eob, txtp, tx)
+    }
+
+    /// Geçiş 2: inter yaprak — katsayılar banttan, itx yapılır.
+    pub(super) fn leaf_p2(&mut self, plane: usize, tx: u8, dst_off: usize) -> Result<(i32, u8)> {
+        let (eob, txtp) = self.tape_coef_oku()?;
+        let Some(tx_size) = TxSize::from_index(usize::from(tx)) else {
+            return Err(Error::InvalidData("geçersiz tx boyutu"));
+        };
+        self.tx_itx_p2(plane, tx_size, eob, txtp, dst_off)?;
+        Ok((eob, txtp))
+    }
+
+    /// Geçiş 2: `cf` yüklüyse itx uygular.
+    fn tx_itx_p2(
+        &mut self,
+        plane: usize,
+        tx_size: TxSize,
+        eob: i32,
+        txtp: u8,
+        dst_off: usize,
+    ) -> Result<()> {
+        if eob < 0 {
+            return Ok(());
+        }
+        let Some(tx_type) = TxType::from_index(usize::from(txtp)) else {
+            return Err(Error::InvalidData("geçersiz tx türü"));
+        };
+        let itx = self.bdsp.itx().itxfm_add[tx_size.index()][tx_type.index()];
+        let stride = self.pic.stride[plane];
+        let dst = &mut self.pic.data[plane];
+        itx(
+            &mut dst[dst_off..],
+            stride,
+            &mut self.scratch.cf,
+            eob as usize,
+            tx_size,
+            tx_type,
+            self.bd,
+        );
+        Ok(())
+    }
+
+    /// Geçiş 1: intra bloğun katsayı gezintisi (dav1d `read_coef_blocks`). `recon_b_intra`
+    /// ile aynı parça/dönüşüm sırasıyla `decode_coefs` çağırır ama piksele dokunmaz.
+    pub(super) fn intra_katsayi_p1(
+        &mut self,
+        msac: &mut MsacContext<'_>,
+        cdf: &mut CdfContext,
+        bs: u8,
+        b: &Av1Block,
+    ) -> Result<()> {
+        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
+        let bw4 = usize::from(b_dim[0]);
+        let bh4 = usize::from(b_dim[1]);
+        let bx0 = self.bx;
+        let by0 = self.by;
+        let bx4 = bx0 & 31;
+        let by4 = by0 & 31;
+        let ai = bx0 >> 5;
+        let w4 = bw4.min(self.bw - bx0);
+        let h4 = bh4.min(self.bh - by0);
+        let ss_hor = self.ss_hor;
+        let ss_ver = self.ss_ver;
+        let cw4 = (w4 + ss_hor) >> ss_hor;
+        let ch4 = (h4 + ss_ver) >> ss_ver;
+        let has_chroma =
+            self.has_chroma && (bw4 > ss_hor || bx0 & 1 != 0) && (bh4 > ss_ver || by0 & 1 != 0);
+        if b.skip {
+            let above_idx = self.above_base + ai;
+            fill_small(&mut self.blocks.above[above_idx].lcoef, bx4, w4, 0x40);
+            fill_small(&mut self.blocks.left.lcoef, by4, h4, 0x40);
+            if has_chroma {
+                let cbx4 = bx4 >> ss_hor;
+                let cby4 = by4 >> ss_ver;
+                for pl in 0..2 {
+                    fill_small(&mut self.blocks.above[above_idx].ccoef[pl], cbx4, cw4, 0x40);
+                    fill_small(&mut self.blocks.left.ccoef[pl], cby4, ch4, 0x40);
+                }
+            }
+            return Ok(());
+        }
+        let t_dim = t::TXFM_DIMENSIONS[usize::from(b.tx)];
+        let uv_t_dim = t::TXFM_DIMENSIONS[usize::from(b.uvtx)];
+        let (txw, txh) = (usize::from(t_dim[0]), usize::from(t_dim[1]));
+        let (uv_txw, uv_txh) = (usize::from(uv_t_dim[0]), usize::from(uv_t_dim[1]));
+        let bd = self.bd;
+        let seg_id = usize::from(b.seg_id);
+        let dq_seg = self.dq[seg_id];
+        let y_mode_nofilt = if b.y_mode == FILTER_PRED {
+            t::FILTER_MODE_TO_Y_MODE[b.y_angle.clamp(0, 4) as usize]
+        } else {
+            b.y_mode
+        };
+        let tx_size_y = TxSize::from_index(usize::from(b.tx))
+            .ok_or(Error::InvalidData("geçersiz tx boyutu"))?;
+        let tx_size_uv = if has_chroma {
+            TxSize::from_index(usize::from(b.uvtx))
+                .ok_or(Error::InvalidData("geçersiz tx boyutu"))?
+        } else {
+            TxSize::Tx4x4
+        };
+        let env_base = CoefEnv {
+            lossless: self.hdr.segmentation.lossless[seg_id],
+            reduced_txtp: self.hdr.reduced_txtp_set,
+            seg_qidx: self.hdr.segmentation.qidx[seg_id],
+            bit_depth: bd,
+            ss_ver: ss_ver != 0,
+            ss_hor: ss_hor != 0,
+            dq: &dq_seg,
+            qm: if self.hdr.quant.qm {
+                Some(crate::decode::coef::QmSel {
+                    level: self.hdr.quant.qm_y,
+                    class: 0,
+                    tx: b.tx,
+                })
+            } else {
+                None
+            },
+            inter: !b.intra,
+            txtp_hint: 0,
+        };
+        let tx_ctx_y = TxLoopCtx {
+            env: env_base,
+            tx_size: tx_size_y,
+            bs,
+            y_mode_nofilt,
+            uv_mode: b.uv_mode,
+            plane: 0,
+            tx: b.tx,
+            txw,
+            txh,
+        };
+        let mut init_y = 0usize;
+        while init_y < h4 {
+            let sub_h4 = h4.min(init_y + 16);
+            let sub_ch4 = ch4.min((init_y + 16) >> ss_ver);
+            let mut init_x = 0usize;
+            while init_x < w4 {
+                let sub_w4 = w4.min(init_x + 16);
+                let mut y = init_y;
+                while y < sub_h4 {
+                    let mut x = init_x;
+                    while x < sub_w4 {
+                        self.tx_coefs_fast_iki(msac, cdf, &tx_ctx_y, 0, bx0 + x, by0 + y)?;
+                        x += txw;
+                    }
+                    y += txh;
+                }
+                if has_chroma {
+                    let sub_cw4 = cw4.min((init_x + 16) >> ss_hor);
+                    for pl in 0..2 {
+                        let tx_ctx_uv = TxLoopCtx {
+                            env: CoefEnv {
+                                qm: if self.hdr.quant.qm {
+                                    Some(crate::decode::coef::QmSel {
+                                        level: if pl == 0 {
+                                            self.hdr.quant.qm_u
+                                        } else {
+                                            self.hdr.quant.qm_v
+                                        },
+                                        class: 1,
+                                        tx: b.uvtx,
+                                    })
+                                } else {
+                                    None
+                                },
+                                ..env_base
+                            },
+                            tx_size: tx_size_uv,
+                            bs,
+                            y_mode_nofilt,
+                            uv_mode: b.uv_mode,
+                            plane: 1 + pl,
+                            tx: b.uvtx,
+                            txw: uv_txw,
+                            txh: uv_txh,
+                        };
+                        let mut y = init_y >> ss_ver;
+                        while y < sub_ch4 {
+                            let mut x = init_x >> ss_hor;
+                            while x < sub_cw4 {
+                                self.tx_coefs_fast_iki(
+                                    msac,
+                                    cdf,
+                                    &tx_ctx_uv,
+                                    0,
+                                    bx0 + (x << ss_hor),
+                                    by0 + (y << ss_ver),
+                                )?;
+                                x += uv_txw;
+                            }
+                            y += uv_txh;
+                        }
+                    }
+                }
+                init_x += 16;
+            }
+            init_y += 16;
+        }
+        Ok(())
+    }
+
+    /// Geçiş 2'de intra blok için palet durumunu banttan geri yükler.
+    fn p2_pal_yukle(&mut self, rec: &BlkRec) -> Result<()> {
+        if rec.pal_off == u32::MAX {
+            return Ok(());
+        }
+        let bozuk = || Error::InvalidData("iki geçiş: palet bandı tutarsız");
+        let b = &rec.b;
+        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(rec.bs)];
+        let (bw4, bh4) = (usize::from(b_dim[0]), usize::from(b_dim[1]));
+        let (ss_hor, ss_ver) = (self.ss_hor, self.ss_ver);
+        let has_chroma = self.has_chroma
+            && (bw4 > ss_hor || self.bx & 1 != 0)
+            && (bh4 > ss_ver || self.by & 1 != 0);
+        let n_y = if b.pal_sz[0] != 0 {
+            (bw4 * 4) * (bh4 * 4) / 2
+        } else {
+            0
+        };
+        let n_uv = if has_chroma && b.pal_sz[1] != 0 {
+            let cbw4 = (bw4 + ss_hor) >> ss_hor;
+            let cbh4 = (bh4 + ss_ver) >> ss_ver;
+            (cbw4 * 4) * (cbh4 * 4) / 2
+        } else {
+            0
+        };
+        let Some(tape) = self.tape.as_ref() else {
+            return Err(bozuk());
+        };
+        let off = rec.pal_off as usize;
+        let src = tape.pal.get(off..off + 48 + n_y + n_uv).ok_or_else(bozuk)?;
+        for pl in 0..3 {
+            for c in 0..8 {
+                let i = (pl * 8 + c) * 2;
+                self.pal[pl][c] = u16::from_le_bytes([src[i], src[i + 1]]);
+            }
+        }
+        self.scratch.pal_idx_y[..n_y].copy_from_slice(&src[48..48 + n_y]);
+        self.scratch.pal_idx_uv[..n_uv].copy_from_slice(&src[48 + n_y..48 + n_y + n_uv]);
+        Ok(())
+    }
+
+    /// Geçiş 2'de tahminin okuduğu komşu bağlamını günceller (dav1d `decode_b` geçiş 2 dalı).
+    fn p2_baglam(&mut self, rec: &BlkRec) {
+        let b = &rec.b;
+        let bs = rec.bs;
+        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
+        let (bw4, bh4) = (usize::from(b_dim[0]), usize::from(b_dim[1]));
+        let bx4 = self.bx & 31;
+        let by4 = self.by & 31;
+        let ai = self.above_base + (self.bx >> 5);
+        let (ss_hor, ss_ver) = (self.ss_hor, self.ss_ver);
+        let has_chroma = self.has_chroma
+            && (bw4 > ss_hor || self.bx & 1 != 0)
+            && (bh4 > ss_ver || self.by & 1 != 0);
+        let (cbx4, cby4) = (bx4 >> ss_hor, by4 >> ss_ver);
+        let (cbw4, cbh4) = ((bw4 + ss_hor) >> ss_hor, (bh4 + ss_ver) >> ss_ver);
+        let (nw, nh) = (1usize << b_dim[2], 1usize << b_dim[3]);
+        match rec.kind {
+            KIND_INTRA => {
+                let y_mode_nofilt = if b.y_mode == FILTER_PRED {
+                    DC_PRED
+                } else {
+                    b.y_mode
+                };
+                let a = &mut self.blocks.above[ai];
+                fill_small(&mut a.mode, bx4, nw, y_mode_nofilt);
+                fill_small(&mut a.intra, bx4, nw, 1);
+                let l = &mut self.blocks.left;
+                fill_small(&mut l.mode, by4, nh, y_mode_nofilt);
+                fill_small(&mut l.intra, by4, nh, 1);
+                if has_chroma {
+                    fill_small(&mut self.blocks.above[ai].uvmode, cbx4, cbw4, b.uv_mode);
+                    fill_small(&mut self.blocks.left.uvmode, cby4, cbh4, b.uv_mode);
+                }
+            }
+            KIND_INTER => {
+                let a = &mut self.blocks.above[ai];
+                fill_small(&mut a.filter[0], bx4, nw, b.filter[0]);
+                fill_small(&mut a.filter[1], bx4, nw, b.filter[1]);
+                fill_small(&mut a.intra, bx4, nw, 0);
+                let l = &mut self.blocks.left;
+                fill_small(&mut l.filter[0], by4, nh, b.filter[0]);
+                fill_small(&mut l.filter[1], by4, nh, b.filter[1]);
+                fill_small(&mut l.intra, by4, nh, 0);
+                if has_chroma {
+                    fill_small(&mut self.blocks.above[ai].uvmode, cbx4, cbw4, DC_PRED);
+                    fill_small(&mut self.blocks.left.uvmode, cby4, cbh4, DC_PRED);
+                }
+            }
+            _ => {
+                let a = &mut self.blocks.above[ai];
+                fill_small(&mut a.mode, bx4, nw, DC_PRED);
+                fill_small(&mut a.intra, bx4, nw, 0);
+                let l = &mut self.blocks.left;
+                fill_small(&mut l.mode, by4, nh, DC_PRED);
+                fill_small(&mut l.intra, by4, nh, 0);
+                if has_chroma {
+                    fill_small(&mut self.blocks.above[ai].uvmode, cbx4, cbw4, DC_PRED);
+                    fill_small(&mut self.blocks.left.uvmode, cby4, cbh4, DC_PRED);
+                }
+            }
+        }
+    }
+
+    /// Karo çözümü, iki geçişli: geçiş 1 (`decode_tile`, piksel yok) ardından geçiş 2.
+    ///
+    /// `p1_bitti`, geçiş 1'in başarıyla bittiği anda (CDF ve karo bağlamları kesinleşti; geçiş 2
+    /// başlamadan) çağrılır: M4c2'de geçiş 2'yi başka bir iş parçacığına devretme noktası.
+    pub(super) fn decode_tile_iki_gecis(
+        &mut self,
+        tile_row: usize,
+        tile_col: usize,
+        data: &[u8],
+        cdf: &mut CdfContext,
+        p1_bitti: Option<&mut dyn FnMut(&CdfContext) -> Result<()>>,
+    ) -> Result<()> {
+        self.tape = Some(TileTape::new());
+        self.pass = 1;
+        let t0 = crate::decode::zaman::simdi();
+        let r1 = self.decode_tile(tile_row, tile_col, data, cdf, None);
+        self.pass = 0;
+        r1?;
+        crate::decode::zaman::bekleme("p1", 0, (tile_row * 16 + tile_col) as u64, t0);
+        if let Some(kanca) = p1_bitti {
+            kanca(cdf)?;
+        }
+        let t1 = crate::decode::zaman::simdi();
+        self.pass = 2;
+        let r2 = self.recon_tile_p2(tile_row, cdf);
+        self.pass = 0;
+        crate::decode::zaman::bekleme("p2", 0, (tile_row * 16 + tile_col) as u64, t1);
+        // Bant karo bitince bırakılır (bir sonraki karo/kare yeniden tahsis eder).
+        if let Some(tape) = self.tape.take() {
+            BANT_ENCOK_BAYT.fetch_max(tape.bayt(), core::sync::atomic::Ordering::Relaxed);
+        }
+        r2
+    }
+
+    /// Geçiş 2: karonun kayıtlarını çözüm sırasıyla yeniden oynatır.
+    fn recon_tile_p2(&mut self, tile_row: usize, cdf: &mut CdfContext) -> Result<()> {
+        let _ = tile_row;
+        let keyframe = matches!(self.hdr.frame_type, FrameType::Key | FrameType::Intra);
+        // Karo başında bağlamlar (geçiş 1 sonunda kirli) yeniden kurulur.
+        let lo = self.above_base + (self.col_start >> 5);
+        let hi = self.above_base + self.col_end.div_ceil(32);
+        self.blocks.reset_for_tile(lo, hi, keyframe);
+        let n = match self.tape.as_mut() {
+            Some(tape) => {
+                tape.rd = 0;
+                tape.recs.len()
+            }
+            None => return Err(Error::InvalidData("iki geçiş: bant yok")),
+        };
+        let isa = self.dsp.msac_isa();
+        let mut msac = MsacContext::init_with_isa(&[], true, isa);
+        let mut cur_sby = usize::MAX;
+        let mut sonuc = Ok(());
+        for i in 0..n {
+            let Some(rec) = self.tape.as_ref().map(|t| t.recs[i]) else {
+                break;
+            };
+            let sby = rec.by as usize >> self.sb_shift;
+            if sby != cur_sby {
+                cur_sby = sby;
+                reset_context(&mut self.blocks.left, keyframe);
+                self.blocks.left_pal = [[[0u16; 8]; 3]; 32];
+                self.blocks.left_pal_uv_sz = [0u8; 32];
+            }
+            self.bx = rec.bx as usize;
+            self.by = rec.by as usize;
+            self.tl_4x4_filter = rec.tl;
+            if let Err(e) = self.p2_blok(&rec, &mut msac, cdf) {
+                sonuc = Err(e);
+                break;
+            }
+            self.p2_baglam(&rec);
+        }
+        sonuc
+    }
+
+    fn p2_blok(
+        &mut self,
+        rec: &BlkRec,
+        msac: &mut MsacContext<'_>,
+        cdf: &mut CdfContext,
+    ) -> Result<()> {
+        let mut b = rec.b;
+        match rec.kind {
+            KIND_INTRA => {
+                self.p2_pal_yukle(rec)?;
+                self.recon_b_intra(msac, cdf, rec.bs, rec.edge, &b)
+            }
+            KIND_INTER => self.recon_b_inter_real(msac, cdf, rec.bs, &b),
+            _ => self.recon_b_inter_intrabc(msac, cdf, rec.bs, &mut b),
+        }
+    }
+}
+
+/// Karo bandının görülen en büyük ayak izi (bayt; tanılama).
+pub(crate) static BANT_ENCOK_BAYT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// İki geçişli çözüm kipi (`AV1OXIDE_M4_IKIGECIS`: `0` kapalı, `1` her yolda zorla, aksi
+/// hâlde otomatik = çok karolu + kare paralelliği).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Kip {
+    Kapali,
+    Zorla,
+    Otomatik,
+}
+
+#[cfg(feature = "std")]
+pub(crate) fn kip() -> Kip {
+    use std::sync::OnceLock;
+    static K: OnceLock<Kip> = OnceLock::new();
+    *K.get_or_init(|| match std::env::var("AV1OXIDE_M4_IKIGECIS").as_deref() {
+        Ok("0") => Kip::Kapali,
+        Ok("1") => Kip::Zorla,
+        _ => Kip::Otomatik,
+    })
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) fn kip() -> Kip {
+    Kip::Kapali
+}

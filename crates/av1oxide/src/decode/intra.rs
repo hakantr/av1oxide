@@ -70,6 +70,8 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod iki_gecis;
+
 // --- kare düzeyi sabitler -------------------------------------------------
 
 /// `BL_128X128`.
@@ -2519,6 +2521,10 @@ struct Dec<'a> {
     refrefpoc: [[u8; 7]; 7],
     /// `t->tl_4x4_filter` — önceki inter bloğun 2B filtresi.
     tl_4x4_filter: u8,
+    /// İki geçişli çözüm: 0 = tek geçiş, 1 = ayrıştırma, 2 = geri çatım ([`iki_gecis`]).
+    pass: u8,
+    /// Geçiş 1 çıktısı / geçiş 2 girdisi (yalnız iki geçişli karolarda dolu).
+    tape: Option<iki_gecis::TileTape>,
     /// `f->svc[7][2]` — ölçekli referans ölçek/adım çarpanları.
     svc: [[ScalableMotionParams; 2]; 7],
     /// Kare başına `[referans][düzlem]` MC geometrisi ([`McGeo`]).
@@ -3361,6 +3367,8 @@ impl<'a> Dec<'a> {
             refpoc: [0; 7],
             refrefpoc: [[0; 7]; 7],
             tl_4x4_filter: 0,
+            pass: 0,
+            tape: None,
             svc: [[ScalableMotionParams::default(); 2]; 7],
             mc_geo: [[McGeo::default(); 3]; 7],
             mc_avail: [[i32::MAX; 3]; 7],
@@ -3691,6 +3699,7 @@ impl<'a> Dec<'a> {
         cdf_in: &CdfContext,
         tile_cdfs: &mut Vec<CdfContext>,
         mut satir_bitti: SatirKancasi<'_, 'a>,
+        iki_gecis: bool,
     ) -> Result<()> {
         let n_cols = usize::from(hdr.tiling.cols);
         let n_rows = usize::from(hdr.tiling.rows);
@@ -3703,15 +3712,19 @@ impl<'a> Dec<'a> {
                 if idx > 0 {
                     cdf.copy_from(cdf_in);
                 }
-                self.decode_tile(
-                    tile_row,
-                    tile_col,
-                    tiles[idx],
-                    &mut cdf,
-                    satir_bitti
-                        .as_mut()
-                        .map(|f| &mut **f as &mut dyn FnMut(&Self, usize)),
-                )?;
+                if iki_gecis && satir_bitti.is_none() {
+                    self.decode_tile_iki_gecis(tile_row, tile_col, tiles[idx], &mut cdf, None)?;
+                } else {
+                    self.decode_tile(
+                        tile_row,
+                        tile_col,
+                        tiles[idx],
+                        &mut cdf,
+                        satir_bitti
+                            .as_mut()
+                            .map(|f| &mut **f as &mut dyn FnMut(&Self, usize)),
+                    )?;
+                }
                 if idx == upd {
                     tile_cdfs.push(cdf.clone());
                 }
@@ -4734,7 +4747,12 @@ impl<'a> Dec<'a> {
             }
 
             // --- yeniden yapılandırma -----------------------------------------
-            self.recon_b_intra(msac, cdf, bs, edge_flags, &b)?;
+            if self.pass == 1 {
+                self.p1_kayit(iki_gecis::KIND_INTRA, bs, edge_flags, &b)?;
+                self.intra_katsayi_p1(msac, cdf, bs, &b)?;
+            } else {
+                self.recon_b_intra(msac, cdf, bs, edge_flags, &b)?;
+            }
             // dav1d `decode.c:1268-1270`: inter/switch karelerde ve intrabc'e
             // izin verilen karelerde intra bloklar da refmvs ızgarasına
             // `splat_intraref` ile yazılır.
@@ -6390,6 +6408,9 @@ impl<'a> Dec<'a> {
         bx: usize,
         by: usize,
     ) -> Result<()> {
+        if self.pass != 0 {
+            return self.tx_coefs_fast_iki(msac, cdf, ctx, dst_off, bx, by);
+        }
         let bx4 = bx & 31;
         let by4 = by & 31;
         let ai = bx >> 5;
@@ -7605,6 +7626,10 @@ impl<'a> Dec<'a> {
             && (bh4 > ss_ver || self.by & 1 != 0);
         let mv = b.mv[0];
 
+        if self.pass == 1 {
+            self.p1_kayit(iki_gecis::KIND_INTRABC, bs, 0, b)?;
+            return self.recon_b_inter_coefs(msac, cdf, bs, b);
+        }
         // --- tahmin -------------------------------------------------------
         self.intrabc_mc_plane(0, bw4, bh4, self.bx, self.by, mv);
         if has_chroma {
@@ -7887,6 +7912,9 @@ impl<'a> Dec<'a> {
         by: usize,
         txtp_hint: u8,
     ) -> Result<(i32, u8)> {
+        if self.pass == 2 {
+            return self.leaf_p2(plane, tx, dst_off);
+        }
         let bx4 = bx & 31;
         let by4 = by & 31;
         let ai = bx >> 5;
@@ -7976,6 +8004,10 @@ impl<'a> Dec<'a> {
                 result.res_ctx,
             );
             fill_small(&mut self.blocks.left.lcoef, by4, cth, result.res_ctx);
+        }
+        if self.pass == 1 {
+            self.leaf_p1_yaz(result.eob, result.txtp, tx)?;
+            return Ok((result.eob, result.txtp));
         }
         if result.eob >= 0 {
             let Some(tx_size) = TxSize::from_index(usize::from(tx)) else {
@@ -9106,6 +9138,9 @@ impl<'a> Dec<'a> {
         self.read_vartx_tree(msac, cdf, bs, b)?;
 
         // --- yeniden yapılandırma (`recon_tmpl.c:1557-2040`) -------------
+        if self.pass == 1 {
+            self.p1_kayit(iki_gecis::KIND_INTER, bs, edge_flags, b)?;
+        }
         self.recon_b_inter_real(msac, cdf, bs, b)?;
         self.create_lf_mask(bs, b, false);
 
@@ -11351,7 +11386,12 @@ impl<'a> Dec<'a> {
         // ISA'ya göre ayrık tahmin gövdeleri: AVX512ICL doğrudan put/prep gövdeleri
         // yalnız `ICL = true` kopyalarına satır içi açılır; AVX2/SSSE3/skaler
         // yol onların yazmaç baskısını ve çerçeve büyümesini taşımaz.
-        if self.bdsp.mc_icl() {
+        if self.pass == 1 {
+            // Ayrıştırma geçişi: tahmin yok; yalnız `tl_4x4_filter` izlenir (geçiş 2 aynı değeri görsün).
+            if b.comp_type == COMP_INTER_NONE {
+                self.tl_4x4_filter = b.filter2d;
+            }
+        } else if self.bdsp.mc_icl() {
             self.recon_b_inter_tahmin::<true>(bs, b)?;
         } else {
             self.recon_b_inter_tahmin::<false>(bs, b)?;
@@ -12434,6 +12474,16 @@ pub(crate) fn decode_frame(
     let dt = dsp_trace();
     let trace_active = dt.on || dt.refmvs_trace || dt.lf_blk || cfg!(feature = "msac-trace");
     let parallel_tiles = pool.is_parallel() && n_tiles > 1 && !trace_active;
+    // İki geçişli çözüm (M4c1): ayrıştırma / geri çatım ayrımı. Tanılama izleri, probe ve bellek
+    // bütçesi varken kapalı (bant bütçe dışı tahsis eder); aksi hâlde ortam kipine göre.
+    let iki_gecis = !trace_active
+        && !probe::enabled()
+        && !has_limit
+        && match iki_gecis::kip() {
+            iki_gecis::Kip::Kapali => false,
+            iki_gecis::Kip::Zorla => true,
+            iki_gecis::Kip::Otomatik => parallel_tiles && erken.is_some(),
+        };
 
     let mut dec = Dec::new(
         seq,
@@ -12481,7 +12531,7 @@ pub(crate) fn decode_frame(
     let run_cdef = inloop_filters.contains(crate::api::InloopFilters::CDEF) && !dt.cdef_off;
     let run_lr = inloop_filters.contains(crate::api::InloopFilters::RESTORATION) && !dt.lr_off;
     // SB satırı boru hattı: son süzgeçler giriş çözümüyle örtüşür (bkz. `decode::sbpipe`).
-    let boru = if parallel_tiles || n_tiles != 1 || trace_active {
+    let boru = if parallel_tiles || n_tiles != 1 || trace_active || iki_gecis {
         None
     } else {
         boru_uygun(&dec, hdr, pool, run_deblock, run_cdef, run_lr)
@@ -12580,6 +12630,7 @@ pub(crate) fn decode_frame(
             pool,
             cancel.cloned(),
             erken_yayin.as_ref().map(|e| &e.rf.cdf),
+            iki_gecis,
         )?;
         // Karo çözümü ve birleştirme bitti: tmvs ızgarası ve segment haritası kesinleşti (süzgeçler
         // sürerken bağımlı kare bunları hemen kullanabilir). Izgara sıfır kopyayla benimsenir.
@@ -12609,7 +12660,7 @@ pub(crate) fn decode_frame(
             erken_yayin.take(),
         )?;
     } else {
-        dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, None)?;
+        dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, None, iki_gecis)?;
     }
     // --- deblocking (`recon_tmpl.c:1987-2020`): kare bittikten sonra,
     // SB satırı sırasıyla önce dikey sonra yatay kenarlar. Intra tahmin
@@ -13119,7 +13170,7 @@ fn boru_hatti_coz(
                         );
                     }
                 };
-                dec.decode_tiles_sirali(hdr, tiles, cdf_in, tile_cdfs, Some(&mut kanca))
+                dec.decode_tiles_sirali(hdr, tiles, cdf_in, tile_cdfs, Some(&mut kanca), false)
             };
             // Karo çözümü bitti: tmvs'nin kalan satırları, kare sonu CDF'si ve segmap kesinleşti
             // (süzgeç kuyruğu sürerken bağımlı kare bunları hemen kullanabilir).
@@ -13263,6 +13314,7 @@ fn decode_tiles_parallel(
     pool: &crate::thread::WorkerPool,
     cancel: Option<Arc<core::sync::atomic::AtomicBool>>,
     erken_cdf: Option<&crate::decode::progress::Late<CdfContext>>,
+    iki_gecis: bool,
 ) -> Result<()> {
     use crate::sync::Mutex;
     let mut cdf_yayinlandi = false;
@@ -13922,6 +13974,8 @@ fn decode_tiles_parallel(
                 refpoc,
                 refrefpoc,
                 tl_4x4_filter: 0,
+                pass: 0,
+                tape: None,
                 svc,
                 mc_geo,
                 mc_avail,
@@ -13937,7 +13991,11 @@ fn decode_tiles_parallel(
                 qmatrix_frame,
                 strict_std_compliance,
             };
-            let res = tdec.decode_tile(w.tile_row, w.tile_col, &w.data, &mut w.cdf, None);
+            let res = if iki_gecis {
+                tdec.decode_tile_iki_gecis(w.tile_row, w.tile_col, &w.data, &mut w.cdf, None)
+            } else {
+                tdec.decode_tile(w.tile_row, w.tile_col, &w.data, &mut w.cdf, None)
+            };
             w.data = Vec::new();
             let Dec {
                 pic,
