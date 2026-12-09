@@ -27,8 +27,8 @@ use super::giris::store_i16x8;
 use crate::cpu::NeonToken;
 use crate::dsp::arm::cdef::{
     CDEF_DIRECTIONS_8, CDEF_DIRECTIONS_16, PAD_BASE, PAD_BASE_4, PAD_FILL_16, PAD_STRIDE,
-    PAD_STRIDE_4, cdef_constrain_i16x8, cdef_filter_core_8lanes, cdef_load_tmp_w4_2rows,
-    cdef_load_tmp_w8, compute_dir_from_rows_neon,
+    PAD_STRIDE_4, TMP4_LEN, TMP8_LEN, Tmp4, Tmp8, cdef_constrain_i16x8, cdef_filter_core_8lanes,
+    cdef_load_tmp_w4_2rows, cdef_load_tmp_w8, compute_dir_from_rows_neon,
 };
 use crate::dsp::arm::mem;
 use crate::dsp::cdef::{
@@ -164,7 +164,7 @@ fn cdef_find_dir_16bpc_neon(img: &[u8], stride: usize, bit_depth: CdefBitDepth) 
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn copy_row8_16bpc(tmp: &mut [i16; 256], t_idx: usize, src: &[u8], byte_off: usize) {
+fn copy_row8_16bpc(tmp: &mut Tmp8, t_idx: usize, src: &[u8], byte_off: usize) {
     if let Some(s16) = src.get(byte_off..).and_then(|s| s.first_chunk::<16>())
         && let Some(d8) = tmp.get_mut(t_idx..).and_then(|d| d.first_chunk_mut::<8>())
     {
@@ -174,7 +174,7 @@ fn copy_row8_16bpc(tmp: &mut [i16; 256], t_idx: usize, src: &[u8], byte_off: usi
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn copy_row4_16bpc(tmp: &mut [i16; 128], t_idx: usize, src: &[u8], byte_off: usize) {
+fn copy_row4_16bpc(tmp: &mut Tmp4, t_idx: usize, src: &[u8], byte_off: usize) {
     if let Some(s8) = src.get(byte_off..).and_then(|s| s.first_chunk::<8>())
         && let Some(d4) = tmp.get_mut(t_idx..).and_then(|d| d.first_chunk_mut::<4>())
     {
@@ -188,7 +188,7 @@ fn copy_row4_16bpc(tmp: &mut [i16; 128], t_idx: usize, src: &[u8], byte_off: usi
 
 #[target_feature(enable = "neon")]
 fn pad_w8_16bpc_into_tmp<const H: usize>(
-    tmp: &mut [i16; 256],
+    tmp: &mut Tmp8,
     dst: &[u8],
     stride: usize,
     left: &[u8],
@@ -363,7 +363,7 @@ fn pad_w8_16bpc_into_tmp<const H: usize>(
 
 #[target_feature(enable = "neon")]
 fn pad_w4_16bpc_into_tmp<const H: usize>(
-    tmp: &mut [i16; 128],
+    tmp: &mut Tmp4,
     dst: &[u8],
     stride: usize,
     left: &[u8],
@@ -523,7 +523,7 @@ fn pad_w4_16bpc_into_tmp<const H: usize>(
 fn run_w8_16bpc_loop<const H: usize, const PRI: bool, const SEC: bool>(
     dst: &mut [u8],
     stride: usize,
-    tmp: &[i16; 256],
+    tmp: &Tmp8,
     dir: usize,
     v_pri_thresh: uint16x8_t,
     v_sec_thresh: uint16x8_t,
@@ -567,7 +567,7 @@ fn run_w8_16bpc_loop<const H: usize, const PRI: bool, const SEC: bool>(
 fn run_w4_16bpc_loop<const H: usize, const PRI: bool, const SEC: bool>(
     dst: &mut [u8],
     stride: usize,
-    tmp: &[i16; 128],
+    tmp: &Tmp4,
     dir: usize,
     v_pri_thresh: uint16x8_t,
     v_sec_thresh: uint16x8_t,
@@ -657,9 +657,9 @@ fn cdef_filter_16bpc_neon<const BPC: u32, const W: usize, const H: usize>(
 
     if W == 8 {
         let mut tmp = if params.edges == CdefEdgeFlags::ALL {
-            [0i16; 256]
+            [0i16; TMP8_LEN]
         } else {
-            [PAD_FILL_16; 256]
+            [PAD_FILL_16; TMP8_LEN]
         };
         pad_w8_16bpc_into_tmp::<H>(&mut tmp, dst, stride, left, top, bottom, params.edges);
         match (pri_strength != 0, sec_strength != 0) {
@@ -702,9 +702,9 @@ fn cdef_filter_16bpc_neon<const BPC: u32, const W: usize, const H: usize>(
         }
     } else {
         let mut tmp = if params.edges == CdefEdgeFlags::ALL {
-            [0i16; 128]
+            [0i16; TMP4_LEN]
         } else {
-            [PAD_FILL_16; 128]
+            [PAD_FILL_16; TMP4_LEN]
         };
         pad_w4_16bpc_into_tmp::<H>(&mut tmp, dst, stride, left, top, bottom, params.edges);
         match (pri_strength != 0, sec_strength != 0) {

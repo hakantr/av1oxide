@@ -49,6 +49,16 @@ use crate::dsp::cdef::{
 /// - İşaretli uzayda `-32768 < 0 <= px` olduğundan `vmaxq_s16` maskesiz olarak dolguyu yok sayar.
 pub(crate) const PAD_FILL_16: i16 = i16::MIN;
 
+/// Kenarlı (i16) yolun `W = 8` dolgu tamponu: `16 × 16 = 256` `i16` + 8 elemanlık kuyruk.
+/// Yüklemeler dizini `& 255` ile maskeler; `255 + 8 ≤ 264` olduğundan sınır derleyiciye
+/// kanıtlıdır ve yüklemede yedek dal kalmaz. Geçerli dizinler `≤ 34 + 7·16 + 34 + 8 = 188`;
+/// kuyruk hiç okunmaz.
+pub(crate) const TMP8_LEN: usize = 256 + 8;
+/// Kenarlı (i16) yolun `W = 4` dolgu tamponu: `128` `i16` + 4 elemanlık kuyruk (`& 127`).
+pub(crate) const TMP4_LEN: usize = 128 + 4;
+pub(crate) type Tmp8 = [i16; TMP8_LEN];
+pub(crate) type Tmp4 = [i16; TMP4_LEN];
+
 /// `W = 8` için 16-adımlı dolgu tamponu (`16 × 16 = 256` `i16`) ve `(2, 2)` başlangıç ofseti.
 pub(crate) const PAD_STRIDE: usize = 16;
 pub(crate) const PAD_BASE: isize = (2 * PAD_STRIDE + 2) as isize;
@@ -435,11 +445,7 @@ macro_rules! cdef_constrain_i16x8 {
 macro_rules! cdef_load_tmp_w8 {
     ($tmp:expr, $idx_expr:expr) => {{
         let idx = (($idx_expr) as usize) & 255;
-        if let Some(c8) = $tmp.get(idx..).and_then(|s| s.first_chunk::<8>()) {
-            $crate::dsp::arm::mem::load_i16x8(c8)
-        } else {
-            core::arch::aarch64::vdupq_n_s16($crate::dsp::arm::cdef::PAD_FILL_16)
-        }
+        $crate::dsp::arm::mem::load_i16x8($crate::dsp::arm::mem::chunk::<i16, 8>($tmp, idx))
     }};
 }
 
@@ -447,17 +453,10 @@ macro_rules! cdef_load_tmp_w4_2rows {
     ($tmp:expr, $idx_expr:expr) => {{
         let idx0 = (($idx_expr) as usize) & 127;
         let idx1 = (idx0 + $crate::dsp::arm::cdef::PAD_STRIDE_4) & 127;
-        let lo = if let Some(c4) = $tmp.get(idx0..).and_then(|s| s.first_chunk::<4>()) {
-            $crate::dsp::arm::mem::load_i16x4(c4)
-        } else {
-            core::arch::aarch64::vdup_n_s16($crate::dsp::arm::cdef::PAD_FILL_16)
-        };
-        let hi = if let Some(c4) = $tmp.get(idx1..).and_then(|s| s.first_chunk::<4>()) {
-            $crate::dsp::arm::mem::load_i16x4(c4)
-        } else {
-            core::arch::aarch64::vdup_n_s16($crate::dsp::arm::cdef::PAD_FILL_16)
-        };
-        core::arch::aarch64::vcombine_s16(lo, hi)
+        core::arch::aarch64::vcombine_s16(
+            $crate::dsp::arm::mem::load_i16x4($crate::dsp::arm::mem::chunk::<i16, 4>($tmp, idx0)),
+            $crate::dsp::arm::mem::load_i16x4($crate::dsp::arm::mem::chunk::<i16, 4>($tmp, idx1)),
+        )
     }};
 }
 
@@ -483,6 +482,10 @@ macro_rules! cdef_filter_core_8lanes {
             vreinterpretq_s16_u16, vreinterpretq_u16_s16, vrshrq_n_s16,
         };
         let px = $load_mac!($tmp, $base);
+        // Yuvarlama `srshr #4` olarak kalır: toplamayla tek `srsra` komutuna birleşir. Sabiti
+        // (`+ 8`) toplamın başlangıcına katıp `sshr` kullanmak (ARM6 S4c deseni) burada
+        // ölçüldü ve reddedildi: işaret maskesi `cmlt #0` yerine yazmaçla karşılaştırmaya
+        // döner, 8 bpc 8x8 pri kenarlı yolda +%5 cyc.
         let mut sum = vdupq_n_s16(0);
         let mut min_u = vreinterpretq_u16_s16(px);
         let mut max_s = px;
@@ -557,7 +560,7 @@ pub(crate) use {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn copy_row8_8bpc(tmp: &mut [i16; 256], t_idx: usize, src: &[u8], off: usize) {
+fn copy_row8_8bpc(tmp: &mut Tmp8, t_idx: usize, src: &[u8], off: usize) {
     if let Some(s8) = src.get(off..).and_then(|s| s.first_chunk::<8>())
         && let Some(d8) = tmp.get_mut(t_idx..).and_then(|d| d.first_chunk_mut::<8>())
     {
@@ -567,7 +570,7 @@ fn copy_row8_8bpc(tmp: &mut [i16; 256], t_idx: usize, src: &[u8], off: usize) {
 
 #[inline]
 #[target_feature(enable = "neon")]
-fn copy_row4_8bpc(tmp: &mut [i16; 128], t_idx: usize, src: &[u8], off: usize) {
+fn copy_row4_8bpc(tmp: &mut Tmp4, t_idx: usize, src: &[u8], off: usize) {
     if let Some(s4) = src.get(off..).and_then(|s| s.first_chunk::<4>())
         && let Some(d4) = tmp.get_mut(t_idx..).and_then(|d| d.first_chunk_mut::<4>())
     {
@@ -580,7 +583,7 @@ fn copy_row4_8bpc(tmp: &mut [i16; 128], t_idx: usize, src: &[u8], off: usize) {
 
 #[target_feature(enable = "neon")]
 fn pad_w8_8bpc_into_tmp<const H: usize>(
-    tmp: &mut [i16; 256],
+    tmp: &mut Tmp8,
     dst: &[u8],
     stride: usize,
     left: &[u8],
@@ -745,7 +748,7 @@ fn pad_w8_8bpc_into_tmp<const H: usize>(
 
 #[target_feature(enable = "neon")]
 fn pad_w4_8bpc_into_tmp<const H: usize>(
-    tmp: &mut [i16; 128],
+    tmp: &mut Tmp4,
     dst: &[u8],
     stride: usize,
     left: &[u8],
@@ -894,7 +897,7 @@ fn pad_w4_8bpc_into_tmp<const H: usize>(
 fn run_w8_8bpc_loop<const H: usize, const PRI: bool, const SEC: bool>(
     dst: &mut [u8],
     stride: usize,
-    tmp: &[i16; 256],
+    tmp: &Tmp8,
     dir: usize,
     v_pri_thresh: uint16x8_t,
     v_sec_thresh: uint16x8_t,
@@ -939,7 +942,7 @@ fn run_w8_8bpc_loop<const H: usize, const PRI: bool, const SEC: bool>(
 fn run_w4_8bpc_loop<const H: usize, const PRI: bool, const SEC: bool>(
     dst: &mut [u8],
     stride: usize,
-    tmp: &[i16; 128],
+    tmp: &Tmp4,
     dir: usize,
     v_pri_thresh: uint16x8_t,
     v_sec_thresh: uint16x8_t,
@@ -1547,9 +1550,9 @@ fn cdef_filter_8bpc_neon<const W: usize, const H: usize>(
 
     if W == 8 {
         let mut tmp = if params.edges == CdefEdgeFlags::ALL {
-            [0i16; 256]
+            [0i16; TMP8_LEN]
         } else {
-            [PAD_FILL_16; 256]
+            [PAD_FILL_16; TMP8_LEN]
         };
         pad_w8_8bpc_into_tmp::<H>(&mut tmp, dst, stride, left, top, bottom, params.edges);
         match (pri_strength != 0, sec_strength != 0) {
@@ -1592,9 +1595,9 @@ fn cdef_filter_8bpc_neon<const W: usize, const H: usize>(
         }
     } else {
         let mut tmp = if params.edges == CdefEdgeFlags::ALL {
-            [0i16; 128]
+            [0i16; TMP4_LEN]
         } else {
-            [PAD_FILL_16; 128]
+            [PAD_FILL_16; TMP4_LEN]
         };
         pad_w4_8bpc_into_tmp::<H>(&mut tmp, dst, stride, left, top, bottom, params.edges);
         match (pri_strength != 0, sec_strength != 0) {
