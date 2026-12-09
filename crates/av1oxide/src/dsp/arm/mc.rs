@@ -1102,6 +1102,15 @@ macro_rules! dikey8 {
                 $h,
                 suzgec_satiri($filt.vertical_table(), $h, $my),
             )
+        } else if $w == 8 {
+            dikey8_w8::<u8>(
+                $dst,
+                $ds,
+                $src,
+                $ss,
+                $h,
+                suzgec_satiri($filt.vertical_table(), $h, $my),
+            )
         } else {
             sekiz_tap8_dikey_kopya::<false>($dst, $ds, $tmp, $src, $ss, $w, $h, $my, $filt)
         }
@@ -1111,6 +1120,15 @@ macro_rules! dikey8 {
             dikey8_16px::<i16>($tmp, (), $src, $ss, $w, $h, $my, $filt)
         } else if $w == 4 {
             dikey8_w4::<i16>(
+                $tmp,
+                (),
+                $src,
+                $ss,
+                $h,
+                suzgec_satiri($filt.vertical_table(), $h, $my),
+            )
+        } else if $w == 8 {
+            dikey8_w8::<i16>(
                 $tmp,
                 (),
                 $src,
@@ -1367,6 +1385,63 @@ fn dikey8_w4<T: Hedef8>(
         p = [p[2], p[3], p[4], p[5], p6, p7];
         r = r8;
         y += 2;
+    }
+}
+
+/// 8 bpc yalnız-dikey, w = 8 (dav1d `put_8tap_v` 8xN düzeni): satır başı tek 8 baytlık
+/// yükleme, pencere yazmaçta, tam 8 öğe saklama (kısmi genişlik dağıtımı yok); h <= 4'te
+/// 4 musluk (2..5; 4 musluk tablosu), diğerlerinde 8 musluk.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn dikey8_w8<T: Hedef8>(
+    out: &mut [T],
+    os: T::Adim,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    fv: &'static [i8; 8],
+) {
+    let os = T::adim(os);
+    let f = satir_katsayi(fv);
+    let oku = |o: usize| vreinterpretq_s16_u16(vmovl_u8(load_u8x8(chunk(src, o))));
+    let mut yaz = |y: usize, t: int16x8_t| {
+        if T::PREP {
+            store_i16x8(chunk_mut(T::ara(out), y * 8), vrshrq_n_s16::<2>(t));
+        } else {
+            store_u8x8(chunk_mut(T::piksel(out), y * os), vqrshrun_n_s16::<6>(t));
+        }
+    };
+    if h <= 4 {
+        // Durum: satırlar y+2, y+3, y+4.
+        let mut p = [oku(2 * ss + 3), oku(3 * ss + 3), oku(4 * ss + 3)];
+        for y in 0..h {
+            let n = oku((y + 5) * ss + 3);
+            let mut t = vmulq_laneq_s16::<2>(p[0], f);
+            t = vmlaq_laneq_s16::<3>(t, p[1], f);
+            t = vmlaq_laneq_s16::<4>(t, p[2], f);
+            t = vmlaq_laneq_s16::<5>(t, n, f);
+            yaz(y, t);
+            p = [p[1], p[2], n];
+        }
+        return;
+    }
+    // Durum: satırlar y..y+6.
+    let mut p = [
+        oku(3),
+        oku(ss + 3),
+        oku(2 * ss + 3),
+        oku(3 * ss + 3),
+        oku(4 * ss + 3),
+        oku(5 * ss + 3),
+        oku(6 * ss + 3),
+    ];
+    for y in 0..h {
+        let n = oku((y + 7) * ss + 3);
+        yaz(
+            y,
+            dikey_i16_y([p[0], p[1], p[2], p[3], p[4], p[5], p[6], n], f),
+        );
+        p = [p[1], p[2], p[3], p[4], p[5], p[6], n];
     }
 }
 
