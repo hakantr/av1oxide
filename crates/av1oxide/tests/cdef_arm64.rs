@@ -386,3 +386,96 @@ fn cdef8_tam_kenar_sozlesme_disi_girisler_skalerle_ayni() {
         "sözleşme içi / genel yol durumları koşulmalı"
     );
 }
+
+/// 10 / 12 bpc tüm süzgeç parametreleri: 3 boyut × 16 kenar × pri `0..=15 << s` ×
+/// sec `{0, 1, 2, 4} << s` × damping `2 + s..=6 + s` × 8 yön × 3 desen (tam aralık, düşük
+/// genlik, 0 / en büyük uçları); `s = bpc − 8`. NEON ↔ skaler bit-birebir, dst sentinel'li.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn cdef16_tum_parametreler_ve_desenler_neon_skaler_bit_exact() {
+    let d_neon = DspDispatch::select(CpuFlags::detect());
+    let d_skaler = DspDispatch::select(CpuFlags::NONE);
+    let mut s = 0x5EED_CDEF_16B0_C4D4u64;
+    let mut rnd = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let mut toplam = 0usize;
+    for (bd, cbd, en_buyuk) in [
+        (BitDepth::Ten, CdefBitDepth::B10, 1023u16),
+        (BitDepth::Twelve, CdefBitDepth::B12, 4095u16),
+    ] {
+        let kay = cbd.min_8();
+        for (slot, size) in [
+            (0usize, CdefBlockSize::W8H8),
+            (1, CdefBlockSize::W4H8),
+            (2, CdefBlockSize::W4H4),
+        ] {
+            let neon_fn = d_neon.for_bit_depth(bd).cdef().fb[slot];
+            let skaler_fn = d_skaler.for_bit_depth(bd).cdef().fb[slot];
+            let (w, h) = (size.w(), size.h());
+            let stride = (w + 4) * 2;
+            let dst_len = (h - 1) * stride + (w + 2) * 2;
+            let tb_len = stride + (w + 4) * 2;
+            for desen in 0..3u8 {
+                let px = |r: u64| -> u16 {
+                    match desen {
+                        0 => (r as u16) & en_buyuk,
+                        1 => (en_buyuk / 2 - 16) + ((r as u16) & 31),
+                        _ => {
+                            if r & 1 == 0 {
+                                0
+                            } else {
+                                en_buyuk
+                            }
+                        }
+                    }
+                };
+                let mut uret = |n: usize| -> Vec<u8> {
+                    (0..n / 2).flat_map(|_| px(rnd()).to_le_bytes()).collect()
+                };
+                for edge_bits in 0u8..16 {
+                    let edges = CdefEdgeFlags::from_bits(edge_bits).expect("geçerli kenar bayrağı");
+                    for pri in 0u8..16 {
+                        for sec in [0u8, 1, 2, 4] {
+                            for damping in 2u8..=6 {
+                                for dir in 0u8..8 {
+                                    let left = uret(2 * h * 2);
+                                    let top = uret(tb_len);
+                                    let bottom = uret(tb_len);
+                                    let init = uret(dst_len);
+                                    let params = CdefFilterParams {
+                                        pri_strength: pri << kay,
+                                        sec_strength: sec << kay,
+                                        dir,
+                                        damping: damping + kay as u8,
+                                        size,
+                                        edges,
+                                        bit_depth: cbd,
+                                    };
+                                    let mut a = SentinelBuffer::with_defaults(dst_len);
+                                    let mut b = SentinelBuffer::with_defaults(dst_len);
+                                    a.write_data(&init);
+                                    b.write_data(&init);
+                                    neon_fn(a.data_mut(), stride, &left, &top, &bottom, params);
+                                    skaler_fn(b.data_mut(), stride, &left, &top, &bottom, params);
+                                    a.verify().expect("NEON cdef16 sentinel ihlali");
+                                    assert_eq!(
+                                        a.data(),
+                                        b.data(),
+                                        "cdef16 farkı: {cbd:?} {size:?} kenar={edge_bits:#x} pri={pri} \
+                                         sec={sec} damping={damping} dir={dir} desen={desen}"
+                                    );
+                                    toplam += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(toplam, 2 * 3 * 3 * 16 * 16 * 4 * 5 * 8);
+}
