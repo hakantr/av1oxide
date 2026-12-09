@@ -1272,7 +1272,11 @@ static NEVER_IPTAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicB
 #[inline]
 fn mc_alt_satir(ss_ver: usize, by: usize, bh4: usize, mvy: i16) -> i32 {
     let vm = 4usize >> ss_ver;
-    (((by + bh4) * vm) as i32).saturating_add((i32::from(mvy) >> (3 + ss_ver)) + 5)
+    // En az 1 satır: pencere tamamen karenin üstünde kalsa bile kenar kopyası (`emu_edge`) satır 0'ı
+    // okur; hiç satır yayınlanmamış bir referansta satır 0 beklenmeden okunursa dilim boştur.
+    (((by + bh4) * vm) as i32)
+        .saturating_add((i32::from(mvy) >> (3 + ss_ver)) + 5)
+        .max(1)
 }
 
 /// Yerel/global warp okumasının ihtiyaç duyduğu referans düzlem satırı sınırı (dışlayıcı):
@@ -1300,7 +1304,8 @@ fn warp_alt_satir(
         need = need.max(((mvy >> 16) as i32).saturating_add(8 + 1));
         x += 8.max(wpx.saturating_sub(8));
     }
-    need
+    // En az 1 satır (bkz. `mc_alt_satir`): pencere kare dışında olsa da kenar kopyası satır 0'ı okur.
+    need.max(1)
 }
 
 /// `mc.mc[f]` çağrısı; 8 bpc AVX512ICL'de işlev işaretçisi yerine doğrudan
@@ -9833,7 +9838,12 @@ impl<'a> Dec<'a> {
             // SIMD `put`/`prep` sözleşmesi satır adımının `(pw + 7) · bpp` bayttan az olmamasını da
             // ister; kare genişliği bloğa yakın küçük karelerde (ör. 128 piksel genişliğinde kare ve
             // 128 genişliğinde blok) adım daha küçüktür ve doğrudan çağrı skaler devre düşerdi.
-            let dogrudan = interior
+            // `interior` kısayolu yalnız **tamamlanmış** referansta geçerlidir: tam düzlemde pencere
+            // içerideyse çekirdeğin ihtiyaç duyduğu uzunluk (kuyruk dâhil) zaten vardır. İlerlemeli
+            // (henüz bitmemiş) referansta dilim yayınlanmış önektir; pencere önekin içinde olsa da
+            // çekirdeğin `MC_KUYRUK` taşması önek sonunu aşabilir ve çekirdek yazmadan döner (bozuk
+            // piksel). Orada uzunluk denetimi her zaman yapılır, yetmezse `emu_edge` yolu kullanılır.
+            let dogrudan = (self.mc_geo[ref_idx][plane].tam && interior)
                 || (dav1d_ic
                     && dolgu_ofs >= 0
                     && ss >= (pw + 7) * bpp
@@ -10306,7 +10316,10 @@ impl<'a> Dec<'a> {
             .map_err(|_| Error::Unsupported("referans çözülmedi: inter referans"))?;
         }
         // Bekleme (varsa) bittikten sonra tek anlık görüntü: döngüler içinde atomik yükleme yok.
-        let refdata: &[u8] = refp.plane(plane);
+        // Referans tamamlanmadıysa dilim yayınlanmış önektir: `warp8x8` çekirdeğinin kuyruk taşması
+        // önek sonunu aşabileceğinden doğrudan çağrı yerine her blokta `emu_edge` kopyası kullanılır.
+        let (refdata, refav) = refp.plane_snapshot(plane);
+        let ref_tam = refav == i32::MAX;
         let mut src_stride;
         let mut src_off = 0usize;
         let (alpha, beta, gamma, delta) = (
@@ -10331,7 +10344,8 @@ impl<'a> Dec<'a> {
                 let dy = (mvy >> 16) - 4;
                 let my = ((mvy & 0xffff) - gamma * 4 - delta * 4) & !0x3f;
 
-                if dx < 3 || dx + 12 > width as i32 || dy < 3 || dy + 12 > height as i32 {
+                if !ref_tam || dx < 3 || dx + 12 > width as i32 || dy < 3 || dy + 12 > height as i32
+                {
                     let mut buf = core::mem::take(&mut self.scratch.emu_edge);
                     crate::dsp::profil_olc!(
                         McEmuEdge,
@@ -14748,6 +14762,9 @@ mod tests {
                             mc_alt_satir(ss, by, bh4, mvy) >= son_okunan_dislayici,
                             "ss={ss} by={by} bh4={bh4} mvy={mvy}"
                         );
+                        // Pencere karenin tamamen üstünde olsa da en az bir satır beklenir
+                        // (kenar kopyası satır 0'ı okur).
+                        assert!(mc_alt_satir(ss, by, bh4, mvy) >= 1);
                     }
                 }
             }
@@ -14794,6 +14811,7 @@ mod tests {
                 }
                 y += 8;
             }
+            assert!(warp_alt_satir(&mat, bx, by, bw4, bh4, ss_hor, ss_ver) >= 1);
             assert!(
                 warp_alt_satir(&mat, bx, by, bw4, bh4, ss_hor, ss_ver) >= en_cok,
                 "mat={mat:?} bx={bx} by={by} bw4={bw4} bh4={bh4} ss=({ss_hor},{ss_ver})"

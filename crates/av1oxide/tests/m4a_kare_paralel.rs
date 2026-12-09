@@ -168,6 +168,23 @@ fn akislar() -> Vec<(String, Vec<Vec<u8>>)> {
             td.join("10-bit/film_grain/av1-1-b10-23-film_grain-50.ivf"),
             24,
         ),
+        // 432x240 (4 SB satırı): referansın ilk satırlarına çok erken bakan (üst kenara taşan
+        // MV'li) bloklar ve kısa önek dilimi; önceki sürümde bu akışlar bozuk çıktı verdi.
+        (
+            "vq006",
+            td.join("8-bit/vq_suite/Syntax_AV1_mainb8ss420_432x240_006_vq_aom_ctest_4.2.stripped.ivf"),
+            40,
+        ),
+        (
+            "vq007",
+            td.join("8-bit/vq_suite/Syntax_AV1_mainb8ss420_432x240_007_vq_aom_ctest_4.2.stripped.ivf"),
+            40,
+        ),
+        (
+            "vq011",
+            td.join("8-bit/vq_suite/Syntax_AV1_mainb8ss420_432x240_011_vq_aom_ctest_4.2.stripped.ivf"),
+            40,
+        ),
         (
             "vq002",
             kok().join("crates/av1oxide/tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf"),
