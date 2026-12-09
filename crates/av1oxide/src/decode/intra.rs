@@ -9758,6 +9758,9 @@ impl<'a> Dec<'a> {
             .and_then(|r| r.as_deref())
             .ok_or(Error::Unsupported("referans çözülmedi: inter referans"))?;
         let refp = &ref_frame.pic;
+        // Düzlem verisi `mc_geo` anlık görüntüsünden (ilerlemeli referansta yukarıdaki bekleme
+        // tazelemiştir): blok başına atomik yükleme/önek hesabı yapılmaz (ST'de komut sıfır).
+        let refdata: &[u8] = self.mc_geo[ref_idx][plane].data;
         let ss_hor = if plane != 0 { self.ss_hor } else { 0 };
         let ss_ver = if plane != 0 { self.ss_ver } else { 0 };
         let h_mul = 4 >> ss_hor;
@@ -9838,11 +9841,11 @@ impl<'a> Dec<'a> {
                         .checked_mul(ss)
                         .and_then(|v| v.checked_add((pw + 7) * bpp + crate::dsp::mc::MC_KUYRUK))
                         .and_then(|v| v.checked_add(dolgu_ofs as usize))
-                        .is_some_and(|son| son <= refp.plane(plane).len()));
+                        .is_some_and(|son| son <= refdata.len()));
             // Filtre penceresi referansın içindeyse ve iz kapalıysa
             // doğrudan aynı DSP yuvasına geç.
             if dogrudan && !trace_on {
-                let src = &refp.plane(plane)[dolgu_ofs as usize..];
+                let src = &refdata[dolgu_ofs as usize..];
                 match out {
                     McOut::Pic { plane, x, y } => {
                         let off = self.pic.off(plane, x, y);
@@ -9938,7 +9941,7 @@ impl<'a> Dec<'a> {
                         dy - 3,
                         &mut buf,
                         192 * bpp,
-                        refp.plane(plane),
+                        refdata,
                         refp.stride[plane],
                         bd,
                         bmax,
@@ -9996,7 +9999,7 @@ impl<'a> Dec<'a> {
                         top - 3,
                         &mut buf,
                         320 * bpp,
-                        refp.plane(plane),
+                        refdata,
                         refp.stride[plane],
                         bd,
                         bmax,
@@ -10015,7 +10018,7 @@ impl<'a> Dec<'a> {
         }
         let src: &[u8] = match &emu {
             Some(buf) => buf,
-            None => &refp.plane(plane)[src_off..],
+            None => &refdata[src_off..],
         };
         // `scripts/oracle/dsp_trace.c` `D` satırıyla aynı alanlar: kare,
         // işlev, filtre, blok (4x4), w, h, subpel/ölçek parametreleri,
@@ -10302,6 +10305,8 @@ impl<'a> Dec<'a> {
             )
             .map_err(|_| Error::Unsupported("referans çözülmedi: inter referans"))?;
         }
+        // Bekleme (varsa) bittikten sonra tek anlık görüntü: döngüler içinde atomik yükleme yok.
+        let refdata: &[u8] = refp.plane(plane);
         let mut src_stride;
         let mut src_off = 0usize;
         let (alpha, beta, gamma, delta) = (
@@ -10339,7 +10344,7 @@ impl<'a> Dec<'a> {
                             dy - 3,
                             &mut buf,
                             32 * bpp,
-                            refp.plane(plane),
+                            refdata,
                             refp.stride[plane],
                             bd,
                             bmax,
@@ -10368,7 +10373,7 @@ impl<'a> Dec<'a> {
                 }
                 let src: &[u8] = match &emu {
                     Some(buf) => buf,
-                    None => &refp.plane(plane)[src_off..],
+                    None => &refdata[src_off..],
                 };
                 // `dsp_trace.c` `W`: `trace_ref_slot` referans yuvasını ve
                 // kaynak **merkez** konumunu yazar; emu tamponunda yuva 255.
