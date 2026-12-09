@@ -23,7 +23,9 @@
 //!    çalışma zamanında `assert!` ile reddedilir.
 //! 3. **Yazım ham işaretçiyle**, hiçbir `&mut`/`&` oluşturulmadan
 //!    (`ptr::copy_nonoverlapping`); tahsis yalnız `Vec`'in kendi işaretçisinden
-//!    türetilir ve `Vec`'ler yapının ömrü boyunca dokunulmadan tutulur.
+//!    türetilir ve `Vec`'ler yapının ömrü boyunca dokunulmadan tutulur; tek istisna `adopt`
+//!    (çok karolu kareler): hiçbir satır yayınlanmamışken (okuyucu işaretçiyi hiç yüklemedi)
+//!    tamamlanmış tahsis sıfır kopyayla benimsenir ve ardından `DONE` Release ile yayınlanır.
 //! 4. **Okuyucu yalnız önek okur.** Okuyucu ilerleme sayacını Acquire yükler; döndürülen
 //!    dilim `[0, yayınlanan_satır * adım)` önekidir (tamamlanınca tüm tampon). O bölgeye
 //!    bir daha yazılmaz (madde 2).
@@ -339,8 +341,9 @@ impl<T> Late<T> {
 struct ProgBuf<T: Copy> {
     len: usize,
     base: AtomicPtr<T>,
-    /// Tahsisin sahibi (yapı ömrü boyunca dokunulmaz; işaretçi buradan türer).
-    keep: Vec<T>,
+    /// Tahsisin sahibi; işaretçi buradan türer. Yalnız hiçbir satır yayınlanmamışken
+    /// (`adopt`) başka bir tahsisle değiştirilebilir, aksi hâlde yapı ömrü boyunca dokunulmaz.
+    keep: Mutex<Vec<T>>,
 }
 
 impl<T: Copy> ProgBuf<T> {
@@ -348,12 +351,25 @@ impl<T: Copy> ProgBuf<T> {
         Self {
             len: v.len(),
             base: AtomicPtr::new(v.as_mut_ptr()),
-            keep: v,
+            keep: Mutex::new(v),
         }
     }
 
     fn into_vec(self) -> Vec<T> {
-        self.keep
+        self.keep.into_inner()
+    }
+
+    /// Tamamlanmış `v` tahsisini benimser (sıfır kopya); önceki tahsis `v`'ye geri verilir.
+    /// Çağıran, hiçbir satırın yayınlanmadığını (okuyucunun işaretçiyi hiç yüklemediğini) ve
+    /// ardından `Release` ile `DONE` yayınlayacağını garanti eder; uzunluklar eşit olmalıdır.
+    fn adopt(&self, v: &mut Vec<T>) {
+        assert_eq!(v.len(), self.len, "ilerlemeli arabellek: benimsenen uzunluk farklı");
+        if self.len == 0 {
+            return;
+        }
+        let mut k = self.keep.lock();
+        core::mem::swap(&mut *k, v);
+        self.base.store(k.as_mut_ptr(), Ordering::Relaxed);
     }
 
     /// `[at, at + src.len())` öğelerini kopyalar. Çağıran, bölgenin yayınlanmamış ve kendisinin
@@ -583,6 +599,20 @@ impl PixWriter {
         pix.gate.publish(if last { DONE } else { rows });
     }
 
+    /// Hiçbir satır yayınlanmamışken **tamamlanmış** çalışma düzlemlerini sıfır kopyayla benimser
+    /// ve kareyi `DONE` yayınlar (çok karolu kareler: süzgeçler biter bitmez; kopya yok). Eski
+    /// (yayınlanmamış) tahsisler `data`'ya geri döner. Düzlem uzunlukları eşit olmalıdır.
+    pub(crate) fn publish_adopt(&mut self, data: &mut [Vec<u8>; 3]) {
+        let pix = &*self.pix;
+        assert_eq!(self.next, 0, "benimseme yalnız hiç satır yayınlanmamışken");
+        let n_planes = if pix.has_chroma { 3 } else { 1 };
+        for (p, d) in data.iter_mut().enumerate().take(n_planes) {
+            pix.planes[p].adopt(d);
+        }
+        self.next = pix.height as u32;
+        pix.gate.publish(DONE);
+    }
+
     /// Doğrulama (tanılama): şu ana dek **yayınlanmış** önek, `src`'nin aynı önekiyle bayt
     /// bayt aynı mı? Kesinleşme hesabının (süzgeç gecikmesi) erken yayınladığı satırı yakalar.
     pub(crate) fn onek_ayni_mi(&self, src: [&[u8]; 3]) -> bool {
@@ -727,6 +757,16 @@ impl TmvsWriter {
     /// Izgaranın toplam 8×8 satırı.
     pub(crate) fn total_rows(&self) -> usize {
         self.t.rows
+    }
+
+    /// Hiç satır yayınlanmamışken tamamlanmış ızgarayı sıfır kopyayla benimser ve `DONE` yayınlar
+    /// (eski tahsis `v`'ye geri döner; uzunluk eşit olmalıdır).
+    pub(crate) fn publish_adopt(&mut self, v: &mut Vec<TemporalBlock>) {
+        let t = &*self.t;
+        assert_eq!(self.next, 0, "benimseme yalnız hiç satır yayınlanmamışken");
+        t.buf.adopt(v);
+        self.next = t.rows;
+        t.gate.publish(DONE);
     }
 
     /// `row0 == published()` olmak üzere `src.len() / stride` satırı yazar ve yayınlar. Son satır

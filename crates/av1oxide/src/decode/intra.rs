@@ -12495,7 +12495,7 @@ pub(crate) fn decode_frame(
     let mut erken_yayin: Option<ErkenYayin> = None;
     if let (Some(istek), true) = (
         erken.as_ref(),
-        boru.is_some()
+        (boru.is_some() || (parallel_tiles && hdr.width[0] == hdr.width[1]))
             && hdr.refresh_frame_flags != 0
             && !has_limit
             && crate::decode::progress::erken_acik(),
@@ -12579,7 +12579,20 @@ pub(crate) fn decode_frame(
             butce,
             pool,
             cancel.cloned(),
+            erken_yayin.as_ref().map(|e| &e.rf.cdf),
         )?;
+        // Karo çözümü ve birleştirme bitti: tmvs ızgarası ve segment haritası kesinleşti (süzgeçler
+        // sürerken bağımlı kare bunları hemen kullanabilir). Izgara sıfır kopyayla benimsenir.
+        if let Some(ey) = erken_yayin.as_mut() {
+            if let Some(tw) = ey.tmvs.as_mut() {
+                tw.publish_adopt(&mut tmvs);
+                // Benimsemeden dönen çalışma tahsisi artık gereksiz (defterden düşülür, havuza döner).
+                butce.birak(tmvs.len() * core::mem::size_of::<TemporalBlock>());
+                buf_pool.recycle_segmap_tmvs(Vec::new(), core::mem::take(&mut tmvs), has_limit);
+            }
+            crate::decode::zaman::olay("cozum_bitti", 0, 0);
+            ey.rf.segmap.set(core::mem::take(&mut dec.segmap));
+        }
     } else if let Some(boru) = boru {
         (boru_pre, grain_prep) = boru_hatti_coz(
             boru,
@@ -12808,6 +12821,11 @@ pub(crate) fn decode_frame(
     buf_pool.put_work_bufs(work_bufs, has_limit);
     let segmap = dec.segmap;
     let (refpoc, bh, mut pic, chroma, bd) = (dec.refpoc, dec.bh, dec.pic, dec.chroma, dec.bd);
+    // Çok karolu ilerlemeli kare: süzgeçler bitti; kesin düzlemler sıfır kopyayla benimsenir ve
+    // `DONE` yayınlanır (eski, yayınlanmamış tahsisler `pic`te kalır ve aşağıda geri verilir).
+    if let Some(ey) = erken_yayin.as_mut() {
+        ey.pix.publish_adopt(&mut pic.data);
+    }
     // İlerlemeli kare: her hücre tamamlanmış olmalı (aksi hâlde bağımlılar sonsuza dek beklerdi).
     let early = match erken_bekci.as_ref() {
         Some(b) => {
@@ -13244,8 +13262,10 @@ fn decode_tiles_parallel(
     butce: &Butce,
     pool: &crate::thread::WorkerPool,
     cancel: Option<Arc<core::sync::atomic::AtomicBool>>,
+    erken_cdf: Option<&crate::decode::progress::Late<CdfContext>>,
 ) -> Result<()> {
     use crate::sync::Mutex;
+    let mut cdf_yayinlandi = false;
 
     let upd_tile = usize::from(hdr.tiling.update)
         .min((usize::from(hdr.tiling.rows) * usize::from(hdr.tiling.cols)).saturating_sub(1));
@@ -13999,6 +14019,15 @@ fn decode_tiles_parallel(
             if w.tile_row * usize::from(hdr.tiling.cols) + w.tile_col == upd_tile {
                 tile_cdfs.push(w.cdf.clone());
             }
+        }
+        // Güncelleme karosu bitti: kare sonu CDF'si birleştirme ve süzgeçler beklenmeden yayınlanır.
+        if let Some(late) = erken_cdf
+            && !cdf_yayinlandi
+            && (!tile_cdfs.is_empty() || !hdr.refresh_context)
+        {
+            late.set(kare_sonu_cdf(hdr, cdf_in, tile_cdfs)?);
+            cdf_yayinlandi = true;
+            crate::decode::zaman::olay("cdf_yayin", 0, 0);
         }
 
         // Faz 2 (`5.C.1`): bu dalganın karolarını `tile_row` şeritlerine `split_at_mut`
