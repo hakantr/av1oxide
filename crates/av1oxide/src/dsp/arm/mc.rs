@@ -685,11 +685,11 @@ const DOT_IDX: [[u8; 16]; 3] = [
     [8, 9, 10, 11, 9, 10, 11, 12, 10, 11, 12, 13, 11, 12, 13, 14],
 ];
 
-/// DOTPROD yatay katsayı/dizin kümesi.
+/// DOTPROD yatay süzgeç ve dizin kümesi (dav1d `ldr d26, [mx]` + `sdot v.4b[0/1]`): süzgeç
+/// satırı tek `d` yazmacında, `sdot` öğe dizinli (musluk 0..3: şerit 0, 4..7: şerit 1).
 #[derive(Clone, Copy)]
 struct DotFiltre {
-    lo: int8x16_t,
-    hi: int8x16_t,
+    f: int8x8_t,
     ia: uint8x16_t,
     ib: uint8x16_t,
     ic: uint8x16_t,
@@ -697,18 +697,9 @@ struct DotFiltre {
 
 #[target_feature(enable = "neon")]
 #[inline]
-fn dot_filtre(f: &[i16; 8]) -> DotFiltre {
-    let mut lo = [0u8; 16];
-    let mut hi = [0u8; 16];
-    for j in 0..4 {
-        for k in 0..4 {
-            lo[4 * j + k] = f[k] as i8 as u8;
-            hi[4 * j + k] = f[4 + k] as i8 as u8;
-        }
-    }
+fn dot_filtre(k: &[i8; 8]) -> DotFiltre {
     DotFiltre {
-        lo: vreinterpretq_s8_u8(load_u8x16(&lo)),
-        hi: vreinterpretq_s8_u8(load_u8x16(&hi)),
+        f: vcreate_s8(u64::from_ne_bytes(k.map(|x| x as u8))),
         ia: load_u8x16(&DOT_IDX[0]),
         ib: load_u8x16(&DOT_IDX[1]),
         ic: load_u8x16(&DOT_IDX[2]),
@@ -730,8 +721,8 @@ fn yatay8_dot_s(s: &[u8], off: usize, d: &DotFiltre, sapma: int32x4_t) -> int16x
     let pa = vqtbl1q_s8(v, d.ia);
     let pb = vqtbl1q_s8(v, d.ib);
     let pc = vqtbl1q_s8(v, d.ic);
-    let lo = vdotq_s32(vdotq_s32(sapma, pa, d.lo), pb, d.hi);
-    let hi = vdotq_s32(vdotq_s32(sapma, pb, d.lo), pc, d.hi);
+    let lo = vdotq_lane_s32::<1>(vdotq_lane_s32::<0>(sapma, pa, d.f), pb, d.f);
+    let hi = vdotq_lane_s32::<1>(vdotq_lane_s32::<0>(sapma, pb, d.f), pc, d.f);
     dar16(lo, hi)
 }
 
@@ -875,7 +866,7 @@ fn yatay8_yalniz_dot<T: Hedef8>(
     filt: Filter2d,
 ) {
     let os = T::adim(os);
-    let d = &dot_filtre(&katsayi(filt.horizontal_table(), w, mx));
+    let d = &dot_filtre(suzgec_satiri(filt.horizontal_table(), w, mx));
     let sapma = vdupq_n_s32(if T::PREP { 8192 } else { 8194 });
     for y in 0..h {
         let so = (y + 3) * ss;
@@ -925,7 +916,7 @@ fn sekiz_tap8_dot<const PREP: bool>(
     filt: Filter2d,
 ) {
     debug_assert!(mx != 0, "yalnız-dikey yol girişte dağıtılır");
-    let d = dot_filtre(&katsayi(filt.horizontal_table(), w, mx));
+    let d = dot_filtre(suzgec_satiri(filt.horizontal_table(), w, mx));
     if my == 0 {
         for y in 0..h {
             let so = (y + 3) * ss;
