@@ -833,10 +833,6 @@ mod testler {
     fn kayit_boyutu_sinirli() {
         // Blok başına kayıt (bellek bütçesi: kare başına blok sayısı x bu boyut).
         let n = core::mem::size_of::<BlkRec>();
-        eprintln!(
-            "BlkRec = {n} bayt, Av1Block = {} bayt",
-            core::mem::size_of::<Av1Block>()
-        );
         assert!(n <= 160, "BlkRec büyüdü: {n}");
     }
 
