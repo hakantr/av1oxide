@@ -800,12 +800,15 @@ pub(crate) fn kip() -> Kip {
 /// sonunda yayınlanır): `0` kapalı, `1` her iki geçişli karede, `2` otomatik (ayrıştırma ağır
 /// kareler: bkz. [`ayrik_otomatik_uygun`]). Ortam: `AV1OXIDE_M4_AYRIK=0|1`; test için [`AYRIK_ZORLA`].
 #[cfg(feature = "std")]
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 pub(crate) fn ayrik_kip() -> u8 {
     use std::sync::OnceLock;
     static A: OnceLock<u8> = OnceLock::new();
-    match AYRIK_ZORLA.load(core::sync::atomic::Ordering::Relaxed) {
-        k @ 0..=2 => return k,
-        _ => {}
+    if let k @ 0..=2 = AYRIK_ZORLA.load(core::sync::atomic::Ordering::Relaxed) {
+        return k;
     }
     *A.get_or_init(|| match std::env::var("AV1OXIDE_M4_AYRIK").as_deref() {
         Ok("0") => 0,
@@ -815,6 +818,10 @@ pub(crate) fn ayrik_kip() -> u8 {
 }
 
 #[cfg(not(feature = "std"))]
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 pub(crate) fn ayrik_kip() -> u8 {
     0
 }
@@ -823,6 +830,10 @@ pub(crate) fn ayrik_kip() -> u8 {
 /// belirlediğinde kazandırır (sepe, 360-450 KB/kare); geçiş 2 + süzgeç kuyruğu belirleyiciyse
 /// (jellyfin 104-167 KB, itec 10 KB) geçiş 2'nin önceki karenin kuyruğuyla örtüşmesi kaybolduğundan
 /// kaybettirir. Ayrıştırma işi sıkıştırılmış veri boyuyla orantılı: kare başına >= piksel/128 bayt.
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 pub(crate) fn ayrik_otomatik_uygun(sikistirilmis_bayt: usize, piksel: usize) -> bool {
     sikistirilmis_bayt >= piksel / 128
 }
@@ -835,6 +846,10 @@ pub(crate) static AYRIK_ZORLA: core::sync::atomic::AtomicU8 =
 /// Geçiş 2 başlamadan önce referansların tamamlanmasını bekle (`AV1OXIDE_M4_P2BEKLE=0` kapatır;
 /// kapalıyken geçiş 2 hemen başlar ve MC okumasında işçiyi tutarak bekler).
 #[cfg(feature = "std")]
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 pub(crate) fn p2_onbekle() -> bool {
     use std::sync::OnceLock;
     static A: OnceLock<bool> = OnceLock::new();
@@ -842,6 +857,10 @@ pub(crate) fn p2_onbekle() -> bool {
 }
 
 #[cfg(not(feature = "std"))]
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
 pub(crate) fn p2_onbekle() -> bool {
     true
 }

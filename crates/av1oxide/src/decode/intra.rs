@@ -13425,6 +13425,10 @@ fn decode_tiles_parallel(
     cancel: Option<Arc<core::sync::atomic::AtomicBool>>,
     erken_rf: Option<Arc<RefFrame>>,
     iki_gecis: bool,
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(unused_variables, unused_mut)
+    )]
     mut p1_yayin: Option<&mut P1Yayin<'_>>,
 ) -> Result<()> {
     use crate::sync::Mutex;
@@ -14432,6 +14436,10 @@ fn decode_tiles_parallel(
             w.tools = tools;
             res
         };
+        #[cfg_attr(
+            not(all(feature = "std", not(target_arch = "wasm32"))),
+            allow(unused_variables)
+        )]
         let decode_tile_p2 = decode_tile.clone();
         faz_calistir(
             pool,
@@ -14482,9 +14490,9 @@ fn decode_tiles_parallel(
                     // görevleri hiçbir zaman referans satırı beklemez (işçi tutmaz).
                     if !keyframe && iki_gecis::p2_onbekle() {
                         let t0 = crate::decode::zaman::simdi();
-                        for i in 0..7 {
+                        for &ri in hdr.refidx.iter().take(7) {
                             if let Some(r) = refs_owned
-                                .get(usize::from(hdr.refidx[i] as u8))
+                                .get(usize::from(ri as u8))
                                 .and_then(|r| r.as_deref())
                             {
                                 // Beklerken parti görevlerine YARDIM EDİLMEZ: yardım eden kare
