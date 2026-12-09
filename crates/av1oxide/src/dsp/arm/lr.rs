@@ -816,15 +816,34 @@ impl WienerState {
             // döngüde çağrı kalmaz, sabit vektörler yazmaçta tutulur. (16 piksel / tur açılımı
             // ölçüldü: yazmaç taşması arttı, 8 piksel / turdan yavaş.)
             let (mut a, mut b) = h_pencere::<BPC>(left, src, 0, avail, edges);
-            let mut x = 0usize;
-            loop {
-                parca!(x, a, b);
-                x += 8;
-                if x >= w || x + 13 > avail {
-                    break;
+            parca!(0, a, b);
+            // İç parçalar `x = 8 + 8j`, `j < m`: iç pencere `x + 13 <= avail`. `avail <= w + 3`
+            // olduğundan bu tam 8 çıkışı da (`x + 8 <= w - 2`) gerektirir. Giriş / çıkış tam boyda
+            // dilimlenir; `chunks_exact` + `zip` tek sayaçlı döngü verir, sınır denetimi kalmaz
+            // (dav1d iç döngüsünün eşi).
+            let m = if avail >= 21 { (avail - 21) / 8 + 1 } else { 0 };
+            let mut x = 8usize;
+            if m > 0 {
+                let g = 8 * bpp;
+                let s0 = src.base + 13 * bpp;
+                let d0 = out_off + 8 * bpp;
+                let ic_src = &src.buf[s0..s0 + m * g];
+                let ic_dst = &mut alt[d0..d0 + m * g];
+                for (sc, dc) in ic_src.chunks_exact(g).zip(ic_dst.chunks_exact_mut(g)) {
+                    a = b;
+                    b = if BPC == 8 {
+                        vreinterpretq_s16_u16(vmovl_u8(load_u8x8(chunk::<u8, 8>(sc, 0))))
+                    } else {
+                        vreinterpretq_s16_u16(load_px8_u16::<BPC>(sc, 0))
+                    };
+                    let xx = x.min(LR_MAX_W - 8);
+                    let hn = wiener_h8::<BPC, FIVE>(a, b, &hk);
+                    let r = |k: usize| load_u16x8(chunk::<u16, 8>(hor, o[k] + xx));
+                    let v = wiener_v8::<BPC, FIVE>([r(0), r(1), r(2), r(3), r(4), r(5), hn], &vk);
+                    store_u16x8(chunk_mut::<u16, 8>(hor, o[6] + xx), hn);
+                    store_px8_u16::<BPC>(dc, 0, v);
+                    x += 8;
                 }
-                a = b;
-                b = h_yeni8::<BPC>(src, x + 5);
             }
             while x < w {
                 let (a, b) = h_pencere::<BPC>(left, src, x, avail, edges);
