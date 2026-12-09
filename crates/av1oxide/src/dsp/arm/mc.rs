@@ -1827,6 +1827,57 @@ fn bilin_yatay8(s: &[u8], off: usize, m: u8) -> uint16x8_t {
     vmlal_u8(vmull_u8(a, vdup_n_u8(16 - m)), b, vdup_n_u8(m))
 }
 
+/// `(16 − m)·a + m·b` (16 piksel, iki `u16x8`; `a` = `off`, `b` = `off + 1`; `ka` / `kb`
+/// = `16 − m` / `m` yayımı). İki örtüşen yükleme (dav1d `ext` yerine; Apple'da yükleme ucuz).
+#[target_feature(enable = "neon")]
+#[inline]
+fn bilin8_yatay16(
+    s: &[u8],
+    off: usize,
+    ka: uint8x16_t,
+    kb: uint8x16_t,
+) -> (uint16x8_t, uint16x8_t) {
+    let a = load_u8x16(chunk(s, off));
+    let b = load_u8x16(chunk(s, off + 1));
+    (
+        vmlal_u8(
+            vmull_u8(vget_low_u8(a), vget_low_u8(ka)),
+            vget_low_u8(b),
+            vget_low_u8(kb),
+        ),
+        vmlal_high_u8(vmull_high_u8(a, ka), b, kb),
+    )
+}
+
+/// Bilinear 16 piksel sonucu yazar. Yalnız-yatay / yalnız-dikey (`HV = false`): `prep`
+/// kaydırmasız, `put` `rshrn #4`; hv: `prep` `rshr #4`, `put` `rshrn #8` (dav1d düzeni).
+#[target_feature(enable = "neon")]
+#[inline]
+fn bilin8_yaz16<const PREP: bool, const HV: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    d: usize,
+    t: usize,
+    (lo, hi): (uint16x8_t, uint16x8_t),
+) {
+    if PREP {
+        let (lo, hi) = if HV {
+            (vrshrq_n_u16::<4>(lo), vrshrq_n_u16::<4>(hi))
+        } else {
+            (lo, hi)
+        };
+        store_i16x8(chunk_mut(tmp, t), vreinterpretq_s16_u16(lo));
+        store_i16x8(chunk_mut(tmp, t + 8), vreinterpretq_s16_u16(hi));
+    } else {
+        let r = if HV {
+            vrshrn_high_n_u16::<8>(vrshrn_n_u16::<8>(lo), hi)
+        } else {
+            vrshrn_high_n_u16::<4>(vrshrn_n_u16::<4>(lo), hi)
+        };
+        store_u8x16(chunk_mut(dst, d), r);
+    }
+}
+
 /// 8 bpc bilinear `put`/`prep` (dav1d `put_bilin_c` / `prep_bilin_c`). Her yol ayrı
 /// işlevde: yazmaç ayırımı yollar arasında paylaşılmaz (iç döngüler yığına taşmaz).
 #[target_feature(enable = "neon")]
@@ -1864,6 +1915,19 @@ fn bilin8_h<const PREP: bool>(
     h: usize,
     mx: u8,
 ) {
+    if w >= 16 {
+        // 16 piksel şerit, tam saklama (dav1d `bilin_h` 16+ düzeni).
+        let (ka, kb) = (vdupq_n_u8(16 - mx), vdupq_n_u8(mx));
+        let mut x = 0;
+        while x < w {
+            for y in 0..h {
+                let v = bilin8_yatay16(src, (y + 3) * ss + 3 + x, ka, kb);
+                bilin8_yaz16::<PREP, false>(dst, tmp, y * ds + x, y * w + x, v);
+            }
+            x += 16;
+        }
+        return;
+    }
     // Sütun şeridi dışta, satır içte (hv düzeni): iç döngü yazmaçta kalır.
     let mut x = 0;
     while x < w {
@@ -1892,6 +1956,27 @@ fn bilin8_v<const PREP: bool>(
     h: usize,
     my: u8,
 ) {
+    if w >= 16 {
+        // 16 piksel şerit, önceki satır yazmaçta, tam saklama.
+        let (ka, kb) = (vdupq_n_u8(16 - my), vdupq_n_u8(my));
+        let mut x = 0;
+        while x < w {
+            let mut r0 = load_u8x16(chunk(src, 3 * ss + 3 + x));
+            for y in 0..h {
+                let r1 = load_u8x16(chunk(src, (y + 4) * ss + 3 + x));
+                let lo = vmlal_u8(
+                    vmull_u8(vget_low_u8(r0), vget_low_u8(ka)),
+                    vget_low_u8(r1),
+                    vget_low_u8(kb),
+                );
+                let hi = vmlal_high_u8(vmull_high_u8(r0, ka), r1, kb);
+                bilin8_yaz16::<PREP, false>(dst, tmp, y * ds + x, y * w + x, (lo, hi));
+                r0 = r1;
+            }
+            x += 16;
+        }
+        return;
+    }
     // Sütun şeridi dışta; önceki satır yazmaçta taşınır (satır başı tek yükleme).
     let (a, b) = (vdup_n_u8(16 - my), vdup_n_u8(my));
     let mut x = 0;
@@ -1926,6 +2011,26 @@ fn bilin8_hv<const PREP: bool>(
     my: u8,
 ) {
     let (a, b) = (u16::from(16 - my), u16::from(my));
+    if w >= 16 {
+        // 16 piksel şerit; önceki satırın yatay ara değeri yazmaçta, tam saklama. Dikey
+        // toplam ≤ 16·16·255 = 65 280 (u16'ya sığar).
+        let (ka, kb) = (vdupq_n_u8(16 - mx), vdupq_n_u8(mx));
+        let mut x = 0;
+        while x < w {
+            let mut m0 = bilin8_yatay16(src, 3 * ss + 3 + x, ka, kb);
+            for y in 0..h {
+                let m1 = bilin8_yatay16(src, (y + 4) * ss + 3 + x, ka, kb);
+                let v = (
+                    vmlaq_n_u16(vmulq_n_u16(m0.0, a), m1.0, b),
+                    vmlaq_n_u16(vmulq_n_u16(m0.1, a), m1.1, b),
+                );
+                bilin8_yaz16::<PREP, true>(dst, tmp, y * ds + x, y * w + x, v);
+                m0 = m1;
+            }
+            x += 16;
+        }
+        return;
+    }
     let mut x = 0;
     while x < w {
         let mut m0 = bilin_yatay8(src, 3 * ss + 3 + x, mx);
@@ -1940,7 +2045,7 @@ fn bilin8_hv<const PREP: bool>(
                     w - x,
                 );
             } else {
-                yaz_u8(dst, y * ds + x, vmovn_u16(vrshrq_n_u16::<8>(v)), w - x);
+                yaz_u8(dst, y * ds + x, vrshrn_n_u16::<8>(v), w - x);
             }
             m0 = m1;
         }
