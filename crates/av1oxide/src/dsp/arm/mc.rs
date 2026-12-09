@@ -824,7 +824,12 @@ fn hv_seritler<const PREP: bool, const TAM: bool, const ALTI: bool, const CIFT: 
     }
 }
 
-/// [`hv_seritler`] dağıtımı: w = 2 / w >= 8 ve 6 / 8 musluk.
+/// [`hv_seritler`] dağıtımı: w = 2 / w >= 8 ve 6 / 8 musluk. `yatay2`: w = 2'nin yatay
+/// ara değeri. DOTPROD'da w >= 8 `0x2002` sapması + `sshr #2` kullanır; `0x2002` `movi`
+/// ile kodlanamaz (`mov` + `dup`, genel yazmaçtan aktarım) ve w = 2'nin kısa bloklarında
+/// gecikmesi kritik yolda kalır (2x4 +0,5…1,5 cyc). w = 2 bu yüzden 8192 (`movi`) +
+/// `vrshr #2`'de kalır; h'ye göre ayrı dal ise girişe karşılaştırma ekleyip 2x4'ü yine
+/// geriletiyordu.
 #[target_feature(enable = "neon")]
 #[inline]
 fn hv_dagit<const PREP: bool>(
@@ -838,13 +843,14 @@ fn hv_dagit<const PREP: bool>(
     fv: int16x8_t,
     alti: bool,
     yatay: impl Fn(&[u8], usize) -> int16x8_t,
+    yatay2: impl Fn(&[u8], usize) -> int16x8_t,
 ) {
     match (w == 2, alti) {
         (true, true) => {
-            hv_seritler::<PREP, false, true, true>(dst, ds, tmp, src, ss, 2, h, fv, yatay)
+            hv_seritler::<PREP, false, true, true>(dst, ds, tmp, src, ss, 2, h, fv, yatay2)
         }
         (true, false) => {
-            hv_seritler::<PREP, false, false, true>(dst, ds, tmp, src, ss, 2, h, fv, yatay)
+            hv_seritler::<PREP, false, false, true>(dst, ds, tmp, src, ss, 2, h, fv, yatay2)
         }
         (false, true) => {
             hv_seritler::<PREP, true, true, false>(dst, ds, tmp, src, ss, w, h, fv, yatay)
@@ -1027,6 +1033,7 @@ fn sekiz_tap8_dot<const PREP: bool>(
         // yuvarlamalı kaydırma pahalı. Toplam [-7140, 23460] (katsayı toplamı 64, u8
         // girdi): + 2 i16 daraltmada taşmaz, ara değer `vrshr #2` ile bit-birebir.
         |s, o| vshrq_n_s16::<2>(yatay8_dot_s(s, o, &d, vdupq_n_s32(8194))),
+        |s, o| vrshrq_n_s16::<2>(yatay8_dot(s, o, &d)),
     );
 }
 
@@ -1674,6 +1681,7 @@ fn sekiz_tap8<const PREP: bool>(
         h,
         fv,
         dikey_alti(filt, h),
+        |s, o| vrshrq_n_s16::<2>(yatay8(s, o, &fh)),
         |s, o| vrshrq_n_s16::<2>(yatay8(s, o, &fh)),
     );
 }
