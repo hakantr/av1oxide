@@ -851,6 +851,64 @@ fn hv_dagit<const PREP: bool>(
     }
 }
 
+/// 8 bpc yatay 8-tap 16 piksel, DOTPROD (dav1d `put_8tap_h` 16xN): ikinci yükleme
+/// `x + 12`'den, böylece 5 `tbl` (6 yerine) — `x + 12` vektörünün ilk dizini 8..11 ve
+/// 12..15 çıktılarında ortak. Satır dilimi `r`'de `x + 28` bayta kadar okunur.
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+fn yatay16_dot(r: &[u8], x: usize, d: &DotFiltre, sapma: int32x4_t) -> (int16x8_t, int16x8_t) {
+    let k = vdupq_n_u8(0x80);
+    let a = vreinterpretq_s8_u8(veorq_u8(load_u8x16(chunk(r, x)), k));
+    let b = vreinterpretq_s8_u8(veorq_u8(load_u8x16(chunk(r, x + 12)), k));
+    let p0 = vqtbl1q_s8(a, d.ia);
+    let p1 = vqtbl1q_s8(a, d.ib);
+    let p2 = vqtbl1q_s8(a, d.ic);
+    let p3 = vqtbl1q_s8(b, d.ia);
+    let p4 = vqtbl1q_s8(b, d.ib);
+    let s0 = vdotq_lane_s32::<1>(vdotq_lane_s32::<0>(sapma, p0, d.f), p1, d.f);
+    let s1 = vdotq_lane_s32::<1>(vdotq_lane_s32::<0>(sapma, p1, d.f), p2, d.f);
+    let s2 = vdotq_lane_s32::<1>(vdotq_lane_s32::<0>(sapma, p2, d.f), p3, d.f);
+    let s3 = vdotq_lane_s32::<1>(vdotq_lane_s32::<0>(sapma, p3, d.f), p4, d.f);
+    (dar16(s0, s1), dar16(s2, s3))
+}
+
+/// [`yatay8_yalniz_dot`]'un w >= 16 sabit genişlik kolu: satır başı tek kaynak (`R = W + 12`
+/// bayt) ve tek hedef (`W` öğe) dilimi; döngü içi sınır denetimi yok.
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+fn yatay_satirlar_dot<T: Hedef8, const W: usize, const R: usize>(
+    out: &mut [T],
+    os: usize,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    d: &DotFiltre,
+    sapma: int32x4_t,
+) {
+    for y in 0..h {
+        let r = chunk::<u8, R>(src, (y + 3) * ss);
+        if T::PREP {
+            let t = chunk_mut::<i16, W>(T::ara(out), y * W);
+            let mut x = 0;
+            while x < W {
+                let (a, b) = yatay16_dot(r, x, d, sapma);
+                store_i16x8(chunk_mut(t, x), vrshrq_n_s16::<2>(a));
+                store_i16x8(chunk_mut(t, x + 8), vrshrq_n_s16::<2>(b));
+                x += 16;
+            }
+        } else {
+            let t = chunk_mut::<u8, W>(T::piksel(out), y * os);
+            let mut x = 0;
+            while x < W {
+                let (a, b) = yatay16_dot(r, x, d, sapma);
+                let u = vcombine_u8(vqrshrun_n_s16::<6>(a), vqrshrun_n_s16::<6>(b));
+                store_u8x16(chunk_mut(t, x), u);
+                x += 16;
+            }
+        }
+    }
+}
+
 /// 8 bpc yalnız-yatay, w >= 8, DOTPROD (dav1d `put_8tap_h` 16 piksel düzeni): satır başı
 /// 16 piksel / adım, tek 16 bayt yazım; put'un `+ 2` yuvarlaması akümülatör başlangıcında.
 #[target_feature(enable = "neon,dotprod")]
@@ -868,17 +926,30 @@ fn yatay8_yalniz_dot<T: Hedef8>(
     let os = T::adim(os);
     let d = &dot_filtre(suzgec_satiri(filt.horizontal_table(), w, mx));
     let sapma = vdupq_n_s32(if T::PREP { 8192 } else { 8194 });
-    for y in 0..h {
-        let so = (y + 3) * ss;
-        if w == 8 {
-            let t = yatay8_dot_s(src, so, d, sapma);
+    // w = 8 (bu yolda w >= 8) eşleşmeden önce tek karşılaştırmayla: `w == 8` yazılırsa LLVM
+    // onu 2'nin kuvveti `match`'ine katıp `ctz` + karşılaştırma zincirine indirir; en kısa
+    // (ve en sık) kola sabit maliyet eklenmesin.
+    if w <= 8 {
+        for y in 0..h {
+            let t = yatay8_dot_s(src, (y + 3) * ss, d, sapma);
             if T::PREP {
                 store_i16x8(chunk_mut(T::ara(out), y * 8), vrshrq_n_s16::<2>(t));
             } else {
                 store_u8x8(chunk_mut(T::piksel(out), y * os), vqrshrun_n_s16::<6>(t));
             }
-            continue;
         }
+        return;
+    }
+    match w {
+        16 => return yatay_satirlar_dot::<T, 16, 28>(out, os, src, ss, h, d, sapma),
+        32 => return yatay_satirlar_dot::<T, 32, 44>(out, os, src, ss, h, d, sapma),
+        64 => return yatay_satirlar_dot::<T, 64, 76>(out, os, src, ss, h, d, sapma),
+        128 => return yatay_satirlar_dot::<T, 128, 140>(out, os, src, ss, h, d, sapma),
+        _ => {}
+    }
+    for y in 0..h {
+        let so = (y + 3) * ss;
+        // Sözleşme dışı genişlik (sözleşme w'yi 2'nin kuvveti tutar; buraya gelinmez).
         let mut x = 0;
         while x < w {
             let t0 = yatay8_dot_s(src, so + x, d, sapma);
