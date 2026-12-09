@@ -217,3 +217,95 @@ fn f5a_cdef_filter_8_10_12bpc_neon_skaler_bit_exact_ve_sentinel() {
         }
     }
 }
+
+/// 8 bpc tüm süzgeç parametreleri: 3 boyut × 16 kenar × pri 0..=15 × sec {0, 1, 2, 4} ×
+/// damping 2..=6 × 8 yön × 4 desen (tam aralık, düşük genlik, 0/255 uçları, düz + tek
+/// sıçrama). NEON ↔ skaler bit-birebir; dst sentinel'li, sol / üst / alt dilimler tam boyda
+/// (aşırı okuma dilim sınırında yakalanır).
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn cdef8_tum_parametreler_ve_desenler_neon_skaler_bit_exact() {
+    let d_neon = DspDispatch::select(CpuFlags::detect());
+    let d_skaler = DspDispatch::select(CpuFlags::NONE);
+    let mut s = 0x5EED_CDEF_08B0_C4D4u64;
+    let mut rnd = || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s
+    };
+    let mut toplam = 0usize;
+    for (slot, size) in [
+        (0usize, CdefBlockSize::W8H8),
+        (1, CdefBlockSize::W4H8),
+        (2, CdefBlockSize::W4H4),
+    ] {
+        let neon_fn = d_neon.for_bit_depth(BitDepth::Eight).cdef().fb[slot];
+        let skaler_fn = d_skaler.for_bit_depth(BitDepth::Eight).cdef().fb[slot];
+        let (w, h) = (size.w(), size.h());
+        let stride = w + 4;
+        let dst_len = (h - 1) * stride + w + 2;
+        let tb_len = stride + w + 4;
+        for desen in 0..4u8 {
+            let px = |r: u64| -> u8 {
+                match desen {
+                    0 => r as u8,
+                    1 => 112u8.wrapping_add((r as u8) & 31),
+                    2 => {
+                        if r & 1 == 0 {
+                            0
+                        } else {
+                            255
+                        }
+                    }
+                    _ => {
+                        if r & 31 == 0 {
+                            (r >> 8) as u8
+                        } else {
+                            128
+                        }
+                    }
+                }
+            };
+            for edge_bits in 0u8..16 {
+                let edges = CdefEdgeFlags::from_bits(edge_bits).expect("geçerli kenar bayrağı");
+                for pri in 0u8..16 {
+                    for sec in [0u8, 1, 2, 4] {
+                        for damping in 2u8..=6 {
+                            for dir in 0u8..8 {
+                                let left: Vec<u8> = (0..2 * h).map(|_| px(rnd())).collect();
+                                let top: Vec<u8> = (0..tb_len).map(|_| px(rnd())).collect();
+                                let bottom: Vec<u8> = (0..tb_len).map(|_| px(rnd())).collect();
+                                let init: Vec<u8> = (0..dst_len).map(|_| px(rnd())).collect();
+                                let params = CdefFilterParams {
+                                    pri_strength: pri,
+                                    sec_strength: sec,
+                                    dir,
+                                    damping,
+                                    size,
+                                    edges,
+                                    bit_depth: CdefBitDepth::B8,
+                                };
+                                let mut a = SentinelBuffer::with_defaults(dst_len);
+                                let mut b = SentinelBuffer::with_defaults(dst_len);
+                                a.write_data(&init);
+                                b.write_data(&init);
+                                neon_fn(a.data_mut(), stride, &left, &top, &bottom, params);
+                                skaler_fn(b.data_mut(), stride, &left, &top, &bottom, params);
+                                a.verify().expect("NEON cdef sentinel ihlali");
+                                assert_eq!(
+                                    a.data(),
+                                    b.data(),
+                                    "cdef8 farkı: {size:?} kenar={edge_bits:#x} pri={pri} sec={sec} \
+                                     damping={damping} dir={dir} desen={desen}"
+                                );
+                                toplam += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(toplam, 3 * 4 * 16 * 16 * 4 * 5 * 8);
+}
