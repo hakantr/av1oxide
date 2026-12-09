@@ -146,6 +146,26 @@ pub(super) fn filter_8bpc_dispatch_neon<const W: usize, const H: usize>(
     bottom: &[u8],
     params: CdefFilterParams,
 ) {
+    // Hızlı yol (K2'de çağrıların ~%98'i): 8 bpc, tam kenar, yuva boyutu eşleşiyor. Yalnız
+    // u8 yolunun okuduğu / yazdığı aralıklar denetlenir; sözleşme dışı her giriş aşağıdaki
+    // genel yola (ve gerekirse skaler yedeğe) düşer.
+    if params.edges == CdefEdgeFlags::ALL
+        && params.bit_depth == CdefBitDepth::B8
+        && params.size.w() == W
+        && params.size.h() == H
+        && params.damping <= 6
+        && params.dir < 8
+        && stride >= W + 4
+        && left.len() >= 2 * H
+        && top.len() >= stride + W + 4
+        && bottom.len() >= stride + W + 4
+        && (H - 1)
+            .checked_mul(stride)
+            .is_some_and(|v| dst.len() >= v + W + 2)
+    {
+        tam8_dagit::<W, H>(dst, stride, left, top, bottom, params);
+        return;
+    }
     let w = params.size.w();
     let h = params.size.h();
     let e = params.edges;
@@ -1455,6 +1475,42 @@ fn tam8_w4_sec<const H: usize, const PRI: bool, const SEC: bool>(
     }
 }
 
+/// Tam kenarlı 8 bpc u8 yolunun dağıtımı (güç / kaydırma kurulumu + pri / sec dalı).
+/// Çağıran `edges == ALL`, `damping ≤ 6`, `dir < 8` ve dilim aralıklarını denetlemiştir.
+#[inline]
+#[target_feature(enable = "neon")]
+fn tam8_dagit<const W: usize, const H: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    params: CdefFilterParams,
+) {
+    let (p, q) = (params.pri_strength, params.sec_strength);
+    let dir = usize::from(params.dir & 7);
+    let damping = u32::from(params.damping);
+    // `damping − ulog2(güç)`, alttan 0'a kırpılmış (`damping ≤ 6` olduğundan üst sınır gerekmez;
+    // `ulog2 = 31 − clz`, `g | 1` ile `ulog2(0) = 0`; kullanılmayan dalın kaydırması).
+    let kay = |g: u8| damping.saturating_sub(31 - (u32::from(g) | 1).leading_zeros());
+    let (ps, ss) = (kay(p), kay(q));
+    macro_rules! yol {
+        ($pri:literal, $sec:literal) => {
+            if W == 8 {
+                tam8_w8::<$pri, $sec>(dst, stride, left, top, bottom, dir, p, q, ps, ss)
+            } else {
+                tam8_w4_sec::<H, $pri, $sec>(dst, stride, left, top, bottom, dir, p, q, ps, ss)
+            }
+        };
+    }
+    match (p != 0, q != 0) {
+        (true, true) => yol!(true, true),
+        (true, false) => yol!(true, false),
+        (false, true) => yol!(false, true),
+        (false, false) => {}
+    }
+}
+
 #[target_feature(enable = "neon")]
 fn cdef_filter_8bpc_neon<const W: usize, const H: usize>(
     dst: &mut [u8],
@@ -1486,34 +1542,6 @@ fn cdef_filter_8bpc_neon<const W: usize, const H: usize>(
     } else {
         0
     };
-    if W == 4 && params.edges == CdefEdgeFlags::ALL {
-        let (p, q) = (params.pri_strength, params.sec_strength);
-        return match (p != 0, q != 0) {
-            (true, true) => tam8_w4_sec::<H, true, true>(
-                dst, stride, left, top, bottom, dir, p, q, pri_shift, sec_shift,
-            ),
-            (true, false) => tam8_w4_sec::<H, true, false>(
-                dst, stride, left, top, bottom, dir, p, q, pri_shift, sec_shift,
-            ),
-            _ => tam8_w4_sec::<H, false, true>(
-                dst, stride, left, top, bottom, dir, p, q, pri_shift, sec_shift,
-            ),
-        };
-    }
-    if W == 8 && params.edges == CdefEdgeFlags::ALL {
-        let (p, q) = (params.pri_strength, params.sec_strength);
-        return match (p != 0, q != 0) {
-            (true, true) => tam8_w8::<true, true>(
-                dst, stride, left, top, bottom, dir, p, q, pri_shift, sec_shift,
-            ),
-            (true, false) => tam8_w8::<true, false>(
-                dst, stride, left, top, bottom, dir, p, q, pri_shift, sec_shift,
-            ),
-            _ => tam8_w8::<false, true>(
-                dst, stride, left, top, bottom, dir, p, q, pri_shift, sec_shift,
-            ),
-        };
-    }
     let pri_neg_shift = vdupq_n_s16(-(pri_shift as i16));
     let sec_neg_shift = vdupq_n_s16(-(sec_shift as i16));
 

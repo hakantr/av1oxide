@@ -309,3 +309,80 @@ fn cdef8_tum_parametreler_ve_desenler_neon_skaler_bit_exact() {
     }
     assert_eq!(toplam, 3 * 4 * 16 * 16 * 4 * 5 * 8);
 }
+
+/// Tam kenar hızlı yolunun sınırı: sözleşme dışı girişler (`damping = 7`, yuva / boyut
+/// uyuşmazlığı, dar `stride`, bir bayt kısa sol / üst / alt / dst dilimi, 8 bpc yuvasına
+/// 10 bpc parametresi, `dir = 8`) genel yola düşer.
+/// NEON sonucu skalerle aynıdır; skaler panikliyorsa NEON da paniklemelidir.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn cdef8_tam_kenar_sozlesme_disi_girisler_skalerle_ayni() {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    let d_neon = DspDispatch::select(CpuFlags::detect());
+    let d_skaler = DspDispatch::select(CpuFlags::NONE);
+    let boyutlar = [
+        CdefBlockSize::W8H8,
+        CdefBlockSize::W4H8,
+        CdefBlockSize::W4H4,
+    ];
+    let mut s = 0x00DD_BA11_u64;
+    let mut rnd = move || {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s as u8
+    };
+    let onceki = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let mut paniksiz = 0usize;
+    for slot in 0..3usize {
+        for (b, &size) in boyutlar.iter().enumerate() {
+            let (w, h) = (size.w(), size.h());
+            // durum: 0 tam sözleşme (yuva ≠ boyut ise genel yol), 1 damping 7, 2 dar stride,
+            // 3–6 bir bayt kısa sol / üst / alt / dst, 7 bit derinliği B10, 8 `dir = 8`.
+            for durum in 0..9 {
+                let stride = if durum == 2 { w + 3 } else { w + 4 };
+                let kisa = |k: usize| usize::from(durum == k);
+                let dst_len = (h - 1) * stride + w + 2 - kisa(6);
+                let tb_len = stride + w + 4;
+                let left: Vec<u8> = (0..2 * h - kisa(3)).map(|_| rnd()).collect();
+                let top: Vec<u8> = (0..tb_len - kisa(4)).map(|_| rnd()).collect();
+                let bottom: Vec<u8> = (0..tb_len - kisa(5)).map(|_| rnd()).collect();
+                let init: Vec<u8> = (0..dst_len).map(|_| rnd()).collect();
+                let params = CdefFilterParams {
+                    pri_strength: 9,
+                    sec_strength: 2,
+                    dir: if durum == 8 { 8 } else { 3 },
+                    damping: if durum == 1 { 7 } else { 5 },
+                    size,
+                    edges: CdefEdgeFlags::ALL,
+                    bit_depth: if durum == 7 {
+                        CdefBitDepth::B10
+                    } else {
+                        CdefBitDepth::B8
+                    },
+                };
+                let calistir = |d: &DspDispatch| {
+                    let f = d.for_bit_depth(BitDepth::Eight).cdef().fb[slot];
+                    let mut v = init.clone();
+                    catch_unwind(AssertUnwindSafe(|| {
+                        f(&mut v, stride, &left, &top, &bottom, params);
+                    }))
+                    .map(|()| v)
+                };
+                let (a, k) = (calistir(&d_neon), calistir(&d_skaler));
+                assert_eq!(
+                    a.as_ref().ok(),
+                    k.as_ref().ok(),
+                    "yuva={slot} boyut={b} durum={durum}: NEON ile skaler ayrıştı"
+                );
+                paniksiz += usize::from(k.is_ok());
+            }
+        }
+    }
+    std::panic::set_hook(onceki);
+    assert!(
+        paniksiz >= 9 * 3,
+        "sözleşme içi / genel yol durumları koşulmalı"
+    );
+}
