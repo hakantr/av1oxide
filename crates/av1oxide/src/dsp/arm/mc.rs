@@ -734,7 +734,8 @@ const KES_32_8: [u8; 16] = [1, 2, 5, 6, 9, 10, 13, 14, 17, 18, 21, 22, 25, 26, 2
 /// 8 bpc hv şeritleri (dav1d `hv6` / `hv8`: 8 sütunluk şeritler, dikey pencere yazmaçta),
 /// satır çifti açılımı (sözleşme `h`'yi çift tutar). `TAM`: w >= 8, satır başı tam 8 piksel
 /// saklama (kısmi genişlik dağıtımı yok); değilse w = 2 (`w` sabit 2 geçilir). `ALTI`: dış
-/// musluklar sıfır, 6 musluk (1..6). `yatay`: ISA'ya göre 8 piksellik yatay süzgeç.
+/// musluklar sıfır, 6 musluk (1..6). `yatay`: ISA'ya göre 8 piksellik yatay ara değer
+/// (süzgeç + `>> 2` yuvarlaması; DOTPROD'da yuvarlama sapmada, NEON'da `vrshr`).
 #[target_feature(enable = "neon")]
 #[inline]
 fn hv_seritler<const PREP: bool, const TAM: bool, const ALTI: bool, const CIFT: bool>(
@@ -749,7 +750,7 @@ fn hv_seritler<const PREP: bool, const TAM: bool, const ALTI: bool, const CIFT: 
     yatay: impl Fn(&[u8], usize) -> int16x8_t,
 ) {
     debug_assert!(h.is_multiple_of(2));
-    let ara = |o: usize| vrshrq_n_s16::<2>(yatay(src, o));
+    let ara = |o: usize| yatay(src, o);
     let kes = load_u8x16(&KES_32_8);
     let mut yaz = |y: usize, x: usize, (lo, hi): (int32x4_t, int32x4_t)| {
         if PREP {
@@ -1020,7 +1021,9 @@ fn sekiz_tap8_dot<const PREP: bool>(
         h,
         fv,
         dikey_alti(filt, h),
-        |s, o| yatay8_dot(s, o, &d),
+        // + 2 yuvarlaması sapmada (8192 + 2), sshr #2 (dav1d hv `0x2002`); Apple'da
+        // yuvarlamalı kaydırma pahalı.
+        |s, o| vshrq_n_s16::<2>(yatay8_dot_s(s, o, &d, vdupq_n_s32(8194))),
     );
 }
 
@@ -1623,7 +1626,7 @@ fn sekiz_tap8<const PREP: bool>(
         h,
         fv,
         dikey_alti(filt, h),
-        |s, o| yatay8(s, o, &fh),
+        |s, o| vrshrq_n_s16::<2>(yatay8(s, o, &fh)),
     );
 }
 
