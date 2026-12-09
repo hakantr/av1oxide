@@ -87,6 +87,9 @@ impl TileTape {
 /// Geçiş 1 sonu kancası (kare sonu CDF'sini yayınlamak için).
 pub(super) type P1Kancasi<'k> = dyn FnMut(&CdfContext) -> Result<()> + 'k;
 
+/// Geçiş 2 SB satırı kancası: karonun yerel düzlemleri ve biten SB satırı (genel SB satırı dizini).
+pub(super) type P2Kancasi<'k> = dyn FnMut(&PicBuf, usize) -> Result<()> + 'k;
+
 fn bellek_hatasi(bayt: usize) -> Error {
     Error::AllocationFailed { requested: bayt }
 }
@@ -649,7 +652,7 @@ impl<'a> Dec<'a> {
         p1_bitti: Option<&mut P1Kancasi<'_>>,
     ) -> Result<()> {
         self.decode_tile_p1(tile_row, tile_col, data, cdf, p1_bitti)?;
-        self.decode_tile_p2(tile_row, tile_col, cdf)
+        self.decode_tile_p2(tile_row, tile_col, cdf, None)
     }
 
     /// Geçiş 1: ayrıştırma. Bant `self.tape`te kalır; geçiş 2 (`decode_tile_p2`) başka bir görevde,
@@ -682,10 +685,11 @@ impl<'a> Dec<'a> {
         tile_row: usize,
         tile_col: usize,
         cdf: &mut CdfContext,
+        kanca: Option<&mut P2Kancasi<'_>>,
     ) -> Result<()> {
         let t1 = crate::decode::zaman::simdi();
         self.pass = 2;
-        let r2 = self.recon_tile_p2(tile_row, cdf);
+        let r2 = self.recon_tile_p2(tile_row, cdf, kanca);
         self.pass = 0;
         crate::decode::zaman::bekleme("p2", 0, (tile_row * 16 + tile_col) as u64, t1);
         // Bant karo bitince bırakılır (bir sonraki karo/kare yeniden tahsis eder).
@@ -701,7 +705,12 @@ impl<'a> Dec<'a> {
     }
 
     /// Geçiş 2: karonun kayıtlarını çözüm sırasıyla yeniden oynatır.
-    fn recon_tile_p2(&mut self, tile_row: usize, cdf: &mut CdfContext) -> Result<()> {
+    fn recon_tile_p2(
+        &mut self,
+        tile_row: usize,
+        cdf: &mut CdfContext,
+        mut kanca: Option<&mut P2Kancasi<'_>>,
+    ) -> Result<()> {
         let _ = tile_row;
         let keyframe = matches!(self.hdr.frame_type, FrameType::Key | FrameType::Intra);
         // Karo başında bağlamlar (geçiş 1 sonunda kirli) yeniden kurulur.
@@ -725,6 +734,13 @@ impl<'a> Dec<'a> {
             };
             let sby = rec.by as usize >> self.sb_shift;
             if sby != cur_sby {
+                if cur_sby != usize::MAX
+                    && let Some(k) = kanca.as_deref_mut()
+                    && let Err(e) = k(&self.pic, cur_sby)
+                {
+                    sonuc = Err(e);
+                    break;
+                }
                 cur_sby = sby;
                 reset_context(&mut self.blocks.left, keyframe);
                 self.blocks.left_pal = [[[0u16; 8]; 3]; 32];
@@ -738,6 +754,12 @@ impl<'a> Dec<'a> {
                 break;
             }
             self.p2_baglam(&rec);
+        }
+        if sonuc.is_ok()
+            && cur_sby != usize::MAX
+            && let Some(k) = kanca.as_deref_mut()
+        {
+            sonuc = k(&self.pic, cur_sby);
         }
         sonuc
     }

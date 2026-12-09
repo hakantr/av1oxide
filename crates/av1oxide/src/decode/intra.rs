@@ -670,7 +670,7 @@ impl Drop for ErkenBekci {
 )]
 struct ErkenYayin {
     rf: Arc<RefFrame>,
-    pix: crate::decode::progress::PixWriter,
+    pix: Option<crate::decode::progress::PixWriter>,
     tmvs: Option<crate::decode::progress::TmvsWriter>,
 }
 
@@ -12618,7 +12618,7 @@ pub(crate) fn decode_frame(
     } else {
         boru_uygun(&dec, hdr, pool, run_deblock, run_cdef, run_lr)
     };
-    let (boru_lf, boru_cdef, boru_lr) = boru
+    let (mut boru_lf, mut boru_cdef, mut boru_lr) = boru
         .as_ref()
         .map_or((false, false, false), |b| (b.lf, b.cdef, b.lr));
     // İlerlemeli (erken yayınlanan) referans: yalnız satır satır kesinleşen kareler (SB satırı
@@ -12687,7 +12687,7 @@ pub(crate) fn decode_frame(
         crate::decode::zaman::olay("iskelet", 0, 0);
         erken_yayin = Some(ErkenYayin {
             rf,
-            pix: pix_w,
+            pix: Some(pix_w),
             tmvs: tmvs_w,
         });
     }
@@ -12702,6 +12702,22 @@ pub(crate) fn decode_frame(
         }
         let rf_arg = erken_yayin.as_ref().map(|e| Arc::clone(&e.rf));
         let mut tmvs_yayinlandi = false;
+        // Çok karolu SB satırı akışı (M4b-2): ayrık iki geçişli karede süzgeçler ve satır yayını
+        // geçiş 2 ile örtüşür. Paylaşılan düzlem yazarı akışa geçer; kullanılmazsa geri alınır.
+        let mut akis_alani = (iki_gecis
+            && !has_limit
+            && hdr.width[0] == hdr.width[1]
+            && crate::decode::sbpipe::akis_acik()
+            && erken_yayin.as_ref().is_some_and(|e| e.pix.is_some()))
+        .then(|| AkisAlani {
+            buf_pool,
+            work_bufs: &mut work_bufs,
+            pix: erken_yayin.as_mut().and_then(|e| e.pix.take()),
+            run_deblock,
+            run_cdef,
+            run_lr,
+            sonuc: None,
+        });
         {
             // Ayrık kipte tmvs/segmap geçiş 1 birleştirmesi biter bitmez (geçiş 2 ve süzgeçlerden
             // ÖNCE) yayınlanır; sonraki karenin geçiş 1'i bunlarla geçiş 2 sürerken başlar.
@@ -12737,7 +12753,21 @@ pub(crate) fn decode_frame(
                 rf_arg,
                 iki_gecis,
                 Some(&mut kanca),
+                akis_alani.as_mut(),
             )?;
+        }
+        if let Some(a) = akis_alani.take() {
+            // Akış kullanılmadıysa yazar yerinde döner (klasik yayın: kare sonunda benimseme).
+            let AkisAlani { pix, sonuc, .. } = a;
+            if let (Some(ey), Some(w)) = (erken_yayin.as_mut(), pix) {
+                ey.pix = Some(w);
+            }
+            if let Some(sn) = sonuc {
+                boru_lf = sn.lf;
+                boru_cdef = sn.cdef;
+                boru_lr = sn.lr;
+                boru_pre = sn.pre;
+            }
         }
         // Karo çözümü ve birleştirme bitti: tmvs ızgarası ve segment haritası kesinleşti (süzgeçler
         // sürerken bağımlı kare bunları hemen kullanabilir). Izgara sıfır kopyayla benimsenir.
@@ -12984,8 +13014,10 @@ pub(crate) fn decode_frame(
     let (refpoc, bh, mut pic, chroma, bd) = (dec.refpoc, dec.bh, dec.pic, dec.chroma, dec.bd);
     // Çok karolu ilerlemeli kare: süzgeçler bitti; kesin düzlemler sıfır kopyayla benimsenir ve
     // `DONE` yayınlanır (eski, yayınlanmamış tahsisler `pic`te kalır ve aşağıda geri verilir).
-    if let Some(ey) = erken_yayin.as_mut() {
-        ey.pix.publish_adopt(&mut pic.data);
+    if let Some(ey) = erken_yayin.as_mut()
+        && let Some(w) = ey.pix.as_mut()
+    {
+        w.publish_adopt(&mut pic.data);
     }
     // İlerlemeli kare: her hücre tamamlanmış olmalı (aksi hâlde bağımlılar sonsuza dek beklerdi).
     let early = match erken_bekci.as_ref() {
@@ -13028,6 +13060,64 @@ const BORU_EN_AZ_SB_SATIRI: usize = 3;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn boru_satiri_yeterli(sbh: usize) -> bool {
     sbh >= BORU_EN_AZ_SB_SATIRI
+}
+
+/// Süzgeç tüketicisinin sayaçlarını kare sayaçlarına ekler.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn suzgec_sayaclari_birlestir(d: &mut ToolCounts, t: &ToolCounts) {
+    d.cdef_8x8_filtered += t.cdef_8x8_filtered;
+    d.cdef_luma_blocks += t.cdef_luma_blocks;
+    d.cdef_chroma_blocks += t.cdef_chroma_blocks;
+    d.cdef_skipped64 += t.cdef_skipped64;
+    d.cdef_skipped8 += t.cdef_skipped8;
+    d.cdef_adj_zero += t.cdef_adj_zero;
+    d.cdef_uv422_pri += t.cdef_uv422_pri;
+    for (a, b) in d
+        .cdef_dir_hist
+        .iter_mut()
+        .zip(t.cdef_dir_hist.iter().copied())
+    {
+        *a += b;
+    }
+    d.lr_wiener7 += t.lr_wiener7;
+    d.lr_wiener5 += t.lr_wiener5;
+    d.lr_sgr5x5 += t.lr_sgr5x5;
+    d.lr_sgr3x3 += t.lr_sgr3x3;
+    d.lr_sgrmix += t.lr_sgrmix;
+    if t.lr_unit_y != 0 {
+        d.lr_unit_y = t.lr_unit_y;
+    }
+    if t.lr_unit_uv != 0 {
+        d.lr_unit_uv = t.lr_unit_uv;
+    }
+}
+
+/// Çok karolu SB satırı akışı (M4b-2): çağıranın verdiği kaynaklar ve akışın sonucu.
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+struct AkisAlani<'a> {
+    buf_pool: &'a DecodeBufPool,
+    work_bufs: &'a mut WorkFrameBufs,
+    /// Paylaşılan düzlemlerin tek yazarı (akış kullanılırsa tüketiciye geçer).
+    pix: Option<crate::decode::progress::PixWriter>,
+    run_deblock: bool,
+    run_cdef: bool,
+    run_lr: bool,
+    sonuc: Option<AkisSonuc>,
+}
+
+/// Akış kullanıldıysa süzgeç aşamalarının tüketicide yapıldığını ve LR yedeğini bildirir.
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+struct AkisSonuc {
+    lf: bool,
+    cdef: bool,
+    lr: bool,
+    pre: Option<crate::decode::lr::LrCdefBackup>,
 }
 
 /// SB satırı boru hattı için seçilen aşamalar ve ayrılan tüketici işçisi.
@@ -13213,7 +13303,7 @@ fn boru_hatti_coz(
     // Erken yayın: piksel yazarı tüketiciye, tmvs yazarı üreticiye gider; CDF/segmap hücreleri
     // üretici bitince (karo çözümü sonu) yazılır.
     let (erken_pix, erken_rf, mut erken_tmvs) = match erken {
-        Some(e) => (Some(e.pix), Some(e.rf), e.tmvs),
+        Some(e) => (e.pix, Some(e.rf), e.tmvs),
         None => (None, None, None),
     };
     let tmvs_stride = erken_rf.as_ref().map_or(0, |r| r.tmvs_stride);
@@ -13336,28 +13426,7 @@ fn boru_hatti_coz(
         golge_bufs.lr_mask = l.mask;
     }
     buf_pool.put_work_bufs(golge_bufs, has_limit);
-    let d = &mut dec.tools;
-    d.cdef_8x8_filtered += t.cdef_8x8_filtered;
-    d.cdef_luma_blocks += t.cdef_luma_blocks;
-    d.cdef_chroma_blocks += t.cdef_chroma_blocks;
-    d.cdef_skipped64 += t.cdef_skipped64;
-    d.cdef_skipped8 += t.cdef_skipped8;
-    d.cdef_adj_zero += t.cdef_adj_zero;
-    d.cdef_uv422_pri += t.cdef_uv422_pri;
-    for (a, b) in d.cdef_dir_hist.iter_mut().zip(t.cdef_dir_hist) {
-        *a += b;
-    }
-    d.lr_wiener7 += t.lr_wiener7;
-    d.lr_wiener5 += t.lr_wiener5;
-    d.lr_sgr5x5 += t.lr_sgr5x5;
-    d.lr_sgr3x3 += t.lr_sgr3x3;
-    d.lr_sgrmix += t.lr_sgrmix;
-    if t.lr_unit_y != 0 {
-        d.lr_unit_y = t.lr_unit_y;
-    }
-    if t.lr_unit_uv != 0 {
-        d.lr_unit_uv = t.lr_unit_uv;
-    }
+    suzgec_sayaclari_birlestir(&mut dec.tools, &t);
     Ok((pre, grain))
 }
 
@@ -13430,6 +13499,11 @@ fn decode_tiles_parallel(
         allow(unused_variables, unused_mut)
     )]
     mut p1_yayin: Option<&mut P1Yayin<'_>>,
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(unused_variables, unused_mut)
+    )]
+    mut akis: Option<&mut AkisAlani<'_>>,
 ) -> Result<()> {
     use crate::sync::Mutex;
     let cdf_yayinlandi = Arc::new(core::sync::atomic::AtomicBool::new(false));
@@ -14087,6 +14161,17 @@ fn decode_tiles_parallel(
         let erken_rf_w = erken_rf.clone();
         let cdf_in_w = Arc::clone(&cdf_in_arc);
         let cdf_yayinlandi_w = Arc::clone(&cdf_yayinlandi);
+        // Çok karolu satır akışı (M4b-2): geçiş 1 bitince kurulur; geçiş 2 görevleri SB satırı
+        // parçalarını buraya bırakır.
+        let akis_hucre: Arc<
+            Mutex<
+                Option<(
+                    Arc<crate::decode::sbpipe::Girdi>,
+                    crate::decode::sbpipe::Geo,
+                )>,
+            >,
+        > = Arc::new(Mutex::new(None));
+        let akis_hucre_w = Arc::clone(&akis_hucre);
 
         let decode_tile = move |_wid, _idx, w: &mut crate::frame::butce::Kutu<TileWork>| {
             let w: &mut TileWork = w;
@@ -14230,7 +14315,18 @@ fn decode_tiles_parallel(
                 tdec.pal = c.pal;
                 tdec.tape = c.tape;
                 crate::decode::zaman::gorev_ayarla(zaman_gorev);
-                let res = tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf);
+                let akis_g = akis_hucre_w.lock().clone();
+                let (ck0, ck1) = (w.col_start, w.col_end_sb4);
+                let res = match akis_g {
+                    Some((girdi, geo)) => {
+                        let mut k = |pic: &PicBuf, sby: usize| -> Result<()> {
+                            girdi.ver(&geo, pic, sby, ck0, ck1);
+                            Ok(())
+                        };
+                        tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf, Some(&mut k))
+                    }
+                    None => tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf, None),
+                };
                 let Dec {
                     pic,
                     blocks,
@@ -14484,6 +14580,232 @@ fn decode_tiles_parallel(
                 &[(true, true)]
             };
             for &(p1_part, pic_part) in parts {
+                // Çok karolu SB satırı akışı (M4b-2): geçiş 2 karo satırı satırı (karo sütunları paralel)
+                // koşar; her SB satırı bitince parçalar süzgeç tüketicisine gider, tüketici süzgeçleri
+                // koşturup kesinleşen satırları referansa yayınlar. Karo birleştirmesi ve bariyerli
+                // süzgeçler yoktur.
+                if ayrik
+                    && pic_part
+                    && let Some(a) = akis.as_deref_mut()
+                    && a.pix.is_some()
+                    && let Some(istek) =
+                        boru_uygun(&*dec, hdr, pool, a.run_deblock, a.run_cdef, a.run_lr)
+                {
+                    use crate::decode::cdef::{CdefAkis, CdefState};
+                    use crate::decode::lr::{LrCdefBackup, LrKernels};
+                    use crate::decode::sbpipe::{
+                        Cikti, Geo, Girdi, GirdiKapatBekcisi, Golge, Hat, Tuketici,
+                    };
+                    // LR sözdizimi geçiş 1'de okundu: karo LR durumlarını tüketici başlamadan birleştir.
+                    for w in works.iter_mut() {
+                        if let (Some(dst_lr), Some(src_lr)) = (dec.lr.as_mut(), w.lr.take()) {
+                            dst_lr.merge_tile_from(&src_lr);
+                        }
+                    }
+                    let has_limit = butce.has_limit();
+                    let pic_lens =
+                        PicBuf::plane_byte_lens(dec.pic.width, dec.pic.height, chroma, bd)?;
+                    let g_pic = PicBuf::new_with_reuse(
+                        dec.pic.width,
+                        dec.pic.height,
+                        chroma,
+                        bd,
+                        a.buf_pool.take_u8_triple(pic_lens, has_limit),
+                        butce,
+                    )?;
+                    let bos_cdef = || CdefState {
+                        noskip: Vec::new(),
+                        noskip_stride: 1,
+                        noskip_h: 1,
+                        noskip_x_base: 0,
+                        noskip_y_base: 0,
+                        idx64: Vec::new(),
+                        sb64w: 1,
+                        sb64_x_base: 0,
+                        sb64_y_base: 0,
+                    };
+                    let g_lf = if istek.lf { dec.lf.take() } else { None };
+                    let g_lr = if istek.lr { dec.lr.take() } else { None };
+                    let g_cdef = if istek.cdef {
+                        core::mem::replace(&mut dec.cdef_state, bos_cdef())
+                    } else {
+                        bos_cdef()
+                    };
+                    let lf_baslari = match g_lf.as_ref() {
+                        Some(lf) => Some(lf.karo_satiri_baslari(hdr, butce)?),
+                        None => None,
+                    };
+                    let cdef_akis = if istek.cdef {
+                        CdefAkis::yeni(
+                            &g_pic,
+                            hdr,
+                            chroma,
+                            bd,
+                            dec.bdsp.cdef(),
+                            dec.bdsp.cdef_paketli8(),
+                            dec.bdsp.cdef_paketli16(),
+                            butce,
+                        )?
+                    } else {
+                        None
+                    };
+                    let pre = match g_lr.as_ref() {
+                        Some(lr) => {
+                            let old_pre = a
+                                .work_bufs
+                                .lr_cdef_backup
+                                .take()
+                                .unwrap_or_else(|| [Vec::new(), Vec::new(), Vec::new()]);
+                            Some(LrCdefBackup::ayir(
+                                &g_pic,
+                                lr.restore_planes,
+                                old_pre,
+                                butce,
+                            )?)
+                        }
+                        None => None,
+                    };
+                    let sb_px = 64usize << usize::from(sb128);
+                    let sbh_n = max_sb_rows;
+                    let geo = Geo {
+                        sb_px,
+                        sbh: sbh_n,
+                        ss_ver,
+                        plane_len: [
+                            g_pic.data[0].len(),
+                            g_pic.data[1].len(),
+                            g_pic.data[2].len(),
+                        ],
+                        stride: g_pic.stride,
+                        n_planes: if has_chroma { 3 } else { 1 },
+                    };
+                    let uv_lvl = hdr.loopfilter.level_u != 0 || hdr.loopfilter.level_v != 0;
+                    let hat = Hat::yeni(Vec::new());
+                    let girdi = Arc::new(Girdi::yeni(sbh_n, n_cols));
+                    let tuketici = Tuketici {
+                        hat: &hat,
+                        golge: Golge {
+                            pic: g_pic,
+                            lf: g_lf,
+                            cdef: g_cdef,
+                            lr: g_lr,
+                        },
+                        geo,
+                        hdr,
+                        frame_no: dec.frame_no,
+                        lf_dsp: dec.bdsp.lf(),
+                        lf_baslari,
+                        uv_lvl,
+                        cdef: cdef_akis,
+                        pre,
+                        lr_kernels: LrKernels {
+                            wiener: dec.bdsp.lr().wiener,
+                            sgr: dec.bdsp.lr().sgr,
+                        },
+                        bd,
+                        sb128,
+                        butce,
+                        grain: None,
+                        yayin: a.pix.take(),
+                    };
+                    // Karo satırları sırayla (satır içinde karo sütunları paralel): kesinleşen satırlar
+                    // yukarıdan aşağıya aksın.
+                    let mut by_row: Vec<Vec<crate::frame::butce::Kutu<TileWork>>> = Vec::new();
+                    by_row.resize_with(n_rows, Vec::new);
+                    for w in core::mem::take(&mut works) {
+                        let r = w.tile_row;
+                        by_row[r].push(w);
+                    }
+                    *akis_hucre.lock() = Some((Arc::clone(&girdi), geo));
+                    crate::decode::zaman::olay("akis_basla", 0, 0);
+                    let cikti_yuvasi: Mutex<Option<std::thread::Result<Cikti>>> = Mutex::new(None);
+                    let p2_fn = decode_tile_p2.clone();
+                    let cozum = pool.boru_calistir(
+                        || {
+                            let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                tuketici.cok_karo_calis(&girdi)
+                            }));
+                            *cikti_yuvasi.lock() = Some(c);
+                        },
+                        || {
+                            let _kapat = GirdiKapatBekcisi(&girdi);
+                            for row in by_row.iter_mut() {
+                                faz_calistir(
+                                    pool,
+                                    row,
+                                    chunked_tiles,
+                                    active_tile_workers,
+                                    p2_fn.clone(),
+                                )?;
+                            }
+                            Ok::<(), Error>(())
+                        },
+                    );
+                    *akis_hucre.lock() = None;
+                    for row in by_row {
+                        works.extend(row);
+                    }
+                    let Some(cozum) = cozum else {
+                        return Err(Error::InvalidState("SB satırı havuzu kurulamadı"));
+                    };
+                    cozum?;
+                    let cikti = match cikti_yuvasi.into_inner() {
+                        Some(Ok(c)) => c,
+                        Some(Err(_)) => {
+                            return Err(Error::InvalidState("paralel işçi görevi panikledi"));
+                        }
+                        None => {
+                            return Err(Error::InvalidState("SB satırı tüketicisi çalışmadı"));
+                        }
+                    };
+                    if let Some(e) = cikti.hata {
+                        return Err(e);
+                    }
+                    let Cikti {
+                        golge: mut g,
+                        pre,
+                        tools: t,
+                        ..
+                    } = cikti;
+                    core::mem::swap(&mut dec.pic.data, &mut g.pic.data);
+                    butce.birak(g.pic.bayt());
+                    for v in g.pic.data {
+                        a.buf_pool.put_u8_vec(v, has_limit);
+                    }
+                    if istek.lf {
+                        dec.lf = g.lf;
+                    }
+                    if istek.cdef {
+                        dec.cdef_state = g.cdef;
+                    }
+                    if istek.lr {
+                        dec.lr = g.lr;
+                    }
+                    suzgec_sayaclari_birlestir(&mut dec.tools, &t);
+                    a.sonuc = Some(AkisSonuc {
+                        lf: istek.lf,
+                        cdef: istek.cdef,
+                        lr: istek.lr,
+                        pre,
+                    });
+                    crate::decode::sbpipe::akis_kare_say();
+                    karo_durumlarini_birlestir(dec, &mut works);
+                    for w in &mut works {
+                        if let Some(r) = w.refmvs.take()
+                            && reuse_mv_grids
+                        {
+                            pool.buf_pool().put_tile_mv_grid(r.grid);
+                        }
+                        if reuse_tile_px {
+                            for v in &mut w.pic_data {
+                                pool.buf_pool().put_tile_px(core::mem::take(v));
+                            }
+                        }
+                    }
+                    works.clear();
+                    merged_scoped = true;
+                    continue;
+                }
                 if ayrik && pic_part {
                     // Geçiş 2 tahmini referans piksellerini okur: referanslar tamamlanana dek (geçiş 1'den
                     // bağımsız ilerleyen önceki kareler sürerken) bu kare iş parçacığı bekler; geçiş 2
