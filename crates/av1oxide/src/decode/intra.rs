@@ -78,6 +78,21 @@ pub(crate) fn iki_gecis_kipi_ayarla(kip: u8) {
     iki_gecis::KIP_ZORLA.store(kip, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Ayrık iki geçiş kipini ortam değişkeninden bağımsız ayarlar (`0` kapalı, `1` açık, `255` ortam).
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) fn ayrik_kipi_ayarla(kip: u8) {
+    iki_gecis::AYRIK_ZORLA.store(kip, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ayrık kipte çözülen kare sayısı (test/tanılama).
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) fn ayrik_kare_sayisi() -> usize {
+    iki_gecis::AYRIK_KARE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Geçiş 1 birleştirmesi bitince çağrılan yayın kancası (tmvs, segmap).
+type P1Yayin<'k> = dyn FnMut(&mut Vec<TemporalBlock>, &mut Vec<u8>) -> Result<()> + 'k;
+
 /// İki geçişli çözülen karo sayısı (test/tanılama).
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) fn iki_gecis_karo_sayisi() -> usize {
@@ -445,8 +460,55 @@ impl PicBuf {
         allow_intrabc: bool,
         havuz: Option<&DecodeBufPool>,
     ) -> Result<Self> {
+        self.fork_for_tile_ic(
+            row_start_4,
+            row_end_4,
+            col_start_4,
+            col_end_4,
+            allow_intrabc,
+            havuz,
+            false,
+        )
+    }
+
+    /// [`Self::fork_for_tile_havuzlu`]'nun yalnız geometrisi (adımlar, tabanlar, tahsis boyutları)
+    /// dolu, düzlem tamponları **boş** biçimi: iki geçişli çözümün geçiş 1'inde piksel yoktur;
+    /// tamponlar geçiş 2'de tahsis edilir (M4c2).
+    pub(crate) fn fork_for_tile_geometri(
+        &self,
+        row_start_4: usize,
+        row_end_4: usize,
+        col_start_4: usize,
+        col_end_4: usize,
+        allow_intrabc: bool,
+    ) -> Result<Self> {
+        self.fork_for_tile_ic(
+            row_start_4,
+            row_end_4,
+            col_start_4,
+            col_end_4,
+            allow_intrabc,
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fork_for_tile_ic(
+        &self,
+        row_start_4: usize,
+        row_end_4: usize,
+        col_start_4: usize,
+        col_end_4: usize,
+        allow_intrabc: bool,
+        havuz: Option<&DecodeBufPool>,
+        bos: bool,
+    ) -> Result<Self> {
         use crate::frame::butce::zeroed_vec;
         let tampon = |len: usize| -> Result<Vec<u8>> {
+            if bos {
+                return Ok(Vec::new());
+            }
             if let Some(h) = havuz {
                 let v = h.take_tile_px(len);
                 if v.len() == len {
@@ -12638,31 +12700,59 @@ pub(crate) fn decode_frame(
         if save_tmvs {
             tmvs = allocate_tmvs()?;
         }
-        decode_tiles_parallel(
-            &mut dec,
-            hdr,
-            tiles,
-            &cdf_in,
-            &mut tile_cdfs,
-            &mut tmvs,
-            tmvs_stride,
-            butce,
-            pool,
-            cancel.cloned(),
-            erken_yayin.as_ref().map(|e| Arc::clone(&e.rf)),
-            iki_gecis,
-        )?;
+        let rf_arg = erken_yayin.as_ref().map(|e| Arc::clone(&e.rf));
+        let mut tmvs_yayinlandi = false;
+        {
+            // Ayrık kipte tmvs/segmap geçiş 1 birleştirmesi biter bitmez (geçiş 2 ve süzgeçlerden
+            // ÖNCE) yayınlanır; sonraki karenin geçiş 1'i bunlarla geçiş 2 sürerken başlar.
+            let mut kanca =
+                |tmvs_v: &mut Vec<TemporalBlock>, segmap_v: &mut Vec<u8>| -> Result<()> {
+                    if let Some(ey) = erken_yayin.as_mut() {
+                        if let Some(tw) = ey.tmvs.as_mut() {
+                            tw.publish_adopt(tmvs_v);
+                            butce.birak(tmvs_v.len() * core::mem::size_of::<TemporalBlock>());
+                            buf_pool.recycle_segmap_tmvs(
+                                Vec::new(),
+                                core::mem::take(tmvs_v),
+                                has_limit,
+                            );
+                        }
+                        ey.rf.segmap.set(core::mem::take(segmap_v));
+                        crate::decode::zaman::olay("p1_yayin", 0, 0);
+                        tmvs_yayinlandi = true;
+                    }
+                    Ok(())
+                };
+            decode_tiles_parallel(
+                &mut dec,
+                hdr,
+                tiles,
+                &cdf_in,
+                &mut tile_cdfs,
+                &mut tmvs,
+                tmvs_stride,
+                butce,
+                pool,
+                cancel.cloned(),
+                rf_arg,
+                iki_gecis,
+                Some(&mut kanca),
+            )?;
+        }
         // Karo çözümü ve birleştirme bitti: tmvs ızgarası ve segment haritası kesinleşti (süzgeçler
         // sürerken bağımlı kare bunları hemen kullanabilir). Izgara sıfır kopyayla benimsenir.
+        // (Ayrık kipte bunlar geçiş 1 sonunda zaten yayınlanmıştır.)
         if let Some(ey) = erken_yayin.as_mut() {
-            if let Some(tw) = ey.tmvs.as_mut() {
-                tw.publish_adopt(&mut tmvs);
-                // Benimsemeden dönen çalışma tahsisi artık gereksiz (defterden düşülür, havuza döner).
-                butce.birak(tmvs.len() * core::mem::size_of::<TemporalBlock>());
-                buf_pool.recycle_segmap_tmvs(Vec::new(), core::mem::take(&mut tmvs), has_limit);
+            if !tmvs_yayinlandi {
+                if let Some(tw) = ey.tmvs.as_mut() {
+                    tw.publish_adopt(&mut tmvs);
+                    // Benimsemeden dönen çalışma tahsisi artık gereksiz (defterden düşülür, havuza döner).
+                    butce.birak(tmvs.len() * core::mem::size_of::<TemporalBlock>());
+                    buf_pool.recycle_segmap_tmvs(Vec::new(), core::mem::take(&mut tmvs), has_limit);
+                }
+                ey.rf.segmap.set(core::mem::take(&mut dec.segmap));
             }
             crate::decode::zaman::olay("cozum_bitti", 0, 0);
-            ey.rf.segmap.set(core::mem::take(&mut dec.segmap));
         }
     } else if let Some(boru) = boru {
         (boru_pre, grain_prep) = boru_hatti_coz(
@@ -13335,6 +13425,7 @@ fn decode_tiles_parallel(
     cancel: Option<Arc<core::sync::atomic::AtomicBool>>,
     erken_rf: Option<Arc<RefFrame>>,
     iki_gecis: bool,
+    mut p1_yayin: Option<&mut P1Yayin<'_>>,
 ) -> Result<()> {
     use crate::sync::Mutex;
     let cdf_yayinlandi = Arc::new(core::sync::atomic::AtomicBool::new(false));
@@ -13380,6 +13471,87 @@ fn decode_tiles_parallel(
         segmap: Vec<u8>,
         refmvs: Option<RefMvs>,
         tools: ToolCounts,
+        /// Ayrık iki geçiş (M4c2): geçiş 1 bitti, geçiş 2 bu devir durumuyla sürer.
+        p1: Option<P1Devir>,
+    }
+
+    /// Geçiş 1'den geçiş 2'ye geçen karo durumu (bant dahil; `Dec` kendine referanslı olmadığından
+    /// referans alanları geçiş 2'de yeniden kurulur).
+    struct P1Devir {
+        above_base: usize,
+        col_start: usize,
+        col_end: usize,
+        row_start: usize,
+        row_end: usize,
+        last_qidx: i32,
+        last_delta_lf: [i8; 4],
+        lflvl: crate::decode::loopfilter::LfLvlAll,
+        dq: [[[u16; 2]; 3]; 8],
+        cdef_idx: [i32; 4],
+        pal: Palette,
+        tape: Option<iki_gecis::TileTape>,
+    }
+
+    /// Bir karo fazını (geçiş 1, geçiş 2 ya da klasik tek faz) havuzda çalıştırır.
+    fn faz_calistir<F>(
+        pool: &crate::thread::WorkerPool,
+        works: &mut Vec<crate::frame::butce::Kutu<TileWork>>,
+        chunked: bool,
+        active_workers: usize,
+        f: F,
+    ) -> Result<()>
+    where
+        F: Fn(usize, usize, &mut crate::frame::butce::Kutu<TileWork>) -> Result<()>
+            + Send
+            + Sync
+            + Clone
+            + 'static,
+    {
+        if chunked {
+            let mut pending_works = core::mem::take(works);
+            works
+                .try_reserve_exact(pending_works.len())
+                .map_err(|_| Error::AllocationFailed {
+                    requested: pending_works.len()
+                        * core::mem::size_of::<crate::frame::butce::Kutu<TileWork>>(),
+                })?;
+            let mut work_chunk = Vec::new();
+            work_chunk
+                .try_reserve_exact(active_workers)
+                .map_err(|_| Error::AllocationFailed {
+                    requested: active_workers
+                        * core::mem::size_of::<crate::frame::butce::Kutu<TileWork>>(),
+                })?;
+            while !pending_works.is_empty() {
+                let take_n = active_workers.min(pending_works.len());
+                work_chunk.extend(pending_works.drain(..take_n));
+                pool.execute_tasks(&mut work_chunk, f.clone())?;
+                works.append(&mut work_chunk);
+            }
+            Ok(())
+        } else {
+            // Havuz işçi sayısını zaten sınırlar. Bir fazın bütün karolarını dağıtarak erken biten
+            // işçilerin sıradaki karoya geçmesini sağla.
+            pool.execute_tasks(works, f)
+        }
+    }
+
+    /// Karo yerel LR durumunu, LR sayaçlarını ve araç sayaçlarını kareye ekler.
+    fn karo_durumlarini_birlestir(
+        dec: &mut Dec<'_>,
+        works: &mut [crate::frame::butce::Kutu<TileWork>],
+    ) {
+        for w in works.iter_mut() {
+            if let (Some(dst_lr), Some(src_lr)) = (dec.lr.as_mut(), w.lr.take()) {
+                dst_lr.merge_tile_from(&src_lr);
+            }
+            dec.lr_counts.units += w.lr_counts.units;
+            dec.lr_counts.switchable_units += w.lr_counts.switchable_units;
+            dec.lr_counts.none_units += w.lr_counts.none_units;
+            dec.lr_counts.wiener_units += w.lr_counts.wiener_units;
+            dec.lr_counts.sgr_units += w.lr_counts.sgr_units;
+            dec.tools.merge_from(&w.tools);
+        }
     }
 
     let n_rows = usize::from(hdr.tiling.rows);
@@ -13440,6 +13612,19 @@ fn decode_tiles_parallel(
     };
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let wave_rows = n_rows;
+    // Ayrık iki geçiş (M4c2): tek dalgalı (tüm karo satırları) iki geçişli kare; geçiş 1 görevleri
+    // önce biter, tmvs/segmap/CDF bu noktada yayınlanır, geçiş 2 referanslar tamamlanınca koşar.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    let ayrik = iki_gecis
+        && monotonic_rows
+        && wave_rows == n_rows
+        && pool.n_threads() > 1
+        && iki_gecis::ayrik_acik();
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let ayrik = false;
+    if ayrik {
+        iki_gecis::AYRIK_KARE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
 
     // Faz 1 işçileri `(Scratch, Blocks)` tamponlarını dalgalar arasında yeniden kullanır.
     let max_wave_tiles = wave_rows.saturating_mul(n_cols).max(1);
@@ -13567,6 +13752,7 @@ fn decode_tiles_parallel(
     #[allow(dead_code)]
     struct TemporalTileSrc {
         rmv: RefMvs,
+        work_idx: usize,
         row_end: usize,
         col_end: usize,
     }
@@ -13867,6 +14053,7 @@ fn decode_tiles_parallel(
                     segmap: Vec::new(),
                     refmvs: None,
                     tools: ToolCounts::default(),
+                    p1: None,
                 })?);
             }
         }
@@ -13892,14 +14079,81 @@ fn decode_tiles_parallel(
 
         let decode_tile = move |_wid, _idx, w: &mut crate::frame::butce::Kutu<TileWork>| {
             let w: &mut TileWork = w;
-            let pic = pic_meta_w.fork_for_tile_havuzlu(
-                w.row_start,
-                w.row_end_sb4,
-                w.col_start,
-                w.col_end_sb4,
-                allow_intrabc,
-                px_pool.as_ref().map(|p| p.buf_pool()),
-            )?;
+            macro_rules! kur_dec {
+                ($pic:expr, $blocks:expr, $scratch:expr, $lf:expr, $cdef_state:expr, $lr:expr,
+                 $lr_counts:expr, $segmap:expr, $refmvs:expr, $mc_geo:expr, $mc_avail:expr,
+                 $ilerlemeli_ref:expr, $tools:expr) => {
+                    Dec {
+                        seq: &seq_w,
+                        hdr: &hdr_w,
+                        dsp: &dsp_w,
+                        bdsp: dsp_w.for_bit_depth(bd),
+                        bd,
+                        chroma,
+                        ss_hor,
+                        ss_ver,
+                        has_chroma,
+                        bw,
+                        bh,
+                        w4,
+                        h4,
+                        sb128,
+                        sb_shift,
+                        sb_step,
+                        pic: $pic,
+                        blocks: $blocks,
+                        above_base: 0,
+                        sb128w,
+                        bx: 0,
+                        by: 0,
+                        col_start: 0,
+                        col_end: 0,
+                        row_start: 0,
+                        row_end: 0,
+                        last_qidx: i32::from(hdr_w.quant.yac),
+                        last_delta_lf: [0; 4],
+                        frame_lflvl,
+                        lflvl: frame_lflvl,
+                        lf: $lf,
+                        cdef_state: $cdef_state,
+                        lr: $lr,
+                        lr_counts: $lr_counts,
+                        dq: frame_dq,
+                        frame_dq,
+                        cdef_idx: [-1; 4],
+                        scratch: $scratch,
+                        segmap: $segmap,
+                        segmap_stride: w.tile_segmap_stride,
+                        segmap_x_base: w.col_start,
+                        segmap_y_base: w.row_start,
+                        frame_segmap_stride,
+                        pal: [[0u16; 8]; 3],
+                        frame_no,
+                        refmvs: $refmvs,
+                        refs: &refs_w,
+                        prev_segmap: prev_seg_w.as_ref().map(Arc::clone),
+                        refpoc,
+                        refrefpoc,
+                        tl_4x4_filter: 0,
+                        pass: 0,
+                        tape: None,
+                        svc,
+                        mc_geo: $mc_geo,
+                        mc_avail: $mc_avail,
+                        ilerlemeli_ref: $ilerlemeli_ref,
+                        cancel: cancel_w.as_deref(),
+                        gmv_warp_allowed,
+                        gmv_warp,
+                        jnt_weights,
+                        tools: $tools,
+                        sb128_frame,
+                        multi_tile_frame,
+                        segmentation_frame,
+                        qmatrix_frame,
+                        strict_std_compliance,
+                    }
+                };
+            }
             let (scratch, blocks) = match tile_scratch_pool_w.lock().pop() {
                 Some((s, mut b)) => {
                     b.reset_for_tile(w.col_start >> 5, w.col_end_sb4.div_ceil(32), keyframe);
@@ -13909,6 +14163,105 @@ fn decode_tiles_parallel(
                     Scratch::fork_for_tile(bd)?,
                     Blocks::fork_for_tile(sb128w, keyframe)?,
                 ),
+            };
+            if let Some(c) = w.p1.take() {
+                // --- Ayrık geçiş 2 (M4c2): referanslar tamamlandı; piksel tamponları burada tahsis edilir.
+                let pic = pic_meta_w.fork_for_tile_havuzlu(
+                    w.row_start,
+                    w.row_end_sb4,
+                    w.col_start,
+                    w.col_end_sb4,
+                    allow_intrabc,
+                    px_pool.as_ref().map(|p| p.buf_pool()),
+                )?;
+                let refmvs = w
+                    .refmvs
+                    .take()
+                    .ok_or(Error::InvalidState("ayrık geçiş 2: refmvs yok"))?;
+                let (mc_geo, mc_avail) = mc_geo_kur(&refs_w, &hdr_w.refidx, &svc, ss_hor, ss_ver);
+                let ilerlemeli_ref = mc_avail_ilerlemeli(&mc_avail);
+                let bos_cdef = crate::decode::cdef::CdefState {
+                    noskip: Vec::new(),
+                    noskip_stride: 1,
+                    noskip_h: 1,
+                    noskip_x_base: 0,
+                    noskip_y_base: 0,
+                    idx64: Vec::new(),
+                    sb64w: 1,
+                    sb64_x_base: 0,
+                    sb64_y_base: 0,
+                };
+                let mut tdec = kur_dec!(
+                    pic,
+                    blocks,
+                    scratch,
+                    None,
+                    bos_cdef,
+                    None,
+                    crate::decode::lr::LrSyntaxCounts::default(),
+                    Vec::new(),
+                    refmvs,
+                    mc_geo,
+                    mc_avail,
+                    ilerlemeli_ref,
+                    core::mem::take(&mut w.tools)
+                );
+                tdec.above_base = c.above_base;
+                tdec.col_start = c.col_start;
+                tdec.col_end = c.col_end;
+                tdec.row_start = c.row_start;
+                tdec.row_end = c.row_end;
+                tdec.last_qidx = c.last_qidx;
+                tdec.last_delta_lf = c.last_delta_lf;
+                tdec.lflvl = c.lflvl;
+                tdec.dq = c.dq;
+                tdec.cdef_idx = c.cdef_idx;
+                tdec.pal = c.pal;
+                tdec.tape = c.tape;
+                crate::decode::zaman::gorev_ayarla(zaman_gorev);
+                let res = tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf);
+                let Dec {
+                    pic,
+                    blocks,
+                    scratch,
+                    refmvs,
+                    tools,
+                    ..
+                } = tdec;
+                if res.is_ok() {
+                    tile_scratch_pool_w.lock().push((scratch, blocks));
+                }
+                let [py, pu, pv] = pic.data;
+                w.pic_stride = pic.stride;
+                w.pic_x_base = pic.x_base;
+                w.pic_y_base = pic.y_base;
+                w.pic_data[0] = py;
+                if has_chroma {
+                    w.pic_data[1] = pu;
+                    w.pic_data[2] = pv;
+                }
+                w.refmvs = Some(refmvs);
+                w.tools = tools;
+                return res;
+            }
+            // Ayrık kipte geçiş 1 piksele dokunmaz: yalnız geometri (tamponlar geçiş 2'de).
+            let pic = if ayrik {
+                pic_meta_w.fork_for_tile_geometri(
+                    w.row_start,
+                    w.row_end_sb4,
+                    w.col_start,
+                    w.col_end_sb4,
+                    allow_intrabc,
+                )?
+            } else {
+                pic_meta_w.fork_for_tile_havuzlu(
+                    w.row_start,
+                    w.row_end_sb4,
+                    w.col_start,
+                    w.col_end_sb4,
+                    allow_intrabc,
+                    px_pool.as_ref().map(|p| p.buf_pool()),
+                )?
             };
             let lf = lf_meta_w
                 .as_ref()
@@ -13947,76 +14300,46 @@ fn decode_tiles_parallel(
             )?;
             let (mc_geo, mc_avail) = mc_geo_kur(&refs_w, &hdr_w.refidx, &svc, ss_hor, ss_ver);
             let ilerlemeli_ref = mc_avail_ilerlemeli(&mc_avail);
-            let mut tdec = Dec {
-                seq: &seq_w,
-                hdr: &hdr_w,
-                dsp: &dsp_w,
-                bdsp: dsp_w.for_bit_depth(bd),
-                bd,
-                chroma,
-                ss_hor,
-                ss_ver,
-                has_chroma,
-                bw,
-                bh,
-                w4,
-                h4,
-                sb128,
-                sb_shift,
-                sb_step,
+            let mut tdec = kur_dec!(
                 pic,
                 blocks,
-                above_base: 0,
-                sb128w,
-                bx: 0,
-                by: 0,
-                col_start: 0,
-                col_end: 0,
-                row_start: 0,
-                row_end: 0,
-                last_qidx: i32::from(hdr_w.quant.yac),
-                last_delta_lf: [0; 4],
-                frame_lflvl,
-                lflvl: frame_lflvl,
+                scratch,
                 lf,
                 cdef_state,
                 lr,
-                lr_counts: w.lr_counts,
-                dq: frame_dq,
-                frame_dq,
-                cdef_idx: [-1; 4],
-                scratch,
+                w.lr_counts,
                 segmap,
-                segmap_stride: w.tile_segmap_stride,
-                segmap_x_base: w.col_start,
-                segmap_y_base: w.row_start,
-                frame_segmap_stride,
-                pal: [[0u16; 8]; 3],
-                frame_no,
                 refmvs,
-                refs: &refs_w,
-                prev_segmap: prev_seg_w.as_ref().map(Arc::clone),
-                refpoc,
-                refrefpoc,
-                tl_4x4_filter: 0,
-                pass: 0,
-                tape: None,
-                svc,
                 mc_geo,
                 mc_avail,
                 ilerlemeli_ref,
-                cancel: cancel_w.as_deref(),
-                gmv_warp_allowed,
-                gmv_warp,
-                jnt_weights,
-                tools: ToolCounts::default(),
-                sb128_frame,
-                multi_tile_frame,
-                segmentation_frame,
-                qmatrix_frame,
-                strict_std_compliance,
-            };
-            let res = if iki_gecis {
+                ToolCounts::default()
+            );
+            let res = if ayrik {
+                crate::decode::zaman::gorev_ayarla(zaman_gorev);
+                let tile_idx = w.tile_row * n_cols + w.tile_col;
+                let mut kanca = |cdf: &CdfContext| -> Result<()> {
+                    if tile_idx == upd_tile
+                        && let Some(rf) = erken_rf_w.as_ref()
+                        && !cdf_yayinlandi_w.swap(true, core::sync::atomic::Ordering::AcqRel)
+                    {
+                        rf.cdf.set(kare_sonu_cdf(
+                            &hdr_w,
+                            &cdf_in_w,
+                            core::slice::from_ref(cdf),
+                        )?);
+                        crate::decode::zaman::olay("cdf_yayin", 0, 1);
+                    }
+                    Ok(())
+                };
+                tdec.decode_tile_p1(
+                    w.tile_row,
+                    w.tile_col,
+                    &w.data,
+                    &mut w.cdf,
+                    Some(&mut kanca),
+                )
+            } else if iki_gecis {
                 crate::decode::zaman::gorev_ayarla(zaman_gorev);
                 // Güncelleme karosunun ayrıştırması bitince (geri çatımdan ÖNCE) kare sonu CDF'si
                 // yayınlanır: bağımlı karenin CDF beklemesi geri çatım süresi kadar kısalır.
@@ -14046,6 +14369,22 @@ fn decode_tiles_parallel(
                 tdec.decode_tile(w.tile_row, w.tile_col, &w.data, &mut w.cdf, None)
             };
             w.data = Vec::new();
+            if ayrik && res.is_ok() {
+                w.p1 = Some(P1Devir {
+                    above_base: tdec.above_base,
+                    col_start: tdec.col_start,
+                    col_end: tdec.col_end,
+                    row_start: tdec.row_start,
+                    row_end: tdec.row_end,
+                    last_qidx: tdec.last_qidx,
+                    last_delta_lf: tdec.last_delta_lf,
+                    lflvl: tdec.lflvl,
+                    dq: tdec.dq,
+                    cdef_idx: tdec.cdef_idx,
+                    pal: tdec.pal,
+                    tape: tdec.tape.take(),
+                });
+            }
             let Dec {
                 pic,
                 blocks,
@@ -14076,7 +14415,7 @@ fn decode_tiles_parallel(
             w.lr = lr;
             w.lr_counts = lr_counts;
             w.segmap = segmap;
-            if save_tmvs {
+            if save_tmvs || ayrik {
                 w.refmvs = Some(refmvs);
             } else if res.is_ok()
                 && let Some(pool) = &mv_pool
@@ -14086,43 +14425,16 @@ fn decode_tiles_parallel(
             w.tools = tools;
             res
         };
-        if chunked_tiles {
-            let mut pending_works = core::mem::take(&mut works);
-            works
-                .try_reserve_exact(pending_works.len())
-                .map_err(|_| Error::AllocationFailed {
-                    requested: pending_works.len()
-                        * core::mem::size_of::<crate::frame::butce::Kutu<TileWork>>(),
-                })?;
-            let mut work_chunk = Vec::new();
-            work_chunk
-                .try_reserve_exact(active_tile_workers)
-                .map_err(|_| Error::AllocationFailed {
-                    requested: active_tile_workers
-                        * core::mem::size_of::<crate::frame::butce::Kutu<TileWork>>(),
-                })?;
-            while !pending_works.is_empty() {
-                let take_n = active_tile_workers.min(pending_works.len());
-                work_chunk.extend(pending_works.drain(..take_n));
-                pool.execute_tasks(&mut work_chunk, decode_tile.clone())?;
-                works.append(&mut work_chunk);
-            }
-        } else {
-            // Havuz işçi sayısını zaten sınırlar. Bir dalganın bütün karolarını
-            // dağıtarak erken biten işçilerin sıradaki karoya geçmesini sağla.
-            pool.execute_tasks(&mut works, decode_tile)?;
-        }
+        let decode_tile_p2 = decode_tile.clone();
+        faz_calistir(
+            pool,
+            &mut works,
+            chunked_tiles,
+            active_tile_workers,
+            decode_tile,
+        )?;
 
         for w in &mut works {
-            if let (Some(dst_lr), Some(src_lr)) = (dec.lr.as_mut(), w.lr.take()) {
-                dst_lr.merge_tile_from(&src_lr);
-            }
-            dec.lr_counts.units += w.lr_counts.units;
-            dec.lr_counts.switchable_units += w.lr_counts.switchable_units;
-            dec.lr_counts.none_units += w.lr_counts.none_units;
-            dec.lr_counts.wiener_units += w.lr_counts.wiener_units;
-            dec.lr_counts.sgr_units += w.lr_counts.sgr_units;
-            dec.tools.merge_from(&w.tools);
             if w.tile_row * usize::from(hdr.tiling.cols) + w.tile_col == upd_tile {
                 tile_cdfs.push(w.cdf.clone());
             }
@@ -14136,6 +14448,9 @@ fn decode_tiles_parallel(
             cdf_yayinlandi.store(true, core::sync::atomic::Ordering::Release);
             crate::decode::zaman::olay("cdf_yayin", 0, 0);
         }
+        if !ayrik {
+            karo_durumlarini_birlestir(dec, &mut works);
+        }
 
         // Faz 2 (`5.C.1`): bu dalganın karolarını `tile_row` şeritlerine `split_at_mut`
         // ile bölerek sıfır-kopya paralel birleştir ve hemen serbest bırak.
@@ -14146,426 +14461,515 @@ fn decode_tiles_parallel(
         let mut merged_scoped = false;
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         if monotonic_rows {
-            let guard = pool.acquire_scope_workers(pool.n_threads().saturating_sub(1));
-            if guard.total_threads() > 1 {
-                merged_scoped = true;
+            // Ayrık kipte (M4c2) iki parça: geçiş 1 çıktılarının birleştirmesi (+ tmvs/segmap yayını),
+            // sonra geçiş 2 ve piksel birleştirmesi. Klasik kipte tek parça (ikisi birden).
+            let parts: &[(bool, bool)] = if ayrik {
+                &[(true, false), (false, true)]
+            } else {
+                &[(true, true)]
+            };
+            for &(p1_part, pic_part) in parts {
+                if ayrik && pic_part {
+                    // Geçiş 2 tahmini referans piksellerini okur: referanslar tamamlanana dek (geçiş 1'den
+                    // bağımsız ilerleyen önceki kareler sürerken) bu kare iş parçacığı bekler; geçiş 2
+                    // görevleri hiçbir zaman referans satırı beklemez (işçi tutmaz).
+                    if !keyframe {
+                        let t0 = crate::decode::zaman::simdi();
+                        for i in 0..7 {
+                            if let Some(r) = refs_owned
+                                .get(usize::from(hdr.refidx[i] as u8))
+                                .and_then(|r| r.as_deref())
+                            {
+                                r.pic
+                                    .wait_plane_rows(
+                                        0,
+                                        usize::MAX,
+                                        cancel.as_deref().unwrap_or(&NEVER_IPTAL),
+                                    )
+                                    .map_err(|_| {
+                                        Error::Unsupported("referans çözülmedi: inter referans")
+                                    })?;
+                            }
+                        }
+                        crate::decode::zaman::bekleme("bekle_ref_p2", 0, 0, t0);
+                    }
+                    faz_calistir(
+                        pool,
+                        &mut works,
+                        chunked_tiles,
+                        active_tile_workers,
+                        decode_tile_p2.clone(),
+                    )?;
+                    karo_durumlarini_birlestir(dec, &mut works);
+                    for w in &mut works {
+                        if let Some(r) = w.refmvs.take()
+                            && reuse_mv_grids
+                        {
+                            pool.buf_pool().put_tile_mv_grid(r.grid);
+                        }
+                    }
+                }
+                let guard = pool.acquire_scope_workers(pool.n_threads().saturating_sub(1));
+                if guard.total_threads() > 1 || ayrik {
+                    merged_scoped = true;
 
-                let alloc_row_buckets =
-                    |count: usize, cols: usize| -> Result<Vec<Vec<PicTileSrc>>> {
-                        let mut rows = Vec::new();
-                        rows.try_reserve_exact(count)
-                            .map_err(|_| Error::AllocationFailed {
-                                requested: count * core::mem::size_of::<Vec<PicTileSrc>>(),
-                            })?;
-                        for _ in 0..count {
-                            let mut v = Vec::new();
-                            v.try_reserve_exact(cols)
+                    let alloc_row_buckets =
+                        |count: usize, cols: usize| -> Result<Vec<Vec<PicTileSrc>>> {
+                            let mut rows = Vec::new();
+                            rows.try_reserve_exact(count)
                                 .map_err(|_| Error::AllocationFailed {
-                                    requested: cols * core::mem::size_of::<PicTileSrc>(),
+                                    requested: count * core::mem::size_of::<Vec<PicTileSrc>>(),
+                                })?;
+                            for _ in 0..count {
+                                let mut v = Vec::new();
+                                v.try_reserve_exact(cols)
+                                    .map_err(|_| Error::AllocationFailed {
+                                        requested: cols * core::mem::size_of::<PicTileSrc>(),
+                                    })?;
+                                rows.push(v);
+                            }
+                            Ok(rows)
+                        };
+                    let mut plane_row_tiles: [Vec<Vec<PicTileSrc>>; 3] = [
+                        alloc_row_buckets(wave_r_count, n_cols)?,
+                        if dec.pic.has_chroma {
+                            alloc_row_buckets(wave_r_count, n_cols)?
+                        } else {
+                            Vec::new()
+                        },
+                        if dec.pic.has_chroma {
+                            alloc_row_buckets(wave_r_count, n_cols)?
+                        } else {
+                            Vec::new()
+                        },
+                    ];
+                    let mut temporal_row_tiles: Vec<Vec<TemporalTileSrc>> = if save_tmvs {
+                        let mut rows = Vec::new();
+                        rows.try_reserve_exact(wave_r_count).map_err(|_| {
+                            Error::AllocationFailed {
+                                requested: wave_r_count
+                                    * core::mem::size_of::<Vec<TemporalTileSrc>>(),
+                            }
+                        })?;
+                        for _ in 0..wave_r_count {
+                            let mut v = Vec::new();
+                            v.try_reserve_exact(n_cols)
+                                .map_err(|_| Error::AllocationFailed {
+                                    requested: n_cols * core::mem::size_of::<TemporalTileSrc>(),
                                 })?;
                             rows.push(v);
                         }
-                        Ok(rows)
+                        rows
+                    } else {
+                        Vec::new()
                     };
-                let mut plane_row_tiles: [Vec<Vec<PicTileSrc>>; 3] = [
-                    alloc_row_buckets(wave_r_count, n_cols)?,
-                    if dec.pic.has_chroma {
-                        alloc_row_buckets(wave_r_count, n_cols)?
-                    } else {
-                        Vec::new()
-                    },
-                    if dec.pic.has_chroma {
-                        alloc_row_buckets(wave_r_count, n_cols)?
-                    } else {
-                        Vec::new()
-                    },
-                ];
-                let mut temporal_row_tiles: Vec<Vec<TemporalTileSrc>> = if save_tmvs {
-                    let mut rows = Vec::new();
-                    rows.try_reserve_exact(wave_r_count)
-                        .map_err(|_| Error::AllocationFailed {
-                            requested: wave_r_count * core::mem::size_of::<Vec<TemporalTileSrc>>(),
+                    let mut lf_tiles: Vec<LfTileSrc> = Vec::new();
+                    if dec.lf.is_some() {
+                        lf_tiles.try_reserve_exact(works.len()).map_err(|_| {
+                            Error::AllocationFailed {
+                                requested: works.len() * core::mem::size_of::<LfTileSrc>(),
+                            }
                         })?;
-                    for _ in 0..wave_r_count {
-                        let mut v = Vec::new();
-                        v.try_reserve_exact(n_cols)
-                            .map_err(|_| Error::AllocationFailed {
-                                requested: n_cols * core::mem::size_of::<TemporalTileSrc>(),
-                            })?;
-                        rows.push(v);
                     }
-                    rows
-                } else {
-                    Vec::new()
-                };
-                let mut lf_tiles: Vec<LfTileSrc> = Vec::new();
-                if dec.lf.is_some() {
-                    lf_tiles.try_reserve_exact(works.len()).map_err(|_| {
+                    let mut seg_cdef_tiles: Vec<SegCdefTileSrc> = Vec::new();
+                    seg_cdef_tiles.try_reserve_exact(works.len()).map_err(|_| {
                         Error::AllocationFailed {
-                            requested: works.len() * core::mem::size_of::<LfTileSrc>(),
+                            requested: works.len() * core::mem::size_of::<SegCdefTileSrc>(),
                         }
                     })?;
-                }
-                let mut seg_cdef_tiles: Vec<SegCdefTileSrc> = Vec::new();
-                seg_cdef_tiles.try_reserve_exact(works.len()).map_err(|_| {
-                    Error::AllocationFailed {
-                        requested: works.len() * core::mem::size_of::<SegCdefTileSrc>(),
-                    }
-                })?;
 
-                for w in core::mem::take(&mut works) {
-                    let w = w.into_inner();
-                    let local_r = w.tile_row - wave_r_start;
-                    let [py, pu, pv] = w.pic_data;
-                    plane_row_tiles[0][local_r].push(PicTileSrc {
-                        data: py,
-                        src_stride: w.pic_stride[0],
-                        x_base: w.pic_x_base[0],
-                        y_base: w.pic_y_base[0],
-                        row_start: w.row_start,
-                        row_end_sb4: w.row_end_sb4,
-                        col_start: w.col_start,
-                        col_end_sb4: w.col_end_sb4,
-                    });
-                    if dec.pic.has_chroma {
-                        plane_row_tiles[1][local_r].push(PicTileSrc {
-                            data: pu,
-                            src_stride: w.pic_stride[1],
-                            x_base: w.pic_x_base[1],
-                            y_base: w.pic_y_base[1],
-                            row_start: w.row_start,
-                            row_end_sb4: w.row_end_sb4,
-                            col_start: w.col_start,
-                            col_end_sb4: w.col_end_sb4,
-                        });
-                        plane_row_tiles[2][local_r].push(PicTileSrc {
-                            data: pv,
-                            src_stride: w.pic_stride[2],
-                            x_base: w.pic_x_base[2],
-                            y_base: w.pic_y_base[2],
-                            row_start: w.row_start,
-                            row_end_sb4: w.row_end_sb4,
-                            col_start: w.col_start,
-                            col_end_sb4: w.col_end_sb4,
-                        });
-                    }
-                    if save_tmvs && let Some(rmv) = w.refmvs {
-                        temporal_row_tiles[local_r].push(TemporalTileSrc {
-                            rmv,
-                            row_end: w.row_end,
-                            col_end: w.col_end,
-                        });
-                    }
-                    if let Some(lf) = w.lf {
-                        lf_tiles.push(LfTileSrc {
-                            lf,
-                            tile_row: w.tile_row,
-                            tile_col: w.tile_col,
-                            row_start: w.row_start,
-                            row_end: w.row_end,
-                            col_start: w.col_start,
-                            col_end: w.col_end,
-                        });
-                    }
-                    seg_cdef_tiles.push(SegCdefTileSrc {
-                        segmap: w.segmap,
-                        tile_segmap_stride: w.tile_segmap_stride,
-                        cdef_state: w.cdef_state,
-                        row_start: w.row_start,
-                        row_end: w.row_end,
-                        col_start: w.col_start,
-                        col_end: w.col_end,
-                    });
-                }
-
-                // Görevler satır dilimleri hâlinde bölünür: 16 iş parçacığına yayılan ince
-                // taneli birleştirme (karo satırı başına tek görev, en uzun görevin süresiyle
-                // sınırlıydı).
-                let (pic_dilim_satir, tmv_dilim_satir) = birlestirme_dilimleri();
-                let tasks_cap = wave_r_count * 4
-                    + 2
-                    + (dec.pic.height.div_ceil(pic_dilim_satir) + 2) * 2
-                    + dec.bh.div_ceil(tmv_dilim_satir * 2) * usize::from(save_tmvs)
-                    + 8;
-                let mut tasks: Vec<ScopedMergeTask<'_>> = Vec::new();
-                tasks
-                    .try_reserve_exact(tasks_cap)
-                    .map_err(|_| Error::AllocationFailed {
-                        requested: tasks_cap * core::mem::size_of::<ScopedMergeTask<'_>>(),
-                    })?;
-
-                tasks.push(ScopedMergeTask::SegmapAndCdef {
-                    segmap: dec.segmap.as_mut_slice(),
-                    segmap_stride: dec.segmap_stride,
-                    bh: dec.bh,
-                    cdef_state: &mut dec.cdef_state,
-                    tiles: seg_cdef_tiles,
-                });
-
-                if save_tmvs {
-                    let wave_y0 = row_bounds_sb4[wave_r_start].0.min(dec.bh) >> 1;
-                    let start_elem = wave_y0.saturating_mul(tmvs_stride).min(tmvs.len());
-                    let mut rem = &mut tmvs[start_elem..];
-                    let mut cur_y = wave_y0;
-                    for (local_r, row_tiles) in temporal_row_tiles.iter().enumerate() {
-                        let r = wave_r_start + local_r;
-                        let (_, _, r_end) = row_bounds_sb4[r];
-                        let y1 = r_end.min(dec.bh) >> 1;
-                        let take_elems = if r + 1 == n_rows {
-                            rem.len()
-                        } else {
-                            y1.saturating_sub(cur_y)
-                                .saturating_mul(tmvs_stride)
-                                .min(rem.len())
-                        };
-                        let (mut band, rest) = rem.split_at_mut(take_elems);
-                        rem = rest;
-                        let mut y = cur_y;
-                        while !band.is_empty() {
-                            let take = (tmv_dilim_satir * tmvs_stride.max(1)).min(band.len());
-                            let (chunk, tail) = band.split_at_mut(take);
-                            band = tail;
-                            tasks.push(ScopedMergeTask::TemporalMvStrip {
-                                dst: chunk,
-                                dst_y0: y,
-                                tiles: row_tiles,
+                    for (wi, w) in works.iter_mut().enumerate() {
+                        let local_r = w.tile_row - wave_r_start;
+                        if pic_part {
+                            let [py, pu, pv] = core::mem::take(&mut w.pic_data);
+                            plane_row_tiles[0][local_r].push(PicTileSrc {
+                                data: py,
+                                src_stride: w.pic_stride[0],
+                                x_base: w.pic_x_base[0],
+                                y_base: w.pic_y_base[0],
+                                row_start: w.row_start,
+                                row_end_sb4: w.row_end_sb4,
+                                col_start: w.col_start,
+                                col_end_sb4: w.col_end_sb4,
                             });
-                            y += tmv_dilim_satir;
+                            if dec.pic.has_chroma {
+                                plane_row_tiles[1][local_r].push(PicTileSrc {
+                                    data: pu,
+                                    src_stride: w.pic_stride[1],
+                                    x_base: w.pic_x_base[1],
+                                    y_base: w.pic_y_base[1],
+                                    row_start: w.row_start,
+                                    row_end_sb4: w.row_end_sb4,
+                                    col_start: w.col_start,
+                                    col_end_sb4: w.col_end_sb4,
+                                });
+                                plane_row_tiles[2][local_r].push(PicTileSrc {
+                                    data: pv,
+                                    src_stride: w.pic_stride[2],
+                                    x_base: w.pic_x_base[2],
+                                    y_base: w.pic_y_base[2],
+                                    row_start: w.row_start,
+                                    row_end_sb4: w.row_end_sb4,
+                                    col_start: w.col_start,
+                                    col_end_sb4: w.col_end_sb4,
+                                });
+                            }
                         }
-                        cur_y = y1;
+                        if p1_part {
+                            if save_tmvs && let Some(rmv) = w.refmvs.take() {
+                                temporal_row_tiles[local_r].push(TemporalTileSrc {
+                                    rmv,
+                                    work_idx: wi,
+                                    row_end: w.row_end,
+                                    col_end: w.col_end,
+                                });
+                            }
+                            if let Some(lf) = w.lf.take() {
+                                lf_tiles.push(LfTileSrc {
+                                    lf,
+                                    tile_row: w.tile_row,
+                                    tile_col: w.tile_col,
+                                    row_start: w.row_start,
+                                    row_end: w.row_end,
+                                    col_start: w.col_start,
+                                    col_end: w.col_end,
+                                });
+                            }
+                            seg_cdef_tiles.push(SegCdefTileSrc {
+                                segmap: core::mem::take(&mut w.segmap),
+                                tile_segmap_stride: w.tile_segmap_stride,
+                                cdef_state: w.cdef_state.take(),
+                                row_start: w.row_start,
+                                row_end: w.row_end,
+                                col_start: w.col_start,
+                                col_end: w.col_end,
+                            });
+                        }
                     }
-                }
+                    if !ayrik {
+                        works.clear();
+                    }
 
-                let [y_plane, u_plane, v_plane] = &mut dec.pic.data;
-                let [y_tiles_by_row, u_tiles_by_row, v_tiles_by_row] = &plane_row_tiles;
-                let bpp = dec.pic.bpp;
+                    // Görevler satır dilimleri hâlinde bölünür: 16 iş parçacığına yayılan ince
+                    // taneli birleştirme (karo satırı başına tek görev, en uzun görevin süresiyle
+                    // sınırlıydı).
+                    let (pic_dilim_satir, tmv_dilim_satir) = birlestirme_dilimleri();
+                    let tasks_cap = wave_r_count * 4
+                        + 2
+                        + (dec.pic.height.div_ceil(pic_dilim_satir) + 2) * 2
+                        + dec.bh.div_ceil(tmv_dilim_satir * 2) * usize::from(save_tmvs)
+                        + 8;
+                    let mut tasks: Vec<ScopedMergeTask<'_>> = Vec::new();
+                    tasks
+                        .try_reserve_exact(tasks_cap)
+                        .map_err(|_| Error::AllocationFailed {
+                            requested: tasks_cap * core::mem::size_of::<ScopedMergeTask<'_>>(),
+                        })?;
 
-                if dec.pic.has_chroma {
-                    let sh = dec.pic.ss_hor;
-                    let sv = dec.pic.ss_ver;
-                    for (plane_slice, row_buckets, dst_stride) in [
-                        (u_plane.as_mut_slice(), u_tiles_by_row, dec.pic.stride[1]),
-                        (v_plane.as_mut_slice(), v_tiles_by_row, dec.pic.stride[2]),
-                    ] {
-                        let max_rows = plane_slice.len().checked_div(dst_stride).unwrap_or(0);
-                        let wave_y0 = ((row_bounds_sb4[wave_r_start].0 * 4) >> sv).min(max_rows);
-                        let start_byte = wave_y0.saturating_mul(dst_stride).min(plane_slice.len());
-                        let mut rem = &mut plane_slice[start_byte..];
+                    if p1_part {
+                        tasks.push(ScopedMergeTask::SegmapAndCdef {
+                            segmap: dec.segmap.as_mut_slice(),
+                            segmap_stride: dec.segmap_stride,
+                            bh: dec.bh,
+                            cdef_state: &mut dec.cdef_state,
+                            tiles: seg_cdef_tiles,
+                        });
+                    }
+
+                    if save_tmvs && p1_part {
+                        let wave_y0 = row_bounds_sb4[wave_r_start].0.min(dec.bh) >> 1;
+                        let start_elem = wave_y0.saturating_mul(tmvs_stride).min(tmvs.len());
+                        let mut rem = &mut tmvs[start_elem..];
                         let mut cur_y = wave_y0;
-                        for (local_r, row_tiles) in row_buckets.iter().enumerate() {
+                        for (local_r, row_tiles) in temporal_row_tiles.iter().enumerate() {
                             let r = wave_r_start + local_r;
-                            let (_, row_end_sb4, _) = row_bounds_sb4[r];
-                            let y1 = (((row_end_sb4 * 4) + sv) >> sv).min(max_rows);
-                            let take_bytes = if r + 1 == n_rows {
+                            let (_, _, r_end) = row_bounds_sb4[r];
+                            let y1 = r_end.min(dec.bh) >> 1;
+                            let take_elems = if r + 1 == n_rows {
                                 rem.len()
                             } else {
                                 y1.saturating_sub(cur_y)
-                                    .saturating_mul(dst_stride)
+                                    .saturating_mul(tmvs_stride)
                                     .min(rem.len())
                             };
-                            let (mut band, rest) = rem.split_at_mut(take_bytes);
+                            let (mut band, rest) = rem.split_at_mut(take_elems);
                             rem = rest;
-                            let chunk_rows = (pic_dilim_satir >> sv).max(1);
                             let mut y = cur_y;
                             while !band.is_empty() {
-                                let take = (chunk_rows * dst_stride.max(1)).min(band.len());
+                                let take = (tmv_dilim_satir * tmvs_stride.max(1)).min(band.len());
                                 let (chunk, tail) = band.split_at_mut(take);
                                 band = tail;
-                                tasks.push(ScopedMergeTask::PicStrip {
+                                tasks.push(ScopedMergeTask::TemporalMvStrip {
                                     dst: chunk,
                                     dst_y0: y,
-                                    dst_stride,
-                                    bpp,
-                                    sh,
-                                    sv,
                                     tiles: row_tiles,
                                 });
-                                y += chunk_rows;
+                                y += tmv_dilim_satir;
                             }
                             cur_y = y1;
                         }
                     }
-                }
 
-                {
-                    let dst_stride = dec.pic.stride[0];
-                    let max_rows = y_plane.len().checked_div(dst_stride).unwrap_or(0);
-                    let wave_y0 = (row_bounds_sb4[wave_r_start].0 * 4).min(max_rows);
-                    let start_byte = wave_y0.saturating_mul(dst_stride).min(y_plane.len());
-                    let mut rem = &mut y_plane[start_byte..];
-                    let mut cur_y = wave_y0;
-                    for (local_r, row_tiles) in y_tiles_by_row.iter().enumerate() {
-                        let r = wave_r_start + local_r;
-                        let (_, row_end_sb4, _) = row_bounds_sb4[r];
-                        let y1 = (row_end_sb4 * 4).min(max_rows);
-                        let take_bytes = if r + 1 == n_rows {
-                            rem.len()
-                        } else {
-                            y1.saturating_sub(cur_y)
-                                .saturating_mul(dst_stride)
-                                .min(rem.len())
+                    if pic_part {
+                        let [y_plane, u_plane, v_plane] = &mut dec.pic.data;
+                        let [y_tiles_by_row, u_tiles_by_row, v_tiles_by_row] = &plane_row_tiles;
+                        let bpp = dec.pic.bpp;
+
+                        if dec.pic.has_chroma {
+                            let sh = dec.pic.ss_hor;
+                            let sv = dec.pic.ss_ver;
+                            for (plane_slice, row_buckets, dst_stride) in [
+                                (u_plane.as_mut_slice(), u_tiles_by_row, dec.pic.stride[1]),
+                                (v_plane.as_mut_slice(), v_tiles_by_row, dec.pic.stride[2]),
+                            ] {
+                                let max_rows =
+                                    plane_slice.len().checked_div(dst_stride).unwrap_or(0);
+                                let wave_y0 =
+                                    ((row_bounds_sb4[wave_r_start].0 * 4) >> sv).min(max_rows);
+                                let start_byte =
+                                    wave_y0.saturating_mul(dst_stride).min(plane_slice.len());
+                                let mut rem = &mut plane_slice[start_byte..];
+                                let mut cur_y = wave_y0;
+                                for (local_r, row_tiles) in row_buckets.iter().enumerate() {
+                                    let r = wave_r_start + local_r;
+                                    let (_, row_end_sb4, _) = row_bounds_sb4[r];
+                                    let y1 = (((row_end_sb4 * 4) + sv) >> sv).min(max_rows);
+                                    let take_bytes = if r + 1 == n_rows {
+                                        rem.len()
+                                    } else {
+                                        y1.saturating_sub(cur_y)
+                                            .saturating_mul(dst_stride)
+                                            .min(rem.len())
+                                    };
+                                    let (mut band, rest) = rem.split_at_mut(take_bytes);
+                                    rem = rest;
+                                    let chunk_rows = (pic_dilim_satir >> sv).max(1);
+                                    let mut y = cur_y;
+                                    while !band.is_empty() {
+                                        let take = (chunk_rows * dst_stride.max(1)).min(band.len());
+                                        let (chunk, tail) = band.split_at_mut(take);
+                                        band = tail;
+                                        tasks.push(ScopedMergeTask::PicStrip {
+                                            dst: chunk,
+                                            dst_y0: y,
+                                            dst_stride,
+                                            bpp,
+                                            sh,
+                                            sv,
+                                            tiles: row_tiles,
+                                        });
+                                        y += chunk_rows;
+                                    }
+                                    cur_y = y1;
+                                }
+                            }
+                        }
+
+                        {
+                            let dst_stride = dec.pic.stride[0];
+                            let max_rows = y_plane.len().checked_div(dst_stride).unwrap_or(0);
+                            let wave_y0 = (row_bounds_sb4[wave_r_start].0 * 4).min(max_rows);
+                            let start_byte = wave_y0.saturating_mul(dst_stride).min(y_plane.len());
+                            let mut rem = &mut y_plane[start_byte..];
+                            let mut cur_y = wave_y0;
+                            for (local_r, row_tiles) in y_tiles_by_row.iter().enumerate() {
+                                let r = wave_r_start + local_r;
+                                let (_, row_end_sb4, _) = row_bounds_sb4[r];
+                                let y1 = (row_end_sb4 * 4).min(max_rows);
+                                let take_bytes = if r + 1 == n_rows {
+                                    rem.len()
+                                } else {
+                                    y1.saturating_sub(cur_y)
+                                        .saturating_mul(dst_stride)
+                                        .min(rem.len())
+                                };
+                                let (mut band, rest) = rem.split_at_mut(take_bytes);
+                                rem = rest;
+                                let mut y = cur_y;
+                                while !band.is_empty() {
+                                    let take =
+                                        (pic_dilim_satir * dst_stride.max(1)).min(band.len());
+                                    let (chunk, tail) = band.split_at_mut(take);
+                                    band = tail;
+                                    tasks.push(ScopedMergeTask::PicStrip {
+                                        dst: chunk,
+                                        dst_y0: y,
+                                        dst_stride,
+                                        bpp,
+                                        sh: 0,
+                                        sv: 0,
+                                        tiles: row_tiles,
+                                    });
+                                    y += pic_dilim_satir;
+                                }
+                                cur_y = y1;
+                            }
+                        }
+                    }
+
+                    if p1_part && let Some(lf) = dec.lf.as_mut() {
+                        tasks.push(ScopedMergeTask::Lf {
+                            lf,
+                            w4: dec.w4,
+                            h4: dec.h4,
+                            tiles: lf_tiles,
+                        });
+                    }
+
+                    let n_merge_tasks = tasks.len();
+                    let queue = Mutex::new(tasks);
+                    let run_merge = || loop {
+                        let Some(task) = queue.lock().pop() else {
+                            break;
                         };
-                        let (mut band, rest) = rem.split_at_mut(take_bytes);
-                        rem = rest;
-                        let mut y = cur_y;
-                        while !band.is_empty() {
-                            let take = (pic_dilim_satir * dst_stride.max(1)).min(band.len());
-                            let (chunk, tail) = band.split_at_mut(take);
-                            band = tail;
-                            tasks.push(ScopedMergeTask::PicStrip {
-                                dst: chunk,
-                                dst_y0: y,
+                        match task {
+                            ScopedMergeTask::PicStrip {
+                                dst,
+                                dst_y0,
                                 dst_stride,
                                 bpp,
-                                sh: 0,
-                                sv: 0,
-                                tiles: row_tiles,
-                            });
-                            y += pic_dilim_satir;
-                        }
-                        cur_y = y1;
-                    }
-                }
-
-                if let Some(lf) = dec.lf.as_mut() {
-                    tasks.push(ScopedMergeTask::Lf {
-                        lf,
-                        w4: dec.w4,
-                        h4: dec.h4,
-                        tiles: lf_tiles,
-                    });
-                }
-
-                let n_merge_tasks = tasks.len();
-                let queue = Mutex::new(tasks);
-                let run_merge = || loop {
-                    let Some(task) = queue.lock().pop() else {
-                        break;
-                    };
-                    match task {
-                        ScopedMergeTask::PicStrip {
-                            dst,
-                            dst_y0,
-                            dst_stride,
-                            bpp,
-                            sh,
-                            sv,
-                            tiles,
-                        } => {
-                            let strip_rows = dst.len().checked_div(dst_stride).unwrap_or(0);
-                            let strip_y1 = dst_y0 + strip_rows;
-                            for t in tiles {
-                                if t.src_stride == 0 {
-                                    continue;
+                                sh,
+                                sv,
+                                tiles,
+                            } => {
+                                let strip_rows = dst.len().checked_div(dst_stride).unwrap_or(0);
+                                let strip_y1 = dst_y0 + strip_rows;
+                                for t in tiles {
+                                    if t.src_stride == 0 {
+                                        continue;
+                                    }
+                                    let y0 = ((t.row_start * 4) >> sv).max(dst_y0).min(strip_y1);
+                                    let y1 = (((t.row_end_sb4 * 4) + sv) >> sv).min(strip_y1);
+                                    let x0_px = (t.col_start * 4) >> sh;
+                                    let x1_px = ((t.col_end_sb4 * 4) + sh) >> sh;
+                                    let dst_x0_bytes = (x0_px * bpp).min(dst_stride);
+                                    let dst_x1_bytes = (x1_px * bpp).min(dst_stride);
+                                    if dst_x0_bytes < dst_x1_bytes {
+                                        let copy_bytes = dst_x1_bytes - dst_x0_bytes;
+                                        let src_x0_bytes = (x0_px - t.x_base) * bpp;
+                                        for y in y0..y1 {
+                                            let dst_off = (y - dst_y0) * dst_stride + dst_x0_bytes;
+                                            let src_off =
+                                                (y - t.y_base) * t.src_stride + src_x0_bytes;
+                                            dst[dst_off..dst_off + copy_bytes].copy_from_slice(
+                                                &t.data[src_off..src_off + copy_bytes],
+                                            );
+                                        }
+                                    }
                                 }
-                                let y0 = ((t.row_start * 4) >> sv).max(dst_y0).min(strip_y1);
-                                let y1 = (((t.row_end_sb4 * 4) + sv) >> sv).min(strip_y1);
-                                let x0_px = (t.col_start * 4) >> sh;
-                                let x1_px = ((t.col_end_sb4 * 4) + sh) >> sh;
-                                let dst_x0_bytes = (x0_px * bpp).min(dst_stride);
-                                let dst_x1_bytes = (x1_px * bpp).min(dst_stride);
-                                if dst_x0_bytes < dst_x1_bytes {
-                                    let copy_bytes = dst_x1_bytes - dst_x0_bytes;
-                                    let src_x0_bytes = (x0_px - t.x_base) * bpp;
-                                    for y in y0..y1 {
-                                        let dst_off = (y - dst_y0) * dst_stride + dst_x0_bytes;
-                                        let src_off = (y - t.y_base) * t.src_stride + src_x0_bytes;
-                                        dst[dst_off..dst_off + copy_bytes].copy_from_slice(
-                                            &t.data[src_off..src_off + copy_bytes],
+                            }
+                            ScopedMergeTask::TemporalMvStrip { dst, dst_y0, tiles } => {
+                                for t in tiles {
+                                    t.rmv.save_tile_temporal_dilim(
+                                        dst,
+                                        tmvs_stride,
+                                        dst_y0,
+                                        t.row_end,
+                                        t.col_end,
+                                    );
+                                }
+                            }
+                            ScopedMergeTask::Lf { lf, w4, h4, tiles } => {
+                                for t in tiles {
+                                    lf.merge_tile_from(
+                                        &t.lf,
+                                        t.tile_row,
+                                        t.tile_col,
+                                        t.row_start.min(h4),
+                                        t.row_end.min(h4),
+                                        t.col_start.min(w4),
+                                        t.col_end.min(w4),
+                                    );
+                                }
+                            }
+                            ScopedMergeTask::SegmapAndCdef {
+                                segmap,
+                                segmap_stride,
+                                bh,
+                                cdef_state,
+                                tiles,
+                            } => {
+                                for t in tiles {
+                                    if !t.segmap.is_empty() {
+                                        let sy0 = t.row_start.min(bh);
+                                        let sy1 = t.row_end.min(bh);
+                                        let sx0 = t.col_start.min(segmap_stride);
+                                        let sx1 = t.col_end.min(segmap_stride);
+                                        if sx0 < sx1 {
+                                            let copy_w = sx1 - sx0;
+                                            let src_stride = t.tile_segmap_stride;
+                                            for y in sy0..sy1 {
+                                                let dst_off = y * segmap_stride + sx0;
+                                                let src_off = (y - t.row_start) * src_stride;
+                                                if dst_off + copy_w <= segmap.len()
+                                                    && src_off + copy_w <= t.segmap.len()
+                                                {
+                                                    segmap[dst_off..dst_off + copy_w]
+                                                        .copy_from_slice(
+                                                            &t.segmap[src_off..src_off + copy_w],
+                                                        );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(other_cdef) = t.cdef_state {
+                                        cdef_state.merge_tile_from(
+                                            &other_cdef,
+                                            t.row_start,
+                                            t.row_end,
+                                            t.col_start,
+                                            t.col_end,
                                         );
                                     }
                                 }
                             }
                         }
-                        ScopedMergeTask::TemporalMvStrip { dst, dst_y0, tiles } => {
-                            for t in tiles {
-                                t.rmv.save_tile_temporal_dilim(
-                                    dst,
-                                    tmvs_stride,
-                                    dst_y0,
-                                    t.row_end,
-                                    t.col_end,
-                                );
-                            }
-                        }
-                        ScopedMergeTask::Lf { lf, w4, h4, tiles } => {
-                            for t in tiles {
-                                lf.merge_tile_from(
-                                    &t.lf,
-                                    t.tile_row,
-                                    t.tile_col,
-                                    t.row_start.min(h4),
-                                    t.row_end.min(h4),
-                                    t.col_start.min(w4),
-                                    t.col_end.min(w4),
-                                );
-                            }
-                        }
-                        ScopedMergeTask::SegmapAndCdef {
-                            segmap,
-                            segmap_stride,
-                            bh,
-                            cdef_state,
-                            tiles,
-                        } => {
-                            for t in tiles {
-                                if !t.segmap.is_empty() {
-                                    let sy0 = t.row_start.min(bh);
-                                    let sy1 = t.row_end.min(bh);
-                                    let sx0 = t.col_start.min(segmap_stride);
-                                    let sx1 = t.col_end.min(segmap_stride);
-                                    if sx0 < sx1 {
-                                        let copy_w = sx1 - sx0;
-                                        let src_stride = t.tile_segmap_stride;
-                                        for y in sy0..sy1 {
-                                            let dst_off = y * segmap_stride + sx0;
-                                            let src_off = (y - t.row_start) * src_stride;
-                                            if dst_off + copy_w <= segmap.len()
-                                                && src_off + copy_w <= t.segmap.len()
-                                            {
-                                                segmap[dst_off..dst_off + copy_w].copy_from_slice(
-                                                    &t.segmap[src_off..src_off + copy_w],
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                if let Some(other_cdef) = t.cdef_state {
-                                    cdef_state.merge_tile_from(
-                                        &other_cdef,
-                                        t.row_start,
-                                        t.row_end,
-                                        t.col_start,
-                                        t.col_end,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                };
+                    };
 
-                let n_spawn = guard.total_threads().min(n_merge_tasks).saturating_sub(1);
-                let scope_failed = pool.scoped_run(n_spawn, &run_merge);
-                drop(queue);
-                drop(guard);
-                if scope_failed {
-                    return Err(Error::InvalidState("paralel işçi görevi panikledi"));
-                }
-                // Karo tamponları havuza döner (sonraki karenin `fork_for_tile`ı için).
-                if reuse_tile_px {
-                    for plane in &mut plane_row_tiles {
-                        for row in plane.drain(..) {
+                    let n_kullan =
+                        guard
+                            .total_threads()
+                            .max(if ayrik { pool.n_threads().min(4) } else { 1 });
+                    let n_spawn = n_kullan.min(n_merge_tasks).saturating_sub(1);
+                    let scope_failed = pool.scoped_run(n_spawn, &run_merge);
+                    drop(queue);
+                    drop(guard);
+                    if scope_failed {
+                        return Err(Error::InvalidState("paralel işçi görevi panikledi"));
+                    }
+                    // Karo tamponları havuza döner (sonraki karenin `fork_for_tile`ı için).
+                    if reuse_tile_px {
+                        for plane in &mut plane_row_tiles {
+                            for row in plane.drain(..) {
+                                for t in row {
+                                    pool.buf_pool().put_tile_px(t.data);
+                                }
+                            }
+                        }
+                    }
+                    if ayrik {
+                        // Geçiş 2 aynı karo refmvs ızgarasını okur: birleştirme bitince karoya geri verilir.
+                        for row in temporal_row_tiles.drain(..) {
                             for t in row {
-                                pool.buf_pool().put_tile_px(t.data);
+                                works[t.work_idx].refmvs = Some(t.rmv);
+                            }
+                        }
+                        if pic_part {
+                            works.clear();
+                        }
+                    } else if reuse_mv_grids {
+                        for row in temporal_row_tiles.drain(..) {
+                            for t in row {
+                                pool.buf_pool().put_tile_mv_grid(t.rmv.grid);
                             }
                         }
                     }
                 }
-                if reuse_mv_grids {
-                    for row in temporal_row_tiles.drain(..) {
-                        for t in row {
-                            pool.buf_pool().put_tile_mv_grid(t.rmv.grid);
-                        }
+                if ayrik && p1_part {
+                    // Geçiş 1'in tüm çıktıları birleşti: temporal MV ızgarası, segment haritası (ve CDF)
+                    // kesinleşti; sonraki karenin geçiş 1'i geçiş 2 ve süzgeçler sürerken başlayabilir.
+                    if let Some(h) = p1_yayin.as_mut() {
+                        h(&mut *tmvs, &mut dec.segmap)?;
                     }
                 }
             }

@@ -82,6 +82,19 @@ pub fn iki_gecis_kipi_ayarla(kip: u8) {
     crate::decode::intra::iki_gecis_kipi_ayarla(kip);
 }
 
+/// Ayrık iki geçiş kipini ortam değişkeninden bağımsız ayarlar (test/tanılama): `0` kapalı,
+/// `1` açık, `255` ortam değişkenine dön.
+#[doc(hidden)]
+pub fn ayrik_kipi_ayarla(kip: u8) {
+    crate::decode::intra::ayrik_kipi_ayarla(kip);
+}
+
+/// Şimdiye dek ayrık iki geçişle çözülen kare sayısı (test/tanılama).
+#[doc(hidden)]
+pub fn ayrik_kare_sayisi() -> usize {
+    crate::decode::intra::ayrik_kare_sayisi()
+}
+
 /// Şimdiye dek iki geçişli çözülen karo sayısı (test/tanılama).
 #[doc(hidden)]
 pub fn iki_gecis_karo_sayisi() -> usize {

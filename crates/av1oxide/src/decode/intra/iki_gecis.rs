@@ -639,8 +639,22 @@ impl<'a> Dec<'a> {
     /// Karo çözümü, iki geçişli: geçiş 1 (`decode_tile`, piksel yok) ardından geçiş 2.
     ///
     /// `p1_bitti`, geçiş 1'in başarıyla bittiği anda (CDF ve karo bağlamları kesinleşti; geçiş 2
-    /// başlamadan) çağrılır: M4c2'de geçiş 2'yi başka bir iş parçacığına devretme noktası.
+    /// başlamadan) çağrılır.
     pub(super) fn decode_tile_iki_gecis(
+        &mut self,
+        tile_row: usize,
+        tile_col: usize,
+        data: &[u8],
+        cdf: &mut CdfContext,
+        p1_bitti: Option<&mut P1Kancasi<'_>>,
+    ) -> Result<()> {
+        self.decode_tile_p1(tile_row, tile_col, data, cdf, p1_bitti)?;
+        self.decode_tile_p2(tile_row, tile_col, cdf)
+    }
+
+    /// Geçiş 1: ayrıştırma. Bant `self.tape`te kalır; geçiş 2 (`decode_tile_p2`) başka bir görevde,
+    /// başka bir `Dec` ile bantı devralarak çalışabilir (M4c2).
+    pub(super) fn decode_tile_p1(
         &mut self,
         tile_row: usize,
         tile_col: usize,
@@ -659,6 +673,16 @@ impl<'a> Dec<'a> {
         if let Some(kanca) = p1_bitti {
             kanca(cdf)?;
         }
+        Ok(())
+    }
+
+    /// Geçiş 2: bantın kayıtlarını oynatır (tahmin + dönüşüm); bant bitince bırakılır.
+    pub(super) fn decode_tile_p2(
+        &mut self,
+        tile_row: usize,
+        tile_col: usize,
+        cdf: &mut CdfContext,
+    ) -> Result<()> {
         let t1 = crate::decode::zaman::simdi();
         self.pass = 2;
         let r2 = self.recon_tile_p2(tile_row, cdf);
@@ -771,6 +795,34 @@ pub(crate) fn kip() -> Kip {
 pub(crate) fn kip() -> Kip {
     Kip::Kapali
 }
+
+/// Ayrık iki geçiş (M4c2: geçiş 1 ve geçiş 2 ayrı görev fazları, tmvs/segmap geçiş 1 sonunda
+/// yayınlanır) etkin mi? `AV1OXIDE_M4_AYRIK=0` kapatır; test/tanılama için [`AYRIK_ZORLA`].
+#[cfg(feature = "std")]
+pub(crate) fn ayrik_acik() -> bool {
+    use std::sync::OnceLock;
+    static A: OnceLock<bool> = OnceLock::new();
+    match AYRIK_ZORLA.load(core::sync::atomic::Ordering::Relaxed) {
+        0 => return false,
+        1 => return true,
+        _ => {}
+    }
+    *A.get_or_init(|| !matches!(std::env::var("AV1OXIDE_M4_AYRIK").as_deref(), Ok("0")))
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) fn ayrik_acik() -> bool {
+    false
+}
+
+/// Test/tanılama: ayrık kipi ortamdan bağımsız zorlar (`0` kapalı, `1` açık, `255` ortam).
+#[cfg_attr(not(feature = "std"), allow(dead_code))]
+pub(crate) static AYRIK_ZORLA: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(255);
+
+/// Ayrık kipte çözülen kare sayısı (test/tanılama).
+pub(crate) static AYRIK_KARE: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// Karo başına iki geçişli çözülen karo sayısı (test/tanılama).
 pub(crate) static IKI_GECIS_KARO: core::sync::atomic::AtomicUsize =

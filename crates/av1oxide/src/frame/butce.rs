@@ -652,18 +652,6 @@ pub(crate) fn dolu_vec<T: Clone>(n: usize, deger: T) -> Result<Vec<T>> {
 /// Tek elemanlı düşebilir (`try_reserve_exact(1)`) yığın kutusu (`8` bayt).
 pub(crate) struct Kutu<T>(alloc::boxed::Box<[T; 1]>);
 
-impl<T> Kutu<T> {
-    #[cfg_attr(
-        not(all(feature = "std", not(target_arch = "wasm32"))),
-        allow(dead_code)
-    )]
-    #[inline]
-    pub(crate) fn into_inner(self) -> T {
-        let [val] = *self.0;
-        val
-    }
-}
-
 impl<T> core::ops::Deref for Kutu<T> {
     type Target = T;
 
