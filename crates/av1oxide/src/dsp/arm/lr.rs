@@ -29,6 +29,8 @@ use core::arch::aarch64::{
     vsubq_s16, vzip1q_u8, vzip2q_u8,
 };
 
+use core::arch::aarch64::{uint32x4_t, vaddl_high_u16, vaddl_u16, vmovl_high_u16};
+
 use super::giris::{load_i32x4, store_i32x4};
 use super::mem::{
     chunk, chunk_mut, load_u8x8, load_u8x16, load_u16x8, store_u8x8, store_u8x16, store_u16x8,
@@ -184,53 +186,6 @@ fn store_px8_u16<const BPC: u32>(buf: &mut [u8], byte_off: usize, v: uint16x8_t)
     }
 }
 
-/// Satırı sol/sağ kenar kuralları uygulanmış dilime açar:
-/// `line[REACH + x] = p(x)` (`x = -REACH .. w + REACH`).
-#[target_feature(enable = "neon")]
-#[inline]
-fn unpack_row_padded<const BPC: u32, const REACH: usize>(
-    line: &mut [u16],
-    left: Option<Src<'_>>,
-    src: Src<'_>,
-    w: usize,
-    edges: LrEdgeFlags,
-) {
-    let have_left = edges.contains(LrEdgeFlags::HAVE_LEFT);
-    let have_right = edges.contains(LrEdgeFlags::HAVE_RIGHT);
-    let bpp = bpp_of(BPC);
-
-    for k in 1..=REACH {
-        let idx = -(k as isize);
-        let v = if !have_left {
-            src.at::<BPC>(0)
-        } else if let Some(l) = left {
-            l.at::<BPC>(4 + idx)
-        } else {
-            src.at::<BPC>(idx)
-        };
-        line[REACH - k] = v as u16;
-    }
-
-    let total_src = w + if have_right { REACH } else { 0 };
-    let mut x = 0usize;
-    while x + 8 <= total_src {
-        let v = load_px8_u16::<BPC>(src.buf, src.base + x * bpp);
-        store_u16x8(chunk_mut::<u16, 8>(line, REACH + x), v);
-        x += 8;
-    }
-    while x < total_src {
-        line[REACH + x] = src.at::<BPC>(x as isize) as u16;
-        x += 1;
-    }
-
-    if !have_right {
-        let last = line[REACH + w - 1];
-        for k in 0..REACH {
-            line[REACH + w + k] = last;
-        }
-    }
-}
-
 // ============================================================================
 // Wiener (7-tap ve 5-tap, 8/10/12 bpc)
 // ============================================================================
@@ -317,7 +272,7 @@ pub(super) fn wiener_katsayi_uygun<const BPC: u32>(f: &[[i16; 8]; 2]) -> bool {
     alt >= -(1 << 15) && ust < (1 << 15) && sim(&f[1]) && top == 128
 }
 
-/// Yatay süzgecin `i` sütunundaki girdisi (`unpack_row_padded` kuralları): sol kenar `left`
+/// Yatay süzgecin `i` sütunundaki girdisi (skaler `padding` kuralları): sol kenar `left`
 /// (`HAVE_LEFT`, ana satır) / satırın kendisi (`HAVE_LEFT`, `lpf` satırı) / ilk pikselin
 /// tekrarı; sağda `avail` (= `w + 3` `HAVE_RIGHT`, `w` değilse) sonrası son geçerli piksel.
 /// `HAVE_RIGHT`'ta `i >= w + 3` değerleri yalnız `x >= w` çıkışlarını etkiler (saklanmaz).
@@ -375,6 +330,22 @@ fn h_pencere<const BPC: u32>(
     avail: usize,
     edges: LrEdgeFlags,
 ) -> (int16x8_t, int16x8_t) {
+    pencere::<BPC, 3>(left, src, x, avail, edges)
+}
+
+/// `p(x - R .. x - R + 16)` (`R` = süzgeç yarıçapı: Wiener 3, SGR 5×5 / mix 3, SGR 3×3 2):
+/// iç parça (`x >= R`, `x - R + 16 <= avail`) doğrudan, kenarlar [`h_pencere_vek`].
+/// Kenar kuralları [`h_px`] ile aynı (`lpf` satırında `HAVE_LEFT`'te solda `R` piksel
+/// sözleşmeyle okunabilir).
+#[target_feature(enable = "neon")]
+#[inline]
+fn pencere<const BPC: u32, const R: usize>(
+    left: Option<Src<'_>>,
+    src: Src<'_>,
+    x: usize,
+    avail: usize,
+    edges: LrEdgeFlags,
+) -> (int16x8_t, int16x8_t) {
     let bpp = bpp_of(BPC);
     let ic = |o: usize| -> (int16x8_t, int16x8_t) {
         if BPC == 8 {
@@ -390,17 +361,17 @@ fn h_pencere<const BPC: u32>(
             )
         }
     };
-    if x >= 3 && x + 13 <= avail {
-        return ic(src.base + (x - 3) * bpp);
+    if x >= R && x - R + 16 <= avail {
+        return ic(src.base + (x - R) * bpp);
     }
-    h_pencere_vek::<BPC>(left, src, x, avail, edges)
+    h_pencere_vek::<BPC, R>(left, src, x, avail, edges)
 }
 
 /// [`h_pencere`]'nin sol / sağ parçası (satır başına iki kez, iç döngünün dışında; satır içi:
 /// çağrı çevresinde yazmaç kaydetme / geri yükleme olmasın).
 #[target_feature(enable = "neon")]
 #[inline]
-fn h_pencere_vek<const BPC: u32>(
+fn h_pencere_vek<const BPC: u32, const R: usize>(
     left: Option<Src<'_>>,
     src: Src<'_>,
     x: usize,
@@ -426,8 +397,8 @@ fn h_pencere_vek<const BPC: u32>(
     if avail >= 16 {
         if x == 0 {
             if have_left && left.is_none() {
-                // `lpf` satırı: solda 3 piksel satırın kendisinde.
-                return ic(src.base - 3 * bpp);
+                // `lpf` satırı: solda `R` piksel satırın kendisinde.
+                return ic(src.base - R * bpp);
             }
             if BPC == 8 {
                 let v = load_u8x16(chunk::<u8, 16>(src.buf, src.base));
@@ -437,7 +408,11 @@ fn h_pencere_vek<const BPC: u32>(
                     ))),
                     _ => vdupq_laneq_u8::<0>(v),
                 };
-                let p = vextq_u8::<13>(l, v);
+                let p = if R == 2 {
+                    vextq_u8::<14>(l, v)
+                } else {
+                    vextq_u8::<13>(l, v)
+                };
                 return (
                     vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p))),
                     vreinterpretq_s16_u16(vmovl_high_u8(p)),
@@ -451,14 +426,21 @@ fn h_pencere_vek<const BPC: u32>(
                 ))),
                 _ => vdupq_laneq_u16::<0>(v0),
             };
-            return (
-                vreinterpretq_s16_u16(vextq_u16::<5>(l, v0)),
-                vreinterpretq_s16_u16(vextq_u16::<5>(v0, v1)),
-            );
+            return if R == 2 {
+                (
+                    vreinterpretq_s16_u16(vextq_u16::<6>(l, v0)),
+                    vreinterpretq_s16_u16(vextq_u16::<6>(v0, v1)),
+                )
+            } else {
+                (
+                    vreinterpretq_s16_u16(vextq_u16::<5>(l, v0)),
+                    vreinterpretq_s16_u16(vextq_u16::<5>(v0, v1)),
+                )
+            };
         }
-        if x >= 3 {
-            // `d = x - 3 - (avail - 16) >= 1` (sağ parça: `x + 13 > avail`).
-            let d = (x + 13 - avail) as u8;
+        if x >= R {
+            // `d = x - R - (avail - 16) >= 1` (sağ parça: `x - R + 16 > avail`).
+            let d = (x + 16 - R - avail) as u8;
             let o = src.base + (avail - 16) * bpp;
             let k = load_u8x16(&SIRA16);
             let ix = vminq_u8(vaddq_u8(k, vdupq_n_u8(d)), vdupq_n_u8(15));
@@ -483,7 +465,7 @@ fn h_pencere_vek<const BPC: u32>(
             );
         }
     }
-    h_pencere_kenar::<BPC>(left, src, x, avail, edges)
+    h_pencere_kenar::<BPC, R>(left, src, x, avail, edges)
 }
 
 /// `0, 1, …, 15` (`tbl` dizini tabanı).
@@ -494,7 +476,7 @@ const SIRA16: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 #[target_feature(enable = "neon")]
 #[inline(never)]
 #[cold]
-fn h_pencere_kenar<const BPC: u32>(
+fn h_pencere_kenar<const BPC: u32, const R: usize>(
     left: Option<Src<'_>>,
     src: Src<'_>,
     x: usize,
@@ -503,7 +485,13 @@ fn h_pencere_kenar<const BPC: u32>(
 ) -> (int16x8_t, int16x8_t) {
     let mut e = [0u16; 16];
     for (k, v) in e.iter_mut().enumerate() {
-        *v = h_px::<BPC>(left, src, x as isize - 3 + k as isize, avail, edges) as u16;
+        *v = h_px::<BPC>(
+            left,
+            src,
+            x as isize - R as isize + k as isize,
+            avail,
+            edges,
+        ) as u16;
     }
     (
         vreinterpretq_s16_u16(load_u16x8(chunk::<u16, 8>(&e, 0))),
@@ -992,112 +980,173 @@ impl<const N: usize> Rows<N> {
     }
 }
 
+/// Döngü içi [`pencere`]: iç parça satır içinde, kenar parçası satır dışı (satır başına iki
+/// kez; iç döngü kodu küçük kalır ve satır içine alınır).
 #[target_feature(enable = "neon")]
-fn box3_row_h_neon<const BPC: u32>(
-    sumsq: &mut [i32; BUF_STRIDE],
-    sum: &mut [i32; BUF_STRIDE],
+#[inline]
+fn pencere_dongu<const BPC: u32, const R: usize>(
+    left: Option<Src<'_>>,
+    src: Src<'_>,
+    x: usize,
+    avail: usize,
+    edges: LrEdgeFlags,
+) -> (int16x8_t, int16x8_t) {
+    let bpp = bpp_of(BPC);
+    if x >= R && x - R + 16 <= avail {
+        let o = src.base + (x - R) * bpp;
+        if BPC == 8 {
+            let v = load_u8x16(chunk::<u8, 16>(src.buf, o));
+            return (
+                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))),
+                vreinterpretq_s16_u16(vmovl_high_u8(v)),
+            );
+        }
+        return (
+            vreinterpretq_s16_u16(load_px8_u16::<BPC>(src.buf, o)),
+            vreinterpretq_s16_u16(load_px8_u16::<BPC>(src.buf, o + 16)),
+        );
+    }
+    pencere_kenar_disari::<BPC, R>(left, src, x, avail, edges)
+}
+
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn pencere_kenar_disari<const BPC: u32, const R: usize>(
+    left: Option<Src<'_>>,
+    src: Src<'_>,
+    x: usize,
+    avail: usize,
+    edges: LrEdgeFlags,
+) -> (int16x8_t, int16x8_t) {
+    h_pencere_vek::<BPC, R>(left, src, x, avail, edges)
+}
+
+/// Satır kutu toplamları (dav1d `sumsq` / `sum`): `sum` u16 (en çok `5 · 4095 = 20475`),
+/// `sumsq` 32 bit.
+struct Toplam<const N: usize> {
+    sq: [[i32; BUF_STRIDE]; N],
+    s: [[u16; BUF_STRIDE]; N],
+}
+
+impl<const N: usize> Toplam<N> {
+    fn new() -> Self {
+        Self {
+            sq: [[0; BUF_STRIDE]; N],
+            s: [[0; BUF_STRIDE]; N],
+        }
+    }
+}
+
+/// Bir satırın yatay kutu toplamları (dav1d `sgr_box{3,5,35}_row_h`): çıkış `j` = merkez
+/// `j - 1` (`j ∈ 0 .. w + 2`, 8'e yuvarlanmış yazım). Kaynak penceresi [`pencere`] (`R` =
+/// en geniş kutunun yarıçapı + 1 = 2 / 3): ara tampon ve sıfırlama yok. `UC` / `BES`: 3×3 /
+/// 5×5 toplamları (mix'te ikisi tek geçişte).
+#[target_feature(enable = "neon")]
+#[inline]
+fn kutu_satir<const BPC: u32, const R: usize, const UC: bool, const BES: bool>(
+    t3: Option<(&mut [i32; BUF_STRIDE], &mut [u16; BUF_STRIDE])>,
+    t5: Option<(&mut [i32; BUF_STRIDE], &mut [u16; BUF_STRIDE])>,
     left: Option<Src<'_>>,
     src: Src<'_>,
     w: usize,
     edges: LrEdgeFlags,
 ) {
-    let mut small = [0u16; 80];
-    let mut large;
-    let line: &mut [u16] = if w <= 64 {
-        &mut small
+    let avail = w + if edges.contains(LrEdgeFlags::HAVE_RIGHT) {
+        R
     } else {
-        large = [0u16; LR_MAX_W + 16];
-        &mut large
+        0
     };
-    unpack_row_padded::<BPC, 2>(line, left, src, w, edges);
-
-    let n = w + 2;
+    let (mut t3, mut t5) = (t3, t5);
+    let n = (w + 2).min(LR_MAX_W + 2);
     let mut j = 0usize;
     while j < n {
-        let p0 = load_u16x8(chunk::<u16, 8>(line, j));
-        let p1 = load_u16x8(chunk::<u16, 8>(line, j + 8));
-        let a = p0;
-        let b = vextq_u16::<1>(p0, p1);
-        let c = vextq_u16::<2>(p0, p1);
-
-        let s16 = vaddq_u16(vaddq_u16(a, b), c);
-        let s_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s16)));
-        let s_hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(s16)));
-        store_i32x4(chunk_mut::<i32, 4>(sum, j), s_lo);
-        store_i32x4(chunk_mut::<i32, 4>(sum, j + 4), s_hi);
-
-        let mut sq_lo = vmull_u16(vget_low_u16(a), vget_low_u16(a));
-        sq_lo = vmlal_u16(sq_lo, vget_low_u16(b), vget_low_u16(b));
-        sq_lo = vmlal_u16(sq_lo, vget_low_u16(c), vget_low_u16(c));
-
-        let mut sq_hi = vmull_high_u16(a, a);
-        sq_hi = vmlal_high_u16(sq_hi, b, b);
-        sq_hi = vmlal_high_u16(sq_hi, c, c);
-
-        store_i32x4(chunk_mut::<i32, 4>(sumsq, j), vreinterpretq_s32_u32(sq_lo));
-        store_i32x4(
-            chunk_mut::<i32, 4>(sumsq, j + 4),
-            vreinterpretq_s32_u32(sq_hi),
-        );
+        let (q0, q1) = pencere_dongu::<BPC, R>(left, src, j, avail, edges);
+        let (q0, q1) = (vreinterpretq_u16_s16(q0), vreinterpretq_u16_s16(q1));
+        // `e(k)` = `p(j - R + k ..)`; 3×3 merkez `j - 1` → `p(j - 2 .. j + 1)` = `e(R - 2 ..)`.
+        let e1 = vextq_u16::<1>(q0, q1);
+        let e2 = vextq_u16::<2>(q0, q1);
+        let e3 = vextq_u16::<3>(q0, q1);
+        let kare = |a: uint16x8_t, b: uint16x8_t, c: uint16x8_t| {
+            let mut lo = vmull_u16(vget_low_u16(a), vget_low_u16(a));
+            lo = vmlal_u16(lo, vget_low_u16(b), vget_low_u16(b));
+            lo = vmlal_u16(lo, vget_low_u16(c), vget_low_u16(c));
+            let mut hi = vmull_high_u16(a, a);
+            hi = vmlal_high_u16(hi, b, b);
+            hi = vmlal_high_u16(hi, c, c);
+            (lo, hi)
+        };
+        let (a3, b3, c3) = if R == 2 { (q0, e1, e2) } else { (e1, e2, e3) };
+        let s3 = vaddq_u16(vaddq_u16(a3, b3), c3);
+        let (sq3_lo, sq3_hi) = kare(a3, b3, c3);
+        if UC && let Some((sq, sm)) = t3.as_mut() {
+            store_u16x8(chunk_mut::<u16, 8>(&mut sm[..], j), s3);
+            store_i32x4(
+                chunk_mut::<i32, 4>(&mut sq[..], j),
+                vreinterpretq_s32_u32(sq3_lo),
+            );
+            store_i32x4(
+                chunk_mut::<i32, 4>(&mut sq[..], j + 4),
+                vreinterpretq_s32_u32(sq3_hi),
+            );
+        }
+        if BES && let Some((sq, sm)) = t5.as_mut() {
+            let e4 = vextq_u16::<4>(q0, q1);
+            let s5 = vaddq_u16(vaddq_u16(s3, q0), e4);
+            let mut lo = vmlal_u16(sq3_lo, vget_low_u16(q0), vget_low_u16(q0));
+            lo = vmlal_u16(lo, vget_low_u16(e4), vget_low_u16(e4));
+            let mut hi = vmlal_high_u16(sq3_hi, q0, q0);
+            hi = vmlal_high_u16(hi, e4, e4);
+            store_u16x8(chunk_mut::<u16, 8>(&mut sm[..], j), s5);
+            store_i32x4(
+                chunk_mut::<i32, 4>(&mut sq[..], j),
+                vreinterpretq_s32_u32(lo),
+            );
+            store_i32x4(
+                chunk_mut::<i32, 4>(&mut sq[..], j + 4),
+                vreinterpretq_s32_u32(hi),
+            );
+        }
         j += 8;
     }
 }
 
+/// 3×3 satır toplamları.
 #[target_feature(enable = "neon")]
-fn box5_row_h_neon<const BPC: u32>(
+fn box3_row_h_neon<const BPC: u32>(
     sumsq: &mut [i32; BUF_STRIDE],
-    sum: &mut [i32; BUF_STRIDE],
+    sum: &mut [u16; BUF_STRIDE],
     left: Option<Src<'_>>,
     src: Src<'_>,
     w: usize,
     edges: LrEdgeFlags,
 ) {
-    let mut small = [0u16; 80];
-    let mut large;
-    let line: &mut [u16] = if w <= 64 {
-        &mut small
-    } else {
-        large = [0u16; LR_MAX_W + 16];
-        &mut large
-    };
-    unpack_row_padded::<BPC, 3>(line, left, src, w, edges);
+    kutu_satir::<BPC, 2, true, false>(Some((sumsq, sum)), None, left, src, w, edges);
+}
 
-    let n = w + 2;
-    let mut j = 0usize;
-    while j < n {
-        let p0 = load_u16x8(chunk::<u16, 8>(line, j));
-        let p1 = load_u16x8(chunk::<u16, 8>(line, j + 8));
-        let a = p0;
-        let b = vextq_u16::<1>(p0, p1);
-        let c = vextq_u16::<2>(p0, p1);
-        let d = vextq_u16::<3>(p0, p1);
-        let e = vextq_u16::<4>(p0, p1);
+/// 5×5 satır toplamları.
+#[target_feature(enable = "neon")]
+fn box5_row_h_neon<const BPC: u32>(
+    sumsq: &mut [i32; BUF_STRIDE],
+    sum: &mut [u16; BUF_STRIDE],
+    left: Option<Src<'_>>,
+    src: Src<'_>,
+    w: usize,
+    edges: LrEdgeFlags,
+) {
+    kutu_satir::<BPC, 3, false, true>(None, Some((sumsq, sum)), left, src, w, edges);
+}
 
-        let s16 = vaddq_u16(vaddq_u16(vaddq_u16(a, b), vaddq_u16(c, d)), e);
-        let s_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s16)));
-        let s_hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(s16)));
-        store_i32x4(chunk_mut::<i32, 4>(sum, j), s_lo);
-        store_i32x4(chunk_mut::<i32, 4>(sum, j + 4), s_hi);
-
-        let mut sq_lo = vmull_u16(vget_low_u16(a), vget_low_u16(a));
-        sq_lo = vmlal_u16(sq_lo, vget_low_u16(b), vget_low_u16(b));
-        sq_lo = vmlal_u16(sq_lo, vget_low_u16(c), vget_low_u16(c));
-        sq_lo = vmlal_u16(sq_lo, vget_low_u16(d), vget_low_u16(d));
-        sq_lo = vmlal_u16(sq_lo, vget_low_u16(e), vget_low_u16(e));
-
-        let mut sq_hi = vmull_high_u16(a, a);
-        sq_hi = vmlal_high_u16(sq_hi, b, b);
-        sq_hi = vmlal_high_u16(sq_hi, c, c);
-        sq_hi = vmlal_high_u16(sq_hi, d, d);
-        sq_hi = vmlal_high_u16(sq_hi, e, e);
-
-        store_i32x4(chunk_mut::<i32, 4>(sumsq, j), vreinterpretq_s32_u32(sq_lo));
-        store_i32x4(
-            chunk_mut::<i32, 4>(sumsq, j + 4),
-            vreinterpretq_s32_u32(sq_hi),
-        );
-        j += 8;
-    }
+/// mix: 3×3 ve 5×5 satır toplamları tek geçişte (dav1d `sgr_box35_row_h`).
+#[target_feature(enable = "neon")]
+fn box35_row_h_neon<const BPC: u32>(
+    t3: (&mut [i32; BUF_STRIDE], &mut [u16; BUF_STRIDE]),
+    t5: (&mut [i32; BUF_STRIDE], &mut [u16; BUF_STRIDE]),
+    left: Option<Src<'_>>,
+    src: Src<'_>,
+    w: usize,
+    edges: LrEdgeFlags,
+) {
+    kutu_satir::<BPC, 3, true, true>(Some(t3), Some(t5), left, src, w, edges);
 }
 
 #[target_feature(enable = "neon")]
@@ -1151,9 +1200,35 @@ fn calc_ab4_vec<const BPC: u32>(
     (aa_out, x_v)
 }
 
+/// 8 sütunluk dikey toplamı A / B'ye çevirir (`calc_ab4_vec` ×2) ve yazar; `iki = false`
+/// ise yalnız ilk 4 sütun (satır sonunda en çok 4 sütun kaldıysa: boşa hesap yok).
+#[target_feature(enable = "neon")]
+#[inline]
+fn ab_yaz8<const BPC: u32>(
+    oa: &mut [i32; BUF_STRIDE],
+    ob: &mut [i32; BUF_STRIDE],
+    x: usize,
+    q: (int32x4_t, int32x4_t),
+    t: (uint32x4_t, uint32x4_t),
+    s: u32,
+    n: i32,
+    one_by_x: u32,
+    iki: bool,
+) {
+    let (a0, b0) = calc_ab4_vec::<BPC>(q.0, vreinterpretq_s32_u32(t.0), s, n, one_by_x);
+    store_i32x4(chunk_mut::<i32, 4>(oa, x), a0);
+    store_i32x4(chunk_mut::<i32, 4>(ob, x), b0);
+    if iki {
+        let (a1, b1) = calc_ab4_vec::<BPC>(q.1, vreinterpretq_s32_u32(t.1), s, n, one_by_x);
+        store_i32x4(chunk_mut::<i32, 4>(oa, x + 4), a1);
+        store_i32x4(chunk_mut::<i32, 4>(ob, x + 4), b1);
+    }
+}
+
+/// 3×3 dikey: 3 satırın toplamı (u16: en çok `9 · 4095 = 36855`), `A` / `B` (8 şerit / tur).
 #[target_feature(enable = "neon")]
 fn box3_vert_neon<const BPC: u32, const K: usize>(
-    sums: &Rows<3>,
+    sums: &Toplam<3>,
     sp: &mut [usize; 3],
     ab: &mut Rows<K>,
     out: usize,
@@ -1163,34 +1238,36 @@ fn box3_vert_neon<const BPC: u32, const K: usize>(
     let (oa, ob) = (&mut ab.sq[out], &mut ab.s[out]);
     let (q0, q1, q2) = (&sums.sq[sp[0]], &sums.sq[sp[1]], &sums.sq[sp[2]]);
     let (s0, s1, s2) = (&sums.s[sp[0]], &sums.s[sp[1]], &sums.s[sp[2]]);
-    let len = w + 2;
+    let len = (w + 2).min(LR_MAX_W + 2);
     let mut x = 0usize;
     while x < len {
-        let vq = vaddq_s32(
+        let q = |o: usize| {
             vaddq_s32(
-                load_i32x4(chunk::<i32, 4>(q0, x)),
-                load_i32x4(chunk::<i32, 4>(q1, x)),
+                vaddq_s32(
+                    load_i32x4(chunk::<i32, 4>(q0, x + o)),
+                    load_i32x4(chunk::<i32, 4>(q1, x + o)),
+                ),
+                load_i32x4(chunk::<i32, 4>(q2, x + o)),
+            )
+        };
+        let t = vaddq_u16(
+            vaddq_u16(
+                load_u16x8(chunk::<u16, 8>(s0, x)),
+                load_u16x8(chunk::<u16, 8>(s1, x)),
             ),
-            load_i32x4(chunk::<i32, 4>(q2, x)),
+            load_u16x8(chunk::<u16, 8>(s2, x)),
         );
-        let vs = vaddq_s32(
-            vaddq_s32(
-                load_i32x4(chunk::<i32, 4>(s0, x)),
-                load_i32x4(chunk::<i32, 4>(s1, x)),
-            ),
-            load_i32x4(chunk::<i32, 4>(s2, x)),
-        );
-        let (aa_out, x_v) = calc_ab4_vec::<BPC>(vq, vs, s, 9, 455);
-        store_i32x4(chunk_mut::<i32, 4>(oa, x), aa_out);
-        store_i32x4(chunk_mut::<i32, 4>(ob, x), x_v);
-        x += 4;
+        let t = (vmovl_u16(vget_low_u16(t)), vmovl_high_u16(t));
+        ab_yaz8::<BPC>(oa, ob, x, (q(0), q(4)), t, s, 9, 455, len - x > 4);
+        x += 8;
     }
     sp.rotate_left(1);
 }
 
+/// 5×5 dikey: 5 satırın toplamı (12 bpc'de `25 · 4095` u16'yı aşar: 32 bit toplanır).
 #[target_feature(enable = "neon")]
 fn box5_vert_neon<const BPC: u32>(
-    sums: &Rows<5>,
+    sums: &Toplam<5>,
     sp: &mut [usize; 5],
     ab: &mut Rows<2>,
     out: usize,
@@ -1212,39 +1289,40 @@ fn box5_vert_neon<const BPC: u32>(
         &sums.s[sp[3]],
         &sums.s[sp[4]],
     ];
-    let len = w + 2;
+    let len = (w + 2).min(LR_MAX_W + 2);
     let mut x = 0usize;
     while x < len {
-        let vq = vaddq_s32(
+        let vq = |o: usize| {
+            let l = |k: usize| load_i32x4(chunk::<i32, 4>(q[k], x + o));
             vaddq_s32(
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(q[0], x)),
-                    load_i32x4(chunk::<i32, 4>(q[1], x)),
+                vaddq_s32(vaddq_s32(l(0), l(1)), vaddq_s32(l(2), l(3))),
+                l(4),
+            )
+        };
+        let u = |k: usize| load_u16x8(chunk::<u16, 8>(t[k], x));
+        let vt = if BPC == 12 {
+            let lo = vaddq_u32(
+                vaddq_u32(
+                    vaddl_u16(vget_low_u16(u(0)), vget_low_u16(u(1))),
+                    vaddl_u16(vget_low_u16(u(2)), vget_low_u16(u(3))),
                 ),
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(q[2], x)),
-                    load_i32x4(chunk::<i32, 4>(q[3], x)),
-                ),
-            ),
-            load_i32x4(chunk::<i32, 4>(q[4], x)),
-        );
-        let vs = vaddq_s32(
-            vaddq_s32(
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(t[0], x)),
-                    load_i32x4(chunk::<i32, 4>(t[1], x)),
-                ),
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(t[2], x)),
-                    load_i32x4(chunk::<i32, 4>(t[3], x)),
-                ),
-            ),
-            load_i32x4(chunk::<i32, 4>(t[4], x)),
-        );
-        let (aa_out, x_v) = calc_ab4_vec::<BPC>(vq, vs, s, 25, 164);
-        store_i32x4(chunk_mut::<i32, 4>(oa, x), aa_out);
-        store_i32x4(chunk_mut::<i32, 4>(ob, x), x_v);
-        x += 4;
+                vmovl_u16(vget_low_u16(u(4))),
+            );
+            let hi = vaddq_u32(
+                vaddq_u32(vaddl_high_u16(u(0), u(1)), vaddl_high_u16(u(2), u(3))),
+                vmovl_high_u16(u(4)),
+            );
+            (lo, hi)
+        } else {
+            // 8 / 10 bpc: en çok `25 · 1023 = 25575` (u16).
+            let s16 = vaddq_u16(
+                vaddq_u16(vaddq_u16(u(0), u(1)), vaddq_u16(u(2), u(3))),
+                u(4),
+            );
+            (vmovl_u16(vget_low_u16(s16)), vmovl_high_u16(s16))
+        };
+        ab_yaz8::<BPC>(oa, ob, x, (vq(0), vq(4)), vt, s, 25, 164, len - x > 4);
+        x += 8;
     }
     sp.rotate_left(2);
 }
@@ -1675,7 +1753,7 @@ fn sgr_3x3_impl<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, 
         Vert1,
     }
     let w = c.w;
-    let mut sums = Rows::<3>::new();
+    let mut sums = Toplam::<3>::new();
     let mut ab = Rows::<3>::new();
     let mut sp: [usize; 3];
     let mut ap = [0usize, 1, 2];
@@ -1800,7 +1878,7 @@ fn sgr_5x5_impl<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s0: u32, 
         Vert1,
     }
     let w = c.w;
-    let mut sums = Rows::<5>::new();
+    let mut sums = Toplam::<5>::new();
     let mut ab = Rows::<2>::new();
     let mut sp: [usize; 5];
     let mut ap = [0usize, 1];
@@ -1968,8 +2046,8 @@ fn sgr_mix_impl<const BPC: u32>(
         Vert1,
     }
     let w = c.w;
-    let mut sums5 = Rows::<5>::new();
-    let mut sums3 = Rows::<3>::new();
+    let mut sums5 = Toplam::<5>::new();
+    let mut sums3 = Toplam::<3>::new();
     let mut ab5 = Rows::<2>::new();
     let mut ab3 = Rows::<4>::new();
     let mut sp5: [usize; 5];
@@ -1988,14 +2066,32 @@ fn sgr_mix_impl<const BPC: u32>(
             sp3 = [0, 1, 2];
             {
                 let (l, s) = c.row::<BPC>(dst, RowRef::Lpf(0));
-                box3_row_h_neon::<BPC>(&mut sums3.sq[0], &mut sums3.s[0], l, s, w, c.edges);
-                box5_row_h_neon::<BPC>(&mut sums5.sq[0], &mut sums5.s[0], l, s, w, c.edges);
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[0], &mut sums3.s[0]),
+                    (&mut sums5.sq[0], &mut sums5.s[0]),
+                    l,
+                    s,
+                    w,
+                    c.edges,
+                );
                 let (l, s) = c.row::<BPC>(dst, RowRef::Lpf(1));
-                box3_row_h_neon::<BPC>(&mut sums3.sq[1], &mut sums3.s[1], l, s, w, c.edges);
-                box5_row_h_neon::<BPC>(&mut sums5.sq[1], &mut sums5.s[1], l, s, w, c.edges);
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[1], &mut sums3.s[1]),
+                    (&mut sums5.sq[1], &mut sums5.s[1]),
+                    l,
+                    s,
+                    w,
+                    c.edges,
+                );
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
-                box3_row_h_neon::<BPC>(&mut sums3.sq[2], &mut sums3.s[2], l, s, w, c.edges);
-                box5_row_h_neon::<BPC>(&mut sums5.sq[2], &mut sums5.s[2], l, s, w, c.edges);
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[2], &mut sums3.s[2]),
+                    (&mut sums5.sq[2], &mut sums5.s[2]),
+                    l,
+                    s,
+                    w,
+                    c.edges,
+                );
             }
             sr += 1;
             box3_vert_neon::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
@@ -2031,8 +2127,14 @@ fn sgr_mix_impl<const BPC: u32>(
             sp3 = [0; 3];
             {
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
-                box3_row_h_neon::<BPC>(&mut sums3.sq[0], &mut sums3.s[0], l, s, w, c.edges);
-                box5_row_h_neon::<BPC>(&mut sums5.sq[0], &mut sums5.s[0], l, s, w, c.edges);
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[0], &mut sums3.s[0]),
+                    (&mut sums5.sq[0], &mut sums5.s[0]),
+                    l,
+                    s,
+                    w,
+                    c.edges,
+                );
             }
             sr += 1;
             box3_vert_neon::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
@@ -2045,8 +2147,14 @@ fn sgr_mix_impl<const BPC: u32>(
             sp3[2] = 1;
             {
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
-                box3_row_h_neon::<BPC>(&mut sums3.sq[1], &mut sums3.s[1], l, s, w, c.edges);
-                box5_row_h_neon::<BPC>(&mut sums5.sq[1], &mut sums5.s[1], l, s, w, c.edges);
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[1], &mut sums3.s[1]),
+                    (&mut sums5.sq[1], &mut sums5.s[1]),
+                    l,
+                    s,
+                    w,
+                    c.edges,
+                );
             }
             sr += 1;
             box5_vert_neon::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
@@ -2062,8 +2170,14 @@ fn sgr_mix_impl<const BPC: u32>(
             sp3[2] = 2;
             {
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
-                box3_row_h_neon::<BPC>(&mut sums3.sq[2], &mut sums3.s[2], l, s, w, c.edges);
-                box5_row_h_neon::<BPC>(&mut sums5.sq[2], &mut sums5.s[2], l, s, w, c.edges);
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[2], &mut sums3.s[2]),
+                    (&mut sums5.sq[2], &mut sums5.s[2]),
+                    l,
+                    s,
+                    w,
+                    c.edges,
+                );
             }
             sr += 1;
             box3_vert_neon::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);

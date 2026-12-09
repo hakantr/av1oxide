@@ -174,7 +174,9 @@ fn kosu(
     dst
 }
 
-const GENISLIK: [usize; 14] = [1, 2, 7, 8, 9, 15, 16, 17, 31, 63, 64, 65, 255, 384];
+const GENISLIK: [usize; 20] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 31, 63, 64, 65, 255, 384,
+];
 const YUKSEKLIK: [usize; 6] = [1, 2, 3, 4, 9, 64];
 
 fn bd_of(bpc: u32) -> (BitDepth, LrBitDepth) {
