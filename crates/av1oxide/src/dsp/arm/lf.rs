@@ -996,6 +996,35 @@ fn iki_kod(b: &[u32; 3], i: u32) -> [u8; 2] {
     [k[0], k[1]]
 }
 
+/// Bölge kelimesinden `n` kenarın sınıf bitleri (LF-4 L3; satır içi `sutun_bitleri` /
+/// `satir_bitleri`): `DIR` 0 → `gx` sütunu, `gy..gy + n` satırları; 1 → `gy` satırı,
+/// `gx..gx + n` sütunları. Çağıran parçayı bölge içinde tutar (`DIR` 0: `py + n <= 1 << shy`,
+/// `DIR` 1: `gx` bölge başı, `n <= 1 << shx`); bölge yoksa boş.
+#[inline(always)]
+fn bolge_bitleri<const DIR: usize>(m: &LfMask<'_>, gx: usize, gy: usize, n: usize) -> [u32; 3] {
+    let gy = gy + m.y_ofs;
+    let Some(r) = m.sb.get((gy >> m.shy) * m.w + (gx >> m.shx)) else {
+        return [0; 3];
+    };
+    let px = gx & ((1usize << m.shx) - 1);
+    let py = gy & ((1usize << m.shy) - 1);
+    let (pos, bit) = if DIR == 0 { (px, py) } else { (py, px) };
+    let valid = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+    if m.uv {
+        [
+            (r.uv[DIR][0][pos] >> bit) & valid,
+            (r.uv[DIR][1][pos] >> bit) & valid,
+            0,
+        ]
+    } else {
+        [
+            (r.y[DIR][0][pos] >> bit) & valid,
+            (r.y[DIR][1][pos] >> bit) & valid,
+            (r.y[DIR][2][pos] >> bit) & valid,
+        ]
+    }
+}
+
 /// Bit maskeli çekirdek ([`LoopFilterBitsFn`] gövdesi): bayt maskeli
 /// [`lpf_sb_neon`] ile aynı kenarları aynı sırayla süzer (sütun kenarlarında `gx`
 /// dış, `gy` artan; satır kenarlarında `gy` dış, `gx` artan). Kenar bitleri bölge
@@ -1027,7 +1056,7 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
             let mut rs = y0;
             while rs < end {
                 let n = (end - rs).min(my + 1 - ((rs + mask.y_ofs) & my));
-                let b = mask.sutun_bitleri(gx, rs, n);
+                let b = bolge_bitleri::<0>(&mask, gx, rs, n);
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
@@ -1088,7 +1117,7 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
             let mut gx0 = 0usize;
             while gx0 < w4 {
                 let n = (w4 - gx0).min(wr);
-                let b = mask.satir_bitleri(gy, gx0, n);
+                let b = bolge_bitleri::<1>(&mask, gx0, gy, n);
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
