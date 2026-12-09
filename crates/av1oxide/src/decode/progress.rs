@@ -205,6 +205,12 @@ impl RowGate {
         self.uyandir();
     }
 
+    /// Hata bayrağı kurulu mu?
+    #[inline]
+    pub(crate) fn failed(&self) -> bool {
+        self.err.load(Ordering::Acquire)
+    }
+
     /// Başarısız olarak işaretler (bekleyenleri uyandırır). `DONE` sonrası etkisizdir.
     pub(crate) fn fail(&self) {
         if self.rows.load(Ordering::Acquire) != DONE {
@@ -493,6 +499,12 @@ impl PixShared {
     #[inline]
     pub(crate) fn is_done(&self) -> bool {
         self.gate.load() == DONE
+    }
+
+    /// Kare başarısız oldu mu?
+    #[inline]
+    pub(crate) fn is_failed(&self) -> bool {
+        self.gate.failed()
     }
 
     /// Düzlem `p`de `need_rows` (düzlem satırı, **dışlayıcı sınır**) okunabilsin diye bekler.

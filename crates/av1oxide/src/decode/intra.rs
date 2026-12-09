@@ -13619,7 +13619,14 @@ fn decode_tiles_parallel(
         && monotonic_rows
         && wave_rows == n_rows
         && pool.n_threads() > 1
-        && iki_gecis::ayrik_acik();
+        && match iki_gecis::ayrik_kip() {
+            0 => false,
+            1 => true,
+            _ => iki_gecis::ayrik_otomatik_uygun(
+                tiles.iter().map(|t| t.len()).sum(),
+                dec.pic.width.saturating_mul(dec.pic.height),
+            ),
+        };
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let ayrik = false;
     if ayrik {
@@ -14473,22 +14480,32 @@ fn decode_tiles_parallel(
                     // Geçiş 2 tahmini referans piksellerini okur: referanslar tamamlanana dek (geçiş 1'den
                     // bağımsız ilerleyen önceki kareler sürerken) bu kare iş parçacığı bekler; geçiş 2
                     // görevleri hiçbir zaman referans satırı beklemez (işçi tutmaz).
-                    if !keyframe {
+                    if !keyframe && iki_gecis::p2_onbekle() {
                         let t0 = crate::decode::zaman::simdi();
                         for i in 0..7 {
                             if let Some(r) = refs_owned
                                 .get(usize::from(hdr.refidx[i] as u8))
                                 .and_then(|r| r.as_deref())
                             {
-                                r.pic
-                                    .wait_plane_rows(
-                                        0,
-                                        usize::MAX,
-                                        cancel.as_deref().unwrap_or(&NEVER_IPTAL),
-                                    )
-                                    .map_err(|_| {
-                                        Error::Unsupported("referans çözülmedi: inter referans")
-                                    })?;
+                                // Beklerken hazır parti görevlerine (öteki karelerin geçiş 1'i,
+                                // süzgeçler) yardım edilir: kare iş parçacığı boşta uyumaz.
+                                loop {
+                                    if r.pic.is_done() {
+                                        break;
+                                    }
+                                    if r.pic.is_failed()
+                                        || cancel.as_deref().is_some_and(|c| {
+                                            c.load(core::sync::atomic::Ordering::Acquire)
+                                        })
+                                    {
+                                        return Err(Error::Unsupported(
+                                            "referans çözülmedi: inter referans",
+                                        ));
+                                    }
+                                    if !pool.help_active_batch() {
+                                        std::thread::sleep(core::time::Duration::from_micros(100));
+                                    }
+                                }
                             }
                         }
                         crate::decode::zaman::bekleme("bekle_ref_p2", 0, 0, t0);

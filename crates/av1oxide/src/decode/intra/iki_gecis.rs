@@ -796,29 +796,55 @@ pub(crate) fn kip() -> Kip {
     Kip::Kapali
 }
 
-/// Ayrık iki geçiş (M4c2: geçiş 1 ve geçiş 2 ayrı görev fazları, tmvs/segmap geçiş 1 sonunda
-/// yayınlanır) etkin mi? `AV1OXIDE_M4_AYRIK=0` kapatır; test/tanılama için [`AYRIK_ZORLA`].
+/// Ayrık iki geçiş kipi (M4c2: geçiş 1 ve geçiş 2 ayrı görev fazları, tmvs/segmap geçiş 1
+/// sonunda yayınlanır): `0` kapalı, `1` her iki geçişli karede, `2` otomatik (ayrıştırma ağır
+/// kareler: bkz. [`ayrik_otomatik_uygun`]). Ortam: `AV1OXIDE_M4_AYRIK=0|1`; test için [`AYRIK_ZORLA`].
 #[cfg(feature = "std")]
-pub(crate) fn ayrik_acik() -> bool {
+pub(crate) fn ayrik_kip() -> u8 {
     use std::sync::OnceLock;
-    static A: OnceLock<bool> = OnceLock::new();
+    static A: OnceLock<u8> = OnceLock::new();
     match AYRIK_ZORLA.load(core::sync::atomic::Ordering::Relaxed) {
-        0 => return false,
-        1 => return true,
+        k @ 0..=2 => return k,
         _ => {}
     }
-    *A.get_or_init(|| !matches!(std::env::var("AV1OXIDE_M4_AYRIK").as_deref(), Ok("0")))
+    *A.get_or_init(|| match std::env::var("AV1OXIDE_M4_AYRIK").as_deref() {
+        Ok("0") => 0,
+        Ok("1") => 1,
+        _ => 2,
+    })
 }
 
 #[cfg(not(feature = "std"))]
-pub(crate) fn ayrik_acik() -> bool {
-    false
+pub(crate) fn ayrik_kip() -> u8 {
+    0
 }
 
-/// Test/tanılama: ayrık kipi ortamdan bağımsız zorlar (`0` kapalı, `1` açık, `255` ortam).
+/// Otomatik kip ölçütü. Ölçüm (jellyfin/itec/sepe 8K): ayrık kip geçiş 1 süresi kare periyodunu
+/// belirlediğinde kazandırır (sepe, 360-450 KB/kare); geçiş 2 + süzgeç kuyruğu belirleyiciyse
+/// (jellyfin 104-167 KB, itec 10 KB) geçiş 2'nin önceki karenin kuyruğuyla örtüşmesi kaybolduğundan
+/// kaybettirir. Ayrıştırma işi sıkıştırılmış veri boyuyla orantılı: kare başına >= piksel/128 bayt.
+pub(crate) fn ayrik_otomatik_uygun(sikistirilmis_bayt: usize, piksel: usize) -> bool {
+    sikistirilmis_bayt >= piksel / 128
+}
+
+/// Test/tanılama: ayrık kipi ortamdan bağımsız zorlar (`0` kapalı, `1` açık, `2` otomatik, `255` ortam).
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) static AYRIK_ZORLA: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(255);
+
+/// Geçiş 2 başlamadan önce referansların tamamlanmasını bekle (`AV1OXIDE_M4_P2BEKLE=0` kapatır;
+/// kapalıyken geçiş 2 hemen başlar ve MC okumasında işçiyi tutarak bekler).
+#[cfg(feature = "std")]
+pub(crate) fn p2_onbekle() -> bool {
+    use std::sync::OnceLock;
+    static A: OnceLock<bool> = OnceLock::new();
+    *A.get_or_init(|| !matches!(std::env::var("AV1OXIDE_M4_P2BEKLE").as_deref(), Ok("0")))
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) fn p2_onbekle() -> bool {
+    true
+}
 
 /// Ayrık kipte çözülen kare sayısı (test/tanılama).
 pub(crate) static AYRIK_KARE: core::sync::atomic::AtomicUsize =

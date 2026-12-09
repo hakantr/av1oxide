@@ -12,7 +12,9 @@
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
 
 use av1oxide::api::{Config, Decoder, Packet};
-use av1oxide::decode::sbpipe::{iki_gecis_karo_sayisi, iki_gecis_kipi_ayarla};
+use av1oxide::decode::sbpipe::{
+    ayrik_kare_sayisi, ayrik_kipi_ayarla, iki_gecis_karo_sayisi, iki_gecis_kipi_ayarla,
+};
 use av1oxide::frame::{Frame, PlaneType};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -252,9 +254,10 @@ fn iki_gecis_kipleri_bit_ayni() {
         iki_gecis_kipi_ayarla(0);
         let ref_ozet = coz_zamanli(&p, 1, 1, 120);
         assert!(!ref_ozet.is_empty(), "{ad}: referans kare üretmedi");
-        for kip in [1u8, 2] {
+        for (kip, ay) in [(1u8, 0u8), (2, 0), (1, 1), (2, 1)] {
             for &(t, m) in &yapilandirmalar {
                 iki_gecis_kipi_ayarla(kip);
+                ayrik_kipi_ayarla(ay);
                 let once = iki_gecis_karo_sayisi();
                 let o = coz_zamanli(&p, t, m, 120);
                 let yeni = iki_gecis_karo_sayisi() - once;
@@ -263,7 +266,7 @@ fn iki_gecis_kipleri_bit_ayni() {
                 }
                 assert_eq!(
                     o, ref_ozet,
-                    "{ad}: kip={kip} n_threads={t} mfd={m} çıktısı farklı"
+                    "{ad}: kip={kip} ayrik={ay} n_threads={t} mfd={m} çıktısı farklı"
                 );
                 if std::env::var_os("AV1OXIDE_M4_RAPOR").is_some() {
                     eprintln!(
@@ -275,6 +278,13 @@ fn iki_gecis_kipleri_bit_ayni() {
         }
     }
     iki_gecis_kipi_ayarla(255);
+    ayrik_kipi_ayarla(255);
+    if std::env::var_os("AV1OXIDE_MT_IVF").is_some() && !cfg!(feature = "msac-trace") {
+        assert!(
+            ayrik_kare_sayisi() > 0,
+            "ayrık kip hiçbir karede denenmedi (8K akışlar verildi)"
+        );
+    }
     // `msac-trace` (all-features) iki geçişi kapatır (iz sıralaması tek geçiştir).
     if gordu && !cfg!(feature = "msac-trace") {
         assert!(
@@ -317,6 +327,7 @@ fn bozuk_akista_iki_gecis_tek_gecisle_ayni() {
             iki_gecis_kipi_ayarla(0);
             let (o0, h0) = coz_toleransli_zamanli(&p, t, m);
             iki_gecis_kipi_ayarla(1);
+            ayrik_kipi_ayarla(1);
             let (o1, h1) = coz_toleransli_zamanli(&p, t, m);
             assert_eq!(
                 o0, o1,
@@ -330,4 +341,5 @@ fn bozuk_akista_iki_gecis_tek_gecisle_ayni() {
         }
     }
     iki_gecis_kipi_ayarla(255);
+    ayrik_kipi_ayarla(255);
 }
