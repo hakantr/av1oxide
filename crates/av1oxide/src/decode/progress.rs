@@ -363,7 +363,11 @@ impl<T: Copy> ProgBuf<T> {
     /// Çağıran, hiçbir satırın yayınlanmadığını (okuyucunun işaretçiyi hiç yüklemediğini) ve
     /// ardından `Release` ile `DONE` yayınlayacağını garanti eder; uzunluklar eşit olmalıdır.
     fn adopt(&self, v: &mut Vec<T>) {
-        assert_eq!(v.len(), self.len, "ilerlemeli arabellek: benimsenen uzunluk farklı");
+        assert_eq!(
+            v.len(),
+            self.len,
+            "ilerlemeli arabellek: benimsenen uzunluk farklı"
+        );
         if self.len == 0 {
             return;
         }
@@ -843,6 +847,54 @@ mod tests {
         for (p, e) in exp.iter().enumerate() {
             assert_eq!(pix.plane(p), &e[..]);
         }
+    }
+
+    /// Çok karolu yol: hiç satır yayınlanmadan tamamlanmış düzlemler kopyasız benimsenir; okuyucu
+    /// beklemesi `DONE` ile açılır ve benimsenen içeriği görür, eski tahsis geri döner.
+    #[test]
+    fn benimseme_sifir_kopya_done_yayinlar_ve_eski_tahsisi_geri_verir() {
+        let mut src = pic(256, 128);
+        dolu(&mut src);
+        let exp = src.data.clone();
+        let eski_ptr = pic(256, 128);
+        let pix = Arc::new(PixShared::new(eski_ptr, false));
+        let mut w = pix.writer().unwrap();
+        let iptal = AtomicBool::new(false);
+        let yeni_ptr = src.data[0].as_ptr();
+        w.publish_adopt(&mut src.data);
+        assert!(pix.is_done());
+        assert_eq!(pix.wait_plane_rows(0, 128, &iptal), Ok(()));
+        for (p, e) in exp.iter().enumerate() {
+            assert_eq!(pix.plane(p), &e[..]);
+        }
+        assert_eq!(pix.plane(0).as_ptr(), yeni_ptr, "kopya yapılmamalı");
+        assert!(
+            src.data[0].iter().all(|&b| b == 0),
+            "eski tahsis geri verilir"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "benimseme yalnız hiç satır yayınlanmamışken")]
+    fn benimseme_yayinlanmis_satirlarla_reddedilir() {
+        let mut src = pic(128, 128);
+        let pix = Arc::new(PixShared::new(pic(128, 128), false));
+        let mut w = pix.writer().unwrap();
+        w.publish_rows([&src.data[0], &src.data[1], &src.data[2]], 64);
+        w.publish_adopt(&mut src.data);
+    }
+
+    #[test]
+    fn tmvs_benimseme_done_yayinlar() {
+        let t = Arc::new(TmvsShared::new_pending(
+            alloc::vec![TemporalBlock::default(); 8 * 6],
+            8,
+        ));
+        let mut tw = t.writer().unwrap();
+        let mut v = alloc::vec![TemporalBlock::default(); 8 * 6];
+        tw.publish_adopt(&mut v);
+        assert!(t.is_done());
+        assert_eq!(t.done_slice().len(), 48);
     }
 
     #[test]
