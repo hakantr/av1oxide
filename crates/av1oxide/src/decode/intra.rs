@@ -12492,7 +12492,15 @@ pub(crate) fn decode_frame(
         && match iki_gecis::kip() {
             iki_gecis::Kip::Kapali => false,
             iki_gecis::Kip::Zorla => true,
-            iki_gecis::Kip::Otomatik => parallel_tiles && erken.is_some(),
+            // Otomatik: yalnız büyük (>= 16 M piksel) ve az karolu (<= 16) karelerde. Ölçüm: bu karelerde
+            // (gerçek 8K 2x2) CDF erken yayını duvar süresini kısaltır; küçük kareler ve yüzlerce
+            // karolu Argon akışlarında ek katsayı bandı CPU'su (+%4..8) kazançsız gerilemedir.
+            iki_gecis::Kip::Otomatik => {
+                parallel_tiles
+                    && erken.is_some()
+                    && n_tiles <= 16
+                    && (hdr.width[0] as usize).saturating_mul(hdr.height as usize) >= 16_000_000
+            }
         };
 
     let mut dec = Dec::new(

@@ -584,6 +584,31 @@ fn scan_table(index: usize) -> &'static [u16] {
     }
 }
 
+/// 2B sınıfı tx türlerinde, `eob` (son sıfırdan farklı katsayının tarama indeksi) ile yazılabilecek
+/// en büyük `cf` indeksi + 1 (`max(scan[0..=eob] & 0x3ff) + 1`). İki geçişli çözüm katsayı bandını
+/// yazarken `cf` taramasını bununla sınırlar. Tarama başına önek-maksimum tabloları bir kez kurulur.
+#[cfg(feature = "std")]
+pub(crate) fn scan_rc_siniri(tx: u8, eob: usize) -> usize {
+    use std::sync::OnceLock;
+    static TABLOLAR: OnceLock<Vec<Vec<u16>>> = OnceLock::new();
+    let tablolar = TABLOLAR.get_or_init(|| {
+        (0..14)
+            .map(|i| {
+                let mut m = 0u16;
+                scan_table(i)
+                    .iter()
+                    .map(|&v| {
+                        m = m.max(v & 0x3ff);
+                        m
+                    })
+                    .collect()
+            })
+            .collect()
+    });
+    let tablo = &tablolar[usize::from(t::SCAN_INDEX[usize::from(tx)]).min(13)];
+    usize::from(tablo[eob.min(tablo.len() - 1)]) + 1
+}
+
 /// `get_uv_inter_txtp` (`src/env.h:120-133`): inter blokta kroma tx türü
 /// luma tx türünden türetilir.
 fn uv_inter_txtp(uv_dim: &[u8; 8], ytxtp: u8) -> u8 {

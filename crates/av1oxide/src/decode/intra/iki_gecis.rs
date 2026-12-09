@@ -120,12 +120,17 @@ fn coef_yaz_tavanli(
         let n_pos = coefs.len();
         coefs.push(0);
         let mut n = 0i32;
-        for (rc, v) in cf[..area].iter_mut().enumerate() {
-            if *v != 0 {
-                coefs.push(rc as i32);
-                coefs.push(*v);
-                *v = 0;
-                n += 1;
+        // 16'lık öbeklerde sıfır testi (vektörleşir); yalnız dolu öbekler öğe öğe taranır.
+        for (ci, obek) in cf[..area].chunks_mut(16).enumerate() {
+            if obek.iter().fold(0i32, |a, &v| a | v) == 0 {
+                continue;
+            }
+            for (j, v) in obek.iter_mut().enumerate() {
+                if *v != 0 {
+                    coefs.extend_from_slice(&[(ci * 16 + j) as i32, *v]);
+                    *v = 0;
+                    n += 1;
+                }
             }
         }
         coefs[n_pos] = n;
@@ -218,6 +223,13 @@ impl<'a> Dec<'a> {
         let area = (usize::from(dim[0]) * 4).min(32) * (usize::from(dim[1]) * 4).min(32);
         let Some(tape) = self.tape.as_mut() else {
             return Err(Error::InvalidData("iki geçiş: bant yok"));
+        };
+        // 2B sınıfta (`TX_TYPE_CLASS == 0`) yazılabilecek en büyük `rc` eob'dan bellidir.
+        #[cfg(feature = "std")]
+        let area = if eob >= 0 && t::TX_TYPE_CLASS[usize::from(txtp).min(16)] == 0 {
+            crate::decode::coef::scan_rc_siniri(tx, eob as usize).min(area)
+        } else {
+            area
         };
         coef_yaz(&mut tape.coefs, &mut self.scratch.cf, area, eob, txtp)
     }

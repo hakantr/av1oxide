@@ -187,6 +187,22 @@ fn akislar() -> Vec<(String, Vec<Vec<u8>>)> {
             td.join("8-bit/vq_suite/Syntax_AV1_mainb8ss420_432x240_011_vq_aom_ctest_4.2.stripped.ivf"),
             40,
         ),
+        // Palet + 4:2:2 (palet bandı, kroma yerleşimi) ve çok karolu (karo başına ayrı bant).
+        (
+            "422_8b",
+            td.join("8-bit/film_grain/422_oddheight.ivf"),
+            12,
+        ),
+        (
+            "422_10b",
+            td.join("10-bit/film_grain/422_oddheight.ivf"),
+            12,
+        ),
+        (
+            "tiling",
+            td.join("8-bit/features/non_uniform_tiling.ivf"),
+            24,
+        ),
         (
             "vq002",
             kok().join("crates/av1oxide/tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf"),
