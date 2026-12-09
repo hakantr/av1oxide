@@ -9838,12 +9838,13 @@ impl<'a> Dec<'a> {
             // SIMD `put`/`prep` sözleşmesi satır adımının `(pw + 7) · bpp` bayttan az olmamasını da
             // ister; kare genişliği bloğa yakın küçük karelerde (ör. 128 piksel genişliğinde kare ve
             // 128 genişliğinde blok) adım daha küçüktür ve doğrudan çağrı skaler devre düşerdi.
-            // `interior` kısayolu yalnız **tamamlanmış** referansta geçerlidir: tam düzlemde pencere
-            // içerideyse çekirdeğin ihtiyaç duyduğu uzunluk (kuyruk dâhil) zaten vardır. İlerlemeli
-            // (henüz bitmemiş) referansta dilim yayınlanmış önektir; pencere önekin içinde olsa da
-            // çekirdeğin `MC_KUYRUK` taşması önek sonunu aşabilir ve çekirdek yazmadan döner (bozuk
-            // piksel). Orada uzunluk denetimi her zaman yapılır, yetmezse `emu_edge` yolu kullanılır.
-            let dogrudan = (self.mc_geo[ref_idx][plane].tam && interior)
+            // `interior` kısayolu yalnız tüm referanslar **tamamlandığında** geçerlidir: tam düzlemde
+            // pencere içerideyse çekirdeğin ihtiyaç duyduğu uzunluk (kuyruk dâhil) zaten vardır.
+            // İlerlemeli (henüz bitmemiş) referansta dilim yayınlanmış önektir; pencere önekin içinde
+            // olsa da çekirdeğin `MC_KUYRUK` taşması önek sonunu aşabilir (çekirdek sözleşme dışı
+            // girdide skalere düşer: doğru ama yavaş). Orada uzunluk denetimi her zaman yapılır,
+            // yetmezse `emu_edge` yolu kullanılır. (`ilerlemeli_ref` ST'de hep `false`: komut farkı yok.)
+            let dogrudan = (!self.ilerlemeli_ref && interior)
                 || (dav1d_ic
                     && dolgu_ofs >= 0
                     && ss >= (pw + 7) * bpp
