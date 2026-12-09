@@ -49,11 +49,15 @@ use crate::dsp::cdef::{
 /// - İşaretli uzayda `-32768 < 0 <= px` olduğundan `vmaxq_s16` maskesiz olarak dolguyu yok sayar.
 pub(crate) const PAD_FILL_16: i16 = i16::MIN;
 
-/// Kenarlı (i16) yolun `W = 8` dolgu tamponu: `16 × 16 = 256` `i16` + 8 elemanlık kuyruk.
-/// Yüklemeler dizini `& 255` ile maskeler; `255 + 8 ≤ 264` olduğundan sınır derleyiciye
-/// kanıtlıdır ve yüklemede yedek dal kalmaz. Geçerli dizinler `≤ 34 + 7·16 + 34 + 8 = 188`;
-/// kuyruk hiç okunmaz.
-pub(crate) const TMP8_LEN: usize = 256 + 8;
+/// Kenarlı (i16) yolun `W = 8` dolgu tamponu: `16 × 16 = 256` `i16`. Süzgeç döngüsü her satırda
+/// [`T8_SATIR_PENCERE`] elemanlık sabit bir pencere alır (`y·16 ≤ 112`, `112 + 136 ≤ 256`) ve
+/// yüklemeler pencere içi dizini `& 127` ile maskeler (`127 + 8 ≤ 136`): sınır derleyiciye
+/// kanıtlıdır, yüklemede yedek dal kalmaz. Pencere içi geçerli dizin `34 + o ∈ [0, 68]`.
+/// Tampon 256'da kalır: 264'e büyütmek tam kenarlı yolun sıfır ilk değerini satır içi 16
+/// `stp q` deposundan `_bzero` çağrısına çeviriyordu (10 / 12 bpc 8x8 tam kenar pri +%4,5).
+pub(crate) const TMP8_LEN: usize = 256;
+/// Satır başına yükleme penceresi (bkz. [`TMP8_LEN`]).
+pub(crate) const T8_SATIR_PENCERE: usize = 136;
 /// Kenarlı (i16) yolun `W = 4` dolgu tamponu: `128` `i16` + 4 elemanlık kuyruk (`& 127`).
 pub(crate) const TMP4_LEN: usize = 128 + 4;
 pub(crate) type Tmp8 = [i16; TMP8_LEN];
@@ -444,7 +448,7 @@ macro_rules! cdef_constrain_i16x8 {
 
 macro_rules! cdef_load_tmp_w8 {
     ($tmp:expr, $idx_expr:expr) => {{
-        let idx = (($idx_expr) as usize) & 255;
+        let idx = (($idx_expr) as usize) & 127;
         $crate::dsp::arm::mem::load_i16x8($crate::dsp::arm::mem::chunk::<i16, 8>($tmp, idx))
     }};
 }
@@ -910,13 +914,14 @@ fn run_w8_8bpc_loop<const H: usize, const PRI: bool, const SEC: bool>(
     let d_sec0 = &CDEF_DIRECTIONS_16[(dir & 7) + 4];
     let d_sec1 = &CDEF_DIRECTIONS_16[dir & 7];
     for y in 0..H {
-        let base_y = PAD_BASE + (y as isize) * (PAD_STRIDE as isize);
+        // Satır penceresi: `y·16 + 136 ≤ 256` (`y < H ≤ 8`); merkez pencere içinde `PAD_BASE`.
+        let w = mem::chunk::<i16, T8_SATIR_PENCERE>(tmp, y * PAD_STRIDE);
         let out8 = cdef_filter_core_8lanes!(
             cdef_load_tmp_w8,
             PRI,
             SEC,
-            tmp,
-            base_y,
+            w,
+            PAD_BASE,
             d_pri,
             d_sec0,
             d_sec1,

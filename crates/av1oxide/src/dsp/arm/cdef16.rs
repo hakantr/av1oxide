@@ -27,8 +27,8 @@ use super::giris::store_i16x8;
 use crate::cpu::NeonToken;
 use crate::dsp::arm::cdef::{
     CDEF_DIRECTIONS_8, CDEF_DIRECTIONS_16, PAD_BASE, PAD_BASE_4, PAD_FILL_16, PAD_STRIDE,
-    PAD_STRIDE_4, TMP4_LEN, TMP8_LEN, Tmp4, Tmp8, cdef_constrain_i16x8, cdef_filter_core_8lanes,
-    cdef_load_tmp_w4_2rows, cdef_load_tmp_w8, compute_dir_from_rows_neon,
+    PAD_STRIDE_4, T8_SATIR_PENCERE, TMP4_LEN, TMP8_LEN, Tmp4, Tmp8, cdef_constrain_i16x8,
+    cdef_filter_core_8lanes, cdef_load_tmp_w4_2rows, cdef_load_tmp_w8, compute_dir_from_rows_neon,
 };
 use crate::dsp::arm::mem;
 use crate::dsp::cdef::{
@@ -536,13 +536,14 @@ fn run_w8_16bpc_loop<const H: usize, const PRI: bool, const SEC: bool>(
     let d_sec0 = &CDEF_DIRECTIONS_16[(dir & 7) + 4];
     let d_sec1 = &CDEF_DIRECTIONS_16[dir & 7];
     for y in 0..H {
-        let base_y = PAD_BASE + (y as isize) * (PAD_STRIDE as isize);
+        // Satır penceresi: `y·16 + 136 ≤ 256` (`y < H ≤ 8`); merkez pencere içinde `PAD_BASE`.
+        let w = mem::chunk::<i16, T8_SATIR_PENCERE>(tmp, y * PAD_STRIDE);
         let out8 = cdef_filter_core_8lanes!(
             cdef_load_tmp_w8,
             PRI,
             SEC,
-            tmp,
-            base_y,
+            w,
+            PAD_BASE,
             d_pri,
             d_sec0,
             d_sec1,
