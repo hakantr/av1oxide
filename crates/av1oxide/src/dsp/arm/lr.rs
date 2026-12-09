@@ -12,12 +12,11 @@
 
 use core::arch::aarch64::{
     int16x8_t, int32x4_t, uint16x8_t, vaddq_s32, vaddq_u16, vaddq_u32, vdupq_n_s32, vdupq_n_u32,
-    vextq_s16, vextq_u16, vget_high_u16, vget_lane_u64, vget_low_s16, vget_low_u8, vget_low_u16,
-    vmaxq_s32, vminq_s32, vminq_u32, vmlal_high_u16, vmlal_u16, vmovl_high_u8, vmovl_u8, vmovl_u16,
+    vextq_s16, vextq_u16, vget_high_u16, vget_low_s16, vget_low_u8, vget_low_u16, vmaxq_s32,
+    vminq_s32, vminq_u32, vmlal_high_u16, vmlal_u16, vmovl_high_u8, vmovl_u8, vmovl_u16,
     vmovn_high_u32, vmovn_u16, vmovn_u32, vmull_high_u16, vmull_u16, vmulq_n_s32, vmulq_n_u32,
-    vmulq_s32, vmulq_u32, vreinterpret_u64_u16, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
-    vreinterpretq_u8_u16, vreinterpretq_u16_u8, vreinterpretq_u32_s32, vshrq_n_s32, vshrq_n_u32,
-    vsubq_s32,
+    vmulq_s32, vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16,
+    vreinterpretq_u16_u8, vreinterpretq_u32_s32, vshrq_n_s32, vshrq_n_u32, vsubq_s32,
 };
 
 use core::arch::aarch64::{
@@ -29,7 +28,11 @@ use core::arch::aarch64::{
     vsubq_s16, vzip1q_u8, vzip2q_u8,
 };
 
-use core::arch::aarch64::{uint32x4_t, vaddl_high_u16, vaddl_u16, vmovl_high_u16};
+use core::arch::aarch64::{
+    uint8x16_t, uint16x4_t, uint32x4_t, vadd_u8, vaddl_high_u16, vaddl_u16, vand_u8, vcnt_u8,
+    vdup_n_u8, vmovl_high_u16, vmulq_n_u16, vmulq_u32, vqtbl1_u8, vqtbl2_u8, vreinterpret_s8_u8,
+    vshl_u8, vshlq_n_u16, vshr_n_u8,
+};
 
 use super::giris::{load_i32x4, store_i32x4};
 use super::mem::{
@@ -966,9 +969,10 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
 // SGR (5×5, 3×3, mix — 8 ve 10 bpc)
 // ============================================================================
 
+/// Kutu süzgecinin `A` (`sq`, 32 bit) / `B` (`s`, `x_by_x` değeri `≤ 256`, u16) satırları.
 struct Rows<const N: usize> {
     sq: [[i32; BUF_STRIDE]; N],
-    s: [[i32; BUF_STRIDE]; N],
+    s: [[u16; BUF_STRIDE]; N],
 }
 
 impl<const N: usize> Rows<N> {
@@ -1149,80 +1153,141 @@ fn box35_row_h_neon<const BPC: u32>(
     kutu_satir::<BPC, 3, true, true>(Some(t3), Some(t5), left, src, w, edges);
 }
 
+/// `SGR_X_BY_X`'in sıkıştırılmış biçimi (dav1d `x_by_x_tables`): `RangeMins` (32), `DiffMasks`
+/// (32), `RefLo` (16). `z >= 16` için `x = RangeMins[z >> 3] + popcnt(DiffMasks[z >> 3] <<
+/// (z & 7))` (8'li grupta tablo birer birer azalır; bit `7 - k` = `k` ile `k + 1` arası
+/// değişim), `z < 16` için `RefLo[z]` (diğer ikisi 0). Derleme anında `SGR_X_BY_X`'ten
+/// türetilir; adım koşulu derleme anında, 256 değerin eşitliği birim testte denetlenir.
+const XBYX_TBL: [u8; 80] = {
+    let t = &SGR_X_BY_X;
+    let mut o = [0u8; 80];
+    let mut i = 2;
+    while i < 32 {
+        o[i] = t[8 * i + 7];
+        let mut m = 0u8;
+        let mut k = 0;
+        while k < 7 {
+            let d = t[8 * i + k] - t[8 * i + k + 1];
+            assert!(d <= 1);
+            if d == 1 {
+                m |= 1 << (7 - k);
+            }
+            k += 1;
+        }
+        o[32 + i] = m;
+        i += 1;
+    }
+    let mut k = 0;
+    while k < 16 {
+        o[64 + k] = t[k];
+        k += 1;
+    }
+    o
+};
+
+/// 8 sütun için `A` / `B` (dav1d `sgr_calc_ab` gövdesi): `p = max(a·n − b², 0)`, `z =
+/// min((p·s + 2^19) >> 20, 255)`, `x = x_by_x[z]` (`tbl` + `ushl` + `cnt`), `A = (x·b·one_by_x
+/// + 2^11) >> 12`, `B = x`.
 #[target_feature(enable = "neon")]
 #[inline]
-fn calc_ab4_vec<const BPC: u32>(
-    av_raw: int32x4_t,
-    bv_raw: int32x4_t,
+fn calc_ab8<const BPC: u32>(
+    q: (int32x4_t, int32x4_t),
+    t: (uint32x4_t, uint32x4_t),
     s: u32,
     n: i32,
     one_by_x: u32,
-) -> (int32x4_t, int32x4_t) {
-    let zero = vdupq_n_s32(0);
-    let z_round = vdupq_n_u32(1 << 19);
-    let z_max = vdupq_n_u32(255);
-    let aa_round = vdupq_n_u32(1 << 11);
-
-    let (a, b) = if BPC == 12 {
-        (
-            vshrq_n_s32::<8>(vaddq_s32(av_raw, vdupq_n_s32(128))),
-            vshrq_n_s32::<4>(vaddq_s32(bv_raw, vdupq_n_s32(8))),
+    tbl: &XTbl,
+) -> (int32x4_t, int32x4_t, uint16x8_t) {
+    let z = |av_raw: int32x4_t, bv_raw: int32x4_t| {
+        let (a, b) = if BPC == 12 {
+            (
+                vshrq_n_s32::<8>(vaddq_s32(av_raw, vdupq_n_s32(128))),
+                vshrq_n_s32::<4>(vaddq_s32(bv_raw, vdupq_n_s32(8))),
+            )
+        } else if BPC == 10 {
+            (
+                vshrq_n_s32::<4>(vaddq_s32(av_raw, vdupq_n_s32(8))),
+                vshrq_n_s32::<2>(vaddq_s32(bv_raw, vdupq_n_s32(2))),
+            )
+        } else {
+            (av_raw, bv_raw)
+        };
+        let p = vmaxq_s32(
+            vsubq_s32(vmulq_n_s32(a, n), vmulq_s32(b, b)),
+            vdupq_n_s32(0),
+        );
+        vminq_u32(
+            vshrq_n_u32::<20>(vaddq_u32(
+                vmulq_n_u32(vreinterpretq_u32_s32(p), s),
+                vdupq_n_u32(1 << 19),
+            )),
+            vdupq_n_u32(255),
         )
-    } else if BPC == 10 {
-        (
-            vshrq_n_s32::<4>(vaddq_s32(av_raw, vdupq_n_s32(8))),
-            vshrq_n_s32::<2>(vaddq_s32(bv_raw, vdupq_n_s32(2))),
-        )
-    } else {
-        (av_raw, bv_raw)
     };
-
-    let p = vmaxq_s32(vsubq_s32(vmulq_n_s32(a, n), vmulq_s32(b, b)), zero);
-    let z = vminq_u32(
-        vshrq_n_u32::<20>(vaddq_u32(vmulq_n_u32(vreinterpretq_u32_s32(p), s), z_round)),
-        z_max,
-    );
-
-    let z64 = vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(z)));
-    let x_arr = [
-        i32::from(SGR_X_BY_X[(z64 & 0xff) as usize]),
-        i32::from(SGR_X_BY_X[((z64 >> 16) & 0xff) as usize]),
-        i32::from(SGR_X_BY_X[((z64 >> 32) & 0xff) as usize]),
-        i32::from(SGR_X_BY_X[((z64 >> 48) & 0xff) as usize]),
-    ];
-    let x_v = load_i32x4(&x_arr);
-    let x_u = vreinterpretq_u32_s32(x_v);
-    let bb_u = vreinterpretq_u32_s32(bv_raw);
-    let aa_out = vreinterpretq_s32_u32(vshrq_n_u32::<12>(vaddq_u32(
-        vmulq_n_u32(vmulq_u32(x_u, bb_u), one_by_x),
-        aa_round,
-    )));
-    (aa_out, x_v)
+    let b0 = vreinterpretq_s32_u32(t.0);
+    let b1 = vreinterpretq_s32_u32(t.1);
+    let z8 = vmovn_u16(vmovn_high_u32(vmovn_u32(z(q.0, b0)), z(q.1, b1)));
+    let hi = vshr_n_u8::<3>(z8);
+    let dif = vqtbl2_u8(tbl.fark, hi);
+    let min = vqtbl2_u8(tbl.min, hi);
+    let lo = vqtbl1_u8(tbl.alt, z8);
+    let say = vcnt_u8(vshl_u8(dif, vreinterpret_s8_u8(vand_u8(z8, vdup_n_u8(7)))));
+    let x = vmovl_u8(vadd_u8(vadd_u8(lo, min), say));
+    let ab = |x4: uint16x4_t, bb: uint32x4_t| {
+        vreinterpretq_s32_u32(vshrq_n_u32::<12>(vaddq_u32(
+            // 8 / 10 bpc: `b ≤ 25 · 1023` (u16, dav1d `umull`); 12 bpc 5×5'te `b` u16'yı aşar.
+            vmulq_n_u32(
+                if BPC == 12 {
+                    vmulq_u32(vmovl_u16(x4), bb)
+                } else {
+                    vmull_u16(x4, vmovn_u32(bb))
+                },
+                one_by_x,
+            ),
+            vdupq_n_u32(1 << 11),
+        )))
+    };
+    (ab(vget_low_u16(x), t.0), ab(vget_high_u16(x), t.1), x)
 }
 
-/// 8 sütunluk dikey toplamı A / B'ye çevirir (`calc_ab4_vec` ×2) ve yazar; `iki = false`
-/// ise yalnız ilk 4 sütun (satır sonunda en çok 4 sütun kaldıysa: boşa hesap yok).
+/// [`XBYX_TBL`] yazmaçta (çağrı başına bir kez yüklenir).
+#[derive(Clone, Copy)]
+struct XTbl {
+    min: uint8x16x2_t,
+    fark: uint8x16x2_t,
+    alt: uint8x16_t,
+}
+
+impl XTbl {
+    #[target_feature(enable = "neon")]
+    fn yukle() -> Self {
+        let l = |o: usize| load_u8x16(chunk::<u8, 16>(&XBYX_TBL, o));
+        Self {
+            min: uint8x16x2_t(l(0), l(16)),
+            fark: uint8x16x2_t(l(32), l(48)),
+            alt: l(64),
+        }
+    }
+}
+
+/// 8 sütunluk dikey toplamı `A` / `B`'ye çevirir ([`calc_ab8`]) ve yazar.
 #[target_feature(enable = "neon")]
 #[inline]
 fn ab_yaz8<const BPC: u32>(
     oa: &mut [i32; BUF_STRIDE],
-    ob: &mut [i32; BUF_STRIDE],
+    ob: &mut [u16; BUF_STRIDE],
     x: usize,
     q: (int32x4_t, int32x4_t),
     t: (uint32x4_t, uint32x4_t),
     s: u32,
     n: i32,
     one_by_x: u32,
-    iki: bool,
+    tbl: &XTbl,
 ) {
-    let (a0, b0) = calc_ab4_vec::<BPC>(q.0, vreinterpretq_s32_u32(t.0), s, n, one_by_x);
+    let (a0, a1, bx) = calc_ab8::<BPC>(q, t, s, n, one_by_x, tbl);
     store_i32x4(chunk_mut::<i32, 4>(oa, x), a0);
-    store_i32x4(chunk_mut::<i32, 4>(ob, x), b0);
-    if iki {
-        let (a1, b1) = calc_ab4_vec::<BPC>(q.1, vreinterpretq_s32_u32(t.1), s, n, one_by_x);
-        store_i32x4(chunk_mut::<i32, 4>(oa, x + 4), a1);
-        store_i32x4(chunk_mut::<i32, 4>(ob, x + 4), b1);
-    }
+    store_i32x4(chunk_mut::<i32, 4>(oa, x + 4), a1);
+    store_u16x8(chunk_mut::<u16, 8>(ob, x), bx);
 }
 
 /// 3×3 dikey: 3 satırın toplamı (u16: en çok `9 · 4095 = 36855`), `A` / `B` (8 şerit / tur).
@@ -1235,6 +1300,7 @@ fn box3_vert_neon<const BPC: u32, const K: usize>(
     w: usize,
     s: u32,
 ) {
+    let tbl = XTbl::yukle();
     let (oa, ob) = (&mut ab.sq[out], &mut ab.s[out]);
     let (q0, q1, q2) = (&sums.sq[sp[0]], &sums.sq[sp[1]], &sums.sq[sp[2]]);
     let (s0, s1, s2) = (&sums.s[sp[0]], &sums.s[sp[1]], &sums.s[sp[2]]);
@@ -1258,7 +1324,7 @@ fn box3_vert_neon<const BPC: u32, const K: usize>(
             load_u16x8(chunk::<u16, 8>(s2, x)),
         );
         let t = (vmovl_u16(vget_low_u16(t)), vmovl_high_u16(t));
-        ab_yaz8::<BPC>(oa, ob, x, (q(0), q(4)), t, s, 9, 455, len - x > 4);
+        ab_yaz8::<BPC>(oa, ob, x, (q(0), q(4)), t, s, 9, 455, &tbl);
         x += 8;
     }
     sp.rotate_left(1);
@@ -1274,6 +1340,7 @@ fn box5_vert_neon<const BPC: u32>(
     w: usize,
     s: u32,
 ) {
+    let tbl = XTbl::yukle();
     let (oa, ob) = (&mut ab.sq[out], &mut ab.s[out]);
     let q = [
         &sums.sq[sp[0]],
@@ -1321,7 +1388,7 @@ fn box5_vert_neon<const BPC: u32>(
             );
             (vmovl_u16(vget_low_u16(s16)), vmovl_high_u16(s16))
         };
-        ab_yaz8::<BPC>(oa, ob, x, (vq(0), vq(4)), vt, s, 25, 164, len - x > 4);
+        ab_yaz8::<BPC>(oa, ob, x, (vq(0), vq(4)), vt, s, 25, 164, &tbl);
         x += 8;
     }
     sp.rotate_left(2);
@@ -1343,38 +1410,21 @@ fn finish_filter_row1_neon<const BPC: u32, const K: usize>(
     let mut i = 0usize;
     while i + 8 <= w {
         let s8 = load_px8_u16::<BPC>(src.buf, src.base + i * bpp);
-        let s_pair = [
-            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s8))),
-            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(s8))),
-        ];
-        for (half, s_v) in s_pair.into_iter().enumerate() {
+        let j = i + 1;
+        // B tarafı u16: `4·(5·256) + 3·(4·256) = 8192` (dav1d 16 bit).
+        let u = |r: &[u16; BUF_STRIDE], o: usize| load_u16x8(chunk::<u16, 8>(r, o));
+        let b_cross = vaddq_u16(
+            vaddq_u16(u(b1, j), u(b1, j - 1)),
+            vaddq_u16(u(b1, j + 1), vaddq_u16(u(b0, j), u(b2, j))),
+        );
+        let b_diag = vaddq_u16(
+            vaddq_u16(u(b0, j - 1), u(b2, j - 1)),
+            vaddq_u16(u(b0, j + 1), u(b2, j + 1)),
+        );
+        let a_sum = vaddq_u16(vshlq_n_u16::<2>(b_cross), vmulq_n_u16(b_diag, 3));
+        for half in 0..2 {
             let k = i + half * 4;
             let j = k + 1;
-            let b_cross = vaddq_s32(
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(b1, j)),
-                    load_i32x4(chunk::<i32, 4>(b1, j - 1)),
-                ),
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(b1, j + 1)),
-                    vaddq_s32(
-                        load_i32x4(chunk::<i32, 4>(b0, j)),
-                        load_i32x4(chunk::<i32, 4>(b2, j)),
-                    ),
-                ),
-            );
-            let b_diag = vaddq_s32(
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(b0, j - 1)),
-                    load_i32x4(chunk::<i32, 4>(b2, j - 1)),
-                ),
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(b0, j + 1)),
-                    load_i32x4(chunk::<i32, 4>(b2, j + 1)),
-                ),
-            );
-            let a_sum = vaddq_s32(vmulq_n_s32(b_cross, 4), vmulq_n_s32(b_diag, 3));
-
             let a_cross = vaddq_s32(
                 vaddq_s32(
                     load_i32x4(chunk::<i32, 4>(a1, j)),
@@ -1399,15 +1449,24 @@ fn finish_filter_row1_neon<const BPC: u32, const K: usize>(
                 ),
             );
             let b_sum = vaddq_s32(vmulq_n_s32(a_cross, 4), vmulq_n_s32(a_diag, 3));
-            let out = vshrq_n_s32::<9>(vaddq_s32(vsubq_s32(b_sum, vmulq_s32(a_sum, s_v)), r256));
+            let carp = if half == 0 {
+                vmull_u16(vget_low_u16(a_sum), vget_low_u16(s8))
+            } else {
+                vmull_high_u16(a_sum, s8)
+            };
+            let out = vshrq_n_s32::<9>(vaddq_s32(
+                vsubq_s32(b_sum, vreinterpretq_s32_u32(carp)),
+                r256,
+            ));
             store_i32x4(chunk_mut::<i32, 4>(tmp, k), out);
         }
         i += 8;
     }
+    let g = |r: &[u16; BUF_STRIDE], k: usize| i32::from(r[k]);
     while i < w {
         let j = i + 1;
-        let a = (b1[j] + b1[j - 1] + b1[j + 1] + b0[j] + b2[j]) * 4
-            + (b0[j - 1] + b2[j - 1] + b0[j + 1] + b2[j + 1]) * 3;
+        let a = (g(b1, j) + g(b1, j - 1) + g(b1, j + 1) + g(b0, j) + g(b2, j)) * 4
+            + (g(b0, j - 1) + g(b2, j - 1) + g(b0, j + 1) + g(b2, j + 1)) * 3;
         let b = (a1[j] + a1[j - 1] + a1[j + 1] + a0[j] + a2[j]) * 4
             + (a0[j - 1] + a2[j - 1] + a0[j + 1] + a2[j + 1]) * 3;
         tmp[i] = coef::<BPC>((b - a * src.at::<BPC>(i as isize) + (1 << 8)) >> 9);
@@ -1430,33 +1489,22 @@ fn finish_filter2_neon<const BPC: u32>(
     let r256 = vdupq_n_s32(1 << 8);
     let r128 = vdupq_n_s32(1 << 7);
     let bpp = bpp_of(BPC);
+    let u = |r: &[u16; BUF_STRIDE], o: usize| load_u16x8(chunk::<u16, 8>(r, o));
 
     let mut i = 0usize;
     while i + 8 <= w {
         let s8 = load_px8_u16::<BPC>(src0.buf, src0.base + i * bpp);
-        let s_pair = [
-            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s8))),
-            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(s8))),
-        ];
-        for (half, s0_v) in s_pair.into_iter().enumerate() {
+        let j = i + 1;
+        // B tarafı u16: `6·(2·256) + 5·(4·256) = 8192`.
+        let b_mid = vaddq_u16(u(b0, j), u(b1, j));
+        let b_side = vaddq_u16(
+            vaddq_u16(u(b0, j - 1), u(b1, j - 1)),
+            vaddq_u16(u(b0, j + 1), u(b1, j + 1)),
+        );
+        let a_sum = vaddq_u16(vmulq_n_u16(b_mid, 6), vmulq_n_u16(b_side, 5));
+        for half in 0..2 {
             let k = i + half * 4;
             let j = k + 1;
-            let b_mid = vaddq_s32(
-                load_i32x4(chunk::<i32, 4>(b0, j)),
-                load_i32x4(chunk::<i32, 4>(b1, j)),
-            );
-            let b_side = vaddq_s32(
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(b0, j - 1)),
-                    load_i32x4(chunk::<i32, 4>(b1, j - 1)),
-                ),
-                vaddq_s32(
-                    load_i32x4(chunk::<i32, 4>(b0, j + 1)),
-                    load_i32x4(chunk::<i32, 4>(b1, j + 1)),
-                ),
-            );
-            let a_sum = vaddq_s32(vmulq_n_s32(b_mid, 6), vmulq_n_s32(b_side, 5));
-
             let a_mid = vaddq_s32(
                 load_i32x4(chunk::<i32, 4>(a0, j)),
                 load_i32x4(chunk::<i32, 4>(a1, j)),
@@ -1472,14 +1520,24 @@ fn finish_filter2_neon<const BPC: u32>(
                 ),
             );
             let b_sum = vaddq_s32(vmulq_n_s32(a_mid, 6), vmulq_n_s32(a_side, 5));
-            let out0 = vshrq_n_s32::<9>(vaddq_s32(vsubq_s32(b_sum, vmulq_s32(a_sum, s0_v)), r256));
+            let carp = if half == 0 {
+                vmull_u16(vget_low_u16(a_sum), vget_low_u16(s8))
+            } else {
+                vmull_high_u16(a_sum, s8)
+            };
+            let out0 = vshrq_n_s32::<9>(vaddq_s32(
+                vsubq_s32(b_sum, vreinterpretq_s32_u32(carp)),
+                r256,
+            ));
             store_i32x4(chunk_mut::<i32, 4>(tmp, k), out0);
         }
         i += 8;
     }
+    let g = |r: &[u16; BUF_STRIDE], k: usize| i32::from(r[k]);
     while i < w {
         let j = i + 1;
-        let a = (b0[j] + b1[j]) * 6 + (b0[j - 1] + b1[j - 1] + b0[j + 1] + b1[j + 1]) * 5;
+        let a = (g(b0, j) + g(b1, j)) * 6
+            + (g(b0, j - 1) + g(b1, j - 1) + g(b0, j + 1) + g(b1, j + 1)) * 5;
         let b = (a0[j] + a1[j]) * 6 + (a0[j - 1] + a1[j - 1] + a0[j + 1] + a1[j + 1]) * 5;
         tmp[i] = coef::<BPC>((b - a * src0.at::<BPC>(i as isize) + (1 << 8)) >> 9);
         i += 1;
@@ -1492,23 +1550,15 @@ fn finish_filter2_neon<const BPC: u32>(
     let mut i = 0usize;
     while i + 8 <= w {
         let s8 = load_px8_u16::<BPC>(src1.buf, src1.base + i * bpp);
-        let s_pair = [
-            vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(s8))),
-            vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(s8))),
-        ];
-        for (half, s1_v) in s_pair.into_iter().enumerate() {
+        let j = i + 1;
+        // `6·256 + 5·(2·256) = 4096`.
+        let a_sum = vaddq_u16(
+            vmulq_n_u16(u(b1, j), 6),
+            vmulq_n_u16(vaddq_u16(u(b1, j - 1), u(b1, j + 1)), 5),
+        );
+        for half in 0..2 {
             let k = i + half * 4;
             let j = k + 1;
-            let a_sum = vaddq_s32(
-                vmulq_n_s32(load_i32x4(chunk::<i32, 4>(b1, j)), 6),
-                vmulq_n_s32(
-                    vaddq_s32(
-                        load_i32x4(chunk::<i32, 4>(b1, j - 1)),
-                        load_i32x4(chunk::<i32, 4>(b1, j + 1)),
-                    ),
-                    5,
-                ),
-            );
             let b_sum = vaddq_s32(
                 vmulq_n_s32(load_i32x4(chunk::<i32, 4>(a1, j)), 6),
                 vmulq_n_s32(
@@ -1519,14 +1569,22 @@ fn finish_filter2_neon<const BPC: u32>(
                     5,
                 ),
             );
-            let out1 = vshrq_n_s32::<8>(vaddq_s32(vsubq_s32(b_sum, vmulq_s32(a_sum, s1_v)), r128));
+            let carp = if half == 0 {
+                vmull_u16(vget_low_u16(a_sum), vget_low_u16(s8))
+            } else {
+                vmull_high_u16(a_sum, s8)
+            };
+            let out1 = vshrq_n_s32::<8>(vaddq_s32(
+                vsubq_s32(b_sum, vreinterpretq_s32_u32(carp)),
+                r128,
+            ));
             store_i32x4(chunk_mut::<i32, 4>(tmp, FILTER_OUT_STRIDE + k), out1);
         }
         i += 8;
     }
     while i < w {
         let j = i + 1;
-        let a = b1[j] * 6 + (b1[j - 1] + b1[j + 1]) * 5;
+        let a = g(b1, j) * 6 + (g(b1, j - 1) + g(b1, j + 1)) * 5;
         let b = a1[j] * 6 + (a1[j - 1] + a1[j + 1]) * 5;
         tmp[FILTER_OUT_STRIDE + i] =
             coef::<BPC>((b - a * src1.at::<BPC>(i as isize) + (1 << 7)) >> 8);
@@ -2394,5 +2452,22 @@ pub(super) fn sgr_neon<const BPC: u32, const SGR_IDX: usize>(
         0 => sgr_5x5_impl::<BPC>(dst, &c, h, s0, w0),
         1 => sgr_3x3_impl::<BPC>(dst, &c, h, s1, w1),
         _ => sgr_mix_impl::<BPC>(dst, &c, h, s0, s1, w0, w1),
+    }
+}
+
+#[cfg(test)]
+mod xbyx_testi {
+    use super::{SGR_X_BY_X, XBYX_TBL};
+
+    /// Sıkıştırılmış tablo 256 `z` değerinin hepsinde `SGR_X_BY_X` ile aynı (`tbl` dışı
+    /// dizin 0: `RefLo` yalnız `z < 16`).
+    #[test]
+    fn xbyx_sikistirma_tam_tablo() {
+        for z in 0..256usize {
+            let h = z >> 3;
+            let lo = if z < 16 { XBYX_TBL[64 + z] } else { 0 };
+            let say = (XBYX_TBL[32 + h] << (z & 7)).count_ones() as u8;
+            assert_eq!(lo + XBYX_TBL[h] + say, SGR_X_BY_X[z], "z = {z}");
+        }
     }
 }
