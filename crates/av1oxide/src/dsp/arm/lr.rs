@@ -30,8 +30,9 @@ use core::arch::aarch64::{
 
 use core::arch::aarch64::{
     uint8x16_t, uint16x4_t, uint32x4_t, vadd_u8, vaddl_high_u16, vaddl_u16, vand_u8, vcnt_u8,
-    vdup_n_u8, vmovl_high_u16, vmulq_n_u16, vmulq_u32, vqtbl1_u8, vqtbl2_u8, vreinterpret_s8_u8,
-    vshl_u8, vshlq_n_u16, vshr_n_u8,
+    vdup_n_u8, vmaxq_s16, vmovl_high_u16, vmulq_n_u16, vmulq_u32, vqshrn_high_n_s32, vqshrn_n_s32,
+    vqshrun_high_n_s32, vqshrun_n_s32, vqtbl1_u8, vqtbl2_u8, vreinterpret_s8_u8, vshl_u8,
+    vshlq_n_u16, vshr_n_u8,
 };
 
 use super::giris::{load_i32x4, store_i32x4};
@@ -201,9 +202,7 @@ struct HKat {
     f: int16x8_t,
     /// 16 bpc yatay: `1 << (bpc + 6)` + yuvarlama; dikey: `wiener_v_init`.
     init: int32x4_t,
-    /// 16 bpc kırpma üst sınırı.
-    max: int32x4_t,
-    /// 8 bpc yatay: `(1 << 14) - (1 << 2)`; 8 bpc dikey: 255.
+    /// 8 bpc yatay: `(1 << 14) - (1 << 2)`; dikey: `2^BPC - 1`.
     k16: int16x8_t,
     /// 8 bpc yatay: 2048 (halka değeri kayması, bkz. [`wiener_h8`]).
     e16: int16x8_t,
@@ -218,12 +217,13 @@ impl HKat {
     #[target_feature(enable = "neon")]
     fn kur<const BPC: u32>(fh: &[i16; 8]) -> Self {
         let round_bits_h = if BPC == 12 { 5 } else { 3 };
+        // 16 bpc yatay kırpma üst sınırı `2^15 - 1` ([`wiener_h8`] `sqshrn` doyması buna dayanır).
+        const { assert!(BPC == 8 || BPC + 8 - if BPC == 12 { 5 } else { 3 } == 15) };
         let mut k = *fh;
         k[7] = 0;
         Self {
             f: vreinterpretq_s16_u16(load_u16x8(&k.map(|v| v as u16))),
             init: vdupq_n_s32((1 << (BPC as i32 + 6)) + (1 << (round_bits_h - 1))),
-            max: vdupq_n_s32((1 << (BPC as i32 + 8 - round_bits_h)) - 1),
             k16: vdupq_n_s16((1 << 14) - (1 << 2)),
             e16: vdupq_n_s16(2048),
         }
@@ -237,8 +237,7 @@ impl HKat {
         Self {
             f: vreinterpretq_s16_u16(load_u16x8(&k.map(|v| v as u16))),
             init: vdupq_n_s32(wiener_v_init(BPC)),
-            max: vdupq_n_s32((1 << BPC) - 1),
-            k16: vdupq_n_s16(255),
+            k16: vdupq_n_s16(((1 << BPC) - 1) as i16),
             e16: vdupq_n_s16(0),
         }
     }
@@ -561,18 +560,14 @@ fn wiener_h8<const BPC: u32, const FIVE: bool>(
         lo = vmlal_laneq_s16::<0>(lo, vget_low_s16(b0), f);
         hi = vmlal_high_laneq_s16::<0>(hi, b0, f);
     }
-    let (sh_lo, sh_hi) = if BPC == 12 {
-        (vshrq_n_s32::<5>(lo), vshrq_n_s32::<5>(hi))
+    // Kırpma `[0, 2^(BPC + 8 - rb) - 1] = [0, 2^15 - 1]` (10 ve 12 bpc, [`HKat::kur`]): `sqshrn`
+    // i16'ya doyurur (üst sınır aynı), alt sınır `smax 0` (dav1d `sqshrn` + `smax`).
+    let n = if BPC == 12 {
+        vqshrn_high_n_s32::<5>(vqshrn_n_s32::<5>(lo), hi)
     } else {
-        (vshrq_n_s32::<3>(lo), vshrq_n_s32::<3>(hi))
+        vqshrn_high_n_s32::<3>(vqshrn_n_s32::<3>(lo), hi)
     };
-    let zero = vdupq_n_s32(0);
-    let cl_lo = vminq_s32(vmaxq_s32(sh_lo, zero), k.max);
-    let cl_hi = vminq_s32(vmaxq_s32(sh_hi, zero), k.max);
-    vmovn_high_u32(
-        vmovn_u32(vreinterpretq_u32_s32(cl_lo)),
-        vreinterpretq_u32_s32(cl_hi),
-    )
+    vreinterpretq_u16_s16(vmaxq_s16(n, vdupq_n_s16(0)))
 }
 
 /// Dikey süzgeç (8 çıkış): `r[k]` = halkanın `k`. satırı (`r[6]` en yeni).
@@ -627,18 +622,13 @@ fn wiener_v8<const BPC: u32, const FIVE: bool>(r: [uint16x8_t; 7], k: &VKat) -> 
         acc_hi = vmlal_high_laneq_s16::<6>(acc_hi, v(6), f);
     }
 
-    let (sh_lo, sh_hi) = if BPC == 12 {
-        (vshrq_n_s32::<9>(acc_lo), vshrq_n_s32::<9>(acc_hi))
+    // `sqshrun` → `[0, 65535]`, `umin` → `[0, 2^BPC - 1]` (`iclip_pixel`; yuvarlama `init`'te).
+    let n = if BPC == 12 {
+        vqshrun_high_n_s32::<9>(vqshrun_n_s32::<9>(acc_lo), acc_hi)
     } else {
-        (vshrq_n_s32::<11>(acc_lo), vshrq_n_s32::<11>(acc_hi))
+        vqshrun_high_n_s32::<11>(vqshrun_n_s32::<11>(acc_lo), acc_hi)
     };
-    let zero = vdupq_n_s32(0);
-    let cl_lo = vminq_s32(vmaxq_s32(sh_lo, zero), k.max);
-    let cl_hi = vminq_s32(vmaxq_s32(sh_hi, zero), k.max);
-    vmovn_high_u32(
-        vmovn_u32(vreinterpretq_u32_s32(cl_lo)),
-        vreinterpretq_u32_s32(cl_hi),
-    )
+    vminq_u16(n, vreinterpretq_u16_s16(k.k16))
 }
 
 const fn wiener_v_init(bpc: u32) -> i32 {
