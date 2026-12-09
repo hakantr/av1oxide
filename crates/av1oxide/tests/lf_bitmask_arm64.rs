@@ -16,7 +16,9 @@
 
 use av1oxide::cpu::CpuFlags;
 use av1oxide::dsp::DspDispatch;
-use av1oxide::dsp::lf::{Av1Filter, LfMask, LoopFilterDsp, calc_eih, lf_skaler_devir_sayisi};
+use av1oxide::dsp::lf::{
+    Av1Filter, LfMask, LimLut, LoopFilterDsp, calc_eih, lf_skaler_devir_sayisi,
+};
 use av1oxide::frame::BitDepth;
 
 struct Rng(u64);
@@ -527,5 +529,151 @@ fn serit_denemesi(tohum: u64, sert: bool) {
                 }
             }
         }
+    }
+}
+
+/// LF-4 L1 (8 bpc vektörel grup kurulumu): `L >= 64` şeritleri (süzülmez), `L == 0` yedek
+/// hücresi, keyfi `e`/`i` tablosu (`calc_eih` dışı, 0..=255; şerit tablosu `vqtbl4q`),
+/// düzey dizini 0..=3 ve her iki yön / düzlem. Bit maskeli NEON = bayt maskeli skaler.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn lf8_grup_kurulumu_duzey_ve_tablo_uclari() {
+    let d = DspDispatch::select(CpuFlags::detect());
+    let neon = *d.for_bit_depth(BitDepth::Eight).lf();
+    let skaler = LoopFilterDsp::scalar_for(BitDepth::Eight);
+    let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let (w4, h4) = (72usize, 70usize);
+    for deneme in 0..40u64 {
+        let ss = [(1u32, 1u32), (1, 0), (0, 0)][(deneme % 3) as usize];
+        let m = maske_kur(&mut rng, w4, h4, [1, 2, 3][(deneme % 3) as usize], ss);
+        let mut level = vec![[0u8; 4]; w4 * (h4 + 1)];
+        for e in level.iter_mut() {
+            for b in e.iter_mut() {
+                *b = match rng.aralik(8) {
+                    0 => 0,
+                    1 => 64 + rng.aralik(192) as u8,
+                    _ => 1 + rng.aralik(63) as u8,
+                };
+            }
+        }
+        let mut lut = LimLut::default();
+        for k in 0..64 {
+            // Yarısı keyfi (düşük eşik: süzme sık), yarısı `calc_eih` biçimi.
+            if deneme % 2 == 0 {
+                lut.e[k] = rng.aralik(256) as i32;
+                lut.i[k] = rng.aralik(256) as i32;
+            } else {
+                let c = calc_eih(rng.aralik(8) as u8);
+                lut.e[k] = c.e[k];
+                lut.i[k] = c.i[k];
+            }
+        }
+        let stride = w4 * 4 + 16;
+        let rows = h4 * 4 + 16;
+        let mut dst0 = vec![0u8; stride * rows];
+        let mut t = 128i32;
+        for (k, px) in dst0.iter_mut().enumerate() {
+            if k % 4 == 0 {
+                t = (t + rng.aralik(9) as i32 - 4).clamp(8, 247);
+            }
+            *px = (t + rng.aralik(3) as i32 - 1) as u8;
+        }
+        for plane in 0..2usize {
+            for dir in 0..2usize {
+                let (wv, hv, mask_bayt, maske) = if plane == 0 {
+                    (w4, h4, &m.luma_bayt[dir], LfMask::luma(&m.luma, m.nrx))
+                } else {
+                    (
+                        m.cw,
+                        m.ch,
+                        &m.kroma_bayt[dir],
+                        LfMask::kroma(&m.kroma, m.nrx, ss.0, ss.1),
+                    )
+                };
+                let lvl_idx = (deneme as usize + 2 * plane + dir) % 4;
+                let birim = if plane == 0 { 16 } else { 16 >> ss.1 };
+                let mut y0 = 0usize;
+                while y0 < hv {
+                    let count = (hv - y0).min(birim);
+                    let mut ref_dst = dst0.clone();
+                    (skaler.loop_filter_sb[plane][dir])(
+                        &mut ref_dst,
+                        stride,
+                        mask_bayt,
+                        wv,
+                        &level,
+                        w4,
+                        lvl_idx,
+                        &lut,
+                        wv,
+                        y0,
+                        count,
+                    );
+                    let mut got = dst0.clone();
+                    neon.run(
+                        plane, dir, &mut got, stride, maske, &level, w4, lvl_idx, &lut, wv, y0,
+                        count,
+                    );
+                    assert!(
+                        got == ref_dst,
+                        "ss={ss:?} plane={plane} dir={dir} lvl_idx={lvl_idx} y0={y0} deneme={deneme}"
+                    );
+                    y0 += birim;
+                }
+            }
+        }
+    }
+}
+
+/// LF-4 L1: `L >= 64` şeridi süzülmez. Tablo dışı düzeyde `vqtbl4q` eşikleri 0 verir; düz
+/// `p3..q3` (128) ve `±1` `p4..p6` / `q4..q6` ile wd16 kenarında `flat8out` doğrudur,
+/// denetim yoksa 16 dokunuşlu süzgeç pikselleri değiştirirdi. Satır ve sütun kenarları.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn lf8_duzey_64_ustu_suzulmez() {
+    let d = DspDispatch::select(CpuFlags::detect());
+    let neon = *d.for_bit_depth(BitDepth::Eight).lf();
+    let lut = calc_eih(0);
+    let w4 = 32usize;
+    let stride = w4 * 4;
+    for dir in 0..2usize {
+        let mut bolge = vec![Av1Filter::SIFIR; 1];
+        // Kenar konumu 2 (8. piksel satırı / sütunu), 32 hücrenin hepsi wd16.
+        bolge[0].y[dir][2][2] = u32::MAX;
+        let mut level = vec![[0u8; 4]; w4 * 32];
+        for (k, e) in level.iter_mut().enumerate() {
+            // Çift hücreler tam sınır (64), tekler 65..=255.
+            *e = [if k % 2 == 0 { 64 } else { 64 + (k % 192) as u8 }; 4];
+        }
+        let mut dst = vec![128u8; stride * w4 * 4];
+        for y in 0..w4 * 4 {
+            for x in 0..stride {
+                let u = if dir == 1 { y } else { x };
+                // p6 / p4 = 129, p5 = 127 (q tarafı aynası): p5' = (7·129 + 2·127 + 2·129 +
+                // 5·128 + 8) >> 4 = 128 ≠ 127.
+                dst[y * stride + x] = match u {
+                    1 | 3 | 12 | 14 => 129,
+                    2 | 13 => 127,
+                    _ => 128,
+                };
+            }
+        }
+        let once = dst.clone();
+        let (w, y0, count) = if dir == 1 { (w4, 2, 1) } else { (3, 0, w4) };
+        neon.run(
+            0,
+            dir,
+            &mut dst,
+            stride,
+            LfMask::luma(&bolge, 1),
+            &level,
+            w4,
+            dir,
+            &lut,
+            w,
+            y0,
+            count,
+        );
+        assert!(dst == once, "dir={dir}: L >= 64 kenarı süzülmemeli");
     }
 }

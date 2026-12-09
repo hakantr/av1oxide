@@ -27,25 +27,33 @@
 use core::arch::aarch64::{
     int8x8_t, int16x8_t, uint8x8_t, uint8x16_t, uint16x8_t, vabdq_u8, vaddl_u8, vaddq_s16,
     vaddq_u16, vaddw_high_s8, vaddw_u8, vandq_s8, vandq_u8, vbicq_u8, vbslq_u8, vcgtq_u8, vcleq_u8,
-    vcombine_s8, vcombine_u8, vdup_n_u8, vdupq_n_s8, vdupq_n_u8, vdupq_n_u32, veorq_u8,
-    vget_high_u8, vget_low_s8, vget_low_u8, vmaxq_u8, vmaxvq_u8, vmovl_s8, vmull_u8, vmulq_n_s16,
-    vmvnq_u8, vorrq_u8, vqaddq_s8, vqaddq_u8, vqmovn_s16, vqsubq_s8, vqtbl1q_u8,
-    vreinterpretq_s8_u8, vreinterpretq_u8_s8, vreinterpretq_u8_u32, vreinterpretq_u8_u64,
-    vreinterpretq_u16_u8, vreinterpretq_u32_u16, vreinterpretq_u64_u8, vrshrn_n_u16, vrshrq_n_s8,
-    vshll_n_u8, vshrq_n_s8, vshrq_n_u8, vsubl_high_s8, vsubl_s8, vsubq_u16, vtrn1q_u8, vtrn1q_u16,
-    vtrn1q_u32, vtrn1q_u64, vtrn2q_u8, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64,
+    vcombine_s8, vcombine_u8, vdup_n_u8, vdupq_n_s8, vdupq_n_u8, veorq_u8, vget_high_u8,
+    vget_low_s8, vget_low_u8, vmaxq_u8, vmaxvq_u8, vmovl_s8, vmull_u8, vmulq_n_s16, vmvnq_u8,
+    vorrq_u8, vqaddq_s8, vqaddq_u8, vqmovn_s16, vqsubq_s8, vqtbl1q_u8, vreinterpretq_s8_u8,
+    vreinterpretq_u8_s8, vreinterpretq_u8_u32, vreinterpretq_u8_u64, vreinterpretq_u16_u8,
+    vreinterpretq_u32_u16, vreinterpretq_u64_u8, vrshrn_n_u16, vrshrq_n_s8, vshll_n_u8, vshrq_n_s8,
+    vshrq_n_u8, vsubl_high_s8, vsubl_s8, vsubq_u16, vtrn1q_u8, vtrn1q_u16, vtrn1q_u32, vtrn1q_u64,
+    vtrn2q_u8, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64,
+};
+use core::arch::aarch64::{
+    uint8x16x2_t, uint8x16x4_t, vaddq_u8, vceqzq_u8, vcltq_u8, vqtbl2q_u8, vqtbl4q_u8, vtstq_u8,
 };
 
 use super::mem::{chunk, chunk_mut, load_u8x8, load_u8x16, store_u8x8, store_u8x16};
 use crate::dsp::lf::LimLut;
 
-/// Şerit başı yayma dizini: bayt `k` → baytlar `4k..4k+3`.
-const YAY: [u8; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+/// Şerit `k` (baytlar `4k..4k+3`) → dörtlü bit `k`.
+const BIT: [u8; 16] = [1, 1, 1, 1, 2, 2, 2, 2, 4, 4, 4, 4, 8, 8, 8, 8];
+/// Satır kenarı: ardışık dört `[u8; 4]` düzeyinden şerit `k` → bayt `4k` (+ `lvl_idx`).
+const YAY4: [u8; 16] = [0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12];
+/// Sütun kenarı: dört satırın `[sol, güncel]` düzey çiftinden (8 bayt) şerit `k` → bayt `8k`
+/// (+ `lvl_idx`; güncel için + 4).
+const YAY8: [u8; 16] = [0, 0, 0, 0, 8, 8, 8, 8, 16, 16, 16, 16, 24, 24, 24, 24];
 
 /// `l`/`e`/`i`/`h` ve sınıf maskelerinin şerit vektörleri.
 #[derive(Clone, Copy)]
 struct Grup {
-    /// Kenarı olan ve süzülebilir (`L != 0`) şeritler.
+    /// Kenarı olan ve süzülebilir (`0 < L < 64`) şeritler.
     var: uint8x16_t,
     /// Luma: `wd >= 8`; kroma: `wd == 6` (geniş süzgeç sınıfı).
     genis: uint8x16_t,
@@ -56,62 +64,104 @@ struct Grup {
     h: uint8x16_t,
 }
 
-/// Dört baytı (`b[k]`) şerit `k`'nin dört baytına yayar.
-#[target_feature(enable = "neon")]
-#[inline]
-fn yay(b: [u8; 4]) -> uint8x16_t {
-    vqtbl1q_u8(
-        vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(b))),
-        load_u8x16(&YAY),
-    )
+/// Çağrı başı grup kurulum tabloları (dav1d `lpf_func` önsözü karşılığı): `LimLut` `e`/`i`
+/// dizilerinin bayt kopyası (`vqtbl4q`; `L >= 64` → 0) ve düzey baytı seçme dizinleri.
+#[derive(Clone, Copy)]
+pub(super) struct Tablo {
+    e: uint8x16x4_t,
+    i: uint8x16x4_t,
+    ix_v: uint8x16_t,
+    ix_h: uint8x16_t,
+    ix_h_sol: uint8x16_t,
 }
 
-impl Grup {
+impl Tablo {
+    /// `lvl_idx >= 4`: `None` (grup yolu kapalı; kenar başı yol aynı denetimi yapar).
     #[target_feature(enable = "neon")]
-    #[inline]
-    fn kur<const PLANE: usize>(l: [u8; 4], wd: [u8; 4], lut: &LimLut) -> Self {
-        let mut e = [0u8; 4];
-        let mut i = [0u8; 4];
-        let mut var = [0u8; 4];
-        let mut genis = [0u8; 4];
-        let mut uzun = [0u8; 4];
-        for k in 0..4 {
-            if l[k] == 0 {
-                continue;
-            }
-            e[k] = lut.e[usize::from(l[k])] as u8;
-            i[k] = lut.i[usize::from(l[k])] as u8;
-            var[k] = 0xff;
-            genis[k] = if (PLANE == 0 && wd[k] >= 8) || (PLANE == 1 && wd[k] == 6) {
-                0xff
-            } else {
-                0
-            };
-            uzun[k] = if wd[k] == 16 { 0xff } else { 0 };
+    pub(super) fn kur(lut: &LimLut, lvl_idx: usize) -> Option<Self> {
+        if lvl_idx >= 4 {
+            return None;
         }
-        Self {
-            var: yay(var),
-            genis: yay(genis),
-            uzun: yay(uzun),
-            e: yay(e),
-            i: yay(i),
-            h: vshrq_n_u8::<4>(yay(l)),
+        let mut e = [0u8; 64];
+        let mut i = [0u8; 64];
+        for k in 0..64 {
+            // Eski `Grup::kur` ile aynı kesme (`as u8`).
+            e[k] = lut.e[k] as u8;
+            i[k] = lut.i[k] as u8;
         }
+        let q = |a: &[u8; 64]| {
+            uint8x16x4_t(
+                load_u8x16(chunk::<u8, 16>(a, 0)),
+                load_u8x16(chunk::<u8, 16>(a, 16)),
+                load_u8x16(chunk::<u8, 16>(a, 32)),
+                load_u8x16(chunk::<u8, 16>(a, 48)),
+            )
+        };
+        let idx = vdupq_n_u8(lvl_idx as u8);
+        let ix_h_sol = vaddq_u8(load_u8x16(&YAY8), idx);
+        Some(Self {
+            e: q(&e),
+            i: q(&i),
+            ix_v: vaddq_u8(load_u8x16(&YAY4), idx),
+            ix_h: vaddq_u8(ix_h_sol, vdupq_n_u8(4)),
+            ix_h_sol,
+        })
     }
 }
 
+/// Dörtlü sınıf bitleri (`b[c] >> i`, `i..i+4`): `(var, genis, uzun)` dörtlü maskeleri.
+/// Öncelik `b[2] > b[1] > b[0]` (kenar başı `sinif_kodu` ile aynı); `ilk_kenar` (`gx == 1` /
+/// `gy == 1`) wd16 kenarlarını düşürür (kenar başı yol korumasıyla aynı). `None`: kroma
+/// wd16 sınıfı (grup yolu uygun değil).
 #[inline(always)]
-fn level_or8(level: &[[u8; 4]], at: usize, fallback: usize, idx: usize) -> u8 {
-    let l = level[at][idx];
-    if l != 0 { l } else { level[fallback][idx] }
+fn dortlu<const PLANE: usize>(b: &[u32; 3], i: u32, ilk_kenar: bool) -> Option<(u8, u8, u8)> {
+    let n0 = ((b[0] >> i) & 0xf) as u8;
+    let n1 = ((b[1] >> i) & 0xf) as u8;
+    let mut n2 = ((b[2] >> i) & 0xf) as u8;
+    if PLANE == 1 && n2 != 0 {
+        return None;
+    }
+    let mut var = n0 | n1 | n2;
+    if ilk_kenar {
+        var &= !n2;
+        n2 = 0;
+    }
+    let genis = if PLANE == 0 { n1 | n2 } else { n1 };
+    Some((var, genis, n2))
 }
 
-#[inline(always)]
-const fn wd_of<const PLANE: usize>(kod: u8) -> u8 {
-    if PLANE == 0 {
-        4 << (kod - 1)
-    } else {
-        4 + 2 * (kod - 1)
+/// `s[at..at + 16]` → vektör; dilim dışı `None` (grup yolu kenar başı yola düşer).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yukle16(s: &[u8], at: usize) -> Option<uint8x16_t> {
+    s.get(at..)?.first_chunk::<16>().map(|a| load_u8x16(a))
+}
+
+/// `s[at..at + 8]` → vektör; dilim dışı `None`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yukle8(s: &[u8], at: usize) -> Option<uint8x8_t> {
+    s.get(at..)?.first_chunk::<8>().map(|a| load_u8x8(a))
+}
+
+impl Grup {
+    /// Şerit düzeyleri (`c`: güncel, `p`: yedek; `c == 0` → `p`) ve dörtlü maskelerden
+    /// grup vektörleri; dalsız (`L == 0` ya da `L >= 64` şerit süzülmez).
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn kur(t: &Tablo, c: uint8x16_t, p: uint8x16_t, (var, genis, uzun): (u8, u8, u8)) -> Self {
+        let l = vbslq_u8(vceqzq_u8(c), p, c);
+        let bit = load_u8x16(&BIT);
+        let serit = |n: u8| vtstq_u8(vdupq_n_u8(n), bit);
+        let gecerli = vandq_u8(vtstq_u8(l, l), vcltq_u8(l, vdupq_n_u8(64)));
+        Self {
+            var: vandq_u8(serit(var), gecerli),
+            genis: serit(genis),
+            uzun: serit(uzun),
+            e: vqtbl4q_u8(t.e, l),
+            i: vqtbl4q_u8(t.i, l),
+            h: vshrq_n_u8::<4>(l),
+        }
     }
 }
 
@@ -485,69 +535,36 @@ fn devrik16(a: [uint8x16_t; 16]) -> [uint8x16_t; 16] {
     o
 }
 
-/// Şerit parametreleri: dört kenarın `L` ve `wd` değerleri (kenar başı yolun korumalarıyla);
-/// `l[k] == 0` şerit süzülmez.
-#[inline(always)]
-fn seritler<const PLANE: usize>(
-    kod: [u8; 4],
-    l_of: impl Fn(usize) -> u8,
-    kenar_ok: impl Fn(u8) -> bool,
-) -> ([u8; 4], [u8; 4]) {
-    let mut l = [0u8; 4];
-    let mut wd = [0u8; 4];
-    for k in 0..4 {
-        if kod[k] == 0 {
-            continue;
-        }
-        let lv = l_of(k);
-        if lv == 0 || lv >= 64 {
-            continue;
-        }
-        let w = wd_of::<PLANE>(kod[k]);
-        if !kenar_ok(w) {
-            continue;
-        }
-        l[k] = lv;
-        wd[k] = w;
-    }
-    (l, wd)
-}
-
 /// Satır kenarı grubu (`dir == 1`, dikey süzme): `gy` satırında `gx0..gx0+4` sütun kenarları
-/// (`kod[k]`: 0 = kenar yok, `1..=3` sınıf). `false`: grup yolu uygun değil (kenar başı yol).
+/// (`b[c] >> i` dörtlüsü). `false`: grup yolu uygun değil (kenar başı yol).
 #[target_feature(enable = "neon")]
 pub(super) fn grup_v<const PLANE: usize>(
     dst: &mut [u8],
     stride: usize,
     level: &[[u8; 4]],
     lvl_stride: usize,
-    lvl_idx: usize,
-    lut: &LimLut,
+    t: &Tablo,
     gx0: usize,
     gy: usize,
-    kod: [u8; 4],
+    b: &[u32; 3],
+    i: u32,
 ) -> bool {
-    if PLANE == 1 && kod.iter().any(|&k| k > 2) {
+    let Some(d) = dortlu::<PLANE>(b, i, gy == 1) else {
         return false;
-    }
-    let (l, wd) = seritler::<PLANE>(
-        kod,
-        |k| {
-            level_or8(
-                level,
-                gy * lvl_stride + gx0 + k,
-                (gy - 1) * lvl_stride + gx0 + k,
-                lvl_idx,
-            )
-        },
-        |w| !(gy == 1 && w > 8),
-    );
-    if l == [0; 4] {
+    };
+    let lv = level.as_flattened();
+    let (Some(c), Some(p)) = (
+        yukle16(lv, (gy * lvl_stride + gx0) * 4),
+        yukle16(lv, ((gy - 1) * lvl_stride + gx0) * 4),
+    ) else {
+        return false;
+    };
+    let g = Grup::kur(t, vqtbl1q_u8(c, t.ix_v), vqtbl1q_u8(p, t.ix_v), d);
+    if vmaxvq_u8(g.var) == 0 {
         return true;
     }
     let off = gy * 4 * stride + gx0 * 4;
-    let g = Grup::kur::<PLANE>(l, wd, lut);
-    let uzun = wd.contains(&16);
+    let uzun = d.2 != 0;
     // Satır `i` (`r` dizini) = `off + (i - 7) * stride`.
     let (ilk, son) = if uzun {
         (0, 13)
@@ -580,40 +597,34 @@ pub(super) fn grup_v<const PLANE: usize>(
 }
 
 /// Sütun kenarı grubu (`dir == 0`, yatay süzme): `gx` sütununda `gy0..gy0+4` satır kenarları
-/// (16 piksel satırı). `false`: grup yolu uygun değil (kenar başı yol).
+/// (16 piksel satırı; `b[c] >> i` dörtlüsü). `false`: grup yolu uygun değil (kenar başı yol).
 #[target_feature(enable = "neon")]
 pub(super) fn grup_h<const PLANE: usize>(
     dst: &mut [u8],
     stride: usize,
     level: &[[u8; 4]],
     lvl_stride: usize,
-    lvl_idx: usize,
-    lut: &LimLut,
+    t: &Tablo,
     gx: usize,
     gy0: usize,
-    kod: [u8; 4],
+    b: &[u32; 3],
+    i: u32,
 ) -> bool {
-    if PLANE == 1 && kod.iter().any(|&k| k > 2) {
+    let Some(d) = dortlu::<PLANE>(b, i, gx == 1) else {
         return false;
-    }
-    let (l, wd) = seritler::<PLANE>(
-        kod,
-        |k| {
-            let gy = gy0 + k;
-            level_or8(
-                level,
-                gy * lvl_stride + gx,
-                gy * lvl_stride + gx - 1,
-                lvl_idx,
-            )
-        },
-        |w| !(gx == 1 && w > 8),
-    );
-    if l == [0; 4] {
+    };
+    // Satır `k`: `[gx - 1, gx]` düzey çifti (8 bayt).
+    let lv = level.as_flattened();
+    let cift = |k: usize| yukle8(lv, ((gy0 + k) * lvl_stride + gx - 1) * 4);
+    let (Some(r0), Some(r1), Some(r2), Some(r3)) = (cift(0), cift(1), cift(2), cift(3)) else {
+        return false;
+    };
+    let tb = uint8x16x2_t(vcombine_u8(r0, r1), vcombine_u8(r2, r3));
+    let g = Grup::kur(t, vqtbl2q_u8(tb, t.ix_h), vqtbl2q_u8(tb, t.ix_h_sol), d);
+    if vmaxvq_u8(g.var) == 0 {
         return true;
     }
-    let g = Grup::kur::<PLANE>(l, wd, lut);
-    let uzun = wd.contains(&16);
+    let uzun = d.2 != 0;
     let x = gx * 4;
     let row0 = gy0 * 4 * stride;
     let (sol, genislik) = if uzun { (8, 16) } else { (4, 8) };

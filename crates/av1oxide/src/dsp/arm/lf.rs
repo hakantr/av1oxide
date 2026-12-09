@@ -972,12 +972,6 @@ fn sinif_kodu(b: &[u32; 3], i: u32) -> u8 {
     }
 }
 
-/// `i..i+4` bitlerinin sınıf kodları (`0` = kenar yok); 8 bpc şerit grubu (LF-2) için.
-#[inline(always)]
-fn dort_kod(b: &[u32; 3], i: u32) -> [u8; 4] {
-    dort_kod_n::<4>(b, i)
-}
-
 /// `i..i+N` bitlerinin sınıf kodları (`0` = kenar yok).
 #[inline(always)]
 fn dort_kod_n<const N: usize>(b: &[u32; 3], i: u32) -> [u8; N] {
@@ -1021,6 +1015,12 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
     count: usize,
 ) {
     let end = y0 + count;
+    // 8 bpc grup kurulum tabloları (çağrı başına bir kez; dav1d `lpf_func` önsözü).
+    let t8 = if BPC == 8 {
+        super::lf8::Tablo::kur(lut, lvl_idx)
+    } else {
+        None
+    };
     if DIR == 0 {
         let my = (1usize << mask.shy) - 1;
         for gx in 1..w4 {
@@ -1031,18 +1031,18 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
-                    if BPC == 8
-                        && i as usize + 4 <= n
+                    if i as usize + 4 <= n
+                        && let Some(t) = &t8
                         && super::lf8::grup_h::<PLANE>(
                             dst,
                             stride,
                             level,
                             lvl_stride,
-                            lvl_idx,
-                            lut,
+                            t,
                             gx,
                             rs + i as usize,
-                            dort_kod(&b, i),
+                            &b,
+                            i,
                         )
                     {
                         hepsi &= !(0xf << i);
@@ -1092,18 +1092,18 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
-                    if BPC == 8
-                        && i as usize + 4 <= n
+                    if i as usize + 4 <= n
+                        && let Some(t) = &t8
                         && super::lf8::grup_v::<PLANE>(
                             dst,
                             stride,
                             level,
                             lvl_stride,
-                            lvl_idx,
-                            lut,
+                            t,
                             gx0 + i as usize,
                             gy,
-                            dort_kod(&b, i),
+                            &b,
+                            i,
                         )
                     {
                         hepsi &= !(0xf << i);
