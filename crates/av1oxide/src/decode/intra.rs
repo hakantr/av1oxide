@@ -12629,7 +12629,7 @@ pub(crate) fn decode_frame(
             butce,
             pool,
             cancel.cloned(),
-            erken_yayin.as_ref().map(|e| &e.rf.cdf),
+            erken_yayin.as_ref().map(|e| Arc::clone(&e.rf)),
             iki_gecis,
         )?;
         // Karo çözümü ve birleştirme bitti: tmvs ızgarası ve segment haritası kesinleşti (süzgeçler
@@ -13313,11 +13313,12 @@ fn decode_tiles_parallel(
     butce: &Butce,
     pool: &crate::thread::WorkerPool,
     cancel: Option<Arc<core::sync::atomic::AtomicBool>>,
-    erken_cdf: Option<&crate::decode::progress::Late<CdfContext>>,
+    erken_rf: Option<Arc<RefFrame>>,
     iki_gecis: bool,
 ) -> Result<()> {
     use crate::sync::Mutex;
-    let mut cdf_yayinlandi = false;
+    let cdf_yayinlandi = Arc::new(core::sync::atomic::AtomicBool::new(false));
+    let cdf_in_arc = Arc::new(cdf_in.clone());
 
     let upd_tile = usize::from(hdr.tiling.update)
         .min((usize::from(hdr.tiling.rows) * usize::from(hdr.tiling.cols)).saturating_sub(1));
@@ -13864,6 +13865,10 @@ fn decode_tiles_parallel(
         let mv_pool = reuse_mv_grids.then(|| pool.handle());
         let px_pool = reuse_tile_px.then(|| pool.handle());
         let cancel_w = cancel.clone();
+        let zaman_gorev = crate::decode::zaman::gorev();
+        let erken_rf_w = erken_rf.clone();
+        let cdf_in_w = Arc::clone(&cdf_in_arc);
+        let cdf_yayinlandi_w = Arc::clone(&cdf_yayinlandi);
 
         let decode_tile = move |_wid, _idx, w: &mut crate::frame::butce::Kutu<TileWork>| {
             let w: &mut TileWork = w;
@@ -13992,7 +13997,31 @@ fn decode_tiles_parallel(
                 strict_std_compliance,
             };
             let res = if iki_gecis {
-                tdec.decode_tile_iki_gecis(w.tile_row, w.tile_col, &w.data, &mut w.cdf, None)
+                crate::decode::zaman::gorev_ayarla(zaman_gorev);
+                // Güncelleme karosunun ayrıştırması bitince (geri çatımdan ÖNCE) kare sonu CDF'si
+                // yayınlanır: bağımlı karenin CDF beklemesi geri çatım süresi kadar kısalır.
+                let tile_idx = w.tile_row * n_cols + w.tile_col;
+                let mut kanca = |cdf: &CdfContext| -> Result<()> {
+                    if tile_idx == upd_tile
+                        && let Some(rf) = erken_rf_w.as_ref()
+                        && !cdf_yayinlandi_w.swap(true, core::sync::atomic::Ordering::AcqRel)
+                    {
+                        rf.cdf.set(kare_sonu_cdf(
+                            &hdr_w,
+                            &cdf_in_w,
+                            core::slice::from_ref(cdf),
+                        )?);
+                        crate::decode::zaman::olay("cdf_yayin", 0, 1);
+                    }
+                    Ok(())
+                };
+                tdec.decode_tile_iki_gecis(
+                    w.tile_row,
+                    w.tile_col,
+                    &w.data,
+                    &mut w.cdf,
+                    Some(&mut kanca),
+                )
             } else {
                 tdec.decode_tile(w.tile_row, w.tile_col, &w.data, &mut w.cdf, None)
             };
@@ -14079,12 +14108,12 @@ fn decode_tiles_parallel(
             }
         }
         // Güncelleme karosu bitti: kare sonu CDF'si birleştirme ve süzgeçler beklenmeden yayınlanır.
-        if let Some(late) = erken_cdf
-            && !cdf_yayinlandi
+        if let Some(rf) = erken_rf.as_ref()
+            && !cdf_yayinlandi.load(core::sync::atomic::Ordering::Acquire)
             && (!tile_cdfs.is_empty() || !hdr.refresh_context)
         {
-            late.set(kare_sonu_cdf(hdr, cdf_in, tile_cdfs)?);
-            cdf_yayinlandi = true;
+            rf.cdf.set(kare_sonu_cdf(hdr, cdf_in, tile_cdfs)?);
+            cdf_yayinlandi.store(true, core::sync::atomic::Ordering::Release);
             crate::decode::zaman::olay("cdf_yayin", 0, 0);
         }
 

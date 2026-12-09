@@ -52,6 +52,11 @@ mod imp {
         GOREV.with(|g| g.set(id));
     }
 
+    /// Bu iş parçacığının geçerli kare görevi kimliği (karo işçilerine aktarmak için).
+    pub(crate) fn gorev() -> u64 {
+        GOREV.with(Cell::get)
+    }
+
     /// Şu anki zaman (ns, süreç başından); kapalıyken 0.
     pub(crate) fn simdi() -> u64 {
         if acik() {
@@ -133,6 +138,9 @@ mod imp {
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
 mod imp {
     pub(crate) fn gorev_ayarla(_id: u64) {}
+    pub(crate) fn gorev() -> u64 {
+        0
+    }
     pub(crate) fn simdi() -> u64 {
         0
     }
@@ -141,4 +149,4 @@ mod imp {
     pub(crate) fn bosalt() {}
 }
 
-pub(crate) use imp::{bekleme, bosalt, gorev_ayarla, olay, simdi};
+pub(crate) use imp::{bekleme, bosalt, gorev, gorev_ayarla, olay, simdi};
