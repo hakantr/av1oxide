@@ -21,9 +21,12 @@ use core::arch::aarch64::{
 };
 
 use core::arch::aarch64::{
-    uint8x16x2_t, vaddq_u8, vdupq_laneq_u8, vdupq_laneq_u16, vdupq_n_u8, vdupq_n_u64, vextq_u8,
-    vminq_u8, vmlal_high_laneq_s16, vmlal_laneq_s16, vqtbl1q_u8, vqtbl2q_u8, vreinterpretq_s16_u8,
-    vreinterpretq_u8_u32, vreinterpretq_u16_u64, vzip1q_u8, vzip2q_u8,
+    uint8x16x2_t, vaddq_s16, vaddq_u8, vdupq_laneq_u8, vdupq_laneq_u16, vdupq_n_s16, vdupq_n_u8,
+    vdupq_n_u64, vextq_u8, vminq_u8, vminq_u16, vmlal_high_laneq_s16, vmlal_laneq_s16,
+    vmlaq_laneq_s16, vmull_high_laneq_s16, vmull_laneq_s16, vmulq_laneq_s16, vqaddq_s16,
+    vqrshrun_high_n_s32, vqrshrun_n_s32, vqtbl1q_u8, vqtbl2q_u8, vreinterpretq_s16_u8,
+    vreinterpretq_u8_u32, vreinterpretq_u16_s16, vreinterpretq_u16_u64, vshlq_n_s16, vshrq_n_s16,
+    vsubq_s16, vzip1q_u8, vzip2q_u8,
 };
 
 use super::giris::{load_i32x4, store_i32x4};
@@ -233,29 +236,38 @@ fn unpack_row_padded<const BPC: u32, const REACH: usize>(
 // ============================================================================
 
 /// Wiener süzgeç sabitleri (çağrı başına bir kez): katsayılar tek vektörün 0..6
-/// şeritlerinde (dav1d `v0.h[k]`), şerit indeksli `smlal` / `smlal2` ile kullanılır.
+/// şeritlerinde (dav1d `v0.h[k]`), şerit indeksli `mla` / `smlal` ile kullanılır. Simetrik
+/// katlanan yollarda ([`wiener_katsayi_uygun`]) yalnız `0..=3` şeritleri okunur.
 #[derive(Clone, Copy)]
 struct HKat {
     f: int16x8_t,
+    /// 16 bpc yatay: `1 << (bpc + 6)` + yuvarlama; dikey: `wiener_v_init`.
     init: int32x4_t,
+    /// 16 bpc kırpma üst sınırı.
     max: int32x4_t,
+    /// 8 bpc yatay: `(1 << 14) - (1 << 2)`; 8 bpc dikey: 255.
+    k16: int16x8_t,
+    /// 8 bpc yatay: 2048 (halka değeri kayması, bkz. [`wiener_h8`]).
+    e16: int16x8_t,
 }
 
 /// Wiener dikey süzgeç sabitleri.
 type VKat = HKat;
 
 impl HKat {
-    /// Yatay: merkez katsayıya 8 bpc'de `+128` (dav1d `lr_stripe` 8 bpc'de eklemez).
+    /// Yatay. 8 bpc'de merkez katsayı ham (`lr_stripe` 8 bpc'de 128 eklemez; `px << 7`
+    /// çekirdekte eklenir, dav1d `shl #7`); 10 / 12 bpc'de parametre 128'i içerir.
     #[target_feature(enable = "neon")]
     fn kur<const BPC: u32>(fh: &[i16; 8]) -> Self {
         let round_bits_h = if BPC == 12 { 5 } else { 3 };
         let mut k = *fh;
-        k[3] = (i32::from(fh[3]) + if BPC == 8 { 128 } else { 0 }) as i16;
         k[7] = 0;
         Self {
             f: vreinterpretq_s16_u16(load_u16x8(&k.map(|v| v as u16))),
             init: vdupq_n_s32((1 << (BPC as i32 + 6)) + (1 << (round_bits_h - 1))),
             max: vdupq_n_s32((1 << (BPC as i32 + 8 - round_bits_h)) - 1),
+            k16: vdupq_n_s16((1 << 14) - (1 << 2)),
+            e16: vdupq_n_s16(2048),
         }
     }
 
@@ -268,8 +280,41 @@ impl HKat {
             f: vreinterpretq_s16_u16(load_u16x8(&k.map(|v| v as u16))),
             init: vdupq_n_s32(wiener_v_init(BPC)),
             max: vdupq_n_s32((1 << BPC) - 1),
+            k16: vdupq_n_s16(255),
+            e16: vdupq_n_s16(0),
         }
     }
+}
+
+/// NEON Wiener yolunun katsayı önkoşulu (çağrı başına bir kez; sağlanmazsa giriş skalere
+/// devreder). Çözücünün kurduğu her süzgeç bunu sağlar (`decode/lr.rs`: `f[6 - k] = f[k]`,
+/// merkez `-2Σ` (+128 hbd yatay / dikey); AV1 aralıkları `f0 ∈ [-5, 10]`, `f1 ∈ [-23, 8]`,
+/// `f2 ∈ [-17, 46]`).
+/// - Her bpc: yatay simetrik (katlama `p[k] + p[6 - k]`).
+/// - 8 bpc ayrıca: 16 bit yatay toplamın kesin sınırı `S ∈ [-2^15, 2^15)` ([`wiener_h8`]);
+///   dikey simetrik ve `Σf = 128` (halka kaymasının dikeyde sadeleşmesi, [`wiener_v8`]).
+#[must_use]
+pub(super) fn wiener_katsayi_uygun<const BPC: u32>(f: &[[i16; 8]; 2]) -> bool {
+    let sim = |r: &[i16; 8]| r[0] == r[6] && r[1] == r[5] && r[2] == r[4];
+    if !sim(&f[0]) {
+        return false;
+    }
+    if BPC != 8 {
+        return true;
+    }
+    // `S = f3·a + Σ_{k<3} f_k·b_k`, `a ∈ [0, 255]`, `b_k ∈ [0, 510]` bağımsız: uç değerler
+    // her terimin kendi ucunda (sınır erişilebilir, yani koşul hem gerekli hem yeterli).
+    let (mut alt, mut ust) = (0i32, 0i32);
+    for (k, m) in [(3usize, 255i32), (2, 510), (1, 510), (0, 510)] {
+        let c = i32::from(f[0][k]) * m;
+        if c < 0 {
+            alt += c;
+        } else {
+            ust += c;
+        }
+    }
+    let top = f[1][..7].iter().map(|&v| i32::from(v)).sum::<i32>();
+    alt >= -(1 << 15) && ust < (1 << 15) && sim(&f[1]) && top == 128
 }
 
 /// Yatay süzgecin `i` sütunundaki girdisi (`unpack_row_padded` kuralları): sol kenar `left`
@@ -453,7 +498,24 @@ fn h_pencere_kenar<const BPC: u32>(
     )
 }
 
-/// Yatay süzgeç (8 çıkış): `p0 = p(x-3 .. x+5)`, `p1 = p(x+5 .. x+13)`.
+/// Yatay süzgeç (8 çıkış). `p0 = p(x-3 .. x+5)`, `p1 = p(x+5 .. x+13)`. Simetrik katlama:
+/// `Σ f[k] p[k] = f3 p3 + f2 (p2 + p4) + f1 (p1 + p5) + f0 (p0 + p6)`.
+///
+/// **8 bpc (16 bit, dav1d `wiener_filter7_h_8bpc_neon` sırası).** `a = p3 ∈ [0, 255]`,
+/// `b_k = p[k] + p[6-k] ∈ [0, 510]`, `S = f3·a + Σ_{k<3} f_k·b_k` (`mul`/`mla`, mod 2^16).
+/// Önkoşul ([`wiener_katsayi_uygun`]) `S`'nin kesin aralığını `[-2^15, 2^15)` içinde ister;
+/// böylece ara taşmalar son toplamı bozmaz. AV1 süzgeçlerinde (`f3 = -2(f0+f1+f2)`) bu aralık
+/// en çok `±32640`: `P = Σ max(f_k, 0)`, `N = Σ max(-f_k, 0)` (`k < 3`), `f3 = 2(N - P)`.
+/// `f3 < 0` ise `S ∈ [255·f3 - 510·N, 510·P] = [-510·P, 510·P]`; `f3 ≥ 0` ise `[-510·N,
+/// 510·N]`. `P ≤ 10 + 8 + 46 = 64`, `N ≤ 5 + 23 + 17 = 45` → `|S| ≤ 510·64 = 32640`.
+/// `t = 128a - 16380 ∈ [-16380, 16260]` (`shl #7` 255'te 32640 ⊂ i16). `T = S + t`, `sqadd` →
+/// `clip(T, -2^15, 2^15 - 1)`, `sshr #3`, `+ 2048` → `[-2048, 6143]`.
+/// C (`(2^14 + 128a + S + 4) >> 3`, `[0, 8191]`'e kırpma) ile: `T + 2^15` = C'nin payı,
+/// `(T + 2^15) >> 3 = (T >> 3) + 4096` ve kırpma sınırları `±2^15 / 8` tam bölünür →
+/// NEON = C − 2048 (her girdi için). Halka bu kaymalı değeri tutar; dikey `Σf_v = 128` ile
+/// `-2048·128 = -2^18` C'nin `-round_offset` terimini tam karşılar ([`wiener_v8`]).
+///
+/// **10 / 12 bpc (32 bit).** `p ≤ 4095` → `b_k ≤ 8190` (i16); `init`'ten 4 `smlal`, kayma yok.
 #[target_feature(enable = "neon")]
 #[inline]
 fn wiener_h8<const BPC: u32, const FIVE: bool>(
@@ -467,31 +529,38 @@ fn wiener_h8<const BPC: u32, const FIVE: bool>(
     let w3 = vextq_s16::<3>(p0, p1);
     let w4 = vextq_s16::<4>(p0, p1);
     let w5 = vextq_s16::<5>(p0, p1);
-
-    let mut acc_lo = vmlal_laneq_s16::<1>(k.init, vget_low_s16(w1), f);
-    acc_lo = vmlal_laneq_s16::<2>(acc_lo, vget_low_s16(w2), f);
-    acc_lo = vmlal_laneq_s16::<3>(acc_lo, vget_low_s16(w3), f);
-    acc_lo = vmlal_laneq_s16::<4>(acc_lo, vget_low_s16(w4), f);
-    acc_lo = vmlal_laneq_s16::<5>(acc_lo, vget_low_s16(w5), f);
-
-    let mut acc_hi = vmlal_high_laneq_s16::<1>(k.init, w1, f);
-    acc_hi = vmlal_high_laneq_s16::<2>(acc_hi, w2, f);
-    acc_hi = vmlal_high_laneq_s16::<3>(acc_hi, w3, f);
-    acc_hi = vmlal_high_laneq_s16::<4>(acc_hi, w4, f);
-    acc_hi = vmlal_high_laneq_s16::<5>(acc_hi, w5, f);
-
-    if !FIVE {
-        let w6 = vextq_s16::<6>(p0, p1);
-        acc_lo = vmlal_laneq_s16::<0>(acc_lo, vget_low_s16(p0), f);
-        acc_lo = vmlal_laneq_s16::<6>(acc_lo, vget_low_s16(w6), f);
-        acc_hi = vmlal_high_laneq_s16::<0>(acc_hi, p0, f);
-        acc_hi = vmlal_high_laneq_s16::<6>(acc_hi, w6, f);
-    }
-
-    let (sh_lo, sh_hi) = if BPC == 12 {
-        (vshrq_n_s32::<5>(acc_lo), vshrq_n_s32::<5>(acc_hi))
+    let b2 = vaddq_s16(w2, w4);
+    let b1 = vaddq_s16(w1, w5);
+    let b0 = if FIVE {
+        b1
     } else {
-        (vshrq_n_s32::<3>(acc_lo), vshrq_n_s32::<3>(acc_hi))
+        vaddq_s16(p0, vextq_s16::<6>(p0, p1))
+    };
+    if BPC == 8 {
+        let mut s = vmulq_laneq_s16::<3>(w3, f);
+        s = vmlaq_laneq_s16::<2>(s, b2, f);
+        s = vmlaq_laneq_s16::<1>(s, b1, f);
+        if !FIVE {
+            s = vmlaq_laneq_s16::<0>(s, b0, f);
+        }
+        let t = vsubq_s16(vshlq_n_s16::<7>(w3), k.k16);
+        let r = vaddq_s16(vshrq_n_s16::<3>(vqaddq_s16(s, t)), k.e16);
+        return vreinterpretq_u16_s16(r);
+    }
+    let mut lo = vmlal_laneq_s16::<3>(k.init, vget_low_s16(w3), f);
+    lo = vmlal_laneq_s16::<2>(lo, vget_low_s16(b2), f);
+    lo = vmlal_laneq_s16::<1>(lo, vget_low_s16(b1), f);
+    let mut hi = vmlal_high_laneq_s16::<3>(k.init, w3, f);
+    hi = vmlal_high_laneq_s16::<2>(hi, b2, f);
+    hi = vmlal_high_laneq_s16::<1>(hi, b1, f);
+    if !FIVE {
+        lo = vmlal_laneq_s16::<0>(lo, vget_low_s16(b0), f);
+        hi = vmlal_high_laneq_s16::<0>(hi, b0, f);
+    }
+    let (sh_lo, sh_hi) = if BPC == 12 {
+        (vshrq_n_s32::<5>(lo), vshrq_n_s32::<5>(hi))
+    } else {
+        (vshrq_n_s32::<3>(lo), vshrq_n_s32::<3>(hi))
     };
     let zero = vdupq_n_s32(0);
     let cl_lo = vminq_s32(vmaxq_s32(sh_lo, zero), k.max);
@@ -502,12 +571,39 @@ fn wiener_h8<const BPC: u32, const FIVE: bool>(
     )
 }
 
-/// Dikey süzgeç (8 çıkış, piksel aralığına kırpılmış): `r[0..7]` = yukarıdan aşağı 7 satır.
+/// Dikey süzgeç (8 çıkış): `r[k]` = halkanın `k`. satırı (`r[6]` en yeni).
+///
+/// **8 bpc (dav1d `wiener_filter7_v_8bpc_neon`).** Halka değerleri `h_s = h_C - 2048 ∈
+/// [-2048, 6143]`; çift toplamları `[-4096, 12286]` ⊂ i16. `smull`/`smlal` ×4 (32 bit;
+/// `|toplam| ≤ 4 · 12286 · 2^15` < 2^31). `Σf_v = 128` → `Σ f_v h_s = Σ f_v h_C - 2^18`, C'nin
+/// `-round_offset + Σ f_v h_C` toplamıyla aynı; `sqrshrun #11` = `(· + 1024) >> 11`, 0'da
+/// doyma + `umin 255` = `iclip_pixel`.
+///
+/// **10 / 12 bpc.** Halka değerleri `[0, 2^15)`: çift toplamı i16'ya sığmaz, 7 `smlal`
+/// (dikey simetri varsayılmaz).
 #[target_feature(enable = "neon")]
 #[inline]
 fn wiener_v8<const BPC: u32, const FIVE: bool>(r: [uint16x8_t; 7], k: &VKat) -> uint16x8_t {
     let f = k.f;
     let v = |i: usize| vreinterpretq_s16_u16(r[i]);
+    if BPC == 8 {
+        let c = v(3);
+        let b2 = vaddq_s16(v(2), v(4));
+        let b1 = vaddq_s16(v(1), v(5));
+        let mut lo = vmull_laneq_s16::<3>(vget_low_s16(c), f);
+        lo = vmlal_laneq_s16::<2>(lo, vget_low_s16(b2), f);
+        lo = vmlal_laneq_s16::<1>(lo, vget_low_s16(b1), f);
+        let mut hi = vmull_high_laneq_s16::<3>(c, f);
+        hi = vmlal_high_laneq_s16::<2>(hi, b2, f);
+        hi = vmlal_high_laneq_s16::<1>(hi, b1, f);
+        if !FIVE {
+            let b0 = vaddq_s16(v(0), v(6));
+            lo = vmlal_laneq_s16::<0>(lo, vget_low_s16(b0), f);
+            hi = vmlal_high_laneq_s16::<0>(hi, b0, f);
+        }
+        let n = vqrshrun_high_n_s32::<11>(vqrshrun_n_s32::<11>(lo), hi);
+        return vminq_u16(n, vreinterpretq_u16_s16(k.k16));
+    }
     let mut acc_lo = vmlal_laneq_s16::<1>(k.init, vget_low_s16(v(1)), f);
     acc_lo = vmlal_laneq_s16::<2>(acc_lo, vget_low_s16(v(2)), f);
     acc_lo = vmlal_laneq_s16::<3>(acc_lo, vget_low_s16(v(3)), f);

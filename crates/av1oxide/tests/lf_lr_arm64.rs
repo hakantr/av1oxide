@@ -963,7 +963,8 @@ fn f5d_lr_arm64_small_c_oracle_sentinel_overread_ve_skaler_devir() {
         };
         let wiener_params = LrParams::Wiener {
             filter: [
-                [3, -7, 15, 106, 15, -7, 3, 0],
+                // 8 bpc yatay merkez ham (`-2Σ`; 128 çekirdekte eklenir).
+                [3, -7, 15, -22, 15, -7, 3, 0],
                 [0, -5, 18, 102, 18, -5, 0, 0],
             ],
         };

@@ -1156,6 +1156,11 @@ pub(super) fn lr_wiener<const BPC: u32, const TAP: usize>(
     let LrParams::Wiener { filter } = params else {
         return;
     };
+    if !super::lr::wiener_katsayi_uygun::<BPC>(filter) {
+        return wiener_skaler_devret::<BPC>(
+            TAP, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
+        );
+    }
     // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`lr::wiener_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: `wiener_sozlesmesi` `dst`, `left`, `lpf`, `w ∈ 1..=384` ve kenar erişimlerini O(1) denetledi. (3) hizalama/takma ad: `dst` tek `&mut`, `left` ve `lpf` `&`.
     unsafe {
         if TAP == 0 {

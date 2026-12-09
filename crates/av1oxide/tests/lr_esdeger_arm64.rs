@@ -24,7 +24,8 @@ fn sm64(s: &mut u64) -> u64 {
 }
 
 /// Desen: 0 hepsi 0, 1 hepsi en büyük, 2 dama (piksel), 3 dama (4x4 blok), 4 sütun şeridi
-/// (0 / en büyük, 1 piksel), 5 rastgele.
+/// (0 / en büyük, 1 piksel), 5 rastgele, 6 en büyük zeminde tek 0 sütun (7'de bir), 7 tersi.
+/// 6 / 7, 8 bpc 16 bit yatay toplamın uç değerlerini (`a = 0`, `b_k = 510` ve tersi) üretir.
 fn desen(d: u8, x: i32, y: i32, r: u64, max: i32) -> i32 {
     match d {
         0 => 0,
@@ -45,6 +46,20 @@ fn desen(d: u8, x: i32, y: i32, r: u64, max: i32) -> i32 {
         }
         4 => {
             if x & 1 != 0 {
+                max
+            } else {
+                0
+            }
+        }
+        6 => {
+            if x.rem_euclid(7) == 3 {
+                0
+            } else {
+                max
+            }
+        }
+        7 => {
+            if x.rem_euclid(7) == 3 {
                 max
             } else {
                 0
@@ -218,7 +233,7 @@ fn tara(cekirdek: impl Fn(&LrDsp) -> LrFilterFn, reach: usize, params: &[LrParam
                 let edges = LrEdgeFlags::from_bits(e);
                 for (wi, &w) in GENISLIK.iter().enumerate() {
                     let h = YUKSEKLIK[(wi + pi + usize::from(e)) % YUKSEKLIK.len()];
-                    for d in 0..6u8 {
+                    for d in 0..8u8 {
                         let tohum = (u64::from(bpc) << 40)
                             ^ ((pi as u64) << 24)
                             ^ (u64::from(e) << 16)
@@ -238,16 +253,63 @@ fn tara(cekirdek: impl Fn(&LrDsp) -> LrFilterFn, reach: usize, params: &[LrParam
         }
     }
     assert!(n > 0);
+}
+
+/// Tek test (skaler devir sayacı süreç geneli; koşut testler sayacı karıştırmasın):
+/// Wiener + SGR sözleşme içi taramada devir olmamalı; ardından kural dışı Wiener katsayıları
+/// (simetrisiz / aralık dışı / `Σf` bozuk) skalere devretmeli ve yine skalerle aynı olmalı.
+#[cfg(target_arch = "aarch64")]
+#[test]
+fn lr_uc_katsayi_ve_desen_neon_skalerle_ayni() {
+    wiener_uc_katsayi();
+    sgr_uc_agirlik();
     assert_eq!(
         av1oxide::dsp::lr::lr_skaler_devir_sayisi(),
         0,
-        "NEON girişi skalere devretti (tampon sözleşme dışı)"
+        "NEON girişi skalere devretti (sözleşme içi girdide)"
     );
+    wiener_kural_disi();
+    assert!(av1oxide::dsp::lr::lr_skaler_devir_sayisi() > 0);
 }
 
 #[cfg(target_arch = "aarch64")]
-#[test]
-fn wiener_uc_katsayi_ve_desen_neon_skalerle_ayni() {
+fn wiener_kural_disi() {
+    for (tap, bes) in [(0usize, false), (1usize, true)] {
+        for bpc in [8u32, 10, 12] {
+            let mut params = Vec::new();
+            // Yatay simetrisiz.
+            let mut f = wiener_suzgec(bpc, bes, 7, 0);
+            f[0][1] += 1;
+            f[0][3] -= 1;
+            params.push(LrParams::Wiener { filter: f });
+            // 8 bpc: 16 bit yatay toplamın yalnız üst ucu taşar (f2 = 66, merkez -128:
+            // `510·84 > 2^15`, alt uç `-255·128` sınır içinde).
+            let mut f = wiener_suzgec(bpc, bes, 7, 7);
+            f[0][2] += 20;
+            f[0][4] += 20;
+            params.push(LrParams::Wiener { filter: f });
+            // 8 bpc: yalnız alt uç merkez katsayıdan taşar (merkez -200: `-255·200 < -2^15`).
+            let mut f = wiener_suzgec(bpc, bes, 7, 7);
+            f[0][3] = -200;
+            params.push(LrParams::Wiener { filter: f });
+            // 8 bpc: dikey Σf ≠ 128 (halka kayması sadeleşmez).
+            let mut f = wiener_suzgec(bpc, bes, 2, 5);
+            f[1][3] += 2;
+            params.push(LrParams::Wiener { filter: f });
+            // 8 bpc: dikey simetrisiz.
+            let mut f = wiener_suzgec(bpc, bes, 4, 1);
+            f[1][2] += 1;
+            f[1][4] -= 1;
+            f[1][5] += 3;
+            f[1][1] -= 3;
+            params.push(LrParams::Wiener { filter: f });
+            tara(move |d| d.wiener[tap], 3, &params, &[bpc]);
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn wiener_uc_katsayi() {
     for (tap, bes) in [(0usize, false), (1usize, true)] {
         for bpc in [8u32, 10, 12] {
             let params: Vec<LrParams> = (0..8)
@@ -261,8 +323,7 @@ fn wiener_uc_katsayi_ve_desen_neon_skalerle_ayni() {
 }
 
 #[cfg(target_arch = "aarch64")]
-#[test]
-fn sgr_uc_agirlik_ve_desen_neon_skalerle_ayni() {
+fn sgr_uc_agirlik() {
     // sgr_weights[0] ∈ [-96, 31], [1] ∈ [-32, 95]; w1 = 128 - (w0 + sgr_weights[1]).
     let agirlik = [(-96i32, -32i32), (31, 95), (-96, 95), (31, -32), (0, 0)];
     for (idx, sp) in SGR_PARAMS.iter().enumerate() {
