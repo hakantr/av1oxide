@@ -1483,14 +1483,118 @@ fn finish_filter_row1_neon<const BPC: u32, const K: usize>(
     }
 }
 
+/// SGR `finish` çekirdeklerinin çıkışı. Pikseller `dst`'nin satırlarından (`dst[off[r] ..]`)
+/// okunur, 8 piksellik `t` (`(b - a·src + r) >> k`, 32 bit) kipe (`M`) göre işlenir:
+/// - [`CIK_TMP`]: `tmp`'e yazılır (sonra ayrı karışım).
+/// - [`CIK_TEK`]: `dst = iclip_pixel(s + ((w0·t + 2^10) >> 11))` (dav1d
+///   `sgr_finish_weighted{1,2}`).
+/// - [`CIK_MIX`]: `tmp` = önceden yazılmış 5×5 çıkışı `t5`, `t` 3×3 çıkışı; `dst =
+///   iclip_pixel(s + ((w0·t5 + w1·t + 2^10) >> 11))` (dav1d `sgr_weighted2`, 3×3 `tmp`'i yok).
+///
+/// Karışık kiplerde `t` yazmaçtayken karıştırılıp `dst`'ye yazılır: ara dizi yazılıp yeniden
+/// okunmaz. Bir parça hem okunur hem yazılır: çekirdek `px8(r, i)`'yi `yaz8(r, i, ..)`'dan önce
+/// okur; `finish` başka satırın / parçanın pikselini okumaz.
+struct Cikis<'a> {
+    dst: &'a mut [u8],
+    off: [usize; 2],
+    tmp: &'a mut [i32; 2 * FILTER_OUT_STRIDE],
+    w0: i32,
+    w1: i32,
+    ust: uint16x8_t,
+}
+
+const CIK_TMP: u8 = 0;
+const CIK_TEK: u8 = 1;
+const CIK_MIX: u8 = 2;
+
+impl<'a> Cikis<'a> {
+    #[target_feature(enable = "neon")]
+    fn yeni<const BPC: u32>(
+        dst: &'a mut [u8],
+        off: [usize; 2],
+        tmp: &'a mut [i32; 2 * FILTER_OUT_STRIDE],
+        w0: i32,
+        w1: i32,
+    ) -> Self {
+        Self {
+            dst,
+            off,
+            tmp,
+            w0,
+            w1,
+            ust: vdupq_n_u16(((1u32 << BPC) - 1) as u16),
+        }
+    }
+
+    /// Satır `r`'nin `i .. i + 8` pikselleri.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn px8<const BPC: u32>(&self, r: usize, i: usize) -> uint16x8_t {
+        load_px8_u16::<BPC>(self.dst, self.off[r] + i * bpp_of(BPC))
+    }
+
+    /// Satır `r`'nin `i`. pikseli.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn px1<const BPC: u32>(&self, r: usize, i: usize) -> i32 {
+        px::<BPC>(self.dst, self.off[r] + i * bpp_of(BPC))
+    }
+
+    /// Satır `r`, `i .. i + 8` için `t`; `s` = `px8(r, i)`.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn yaz8<const BPC: u32, const M: u8>(
+        &mut self,
+        r: usize,
+        i: usize,
+        t: (int32x4_t, int32x4_t),
+        s: uint16x8_t,
+    ) {
+        let k = r * FILTER_OUT_STRIDE + i;
+        if M == CIK_TMP {
+            store_i32x4(chunk_mut::<i32, 4>(self.tmp, k), t.0);
+            store_i32x4(chunk_mut::<i32, 4>(self.tmp, k + 4), t.1);
+            return;
+        }
+        let (v0, v1) = if M == CIK_TEK {
+            (vmulq_n_s32(t.0, self.w0), vmulq_n_s32(t.1, self.w0))
+        } else {
+            let l = |o: usize| load_i32x4(chunk::<i32, 4>(self.tmp, o));
+            (
+                vmlaq_n_s32(vmulq_n_s32(l(k), self.w0), t.0, self.w1),
+                vmlaq_n_s32(vmulq_n_s32(l(k + 4), self.w0), t.1, self.w1),
+            )
+        };
+        let o = self.off[r] + i * bpp_of(BPC);
+        store_px8_u16::<BPC>(self.dst, o, karistir8(s, v0, v1, self.ust));
+    }
+
+    /// Satır `r`, `i` için `t` (`coef` öncesi); `s` = `px1(r, i)`.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    fn yaz1<const BPC: u32, const M: u8>(&mut self, r: usize, i: usize, t: i32, s: i32) {
+        let k = r * FILTER_OUT_STRIDE + i;
+        let t = coef::<BPC>(t);
+        if M == CIK_TMP {
+            self.tmp[k] = t;
+            return;
+        }
+        let v = if M == CIK_TEK {
+            self.w0 * t
+        } else {
+            self.w0 * self.tmp[k] + self.w1 * t
+        };
+        let o = self.off[r] + i * bpp_of(BPC);
+        put::<BPC>(self.dst, o, iclip_pixel::<BPC>(s + ((v + (1 << 10)) >> 11)));
+    }
+}
+
 /// mix 3×3 `finish`, 2 satır / çağrı (dav1d `sgr_finish_filter1_2rows`): satır 0 `A/B`
 /// satırları `ap[0..3]`, satır 1 `ap[1..4]`; ortadaki iki satırın yüklemeleri paylaşılır.
 /// B tarafı u16 (`≤ 8192`, [`finish_filter_row1_neon`]). `h <= 1` ise yalnız satır 0.
 #[target_feature(enable = "neon")]
-fn finish_filter3_2satir_neon<const BPC: u32>(
-    tmp: &mut [i32; 2 * FILTER_OUT_STRIDE],
-    src0: Src<'_>,
-    src1: Src<'_>,
+fn finish_filter3_2satir_neon<const BPC: u32, const M: u8>(
+    cik_: &mut Cikis<'_>,
     ab: &Rows<4>,
     ap: [usize; 4],
     w: usize,
@@ -1499,7 +1603,6 @@ fn finish_filter3_2satir_neon<const BPC: u32>(
     let b = [&ab.s[ap[0]], &ab.s[ap[1]], &ab.s[ap[2]], &ab.s[ap[3]]];
     let a = [&ab.sq[ap[0]], &ab.sq[ap[1]], &ab.sq[ap[2]], &ab.sq[ap[3]]];
     let r256 = vdupq_n_s32(1 << 8);
-    let bpp = bpp_of(BPC);
     let iki = h > 1;
     let mut i = 0usize;
     while i + 8 <= w {
@@ -1513,13 +1616,15 @@ fn finish_filter3_2satir_neon<const BPC: u32>(
             let kose = vaddq_u16(vaddq_u16(u0.0, u0.2), vaddq_u16(d.0, d.2));
             vaddq_u16(vshlq_n_u16::<2>(cap), vmulq_n_u16(kose, 3))
         };
-        let s0 = load_px8_u16::<BPC>(src0.buf, src0.base + i * bpp);
+        let s0 = cik_.px8::<BPC>(0, i);
         let b0 = bsum(0);
         let (s1, b1) = if iki {
-            (load_px8_u16::<BPC>(src1.buf, src1.base + i * bpp), bsum(1))
+            (cik_.px8::<BPC>(1, i), bsum(1))
         } else {
             (s0, b0)
         };
+        let mut t0 = [vdupq_n_s32(0); 2];
+        let mut t1 = [vdupq_n_s32(0); 2];
         for half in 0..2 {
             let k = i + half * 4;
             let j = k + 1;
@@ -1539,13 +1644,14 @@ fn finish_filter3_2satir_neon<const BPC: u32>(
                 };
                 vshrq_n_s32::<9>(vaddq_s32(vsubq_s32(asm, vreinterpretq_s32_u32(carp)), r256))
             };
-            store_i32x4(chunk_mut::<i32, 4>(tmp, k), cik(b0, s0, asum(0)));
+            t0[half] = cik(b0, s0, asum(0));
             if iki {
-                store_i32x4(
-                    chunk_mut::<i32, 4>(tmp, FILTER_OUT_STRIDE + k),
-                    cik(b1, s1, asum(1)),
-                );
+                t1[half] = cik(b1, s1, asum(1));
             }
+        }
+        cik_.yaz8::<BPC, M>(0, i, (t0[0], t0[1]), s0);
+        if iki {
+            cik_.yaz8::<BPC, M>(1, i, (t1[0], t1[1]), s1);
         }
         i += 8;
     }
@@ -1559,19 +1665,16 @@ fn finish_filter3_2satir_neon<const BPC: u32>(
                 + (g(b0, j - 1) + g(b2, j - 1) + g(b0, j + 1) + g(b2, j + 1)) * 3;
             let y = (a1[j] + a1[j - 1] + a1[j + 1] + a0[j] + a2[j]) * 4
                 + (a0[j - 1] + a2[j - 1] + a0[j + 1] + a2[j + 1]) * 3;
-            let src = if t == 0 { src0 } else { src1 };
-            tmp[t * FILTER_OUT_STRIDE + i] =
-                coef::<BPC>((y - x * src.at::<BPC>(i as isize) + (1 << 8)) >> 9);
+            let sv = cik_.px1::<BPC>(t, i);
+            cik_.yaz1::<BPC, M>(t, i, (y - x * sv + (1 << 8)) >> 9, sv);
         }
         i += 1;
     }
 }
 
 #[target_feature(enable = "neon")]
-fn finish_filter2_neon<const BPC: u32>(
-    tmp: &mut [i32; 2 * FILTER_OUT_STRIDE],
-    src0: Src<'_>,
-    src1: Src<'_>,
+fn finish_filter2_neon<const BPC: u32, const M: u8>(
+    cik_: &mut Cikis<'_>,
     ab: &Rows<2>,
     ap: [usize; 2],
     w: usize,
@@ -1581,13 +1684,13 @@ fn finish_filter2_neon<const BPC: u32>(
     let (a0, a1) = (&ab.sq[ap[0]], &ab.sq[ap[1]]);
     let r256 = vdupq_n_s32(1 << 8);
     let r128 = vdupq_n_s32(1 << 7);
-    let bpp = bpp_of(BPC);
     let u = |r: &[u16; BUF_STRIDE], o: usize| load_u16x8(chunk::<u16, 8>(r, o));
 
     let mut i = 0usize;
     while i + 8 <= w {
-        let s8 = load_px8_u16::<BPC>(src0.buf, src0.base + i * bpp);
+        let s8 = cik_.px8::<BPC>(0, i);
         let j = i + 1;
+        let mut t = [vdupq_n_s32(0); 2];
         // B tarafı u16: `6·(2·256) + 5·(4·256) = 8192`.
         let b_mid = vaddq_u16(u(b0, j), u(b1, j));
         let b_side = vaddq_u16(
@@ -1622,8 +1725,9 @@ fn finish_filter2_neon<const BPC: u32>(
                 vsubq_s32(b_sum, vreinterpretq_s32_u32(carp)),
                 r256,
             ));
-            store_i32x4(chunk_mut::<i32, 4>(tmp, k), out0);
+            t[half] = out0;
         }
+        cik_.yaz8::<BPC, M>(0, i, (t[0], t[1]), s8);
         i += 8;
     }
     let g = |r: &[u16; BUF_STRIDE], k: usize| i32::from(r[k]);
@@ -1632,7 +1736,8 @@ fn finish_filter2_neon<const BPC: u32>(
         let a = (g(b0, j) + g(b1, j)) * 6
             + (g(b0, j - 1) + g(b1, j - 1) + g(b0, j + 1) + g(b1, j + 1)) * 5;
         let b = (a0[j] + a1[j]) * 6 + (a0[j - 1] + a1[j - 1] + a0[j + 1] + a1[j + 1]) * 5;
-        tmp[i] = coef::<BPC>((b - a * src0.at::<BPC>(i as isize) + (1 << 8)) >> 9);
+        let sv = cik_.px1::<BPC>(0, i);
+        cik_.yaz1::<BPC, M>(0, i, (b - a * sv + (1 << 8)) >> 9, sv);
         i += 1;
     }
 
@@ -1642,8 +1747,9 @@ fn finish_filter2_neon<const BPC: u32>(
 
     let mut i = 0usize;
     while i + 8 <= w {
-        let s8 = load_px8_u16::<BPC>(src1.buf, src1.base + i * bpp);
+        let s8 = cik_.px8::<BPC>(1, i);
         let j = i + 1;
+        let mut t = [vdupq_n_s32(0); 2];
         // `6·256 + 5·(2·256) = 4096`.
         let a_sum = vaddq_u16(
             vmulq_n_u16(u(b1, j), 6),
@@ -1671,16 +1777,17 @@ fn finish_filter2_neon<const BPC: u32>(
                 vsubq_s32(b_sum, vreinterpretq_s32_u32(carp)),
                 r128,
             ));
-            store_i32x4(chunk_mut::<i32, 4>(tmp, FILTER_OUT_STRIDE + k), out1);
+            t[half] = out1;
         }
+        cik_.yaz8::<BPC, M>(1, i, (t[0], t[1]), s8);
         i += 8;
     }
     while i < w {
         let j = i + 1;
         let a = g(b1, j) * 6 + (g(b1, j - 1) + g(b1, j + 1)) * 5;
         let b = a1[j] * 6 + (a1[j - 1] + a1[j + 1]) * 5;
-        tmp[FILTER_OUT_STRIDE + i] =
-            coef::<BPC>((b - a * src1.at::<BPC>(i as isize) + (1 << 7)) >> 8);
+        let sv = cik_.px1::<BPC>(1, i);
+        cik_.yaz1::<BPC, M>(1, i, (b - a * sv + (1 << 7)) >> 8, sv);
         i += 1;
     }
 }
@@ -1714,43 +1821,6 @@ fn weighted_row1_neon<const BPC: u32>(dst: &mut [u8], off: usize, t1: &[i32], w:
         let d = px::<BPC>(dst, o);
         put::<BPC>(dst, o, iclip_pixel::<BPC>(d + ((v + (1 << 10)) >> 11)));
         i += 1;
-    }
-}
-
-#[target_feature(enable = "neon")]
-fn weighted2_neon<const BPC: u32>(
-    dst: &mut [u8],
-    off: usize,
-    stride: usize,
-    t1: &[i32; 2 * FILTER_OUT_STRIDE],
-    t2: &[i32; 2 * FILTER_OUT_STRIDE],
-    w: usize,
-    h: usize,
-    w0: i32,
-    w1: i32,
-) {
-    let bpp = bpp_of(BPC);
-    let ust = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
-    for j in 0..h {
-        let row = off + j * stride;
-        let t = j * FILTER_OUT_STRIDE;
-        let mut i = 0usize;
-        while i + 8 <= w {
-            let d = load_px8_u16::<BPC>(dst, row + i * bpp);
-            let l =
-                |a: &[i32; 2 * FILTER_OUT_STRIDE], k: usize| load_i32x4(chunk::<i32, 4>(a, t + k));
-            let v0 = vmlaq_n_s32(vmulq_n_s32(l(t1, i), w0), l(t2, i), w1);
-            let v1 = vmlaq_n_s32(vmulq_n_s32(l(t1, i + 4), w0), l(t2, i + 4), w1);
-            store_px8_u16::<BPC>(dst, row + i * bpp, karistir8(d, v0, v1, ust));
-            i += 8;
-        }
-        while i < w {
-            let v = w0 * t1[t + i] + w1 * t2[t + i];
-            let o = row + i * bpp;
-            let d = px::<BPC>(dst, o);
-            put::<BPC>(dst, o, iclip_pixel::<BPC>(d + ((v + (1 << 10)) >> 11)));
-            i += 1;
-        }
     }
 }
 
@@ -1796,17 +1866,8 @@ fn finish1_2satir_neon<const BPC: u32>(
     w1: i32,
 ) {
     let r = *dst_row;
-    finish_filter3_2satir_neon::<BPC>(
-        tmp,
-        dst_src(dst, c, r),
-        dst_src(dst, c, r + 1),
-        ab,
-        *ap,
-        c.w,
-        2,
-    );
-    weighted_row1_neon::<BPC>(dst, r * c.stride, &tmp[..], c.w, w1);
-    weighted_row1_neon::<BPC>(dst, (r + 1) * c.stride, &tmp[FILTER_OUT_STRIDE..], c.w, w1);
+    let mut k = Cikis::yeni::<BPC>(dst, [r * c.stride, (r + 1) * c.stride], tmp, w1, 0);
+    finish_filter3_2satir_neon::<BPC, CIK_TEK>(&mut k, ab, *ap, c.w, 2);
     *dst_row += 2;
     ap.rotate_left(2);
 }
@@ -1824,21 +1885,9 @@ fn finish2_neon<const BPC: u32>(
 ) {
     let r = *dst_row;
     let r1 = if h > 1 { r + 1 } else { r };
-    finish_filter2_neon::<BPC>(
-        tmp,
-        dst_src(dst, c, r),
-        dst_src(dst, c, r1),
-        ab,
-        *ap,
-        c.w,
-        h,
-    );
-    weighted_row1_neon::<BPC>(dst, r * c.stride, &tmp[..], c.w, w0);
-    *dst_row += 1;
-    if h > 1 {
-        weighted_row1_neon::<BPC>(dst, (r + 1) * c.stride, &tmp[FILTER_OUT_STRIDE..], c.w, w0);
-        *dst_row += 1;
-    }
+    let mut k = Cikis::yeni::<BPC>(dst, [r * c.stride, r1 * c.stride], tmp, w0, 0);
+    finish_filter2_neon::<BPC, CIK_TEK>(&mut k, ab, *ap, c.w, h);
+    *dst_row += if h > 1 { 2 } else { 1 };
     ap.rotate_left(1);
 }
 
@@ -1852,32 +1901,15 @@ fn finish_mix_neon<const BPC: u32>(
     ab3: &Rows<4>,
     ap3: &mut [usize; 4],
     tmp5: &mut [i32; 2 * FILTER_OUT_STRIDE],
-    tmp3: &mut [i32; 2 * FILTER_OUT_STRIDE],
     h: usize,
     w0: i32,
     w1: i32,
 ) {
     let r = *dst_row;
     let r1 = if h > 1 { r + 1 } else { r };
-    finish_filter2_neon::<BPC>(
-        tmp5,
-        dst_src(dst, c, r),
-        dst_src(dst, c, r1),
-        ab5,
-        *ap5,
-        c.w,
-        h,
-    );
-    finish_filter3_2satir_neon::<BPC>(
-        tmp3,
-        dst_src(dst, c, r),
-        dst_src(dst, c, r1),
-        ab3,
-        *ap3,
-        c.w,
-        h,
-    );
-    weighted2_neon::<BPC>(dst, r * c.stride, c.stride, tmp5, tmp3, c.w, h, w0, w1);
+    let mut k = Cikis::yeni::<BPC>(dst, [r * c.stride, r1 * c.stride], tmp5, w0, w1);
+    finish_filter2_neon::<BPC, CIK_TMP>(&mut k, ab5, *ap5, c.w, h);
+    finish_filter3_2satir_neon::<BPC, CIK_MIX>(&mut k, ab3, *ap3, c.w, h);
     *dst_row += h;
     ap5.rotate_left(1);
     ap3.rotate_left(1);
@@ -2194,7 +2226,6 @@ fn sgr_mix_impl<const BPC: u32>(
     let mut ap5 = [0usize, 1];
     let mut ap3 = [0usize, 1, 2, 3];
     let mut tmp5 = [0i32; 2 * FILTER_OUT_STRIDE];
-    let mut tmp3 = [0i32; 2 * FILTER_OUT_STRIDE];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
@@ -2341,7 +2372,7 @@ fn sgr_mix_impl<const BPC: u32>(
             box5_vert_neon::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
             box3_vert_neon::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             finish_mix_neon::<BPC>(
-                dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 2, w0, w1,
+                dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, 2, w0, w1,
             );
             h -= 1;
             if h == 0 {
@@ -2400,7 +2431,7 @@ fn sgr_mix_impl<const BPC: u32>(
             box5_vert_neon::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
             box3_vert_neon::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             finish_mix_neon::<BPC>(
-                dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 2, w0, w1,
+                dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, 2, w0, w1,
             );
             h -= 1;
             if h == 0 {
@@ -2471,7 +2502,7 @@ fn sgr_mix_impl<const BPC: u32>(
             box5_vert_neon::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
             box3_vert_neon::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             finish_mix_neon::<BPC>(
-                dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 2, w0, w1,
+                dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, 2, w0, w1,
             );
             true
         }
@@ -2493,13 +2524,13 @@ fn sgr_mix_impl<const BPC: u32>(
         box3_vert_neon::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
         ap3.rotate_left(1);
         finish_mix_neon::<BPC>(
-            dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 1, w0, w1,
+            dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, 1, w0, w1,
         );
     } else {
         box5_vert_neon::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
         box3_vert_neon::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
         finish_mix_neon::<BPC>(
-            dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, &mut tmp3, 2, w0, w1,
+            dst, c, &mut dr, &ab5, &mut ap5, &ab3, &mut ap3, &mut tmp5, 2, w0, w1,
         );
     }
 }
