@@ -512,13 +512,13 @@ pub(super) fn itx8_add<const TX: usize, const TP: usize>(
         & (tx.index() == TX)
         & (txtp.index() == TP)
         & (coeff.len() >= 1024)
-        & ((eob < w * h) | (TP == 16))
+        & ((eob < w.min(32) * h.min(32)) | (TP == 16))
         & (w..=1 << 30).contains(&ds)
         & (dst.len() >= (h - 1) * d32 + w);
     if !ok {
         return itx_add::<8>(dst, ds, coeff, eob, tx, txtp, bd);
     }
-    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`itx::itx_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: yukarıdaki denetim `TX` / `TP` hücresini, `coeff ≥ 1024`, `eob < w·h` (WHT hariç; bu boyutlarda `sw·sh = w·h`) ve hedefte `h` satır × `w` baytı (`(h − 1)·ds + w ≤ dst.len()`, `ds ≤ 2^30`) doğruladı; gövde erişimleri dilim/dizi denetimlidir. (3) hizalama/takma ad: `dst` ve `coeff` ayrı `&mut`; ödünç kuralları çakışmayı dışlar.
+    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`itx::itx_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: yukarıdaki denetim `TX` / `TP` hücresini, `coeff ≥ 1024`, `eob < sw·sh` (`sw = min(w, 32)`, `sh = min(h, 32)`; WHT hariç) ve hedefte `h` satır × `w` baytı (`(h − 1)·ds + w ≤ dst.len()`, `ds ≤ 2^30`) doğruladı; gövde erişimleri dilim/dizi denetimlidir. (3) hizalama/takma ad: `dst` ve `coeff` ayrı `&mut`; ödünç kuralları çakışmayı dışlar.
     unsafe { super::itx8::govde::<TX, TP>(dst, d32, coeff, eob) }
 }
 

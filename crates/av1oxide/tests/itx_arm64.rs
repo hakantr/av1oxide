@@ -952,12 +952,12 @@ mod arm {
         assert!(sayac >= (12 + 16 + 16) * 4, "sayaç {sayac}");
     }
 
-    /// dav1d `itx.S` 32'lik aile `eob` dilimleri (`eob_32x32` / `eob_16x32` /
+    /// dav1d `itx.S` 32'lik ve 64'lük aile `eob` dilimleri (`eob_32x32` / `eob_16x32` /
     /// `eob_16x32_shortside` / `eob_8x32`): 8 bpc `i16` yuvalarında `eob < esik[m − 1]` iken
     /// `m`. ve sonraki 8'lik gruplar okunmaz (DCT: satır grupları; IDTX: `max(r, c) ≥ m`
     /// blokları). Eşiğin bir altında oradaki çöp çıktıyı değiştirmez; eşikte değiştirir.
     #[test]
-    fn p53_itx8_eob_dilimleri_32_asm_gibi() {
+    fn p53_itx8_eob_dilimleri_32_64_asm_gibi() {
         let _g = DEVRI_KILIT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -975,13 +975,19 @@ mod arm {
                 (TxSize::Rtx16x32, _) | (TxSize::Rtx32x16, true) => &[36, 151, 279],
                 (TxSize::Rtx32x16, false) => &[36],
                 (TxSize::Rtx8x32, _) | (TxSize::Rtx32x8, true) => &[43, 107, 171],
+                (TxSize::Tx64x64 | TxSize::Rtx64x32 | TxSize::Rtx32x64, _) => &[36, 136, 300],
+                (TxSize::Rtx16x64, _) => &[36, 151, 279],
+                (TxSize::Rtx64x16, _) => &[36],
                 _ => continue,
             };
             let (w, h) = (tx.width(), tx.height());
-            let n = w * h;
+            // Katsayılar en çok 32×32 (`coeff[x·sh + y]`).
+            let (sw, sh) = (w.min(32), h.min(32));
+            let n = sw * sh;
+            let sinir = if iden { sw.max(sh) } else { sh };
             for (m1, &e) in esik.iter().enumerate() {
                 let m = m1 + 1;
-                if 8 * m >= w.max(h) {
+                if 8 * m >= sinir {
                     continue;
                 }
                 for tekrar in 0..3 {
@@ -991,12 +997,12 @@ mod arm {
                     }
                     let mut kesik = tam;
                     for (i, v) in kesik.iter_mut().take(n).enumerate() {
-                        let (x, y) = (i / h, i % h);
+                        let (x, y) = (i / sh, i % sh);
                         if y >= 8 * m || (iden && x >= 8 * m) {
                             *v = 0;
                         }
                     }
-                    let taban: Vec<u8> = (0..n).map(|_| r.aralik(0, 255) as u8).collect();
+                    let taban: Vec<u8> = (0..w * h).map(|_| r.aralik(0, 255) as u8).collect();
                     let kos = |c: &[i32; 1024], eob: usize| {
                         let (mut d, mut c) = (taban.clone(), *c);
                         tn[tx.index()][tt.index()](&mut d, w, &mut c, eob, tx, tt, BitDepth::Eight);
@@ -1017,8 +1023,8 @@ mod arm {
                 }
             }
         }
-        // DCT: 3 + 3 + 1 + 3; IDTX: 3 + 3 + 3 + 3 + 3 dilim; her biri 3 tekrar.
-        assert_eq!(sayac, (10 + 15) * 3, "sayaç {sayac}");
+        // DCT 32: 3 + 3 + 1 + 3; DCT 64: 3 + 3 + 3 + 3 + 1; IDTX: 5 × 3 dilim; her biri 3 tekrar.
+        assert_eq!(sayac, (10 + 13 + 15) * 3, "sayaç {sayac}");
     }
 
     #[test]
