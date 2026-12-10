@@ -35,7 +35,7 @@ use crate::dsp::ipred::{
     cfl_ac_skaler_devret, cfl_ac_sozlesmesi, cfl_pred_skaler_devret, cfl_pred_sozlesmesi,
     pal_pred_skaler_devret, pal_pred_sozlesmesi,
 };
-use crate::dsp::itx::{TxSize, TxType, itx_skaler_devret, itx8_sozlesmesi, itx16_sozlesmesi};
+use crate::dsp::itx::{TxSize, TxType, itx_skaler_devret};
 use crate::dsp::lf::{
     LfMask, LimLut, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
 };
@@ -431,17 +431,112 @@ pub(super) fn itx_add<const BPC: u32>(
     txtp: TxType,
     bd: BitDepth,
 ) {
-    let ok = bd.bits() == BPC
-        && if BPC == 8 {
-            itx8_sozlesmesi(dst.len(), ds, coeff.len(), eob, tx, txtp)
-        } else {
-            itx16_sozlesmesi(dst.len(), ds, coeff.len(), eob, tx, txtp)
-        };
-    if !ok {
+    if !itx_sozlesme_hizli::<BPC>(dst.len(), ds, coeff.len(), eob, tx, txtp, bd) {
         return itx_skaler_devret::<BPC>(dst, ds, coeff, eob, tx, txtp);
     }
-    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`itx::itx_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: `itx8_sozlesmesi`/`itx16_sozlesmesi` desteklenen hücreyi, `coeff ≥ 1024`, `eob < sw·sh` ve hedefte `h` satır × `w` pikseli O(1) denetledi; gövde erişimleri dilim/dizi denetimlidir. (3) hizalama/takma ad: `dst` ve `coeff` ayrı `&mut`; ödünç kuralları çakışmayı dışlar.
+    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`itx::itx_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: `itx_sozlesme_hizli` (= `itx8_sozlesmesi` / `itx16_sozlesmesi`) desteklenen hücreyi, `coeff ≥ 1024`, `eob < sw·sh` ve hedefte `h` satır × `w` pikseli O(1) denetledi; gövde erişimleri dilim/dizi denetimlidir. (3) hizalama/takma ad: `dst` ve `coeff` ayrı `&mut`; ödünç kuralları çakışmayı dışlar.
     unsafe { super::itx::itx_neon::<BPC>(dst, ds, coeff, eob, tx, txtp) }
+}
+
+/// `is_supported(tx, txtp)` bit maskesi (`[tx]` → tür bitleri), derleme zamanında.
+const ITX_DESTEK: [u32; 19] = {
+    let mut t = [0u32; 19];
+    let mut i = 0;
+    while i < 19 {
+        let mut k = 0;
+        while k < 17 {
+            if let (Some(tx), Some(tp)) = (TxSize::from_index(i), TxType::from_index(k))
+                && crate::dsp::itx::is_supported(tx, tp)
+            {
+                t[i] |= 1 << k;
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
+/// `itx8_sozlesmesi` / `itx16_sozlesmesi` + bit derinliği denetiminin satır içi, dalsız eşdeğeri
+/// (koşullar `&` ile birleşir; tek dal sonuçtadır). Eşdeğerlik `tests/itx_arm64.rs`'de
+/// rastgele ve sınır girdileriyle ortak işlevlere karşı doğrulanır.
+#[inline(always)]
+#[must_use]
+pub fn itx_sozlesme_hizli<const BPC: u32>(
+    dst_len: usize,
+    ds: usize,
+    coeff_len: usize,
+    eob: usize,
+    tx: TxSize,
+    txtp: TxType,
+    bd: BitDepth,
+) -> bool {
+    let bpp = if BPC == 8 { 1 } else { 2 };
+    let (w, h) = (tx.width(), tx.height());
+    let wb = w * bpp;
+    let swsh = w.min(32) * h.min(32);
+    let destek = (ITX_DESTEK[tx.index()] >> txtp.index()) & 1 != 0;
+    let eob_ok = (eob < swsh) | (txtp == TxType::WhtWht) | ((txtp == TxType::DctDct) & (eob == 0));
+    let adim_ok = (ds >= wb) & (ds <= 1 << 30) & ((BPC == 8) | (ds & 1 == 0));
+    let boy_ok = dst_len >= (h - 1).wrapping_mul(ds).wrapping_add(wb);
+    (bd.bits() == BPC) & destek & (coeff_len >= 1024) & eob_ok & adim_ok & boy_ok
+}
+
+/// 8 bpc `TX_4X4` yuvası (`TP` = tür dizini; dav1d `inv_txfm_add_*_4x4_8bpc_neon`): `i16`
+/// yazmaç gövdesi ([`super::itx8`]). Yuva dışı çağrı (başka `tx` / tür / bit derinliği) ya da
+/// sözleşme dışı girdi genel köprüye ([`itx_add`]) gider.
+pub(super) fn itx4x4_add<const TP: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    coeff: &mut [i32],
+    eob: usize,
+    tx: TxSize,
+    txtp: TxType,
+    bd: BitDepth,
+) {
+    use super::itx8 as k8;
+    // `ds ≤ 2^30` iken `d32 == ds`; `u32` genişliği derleyiciye `3·d32 + 4`'ün taşmadığını
+    // gösterir, böylece gövdedeki satır sınır denetimleri bu sözleşmeyle birleşip kalkar.
+    let d32 = ds as u32 as usize;
+    let ok = (bd == BitDepth::Eight)
+        & (tx == TxSize::Tx4x4)
+        & (txtp.index() == TP)
+        & (coeff.len() >= 1024)
+        & ((eob < 16) | (TP == 16))
+        & (4..=1 << 30).contains(&ds)
+        & (dst.len() >= 3 * d32 + 4);
+    if !ok {
+        return itx_add::<8>(dst, ds, coeff, eob, tx, txtp, bd);
+    }
+    let ds = d32;
+    macro_rules! tur {
+        ($y:ident, $d:ident) => {
+            k8::itx4x4::<{ k8::$y }, { k8::$d }>(dst, ds, coeff)
+        };
+    }
+    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`itx::itx_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: yukarıdaki denetim `TX_4X4` / `TP` hücresini, `coeff ≥ 1024`, `eob < 16` (WHT hariç) ve hedefte 4 satır × 4 baytı (`3·ds + 4 ≤ dst.len()`, `ds ≤ 2^30`) doğruladı; gövde erişimleri dilim/dizi denetimlidir. (3) hizalama/takma ad: `dst` ve `coeff` ayrı `&mut`; ödünç kuralları çakışmayı dışlar.
+    unsafe {
+        match TP {
+            0 if eob == 0 => k8::dc4x4(dst, ds, coeff),
+            0 => tur!(DCT, DCT),
+            1 => tur!(DCT, ADST),
+            2 => tur!(ADST, DCT),
+            3 => tur!(ADST, ADST),
+            4 => tur!(DCT, FLIP),
+            5 => tur!(FLIP, DCT),
+            6 => tur!(FLIP, FLIP),
+            7 => tur!(FLIP, ADST),
+            8 => tur!(ADST, FLIP),
+            9 => tur!(IDEN, IDEN),
+            10 => tur!(IDEN, DCT),
+            11 => tur!(DCT, IDEN),
+            12 => tur!(IDEN, ADST),
+            13 => tur!(ADST, IDEN),
+            14 => tur!(IDEN, FLIP),
+            15 => tur!(FLIP, IDEN),
+            _ => k8::wht4x4(dst, ds, coeff),
+        }
+    }
 }
 
 // ============================================================================

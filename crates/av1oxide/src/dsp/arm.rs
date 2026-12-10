@@ -33,6 +33,8 @@ mod ipred8;
 #[cfg(target_arch = "aarch64")]
 pub mod itx;
 #[cfg(target_arch = "aarch64")]
+mod itx8;
+#[cfg(target_arch = "aarch64")]
 pub mod itx_1d;
 pub mod itx_alanlari;
 #[cfg(target_arch = "aarch64")]
@@ -614,9 +616,9 @@ fn itx_neon_entry(candidate: &IsaCandidate, neon: NeonToken) -> Option<IsaEntry>
         .chain(core::iter::once(TxType::WhtWht))
         .find(|t| t.dav1d_name() == tur_ad)?;
     let f = match candidate.bit_depth {
-        8 => itx::itx_fn::<8>(neon),
-        10 => itx::itx_fn::<10>(neon),
-        12 => itx::itx_fn::<12>(neon),
+        8 => itx::itx_fn::<8>(neon, *tx, tur),
+        10 => itx::itx_fn::<10>(neon, *tx, tur),
+        12 => itx::itx_fn::<12>(neon, *tx, tur),
         _ => return None,
     };
     Some(IsaEntry::Itx(tx.index(), tur.index(), f))

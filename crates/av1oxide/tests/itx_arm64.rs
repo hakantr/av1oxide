@@ -25,10 +25,12 @@ mod arm {
     use super::common::sentinel::{OverReadProbe, SentinelBuffer};
     use av1oxide::cpu::CpuFlags;
     use av1oxide::dsp::DspDispatch;
+    use av1oxide::dsp::arm::itx::i16_yuvasi;
     use av1oxide::dsp::arm::itx_alanlari::ITX_NEON_ALANLARI;
     use av1oxide::dsp::itx::{
         ItxDsp, TX_SIZES, TX_TYPES, TxSize, TxType, is_supported, itx_skaler_devir_sayisi,
     };
+    use av1oxide::dsp::scalar::itx_1d::Tx1dType;
     use av1oxide::frame::BitDepth;
     use std::fs::File;
     use std::io::{BufReader, Read};
@@ -132,10 +134,15 @@ mod arm {
         if v == 0 { 13_579 } else { v }
     }
 
+    /// `asm8`: 8 bpc `i16` yuvalarının (`i16_yuvasi`) beklenen çıktısı dav1d ARM asm oracle'ı
+    /// `itx-{profile}-8-asm-expect.bin`'den okunur (uyumsuz uç küme; C ile farkı dav1d'nin kendi
+    /// asm'inde de vardır). Dosya yoksa o yuvaların piksel karşılaştırması ATLANDI olarak geçilir
+    /// (katsayı sözleşmesi yine denetlenir).
     fn dogrula_c_oracle_kumesi(
         dir: &Path,
         profile_name: &str,
         neon: &DspDispatch,
+        asm8: bool,
     ) -> Option<usize> {
         let mut toplam_kayit = 0usize;
         for (bpc, bd) in [
@@ -167,6 +174,34 @@ mod arm {
             let _ = read_u8(&mut exp);
             assert_eq!(read_u16(&mut exp), 0);
             assert_eq!(read_u32(&mut exp), count);
+
+            let asm_yol = dir.join(format!("itx-{profile_name}-{bpc}-asm-expect.bin"));
+            let mut asm = if asm8 && bpc == 8 {
+                if let Ok(f) = File::open(&asm_yol) {
+                    let mut a = BufReader::new(f);
+                    a.read_exact(&mut magic).expect("ITXE magic (asm)");
+                    assert_eq!(&magic, b"ITXE");
+                    assert_eq!(read_u32(&mut a), 1);
+                    assert_eq!(read_u8(&mut a), bpc);
+                    let _ = read_u8(&mut a);
+                    assert_eq!(read_u16(&mut a), 0);
+                    assert_eq!(read_u32(&mut a), count);
+                    Some(a)
+                } else {
+                    on_kosul::eksik(
+                        "itx_arm64::dogrula_c_oracle_kumesi(asm8)",
+                        Neden::OracleVerisiYok,
+                        &format!(
+                            "{} yok: 8 bpc i16 yuvalarının piksel karşılaştırması atlandı",
+                            asm_yol.display()
+                        ),
+                    );
+                    None
+                }
+            } else {
+                None
+            };
+            let asm_yok = asm8 && bpc == 8 && asm.is_none();
 
             let tablo = neon.for_bit_depth(bd).itx().itxfm_add;
             let bpp = if bpc == 8 { 1 } else { 2 };
@@ -217,6 +252,14 @@ mod arm {
                 let e_eob = usize::from(read_u16(&mut exp));
                 let _ = read_u16(&mut exp);
                 assert_eq!((e_tx, e_txtp, e_bpc, e_eob), (tx_u8, txtp_u8, bpc, eob));
+                if let Some(a) = asm.as_mut() {
+                    let b = [read_u8(a), read_u8(a), read_u8(a)];
+                    let _ = read_u8(a);
+                    let e = usize::from(read_u16(a));
+                    let _ = read_u16(a);
+                    assert_eq!((b[0], b[1], b[2], e), (tx_u8, txtp_u8, bpc, eob));
+                }
+                let i16_yuva = asm8 && i16_yuvasi(u32::from(bpc), tx, txtp);
 
                 let mut st = pix_seed(rec, bpc);
                 let variant = if profile == 0 { (rec % 6) as u8 } else { 0xff };
@@ -242,7 +285,13 @@ mod arm {
                 f(d_slice, stride, &mut coeff, eob, tx, txtp, bd);
 
                 for p in 0..w * h {
-                    let want = read_u16(&mut exp);
+                    let want_c = read_u16(&mut exp);
+                    let want_asm = asm.as_mut().map(read_u16);
+                    let want = match (i16_yuva, want_asm) {
+                        (true, Some(v)) => v,
+                        (true, None) if asm_yok => continue,
+                        _ => want_c,
+                    };
                     let got = if bpc == 8 {
                         u16::from(d_slice[p])
                     } else {
@@ -250,7 +299,7 @@ mod arm {
                     };
                     assert_eq!(
                         got, want,
-                        "{profile_name} bpc={bpc} rec={rec} {tx:?}/{txtp:?} eob={eob} piksel {p}"
+                        "{profile_name} bpc={bpc} rec={rec} {tx:?}/{txtp:?} eob={eob} piksel {p} (i16/asm={i16_yuva})"
                     );
                 }
 
@@ -386,11 +435,17 @@ mod arm {
                     sb.write_data(&taban);
                     fn_n(sb.data_mut(), ds, &mut c, eob, tx, tt, bd);
                     sb.verify().expect("itx sentinel");
-                    assert_eq!(
-                        sb.data(),
-                        &d_ref[..],
-                        "itx bd={bd:?} {tx:?}/{tt:?} kip={kip} eob={eob}"
-                    );
+                    // 8 bpc `i16` yuvaları: bu desenler (±cf_max, eob ötesinde katsayı) uyumsuz
+                    // girdidir; piksel birebirliği yalnız geçerli girdide istenir
+                    // (`p53_itx8_gecerli_katsayi_skaler_bit_exact`) ve uç kümede dav1d ARM asm
+                    // oracle'ıyla denetlenir. Sentinel, katsayı sözleşmesi ve devir yokluğu burada.
+                    if !i16_yuvasi(bd.bits(), tx, tt) {
+                        assert_eq!(
+                            sb.data(),
+                            &d_ref[..],
+                            "itx bd={bd:?} {tx:?}/{tt:?} kip={kip} eob={eob}"
+                        );
+                    }
                     assert_eq!(
                         c[..],
                         c_ref[..],
@@ -408,6 +463,429 @@ mod arm {
         assert!(sayac > 3 * 155 * 14);
     }
 
+    // --- Geçerli katsayı üreteci (checkasm `ftx` + `copy_subcoefs` düzeni; tamsayı ileri dönüşüm) ---
+
+    const COS128: [i64; 65] = [
+        4096, 4095, 4091, 4085, 4076, 4065, 4052, 4036, 4017, 3996, 3973, 3948, 3920, 3889, 3857,
+        3822, 3784, 3745, 3703, 3659, 3612, 3564, 3513, 3461, 3406, 3349, 3290, 3229, 3166, 3102,
+        3035, 2967, 2896, 2824, 2751, 2675, 2598, 2520, 2440, 2359, 2276, 2191, 2106, 2019, 1931,
+        1842, 1751, 1660, 1567, 1474, 1380, 1285, 1189, 1092, 995, 897, 799, 700, 601, 501, 401,
+        301, 201, 101, 0,
+    ];
+    const SIN9: [i64; 9] = [0, 1401, 2633, 3547, 4034, 4034, 3547, 2633, 1401];
+    const SCALE4096: [i64; 9] = [16384, 11585, 8192, 5793, 4096, 1448, 1024, 362, 256];
+
+    fn cos128(k: usize) -> i64 {
+        let m = k & 255;
+        if m <= 64 {
+            COS128[m]
+        } else if m <= 128 {
+            -COS128[128 - m]
+        } else if m <= 192 {
+            -COS128[m - 128]
+        } else {
+            COS128[256 - m]
+        }
+    }
+
+    fn sin9(k: usize) -> i64 {
+        let m = k % 18;
+        if m < 9 { SIN9[m] } else { -SIN9[m - 9] }
+    }
+
+    fn fwd_1d(kind: Tx1dType, out: &mut [i64], inp: &[i64], sz: usize) {
+        match kind {
+            Tx1dType::Dct => {
+                let step = 64 / sz;
+                for (i, o) in out[..sz].iter_mut().enumerate() {
+                    let mut t: i64 = (0..sz)
+                        .map(|j| inp[j] * cos128((2 * j + 1) * i * step))
+                        .sum();
+                    if i == 0 {
+                        t = (t * 2896 + 2048) >> 12;
+                    }
+                    *o = (t + 2048) >> 12;
+                }
+            }
+            Tx1dType::Adst | Tx1dType::FlipAdst => {
+                for (i, o) in out[..sz].iter_mut().enumerate() {
+                    let t: i64 = if sz == 4 {
+                        (0..4).map(|j| inp[j] * sin9((j + 1) * (2 * i + 1))).sum()
+                    } else {
+                        let step = 32 / sz;
+                        (0..sz)
+                            .map(|j| inp[j] * cos128((2 * j + 1) * (2 * i + 1) * step + 192))
+                            .sum()
+                    };
+                    *o = (t + 2048) >> 12;
+                }
+            }
+            Tx1dType::Identity => out[..sz].copy_from_slice(&inp[..sz]),
+        }
+    }
+
+    /// dav1d tarama sırası (`tables::decode::SCAN_*`, `SCAN_INDEX`): tarama dizini `n` → `rc`
+    /// (katsayı tamponu dizini `x·sh + y`). Sınıf: 2D tarama, H (`rc = n`), V (devrik).
+    fn rc_of(tx: TxSize, tt: TxType, n: usize) -> usize {
+        use av1oxide::tables::decode as t;
+        let (sw, sh) = (tx.width().min(32), tx.height().min(32));
+        let (yatay, dikey) = tt.tx1d();
+        if dikey == Tx1dType::Identity && yatay != Tx1dType::Identity {
+            n
+        } else if yatay == Tx1dType::Identity && dikey != Tx1dType::Identity {
+            let (rcx, rcy) = (n / sw, n % sw);
+            rcy * sh + rcx
+        } else {
+            let tablolar: [&[u16]; 14] = [
+                &t::SCAN_4X4,
+                &t::SCAN_4X8,
+                &t::SCAN_4X16,
+                &t::SCAN_8X4,
+                &t::SCAN_8X8,
+                &t::SCAN_8X16,
+                &t::SCAN_8X32,
+                &t::SCAN_16X4,
+                &t::SCAN_16X8,
+                &t::SCAN_16X16,
+                &t::SCAN_16X32,
+                &t::SCAN_32X8,
+                &t::SCAN_32X16,
+                &t::SCAN_32X32,
+            ];
+            usize::from(tablolar[usize::from(t::SCAN_INDEX[tx.index()])][n])
+        }
+    }
+
+    /// Kalıntı `[-255, 255]` → iki boyutlu ileri dönüşüm (checkasm `ftx` ölçeği) → sol üst
+    /// `sw × sh` katsayı; tarama dizini `eob`'dan sonrası sıfır (çözücünün ürettiği düzen).
+    fn gecerli_katsayi(tx: TxSize, tt: TxType, eob: usize, r: &mut Rng) -> [i32; 1024] {
+        let (w, h) = (tx.width(), tx.height());
+        let (sw, sh) = (w.min(32), h.min(32));
+        let scale = SCALE4096[(w * h).trailing_zeros() as usize - 4];
+        let (yatay, dikey) = tt.tx1d();
+        let mut temp = vec![0i64; w * h];
+        let mut out = vec![0i64; w * h];
+        for i in 0..h {
+            let inp: Vec<i64> = (0..w).map(|_| r.aralik(-255, 255)).collect();
+            let mut t = vec![0i64; w];
+            fwd_1d(yatay, &mut t, &inp, w);
+            for (j, &tj) in t.iter().enumerate() {
+                temp[j * h + i] = (tj * scale + 2048) >> 12;
+            }
+        }
+        for i in 0..w {
+            fwd_1d(
+                dikey,
+                &mut out[i * h..i * h + h],
+                &temp[i * h..i * h + h],
+                h,
+            );
+        }
+        let mut c = [0i32; 1024];
+        for x in 0..sw {
+            for y in 0..sh {
+                c[x * sh + y] = out[x * h + y].clamp(-32768, 32767) as i32;
+            }
+        }
+        for n in eob + 1..sw * sh {
+            c[rc_of(tx, tt, n)] = 0;
+        }
+        c
+    }
+
+    /// 8 bpc: uyumlu girdide (ileri dönüşümle üretilmiş katsayı, tarama sırasına göre eob kesimi)
+    /// bütün 156 yuva skalerle **bit-birebir** (`i16` yollar dahil; AV1 §7.13.3 kanıtı
+    /// `dsp/arm/itx8.rs`). eob adayları: 0, 1, dav1d eob eşiklerinin (`itx.S` `eob_*`, `eob_half`)
+    /// ±1'i, rastgele, `sw·sh − 1`. Ek: DC-only `±cf_max` (`32767`, `−32768`).
+    #[test]
+    fn p53_itx8_gecerli_katsayi_skaler_bit_exact() {
+        let _g = DEVRI_KILIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let neon = DspDispatch::select(CpuFlags::detect());
+        let skaler = DspDispatch::select(CpuFlags::NONE);
+        let devir0 = itx_skaler_devir_sayisi();
+        let tn = neon.for_bit_depth(BitDepth::Eight).itx().itxfm_add;
+        let ts = skaler.for_bit_depth(BitDepth::Eight).itx().itxfm_add;
+        let mut r = Rng(0x5EED_17A8_0C0F_FEE5);
+        let mut sayac = 0usize;
+        const ESIKLER: [usize; 13] = [8, 10, 29, 32, 36, 43, 64, 107, 136, 151, 171, 279, 300];
+        for (tx, tt) in hucreler() {
+            if tt == TxType::WhtWht {
+                continue;
+            }
+            let (w, h) = (tx.width(), tx.height());
+            let n = w.min(32) * h.min(32);
+            let mut eoblar = vec![0usize, 1, n - 1, r.aralik(0, n as i64 - 1) as usize];
+            for e in ESIKLER {
+                for d in [e.wrapping_sub(1), e, e + 1] {
+                    if d < n {
+                        eoblar.push(d);
+                    }
+                }
+            }
+            for &eob in &eoblar {
+                for tekrar in 0..3 {
+                    let mut c = gecerli_katsayi(tx, tt, eob, &mut r);
+                    if eob == 0 && tt == TxType::DctDct && tekrar < 2 {
+                        c[0] = if tekrar == 0 { 32767 } else { -32768 };
+                    }
+                    let ds = w + (r.next() % 4) as usize;
+                    let dlen = (h - 1) * ds + w;
+                    let mut taban = vec![0xA5u8; dlen];
+                    for y in 0..h {
+                        for x in 0..w {
+                            taban[y * ds + x] = match (x + y + tekrar) & 3 {
+                                0 => 0,
+                                1 => 255,
+                                _ => r.aralik(0, 255) as u8,
+                            };
+                        }
+                    }
+                    let (mut c_ref, mut d_ref) = (c, taban.clone());
+                    ts[tx.index()][tt.index()](
+                        &mut d_ref,
+                        ds,
+                        &mut c_ref,
+                        eob,
+                        tx,
+                        tt,
+                        BitDepth::Eight,
+                    );
+                    let mut sb = SentinelBuffer::with_defaults(dlen);
+                    sb.write_data(&taban);
+                    tn[tx.index()][tt.index()](
+                        sb.data_mut(),
+                        ds,
+                        &mut c,
+                        eob,
+                        tx,
+                        tt,
+                        BitDepth::Eight,
+                    );
+                    sb.verify().expect("itx8 sentinel");
+                    assert_eq!(
+                        sb.data(),
+                        &d_ref[..],
+                        "itx8 geçerli {tx:?}/{tt:?} eob={eob} tekrar={tekrar} (i16={})",
+                        i16_yuvasi(8, tx, tt)
+                    );
+                    assert_eq!(
+                        c[..],
+                        c_ref[..],
+                        "itx8 geçerli katsayı tamponu {tx:?}/{tt:?} eob={eob}"
+                    );
+                    sayac += 1;
+                }
+            }
+        }
+        assert_eq!(
+            itx_skaler_devir_sayisi(),
+            devir0,
+            "geçerli girdide skaler devir olmamalı"
+        );
+        assert!(sayac > 155 * 3 * 4, "sayaç {sayac}");
+    }
+
+    /// ARM giriş köprüsünün satır içi dalsız sözleşmesi (`giris::itx_sozlesme_hizli`) ortak
+    /// `itx8_sozlesmesi` / `itx16_sozlesmesi` + bit derinliği denetimiyle her girdide aynı.
+    #[test]
+    fn p53_itx_satir_ici_sozlesme_ortak_ile_ayni() {
+        use av1oxide::dsp::arm::giris::itx_sozlesme_hizli;
+        use av1oxide::dsp::itx::{itx8_sozlesmesi, itx16_sozlesmesi};
+        let mut r = Rng(0xC0DE_5A3E_9911_7733);
+        let mut n = 0usize;
+        for tx in TX_SIZES {
+            for tt in TX_TYPES
+                .iter()
+                .copied()
+                .chain(core::iter::once(TxType::WhtWht))
+            {
+                let (w, h) = (tx.width(), tx.height());
+                let swsh = w.min(32) * h.min(32);
+                for _ in 0..400 {
+                    let eob = match r.next() % 5 {
+                        0 => 0,
+                        1 => swsh - 1,
+                        2 => swsh,
+                        3 => swsh + (r.next() % 3) as usize,
+                        _ => (r.next() % (swsh as u64 + 2)) as usize,
+                    };
+                    let ds = match r.next() % 6 {
+                        0 => w,
+                        1 => 2 * w,
+                        2 => 2 * w - 1,
+                        3 => (1 << 30) + (r.next() % 2) as usize,
+                        4 => w.saturating_sub(1),
+                        _ => w + (r.next() % 70) as usize,
+                    };
+                    let cl = [1023usize, 1024, 4096][(r.next() % 3) as usize];
+                    for bpp in [1usize, 2] {
+                        let gerek = (h - 1).wrapping_mul(ds).wrapping_add(w * bpp);
+                        let dl = match r.next() % 4 {
+                            0 => gerek,
+                            1 => gerek.wrapping_sub(1),
+                            2 => gerek.wrapping_add(5),
+                            _ => (r.next() % 9000) as usize,
+                        };
+                        for bd in [BitDepth::Eight, BitDepth::Ten, BitDepth::Twelve] {
+                            let (hiz, ortak) = if bpp == 1 {
+                                (
+                                    itx_sozlesme_hizli::<8>(dl, ds, cl, eob, tx, tt, bd),
+                                    bd == BitDepth::Eight
+                                        && itx8_sozlesmesi(dl, ds, cl, eob, tx, tt),
+                                )
+                            } else {
+                                (
+                                    itx_sozlesme_hizli::<10>(dl, ds, cl, eob, tx, tt, bd),
+                                    bd == BitDepth::Ten
+                                        && itx16_sozlesmesi(dl, ds, cl, eob, tx, tt),
+                                )
+                            };
+                            assert_eq!(
+                                hiz, ortak,
+                                "{tx:?}/{tt:?} dl={dl} ds={ds} cl={cl} eob={eob} {bd:?}"
+                            );
+                            n += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(n, 19 * 17 * 400 * 6);
+    }
+
+    /// Her yuvada (3 bpc × 156 hücre) sözleşme sınırları: en küçük geçerli `dst` boyu sözleşme
+    /// içidir (devir yok), bir bayt eksiği / `eob = sw·sh` / `coeff.len() = 1023` paniksiz
+    /// skalere devreder (sayaç +1). Ayrıca yuvaya başka `tx` verilirse sonuç skalerle aynıdır.
+    #[test]
+    fn p53_itx_yuva_basina_sozlesme_sinirlari() {
+        let _g = DEVRI_KILIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let neon = DspDispatch::select(CpuFlags::detect());
+        let skaler = DspDispatch::select(CpuFlags::NONE);
+        for bd in [BitDepth::Eight, BitDepth::Ten, BitDepth::Twelve] {
+            let bpp = if bd == BitDepth::Eight { 1 } else { 2 };
+            let tn = neon.for_bit_depth(bd).itx().itxfm_add;
+            let ts = skaler.for_bit_depth(bd).itx().itxfm_add;
+            for (tx, tt) in hucreler() {
+                let (w, h) = (tx.width(), tx.height());
+                let n = w.min(32) * h.min(32);
+                let f = tn[tx.index()][tt.index()];
+                let ds = w * bpp + 2 * bpp;
+                let gerek = (h - 1) * ds + w * bpp;
+                let mut c = [0i32; 1024];
+                c[0] = 64;
+                let eob_ic = if tt == TxType::WhtWht { 0 } else { n - 1 };
+
+                let d0 = itx_skaler_devir_sayisi();
+                let mut dst = vec![128u8; gerek];
+                f(&mut dst, ds, &mut c.clone(), eob_ic, tx, tt, bd);
+                assert_eq!(
+                    itx_skaler_devir_sayisi(),
+                    d0,
+                    "en küçük boy {bd:?} {tx:?}/{tt:?}"
+                );
+
+                let mut kisa = vec![128u8; gerek - 1];
+                f(&mut kisa, ds, &mut c.clone(), eob_ic, tx, tt, bd);
+                assert_eq!(
+                    itx_skaler_devir_sayisi(),
+                    d0 + 1,
+                    "boy − 1 {bd:?} {tx:?}/{tt:?}"
+                );
+
+                let mut kc = vec![0i32; 1023];
+                kc[0] = 64;
+                f(&mut dst, ds, &mut kc, eob_ic, tx, tt, bd);
+                assert_eq!(
+                    itx_skaler_devir_sayisi(),
+                    d0 + 2,
+                    "coeff 1023 {bd:?} {tx:?}/{tt:?}"
+                );
+
+                if tt != TxType::WhtWht {
+                    f(&mut dst, ds, &mut c.clone(), n, tx, tt, bd);
+                    assert_eq!(
+                        itx_skaler_devir_sayisi(),
+                        d0 + 3,
+                        "eob = sw·sh {bd:?} {tx:?}/{tt:?}"
+                    );
+                }
+
+                // Yuvaya başka boyut: 4×4 yuvası 8×8 DCT_DCT ile çağrılırsa genel yola düşer.
+                if tx == TxSize::Tx4x4 && tt != TxType::WhtWht {
+                    let (tx2, tt2) = (TxSize::Tx8x8, TxType::DctDct);
+                    let ds2 = 8 * bpp;
+                    let mut c2 = [0i32; 1024];
+                    c2[..8].copy_from_slice(&[90, -40, 33, 0, 7, -5, 2, 1]);
+                    let (mut cr, mut dr) = (c2, vec![100u8; 8 * ds2]);
+                    let mut dn = dr.clone();
+                    ts[tx2.index()][tt2.index()](&mut dr, ds2, &mut cr, 9, tx2, tt2, bd);
+                    f(&mut dn, ds2, &mut c2, 9, tx2, tt2, bd);
+                    assert_eq!(dn, dr, "4×4 yuvası 8×8 çağrısı {bd:?} {tt:?}");
+                    assert_eq!(c2[..], cr[..]);
+                }
+            }
+        }
+    }
+
+    /// 8 bpc `i16` yuvaları: `int16` dışı katsayı, `int16`'ya kırpılmış katsayıyla aynı sonucu
+    /// verir (`sqxtn` yükleme = dav1d'nin `int16_t` katsayı depolaması). Çözücü bu değerleri
+    /// üretmez (`cf_max` kırpması); bu test yükleme anlamını sabitler.
+    #[test]
+    fn p53_itx8_i16_yukleme_doyurmali() {
+        let _g = DEVRI_KILIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let neon = DspDispatch::select(CpuFlags::detect());
+        let tn = neon.for_bit_depth(BitDepth::Eight).itx().itxfm_add;
+        let mut r = Rng(0x0D0D_1616_A5A5_3C3C);
+        let mut sayac = 0usize;
+        for (tx, tt) in hucreler() {
+            if !i16_yuvasi(8, tx, tt) {
+                continue;
+            }
+            let (w, h) = (tx.width(), tx.height());
+            let n = w.min(32) * h.min(32);
+            for kip in 0..8 {
+                let mut genis = [0i32; 1024];
+                for v in genis.iter_mut().take(n) {
+                    *v = match (kip + r.next() as usize) % 4 {
+                        0 => r.aralik(32768, i64::from(i32::MAX)) as i32,
+                        1 => r.aralik(i64::from(i32::MIN), -32769) as i32,
+                        _ => r.aralik(-32768, 32767) as i32,
+                    };
+                }
+                let dar = genis.map(|v| v.clamp(-32768, 32767));
+                let eob = if kip == 0 && tt == TxType::DctDct {
+                    0
+                } else {
+                    n - 1
+                };
+                let taban: Vec<u8> = (0..h * w).map(|_| r.aralik(0, 255) as u8).collect();
+                let (mut d1, mut d2) = (taban.clone(), taban);
+                let (mut c1, mut c2) = (genis, dar);
+                tn[tx.index()][tt.index()](&mut d1, w, &mut c1, eob, tx, tt, BitDepth::Eight);
+                tn[tx.index()][tt.index()](&mut d2, w, &mut c2, eob, tx, tt, BitDepth::Eight);
+                assert_eq!(d1, d2, "{tx:?}/{tt:?} kip={kip}");
+                // DC-only (`eob == 0`) yalnız `coeff[0]`'ı sıfırlar (dav1d `idct_dc`); genel yol `sw·sh`.
+                let m = if eob == 0 && tt == TxType::DctDct {
+                    1
+                } else {
+                    n
+                };
+                assert!(
+                    c1[..m].iter().chain(&c2[..m]).all(|&v| v == 0),
+                    "{tx:?}/{tt:?}"
+                );
+                sayac += 1;
+            }
+        }
+        assert!(sayac >= 17 * 8, "sayaç {sayac}");
+    }
+
     #[test]
     fn p53_itx_c_oracle_small_bit_exact() {
         let _g = DEVRI_KILIT
@@ -418,7 +896,7 @@ mod arm {
 
         let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
         let small_dir = manifest.join("tests/fixtures/itx");
-        let small_n = dogrula_c_oracle_kumesi(&small_dir, "small", &neon)
+        let small_n = dogrula_c_oracle_kumesi(&small_dir, "small", &neon, false)
             .expect("tests/fixtures/itx small kümesi bulunmalı");
         assert_eq!(small_n, 2_808, "small kümesi 3 × 936 = 2 808 blok olmalı");
         assert_eq!(
@@ -442,7 +920,7 @@ mod arm {
             .map(PathBuf::from)
             .unwrap_or_else(|| manifest.join("../../.cache/itx-oracle"));
 
-        let Some(large_n) = dogrula_c_oracle_kumesi(&cache_dir, "large", &neon) else {
+        let Some(large_n) = dogrula_c_oracle_kumesi(&cache_dir, "large", &neon, false) else {
             on_kosul::eksik(
                 "itx_arm64::p53_itx_c_oracle_large_ve_extreme_bit_exact",
                 Neden::OracleVerisiYok,
@@ -452,7 +930,7 @@ mod arm {
         };
         assert_eq!(large_n, 468_000, "large kümesi 468 000 blok olmalı");
 
-        let Some(ext_n) = dogrula_c_oracle_kumesi(&cache_dir, "extreme", &neon) else {
+        let Some(ext_n) = dogrula_c_oracle_kumesi(&cache_dir, "extreme", &neon, true) else {
             on_kosul::eksik(
                 "itx_arm64::p53_itx_c_oracle_large_ve_extreme_bit_exact",
                 Neden::OracleVerisiYok,
