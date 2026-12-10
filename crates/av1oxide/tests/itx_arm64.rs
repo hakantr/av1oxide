@@ -134,15 +134,16 @@ mod arm {
         if v == 0 { 13_579 } else { v }
     }
 
-    /// `asm8`: 8 bpc `i16` yuvalarının (`i16_yuvasi`) beklenen çıktısı dav1d ARM asm oracle'ı
-    /// `itx-{profile}-8-asm-expect.bin`'den okunur (uyumsuz uç küme; C ile farkı dav1d'nin kendi
-    /// asm'inde de vardır). Dosya yoksa o yuvaların piksel karşılaştırması ATLANDI olarak geçilir
-    /// (katsayı sözleşmesi yine denetlenir).
+    /// `asm`: 8 ve 10 bpc asm düzenli yuvaların (`i16_yuvasi`) beklenen çıktısı dav1d ARM asm
+    /// oracle'ı `itx-{profile}-{8,10}-asm-expect.bin`'den okunur (uyumsuz uç küme; C ile farkı
+    /// dav1d'nin kendi asm'inde de vardır). dav1d ARM64 16 bpc asm'i yalnız 10 bpc'dir; 12 bpc C'ye
+    /// düşer, orada C ile birebirlik sürer. Dosya yoksa o yuvaların piksel karşılaştırması ATLANDI
+    /// olarak geçilir (katsayı sözleşmesi yine denetlenir).
     fn dogrula_c_oracle_kumesi(
         dir: &Path,
         profile_name: &str,
         neon: &DspDispatch,
-        asm8: bool,
+        asm: bool,
     ) -> Option<usize> {
         let mut toplam_kayit = 0usize;
         for (bpc, bd) in [
@@ -176,7 +177,8 @@ mod arm {
             assert_eq!(read_u32(&mut exp), count);
 
             let asm_yol = dir.join(format!("itx-{profile_name}-{bpc}-asm-expect.bin"));
-            let mut asm = if asm8 && bpc == 8 {
+            let asm_bpc = asm && bpc != 12;
+            let mut asm = if asm_bpc {
                 if let Ok(f) = File::open(&asm_yol) {
                     let mut a = BufReader::new(f);
                     a.read_exact(&mut magic).expect("ITXE magic (asm)");
@@ -189,10 +191,10 @@ mod arm {
                     Some(a)
                 } else {
                     on_kosul::eksik(
-                        "itx_arm64::dogrula_c_oracle_kumesi(asm8)",
+                        "itx_arm64::dogrula_c_oracle_kumesi(asm)",
                         Neden::OracleVerisiYok,
                         &format!(
-                            "{} yok: 8 bpc i16 yuvalarının piksel karşılaştırması atlandı",
+                            "{} yok: {bpc} bpc asm düzenli yuvaların piksel karşılaştırması atlandı",
                             asm_yol.display()
                         ),
                     );
@@ -201,7 +203,7 @@ mod arm {
             } else {
                 None
             };
-            let asm_yok = asm8 && bpc == 8 && asm.is_none();
+            let asm_yok = asm_bpc && asm.is_none();
 
             let tablo = neon.for_bit_depth(bd).itx().itxfm_add;
             let bpp = if bpc == 8 { 1 } else { 2 };
@@ -259,7 +261,7 @@ mod arm {
                     let _ = read_u16(a);
                     assert_eq!((b[0], b[1], b[2], e), (tx_u8, txtp_u8, bpc, eob));
                 }
-                let i16_yuva = asm8 && i16_yuvasi(u32::from(bpc), tx, txtp);
+                let i16_yuva = asm_bpc && i16_yuvasi(u32::from(bpc), tx, txtp);
 
                 let mut st = pix_seed(rec, bpc);
                 let variant = if profile == 0 { (rec % 6) as u8 } else { 0xff };
@@ -556,9 +558,12 @@ mod arm {
         }
     }
 
-    /// Kalıntı `[-255, 255]` → iki boyutlu ileri dönüşüm (checkasm `ftx` ölçeği) → sol üst
-    /// `sw × sh` katsayı; tarama dizini `eob`'dan sonrası sıfır (çözücünün ürettiği düzen).
-    fn gecerli_katsayi(tx: TxSize, tt: TxType, eob: usize, r: &mut Rng) -> [i32; 1024] {
+    /// Kalıntı `[−(2^bpc − 1), 2^bpc − 1]` → iki boyutlu ileri dönüşüm (checkasm `ftx` ölçeği) →
+    /// sol üst `sw × sh` katsayı (`[−cf_max − 1, cf_max]`'a kırpılmış); tarama dizini `eob`'dan
+    /// sonrası sıfır (çözücünün ürettiği düzen).
+    fn gecerli_katsayi(tx: TxSize, tt: TxType, eob: usize, bpc: u32, r: &mut Rng) -> [i32; 1024] {
+        let pmax = (1i64 << bpc) - 1;
+        let cf_max = (1i64 << (7 + bpc)) - 1;
         let (w, h) = (tx.width(), tx.height());
         let (sw, sh) = (w.min(32), h.min(32));
         let scale = SCALE4096[(w * h).trailing_zeros() as usize - 4];
@@ -566,7 +571,7 @@ mod arm {
         let mut temp = vec![0i64; w * h];
         let mut out = vec![0i64; w * h];
         for i in 0..h {
-            let inp: Vec<i64> = (0..w).map(|_| r.aralik(-255, 255)).collect();
+            let inp: Vec<i64> = (0..w).map(|_| r.aralik(-pmax, pmax)).collect();
             let mut t = vec![0i64; w];
             fwd_1d(yatay, &mut t, &inp, w);
             for (j, &tj) in t.iter().enumerate() {
@@ -584,7 +589,7 @@ mod arm {
         let mut c = [0i32; 1024];
         for x in 0..sw {
             for y in 0..sh {
-                c[x * sh + y] = out[x * h + y].clamp(-32768, 32767) as i32;
+                c[x * sh + y] = out[x * h + y].clamp(-cf_max - 1, cf_max) as i32;
             }
         }
         for n in eob + 1..sw * sh {
@@ -593,23 +598,31 @@ mod arm {
         c
     }
 
-    /// 8 bpc: uyumlu girdide (ileri dönüşümle üretilmiş katsayı, tarama sırasına göre eob kesimi)
-    /// bütün 156 yuva skalerle **bit-birebir** (`i16` yollar dahil; AV1 §7.13.3 kanıtı
-    /// `dsp/arm/itx8.rs`). eob adayları: 0, 1, dav1d eob eşiklerinin (`itx.S` `eob_*`, `eob_half`)
-    /// ±1'i, rastgele, `sw·sh − 1`. Ek: DC-only `±cf_max` (`32767`, `−32768`).
-    #[test]
-    fn p53_itx8_gecerli_katsayi_skaler_bit_exact() {
+    /// 8 / 10 bpc: uyumlu girdide (ileri dönüşümle üretilmiş katsayı, tarama sırasına göre eob
+    /// kesimi) bütün 156 yuva skalerle **bit-birebir** (asm düzenli yollar dahil; AV1 §7.13.3
+    /// kanıtı `dsp/arm/itx8.rs` / `itx10.rs`). eob adayları: 0, 1, dav1d eob eşiklerinin
+    /// (`itx.S` / `itx16.S` `eob_*`, `eob_half`) ±1'i, rastgele, `sw·sh − 1`. Ek: DC-only
+    /// `±cf_max`.
+    fn gecerli_katsayi_skaler_bit_exact(bpc: u32, bd: BitDepth, tohum: u64) {
         let _g = DEVRI_KILIT
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let neon = DspDispatch::select(CpuFlags::detect());
         let skaler = DspDispatch::select(CpuFlags::NONE);
         let devir0 = itx_skaler_devir_sayisi();
-        let tn = neon.for_bit_depth(BitDepth::Eight).itx().itxfm_add;
-        let ts = skaler.for_bit_depth(BitDepth::Eight).itx().itxfm_add;
-        let mut r = Rng(0x5EED_17A8_0C0F_FEE5);
+        let tn = neon.for_bit_depth(bd).itx().itxfm_add;
+        let ts = skaler.for_bit_depth(bd).itx().itxfm_add;
+        let mut r = Rng(tohum);
         let mut sayac = 0usize;
-        const ESIKLER: [usize; 13] = [8, 10, 29, 32, 36, 43, 64, 107, 136, 151, 171, 279, 300];
+        let (bpp, pmax, cf_max) = (
+            if bpc == 8 { 1 } else { 2 },
+            (1i64 << bpc) - 1,
+            (1i32 << (7 + bpc)) - 1,
+        );
+        const ESIKLER: [usize; 22] = [
+            4, 8, 10, 12, 13, 16, 29, 32, 36, 43, 45, 48, 64, 75, 78, 96, 107, 136, 151, 171, 279,
+            300,
+        ];
         for (tx, tt) in hucreler() {
             if tt == TxType::WhtWht {
                 continue;
@@ -626,54 +639,44 @@ mod arm {
             }
             for &eob in &eoblar {
                 for tekrar in 0..3 {
-                    let mut c = gecerli_katsayi(tx, tt, eob, &mut r);
+                    let mut c = gecerli_katsayi(tx, tt, eob, bpc, &mut r);
                     if eob == 0 && tt == TxType::DctDct && tekrar < 2 {
-                        c[0] = if tekrar == 0 { 32767 } else { -32768 };
+                        c[0] = if tekrar == 0 { cf_max } else { -cf_max - 1 };
                     }
-                    let ds = w + (r.next() % 4) as usize;
-                    let dlen = (h - 1) * ds + w;
+                    let ds = (w + (r.next() % 4) as usize) * bpp;
+                    let dlen = (h - 1) * ds + w * bpp;
                     let mut taban = vec![0xA5u8; dlen];
                     for y in 0..h {
                         for x in 0..w {
-                            taban[y * ds + x] = match (x + y + tekrar) & 3 {
+                            let p = match (x + y + tekrar) & 3 {
                                 0 => 0,
-                                1 => 255,
-                                _ => r.aralik(0, 255) as u8,
+                                1 => pmax,
+                                _ => r.aralik(0, pmax),
                             };
+                            let o = y * ds + x * bpp;
+                            if bpp == 1 {
+                                taban[o] = p as u8;
+                            } else {
+                                taban[o..o + 2].copy_from_slice(&(p as u16).to_le_bytes());
+                            }
                         }
                     }
                     let (mut c_ref, mut d_ref) = (c, taban.clone());
-                    ts[tx.index()][tt.index()](
-                        &mut d_ref,
-                        ds,
-                        &mut c_ref,
-                        eob,
-                        tx,
-                        tt,
-                        BitDepth::Eight,
-                    );
+                    ts[tx.index()][tt.index()](&mut d_ref, ds, &mut c_ref, eob, tx, tt, bd);
                     let mut sb = SentinelBuffer::with_defaults(dlen);
                     sb.write_data(&taban);
-                    tn[tx.index()][tt.index()](
-                        sb.data_mut(),
-                        ds,
-                        &mut c,
-                        eob,
-                        tx,
-                        tt,
-                        BitDepth::Eight,
-                    );
-                    sb.verify().expect("itx8 sentinel");
+                    tn[tx.index()][tt.index()](sb.data_mut(), ds, &mut c, eob, tx, tt, bd);
+                    sb.verify().expect("itx geçerli sentinel");
                     assert_eq!(
                         sb.data(),
                         &d_ref[..],
-                        "itx8 geçerli {tx:?}/{tt:?} eob={eob} tekrar={tekrar} (i16={})",
-                        i16_yuvasi(8, tx, tt)
+                        "itx{bpc} geçerli {tx:?}/{tt:?} eob={eob} tekrar={tekrar} (asm düzeni={})",
+                        i16_yuvasi(bpc, tx, tt)
                     );
                     assert_eq!(
                         c[..],
                         c_ref[..],
-                        "itx8 geçerli katsayı tamponu {tx:?}/{tt:?} eob={eob}"
+                        "itx{bpc} geçerli katsayı tamponu {tx:?}/{tt:?} eob={eob}"
                     );
                     sayac += 1;
                 }
@@ -685,6 +688,16 @@ mod arm {
             "geçerli girdide skaler devir olmamalı"
         );
         assert!(sayac > 155 * 3 * 4, "sayaç {sayac}");
+    }
+
+    #[test]
+    fn p53_itx8_gecerli_katsayi_skaler_bit_exact() {
+        gecerli_katsayi_skaler_bit_exact(8, BitDepth::Eight, 0x5EED_17A8_0C0F_FEE5);
+    }
+
+    #[test]
+    fn p53_itx10_gecerli_katsayi_skaler_bit_exact() {
+        gecerli_katsayi_skaler_bit_exact(10, BitDepth::Ten, 0x5EED_17A1_0C0F_FEE5);
     }
 
     /// ARM giriş köprüsünün satır içi dalsız sözleşmesi (`giris::itx_sozlesme_hizli`) ortak
@@ -1025,6 +1038,126 @@ mod arm {
         }
         // DCT 32: 3 + 3 + 1 + 3; DCT 64: 3 + 3 + 3 + 3 + 1; IDTX: 5 × 3 dilim; her biri 3 tekrar.
         assert_eq!(sayac, (10 + 13 + 15) * 3, "sayaç {sayac}");
+    }
+
+    /// dav1d `itx16.S` 16'lık aile `eob` dilimleri (`eob_16x16` / `eob_8x16` / `eob_4x16` ve
+    /// `_identity` varyantları; 16x8 yalnız ilki): 10 bpc asm düzenli yuvalarda
+    /// `eob < esik[m − 1]` iken `m`. ve sonraki 4 satırlık gruplar okunmaz. Eşiğin bir altında
+    /// oradaki çöp çıktıyı değiştirmez; eşikte değiştirir. Katsayı tamponu her iki durumda sıfır.
+    #[test]
+    fn p53_itx10_eob_dilimleri_asm_gibi() {
+        let _g = DEVRI_KILIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let neon = DspDispatch::select(CpuFlags::detect());
+        let tn = neon.for_bit_depth(BitDepth::Ten).itx().itxfm_add;
+        let mut r = Rng(0xE0B_1010_0000_0016);
+        let mut sayac = 0usize;
+        for (tx, tt) in hucreler() {
+            if !i16_yuvasi(10, tx, tt) {
+                continue;
+            }
+            // 10 / 12 / 14 = identity_* (satır özdeş); 11 / 13 / 15 = *_identity.
+            let ti = tt.index();
+            let (s1, s2) = (matches!(ti, 10 | 12 | 14), matches!(ti, 11 | 13 | 15));
+            let esik: &[usize] = match tx {
+                TxSize::Tx16x16 if s1 || s2 => &[4, 8, 12],
+                TxSize::Tx16x16 => &[10, 36, 78],
+                TxSize::Rtx8x16 if s1 => &[4, 64, 96],
+                TxSize::Rtx8x16 if s2 => &[4, 8, 12],
+                TxSize::Rtx8x16 => &[10, 43, 75],
+                TxSize::Rtx16x8 if s1 || s2 => &[4],
+                TxSize::Rtx16x8 => &[10],
+                TxSize::Rtx4x16 if s1 => &[16, 32, 48],
+                TxSize::Rtx4x16 if s2 => &[4, 8, 12],
+                TxSize::Rtx4x16 => &[13, 29, 45],
+                _ => continue,
+            };
+            let (w, h) = (tx.width(), tx.height());
+            let n = w * h;
+            for (m1, &e) in esik.iter().enumerate() {
+                let m = m1 + 1;
+                for tekrar in 0..3 {
+                    let mut tam = [0i32; 1024];
+                    for v in tam.iter_mut().take(n) {
+                        *v = r.aralik(-1000, 1000) as i32;
+                    }
+                    let mut kesik = tam;
+                    for (i, v) in kesik.iter_mut().take(n).enumerate() {
+                        if i % h >= 4 * m {
+                            *v = 0;
+                        }
+                    }
+                    let taban: Vec<u8> = (0..w * h)
+                        .flat_map(|_| (r.aralik(0, 1023) as u16).to_le_bytes())
+                        .collect();
+                    let kos = |c: &[i32; 1024], eob: usize| {
+                        let (mut d, mut c) = (taban.clone(), *c);
+                        tn[tx.index()][ti](&mut d, 2 * w, &mut c, eob, tx, tt, BitDepth::Ten);
+                        assert!(c[..n].iter().all(|&v| v == 0), "{tx:?}/{tt:?} eob={eob}");
+                        d
+                    };
+                    assert_eq!(
+                        kos(&tam, e - 1),
+                        kos(&kesik, e - 1),
+                        "{tx:?}/{tt:?} esik={e} tekrar={tekrar}: eşiğin altında grup okunmamalı"
+                    );
+                    assert_ne!(
+                        kos(&tam, e),
+                        kos(&kesik, e),
+                        "{tx:?}/{tt:?} esik={e} tekrar={tekrar}: eşikte grup okunmalı"
+                    );
+                    sayac += 1;
+                }
+            }
+        }
+        // 16x16: 12 tür × 3 eşik; 8x16, 4x16: 16 tür × 3; 16x8: 16 tür × 1; her biri 3 tekrar.
+        assert_eq!(sayac, (12 * 3 + 2 * 16 * 3 + 16) * 3, "sayaç {sayac}");
+    }
+
+    /// 10 bpc asm düzenli yuvalarda `.4s` ilk geçiş doyurmalıdır (`sqadd` / `sqsub`, dav1d
+    /// `itx16.S`): `IDTX`'te `coeff[0] = ±2^30` iken `2x` ve `2x + sqrdmulh` `int32` sınırını
+    /// aşar. dav1d ARM asm (`itx_asm_oracle16`, beş boyut) çıktısı: `+2^30`, `dst = 0` → ilk
+    /// piksel `1023`, diğerleri `0`; `−2^30`, `dst = 1023` → ilk piksel `0`, diğerleri `1023`.
+    /// Sarmalı toplamada işaret döner ve sonuç tersine çıkar.
+    #[test]
+    fn p53_itx10_ilk_gecis_doyurmali_asm_gibi() {
+        let neon = DspDispatch::select(CpuFlags::detect());
+        let tn = neon.for_bit_depth(BitDepth::Ten).itx().itxfm_add;
+        let mut sayac = 0usize;
+        for tx in [
+            TxSize::Tx16x16,
+            TxSize::Rtx16x8,
+            TxSize::Rtx8x16,
+            TxSize::Rtx16x4,
+            TxSize::Rtx4x16,
+        ] {
+            assert!(i16_yuvasi(10, tx, TxType::Idtx), "{tx:?}");
+            let (w, h) = (tx.width(), tx.height());
+            for (c0, taban, ilk) in [(1i32 << 30, 0u16, 1023u16), (-(1i32 << 30), 1023, 0)] {
+                let mut c = [0i32; 1024];
+                c[0] = c0;
+                let mut d: Vec<u8> = (0..w * h).flat_map(|_| taban.to_le_bytes()).collect();
+                tn[tx.index()][TxType::Idtx.index()](
+                    &mut d,
+                    2 * w,
+                    &mut c,
+                    0,
+                    tx,
+                    TxType::Idtx,
+                    BitDepth::Ten,
+                );
+                let px: Vec<u16> = d
+                    .chunks(2)
+                    .map(|b| u16::from_le_bytes([b[0], b[1]]))
+                    .collect();
+                assert_eq!(px[0], ilk, "{tx:?} c0={c0}");
+                assert!(px[1..].iter().all(|&p| p == taban), "{tx:?} c0={c0}");
+                assert!(c.iter().all(|&v| v == 0), "{tx:?} katsayı tamponu");
+                sayac += 1;
+            }
+        }
+        assert_eq!(sayac, 10);
     }
 
     #[test]

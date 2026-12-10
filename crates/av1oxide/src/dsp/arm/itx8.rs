@@ -196,15 +196,17 @@ macro_rules! tx4 {
 macro_rules! idct8 {
     ($k:ident, $r:expr) => {{
         let r = $r;
-        let [e0, e1, e2, e3] = idct4!($k, [r[0], r[2], r[4], r[6]]);
+        let [e0, e1, e2, e3] = kirp(idct4!($k, [r[0], r[2], r[4], r[6]]));
         let t4a = mls!($k, r[1], 799, r[7], 4017);
         let t7a = ml!($k, r[1], 4017, r[7], 799);
         let t5a = mls!($k, r[5], 3406, r[3], 2276);
         let t6a = ml!($k, r[5], 2276, r[3], 3406);
-        let t4 = qadd(t4a, t5a);
-        let t5a = qsub(t4a, t5a);
-        let t7 = qadd(t7a, t6a);
-        let t6a = qsub(t7a, t6a);
+        let [t4, t5a, t7, t6a] = kirp([
+            qadd(t4a, t5a),
+            qsub(t4a, t5a),
+            qadd(t7a, t6a),
+            qsub(t7a, t6a),
+        ]);
         let t5 = mls!($k, t6a, 2896, t5a, 2896);
         let t6 = ml!($k, t6a, 2896, t5a, 2896);
         [
@@ -233,14 +235,16 @@ macro_rules! iadst8 {
         let t6a = ml!($k, r[1], 1189, r[6], 3920);
         let t7a = mls!($k, r[1], 3920, r[6], 1189);
 
-        let t0 = qadd(t0a, t4a);
-        let t4 = qsub(t0a, t4a);
-        let t1 = qadd(t1a, t5a);
-        let t5 = qsub(t1a, t5a);
-        let t2 = qadd(t2a, t6a);
-        let t6 = qsub(t2a, t6a);
-        let t3 = qadd(t3a, t7a);
-        let t7 = qsub(t3a, t7a);
+        let [t0, t4, t1, t5, t2, t6, t3, t7] = kirp([
+            qadd(t0a, t4a),
+            qsub(t0a, t4a),
+            qadd(t1a, t5a),
+            qsub(t1a, t5a),
+            qadd(t2a, t6a),
+            qsub(t2a, t6a),
+            qadd(t3a, t7a),
+            qsub(t3a, t7a),
+        ]);
 
         let t4a = ml!($k, t4, 3784, t5, 1567);
         let t5a = mls!($k, t4, 1567, t5, 3784);
@@ -248,13 +252,10 @@ macro_rules! iadst8 {
         let t7a = ml!($k, t7, 1567, t6, 3784);
 
         let o0 = qadd(t0, t2);
-        let t2 = qsub(t0, t2);
         let o7 = qneg(qadd(t1, t3));
-        let t3 = qsub(t1, t3);
         let o1 = qneg(qadd(t4a, t6a));
-        let t6 = qsub(t4a, t6a);
         let o6 = qadd(t5a, t7a);
-        let t7 = qsub(t5a, t7a);
+        let [t2, t3, t6, t7] = kirp([qsub(t0, t2), qsub(t1, t3), qsub(t4a, t6a), qsub(t5a, t7a)]);
 
         let o3 = qneg(ml!($k, t2, 2896, t3, 2896));
         let o4 = mls!($k, t2, 2896, t3, 2896);
@@ -286,7 +287,10 @@ macro_rules! tx8 {
 macro_rules! idct16 {
     ($k:ident, $r:expr) => {{
         let r = $r;
-        let e = idct8!($k, [r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14]]);
+        let e = kirp(idct8!(
+            $k,
+            [r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14]]
+        ));
         let t8a = mls!($k, r[1], 401, r[15], 4076);
         let t15a = ml!($k, r[1], 4076, r[15], 401);
         let t9a = mls!($k, r[9], 3166, r[7], 2598);
@@ -296,28 +300,32 @@ macro_rules! idct16 {
         let t11a = mls!($k, r[13], 3920, r[3], 1189);
         let t12a = ml!($k, r[13], 1189, r[3], 3920);
 
-        let t9 = qsub(t8a, t9a);
-        let t8 = qadd(t8a, t9a);
-        let t14 = qsub(t15a, t14a);
-        let t15 = qadd(t15a, t14a);
-        let t10 = qsub(t11a, t10a);
-        let t11 = qadd(t11a, t10a);
-        let t12 = qadd(t12a, t13a);
-        let t13 = qsub(t12a, t13a);
+        let [t9, t8, t14, t15, t10, t11, t12, t13] = kirp([
+            qsub(t8a, t9a),
+            qadd(t8a, t9a),
+            qsub(t15a, t14a),
+            qadd(t15a, t14a),
+            qsub(t11a, t10a),
+            qadd(t11a, t10a),
+            qadd(t12a, t13a),
+            qsub(t12a, t13a),
+        ]);
 
         let t9a = mls!($k, t14, 1567, t9, 3784);
         let t14a = ml!($k, t14, 3784, t9, 1567);
         let t13a = mls!($k, t13, 1567, t10, 3784);
         let t10a = ml!($k, t13, -3784, t10, -1567);
 
-        let t11a = qsub(t8, t11);
-        let t8a = qadd(t8, t11);
-        let t12a = qsub(t15, t12);
-        let t15a = qadd(t15, t12);
-        let t9 = qadd(t9a, t10a);
-        let t10 = qsub(t9a, t10a);
-        let t13 = qsub(t14a, t13a);
-        let t14 = qadd(t14a, t13a);
+        let [t11a, t8a, t12a, t15a, t9, t10, t13, t14] = kirp([
+            qsub(t8, t11),
+            qadd(t8, t11),
+            qsub(t15, t12),
+            qadd(t15, t12),
+            qadd(t9a, t10a),
+            qsub(t9a, t10a),
+            qsub(t14a, t13a),
+            qadd(t14a, t13a),
+        ]);
 
         let t11 = mls!($k, t12a, 2896, t11a, 2896);
         let t12 = ml!($k, t12a, 2896, t11a, 2896);
@@ -365,22 +373,41 @@ macro_rules! iadst16 {
         let t14 = ml!($k, r[1], 601, r[14], 4052);
         let t15 = mls!($k, r[1], 4052, r[14], 601);
 
-        let t8a = qsub(t0, t8);
-        let t0a = qadd(t0, t8);
-        let t9a = qsub(t1, t9);
-        let t1a = qadd(t1, t9);
-        let t2a = qadd(t2, t10);
-        let t10a = qsub(t2, t10);
-        let t3a = qadd(t3, t11);
-        let t11a = qsub(t3, t11);
-        let t4a = qadd(t4, t12);
-        let t12a = qsub(t4, t12);
-        let t5a = qadd(t5, t13);
-        let t13a = qsub(t5, t13);
-        let t6a = qadd(t6, t14);
-        let t14a = qsub(t6, t14);
-        let t7a = qadd(t7, t15);
-        let t15a = qsub(t7, t15);
+        let [
+            t8a,
+            t0a,
+            t9a,
+            t1a,
+            t2a,
+            t10a,
+            t3a,
+            t11a,
+            t4a,
+            t12a,
+            t5a,
+            t13a,
+            t6a,
+            t14a,
+            t7a,
+            t15a,
+        ] = kirp([
+            qsub(t0, t8),
+            qadd(t0, t8),
+            qsub(t1, t9),
+            qadd(t1, t9),
+            qadd(t2, t10),
+            qsub(t2, t10),
+            qadd(t3, t11),
+            qsub(t3, t11),
+            qadd(t4, t12),
+            qsub(t4, t12),
+            qadd(t5, t13),
+            qsub(t5, t13),
+            qadd(t6, t14),
+            qsub(t6, t14),
+            qadd(t7, t15),
+            qsub(t7, t15),
+        ]);
 
         let t8 = ml!($k, t8a, 4017, t9a, 799);
         let t9 = mls!($k, t8a, 799, t9a, 4017);
@@ -391,22 +418,41 @@ macro_rules! iadst16 {
         let t14 = mls!($k, t15a, 2276, t14a, 3406);
         let t15 = ml!($k, t15a, 3406, t14a, 2276);
 
-        let t4 = qsub(t0a, t4a);
-        let t0 = qadd(t0a, t4a);
-        let t5 = qsub(t1a, t5a);
-        let t1 = qadd(t1a, t5a);
-        let t2 = qadd(t2a, t6a);
-        let t6 = qsub(t2a, t6a);
-        let t3 = qadd(t3a, t7a);
-        let t7 = qsub(t3a, t7a);
-        let t8a = qadd(t8, t12);
-        let t12a = qsub(t8, t12);
-        let t9a = qadd(t9, t13);
-        let t13a = qsub(t9, t13);
-        let t10a = qadd(t10, t14);
-        let t14a = qsub(t10, t14);
-        let t11a = qadd(t11, t15);
-        let t15a = qsub(t11, t15);
+        let [
+            t4,
+            t0,
+            t5,
+            t1,
+            t2,
+            t6,
+            t3,
+            t7,
+            t8a,
+            t12a,
+            t9a,
+            t13a,
+            t10a,
+            t14a,
+            t11a,
+            t15a,
+        ] = kirp([
+            qsub(t0a, t4a),
+            qadd(t0a, t4a),
+            qsub(t1a, t5a),
+            qadd(t1a, t5a),
+            qadd(t2a, t6a),
+            qsub(t2a, t6a),
+            qadd(t3a, t7a),
+            qsub(t3a, t7a),
+            qadd(t8, t12),
+            qsub(t8, t12),
+            qadd(t9, t13),
+            qsub(t9, t13),
+            qadd(t10, t14),
+            qsub(t10, t14),
+            qadd(t11, t15),
+            qsub(t11, t15),
+        ]);
 
         let t4a = ml!($k, t4, 3784, t5, 1567);
         let t5a = mls!($k, t4, 1567, t5, 3784);
@@ -417,22 +463,24 @@ macro_rules! iadst16 {
         let t14 = mls!($k, t15a, 3784, t14a, 1567);
         let t15 = ml!($k, t15a, 1567, t14a, 3784);
 
-        let t2a = qsub(t0, t2);
         let o0 = qadd(t0, t2);
-        let t3a = qsub(t1, t3);
         let o15 = qneg(qadd(t1, t3));
-        let t15a = qsub(t13, t15);
         let o13 = qneg(qadd(t13, t15));
         let o2 = qadd(t12, t14);
-        let t14a = qsub(t12, t14);
         let o1 = qneg(qadd(t8a, t10a));
-        let t10 = qsub(t8a, t10a);
         let o14 = qadd(t9a, t11a);
-        let t11 = qsub(t9a, t11a);
         let o3 = qneg(qadd(t4a, t6a));
-        let t6 = qsub(t4a, t6a);
         let o12 = qadd(t5a, t7a);
-        let t7 = qsub(t5a, t7a);
+        let [t2a, t3a, t15a, t14a, t10, t11, t6, t7] = kirp([
+            qsub(t0, t2),
+            qsub(t1, t3),
+            qsub(t13, t15),
+            qsub(t12, t14),
+            qsub(t8a, t10a),
+            qsub(t9a, t11a),
+            qsub(t4a, t6a),
+            qsub(t5a, t7a),
+        ]);
 
         let o8 = mls!($k, t2a, 2896, t3a, 2896);
         let o7 = qneg(ml!($k, t2a, 2896, t3a, 2896));
@@ -716,6 +764,12 @@ mod h4 {
     use core::arch::aarch64::*;
     pub(super) type V = int16x4_t;
 
+    /// Ara kırpma kancası: `i16` düzende yok (doyurma yeter), olduğu gibi döner.
+    #[inline(always)]
+    pub(super) fn kirp<const N: usize>(r: [V; N]) -> [V; N] {
+        r
+    }
+
     #[target_feature(enable = "neon")]
     #[inline]
     pub(super) fn qadd(a: V, b: V) -> V {
@@ -787,6 +841,12 @@ mod h4 {
 mod h8 {
     use core::arch::aarch64::*;
     pub(super) type V = int16x8_t;
+
+    /// Ara kırpma kancası: `i16` düzende yok (doyurma yeter), olduğu gibi döner.
+    #[inline(always)]
+    pub(super) fn kirp<const N: usize>(r: [V; N]) -> [V; N] {
+        r
+    }
 
     #[target_feature(enable = "neon")]
     #[inline]
@@ -1902,3 +1962,8 @@ pub(super) fn govde<const TX: usize, const TP: usize>(
         _ => wht4x4(dst, ds, coeff),
     }
 }
+
+// 10 bpc gövdeleri (`itx16.S` düzeni): bu dosyanın 1B makrolarını `.4s` bağlamında kullanır;
+// makrolar metin sırasıyla görünür olduğundan bildirim dosya sonundadır.
+#[path = "itx10.rs"]
+pub(super) mod itx10;

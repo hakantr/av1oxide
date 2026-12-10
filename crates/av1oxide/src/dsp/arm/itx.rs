@@ -43,31 +43,39 @@ use crate::dsp::scalar::itx_1d::Tx1dType;
 
 /// `itxfm_add[tx][tür]` NEON yuvası (`BPC` = 8 / 10 / 12); yalnız [`NeonToken`] ile.
 ///
-/// 8 bpc `i16` yuvaları ([`i16_yuvasi`]) tür ve boyut başına `i16` yazmaç gövdesine
-/// ([`super::itx8`]) doğrudan girer (dav1d `inv_txfm_add_*_8bpc_neon`); diğerleri genel köprüdedir.
+/// asm düzenli yuvalar ([`i16_yuvasi`]) tür ve boyut başına yazmaç gövdesine doğrudan girer:
+/// 8 bpc [`super::itx8`] (dav1d `inv_txfm_add_*_8bpc_neon`), 10 bpc `itx8::itx10`
+/// (`*_16bpc_neon`, `.4s` ilk geçiş); diğerleri genel köprüdedir.
 #[must_use]
 pub const fn itx_fn<const BPC: u32>(_neon: NeonToken, tx: TxSize, tur: TxType) -> ItxFn {
-    use super::giris::itx8_add as a;
+    use super::giris::{itx8_add, itx10_add};
     macro_rules! turler {
         ($tx:literal) => {
+            if BPC == 8 {
+                turler!(itx8_add, $tx)
+            } else {
+                turler!(itx10_add, $tx)
+            }
+        };
+        ($a:ident, $tx:literal) => {
             match tur.index() {
-                0 => a::<$tx, 0>,
-                1 => a::<$tx, 1>,
-                2 => a::<$tx, 2>,
-                3 => a::<$tx, 3>,
-                4 => a::<$tx, 4>,
-                5 => a::<$tx, 5>,
-                6 => a::<$tx, 6>,
-                7 => a::<$tx, 7>,
-                8 => a::<$tx, 8>,
-                9 => a::<$tx, 9>,
-                10 => a::<$tx, 10>,
-                11 => a::<$tx, 11>,
-                12 => a::<$tx, 12>,
-                13 => a::<$tx, 13>,
-                14 => a::<$tx, 14>,
-                15 => a::<$tx, 15>,
-                _ => a::<$tx, 16>,
+                0 => $a::<$tx, 0>,
+                1 => $a::<$tx, 1>,
+                2 => $a::<$tx, 2>,
+                3 => $a::<$tx, 3>,
+                4 => $a::<$tx, 4>,
+                5 => $a::<$tx, 5>,
+                6 => $a::<$tx, 6>,
+                7 => $a::<$tx, 7>,
+                8 => $a::<$tx, 8>,
+                9 => $a::<$tx, 9>,
+                10 => $a::<$tx, 10>,
+                11 => $a::<$tx, 11>,
+                12 => $a::<$tx, 12>,
+                13 => $a::<$tx, 13>,
+                14 => $a::<$tx, 14>,
+                15 => $a::<$tx, 15>,
+                _ => $a::<$tx, 16>,
             }
         };
     }
@@ -97,12 +105,24 @@ pub const fn itx_fn<const BPC: u32>(_neon: NeonToken, tx: TxSize, tur: TxType) -
     super::giris::itx_add::<BPC>
 }
 
-/// Yuva 8 bpc `i16` doyurmalı yolda mı ([`super::itx8`], dav1d ARM asm düzeni)? [`itx_fn`] ile
-/// aynı seçim. Bu yuvalarda çıktı uyumlu girdide dav1d C / skalerle, uyumsuz uç girdide dav1d
-/// ARM asm ile bit-birebirdir (kanıt `itx8` modül belgesinde); diğer yuvalar (`i32` yol) her
-/// girdide skalerle bit-birebirdir.
+/// Yuva dav1d ARM asm düzenli yolda mı (8 bpc `i16` doyurmalı [`super::itx8`]; 10 bpc `.4s` ilk
+/// geçiş + `.8h` ikinci geçiş, `itx8::itx10`)? [`itx_fn`] ile aynı seçim. Bu yuvalarda çıktı
+/// uyumlu girdide dav1d C / skalerle, uyumsuz uç girdide dav1d ARM asm ile bit-birebirdir (kanıt
+/// `itx8` / `itx10` modül belgelerinde); diğer yuvalar (`i32` yol) her girdide skalerle
+/// bit-birebirdir. 12 bpc'de yuva yoktur (dav1d ARM64 16 bpc asm'i yalnız 10 bpc).
 #[must_use]
 pub const fn i16_yuvasi(bpc: u32, tx: TxSize, tur: TxType) -> bool {
+    (bpc == 10
+        && crate::dsp::itx::is_supported(tx, tur)
+        && matches!(
+            tx,
+            TxSize::Tx16x16 | TxSize::Rtx8x16 | TxSize::Rtx16x8 | TxSize::Rtx4x16 | TxSize::Rtx16x4
+        ))
+        || i16_yuvasi8(bpc, tx, tur)
+}
+
+/// 8 bpc `i16` yuvaları (bkz. [`i16_yuvasi`]).
+const fn i16_yuvasi8(bpc: u32, tx: TxSize, tur: TxType) -> bool {
     bpc == 8
         && crate::dsp::itx::is_supported(tx, tur)
         && matches!(

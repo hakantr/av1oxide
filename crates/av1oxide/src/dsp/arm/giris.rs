@@ -522,6 +522,44 @@ pub(super) fn itx8_add<const TX: usize, const TP: usize>(
     unsafe { super::itx8::govde::<TX, TP>(dst, d32, coeff, eob) }
 }
 
+/// 10 bpc asm düzenli yuva (`TX` = `TxSize` dizini, `TP` = tür dizini; dav1d
+/// `inv_txfm_add_<tür>_<boyut>_16bpc_neon`): `.4s` ilk geçiş + `.8h` ikinci geçiş gövdesi
+/// ([`super::itx8::itx10::govde`]). Yuva dışı çağrı ya da sözleşme dışı girdi genel köprüye
+/// ([`itx_add`]) gider.
+pub(super) fn itx10_add<const TX: usize, const TP: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    coeff: &mut [i32],
+    eob: usize,
+    tx: TxSize,
+    txtp: TxType,
+    bd: BitDepth,
+) {
+    let (w, h) = match TxSize::from_index(TX) {
+        Some(t) => (t.width(), t.height()),
+        None => (64, 64),
+    };
+    // `ds ≤ 2^30` iken `d32 == ds` (bkz. [`itx8_add`]).
+    let d32 = ds as u32 as usize;
+    let yuva = match (TxSize::from_index(TX), TxType::from_index(TP)) {
+        (Some(t), Some(p)) => super::itx::i16_yuvasi(10, t, p),
+        _ => false,
+    };
+    let ok = yuva
+        & (bd == BitDepth::Ten)
+        & (tx.index() == TX)
+        & (txtp.index() == TP)
+        & (coeff.len() >= 1024)
+        & (eob < w.min(32) * h.min(32))
+        & (2 * w..=1 << 30).contains(&ds)
+        & (dst.len() >= (h - 1) * d32 + 2 * w);
+    if !ok {
+        return itx_add::<10>(dst, ds, coeff, eob, tx, txtp, bd);
+    }
+    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`itx::itx_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: yukarıdaki denetim `TX` / `TP` hücresini, `coeff ≥ 1024`, `eob < sw·sh` (`sw = min(w, 32)`, `sh = min(h, 32)`) ve hedefte `h` satır × `2w` baytı (`(h − 1)·ds + 2w ≤ dst.len()`, `ds ≤ 2^30`) doğruladı; gövde erişimleri dilim/dizi denetimlidir. (3) hizalama/takma ad: `dst` ve `coeff` ayrı `&mut`; ödünç kuralları çakışmayı dışlar; 16 bit pikseller bayt dilimi üzerinden (`ld1 .16b`) okunur, hizalama gerekmez.
+    unsafe { super::itx8::itx10::govde::<TX, TP>(dst, d32, coeff, eob) }
+}
+
 // ============================================================================
 // F5d / P54 — IPRED, FG, LF, LR, MSAC giriş köprüleri ve `store_i32x4`
 // ============================================================================
