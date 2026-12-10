@@ -13806,7 +13806,7 @@ fn decode_tiles_parallel(
         // kuyruğa girmez (M4-R2: t25 +%36..45 duvar; bekleyen işçiler referansın kendi
         // karo/süzgeç görevlerini aç bırakıyordu).
         if (n_rows * n_cols).saturating_mul(2) > pool.n_threads() {
-            yalniz_done_referanslari_bekle(&dec.refs, hdr, pool, cancel.as_deref())?;
+            yalniz_done_referanslari_bekle(dec.refs, hdr, pool, cancel.as_deref())?;
         }
     }
 
