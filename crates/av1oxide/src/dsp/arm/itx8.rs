@@ -44,7 +44,7 @@
 
 use core::arch::aarch64::*;
 
-use super::giris::load_i32x4;
+use super::giris::{load_i32x4, store_i32x4};
 use crate::dsp::arm::mem::{
     chunk, chunk_mut, load_i16x8, load_u8x8, load_u8x16, store_u8x8, store_u8x16,
 };
@@ -917,6 +917,23 @@ fn oku8h(coeff: &[i32], o: usize) -> int16x8_t {
     vcombine_s16(oku4h(coeff, o), oku4h(coeff, o + 4))
 }
 
+/// Satır içi sıfırlama için sıfır vektörü. `black_box`: LLVM ardışık sabit sıfır yazmalarını
+/// `memset`'e birleştirmesin; 256 baytın üstünde `memset` bir `bzero` çağrısıdır ve çağrı
+/// boyunca canlı bütün vektörler yığına taşınır.
+#[target_feature(enable = "neon")]
+#[inline]
+fn sifir() -> int32x4_t {
+    core::hint::black_box(vdupq_n_s32(0))
+}
+
+/// `coeff[o .. o + 8] = 0` (`z` = [`sifir`]); dav1d `st1 {v_zero}` gibi okumanın hemen ardından.
+#[target_feature(enable = "neon")]
+#[inline]
+fn sil8(coeff: &mut [i32], o: usize, z: int32x4_t) {
+    store_i32x4(chunk_mut(coeff, o), z);
+    store_i32x4(chunk_mut(coeff, o + 4), z);
+}
+
 /// 4 piksel genişlikte `2·N` satır: `v[i]` = satır `2i` | `2i + 1` (`srshr` uygulanmış).
 /// Önce bütün satırlar okunur, sonra `uaddw` + `sqxtun` + yazma (dav1d `load_add_store4`
 /// boru hattı). Makro: çağrı yerinde açılır (dizi yığından geçmez, satır denetimleri
@@ -1095,27 +1112,42 @@ fn itx16x16<const Y: u8, const D: u8>(
     eob: usize,
 ) {
     let kt = katsayi(Y != IDEN || D != IDEN);
-    let mut t = [[vdupq_n_s16(0); 16]; 2];
-    let gruplar = if eob < eh { 1 } else { 2 };
-    for g in 0..gruplar {
-        let v: [int16x8_t; 16] = core::array::from_fn(|k| oku8h(coeff, k * 16 + g * 8));
-        let v = if Y == IDEN {
-            v.map(|x| vrhaddq_s16(x, vshrq_n_s16::<1>(vqrdmulhq_n_s16(x, IDEN16))))
-        } else {
-            h8!(tx16!(kt, Y, v)).map(|x| vrshrq_n_s16::<2>(x))
-        };
-        let a = devrik8x8h([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]);
-        let b = devrik8x8h([v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]]);
-        for r in 0..8 {
-            t[0][g * 8 + r] = a[r];
-            t[1][g * 8 + r] = b[r];
+    let ikinci = eob >= eh;
+    let z = sifir();
+    // Gruplar açık dizilerle (çalışma zamanı indeksli ara tampon yığına düşer); her grup
+    // okunduktan hemen sonra satır içi sıfırlanır (atlanan grup da: tampon tamamen sıfır).
+    let gr: [[[int16x8_t; 8]; 2]; 2] = core::array::from_fn(|g| {
+        if g > 0 && !ikinci {
+            for k in 0..16 {
+                sil8(coeff, k * 16 + g * 8, z);
+            }
+            return [[vdupq_n_s16(0); 8]; 2];
         }
+        let v: [int16x8_t; 16] = acik16!(|k: usize| oku8h(coeff, k * 16 + g * 8));
+        for k in 0..16 {
+            sil8(coeff, k * 16 + g * 8, z);
+        }
+        let v = if Y == IDEN {
+            acik16!(|i: usize| vrhaddq_s16(v[i], vshrq_n_s16::<1>(vqrdmulhq_n_s16(v[i], IDEN16))))
+        } else {
+            let v = h8!(tx16!(kt, Y, v));
+            acik16!(|i: usize| vrshrq_n_s16::<2>(v[i]))
+        };
+        [
+            devrik8x8h([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]),
+            devrik8x8h([v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]]),
+        ]
+    });
+    let sutun = |c: usize| -> [int16x8_t; 16] { acik16!(|y: usize| gr[y / 8][c][y % 8]) };
+    for c in 0..2 {
+        let v = h8!(tx16!(kt, D, sutun(c)));
+        ekle8!(
+            &mut *dst,
+            ds,
+            c * 8,
+            acik16!(|i: usize| vrshrq_n_s16::<4>(v[i]))
+        );
     }
-    coeff[..256].fill(0);
-    let v = h8!(tx16!(kt, D, t[0]));
-    ekle8!(dst, ds, 0, v.map(|x| vrshrq_n_s16::<4>(x)));
-    let v = h8!(tx16!(kt, D, t[1]));
-    ekle8!(dst, ds, 8, v.map(|x| vrshrq_n_s16::<4>(x)));
 }
 
 /// `inv_txfm_add_16x8_neon` (`w = 16`, `h = 8`): giriş ölçeği, yatay 16 noktalı geçiş +
