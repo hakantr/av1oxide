@@ -211,7 +211,7 @@ pub(super) fn cdef_sb_entry<
     const BPP: usize,
     const B2: usize,
 >(
-    data: &mut [alloc::vec::Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut super::cdef_sb::Sb420Durum,

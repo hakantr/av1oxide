@@ -27,7 +27,7 @@
 use alloc::vec::Vec;
 
 use crate::bitstream::frame_header::{FrameHeader, RestorationType};
-use crate::decode::intra::{PicBuf, ToolCounts};
+use crate::decode::intra::{PicBuf, PicWin, ToolCounts};
 use crate::dsp::lr::{LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams};
 use crate::entropy::cdf::CdfContext;
 use crate::entropy::cdf_layout as layout;
@@ -683,13 +683,45 @@ impl LrCdefBackup {
     /// (`b - 2 .. b + 1`, deblocking sonrası, CDEF öncesi) kopyalar. Sınırın
     /// dört satırı aynı SB satırındadır; aralık SB satırı sınırlarında verilmelidir.
     pub(crate) fn yakala(&mut self, pic: &PicBuf, y0: usize, y1: usize) {
+        self.yakala_kaynak(
+            [&pic.data[0], &pic.data[1], &pic.data[2]],
+            [0; 3],
+            (pic.ss_ver, pic.height, pic.ch),
+            y0,
+            y1,
+        );
+    }
+
+    /// [`Self::yakala`]nın pencere biçimi: `pic.data[p]`, düzlemin `row0[p]` satırından başlar.
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn yakala_pencere(&mut self, pic: &PicWin<'_>, y0: usize, y1: usize) {
+        self.yakala_kaynak(
+            [&*pic.data[0], &*pic.data[1], &*pic.data[2]],
+            pic.row0,
+            (pic.ss_ver, pic.height, pic.ch),
+            y0,
+            y1,
+        );
+    }
+
+    fn yakala_kaynak(
+        &mut self,
+        data: [&[u8]; 3],
+        row0: [usize; 3],
+        (ss_ver_p, height, ch): (usize, usize, usize),
+        y0: usize,
+        y1: usize,
+    ) {
         for p in 0..3 {
             let n_b = self.n_boundaries[p];
             if n_b == 0 {
                 continue;
             }
-            let ss_ver = if p == 0 { 0 } else { pic.ss_ver };
-            let plane_h = if p == 0 { pic.height } else { pic.ch };
+            let ss_ver = if p == 0 { 0 } else { ss_ver_p };
+            let plane_h = if p == 0 { height } else { ch };
             let first_b = 56 >> ss_ver;
             let step_b = 64 >> ss_ver;
             let (py0, py1) = (y0 >> ss_ver, y1 >> ss_ver);
@@ -702,8 +734,8 @@ impl LrCdefBackup {
                 let src_rows = [b - 2, b - 1, b, (b + 1).min(plane_h - 1)];
                 for (r, &sy) in src_rows.iter().enumerate() {
                     let doff = (4 * k + r) * s;
-                    let soff = sy * s;
-                    self.data[p][doff..doff + s].copy_from_slice(&pic.data[p][soff..soff + s]);
+                    let soff = (sy - row0[p]) * s;
+                    self.data[p][doff..doff + s].copy_from_slice(&data[p][soff..soff + s]);
                 }
             }
         }
@@ -819,9 +851,10 @@ pub(crate) fn apply(
         );
     }
 
+    let mut win = pic.as_win();
     for sby in 0..sbh {
         sb_satiri(
-            pic, pre_cdef, st, sb128, bd, kernels, tools, frame_no, butce, sby,
+            &mut win, pre_cdef, st, sb128, bd, kernels, tools, frame_no, butce, sby,
         )?;
     }
     Ok(())
@@ -840,7 +873,7 @@ pub(crate) fn sb_satir_sayisi(st: &LrState, sb128: bool) -> usize {
 /// destek satırları `pre_cdef` yedeğinden okunur.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb_satiri(
-    pic: &mut PicBuf,
+    pic: &mut PicWin<'_>,
     pre_cdef: &LrCdefBackup,
     st: &LrState,
     sb128: bool,
@@ -1799,7 +1832,7 @@ impl Apply<'_> {
     #[allow(clippy::too_many_arguments)]
     fn lr_sbrow(
         &self,
-        pic: &mut PicBuf,
+        pic: &mut PicWin<'_>,
         tools: &mut ToolCounts,
         y: usize,
         w: usize,
@@ -1851,7 +1884,7 @@ impl Apply<'_> {
                 let src = &pic.data[p];
                 let col = (x + unit_size - 4) * bpp;
                 for r in 0..backup_h {
-                    let so = (y + r) * stride + col;
+                    let so = pic.ofs(p, y + r, col);
                     border[bit][r * 4 * bpp..(r + 1) * 4 * bpp]
                         .copy_from_slice(&src[so..so + 4 * bpp]);
                 }
@@ -1908,7 +1941,7 @@ impl Apply<'_> {
     #[allow(clippy::too_many_arguments)]
     fn lr_stripe(
         &self,
-        pic: &mut PicBuf,
+        pic: &mut PicWin<'_>,
         tools: &mut ToolCounts,
         left: &[u8],
         lpf: &mut [u8],
@@ -2007,7 +2040,7 @@ impl Apply<'_> {
                 LrCdefBackup::copy_bottom_slices(pre, ps, b, ss_ver, lpf, stride, col_lo, col_hi);
             }
             let _ = plane_h;
-            let off = y * stride + x * bpp;
+            let off = pic.ofs(p, y, x * bpp);
             crate::dsp::profil_olc!(
                 @ if kind_no < 2 {
                     crate::dsp::profil::Islev::LrWiener

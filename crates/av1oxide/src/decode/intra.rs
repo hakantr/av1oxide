@@ -656,6 +656,102 @@ impl PicBuf {
     }
 }
 
+/// Bir kare düzleminin **satır penceresi**: süzgeç ilkellerinin (LF/CDEF/LR satır akışı) çalıştığı
+/// görünüm. `data[p]`, düzlemin `row0[p]` satırından başlar; süzgeç kodu **düzlem satırı** (mutlak)
+/// ile adreslenir ve bayt ofsetinden `row0 * stride` düşer ([`Self::ofs`]). [`PicBuf::as_win`] tüm
+/// düzlemi (`row0 == 0`), `PencereYazar::pencere_mut` paylaşılan düzlemin yayınlanmamış kuyruğunu verir.
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+pub(crate) struct PicWin<'a> {
+    pub(crate) data: [&'a mut [u8]; 3],
+    pub(crate) row0: [usize; 3],
+    pub(crate) stride: [usize; 3],
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) cw: usize,
+    pub(crate) ch: usize,
+    pub(crate) bpp: usize,
+    pub(crate) has_chroma: bool,
+    pub(crate) ss_ver: usize,
+}
+
+impl<'a> PicWin<'a> {
+    /// Düzlem `p`de mutlak `(y, byte_x)` konumunun pencere içi bayt ofseti.
+    #[inline(always)]
+    pub(crate) fn ofs(&self, p: usize, y: usize, byte_x: usize) -> usize {
+        (y - self.row0[p]) * self.stride[p] + byte_x
+    }
+
+    /// Paylaşılan düzlemden türeyen pencere: geometri `geo`dan, düzlem dilimleri `pencere`den.
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn pencereden(
+        pencere: crate::decode::progress::PencereMut<'a>,
+        geo: &PicBuf,
+    ) -> Self {
+        Self {
+            data: pencere.data,
+            row0: pencere.row0,
+            stride: geo.stride,
+            width: geo.width,
+            height: geo.height,
+            cw: geo.cw,
+            ch: geo.ch,
+            bpp: geo.bpp,
+            has_chroma: geo.has_chroma,
+            ss_ver: geo.ss_ver,
+        }
+    }
+}
+
+impl PicBuf {
+    /// Aynı geometri (adım, boyut, alt örnekleme), **veri yok**: süzgeç tüketicisi paylaşılan düzlem
+    /// pencerelerinde çalışırken geometri taşıyıcısı olarak kullanılır.
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn geometri_bos(&self) -> Self {
+        Self {
+            data: [Vec::new(), Vec::new(), Vec::new()],
+            stride: self.stride,
+            x_base: self.x_base,
+            y_base: self.y_base,
+            alloc_w: self.alloc_w,
+            alloc_h: self.alloc_h,
+            width: self.width,
+            height: self.height,
+            cw: self.cw,
+            ch: self.ch,
+            bpp: self.bpp,
+            has_chroma: self.has_chroma,
+            ss_hor: self.ss_hor,
+            ss_ver: self.ss_ver,
+        }
+    }
+
+    /// Tüm düzlemleri kapsayan pencere (`row0 == 0`): mevcut tam kare yolları aynen çalışır.
+    pub(crate) fn as_win(&mut self) -> PicWin<'_> {
+        let [y, u, v] = &mut self.data;
+        PicWin {
+            data: [y.as_mut_slice(), u.as_mut_slice(), v.as_mut_slice()],
+            row0: [0; 3],
+            stride: self.stride,
+            width: self.width,
+            height: self.height,
+            cw: self.cw,
+            ch: self.ch,
+            bpp: self.bpp,
+            has_chroma: self.has_chroma,
+            ss_ver: self.ss_ver,
+        }
+    }
+}
+
 /// Çözülmüş bir karenin **referans kopyası** (piksel + başlık + CDF + segment
 /// haritası + temporal MV ızgarası).
 ///
@@ -13034,7 +13130,6 @@ pub(crate) fn decode_frame(
             && akis_acik()
             && erken_yayin.as_ref().is_some_and(|e| e.pix.is_some()))
         .then(|| AkisAlani {
-            buf_pool,
             work_bufs: &mut work_bufs,
             pix: erken_yayin.as_mut().and_then(|e| e.pix.take()),
             run_deblock,
@@ -13454,10 +13549,7 @@ fn suzgec_sayaclari_birlestir(d: &mut ToolCounts, t: &ToolCounts) {
 
 /// Geçiş 2 görevlerinin SB satırı parçalarını bıraktığı gelen kutusu ve geometrisi (akış kapalıyken `None`).
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-type AkisHucre = Option<(
-    Arc<crate::decode::sbpipe::Girdi>,
-    crate::decode::sbpipe::Geo,
-)>;
+type AkisHucre = Option<crate::decode::progress::ParcaYazar>;
 #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
 type AkisHucre = Option<Arc<()>>;
 
@@ -13477,7 +13569,6 @@ fn akis_acik() -> bool {
     allow(dead_code)
 )]
 struct AkisAlani<'a> {
-    buf_pool: &'a DecodeBufPool,
     work_bufs: &'a mut WorkFrameBufs,
     /// Paylaşılan düzlemlerin tek yazarı (akış kullanılırsa tüketiciye geçer).
     pix: Option<crate::decode::progress::PixWriter>,
@@ -14615,11 +14706,17 @@ fn decode_tiles_parallel(
                 let akis_g = akis_hucre_w.lock().clone();
                 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
                 let res = {
-                    let (ck0, ck1) = (w.col_start, w.col_end_sb4);
+                    let tile_col = w.tile_col;
                     match akis_g {
-                        Some((girdi, geo)) => {
+                        Some(yazar) => {
                             let mut k = |pic: &PicBuf, sby: usize| -> Result<()> {
-                                girdi.ver(&geo, pic, sby, ck0, ck1);
+                                let ks = |p: usize| crate::decode::progress::ParcaKaynak {
+                                    data: &pic.data[p],
+                                    stride: pic.stride[p],
+                                    y_base: pic.y_base[p],
+                                    x_base_bayt: pic.x_base[p] * pic.bpp,
+                                };
+                                yazar.yaz(sby, tile_col, [ks(0), ks(1), ks(2)]);
                                 Ok(())
                             };
                             tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf, Some(&mut k))
@@ -14900,11 +14997,52 @@ fn decode_tiles_parallel(
                     && a.pix.is_some()
                     && let Some(istek) =
                         boru_uygun(&*dec, hdr, pool, a.run_deblock, a.run_cdef, a.run_lr)
+                    && let Some((pencere, parca_yazar)) = {
+                        // Karo sütunu başına düzlem bayt aralıkları (ayrık, sıralı): parça yazıcısı
+                        // karoların SB satırı piksellerini bu aralıklara doğrudan yazar.
+                        let bpp = dec.pic.bpp;
+                        let n_pl = if dec.pic.has_chroma { 3 } else { 1 };
+                        let mut kolonlar = alloc::vec![[(0usize, 0usize); 3]; n_cols];
+                        let mut kapsam = alloc::vec![false; n_cols];
+                        for w in works.iter() {
+                            let c = w.tile_col;
+                            if c < n_cols && !kapsam[c] {
+                                kapsam[c] = true;
+                                for (p, k) in kolonlar[c].iter_mut().enumerate().take(n_pl) {
+                                    let sh = if p == 0 { 0 } else { dec.pic.ss_hor };
+                                    let x0 =
+                                        (((w.col_start * 4) >> sh) * bpp).min(dec.pic.stride[p]);
+                                    let x1 = ((((w.col_end_sb4 * 4) + sh) >> sh) * bpp)
+                                        .min(dec.pic.stride[p]);
+                                    *k = (x0, x1);
+                                }
+                            }
+                        }
+                        let geo_p = crate::decode::progress::ParcaGeo {
+                            sb_px: 64usize << usize::from(sb128),
+                            sbh: max_sb_rows,
+                        };
+                        match a.pix.take() {
+                            Some(wr) if kapsam.iter().all(|&k| k) => {
+                                match wr.parcali(geo_p, kolonlar) {
+                                    Ok(x) => Some(x),
+                                    Err(wr) => {
+                                        a.pix = Some(wr);
+                                        None
+                                    }
+                                }
+                            }
+                            other => {
+                                a.pix = other;
+                                None
+                            }
+                        }
+                    }
                 {
                     use crate::decode::cdef::{CdefAkis, CdefState};
                     use crate::decode::lr::{LrCdefBackup, LrKernels};
                     use crate::decode::sbpipe::{
-                        Cikti, Geo, Girdi, GirdiKapatBekcisi, Golge, Hat, Tuketici,
+                        Cikti, Geo, Golge, Hat, ParcaKapatBekcisi, Tuketici,
                     };
                     // LR sözdizimi geçiş 1'de okundu: karo LR durumlarını tüketici başlamadan birleştir.
                     for w in works.iter_mut() {
@@ -14912,17 +15050,9 @@ fn decode_tiles_parallel(
                             dst_lr.merge_tile_from(&src_lr);
                         }
                     }
-                    let has_limit = butce.has_limit();
-                    let pic_lens =
-                        PicBuf::plane_byte_lens(dec.pic.width, dec.pic.height, chroma, bd)?;
-                    let g_pic = PicBuf::new_with_reuse(
-                        dec.pic.width,
-                        dec.pic.height,
-                        chroma,
-                        bd,
-                        a.buf_pool.take_u8_triple(pic_lens, has_limit),
-                        butce,
-                    )?;
+                    // Kopyasız akış: süzgeçler paylaşılan düzlemin yayınlanmamış kuyruğunda çalışır;
+                    // gölge kare yoktur, `g_pic` yalnız geometridir.
+                    let g_pic = dec.pic.geometri_bos();
                     let bos_cdef = || CdefState {
                         noskip: Vec::new(),
                         noskip_stride: 1,
@@ -14982,16 +15112,15 @@ fn decode_tiles_parallel(
                         sbh: sbh_n,
                         ss_ver,
                         plane_len: [
-                            g_pic.data[0].len(),
-                            g_pic.data[1].len(),
-                            g_pic.data[2].len(),
+                            dec.pic.data[0].len(),
+                            dec.pic.data[1].len(),
+                            dec.pic.data[2].len(),
                         ],
                         stride: g_pic.stride,
                         n_planes: if has_chroma { 3 } else { 1 },
                     };
                     let uv_lvl = hdr.loopfilter.level_u != 0 || hdr.loopfilter.level_v != 0;
                     let hat = Hat::yeni(Vec::new());
-                    let girdi = Arc::new(Girdi::yeni(sbh_n, n_cols));
                     let tuketici = Tuketici {
                         hat: &hat,
                         golge: Golge {
@@ -15016,7 +15145,7 @@ fn decode_tiles_parallel(
                         sb128,
                         butce,
                         grain: None,
-                        yayin: a.pix.take(),
+                        yayin: None,
                         pool: Some(pool),
                     };
                     // Karo satırları sırayla (satır içinde karo sütunları paralel): kesinleşen satırlar
@@ -15027,7 +15156,7 @@ fn decode_tiles_parallel(
                         let r = w.tile_row;
                         by_row[r].push(w);
                     }
-                    *akis_hucre.lock() = Some((Arc::clone(&girdi), geo));
+                    *akis_hucre.lock() = Some(parca_yazar.clone());
                     crate::decode::zaman::olay("akis_basla", 0, 0);
                     let cikti_yuvasi: Mutex<Option<std::thread::Result<Cikti>>> = Mutex::new(None);
                     let p2_fn = decode_tile_p2
@@ -15037,12 +15166,12 @@ fn decode_tiles_parallel(
                         || {
                             crate::decode::zaman::gorev_ayarla(zaman_gorev);
                             let c = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                tuketici.cok_karo_calis(&girdi)
+                                tuketici.cok_karo_calis(pencere, &NEVER_IPTAL)
                             }));
                             *cikti_yuvasi.lock() = Some(c);
                         },
                         || {
-                            let _kapat = GirdiKapatBekcisi(&girdi);
+                            let _kapat = ParcaKapatBekcisi(&parca_yazar);
                             for row in by_row.iter_mut() {
                                 faz_calistir(
                                     pool,
@@ -15076,16 +15205,11 @@ fn decode_tiles_parallel(
                         return Err(e);
                     }
                     let Cikti {
-                        golge: mut g,
+                        golge: g,
                         pre,
                         tools: t,
                         ..
                     } = cikti;
-                    core::mem::swap(&mut dec.pic.data, &mut g.pic.data);
-                    butce.birak(g.pic.bayt());
-                    for v in g.pic.data {
-                        a.buf_pool.put_u8_vec(v, has_limit);
-                    }
                     if istek.lf {
                         dec.lf = g.lf;
                     }

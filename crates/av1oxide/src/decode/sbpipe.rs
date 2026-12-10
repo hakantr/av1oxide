@@ -37,9 +37,10 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use crate::bitstream::frame_header::FrameHeader;
 use crate::decode::cdef::{CdefAkis, CdefState};
-use crate::decode::intra::{PicBuf, ToolCounts};
+use crate::decode::intra::{PicBuf, PicWin, ToolCounts};
 use crate::decode::loopfilter::{LfFrame, LfSatir};
 use crate::decode::lr::{LrCdefBackup, LrKernels, LrState, LrUnit};
+use crate::decode::progress::{ParcaYazar, PencereYazar};
 use crate::dsp::lf::LoopFilterDsp;
 use crate::error::{Error, Result};
 use crate::frame::BitDepth;
@@ -183,13 +184,6 @@ pub(crate) fn kare_say() {
     KARE_SAYISI.fetch_add(1, Ordering::Relaxed);
 }
 
-/// Çok karolu akışta bir seferde birlikte işlenen en çok SB satırı (gölgeye yerleştirme ve yayın
-/// kopyalarının paralel yapılabilmesi için; hazır satır yoksa tek satırla ilerlenir).
-pub(crate) const GRUP_SATIRI: usize = 4;
-
-/// Paralel kopyanın başlayacağı en küçük toplam bayt (altında eşzamanlama maliyeti kazancı aşar).
-const PARALEL_KOPYA_ESIGI: usize = 512 * 1024;
-
 /// Hatta aynı anda bulunabilecek en çok paket (geri dönüşümlü).
 pub(crate) const PAKET_SAYISI: usize = 4;
 
@@ -209,12 +203,6 @@ pub(crate) struct Geo {
 }
 
 impl Geo {
-    /// Düzlem `p`de SB satırı `s`nin satır aralığı (düzlem satırı); son satır düzlem sonuna uzanır.
-    pub(crate) fn satir_araligi(&self, p: usize, s: usize) -> (usize, usize) {
-        let st = self.stride[p].max(1);
-        let (a, b) = self.bayt_araligi(p, s);
-        (a / st, b / st)
-    }
     /// Düzlem `p`de SB satırı `s`nin bayt aralığı; son satır düzlem sonuna
     /// (kuyruk dolgusu dâhil) uzanır, böylece gölge düzlem bayt bayt aynı olur.
     fn bayt_araligi(&self, p: usize, s: usize) -> (usize, usize) {
@@ -494,155 +482,11 @@ impl Uretici<'_> {
     }
 }
 
-/// Çok karolu akış: bir karo sütununun bir SB satırına ait piksel parçası (kompakt satırlar).
-pub(crate) struct Parca {
-    /// Düzlem başına parçanın sol kenarı (bayt) ve genişliği (bayt).
-    x0: [usize; 3],
-    w: [usize; 3],
-    /// Düzlem başına kompakt satırlar (`w[p]` bayt aralıksız), `sb_rows[p]` satır.
-    px: [Vec<u8>; 3],
-}
+/// Parça yazıcısı çoğaltmaları bittiğinde (düşünce) satır kapısını kapatan bekçi: üretici taraf
+/// hata verirse ya da bitirirse bekleyen tüketici uyanır (eksik satırlar artık gelmez).
+pub(crate) struct ParcaKapatBekcisi<'g>(pub(crate) &'g ParcaYazar);
 
-struct GirdiSt {
-    /// SB satırı başına gelen parçalar.
-    satirlar: Vec<Vec<Parca>>,
-    /// Üretici tarafı bitti ya da hata verdi: eksik satırlar artık gelmeyecek.
-    kapali: bool,
-    /// Geri dönüşümlü piksel tamponları.
-    bos: Vec<Vec<u8>>,
-}
-
-/// Çok karolu geri çatım ile süzgeç tüketicisi arasındaki satır gelen kutusu: karo görevleri (geçiş 2)
-/// SB satırı bitince parçalarını bırakır; tüketici bir SB satırının tüm karo sütunu parçaları
-/// gelince onu alır. Yalnız `Mutex` ile korunan sahiplik devri; ortak değişebilir piksel yok.
-pub(crate) struct Girdi {
-    m: Mutex<GirdiSt>,
-    cv: Condvar,
-    n_parca: usize,
-}
-
-impl Girdi {
-    pub(crate) fn yeni(sbh: usize, n_parca: usize) -> Self {
-        let mut satirlar = Vec::new();
-        satirlar.resize_with(sbh, Vec::new);
-        Self {
-            m: Mutex::new(GirdiSt {
-                satirlar,
-                kapali: false,
-                bos: Vec::new(),
-            }),
-            cv: Condvar::new(),
-            n_parca,
-        }
-    }
-
-    /// Üretici tarafı bitti (başarıyla ya da hatayla): bekleyen tüketiciyi uyandırır.
-    pub(crate) fn kapat(&self) {
-        let mut g = self.m.lock();
-        g.kapali = true;
-        self.cv.notify_all();
-    }
-
-    fn tampon(&self, n: usize) -> Vec<u8> {
-        let mut v = self.m.lock().bos.pop().unwrap_or_default();
-        v.clear();
-        v.reserve(n);
-        v
-    }
-
-    /// Karo sütunu parçasını SB satırı `sby` için bırakır: karonun yerel düzlemlerinden
-    /// (`tile`, `x_base`/`y_base` ile adreslenir) SB satırının satırlarını ve `[col_start, col_end)`
-    /// 4×4 sütun aralığını kopyalar.
-    pub(crate) fn ver(
-        &self,
-        geo: &Geo,
-        tile: &PicBuf,
-        sby: usize,
-        col_start4: usize,
-        col_end4: usize,
-    ) {
-        let mut parca = Parca {
-            x0: [0; 3],
-            w: [0; 3],
-            px: [Vec::new(), Vec::new(), Vec::new()],
-        };
-        for pl in 0..geo.n_planes {
-            let ss_h = if pl == 0 { 0 } else { tile.ss_hor };
-            let bpp = tile.bpp;
-            let (a, b) = geo.satir_araligi(pl, sby);
-            let dst_stride = geo.stride[pl];
-            let x0_px = (col_start4 * 4) >> ss_h;
-            let x1_px = ((col_end4 * 4) + ss_h) >> ss_h;
-            let x0 = (x0_px * bpp).min(dst_stride);
-            let x1 = (x1_px * bpp).min(dst_stride);
-            let src_stride = tile.stride[pl];
-            let src_rows = tile.data[pl].len().checked_div(src_stride).unwrap_or(0);
-            // Karo yerel düzlemin satır aralığı: `y_base .. y_base + src_rows`.
-            let y0 = a.max(tile.y_base[pl]);
-            let y1 = b.min(tile.y_base[pl] + src_rows);
-            parca.x0[pl] = x0;
-            parca.w[pl] = x1.saturating_sub(x0);
-            if x0 >= x1 || y0 >= y1 {
-                parca.w[pl] = 0;
-                continue;
-            }
-            let w = x1 - x0;
-            let src_x0 = x0 - tile.x_base[pl] * bpp;
-            let mut v = self.tampon((b - a) * w);
-            v.resize((b - a) * w, 0);
-            for y in y0..y1 {
-                let so = (y - tile.y_base[pl]) * src_stride + src_x0;
-                let d = (y - a) * w;
-                v[d..d + w].copy_from_slice(&tile.data[pl][so..so + w]);
-            }
-            parca.px[pl] = v;
-        }
-        let mut g = self.m.lock();
-        if sby < g.satirlar.len() {
-            g.satirlar[sby].push(parca);
-        }
-        if g.satirlar.get(sby).is_some_and(|s| s.len() >= self.n_parca) {
-            self.cv.notify_all();
-        }
-    }
-
-    /// SB satırı `sby` ve (beklemeden) ardışık, tamamlanmış sonraki satırlar (en çok `en_cok`).
-    fn bekle_grup(&self, sby: usize, en_cok: usize) -> Option<Vec<(usize, Vec<Parca>)>> {
-        let mut g = self.m.lock();
-        loop {
-            if g.satirlar[sby].len() >= self.n_parca {
-                break;
-            }
-            if g.kapali {
-                return None;
-            }
-            g = self.cv.wait(g);
-        }
-        let mut cikti = Vec::new();
-        let mut r = sby;
-        while r < g.satirlar.len() && cikti.len() < en_cok && g.satirlar[r].len() >= self.n_parca {
-            cikti.push((r, core::mem::take(&mut g.satirlar[r])));
-            r += 1;
-        }
-        Some(cikti)
-    }
-
-    fn iade(&self, parcalar: Vec<Parca>) {
-        let mut g = self.m.lock();
-        for p in parcalar {
-            for v in p.px {
-                if v.capacity() != 0 {
-                    g.bos.push(v);
-                }
-            }
-        }
-    }
-}
-
-/// Hat kapandığında (düşünce) gelen kutusunu kapatan bekçi.
-pub(crate) struct GirdiKapatBekcisi<'g>(pub(crate) &'g Girdi);
-
-impl Drop for GirdiKapatBekcisi<'_> {
+impl Drop for ParcaKapatBekcisi<'_> {
     fn drop(&mut self) {
         self.0.kapat();
     }
@@ -740,12 +584,15 @@ impl Tuketici<'_> {
             .grain
             .take()
             .map(|g| crate::decode::filmgrain::on_hazirla(g.bd, g.chroma, g.data, g.dsp));
+        // Gölge düzlem çalışma süresince yerel tutulur (pencere görünümü `self`ten ayrık ödünç alır).
+        let bos = self.golge.pic.geometri_bos();
+        let mut pic = core::mem::replace(&mut self.golge.pic, bos);
         let mut okunan = 0usize;
         while let Some(p) = self.hat.al(okunan) {
             okunan += 1;
             if hata.is_none() {
-                match self.paket_isle(&p, &mut tools) {
-                    Ok(()) => self.yayinla(p.sby),
+                match self.paket_isle(&mut pic, &p, &mut tools) {
+                    Ok(()) => self.yayinla(&pic, p.sby),
                     Err(e) => hata = Some(e),
                 }
             }
@@ -753,8 +600,9 @@ impl Tuketici<'_> {
         }
         if hata.is_none() {
             // Hiç paket gelmediyse bile kare burada tamamlanır (yazar düşerse bağımlılar hata alır).
-            self.yayinla(self.geo.sbh.saturating_sub(1));
+            self.yayinla(&pic, self.geo.sbh.saturating_sub(1));
         }
+        self.golge.pic = pic;
         // Hata varsa yazar burada düşer ve bağımlı kareleri hata ile uyandırır.
         self.yayin = None;
         Cikti {
@@ -766,12 +614,17 @@ impl Tuketici<'_> {
         }
     }
 
-    /// Çok karolu akış: SB satırlarını sırayla gelen kutusundan alır (bir satırın tüm karo sütunu
-    /// parçaları gelince), gölge kareye yerleştirir ve süzgeçleri koşturur. Gölge karenin süzgeç
-    /// üst verisi (`golge.lf/cdef/lr`) çağıranın birleştirdiği kare düzeyi durumdur. Hazır olan
-    /// ardışık satırlar (en çok [`GRUP_SATIRI`]) birlikte alınır: gölgeye yerleştirme ve yayın kopyaları
-    /// paralel yapılır, süzgeçler satır sırasıyla sürer.
-    pub(crate) fn cok_karo_calis(mut self, girdi: &Girdi) -> Cikti {
+    /// Çok karolu akış (kopyasız): karo görevleri (geçiş 2) SB satırı parçalarını doğrudan paylaşılan
+    /// düzleme yazar ([`ParcaYazar`]); tüketici bir SB satırının tüm karo sütunu parçaları gelince
+    /// paylaşılan düzlemin **yayınlanmamış kuyruğunda** (`PencereYazar::pencere_mut`) süzgeçleri yerinde
+    /// koşturur ve kesinleşen satırları kopyasız yayınlar. Gölge kare, gölgeye yerleştirme ve yayın
+    /// kopyaları yoktur. Gölge karenin süzgeç üst verisi (`golge.lf/cdef/lr`) çağıranın birleştirdiği
+    /// kare düzeyi durumdur; `golge.pic` yalnız geometridir (veri yok).
+    pub(crate) fn cok_karo_calis(
+        mut self,
+        mut pen: PencereYazar,
+        iptal: &core::sync::atomic::AtomicBool,
+    ) -> Cikti {
         let mut tools = ToolCounts::default();
         if let Some(lr) = self.golge.lr.as_ref().filter(|_| self.pre.is_some()) {
             lr.sayac_baslat(&mut tools);
@@ -779,35 +632,36 @@ impl Tuketici<'_> {
         let mut hata: Option<Error> = None;
         let mut s = 0usize;
         while s < self.geo.sbh {
-            let Some(grup) = girdi.bekle_grup(s, GRUP_SATIRI) else {
+            if pen.bekle(s, iptal).is_err() {
                 hata = Some(Error::InvalidState("karo parçası eksik (üretici bitti)"));
                 break;
+            }
+            // Pencere: yayınlanmamış satırlardan SB satırı `s`nin sonuna.
+            let r0 = pen.published() as usize;
+            let t_s = crate::decode::zaman::simdi();
+            let sonuc = {
+                let pm = pen.pencere_mut(r0, s);
+                let mut win = PicWin::pencereden(pm, &self.golge.pic);
+                self.satir_suz_ve_sonrasi(&mut win, s, &mut tools)
             };
-            let t_kopya = crate::decode::zaman::simdi();
-            self.grup_yerlestir(&grup);
-            crate::decode::zaman::bekleme("s_kopya", 0, s as u64, t_kopya);
-            let son_satir = grup.last().map_or(s, |g| g.0);
-            for (r, _) in &grup {
-                if let Err(e) = self.satir_suz_ve_sonrasi(*r, &mut tools) {
-                    hata = Some(e);
-                    break;
-                }
-            }
-            if hata.is_none() {
-                let t_y = crate::decode::zaman::simdi();
-                self.yayinla(son_satir);
-                crate::decode::zaman::bekleme("s_yay", 0, son_satir as u64, t_y);
-            }
-            for (_, p) in grup {
-                girdi.iade(p);
-            }
-            if hata.is_some() {
+            crate::decode::zaman::bekleme("s_suz", 0, s as u64, t_s);
+            if let Err(e) = sonuc {
+                hata = Some(e);
                 break;
             }
-            s = son_satir + 1;
+            let son = s + 1 >= self.geo.sbh;
+            let rows = if son {
+                self.golge.pic.height
+            } else {
+                ((s + 1) * self.geo.sb_px).saturating_sub(8)
+            };
+            let t_y = crate::decode::zaman::simdi();
+            pen.yayinla(u32::try_from(rows).unwrap_or(u32::MAX));
+            crate::decode::zaman::bekleme("s_yay", 0, s as u64, t_y);
+            s += 1;
         }
-        // Hata varsa yazar burada düşer ve bağımlı kareleri hata ile uyandırır.
-        self.yayin = None;
+        // Hata varsa yazar (`pen`) burada düşer ve bağımlı kareleri hata ile uyandırır.
+        drop(pen);
         Cikti {
             golge: self.golge,
             pre: self.pre,
@@ -817,79 +671,6 @@ impl Tuketici<'_> {
         }
     }
 
-    /// Bir grup ardışık SB satırının karo parçalarını gölge kareye yerleştirir (satır aralıkları
-    /// ayrık dilimlere bölünüp paralel).
-    fn grup_yerlestir(&mut self, grup: &[(usize, Vec<Parca>)]) {
-        let (Some(&(ilk, _)), Some(&(son, _))) = (grup.first(), grup.last()) else {
-            return;
-        };
-        struct Is<'a> {
-            pl: usize,
-            y0: usize,
-            dst: &'a mut [u8],
-        }
-        let geo = self.geo;
-        let n_th = self.pool.map_or(1, |p| p.n_threads()).max(1);
-        let mut isler: Vec<Is<'_>> = Vec::new();
-        let [dy, du, dv] = &mut self.golge.pic.data;
-        for (pl, plane) in [dy, du, dv].into_iter().enumerate().take(geo.n_planes) {
-            let stride = geo.stride[pl];
-            let (a0, _) = geo.satir_araligi(pl, ilk);
-            let (_, b1) = geo.satir_araligi(pl, son);
-            let toplam = b1.saturating_sub(a0);
-            if toplam == 0 || stride == 0 {
-                continue;
-            }
-            let a_bayt = a0 * stride;
-            let b_bayt = (b1 * stride).min(plane.len());
-            let win = &mut plane[a_bayt..b_bayt];
-            let dilim = (toplam / (2 * n_th)).clamp(4, 64);
-            let mut y = a0;
-            for c in win.chunks_mut(dilim * stride) {
-                let rows = c.len() / stride;
-                isler.push(Is { pl, y0: y, dst: c });
-                y += rows;
-            }
-        }
-        let kuyruk = Mutex::new(isler);
-        let n = kuyruk.lock().len();
-        let calistir = |_i: usize| {
-            let Some(is) = kuyruk.lock().pop() else {
-                return;
-            };
-            let stride = geo.stride[is.pl];
-            let rows = is.dst.len() / stride;
-            for (r, parcalar) in grup {
-                let (a, b) = geo.satir_araligi(is.pl, *r);
-                let (lo, hi) = (a.max(is.y0), b.min(is.y0 + rows));
-                if lo >= hi {
-                    continue;
-                }
-                for p in parcalar {
-                    let w = p.w[is.pl];
-                    if w == 0 {
-                        continue;
-                    }
-                    for y in lo..hi {
-                        let d = (y - is.y0) * stride + p.x0[is.pl];
-                        let so = (y - a) * w;
-                        is.dst[d..d + w].copy_from_slice(&p.px[is.pl][so..so + w]);
-                    }
-                }
-            }
-        };
-        // Küçük gruplarda (ya da havuz yokken) sıralı: eşzamanlama maliyeti kazancı aşar.
-        let boy: usize = (0..geo.n_planes)
-            .map(|pl| {
-                let (a0, _) = geo.satir_araligi(pl, ilk);
-                let (_, b1) = geo.satir_araligi(pl, son);
-                b1.saturating_sub(a0) * geo.stride[pl]
-            })
-            .sum();
-        let pool = self.pool.filter(|_| boy >= PARALEL_KOPYA_ESIGI);
-        paralel_calistir(pool, n, &calistir);
-    }
-
     /// SB satırı `s` işlendikten sonra kesinleşen satırları paylaşılan düzlemlere yayınlar.
     ///
     /// Kesinleşme: LF(`s`) `s − 1`in alt altı pikselini, CDEF bandı `s`nin son bandının altındaki
@@ -897,19 +678,18 @@ impl Tuketici<'_> {
     /// Üç durumda da `sb_px·(s + 1) − 8` luma satırı (kroma: `>> ss_ver`) kesindir; son satırda
     /// kare tamamen kesinleşir. Doğrulama kipinde (`AV1OXIDE_M4_DOGRULA`) erken yayınlanan önek
     /// son gölge kareyle bayt bayt karşılaştırılır.
-    fn yayinla(&mut self, s: usize) {
+    fn yayinla(&mut self, pic: &PicBuf, s: usize) {
         let Some(w) = self.yayin.as_mut() else {
             return;
         };
         let son = s + 1 >= self.geo.sbh;
         let rows = if son {
-            self.golge.pic.height
+            pic.height
         } else {
             ((s + 1) * self.geo.sb_px).saturating_sub(8)
         };
         let rows = u32::try_from(rows).unwrap_or(u32::MAX);
         if son || rows > w.published() {
-            let pic = &self.golge.pic;
             let src = [&pic.data[0][..], &pic.data[1][..], &pic.data[2][..]];
             if son && crate::decode::progress::dogrulama_acik() {
                 assert!(
@@ -929,11 +709,11 @@ impl Tuketici<'_> {
         }
     }
 
-    fn paket_isle(&mut self, p: &Paket, tools: &mut ToolCounts) -> Result<()> {
+    fn paket_isle(&mut self, pic: &mut PicBuf, p: &Paket, tools: &mut ToolCounts) -> Result<()> {
         let k = p.sby;
         for pl in 0..self.geo.n_planes {
             let a = p.px_ofs[pl];
-            self.golge.pic.data[pl][a..a + p.px[pl].len()].copy_from_slice(&p.px[pl]);
+            pic.data[pl][a..a + p.px[pl].len()].copy_from_slice(&p.px[pl]);
         }
         if let Some(lf) = self.golge.lf.as_mut() {
             lf.satir_koy(k, &p.lf);
@@ -944,19 +724,25 @@ impl Tuketici<'_> {
         if let Some(lr) = self.golge.lr.as_mut() {
             lr.satir_koy(k, self.geo.sb_px, &p.lr);
         }
-        self.satir_suz_ve_sonrasi(k, tools)
+        let mut win = pic.as_win();
+        self.satir_suz_ve_sonrasi(&mut win, k, tools)
     }
 
-    /// SB satırı `k` gölge karede yüklüyken (pikseller ve süzgeç üst verisi hazır) deblocking(`k`) ve
+    /// SB satırı `k` pencerede yüklüyken (pikseller ve süzgeç üst verisi hazır) deblocking(`k`) ve
     /// sonraki aşamaları koşturur.
-    fn satir_suz_ve_sonrasi(&mut self, k: usize, tools: &mut ToolCounts) -> Result<()> {
+    fn satir_suz_ve_sonrasi(
+        &mut self,
+        win: &mut PicWin<'_>,
+        k: usize,
+        tools: &mut ToolCounts,
+    ) -> Result<()> {
         // Deblocking(k): `k − 1`in alt altı pikselini de kesinleştirir.
         if let (Some(lf), Some(starts)) = (self.golge.lf.as_mut(), self.lf_baslari.as_ref())
             && k < lf.sbh
         {
             let t0 = crate::decode::zaman::simdi();
             lf.satir_suz(
-                &mut self.golge.pic,
+                win,
                 self.hdr,
                 self.frame_no,
                 self.lf_dsp,
@@ -967,7 +753,7 @@ impl Tuketici<'_> {
             );
             crate::decode::zaman::bekleme("s_lf", 0, k as u64, t0);
         }
-        self.satir_sonrasi(k, tools)
+        self.satir_sonrasi(win, k, tools)
     }
 
     /// SB satırı `s` yüklenip deblocking'i bittikten sonraki aşamalar.
@@ -980,11 +766,16 @@ impl Tuketici<'_> {
     /// * LR(`s`): şerit penceresi `[64·s − 8, 64·(s + 1) − 8)`; ilk satır dışında
     ///   `s − 1`in son bandı ile `s`nin son bant dışı bantları CDEF sonrasıdır.
     ///   Son satırın penceresi kare sonuna kadar uzandığından tüm CDEF'ten sonra.
-    fn satir_sonrasi(&mut self, s: usize, tools: &mut ToolCounts) -> Result<()> {
+    fn satir_sonrasi(
+        &mut self,
+        win: &mut PicWin<'_>,
+        s: usize,
+        tools: &mut ToolCounts,
+    ) -> Result<()> {
         let sb_px = self.geo.sb_px;
         let son = s + 1 >= self.geo.sbh;
         if let Some(pre) = self.pre.as_mut() {
-            pre.yakala(&self.golge.pic, s * sb_px, (s + 1) * sb_px);
+            pre.yakala_pencere(win, s * sb_px, (s + 1) * sb_px);
         }
         let t_cdef = crate::decode::zaman::simdi();
         if let Some(cdef) = self.cdef.as_mut() {
@@ -993,7 +784,7 @@ impl Tuketici<'_> {
             let b0 = if s == 0 { 0 } else { s * bant - 1 };
             let b1 = if son { n } else { (s + 1) * bant - 1 };
             cdef.bantlar(
-                &mut self.golge.pic,
+                win,
                 &self.golge.cdef,
                 tools,
                 self.frame_no,
@@ -1006,7 +797,7 @@ impl Tuketici<'_> {
             && s < crate::decode::lr::sb_satir_sayisi(lr, self.sb128)
         {
             crate::decode::lr::sb_satiri(
-                &mut self.golge.pic,
+                win,
                 pre,
                 lr,
                 self.sb128,

@@ -20,7 +20,11 @@
 //!    değil, yazma `&mut self` ister); bir veri için yalnız bir kez alınabilir. Jeton sahibi bir
 //!    yayın çağrısında yazılacak bölgeyi **ayrık parçalara** bölüp farklı iş parçacıklarında
 //!    yazdırabilir (`publish_rows_par`): parçalar tek `[a, b)` aralığının ardışık dilimleridir
-//!    (örtüşme yok) ve çağrı, `kos` döndüğünde (tüm parçalar bitince) yayın yapar.
+//!    (örtüşme yok) ve çağrı, `kos` döndüğünde (tüm parçalar bitince) yayın yapar. Satır parçalı
+//!    kipte ([`PixWriter::parcali`]) jeton ikiye bölünür: [`ParcaYazar`] (karo iş parçacıkları; her
+//!    `(SB satırı, karo sütunu)` parçası **bir kez** talep edilir ve her karo sütununun bayt aralığı
+//!    kurulumda ayrık doğrulanır) ve [`PencereYazar`] (tüketici; yalnız **tamamlanmış** SB
+//!    satırlarında, yayınlanmamış bölgede, `&mut self` ile tek pencere).
 //! 2. **Yalnız yayınlanmamış bölgeye yazım.** Yazılan öğe aralığı daima
 //!    `>= yayınlanan_satır * adım` ve `publish` yazımdan **sonra** (Release) gelir; ihlal
 //!    çalışma zamanında `assert!` ile reddedilir.
@@ -414,10 +418,31 @@ impl<T: Copy> ProgBuf<T> {
         let dst = self.base.load(Ordering::Relaxed);
         // SAFETY: (1) ISA koşulu yoktur (taşınabilir öğe kopyası; hedef yayınlanmış önekin ötesindedir, okuyucu oraya erişmez).
         // (2) sınır: `dst`, `len` öğelik tahsisin başıdır; `at + src.len() <= len` yukarıda `assert!` ile denetlenir ve `src` ayrı bir tahsistir (örtüşme yok).
-        // (3) hizalama/takma ad: `dst` `Vec<T>`'nin kendi işaretçisidir (hizalı); tek yazar jetonu (`&mut self`) eşzamanlı yazımı dışlar ve ham işaretçi kullanıldığından `&mut` oluşmaz.
+        // (3) hizalama/takma ad: `dst` `Vec<T>`'nin kendi işaretçisidir (hizalı); yazım ya tek yazar jetonundandır (`&mut self`) ya da `ParcaYazar`dan gelir (parça başına tek talep + ayrık karo sütunu aralıkları, eşzamanlı yazımlar ayrık baytlara düşer) ve ham işaretçi kullanıldığından `&mut` oluşmaz.
         unsafe {
             core::ptr::copy_nonoverlapping(src.as_ptr(), dst.add(at), src.len());
         }
+    }
+
+    /// `[a, b)` öğelerinin **ayrıcalıklı** (`&mut`) penceresi. Çağıran: (i) aralığın yayınlanmamış
+    /// (hiçbir okuyucu diliminin içinde olmayan) bölgede kaldığını, (ii) aralığa yazan tüm parça
+    /// yazımlarının bittiğini (Acquire ile görüldü) ve artık yazım talep edilemeyeceğini, (iii) dönen
+    /// pencere yaşadıkça aynı aralıktan başka dilim/yazım olmadığını (`&mut` kaynağı) garanti eder.
+    #[allow(clippy::mut_from_ref)]
+    fn window_mut(&self, a: usize, b: usize) -> &mut [T] {
+        assert!(
+            a <= b && b <= self.len,
+            "ilerlemeli arabellek: pencere sınırı aşıldı"
+        );
+        if a == b {
+            return &mut [];
+        }
+        let ptr = self.base.load(Ordering::Relaxed);
+        assert!(!ptr.is_null(), "ilerlemeli arabellek: tahsissiz pencere");
+        // SAFETY: (1) ISA koşulu yoktur (taşınabilir dilim oluşturma; `ptr`, `keep` tahsisinin başıdır ve `self` yaşadıkça geçerlidir).
+        // (2) sınır: `a <= b <= len` yukarıda `assert!` ile denetlenir ve `ptr` boş değildir; çağıran aralığın yayınlanmamış, tüm parça yazımlarının bittiği (Acquire) ve artık yazılamayan bölge olduğunu garanti eder.
+        // (3) hizalama/takma ad: `ptr` `Vec<T>`'nin kendi işaretçisidir (hizalı; `u8`); dönen `&mut` yalnız çağıranın tek yazar jetonundan (`&mut PencereYazar`) türer, aynı aralık için başka dilim ya da yazım yoktur.
+        unsafe { core::slice::from_raw_parts_mut(ptr.add(a), b - a) }
     }
 
     /// İlk `n` öğelik önek (çağıran, `n`'in Acquire ile görülen yayınlanmış sınır olduğunu garanti eder).
@@ -780,6 +805,324 @@ impl Drop for PixWriter {
         if self.pix.gate.load() != DONE {
             self.pix.gate.fail();
         }
+    }
+}
+
+/// Satır parçalı yazımın protokolü: her (SB satırı, karo sütunu) parçası **bir kez** talep edilir
+/// (`AtomicBool::swap`), yazılır ve bitirilir (`fetch_add`, Release); bir SB satırı, tüm karo sütunu
+/// parçaları bitince **tamam**dır (Acquire). Veri yolundan bağımsızdır (yalnız sayaç/bekleme), bu yüzden
+/// `loom` ile tüm serileştirmelerde denenir.
+pub(crate) struct SatirKapisi {
+    n_cols: usize,
+    talep: Vec<AtomicBool>,
+    biten: Vec<AtomicU32>,
+    kapali: AtomicBool,
+    m: Mutex<()>,
+    cv: Condvar,
+}
+
+impl SatirKapisi {
+    pub(crate) fn new(sbh: usize, n_cols: usize) -> Self {
+        let mut talep = Vec::new();
+        talep.resize_with(sbh * n_cols, || AtomicBool::new(false));
+        let mut biten = Vec::new();
+        biten.resize_with(sbh, || AtomicU32::new(0));
+        Self {
+            n_cols,
+            talep,
+            biten,
+            kapali: AtomicBool::new(false),
+            m: Mutex::new(()),
+            cv: Condvar::new(),
+        }
+    }
+
+    /// `(sby, col)` parçasını talep eder; daha önce talep edildiyse `false` (ikinci yazım reddedilir).
+    pub(crate) fn talep_et(&self, sby: usize, col: usize) -> bool {
+        assert!(sby < self.biten.len() && col < self.n_cols, "parça indeksi");
+        !self.talep[sby * self.n_cols + col].swap(true, Ordering::AcqRel)
+    }
+
+    /// Talep edilen parçanın yazımı bitti: yazımlar sonraki `tamam`/`bekle` okuyucusuna görünür (Release).
+    pub(crate) fn bitir(&self, sby: usize) {
+        let onceki = self.biten[sby].fetch_add(1, Ordering::Release);
+        debug_assert!((onceki as usize) < self.n_cols);
+        // Bildirim kilit altında: bekleyen kilit altında sayacı yeniden okuduğundan uyandırma kaybolmaz.
+        let _g = self.m.lock();
+        self.cv.notify_all();
+    }
+
+    /// SB satırının tüm parçaları bitti mi? (Acquire.)
+    pub(crate) fn tamam(&self, sby: usize) -> bool {
+        self.biten
+            .get(sby)
+            .is_some_and(|b| b.load(Ordering::Acquire) as usize == self.n_cols)
+    }
+
+    /// Üretici taraf bitti ya da hata verdi: bekleyenleri uyandırır (eksik satırlar artık gelmez).
+    pub(crate) fn kapat(&self) {
+        self.kapali.store(true, Ordering::Release);
+        let _g = self.m.lock();
+        self.cv.notify_all();
+    }
+
+    /// SB satırı `sby` tamam olana dek bekler; kapandıysa ve tamam değilse ya da iptalde `Err`.
+    pub(crate) fn bekle(&self, sby: usize, iptal: &AtomicBool) -> Result<(), Iptal> {
+        if self.tamam(sby) {
+            return Ok(());
+        }
+        let mut g = self.m.lock();
+        loop {
+            if self.tamam(sby) {
+                return Ok(());
+            }
+            if self.kapali.load(Ordering::Acquire) || iptal.load(Ordering::Acquire) {
+                return Err(Iptal);
+            }
+            g = self.cv.wait(g);
+        }
+    }
+}
+
+/// Satır parçalı yazımın geometrisi: SB satırı yüksekliği (luma) ve SB satırı sayısı.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ParcaGeo {
+    pub(crate) sb_px: usize,
+    pub(crate) sbh: usize,
+}
+
+/// Parçalı yazımın tüm sahiplerince paylaşılan durum.
+struct ParcaOrtak {
+    pix: Arc<PixShared>,
+    geo: ParcaGeo,
+    /// Karo sütunu başına düzlem bayt aralıkları `[x0, x1)` (sıralı, ayrık; kurulumda denetlenir).
+    kolonlar: Vec<[(usize, usize); 3]>,
+    kapi: SatirKapisi,
+}
+
+impl ParcaOrtak {
+    /// Düzlem `p`de SB satırı `s`nin bayt aralığı; son satır düzlem sonuna (kuyruk dolgusu dâhil) uzanır.
+    fn sb_bayt(&self, p: usize, s: usize) -> (usize, usize) {
+        let pix = &*self.pix;
+        let ss = if p == 0 { 0 } else { pix.ss_ver };
+        let len = pix.planes[p].len;
+        let a = (((s * self.geo.sb_px) >> ss) * pix.stride[p]).min(len);
+        let b = if s + 1 >= self.geo.sbh {
+            len
+        } else {
+            ((((s + 1) * self.geo.sb_px) >> ss) * pix.stride[p]).min(len)
+        };
+        (a, b.max(a))
+    }
+}
+
+/// Bir karonun düzlem kaynağı: satır adımlı yerel tampon.
+#[derive(Clone, Copy)]
+pub(crate) struct ParcaKaynak<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) stride: usize,
+    /// Kaynağın ilk satırının düzlem satırı (karo yerel düzlem tabanı).
+    pub(crate) y_base: usize,
+    /// Kaynağın ilk baytının düzlem bayt sütunu.
+    pub(crate) x_base_bayt: usize,
+}
+
+/// Karo iş parçacıklarının kullandığı, çoğaltılabilir (`Clone`) **parça yazıcısı**: karonun bir SB satırına
+/// ait piksellerini paylaşılan düzlemin yayınlanmamış, ayrık sütun aralığına doğrudan (ham işaretçiyle)
+/// yazar. Ayrıklık tasarımla (her karo sütunu kendi bayt aralığı) ve çalışma zamanında (parça başına
+/// tek talep, satır aralığı denetimi) sağlanır.
+#[derive(Clone)]
+pub(crate) struct ParcaYazar {
+    o: Arc<ParcaOrtak>,
+}
+
+impl ParcaYazar {
+    /// Karo sütunu `col`un SB satırı `sby` parçasını yazar ve bitirir. Her `(sby, col)` yalnız bir kez
+    /// yazılabilir (ikincisi `panic!`); yazılan satırlar yayınlanmamış bölgede olmalıdır (ihlalde `panic!`).
+    pub(crate) fn yaz(&self, sby: usize, col: usize, kaynak: [ParcaKaynak<'_>; 3]) {
+        let o = &*self.o;
+        let pix = &*o.pix;
+        assert!(sby < o.geo.sbh && col < o.kolonlar.len(), "parça indeksi");
+        assert!(
+            o.kapi.talep_et(sby, col),
+            "karo parçası ikinci kez yazılamaz"
+        );
+        let yayinlanan = pix.gate.load();
+        let n_planes = if pix.has_chroma { 3 } else { 1 };
+        for (p, k) in kaynak.iter().enumerate().take(n_planes) {
+            let (x0, x1) = o.kolonlar[col][p];
+            let stride = pix.stride[p];
+            let (a, b) = o.sb_bayt(p, sby);
+            if x0 >= x1 || stride == 0 || k.stride == 0 {
+                continue;
+            }
+            // Yayınlanmış satıra yazılamaz.
+            let ss = if p == 0 { 0 } else { pix.ss_ver };
+            assert!(
+                yayinlanan != DONE && a >= ((yayinlanan as usize) >> ss) * stride,
+                "yayınlanmış satıra parça yazılamaz"
+            );
+            let w = x1 - x0;
+            // Yalnız tam satırlar: düzlem kuyruğu (son satırdan sonraki dolgu) satır değildir.
+            let (r0, r1) = (a / stride, b / stride);
+            let src_rows = k.data.len() / k.stride;
+            let y0 = r0.max(k.y_base);
+            let y1 = r1.min(k.y_base + src_rows);
+            if y0 >= y1 || x0 < k.x_base_bayt {
+                continue;
+            }
+            let sx = x0 - k.x_base_bayt;
+            for y in y0..y1 {
+                let so = (y - k.y_base) * k.stride + sx;
+                let Some(src) = k.data.get(so..so + w) else {
+                    break;
+                };
+                pix.planes[p].write(y * stride + x0, src);
+            }
+        }
+        o.kapi.bitir(sby);
+    }
+
+    /// Üretici taraf bitti ya da hata verdi: bekleyen tüketiciyi uyandırır.
+    pub(crate) fn kapat(&self) {
+        self.o.kapi.kapat();
+    }
+}
+
+/// Süzgeç tüketicisinin **ayrıcalıklı** pencereleri: tamamlanmış (tüm karo parçaları gelmiş) ama henüz
+/// yayınlanmamış satırlar üzerinde yerinde çalışır; kesinleşen satırları kopyasız yayınlar.
+pub(crate) struct PencereYazar {
+    w: PixWriter,
+    o: Arc<ParcaOrtak>,
+}
+
+/// Bir düzlem penceresi kümesi: üç düzlemin tamamlanmış, yayınlanmamış satır aralıkları.
+pub(crate) struct PencereMut<'a> {
+    pub(crate) data: [&'a mut [u8]; 3],
+    /// Düzlem başına penceredeki ilk satırın düzlem satırı.
+    pub(crate) row0: [usize; 3],
+}
+
+impl PixWriter {
+    /// Yazar jetonunu **satır parçalı** kipe böler: karo iş parçacıkları [`ParcaYazar`] ile
+    /// (ayrık sütun aralıkları), tüketici [`PencereYazar`] ile çalışır. Hiçbir satır yayınlanmamış,
+    /// düzlemler tahsisli ve `kolonlar` düzlem başına sıralı/ayrık/adım içinde olmalıdır (aksi hâlde
+    /// yazar geri döner).
+    pub(crate) fn parcali(
+        self,
+        geo: ParcaGeo,
+        kolonlar: Vec<[(usize, usize); 3]>,
+    ) -> Result<(PencereYazar, ParcaYazar), PixWriter> {
+        let pix = Arc::clone(&self.pix);
+        let n_planes = if pix.has_chroma { 3 } else { 1 };
+        let gecerli = self.next == 0
+            && geo.sbh > 0
+            && geo.sb_px > 0
+            && !kolonlar.is_empty()
+            && pix.planes.iter().take(n_planes).all(|b| b.len > 0)
+            && (0..n_planes).all(|p| {
+                let mut onceki = 0usize;
+                kolonlar.iter().all(|c| {
+                    let (x0, x1) = c[p];
+                    let ok = x0 >= onceki && x0 <= x1 && x1 <= pix.stride[p];
+                    onceki = x1;
+                    ok
+                })
+            });
+        if !gecerli || pix.yalniz_done {
+            return Err(self);
+        }
+        let o = Arc::new(ParcaOrtak {
+            pix,
+            geo,
+            kapi: SatirKapisi::new(geo.sbh, kolonlar.len()),
+            kolonlar,
+        });
+        Ok((
+            PencereYazar {
+                w: self,
+                o: Arc::clone(&o),
+            },
+            ParcaYazar { o },
+        ))
+    }
+}
+
+impl PencereYazar {
+    /// Yayınlanan luma satırı sayısı.
+    pub(crate) fn published(&self) -> u32 {
+        self.w.next
+    }
+
+    /// SB satırı `sby` tamam olana dek bekler (bkz. [`SatirKapisi::bekle`]).
+    pub(crate) fn bekle(&self, sby: usize, iptal: &AtomicBool) -> Result<(), Iptal> {
+        self.o.kapi.bekle(sby, iptal)
+    }
+
+    /// Luma satırı `r0`dan SB satırı `s_son`un sonuna (son satırda düzlem sonuna) kadar ayrıcalıklı
+    /// pencere. Denetimler (ihlalde `panic!`): `r0` yayınlanan satırdan geride olamaz ve kroma alt
+    /// örneklemesine hizalıdır; pencereye değen tüm SB satırları tamamdır (tüm karo parçaları bitti,
+    /// artık talep edilemez). Pencere yaşadıkça yayın yapılamaz (`&mut self`).
+    pub(crate) fn pencere_mut(&mut self, r0: usize, s_son: usize) -> PencereMut<'_> {
+        let o = &*self.o;
+        let pix = &*o.pix;
+        assert!(s_son < o.geo.sbh, "pencere: SB satırı sınırı");
+        assert!(
+            r0 >= self.w.next as usize,
+            "pencere: yayınlanmış satıra erişilemez"
+        );
+        assert!(
+            r0 & ((1usize << pix.ss_ver) - 1) == 0,
+            "pencere: başlangıç kroma satırına hizalı değil"
+        );
+        let s_ilk = (r0 / o.geo.sb_px).min(s_son);
+        for s in s_ilk..=s_son {
+            assert!(o.kapi.tamam(s), "pencere: SB satırı tamamlanmadı");
+        }
+        let n_planes = if pix.has_chroma { 3 } else { 1 };
+        let mut row0 = [0usize; 3];
+        let mut aralik = [(0usize, 0usize); 3];
+        for p in 0..n_planes {
+            let ss = if p == 0 { 0 } else { pix.ss_ver };
+            let a = ((r0 >> ss) * pix.stride[p]).min(pix.planes[p].len);
+            let b = o.sb_bayt(p, s_son).1.max(a);
+            row0[p] = r0 >> ss;
+            aralik[p] = (a, b);
+        }
+        let [y, u, v] = aralik;
+        let pencere = |p: usize, (a, b): (usize, usize)| -> &mut [u8] {
+            if p < n_planes {
+                pix.planes[p].window_mut(a, b)
+            } else {
+                &mut []
+            }
+        };
+        PencereMut {
+            data: [pencere(0, y), pencere(1, u), pencere(2, v)],
+            row0,
+        }
+    }
+
+    /// Luma satırlarını `[0, rows)` yayınlar (kopyasız: veri pencerelerde yerinde kesinleşmiştir);
+    /// `rows >= height` kareyi tamamlar (`DONE`). Yayınlanan satırlara değen tüm SB satırları tamam olmalıdır.
+    pub(crate) fn yayinla(&mut self, rows: u32) {
+        let pix = &*self.o.pix;
+        let son = rows as usize >= pix.height;
+        let rows = if son { pix.height as u32 } else { rows };
+        assert!(rows >= self.w.next, "ilerleme geri alınamaz");
+        let sb_son = if son {
+            self.o.geo.sbh - 1
+        } else {
+            ((rows as usize).saturating_sub(1) / self.o.geo.sb_px).min(self.o.geo.sbh - 1)
+        };
+        for s in 0..=sb_son {
+            assert!(
+                self.o.kapi.tamam(s),
+                "yayın: SB satırı tamamlanmadı (kesinleşmemiş satır yayınlanamaz)"
+            );
+        }
+        self.w.next = rows;
+        pix.gate.publish(if son { DONE } else { rows });
     }
 }
 
@@ -1249,6 +1592,160 @@ mod tests {
         assert_eq!(t.join().unwrap(), Err(Iptal));
     }
 
+    /// Parçalı kip kurulumu: 256x128 4:2:0, SB satırı 64, iki karo sütunu (x = 128'de bölünür).
+    fn parcali_kur(
+        sbh: usize,
+        bolme: usize,
+    ) -> (Arc<PixShared>, PencereYazar, ParcaYazar, PicBuf, ParcaGeo) {
+        let mut src = pic(256, 128);
+        dolu(&mut src);
+        let pix = Arc::new(PixShared::new(pic(256, 128), false));
+        let w = pix.writer().unwrap();
+        let st = src.stride;
+        let geo = ParcaGeo { sb_px: 64, sbh };
+        let kolonlar = alloc::vec![
+            [(0, bolme), (0, bolme / 2), (0, bolme / 2)],
+            [(bolme, st[0]), (bolme / 2, st[1]), (bolme / 2, st[2])],
+        ];
+        let (pen, yaz) = w.parcali(geo, kolonlar).ok().expect("parçalı kip");
+        (pix, pen, yaz, src, geo)
+    }
+
+    fn kaynak(src: &PicBuf) -> [ParcaKaynak<'_>; 3] {
+        let k = |p: usize| ParcaKaynak {
+            data: &src.data[p],
+            stride: src.stride[p],
+            y_base: 0,
+            x_base_bayt: 0,
+        };
+        [k(0), k(1), k(2)]
+    }
+
+    /// Karo iş parçacıkları parçaları ayrık sütunlara yazar, tüketici pencerede yerinde değiştirir ve
+    /// kopyasız yayınlar: okuyucu yalnız değiştirilmiş (kesinleşmiş) önek bayt baytı görür.
+    #[test]
+    fn parca_yaz_pencere_yerinde_yayin() {
+        let (pix, mut pen, yaz, src, geo) = parcali_kur(2, 128);
+        let exp = src.data.clone();
+        let iptal = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            for col in 0..2usize {
+                let yaz = yaz.clone();
+                let src = &src;
+                sc.spawn(move || {
+                    for sby in 0..geo.sbh {
+                        yaz.yaz(sby, col, kaynak(src));
+                    }
+                });
+            }
+            for s in 0..geo.sbh {
+                pen.bekle(s, &iptal).unwrap();
+                let r0 = pen.published() as usize;
+                let mut pm = pen.pencere_mut(r0, s);
+                for (p, d) in pm.data.iter_mut().enumerate() {
+                    // Önceki pencereyle örtüşen (henüz yayınlanmamış) satırlar zaten işaretlidir.
+                    let ss = if p == 0 { 0 } else { 1 };
+                    let ilk_yeni = ((64 * s) >> ss) * src.stride[p] - pm.row0[p] * src.stride[p];
+                    let ofs = pm.row0[p] * src.stride[p];
+                    // Kuyruk dolgusu (görünür satırların ötesi) karolar tarafından yazılmaz.
+                    let gorunur = ((128 >> ss) * src.stride[p]).saturating_sub(ofs);
+                    for (i, b) in d.iter_mut().enumerate() {
+                        let e = exp[p][ofs + i];
+                        if i >= gorunur {
+                            *b |= 0x80;
+                        } else if i >= ilk_yeni || s == 0 {
+                            assert_eq!(*b, e, "düzlem {p} satır {s} bayt {i}");
+                        } else {
+                            assert_eq!(*b, e | 0x80, "düzlem {p} örtüşen satır {s} bayt {i}");
+                        }
+                        *b |= 0x80;
+                    }
+                }
+                pen.yayinla(if s + 1 == geo.sbh { 128 } else { 56 });
+            }
+        });
+        assert!(pix.is_done());
+        for (p, e) in exp.iter().enumerate() {
+            let ss = if p == 0 { 0 } else { 1 };
+            let n = (128 >> ss) * src.stride[p];
+            let beklenen: Vec<u8> = e[..n].iter().map(|b| b | 0x80).collect();
+            assert_eq!(&pix.plane(p)[..n], &beklenen[..], "düzlem {p}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "ikinci kez")]
+    fn parca_ikinci_kez_yazilamaz() {
+        let (_pix, _pen, yaz, src, _geo) = parcali_kur(2, 128);
+        yaz.yaz(0, 0, kaynak(&src));
+        yaz.yaz(0, 0, kaynak(&src));
+    }
+
+    #[test]
+    #[should_panic(expected = "tamamlanmadı")]
+    fn pencere_tamamlanmamis_satirda_reddedilir() {
+        let (_pix, mut pen, yaz, src, _geo) = parcali_kur(2, 128);
+        yaz.yaz(0, 0, kaynak(&src)); // yalnız bir sütun geldi
+        let _ = pen.pencere_mut(0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "yayınlanmış satıra")]
+    fn pencere_yayinlanmis_satira_reddedilir() {
+        let (_pix, mut pen, yaz, src, _geo) = parcali_kur(2, 128);
+        for c in 0..2 {
+            yaz.yaz(0, c, kaynak(&src));
+        }
+        pen.yayinla(56);
+        let _ = pen.pencere_mut(8, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "kesinleşmemiş satır yayınlanamaz")]
+    fn yayin_tamamlanmamis_satirla_reddedilir() {
+        let (_pix, mut pen, yaz, src, _geo) = parcali_kur(2, 128);
+        for c in 0..2 {
+            yaz.yaz(0, c, kaynak(&src));
+        }
+        pen.yayinla(100); // satır 1 gelmedi
+    }
+
+    #[test]
+    fn ortusen_kolonlar_reddedilir() {
+        let pix = Arc::new(PixShared::new(pic(256, 128), false));
+        let w = pix.writer().unwrap();
+        let st = pix.stride;
+        let geo = ParcaGeo { sb_px: 64, sbh: 2 };
+        let ortusen = alloc::vec![
+            [(0, 130), (0, 65), (0, 65)],
+            [(128, st[0]), (64, st[1]), (64, st[2])],
+        ];
+        assert!(w.parcali(geo, ortusen).is_err());
+        let w = pix.writer();
+        // Yazar ilk denemede geri döndü ve düşünce hata bayrağı kurulmadı (hâlâ alınmış jeton).
+        assert!(w.is_none());
+    }
+
+    #[test]
+    fn kapat_bekleyen_tuketiciyi_uyandirir() {
+        let (_pix, pen, yaz, _src, _geo) = parcali_kur(2, 128);
+        let iptal = AtomicBool::new(false);
+        std::thread::scope(|sc| {
+            let t = sc.spawn(|| pen.bekle(1, &iptal));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            yaz.kapat();
+            assert_eq!(t.join().unwrap(), Err(Iptal));
+        });
+    }
+
+    #[test]
+    fn yazar_dusunce_parcali_kipte_bekleyen_hata_alir() {
+        let (pix, pen, _yaz, _src, _geo) = parcali_kur(2, 128);
+        drop(pen);
+        let iptal = AtomicBool::new(false);
+        assert_eq!(pix.wait_plane_rows(0, 10, &iptal), Err(Iptal));
+    }
+
     #[test]
     fn tmvs_satir_ilerlemesi_ve_onek() {
         let stride = 16usize;
@@ -1381,6 +1878,52 @@ mod loom_modeli {
                 g2.uyandir();
             });
             assert_eq!(g.wait(5, &iptal), Err(Iptal));
+            t.join().unwrap();
+        });
+    }
+
+    /// Satır parçalı yazım protokolü: iki karo iş parçacığı (satır, sütun) parçalarını yazıp bitirir;
+    /// tüketici `bekle` sonrası iki hücreyi de görür (Release/Acquire); aynı parça ikinci kez talep edilemez.
+    #[test]
+    fn satir_kapisi_parca_yaz_bekle_oku() {
+        loom::model(|| {
+            struct K {
+                hucre: [AtomicU32; 2],
+                kapi: SatirKapisi,
+            }
+            let k = LArc::new(K {
+                hucre: [AtomicU32::new(0), AtomicU32::new(0)],
+                kapi: SatirKapisi::new(1, 2),
+            });
+            let ts: alloc::vec::Vec<_> = (0..2usize)
+                .map(|c| {
+                    let k = LArc::clone(&k);
+                    thread::spawn(move || {
+                        assert!(k.kapi.talep_et(0, c));
+                        k.hucre[c].store(10 + c as u32, Ordering::Relaxed);
+                        k.kapi.bitir(0);
+                    })
+                })
+                .collect();
+            let iptal = AtomicBool::new(false);
+            k.kapi.bekle(0, &iptal).unwrap();
+            assert_eq!(k.hucre[0].load(Ordering::Relaxed), 10);
+            assert_eq!(k.hucre[1].load(Ordering::Relaxed), 11);
+            assert!(!k.kapi.talep_et(0, 0), "ikinci talep reddedilmeli");
+            for t in ts {
+                t.join().unwrap();
+            }
+        });
+    }
+
+    #[test]
+    fn satir_kapisi_kapat_bekleyeni_uyandirir() {
+        loom::model(|| {
+            let kapi = LArc::new(SatirKapisi::new(2, 2));
+            let k2 = LArc::clone(&kapi);
+            let t = thread::spawn(move || k2.kapat());
+            let iptal = AtomicBool::new(false);
+            assert_eq!(kapi.bekle(1, &iptal), Err(Iptal));
             t.join().unwrap();
         });
     }

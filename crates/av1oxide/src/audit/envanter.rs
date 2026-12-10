@@ -168,14 +168,14 @@ fn envanter_bloklari_kaynakla_uyumlu() {
         .count();
     assert_eq!(dsp_blok, 429, "SIMD dsp/ altında 429 blok beklenir");
     assert_eq!(
-        progress_blok, 2,
-        "decode/progress.rs altında 2 blok (yazma kopyası + önek dilimi) beklenir"
+        progress_blok, 3,
+        "decode/progress.rs altında 3 blok (yazma kopyası + önek dilimi + ayrıcalıklı pencere) beklenir"
     );
     assert_eq!(capi_blok, 37, "capi/ffi.rs altında 37 blok beklenir");
     assert_eq!(
         bloklar.len(),
-        468,
-        "beklenen SIMD + C-ABI + ilerlemeli düzlem sınır bloğu sayısı 468 olmalı"
+        469,
+        "beklenen SIMD + C-ABI + ilerlemeli düzlem sınır bloğu sayısı 469 olmalı"
     );
 }
 

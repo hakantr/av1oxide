@@ -1141,7 +1141,7 @@ pub(crate) fn trace_on() -> bool {
 impl LfFrame {
     fn trace_plane(
         &self,
-        pic: &crate::decode::intra::PicBuf,
+        pic: &crate::decode::intra::PicWin<'_>,
         plane: usize,
         y_lo: usize,
         y_hi: usize,
@@ -1159,11 +1159,10 @@ impl LfFrame {
         if hi > h {
             hi = h;
         }
-        let stride = pic.stride[if plane == 0 { 0 } else { 1 }];
         let row = w * pic.bpp;
         let mut acc = 0xcbf2_9ce4_8422_2325u64;
         for y in lo..hi {
-            let off = y * stride;
+            let off = pic.ofs(plane, y, 0);
             acc = fnv_bytes(acc, &pic.data[plane][off..off + row]);
         }
         acc
@@ -1200,7 +1199,7 @@ impl LfFrame {
 
     fn trace_dump(
         &self,
-        pic: &crate::decode::intra::PicBuf,
+        pic: &crate::decode::intra::PicWin<'_>,
         frame_no: u32,
         sby: usize,
         stage: &str,
@@ -1311,9 +1310,10 @@ impl LfFrame {
         if pool.is_parallel() && !trace && self.sbh > 0 && (has_chroma && uv_lvl) {
             return self.apply_parallel_planes(pic, hdr, &start_of_tile_row, dsp, butce, pool);
         }
+        let mut win = pic.as_win();
         for sby in 0..self.sbh {
             self.satir_suz(
-                pic,
+                &mut win,
                 hdr,
                 frame_no,
                 dsp,
@@ -1328,9 +1328,9 @@ impl LfFrame {
                 "F {} off={} {:016x} {:016x} {:016x}",
                 frame_no,
                 self.trace_off,
-                self.trace_plane(pic, 0, 0, pic.height),
-                self.trace_plane(pic, 1, 0, pic.height),
-                self.trace_plane(pic, 2, 0, pic.height)
+                self.trace_plane(&win, 0, 0, win.height),
+                self.trace_plane(&win, 1, 0, win.height),
+                self.trace_plane(&win, 2, 0, win.height)
             );
         }
         Ok(())
@@ -1522,7 +1522,7 @@ impl LfFrame {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn satir_suz(
         &mut self,
-        pic: &mut crate::decode::intra::PicBuf,
+        pic: &mut crate::decode::intra::PicWin<'_>,
         hdr: &FrameHeader,
         frame_no: u32,
         dsp: &LoopFilterDsp,
@@ -1547,6 +1547,11 @@ impl LfFrame {
         // F3c: kenar kümeleri `loop_filter_sb[düzlem][yön]` yuvalarından
         // süzülür (dav1d `lf_apply_tmpl.c` `filter_plane_{cols,rows}_{y,uv}`).
         let (bw, cw) = (self.bw, self.cw);
+        // Pencere tabanı (4×4 satır birimi): pencere `row0` satırından başlar; maske, seviye ve hedef
+        // dilim aynı tabana göre yeniden tabanlanır (`row0 == 0`: değişiklik yok).
+        let lb = pic.row0[0] / 4;
+        let cb = pic.row0[1] / 4;
+        debug_assert!(pic.row0[0].is_multiple_of(4) && pic.row0[1].is_multiple_of(4));
         let ym = LfMask::luma(&self.sbm, self.sbm_w);
         let uvm = LfMask::kroma(
             &self.sbm,
@@ -1559,15 +1564,15 @@ impl LfFrame {
             dsp.run(
                 0,
                 0,
-                &mut pic.data[0],
+                &mut *pic.data[0],
                 pic.stride[0],
-                ym,
-                &self.level,
+                ym.tabanli(lb),
+                &self.level[lb * bw..],
                 bw,
                 0,
                 &self.lim,
                 bw,
-                y0,
+                y0 - lb,
                 count,
             )
         );
@@ -1579,15 +1584,15 @@ impl LfFrame {
             dsp.run(
                 0,
                 1,
-                &mut pic.data[0],
+                &mut *pic.data[0],
                 pic.stride[0],
-                ym,
-                &self.level,
+                ym.tabanli(lb),
+                &self.level[lb * bw..],
                 bw,
                 1,
                 &self.lim,
                 bw,
-                y0,
+                y0 - lb,
                 count,
             )
         );
@@ -1608,15 +1613,15 @@ impl LfFrame {
                 dsp.run(
                     1,
                     0,
-                    &mut pic.data[pl],
+                    &mut *pic.data[pl],
                     pic.stride[1],
-                    uvm,
-                    &self.level,
+                    uvm.tabanli(cb),
+                    &self.level[cb * bw..],
                     bw,
                     pl + 1,
                     &self.lim,
                     cw,
-                    cy0,
+                    cy0 - cb,
                     ccount,
                 )
             );
@@ -1627,15 +1632,15 @@ impl LfFrame {
                 dsp.run(
                     1,
                     1,
-                    &mut pic.data[pl],
+                    &mut *pic.data[pl],
                     pic.stride[1],
-                    uvm,
-                    &self.level,
+                    uvm.tabanli(cb),
+                    &self.level[cb * bw..],
                     bw,
                     pl + 1,
                     &self.lim,
                     cw,
-                    cy0,
+                    cy0 - cb,
                     ccount,
                 )
             );

@@ -13,8 +13,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::vec::Vec;
-
 use crate::cpu::NeonToken;
 use crate::dsp::arm::cdef::tam8_dagit;
 use crate::dsp::arm::cdef16::cdef_filter_16bpc_neon;
@@ -76,7 +74,7 @@ const UV_DIR422: [u8; 8] = [7, 0, 2, 4, 5, 6, 6, 6];
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb420(
     t: NeonToken,
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -99,7 +97,7 @@ pub(crate) fn sb420(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb422(
     t: NeonToken,
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -122,7 +120,7 @@ pub(crate) fn sb422(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb444(
     t: NeonToken,
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -173,7 +171,7 @@ pub(crate) struct Sb16Par {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb16(
     t: NeonToken,
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -274,7 +272,7 @@ pub(super) fn sb_govde<
     const BPP: usize,
     const B2: usize,
 >(
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,

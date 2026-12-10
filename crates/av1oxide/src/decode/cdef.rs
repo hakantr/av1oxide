@@ -34,7 +34,7 @@
 use alloc::vec::Vec;
 
 use crate::bitstream::frame_header::FrameHeader;
-use crate::decode::intra::{PicBuf, ToolCounts};
+use crate::decode::intra::{PicBuf, PicWin, ToolCounts};
 use crate::dsp::cdef::{
     CdefBitDepth, CdefBlockSize, CdefDsp, CdefEdgeFlags, CdefFilterFn, CdefFilterParams,
     adjust_strength,
@@ -451,7 +451,7 @@ impl CdefState {
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn filter_plane(
-    pic: &mut PicBuf,
+    pic: &mut PicWin<'_>,
     filter_fn: CdefFilterFn,
     paketli8: Option<crate::dsp::CdefSbToken>,
     p: usize,
@@ -475,8 +475,8 @@ fn filter_plane(
     trace: Option<&TraceCfg>,
     frame_no: u32,
 ) {
-    let row0 = y * stride;
-    let off = row0 + x * bpp;
+    let off = pic.ofs(p, y, x * bpp);
+    let row0 = off - x * bpp;
     let h = size.h();
     let left = if have_left { &left[..h * 2 * bpp] } else { &[] };
     let top = if have_top { &top[x * bpp..] } else { &[] };
@@ -736,24 +736,60 @@ pub(crate) fn apply(
         n_bands,
     };
     match (bpp, ss_hor, ss_ver) {
-        (1, 1, 1) => {
-            apply_sirali::<1, 1, 1>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (1, 1, 0) => {
-            apply_sirali::<1, 1, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (1, 0, 0) => {
-            apply_sirali::<1, 0, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (2, 1, 1) => {
-            apply_sirali::<2, 1, 1>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (2, 1, 0) => {
-            apply_sirali::<2, 1, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (2, 0, 0) => {
-            apply_sirali::<2, 0, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
+        (1, 1, 1) => apply_sirali::<1, 1, 1>(
+            &ortak,
+            &mut pic.as_win(),
+            state,
+            tools,
+            frame_no,
+            butce,
+            trace.as_ref(),
+        ),
+        (1, 1, 0) => apply_sirali::<1, 1, 0>(
+            &ortak,
+            &mut pic.as_win(),
+            state,
+            tools,
+            frame_no,
+            butce,
+            trace.as_ref(),
+        ),
+        (1, 0, 0) => apply_sirali::<1, 0, 0>(
+            &ortak,
+            &mut pic.as_win(),
+            state,
+            tools,
+            frame_no,
+            butce,
+            trace.as_ref(),
+        ),
+        (2, 1, 1) => apply_sirali::<2, 1, 1>(
+            &ortak,
+            &mut pic.as_win(),
+            state,
+            tools,
+            frame_no,
+            butce,
+            trace.as_ref(),
+        ),
+        (2, 1, 0) => apply_sirali::<2, 1, 0>(
+            &ortak,
+            &mut pic.as_win(),
+            state,
+            tools,
+            frame_no,
+            butce,
+            trace.as_ref(),
+        ),
+        (2, 0, 0) => apply_sirali::<2, 0, 0>(
+            &ortak,
+            &mut pic.as_win(),
+            state,
+            tools,
+            frame_no,
+            butce,
+            trace.as_ref(),
+        ),
         (b, h, v) => unreachable!("CDEF: desteklenmeyen düzen bpp={b} ss=({h},{v})"),
     }
 }
@@ -910,7 +946,7 @@ impl<'a> CdefAkis<'a> {
     /// `bands` bant aralığını (öncekini bitişik izleyerek) süzer.
     pub(crate) fn bantlar(
         &mut self,
-        pic: &mut PicBuf,
+        pic: &mut PicWin<'_>,
         state: &CdefState,
         tools: &mut ToolCounts,
         frame_no: u32,
@@ -955,7 +991,7 @@ impl<'a> CdefAkis<'a> {
 /// Sıralı CDEF (`dav1d_cdef_brow`), bütün bantlar.
 fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
     o: &SiraliOrtak<'_>,
-    pic: &mut PicBuf,
+    pic: &mut PicWin<'_>,
     state: &CdefState,
     tools: &mut ToolCounts,
     frame_no: u32,
@@ -976,7 +1012,7 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
 #[inline(always)]
 fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>(
     o: &SiraliOrtak<'_>,
-    pic: &mut PicBuf,
+    pic: &mut PicWin<'_>,
     state: &CdefState,
     tools: &mut ToolCounts,
     frame_no: u32,
@@ -1008,6 +1044,8 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
     let (bpp, ss_hor, ss_ver) = (BPP, SSH, SSV);
     #[cfg(not(target_arch = "x86_64"))]
     let _ = paketli16;
+    // Pencere tabanı: `pic.data[p]` düzlemin `row0[p]` satırından başlar; mutlak satırdan düşülür.
+    let row0 = pic.row0;
     let plane_stride = |p: usize| if p == 0 { y_stride } else { uv_stride };
     let plane_y = |p: usize, by4: usize| {
         if p == 0 { by4 * 4 } else { (by4 * 4) >> ss_ver }
@@ -1040,7 +1078,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                 let y0 = plane_y(p, by);
                 let h = plane_h(p);
                 let src = &pic.data[p];
-                let so = (y0 + h - 2) * stride;
+                let so = (y0 + h - 2 - row0[p]) * stride;
                 let prefix = 2 * bpp;
                 top_next[p][prefix..prefix + 2 * stride].copy_from_slice(&src[so..so + 2 * stride]);
             }
@@ -1114,7 +1152,7 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                 let mut b = sbx << 4;
                 while b < bx_end {
                     if (nmask >> ((b - (sbx << 4)) >> 1)) & 1 != 0 {
-                        let off = plane_y(0, by) * y_stride + plane_x(0, b) * bpp;
+                        let off = (plane_y(0, by) - row0[0]) * y_stride + plane_x(0, b) * bpp;
                         let res = crate::dsp::profil_olc!(
                             CdefDir,
                             dir_fn(&pic.data[0][off..], y_stride, bit_depth)
@@ -1140,8 +1178,8 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                     cdef_sb::Sb420Par {
                         ys: y_stride,
                         uvs: uv_stride,
-                        y_row: plane_y(0, by) * y_stride,
-                        uv_row: plane_y(1, by) * uv_stride,
+                        y_row: (plane_y(0, by) - row0[0]) * y_stride,
+                        uv_row: (plane_y(1, by) - row0[1]) * uv_stride,
                         bw,
                         have_top,
                         have_bottom,
@@ -1170,8 +1208,8 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                     cdef_sb::Sb420Par {
                         ys: y_stride,
                         uvs: uv_stride,
-                        y_row: plane_y(0, by) * y_stride,
-                        uv_row: plane_y(1, by) * uv_stride,
+                        y_row: (plane_y(0, by) - row0[0]) * y_stride,
+                        uv_row: (plane_y(1, by) - row0[1]) * uv_stride,
                         bw,
                         have_top,
                         have_bottom,
@@ -1201,8 +1239,8 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                     cdef_sb::Sb420Par {
                         ys: y_stride,
                         uvs: uv_stride,
-                        y_row: plane_y(0, by) * y_stride,
-                        uv_row: plane_y(1, by) * uv_stride,
+                        y_row: (plane_y(0, by) - row0[0]) * y_stride,
+                        uv_row: (plane_y(1, by) - row0[1]) * uv_stride,
                         bw,
                         have_top,
                         have_bottom,
@@ -1231,8 +1269,8 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                         bit_depth,
                         ys: y_stride,
                         uvs: uv_stride,
-                        y_row: plane_y(0, by) * y_stride,
-                        uv_row: plane_y(1, by) * uv_stride,
+                        y_row: (plane_y(0, by) - row0[0]) * y_stride,
+                        uv_row: (plane_y(1, by) - row0[1]) * uv_stride,
                         bw,
                         have_top,
                         have_bottom,
@@ -1405,8 +1443,8 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                             let y0 = plane_y(p, by);
                             yedekle_2sutun(
                                 &mut lr_bak[bit][p],
-                                &pic.data[p],
-                                y0 * stride + x0 * bpp,
+                                pic.data[p],
+                                (y0 - row0[p]) * stride + x0 * bpp,
                                 stride,
                                 h,
                                 bpp,
@@ -1429,8 +1467,8 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
                         let y0 = plane_y(p, by);
                         yedekle_2sutun(
                             &mut lr_bak[bit ^ 1][p],
-                            &pic.data[p],
-                            y0 * stride + x0 * bpp,
+                            pic.data[p],
+                            (y0 - row0[p]) * stride + x0 * bpp,
                             stride,
                             plane_h(p),
                             bpp,
@@ -3173,10 +3211,26 @@ mod tests {
             let mut a = pic.clone();
             let mut b = pic.clone();
             let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            apply_sirali::<1, 1, 1>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                .expect("skaler");
-            apply_sirali::<1, 1, 1>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
-                .expect("paketli");
+            apply_sirali::<1, 1, 1>(
+                &ortak(None),
+                &mut a.as_win(),
+                &state,
+                &mut ta,
+                0,
+                &butce,
+                None,
+            )
+            .expect("skaler");
+            apply_sirali::<1, 1, 1>(
+                &ortak(Some(tok)),
+                &mut b.as_win(),
+                &state,
+                &mut tb,
+                0,
+                &butce,
+                None,
+            )
+            .expect("paketli");
             for p in 0..3 {
                 assert!(
                     a.data[p] == b.data[p],
@@ -3278,10 +3332,26 @@ mod tests {
             let mut a = pic.clone();
             let mut b = pic.clone();
             let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            apply_sirali::<1, 1, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                .expect("skaler");
-            apply_sirali::<1, 1, 0>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
-                .expect("paketli");
+            apply_sirali::<1, 1, 0>(
+                &ortak(None),
+                &mut a.as_win(),
+                &state,
+                &mut ta,
+                0,
+                &butce,
+                None,
+            )
+            .expect("skaler");
+            apply_sirali::<1, 1, 0>(
+                &ortak(Some(tok)),
+                &mut b.as_win(),
+                &state,
+                &mut tb,
+                0,
+                &butce,
+                None,
+            )
+            .expect("paketli");
             for p in 0..3 {
                 assert!(
                     a.data[p] == b.data[p],
@@ -3393,11 +3463,19 @@ mod tests {
             let mut b = pic.clone();
             let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
             if mono {
-                apply_sirali::<2, 0, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                    .expect("skaler");
+                apply_sirali::<2, 0, 0>(
+                    &ortak(None),
+                    &mut a.as_win(),
+                    &state,
+                    &mut ta,
+                    0,
+                    &butce,
+                    None,
+                )
+                .expect("skaler");
                 apply_sirali::<2, 0, 0>(
                     &ortak(Some(tok)),
-                    &mut b,
+                    &mut b.as_win(),
                     &state,
                     &mut tb,
                     0,
@@ -3406,11 +3484,19 @@ mod tests {
                 )
                 .expect("paketli");
             } else {
-                apply_sirali::<2, 1, 1>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                    .expect("skaler");
+                apply_sirali::<2, 1, 1>(
+                    &ortak(None),
+                    &mut a.as_win(),
+                    &state,
+                    &mut ta,
+                    0,
+                    &butce,
+                    None,
+                )
+                .expect("skaler");
                 apply_sirali::<2, 1, 1>(
                     &ortak(Some(tok)),
-                    &mut b,
+                    &mut b.as_win(),
                     &state,
                     &mut tb,
                     0,
@@ -3520,10 +3606,26 @@ mod tests {
             let mut a = pic.clone();
             let mut b = pic.clone();
             let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            apply_sirali::<1, 0, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                .expect("skaler");
-            apply_sirali::<1, 0, 0>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
-                .expect("paketli");
+            apply_sirali::<1, 0, 0>(
+                &ortak(None),
+                &mut a.as_win(),
+                &state,
+                &mut ta,
+                0,
+                &butce,
+                None,
+            )
+            .expect("skaler");
+            apply_sirali::<1, 0, 0>(
+                &ortak(Some(tok)),
+                &mut b.as_win(),
+                &state,
+                &mut tb,
+                0,
+                &butce,
+                None,
+            )
+            .expect("paketli");
             for p in 0..3 {
                 assert!(
                     a.data[p] == b.data[p],

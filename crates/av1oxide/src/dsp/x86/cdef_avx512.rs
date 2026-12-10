@@ -44,7 +44,6 @@ use crate::dsp::cdef::{
     CdefBitDepth, CdefBlockSize, CdefDirFn, CdefDirResult, CdefDsp, CdefEdgeFlags, CdefFilterFn,
     CdefFilterParams, adjust_strength,
 };
-use alloc::vec::Vec;
 use core::arch::x86_64::_mm512_setr_epi64;
 use core::arch::x86_64::{
     __m128i, __m512i, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_insert_epi16, _mm_insert_epi32,
@@ -407,7 +406,7 @@ pub(crate) struct Sb420Say {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb420(
     t: Avx512IclToken,
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -484,7 +483,7 @@ static SAG_YEDEK4: [u8; 64] = sag_yedek4_dizin();
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni,avx512bitalg")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn sb420_tam(
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -778,7 +777,7 @@ fn sb420_tam(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni,avx512bitalg")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn sb422_tam(
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -1091,7 +1090,7 @@ fn sb422_tam(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb422(
     t: Avx512IclToken,
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -1177,7 +1176,7 @@ static PACKED_LEFT422_ALT: [u8; 64] = packed_left422::<true>();
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb444(
     t: Avx512IclToken,
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -1208,7 +1207,7 @@ pub(crate) fn sb444(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni,gfni,avx512bitalg")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn sb444_tam(
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -1431,7 +1430,7 @@ pub(crate) struct Sb16Par {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb16(
     t: Avx512IclToken,
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
@@ -1526,7 +1525,7 @@ fn suz16_duzlem<const B: u8>(
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn sb16_tam(
-    data: &mut [Vec<u8>; 3],
+    data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
