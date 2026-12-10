@@ -12601,6 +12601,9 @@ pub(crate) fn decode_frame(
                 parallel_tiles
                     && erken.is_some()
                     && n_tiles <= 16
+                    // Karo sayısı havuzu aşarsa geçiş 1/2 örtüşemez; yalnız ek bant maliyeti kalır
+                    // (M4-R2b: t25 t4, 8 karo / 4 iş parçacığı).
+                    && n_tiles <= pool.n_threads()
                     && (hdr.width[0] as usize).saturating_mul(hdr.height as usize) >= 16_000_000
             }
         };
