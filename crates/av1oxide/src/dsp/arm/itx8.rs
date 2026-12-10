@@ -45,7 +45,9 @@
 use core::arch::aarch64::*;
 
 use super::giris::load_i32x4;
-use crate::dsp::arm::mem::{chunk, chunk_mut, load_u8x8, load_u8x16, store_u8x8, store_u8x16};
+use crate::dsp::arm::mem::{
+    chunk, chunk_mut, load_i16x8, load_u8x8, load_u8x16, store_u8x8, store_u8x16,
+};
 
 /// 1B tür kodu (`const` parametre): DCT.
 pub(super) const DCT: u8 = 0;
@@ -98,20 +100,80 @@ const IDEN16: i16 = 2 * (5793 - 4096) * 8;
 /// `identity4` / `identity_8x4_shift1` çarpanı: `(5793 − 4096)·8`.
 const IDEN4: i16 = (5793 - 4096) * 8;
 
-/// `itx.S` `.4h` / `.8h` ortak 1B dönüşümleri, makro gövdesi olarak: her çağrı yerinde satır içi
-/// açılır (iki çağrı noktalı büyük işlevlerin `[V; N]` dizilerini yığından geçirmesini önler).
-/// Çağrı yeri yardımcıları blok içi `use h4::*` / `use h8::*` ile bağlar ([`h4!`] / [`h8!`]).
-/// Şeritler bağımsızdır; her işlem dav1d makrosunun komutuyla aynı şerit anlamını taşır
-/// (`ml` = `smull_smlal` + `sqrshrn #12`, `mls` = `smull_smlsl` + `sqrshrn #12`).
-///
+// `itx.S` `.4h` / `.8h` ortak 1B dönüşümleri, makro gövdesi olarak: her çağrı yerinde satır içi
+// açılır (iki çağrı noktalı büyük işlevlerin `[V; N]` dizilerini yığından geçirmesini önler).
+// Çağrı yeri yardımcıları blok içi `use h4::*` / `use h8::*` ile bağlar (`h4!` / `h8!`).
+// Şeritler bağımsızdır; her işlem dav1d makrosunun komutuyla aynı şerit anlamını taşır
+// (`ml!` = `smull_smlal` + `sqrshrn #12`, `mls!` = `smull_smlsl` + `sqrshrn #12`).
+// Dönüşüm makroları katsayı yazmaçlarını ilk argüman `$k` ile alır (makro hijyeni: yerel
+// değişken makro gövdesinden görünmez); çağıran işlev `let kt = katsayi(…);` ile bir kez yükler.
+
+/// Kelebek katsayıları (dav1d `idct_coeffs` + `iadst*_coeffs` + `neg` yerine eksi değerler):
+/// beş `.8h` yazmacı. Çarpmalar şerit indeksli (`smull v.4s, v.4h, vK.h[i]`), dav1d gibi.
+const KATSAYI: [i16; 40] = [
+    2896, 1567, 3784, 799, 4017, 3406, 2276, 401, 4076, 3166, 2598, 1931, 3612, 3920, 1189, 201,
+    4091, 3035, 2751, 1751, 3703, 3857, 1380, 995, 3973, 3513, 2106, 2440, 3290, 4052, 601, -4017,
+    -3784, -3406, -2276, -1567, -799, 0, 0, 0,
+];
+
+/// `c`'nin tablodaki yeri: (yazmaç, şerit). Tabloda yoksa derleme hatası.
+const fn yer(c: i16) -> (usize, i32) {
+    let mut i = 0;
+    while i < KATSAYI.len() {
+        if KATSAYI[i] == c {
+            return (i / 8, (i % 8) as i32);
+        }
+        i += 1;
+    }
+    panic!("katsayı tabloda yok");
+}
+
+/// Katsayı yazmaçları. `black_box`: LLVM tabloyu sabit vektöre katlayıp her çarpma için
+/// `mov` + `dup` kurmasın; yazmaçlar bir kez yüklenir, çarpmalar şerit indeksli kalır.
+#[target_feature(enable = "neon")]
+#[inline]
+fn katsayi(gerek: bool) -> [int16x8_t; 5] {
+    if !gerek {
+        // `IDTX`: kelebek yok, yükleme de yok (`gerek` sabit katlanır).
+        return [vdupq_n_s16(0); 5];
+    }
+    core::hint::black_box([0, 1, 2, 3, 4].map(|i| load_i16x8(chunk(&KATSAYI, 8 * i))))
+}
+
+/// Yalnız ilk yazmacı (`idct4` / `idct8` sabitleri) `black_box` ile yükler; kalanlar düz sabit
+/// (kullanılmazlar). 4x4'te beş yazmacın yığından geçmesi dönüşümün kendisi kadar sürer.
+#[target_feature(enable = "neon")]
+#[inline]
+fn katsayi1(gerek: bool) -> [int16x8_t; 5] {
+    if !gerek {
+        return [vdupq_n_s16(0); 5];
+    }
+    let k0 = core::hint::black_box(load_i16x8(chunk(&KATSAYI, 0)));
+    [k0, k0, k0, k0, k0]
+}
+
+/// `smull_smlal` + `sqrshrn #12`, şerit indeksli: `sat16((a·ca + b·cb + 2048) >> 12)`.
+macro_rules! ml {
+    ($k:ident, $a:expr, $ca:expr, $b:expr, $cb:expr) => {
+        mlq::<{ yer($ca).1 }, { yer($cb).1 }>($a, $k[yer($ca).0], $b, $k[yer($cb).0])
+    };
+}
+
+/// `smull_smlsl` + `sqrshrn #12`, şerit indeksli: `sat16((a·ca − b·cb + 2048) >> 12)`.
+macro_rules! mls {
+    ($k:ident, $a:expr, $ca:expr, $b:expr, $cb:expr) => {
+        mlsq::<{ yer($ca).1 }, { yer($cb).1 }>($a, $k[yer($ca).0], $b, $k[yer($cb).0])
+    };
+}
+
 /// `idct_4`: `v0.h = {2896, 2896·8, 1567, 3784}`.
 macro_rules! idct4 {
-    ($r:expr) => {{
+    ($k:ident, $r:expr) => {{
         let [r0, r1, r2, r3] = $r;
-        let v6 = ml(r1, 3784, r3, 1567);
-        let v7 = mls(r1, 1567, r3, 3784);
-        let v2 = ml(r0, 2896, r2, 2896);
-        let v3 = mls(r0, 2896, r2, 2896);
+        let v6 = ml!($k, r1, 3784, r3, 1567);
+        let v7 = mls!($k, r1, 1567, r3, 3784);
+        let v2 = ml!($k, r0, 2896, r2, 2896);
+        let v3 = mls!($k, r0, 2896, r2, 2896);
         [qadd(v2, v6), qadd(v3, v7), qsub(v3, v7), qsub(v2, v6)]
     }};
 }
@@ -119,10 +181,10 @@ macro_rules! idct4 {
 /// 4 noktalı 1B dönüşüm (`T` = [`DCT`] / [`ADST`] / [`FLIP`] / [`IDEN`]); özdeşlik
 /// `inv_identity_*_x4` = `x + sqrdmulh(x, (5793 − 4096)·8)`, doyurmalı.
 macro_rules! tx4 {
-    ($t:expr, $r:expr) => {{
+    ($k:ident, $t:expr, $r:expr) => {{
         let r = $r;
         match $t {
-            DCT => idct4!(r),
+            DCT => idct4!($k, r),
             ADST => iadst4::<false>(r),
             FLIP => iadst4::<true>(r),
             _ => r.map(|x| qadd(x, rdmulh(x, IDEN4))),
@@ -132,19 +194,19 @@ macro_rules! tx4 {
 
 /// `idct_8`: `v0.h[4..8] = {799, 4017, 3406, 2276}`.
 macro_rules! idct8 {
-    ($r:expr) => {{
+    ($k:ident, $r:expr) => {{
         let r = $r;
-        let [e0, e1, e2, e3] = idct4!([r[0], r[2], r[4], r[6]]);
-        let t4a = mls(r[1], 799, r[7], 4017);
-        let t7a = ml(r[1], 4017, r[7], 799);
-        let t5a = mls(r[5], 3406, r[3], 2276);
-        let t6a = ml(r[5], 2276, r[3], 3406);
+        let [e0, e1, e2, e3] = idct4!($k, [r[0], r[2], r[4], r[6]]);
+        let t4a = mls!($k, r[1], 799, r[7], 4017);
+        let t7a = ml!($k, r[1], 4017, r[7], 799);
+        let t5a = mls!($k, r[5], 3406, r[3], 2276);
+        let t6a = ml!($k, r[5], 2276, r[3], 3406);
         let t4 = qadd(t4a, t5a);
         let t5a = qsub(t4a, t5a);
         let t7 = qadd(t7a, t6a);
         let t6a = qsub(t7a, t6a);
-        let t5 = mls(t6a, 2896, t5a, 2896);
-        let t6 = ml(t6a, 2896, t5a, 2896);
+        let t5 = mls!($k, t6a, 2896, t5a, 2896);
+        let t6 = ml!($k, t6a, 2896, t5a, 2896);
         [
             qadd(e0, t7),
             qadd(e1, t6),
@@ -160,16 +222,16 @@ macro_rules! idct8 {
 
 /// `iadst_8`: `iadst8_coeffs` + `idct_coeffs`; `$ters` = flipADST (çıkış sırası ters).
 macro_rules! iadst8 {
-    ($ters:expr, $r:expr) => {{
+    ($k:ident, $ters:expr, $r:expr) => {{
         let r = $r;
-        let t0a = ml(r[7], 4076, r[0], 401);
-        let t1a = mls(r[7], 401, r[0], 4076);
-        let t2a = ml(r[5], 3612, r[2], 1931);
-        let t3a = mls(r[5], 1931, r[2], 3612);
-        let t4a = ml(r[3], 2598, r[4], 3166);
-        let t5a = mls(r[3], 3166, r[4], 2598);
-        let t6a = ml(r[1], 1189, r[6], 3920);
-        let t7a = mls(r[1], 3920, r[6], 1189);
+        let t0a = ml!($k, r[7], 4076, r[0], 401);
+        let t1a = mls!($k, r[7], 401, r[0], 4076);
+        let t2a = ml!($k, r[5], 3612, r[2], 1931);
+        let t3a = mls!($k, r[5], 1931, r[2], 3612);
+        let t4a = ml!($k, r[3], 2598, r[4], 3166);
+        let t5a = mls!($k, r[3], 3166, r[4], 2598);
+        let t6a = ml!($k, r[1], 1189, r[6], 3920);
+        let t7a = mls!($k, r[1], 3920, r[6], 1189);
 
         let t0 = qadd(t0a, t4a);
         let t4 = qsub(t0a, t4a);
@@ -180,10 +242,10 @@ macro_rules! iadst8 {
         let t3 = qadd(t3a, t7a);
         let t7 = qsub(t3a, t7a);
 
-        let t4a = ml(t4, 3784, t5, 1567);
-        let t5a = mls(t4, 1567, t5, 3784);
-        let t6a = mls(t7, 3784, t6, 1567);
-        let t7a = ml(t7, 1567, t6, 3784);
+        let t4a = ml!($k, t4, 3784, t5, 1567);
+        let t5a = mls!($k, t4, 1567, t5, 3784);
+        let t6a = mls!($k, t7, 3784, t6, 1567);
+        let t7a = ml!($k, t7, 1567, t6, 3784);
 
         let o0 = qadd(t0, t2);
         let t2 = qsub(t0, t2);
@@ -194,10 +256,10 @@ macro_rules! iadst8 {
         let o6 = qadd(t5a, t7a);
         let t7 = qsub(t5a, t7a);
 
-        let o3 = qneg(ml(t2, 2896, t3, 2896));
-        let o4 = mls(t2, 2896, t3, 2896);
-        let o5 = qneg(mls(t6, 2896, t7, 2896));
-        let o2 = ml(t6, 2896, t7, 2896);
+        let o3 = qneg(ml!($k, t2, 2896, t3, 2896));
+        let o4 = mls!($k, t2, 2896, t3, 2896);
+        let o5 = qneg(mls!($k, t6, 2896, t7, 2896));
+        let o2 = ml!($k, t6, 2896, t7, 2896);
         if $ters {
             [o7, o6, o5, o4, o3, o2, o1, o0]
         } else {
@@ -208,12 +270,12 @@ macro_rules! iadst8 {
 
 /// 8 noktalı 1B dönüşüm (`inv_identity_*_x8` = `sqshl #1`).
 macro_rules! tx8 {
-    ($t:expr, $r:expr) => {{
+    ($k:ident, $t:expr, $r:expr) => {{
         let r = $r;
         match $t {
-            DCT => idct8!(r),
-            ADST => iadst8!(false, r),
-            FLIP => iadst8!(true, r),
+            DCT => idct8!($k, r),
+            ADST => iadst8!($k, false, r),
+            FLIP => iadst8!($k, true, r),
             _ => r.map(|x| qshl1(x)),
         }
     }};
@@ -222,17 +284,17 @@ macro_rules! tx8 {
 /// `idct_16`: `v1.h = {401, 4076, 3166, 2598, 1931, 3612, 3920, 1189}`. `t10a` dav1d'de 32 bitte
 /// `neg` edilip daraltılır: `sqrshrn(−(a·3784 + b·1567))` = `ml(a, −3784, b, −1567)`.
 macro_rules! idct16 {
-    ($r:expr) => {{
+    ($k:ident, $r:expr) => {{
         let r = $r;
-        let e = idct8!([r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14]]);
-        let t8a = mls(r[1], 401, r[15], 4076);
-        let t15a = ml(r[1], 4076, r[15], 401);
-        let t9a = mls(r[9], 3166, r[7], 2598);
-        let t14a = ml(r[9], 2598, r[7], 3166);
-        let t10a = mls(r[5], 1931, r[11], 3612);
-        let t13a = ml(r[5], 3612, r[11], 1931);
-        let t11a = mls(r[13], 3920, r[3], 1189);
-        let t12a = ml(r[13], 1189, r[3], 3920);
+        let e = idct8!($k, [r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14]]);
+        let t8a = mls!($k, r[1], 401, r[15], 4076);
+        let t15a = ml!($k, r[1], 4076, r[15], 401);
+        let t9a = mls!($k, r[9], 3166, r[7], 2598);
+        let t14a = ml!($k, r[9], 2598, r[7], 3166);
+        let t10a = mls!($k, r[5], 1931, r[11], 3612);
+        let t13a = ml!($k, r[5], 3612, r[11], 1931);
+        let t11a = mls!($k, r[13], 3920, r[3], 1189);
+        let t12a = ml!($k, r[13], 1189, r[3], 3920);
 
         let t9 = qsub(t8a, t9a);
         let t8 = qadd(t8a, t9a);
@@ -243,10 +305,10 @@ macro_rules! idct16 {
         let t12 = qadd(t12a, t13a);
         let t13 = qsub(t12a, t13a);
 
-        let t9a = mls(t14, 1567, t9, 3784);
-        let t14a = ml(t14, 3784, t9, 1567);
-        let t13a = mls(t13, 1567, t10, 3784);
-        let t10a = ml(t13, -3784, t10, -1567);
+        let t9a = mls!($k, t14, 1567, t9, 3784);
+        let t14a = ml!($k, t14, 3784, t9, 1567);
+        let t13a = mls!($k, t13, 1567, t10, 3784);
+        let t10a = ml!($k, t13, -3784, t10, -1567);
 
         let t11a = qsub(t8, t11);
         let t8a = qadd(t8, t11);
@@ -257,10 +319,10 @@ macro_rules! idct16 {
         let t13 = qsub(t14a, t13a);
         let t14 = qadd(t14a, t13a);
 
-        let t11 = mls(t12a, 2896, t11a, 2896);
-        let t12 = ml(t12a, 2896, t11a, 2896);
-        let t10a = mls(t13, 2896, t10, 2896);
-        let t13a = ml(t13, 2896, t10, 2896);
+        let t11 = mls!($k, t12a, 2896, t11a, 2896);
+        let t12 = ml!($k, t12a, 2896, t11a, 2896);
+        let t10a = mls!($k, t13, 2896, t10, 2896);
+        let t13a = ml!($k, t13, 2896, t10, 2896);
         [
             qadd(e[0], t15a),
             qadd(e[1], t14),
@@ -284,24 +346,24 @@ macro_rules! idct16 {
 
 /// `iadst_16`: `iadst16_coeffs` + `idct_coeffs`; `$ters` = flipADST.
 macro_rules! iadst16 {
-    ($ters:expr, $r:expr) => {{
+    ($k:ident, $ters:expr, $r:expr) => {{
         let r = $r;
-        let t0 = ml(r[15], 4091, r[0], 201);
-        let t1 = mls(r[15], 201, r[0], 4091);
-        let t2 = ml(r[13], 3973, r[2], 995);
-        let t3 = mls(r[13], 995, r[2], 3973);
-        let t4 = ml(r[11], 3703, r[4], 1751);
-        let t5 = mls(r[11], 1751, r[4], 3703);
-        let t6 = ml(r[9], 3290, r[6], 2440);
-        let t7 = mls(r[9], 2440, r[6], 3290);
-        let t8 = ml(r[7], 2751, r[8], 3035);
-        let t9 = mls(r[7], 3035, r[8], 2751);
-        let t10 = ml(r[5], 2106, r[10], 3513);
-        let t11 = mls(r[5], 3513, r[10], 2106);
-        let t12 = ml(r[3], 1380, r[12], 3857);
-        let t13 = mls(r[3], 3857, r[12], 1380);
-        let t14 = ml(r[1], 601, r[14], 4052);
-        let t15 = mls(r[1], 4052, r[14], 601);
+        let t0 = ml!($k, r[15], 4091, r[0], 201);
+        let t1 = mls!($k, r[15], 201, r[0], 4091);
+        let t2 = ml!($k, r[13], 3973, r[2], 995);
+        let t3 = mls!($k, r[13], 995, r[2], 3973);
+        let t4 = ml!($k, r[11], 3703, r[4], 1751);
+        let t5 = mls!($k, r[11], 1751, r[4], 3703);
+        let t6 = ml!($k, r[9], 3290, r[6], 2440);
+        let t7 = mls!($k, r[9], 2440, r[6], 3290);
+        let t8 = ml!($k, r[7], 2751, r[8], 3035);
+        let t9 = mls!($k, r[7], 3035, r[8], 2751);
+        let t10 = ml!($k, r[5], 2106, r[10], 3513);
+        let t11 = mls!($k, r[5], 3513, r[10], 2106);
+        let t12 = ml!($k, r[3], 1380, r[12], 3857);
+        let t13 = mls!($k, r[3], 3857, r[12], 1380);
+        let t14 = ml!($k, r[1], 601, r[14], 4052);
+        let t15 = mls!($k, r[1], 4052, r[14], 601);
 
         let t8a = qsub(t0, t8);
         let t0a = qadd(t0, t8);
@@ -320,14 +382,14 @@ macro_rules! iadst16 {
         let t7a = qadd(t7, t15);
         let t15a = qsub(t7, t15);
 
-        let t8 = ml(t8a, 4017, t9a, 799);
-        let t9 = mls(t8a, 799, t9a, 4017);
-        let t10 = ml(t10a, 2276, t11a, 3406);
-        let t11 = mls(t10a, 3406, t11a, 2276);
-        let t12 = mls(t13a, 4017, t12a, 799);
-        let t13 = ml(t13a, 799, t12a, 4017);
-        let t14 = mls(t15a, 2276, t14a, 3406);
-        let t15 = ml(t15a, 3406, t14a, 2276);
+        let t8 = ml!($k, t8a, 4017, t9a, 799);
+        let t9 = mls!($k, t8a, 799, t9a, 4017);
+        let t10 = ml!($k, t10a, 2276, t11a, 3406);
+        let t11 = mls!($k, t10a, 3406, t11a, 2276);
+        let t12 = mls!($k, t13a, 4017, t12a, 799);
+        let t13 = ml!($k, t13a, 799, t12a, 4017);
+        let t14 = mls!($k, t15a, 2276, t14a, 3406);
+        let t15 = ml!($k, t15a, 3406, t14a, 2276);
 
         let t4 = qsub(t0a, t4a);
         let t0 = qadd(t0a, t4a);
@@ -346,14 +408,14 @@ macro_rules! iadst16 {
         let t11a = qadd(t11, t15);
         let t15a = qsub(t11, t15);
 
-        let t4a = ml(t4, 3784, t5, 1567);
-        let t5a = mls(t4, 1567, t5, 3784);
-        let t6a = mls(t7, 3784, t6, 1567);
-        let t7a = ml(t7, 1567, t6, 3784);
-        let t12 = ml(t12a, 3784, t13a, 1567);
-        let t13 = mls(t12a, 1567, t13a, 3784);
-        let t14 = mls(t15a, 3784, t14a, 1567);
-        let t15 = ml(t15a, 1567, t14a, 3784);
+        let t4a = ml!($k, t4, 3784, t5, 1567);
+        let t5a = mls!($k, t4, 1567, t5, 3784);
+        let t6a = mls!($k, t7, 3784, t6, 1567);
+        let t7a = ml!($k, t7, 1567, t6, 3784);
+        let t12 = ml!($k, t12a, 3784, t13a, 1567);
+        let t13 = mls!($k, t12a, 1567, t13a, 3784);
+        let t14 = mls!($k, t15a, 3784, t14a, 1567);
+        let t15 = ml!($k, t15a, 1567, t14a, 3784);
 
         let t2a = qsub(t0, t2);
         let o0 = qadd(t0, t2);
@@ -372,14 +434,14 @@ macro_rules! iadst16 {
         let o12 = qadd(t5a, t7a);
         let t7 = qsub(t5a, t7a);
 
-        let o8 = mls(t2a, 2896, t3a, 2896);
-        let o7 = qneg(ml(t2a, 2896, t3a, 2896));
-        let o5 = qneg(ml(t14a, 2896, t15a, 2896));
-        let o10 = mls(t14a, 2896, t15a, 2896);
-        let o4 = ml(t6, 2896, t7, 2896);
-        let o11 = qneg(mls(t6, 2896, t7, 2896));
-        let o6 = ml(t10, 2896, t11, 2896);
-        let o9 = qneg(mls(t10, 2896, t11, 2896));
+        let o8 = mls!($k, t2a, 2896, t3a, 2896);
+        let o7 = qneg(ml!($k, t2a, 2896, t3a, 2896));
+        let o5 = qneg(ml!($k, t14a, 2896, t15a, 2896));
+        let o10 = mls!($k, t14a, 2896, t15a, 2896);
+        let o4 = ml!($k, t6, 2896, t7, 2896);
+        let o11 = qneg(mls!($k, t6, 2896, t7, 2896));
+        let o6 = ml!($k, t10, 2896, t11, 2896);
+        let o9 = qneg(mls!($k, t10, 2896, t11, 2896));
         let o = [
             o0, o1, o2, o3, o4, o5, o6, o7, o8, o9, o10, o11, o12, o13, o14, o15,
         ];
@@ -395,12 +457,12 @@ macro_rules! iadst16 {
 
 /// 16 noktalı 1B dönüşüm (`inv_identity_*_x16` = `2x + sqrdmulh(x, 2·1697·8)`, doyurmalı).
 macro_rules! tx16 {
-    ($t:expr, $r:expr) => {{
+    ($k:ident, $t:expr, $r:expr) => {{
         let r = $r;
         match $t {
-            DCT => idct16!(r),
-            ADST => iadst16!(false, r),
-            FLIP => iadst16!(true, r),
+            DCT => idct16!($k, r),
+            ADST => iadst16!($k, false, r),
+            FLIP => iadst16!($k, true, r),
             _ => r.map(|x| qadd(qadd(x, x), rdmulh(x, IDEN16))),
         }
     }};
@@ -410,24 +472,24 @@ macro_rules! tx16 {
 /// (`idct_coeffs` 16…31 ve 0…7). `neg` + `sqrshrn` çiftleri eksi sabitli `ml` ile aynıdır
 /// (`|a·c + b·d| < 2^28`, 32 bit taşma yok).
 macro_rules! dct32_odd {
-    ($o:expr) => {{
+    ($k:ident, $o:expr) => {{
         let o = $o;
-        let t16a = mls(o[0], 201, o[15], 4091);
-        let t31a = ml(o[0], 4091, o[15], 201);
-        let t17a = mls(o[8], 3035, o[7], 2751);
-        let t30a = ml(o[8], 2751, o[7], 3035);
-        let t18a = mls(o[4], 1751, o[11], 3703);
-        let t29a = ml(o[4], 3703, o[11], 1751);
-        let t19a = mls(o[12], 3857, o[3], 1380);
-        let t28a = ml(o[12], 1380, o[3], 3857);
-        let t20a = mls(o[2], 995, o[13], 3973);
-        let t27a = ml(o[2], 3973, o[13], 995);
-        let t21a = mls(o[10], 3513, o[5], 2106);
-        let t26a = ml(o[10], 2106, o[5], 3513);
-        let t22a = mls(o[6], 2440, o[9], 3290);
-        let t25a = ml(o[6], 3290, o[9], 2440);
-        let t23a = mls(o[14], 4052, o[1], 601);
-        let t24a = ml(o[14], 601, o[1], 4052);
+        let t16a = mls!($k, o[0], 201, o[15], 4091);
+        let t31a = ml!($k, o[0], 4091, o[15], 201);
+        let t17a = mls!($k, o[8], 3035, o[7], 2751);
+        let t30a = ml!($k, o[8], 2751, o[7], 3035);
+        let t18a = mls!($k, o[4], 1751, o[11], 3703);
+        let t29a = ml!($k, o[4], 3703, o[11], 1751);
+        let t19a = mls!($k, o[12], 3857, o[3], 1380);
+        let t28a = ml!($k, o[12], 1380, o[3], 3857);
+        let t20a = mls!($k, o[2], 995, o[13], 3973);
+        let t27a = ml!($k, o[2], 3973, o[13], 995);
+        let t21a = mls!($k, o[10], 3513, o[5], 2106);
+        let t26a = ml!($k, o[10], 2106, o[5], 3513);
+        let t22a = mls!($k, o[6], 2440, o[9], 3290);
+        let t25a = ml!($k, o[6], 3290, o[9], 2440);
+        let t23a = mls!($k, o[14], 4052, o[1], 601);
+        let t24a = ml!($k, o[14], 601, o[1], 4052);
 
         let t17 = qsub(t16a, t17a);
         let t16 = qadd(t16a, t17a);
@@ -446,14 +508,14 @@ macro_rules! dct32_odd {
         let t28 = qadd(t28a, t29a);
         let t29 = qsub(t28a, t29a);
 
-        let t17a = mls(t30, 799, t17, 4017);
-        let t30a = ml(t30, 4017, t17, 799);
-        let t18a = ml(t29, -4017, t18, -799);
-        let t29a = mls(t29, 799, t18, 4017);
-        let t21a = mls(t26, 3406, t21, 2276);
-        let t26a = ml(t26, 2276, t21, 3406);
-        let t22a = ml(t25, -2276, t22, -3406);
-        let t25a = mls(t25, 3406, t22, 2276);
+        let t17a = mls!($k, t30, 799, t17, 4017);
+        let t30a = ml!($k, t30, 4017, t17, 799);
+        let t18a = ml!($k, t29, -4017, t18, -799);
+        let t29a = mls!($k, t29, 799, t18, 4017);
+        let t21a = mls!($k, t26, 3406, t21, 2276);
+        let t26a = ml!($k, t26, 2276, t21, 3406);
+        let t22a = ml!($k, t25, -2276, t22, -3406);
+        let t25a = mls!($k, t25, 3406, t22, 2276);
 
         let t29 = qsub(t30a, t29a);
         let t30 = qadd(t30a, t29a);
@@ -472,14 +534,14 @@ macro_rules! dct32_odd {
         let t28a = qsub(t31, t28);
         let t31a = qadd(t31, t28);
 
-        let t18a = mls(t29, 1567, t18, 3784);
-        let t29a = ml(t29, 3784, t18, 1567);
-        let t19 = mls(t28a, 1567, t19a, 3784);
-        let t28 = ml(t28a, 3784, t19a, 1567);
-        let t20 = ml(t27a, -3784, t20a, -1567);
-        let t27 = mls(t27a, 1567, t20a, 3784);
-        let t21a = ml(t26, -3784, t21, -1567);
-        let t26a = mls(t26, 1567, t21, 3784);
+        let t18a = mls!($k, t29, 1567, t18, 3784);
+        let t29a = ml!($k, t29, 3784, t18, 1567);
+        let t19 = mls!($k, t28a, 1567, t19a, 3784);
+        let t28 = ml!($k, t28a, 3784, t19a, 1567);
+        let t20 = ml!($k, t27a, -3784, t20a, -1567);
+        let t27 = mls!($k, t27a, 1567, t20a, 3784);
+        let t21a = ml!($k, t26, -3784, t21, -1567);
+        let t26a = mls!($k, t26, 1567, t21, 3784);
 
         let t23 = qsub(t16a, t23a);
         let o16 = qadd(t16a, t23a);
@@ -498,14 +560,14 @@ macro_rules! dct32_odd {
         let o28 = qadd(t28, t27);
         let t27a = qsub(t28, t27);
 
-        let o20 = mls(t27a, 2896, t20a, 2896);
-        let o27 = ml(t27a, 2896, t20a, 2896);
-        let o26 = ml(t26, 2896, t21, 2896);
-        let o21 = mls(t26, 2896, t21, 2896);
-        let o22 = mls(t25a, 2896, t22a, 2896);
-        let o25 = ml(t25a, 2896, t22a, 2896);
-        let o23 = mls(t24, 2896, t23, 2896);
-        let o24 = ml(t24, 2896, t23, 2896);
+        let o20 = mls!($k, t27a, 2896, t20a, 2896);
+        let o27 = ml!($k, t27a, 2896, t20a, 2896);
+        let o26 = ml!($k, t26, 2896, t21, 2896);
+        let o21 = mls!($k, t26, 2896, t21, 2896);
+        let o22 = mls!($k, t25a, 2896, t22a, 2896);
+        let o25 = ml!($k, t25a, 2896, t22a, 2896);
+        let o23 = mls!($k, t24, 2896, t23, 2896);
+        let o24 = ml!($k, t24, 2896, t23, 2896);
         [
             o16, o17, o18, o19, o20, o21, o22, o23, o24, o25, o26, o27, o28, o29, o30, o31,
         ]
@@ -583,16 +645,22 @@ macro_rules! acik16 {
 /// `out[j] = e[j] + t[31 − j]`, `out[31 − j] = e[j] − t[31 − j]` (doyurmalı; dav1d
 /// `store2` / `combine`).
 macro_rules! idct32 {
-    ($r:expr) => {{
+    ($k:ident, $r:expr) => {{
         let r = $r;
-        let e = idct16!([
-            r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14], r[16], r[18], r[20], r[22], r[24],
-            r[26], r[28], r[30],
-        ]);
-        let t = dct32_odd!([
-            r[1], r[3], r[5], r[7], r[9], r[11], r[13], r[15], r[17], r[19], r[21], r[23], r[25],
-            r[27], r[29], r[31],
-        ]);
+        let e = idct16!(
+            $k,
+            [
+                r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14], r[16], r[18], r[20], r[22],
+                r[24], r[26], r[28], r[30],
+            ]
+        );
+        let t = dct32_odd!(
+            $k,
+            [
+                r[1], r[3], r[5], r[7], r[9], r[11], r[13], r[15], r[17], r[19], r[21], r[23],
+                r[25], r[27], r[29], r[31],
+            ]
+        );
         acik32!(|j: usize| if j < 16 {
             qadd(e[j], t[15 - j])
         } else {
@@ -605,14 +673,14 @@ macro_rules! idct32 {
 /// çift / tek yarılar hesaplandıktan sonra çıktı 4'er satırlık çiftler hâlinde
 /// (`j` ve `31 − j`) hemen eklenir; 32 çıktı aynı anda canlı tutulmaz.
 macro_rules! idct32_ekle {
-    ($dst:expr, $ds:expr, $x0:expr, $r:expr) => {{
+    ($k:ident, $dst:expr, $ds:expr, $x0:expr, $r:expr) => {{
         let (dst, ds, x0): (&mut [u8], usize, usize) = ($dst, $ds, $x0);
         let r: [int16x8_t; 32] = $r;
-        let e = idct16!([
+        let e = idct16!($k, [
             r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14], r[16], r[18], r[20], r[22], r[24],
             r[26], r[28], r[30],
         ]);
-        let t = dct32_odd!([
+        let t = dct32_odd!($k, [
             r[1], r[3], r[5], r[7], r[9], r[11], r[13], r[15], r[17], r[19], r[21], r[23], r[25],
             r[27], r[29], r[31],
         ]);
@@ -673,17 +741,23 @@ mod h4 {
     pub(super) fn rdmulh(a: V, c: i16) -> V {
         vqrdmulh_n_s16(a, c)
     }
-    /// `smull_smlal`: `sat16((a·ca + b·cb + 2048) >> 12)`.
+
+    /// Şerit indeksli `smull` + `smlal` + `sqrshrn #12`.
     #[target_feature(enable = "neon")]
     #[inline]
-    pub(super) fn ml(a: V, ca: i16, b: V, cb: i16) -> V {
-        vqrshrn_n_s32::<12>(vmlal_n_s16(vmull_n_s16(a, ca), b, cb))
+    pub(super) fn mlq<const LA: i32, const LB: i32>(a: V, ka: int16x8_t, b: V, kb: int16x8_t) -> V {
+        vqrshrn_n_s32::<12>(vmlal_laneq_s16::<LB>(vmull_laneq_s16::<LA>(a, ka), b, kb))
     }
-    /// `smull_smlsl`: `sat16((a·ca − b·cb + 2048) >> 12)`.
+    /// Şerit indeksli `smull` + `smlsl` + `sqrshrn #12`.
     #[target_feature(enable = "neon")]
     #[inline]
-    pub(super) fn mls(a: V, ca: i16, b: V, cb: i16) -> V {
-        vqrshrn_n_s32::<12>(vmlsl_n_s16(vmull_n_s16(a, ca), b, cb))
+    pub(super) fn mlsq<const LA: i32, const LB: i32>(
+        a: V,
+        ka: int16x8_t,
+        b: V,
+        kb: int16x8_t,
+    ) -> V {
+        vqrshrn_n_s32::<12>(vmlsl_laneq_s16::<LB>(vmull_laneq_s16::<LA>(a, ka), b, kb))
     }
 
     /// `iadst_4x4`: `v0.h = {1321, 3803, 2482, 3344}`, `v0.s[2] = 3344`; 32 bit ara toplam.
@@ -739,20 +813,29 @@ mod h8 {
     pub(super) fn rdmulh(a: V, c: i16) -> V {
         vqrdmulhq_n_s16(a, c)
     }
-    /// `smull_smlal` + `smull2_smlal2`, `sqrshrn` + `sqrshrn2 #12`.
+
+    /// Şerit indeksli `smull` / `smull2` + `smlal` / `smlal2` + `sqrshrn` / `sqrshrn2 #12`.
     #[target_feature(enable = "neon")]
     #[inline]
-    pub(super) fn ml(a: V, ca: i16, b: V, cb: i16) -> V {
-        let lo = vmlal_n_s16(vmull_n_s16(vget_low_s16(a), ca), vget_low_s16(b), cb);
-        let hi = vmlal_high_n_s16(vmull_high_n_s16(a, ca), b, cb);
+    pub(super) fn mlq<const LA: i32, const LB: i32>(a: V, ka: V, b: V, kb: V) -> V {
+        let lo = vmlal_laneq_s16::<LB>(
+            vmull_laneq_s16::<LA>(vget_low_s16(a), ka),
+            vget_low_s16(b),
+            kb,
+        );
+        let hi = vmlal_high_laneq_s16::<LB>(vmull_high_laneq_s16::<LA>(a, ka), b, kb);
         vqrshrn_high_n_s32::<12>(vqrshrn_n_s32::<12>(lo), hi)
     }
-    /// `smull_smlsl` + `smull2_smlsl2`, `sqrshrn` + `sqrshrn2 #12`.
+    /// Şerit indeksli `smull_smlsl` + `smull2_smlsl2` + `sqrshrn` / `sqrshrn2 #12`.
     #[target_feature(enable = "neon")]
     #[inline]
-    pub(super) fn mls(a: V, ca: i16, b: V, cb: i16) -> V {
-        let lo = vmlsl_n_s16(vmull_n_s16(vget_low_s16(a), ca), vget_low_s16(b), cb);
-        let hi = vmlsl_high_n_s16(vmull_high_n_s16(a, ca), b, cb);
+    pub(super) fn mlsq<const LA: i32, const LB: i32>(a: V, ka: V, b: V, kb: V) -> V {
+        let lo = vmlsl_laneq_s16::<LB>(
+            vmull_laneq_s16::<LA>(vget_low_s16(a), ka),
+            vget_low_s16(b),
+            kb,
+        );
+        let hi = vmlsl_high_laneq_s16::<LB>(vmull_high_laneq_s16::<LA>(a, ka), b, kb);
         vqrshrn_high_n_s32::<12>(vqrshrn_n_s32::<12>(lo), hi)
     }
 
@@ -899,9 +982,10 @@ macro_rules! ekle8 {
 #[target_feature(enable = "neon")]
 #[inline]
 fn itx4x4<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let kt = katsayi1(Y != IDEN || D != IDEN);
     let v = [0, 4, 8, 12].map(|o| oku4h(coeff, o));
     coeff[..16].fill(0);
-    let v = h4!(tx4!(D, devrik4x4h(tx4!(Y, v))));
+    let v = h4!(tx4!(kt, D, devrik4x4h(tx4!(kt, Y, v))));
     let r = |a, b| vrshrq_n_s16::<4>(vcombine_s16(a, b));
     ekle4!(dst, ds, [r(v[0], v[1]), r(v[2], v[3])]);
 }
@@ -912,14 +996,15 @@ fn itx4x4<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]
 #[target_feature(enable = "neon")]
 #[inline]
 fn itx8x8<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let kt = katsayi(Y != IDEN || D != IDEN);
     let v = [0, 8, 16, 24, 32, 40, 48, 56].map(|o| oku8h(coeff, o));
     coeff[..64].fill(0);
     let v = if Y == IDEN {
         v
     } else {
-        h8!(tx8!(Y, v)).map(|x| vrshrq_n_s16::<1>(x))
+        h8!(tx8!(kt, Y, v)).map(|x| vrshrq_n_s16::<1>(x))
     };
-    let v = h8!(tx8!(D, devrik8x8h(v)));
+    let v = h8!(tx8!(kt, D, devrik8x8h(v)));
     ekle8!(dst, ds, 0, v.map(|x| vrshrq_n_s16::<4>(x)));
 }
 
@@ -928,12 +1013,13 @@ fn itx8x8<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]
 #[target_feature(enable = "neon")]
 #[inline]
 fn itx8x4<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let kt = katsayi(Y != IDEN || D != IDEN);
     let v = [0, 4, 8, 12, 16, 20, 24, 28].map(|o| vqrdmulh_n_s16(oku4h(coeff, o), 2896 * 8));
     coeff[..32].fill(0);
-    let v = h4!(tx8!(Y, v));
+    let v = h4!(tx8!(kt, Y, v));
     let a = devrik4x4h([v[0], v[1], v[2], v[3]]);
     let b = devrik4x4h([v[4], v[5], v[6], v[7]]);
-    let v = h8!(tx4!(D, [0, 1, 2, 3].map(|i| vcombine_s16(a[i], b[i]))));
+    let v = h8!(tx4!(kt, D, [0, 1, 2, 3].map(|i| vcombine_s16(a[i], b[i]))));
     ekle8!(dst, ds, 0, v.map(|x| vrshrq_n_s16::<4>(x)));
 }
 
@@ -942,12 +1028,17 @@ fn itx8x4<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]
 #[target_feature(enable = "neon")]
 #[inline]
 fn itx4x8<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let kt = katsayi(Y != IDEN || D != IDEN);
     let v = [0, 8, 16, 24].map(|o| vqrdmulhq_n_s16(oku8h(coeff, o), 2896 * 8));
     coeff[..32].fill(0);
-    let v = h8!(tx4!(Y, v));
+    let v = h8!(tx4!(kt, Y, v));
     let a = devrik4x4h(v.map(|x| vget_low_s16(x)));
     let b = devrik4x4h(v.map(|x| vget_high_s16(x)));
-    let v = h4!(tx8!(D, [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]));
+    let v = h4!(tx8!(
+        kt,
+        D,
+        [a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]]
+    ));
     let r = |a, b| vrshrq_n_s16::<4>(vcombine_s16(a, b));
     ekle4!(
         dst,
@@ -1003,6 +1094,7 @@ fn itx16x16<const Y: u8, const D: u8>(
     eh: usize,
     eob: usize,
 ) {
+    let kt = katsayi(Y != IDEN || D != IDEN);
     let mut t = [[vdupq_n_s16(0); 16]; 2];
     let gruplar = if eob < eh { 1 } else { 2 };
     for g in 0..gruplar {
@@ -1010,7 +1102,7 @@ fn itx16x16<const Y: u8, const D: u8>(
         let v = if Y == IDEN {
             v.map(|x| vrhaddq_s16(x, vshrq_n_s16::<1>(vqrdmulhq_n_s16(x, IDEN16))))
         } else {
-            h8!(tx16!(Y, v)).map(|x| vrshrq_n_s16::<2>(x))
+            h8!(tx16!(kt, Y, v)).map(|x| vrshrq_n_s16::<2>(x))
         };
         let a = devrik8x8h([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]);
         let b = devrik8x8h([v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]]);
@@ -1020,9 +1112,9 @@ fn itx16x16<const Y: u8, const D: u8>(
         }
     }
     coeff[..256].fill(0);
-    let v = h8!(tx16!(D, t[0]));
+    let v = h8!(tx16!(kt, D, t[0]));
     ekle8!(dst, ds, 0, v.map(|x| vrshrq_n_s16::<4>(x)));
-    let v = h8!(tx16!(D, t[1]));
+    let v = h8!(tx16!(kt, D, t[1]));
     ekle8!(dst, ds, 8, v.map(|x| vrshrq_n_s16::<4>(x)));
 }
 
@@ -1031,19 +1123,20 @@ fn itx16x16<const Y: u8, const D: u8>(
 #[target_feature(enable = "neon")]
 #[inline]
 fn itx16x8<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let kt = katsayi(Y != IDEN || D != IDEN);
     let v: [int16x8_t; 16] =
         core::array::from_fn(|k| vqrdmulhq_n_s16(oku8h(coeff, k * 8), 2896 * 8));
     coeff[..128].fill(0);
     let v = if Y == IDEN {
         v.map(|x| iden16_kay1(x))
     } else {
-        h8!(tx16!(Y, v)).map(|x| vrshrq_n_s16::<1>(x))
+        h8!(tx16!(kt, Y, v)).map(|x| vrshrq_n_s16::<1>(x))
     };
     let a = devrik8x8h([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]);
-    let a = h8!(tx8!(D, a));
+    let a = h8!(tx8!(kt, D, a));
     ekle8!(dst, ds, 0, a.map(|x| vrshrq_n_s16::<4>(x)));
     let b = devrik8x8h([v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]]);
-    let b = h8!(tx8!(D, b));
+    let b = h8!(tx8!(kt, D, b));
     ekle8!(dst, ds, 8, b.map(|x| vrshrq_n_s16::<4>(x)));
 }
 
@@ -1059,13 +1152,14 @@ fn itx8x16<const Y: u8, const D: u8>(
     eh: usize,
     eob: usize,
 ) {
+    let kt = katsayi(Y != IDEN || D != IDEN);
     let yari = |coeff: &[i32], g: usize| {
         let v = [0, 1, 2, 3, 4, 5, 6, 7]
             .map(|x| vqrdmulhq_n_s16(oku8h(coeff, x * 16 + g * 8), 2896 * 8));
         let v = if Y == IDEN {
             v
         } else {
-            h8!(tx8!(Y, v)).map(|x| vrshrq_n_s16::<1>(x))
+            h8!(tx8!(kt, Y, v)).map(|x| vrshrq_n_s16::<1>(x))
         };
         devrik8x8h(v)
     };
@@ -1077,6 +1171,7 @@ fn itx8x16<const Y: u8, const D: u8>(
     let alt = yari(coeff, 0);
     coeff[..128].fill(0);
     let v = h8!(tx16!(
+        kt,
         D,
         [
             alt[0], alt[1], alt[2], alt[3], alt[4], alt[5], alt[6], alt[7], ust[0], ust[1], ust[2],
@@ -1092,6 +1187,7 @@ fn itx8x16<const Y: u8, const D: u8>(
 #[target_feature(enable = "neon")]
 #[inline]
 fn itx16x4<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let kt = katsayi(Y != IDEN || D != IDEN);
     let v: [int16x4_t; 16] = core::array::from_fn(|k| oku4h(coeff, k * 4));
     coeff[..64].fill(0);
     let (p, q) = if Y == IDEN {
@@ -1099,14 +1195,14 @@ fn itx16x4<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32
         let q = [0, 1, 2, 3].map(|i| iden16_kay1(vcombine_s16(v[8 + i], v[12 + i])));
         (p, q)
     } else {
-        let v = h4!(tx16!(Y, v));
+        let v = h4!(tx16!(kt, Y, v));
         let p = [0, 1, 2, 3].map(|i| vrshrq_n_s16::<1>(vcombine_s16(v[i], v[i + 4])));
         let q = [0, 1, 2, 3].map(|i| vrshrq_n_s16::<1>(vcombine_s16(v[8 + i], v[12 + i])));
         (p, q)
     };
-    let a = h8!(tx4!(D, devrik4x8h(p)));
+    let a = h8!(tx4!(kt, D, devrik4x8h(p)));
     ekle8!(dst, ds, 0, a.map(|x| vrshrq_n_s16::<4>(x)));
-    let b = h8!(tx4!(D, devrik4x8h(q)));
+    let b = h8!(tx4!(kt, D, devrik4x8h(q)));
     ekle8!(dst, ds, 8, b.map(|x| vrshrq_n_s16::<4>(x)));
 }
 
@@ -1122,12 +1218,13 @@ fn itx4x16<const Y: u8, const D: u8>(
     eh: usize,
     eob: usize,
 ) {
+    let kt = katsayi(Y != IDEN || D != IDEN);
     let yari = |coeff: &[i32], g: usize| {
         let v = [0, 1, 2, 3].map(|x| oku8h(coeff, x * 16 + g * 8));
         let v = if Y == IDEN {
             v.map(|x| vrhaddq_s16(x, vqrdmulhq_n_s16(x, IDEN4)))
         } else {
-            h8!(tx4!(Y, v)).map(|x| vrshrq_n_s16::<1>(x))
+            h8!(tx4!(kt, Y, v)).map(|x| vrshrq_n_s16::<1>(x))
         };
         let t = devrik4x8h(v);
         let lo = t.map(|x| vget_low_s16(x));
@@ -1142,6 +1239,7 @@ fn itx4x16<const Y: u8, const D: u8>(
     let alt = yari(coeff, 0);
     coeff[..64].fill(0);
     let v = h4!(tx16!(
+        kt,
         D,
         [
             alt[0], alt[1], alt[2], alt[3], alt[4], alt[5], alt[6], alt[7], ust[0], ust[1], ust[2],
@@ -1188,6 +1286,7 @@ const fn eob_dilim(tx: usize) -> [usize; 3] {
 #[target_feature(enable = "neon")]
 #[inline]
 fn dct32x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let kt = katsayi(true);
     let esik = eob_dilim(T32X32);
     // g. grup, c. sütun bloğu: 8 satır. Atlanan gruplar sıfır (önce doldurma yok).
     let gr: [[[int16x8_t; 8]; 4]; 4] = core::array::from_fn(|g| {
@@ -1195,7 +1294,7 @@ fn dct32x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
             return [[vdupq_n_s16(0); 8]; 4];
         }
         let v: [int16x8_t; 32] = acik32!(|x: usize| oku8h(coeff, x * 32 + g * 8));
-        let v = h8!(idct32!(v));
+        let v = h8!(idct32!(kt, v));
         let v = acik32!(|i: usize| vrshrq_n_s16::<2>(v[i]));
         [0, 1, 2, 3].map(|c| devrik8x8h(sekiz(&v, c)))
     });
@@ -1203,7 +1302,7 @@ fn dct32x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
     let sutun = |c: usize| -> [int16x8_t; 32] { acik32!(|y: usize| gr[y / 8][c][y % 8]) };
     for c in 0..4 {
         let tc = sutun(c);
-        h8!(idct32_ekle!(&mut *dst, ds, c * 8, tc));
+        h8!(idct32_ekle!(kt, &mut *dst, ds, c * 8, tc));
     }
 }
 
@@ -1213,6 +1312,7 @@ fn dct32x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
 #[target_feature(enable = "neon")]
 #[inline]
 fn dct16x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let kt = katsayi(true);
     let esik = eob_dilim(T16X32);
     let gr: [[[int16x8_t; 8]; 2]; 4] = core::array::from_fn(|g| {
         if g > 0 && eob < esik[g - 1] {
@@ -1220,7 +1320,7 @@ fn dct16x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
         }
         let v: [int16x8_t; 16] =
             acik16!(|x: usize| vqrdmulhq_n_s16(oku8h(coeff, x * 32 + g * 8), 2896 * 8));
-        let v = h8!(idct16!(v));
+        let v = h8!(idct16!(kt, v));
         let v = acik16!(|i: usize| vrshrq_n_s16::<1>(v[i]));
         [
             devrik8x8h([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]),
@@ -1231,7 +1331,7 @@ fn dct16x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
     let sutun = |c: usize| -> [int16x8_t; 32] { acik32!(|y: usize| gr[y / 8][c][y % 8]) };
     for c in 0..2 {
         let tc = sutun(c);
-        h8!(idct32_ekle!(&mut *dst, ds, c * 8, tc));
+        h8!(idct32_ekle!(kt, &mut *dst, ds, c * 8, tc));
     }
 }
 
@@ -1241,6 +1341,7 @@ fn dct16x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
 #[target_feature(enable = "neon")]
 #[inline]
 fn dct32x16(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let kt = katsayi(true);
     let ikinci = eob >= eob_dilim(T32X16)[0];
     let gr: [[[int16x8_t; 8]; 4]; 2] = core::array::from_fn(|g| {
         if g > 0 && !ikinci {
@@ -1248,7 +1349,7 @@ fn dct32x16(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
         }
         let v: [int16x8_t; 32] =
             acik32!(|x: usize| vqrdmulhq_n_s16(oku8h(coeff, x * 16 + g * 8), 2896 * 8));
-        let v = h8!(idct32!(v));
+        let v = h8!(idct32!(kt, v));
         let v = acik32!(|i: usize| vrshrq_n_s16::<1>(v[i]));
         [0, 1, 2, 3].map(|c| devrik8x8h(sekiz(&v, c)))
     });
@@ -1256,7 +1357,7 @@ fn dct32x16(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
     let sutun = |c: usize| -> [int16x8_t; 16] { acik16!(|y: usize| gr[y / 8][c][y % 8]) };
     for c in 0..4 {
         let tc = sutun(c);
-        let v = h8!(idct16!(tc));
+        let v = h8!(idct16!(kt, tc));
         let v = acik16!(|i: usize| vrshrq_n_s16::<4>(v[i]));
         ekle8!(&mut *dst, ds, c * 8, v);
     }
@@ -1267,17 +1368,18 @@ fn dct32x16(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
 #[target_feature(enable = "neon")]
 #[inline]
 fn dct8x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let kt = katsayi(true);
     let esik = eob_dilim(T8X32);
     let gr: [[int16x8_t; 8]; 4] = core::array::from_fn(|g| {
         if g > 0 && eob < esik[g - 1] {
             return [vdupq_n_s16(0); 8];
         }
         let v = [0, 1, 2, 3, 4, 5, 6, 7].map(|x| oku8h(coeff, x * 32 + g * 8));
-        devrik8x8h(h8!(idct8!(v)).map(|x| vrshrq_n_s16::<2>(x)))
+        devrik8x8h(h8!(idct8!(kt, v)).map(|x| vrshrq_n_s16::<2>(x)))
     });
     coeff[..256].fill(0);
     let t: [int16x8_t; 32] = acik32!(|y: usize| gr[y / 8][y % 8]);
-    h8!(idct32_ekle!(dst, ds, 0, t));
+    h8!(idct32_ekle!(kt, dst, ds, 0, t));
 }
 
 /// `inv_txfm_add_dct_dct_32x8_8bpc_neon` (`w = 32`, `h = 8`): yatay 32 noktalı DCT +
@@ -1285,12 +1387,13 @@ fn dct8x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
 #[target_feature(enable = "neon")]
 #[inline]
 fn dct32x8(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let kt = katsayi(true);
     let v: [int16x8_t; 32] = acik32!(|x: usize| oku8h(coeff, x * 8));
     coeff[..256].fill(0);
-    let v = h8!(idct32!(v));
+    let v = h8!(idct32!(kt, v));
     let v = acik32!(|i: usize| vrshrq_n_s16::<2>(v[i]));
     for c in 0..4 {
-        let b = h8!(idct8!(devrik8x8h(sekiz(&v, c))));
+        let b = h8!(idct8!(kt, devrik8x8h(sekiz(&v, c))));
         ekle8!(dst, ds, c * 8, b.map(|x| vrshrq_n_s16::<4>(x)));
     }
 }
@@ -1339,21 +1442,42 @@ fn iden32<const TX: usize>(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: us
     coeff[..w * h].fill(0);
 }
 
-/// `inv_dct64_step1_neon`: tek yarının dörtte biri. Girişin bir eşi sıfır olduğundan ilk kelebek
-/// tek `sqrdmulh` (`c` = `idct64_coeffs` ·8); çıkış `t32a t33 t34a t35 t60 t61a t62 t63a`
-/// düzeninde (blok başına adlar dav1d açıklamalarındaki gibi kayar).
+/// `idct64_coeffs`: blok başına bir `.8h` ön çarpımlı (`·8`) `sqrdmulh` sabiti ve bir `.8h`
+/// `{d0, d1, d2, d3, −d0, −d1, 0, 0}` kelebek sabiti (`neg` yerine eksiler). Şerit indeksli.
+#[rustfmt::skip]
+const KATSAYI64: [i16; 64] = [
+    101 * 8, 4095 * 8, 2967 * 8, -2824 * 8, 1660 * 8, 3745 * 8, 3822 * 8, -1474 * 8,
+    4036 * 8, -700 * 8, 2359 * 8, 3349 * 8, 3461 * 8, -2191 * 8, 897 * 8, 3996 * 8,
+    501 * 8, 4065 * 8, 3229 * 8, -2520 * 8, 2019 * 8, 3564 * 8, 3948 * 8, -1092 * 8,
+    4085 * 8, -301 * 8, 2675 * 8, 3102 * 8, 3659 * 8, -1842 * 8, 1285 * 8, 3889 * 8,
+    4076, 401, 4017, 799, -4076, -401, 0, 0,
+    -3166, -2598, -799, -4017, 3166, 2598, 0, 0,
+    3612, 1931, 2276, 3406, -3612, -1931, 0, 0,
+    -3920, -1189, -3406, -2276, 3920, 1189, 0, 0,
+];
+
+/// [`KATSAYI64`] yazmaçları (`black_box`: bkz. [`katsayi`]).
 #[target_feature(enable = "neon")]
 #[inline]
-fn dct64_adim1(p: [int16x8_t; 4], c: [i16; 8], d: [i16; 4]) -> [int16x8_t; 8] {
-    use h8::{ml, mls, qadd, qsub, rdmulh};
-    let t63a = rdmulh(p[0], c[1]);
-    let t32a = rdmulh(p[0], c[0]);
-    let t62a = rdmulh(p[1], c[2]);
-    let t33a = rdmulh(p[1], c[3]);
-    let t61a = rdmulh(p[2], c[5]);
-    let t34a = rdmulh(p[2], c[4]);
-    let t60a = rdmulh(p[3], c[6]);
-    let t35a = rdmulh(p[3], c[7]);
+fn katsayi64() -> [int16x8_t; 8] {
+    core::hint::black_box([0, 1, 2, 3, 4, 5, 6, 7].map(|i| load_i16x8(chunk(&KATSAYI64, 8 * i))))
+}
+
+/// `inv_dct64_step1_neon`: tek yarının dörtte biri. Girişin bir eşi sıfır olduğundan ilk kelebek
+/// tek `sqrdmulh` (`c` = `idct64_coeffs` ·8, şerit indeksli); `d` = `{d0, d1, d2, d3, −d0, −d1}`.
+/// Çıkış `t32a t33 t34a t35 t60 t61a t62 t63a` düzeninde (blok başına adlar kayar).
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct64_adim1(p: [int16x8_t; 4], c: int16x8_t, d: int16x8_t) -> [int16x8_t; 8] {
+    use h8::{mlq, mlsq, qadd, qsub};
+    let t63a = vqrdmulhq_laneq_s16::<1>(p[0], c);
+    let t32a = vqrdmulhq_laneq_s16::<0>(p[0], c);
+    let t62a = vqrdmulhq_laneq_s16::<2>(p[1], c);
+    let t33a = vqrdmulhq_laneq_s16::<3>(p[1], c);
+    let t61a = vqrdmulhq_laneq_s16::<5>(p[2], c);
+    let t34a = vqrdmulhq_laneq_s16::<4>(p[2], c);
+    let t60a = vqrdmulhq_laneq_s16::<6>(p[3], c);
+    let t35a = vqrdmulhq_laneq_s16::<7>(p[3], c);
 
     let t32 = qadd(t32a, t33a);
     let t33 = qsub(t32a, t33a);
@@ -1364,11 +1488,11 @@ fn dct64_adim1(p: [int16x8_t; 4], c: [i16; 8], d: [i16; 4]) -> [int16x8_t; 8] {
     let t62 = qsub(t63a, t62a);
     let t63 = qadd(t63a, t62a);
 
-    // `neg` + `sqrshrn` = eksi sabitli `ml` (`|d| ≤ 4076`, eksisi `i16`'ya sığar).
-    let t34a = ml(t61, -d[0], t34, -d[1]);
-    let t61a = mls(t61, d[1], t34, d[0]);
-    let t33a = mls(t62, d[1], t33, d[0]);
-    let t62a = ml(t62, d[0], t33, d[1]);
+    // `neg` + `sqrshrn` = eksi sabitli çarpma (şerit 4 / 5 = −d0 / −d1).
+    let t34a = mlq::<4, 5>(t61, d, t34, d);
+    let t61a = mlsq::<1, 0>(t61, d, t34, d);
+    let t33a = mlsq::<1, 0>(t62, d, t33, d);
+    let t62a = mlq::<0, 1>(t62, d, t33, d);
 
     let t32a = qadd(t32, t35);
     let t35a = qsub(t32, t35);
@@ -1379,10 +1503,10 @@ fn dct64_adim1(p: [int16x8_t; 4], c: [i16; 8], d: [i16; 4]) -> [int16x8_t; 8] {
     let t61 = qsub(t62a, t61a);
     let t62 = qadd(t62a, t61a);
 
-    let t61a = ml(t61, d[2], t34, d[3]);
-    let t34a = mls(t61, d[3], t34, d[2]);
-    let t60 = ml(t60a, d[2], t35a, d[3]);
-    let t35 = mls(t60a, d[3], t35a, d[2]);
+    let t61a = mlq::<2, 3>(t61, d, t34, d);
+    let t34a = mlsq::<3, 2>(t61, d, t34, d);
+    let t60 = mlq::<2, 3>(t60a, d, t35a, d);
+    let t35 = mlsq::<3, 2>(t60a, d, t35a, d);
     [t32a, t33, t34a, t35, t60, t61a, t62, t63a]
 }
 
@@ -1391,65 +1515,14 @@ fn dct64_adim1(p: [int16x8_t; 4], c: [i16; 8], d: [i16; 4]) -> [int16x8_t; 8] {
 /// (`s[k]` = yuva `32 + k`); birleştirme `out[j] = e[j] ± s[31 − j]`.
 #[target_feature(enable = "neon")]
 #[inline]
-fn dct64_tek(o: [int16x8_t; 16]) -> [int16x8_t; 32] {
-    use h8::{ml, mls, qadd, qsub};
+fn dct64_tek(kt: [int16x8_t; 5], o: [int16x8_t; 16]) -> [int16x8_t; 32] {
+    use h8::{mlq, mlsq, qadd, qsub};
+    let k64 = katsayi64();
     let b = [
-        dct64_adim1(
-            [o[0], o[15], o[8], o[7]],
-            [
-                101 * 8,
-                4095 * 8,
-                2967 * 8,
-                -2824 * 8,
-                1660 * 8,
-                3745 * 8,
-                3822 * 8,
-                -1474 * 8,
-            ],
-            [4076, 401, 4017, 799],
-        ),
-        dct64_adim1(
-            [o[3], o[12], o[11], o[4]],
-            [
-                4036 * 8,
-                -700 * 8,
-                2359 * 8,
-                3349 * 8,
-                3461 * 8,
-                -2191 * 8,
-                897 * 8,
-                3996 * 8,
-            ],
-            [-3166, -2598, -799, -4017],
-        ),
-        dct64_adim1(
-            [o[2], o[13], o[10], o[5]],
-            [
-                501 * 8,
-                4065 * 8,
-                3229 * 8,
-                -2520 * 8,
-                2019 * 8,
-                3564 * 8,
-                3948 * 8,
-                -1092 * 8,
-            ],
-            [3612, 1931, 2276, 3406],
-        ),
-        dct64_adim1(
-            [o[1], o[14], o[9], o[6]],
-            [
-                4085 * 8,
-                -301 * 8,
-                2675 * 8,
-                3102 * 8,
-                3659 * 8,
-                -1842 * 8,
-                1285 * 8,
-                3889 * 8,
-            ],
-            [-3920, -1189, -3406, -2276],
-        ),
+        dct64_adim1([o[0], o[15], o[8], o[7]], k64[0], k64[4]),
+        dct64_adim1([o[3], o[12], o[11], o[4]], k64[1], k64[5]),
+        dct64_adim1([o[2], o[13], o[10], o[5]], k64[2], k64[6]),
+        dct64_adim1([o[1], o[14], o[9], o[6]], k64[3], k64[7]),
     ];
     let mut s: [int16x8_t; 32] = acik32!(|k: usize| b[k / 8][k % 8]);
     for i in 0..4 {
@@ -1464,10 +1537,10 @@ fn dct64_tek(o: [int16x8_t; 16]) -> [int16x8_t; 32] {
         let t48 = qadd(h, g);
         let t55 = qsub(h, g);
 
-        let t56a = ml(t56, 3784, t39, 1567);
-        let t39a = mls(t56, 1567, t39, 3784);
-        let t40a = ml(t55, -3784, t40, -1567);
-        let t55a = mls(t55, 1567, t40, 3784);
+        let t56a = ml!(kt, t56, 3784, t39, 1567);
+        let t39a = mls!(kt, t56, 1567, t39, 3784);
+        let t40a = ml!(kt, t55, -3784, t40, -1567);
+        let t55a = mls!(kt, t55, 1567, t40, 3784);
 
         let t32a = qadd(t32, t47);
         let t47a = qsub(t32, t47);
@@ -1480,10 +1553,10 @@ fn dct64_tek(o: [int16x8_t; 16]) -> [int16x8_t; 32] {
 
         s[i] = t32a;
         s[7 - i] = t39;
-        s[8 + i] = mls(t55, 2896, t40, 2896);
-        s[15 - i] = mls(t48a, 2896, t47a, 2896);
-        s[16 + i] = ml(t48a, 2896, t47a, 2896);
-        s[23 - i] = ml(t55, 2896, t40, 2896);
+        s[8 + i] = mls!(kt, t55, 2896, t40, 2896);
+        s[15 - i] = mls!(kt, t48a, 2896, t47a, 2896);
+        s[16 + i] = ml!(kt, t48a, 2896, t47a, 2896);
+        s[23 - i] = ml!(kt, t55, 2896, t40, 2896);
         s[24 + i] = t56;
         s[31 - i] = t63a;
     }
@@ -1496,10 +1569,11 @@ fn dct64_tek(o: [int16x8_t; 16]) -> [int16x8_t; 32] {
 #[target_feature(enable = "neon")]
 #[inline]
 fn dct64_yarilar(r: [int16x8_t; 32]) -> ([int16x8_t; 32], [int16x8_t; 32]) {
+    let kt = katsayi(true);
     let z = vdupq_n_s16(0);
     let cift: [int16x8_t; 32] = acik32!(|k: usize| if k < 16 { r[2 * k] } else { z });
-    let e = h8!(idct32!(cift));
-    let s = dct64_tek(acik16!(|k: usize| r[2 * k + 1]));
+    let e = h8!(idct32!(kt, cift));
+    let s = dct64_tek(kt, acik16!(|k: usize| r[2 * k + 1]));
     (e, s)
 }
 
@@ -1547,6 +1621,7 @@ fn dct64_ekle(dst: &mut [u8], ds: usize, x0: usize, r: [int16x8_t; 32]) {
 #[target_feature(enable = "neon")]
 #[inline]
 fn dct64<const TX: usize>(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let kt = katsayi(true);
     let (sw, sh) = match TX {
         T64X16 => (32, 16),
         T16X64 => (16, 32),
@@ -1578,9 +1653,9 @@ fn dct64<const TX: usize>(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usi
                 let sutun = |y: usize| al(c, y);
                 match TX {
                     T64X64 => dct64_ekle(dst, ds, c * 8, acik32!(sutun)),
-                    T64X32 => h8!(idct32_ekle!(&mut *dst, ds, c * 8, acik32!(sutun))),
+                    T64X32 => h8!(idct32_ekle!(kt, &mut *dst, ds, c * 8, acik32!(sutun))),
                     _ => {
-                        let v = h8!(idct16!(acik16!(sutun)));
+                        let v = h8!(idct16!(kt, acik16!(sutun)));
                         ekle8!(
                             &mut *dst,
                             ds,
@@ -1598,7 +1673,7 @@ fn dct64<const TX: usize>(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usi
                 }
                 let v: [int16x8_t; 32] =
                     acik32!(|x: usize| vqrdmulhq_n_s16(oku8h(coeff, x * 32 + g * 8), 2896 * 8));
-                let v = h8!(idct32!(v));
+                let v = h8!(idct32!(kt, v));
                 let v = acik32!(|i: usize| vrshrq_n_s16::<1>(v[i]));
                 [0, 1, 2, 3].map(|c| devrik8x8h(sekiz(&v, c)))
             });
@@ -1615,7 +1690,7 @@ fn dct64<const TX: usize>(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usi
                     return [[vdupq_n_s16(0); 8]; 2];
                 }
                 let v: [int16x8_t; 16] = acik16!(|x: usize| oku8h(coeff, x * 32 + g * 8));
-                let v = h8!(idct16!(v));
+                let v = h8!(idct16!(kt, v));
                 let v = acik16!(|i: usize| vrshrq_n_s16::<2>(v[i]));
                 [
                     devrik8x8h([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]),
