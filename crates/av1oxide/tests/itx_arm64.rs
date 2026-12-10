@@ -1040,8 +1040,8 @@ mod arm {
         assert_eq!(sayac, (10 + 13 + 15) * 3, "sayaç {sayac}");
     }
 
-    /// dav1d `itx16.S` 16'lık aile `eob` dilimleri (`eob_16x16` / `eob_8x16` / `eob_4x16` ve
-    /// `_identity` varyantları; 16x8 yalnız ilki): 10 bpc asm düzenli yuvalarda
+    /// dav1d `itx16.S` `eob` dilimleri (`eob_16x16` / `eob_8x16` / `eob_4x16` ve `_identity`
+    /// varyantları; 16x8 yalnız ilki; 8x8 / 4x8 `eob_half`): 10 bpc asm düzenli yuvalarda
     /// `eob < esik[m − 1]` iken `m`. ve sonraki 4 satırlık gruplar okunmaz. Eşiğin bir altında
     /// oradaki çöp çıktıyı değiştirmez; eşikte değiştirir. Katsayı tamponu her iki durumda sıfır.
     #[test]
@@ -1071,6 +1071,11 @@ mod arm {
                 TxSize::Rtx4x16 if s1 => &[16, 32, 48],
                 TxSize::Rtx4x16 if s2 => &[4, 8, 12],
                 TxSize::Rtx4x16 => &[13, 29, 45],
+                TxSize::Tx8x8 if s1 || s2 => &[4],
+                TxSize::Tx8x8 => &[10],
+                TxSize::Rtx4x8 if s1 => &[16],
+                TxSize::Rtx4x8 if s2 => &[4],
+                TxSize::Rtx4x8 => &[13],
                 _ => continue,
             };
             let (w, h) = (tx.width(), tx.height());
@@ -1111,13 +1116,14 @@ mod arm {
                 }
             }
         }
-        // 16x16: 12 tür × 3 eşik; 8x16, 4x16: 16 tür × 3; 16x8: 16 tür × 1; her biri 3 tekrar.
-        assert_eq!(sayac, (12 * 3 + 2 * 16 * 3 + 16) * 3, "sayaç {sayac}");
+        // 16x16: 12 tür × 3 eşik; 8x16, 4x16: 16 tür × 3; 16x8, 8x8, 4x8: 16 tür × 1 (`eob_half`);
+        // her biri 3 tekrar.
+        assert_eq!(sayac, (12 * 3 + 2 * 16 * 3 + 3 * 16) * 3, "sayaç {sayac}");
     }
 
     /// 10 bpc asm düzenli yuvalarda `.4s` ilk geçiş doyurmalıdır (`sqadd` / `sqsub`, dav1d
     /// `itx16.S`): `IDTX`'te `coeff[0] = ±2^30` iken `2x` ve `2x + sqrdmulh` `int32` sınırını
-    /// aşar. dav1d ARM asm (`itx_asm_oracle16`, beş boyut) çıktısı: `+2^30`, `dst = 0` → ilk
+    /// aşar. dav1d ARM asm (`itx_asm_oracle16`, dokuz boyut) çıktısı: `+2^30`, `dst = 0` → ilk
     /// piksel `1023`, diğerleri `0`; `−2^30`, `dst = 1023` → ilk piksel `0`, diğerleri `1023`.
     /// Sarmalı toplamada işaret döner ve sonuç tersine çıkar.
     #[test]
@@ -1126,6 +1132,10 @@ mod arm {
         let tn = neon.for_bit_depth(BitDepth::Ten).itx().itxfm_add;
         let mut sayac = 0usize;
         for tx in [
+            TxSize::Tx4x4,
+            TxSize::Tx8x8,
+            TxSize::Rtx4x8,
+            TxSize::Rtx8x4,
             TxSize::Tx16x16,
             TxSize::Rtx16x8,
             TxSize::Rtx8x16,
@@ -1157,7 +1167,7 @@ mod arm {
                 sayac += 1;
             }
         }
-        assert_eq!(sayac, 10);
+        assert_eq!(sayac, 18);
     }
 
     #[test]

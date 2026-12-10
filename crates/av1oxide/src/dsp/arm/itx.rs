@@ -112,11 +112,22 @@ pub const fn itx_fn<const BPC: u32>(_neon: NeonToken, tx: TxSize, tur: TxType) -
 /// bit-birebirdir. 12 bpc'de yuva yoktur (dav1d ARM64 16 bpc asm'i yalnız 10 bpc).
 #[must_use]
 pub const fn i16_yuvasi(bpc: u32, tx: TxSize, tur: TxType) -> bool {
+    // 10 bpc `WHT_WHT` skalerde kalır: NEON gövde (dav1d `iwht4` `.4s` düzeni) ölçümde skalerden
+    // yavaştı (k2: 17 / 16 döngü; gövde asm ile aynı uzunlukta, fark çağrı sözleşmesi).
     (bpc == 10
         && crate::dsp::itx::is_supported(tx, tur)
+        && !matches!(tur, TxType::WhtWht)
         && matches!(
             tx,
-            TxSize::Tx16x16 | TxSize::Rtx8x16 | TxSize::Rtx16x8 | TxSize::Rtx4x16 | TxSize::Rtx16x4
+            TxSize::Tx4x4
+                | TxSize::Tx8x8
+                | TxSize::Rtx4x8
+                | TxSize::Rtx8x4
+                | TxSize::Tx16x16
+                | TxSize::Rtx8x16
+                | TxSize::Rtx16x8
+                | TxSize::Rtx4x16
+                | TxSize::Rtx16x4
         ))
         || i16_yuvasi8(bpc, tx, tur)
 }

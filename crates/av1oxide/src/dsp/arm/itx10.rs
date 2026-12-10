@@ -43,10 +43,12 @@ use core::arch::aarch64::*;
 
 use super::super::giris::{load_i32x4, store_i32x4};
 use super::{
-    ADST, DCT, FLIP, IDEN, IDEN4, IDEN16, KATSAYI, T4X16, T8X16, T16X8, T16X16, devrik4x4h,
-    devrik4x8h, h4, h8, katsayi, sifir, yer,
+    ADST, DCT, FLIP, IDEN, IDEN4, IDEN16, KATSAYI, T4X4, T4X8, T4X16, T8X4, T8X8, T8X16, T16X8,
+    T16X16, devrik4x4h, devrik4x8h, h4, h8, katsayi, sifir, yer,
 };
-use crate::dsp::arm::mem::{chunk, chunk_mut, load_u8x8, load_u8x16, store_u8x8, store_u8x16};
+use crate::dsp::arm::mem::{
+    chunk, chunk_mut, load_i16x8, load_u8x8, load_u8x16, store_u8x8, store_u8x16,
+};
 
 /// `.4s` bağlamında ifade (`use s4::*`).
 macro_rules! s4 {
@@ -155,21 +157,23 @@ mod s4 {
     }
 }
 
+/// [`KATSAYI`] `i32` olarak (`.4s` şerit çarpımları için önceden genişletilmiş).
+const K32: [i32; 40] = {
+    let mut t = [0i32; 40];
+    let mut i = 0;
+    while i < 40 {
+        t[i] = KATSAYI[i] as i32;
+        i += 1;
+    }
+    t
+};
+
 /// `.4s` kelebek katsayıları: [`super::KATSAYI`]'nin `int32` kopyası, yazmaç başına bir çift
 /// (dav1d `idct_coeffs` `.int` tabloları). `black_box`: LLVM sabitleri `dup` + çarpmaya
 /// katlamasın; çarpmalar şerit indeksli kalır.
 #[target_feature(enable = "neon")]
 #[inline]
 fn katsayi32(gerek: bool) -> [int32x4x2_t; 5] {
-    const K32: [i32; 40] = {
-        let mut t = [0i32; 40];
-        let mut i = 0;
-        while i < 40 {
-            t[i] = KATSAYI[i] as i32;
-            i += 1;
-        }
-        t
-    };
     if !gerek {
         // Satır özdeşliği: kelebek yok, yükleme de yok.
         return [int32x4x2_t(vdupq_n_s32(0), vdupq_n_s32(0)); 5];
@@ -196,6 +200,42 @@ fn sil4(coeff: &mut [i32], o: usize, z: int32x4_t) {
     store_i32x4(chunk_mut(coeff, o), z);
 }
 
+/// Küçük bloklar (4 / 8 noktalı) için [`katsayi32`]: yalnız ilk `N` yazmaç çifti yüklenir
+/// ([`bb`]; 4 noktalı sabitler ilk çiftte, `iadst8` ikinci çifte uzanır); kalan girişler ilk
+/// çifttir ve kullanılmaz. Beş çiftin yığından geçmesi 4x4'ün kendisinden uzun sürer.
+#[target_feature(enable = "neon")]
+#[inline]
+fn katsayi32n<const N: usize>(gerek: bool) -> [int32x4x2_t; 5] {
+    if !gerek {
+        return [int32x4x2_t(vdupq_n_s32(0), vdupq_n_s32(0)); 5];
+    }
+    let y: [int32x4x2_t; N] = bb(core::array::from_fn(|i| {
+        int32x4x2_t(
+            load_i32x4(chunk(&K32, 8 * i)),
+            load_i32x4(chunk(&K32, 8 * i + 4)),
+        )
+    }));
+    core::array::from_fn(|i| y[if i < N { i } else { 0 }])
+}
+
+/// `N ≥ 2` (8 noktalı) ise `black_box`; tek yazmaçta (4 noktalı) LLVM'in kurduğu sabitler
+/// yığın gidiş-dönüşünden ucuzdur.
+#[inline(always)]
+fn bb<T, const N: usize>(y: [T; N]) -> [T; N] {
+    if N >= 2 { core::hint::black_box(y) } else { y }
+}
+
+/// [`katsayi32n`]'in `.8h` karşılığı (ikinci geçiş).
+#[target_feature(enable = "neon")]
+#[inline]
+fn katsayin<const N: usize>(gerek: bool) -> [int16x8_t; 5] {
+    if !gerek {
+        return [vdupq_n_s16(0); 5];
+    }
+    let y: [int16x8_t; N] = bb(core::array::from_fn(|i| load_i16x8(chunk(&KATSAYI, 8 * i))));
+    core::array::from_fn(|i| y[if i < N { i } else { 0 }])
+}
+
 /// `scale_input .4s, 2896·8·2^16` (`rect2`).
 #[target_feature(enable = "neon")]
 #[inline]
@@ -209,6 +249,14 @@ fn olcek(x: int32x4_t) -> int32x4_t {
 #[inline]
 fn daralt_devrik<const S: i32>(v: [int32x4_t; 8]) -> [int16x8_t; 4] {
     devrik4x8h([0, 1, 2, 3].map(|i| vqrshrn_high_n_s32::<S>(vqrshrn_n_s32::<S>(v[i]), v[i + 4])))
+}
+
+/// `sqxtn` / `sqxtn2` (kaydırmasız daraltma, `shift = 0`): `v[i]` | `v[i + 4]` çiftleri, sonra
+/// `transpose_4x8h` (`transpose_4x4h` ×2 + `ins` ile aynı yerleşim).
+#[target_feature(enable = "neon")]
+#[inline]
+fn daralt0_devrik(v: [int32x4_t; 8]) -> [int16x8_t; 4] {
+    devrik4x8h([0, 1, 2, 3].map(|i| vqmovn_high_s32(vqmovn_s32(v[i]), v[i + 4])))
 }
 
 /// `load_add_store` (10 bpc): `x0` piksel sütunundan 8 piksel × `v.len()` satır; `v`'ye
@@ -267,6 +315,12 @@ const fn esikler(tx: usize, tp: usize) -> [usize; 3] {
         (T4X16, 10 | 12 | 14) => [16, 32, 48],
         (T4X16, 11 | 13 | 15) => [4, 8, 12],
         (T4X16, _) => [13, 29, 45],
+        // `def_fn_8x8` / `def_fns_48` `eob_half` (yalnız ikinci 4 satırlık grup).
+        (T8X8, 10..=15) => [4, 0, 0],
+        (T8X8, _) => [10, 0, 0],
+        (T4X8, 10 | 12 | 14) => [16, 0, 0],
+        (T4X8, 11 | 13 | 15) => [4, 0, 0],
+        (T4X8, _) => [13, 0, 0],
         _ => [0, 0, 0],
     }
 }
@@ -458,6 +512,118 @@ fn itx4x16<const Y: u8, const D: u8>(
     ekle4w!(dst, ds, [r(0), r(1), r(2), r(3), r(4), r(5), r(6), r(7)]);
 }
 
+/// `inv_txfm_add_8x8_neon` (10 bpc): iki 4 satırlık grupta yatay 8 noktalı geçiş + `sqrshrn #1`
+/// (`eob < eob_half` ise ikinci grup sıfır), `.8h` dikey 8 noktalı geçiş.
+#[target_feature(enable = "neon")]
+#[inline]
+fn itx8x8<const Y: u8, const D: u8>(
+    dst: &mut [u8],
+    ds: usize,
+    coeff: &mut [i32],
+    esik: [usize; 3],
+    eob: usize,
+) {
+    let (kt, k32) = (katsayin::<2>(D != IDEN), katsayi32n::<2>(Y != IDEN));
+    let z = vdupq_n_s32(0);
+    let grup = |coeff: &mut [i32], g: usize| -> [int16x8_t; 4] {
+        let v: [int32x4_t; 8] = [0, 1, 2, 3, 4, 5, 6, 7].map(|x| oku4s(coeff, x * 8 + 4 * g));
+        for x in 0..8 {
+            sil4(coeff, x * 8 + 4 * g, z);
+        }
+        daralt_devrik::<1>(s4!(tx8!(k32, Y, v)))
+    };
+    let ust = if eob < esik[0] {
+        for x in 0..8 {
+            sil4(coeff, x * 8 + 4, z);
+        }
+        [vdupq_n_s16(0); 4]
+    } else {
+        grup(&mut *coeff, 1)
+    };
+    let alt = grup(&mut *coeff, 0);
+    let v = h8!(tx8!(
+        kt,
+        D,
+        [
+            alt[0], alt[1], alt[2], alt[3], ust[0], ust[1], ust[2], ust[3]
+        ]
+    ));
+    ekle8w!(dst, ds, 0, 0; v.map(|x| vrshrq_n_s16::<4>(x)));
+}
+
+/// `inv_txfm_add_8x4_neon` (10 bpc): `rect2` + yatay 8 noktalı geçiş + `sqxtn`, `.8h` dikey 4
+/// noktalı geçiş.
+#[target_feature(enable = "neon")]
+#[inline]
+fn itx8x4<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let (kt, k32) = (katsayin::<1>(D != IDEN), katsayi32n::<2>(Y != IDEN));
+    let z = vdupq_n_s32(0);
+    let v: [int32x4_t; 8] = [0, 1, 2, 3, 4, 5, 6, 7].map(|x| olcek(oku4s(coeff, x * 4)));
+    for x in 0..8 {
+        sil4(coeff, x * 4, z);
+    }
+    let r = daralt0_devrik(s4!(tx8!(k32, Y, v)));
+    let v = h8!(tx4!(kt, D, r));
+    ekle8w!(dst, ds, 0, 0; v.map(|x| vrshrq_n_s16::<4>(x)));
+}
+
+/// `inv_txfm_add_4x8_neon` (10 bpc): iki 4 satırlık grupta `rect2` + yatay 4 noktalı geçiş +
+/// `sqxtn` (`eob < eob_half` ise ikinci grup sıfır), `.4h` dikey 8 noktalı geçiş.
+#[target_feature(enable = "neon")]
+#[inline]
+fn itx4x8<const Y: u8, const D: u8>(
+    dst: &mut [u8],
+    ds: usize,
+    coeff: &mut [i32],
+    esik: [usize; 3],
+    eob: usize,
+) {
+    let (kt, k32) = (katsayin::<2>(D != IDEN), katsayi32n::<1>(Y != IDEN));
+    let z = vdupq_n_s32(0);
+    let grup = |coeff: &mut [i32], g: usize| -> [int16x4_t; 4] {
+        let v: [int32x4_t; 4] = [0, 1, 2, 3].map(|x| olcek(oku4s(coeff, x * 8 + 4 * g)));
+        for x in 0..4 {
+            sil4(coeff, x * 8 + 4 * g, z);
+        }
+        devrik4x4h(s4!(tx4!(k32, Y, v)).map(|x| vqmovn_s32(x)))
+    };
+    let ust = if eob < esik[0] {
+        for x in 0..4 {
+            sil4(coeff, x * 8 + 4, z);
+        }
+        [vdup_n_s16(0); 4]
+    } else {
+        grup(&mut *coeff, 1)
+    };
+    let alt = grup(&mut *coeff, 0);
+    let v = h4!(tx8!(
+        kt,
+        D,
+        [
+            alt[0], alt[1], alt[2], alt[3], ust[0], ust[1], ust[2], ust[3]
+        ]
+    ));
+    let r = |i: usize| vrshrq_n_s16::<4>(vcombine_s16(v[2 * i], v[2 * i + 1]));
+    ekle4w!(dst, ds, [r(0), r(1), r(2), r(3)]);
+}
+
+/// `inv_txfm_add_4x4_neon` (10 bpc): yatay 4 noktalı `.4s` geçiş (kırpmasız) + `sqxtn`,
+/// `transpose_4x4h`, `.4h` dikey 4 noktalı geçiş, `srshr #4`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn itx4x4<const Y: u8, const D: u8>(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let (kt, k32) = (katsayin::<1>(D != IDEN), katsayi32n::<1>(Y != IDEN));
+    let z = vdupq_n_s32(0);
+    let v: [int32x4_t; 4] = [0, 1, 2, 3].map(|x| oku4s(coeff, x * 4));
+    for x in 0..4 {
+        sil4(coeff, x * 4, z);
+    }
+    let r = devrik4x4h(s4!(tx4!(k32, Y, v)).map(|x| vqmovn_s32(x)));
+    let v = h4!(tx4!(kt, D, r));
+    let r = |i: usize| vrshrq_n_s16::<4>(vcombine_s16(v[2 * i], v[2 * i + 1]));
+    ekle4w!(dst, ds, [r(0), r(1)]);
+}
+
 /// `idct_dc w, h, shift` (10 bpc) + `idct_dc_w*`: yalnız `coeff[0]` okunur ve sıfırlanır;
 /// `.4s` `sqrdmulh 2896·8·2^16` (2:1 dikdörtgende bir kez daha), `sqrshrn #shift`, `.8h`
 /// `sqrdmulh 2896·8`, `srshr #4`, bütün `w × h` piksele `usqadd` + `smin 0x3ff`.
@@ -480,8 +646,11 @@ fn dc<const W: usize, const H: usize, const SHIFT: i32>(
     };
     let v = vrshrq_n_s16::<4>(vqrdmulhq_n_s16(vcombine_s16(n, n), 2896 * 8));
     match W {
-        // Yalnız 4x16 (`H = 16`): 8 satır çifti.
-        4 => ekle4w!(dst, ds, [v; 8]),
+        4 => match H {
+            4 => ekle4w!(dst, ds, [v; 2]),
+            8 => ekle4w!(dst, ds, [v; 4]),
+            _ => ekle4w!(dst, ds, [v; 8]),
+        },
         _ => {
             for x0 in (0..W).step_by(8) {
                 ekle8w!(&mut *dst, ds, x0, 0; [v; H]);
@@ -509,6 +678,10 @@ pub(in crate::dsp::arm) fn govde<const TX: usize, const TP: usize>(
                 T8X16 => itx8x16::<$y, $d>(dst, ds, coeff, esik, eob),
                 T16X8 => itx16x8::<$y, $d>(dst, ds, coeff, esik, eob),
                 T4X16 => itx4x16::<$y, $d>(dst, ds, coeff, esik, eob),
+                T8X8 => itx8x8::<$y, $d>(dst, ds, coeff, esik, eob),
+                T4X8 => itx4x8::<$y, $d>(dst, ds, coeff, esik, eob),
+                T8X4 => itx8x4::<$y, $d>(dst, ds, coeff),
+                T4X4 => itx4x4::<$y, $d>(dst, ds, coeff),
                 _ => itx16x4::<$y, $d>(dst, ds, coeff), // TX_16X4 (14)
             }
         };
@@ -519,6 +692,10 @@ pub(in crate::dsp::arm) fn govde<const TX: usize, const TP: usize>(
             T8X16 => dc::<8, 16, 1>(dst, ds, coeff),
             T16X8 => dc::<16, 8, 1>(dst, ds, coeff),
             T4X16 => dc::<4, 16, 1>(dst, ds, coeff),
+            T8X8 => dc::<8, 8, 1>(dst, ds, coeff),
+            T4X8 => dc::<4, 8, 0>(dst, ds, coeff),
+            T8X4 => dc::<8, 4, 0>(dst, ds, coeff),
+            T4X4 => dc::<4, 4, 0>(dst, ds, coeff),
             _ => dc::<16, 4, 1>(dst, ds, coeff),
         },
         0 => sec!(DCT, DCT),
