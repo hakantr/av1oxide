@@ -44,7 +44,6 @@ use super::mem::{
 use crate::cpu::NeonToken;
 use crate::dsp::lr::{LrEdgeFlags, LrFilterFn, LrParams};
 use crate::dsp::lr_tables::SGR_X_BY_X;
-use crate::dsp::scalar::lr::LR_MAX_W;
 
 const REST_UNIT_STRIDE: usize = 390;
 const BUF_STRIDE: usize = 384 + 16;
@@ -663,20 +662,20 @@ fn wiener_sakla_kuyruk<const BPC: u32>(dst: &mut [u8], off: usize, v: uint16x8_t
     }
 }
 
-/// Halka satır uzunluğu (`w <= 384`, 8'in katına yuvarlanmış yazım).
+/// Halka satır uzunluğu (`w <= 384`, 8'in katına yuvarlanmış yazım); `H - 14` = genişlik sınırı.
 const HALKA: usize = REST_UNIT_STRIDE + 8;
 
-struct WienerState {
+struct WienerState<const H: usize> {
     /// Yatay süzgeç sonuçlarının satır halkası (dav1d `t0..t6`; `t0` en eski satırın yerine
     /// yazılır). İlk değer çağrı başına bir kez; okunan her satır önce [`Self::filter_h`] ya
     /// da [`Self::filter_hv`] ile `0..w` (8'e yuvarlanmış) aralığında yazılır.
-    hor: [[u16; HALKA]; 6],
+    hor: [[u16; H]; 6],
     ptrs: [usize; 7],
     hk: HKat,
     vk: VKat,
 }
 
-impl WienerState {
+impl<const H: usize> WienerState<H> {
     /// Yalnız yatay: `row` satırını süzüp halkanın `r` satırına yazar.
     #[target_feature(enable = "neon")]
     fn filter_h<const BPC: u32, const FIVE: bool>(
@@ -693,12 +692,12 @@ impl WienerState {
             } else {
                 0
             };
-        let (hk, edges, w) = (self.hk, c.edges, c.w.min(LR_MAX_W));
+        let (hk, edges, w) = (self.hk, c.edges, c.w.min(H - 14));
         let out = &mut self.hor[r];
         let (mut a, mut b) = h_pencere::<BPC>(left, src, 0, avail, edges);
         let mut x = 0usize;
         loop {
-            let xs = x.min(LR_MAX_W - 8);
+            let xs = x.min(H - 22);
             store_u16x8(
                 chunk_mut::<u16, 8>(out, xs),
                 wiener_h8::<BPC, FIVE>(a, b, &hk),
@@ -712,7 +711,7 @@ impl WienerState {
         }
         while x < w {
             let (a, b) = h_pencere::<BPC>(left, src, x, avail, edges);
-            let xs = x.min(LR_MAX_W - 8);
+            let xs = x.min(H - 22);
             store_u16x8(
                 chunk_mut::<u16, 8>(out, xs),
                 wiener_h8::<BPC, FIVE>(a, b, &hk),
@@ -730,7 +729,7 @@ impl WienerState {
         p_row: usize,
     ) {
         let off = p_row * c.stride;
-        let (vk, w) = (self.vk, c.w.min(LR_MAX_W));
+        let (vk, w) = (self.vk, c.w.min(H - 14));
         let p = self.ptrs;
         let hor = &self.hor;
         let rows = [
@@ -767,9 +766,9 @@ impl WienerState {
             } else {
                 0
             };
-        // `w <= LR_MAX_W` sözleşmeden; derleyiciye halka sınırını kanıtlar.
-        let (hk, vk, edges, w) = (self.hk, self.vk, c.edges, c.w.min(LR_MAX_W));
-        // Halka satırları düz dizide: satır `k` = `o[k] .. o[k] + HALKA`; satır dizinleri `p`
+        // `w <= H - 14` sözleşmeden; derleyiciye halka sınırını kanıtlar.
+        let (hk, vk, edges, w) = (self.hk, self.vk, c.edges, c.w.min(H - 14));
+        // Halka satırları düz dizide: satır `k` = `o[k] .. o[k] + H`; satır dizinleri `p`
         // satırlar boyunca yazmaçta döndürülür, sonda `ptrs`'e yazılır.
         let mut p = self.ptrs;
         let hor = self.hor.as_flattened_mut();
@@ -780,8 +779,8 @@ impl WienerState {
                 RowRef::Lpf(r) => RowRef::Lpf(r + i),
             };
             let out_off = p_row * c.stride;
-            // Her satırda `min` ile: `o[k] <= 5 * HALKA` derleyiciye görünür (sınır denetimi yok).
-            let o = p.map(|i| i.min(5) * HALKA);
+            // Her satırda `min` ile: `o[k] <= 5 * H` derleyiciye görünür (sınır denetimi yok).
+            let o = p.map(|i| i.min(5) * H);
             // Kaynak ana satır `src_row >= p_row + 3`: çıkış satırı (`out_off + w * bpp <=
             // (p_row + 1) * stride`) bölmenin altında, kaynak üstünde kalır.
             let bol = match row {
@@ -804,7 +803,7 @@ impl WienerState {
             macro_rules! parca {
             ($x:expr, $a:expr, $b:expr) => {{
                 // `x < w <= 384`, 8'in katı → `x <= 376`: `min` etkisiz, halka sınırını kanıtlar.
-                let x = ($x).min(LR_MAX_W - 8);
+                let x = ($x).min(H - 22);
                 let hn = wiener_h8::<BPC, FIVE>($a, $b, &hk);
                 let r = |k: usize| load_u16x8(chunk::<u16, 8>(hor, o[k] + x));
                 let v = wiener_v8::<BPC, FIVE>([r(0), r(1), r(2), r(3), r(4), r(5), hn], &vk);
@@ -837,7 +836,7 @@ impl WienerState {
                     } else {
                         vreinterpretq_s16_u16(load_px8_u16::<BPC>(sc, 0))
                     };
-                    let xx = x.min(LR_MAX_W - 8);
+                    let xx = x.min(H - 22);
                     let hn = wiener_h8::<BPC, FIVE>(a, b, &hk);
                     let r = |k: usize| load_u16x8(chunk::<u16, 8>(hor, o[k] + xx));
                     let v = wiener_v8::<BPC, FIVE>([r(0), r(1), r(2), r(3), r(4), r(5), hn], &vk);
@@ -880,8 +879,26 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
         w,
         edges,
     };
-    let mut st = WienerState {
-        hor: [[0; HALKA]; 6],
+    // Halka çağrı başına sıfırlanır; dar birimde (`w <= 64`) satır boyu `64 + 14` olan kopya
+    // sıfırlamayı ~5 kat kısaltır (bkz. [`sgr_neon`]). İçerik iki kopyada aynı.
+    if w <= KUCUK_W {
+        wiener_sec::<BPC, FIVE, { KUCUK_W + 14 }>(dst, &c, h, filter);
+    } else {
+        wiener_sec::<BPC, FIVE, HALKA>(dst, &c, h, filter);
+    }
+}
+
+/// İki halka kopyası ayrı işlevde (`inline(never)`, bkz. [`sgr_sec`]).
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn wiener_sec<const BPC: u32, const FIVE: bool, const H: usize>(
+    dst: &mut [u8],
+    c: &Ctx<'_>,
+    h: usize,
+    filter: &[[i16; 8]; 2],
+) {
+    let mut st = WienerState::<H> {
+        hor: [[0; H]; 6],
         ptrs: [0; 7],
         hk: HKat::kur::<BPC>(&filter[0]),
         vk: HKat::kur_v::<BPC>(&filter[1]),
@@ -893,9 +910,9 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
     let tail: usize = 'akis: {
         if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
             st.ptrs[..6].copy_from_slice(&[0, 0, 1, 2, 2, 2]);
-            st.filter_h::<BPC, FIVE>(&c, dst, RowRef::Lpf(0), 0);
-            st.filter_h::<BPC, FIVE>(&c, dst, RowRef::Lpf(1), 1);
-            st.filter_h::<BPC, FIVE>(&c, dst, RowRef::Main(src_row), 2);
+            st.filter_h::<BPC, FIVE>(c, dst, RowRef::Lpf(0), 0);
+            st.filter_h::<BPC, FIVE>(c, dst, RowRef::Lpf(1), 1);
+            st.filter_h::<BPC, FIVE>(c, dst, RowRef::Main(src_row), 2);
             src_row += 1;
             h -= 1;
             if h == 0 {
@@ -903,14 +920,14 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
             }
             st.ptrs[4] = 3;
             st.ptrs[5] = 3;
-            st.filter_h::<BPC, FIVE>(&c, dst, RowRef::Main(src_row), 3);
+            st.filter_h::<BPC, FIVE>(c, dst, RowRef::Main(src_row), 3);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 2;
             }
             st.ptrs[5] = 4;
-            st.filter_h::<BPC, FIVE>(&c, dst, RowRef::Main(src_row), 4);
+            st.filter_h::<BPC, FIVE>(c, dst, RowRef::Main(src_row), 4);
             src_row += 1;
             h -= 1;
             if h == 0 {
@@ -918,7 +935,7 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
             }
         } else {
             st.ptrs[..6].copy_from_slice(&[0; 6]);
-            st.filter_h::<BPC, FIVE>(&c, dst, RowRef::Main(src_row), 0);
+            st.filter_h::<BPC, FIVE>(c, dst, RowRef::Main(src_row), 0);
             src_row += 1;
             h -= 1;
             if h == 0 {
@@ -926,21 +943,21 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
             }
             st.ptrs[4] = 1;
             st.ptrs[5] = 1;
-            st.filter_h::<BPC, FIVE>(&c, dst, RowRef::Main(src_row), 1);
+            st.filter_h::<BPC, FIVE>(c, dst, RowRef::Main(src_row), 1);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 2;
             }
             st.ptrs[5] = 2;
-            st.filter_h::<BPC, FIVE>(&c, dst, RowRef::Main(src_row), 2);
+            st.filter_h::<BPC, FIVE>(c, dst, RowRef::Main(src_row), 2);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 3;
             }
             st.ptrs[6] = 3;
-            st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Main(src_row), 1);
+            st.filter_hv::<BPC, FIVE>(dst, c, p_row, RowRef::Main(src_row), 1);
             src_row += 1;
             p_row += 1;
             h -= 1;
@@ -948,7 +965,7 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
                 break 'akis 3;
             }
             st.ptrs[6] = 4;
-            st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Main(src_row), 1);
+            st.filter_hv::<BPC, FIVE>(dst, c, p_row, RowRef::Main(src_row), 1);
             src_row += 1;
             p_row += 1;
             h -= 1;
@@ -958,19 +975,19 @@ pub(super) fn wiener_neon<const BPC: u32, const FIVE: bool>(
         }
 
         st.ptrs[6] = st.ptrs[5] + 1;
-        st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Main(src_row), h);
+        st.filter_hv::<BPC, FIVE>(dst, c, p_row, RowRef::Main(src_row), h);
         p_row += h;
 
         if !c.edges.contains(LrEdgeFlags::HAVE_BOTTOM) {
             break 'akis 3;
         }
-        st.filter_hv::<BPC, FIVE>(dst, &c, p_row, RowRef::Lpf(6), 2);
+        st.filter_hv::<BPC, FIVE>(dst, c, p_row, RowRef::Lpf(6), 2);
         p_row += 2;
         1
     };
 
     for _ in 0..tail {
-        st.filter_v::<BPC, FIVE>(dst, &c, p_row);
+        st.filter_v::<BPC, FIVE>(dst, c, p_row);
         p_row += 1;
     }
 }
