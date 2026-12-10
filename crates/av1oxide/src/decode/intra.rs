@@ -1339,6 +1339,44 @@ fn mc_geo_kur<'a>(
 /// İptal bayrağı verilmeyen çağrılar için hiç kurulmayan bayrak.
 static NEVER_IPTAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Bu karenin kullandığı referanslardan yalnız tamamlanınca yayınlanan (çok karolu, ilerlemeli
+/// iskeletle yayınlanmış) olanların tamamlanmasını bekler. Çok karolu bağımlı karede karo
+/// görevleri MC/tmvs okurken havuz işçisini bekleyerek tutar; karo sayısı havuzun yarısını
+/// aşınca bu işçiler referansın kendi karo/süzgeç görevlerini aç bırakır (M4-R2: t25, 63-120
+/// karo, duvar +%36..45). Bu durumda karo görevleri referans tamamlanınca kuyruğa girer. 4:4:4'te
+/// beklerken hazır kare içi partilere yardım edilir (iskeletsiz klasik beklemeyle aynı davranış).
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code)
+)]
+fn yalniz_done_referanslari_bekle(
+    refs: &[Option<Arc<RefFrame>>; 8],
+    hdr: &FrameHeader,
+    pool: &crate::thread::WorkerPool,
+    cancel: Option<&core::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let iptal = cancel.unwrap_or(&NEVER_IPTAL);
+    let t0 = crate::decode::zaman::simdi();
+    for &ri in hdr.refidx.iter().take(7) {
+        let Some(r) = refs.get(usize::from(ri as u8)).and_then(|r| r.as_deref()) else {
+            continue;
+        };
+        if !r.pic.yalniz_done() || r.pic.is_done() {
+            continue;
+        }
+        if r.chroma == ChromaFormat::C444 {
+            pool.help_batches_until(|| {
+                iptal.load(core::sync::atomic::Ordering::Acquire) || r.pic.bitti_ya_da_hata()
+            });
+        }
+        r.pic
+            .wait_plane_rows(0, usize::MAX, iptal)
+            .map_err(|_| Error::Unsupported("referans çözülmedi: inter referans"))?;
+    }
+    crate::decode::zaman::bekleme("bekle_ref_yd", 0, 0, t0);
+    Ok(())
+}
+
 /// Bir MC okumasının ihtiyaç duyduğu referans düzlem satırı sınırı (dışlayıcı).
 ///
 /// dav1d `mc_lowest_px`: `(by4 + bh4) * v_mul + (mvy >> (3 + ss_ver)) + 4 * (kesir != 0)`;
@@ -12627,25 +12665,48 @@ pub(crate) fn decode_frame(
     let mut erken_yayin: Option<ErkenYayin> = None;
     if let (Some(istek), true) = (
         erken.as_ref(),
-        (boru.is_some() || (parallel_tiles && hdr.width[0] == hdr.width[1]))
+        (boru.is_some()
+            || (parallel_tiles
+                && hdr.width[0] == hdr.width[1]
+                // Karo sayısı havuzun yarısını aşan karede bağımlı kare karo görevlerini yine de
+                // referans tamamlanana dek başlatamaz (bkz. `yalniz_done_referanslari_bekle`):
+                // iskelet kazanç getirmez (M4-R2: t25, 63-120 karo). Ayrık iki geçişe aday
+                // (`iki_gecis`) karelerde geçiş 1 iskeletle örtüştüğünden korunur.
+                && (iki_gecis || n_tiles.saturating_mul(2) <= pool.n_threads())))
             && hdr.refresh_frame_flags != 0
             && !has_limit
             && crate::decode::progress::erken_acik(),
     ) {
-        let pic_lens = PicBuf::plane_byte_lens(dec.pic.width, dec.pic.height, chroma, bd)?;
-        let pix_pic = PicBuf::new_with_reuse(
-            dec.pic.width,
-            dec.pic.height,
-            chroma,
-            bd,
-            buf_pool.take_u8_triple(pic_lens, has_limit),
-            butce,
-        )?;
+        // Çok karolu kare (akış kapalı): düzlemler/tmvs yalnız bitince `publish_adopt` ile gelir;
+        // iskelet tahsissizdir (ikinci bir tam kare tahsisi ve ızgara doldurma yok; M4-R2).
+        let ertelenmis = boru.is_none() && !akis_acik();
+        let pix_pic = if ertelenmis {
+            PicBuf {
+                data: [Vec::new(), Vec::new(), Vec::new()],
+                ..dec.pic
+            }
+        } else {
+            let pic_lens = PicBuf::plane_byte_lens(dec.pic.width, dec.pic.height, chroma, bd)?;
+            PicBuf::new_with_reuse(
+                dec.pic.width,
+                dec.pic.height,
+                chroma,
+                bd,
+                buf_pool.take_u8_triple(pic_lens, has_limit),
+                butce,
+            )?
+        };
+        let pix_lens = [
+            dec.pic.data[0].len(),
+            dec.pic.data[1].len(),
+            dec.pic.data[2].len(),
+        ];
         let (tmvs_cell, tmvs_w) = if save_tmvs {
-            let t = Arc::new(crate::decode::progress::TmvsShared::new_pending(
-                allocate_tmvs()?,
-                tmvs_stride,
-            ));
+            let t = Arc::new(if ertelenmis {
+                crate::decode::progress::TmvsShared::new_pending_deferred(tmvs_len, tmvs_stride)
+            } else {
+                crate::decode::progress::TmvsShared::new_pending(allocate_tmvs()?, tmvs_stride)
+            });
             let w = t.writer();
             (t, w)
         } else {
@@ -12657,7 +12718,14 @@ pub(crate) fn decode_frame(
                 None,
             )
         };
-        let pix = Arc::new(crate::decode::progress::PixShared::new(pix_pic, false));
+        let pix = if ertelenmis {
+            // Çok karolu kare: düzlemler yalnız süzgeçler bitince (`publish_adopt`) yayınlanır.
+            crate::decode::progress::PixShared::new_deferred(pix_pic, pix_lens)
+                .yalniz_done_isaretle()
+        } else {
+            crate::decode::progress::PixShared::new(pix_pic, false)
+        };
+        let pix = Arc::new(pix);
         let pix_w = pix
             .writer()
             .ok_or(Error::InvalidState("piksel yazarı alınamadı"))?;
@@ -13729,6 +13797,14 @@ fn decode_tiles_parallel(
     let ayrik = false;
     if ayrik {
         iki_gecis::AYRIK_KARE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    } else if !keyframe {
+        // Ayrık olmayan karede karo görevleri MC/tmvs okurken havuz işçisini bekleyerek tutar;
+        // yalnız tamamlanınca yayınlanan (çok karolu) referanslar tamamlanmadan karo görevi
+        // kuyruğa girmez (M4-R2: t25 +%36..45 duvar; bekleyen işçiler referansın kendi
+        // karo/süzgeç görevlerini aç bırakıyordu).
+        if (n_rows * n_cols).saturating_mul(2) > pool.n_threads() {
+            yalniz_done_referanslari_bekle(&dec.refs, hdr, pool, cancel.as_deref())?;
+        }
     }
 
     // Faz 1 işçileri `(Scratch, Blocks)` tamponlarını dalgalar arasında yeniden kullanır.

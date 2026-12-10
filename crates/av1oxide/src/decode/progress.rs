@@ -183,6 +183,12 @@ impl RowGate {
         }
     }
 
+    /// Kare tamamlandı (`DONE`) ya da hata/iptal ile bozuldu mu? (Bloklamaz.)
+    #[inline]
+    pub(crate) fn bitti_ya_da_hata(&self) -> bool {
+        self.rows.load(Ordering::Acquire) == DONE || self.err.load(Ordering::Acquire)
+    }
+
     /// Şu anki ilerleme (Acquire): yayınlanan satır sayısı ya da [`DONE`].
     #[inline]
     pub(crate) fn load(&self) -> u32 {
@@ -358,6 +364,16 @@ impl<T: Copy> ProgBuf<T> {
         }
     }
 
+    /// Tahsissiz ertelenmiş arabellek: yalnız `len` bilinir; veri `adopt` ile gelir. Yayın
+    /// kapısı `DONE` olmadan okunamaz (önek her zaman boştur), yazım yapılamaz.
+    fn new_deferred(len: usize) -> Self {
+        Self {
+            len,
+            base: AtomicPtr::new(core::ptr::null_mut()),
+            keep: Mutex::new(Vec::new()),
+        }
+    }
+
     fn into_vec(self) -> Vec<T> {
         self.keep.into_inner()
     }
@@ -431,11 +447,23 @@ pub(crate) struct PixShared {
     planes: [ProgBuf<u8>; 3],
     gate: RowGate,
     writer_taken: AtomicBool,
+    /// Satır satır değil, yalnız tamamlanınca (`publish_adopt`) yayınlanan çok karolu kare.
+    yalniz_done: bool,
 }
 
 impl PixShared {
     /// `pic`'i paylaşılan düzlemlere taşır. `done` ise kare tamamlanmış sayılır.
     pub(crate) fn new(pic: PicBuf, done: bool) -> Self {
+        Self::from_parts(pic, done, None)
+    }
+
+    /// Tahsissiz (ertelenmiş) düzlemler: `pic`'in verisi yok sayılır, `lens` düzlem uzunluklarıdır.
+    /// Düzlemler yalnız `publish_adopt` ile (eşit uzunlukta) gelir; satır yayını kullanılamaz.
+    pub(crate) fn new_deferred(pic: PicBuf, lens: [usize; 3]) -> Self {
+        Self::from_parts(pic, false, Some(lens))
+    }
+
+    fn from_parts(pic: PicBuf, done: bool, deferred: Option<[usize; 3]>) -> Self {
         let PicBuf {
             data: [y, u, v],
             stride,
@@ -463,10 +491,35 @@ impl PixShared {
             ss_ver,
             alloc_w,
             alloc_h,
-            planes: [ProgBuf::new(y), ProgBuf::new(u), ProgBuf::new(v)],
+            planes: match deferred {
+                None => [ProgBuf::new(y), ProgBuf::new(u), ProgBuf::new(v)],
+                Some(l) => [
+                    ProgBuf::new_deferred(l[0]),
+                    ProgBuf::new_deferred(l[1]),
+                    ProgBuf::new_deferred(l[2]),
+                ],
+            },
             gate: RowGate::new(if done { DONE } else { 0 }),
             writer_taken: AtomicBool::new(false),
+            yalniz_done: false,
         }
+    }
+
+    /// Düzlemlerin yalnız kare tamamlanınca yayınlanacağını işaretler (çok karolu kareler).
+    pub(crate) fn yalniz_done_isaretle(mut self) -> Self {
+        self.yalniz_done = true;
+        self
+    }
+
+    /// Düzlemler yalnız kare tamamlanınca mı yayınlanır? Bu durumda okuyucu satır beklemekle
+    /// havuz işçisini tutmamalı; bağımlı kare karo görevlerini başlatmadan tamamlanmayı bekler.
+    pub(crate) fn yalniz_done(&self) -> bool {
+        self.yalniz_done
+    }
+
+    /// Kare tamamlandı ya da hata aldı mı? (Bloklamaz.)
+    pub(crate) fn bitti_ya_da_hata(&self) -> bool {
+        self.gate.bitti_ya_da_hata()
     }
 
     /// Düzlemleri geri çevirir (yalnız benzersiz sahiplikte; geri dönüşüm).
@@ -724,6 +777,17 @@ impl TmvsShared {
     }
 
     /// Satır satır yazılacak ızgara (`len == stride * rows`; içerik yazılana dek okunamaz).
+    /// Tahsissiz ızgara: `total_len` öğe, veri yalnız `publish_adopt` ile gelir.
+    pub(crate) fn new_pending_deferred(total_len: usize, stride: usize) -> Self {
+        Self {
+            stride,
+            rows: total_len.checked_div(stride).unwrap_or(0),
+            buf: ProgBuf::new_deferred(total_len),
+            gate: RowGate::new(0),
+            writer_taken: AtomicBool::new(false),
+        }
+    }
+
     pub(crate) fn new_pending(v: Vec<TemporalBlock>, stride: usize) -> Self {
         let rows = v.len().checked_div(stride).unwrap_or(0);
         Self {
@@ -980,6 +1044,43 @@ mod tests {
             src.data[0].iter().all(|&b| b == 0),
             "eski tahsis geri verilir"
         );
+    }
+
+    /// Ertelenmiş (tahsissiz) iskelet: yayından önce önek boş, benimsemeden sonra içerik görünür;
+    /// geri verilen tahsis boştur (havuza boş vektör girmez).
+    #[test]
+    fn ertelenmis_iskelet_benimseme_sonrasi_okunur() {
+        let mut src = pic(256, 128);
+        dolu(&mut src);
+        let exp = src.data.clone();
+        let lens = [src.data[0].len(), src.data[1].len(), src.data[2].len()];
+        let meta = PicBuf {
+            data: [Vec::new(), Vec::new(), Vec::new()],
+            ..pic(256, 128)
+        };
+        let pix = Arc::new(PixShared::new_deferred(meta, lens).yalniz_done_isaretle());
+        assert!(pix.yalniz_done());
+        assert!(pix.plane(0).is_empty());
+        assert_eq!(pix.bayt(), lens.iter().sum::<usize>());
+        let mut w = pix.writer().unwrap();
+        let yeni_ptr = src.data[0].as_ptr();
+        w.publish_adopt(&mut src.data);
+        assert!(pix.is_done() && pix.bitti_ya_da_hata());
+        for (p, e) in exp.iter().enumerate() {
+            assert_eq!(pix.plane(p), &e[..]);
+        }
+        assert_eq!(pix.plane(0).as_ptr(), yeni_ptr, "kopya yapılmamalı");
+        assert!(
+            src.data.iter().all(Vec::is_empty),
+            "geri verilen tahsis boş"
+        );
+        let t = Arc::new(TmvsShared::new_pending_deferred(48, 8));
+        assert!(t.prefix().is_empty());
+        let mut tw = t.writer().unwrap();
+        let mut v = alloc::vec![TemporalBlock::default(); 48];
+        tw.publish_adopt(&mut v);
+        assert!(t.is_done() && v.is_empty());
+        assert_eq!(t.done_slice().len(), 48);
     }
 
     #[test]
