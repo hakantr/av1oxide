@@ -33,17 +33,13 @@ use core::arch::aarch64::{
 
 use super::giris::store_i16x8;
 use super::mem::{
-    chunk, chunk_mut, load_i16x8, load_u8x8, load_u8x16, load_u16x4, load_u16x8, store_u8x8,
-    store_u8x16,
+    chunk, chunk_mut, load_i16x8, load_u8x8, load_u8x16, load_u16x4, store_u8x8, store_u8x16,
 };
 use crate::cpu::NeonToken;
 use crate::dsp::ipred::{
     AngularPredFn, CflAcFn, CflPredFn, CflPredMode, Edge, IntraPredMode, PalPredFn,
 };
 use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS, SM_WEIGHTS};
-
-const TMP_LEN: usize = 320;
-const TMP_BASE: isize = 128;
 
 /// `FILTER_INTRA_TAPS` tablosunun 8 çıktı (`yy=0..2 × xx=0..4`) × 7 girdi (`p0..p6`)
 /// için NEON dostu `i16` sütun düzeni (derleme zamanında hesaplanır).
@@ -144,15 +140,6 @@ fn read_px<const BPC: u32>(buf: &[u8], off: usize) -> i32 {
         i32::from(buf[off])
     } else {
         i32::from(u16::from_le_bytes([buf[off], buf[off + 1]]))
-    }
-}
-
-#[inline(always)]
-fn write_px<const BPC: u32>(dst: &mut [u8], off: usize, val: i32) {
-    if BPC == 8 {
-        dst[off] = val as u8;
-    } else {
-        dst[off..off + 2].copy_from_slice(&(val as u16).to_le_bytes());
     }
 }
 
@@ -1332,8 +1319,10 @@ fn interp8_s16(b0: int16x8_t, b1: int16x8_t, w0: i16, w1: i16) -> uint16x8_t {
     vrshrn_high_n_u32::<6>(vrshrn_n_u32::<6>(lo), hi)
 }
 
+// Ayrı işlev kalır: Z1'e satır içi alınınca Z1 satır döngüsünün kod üretimi
+// bozuluyor (4x4'te +60, 16x16'da +168 instr; ölçüm ARM ipred16 C1).
 #[target_feature(enable = "neon")]
-#[inline]
+#[inline(never)]
 fn copy_edge_contiguous_i16<const BPC: u32>(
     out: &mut [i16],
     edge: Edge<'_>,
@@ -1452,244 +1441,6 @@ fn z1_neon<const BPC: u32>(
             }
         }
         xpos += dx;
-    }
-}
-
-#[target_feature(enable = "neon")]
-fn z2_neon<const BPC: u32>(
-    dst: &mut [u8],
-    stride: usize,
-    edge: Edge<'_>,
-    w: usize,
-    h: usize,
-    angle_in: usize,
-    max_width: usize,
-    max_height: usize,
-) {
-    let bpp = bpp_of::<BPC>();
-    let angle = angle_in & 511;
-    let is_sm = ((angle_in >> 9) & 1) == 1;
-    let enable = (angle_in >> 10) != 0;
-    let mut dy = i32::from(DR_INTRA_DERIVATIVE[(angle - 90) >> 1]);
-    let mut dx = i32::from(DR_INTRA_DERIVATIVE[(180 - angle) >> 1]);
-    let upsample_left = enable && get_upsample(w + h, 180 - angle, is_sm);
-    let upsample_above = enable && get_upsample(w + h, angle - 90, is_sm);
-    let mut buffer = [0i16; TMP_LEN];
-    let base = TMP_BASE;
-
-    if upsample_above {
-        upsample_edge_i16::<BPC>(
-            &mut buffer[base as usize..],
-            w + 1,
-            edge,
-            0,
-            0,
-            (w + 1) as isize,
-        );
-        dx <<= 1;
-    } else {
-        let strength = if enable {
-            get_filter_strength(w + h, angle - 90, is_sm)
-        } else {
-            0
-        };
-        if strength > 0 {
-            filter_edge_i16::<BPC>(
-                &mut buffer[(base + 1) as usize..],
-                w,
-                0,
-                w.min(max_width) as isize,
-                edge,
-                1,
-                -1,
-                w as isize,
-                strength,
-            );
-        } else {
-            copy_edge_contiguous_i16::<BPC>(
-                &mut buffer[(base + 1) as usize..],
-                edge,
-                edge.topleft + bpp,
-                w,
-            );
-        }
-    }
-
-    if upsample_left {
-        upsample_edge_i16::<BPC>(
-            &mut buffer[(base - 2 * h as isize) as usize..],
-            h + 1,
-            edge,
-            -(h as isize),
-            0,
-            (h + 1) as isize,
-        );
-        dy <<= 1;
-    } else {
-        let strength = if enable {
-            get_filter_strength(w + h, 180 - angle, is_sm)
-        } else {
-            0
-        };
-        if strength > 0 {
-            filter_edge_i16::<BPC>(
-                &mut buffer[(base - h as isize) as usize..],
-                h,
-                h.saturating_sub(max_height) as isize,
-                h as isize,
-                edge,
-                -(h as isize),
-                0,
-                (h + 1) as isize,
-                strength,
-            );
-        } else {
-            copy_edge_contiguous_i16::<BPC>(
-                &mut buffer[(base - h as isize) as usize..],
-                edge,
-                edge.topleft - h * bpp,
-                h,
-            );
-        }
-    }
-    buffer[base as usize] = read_edge::<BPC>(edge, 0) as i16;
-
-    let base_inc_x = 1 + isize::from(upsample_above);
-    let left = base - (1 + isize::from(upsample_left));
-    let mut xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
-
-    // Sol kenar (`base_x < 0`) için y'den bağımsız kesir ağırlıkları ve satır-içi kaymaları hazırla.
-    let mut y_step_shift = [0isize; 64];
-    let mut y_w0 = [0u16; 64];
-    let mut y_w1 = [0u16; 64];
-    for k in 0..w {
-        let yk = -dy - (k as i32) * dy;
-        y_step_shift[k] = (yk >> 6) as isize;
-        let fy = (yk & 0x3E) as u16;
-        y_w1[k] = fy;
-        y_w0[k] = 64 - fy;
-    }
-
-    for y in 0..h {
-        let mut base_x = xpos >> 6;
-        let frac_x = (xpos & 0x3E) as i32;
-        let row_left = left - ((y as isize) << u32::from(upsample_left));
-        let row_off = y * stride;
-        let mut x = 0usize;
-
-        while x + 8 <= w && base_x + 7 * base_inc_x < 0 {
-            let s = chunk::<isize, 8>(&y_step_shift, x);
-            let i0 = (row_left - s[0]) as usize;
-            let i1 = (row_left - s[1]) as usize;
-            let i2 = (row_left - s[2]) as usize;
-            let i3 = (row_left - s[3]) as usize;
-            let i4 = (row_left - s[4]) as usize;
-            let i5 = (row_left - s[5]) as usize;
-            let i6 = (row_left - s[6]) as usize;
-            let i7 = (row_left - s[7]) as usize;
-            let b0 = load_u16x8(&[
-                buffer[i0] as u16,
-                buffer[i1] as u16,
-                buffer[i2] as u16,
-                buffer[i3] as u16,
-                buffer[i4] as u16,
-                buffer[i5] as u16,
-                buffer[i6] as u16,
-                buffer[i7] as u16,
-            ]);
-            let b1 = load_u16x8(&[
-                buffer[i0 - 1] as u16,
-                buffer[i1 - 1] as u16,
-                buffer[i2 - 1] as u16,
-                buffer[i3 - 1] as u16,
-                buffer[i4 - 1] as u16,
-                buffer[i5 - 1] as u16,
-                buffer[i6 - 1] as u16,
-                buffer[i7 - 1] as u16,
-            ]);
-            let w0v = load_u16x8(chunk::<u16, 8>(&y_w0, x));
-            let w1v = load_u16x8(chunk::<u16, 8>(&y_w1, x));
-            let lo = vmlal_u16(
-                vmull_u16(vget_low_u16(b0), vget_low_u16(w0v)),
-                vget_low_u16(b1),
-                vget_low_u16(w1v),
-            );
-            let hi = vmlal_high_u16(vmull_high_u16(b0, w0v), b1, w1v);
-            let out = vrshrn_high_n_u32::<6>(vrshrn_n_u32::<6>(lo), hi);
-            store_px8_u16::<BPC>(dst, row_off + x * bpp, out);
-            base_x += 8 * base_inc_x;
-            x += 8;
-        }
-
-        if x + 4 <= w && base_x + 3 * base_inc_x < 0 {
-            let s = chunk::<isize, 4>(&y_step_shift, x);
-            let i0 = (row_left - s[0]) as usize;
-            let i1 = (row_left - s[1]) as usize;
-            let i2 = (row_left - s[2]) as usize;
-            let i3 = (row_left - s[3]) as usize;
-            let b0 = load_u16x4(&[
-                buffer[i0] as u16,
-                buffer[i1] as u16,
-                buffer[i2] as u16,
-                buffer[i3] as u16,
-            ]);
-            let b1 = load_u16x4(&[
-                buffer[i0 - 1] as u16,
-                buffer[i1 - 1] as u16,
-                buffer[i2 - 1] as u16,
-                buffer[i3 - 1] as u16,
-            ]);
-            let w0v = load_u16x4(chunk::<u16, 4>(&y_w0, x));
-            let w1v = load_u16x4(chunk::<u16, 4>(&y_w1, x));
-            let acc = vmlal_u16(vmull_u16(b0, w0v), b1, w1v);
-            store_px4_u16::<BPC>(dst, row_off + x * bpp, vrshrn_n_u32::<6>(acc));
-            base_x += 4 * base_inc_x;
-            x += 4;
-        }
-
-        while x < w && base_x < 0 {
-            let idx = (row_left - y_step_shift[x]) as usize;
-            let val = i32::from(buffer[idx]) * i32::from(y_w0[x])
-                + i32::from(buffer[idx - 1]) * i32::from(y_w1[x]);
-            write_px::<BPC>(dst, row_off + x * bpp, (val + 32) >> 6);
-            base_x += base_inc_x;
-            x += 1;
-        }
-
-        let w0 = (64 - frac_x) as i16;
-        let w1 = frac_x as i16;
-        if base_inc_x == 1 {
-            while x + 8 <= w {
-                let idx = (base + base_x) as usize;
-                let b0 = load_i16x8(chunk::<i16, 8>(&buffer, idx));
-                let b1 = load_i16x8(chunk::<i16, 8>(&buffer, idx + 1));
-                let out = interp8_s16(b0, b1, w0, w1);
-                store_px8_u16::<BPC>(dst, row_off + x * bpp, out);
-                base_x += 8;
-                x += 8;
-            }
-        } else {
-            while x + 8 <= w {
-                let idx = (base + base_x) as usize;
-                let r0 = load_i16x8(chunk::<i16, 8>(&buffer, idx));
-                let r1 = load_i16x8(chunk::<i16, 8>(&buffer, idx + 8));
-                let b0 = vuzp1q_s16(r0, r1);
-                let b1 = vuzp2q_s16(r0, r1);
-                let out = interp8_s16(b0, b1, w0, w1);
-                store_px8_u16::<BPC>(dst, row_off + x * bpp, out);
-                base_x += 16;
-                x += 8;
-            }
-        }
-
-        while x < w {
-            let idx = (base + base_x) as usize;
-            let val = i32::from(buffer[idx]) * (64 - frac_x) + i32::from(buffer[idx + 1]) * frac_x;
-            write_px::<BPC>(dst, row_off + x * bpp, (val + 32) >> 6);
-            base_x += base_inc_x;
-            x += 1;
-        }
-        xpos -= dx as isize;
     }
 }
 
@@ -2074,8 +1825,9 @@ pub(super) fn angular_neon<const BPC: u32, const MODE: usize>(
         6 if BPC == 8 => super::ipred8::z1(dst, stride, edge, w, h, angle),
         7 if BPC == 8 => super::ipred8::z2(dst, stride, edge, w, h, angle, max_width, max_height),
         8 if BPC == 8 && (w > 4 || h == 4) => super::ipred8::z3(dst, stride, edge, w, h, angle),
+        // 10 / 12 bpc Z2: u16 kenar dizileri, tbl toplama (ipred16).
+        7 => super::ipred16::z2::<BPC>(dst, stride, edge, w, h, angle, max_width, max_height),
         6 => z1_neon::<BPC>(dst, stride, edge, w, h, angle),
-        7 => z2_neon::<BPC>(dst, stride, edge, w, h, angle, max_width, max_height),
         8 => z3_neon::<BPC>(dst, stride, edge, w, h, angle),
         9 => smooth_neon::<BPC>(dst, stride, edge, w, h),
         10 => smooth_v_neon::<BPC>(dst, stride, edge, w, h),

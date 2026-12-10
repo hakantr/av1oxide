@@ -29,6 +29,8 @@ pub mod giris;
 #[cfg(target_arch = "aarch64")]
 pub mod ipred;
 #[cfg(target_arch = "aarch64")]
+mod ipred16;
+#[cfg(target_arch = "aarch64")]
 mod ipred8;
 #[cfg(target_arch = "aarch64")]
 pub mod itx;
