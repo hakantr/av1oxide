@@ -1073,56 +1073,166 @@ fn kutu_satir<const BPC: u32, const R: usize, const UC: bool, const BES: bool>(
     };
     let (mut t3, mut t5) = (t3, t5);
     let n = (w + 2).min(LR_MAX_W + 2);
-    let mut j = 0usize;
-    while j < n {
+    let bpp = bpp_of(BPC);
+    // Kenar parçaları (`j = 0` ve iç bölgenin sağı): pencere + dizinli yazım.
+    macro_rules! parca {
+        ($j:expr, $q0:expr, $q1:expr) => {{
+            let j: usize = $j;
+            let (s3, sq3, s5, sq5) = kutu_hesap::<R, UC, BES>($q0, $q1);
+            if UC && let Some((sq, sm)) = t3.as_mut() {
+                kutu_yaz(
+                    chunk_mut::<u16, 8>(&mut sm[..], j),
+                    chunk_mut::<i32, 8>(&mut sq[..], j),
+                    s3,
+                    sq3,
+                );
+            }
+            if BES && let Some((sq, sm)) = t5.as_mut() {
+                kutu_yaz(
+                    chunk_mut::<u16, 8>(&mut sm[..], j),
+                    chunk_mut::<i32, 8>(&mut sq[..], j),
+                    s5,
+                    sq5,
+                );
+            }
+        }};
+    }
+    let pen = |j: usize| {
         let (q0, q1) = pencere_dongu::<BPC, R>(left, src, j, avail, edges);
-        let (q0, q1) = (vreinterpretq_u16_s16(q0), vreinterpretq_u16_s16(q1));
-        // `e(k)` = `p(j - R + k ..)`; 3×3 merkez `j - 1` → `p(j - 2 .. j + 1)` = `e(R - 2 ..)`.
-        let e1 = vextq_u16::<1>(q0, q1);
-        let e2 = vextq_u16::<2>(q0, q1);
-        let e3 = vextq_u16::<3>(q0, q1);
-        let kare = |a: uint16x8_t, b: uint16x8_t, c: uint16x8_t| {
-            let mut lo = vmull_u16(vget_low_u16(a), vget_low_u16(a));
-            lo = vmlal_u16(lo, vget_low_u16(b), vget_low_u16(b));
-            lo = vmlal_u16(lo, vget_low_u16(c), vget_low_u16(c));
-            let mut hi = vmull_high_u16(a, a);
-            hi = vmlal_high_u16(hi, b, b);
-            hi = vmlal_high_u16(hi, c, c);
-            (lo, hi)
+        (vreinterpretq_u16_s16(q0), vreinterpretq_u16_s16(q1))
+    };
+    let (q0, mut q1) = pen(0);
+    parca!(0, q0, q1);
+    // İç parçalar `j = 8 + 8k`, `k < m`: pencere `p(j - R .. j - R + 16)` kaynak içinde (`j - R +
+    // 16 <= avail`) ve `j < n`. Pencere taşınır (dav1d `mov v0, v1` + tek yükleme); giriş / çıkış
+    // tam boyda dilimlenir, `chunks_exact` + `zip` tek sayaçlı döngü verir (sınır denetimi yok).
+    let m1 = if avail + R >= 24 {
+        (avail + R - 24) / 8 + 1
+    } else {
+        0
+    };
+    let m = m1.min((n - 1) / 8);
+    let mut j = 8usize;
+    if m > 0 {
+        let g = 8 * bpp;
+        let s0 = src.base + (16 - R) * bpp;
+        let ic = src.buf[s0..s0 + m * g].chunks_exact(g);
+        let yukle = |sc: &[u8]| {
+            if BPC == 8 {
+                vmovl_u8(load_u8x8(chunk::<u8, 8>(sc, 0)))
+            } else {
+                load_px8_u16::<BPC>(sc, 0)
+            }
         };
-        let (a3, b3, c3) = if R == 2 { (q0, e1, e2) } else { (e1, e2, e3) };
-        let s3 = vaddq_u16(vaddq_u16(a3, b3), c3);
-        let (sq3_lo, sq3_hi) = kare(a3, b3, c3);
-        if UC && let Some((sq, sm)) = t3.as_mut() {
-            store_u16x8(chunk_mut::<u16, 8>(&mut sm[..], j), s3);
-            store_i32x4(
-                chunk_mut::<i32, 4>(&mut sq[..], j),
-                vreinterpretq_s32_u32(sq3_lo),
-            );
-            store_i32x4(
-                chunk_mut::<i32, 4>(&mut sq[..], j + 4),
-                vreinterpretq_s32_u32(sq3_hi),
-            );
+        let e = 8 + 8 * m;
+        match (t3.as_mut(), t5.as_mut()) {
+            (Some((sq3, sm3)), Some((sq5, sm5))) if UC && BES => {
+                let it = sm3[8..e]
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(sq3[8..e].as_chunks_mut::<8>().0.iter_mut())
+                    .zip(
+                        sm5[8..e]
+                            .as_chunks_mut::<8>()
+                            .0
+                            .iter_mut()
+                            .zip(sq5[8..e].as_chunks_mut::<8>().0.iter_mut()),
+                    );
+                for (sc, ((a3, b3), (a5, b5))) in ic.zip(it) {
+                    let q0 = q1;
+                    q1 = yukle(sc);
+                    let (s3, sq3, s5, sq5) = kutu_hesap::<R, UC, BES>(q0, q1);
+                    kutu_yaz(a3, b3, s3, sq3);
+                    kutu_yaz(a5, b5, s5, sq5);
+                }
+            }
+            (Some((sq, sm)), _) if UC => {
+                let it = sm[8..e]
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(sq[8..e].as_chunks_mut::<8>().0.iter_mut());
+                for (sc, (a, b)) in ic.zip(it) {
+                    let q0 = q1;
+                    q1 = yukle(sc);
+                    let (s3, sq3, _, _) = kutu_hesap::<R, UC, BES>(q0, q1);
+                    kutu_yaz(a, b, s3, sq3);
+                }
+            }
+            (_, Some((sq, sm))) if BES => {
+                let it = sm[8..e]
+                    .as_chunks_mut::<8>()
+                    .0
+                    .iter_mut()
+                    .zip(sq[8..e].as_chunks_mut::<8>().0.iter_mut());
+                for (sc, (a, b)) in ic.zip(it) {
+                    let q0 = q1;
+                    q1 = yukle(sc);
+                    let (_, _, s5, sq5) = kutu_hesap::<R, UC, BES>(q0, q1);
+                    kutu_yaz(a, b, s5, sq5);
+                }
+            }
+            _ => {}
         }
-        if BES && let Some((sq, sm)) = t5.as_mut() {
-            let e4 = vextq_u16::<4>(q0, q1);
-            let s5 = vaddq_u16(vaddq_u16(s3, q0), e4);
-            let mut lo = vmlal_u16(sq3_lo, vget_low_u16(q0), vget_low_u16(q0));
-            lo = vmlal_u16(lo, vget_low_u16(e4), vget_low_u16(e4));
-            let mut hi = vmlal_high_u16(sq3_hi, q0, q0);
-            hi = vmlal_high_u16(hi, e4, e4);
-            store_u16x8(chunk_mut::<u16, 8>(&mut sm[..], j), s5);
-            store_i32x4(
-                chunk_mut::<i32, 4>(&mut sq[..], j),
-                vreinterpretq_s32_u32(lo),
-            );
-            store_i32x4(
-                chunk_mut::<i32, 4>(&mut sq[..], j + 4),
-                vreinterpretq_s32_u32(hi),
-            );
-        }
+        j = e;
+    }
+    while j < n {
+        let (q0, q1) = pen(j);
+        parca!(j, q0, q1);
         j += 8;
     }
+}
+
+/// Bir pencereden (`q0, q1` = `p(j - R .. j - R + 16)`) 8 çıkışın 3×3 / 5×5 toplamları: `(s3,
+/// sq3, s5, sq5)` (kullanılmayan kip sıfır).
+#[target_feature(enable = "neon")]
+#[inline]
+fn kutu_hesap<const R: usize, const UC: bool, const BES: bool>(
+    q0: uint16x8_t,
+    q1: uint16x8_t,
+) -> (
+    uint16x8_t,
+    (uint32x4_t, uint32x4_t),
+    uint16x8_t,
+    (uint32x4_t, uint32x4_t),
+) {
+    // `e(k)` = `p(j - R + k ..)`; 3×3 merkez `j - 1` → `p(j - 2 .. j + 1)` = `e(R - 2 ..)`.
+    let e1 = vextq_u16::<1>(q0, q1);
+    let e2 = vextq_u16::<2>(q0, q1);
+    let e3 = vextq_u16::<3>(q0, q1);
+    let kare = |a: uint16x8_t, b: uint16x8_t, c: uint16x8_t| {
+        let mut lo = vmull_u16(vget_low_u16(a), vget_low_u16(a));
+        lo = vmlal_u16(lo, vget_low_u16(b), vget_low_u16(b));
+        lo = vmlal_u16(lo, vget_low_u16(c), vget_low_u16(c));
+        let mut hi = vmull_high_u16(a, a);
+        hi = vmlal_high_u16(hi, b, b);
+        hi = vmlal_high_u16(hi, c, c);
+        (lo, hi)
+    };
+    let (a3, b3, c3) = if R == 2 { (q0, e1, e2) } else { (e1, e2, e3) };
+    let s3 = vaddq_u16(vaddq_u16(a3, b3), c3);
+    let (sq3_lo, sq3_hi) = kare(a3, b3, c3);
+    if !BES {
+        let z = vdupq_n_u32(0);
+        return (s3, (sq3_lo, sq3_hi), vdupq_n_u16(0), (z, z));
+    }
+    let e4 = vextq_u16::<4>(q0, q1);
+    let s5 = vaddq_u16(vaddq_u16(s3, q0), e4);
+    let mut lo = vmlal_u16(sq3_lo, vget_low_u16(q0), vget_low_u16(q0));
+    lo = vmlal_u16(lo, vget_low_u16(e4), vget_low_u16(e4));
+    let mut hi = vmlal_high_u16(sq3_hi, q0, q0);
+    hi = vmlal_high_u16(hi, e4, e4);
+    (s3, (sq3_lo, sq3_hi), s5, (lo, hi))
+}
+
+/// 8 çıkışlık `sum` / `sumsq` yazımı.
+#[target_feature(enable = "neon")]
+#[inline]
+fn kutu_yaz(sm: &mut [u16; 8], sq: &mut [i32; 8], s: uint16x8_t, q: (uint32x4_t, uint32x4_t)) {
+    store_u16x8(sm, s);
+    store_i32x4(chunk_mut::<i32, 4>(sq, 0), vreinterpretq_s32_u32(q.0));
+    store_i32x4(chunk_mut::<i32, 4>(sq, 4), vreinterpretq_s32_u32(q.1));
 }
 
 /// 3×3 satır toplamları.
