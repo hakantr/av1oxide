@@ -886,6 +886,72 @@ mod arm {
         assert!(sayac >= 17 * 8, "sayaç {sayac}");
     }
 
+    /// dav1d `itx.S` `eob_half` (`def_fn_16x16` / `def_fn_416` / `def_fn_816`): 8 bpc `i16`
+    /// yuvalarında `eob < eob_half` iken ikinci satır yarısı (`y ≥ 8`) okunmaz (dav1d ARM asm
+    /// davranışı; uyumlu akışta orası zaten sıfırdır). Eşiğin bir altında oradaki çöp çıktıyı
+    /// değiştirmez; eşikte değiştirir. Katsayı tamponu her iki durumda sıfırlanır.
+    #[test]
+    fn p53_itx8_eob_yarim_atlamasi_asm_gibi() {
+        let _g = DEVRI_KILIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let neon = DspDispatch::select(CpuFlags::detect());
+        let tn = neon.for_bit_depth(BitDepth::Eight).itx().itxfm_add;
+        let mut r = Rng(0xE0B_4A1F_0000_1616);
+        let mut sayac = 0usize;
+        for (tx, tt) in hucreler() {
+            if !i16_yuvasi(8, tx, tt) {
+                continue;
+            }
+            // 10 = V_DCT (identity_dct), 12 / 14 = V_(FLIP)ADST; 11 / 13 / 15 = H_*.
+            let ti = tt.index();
+            let eh = match tx {
+                TxSize::Tx16x16 if matches!(ti, 10 | 11) => 8,
+                TxSize::Tx16x16 => 36,
+                TxSize::Rtx4x16 if matches!(ti, 11 | 13 | 15) => 8,
+                TxSize::Rtx4x16 if matches!(ti, 10 | 12 | 14) => 32,
+                TxSize::Rtx4x16 => 29,
+                TxSize::Rtx8x16 if matches!(ti, 11 | 13 | 15) => 8,
+                TxSize::Rtx8x16 if matches!(ti, 10 | 12 | 14) => 64,
+                TxSize::Rtx8x16 => 43,
+                _ => continue,
+            };
+            let (w, h) = (tx.width(), tx.height());
+            let n = w * h;
+            for tekrar in 0..4 {
+                let mut tam = [0i32; 1024];
+                for v in tam.iter_mut().take(n) {
+                    *v = r.aralik(-300, 300) as i32;
+                }
+                let mut yarim = tam;
+                for (i, v) in yarim.iter_mut().take(n).enumerate() {
+                    if i % h >= 8 {
+                        *v = 0;
+                    }
+                }
+                let taban: Vec<u8> = (0..w * h).map(|_| r.aralik(0, 255) as u8).collect();
+                let kos = |c: &[i32; 1024], eob: usize| {
+                    let (mut d, mut c) = (taban.clone(), *c);
+                    tn[tx.index()][ti](&mut d, w, &mut c, eob, tx, tt, BitDepth::Eight);
+                    assert!(c[..n].iter().all(|&v| v == 0), "{tx:?}/{tt:?} eob={eob}");
+                    d
+                };
+                assert_eq!(
+                    kos(&tam, eh - 1),
+                    kos(&yarim, eh - 1),
+                    "{tx:?}/{tt:?} eob_half={eh} tekrar={tekrar}: eşiğin altında ikinci yarı okunmamalı"
+                );
+                assert_ne!(
+                    kos(&tam, eh),
+                    kos(&yarim, eh),
+                    "{tx:?}/{tt:?} eob_half={eh} tekrar={tekrar}: eşikte ikinci yarı okunmalı"
+                );
+                sayac += 1;
+            }
+        }
+        assert!(sayac >= (12 + 16 + 16) * 4, "sayaç {sayac}");
+    }
+
     #[test]
     fn p53_itx_c_oracle_small_bit_exact() {
         let _g = DEVRI_KILIT

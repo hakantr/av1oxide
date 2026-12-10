@@ -43,30 +43,45 @@ use crate::dsp::scalar::itx_1d::Tx1dType;
 
 /// `itxfm_add[tx][tür]` NEON yuvası (`BPC` = 8 / 10 / 12); yalnız [`NeonToken`] ile.
 ///
-/// 8 bpc `TX_4X4` yuvaları tür başına `i16` yazmaç gövdesine ([`super::itx8`]) doğrudan
-/// girer (dav1d `inv_txfm_add_*_4x4_8bpc_neon`); diğerleri genel köprüdedir.
+/// 8 bpc `i16` yuvaları ([`i16_yuvasi`]) tür ve boyut başına `i16` yazmaç gövdesine
+/// ([`super::itx8`]) doğrudan girer (dav1d `inv_txfm_add_*_8bpc_neon`); diğerleri genel köprüdedir.
 #[must_use]
 pub const fn itx_fn<const BPC: u32>(_neon: NeonToken, tx: TxSize, tur: TxType) -> ItxFn {
-    use super::giris::itx4x4_add as a;
-    if i16_yuvasi(BPC, tx, tur) && matches!(tx, TxSize::Tx4x4) {
-        return match tur.index() {
-            0 => a::<0>,
-            1 => a::<1>,
-            2 => a::<2>,
-            3 => a::<3>,
-            4 => a::<4>,
-            5 => a::<5>,
-            6 => a::<6>,
-            7 => a::<7>,
-            8 => a::<8>,
-            9 => a::<9>,
-            10 => a::<10>,
-            11 => a::<11>,
-            12 => a::<12>,
-            13 => a::<13>,
-            14 => a::<14>,
-            15 => a::<15>,
-            _ => a::<16>,
+    use super::giris::itx8_add as a;
+    macro_rules! turler {
+        ($tx:literal) => {
+            match tur.index() {
+                0 => a::<$tx, 0>,
+                1 => a::<$tx, 1>,
+                2 => a::<$tx, 2>,
+                3 => a::<$tx, 3>,
+                4 => a::<$tx, 4>,
+                5 => a::<$tx, 5>,
+                6 => a::<$tx, 6>,
+                7 => a::<$tx, 7>,
+                8 => a::<$tx, 8>,
+                9 => a::<$tx, 9>,
+                10 => a::<$tx, 10>,
+                11 => a::<$tx, 11>,
+                12 => a::<$tx, 12>,
+                13 => a::<$tx, 13>,
+                14 => a::<$tx, 14>,
+                15 => a::<$tx, 15>,
+                _ => a::<$tx, 16>,
+            }
+        };
+    }
+    if i16_yuvasi(BPC, tx, tur) {
+        return match tx {
+            TxSize::Tx4x4 => turler!(0),
+            TxSize::Tx8x8 => turler!(1),
+            TxSize::Tx16x16 => turler!(2),
+            TxSize::Rtx4x8 => turler!(5),
+            TxSize::Rtx8x4 => turler!(6),
+            TxSize::Rtx8x16 => turler!(7),
+            TxSize::Rtx16x8 => turler!(8),
+            TxSize::Rtx4x16 => turler!(13),
+            _ => turler!(14),
         };
     }
     super::giris::itx_add::<BPC>
@@ -77,8 +92,22 @@ pub const fn itx_fn<const BPC: u32>(_neon: NeonToken, tx: TxSize, tur: TxType) -
 /// ARM asm ile bit-birebirdir (kanıt `itx8` modül belgesinde); diğer yuvalar (`i32` yol) her
 /// girdide skalerle bit-birebirdir.
 #[must_use]
-pub const fn i16_yuvasi(bpc: u32, tx: TxSize, _tur: TxType) -> bool {
-    bpc == 8 && matches!(tx, TxSize::Tx4x4)
+pub const fn i16_yuvasi(bpc: u32, tx: TxSize, tur: TxType) -> bool {
+    bpc == 8
+        && crate::dsp::itx::is_supported(tx, tur)
+        && matches!(
+            tx,
+            TxSize::Tx4x4
+                | TxSize::Tx8x8
+                | TxSize::Tx16x16
+                | TxSize::Rtx4x8
+                | TxSize::Rtx8x4
+                | TxSize::Rtx8x16
+                | TxSize::Rtx16x8
+                | TxSize::Rtx4x16
+                | TxSize::Rtx16x4
+        )
+        && (matches!(tx, TxSize::Tx4x4) || !matches!(tur, TxType::WhtWht))
 }
 
 /// 1B dönüşümü uygular (`log2` boyut dizini, tür; `c` vektör dizisi, adım 1).

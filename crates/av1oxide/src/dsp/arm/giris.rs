@@ -482,10 +482,11 @@ pub fn itx_sozlesme_hizli<const BPC: u32>(
     (bd.bits() == BPC) & destek & (coeff_len >= 1024) & eob_ok & adim_ok & boy_ok
 }
 
-/// 8 bpc `TX_4X4` yuvası (`TP` = tür dizini; dav1d `inv_txfm_add_*_4x4_8bpc_neon`): `i16`
-/// yazmaç gövdesi ([`super::itx8`]). Yuva dışı çağrı (başka `tx` / tür / bit derinliği) ya da
-/// sözleşme dışı girdi genel köprüye ([`itx_add`]) gider.
-pub(super) fn itx4x4_add<const TP: usize>(
+/// 8 bpc `i16` yuvası (`TX` = `TxSize` dizini, `TP` = tür dizini; dav1d
+/// `inv_txfm_add_<tür>_<boyut>_8bpc_neon`): yazmaç gövdesi ([`super::itx8::govde`]). Yuva dışı
+/// çağrı (başka `tx` / tür / bit derinliği) ya da sözleşme dışı girdi genel köprüye
+/// ([`itx_add`]) gider.
+pub(super) fn itx8_add<const TX: usize, const TP: usize>(
     dst: &mut [u8],
     ds: usize,
     coeff: &mut [i32],
@@ -494,49 +495,31 @@ pub(super) fn itx4x4_add<const TP: usize>(
     txtp: TxType,
     bd: BitDepth,
 ) {
-    use super::itx8 as k8;
-    // `ds ≤ 2^30` iken `d32 == ds`; `u32` genişliği derleyiciye `3·d32 + 4`'ün taşmadığını
-    // gösterir, böylece gövdedeki satır sınır denetimleri bu sözleşmeyle birleşip kalkar.
+    let (w, h) = match TxSize::from_index(TX) {
+        Some(t) => (t.width(), t.height()),
+        None => (64, 64),
+    };
+    // `ds ≤ 2^30` iken `d32 == ds`; `u32` genişliği derleyiciye `(h − 1)·d32 + w`'nin
+    // taşmadığını gösterir, böylece gövdedeki satır sınır denetimleri bu sözleşmeyle birleşip kalkar.
     let d32 = ds as u32 as usize;
-    let ok = (bd == BitDepth::Eight)
-        & (tx == TxSize::Tx4x4)
+    // Sabit katlanır: desteklenmeyen `(TX, TP)` eşi gövde üretmez, genel köprüye gider.
+    let yuva = match (TxSize::from_index(TX), TxType::from_index(TP)) {
+        (Some(t), Some(p)) => super::itx::i16_yuvasi(8, t, p),
+        _ => false,
+    };
+    let ok = yuva
+        & (bd == BitDepth::Eight)
+        & (tx.index() == TX)
         & (txtp.index() == TP)
         & (coeff.len() >= 1024)
-        & ((eob < 16) | (TP == 16))
-        & (4..=1 << 30).contains(&ds)
-        & (dst.len() >= 3 * d32 + 4);
+        & ((eob < w * h) | (TP == 16))
+        & (w..=1 << 30).contains(&ds)
+        & (dst.len() >= (h - 1) * d32 + w);
     if !ok {
         return itx_add::<8>(dst, ds, coeff, eob, tx, txtp, bd);
     }
-    let ds = d32;
-    macro_rules! tur {
-        ($y:ident, $d:ident) => {
-            k8::itx4x4::<{ k8::$y }, { k8::$d }>(dst, ds, coeff)
-        };
-    }
-    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`itx::itx_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: yukarıdaki denetim `TX_4X4` / `TP` hücresini, `coeff ≥ 1024`, `eob < 16` (WHT hariç) ve hedefte 4 satır × 4 baytı (`3·ds + 4 ≤ dst.len()`, `ds ≤ 2^30`) doğruladı; gövde erişimleri dilim/dizi denetimlidir. (3) hizalama/takma ad: `dst` ve `coeff` ayrı `&mut`; ödünç kuralları çakışmayı dışlar.
-    unsafe {
-        match TP {
-            0 if eob == 0 => k8::dc4x4(dst, ds, coeff),
-            0 => tur!(DCT, DCT),
-            1 => tur!(DCT, ADST),
-            2 => tur!(ADST, DCT),
-            3 => tur!(ADST, ADST),
-            4 => tur!(DCT, FLIP),
-            5 => tur!(FLIP, DCT),
-            6 => tur!(FLIP, FLIP),
-            7 => tur!(FLIP, ADST),
-            8 => tur!(ADST, FLIP),
-            9 => tur!(IDEN, IDEN),
-            10 => tur!(IDEN, DCT),
-            11 => tur!(DCT, IDEN),
-            12 => tur!(IDEN, ADST),
-            13 => tur!(ADST, IDEN),
-            14 => tur!(IDEN, FLIP),
-            15 => tur!(FLIP, IDEN),
-            _ => k8::wht4x4(dst, ds, coeff),
-        }
-    }
+    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`itx::itx_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: yukarıdaki denetim `TX` / `TP` hücresini, `coeff ≥ 1024`, `eob < w·h` (WHT hariç; bu boyutlarda `sw·sh = w·h`) ve hedefte `h` satır × `w` baytı (`(h − 1)·ds + w ≤ dst.len()`, `ds ≤ 2^30`) doğruladı; gövde erişimleri dilim/dizi denetimlidir. (3) hizalama/takma ad: `dst` ve `coeff` ayrı `&mut`; ödünç kuralları çakışmayı dışlar.
+    unsafe { super::itx8::govde::<TX, TP>(dst, d32, coeff, eob) }
 }
 
 // ============================================================================
