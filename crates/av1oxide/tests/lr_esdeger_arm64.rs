@@ -174,8 +174,10 @@ fn kosu(
     dst
 }
 
-const GENISLIK: [usize; 20] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 31, 63, 64, 65, 255, 384,
+// 64 / 65: dar birim kapasite kopyasının (`w <= 64`, satır `64 + 16`) sınırı; 80: kopya daha
+// geniş birimde seçilirse yetmediği bir genişlik (73 ..).
+const GENISLIK: [usize; 21] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 31, 63, 64, 65, 80, 255, 384,
 ];
 const YUKSEKLIK: [usize; 6] = [1, 2, 3, 4, 9, 64];
 
