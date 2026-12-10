@@ -2272,15 +2272,14 @@ fn sgr_mix_impl<const BPC: u32>(
             }
             {
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
-                box3_row_h_neon::<BPC>(
-                    &mut sums3.sq[sp3[2]],
-                    &mut sums3.s[sp3[2]],
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[sp3[2]], &mut sums3.s[sp3[2]]),
+                    (&mut sums5.sq[3], &mut sums5.s[3]),
                     l,
                     s,
                     w,
                     c.edges,
                 );
-                box5_row_h_neon::<BPC>(&mut sums5.sq[3], &mut sums5.s[3], l, s, w, c.edges);
             }
             sr += 1;
             box5_vert_neon::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
@@ -2358,15 +2357,14 @@ fn sgr_mix_impl<const BPC: u32>(
             }
             {
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
-                box3_row_h_neon::<BPC>(
-                    &mut sums3.sq[sp3[2]],
-                    &mut sums3.s[sp3[2]],
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[sp3[2]], &mut sums3.s[sp3[2]]),
+                    (&mut sums5.sq[3], &mut sums5.s[3]),
                     l,
                     s,
                     w,
                     c.edges,
                 );
-                box5_row_h_neon::<BPC>(&mut sums5.sq[3], &mut sums5.s[3], l, s, w, c.edges);
             }
             sr += 1;
             box5_vert_neon::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
@@ -2384,17 +2382,9 @@ fn sgr_mix_impl<const BPC: u32>(
         loop {
             {
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
-                box3_row_h_neon::<BPC>(
-                    &mut sums3.sq[sp3[2]],
-                    &mut sums3.s[sp3[2]],
-                    l,
-                    s,
-                    w,
-                    c.edges,
-                );
-                box5_row_h_neon::<BPC>(
-                    &mut sums5.sq[sp5[3]],
-                    &mut sums5.s[sp5[3]],
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[sp3[2]], &mut sums3.s[sp3[2]]),
+                    (&mut sums5.sq[sp5[3]], &mut sums5.s[sp5[3]]),
                     l,
                     s,
                     w,
@@ -2410,17 +2400,9 @@ fn sgr_mix_impl<const BPC: u32>(
             }
             {
                 let (l, s) = c.row::<BPC>(dst, RowRef::Main(sr));
-                box3_row_h_neon::<BPC>(
-                    &mut sums3.sq[sp3[2]],
-                    &mut sums3.s[sp3[2]],
-                    l,
-                    s,
-                    w,
-                    c.edges,
-                );
-                box5_row_h_neon::<BPC>(
-                    &mut sums5.sq[sp5[4]],
-                    &mut sums5.s[sp5[4]],
+                box35_row_h_neon::<BPC>(
+                    (&mut sums3.sq[sp3[2]], &mut sums3.s[sp3[2]]),
+                    (&mut sums5.sq[sp5[4]], &mut sums5.s[sp5[4]]),
                     l,
                     s,
                     w,
@@ -2444,17 +2426,9 @@ fn sgr_mix_impl<const BPC: u32>(
         }
         {
             let (l, s) = c.row::<BPC>(dst, RowRef::Lpf(6));
-            box3_row_h_neon::<BPC>(
-                &mut sums3.sq[sp3[2]],
-                &mut sums3.s[sp3[2]],
-                l,
-                s,
-                w,
-                c.edges,
-            );
-            box5_row_h_neon::<BPC>(
-                &mut sums5.sq[sp5[3]],
-                &mut sums5.s[sp5[3]],
+            box35_row_h_neon::<BPC>(
+                (&mut sums3.sq[sp3[2]], &mut sums3.s[sp3[2]]),
+                (&mut sums5.sq[sp5[3]], &mut sums5.s[sp5[3]]),
                 l,
                 s,
                 w,
@@ -2465,17 +2439,9 @@ fn sgr_mix_impl<const BPC: u32>(
         ap3.rotate_left(1);
         {
             let (l, s) = c.row::<BPC>(dst, RowRef::Lpf(7));
-            box3_row_h_neon::<BPC>(
-                &mut sums3.sq[sp3[2]],
-                &mut sums3.s[sp3[2]],
-                l,
-                s,
-                w,
-                c.edges,
-            );
-            box5_row_h_neon::<BPC>(
-                &mut sums5.sq[sp5[4]],
-                &mut sums5.s[sp5[4]],
+            box35_row_h_neon::<BPC>(
+                (&mut sums3.sq[sp3[2]], &mut sums3.s[sp3[2]]),
+                (&mut sums5.sq[sp5[4]], &mut sums5.s[sp5[4]]),
                 l,
                 s,
                 w,
