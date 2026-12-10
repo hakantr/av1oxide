@@ -12,11 +12,11 @@
 
 use core::arch::aarch64::{
     int16x8_t, int32x4_t, uint16x8_t, vaddq_s32, vaddq_u16, vaddq_u32, vdupq_n_s32, vdupq_n_u16,
-    vdupq_n_u32, vextq_s16, vextq_u16, vget_high_u16, vget_low_s16, vget_low_u8, vget_low_u16,
-    vmaxq_s32, vminq_u32, vmlal_high_u16, vmlal_u16, vmovl_high_u8, vmovl_u8, vmovl_u16,
-    vmovn_high_u32, vmovn_u16, vmovn_u32, vmull_high_u16, vmull_u16, vmulq_n_s32, vmulq_n_u32,
-    vmulq_s32, vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16,
-    vreinterpretq_u16_u8, vreinterpretq_u32_s32, vshrq_n_s32, vshrq_n_u32, vsubq_s32,
+    vdupq_n_u32, vextq_s16, vextq_u16, vget_low_s16, vget_low_u8, vget_low_u16, vmlal_high_u16,
+    vmlal_u16, vmovl_high_u8, vmovl_u8, vmovl_u16, vmovn_high_u32, vmovn_u16, vmovn_u32,
+    vmull_high_u16, vmull_u16, vmulq_n_s32, vmulq_n_u32, vreinterpretq_s16_u16,
+    vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u16_u8, vreinterpretq_u32_s32,
+    vshrq_n_s32, vsubq_s32,
 };
 
 use core::arch::aarch64::{
@@ -29,10 +29,12 @@ use core::arch::aarch64::{
 };
 
 use core::arch::aarch64::{
-    uint8x16_t, uint16x4_t, uint32x4_t, vadd_u8, vaddl_high_u16, vaddl_u16, vand_u8, vcnt_u8,
-    vdup_n_u8, vmaxq_s16, vmlaq_n_s32, vmovl_high_u16, vmulq_n_u16, vmulq_u32, vqshrn_high_n_s32,
-    vqshrn_n_s32, vqshrun_high_n_s32, vqshrun_n_s32, vqtbl1_u8, vqtbl2_u8, vreinterpret_s8_u8,
-    vrshrn_high_n_s32, vrshrn_n_s32, vshl_u8, vshlq_n_u16, vshr_n_u8, vsqaddq_u16,
+    uint8x16_t, uint32x4_t, vadd_u8, vaddl_high_u16, vaddl_u16, vand_u8, vcnt_u8, vdup_n_u8,
+    vmaxq_s16, vmlaq_n_s32, vmovl_high_u16, vmulq_n_u16, vmulq_u32, vqrshrn_n_u16,
+    vqshrn_high_n_s32, vqshrn_high_n_u32, vqshrn_n_s32, vqshrn_n_u32, vqshrun_high_n_s32,
+    vqshrun_n_s32, vqsubq_u32, vqtbl1_u8, vqtbl2_u8, vreinterpret_s8_u8, vrshrn_high_n_s32,
+    vrshrn_n_s32, vrshrq_n_s32, vrshrq_n_u16, vrshrq_n_u32, vshl_u8, vshlq_n_u16, vshr_n_u8,
+    vsqaddq_u16,
 };
 
 use super::giris::{load_i32x4, store_i32x4};
@@ -1194,69 +1196,68 @@ const XBYX_TBL: [u8; 80] = {
     o
 };
 
-/// 8 sütun için `A` / `B` (dav1d `sgr_calc_ab` gövdesi): `p = max(a·n − b², 0)`, `z =
-/// min((p·s + 2^19) >> 20, 255)`, `x = x_by_x[z]` (`tbl` + `ushl` + `cnt`), `A = (x·b·one_by_x
-/// + 2^11) >> 12`, `B = x`.
+/// 8 sütun için `A` / `B` (dav1d `sgr_box{3,5}_vert` gövdesi): `a`, `b` `BPC - 8` (`b`) / `2 ·
+/// (BPC - 8)` (`a`) bit yuvarlanarak küçültülür (`srshr` / `urshr`), `p = max(a·N − b², 0)`
+/// (`uqsub`), `z = min((p·s + 2^19) >> 20, 255)` (`uqshrn #16` + `uqrshrn #4`; `p·s < 2^32`), `x
+/// = x_by_x[z]` (`tbl` + `ushl` + `cnt`), `A = (x·b·one_by_x + 2^11) >> 12` (`urshr`), `B = x`.
+/// `b16`: ham `b` (u16; 12 bpc 5×5 dışında), `t`: ham `b` 32 bit (yalnız 12 bpc 5×5, `25 · 4095`
+/// u16'yı aşar).
 #[target_feature(enable = "neon")]
 #[inline]
-fn calc_ab8<const BPC: u32>(
+fn calc_ab8<const BPC: u32, const N: u32>(
     q: (int32x4_t, int32x4_t),
+    b16: uint16x8_t,
     t: (uint32x4_t, uint32x4_t),
     s: u32,
-    n: i32,
-    one_by_x: u32,
     tbl: &XTbl,
 ) -> (int32x4_t, int32x4_t, uint16x8_t) {
-    let z = |av_raw: int32x4_t, bv_raw: int32x4_t| {
-        let (a, b) = if BPC == 12 {
-            (
-                vshrq_n_s32::<8>(vaddq_s32(av_raw, vdupq_n_s32(128))),
-                vshrq_n_s32::<4>(vaddq_s32(bv_raw, vdupq_n_s32(8))),
-            )
+    let genis = BPC == 12 && N == 25;
+    let one_by_x = if N == 25 { 164 } else { 455 };
+    let a = |v: int32x4_t| {
+        vreinterpretq_u32_s32(if BPC == 12 {
+            vrshrq_n_s32::<8>(v)
         } else if BPC == 10 {
-            (
-                vshrq_n_s32::<4>(vaddq_s32(av_raw, vdupq_n_s32(8))),
-                vshrq_n_s32::<2>(vaddq_s32(bv_raw, vdupq_n_s32(2))),
-            )
+            vrshrq_n_s32::<4>(v)
         } else {
-            (av_raw, bv_raw)
-        };
-        let p = vmaxq_s32(
-            vsubq_s32(vmulq_n_s32(a, n), vmulq_s32(b, b)),
-            vdupq_n_s32(0),
-        );
-        vminq_u32(
-            vshrq_n_u32::<20>(vaddq_u32(
-                vmulq_n_u32(vreinterpretq_u32_s32(p), s),
-                vdupq_n_u32(1 << 19),
-            )),
-            vdupq_n_u32(255),
-        )
+            v
+        })
     };
-    let b0 = vreinterpretq_s32_u32(t.0);
-    let b1 = vreinterpretq_s32_u32(t.1);
-    let z8 = vmovn_u16(vmovn_high_u32(vmovn_u32(z(q.0, b0)), z(q.1, b1)));
+    // Ölçekli `b` u16: 12 bpc 5×5'te en çok `(25 · 4095 + 8) >> 4 = 6398`.
+    let bs = if genis {
+        vmovn_high_u32(vmovn_u32(vrshrq_n_u32::<4>(t.0)), vrshrq_n_u32::<4>(t.1))
+    } else if BPC == 12 {
+        vrshrq_n_u16::<4>(b16)
+    } else if BPC == 10 {
+        vrshrq_n_u16::<2>(b16)
+    } else {
+        b16
+    };
+    let p0 = vqsubq_u32(
+        vmulq_n_u32(a(q.0), N),
+        vmull_u16(vget_low_u16(bs), vget_low_u16(bs)),
+    );
+    let p1 = vqsubq_u32(vmulq_n_u32(a(q.1), N), vmull_high_u16(bs, bs));
+    let z16 = vqshrn_high_n_u32::<16>(vqshrn_n_u32::<16>(vmulq_n_u32(p0, s)), vmulq_n_u32(p1, s));
+    let z8 = vqrshrn_n_u16::<4>(z16);
     let hi = vshr_n_u8::<3>(z8);
     let dif = vqtbl2_u8(tbl.fark, hi);
     let min = vqtbl2_u8(tbl.min, hi);
     let lo = vqtbl1_u8(tbl.alt, z8);
     let say = vcnt_u8(vshl_u8(dif, vreinterpret_s8_u8(vand_u8(z8, vdup_n_u8(7)))));
     let x = vmovl_u8(vadd_u8(vadd_u8(lo, min), say));
-    let ab = |x4: uint16x4_t, bb: uint32x4_t| {
-        vreinterpretq_s32_u32(vshrq_n_u32::<12>(vaddq_u32(
-            // 8 / 10 bpc: `b ≤ 25 · 1023` (u16, dav1d `umull`); 12 bpc 5×5'te `b` u16'yı aşar.
-            vmulq_n_u32(
-                if BPC == 12 {
-                    vmulq_u32(vmovl_u16(x4), bb)
-                } else {
-                    vmull_u16(x4, vmovn_u32(bb))
-                },
-                one_by_x,
-            ),
-            vdupq_n_u32(1 << 11),
-        )))
+    let (xb0, xb1) = if genis {
+        (
+            vmulq_u32(vmovl_u16(vget_low_u16(x)), t.0),
+            vmulq_u32(vmovl_high_u16(x), t.1),
+        )
+    } else {
+        (
+            vmull_u16(vget_low_u16(x), vget_low_u16(b16)),
+            vmull_high_u16(x, b16),
+        )
     };
-    (ab(vget_low_u16(x), t.0), ab(vget_high_u16(x), t.1), x)
+    let ab = |xb: uint32x4_t| vreinterpretq_s32_u32(vrshrq_n_u32::<12>(vmulq_n_u32(xb, one_by_x)));
+    (ab(xb0), ab(xb1), x)
 }
 
 /// [`XBYX_TBL`] yazmaçta (çağrı başına bir kez yüklenir).
@@ -1282,18 +1283,17 @@ impl XTbl {
 /// 8 sütunluk dikey toplamı `A` / `B`'ye çevirir ([`calc_ab8`]) ve yazar.
 #[target_feature(enable = "neon")]
 #[inline]
-fn ab_yaz8<const BPC: u32>(
+fn ab_yaz8<const BPC: u32, const N: u32>(
     oa: &mut [i32; BUF_STRIDE],
     ob: &mut [u16; BUF_STRIDE],
     x: usize,
     q: (int32x4_t, int32x4_t),
+    b16: uint16x8_t,
     t: (uint32x4_t, uint32x4_t),
     s: u32,
-    n: i32,
-    one_by_x: u32,
     tbl: &XTbl,
 ) {
-    let (a0, a1, bx) = calc_ab8::<BPC>(q, t, s, n, one_by_x, tbl);
+    let (a0, a1, bx) = calc_ab8::<BPC, N>(q, b16, t, s, tbl);
     store_i32x4(chunk_mut::<i32, 4>(oa, x), a0);
     store_i32x4(chunk_mut::<i32, 4>(oa, x + 4), a1);
     store_u16x8(chunk_mut::<u16, 8>(ob, x), bx);
@@ -1332,8 +1332,8 @@ fn box3_vert_neon<const BPC: u32, const K: usize>(
             ),
             load_u16x8(chunk::<u16, 8>(s2, x)),
         );
-        let t = (vmovl_u16(vget_low_u16(t)), vmovl_high_u16(t));
-        ab_yaz8::<BPC>(oa, ob, x, (q(0), q(4)), t, s, 9, 455, &tbl);
+        let t32 = (vdupq_n_u32(0), vdupq_n_u32(0));
+        ab_yaz8::<BPC, 9>(oa, ob, x, (q(0), q(4)), t, t32, s, &tbl);
         x += 8;
     }
     sp.rotate_left(1);
@@ -1376,7 +1376,7 @@ fn box5_vert_neon<const BPC: u32>(
             )
         };
         let u = |k: usize| load_u16x8(chunk::<u16, 8>(t[k], x));
-        let vt = if BPC == 12 {
+        let (b16, vt) = if BPC == 12 {
             let lo = vaddq_u32(
                 vaddq_u32(
                     vaddl_u16(vget_low_u16(u(0)), vget_low_u16(u(1))),
@@ -1388,16 +1388,16 @@ fn box5_vert_neon<const BPC: u32>(
                 vaddq_u32(vaddl_high_u16(u(0), u(1)), vaddl_high_u16(u(2), u(3))),
                 vmovl_high_u16(u(4)),
             );
-            (lo, hi)
+            (vdupq_n_u16(0), (lo, hi))
         } else {
             // 8 / 10 bpc: en çok `25 · 1023 = 25575` (u16).
             let s16 = vaddq_u16(
                 vaddq_u16(vaddq_u16(u(0), u(1)), vaddq_u16(u(2), u(3))),
                 u(4),
             );
-            (vmovl_u16(vget_low_u16(s16)), vmovl_high_u16(s16))
+            (s16, (vdupq_n_u32(0), vdupq_n_u32(0)))
         };
-        ab_yaz8::<BPC>(oa, ob, x, (vq(0), vq(4)), vt, s, 25, 164, &tbl);
+        ab_yaz8::<BPC, 25>(oa, ob, x, (vq(0), vq(4)), b16, vt, s, &tbl);
         x += 8;
     }
     sp.rotate_left(2);
