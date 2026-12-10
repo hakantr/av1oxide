@@ -1060,7 +1060,17 @@ mod arm {
             // 10 / 12 / 14 = identity_* (satır özdeş); 11 / 13 / 15 = *_identity.
             let ti = tt.index();
             let (s1, s2) = (matches!(ti, 10 | 12 | 14), matches!(ti, 11 | 13 | 15));
+            // 32'lik aile `IDTX`: 8×8 bloklar, `max(r, c)` düzeyi (eşik tablosunun tek indisleri).
+            let blok8 = ti == 9 && tx.width().max(tx.height()) == 32;
             let esik: &[usize] = match tx {
+                TxSize::Tx32x32 if blok8 => &[36, 136, 300],
+                TxSize::Tx32x32 => &[10, 36, 78, 136, 210, 300, 406],
+                TxSize::Rtx16x32 | TxSize::Rtx32x16 if blok8 => &[36, 151, 279],
+                TxSize::Rtx16x32 => &[10, 36, 78, 151, 215, 279, 343],
+                TxSize::Rtx32x16 => &[10, 36, 78],
+                TxSize::Rtx8x32 | TxSize::Rtx32x8 if blok8 => &[43, 107, 171],
+                TxSize::Rtx8x32 => &[10, 43, 75, 107, 139, 171, 203],
+                TxSize::Rtx32x8 => &[10],
                 TxSize::Tx16x16 if s1 || s2 => &[4, 8, 12],
                 TxSize::Tx16x16 => &[10, 36, 78],
                 TxSize::Rtx8x16 if s1 => &[4, 64, 96],
@@ -1089,7 +1099,8 @@ mod arm {
                     }
                     let mut kesik = tam;
                     for (i, v) in kesik.iter_mut().take(n).enumerate() {
-                        if i % h >= 4 * m {
+                        let (x, y) = (i / h, i % h);
+                        if (blok8 && (x / 8).max(y / 8) >= m) || (!blok8 && y >= 4 * m) {
                             *v = 0;
                         }
                     }
@@ -1117,13 +1128,17 @@ mod arm {
             }
         }
         // 16x16: 12 tür × 3 eşik; 8x16, 4x16: 16 tür × 3; 16x8, 8x8, 4x8: 16 tür × 1 (`eob_half`);
-        // her biri 3 tekrar.
-        assert_eq!(sayac, (12 * 3 + 2 * 16 * 3 + 3 * 16) * 3, "sayaç {sayac}");
+        // 32'lik aile `DCT_DCT` 7 + 7 + 3 + 7 + 1, `IDTX` 5 × 3; her biri 3 tekrar.
+        assert_eq!(
+            sayac,
+            (12 * 3 + 2 * 16 * 3 + 3 * 16 + 25 + 15) * 3,
+            "sayaç {sayac}"
+        );
     }
 
     /// 10 bpc asm düzenli yuvalarda `.4s` ilk geçiş doyurmalıdır (`sqadd` / `sqsub`, dav1d
     /// `itx16.S`): `IDTX`'te `coeff[0] = ±2^30` iken `2x` ve `2x + sqrdmulh` `int32` sınırını
-    /// aşar. dav1d ARM asm (`itx_asm_oracle16`, dokuz boyut) çıktısı: `+2^30`, `dst = 0` → ilk
+    /// aşar. dav1d ARM asm (`itx_asm_oracle16`, on dört boyut) çıktısı: `+2^30`, `dst = 0` → ilk
     /// piksel `1023`, diğerleri `0`; `−2^30`, `dst = 1023` → ilk piksel `0`, diğerleri `1023`.
     /// Sarmalı toplamada işaret döner ve sonuç tersine çıkar.
     #[test]
@@ -1141,6 +1156,11 @@ mod arm {
             TxSize::Rtx8x16,
             TxSize::Rtx16x4,
             TxSize::Rtx4x16,
+            TxSize::Tx32x32,
+            TxSize::Rtx16x32,
+            TxSize::Rtx32x16,
+            TxSize::Rtx8x32,
+            TxSize::Rtx32x8,
         ] {
             assert!(i16_yuvasi(10, tx, TxType::Idtx), "{tx:?}");
             let (w, h) = (tx.width(), tx.height());
@@ -1167,7 +1187,7 @@ mod arm {
                 sayac += 1;
             }
         }
-        assert_eq!(sayac, 18);
+        assert_eq!(sayac, 28);
     }
 
     #[test]

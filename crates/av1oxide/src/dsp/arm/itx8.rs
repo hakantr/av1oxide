@@ -539,22 +539,41 @@ macro_rules! dct32_odd {
         let t23a = mls!($k, o[14], 4052, o[1], 601);
         let t24a = ml!($k, o[14], 601, o[1], 4052);
 
-        let t17 = qsub(t16a, t17a);
-        let t16 = qadd(t16a, t17a);
-        let t30 = qsub(t31a, t30a);
-        let t31 = qadd(t31a, t30a);
-        let t18 = qsub(t19a, t18a);
-        let t19 = qadd(t19a, t18a);
-        let t20 = qadd(t20a, t21a);
-        let t21 = qsub(t20a, t21a);
-        let t22 = qsub(t23a, t22a);
-        let t23 = qadd(t23a, t22a);
-        let t24 = qadd(t24a, t25a);
-        let t25 = qsub(t24a, t25a);
-        let t26 = qsub(t27a, t26a);
-        let t27 = qadd(t27a, t26a);
-        let t28 = qadd(t28a, t29a);
-        let t29 = qsub(t28a, t29a);
+        let [
+            t17,
+            t16,
+            t30,
+            t31,
+            t18,
+            t19,
+            t20,
+            t21,
+            t22,
+            t23,
+            t24,
+            t25,
+            t26,
+            t27,
+            t28,
+            t29,
+        ] = kirp([
+            qsub(t16a, t17a),
+            qadd(t16a, t17a),
+            qsub(t31a, t30a),
+            qadd(t31a, t30a),
+            qsub(t19a, t18a),
+            qadd(t19a, t18a),
+            qadd(t20a, t21a),
+            qsub(t20a, t21a),
+            qsub(t23a, t22a),
+            qadd(t23a, t22a),
+            qadd(t24a, t25a),
+            qsub(t24a, t25a),
+            qsub(t27a, t26a),
+            qadd(t27a, t26a),
+            qadd(t28a, t29a),
+            qsub(t28a, t29a),
+        ]);
 
         let t17a = mls!($k, t30, 799, t17, 4017);
         let t30a = ml!($k, t30, 4017, t17, 799);
@@ -565,22 +584,41 @@ macro_rules! dct32_odd {
         let t22a = ml!($k, t25, -2276, t22, -3406);
         let t25a = mls!($k, t25, 3406, t22, 2276);
 
-        let t29 = qsub(t30a, t29a);
-        let t30 = qadd(t30a, t29a);
-        let t18 = qsub(t17a, t18a);
-        let t17 = qadd(t17a, t18a);
-        let t19a = qsub(t16, t19);
-        let t16a = qadd(t16, t19);
-        let t20a = qsub(t23, t20);
-        let t23a = qadd(t23, t20);
-        let t21 = qsub(t22a, t21a);
-        let t22 = qadd(t22a, t21a);
-        let t24a = qadd(t24, t27);
-        let t27a = qsub(t24, t27);
-        let t25 = qadd(t25a, t26a);
-        let t26 = qsub(t25a, t26a);
-        let t28a = qsub(t31, t28);
-        let t31a = qadd(t31, t28);
+        let [
+            t29,
+            t30,
+            t18,
+            t17,
+            t19a,
+            t16a,
+            t20a,
+            t23a,
+            t21,
+            t22,
+            t24a,
+            t27a,
+            t25,
+            t26,
+            t28a,
+            t31a,
+        ] = kirp([
+            qsub(t30a, t29a),
+            qadd(t30a, t29a),
+            qsub(t17a, t18a),
+            qadd(t17a, t18a),
+            qsub(t16, t19),
+            qadd(t16, t19),
+            qsub(t23, t20),
+            qadd(t23, t20),
+            qsub(t22a, t21a),
+            qadd(t22a, t21a),
+            qadd(t24, t27),
+            qsub(t24, t27),
+            qadd(t25a, t26a),
+            qsub(t25a, t26a),
+            qsub(t31, t28),
+            qadd(t31, t28),
+        ]);
 
         let t18a = mls!($k, t29, 1567, t18, 3784);
         let t29a = ml!($k, t29, 3784, t18, 1567);
@@ -591,22 +629,41 @@ macro_rules! dct32_odd {
         let t21a = ml!($k, t26, -3784, t21, -1567);
         let t26a = mls!($k, t26, 1567, t21, 3784);
 
-        let t23 = qsub(t16a, t23a);
-        let o16 = qadd(t16a, t23a);
-        let t24 = qsub(t31a, t24a);
-        let o31 = qadd(t31a, t24a);
-        let t22a = qsub(t17, t22);
-        let o17 = qadd(t17, t22);
-        let o30 = qadd(t30, t25);
-        let t25a = qsub(t30, t25);
-        let t21 = qsub(t18a, t21a);
-        let o18 = qadd(t18a, t21a);
-        let o19 = qadd(t19, t20);
-        let t20a = qsub(t19, t20);
-        let o29 = qadd(t29a, t26a);
-        let t26 = qsub(t29a, t26a);
-        let o28 = qadd(t28, t27);
-        let t27a = qsub(t28, t27);
+        let [
+            t23,
+            o16,
+            t24,
+            o31,
+            t22a,
+            o17,
+            o30,
+            t25a,
+            t21,
+            o18,
+            o19,
+            t20a,
+            o29,
+            t26,
+            o28,
+            t27a,
+        ] = kirp([
+            qsub(t16a, t23a),
+            qadd(t16a, t23a),
+            qsub(t31a, t24a),
+            qadd(t31a, t24a),
+            qsub(t17, t22),
+            qadd(t17, t22),
+            qadd(t30, t25),
+            qsub(t30, t25),
+            qsub(t18a, t21a),
+            qadd(t18a, t21a),
+            qadd(t19, t20),
+            qsub(t19, t20),
+            qadd(t29a, t26a),
+            qsub(t29a, t26a),
+            qadd(t28, t27),
+            qsub(t28, t27),
+        ]);
 
         let o20 = mls!($k, t27a, 2896, t20a, 2896);
         let o27 = ml!($k, t27a, 2896, t20a, 2896);
@@ -691,17 +748,17 @@ macro_rules! acik16 {
 
 /// 32 noktalı ters DCT: çift girişlerde `inv_dct_8h_x16`, tek girişlerde [`dct32_odd!`];
 /// `out[j] = e[j] + t[31 − j]`, `out[31 − j] = e[j] − t[31 − j]` (doyurmalı; dav1d
-/// `store2` / `combine`).
+/// `store2` / `combine`). Çift yarı çıkışı `kirp` (10 bpc `inv_txfm_horz_dct_32x4`).
 macro_rules! idct32 {
     ($k:ident, $r:expr) => {{
         let r = $r;
-        let e = idct16!(
+        let e = kirp(idct16!(
             $k,
             [
                 r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14], r[16], r[18], r[20], r[22],
                 r[24], r[26], r[28], r[30],
             ]
-        );
+        ));
         let t = dct32_odd!(
             $k,
             [

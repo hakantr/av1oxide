@@ -128,6 +128,11 @@ pub const fn i16_yuvasi(bpc: u32, tx: TxSize, tur: TxType) -> bool {
                 | TxSize::Rtx16x8
                 | TxSize::Rtx4x16
                 | TxSize::Rtx16x4
+                | TxSize::Tx32x32
+                | TxSize::Rtx16x32
+                | TxSize::Rtx32x16
+                | TxSize::Rtx8x32
+                | TxSize::Rtx32x8
         ))
         || i16_yuvasi8(bpc, tx, tur)
 }
