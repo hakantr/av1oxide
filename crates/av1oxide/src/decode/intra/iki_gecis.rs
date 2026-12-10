@@ -657,6 +657,10 @@ impl<'a> Dec<'a> {
 
     /// Geçiş 1: ayrıştırma. Bant `self.tape`te kalır; geçiş 2 (`decode_tile_p2`) başka bir görevde,
     /// başka bir `Dec` ile bantı devralarak çalışabilir (M4c2).
+    // Satır dışı: üç çağrı yerinde (klasik, ayrık geçiş 1, ayrık geçiş 2) satır içine alınan
+    // karo çözümü, karo kapanışını ve sıcak çözüm kodunu yeniden düzenleyip ayrık dışı karelerde
+    // duvar süresini %2-3 artırıyordu (M4-R); tek kopya eski düzeni korur.
+    #[inline(never)]
     pub(super) fn decode_tile_p1(
         &mut self,
         tile_row: usize,
@@ -680,6 +684,7 @@ impl<'a> Dec<'a> {
     }
 
     /// Geçiş 2: bantın kayıtlarını oynatır (tahmin + dönüşüm); bant bitince bırakılır.
+    #[inline(never)]
     pub(super) fn decode_tile_p2(
         &mut self,
         tile_row: usize,
