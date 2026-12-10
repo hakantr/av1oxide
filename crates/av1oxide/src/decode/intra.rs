@@ -14553,11 +14553,15 @@ fn decode_tiles_parallel(
             w.tools = tools;
             res
         };
+        // Yalnız ayrık kipte kurulur ve geçiş 2'ye verilince bırakılır: kapanışın kopyası
+        // yakaladığı paylaşılan kaynakları (referans kareler, havuzlar, meta) işlev sonuna dek
+        // tutmasın (M4-R: ayrık dışı karelerde referans/tampon serbest bırakma gecikmesi,
+        // itec_t16 +%5 duvar).
         #[cfg_attr(
             not(all(feature = "std", not(target_arch = "wasm32"))),
-            allow(unused_variables)
+            allow(unused_variables, unused_mut)
         )]
-        let decode_tile_p2 = decode_tile.clone();
+        let mut decode_tile_p2 = ayrik.then(|| decode_tile.clone());
         faz_calistir(
             pool,
             &mut works,
@@ -14741,7 +14745,9 @@ fn decode_tiles_parallel(
                     *akis_hucre.lock() = Some((Arc::clone(&girdi), geo));
                     crate::decode::zaman::olay("akis_basla", 0, 0);
                     let cikti_yuvasi: Mutex<Option<std::thread::Result<Cikti>>> = Mutex::new(None);
-                    let p2_fn = decode_tile_p2.clone();
+                    let p2_fn = decode_tile_p2
+                        .take()
+                        .ok_or(Error::InvalidState("ayrık geçiş 2 görevi yok"))?;
                     let cozum = pool.akis_calistir(
                         || {
                             crate::decode::zaman::gorev_ayarla(zaman_gorev);
@@ -14862,7 +14868,9 @@ fn decode_tiles_parallel(
                         &mut works,
                         chunked_tiles,
                         active_tile_workers,
-                        decode_tile_p2.clone(),
+                        decode_tile_p2
+                            .take()
+                            .ok_or(Error::InvalidState("ayrık geçiş 2 görevi yok"))?,
                     )?;
                     karo_durumlarini_birlestir(dec, &mut works);
                     for w in &mut works {
