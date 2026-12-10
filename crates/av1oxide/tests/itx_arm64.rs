@@ -952,6 +952,75 @@ mod arm {
         assert!(sayac >= (12 + 16 + 16) * 4, "sayaç {sayac}");
     }
 
+    /// dav1d `itx.S` 32'lik aile `eob` dilimleri (`eob_32x32` / `eob_16x32` /
+    /// `eob_16x32_shortside` / `eob_8x32`): 8 bpc `i16` yuvalarında `eob < esik[m − 1]` iken
+    /// `m`. ve sonraki 8'lik gruplar okunmaz (DCT: satır grupları; IDTX: `max(r, c) ≥ m`
+    /// blokları). Eşiğin bir altında oradaki çöp çıktıyı değiştirmez; eşikte değiştirir.
+    #[test]
+    fn p53_itx8_eob_dilimleri_32_asm_gibi() {
+        let _g = DEVRI_KILIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let neon = DspDispatch::select(CpuFlags::detect());
+        let tn = neon.for_bit_depth(BitDepth::Eight).itx().itxfm_add;
+        let mut r = Rng(0xE0B_3232_0000_0032);
+        let mut sayac = 0usize;
+        for (tx, tt) in hucreler() {
+            if !i16_yuvasi(8, tx, tt) {
+                continue;
+            }
+            let iden = tt == TxType::Idtx;
+            let esik: &[usize] = match (tx, iden) {
+                (TxSize::Tx32x32, _) => &[36, 136, 300],
+                (TxSize::Rtx16x32, _) | (TxSize::Rtx32x16, true) => &[36, 151, 279],
+                (TxSize::Rtx32x16, false) => &[36],
+                (TxSize::Rtx8x32, _) | (TxSize::Rtx32x8, true) => &[43, 107, 171],
+                _ => continue,
+            };
+            let (w, h) = (tx.width(), tx.height());
+            let n = w * h;
+            for (m1, &e) in esik.iter().enumerate() {
+                let m = m1 + 1;
+                if 8 * m >= w.max(h) {
+                    continue;
+                }
+                for tekrar in 0..3 {
+                    let mut tam = [0i32; 1024];
+                    for v in tam.iter_mut().take(n) {
+                        *v = r.aralik(-200, 200) as i32;
+                    }
+                    let mut kesik = tam;
+                    for (i, v) in kesik.iter_mut().take(n).enumerate() {
+                        let (x, y) = (i / h, i % h);
+                        if y >= 8 * m || (iden && x >= 8 * m) {
+                            *v = 0;
+                        }
+                    }
+                    let taban: Vec<u8> = (0..n).map(|_| r.aralik(0, 255) as u8).collect();
+                    let kos = |c: &[i32; 1024], eob: usize| {
+                        let (mut d, mut c) = (taban.clone(), *c);
+                        tn[tx.index()][tt.index()](&mut d, w, &mut c, eob, tx, tt, BitDepth::Eight);
+                        assert!(c[..n].iter().all(|&v| v == 0), "{tx:?}/{tt:?} eob={eob}");
+                        d
+                    };
+                    assert_eq!(
+                        kos(&tam, e - 1),
+                        kos(&kesik, e - 1),
+                        "{tx:?}/{tt:?} esik={e} tekrar={tekrar}: eşiğin altında dilim okunmamalı"
+                    );
+                    assert_ne!(
+                        kos(&tam, e),
+                        kos(&kesik, e),
+                        "{tx:?}/{tt:?} esik={e} tekrar={tekrar}: eşikte dilim okunmalı"
+                    );
+                    sayac += 1;
+                }
+            }
+        }
+        // DCT: 3 + 3 + 1 + 3; IDTX: 3 + 3 + 3 + 3 + 3 dilim; her biri 3 tekrar.
+        assert_eq!(sayac, (10 + 15) * 3, "sayaç {sayac}");
+    }
+
     #[test]
     fn p53_itx_c_oracle_small_bit_exact() {
         let _g = DEVRI_KILIT

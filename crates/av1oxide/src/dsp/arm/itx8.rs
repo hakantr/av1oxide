@@ -28,7 +28,8 @@
 //! 5. **asm kısayolları.** (a) 8×8 / 8×16'da özdeşlik ilk geçişi `sqshl #1` ile ara
 //!    `srshr #1` birbirini götürür; ikisi de atlanır. `|x| < 2^14` iken (uyumlu girdide ara
 //!    değer sınırı gereği) `srshr(sqshl(x, 1), 1) = x` olduğundan sonuç değişmez.
-//!    (b) 16×16 / 8×16 / 4×16'da `eob < eob_half` iken ikinci satır yarısı (`y ≥ 8`) okunmaz.
+//!    (b) 16×16 / 8×16 / 4×16'da `eob < eob_half` iken, 32'lik ailede `eob` dilim eşiklerinin
+//!    (`eob_32x32` / `eob_16x32` / `eob_8x32`) altındaki 8'lik gruplar okunmaz.
 //!    Uyumlu akışta tarama sırası gereği o katsayılar sıfırdır ve sıfırın dönüşümü sıfırdır.
 //!    Katsayı tamponu her durumda tamamen sıfırlanır.
 //! 6. **Uyumsuz girdi** (ör. `±cf_max` uç desenleri): sonuç dav1d C'den farklı olabilir;
@@ -43,7 +44,7 @@
 use core::arch::aarch64::*;
 
 use super::giris::load_i32x4;
-use crate::dsp::arm::mem::{chunk, chunk_mut, load_u8x8, store_u8x8};
+use crate::dsp::arm::mem::{chunk, chunk_mut, load_u8x8, load_u8x16, store_u8x8, store_u8x16};
 
 /// 1B tür kodu (`const` parametre): DCT.
 pub(super) const DCT: u8 = 0;
@@ -70,6 +71,16 @@ pub(super) const T8X16: usize = 7;
 pub(super) const T16X8: usize = 8;
 /// `TX_4X16` (`w = 4`, `h = 16`). `TX_16X4` (14) `govde` seçiminde son koldur.
 pub(super) const T4X16: usize = 13;
+/// `TX_32X32`.
+pub(super) const T32X32: usize = 3;
+/// `TX_16X32` (`w = 16`, `h = 32`).
+pub(super) const T16X32: usize = 9;
+/// `TX_32X16`.
+pub(super) const T32X16: usize = 10;
+/// `TX_8X32` (`w = 8`, `h = 32`).
+pub(super) const T8X32: usize = 15;
+/// `TX_32X8`.
+pub(super) const T32X8: usize = 16;
 
 /// `identity16` / `identity_8x16_shift*` çarpanı: `2·(5793 − 4096)·8`.
 const IDEN16: i16 = 2 * (5793 - 4096) * 8;
@@ -384,6 +395,225 @@ macro_rules! tx16 {
     }};
 }
 
+/// `inv_dct32_odd_8h_x16_neon`: tek girişler `o[k] = in[2k + 1]`, çıkış `t16 … t31`
+/// (`idct_coeffs` 16…31 ve 0…7). `neg` + `sqrshrn` çiftleri eksi sabitli `ml` ile aynıdır
+/// (`|a·c + b·d| < 2^28`, 32 bit taşma yok).
+macro_rules! dct32_odd {
+    ($o:expr) => {{
+        let o = $o;
+        let t16a = mls(o[0], 201, o[15], 4091);
+        let t31a = ml(o[0], 4091, o[15], 201);
+        let t17a = mls(o[8], 3035, o[7], 2751);
+        let t30a = ml(o[8], 2751, o[7], 3035);
+        let t18a = mls(o[4], 1751, o[11], 3703);
+        let t29a = ml(o[4], 3703, o[11], 1751);
+        let t19a = mls(o[12], 3857, o[3], 1380);
+        let t28a = ml(o[12], 1380, o[3], 3857);
+        let t20a = mls(o[2], 995, o[13], 3973);
+        let t27a = ml(o[2], 3973, o[13], 995);
+        let t21a = mls(o[10], 3513, o[5], 2106);
+        let t26a = ml(o[10], 2106, o[5], 3513);
+        let t22a = mls(o[6], 2440, o[9], 3290);
+        let t25a = ml(o[6], 3290, o[9], 2440);
+        let t23a = mls(o[14], 4052, o[1], 601);
+        let t24a = ml(o[14], 601, o[1], 4052);
+
+        let t17 = qsub(t16a, t17a);
+        let t16 = qadd(t16a, t17a);
+        let t30 = qsub(t31a, t30a);
+        let t31 = qadd(t31a, t30a);
+        let t18 = qsub(t19a, t18a);
+        let t19 = qadd(t19a, t18a);
+        let t20 = qadd(t20a, t21a);
+        let t21 = qsub(t20a, t21a);
+        let t22 = qsub(t23a, t22a);
+        let t23 = qadd(t23a, t22a);
+        let t24 = qadd(t24a, t25a);
+        let t25 = qsub(t24a, t25a);
+        let t26 = qsub(t27a, t26a);
+        let t27 = qadd(t27a, t26a);
+        let t28 = qadd(t28a, t29a);
+        let t29 = qsub(t28a, t29a);
+
+        let t17a = mls(t30, 799, t17, 4017);
+        let t30a = ml(t30, 4017, t17, 799);
+        let t18a = ml(t29, -4017, t18, -799);
+        let t29a = mls(t29, 799, t18, 4017);
+        let t21a = mls(t26, 3406, t21, 2276);
+        let t26a = ml(t26, 2276, t21, 3406);
+        let t22a = ml(t25, -2276, t22, -3406);
+        let t25a = mls(t25, 3406, t22, 2276);
+
+        let t29 = qsub(t30a, t29a);
+        let t30 = qadd(t30a, t29a);
+        let t18 = qsub(t17a, t18a);
+        let t17 = qadd(t17a, t18a);
+        let t19a = qsub(t16, t19);
+        let t16a = qadd(t16, t19);
+        let t20a = qsub(t23, t20);
+        let t23a = qadd(t23, t20);
+        let t21 = qsub(t22a, t21a);
+        let t22 = qadd(t22a, t21a);
+        let t24a = qadd(t24, t27);
+        let t27a = qsub(t24, t27);
+        let t25 = qadd(t25a, t26a);
+        let t26 = qsub(t25a, t26a);
+        let t28a = qsub(t31, t28);
+        let t31a = qadd(t31, t28);
+
+        let t18a = mls(t29, 1567, t18, 3784);
+        let t29a = ml(t29, 3784, t18, 1567);
+        let t19 = mls(t28a, 1567, t19a, 3784);
+        let t28 = ml(t28a, 3784, t19a, 1567);
+        let t20 = ml(t27a, -3784, t20a, -1567);
+        let t27 = mls(t27a, 1567, t20a, 3784);
+        let t21a = ml(t26, -3784, t21, -1567);
+        let t26a = mls(t26, 1567, t21, 3784);
+
+        let t23 = qsub(t16a, t23a);
+        let o16 = qadd(t16a, t23a);
+        let t24 = qsub(t31a, t24a);
+        let o31 = qadd(t31a, t24a);
+        let t22a = qsub(t17, t22);
+        let o17 = qadd(t17, t22);
+        let o30 = qadd(t30, t25);
+        let t25a = qsub(t30, t25);
+        let t21 = qsub(t18a, t21a);
+        let o18 = qadd(t18a, t21a);
+        let o19 = qadd(t19, t20);
+        let t20a = qsub(t19, t20);
+        let o29 = qadd(t29a, t26a);
+        let t26 = qsub(t29a, t26a);
+        let o28 = qadd(t28, t27);
+        let t27a = qsub(t28, t27);
+
+        let o20 = mls(t27a, 2896, t20a, 2896);
+        let o27 = ml(t27a, 2896, t20a, 2896);
+        let o26 = ml(t26, 2896, t21, 2896);
+        let o21 = mls(t26, 2896, t21, 2896);
+        let o22 = mls(t25a, 2896, t22a, 2896);
+        let o25 = ml(t25a, 2896, t22a, 2896);
+        let o23 = mls(t24, 2896, t23, 2896);
+        let o24 = ml(t24, 2896, t23, 2896);
+        [
+            o16, o17, o18, o19, o20, o21, o22, o23, o24, o25, o26, o27, o28, o29, o30, o31,
+        ]
+    }};
+}
+
+/// `[f(0), f(1), …, f(31)]` açık liste: 32 elemanlı `from_fn` / `map` döngüsünü LLVM açmaz ve
+/// diziyi bellekte tutar (her eleman için `ldr` / `str`); açık liste yazmaçlarda kalır.
+macro_rules! acik32 {
+    ($f:expr) => {{
+        let f = $f;
+        [
+            f(0),
+            f(1),
+            f(2),
+            f(3),
+            f(4),
+            f(5),
+            f(6),
+            f(7),
+            f(8),
+            f(9),
+            f(10),
+            f(11),
+            f(12),
+            f(13),
+            f(14),
+            f(15),
+            f(16),
+            f(17),
+            f(18),
+            f(19),
+            f(20),
+            f(21),
+            f(22),
+            f(23),
+            f(24),
+            f(25),
+            f(26),
+            f(27),
+            f(28),
+            f(29),
+            f(30),
+            f(31),
+        ]
+    }};
+}
+
+/// `[f(0), …, f(15)]` açık liste (bkz. [`acik32!`]).
+macro_rules! acik16 {
+    ($f:expr) => {{
+        let f = $f;
+        [
+            f(0),
+            f(1),
+            f(2),
+            f(3),
+            f(4),
+            f(5),
+            f(6),
+            f(7),
+            f(8),
+            f(9),
+            f(10),
+            f(11),
+            f(12),
+            f(13),
+            f(14),
+            f(15),
+        ]
+    }};
+}
+
+/// 32 noktalı ters DCT: çift girişlerde `inv_dct_8h_x16`, tek girişlerde [`dct32_odd!`];
+/// `out[j] = e[j] + t[31 − j]`, `out[31 − j] = e[j] − t[31 − j]` (doyurmalı; dav1d
+/// `store2` / `combine`).
+macro_rules! idct32 {
+    ($r:expr) => {{
+        let r = $r;
+        let e = idct16!([
+            r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14], r[16], r[18], r[20], r[22], r[24],
+            r[26], r[28], r[30],
+        ]);
+        let t = dct32_odd!([
+            r[1], r[3], r[5], r[7], r[9], r[11], r[13], r[15], r[17], r[19], r[21], r[23], r[25],
+            r[27], r[29], r[31],
+        ]);
+        acik32!(|j: usize| if j < 16 {
+            qadd(e[j], t[15 - j])
+        } else {
+            qsub(e[31 - j], t[j - 16])
+        })
+    }};
+}
+
+/// Dikey 32 noktalı DCT + `srshr #4` + ekleme (`inv_txfm_add_vert_dct_8x32` `combine`):
+/// çift / tek yarılar hesaplandıktan sonra çıktı 4'er satırlık çiftler hâlinde
+/// (`j` ve `31 − j`) hemen eklenir; 32 çıktı aynı anda canlı tutulmaz.
+macro_rules! idct32_ekle {
+    ($dst:expr, $ds:expr, $x0:expr, $r:expr) => {{
+        let (dst, ds, x0): (&mut [u8], usize, usize) = ($dst, $ds, $x0);
+        let r: [int16x8_t; 32] = $r;
+        let e = idct16!([
+            r[0], r[2], r[4], r[6], r[8], r[10], r[12], r[14], r[16], r[18], r[20], r[22], r[24],
+            r[26], r[28], r[30],
+        ]);
+        let t = dct32_odd!([
+            r[1], r[3], r[5], r[7], r[9], r[11], r[13], r[15], r[17], r[19], r[21], r[23], r[25],
+            r[27], r[29], r[31],
+        ]);
+        for q in 0..4 {
+            let a = [0, 1, 2, 3].map(|i| vrshrq_n_s16::<4>(qadd(e[4 * q + i], t[15 - 4 * q - i])));
+            ekle8!(&mut *dst, ds, x0, 4 * q; a);
+            let b = [0, 1, 2, 3].map(|i| vrshrq_n_s16::<4>(qsub(e[4 * q + 3 - i], t[12 - 4 * q + i])));
+            ekle8!(&mut *dst, ds, x0, 28 - 4 * q; b);
+        }
+    }};
+}
+
 /// `.4h` bağlamında ifade (`use h4::*`).
 macro_rules! h4 {
     ($e:expr) => {{
@@ -634,6 +864,21 @@ macro_rules! ekle8 {
                 p[y],
             )));
             store_u8x8(chunk_mut(dst, y * ds + x0), q);
+        }
+    }};
+    ($dst:expr, $ds:expr, $x0:expr, $y0:expr; $v:expr) => {{
+        let (dst, ds, x0, y0): (&mut [u8], usize, usize, usize) = ($dst, $ds, $x0, $y0);
+        let v = $v;
+        let mut p = v.map(|_| vdup_n_u8(0));
+        for (y, py) in p.iter_mut().enumerate() {
+            *py = load_u8x8(chunk(dst, (y0 + y) * ds + x0));
+        }
+        for y in 0..v.len() {
+            let q = vqmovun_s16(vreinterpretq_s16_u16(vaddw_u8(
+                vreinterpretq_u16_s16(v[y]),
+                p[y],
+            )));
+            store_u8x8(chunk_mut(dst, (y0 + y) * ds + x0), q);
         }
     }};
 }
@@ -909,6 +1154,180 @@ fn itx4x16<const Y: u8, const D: u8>(
     );
 }
 
+/// `[V; 32]`'den `[V; 8]` dilim (`k·8 …`).
+#[inline(always)]
+fn sekiz(v: &[int16x8_t; 32], k: usize) -> [int16x8_t; 8] {
+    core::array::from_fn(|i| v[k * 8 + i])
+}
+
+/// 32'lik ailenin `eob` dilim eşikleri (`eob_32x32` / `eob_16x32` / `eob_8x32`, son eleman
+/// `w·h` hep geçildiği için atılır): `k`. 8'lik satır (ya da sütun) grubu ancak
+/// `eob ≥ esik[k − 1]` ise okunur.
+const fn eob_dilim(tx: usize) -> [usize; 3] {
+    match tx {
+        T32X32 => [36, 136, 300],
+        T16X32 | T32X16 => [36, 151, 279],
+        _ => [43, 107, 171],
+    }
+}
+
+/// `inv_txfm_add_dct_dct_32x32_8bpc_neon`: dört 8 satırlık grupta yatay 32 noktalı DCT +
+/// `srshr #2` (`inv_txfm_horz_dct_32x8`), `eob_32x32` eşiğinin altındaki gruplar sıfır;
+/// dört 8 sütunluk grupta dikey 32 noktalı DCT + `srshr #4` + ekleme.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct32x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let esik = eob_dilim(T32X32);
+    // g. grup, c. sütun bloğu: 8 satır. Atlanan gruplar sıfır (önce doldurma yok).
+    let gr: [[[int16x8_t; 8]; 4]; 4] = core::array::from_fn(|g| {
+        if g > 0 && eob < esik[g - 1] {
+            return [[vdupq_n_s16(0); 8]; 4];
+        }
+        let v: [int16x8_t; 32] = acik32!(|x: usize| oku8h(coeff, x * 32 + g * 8));
+        let v = h8!(idct32!(v));
+        let v = acik32!(|i: usize| vrshrq_n_s16::<2>(v[i]));
+        [0, 1, 2, 3].map(|c| devrik8x8h(sekiz(&v, c)))
+    });
+    coeff[..1024].fill(0);
+    let sutun = |c: usize| -> [int16x8_t; 32] { acik32!(|y: usize| gr[y / 8][c][y % 8]) };
+    for c in 0..4 {
+        let tc = sutun(c);
+        h8!(idct32_ekle!(&mut *dst, ds, c * 8, tc));
+    }
+}
+
+/// `inv_txfm_add_dct_dct_16x32_8bpc_neon` (`w = 16`, `h = 32`): dört 8 satırlık grupta giriş
+/// ölçeği + yatay 16 noktalı DCT + `srshr #1` (`inv_txfm_horz_scale_16x8`), `eob_16x32`
+/// eşiği; iki 8 sütunluk grupta dikey 32 noktalı DCT.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct16x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let esik = eob_dilim(T16X32);
+    let gr: [[[int16x8_t; 8]; 2]; 4] = core::array::from_fn(|g| {
+        if g > 0 && eob < esik[g - 1] {
+            return [[vdupq_n_s16(0); 8]; 2];
+        }
+        let v: [int16x8_t; 16] =
+            acik16!(|x: usize| vqrdmulhq_n_s16(oku8h(coeff, x * 32 + g * 8), 2896 * 8));
+        let v = h8!(idct16!(v));
+        let v = acik16!(|i: usize| vrshrq_n_s16::<1>(v[i]));
+        [
+            devrik8x8h([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]]),
+            devrik8x8h([v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]]),
+        ]
+    });
+    coeff[..512].fill(0);
+    let sutun = |c: usize| -> [int16x8_t; 32] { acik32!(|y: usize| gr[y / 8][c][y % 8]) };
+    for c in 0..2 {
+        let tc = sutun(c);
+        h8!(idct32_ekle!(&mut *dst, ds, c * 8, tc));
+    }
+}
+
+/// `inv_txfm_add_dct_dct_32x16_8bpc_neon` (`w = 32`, `h = 16`): iki 8 satırlık grupta giriş
+/// ölçeği + yatay 32 noktalı DCT + `srshr #1`, `eob < 36` ise ikinci grup sıfır; dört 8
+/// sütunluk grupta dikey 16 noktalı DCT.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct32x16(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let ikinci = eob >= eob_dilim(T32X16)[0];
+    let gr: [[[int16x8_t; 8]; 4]; 2] = core::array::from_fn(|g| {
+        if g > 0 && !ikinci {
+            return [[vdupq_n_s16(0); 8]; 4];
+        }
+        let v: [int16x8_t; 32] =
+            acik32!(|x: usize| vqrdmulhq_n_s16(oku8h(coeff, x * 16 + g * 8), 2896 * 8));
+        let v = h8!(idct32!(v));
+        let v = acik32!(|i: usize| vrshrq_n_s16::<1>(v[i]));
+        [0, 1, 2, 3].map(|c| devrik8x8h(sekiz(&v, c)))
+    });
+    coeff[..512].fill(0);
+    let sutun = |c: usize| -> [int16x8_t; 16] { acik16!(|y: usize| gr[y / 8][c][y % 8]) };
+    for c in 0..4 {
+        let tc = sutun(c);
+        let v = h8!(idct16!(tc));
+        let v = acik16!(|i: usize| vrshrq_n_s16::<4>(v[i]));
+        ekle8!(&mut *dst, ds, c * 8, v);
+    }
+}
+
+/// `inv_txfm_add_dct_dct_8x32_8bpc_neon` (`w = 8`, `h = 32`): dört 8 satırlık grupta yatay
+/// 8 noktalı DCT + `srshr #2`, `eob_8x32` eşiği; dikey 32 noktalı DCT.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct8x32(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let esik = eob_dilim(T8X32);
+    let gr: [[int16x8_t; 8]; 4] = core::array::from_fn(|g| {
+        if g > 0 && eob < esik[g - 1] {
+            return [vdupq_n_s16(0); 8];
+        }
+        let v = [0, 1, 2, 3, 4, 5, 6, 7].map(|x| oku8h(coeff, x * 32 + g * 8));
+        devrik8x8h(h8!(idct8!(v)).map(|x| vrshrq_n_s16::<2>(x)))
+    });
+    coeff[..256].fill(0);
+    let t: [int16x8_t; 32] = acik32!(|y: usize| gr[y / 8][y % 8]);
+    h8!(idct32_ekle!(dst, ds, 0, t));
+}
+
+/// `inv_txfm_add_dct_dct_32x8_8bpc_neon` (`w = 32`, `h = 8`): yatay 32 noktalı DCT +
+/// `srshr #2`; dört 8×8 blokta dikey 8 noktalı DCT.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct32x8(dst: &mut [u8], ds: usize, coeff: &mut [i32]) {
+    let v: [int16x8_t; 32] = acik32!(|x: usize| oku8h(coeff, x * 8));
+    coeff[..256].fill(0);
+    let v = h8!(idct32!(v));
+    let v = acik32!(|i: usize| vrshrq_n_s16::<2>(v[i]));
+    for c in 0..4 {
+        let b = h8!(idct8!(devrik8x8h(sekiz(&v, c))));
+        ekle8!(dst, ds, c * 8, b.map(|x| vrshrq_n_s16::<4>(x)));
+    }
+}
+
+/// 32'lik ailede `IDTX` (`inv_txfm_add_identity_identity_{32x32,16x32,32x16,8x32,32x8}`):
+/// 8×8 bloklar; `(r, c)` bloğu `max(r, c) = 0` ya da `eob ≥ esik[max(r, c) − 1]` ise işlenir
+/// (dav1d iç/dış döngü eşikleri). Blok başına ölçek / kaydırma dav1d ile aynı:
+/// 32×32 `srshr #2`; 16×32 ölçek + `identity_8x8_shift1` + `#2`; 32×16 ölçek + `sqshl #1` +
+/// `identity_8x8` + `#4`; 8×32 `srshr #1` + `#2`; 32×8 `#3`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn iden32<const TX: usize>(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let (w, h) = match TX {
+        T32X32 => (32, 32),
+        T16X32 => (16, 32),
+        T32X16 => (32, 16),
+        T8X32 => (8, 32),
+        _ => (32, 8),
+    };
+    let esik = eob_dilim(TX);
+    for r in 0..h / 8 {
+        for c in 0..w / 8 {
+            let m = if r > c { r } else { c };
+            if m > 0 && eob < esik[m - 1] {
+                continue;
+            }
+            let v = [0, 1, 2, 3, 4, 5, 6, 7].map(|x| oku8h(coeff, (c * 8 + x) * h + r * 8));
+            let v = match TX {
+                T16X32 => v.map(|x| iden16_kay1(vqrdmulhq_n_s16(x, 2896 * 8))),
+                T32X16 => v.map(|x| {
+                    let x = vqshlq_n_s16::<1>(vqrdmulhq_n_s16(x, 2896 * 8));
+                    vqaddq_s16(vqaddq_s16(x, x), vqrdmulhq_n_s16(x, IDEN16))
+                }),
+                T8X32 => v.map(|x| vrshrq_n_s16::<1>(x)),
+                _ => v,
+            };
+            let v = devrik8x8h(v);
+            let v = match TX {
+                T32X16 => v.map(|x| vrshrq_n_s16::<4>(x)),
+                T32X8 => v.map(|x| vrshrq_n_s16::<3>(x)),
+                _ => v.map(|x| vrshrq_n_s16::<2>(x)),
+            };
+            ekle8!(&mut dst[r * 8 * ds..], ds, c * 8, v);
+        }
+    }
+    coeff[..w * h].fill(0);
+}
+
 /// `idct_dc w, h, shift` + `idct_dc_w*`: yalnız `coeff[0]` okunur ve sıfırlanır;
 /// `sqrdmulh 2896·8` (2:1 dikdörtgende bir kez daha), `srshr #shift`, `sqrdmulh`, `srshr #4`,
 /// bütün `w × h` piksele ekleme.
@@ -933,20 +1352,26 @@ fn dc<const W: usize, const H: usize, const SHIFT: i32>(
         (4, 4) => ekle4!(dst, ds, [v; 2]),
         (4, 8) => ekle4!(dst, ds, [v; 4]),
         (4, _) => ekle4!(dst, ds, [v; 8]),
-        (8, 4) => ekle8!(dst, ds, 0, [v; 4]),
-        (8, 8) => ekle8!(dst, ds, 0, [v; 8]),
-        (8, _) => ekle8!(dst, ds, 0, [v; 16]),
-        (_, 4) => {
-            ekle8!(dst, ds, 0, [v; 4]);
-            ekle8!(dst, ds, 8, [v; 4]);
+        (8, 32) => {
+            ekle8!(&mut *dst, ds, 0, [v; 16]);
+            ekle8!(&mut *dst, ds, 0, 16; [v; 16]);
         }
-        (_, 8) => {
-            ekle8!(dst, ds, 0, [v; 8]);
-            ekle8!(dst, ds, 8, [v; 8]);
-        }
+        (8, _) => ekle8!(dst, ds, 0, [v; H]),
+        // `idct_dc_w16` / `idct_dc_w32`: satır başına 16 baytlık `uaddw` + `uaddw2` + `sqxtun2`,
+        // tek geçiş (8 baytlık sütun geçişleri aynı satırlara dört kez döner).
         _ => {
-            ekle8!(dst, ds, 0, [v; 16]);
-            ekle8!(dst, ds, 8, [v; 16]);
+            let u = vreinterpretq_u16_s16(v);
+            for y in 0..H {
+                // Satır tek dilimde: sınır denetimi satır başına bir kez.
+                let satir = chunk_mut::<u8, W>(dst, y * ds);
+                for x0 in (0..W).step_by(16) {
+                    let r = chunk_mut::<u8, 16>(satir, x0);
+                    let p = load_u8x16(r);
+                    let lo = vreinterpretq_s16_u16(vaddw_u8(u, vget_low_u8(p)));
+                    let hi = vreinterpretq_s16_u16(vaddw_high_u8(u, p));
+                    store_u8x16(r, vqmovun_high_s16(vqmovun_s16(lo), hi));
+                }
+            }
         }
     }
 }
@@ -991,6 +1416,23 @@ pub(super) fn govde<const TX: usize, const TP: usize>(
     coeff: &mut [i32],
     eob: usize,
 ) {
+    if matches!(TX, T32X32 | T16X32 | T32X16 | T8X32 | T32X8) {
+        // 32'lik ailede yalnız `DCT_DCT` (0) ve `IDTX` (9) desteklenir (`is_supported`).
+        match (TP, TX) {
+            (9, _) => iden32::<TX>(dst, ds, coeff, eob),
+            (_, T32X32) if eob == 0 => dc::<32, 32, 2>(dst, ds, coeff),
+            (_, T16X32) if eob == 0 => dc::<16, 32, 1>(dst, ds, coeff),
+            (_, T32X16) if eob == 0 => dc::<32, 16, 1>(dst, ds, coeff),
+            (_, T8X32) if eob == 0 => dc::<8, 32, 2>(dst, ds, coeff),
+            (_, T32X8) if eob == 0 => dc::<32, 8, 2>(dst, ds, coeff),
+            (_, T32X32) => dct32x32(dst, ds, coeff, eob),
+            (_, T16X32) => dct16x32(dst, ds, coeff, eob),
+            (_, T32X16) => dct32x16(dst, ds, coeff, eob),
+            (_, T8X32) => dct8x32(dst, ds, coeff, eob),
+            _ => dct32x8(dst, ds, coeff),
+        }
+        return;
+    }
     let eh = eob_yarim(TX, TP);
     macro_rules! sec {
         ($y:ident, $d:ident) => {

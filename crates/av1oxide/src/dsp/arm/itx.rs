@@ -81,7 +81,12 @@ pub const fn itx_fn<const BPC: u32>(_neon: NeonToken, tx: TxSize, tur: TxType) -
             TxSize::Rtx8x16 => turler!(7),
             TxSize::Rtx16x8 => turler!(8),
             TxSize::Rtx4x16 => turler!(13),
-            _ => turler!(14),
+            TxSize::Rtx16x4 => turler!(14),
+            TxSize::Tx32x32 => turler!(3),
+            TxSize::Rtx16x32 => turler!(9),
+            TxSize::Rtx32x16 => turler!(10),
+            TxSize::Rtx8x32 => turler!(15),
+            _ => turler!(16),
         };
     }
     super::giris::itx_add::<BPC>
@@ -106,6 +111,11 @@ pub const fn i16_yuvasi(bpc: u32, tx: TxSize, tur: TxType) -> bool {
                 | TxSize::Rtx16x8
                 | TxSize::Rtx4x16
                 | TxSize::Rtx16x4
+                | TxSize::Tx32x32
+                | TxSize::Rtx16x32
+                | TxSize::Rtx32x16
+                | TxSize::Rtx8x32
+                | TxSize::Rtx32x8
         )
         && (matches!(tx, TxSize::Tx4x4) || !matches!(tur, TxType::WhtWht))
 }
