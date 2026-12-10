@@ -1609,7 +1609,9 @@ const KATSAYI64: [i16; 64] = [
 #[target_feature(enable = "neon")]
 #[inline]
 fn katsayi64() -> [int16x8_t; 8] {
-    core::hint::black_box([0, 1, 2, 3, 4, 5, 6, 7].map(|i| load_i16x8(chunk(&KATSAYI64, 8 * i))))
+    // Açık dizi: `map` örneği birden çok çağırandan sonra satır dışına çıkıyor (8 / 10 bpc).
+    let y = |i: usize| load_i16x8(chunk(&KATSAYI64, 8 * i));
+    core::hint::black_box([y(0), y(1), y(2), y(3), y(4), y(5), y(6), y(7)])
 }
 
 /// `inv_dct64_step1_neon`: tek yarının dörtte biri. Girişin bir eşi sıfır olduğundan ilk kelebek
@@ -1659,57 +1661,84 @@ fn dct64_adim1(p: [int16x8_t; 4], c: int16x8_t, d: int16x8_t) -> [int16x8_t; 8] 
     [t32a, t33, t34a, t35, t60, t61a, t62, t63a]
 }
 
-/// 64 noktalı DCT'nin tek yarısı (`in[2k + 1]`, `k < 16`; `in[33 …]` sıfır):
+/// 64 noktalı DCT'nin tek yarısının gövdesi: `$o!(k)` = `in[2k + 1]` (`k < 16`; `in[33 …]` sıfır),
 /// `inv_dct64_step1_neon` ×4 + `inv_dct64_step2_neon`. Çıkış dav1d yığın düzeninde
-/// (`s[k]` = yuva `32 + k`); birleştirme `out[j] = e[j] ± s[31 − j]`.
+/// (`s[k]` = yuva `32 + k`); birleştirme `out[j] = e[j] ± s[31 − j]`. Girişler `step1`
+/// bloklarında gerektikçe açılır; 8 bpc [`dct64_tek`] dizi indeksiyle (makine kodu değişmez),
+/// 10 bpc [`dct64_tek_f`] okuyucuyla açar.
+macro_rules! dct64_tek_govde {
+    ($kt:ident, $o:ident) => {{
+        use h8::{mlq, mlsq, qadd, qsub};
+        let k64 = katsayi64();
+        let b = [
+            dct64_adim1([$o!(0), $o!(15), $o!(8), $o!(7)], k64[0], k64[4]),
+            dct64_adim1([$o!(3), $o!(12), $o!(11), $o!(4)], k64[1], k64[5]),
+            dct64_adim1([$o!(2), $o!(13), $o!(10), $o!(5)], k64[2], k64[6]),
+            dct64_adim1([$o!(1), $o!(14), $o!(9), $o!(6)], k64[3], k64[7]),
+        ];
+        let mut s: [int16x8_t; 32] = acik32!(|k: usize| b[k / 8][k % 8]);
+        for i in 0..4 {
+            let (a, bb, c, d) = (s[i], s[15 - i], s[7 - i], s[8 + i]);
+            let (e, f, g, h) = (s[16 + i], s[31 - i], s[23 - i], s[24 + i]);
+            let t32 = qadd(a, bb);
+            let t39 = qsub(a, bb);
+            let t63 = qadd(c, d);
+            let t56 = qsub(c, d);
+            let t40 = qsub(f, e);
+            let t47 = qadd(f, e);
+            let t48 = qadd(h, g);
+            let t55 = qsub(h, g);
+
+            let t56a = ml!($kt, t56, 3784, t39, 1567);
+            let t39a = mls!($kt, t56, 1567, t39, 3784);
+            let t40a = ml!($kt, t55, -3784, t40, -1567);
+            let t55a = mls!($kt, t55, 1567, t40, 3784);
+
+            let t32a = qadd(t32, t47);
+            let t47a = qsub(t32, t47);
+            let t39 = qadd(t39a, t40a);
+            let t40 = qsub(t39a, t40a);
+            let t48a = qsub(t63, t48);
+            let t63a = qadd(t63, t48);
+            let t55 = qsub(t56a, t55a);
+            let t56 = qadd(t56a, t55a);
+
+            s[i] = t32a;
+            s[7 - i] = t39;
+            s[8 + i] = mls!($kt, t55, 2896, t40, 2896);
+            s[15 - i] = mls!($kt, t48a, 2896, t47a, 2896);
+            s[16 + i] = ml!($kt, t48a, 2896, t47a, 2896);
+            s[23 - i] = ml!($kt, t55, 2896, t40, 2896);
+            s[24 + i] = t56;
+            s[31 - i] = t63a;
+        }
+        s
+    }};
+}
+
+/// [`dct64_tek_govde!`], girişler dizide (`o[k]` = `in[2k + 1]`).
 #[target_feature(enable = "neon")]
 #[inline]
 fn dct64_tek(kt: [int16x8_t; 5], o: [int16x8_t; 16]) -> [int16x8_t; 32] {
-    use h8::{mlq, mlsq, qadd, qsub};
-    let k64 = katsayi64();
-    let b = [
-        dct64_adim1([o[0], o[15], o[8], o[7]], k64[0], k64[4]),
-        dct64_adim1([o[3], o[12], o[11], o[4]], k64[1], k64[5]),
-        dct64_adim1([o[2], o[13], o[10], o[5]], k64[2], k64[6]),
-        dct64_adim1([o[1], o[14], o[9], o[6]], k64[3], k64[7]),
-    ];
-    let mut s: [int16x8_t; 32] = acik32!(|k: usize| b[k / 8][k % 8]);
-    for i in 0..4 {
-        let (a, bb, c, d) = (s[i], s[15 - i], s[7 - i], s[8 + i]);
-        let (e, f, g, h) = (s[16 + i], s[31 - i], s[23 - i], s[24 + i]);
-        let t32 = qadd(a, bb);
-        let t39 = qsub(a, bb);
-        let t63 = qadd(c, d);
-        let t56 = qsub(c, d);
-        let t40 = qsub(f, e);
-        let t47 = qadd(f, e);
-        let t48 = qadd(h, g);
-        let t55 = qsub(h, g);
-
-        let t56a = ml!(kt, t56, 3784, t39, 1567);
-        let t39a = mls!(kt, t56, 1567, t39, 3784);
-        let t40a = ml!(kt, t55, -3784, t40, -1567);
-        let t55a = mls!(kt, t55, 1567, t40, 3784);
-
-        let t32a = qadd(t32, t47);
-        let t47a = qsub(t32, t47);
-        let t39 = qadd(t39a, t40a);
-        let t40 = qsub(t39a, t40a);
-        let t48a = qsub(t63, t48);
-        let t63a = qadd(t63, t48);
-        let t55 = qsub(t56a, t55a);
-        let t56 = qadd(t56a, t55a);
-
-        s[i] = t32a;
-        s[7 - i] = t39;
-        s[8 + i] = mls!(kt, t55, 2896, t40, 2896);
-        s[15 - i] = mls!(kt, t48a, 2896, t47a, 2896);
-        s[16 + i] = ml!(kt, t48a, 2896, t47a, 2896);
-        s[23 - i] = ml!(kt, t55, 2896, t40, 2896);
-        s[24 + i] = t56;
-        s[31 - i] = t63a;
+    macro_rules! g {
+        ($i:expr) => {
+            o[$i]
+        };
     }
-    s
+    dct64_tek_govde!(kt, g)
+}
+
+/// [`dct64_tek_govde!`], girişler `o(k)` ile `step1` bloklarında gerektikçe okunur (10 bpc dikey
+/// geçiş satır tablosundan doğrudan okur).
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct64_tek_f(kt: [int16x8_t; 5], o: impl Fn(usize) -> int16x8_t) -> [int16x8_t; 32] {
+    macro_rules! g {
+        ($i:expr) => {
+            o($i)
+        };
+    }
+    dct64_tek_govde!(kt, g)
 }
 
 /// 64 noktalı DCT'nin iki yarısı (`r[k] = in[k]`, `in[32 …]` sıfır): çift yarı

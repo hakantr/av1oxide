@@ -1063,6 +1063,11 @@ mod arm {
             // 32'lik aile `IDTX`: 8×8 bloklar, `max(r, c)` düzeyi (eşik tablosunun tek indisleri).
             let blok8 = ti == 9 && tx.width().max(tx.height()) == 32;
             let esik: &[usize] = match tx {
+                TxSize::Tx64x64 | TxSize::Rtx64x32 | TxSize::Rtx32x64 => {
+                    &[10, 36, 78, 136, 210, 300, 406]
+                }
+                TxSize::Rtx16x64 => &[10, 36, 78, 151, 215, 279, 343],
+                TxSize::Rtx64x16 => &[10, 36, 78],
                 TxSize::Tx32x32 if blok8 => &[36, 136, 300],
                 TxSize::Tx32x32 => &[10, 36, 78, 136, 210, 300, 406],
                 TxSize::Rtx16x32 | TxSize::Rtx32x16 if blok8 => &[36, 151, 279],
@@ -1088,8 +1093,10 @@ mod arm {
                 TxSize::Rtx4x8 => &[13],
                 _ => continue,
             };
+            // Katsayılar en çok 32 × 32 (`coeff[x·sh + y]`, `sh = min(h, 32)`).
             let (w, h) = (tx.width(), tx.height());
-            let n = w * h;
+            let sh = h.min(32);
+            let n = w.min(32) * sh;
             for (m1, &e) in esik.iter().enumerate() {
                 let m = m1 + 1;
                 for tekrar in 0..3 {
@@ -1099,7 +1106,7 @@ mod arm {
                     }
                     let mut kesik = tam;
                     for (i, v) in kesik.iter_mut().take(n).enumerate() {
-                        let (x, y) = (i / h, i % h);
+                        let (x, y) = (i / sh, i % sh);
                         if (blok8 && (x / 8).max(y / 8) >= m) || (!blok8 && y >= 4 * m) {
                             *v = 0;
                         }
@@ -1128,10 +1135,11 @@ mod arm {
             }
         }
         // 16x16: 12 tür × 3 eşik; 8x16, 4x16: 16 tür × 3; 16x8, 8x8, 4x8: 16 tür × 1 (`eob_half`);
-        // 32'lik aile `DCT_DCT` 7 + 7 + 3 + 7 + 1, `IDTX` 5 × 3; her biri 3 tekrar.
+        // 32'lik aile `DCT_DCT` 7 + 7 + 3 + 7 + 1, `IDTX` 5 × 3; 64'lük aile 7 + 7 + 7 + 7 + 3;
+        // her biri 3 tekrar.
         assert_eq!(
             sayac,
-            (12 * 3 + 2 * 16 * 3 + 3 * 16 + 25 + 15) * 3,
+            (12 * 3 + 2 * 16 * 3 + 3 * 16 + 25 + 15 + 31) * 3,
             "sayaç {sayac}"
         );
     }

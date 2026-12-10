@@ -43,9 +43,9 @@ use core::arch::aarch64::*;
 
 use super::super::giris::{load_i32x4, store_i32x4};
 use super::{
-    ADST, DCT, FLIP, IDEN, IDEN4, IDEN16, KATSAYI, T4X4, T4X8, T4X16, T8X4, T8X8, T8X16, T8X32,
-    T16X8, T16X16, T16X32, T32X8, T32X16, T32X32, devrik4x4h, devrik4x8h, devrik8x8h, h4, h8,
-    katsayi, sifir, yer,
+    ADST, DCT, FLIP, IDEN, IDEN4, IDEN16, KATSAYI, KATSAYI64, T4X4, T4X8, T4X16, T8X4, T8X8, T8X16,
+    T8X32, T16X8, T16X16, T16X32, T16X64, T32X8, T32X16, T32X32, T32X64, T64X16, T64X32, T64X64,
+    dct64_tek_f, devrik4x4h, devrik4x8h, devrik8x8h, h4, h8, katsayi, sifir, yer,
 };
 use crate::dsp::arm::mem::{
     chunk, chunk_mut, load_i16x8, load_u8x8, load_u8x16, store_u8x8, store_u8x16,
@@ -883,6 +883,279 @@ fn iden32<const TX: usize>(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: us
     }
 }
 
+/// `idct64_coeffs` kelebek satırları (`{d0, d1, d2, d3, −d0, −d1, 0, 0}` ×4) `i32` olarak.
+const D64: [i32; 32] = {
+    let mut t = [0i32; 32];
+    let mut i = 0;
+    while i < 32 {
+        t[i] = KATSAYI64[32 + i] as i32;
+        i += 1;
+    }
+    t
+};
+
+/// `inv_dct64_step1_neon` (10 bpc, `.4s`): ilk kelebek `sqrdmulh` (`c` = `KATSAYI64[8b …]`,
+/// `idct64_coeffs · 8 · 2^16`), iki kırpma noktası; `d` = blok `b`'nin kelebek çifti.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct64_adim1_4s<const B: usize>(p: [int32x4_t; 4], d: int32x4x2_t) -> [int32x4_t; 8] {
+    s4!({
+        let c = |i: usize| KATSAYI64[8 * B + i];
+        let t63a = rdmulh(p[0], c(1));
+        let t32a = rdmulh(p[0], c(0));
+        let t62a = rdmulh(p[1], c(2));
+        let t33a = rdmulh(p[1], c(3));
+        let t61a = rdmulh(p[2], c(5));
+        let t34a = rdmulh(p[2], c(4));
+        let t60a = rdmulh(p[3], c(6));
+        let t35a = rdmulh(p[3], c(7));
+
+        let [t32, t33, t34, t35, t60, t61, t62, t63] = kirp([
+            qadd(t32a, t33a),
+            qsub(t32a, t33a),
+            qsub(t35a, t34a),
+            qadd(t35a, t34a),
+            qadd(t60a, t61a),
+            qsub(t60a, t61a),
+            qsub(t63a, t62a),
+            qadd(t63a, t62a),
+        ]);
+
+        // `neg` + `srshr` = eksi sabitli çarpma (şerit 4 / 5 = −d0 / −d1; 32 bit sarmada eş).
+        let t34a = mlq::<4, 5>(t61, d, t34, d);
+        let t61a = mlsq::<1, 0>(t61, d, t34, d);
+        let t33a = mlsq::<1, 0>(t62, d, t33, d);
+        let t62a = mlq::<0, 1>(t62, d, t33, d);
+
+        let [t32a, t35a, t33, t34, t60a, t63a, t61, t62] = kirp([
+            qadd(t32, t35),
+            qsub(t32, t35),
+            qadd(t33a, t34a),
+            qsub(t33a, t34a),
+            qsub(t63, t60),
+            qadd(t63, t60),
+            qsub(t62a, t61a),
+            qadd(t62a, t61a),
+        ]);
+
+        let t61a = mlq::<2, 3>(t61, d, t34, d);
+        let t34a = mlsq::<3, 2>(t61, d, t34, d);
+        let t60 = mlq::<2, 3>(t60a, d, t35a, d);
+        let t35 = mlsq::<3, 2>(t60a, d, t35a, d);
+        [t32a, t33, t34a, t35, t60, t61a, t62, t63a]
+    })
+}
+
+/// 64 noktalı DCT'nin tek yarısı (10 bpc, `.4s`): `inv_dct64_step1` ×4 + `inv_dct64_step2`
+/// (her biri iki kırpma noktası). Çıkış `s[k]` = yuva `32 + k` (bkz. `itx8` `dct64_tek`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct64_tek4s(kt: [int32x4x2_t; 5], mut o: impl FnMut(usize) -> int32x4_t) -> [int32x4_t; 32] {
+    let d = |b: usize| {
+        int32x4x2_t(
+            load_i32x4(chunk(&D64, 8 * b)),
+            load_i32x4(chunk(&D64, 8 * b + 4)),
+        )
+    };
+    let b = [
+        dct64_adim1_4s::<0>([o(0), o(15), o(8), o(7)], d(0)),
+        dct64_adim1_4s::<1>([o(3), o(12), o(11), o(4)], d(1)),
+        dct64_adim1_4s::<2>([o(2), o(13), o(10), o(5)], d(2)),
+        dct64_adim1_4s::<3>([o(1), o(14), o(9), o(6)], d(3)),
+    ];
+    let mut s: [int32x4_t; 32] = acik32!(|k: usize| b[k / 8][k % 8]);
+    s4!(for i in 0..4 {
+        let (a, bb, c, dd) = (s[i], s[15 - i], s[7 - i], s[8 + i]);
+        let (e, f, g, h) = (s[16 + i], s[31 - i], s[23 - i], s[24 + i]);
+        let [t32, t39, t63, t56, t40, t47, t48, t55] = kirp([
+            qadd(a, bb),
+            qsub(a, bb),
+            qadd(c, dd),
+            qsub(c, dd),
+            qsub(f, e),
+            qadd(f, e),
+            qadd(h, g),
+            qsub(h, g),
+        ]);
+
+        let t56a = ml!(kt, t56, 3784, t39, 1567);
+        let t39a = mls!(kt, t56, 1567, t39, 3784);
+        let t40a = ml!(kt, t55, -3784, t40, -1567);
+        let t55a = mls!(kt, t55, 1567, t40, 3784);
+
+        let [t32a, t47a, t39, t40, t48a, t63a, t55, t56] = kirp([
+            qadd(t32, t47),
+            qsub(t32, t47),
+            qadd(t39a, t40a),
+            qsub(t39a, t40a),
+            qsub(t63, t48),
+            qadd(t63, t48),
+            qsub(t56a, t55a),
+            qadd(t56a, t55a),
+        ]);
+
+        s[i] = t32a;
+        s[7 - i] = t39;
+        s[8 + i] = mls!(kt, t55, 2896, t40, 2896);
+        s[15 - i] = mls!(kt, t48a, 2896, t47a, 2896);
+        s[16 + i] = ml!(kt, t48a, 2896, t47a, 2896);
+        s[23 - i] = ml!(kt, t55, 2896, t40, 2896);
+        s[24 + i] = t56;
+        s[31 - i] = t63a;
+    });
+    s
+}
+
+/// 64 sütunlu satır grubu (`inv_txfm_dct_clear{,_scale}_4s_x64` + `inv_txfm_horz_dct_64x4`):
+/// `coeff[x·SH + y0 …]` (32 giriş sütunu) 4 satır okunur ve sıfırlanır, (`OLCEK` ise `rect2`),
+/// çift yarı `idct32` (üst yarı sıfır, `clear_upper8`) + birleştirme kırpması, tek yarı
+/// [`dct64_tek4s`]; `sqadd` / `sqsub` + `srshl −S` + `sqxtn` (= `sqrshrn #S`) + devrik:
+/// 8 × [8 sütun] × 4 satır, satır tablosundaki yerine doğrudan yazılır (dönüş değeri iki 512 B
+/// `memcpy` ile taşınıyordu).
+#[target_feature(enable = "neon")]
+#[inline]
+fn satir64<const S: i32, const OLCEK: bool, const SH: usize>(
+    kt: [int32x4x2_t; 5],
+    coeff: &mut [i32],
+    y0: usize,
+    z: int32x4_t,
+    cikis: &mut [[int16x8_t; 4]; 8],
+) {
+    let coeff = &mut coeff[y0..y0 + 31 * SH + 4];
+    // dav1d `inv_txfm_dct_clear{,_scale}_4s_x64` sırası: çift girişler okunup sıfırlanır ve çift
+    // yarı hesaplanır; tek girişler `step1` bloklarında gerektikçe okunup sıfırlanır.
+    let mut oku = |x: usize| {
+        let v = oku4s(coeff, x * SH);
+        sil4(coeff, x * SH, z);
+        if OLCEK { olcek(v) } else { v }
+    };
+    let cift: [int32x4_t; 16] = core::array::from_fn(|k| oku(2 * k));
+    let sifir32 = vdupq_n_s32(0);
+    let e = s4!(kirp(idct32!(
+        kt,
+        acik32!(|k: usize| if k < 16 { cift[k] } else { sifir32 })
+    )));
+    let s = dct64_tek4s(kt, |k: usize| oku(2 * k + 1));
+    for (c, cc) in cikis.iter_mut().enumerate() {
+        let o: [int32x4_t; 8] = core::array::from_fn(|i| {
+            let j = 8 * c + i;
+            s4!(if j < 32 {
+                qadd(e[j], s[31 - j])
+            } else {
+                qsub(e[63 - j], s[j - 32])
+            })
+        });
+        *cc = daralt_devrik::<S>(o);
+    }
+}
+
+/// `inv_txfm_add_vert_dct_8x64_neon` (10 bpc): `.8h` 64 noktalı DCT, girişler satır
+/// tablosundan gerektikçe okunur (dav1d `inv_txfm_dct_8h_x64` sırası: çift yarı `idct32`, sonra tek
+/// yarı `itx8` `dct64_tek_f`); `j` / `63 − j` 4'er satırlık çiftler hâlinde `srshr #4` + `usqadd` +
+/// `smin`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn dikey64(
+    kt: [int16x8_t; 5],
+    dst: &mut [u8],
+    ds: usize,
+    x0: usize,
+    r: impl Fn(usize) -> int16x8_t,
+) {
+    let z = vdupq_n_s16(0);
+    let e = h8!(idct32!(
+        kt,
+        acik32!(|k: usize| if k < 16 { r(2 * k) } else { z })
+    ));
+    let s = dct64_tek_f(kt, |k: usize| r(2 * k + 1));
+    h8!(for q in 0..8 {
+        let a = [0, 1, 2, 3].map(|i| vrshrq_n_s16::<4>(qadd(e[4 * q + i], s[31 - 4 * q - i])));
+        ekle8w!(&mut *dst, ds, x0, 4 * q; a);
+        let b = [0, 1, 2, 3].map(|i| vrshrq_n_s16::<4>(qsub(e[4 * q + 3 - i], s[28 - 4 * q + i])));
+        ekle8w!(&mut *dst, ds, x0, 60 - 4 * q; b);
+    });
+}
+
+/// 64'lük aile (`inv_txfm_add_dct_dct_{64x64,64x32,64x16,32x64,16x64}_16bpc_neon`): 4 satırlık
+/// gruplarda yatay geçiş (`eob_32x32` / `eob_16x32`; atlanan gruplar sıfırlanır, satır
+/// tablosunda sıfır), 8 sütunluk gruplarda dikey geçiş. 64x64 / 64x16 `#2`, 64x32 `rect2` + `#1`,
+/// 32x64 `rect2` + `#1` (`horz_scale_dct_32x4`), 16x64 `#2` (`horz_16x4`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn dct64<const TX: usize>(dst: &mut [u8], ds: usize, coeff: &mut [i32], eob: usize) {
+    let (kt, k32) = (katsayi(true), katsayi32(true));
+    let z = sifir();
+    let esik = esik32(if matches!(TX, T64X16 | T16X64) {
+        T16X32
+    } else {
+        T32X32
+    });
+    let atla = |g: usize| g > 0 && eob < esik[g - 1];
+    match TX {
+        T64X64 | T64X32 | T64X16 => {
+            let mut gr = [[[vdupq_n_s16(0); 4]; 8]; 8];
+            let sh = if TX == T64X16 { 16 } else { 32 };
+            for (g, gg) in gr.iter_mut().enumerate().take(sh / 4) {
+                if atla(g) {
+                    for x in 0..32 {
+                        sil4(coeff, x * sh + 4 * g, z);
+                    }
+                    continue;
+                }
+                match TX {
+                    T64X64 => satir64::<2, false, 32>(k32, coeff, 4 * g, z, gg),
+                    T64X32 => satir64::<1, true, 32>(k32, coeff, 4 * g, z, gg),
+                    _ => satir64::<2, false, 16>(k32, coeff, 4 * g, z, gg),
+                }
+            }
+            let al = |c: usize, y: usize| gr[y / 4][c][y % 4];
+            for c in 0..8 {
+                match TX {
+                    T64X64 => dikey64(kt, &mut *dst, ds, 8 * c, |y: usize| al(c, y)),
+                    T64X32 => dikey32(kt, &mut *dst, ds, 8 * c, |y: usize| al(c, y)),
+                    _ => {
+                        let v = h8!(tx16!(kt, DCT, acik16!(|y: usize| al(c, y))));
+                        ekle8w!(&mut *dst, ds, 8 * c, 0; acik16!(|i: usize| vrshrq_n_s16::<4>(v[i])));
+                    }
+                }
+            }
+        }
+        T32X64 => {
+            let mut gr = [[[vdupq_n_s16(0); 4]; 4]; 8];
+            for (g, gg) in gr.iter_mut().enumerate() {
+                if atla(g) {
+                    for x in 0..32 {
+                        sil4(coeff, x * 32 + 4 * g, z);
+                    }
+                    continue;
+                }
+                *gg = satir32::<1, true, 32>(k32, coeff, 4 * g, z);
+            }
+            let al = |c: usize, y: usize| gr[y / 4][c][y % 4];
+            for c in 0..4 {
+                dikey64(kt, &mut *dst, ds, 8 * c, |y: usize| al(c, y));
+            }
+        }
+        _ => {
+            // TX_16X64: `inv_txfm_horz_16x4` (ölçeksiz, `#2`).
+            let mut gr = [[[vdupq_n_s16(0); 4]; 2]; 8];
+            for (g, gg) in gr.iter_mut().enumerate() {
+                if atla(g) {
+                    for x in 0..16 {
+                        sil4(coeff, x * 32 + 4 * g, z);
+                    }
+                    continue;
+                }
+                *gg = satir16::<DCT, 2, false>(k32, coeff, 32, 4 * g, z);
+            }
+            let al = |c: usize, y: usize| gr[y / 4][c][y % 4];
+            for c in 0..2 {
+                dikey64(kt, &mut *dst, ds, 8 * c, |y: usize| al(c, y));
+            }
+        }
+    }
+}
+
 /// `idct_dc w, h, shift` (10 bpc) + `idct_dc_w*`: yalnız `coeff[0]` okunur ve sıfırlanır;
 /// `.4s` `sqrdmulh 2896·8·2^16` (2:1 dikdörtgende bir kez daha), `sqrshrn #shift`, `.8h`
 /// `sqrdmulh 2896·8`, `srshr #4`, bütün `w × h` piksele `usqadd` + `smin 0x3ff`.
@@ -953,6 +1226,15 @@ pub(in crate::dsp::arm) fn govde<const TX: usize, const TP: usize>(
         };
     }
     match TP {
+        // 64'lük ailede yalnız `DCT_DCT` desteklenir (`is_supported`).
+        _ if matches!(TX, T64X64 | T64X32 | T32X64 | T64X16 | T16X64) => match TX {
+            T64X64 if eob == 0 => dc::<64, 64, 2>(dst, ds, coeff),
+            T64X32 if eob == 0 => dc::<64, 32, 1>(dst, ds, coeff),
+            T32X64 if eob == 0 => dc::<32, 64, 1>(dst, ds, coeff),
+            T64X16 if eob == 0 => dc::<64, 16, 2>(dst, ds, coeff),
+            T16X64 if eob == 0 => dc::<16, 64, 2>(dst, ds, coeff),
+            _ => dct64::<TX>(dst, ds, coeff, eob),
+        },
         _ if matches!(TX, T32X32 | T16X32 | T32X16 | T8X32 | T32X8) => match (TP, TX) {
             // 32'lik ailede yalnız `DCT_DCT` (0) ve `IDTX` (9) desteklenir (`is_supported`).
             (9, _) => iden32::<TX>(dst, ds, coeff, eob),
