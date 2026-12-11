@@ -22,7 +22,7 @@ use crate::dsp::x86::msac::{MASK_LT, MIN_PROB, uv4};
 use crate::entropy::msac::ctx_refill_val;
 use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
 #[cfg(not(feature = "msac-trace"))]
-use core::arch::x86_64::_mm256_setzero_si256;
+use core::arch::x86_64::{__m128i, _mm256_setzero_si256};
 use core::arch::x86_64::{
     _mm_add_epi16, _mm_and_si128, _mm_avg_epu16, _mm_blendv_epi8, _mm_cmpeq_epi16,
     _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_insert_epi16, _mm_max_epu16, _mm_movemask_epi8,
@@ -244,6 +244,212 @@ fn hi_tok_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
         store_u16x4(cdf, _mm_insert_epi16::<3>(m0, count as i32));
     }
     tok
+}
+
+/// Yazmaçta tutulan msac durumu (`MsacContext`'in `pos/dif/rng/cnt` alanları) ve
+/// sabit `n_symbols` için hazır vektörler: palet sıkı döngüleri bunu kopyalayıp
+/// simge simge ilerletir, sonda geri yazar.
+#[cfg(not(feature = "msac-trace"))]
+struct AdaptYazmac<'b> {
+    buf: &'b [u8],
+    pos: usize,
+    dif: u64,
+    rng: u32,
+    cnt: i32,
+    update: bool,
+    nsym: usize,
+    rate_taban: u32,
+    min_p: __m128i,
+    mask_lt: __m128i,
+    sel: __m128i,
+}
+
+#[cfg(not(feature = "msac-trace"))]
+impl<'b> AdaptYazmac<'b> {
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    #[inline]
+    fn yeni(s: &MsacContext<'b>, nsym: usize) -> Self {
+        Self {
+            buf: s.buf,
+            pos: s.pos,
+            dif: s.dif,
+            rng: s.rng,
+            cnt: s.cnt,
+            update: s.allow_update_cdf,
+            nsym,
+            rate_taban: 4 + u32::from(nsym > 2),
+            min_p: load_u16x8(chunk::<u16, 8>(&MIN_PROB[nsym], 0)),
+            mask_lt: load_u16x8(chunk::<u16, 8>(&MASK_LT[nsym], 0)),
+            sel: _mm_cmpeq_epi16(
+                _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7),
+                _mm_set1_epi16(nsym as i16),
+            ),
+        }
+    }
+
+    fn geri_yaz(&self, s: &mut MsacContext<'_>) {
+        s.pos = self.pos;
+        s.dif = self.dif;
+        s.rng = self.rng;
+        s.cnt = self.cnt;
+    }
+
+    /// Tek simge: `N8 = false` [`adapt4_avx2`], `N8 = true` [`adapt8_avx2`] ile
+    /// birebir (aralık denetimi ve CDF güncellemesi dahil); CDF satırı
+    /// `cells[at..at + 8]`.
+    #[target_feature(enable = "avx2,bmi1,bmi2")]
+    #[inline]
+    fn simge<const N8: bool>(&mut self, cells: &mut [u16], at: usize) -> usize {
+        let nsym = self.nsym;
+        let m0 = if N8 {
+            load_u16x8(chunk::<u16, 8>(cells, at))
+        } else {
+            load_u16x4(chunk::<u16, 4>(cells, at))
+        };
+        let rng = self.rng;
+        let dif = self.dif;
+        let r_vec = _mm_set1_epi16((rng & 0xff00) as i16);
+        let c_vec = _mm_set1_epi16((dif >> 48) as i16);
+        let q = _mm_slli_epi16(_mm_srli_epi16(m0, 6), 7);
+        let v = _mm_add_epi16(_mm_mulhi_epu16(q, r_vec), self.min_p);
+        let eq = _mm_cmpeq_epi16(_mm_max_epu16(v, c_vec), c_vec);
+        let mask = _mm_movemask_epi8(eq) as u32;
+        let val = ((mask.trailing_zeros() >> 1) as usize).min(nsym);
+        let (u_val, v_val) = if N8 {
+            let mut v_arr = [0u16; 9];
+            store_u16x8(chunk_mut::<u16, 8>(&mut v_arr, 1), v);
+            v_arr[0] = rng as u16;
+            (u32::from(v_arr[val]), u32::from(v_arr[val + 1]))
+        } else {
+            uv4(_mm_cvtsi128_si64(v) as u64, rng, val)
+        };
+        // `MsacContext::symbol_interval` + `ctx_norm_ctx` (yazmaçta).
+        let new_dif = dif.wrapping_sub(u64::from(v_val) << 48);
+        let range = u_val.wrapping_sub(v_val);
+        if !(range <= rng && (new_dif >> 48) < u64::from(range)) {
+            return 0;
+        }
+        let d = 15 ^ (31 ^ range.leading_zeros());
+        let old_cnt = self.cnt;
+        self.dif = new_dif << d;
+        self.rng = range << d;
+        self.cnt = old_cnt - d as i32;
+        if (old_cnt as u32) < d {
+            (self.pos, self.dif, self.cnt) = ctx_refill_val(self.buf, self.pos, self.dif, self.cnt);
+        }
+        if self.update {
+            let count = u32::from(cells[at + nsym]);
+            let rate = (self.rate_taban + (count >> 4)).min(31);
+            let rate_v = _mm_cvtsi32_si128(rate as i32);
+            let target = _mm_avg_epu16(_mm_set1_epi16(-1), eq);
+            let diff = _mm_sra_epi16(_mm_sub_epi16(target, m0), rate_v);
+            let delta = _mm_sub_epi16(diff, eq);
+            let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, self.mask_lt));
+            let yeni = _mm_blendv_epi8(
+                m0_new,
+                _mm_set1_epi16((count + u32::from(count < 32)) as i16),
+                self.sel,
+            );
+            if N8 {
+                store_u16x8(chunk_mut::<u16, 8>(cells, at), yeni);
+            } else {
+                store_u16x4(chunk_mut::<u16, 4>(cells, at), yeni);
+            }
+        }
+        val
+    }
+}
+
+/// Palet indekslerinin tek geçişli dalga cephesi çözümü (genel palet,
+/// `3 <= pal_sz <= 8`): her konumda `konum` bağlamı ve renk çözüm verisini
+/// verir, simge yazmaçtaki msac durumuyla çözülür ve `coz` ile bulunan renk
+/// `pal_tmp`'ye yazılır (`read_pal_indices`'in genel dalı ile birebir).
+#[cfg(not(feature = "msac-trace"))]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2,bmi1,bmi2")]
+fn pal_dalga_avx2_core<const N8: bool, R, K, C>(
+    s: &mut MsacContext<'_>,
+    cells: &mut [u16],
+    cdf_taban: usize,
+    pal_tmp: &mut [u8],
+    pal_sz: usize,
+    w4: usize,
+    h4: usize,
+    stride: usize,
+    konum: K,
+    coz: C,
+) where
+    R: Copy,
+    K: Fn(&[u8], usize, usize, bool, bool) -> (u8, R),
+    C: Fn(R, usize) -> u8,
+{
+    let nsym = if N8 {
+        (pal_sz - 1).min(7)
+    } else {
+        (pal_sz - 1).min(3)
+    };
+    let mut y = AdaptYazmac::yeni(s, nsym);
+    for i in 1..4 * (w4 + h4) - 1 {
+        let first = i.min(w4 * 4 - 1);
+        let last = i.saturating_sub(h4 * 4 - 1);
+        let mut have_top = i > first;
+        let mut base = first + (i - first) * stride;
+        let mut j = first;
+        loop {
+            let (c, r) = konum(pal_tmp, base, stride, j > 0, have_top);
+            let val = y.simge::<N8>(cells, cdf_taban + usize::from(c) * 8);
+            pal_tmp[base] = coz(r, val);
+            if j == last {
+                break;
+            }
+            j -= 1;
+            have_top = true;
+            base = base + stride - 1;
+        }
+    }
+    y.geri_yaz(s);
+}
+
+/// [`pal_dalga_avx2_core`] girişi (AVX2+BMI1+BMI2): `pal_sz <= 4` için
+/// 4 şeritli, aksi hâlde 8 şeritli gövde.
+#[cfg(not(feature = "msac-trace"))]
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub fn pal_dalga_avx2<R, K, C>(
+    _token: Avx2Token,
+    s: &mut MsacContext<'_>,
+    cells: &mut [u16],
+    cdf_taban: usize,
+    pal_tmp: &mut [u8],
+    pal_sz: usize,
+    w4: usize,
+    h4: usize,
+    stride: usize,
+    konum: K,
+    coz: C,
+) where
+    R: Copy,
+    K: Fn(&[u8], usize, usize, bool, bool) -> (u8, R),
+    C: Fn(R, usize) -> u8,
+{
+    // SAFETY: (1) ISA: `_token` (`Avx2Token`) `AVX2 + BMI1 + BMI2` yetkisinin
+    // CPUID ve XCR0 üzerinden doğrulandığını kanıtlar; çekirdek yalnız
+    // `avx2,bmi1,bmi2` ister.
+    // (2) sınır: CDF satırları `chunk`/`chunk_mut`, palet tamponu ve bit akışı
+    // sınır denetimli dilim erişimiyle okunur/yazılır; dizinleme taşamaz.
+    // (3) hizalama/takma ad: yükleme/saklama hizasız `load_u16x4/8` ve
+    // `store_u16x4/8` yardımcılarıyla, ayrık `&mut` referanslar üzerinden yapılır.
+    unsafe {
+        if pal_sz <= 4 {
+            pal_dalga_avx2_core::<false, R, K, C>(
+                s, cells, cdf_taban, pal_tmp, pal_sz, w4, h4, stride, konum, coz,
+            );
+        } else {
+            pal_dalga_avx2_core::<true, R, K, C>(
+                s, cells, cdf_taban, pal_tmp, pal_sz, w4, h4, stride, konum, coz,
+            );
+        }
+    }
 }
 
 /// `dav1d_msac_decode_symbol_adapt4` (AVX2+BMI1+BMI2, `1 <= n_symbols <= 3`, `cdf.len() >= 4`).

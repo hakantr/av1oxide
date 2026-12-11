@@ -7146,13 +7146,22 @@ impl<'a> Dec<'a> {
                 }
             }
         } else {
+            // AVX2: dalga cephesinin tamamı tek çekirdekte, msac durumu yazmaçta
+            // (konum başına ISA seçimi ve çağrı yok).
+            let yapildi = msac.pal_dalga(
+                cells,
+                cm_base,
+                &mut pal_tmp,
+                pal_sz,
+                w4,
+                h4,
+                stride,
+                |p: &[u8], b, s, hl, ht| palet_konum(p, b, s, hl, ht, palette_mask),
+                |row: u64, k| (row >> (8 * (k & 7))) as u8,
+            );
             // Köşegen (dalga cephesi) sırası: her konum bağlamı ve sıralı renk
             // satırını hesaplar, simgeyi çözer, rengi yerleştirir (ara dizi yok).
-            for i in if pal_sz == 2 {
-                1..1
-            } else {
-                1..4 * (w4 + h4) - 1
-            } {
+            for i in if yapildi { 1..1 } else { 1..4 * (w4 + h4) - 1 } {
                 let first = i.min(w4 * 4 - 1);
                 let last = i.saturating_sub(h4 * 4 - 1);
                 let mut have_top = i > first;
@@ -16035,6 +16044,133 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `MsacContext::pal_dalga` (AVX2, msac durumu yazmaçta): palet indeksleri,
+    /// CDF güncellemeleri ve bit akışı durumu konum konum çözümle (skaler ve
+    /// algılanan ISA) birebir aynı.
+    #[test]
+    fn palet_dalga_cekirdegi_konum_konum_cozumle_ayni() {
+        use crate::{cpu::CpuFlags, dsp::DspDispatch, entropy::msac::MsacIsa};
+
+        fn konum_konum(
+            msac: &mut MsacContext<'_>,
+            cells: &mut [u16],
+            pal_tmp: &mut [u8],
+            pal_sz: usize,
+            w4: usize,
+            h4: usize,
+            stride: usize,
+        ) {
+            let palette_mask = (1u16 << pal_sz) - 1;
+            for i in 1..4 * (w4 + h4) - 1 {
+                let first = i.min(w4 * 4 - 1);
+                let last = i.saturating_sub(h4 * 4 - 1);
+                let mut have_top = i > first;
+                let mut base = first + (i - first) * stride;
+                let mut j = first;
+                loop {
+                    let (ctx, row) =
+                        palet_konum(pal_tmp, base, stride, j > 0, have_top, palette_mask);
+                    let cdf_row = &mut cells[usize::from(ctx) * 8..];
+                    let k = if pal_sz <= 4 {
+                        msac.decode_symbol_adapt4(cdf_row, pal_sz - 1)
+                    } else {
+                        msac.decode_symbol_adapt8(cdf_row, pal_sz - 1)
+                    };
+                    pal_tmp[base] = (row >> (8 * (k & 7))) as u8;
+                    if j == last {
+                        break;
+                    }
+                    j -= 1;
+                    have_top = true;
+                    base = base + stride - 1;
+                }
+            }
+        }
+
+        if cfg!(miri) {
+            return;
+        }
+        let isa = DspDispatch::select(CpuFlags::detect()).msac_isa();
+        let mut durum = 0x9e37_79b9_7f4a_7c15u64;
+        let mut sonraki = move || {
+            durum ^= durum << 13;
+            durum ^= durum >> 7;
+            durum ^= durum << 17;
+            durum
+        };
+        let mut cekirdek = 0;
+        for tur in 0..600 {
+            let pal_sz = 3 + (sonraki() % 6) as usize;
+            let w4 = 1 + (sonraki() % 4) as usize;
+            let h4 = 1 + (sonraki() % 4) as usize;
+            let stride = (w4 + (sonraki() % 2) as usize) * 4;
+            let veri: Vec<u8> = (0..(sonraki() % 600) as usize)
+                .map(|_| sonraki() as u8)
+                .collect();
+            let mut cells = [0u16; 5 * 8];
+            for satir in cells.as_chunks_mut::<8>().0 {
+                let n = pal_sz - 1;
+                for c in &mut satir[..n] {
+                    *c = (1 + sonraki() % 32767) as u16;
+                }
+                satir[..n].sort_unstable_by(|a, b| b.cmp(a));
+                satir[n] = (sonraki() % 33) as u16;
+            }
+            let mut pal = vec![0u8; stride * h4 * 4];
+            pal[0] = (sonraki() % pal_sz as u64) as u8;
+            let guncelleme_yok = tur % 7 == 0;
+
+            let mut beklenen = (pal.clone(), cells);
+            let mut ref_msac = MsacContext::init_with_isa(&veri, guncelleme_yok, MsacIsa::Scalar);
+            konum_konum(
+                &mut ref_msac,
+                &mut beklenen.1,
+                &mut beklenen.0,
+                pal_sz,
+                w4,
+                h4,
+                stride,
+            );
+            for deneme_isa in [MsacIsa::Scalar, isa] {
+                let mut m = MsacContext::init_with_isa(&veri, guncelleme_yok, deneme_isa);
+                let (mut p, mut c) = (pal.clone(), cells);
+                let palette_mask = (1u16 << pal_sz) - 1;
+                if m.pal_dalga(
+                    &mut c,
+                    0,
+                    &mut p,
+                    pal_sz,
+                    w4,
+                    h4,
+                    stride,
+                    |q: &[u8], b, s, hl, ht| palet_konum(q, b, s, hl, ht, palette_mask),
+                    |row: u64, k| (row >> (8 * (k & 7))) as u8,
+                ) {
+                    cekirdek += 1;
+                } else {
+                    konum_konum(&mut m, &mut c, &mut p, pal_sz, w4, h4, stride);
+                }
+                assert_eq!(p, beklenen.0, "tur {tur} {deneme_isa:?}: palet indeksleri");
+                assert_eq!(c, beklenen.1, "tur {tur} {deneme_isa:?}: CDF");
+                assert_eq!(
+                    (m.dif(), m.rng(), m.cnt(), m.buf_pos()),
+                    (
+                        ref_msac.dif(),
+                        ref_msac.rng(),
+                        ref_msac.cnt(),
+                        ref_msac.buf_pos()
+                    ),
+                    "tur {tur} {deneme_isa:?}: msac durumu"
+                );
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+        if matches!(isa, MsacIsa::Avx2(..)) {
+            assert!(cekirdek > 0, "AVX2 çekirdeği hiç çalışmadı");
+        }
+        let _ = cekirdek;
     }
 
     #[test]

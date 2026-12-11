@@ -534,6 +534,42 @@ impl<'a> MsacContext<'a> {
         val
     }
 
+    /// Genel palet indekslerinin (`3 <= pal_sz <= 8`) dalga cephesi çözümü, msac
+    /// durumu yazmaçta (dav1d `read_pal_indices` genel dalı): `konum` bir konumun
+    /// bağlamını ve renk çözüm verisini, `coz` çözülen simgeden rengi verir.
+    /// Yalnız AVX2 yolunda yapılır ve `true` döner; aksi hâlde hiçbir şey
+    /// yapmadan `false` döner (çağıran simge simge çözer).
+    #[allow(clippy::too_many_arguments, unused_variables)]
+    #[inline(always)]
+    pub(crate) fn pal_dalga<R, K, C>(
+        &mut self,
+        cells: &mut [u16],
+        cdf_taban: usize,
+        pal_tmp: &mut [u8],
+        pal_sz: usize,
+        w4: usize,
+        h4: usize,
+        stride: usize,
+        konum: K,
+        coz: C,
+    ) -> bool
+    where
+        R: Copy,
+        K: Fn(&[u8], usize, usize, bool, bool) -> (u8, R),
+        C: Fn(R, usize) -> u8,
+    {
+        #[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+        if let MsacIsa::Avx2(_, t_avx2) = self.isa
+            && (3..=8).contains(&pal_sz)
+        {
+            crate::dsp::x86::msac_avx2::pal_dalga_avx2(
+                t_avx2, self, cells, cdf_taban, pal_tmp, pal_sz, w4, h4, stride, konum, coz,
+            );
+            return true;
+        }
+        false
+    }
+
     /// `dav1d_msac_decode_symbol_adapt16` (`msac.h:37-40`, `msac.asm:267,617`):
     /// `1 <= n_symbols <= 15` ve `cdf.len() >= 16` için 16-şeritli SSE2/AVX2/NEON hızlı yolu.
     #[inline(always)]
