@@ -996,31 +996,34 @@ fn iki_kod(b: &[u32; 3], i: u32) -> [u8; 2] {
     [k[0], k[1]]
 }
 
-/// Bölge kelimesinden `n` kenarın sınıf bitleri (LF-4 L3; satır içi `sutun_bitleri` /
-/// `satir_bitleri`): `DIR` 0 → `gx` sütunu, `gy..gy + n` satırları; 1 → `gy` satırı,
-/// `gx..gx + n` sütunları. Çağıran parçayı bölge içinde tutar (`DIR` 0: `py + n <= 1 << shy`,
-/// `DIR` 1: `gx` bölge başı, `n <= 1 << shx`); bölge yoksa boş.
+/// Bölge satırı `sby`'nin bölgeleri (`m.w` adet; dışarıdaysa boş dilim). Tarama bu dilimde
+/// yürür (dav1d `lflvl[x]` işaretçisi gibi); bölge dizini her birimde yeniden hesaplanmaz.
 #[inline(always)]
-fn bolge_bitleri<const DIR: usize>(m: &LfMask<'_>, gx: usize, gy: usize, n: usize) -> [u32; 3] {
-    let gy = gy + m.y_ofs;
-    let Some(r) = m.sb.get((gy >> m.shy) * m.w + (gx >> m.shx)) else {
-        return [0; 3];
-    };
-    let px = gx & ((1usize << m.shx) - 1);
-    let py = gy & ((1usize << m.shy) - 1);
-    let (pos, bit) = if DIR == 0 { (px, py) } else { (py, px) };
-    let valid = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
-    if m.uv {
-        [
-            (r.uv[DIR][0][pos] >> bit) & valid,
-            (r.uv[DIR][1][pos] >> bit) & valid,
-            0,
-        ]
-    } else {
+fn bolge_satiri<'a>(m: &LfMask<'a>, sby: usize) -> &'a [crate::dsp::lf::Av1Filter] {
+    m.sb.get(sby * m.w..)
+        .map_or(&[], |s| s.get(..m.w).unwrap_or(s))
+}
+
+/// Bölge `r`'nin `[DIR][sınıf][pos]` sözcükleri `>> bit & valid` (`PLANE` derleme zamanında).
+#[inline(always)]
+fn bolge_sozcuk<const PLANE: usize, const DIR: usize>(
+    r: &crate::dsp::lf::Av1Filter,
+    pos: usize,
+    bit: usize,
+    valid: u32,
+) -> [u32; 3] {
+    let pos = pos & 31;
+    if PLANE == 0 {
         [
             (r.y[DIR][0][pos] >> bit) & valid,
             (r.y[DIR][1][pos] >> bit) & valid,
             (r.y[DIR][2][pos] >> bit) & valid,
+        ]
+    } else {
+        [
+            (r.uv[DIR][0][pos] >> bit) & valid,
+            (r.uv[DIR][1][pos] >> bit) & valid,
+            0,
         ]
     }
 }
@@ -1043,6 +1046,7 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
     y0: usize,
     count: usize,
 ) {
+    debug_assert_eq!(mask.uv, PLANE == 1);
     let end = y0 + count;
     // 8 bpc grup kurulum tabloları (çağrı başına bir kez; dav1d `lpf_func` önsözü).
     let t8 = if BPC == 8 {
@@ -1051,12 +1055,23 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
         None
     };
     if DIR == 0 {
+        // Bölge satırı dış, sütun iç (dav1d: SB satırı içinde sütun başı çağrı). Bölge
+        // satırları ayrık piksel satırlarıdır; sütun kenarı süzmesi yalnız kendi satırlarını
+        // değiştirdiğinden sıra değişimi sonucu etkilemez (sütunlar yine soldan sağa).
         let my = (1usize << mask.shy) - 1;
-        for gx in 1..w4 {
-            let mut rs = y0;
-            while rs < end {
-                let n = (end - rs).min(my + 1 - ((rs + mask.y_ofs) & my));
-                let b = bolge_bitleri::<0>(&mask, gx, rs, n);
+        let mx = (1usize << mask.shx) - 1;
+        let mut rs = y0;
+        while rs < end {
+            let gyy = rs + mask.y_ofs;
+            let n = (end - rs).min(my + 1 - (gyy & my));
+            let bit = gyy & my;
+            let valid = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+            let satir = bolge_satiri(&mask, gyy >> mask.shy);
+            for gx in 1..w4 {
+                let Some(r) = satir.get(gx >> mask.shx) else {
+                    break;
+                };
+                let b = bolge_sozcuk::<PLANE, 0>(r, gx & mx, bit, valid);
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
@@ -1108,16 +1123,23 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
                         sinif_kodu(&b, i),
                     );
                 }
-                rs += n;
             }
+            rs += n;
         }
     } else {
         let wr = 1usize << mask.shx;
+        let my = (1usize << mask.shy) - 1;
         for gy in y0.max(1)..end {
+            let gyy = gy + mask.y_ofs;
+            let satir = bolge_satiri(&mask, gyy >> mask.shy);
+            let py = gyy & my;
             let mut gx0 = 0usize;
             while gx0 < w4 {
                 let n = (w4 - gx0).min(wr);
-                let b = bolge_bitleri::<1>(&mask, gx0, gy, n);
+                let valid = if n >= 32 { u32::MAX } else { (1u32 << n) - 1 };
+                let b = satir
+                    .get(gx0 >> mask.shx)
+                    .map_or([0; 3], |r| bolge_sozcuk::<PLANE, 1>(r, py, 0, valid));
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
