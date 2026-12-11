@@ -61,10 +61,7 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
     };
-    let update = s.allow_update_cdf;
-    ctx_norm_ctx(s, new_dif, new_rng);
-
-    if update {
+    if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
         let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
@@ -86,6 +83,7 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
         store_u16x4(cdf, yeni);
     }
 
+    ctx_norm_ctx(s, new_dif, new_rng);
     val
 }
 
@@ -116,10 +114,7 @@ fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
     };
-    let update = s.allow_update_cdf;
-    ctx_norm_ctx(s, new_dif, new_rng);
-
-    if update {
+    if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
         let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
@@ -141,6 +136,7 @@ fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
         store_u16x8(cdf, yeni);
     }
 
+    ctx_norm_ctx(s, new_dif, new_rng);
     val
 }
 
@@ -171,10 +167,7 @@ fn adapt16_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
     let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
         return 0;
     };
-    let update = s.allow_update_cdf;
-    ctx_norm_ctx(s, new_dif, new_rng);
-
-    if update {
+    if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
         let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
@@ -196,6 +189,7 @@ fn adapt16_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
         store_u16x16(cdf, yeni);
     }
 
+    ctx_norm_ctx(s, new_dif, new_rng);
     val
 }
 
