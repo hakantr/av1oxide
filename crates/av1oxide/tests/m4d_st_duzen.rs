@@ -188,7 +188,8 @@ fn st_duzeni_eski_duzenle_bit_ayni() {
         }
     }
     m4d_kipi_ayarla(255);
-    if gordu {
+    // `msac-trace` sembol izi karo sırasına bağlıdır: iz açıkken ST düzeni kapalıdır (eski düzen).
+    if gordu && !cfg!(feature = "msac-trace") {
         assert!(kullanildi > 0, "ST düzeni hiçbir karede denenmedi");
     }
 }
