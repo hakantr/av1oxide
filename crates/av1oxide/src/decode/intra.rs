@@ -874,6 +874,21 @@ fn splat_n<T: Copy, const N: usize>(slice: &mut [T], off: usize, val: T) {
     slice[off..off + N].copy_from_slice(&[val; N]);
 }
 
+/// 2'nin kuvveti boylu bağlam dolgusu: boy `1 << log2` (`0..=5`) için sabit `N`'li
+/// tek saklama (dav1d `dav1d_memset_pow2[ulog2(n)]`); boy çağıranın bildiği
+/// blok/tx boyutundan gelir (sayaçla eşleme yok).
+#[inline(always)]
+fn fill_pow2<T: Copy>(slice: &mut [T], off: usize, log2: usize, val: T) {
+    match log2 {
+        0 => splat_n::<T, 1>(slice, off, val),
+        1 => splat_n::<T, 2>(slice, off, val),
+        2 => splat_n::<T, 4>(slice, off, val),
+        3 => splat_n::<T, 8>(slice, off, val),
+        4 => splat_n::<T, 16>(slice, off, val),
+        _ => splat_n::<T, 32>(slice, off, val),
+    }
+}
+
 /// Küçük komşuluk bağlam dilimlerini (`1..=32` eleman) `_memset` kütüphane
 /// çağrısına düşmeden sabit genişlikli yazmaç saklamalarıyla doldurur.
 #[inline(always)]
@@ -4236,13 +4251,14 @@ impl<'a> Dec<'a> {
                 let bx8 = (self.bx & 31) >> 1;
                 let by8 = (self.by & 31) >> 1;
                 let ai = self.bx >> 5;
-                fill_small(
+                let l2 = 4 - usize::from(bl);
+                fill_pow2(
                     &mut self.blocks.above[self.above_base + ai].partition,
                     bx8,
-                    hsz,
+                    l2,
                     al,
                 );
-                fill_small(&mut self.blocks.left.partition, by8, hsz, al_left);
+                fill_pow2(&mut self.blocks.left.partition, by8, l2, al_left);
             }
             return Ok(());
         }
@@ -4286,13 +4302,14 @@ impl<'a> Dec<'a> {
                 let bx8 = (self.bx & 31) >> 1;
                 let by8 = (self.by & 31) >> 1;
                 let ai = self.bx >> 5;
-                fill_small(
+                let l2 = 4 - usize::from(bl);
+                fill_pow2(
                     &mut self.blocks.above[self.above_base + ai].partition,
                     bx8,
-                    hsz,
+                    l2,
                     al,
                 );
-                fill_small(&mut self.blocks.left.partition, by8, hsz, al_left);
+                fill_pow2(&mut self.blocks.left.partition, by8, l2, al_left);
             }
             return Ok(());
         }
@@ -4338,13 +4355,14 @@ impl<'a> Dec<'a> {
             let bx8 = (self.bx & 31) >> 1;
             let by8 = (self.by & 31) >> 1;
             let ai = self.bx >> 5;
-            fill_small(
+            let l2 = 4 - usize::from(bl);
+            fill_pow2(
                 &mut self.blocks.above[self.above_base + ai].partition,
                 bx8,
-                hsz,
+                l2,
                 al,
             );
-            fill_small(&mut self.blocks.left.partition, by8, hsz, al_left);
+            fill_pow2(&mut self.blocks.left.partition, by8, l2, al_left);
         }
         Ok(())
     }
@@ -7547,16 +7565,19 @@ impl<'a> Dec<'a> {
             }
         } else if !switchable || b.skip {
             if switchable {
-                let nw = 1usize << b_dim[2];
-                let nh = 1usize << b_dim[3];
                 let above_idx = self.above_base + ai;
-                fill_small(
+                fill_pow2(
                     &mut self.blocks.above[above_idx].tx,
                     bx4,
-                    nw,
+                    usize::from(b_dim[2]),
                     b_dim[2] as i8,
                 );
-                fill_small(&mut self.blocks.left.tx, by4, nh, b_dim[3] as i8);
+                fill_pow2(
+                    &mut self.blocks.left.tx,
+                    by4,
+                    usize::from(b_dim[3]),
+                    b_dim[3] as i8,
+                );
             }
             b.uvtx = t::MAX_TXFM_SIZE_FOR_BS[usize::from(bs)][layout_idx];
         } else {
@@ -7792,24 +7813,27 @@ impl<'a> Dec<'a> {
             let bx4 = self.bx & 31;
             let by4 = self.by & 31;
             let ai = self.bx >> 5;
-            let nw = 1usize << b_dim[2];
-            let nh = 1usize << b_dim[3];
             let above_idx = self.above_base + ai;
-            fill_small(&mut self.blocks.above[above_idx].lcoef, bx4, nw, 0x40);
-            fill_small(&mut self.blocks.left.lcoef, by4, nh, 0x40);
+            fill_pow2(
+                &mut self.blocks.above[above_idx].lcoef,
+                bx4,
+                usize::from(b_dim[2]),
+                0x40,
+            );
+            fill_pow2(
+                &mut self.blocks.left.lcoef,
+                by4,
+                usize::from(b_dim[3]),
+                0x40,
+            );
             if has_chroma {
                 let cbx4 = bx4 >> ss_hor;
                 let cby4 = by4 >> ss_ver;
-                let cbw4 = (bw4 + ss_hor) >> ss_hor;
-                let cbh4 = (bh4 + ss_ver) >> ss_ver;
+                let cw2 = usize::from(b_dim[2]).saturating_sub(ss_hor);
+                let ch2 = usize::from(b_dim[3]).saturating_sub(ss_ver);
                 for pl in 0..2 {
-                    fill_small(
-                        &mut self.blocks.above[above_idx].ccoef[pl],
-                        cbx4,
-                        cbw4,
-                        0x40,
-                    );
-                    fill_small(&mut self.blocks.left.ccoef[pl], cby4, cbh4, 0x40);
+                    fill_pow2(&mut self.blocks.above[above_idx].ccoef[pl], cbx4, cw2, 0x40);
+                    fill_pow2(&mut self.blocks.left.ccoef[pl], cby4, ch2, 0x40);
                 }
             }
             return Ok(());
@@ -9315,15 +9339,10 @@ impl<'a> Dec<'a> {
         if has_chroma {
             let cbx4 = bx4 >> self.ss_hor;
             let cby4 = by4 >> self.ss_ver;
-            let cbw4 = (bw4 + self.ss_hor) >> self.ss_hor;
-            let cbh4 = (bh4 + self.ss_ver) >> self.ss_ver;
-            fill_small(
-                &mut self.blocks.above[above_idx].uvmode,
-                cbx4,
-                cbw4,
-                DC_PRED,
-            );
-            fill_small(&mut self.blocks.left.uvmode, cby4, cbh4, DC_PRED);
+            let cw2 = usize::from(b_dim[2]).saturating_sub(self.ss_hor);
+            let ch2 = usize::from(b_dim[3]).saturating_sub(self.ss_ver);
+            fill_pow2(&mut self.blocks.above[above_idx].uvmode, cbx4, cw2, DC_PRED);
+            fill_pow2(&mut self.blocks.left.uvmode, cby4, ch2, DC_PRED);
         }
         self.tools.inter_single_ref += u64::from(!is_comp);
         Ok(())
