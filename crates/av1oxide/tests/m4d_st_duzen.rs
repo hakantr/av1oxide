@@ -2,8 +2,8 @@
 //! tmvs ve süzgeç) doğruluk testi.
 //!
 //! `m4d_kipi_ayarla` ile kapalı (eski düzen: karo karo çözüm, kare sonu süzgeçler) ve açık
-//! düzen (kip 1: süzgeç bir SB satırı gecikmeli, kip 2: hemen + intra kenar satırı takası) aynı
-//! akışları `n_threads = 1` ile çözer; kare özetleri **bit düzeyinde aynı** olmalıdır.
+//! düzen (kip 1: süzgeç bir SB satırı gecikmeli, kip 2: hemen + intra kenar satırı takası, kip 3:
+//! süzgeçler kare sonunda) aynı akışları `n_threads = 1` ile çözer; kare özetleri **bit düzeyinde aynı** olmalıdır.
 //! Açık kipte düzenle çözülen kare sayacının artması beklenir (yolun gerçekten denendiğini
 //! kanıtlar); çok iş parçacıklı çözümde sayaç artmamalıdır (MT yolu değişmez). Bozuk akışta
 //! kare çıktısı ve hata görünürlüğü iki düzende aynı olmalıdır.
@@ -164,8 +164,9 @@ fn st_duzeni_eski_duzenle_bit_ayni() {
             m4d_kipi_ayarla(0);
             let eski = coz(&p, 1, strict);
             assert!(!eski.0.is_empty(), "{ad}: referans kare üretmedi");
-            // Kip 1: süzgeç bir SB satırı gecikmeli; kip 2: hemen (intra kenar satırı takası).
-            for kip in [1u8, 2] {
+            // Kip 1: süzgeç bir SB satırı gecikmeli; kip 2: hemen (intra kenar satırı takası);
+            // kip 3: yalnız çözüm düzeni, süzgeçler kare sonunda.
+            for kip in [1u8, 2, 3] {
                 m4d_kipi_ayarla(kip);
                 let once = m4d_kare_sayisi();
                 let yeni = coz(&p, 1, strict);
@@ -224,7 +225,7 @@ fn bozuk_akista_st_duzeni_eski_duzenle_ayni() {
             }
             m4d_kipi_ayarla(0);
             let eski = coz(&p, 1, false);
-            for kip in [1u8, 2] {
+            for kip in [1u8, 2, 3] {
                 m4d_kipi_ayarla(kip);
                 let yeni = coz(&p, 1, false);
                 assert_eq!(

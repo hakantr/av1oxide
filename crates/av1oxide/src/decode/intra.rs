@@ -13059,9 +13059,11 @@ pub(crate) fn decode_frame(
                 save_tmvs.then_some((&mut tmvs[..], tmvs_stride)),
             )?;
             boru_pre = sonuc.pre;
+            // Süzgeçler SB satırı başına yapıldıysa kare sonu süzgeçleri atlanır.
+            if sonuc.suzuldu {
+                (boru_lf, boru_cdef, boru_lr) = (true, true, true);
+            }
         }
-        // Süzgeçler ve tmvs kaydı SB satırı başına yapıldı.
-        (boru_lf, boru_cdef, boru_lr) = (true, true, true);
     } else {
         if save_tmvs {
             dec.refmvs.kayit_baslat(allocate_tmvs()?, tmvs_stride);

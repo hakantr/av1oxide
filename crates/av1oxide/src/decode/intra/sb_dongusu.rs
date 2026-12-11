@@ -42,6 +42,18 @@
 //! `s + 1`in okuyacağı `s`nin son satırına adım(`s`) dokunur ve o `s + 1` çözüldükten sonra
 //! koşar.
 //!
+//! ### Süzgeç yerleşimi kipleri (`AV1OXIDE_M4D`)
+//!
+//! * `1` gecikmeli (yukarıdaki düzen).
+//! * `2` hemen: adım(`s`) satır `s`nin hemen ardından; `s`nin süzülmemiş son piksel satırı
+//!   yedeklenir ve `s + 1` çözülürken düzlemde o durur, sonra süzülmüş hâli geri konur
+//!   (dav1d `backup_ipred_edge` karşılığı, satır başına iki takas).
+//! * `3` kare sonu: yalnız çözüm düzeni (karo × SB satırı, satır başına tmvs); süzgeçler eski
+//!   kare sonu yolunda koşar. Ölçümde (M4-D, 9950X3D, cycles:u) süzgeç iç içeliği 7680 genişlikli
+//!   8K'da %2,2 kazandırdı (tam kare süzgeç geçişlerinin bellek trafiği kalkar), küçük karelerde ve
+//!   8192 genişlikli 8K'da %0,5–0,7 kaybettirdi (çözüm ve süzgeç her satırda aynı L2'yi paylaşır:
+//!   L2 ıskası %5–15 artar); kip 3 her yerde nötr ya da kazançlı.
+//!
 //! Kapsam (bu adım): havuz paralel değil (`n_threads == 1`), superres yok, bütçe sınırı yok,
 //! tanılama izleri kapalı, iki geçiş kapalı. MT yolu değişmez.
 
@@ -60,8 +72,9 @@ static M4D_ZORLA: AtomicU8 = AtomicU8::new(255);
 /// ST kare düzeniyle çözülen kare sayısı (tanılama; testler yolun kullanıldığını doğrular).
 static M4D_KARE: AtomicU64 = AtomicU64::new(0);
 
-/// ST kare düzeninin kipi: `0` kapalı, `1` süzgeç bir SB satırı gecikmeli, `2` süzgeç hemen
-/// (intra kenar satırı takasıyla). Ortam: `AV1OXIDE_M4D=1|2`.
+/// ST kare düzeninin kipi (süzgeç yerleşimi): `0` kapalı, `1` süzgeç bir SB satırı gecikmeli,
+/// `2` hemen (intra kenar satırı takasıyla), `3` kare sonunda (yalnız çözüm düzeni).
+/// Ortam: `AV1OXIDE_M4D=1..3`.
 pub(crate) fn m4d_kip() -> u8 {
     match M4D_ZORLA.load(Ordering::Relaxed) {
         255 => {}
@@ -71,6 +84,7 @@ pub(crate) fn m4d_kip() -> u8 {
     *K.get_or_init(|| match std::env::var("AV1OXIDE_M4D").as_deref() {
         Ok("1") => 1,
         Ok("2") => 2,
+        Ok("3") => 3,
         _ => 0,
     })
 }
@@ -144,6 +158,19 @@ impl KaroDurumu<'_> {
 pub(super) struct StSonuc {
     /// LR şerit sınırı yedeği (yalnız geri dönüşüm için; LR uygulandı).
     pub(super) pre: Option<LrCdefBackup>,
+    /// Süzgeçler SB satırı başına uygulandı mı (kip 3'te hayır: kare sonu yolu koşar).
+    pub(super) suzuldu: bool,
+}
+
+/// Süzgeç adımının SB satırı çözümüne göre yerleşimi (kip).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Yerlesim {
+    /// Adım(`s − 1`), satır `s` çözüldükten sonra (kip 1).
+    Gecikmeli,
+    /// Adım(`s`) hemen; `s`nin son satırı süzülmemiş hâliyle takas edilir (kip 2).
+    Hemen,
+    /// Süzgeç yok; çağıran kare sonu süzgeçlerini koşar (kip 3).
+    KareSonu,
 }
 
 impl<'a> Dec<'a> {
@@ -539,7 +566,16 @@ pub(super) fn st_kare_coz<'s>(
     filtreler: (bool, bool, bool),
     tmvs: Option<(&mut [TemporalBlock], usize)>,
 ) -> Result<StSonuc> {
-    let (run_deblock, run_cdef, run_lr) = filtreler;
+    let yer = match m4d_kip() {
+        2 => Yerlesim::Hemen,
+        3 => Yerlesim::KareSonu,
+        _ => Yerlesim::Gecikmeli,
+    };
+    let (run_deblock, run_cdef, run_lr) = if yer == Yerlesim::KareSonu {
+        (false, false, false)
+    } else {
+        filtreler
+    };
     let n_cols = usize::from(hdr.tiling.cols);
     let n_rows = usize::from(hdr.tiling.rows);
     let upd = usize::from(hdr.tiling.update).min((n_rows * n_cols).saturating_sub(1));
@@ -606,10 +642,10 @@ pub(super) fn st_kare_coz<'s>(
     };
 
     // --- karo satırı → SB satırı → karo sütunu ------------------------------
-    let hemen = m4d_kip() == 2;
     let mut kenar = KenarSatiri {
         yedek: [Vec::new(), Vec::new(), Vec::new()],
     };
+
     let mut kutular: Vec<Box<CdfContext>> = Vec::new();
     let mut karolar: Vec<KaroDurumu<'_>> = Vec::new();
     for tile_row in 0..n_rows {
@@ -633,21 +669,23 @@ pub(super) fn st_kare_coz<'s>(
                 dec.karo_sb_satiri(kd)?;
             }
             tmvs_satir.kaydet(&dec.refmvs, sby);
-            if hemen {
-                // `sby − 1`in süzülmüş son satırı geri; `sby`nin süzülmemiş son satırı yedekte.
-                if sby > 0 {
-                    kenar.takas(&mut dec.pic, sby - 1, sb_px);
+            match yer {
+                Yerlesim::Gecikmeli if sby > 0 => suz.adim(dec, sby - 1)?,
+                Yerlesim::Hemen => {
+                    // `sby − 1`in süzülmüş son satırı geri; `sby`nin süzülmemiş son satırı yedekte.
+                    if sby > 0 {
+                        kenar.takas(&mut dec.pic, sby - 1, sb_px);
+                    }
+                    let sonraki = sby + 1 < sbh;
+                    if sonraki {
+                        kenar.sakla(&dec.pic, sby, sb_px);
+                    }
+                    suz.adim(dec, sby)?;
+                    if sonraki {
+                        kenar.takas(&mut dec.pic, sby, sb_px);
+                    }
                 }
-                let sonraki = sby + 1 < sbh;
-                if sonraki {
-                    kenar.sakla(&dec.pic, sby, sb_px);
-                }
-                suz.adim(dec, sby)?;
-                if sonraki {
-                    kenar.takas(&mut dec.pic, sby, sb_px);
-                }
-            } else if sby > 0 {
-                suz.adim(dec, sby - 1)?;
+                Yerlesim::Gecikmeli | Yerlesim::KareSonu => {}
             }
         }
         for kd in karolar.drain(..) {
@@ -658,9 +696,12 @@ pub(super) fn st_kare_coz<'s>(
             kutular.push(kd.cdf);
         }
     }
-    if sbh > 0 && !hemen {
+    if sbh > 0 && yer == Yerlesim::Gecikmeli {
         suz.adim(dec, sbh - 1)?;
     }
     M4D_KARE.fetch_add(1, Ordering::Relaxed);
-    Ok(StSonuc { pre: suz.pre })
+    Ok(StSonuc {
+        pre: suz.pre,
+        suzuldu: yer != Yerlesim::KareSonu,
+    })
 }
