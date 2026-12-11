@@ -63,6 +63,7 @@ use super::*;
 use crate::decode::cdef::CdefAkis;
 use crate::decode::loopfilter::LfLvlAll;
 use crate::decode::lr::{LrCdefBackup, LrKernels, LrUnit};
+use crate::entropy::msac::MsacDurum;
 use crate::frame::butce::Gecici;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
@@ -116,11 +117,12 @@ pub(super) fn uygun(hdr: &FrameHeader) -> bool {
 
 /// Bir karonun SB satırları arasında süren çözüm durumu (dav1d `Dav1dTileState`).
 ///
-/// Sahipli ve taşınabilir (`Send`): karo × SB satırı görevleri arasında el değiştirir.
-pub(super) struct KaroDurumu<'t> {
+/// Sahipli ve taşınabilir (`Send`, ömürsüz): karo × SB satırı görevleri arasında el değiştirir.
+/// Karo verisi her çağrıda ayrıca verilir; MSAC durumu tampon dışıdır ([`MsacDurum`]).
+pub(super) struct KaroDurumu {
     tile_row: usize,
     tile_col: usize,
-    msac: MsacContext<'t>,
+    msac: MsacDurum,
     cdf: Box<CdfContext>,
     /// Sıradaki SB satırı; karonun SB satırı aralığı `[row_start_sb, row_end_sb)`.
     sby: usize,
@@ -144,10 +146,10 @@ pub(super) struct KaroDurumu<'t> {
 // Görev kuyruğu (K4 adım 2) karo durumunu iş parçacıkları arasında taşır.
 const _: fn() = || {
     fn send<T: Send>() {}
-    send::<KaroDurumu<'static>>();
+    send::<KaroDurumu>();
 };
 
-impl KaroDurumu<'_> {
+impl KaroDurumu {
     /// Karonun bütün SB satırları çözüldü mü?
     fn bitti(&self) -> bool {
         self.sby >= self.row_end_sb
@@ -176,13 +178,13 @@ enum Yerlesim {
 impl<'a> Dec<'a> {
     /// Karo durumunu kurar (dav1d `setup_tile`, `decode.c:2468`). `cdf`, giriş bağlamıyla
     /// tazelenmiş karo bağlamıdır.
-    fn karo_durumu_kur<'t>(
+    fn karo_durumu_kur(
         &mut self,
         tile_row: usize,
         tile_col: usize,
-        data: &'t [u8],
+        data: &[u8],
         cdf: Box<CdfContext>,
-    ) -> KaroDurumu<'t> {
+    ) -> KaroDurumu {
         let row_start_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row]);
         let row_end_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row + 1])
             .min((self.bh + self.sb_step - 1) >> self.sb_shift);
@@ -209,7 +211,8 @@ impl<'a> Dec<'a> {
                 data,
                 self.hdr.disable_cdf_update,
                 self.dsp.msac_isa(),
-            ),
+            )
+            .durum(),
             cdf,
             sby: row_start_sb,
             row_start_sb,
@@ -229,7 +232,7 @@ impl<'a> Dec<'a> {
 
     /// Karo durumunu görev bağlamına yükler.
     #[inline]
-    fn karo_yukle(&mut self, kd: &KaroDurumu<'_>) {
+    fn karo_yukle(&mut self, kd: &KaroDurumu) {
         self.col_start = kd.col_start;
         self.col_end = kd.col_end;
         self.row_start = kd.row_start;
@@ -246,7 +249,7 @@ impl<'a> Dec<'a> {
 
     /// Görev bağlamındaki karo durumunu geri yazar.
     #[inline]
-    fn karo_sakla(&self, kd: &mut KaroDurumu<'_>) {
+    fn karo_sakla(&self, kd: &mut KaroDurumu) {
         kd.last_qidx = self.last_qidx;
         kd.last_delta_lf = self.last_delta_lf;
         kd.dq = self.dq;
@@ -257,19 +260,21 @@ impl<'a> Dec<'a> {
     }
 
     /// Karonun sıradaki SB satırını çözer (dav1d `dav1d_decode_tile_sbrow`); durum `kd`de
-    /// kalır, sonraki çağrı kaldığı yerden sürer.
-    pub(super) fn karo_sb_satiri(&mut self, kd: &mut KaroDurumu<'_>) -> Result<()> {
+    /// kalır, sonraki çağrı kaldığı yerden sürer. `data`, karonun (her çağrıda aynı) verisidir.
+    pub(super) fn karo_sb_satiri(&mut self, kd: &mut KaroDurumu, data: &[u8]) -> Result<()> {
         if kd.bitti() {
             return Err(Error::InvalidState("karo SB satırları bitti"));
         }
         self.karo_yukle(kd);
-        let r = self.karo_sb_satiri_ic(kd);
+        let mut msac = MsacContext::surdur(data, kd.msac);
+        let r = self.karo_sb_satiri_ic(kd, &mut msac);
+        kd.msac = msac.durum();
         self.karo_sakla(kd);
         kd.sby += 1;
         r
     }
 
-    fn karo_sb_satiri_ic(&mut self, kd: &mut KaroDurumu<'_>) -> Result<()> {
+    fn karo_sb_satiri_ic(&mut self, kd: &mut KaroDurumu, msac: &mut MsacContext<'_>) -> Result<()> {
         let sby = kd.sby;
         let root_bl = if self.sb128 { BL_128X128 } else { BL_64X64 };
         self.by = sby << self.sb_shift;
@@ -285,7 +290,7 @@ impl<'a> Dec<'a> {
             // SB başında LR birimleri (`decode.c:2669-2720`).
             if let Some(lr) = self.lr.as_mut() {
                 lr.read_sb(
-                    &mut kd.msac,
+                    msac,
                     &mut kd.cdf,
                     self.bx,
                     self.by,
@@ -294,12 +299,12 @@ impl<'a> Dec<'a> {
                 );
             }
             let node = edge_trees()[usize::from(!self.sb128)].root();
-            self.decode_sb(&mut kd.msac, &mut kd.cdf, root_bl, node)?;
+            self.decode_sb(msac, &mut kd.cdf, root_bl, node)?;
             self.cdef_state
                 .store_sb(self.bx, self.by, self.sb128, &self.cdef_idx);
             bx += self.sb_step;
         }
-        if kd.msac.cnt() <= -15 {
+        if msac.cnt() <= -15 {
             return Err(Error::InvalidData("MSAC veri sonu aşıldı"));
         }
         // Sağ kenar tx bağlamı (`decode.c:2739-2747`).
@@ -334,13 +339,13 @@ impl<'a> Dec<'a> {
 
     /// Karo sonu (dav1d `decode.c:2784-2792` ve `lf_apply_tmpl.c:374-`): katı kipte izleyen bit
     /// denetimi; sonraki karo satırının deblocking okuması için üst `tx_lpf` bağlamının saklanması.
-    pub(super) fn karo_bitir(&mut self, kd: &KaroDurumu<'_>) -> Result<()> {
+    pub(super) fn karo_bitir(&mut self, kd: &KaroDurumu, data: &[u8]) -> Result<()> {
         self.karo_yukle(kd);
         let tile_row = kd.tile_row;
         if self.strict_std_compliance
             && kd.row_start_sb < kd.row_end_sb
             && kd.row_end_sb >= usize::from(self.hdr.tiling.row_start_sb[tile_row + 1])
-            && !kd.msac.check_trailing_bits()
+            && !MsacContext::surdur(data, kd.msac).check_trailing_bits()
         {
             return Err(Error::InvalidData(
                 "katı kip: karo sonunda MSAC trailing bit veya sıfır dolgusu geçersiz",
@@ -647,7 +652,7 @@ pub(super) fn st_kare_coz<'s>(
     };
 
     let mut kutular: Vec<Box<CdfContext>> = Vec::new();
-    let mut karolar: Vec<KaroDurumu<'_>> = Vec::new();
+    let mut karolar: Vec<KaroDurumu> = Vec::new();
     for tile_row in 0..n_rows {
         for tile_col in 0..n_cols {
             let cdf = match kutular.pop() {
@@ -666,7 +671,8 @@ pub(super) fn st_kare_coz<'s>(
         for sby in s0..s1 {
             tmvs_satir.yukle(&mut dec.refmvs, sby);
             for kd in &mut karolar {
-                dec.karo_sb_satiri(kd)?;
+                let idx = kd.tile_row * n_cols + kd.tile_col;
+                dec.karo_sb_satiri(kd, tiles[idx])?;
             }
             tmvs_satir.kaydet(&dec.refmvs, sby);
             match yer {
@@ -689,7 +695,7 @@ pub(super) fn st_kare_coz<'s>(
             }
         }
         for kd in karolar.drain(..) {
-            dec.karo_bitir(&kd)?;
+            dec.karo_bitir(&kd, tiles[kd.tile_row * n_cols + kd.tile_col])?;
             if kd.tile_row * n_cols + kd.tile_col == upd {
                 tile_cdfs.push((*kd.cdf).clone());
             }

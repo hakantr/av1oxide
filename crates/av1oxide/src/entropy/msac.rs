@@ -217,6 +217,18 @@ fn ctx_refill_tail_val(buf: &[u8], pos: usize, dif: u64, cnt: i32, c: i32) -> (u
     (pos, dif, cnt)
 }
 
+/// [`MsacContext`]'in tampon dışı durumu: karo × SB satırı görevleri arasında taşınır, tampon
+/// görev başına yeniden ödünç alınır ([`MsacContext::durum`] / [`MsacContext::surdur`]).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MsacDurum {
+    pos: usize,
+    dif: u64,
+    rng: u32,
+    cnt: i32,
+    allow_update_cdf: bool,
+    isa: MsacIsa,
+}
+
 /// MSAC çözücü durumu (dav1d `MsacContext`).
 ///
 /// `dif`/`rng`/`cnt` alanları dav1d ile **birebir** aynı anlamdadır; `pos`
@@ -286,6 +298,36 @@ impl<'a> MsacContext<'a> {
     /// Okunan bayt sayısı (`buf_pos - buf`).
     pub fn buf_pos(&self) -> usize {
         self.pos
+    }
+
+    /// Tampon dışı durum (bkz. [`MsacDurum`]).
+    #[inline]
+    #[must_use]
+    pub(crate) fn durum(&self) -> MsacDurum {
+        MsacDurum {
+            pos: self.pos,
+            dif: self.dif,
+            rng: self.rng,
+            cnt: self.cnt,
+            allow_update_cdf: self.allow_update_cdf,
+            isa: self.isa,
+        }
+    }
+
+    /// [`Self::durum`] ile alınmış durumu **aynı** tamponla sürdürür (ilk dolgu yapılmaz; çözüm
+    /// kesintisiz bağlamla bit düzeyinde aynıdır).
+    #[inline]
+    #[must_use]
+    pub(crate) fn surdur(buf: &'a [u8], d: MsacDurum) -> Self {
+        Self {
+            buf,
+            pos: d.pos,
+            dif: d.dif,
+            rng: d.rng,
+            cnt: d.cnt,
+            allow_update_cdf: d.allow_update_cdf,
+            isa: d.isa,
+        }
     }
 
     /// Karo sonu MSAC izleyen bit (`1` işaret biti + `0` dolgusu) ve kalan sıfır bayt
@@ -1032,6 +1074,32 @@ mod tests {
     }
 
     /// `decode_bool_equi` her zaman 0/1 döner ve veri sonunda paniklemez.
+    #[test]
+    fn durum_ve_surdur_kesintisiz_cozumle_ayni() {
+        let veri: Vec<u8> = (0u32..257)
+            .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 13) as u8)
+            .collect();
+        let mut tek = MsacContext::init(&veri, false);
+        let beklenen: Vec<u32> = (0..900)
+            .map(|i| tek.decode_bool((i * 37) % 32_000 + 1))
+            .collect();
+        let mut s = MsacContext::init(&veri, false);
+        let mut alinan = Vec::new();
+        for parca in beklenen.chunks(97) {
+            let d = s.durum();
+            s = MsacContext::surdur(&veri, d);
+            for _ in parca {
+                let i = alinan.len() as u32;
+                alinan.push(s.decode_bool((i * 37) % 32_000 + 1));
+            }
+        }
+        assert_eq!(alinan, beklenen);
+        assert_eq!(
+            (s.dif(), s.rng(), s.cnt(), s.buf_pos()),
+            (tek.dif(), tek.rng(), tek.cnt(), tek.buf_pos())
+        );
+    }
+
     #[test]
     fn veri_sonunda_bool_equi_sonlu() {
         let mut s = MsacContext::init(&[], false);
