@@ -14,19 +14,15 @@
 
 use core::arch::aarch64::{
     int16x8_t, int32x4_t, uint8x16_t, uint16x4_t, uint16x8_t, vabsq_s32, vaddlvq_u8, vaddlvq_u16,
-    vaddq_s32, vaddq_u8, vaddq_u16, vaddq_u32, vaddvq_s32, vandq_u8, vbslq_s32, vcltq_s32,
-    vcombine_u8, vcombine_u16, vdup_n_u8, vdup_n_u16, vdup_n_u32, vdupq_n_s16, vdupq_n_s32,
-    vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vget_high_u8, vget_high_u16, vget_lane_u32,
-    vget_lane_u64, vget_low_s16, vget_low_u8, vget_low_u16, vmaxq_s32, vmaxvq_u8, vminq_s32,
-    vmlal_high_u16, vmlal_u16, vmlaq_n_u16, vmovl_high_u16, vmovl_u8, vmovl_u16, vmovn_high_u32,
-    vmovn_u16, vmovn_u32, vmull_high_s16, vmull_high_u16, vmull_s16, vmull_u16, vmulq_n_u16,
-    vmulq_n_u32, vnegq_s32, vpadalq_s16, vpaddlq_u8, vpaddlq_u16, vqtbl1q_u8, vreinterpret_u8_u32,
-    vreinterpret_u16_u8, vreinterpret_u16_u32, vreinterpret_u32_u8, vreinterpret_u32_u16,
-    vreinterpret_u64_u8, vreinterpret_u64_u16, vreinterpretq_s16_u16, vreinterpretq_s32_u32,
-    vreinterpretq_u8_u16, vreinterpretq_u8_u32, vreinterpretq_u16_s16, vreinterpretq_u16_u8,
-    vreinterpretq_u32_s32, vrshrn_high_n_u32, vrshrn_n_u32, vrshrq_n_s32, vrshrq_n_u16,
-    vshlq_n_s16, vshlq_n_u8, vshlq_n_u16, vshrq_n_u8, vsubq_s16, vsubq_s32, vtrn1_u16, vtrn1_u32,
-    vtrn2_u16, vtrn2_u32, vuzp1q_s16, vuzp2q_s16, vzip1q_s16, vzip1q_u8, vzip2q_s16,
+    vaddq_s32, vaddq_u8, vaddq_u16, vaddvq_s32, vandq_u8, vbslq_s32, vcltq_s32, vcombine_u8,
+    vcombine_u16, vdup_n_u8, vdup_n_u16, vdup_n_u32, vdupq_n_s16, vdupq_n_s32, vdupq_n_u8,
+    vdupq_n_u16, vdupq_n_u32, vget_high_u8, vget_lane_u32, vget_lane_u64, vget_low_s16,
+    vget_low_u8, vget_low_u16, vmaxq_s32, vmaxvq_u8, vminq_s32, vmovl_u8, vmovn_high_u32,
+    vmovn_u16, vmovn_u32, vmull_high_s16, vmull_s16, vnegq_s32, vpadalq_s16, vpaddlq_u8,
+    vpaddlq_u16, vqtbl1q_u8, vreinterpret_u8_u32, vreinterpret_u16_u8, vreinterpret_u32_u8,
+    vreinterpret_u64_u8, vreinterpret_u64_u16, vreinterpretq_s16_u16, vreinterpretq_u8_u16,
+    vreinterpretq_u8_u32, vreinterpretq_u16_u8, vreinterpretq_u32_s32, vrshrq_n_s32, vshlq_n_s16,
+    vshlq_n_u8, vshrq_n_u8, vsubq_s16, vzip1q_u8,
 };
 
 use super::giris::store_i16x8;
@@ -35,7 +31,7 @@ use crate::cpu::NeonToken;
 use crate::dsp::ipred::{
     AngularPredFn, CflAcFn, CflPredFn, CflPredMode, Edge, IntraPredMode, PalPredFn,
 };
-use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS};
+use crate::dsp::ipred_tables::FILTER_INTRA_TAPS;
 
 /// `FILTER_INTRA_TAPS` tablosunun 8 çıktı (`yy=0..2 × xx=0..4`) × 7 girdi (`p0..p6`)
 /// için NEON dostu `i16` sütun düzeni (derleme zamanında hesaplanır).
@@ -118,16 +114,6 @@ const fn bpp_of<const BPC: u32>() -> usize {
 #[inline(always)]
 const fn bd_max_of<const BPC: u32>() -> i32 {
     (1i32 << BPC) - 1
-}
-
-#[inline(always)]
-fn read_edge<const BPC: u32>(edge: Edge<'_>, rel: isize) -> i32 {
-    let off = (edge.topleft as isize + rel * bpp_of::<BPC>() as isize) as usize;
-    if BPC == 8 {
-        i32::from(edge.bytes[off])
-    } else {
-        i32::from(u16::from_le_bytes([edge.bytes[off], edge.bytes[off + 1]]))
-    }
 }
 
 #[inline(always)]
@@ -408,427 +394,6 @@ pub(super) fn get_upsample(wh: usize, angle: usize, is_sm: bool) -> bool {
 }
 
 #[target_feature(enable = "neon")]
-fn filter_edge_i16<const BPC: u32>(
-    out: &mut [i16],
-    sz: usize,
-    lim_from: isize,
-    lim_to: isize,
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-    strength: usize,
-) {
-    const KERNEL: [[i32; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
-    let bpp = bpp_of::<BPC>();
-    let copy_end = if lim_from < 0 {
-        0
-    } else {
-        sz.min(lim_from as usize)
-    };
-    let mut i = 0usize;
-    while i < copy_end {
-        let pos = (i as isize).max(from).min(to - 1);
-        out[i] = read_edge::<BPC>(edge, in_base + pos) as i16;
-        i += 1;
-    }
-    let filter_end = if lim_to < 0 {
-        0
-    } else {
-        sz.min(lim_to as usize)
-    };
-
-    let safe_start = (from + 2).max(0) as usize;
-    let safe_limit = if to >= 10 { (to - 9) as usize } else { 0 };
-    while i < filter_end && i < safe_start {
-        let mut sum = 0i32;
-        for (j, &w) in KERNEL[strength - 1].iter().enumerate() {
-            let pos = (i as isize - 2 + j as isize).max(from).min(to - 1);
-            sum += read_edge::<BPC>(edge, in_base + pos) * w;
-        }
-        out[i] = ((sum + 8) >> 4) as i16;
-        i += 1;
-    }
-
-    while i + 8 <= filter_end && i < safe_limit {
-        let base_px = in_base + i as isize;
-        let byte_0 = (edge.topleft as isize + base_px * bpp as isize) as usize;
-        let p_m1 = load_px8_u16::<BPC>(edge.bytes, byte_0 - bpp);
-        let p_0 = load_px8_u16::<BPC>(edge.bytes, byte_0);
-        let p_p1 = load_px8_u16::<BPC>(edge.bytes, byte_0 + bpp);
-        let res_u16 = match strength {
-            1 => {
-                let s = vaddq_u16(vaddq_u16(p_m1, p_p1), vshlq_n_u16::<1>(p_0));
-                vrshrq_n_u16::<2>(s)
-            }
-            2 => {
-                let s = vmlaq_n_u16(vmulq_n_u16(vaddq_u16(p_m1, p_p1), 5), p_0, 6);
-                vrshrq_n_u16::<4>(s)
-            }
-            _ => {
-                let p_m2 = load_px8_u16::<BPC>(edge.bytes, byte_0 - 2 * bpp);
-                let p_p2 = load_px8_u16::<BPC>(edge.bytes, byte_0 + 2 * bpp);
-                let outer = vaddq_u16(p_m2, p_p2);
-                let inner = vshlq_n_u16::<1>(vaddq_u16(vaddq_u16(p_m1, p_0), p_p1));
-                vrshrq_n_u16::<3>(vaddq_u16(outer, inner))
-            }
-        };
-        store_i16x8(chunk_mut::<i16, 8>(out, i), vreinterpretq_s16_u16(res_u16));
-        i += 8;
-    }
-
-    while i < filter_end {
-        let mut sum = 0i32;
-        for (j, &w) in KERNEL[strength - 1].iter().enumerate() {
-            let pos = (i as isize - 2 + j as isize).max(from).min(to - 1);
-            sum += read_edge::<BPC>(edge, in_base + pos) * w;
-        }
-        out[i] = ((sum + 8) >> 4) as i16;
-        i += 1;
-    }
-    while i < sz {
-        let pos = (i as isize).max(from).min(to - 1);
-        out[i] = read_edge::<BPC>(edge, in_base + pos) as i16;
-        i += 1;
-    }
-}
-
-#[target_feature(enable = "neon")]
-fn upsample_edge_i16<const BPC: u32>(
-    out: &mut [i16],
-    hsz: usize,
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-) {
-    const KERNEL: [i32; 4] = [-1, 9, 9, -1];
-    let bpp = bpp_of::<BPC>();
-    let max = bd_max_of::<BPC>();
-    let zero32 = vdupq_n_s32(0);
-    let max32 = vdupq_n_s32(max);
-
-    let safe_start = (from + 1).max(0) as usize;
-    let safe_limit = if to >= 10 { (to - 9) as usize } else { 0 };
-    let mut i = 0usize;
-
-    while i < hsz - 1 && i < safe_start {
-        let p0 = (i as isize).max(from).min(to - 1);
-        out[2 * i] = read_edge::<BPC>(edge, in_base + p0) as i16;
-        let mut sum = 0i32;
-        for (j, &w) in KERNEL.iter().enumerate() {
-            let pos = (i as isize + j as isize - 1).max(from).min(to - 1);
-            sum += read_edge::<BPC>(edge, in_base + pos) * w;
-        }
-        out[2 * i + 1] = ((sum + 8) >> 4).clamp(0, max) as i16;
-        i += 1;
-    }
-
-    while i + 8 < hsz && i < safe_limit {
-        let base_px = in_base + i as isize;
-        let byte_0 = (edge.topleft as isize + base_px * bpp as isize) as usize;
-        let v_m1 = load_px8_u16::<BPC>(edge.bytes, byte_0 - bpp);
-        let v_0 = load_px8_u16::<BPC>(edge.bytes, byte_0);
-        let v_1 = load_px8_u16::<BPC>(edge.bytes, byte_0 + bpp);
-        let v_2 = load_px8_u16::<BPC>(edge.bytes, byte_0 + 2 * bpp);
-
-        let mid_lo = vaddq_u32(vmovl_u16(vget_low_u16(v_0)), vmovl_u16(vget_low_u16(v_1)));
-        let mid_hi = vaddq_u32(vmovl_high_u16(v_0), vmovl_high_u16(v_1));
-        let out_lo = vaddq_u32(vmovl_u16(vget_low_u16(v_m1)), vmovl_u16(vget_low_u16(v_2)));
-        let out_hi = vaddq_u32(vmovl_high_u16(v_m1), vmovl_high_u16(v_2));
-
-        let s_lo = vsubq_s32(
-            vreinterpretq_s32_u32(vmulq_n_u32(mid_lo, 9)),
-            vreinterpretq_s32_u32(out_lo),
-        );
-        let s_hi = vsubq_s32(
-            vreinterpretq_s32_u32(vmulq_n_u32(mid_hi, 9)),
-            vreinterpretq_s32_u32(out_hi),
-        );
-
-        let q_lo = vminq_s32(vmaxq_s32(vrshrq_n_s32::<4>(s_lo), zero32), max32);
-        let q_hi = vminq_s32(vmaxq_s32(vrshrq_n_s32::<4>(s_hi), zero32), max32);
-        let odd = vreinterpretq_s16_u16(vmovn_high_u32(
-            vmovn_u32(vreinterpretq_u32_s32(q_lo)),
-            vreinterpretq_u32_s32(q_hi),
-        ));
-        let e = vreinterpretq_s16_u16(v_0);
-        store_i16x8(chunk_mut::<i16, 8>(out, 2 * i), vzip1q_s16(e, odd));
-        store_i16x8(chunk_mut::<i16, 8>(out, 2 * i + 8), vzip2q_s16(e, odd));
-        i += 8;
-    }
-
-    while i < hsz - 1 {
-        let p0 = (i as isize).max(from).min(to - 1);
-        out[2 * i] = read_edge::<BPC>(edge, in_base + p0) as i16;
-        let mut sum = 0i32;
-        for (j, &w) in KERNEL.iter().enumerate() {
-            let pos = (i as isize + j as isize - 1).max(from).min(to - 1);
-            sum += read_edge::<BPC>(edge, in_base + pos) * w;
-        }
-        out[2 * i + 1] = ((sum + 8) >> 4).clamp(0, max) as i16;
-        i += 1;
-    }
-    let plast = (hsz as isize - 1).max(from).min(to - 1);
-    out[2 * (hsz - 1)] = read_edge::<BPC>(edge, in_base + plast) as i16;
-}
-
-#[target_feature(enable = "neon")]
-#[inline]
-fn interp8_s16(b0: int16x8_t, b1: int16x8_t, w0: i16, w1: i16) -> uint16x8_t {
-    let u0 = vreinterpretq_u16_s16(b0);
-    let u1 = vreinterpretq_u16_s16(b1);
-    let w0v = vdupq_n_u16(w0 as u16);
-    let w1v = vdupq_n_u16(w1 as u16);
-    let lo = vmlal_u16(
-        vmull_u16(vget_low_u16(u0), vget_low_u16(w0v)),
-        vget_low_u16(u1),
-        vget_low_u16(w1v),
-    );
-    let hi = vmlal_high_u16(vmull_high_u16(u0, w0v), u1, w1v);
-    vrshrn_high_n_u32::<6>(vrshrn_n_u32::<6>(lo), hi)
-}
-
-#[target_feature(enable = "neon")]
-#[inline]
-fn transpose_store_4x4_u16<const BPC: u32>(
-    dst: &mut [u8],
-    base_off: usize,
-    stride: usize,
-    c0: uint16x4_t,
-    c1: uint16x4_t,
-    c2: uint16x4_t,
-    c3: uint16x4_t,
-) {
-    let t0 = vtrn1_u16(c0, c1);
-    let t1 = vtrn2_u16(c0, c1);
-    let t2 = vtrn1_u16(c2, c3);
-    let t3 = vtrn2_u16(c2, c3);
-    let r0 = vreinterpret_u16_u32(vtrn1_u32(
-        vreinterpret_u32_u16(t0),
-        vreinterpret_u32_u16(t2),
-    ));
-    let r2 = vreinterpret_u16_u32(vtrn2_u32(
-        vreinterpret_u32_u16(t0),
-        vreinterpret_u32_u16(t2),
-    ));
-    let r1 = vreinterpret_u16_u32(vtrn1_u32(
-        vreinterpret_u32_u16(t1),
-        vreinterpret_u32_u16(t3),
-    ));
-    let r3 = vreinterpret_u16_u32(vtrn2_u32(
-        vreinterpret_u32_u16(t1),
-        vreinterpret_u32_u16(t3),
-    ));
-    store_px4_u16::<BPC>(dst, base_off, r0);
-    store_px4_u16::<BPC>(dst, base_off + stride, r1);
-    store_px4_u16::<BPC>(dst, base_off + 2 * stride, r2);
-    store_px4_u16::<BPC>(dst, base_off + 3 * stride, r3);
-}
-
-#[target_feature(enable = "neon")]
-#[inline]
-fn z3_col8(
-    rev_left: &[i16; 288],
-    ypos: i32,
-    y: usize,
-    base_inc: usize,
-    max_base_y: usize,
-    fill_v: uint16x8_t,
-) -> uint16x8_t {
-    let frac = (ypos & 0x3E) as i16;
-    let w0 = 64 - frac;
-    let base = ((ypos >> 6) as usize).min(max_base_y + 1);
-    if base >= max_base_y {
-        fill_v
-    } else if base_inc == 1 {
-        let idx = (base + y).min(max_base_y + 1);
-        let b0 = load_i16x8(chunk::<i16, 8>(rev_left, idx));
-        let b1 = load_i16x8(chunk::<i16, 8>(rev_left, idx + 1));
-        interp8_s16(b0, b1, w0, frac)
-    } else {
-        let idx = (base + 2 * y).min(max_base_y + 1);
-        let r0 = load_i16x8(chunk::<i16, 8>(rev_left, idx));
-        let r1 = load_i16x8(chunk::<i16, 8>(rev_left, idx + 8));
-        interp8_s16(vuzp1q_s16(r0, r1), vuzp2q_s16(r0, r1), w0, frac)
-    }
-}
-
-#[target_feature(enable = "neon")]
-#[inline]
-fn z3_col4(
-    rev_left: &[i16; 288],
-    ypos: i32,
-    base_inc: usize,
-    max_base_y: usize,
-    fill_v: uint16x4_t,
-) -> uint16x4_t {
-    let frac = (ypos & 0x3E) as i16;
-    let w0 = 64 - frac;
-    let base = ((ypos >> 6) as usize).min(max_base_y + 1);
-    if base >= max_base_y {
-        fill_v
-    } else if base_inc == 1 {
-        let b0 = load_i16x8(chunk::<i16, 8>(rev_left, base));
-        let b1 = load_i16x8(chunk::<i16, 8>(rev_left, base + 1));
-        vget_low_u16(interp8_s16(b0, b1, w0, frac))
-    } else {
-        let raw = load_i16x8(chunk::<i16, 8>(rev_left, base));
-        vget_low_u16(interp8_s16(
-            vuzp1q_s16(raw, raw),
-            vuzp2q_s16(raw, raw),
-            w0,
-            frac,
-        ))
-    }
-}
-
-#[target_feature(enable = "neon")]
-fn z3_neon<const BPC: u32>(
-    dst: &mut [u8],
-    stride: usize,
-    edge: Edge<'_>,
-    w: usize,
-    h: usize,
-    angle_in: usize,
-) {
-    let bpp = bpp_of::<BPC>();
-    let angle = angle_in & 511;
-    let is_sm = ((angle_in >> 9) & 1) == 1;
-    let enable = (angle_in >> 10) != 0;
-    let mut dy = i32::from(DR_INTRA_DERIVATIVE[(270 - angle) >> 1]);
-    let upsample = enable && get_upsample(w + h, angle - 180, is_sm);
-    let strength = if enable && !upsample {
-        get_filter_strength(w + h, angle - 180, is_sm)
-    } else {
-        0
-    };
-    let direct = !upsample && strength == 0;
-
-    let mut rev_left = [0i16; 288];
-    let (base_inc, max_base_y) = if upsample {
-        let mut left_raw = [0i16; 288];
-        upsample_edge_i16::<BPC>(
-            &mut left_raw,
-            w + h,
-            edge,
-            -((w + h) as isize),
-            w.saturating_sub(h) as isize,
-            (w + h + 1) as isize,
-        );
-        let m = 2 * (w + h) - 2;
-        for i in 0..=m {
-            rev_left[i] = left_raw[m - i];
-        }
-        dy <<= 1;
-        (2usize, m)
-    } else if !direct {
-        let mut left_raw = [0i16; 144];
-        filter_edge_i16::<BPC>(
-            &mut left_raw,
-            w + h,
-            0,
-            (w + h) as isize,
-            edge,
-            -((w + h) as isize),
-            w.saturating_sub(h) as isize,
-            (w + h + 1) as isize,
-            strength,
-        );
-        let m = w + h - 1;
-        for i in 0..=m {
-            rev_left[i] = left_raw[m - i];
-        }
-        (1usize, m)
-    } else {
-        let m = h + w.min(h) - 1;
-        for i in 0..=m {
-            rev_left[i] = read_edge::<BPC>(edge, -(1 + i as isize)) as i16;
-        }
-        (1usize, m)
-    };
-
-    let fill = rev_left[max_base_y];
-    let tail_end = (max_base_y + 18).min(rev_left.len());
-    for cell in &mut rev_left[max_base_y + 1..tail_end] {
-        *cell = fill;
-    }
-
-    let fill8 = vdupq_n_u16(fill as u16);
-    let fill4 = vdup_n_u16(fill as u16);
-    let mut x = 0usize;
-    if h == 4 {
-        while x < w {
-            let c0 = z3_col4(
-                &rev_left,
-                ((x + 1) as i32) * dy,
-                base_inc,
-                max_base_y,
-                fill4,
-            );
-            let c1 = z3_col4(
-                &rev_left,
-                ((x + 2) as i32) * dy,
-                base_inc,
-                max_base_y,
-                fill4,
-            );
-            let c2 = z3_col4(
-                &rev_left,
-                ((x + 3) as i32) * dy,
-                base_inc,
-                max_base_y,
-                fill4,
-            );
-            let c3 = z3_col4(
-                &rev_left,
-                ((x + 4) as i32) * dy,
-                base_inc,
-                max_base_y,
-                fill4,
-            );
-            transpose_store_4x4_u16::<BPC>(dst, x * bpp, stride, c0, c1, c2, c3);
-            x += 4;
-        }
-    } else {
-        while x < w {
-            let yp0 = ((x + 1) as i32) * dy;
-            let yp1 = ((x + 2) as i32) * dy;
-            let yp2 = ((x + 3) as i32) * dy;
-            let yp3 = ((x + 4) as i32) * dy;
-            let mut y = 0usize;
-            while y < h {
-                let c0 = z3_col8(&rev_left, yp0, y, base_inc, max_base_y, fill8);
-                let c1 = z3_col8(&rev_left, yp1, y, base_inc, max_base_y, fill8);
-                let c2 = z3_col8(&rev_left, yp2, y, base_inc, max_base_y, fill8);
-                let c3 = z3_col8(&rev_left, yp3, y, base_inc, max_base_y, fill8);
-                let off0 = y * stride + x * bpp;
-                transpose_store_4x4_u16::<BPC>(
-                    dst,
-                    off0,
-                    stride,
-                    vget_low_u16(c0),
-                    vget_low_u16(c1),
-                    vget_low_u16(c2),
-                    vget_low_u16(c3),
-                );
-                transpose_store_4x4_u16::<BPC>(
-                    dst,
-                    off0 + 4 * stride,
-                    stride,
-                    vget_high_u16(c0),
-                    vget_high_u16(c1),
-                    vget_high_u16(c2),
-                    vget_high_u16(c3),
-                );
-                y += 8;
-            }
-            x += 4;
-        }
-    }
-}
-
-#[target_feature(enable = "neon")]
 pub(super) fn angular_neon<const BPC: u32, const MODE: usize>(
     dst: &mut [u8],
     stride: usize,
@@ -843,16 +408,14 @@ pub(super) fn angular_neon<const BPC: u32, const MODE: usize>(
         // Yönsüz: 10 / 12 bpc `u16` (ipred16), 8 bpc `u8` (ipred8) gövdeleri.
         0..=5 | 9..=12 if BPC > 8 => super::ipred16::yonsuz::<BPC, MODE>(dst, stride, edge, w, h),
         0..=5 | 9..=12 => super::ipred8::yonsuz::<MODE>(dst, stride, edge, w, h),
-        // 8 bpc yönlü: u8x16 çekirdekleri (ipred8). Z3 4x8 / 4x16 i16 yolunda
-        // kalır (u8 sütun+devrik düzeni w = 4'te daha yavaş; 4x4 ayrı gövdede).
+        // 8 bpc yönlü: u8 çekirdekleri (ipred8); Z3 `W, H ≤ 16` yazmaç gövdesinde.
         6 if BPC == 8 => super::ipred8::z1(dst, stride, edge, w, h, angle),
         7 if BPC == 8 => super::ipred8::z2(dst, stride, edge, w, h, angle, max_width, max_height),
-        8 if BPC == 8 && (w > 4 || h == 4) => super::ipred8::z3(dst, stride, edge, w, h, angle),
+        8 if BPC == 8 => super::ipred8::z3(dst, stride, edge, w, h, angle),
         // 10 / 12 bpc yönlü: u16 çekirdekler (ipred16).
         6 => super::ipred16::z1::<BPC>(dst, stride, edge, w, h, angle),
         7 => super::ipred16::z2::<BPC>(dst, stride, edge, w, h, angle, max_width, max_height),
-        8 if BPC != 8 => super::ipred16::z3::<BPC>(dst, stride, edge, w, h, angle),
-        8 => z3_neon::<BPC>(dst, stride, edge, w, h, angle),
+        8 => super::ipred16::z3::<BPC>(dst, stride, edge, w, h, angle),
         _ if BPC > 8 => super::ipred16::filter::<BPC>(dst, stride, edge, w, h, angle),
         _ => super::ipred8::filter(dst, stride, edge, w, h, angle),
     }

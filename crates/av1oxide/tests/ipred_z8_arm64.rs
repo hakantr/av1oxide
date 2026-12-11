@@ -4,7 +4,8 @@
 //! kırpmaları, tekil stride ve iki tür kenar tamponu ile skaler gövdeyle bit
 //! düzeyinde aynı sonuç (blok dışı baytlar dahil). Kenar tamponu ya tam sığar
 //! (genel yol) ya da iki yanı rastgele baytlarla genişletilir (4x4 gövdelerinin
-//! tek `16` baytlık yükleme yolu; okuma aralığı dışı baytlar sonucu etkilememeli).
+//! tek `16` baytlık yükleme yolu, Z3 orta blokların `32` baytlık tablo yüklemesi;
+//! okuma aralığı dışı baytlar sonucu etkilememeli).
 //!
 //! Kenar dağılımları: düzgün, ikili uç (0/255), yüksek / düşük bölge (yukarı
 //! örneklemenin 0..255 kıstırması), sert basamak ve rampa (süzgeç yuvarlaması).
@@ -98,11 +99,13 @@ fn z1_z2_z3_8bpc_tum_boyut_ve_acilar_skalerle_bit_ayni() {
                             kenar_doldur(&mut rng, &mut ic, tur);
                             // Tek turlarda kenarın iki yanı rastgele baytlarla
                             // genişletilir (geniş yükleme yolları; okuma aralığı
-                            // dışındaki baytlar sonucu etkilememeli).
-                            let pay = if tur % 2 == 1 {
-                                16 + rng.below(9) as usize
-                            } else {
-                                0
+                            // dışındaki baytlar sonucu etkilememeli). `tur % 4 == 3`:
+                            // `topleft ≥ 32` (Z3 orta blok yazmaç gövdesinin tablo
+                            // yüklemesi).
+                            let pay = match tur % 4 {
+                                1 => 16 + rng.below(9) as usize,
+                                3 => 32 + rng.below(9) as usize,
+                                _ => 0,
                             };
                             let mut edge: Vec<u8> =
                                 (0..pay).map(|_| rng.below(256) as u8).collect();
