@@ -146,22 +146,33 @@ fn yukle8(s: &[u8], at: usize) -> Option<uint8x8_t> {
 
 impl Grup {
     /// Şerit düzeyleri (`c`: güncel, `p`: yedek; `c == 0` → `p`) ve dörtlü maskelerden
-    /// grup vektörleri; dalsız (`L == 0` ya da `L >= 64` şerit süzülmez).
+    /// grup vektörleri; dalsız (`L == 0` ya da `L >= 64` şerit süzülmez). Süzülecek şerit
+    /// yoksa `None`: `E` / `I` tablo aramaları yapılmadan çıkılır (dav1d `lpf_func` erken
+    /// çıkışı).
     #[target_feature(enable = "neon")]
     #[inline]
-    fn kur(t: &Tablo, c: uint8x16_t, p: uint8x16_t, (var, genis, uzun): (u8, u8, u8)) -> Self {
+    fn kur(
+        t: &Tablo,
+        c: uint8x16_t,
+        p: uint8x16_t,
+        (var, genis, uzun): (u8, u8, u8),
+    ) -> Option<Self> {
         let l = vbslq_u8(vceqzq_u8(c), p, c);
         let bit = load_u8x16(&BIT);
         let serit = |n: u8| vtstq_u8(vdupq_n_u8(n), bit);
         let gecerli = vandq_u8(vtstq_u8(l, l), vcltq_u8(l, vdupq_n_u8(64)));
-        Self {
-            var: vandq_u8(serit(var), gecerli),
+        let var = vandq_u8(serit(var), gecerli);
+        if vmaxvq_u8(var) == 0 {
+            return None;
+        }
+        Some(Self {
+            var,
             genis: serit(genis),
             uzun: serit(uzun),
             e: vqtbl4q_u8(t.e, l),
             i: vqtbl4q_u8(t.i, l),
             h: vshrq_n_u8::<4>(l),
-        }
+        })
     }
 }
 
@@ -443,12 +454,39 @@ fn suz_luma(r: &mut [uint8x16_t; 14], g: &Grup) -> Option<(usize, usize)> {
     suz_luma!(false, r, g)
 }
 
-/// [`suz_luma!`] wd16 işlev biçimi (sütun kenarı): satır dışı; satır içi açıldığında sütun
-/// döngüsünün wd <= 8 yolunda vektör taşması artıyor (mikro +%5).
+/// Sütun kenarı wd16 grubu (yükleme + 16×16 devrik + süzme + saklama) satır dışı: süzgeç
+/// gövdesi ve 16 satır yazmaçta kalır (eski `suz_luma_uzun` 14 vektörü bellekten geçiriyordu);
+/// sütun döngüsünün wd <= 8 yolunda yazmaç baskısı artmaz. `dst[bas + i·stride ..][..16]`
+/// (`i < 16`) çağıranca denetlenmiştir.
 #[target_feature(enable = "neon")]
 #[inline(never)]
-fn suz_luma_uzun(r: &mut [uint8x16_t; 14], g: &Grup) -> Option<(usize, usize)> {
-    suz_luma!(true, r, g)
+fn h_uzun(dst: &mut [u8], bas: usize, stride: usize, g: &Grup) {
+    let mut a = [vdupq_n_u8(0); 16];
+    {
+        let mut w: &[u8] = &dst[bas..];
+        for (k, v) in a.iter_mut().enumerate() {
+            let s = if k < 15 {
+                let (s, kalan) = w.split_at(stride);
+                w = kalan;
+                s
+            } else {
+                w
+            };
+            *v = load_u8x16(chunk::<u8, 16>(s, 0));
+        }
+    }
+    let c = devrik16(a);
+    // c[0] = p7, c[1..15] = p6..q6, c[15] = q7.
+    let mut r: [uint8x16_t; 14] = core::array::from_fn(|k| c[k + 1]);
+    if suz_luma!(true, r, g).is_none() {
+        return;
+    }
+    let c: [uint8x16_t; 16] = core::array::from_fn(|k| match k {
+        0 => c[0],
+        15 => c[15],
+        _ => r[k - 1],
+    });
+    satir_yaz::<16>(dst, bas, stride, &devrik16(c));
 }
 
 /// Dar şerit süzgeci (LF-4 L2; dav1d `lpf_16_wd4`): grupta geniş sınıflı şerit yok
@@ -584,6 +622,39 @@ fn devrik16(a: [uint8x16_t; 16]) -> [uint8x16_t; 16] {
     o
 }
 
+/// `dst[bas + k·stride ..][..16]` satırları (`k < N`): satır başı tek denetim (`split_at`
+/// zinciri; satır adresi yazmaçta ilerler). Tampon sonunu aşarsa ya da `stride < 16` ise `None`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn satir_oku<const N: usize>(dst: &[u8], bas: usize, stride: usize) -> Option<[uint8x16_t; N]> {
+    if stride < 16 {
+        return None;
+    }
+    let mut w = dst.get(bas..)?;
+    let mut r = [vdupq_n_u8(0); N];
+    for k in 0..N - 1 {
+        let (a, b) = w.split_at_checked(stride)?;
+        r[k] = load_u8x16(a.first_chunk::<16>()?);
+        w = b;
+    }
+    r[N - 1] = load_u8x16(w.first_chunk::<16>()?);
+    Some(r)
+}
+
+/// [`satir_oku`] yazma karşılığı: `r[k]` → `dst[bas + k·stride ..][..16]` (aralık
+/// [`satir_oku`] ile denetlenmiş olmalı).
+#[target_feature(enable = "neon")]
+#[inline]
+fn satir_yaz<const N: usize>(dst: &mut [u8], bas: usize, stride: usize, r: &[uint8x16_t; N]) {
+    let mut w = &mut dst[bas..];
+    for k in 0..N - 1 {
+        let (a, b) = w.split_at_mut(stride);
+        store_u8x16(a.first_chunk_mut::<16>().expect("stride >= 16"), r[k]);
+        w = b;
+    }
+    store_u8x16(chunk_mut::<u8, 16>(w, 0), r[N - 1]);
+}
+
 /// Satır kenarı grubu (`dir == 1`, dikey süzme): `gy` satırında `gx0..gx0+4` sütun kenarları
 /// (`b[c] >> i` dörtlüsü). `false`: grup yolu uygun değil (kenar başı yol).
 #[target_feature(enable = "neon")]
@@ -608,48 +679,45 @@ pub(super) fn grup_v<const PLANE: usize>(
     ) else {
         return false;
     };
-    let g = Grup::kur(t, vqtbl1q_u8(c, t.ix_v), vqtbl1q_u8(p, t.ix_v), d);
-    if vmaxvq_u8(g.var) == 0 {
+    let Some(g) = Grup::kur(t, vqtbl1q_u8(c, t.ix_v), vqtbl1q_u8(p, t.ix_v), d) else {
         return true;
-    }
+    };
     let off = gy * 4 * stride + gx0 * 4;
     if d.1 == 0 {
         // Yalnız wd4 şeritleri: `p1..q1` dört satır (dav1d `lpf_v_4_16`).
-        if off < 2 * stride || off + stride + 16 > dst.len() {
+        let Some(bas) = off.checked_sub(2 * stride) else {
             return false;
-        }
-        let at = |k: usize| off + k * stride - 2 * stride;
-        let mut r = [vdupq_n_u8(0); 4];
-        for k in 0..4 {
-            r[k] = load_u8x16(chunk::<u8, 16>(dst, at(k)));
-        }
+        };
+        let Some(mut r) = satir_oku::<4>(dst, bas, stride) else {
+            return false;
+        };
         if suz_dar(&mut r, &g) {
-            for k in 0..4 {
-                store_u8x16(chunk_mut::<u8, 16>(dst, at(k)), r[k]);
-            }
+            satir_yaz::<4>(dst, bas, stride, &r);
         }
         return true;
     }
     let uzun = d.2 != 0;
     // Satır `i` (`r` dizini) = `off + (i - 7) * stride`. Yükleme / saklama aralıkları sabit
     // dizinli: çalışma zamanı aralığı `r`'yi yığına iter (LF-4; mikro wd8 / wd16 %-40).
-    let at = |i: usize| off + i * stride - 7 * stride;
+    let Some(bas) = off.checked_sub(7 * stride) else {
+        return false;
+    };
+    let at = |i: usize| bas + i * stride;
     let mut r = [vdupq_n_u8(0); 14];
     macro_rules! yukle {
         ($ilk:literal, $son:literal) => {{
-            if off + $ilk * stride < 7 * stride || off + ($son - 7) * stride + 16 > dst.len() {
+            let Some(y) = satir_oku::<{ $son - $ilk + 1 }>(dst, at($ilk), stride) else {
                 return false;
-            }
-            for i in $ilk..=$son {
-                r[i] = load_u8x16(chunk::<u8, 16>(dst, at(i)));
+            };
+            for k in 0..=$son - $ilk {
+                r[$ilk + k] = y[k];
             }
         }};
     }
     macro_rules! sakla {
         ($a:literal, $b:literal) => {{
-            for i in $a..=$b {
-                store_u8x16(chunk_mut::<u8, 16>(dst, at(i)), r[i]);
-            }
+            let y: [uint8x16_t; $b - $a + 1] = core::array::from_fn(|k| r[$a + k]);
+            satir_yaz(dst, at($a), stride, &y);
         }};
     }
     let aralik = if PLANE == 1 {
@@ -695,10 +763,9 @@ pub(super) fn grup_h<const PLANE: usize>(
         return false;
     };
     let tb = uint8x16x2_t(vcombine_u8(r0, r1), vcombine_u8(r2, r3));
-    let g = Grup::kur(t, vqtbl2q_u8(tb, t.ix_h), vqtbl2q_u8(tb, t.ix_h_sol), d);
-    if vmaxvq_u8(g.var) == 0 {
+    let Some(g) = Grup::kur(t, vqtbl2q_u8(tb, t.ix_h), vqtbl2q_u8(tb, t.ix_h_sol), d) else {
         return true;
-    }
+    };
     let uzun = d.2 != 0;
     let x = gx * 4;
     let row0 = gy0 * 4 * stride;
@@ -708,30 +775,25 @@ pub(super) fn grup_h<const PLANE: usize>(
     }
     let at = |i: usize| row0 + i * stride + x - sol;
     if uzun {
-        let mut a = [vdupq_n_u8(0); 16];
-        for i in 0..16 {
-            a[i] = load_u8x16(chunk::<u8, 16>(dst, at(i)));
-        }
-        let mut c = devrik16(a);
-        // c[0] = p7, c[1..15] = p6..q6, c[15] = q7.
-        let mut r = [vdupq_n_u8(0); 14];
-        r.copy_from_slice(&c[1..15]);
-        if suz_luma_uzun(&mut r, &g).is_none() {
-            return true;
-        }
-        c[1..15].copy_from_slice(&r);
-        let a = devrik16(c);
-        for i in 0..16 {
-            store_u8x16(chunk_mut::<u8, 16>(dst, at(i)), a[i]);
-        }
+        h_uzun(dst, at(0), stride, &g);
     } else {
-        let mut a = [vdupq_n_u8(0); 8];
-        for i in 0..8 {
-            a[i] = vcombine_u8(
-                load_u8x8(chunk::<u8, 8>(dst, at(i))),
-                load_u8x8(chunk::<u8, 8>(dst, at(i + 8))),
-            );
+        // 16 satır × 8 bayt: denetimler `split_at` zinciriyle (satır başı 2 komut, döngü
+        // başında); `a[i]` = satır `i` ve `i + 8`.
+        let mut y = [vdup_n_u8(0); 16];
+        {
+            let mut w: &[u8] = &dst[at(0)..];
+            for (k, v) in y.iter_mut().enumerate() {
+                let s = if k < 15 {
+                    let (s, kalan) = w.split_at(stride);
+                    w = kalan;
+                    s
+                } else {
+                    w
+                };
+                *v = load_u8x8(chunk::<u8, 8>(s, 0));
+            }
         }
+        let a: [uint8x16_t; 8] = core::array::from_fn(|i| vcombine_u8(y[i], y[i + 8]));
         let mut c = devrik8(a);
         // c[0..8] = p3..q3 → r[3..=10].
         if d.1 == 0 {
@@ -755,9 +817,20 @@ pub(super) fn grup_h<const PLANE: usize>(
             c.copy_from_slice(&r[3..11]);
         }
         let a = devrik8(c);
-        for i in 0..8 {
-            store_u8x8(chunk_mut::<u8, 8>(dst, at(i)), vget_low_u8(a[i]));
-            store_u8x8(chunk_mut::<u8, 8>(dst, at(i + 8)), vget_high_u8(a[i]));
+        let mut w: &mut [u8] = &mut dst[at(0)..];
+        for k in 0..16 {
+            let v = if k < 8 {
+                vget_low_u8(a[k])
+            } else {
+                vget_high_u8(a[k - 8])
+            };
+            if k < 15 {
+                let (s, kalan) = w.split_at_mut(stride);
+                store_u8x8(chunk_mut::<u8, 8>(s, 0), v);
+                w = kalan;
+            } else {
+                store_u8x8(chunk_mut::<u8, 8>(w, 0), v);
+            }
         }
     }
     true
