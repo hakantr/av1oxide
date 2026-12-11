@@ -996,6 +996,22 @@ fn iki_kod(b: &[u32; 3], i: u32) -> [u8; 2] {
     [k[0], k[1]]
 }
 
+/// 8 bpc grup başı (Katman 3, F1e): en düşük kurulu bit `i`; bölge sonuna sığmayan kuyrukta
+/// dörtlü `n − 4`'e kaydırılır ve `[n − 4, i)` şeritleri (önceden işlenmiş kenarlar)
+/// maskelenir (dav1d şerit maskeli gruplar gibi; kenar başı yola düşülmez). `n < 4`: `None`.
+#[inline(always)]
+fn grup_basi_maskeli(b: &[u32; 3], i: u32, n: usize) -> Option<(u32, [u32; 3])> {
+    if i as usize + 4 <= n {
+        return Some((i, *b));
+    }
+    if n < 4 {
+        return None;
+    }
+    let s = (n - 4) as u32;
+    let sil = !(((1u32 << (i - s)) - 1) << s);
+    Some((s, [b[0] & sil, b[1] & sil, b[2] & sil]))
+}
+
 /// Bölge satırı `sby`'nin bölgeleri (`m.w` adet; dışarıdaysa boş dilim). Tarama bu dilimde
 /// yürür (dav1d `lflvl[x]` işaretçisi gibi); bölge dizini her birimde yeniden hesaplanmaz.
 #[inline(always)]
@@ -1075,8 +1091,8 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
-                    if i as usize + 4 <= n
-                        && let Some(t) = &t8
+                    if let Some(t) = &t8
+                        && let Some((s, bm)) = grup_basi_maskeli(&b, i, n)
                         && super::lf8::grup_h::<PLANE>(
                             dst,
                             stride,
@@ -1084,12 +1100,12 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
                             lvl_stride,
                             t,
                             gx,
-                            rs + i as usize,
-                            &b,
-                            i,
+                            rs + s as usize,
+                            &bm,
+                            s,
                         )
                     {
-                        hepsi &= !(0xf << i);
+                        hepsi &= !(0xf << s);
                         continue;
                     }
                     if BPC != 8
@@ -1143,21 +1159,21 @@ pub(super) fn lpf_sb_neon_bit<const BPC: u32, const PLANE: usize, const DIR: usi
                 let mut hepsi = b[0] | b[1] | b[2];
                 while hepsi != 0 {
                     let i = hepsi.trailing_zeros();
-                    if i as usize + 4 <= n
-                        && let Some(t) = &t8
+                    if let Some(t) = &t8
+                        && let Some((s, bm)) = grup_basi_maskeli(&b, i, n)
                         && super::lf8::grup_v::<PLANE>(
                             dst,
                             stride,
                             level,
                             lvl_stride,
                             t,
-                            gx0 + i as usize,
+                            gx0 + s as usize,
                             gy,
-                            &b,
-                            i,
+                            &bm,
+                            s,
                         )
                     {
-                        hepsi &= !(0xf << i);
+                        hepsi &= !(0xf << s);
                         continue;
                     }
                     if BPC != 8
