@@ -1,4 +1,4 @@
-//! `aarch64` NEON 10 / 12 bpc yönlü intra tahmin (`Z2`) — dav1d
+//! `aarch64` NEON 10 / 12 bpc yönlü intra tahmin (`Z1` / `Z2` / `Z3`) — dav1d
 //! `ipred_z2_fill*_16bpc_neon`, `ipred_z1_filter_edge_16bpc_neon` ve
 //! `ipred_z{1,2}_upsample_edge_16bpc_neon` düzeni (`ipred8.rs`'in `u16` karşılığı).
 //!
@@ -31,15 +31,18 @@
 
 use core::arch::aarch64::{
     int16x8_t, uint8x16_t, uint8x16x2_t, uint8x16x4_t, uint16x4_t, uint16x8_t, vaddl_high_u16,
-    vaddl_u16, vaddq_s16, vaddq_u16, vandq_s16, vbslq_u16, vcgezq_s16, vcltq_u16, vcombine_s16,
-    vcombine_u16, vdup_n_s16, vdup_n_u16, vdupq_n_s16, vdupq_n_u8, vdupq_n_u16, vextq_u16,
-    vget_high_u16, vget_low_u16, vminq_u16, vmlsq_s16, vmulq_n_s16, vmulq_n_u16, vmulq_n_u32,
-    vmulq_s16, vqrdmulhq_s16, vqrshrun_high_n_s32, vqrshrun_n_s32, vqtbl2q_u8, vqtbl4q_u8,
-    vqtbx2q_u8, vqtbx4q_u8, vreinterpret_u8_u16, vreinterpret_u16_u8, vreinterpretq_s16_u16,
-    vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u16_s16, vreinterpretq_u16_u8,
-    vreinterpretq_u16_u64, vreinterpretq_u64_u16, vrev64q_u16, vrshrq_n_u16, vshlq_n_s16,
-    vshlq_n_u16, vshlq_s16, vshrq_n_s16, vsubq_s16, vsubq_s32, vsubq_u8, vsubq_u16, vuzp1q_u16,
-    vuzp2q_u16, vzip1q_u16, vzip1q_u64, vzip2q_u16,
+    vaddl_u16, vaddq_s16, vaddq_u16, vandq_s16, vbslq_u16, vcgeq_s16, vcgezq_s16, vcgtq_s16,
+    vcltq_s16, vcltq_u16, vcombine_s16, vcombine_u16, vdup_n_s16, vdup_n_u16, vdupq_laneq_u16,
+    vdupq_n_s16, vdupq_n_u8, vdupq_n_u16, vextq_u16, vget_high_u8, vget_high_u16, vget_low_u8,
+    vget_low_u16, vminq_s16, vminq_u16, vmlsq_s16, vmulq_n_s16, vmulq_n_u16, vmulq_n_u32,
+    vmulq_s16, vorrq_u16, vqrdmulhq_s16, vqrshrun_high_n_s32, vqrshrun_n_s32, vqtbl2q_u8,
+    vqtbl4q_u8, vqtbx2q_u8, vqtbx4q_u8, vreinterpret_u8_u16, vreinterpret_u16_u8,
+    vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
+    vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u64, vreinterpretq_u32_u16,
+    vreinterpretq_u64_u16, vreinterpretq_u64_u32, vrev64_u16, vrev64q_u16, vrshrq_n_u16,
+    vshlq_n_s16, vshlq_n_u16, vshlq_s16, vshrq_n_s16, vsubq_s16, vsubq_s32, vsubq_u8, vsubq_u16,
+    vtrn1q_u16, vtrn1q_u32, vtrn1q_u64, vtrn2q_u16, vtrn2q_u32, vtrn2q_u64, vuzp1q_u16, vuzp2q_u16,
+    vzip1q_u16, vzip1q_u64, vzip2q_u16,
 };
 
 use super::ipred::{get_filter_strength, get_upsample};
@@ -83,8 +86,15 @@ fn kenar1(edge: Edge<'_>, rel: isize) -> u16 {
 #[target_feature(enable = "neon")]
 #[inline]
 fn ara(b0: uint16x8_t, b1: uint16x8_t, f: int16x8_t) -> uint16x8_t {
+    ara_k(b0, b1, vshlq_n_s16::<9>(f))
+}
+
+/// [`ara`], kesir önceden `<< 9` (`k = f·512 ≤ 31744`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn ara_k(b0: uint16x8_t, b1: uint16x8_t, k: int16x8_t) -> uint16x8_t {
     let d = vsubq_s16(vreinterpretq_s16_u16(b1), vreinterpretq_s16_u16(b0));
-    let t = vqrdmulhq_s16(d, vshlq_n_s16::<9>(f));
+    let t = vqrdmulhq_s16(d, k);
     vreinterpretq_u16_s16(vaddq_s16(vreinterpretq_s16_u16(b0), t))
 }
 
@@ -239,10 +249,74 @@ fn yukari8<const BPC: u32>(
     )
 }
 
-/// 10/12 bpc yönlü kenar süzgeci (dav1d `filter_edge`): `out[i]`, `i` için
-/// `[lim_from, lim_to)` dışında kesilmiş ham değer, içinde `5` musluklu süzgeç.
-/// `out` en az `sz` yukarı `8`'e yuvarlanmış uzunlukta olmalı (fazlası çöp).
+/// Kenar süzgeci yazmaçta (`sz ≤ 24`): dolgu dizisi `p` (`p[k] = in[clamp(k − 2,
+/// from, to − 1)]`) dört vektörde, doğrudan kenardan yüklenir; kıstırılan uçlar
+/// şerit seçimiyle (`bsl`). Çıkış `i`, `p[i..=i + 4]`'ten (`vext`). `lim` dışı
+/// çıkışlar ham (`p[i + 2]`). Yükleme aralığı tamponda değilse `false`.
 #[target_feature(enable = "neon")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn kenar_suz_yazmac(
+    out: &mut [u16],
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    strength: usize,
+) -> bool {
+    const IOTA: [i16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let bas = edge.topleft as isize + 2 * (in_base - 2);
+    if bas < 0 || bas as usize + 64 > edge.bytes.len() {
+        return false;
+    }
+    let bas = bas as usize;
+    let sol = vdupq_n_u16(kenar1(edge, in_base + from));
+    let sag = vdupq_n_u16(kenar1(edge, in_base + to - 1));
+    let iota = load_i16x8(&IOTA);
+    // `k < from + 2` → sol, `k > to + 1` → sağ (`k` = `p` indisi).
+    let alt = vdupq_n_s16((from + 2) as i16);
+    let ust = vdupq_n_s16((to + 1) as i16);
+    let pv = |j: usize| -> uint16x8_t {
+        let v = vreinterpretq_u16_u8(load_u8x16(chunk::<u8, 16>(edge.bytes, bas + 16 * j)));
+        let k = vaddq_s16(iota, vdupq_n_s16(8 * j as i16));
+        let v = vbslq_u16(vcltq_s16(k, alt), sol, v);
+        vbslq_u16(vcgtq_s16(k, ust), sag, v)
+    };
+    let lim = lim_from > 0 || lim_to < sz as isize;
+    let lf = vdupq_n_s16(lim_from.clamp(0, 64) as i16);
+    let lt = vdupq_n_s16(lim_to.clamp(0, 64) as i16);
+    let mut a = pv(0);
+    let mut j = 0usize;
+    while 8 * j < sz {
+        let b = pv(j + 1);
+        let c = vextq_u16::<2>(a, b);
+        let mut r = suz8(
+            a,
+            vextq_u16::<1>(a, b),
+            c,
+            vextq_u16::<3>(a, b),
+            vextq_u16::<4>(a, b),
+            strength,
+        );
+        if lim {
+            let i = vaddq_s16(iota, vdupq_n_s16(8 * j as i16));
+            let ham = vorrq_u16(vcltq_s16(i, lf), vcgeq_s16(i, lt));
+            r = vbslq_u16(ham, c, r);
+        }
+        store_u16x8(chunk_mut::<u16, 8>(out, 8 * j), r);
+        a = b;
+        j += 1;
+    }
+    true
+}
+
+/// [`kenar_suz_p`] dolgu boyu seçimi (`P ≥ sz + 12`; küçük bloklarda sıfırlama kısa).
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn kenar_suz(
     out: &mut [u16],
     sz: usize,
@@ -254,11 +328,70 @@ pub(super) fn kenar_suz(
     to: isize,
     strength: usize,
 ) {
-    // `sz ≤ 64` (`Z2`): `n = sz + 4`, sağ dolgu deposu `≤ n + 7`.
-    let mut p = [0u16; 80];
+    if sz <= 24 && kenar_suz_yazmac(out, sz, lim_from, lim_to, edge, in_base, from, to, strength) {
+        return;
+    }
+    kenar_suz_dizi(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+}
+
+/// [`kenar_suz`]'un dizi yolu (`P` boyuna göre); `sz > 40` bilinen çağıranlar
+/// (`Z1` / `Z3` `N = 160`) doğrudan bunu çağırır.
+#[target_feature(enable = "neon")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn kenar_suz_dizi(
+    out: &mut [u16],
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    strength: usize,
+) {
+    // `S = 3` sabit örnek: `sz > 32`'de dav1d güç seçimi hep `3` (döngü dalsız açılır).
+    let (a, b, c) = (lim_from, lim_to, edge);
+    match (sz, strength) {
+        (..=20, _) => kenar_suz_p::<32, 0>(out, sz, a, b, c, in_base, from, to, strength),
+        (..=68, 3) => kenar_suz_p::<80, 3>(out, sz, a, b, c, in_base, from, to, 3),
+        (..=68, _) => kenar_suz_p::<80, 0>(out, sz, a, b, c, in_base, from, to, strength),
+        (_, 3) => kenar_suz_p::<144, 3>(out, sz, a, b, c, in_base, from, to, 3),
+        _ => kenar_suz_p::<144, 0>(out, sz, a, b, c, in_base, from, to, strength),
+    }
+}
+
+/// 10/12 bpc yönlü kenar süzgeci (dav1d `filter_edge`): `out[i]`, `i` için
+/// `[lim_from, lim_to)` dışında kesilmiş ham değer, içinde `5` musluklu süzgeç.
+/// `out` en az `sz` yukarı `8`'e yuvarlanmış uzunlukta olmalı (fazlası çöp).
+/// `P` dolgu dizisi boyu: `≥ sz + 12`; `S ≠ 0` → güç sabit `S` (`strength` yok sayılır).
+#[target_feature(enable = "neon")]
+// Ayrı işlev: [`kenar_suz`] içine alınınca büyük boyut döngüsü kötüleşiyor (64x64 +151).
+#[inline(never)]
+// `as_chunks` biçimi (Z1 satır döngüsüyle birlikte) ölçüldü: Z1 w32 / w64 +109 / +201 instr.
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn kenar_suz_p<const P: usize, const S: usize>(
+    out: &mut [u16],
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    strength: usize,
+) {
+    // `n = sz + 4`, sağ dolgu deposu `≤ n + 7`.
+    // Tek denetim: döngüde `p` / `out` sınır denetimi kalmaz (çağıran sayısından bağımsız).
+    assert!(sz + 12 <= P);
+    let strength = if S == 0 { strength } else { S };
+    let mut p = [0u16; P];
     dolgu(&mut p, sz + 4, 2, edge, in_base, from, to);
-    let mut i = 0usize;
-    while i < sz {
+    for (j, o) in out[..sz.next_multiple_of(8)]
+        .chunks_exact_mut(8)
+        .enumerate()
+    {
+        let i = 8 * j;
         let r = suz8(
             yukle(&p, i),
             yukle(&p, i + 1),
@@ -267,8 +400,7 @@ pub(super) fn kenar_suz(
             yukle(&p, i + 4),
             strength,
         );
-        store_u16x8(chunk_mut::<u16, 8>(out, i), r);
-        i += 8;
+        store_u16x8(chunk_mut::<u16, 8>(o, 0), r);
     }
     let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
     let filter_end = usize::try_from(lim_to).map_or(0, |v| v.min(sz));
@@ -284,7 +416,7 @@ pub(super) fn kenar_suz(
 
 /// 10/12 bpc yönlü kenar yukarı örneklemesi (dav1d `upsample_edge`):
 /// `out[2i] = in[i]`, `out[2i+1] = clip((9·(in[i]+in[i+1]) − in[i−1] − in[i+2] + 8) >> 4)`.
-/// `hsz ≤ 17`; `out` en az `40` öğe olmalı (fazlası çöp).
+/// `hsz ≤ 17`; `out` en az `2·hsz + 8` öğe olmalı (fazlası çöp).
 #[target_feature(enable = "neon")]
 pub(super) fn kenar_yukari<const BPC: u32>(
     out: &mut [u16],
@@ -294,7 +426,10 @@ pub(super) fn kenar_yukari<const BPC: u32>(
     from: isize,
     to: isize,
 ) {
-    let mut p = [0u16; 24];
+    if kenar_yukari_yazmac::<BPC>(out, hsz, edge, in_base, from, to) {
+        return;
+    }
+    let mut p = [0u16; 32];
     dolgu(&mut p, hsz + 2, 1, edge, in_base, from, to);
     let mut i = 0usize;
     while i + 1 < hsz {
@@ -305,6 +440,51 @@ pub(super) fn kenar_yukari<const BPC: u32>(
         i += 8;
     }
     out[2 * (hsz - 1)] = p[hsz];
+}
+
+/// [`kenar_yukari`] yazmaçta: `p[k] = in[clamp(k − 1, from, to − 1)]` üç vektörde
+/// (`24` öğe ≥ `hsz + 2`), doğrudan kenardan; uçlar şerit seçimiyle. Yükleme
+/// aralığı tamponda değilse `false`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn kenar_yukari_yazmac<const BPC: u32>(
+    out: &mut [u16],
+    hsz: usize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+) -> bool {
+    const IOTA: [i16; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
+    let bas = edge.topleft as isize + 2 * (in_base - 1);
+    if hsz > 17 || bas < 0 || bas as usize + 48 > edge.bytes.len() {
+        return false;
+    }
+    let bas = bas as usize;
+    let sol = vdupq_n_u16(kenar1(edge, in_base + from));
+    let sag = vdupq_n_u16(kenar1(edge, in_base + to - 1));
+    let iota = load_i16x8(&IOTA);
+    // `k < from + 1` → sol, `k > to` → sağ.
+    let alt = vdupq_n_s16((from + 1) as i16);
+    let ust = vdupq_n_s16(to as i16);
+    let mut pv = [vdupq_n_u16(0); 3];
+    for (j, v) in pv.iter_mut().enumerate() {
+        let x = vreinterpretq_u16_u8(load_u8x16(chunk::<u8, 16>(edge.bytes, bas + 16 * j)));
+        let k = vaddq_s16(iota, vdupq_n_s16(8 * j as i16));
+        let x = vbslq_u16(vcltq_s16(k, alt), sol, x);
+        *v = vbslq_u16(vcgtq_s16(k, ust), sag, x);
+    }
+    let mut j = 0usize;
+    while 8 * j + 1 < hsz {
+        let (a, b) = (pv[j], pv[j + 1]);
+        let x1 = vextq_u16::<1>(a, b);
+        let tek = yukari8::<BPC>(a, x1, vextq_u16::<2>(a, b), vextq_u16::<3>(a, b));
+        store_u16x8(chunk_mut::<u16, 8>(out, 16 * j), vzip1q_u16(x1, tek));
+        store_u16x8(chunk_mut::<u16, 8>(out, 16 * j + 8), vzip2q_u16(x1, tek));
+        j += 1;
+    }
+    out[2 * (hsz - 1)] = kenar1(edge, in_base + (hsz as isize - 1).clamp(from, to - 1));
+    true
 }
 
 /// Sol kenar tablosu toplama: `L[k]`, `k ≤ 79` (bayt `tbl`: `0..64`, `64..128`, `128..160`).
@@ -758,4 +938,586 @@ fn z2_4x4<const BPC: u32>(
     satir(2, vget_low_u16(b));
     satir(3, vget_high_u16(b));
     true
+}
+
+/// `t[0..n]` = kenar pikselleri `bas + i` (`n` `4`'ün katı; `8`'li + `4`'lü yükleme).
+#[target_feature(enable = "neon")]
+#[inline]
+fn kenar_kopya(t: &mut [u16], edge: Edge<'_>, bas: isize, n: usize) {
+    let mut k = 0usize;
+    while k + 8 <= n {
+        store_u16x8(chunk_mut::<u16, 8>(t, k), kenar8(edge, bas + k as isize));
+        k += 8;
+    }
+    if k < n {
+        store_u16x4(chunk_mut::<u16, 4>(t, k), kenar4(edge, bas + k as isize));
+    }
+}
+
+/// `l[0..n]` = kenar pikselleri `−1 − i` (ters; `n` `4`'ün katı).
+#[target_feature(enable = "neon")]
+#[inline]
+fn kenar_ters_kopya(l: &mut [u16], edge: Edge<'_>, n: usize) {
+    let mut k = 0usize;
+    while k + 8 <= n {
+        let v = vrev64q_u16(kenar8(edge, -(k as isize) - 8));
+        store_u16x8(chunk_mut::<u16, 8>(l, k), vextq_u16::<4>(v, v));
+        k += 8;
+    }
+    if k < n {
+        store_u16x4(
+            chunk_mut::<u16, 4>(l, k),
+            vrev64_u16(kenar4(edge, -(k as isize) - 4)),
+        );
+    }
+}
+
+/// Kenar tamponundan `4` piksel.
+#[target_feature(enable = "neon")]
+#[inline]
+fn kenar4(edge: Edge<'_>, rel: isize) -> uint16x4_t {
+    let o = (edge.topleft as isize + 2 * rel) as usize;
+    vreinterpret_u16_u8(load_u8x8(chunk::<u8, 8>(edge.bytes, o)))
+}
+
+/// `t[from..from + 24]` = `v` (dolgu; okuma `≤ from + 16`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn dolgu_sag(t: &mut [u16], from: usize, v: u16) {
+    let sv = vdupq_n_u16(v);
+    store_u16x8(chunk_mut::<u16, 8>(t, from), sv);
+    store_u16x8(chunk_mut::<u16, 8>(t, from + 8), sv);
+    store_u16x8(chunk_mut::<u16, 8>(t, from + 16), sv);
+}
+
+/// `w` piksellik `h − y0` satırı `v` ile doldurur.
+#[target_feature(enable = "neon")]
+#[inline]
+fn satir_doldur(dst: &mut [u8], stride: usize, w: usize, y0: usize, h: usize, v: u16) {
+    let sv = vdupq_n_u16(v);
+    let n = w.min(8);
+    for y in y0..h {
+        let mut x = 0usize;
+        while x < w {
+            yaz(dst, y * stride + 2 * x, n, sv);
+            x += 8;
+        }
+    }
+}
+
+/// `Z1` (`0 < açı < 90`), 10 / 12 bpc.
+#[target_feature(enable = "neon")]
+pub(super) fn z1<const BPC: u32>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    w: usize,
+    h: usize,
+    angle_in: usize,
+) {
+    if w == 4 && h == 4 {
+        z13_4x4::<BPC>(dst, stride, edge, angle_in, 90 - (angle_in & 511), false);
+    } else if w + h <= 40 {
+        z1_n::<BPC, 64>(dst, stride, edge, w, h, angle_in);
+    } else {
+        z1_n::<BPC, 160>(dst, stride, edge, w, h, angle_in);
+    }
+}
+
+/// `Z1` gövdesi; `N` kenar dizisi boyu (`≥ max_x + 25`, `≥ 2·(w + h) + 8`):
+/// `w + h ≤ 40` → `64`, değilse `160` (sıfırlama küçük bloklarda kısa).
+#[target_feature(enable = "neon")]
+#[inline]
+// `as_chunks` biçimi ölçüldü: satır döngüsü kötüleşiyor (Z1 w64 +201 instr).
+#[allow(clippy::chunks_exact_to_as_chunks)]
+fn z1_n<const BPC: u32, const N: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    w: usize,
+    h: usize,
+    angle_in: usize,
+) {
+    let angle = angle_in & 511;
+    let is_sm = ((angle_in >> 9) & 1) == 1;
+    let enable = (angle_in >> 10) != 0;
+    let mut dx = i32::from(DR_INTRA_DERIVATIVE[angle >> 1]);
+    // `t[i]` = üst konum `i + 1` (süzülmüş / yukarı örneklenmiş); `max_x` ötesi dolgu.
+    let mut t = [0u16; N];
+    let upsample = enable && get_upsample(w + h, 90 - angle, is_sm);
+    let (up, max_x) = if upsample {
+        kenar_yukari::<BPC>(&mut t, w + h, edge, 1, -1, (w + w.min(h)) as isize);
+        dx <<= 1;
+        (true, 2 * (w + h) - 2)
+    } else {
+        let s = if enable {
+            get_filter_strength(w + h, 90 - angle, is_sm)
+        } else {
+            0
+        };
+        if s > 0 {
+            if N > 64 {
+                kenar_suz_dizi(
+                    &mut t,
+                    w + h,
+                    0,
+                    (w + h) as isize,
+                    edge,
+                    1,
+                    -1,
+                    (w + w.min(h)) as isize,
+                    s,
+                );
+            } else {
+                kenar_suz(
+                    &mut t,
+                    w + h,
+                    0,
+                    (w + h) as isize,
+                    edge,
+                    1,
+                    -1,
+                    (w + w.min(h)) as isize,
+                    s,
+                );
+            }
+            (false, w + h - 1)
+        } else {
+            let len = w + w.min(h);
+            kenar_kopya(&mut t, edge, 1, len);
+            (false, len - 1)
+        }
+    };
+    let fill = t[max_x];
+    dolgu_sag(&mut t, max_x + 1, fill);
+    let t = &t[..];
+    let sinir = max_x + 1;
+    let dx = dx as isize;
+    let mut xpos = dx;
+    if w == 4 {
+        // İki satır tek vektörde (şerit `0..4` satır `y`, `4..8` satır `y + 1`).
+        let mut y = 0usize;
+        while y < h {
+            let (xp0, xp1) = (xpos, xpos + dx);
+            let b0 = (xp0 >> 6) as usize;
+            if b0 >= max_x {
+                satir_doldur(dst, stride, w, y, h, fill);
+                return;
+            }
+            let b1 = ((xp1 >> 6) as usize).min(sinir);
+            let f = vcombine_s16(
+                vdup_n_s16((xp0 & 0x3E) as i16),
+                vdup_n_s16((xp1 & 0x3E) as i16),
+            );
+            let r0 = yukle(t, b0.min(sinir));
+            let r1 = yukle(t, b1);
+            let out = if up {
+                ara(vuzp1q_u16(r0, r1), vuzp2q_u16(r0, r1), f)
+            } else {
+                ara(
+                    iki_yari(r0, r1),
+                    iki_yari(vextq_u16::<1>(r0, r0), vextq_u16::<1>(r1, r1)),
+                    f,
+                )
+            };
+            let off = y * stride;
+            store_u8x8(
+                chunk_mut::<u8, 8>(dst, off),
+                vreinterpret_u8_u16(vget_low_u16(out)),
+            );
+            store_u8x8(
+                chunk_mut::<u8, 8>(dst, off + stride),
+                vreinterpret_u8_u16(vget_high_u16(out)),
+            );
+            xpos += 2 * dx;
+            y += 2;
+        }
+        return;
+    }
+    // `w ≥ 8`: satırda `base + x < max_x` olan `n` parça hesaplanır (tek yükleme
+    // / 8 piksel, `vext`; okuma `≤ max_x + 15`, `24`'lük dolgu içinde), kalan
+    // parçalar dolgu (`w ≤ 16` açık: okuma `≤ max_x + 22`). Yukarı örnekleme
+    // yalnız `w + h ≤ 16` (`w = 8`).
+    let fv = vreinterpretq_u8_u16(vdupq_n_u16(fill));
+    // Satır döngüsü `w` dalı dışarıda; satırlar `chunks_mut(stride)` (çarpmasız
+    // sınır denetimi); kesir skalerde `<< 9` (`ara_k`). `base ≥ max_x` → dolgu.
+    macro_rules! satirlar {
+        (|$satir:ident, $base:ident, $f:ident| $govde:block) => {
+            let mut xpos = dx;
+            for $satir in dst.chunks_mut(stride).take(h) {
+                let $base = (xpos >> 6) as usize;
+                let $satir = &mut $satir[..2 * w];
+                if $base >= max_x {
+                    for d in $satir.chunks_exact_mut(16) {
+                        store_u8x16(chunk_mut::<u8, 16>(d, 0), fv);
+                    }
+                } else {
+                    let $f = vdupq_n_s16(((xpos & 0x3E) << 9) as i16);
+                    $govde
+                }
+                xpos += dx;
+            }
+        };
+    }
+    if up {
+        satirlar!(|satir, base, f| {
+            let r0 = yukle(t, base);
+            let r1 = yukle(t, base + 8);
+            let out = ara_k(vuzp1q_u16(r0, r1), vuzp2q_u16(r0, r1), f);
+            store_u8x16(chunk_mut::<u8, 16>(satir, 0), vreinterpretq_u8_u16(out));
+        });
+    } else if w == 8 {
+        satirlar!(|satir, base, f| {
+            let n0 = yukle(t, base);
+            let out = ara_k(n0, vextq_u16::<1>(n0, yukle(t, base + 8)), f);
+            store_u8x16(chunk_mut::<u8, 16>(satir, 0), vreinterpretq_u8_u16(out));
+        });
+    } else if w == 16 {
+        // Okuma `≤ base + 23 ≤ max_x + 22`: dolgu içinde.
+        satirlar!(|satir, base, f| {
+            let n0 = yukle(t, base);
+            let n1 = yukle(t, base + 8);
+            let n2 = yukle(t, base + 16);
+            let o0 = ara_k(n0, vextq_u16::<1>(n0, n1), f);
+            let o1 = ara_k(n1, vextq_u16::<1>(n1, n2), f);
+            store_u8x16(chunk_mut::<u8, 16>(satir, 0), vreinterpretq_u8_u16(o0));
+            store_u8x16(chunk_mut::<u8, 16>(satir, 16), vreinterpretq_u8_u16(o1));
+        });
+    } else {
+        satirlar!(|satir, base, f| {
+            let n = (max_x - base).div_ceil(8).min(w / 8);
+            let rad = &t[base..base + 8 * n + 8];
+            let (sol, sag) = satir.split_at_mut(16 * n);
+            let mut n0 = yukle(rad, 0);
+            for (s1, d) in rad[8..].chunks_exact(8).zip(sol.chunks_exact_mut(16)) {
+                let n1 = load_u16x8(chunk::<u16, 8>(s1, 0));
+                let out = ara_k(n0, vextq_u16::<1>(n0, n1), f);
+                store_u8x16(chunk_mut::<u8, 16>(d, 0), vreinterpretq_u8_u16(out));
+                n0 = n1;
+            }
+            for d in sag.chunks_exact_mut(16) {
+                store_u8x16(chunk_mut::<u8, 16>(d, 0), fv);
+            }
+        });
+    }
+}
+
+/// `[a.lo, b.lo]` (iki `u16x4` yarısı tek vektörde).
+#[target_feature(enable = "neon")]
+#[inline]
+fn iki_yari(a: uint16x8_t, b: uint16x8_t) -> uint16x8_t {
+    vreinterpretq_u16_u64(vzip1q_u64(
+        vreinterpretq_u64_u16(a),
+        vreinterpretq_u64_u16(b),
+    ))
+}
+
+/// `8x8` `u16` devrik: `c[k]` sütunları (şerit = satır) → satırlar.
+#[target_feature(enable = "neon")]
+#[inline]
+fn devrik8(c: [uint16x8_t; 8]) -> [uint16x8_t; 8] {
+    let t0 = vtrn1q_u16(c[0], c[1]);
+    let t1 = vtrn2q_u16(c[0], c[1]);
+    let t2 = vtrn1q_u16(c[2], c[3]);
+    let t3 = vtrn2q_u16(c[2], c[3]);
+    let t4 = vtrn1q_u16(c[4], c[5]);
+    let t5 = vtrn2q_u16(c[4], c[5]);
+    let t6 = vtrn1q_u16(c[6], c[7]);
+    let t7 = vtrn2q_u16(c[6], c[7]);
+    let w = vreinterpretq_u32_u16;
+    let u0 = vtrn1q_u32(w(t0), w(t2));
+    let u2 = vtrn2q_u32(w(t0), w(t2));
+    let u1 = vtrn1q_u32(w(t1), w(t3));
+    let u3 = vtrn2q_u32(w(t1), w(t3));
+    let u4 = vtrn1q_u32(w(t4), w(t6));
+    let u6 = vtrn2q_u32(w(t4), w(t6));
+    let u5 = vtrn1q_u32(w(t5), w(t7));
+    let u7 = vtrn2q_u32(w(t5), w(t7));
+    let d = vreinterpretq_u64_u32;
+    let g = |x| vreinterpretq_u16_u64(x);
+    [
+        g(vtrn1q_u64(d(u0), d(u4))),
+        g(vtrn1q_u64(d(u1), d(u5))),
+        g(vtrn1q_u64(d(u2), d(u6))),
+        g(vtrn1q_u64(d(u3), d(u7))),
+        g(vtrn2q_u64(d(u0), d(u4))),
+        g(vtrn2q_u64(d(u1), d(u5))),
+        g(vtrn2q_u64(d(u2), d(u6))),
+        g(vtrn2q_u64(d(u3), d(u7))),
+    ]
+}
+
+/// `Z3` (`180 < açı < 270`), 10 / 12 bpc.
+#[target_feature(enable = "neon")]
+pub(super) fn z3<const BPC: u32>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    w: usize,
+    h: usize,
+    angle_in: usize,
+) {
+    if w == 4 && h == 4 {
+        z13_4x4::<BPC>(dst, stride, edge, angle_in, (angle_in & 511) - 180, true);
+    } else if w + h <= 40 {
+        z3_n::<BPC, 64>(dst, stride, edge, w, h, angle_in);
+    } else {
+        z3_n::<BPC, 160>(dst, stride, edge, w, h, angle_in);
+    }
+}
+
+/// `Z3` gövdesi; `N` sol kenar dizisi boyu (`≥ m + 25`): `w + h ≤ 40` → `64`,
+/// değilse `160`.
+#[target_feature(enable = "neon")]
+#[inline]
+// Devrik satırları indisle yazılır: yineleyici biçimi diziyi belleğe taşırıyor
+// (Z3 w64 +78 instr; `enumerate` + `chunks_mut` denemesi +4170).
+#[allow(clippy::needless_range_loop)]
+fn z3_n<const BPC: u32, const N: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    w: usize,
+    h: usize,
+    angle_in: usize,
+) {
+    let angle = angle_in & 511;
+    let is_sm = ((angle_in >> 9) & 1) == 1;
+    let enable = (angle_in >> 10) != 0;
+    let mut dy = i32::from(DR_INTRA_DERIVATIVE[(270 - angle) >> 1]);
+    let upsample = enable && get_upsample(w + h, angle - 180, is_sm);
+    // `l[i]` = sol piksel `i` (`edge[−1 − i]`), süzülmüş / yukarı örneklenmiş.
+    let mut l = [0u16; N];
+    let (up, m) = if upsample {
+        let mut raw = [0u16; 40];
+        kenar_yukari::<BPC>(
+            &mut raw,
+            w + h,
+            edge,
+            -((w + h) as isize),
+            w.saturating_sub(h) as isize,
+            (w + h + 1) as isize,
+        );
+        let m = 2 * (w + h) - 2;
+        ters(&mut l, &raw, m);
+        dy <<= 1;
+        (true, m)
+    } else {
+        let s = if enable {
+            get_filter_strength(w + h, angle - 180, is_sm)
+        } else {
+            0
+        };
+        if s > 0 {
+            let mut raw = [0u16; N];
+            if N > 64 {
+                kenar_suz_dizi(
+                    &mut raw,
+                    w + h,
+                    0,
+                    (w + h) as isize,
+                    edge,
+                    -((w + h) as isize),
+                    w.saturating_sub(h) as isize,
+                    (w + h + 1) as isize,
+                    s,
+                );
+            } else {
+                kenar_suz(
+                    &mut raw,
+                    w + h,
+                    0,
+                    (w + h) as isize,
+                    edge,
+                    -((w + h) as isize),
+                    w.saturating_sub(h) as isize,
+                    (w + h + 1) as isize,
+                    s,
+                );
+            }
+            let m = w + h - 1;
+            ters(&mut l, &raw, m);
+            (false, m)
+        } else {
+            let n = h + w.min(h);
+            kenar_ters_kopya(&mut l, edge, n);
+            (false, n - 1)
+        }
+    };
+    let fill = l[m];
+    dolgu_sag(&mut l, m + 1, fill);
+    let l = &l[..];
+    let fv = vdupq_n_u16(fill);
+    let inc = 1 + usize::from(up);
+    // Sütun `k`, satır `y..y + 8` (`base ≥ m` → dolgu). Makro: kapanış biçimi
+    // satır içine alınmıyordu (w = 4'te 4 gerçek çağrı).
+    macro_rules! kolon {
+        ($k:expr, $y:expr) => {{
+            let ypos = (($k + 1) as i32) * dy;
+            let base = (ypos >> 6) as usize;
+            if base < m {
+                let f = vdupq_n_s16((ypos & 0x3E) as i16);
+                let idx = (base + $y * inc).min(m + 1);
+                if up {
+                    let r0 = yukle(l, idx);
+                    let r1 = yukle(l, idx + 8);
+                    ara(vuzp1q_u16(r0, r1), vuzp2q_u16(r0, r1), f)
+                } else {
+                    ara(yukle(l, idx), yukle(l, idx + 1), f)
+                }
+            } else {
+                fv
+            }
+        }};
+    }
+    if w == 4 {
+        // `4` sütun × `8` satır → `4x8` devrik: `u[r]` = satır `r` (alt) / `r + 4` (üst).
+        let mut y = 0usize;
+        while y < h {
+            let (c0, c1, c2, c3) = (
+                kolon!(0usize, y),
+                kolon!(1usize, y),
+                kolon!(2usize, y),
+                kolon!(3usize, y),
+            );
+            let t0 = vtrn1q_u16(c0, c1);
+            let t1 = vtrn2q_u16(c0, c1);
+            let t2 = vtrn1q_u16(c2, c3);
+            let t3 = vtrn2q_u16(c2, c3);
+            let g = vreinterpretq_u32_u16;
+            let u = [
+                vtrn1q_u32(g(t0), g(t2)),
+                vtrn1q_u32(g(t1), g(t3)),
+                vtrn2q_u32(g(t0), g(t2)),
+                vtrn2q_u32(g(t1), g(t3)),
+            ];
+            for (r, v) in u.into_iter().enumerate() {
+                let v = vreinterpretq_u8_u32(v);
+                store_u8x8(chunk_mut::<u8, 8>(dst, (y + r) * stride), vget_low_u8(v));
+                store_u8x8(
+                    chunk_mut::<u8, 8>(dst, (y + r + 4) * stride),
+                    vget_high_u8(v),
+                );
+            }
+            y += 8;
+        }
+        return;
+    }
+    let xg = 8;
+    let mut x = 0usize;
+    while x < w {
+        let mut y = 0usize;
+        while y < h {
+            let mut c = [fv; 8];
+            for (k, ck) in c.iter_mut().enumerate() {
+                *ck = kolon!(x + k, y);
+            }
+            let satir = devrik8(c);
+            for r in 0..(h - y).min(8) {
+                yaz(dst, (y + r) * stride + 2 * x, xg, satir[r]);
+            }
+            y += 8;
+        }
+        x += xg;
+    }
+}
+
+/// `Z1` / `Z3` 4x4, kenar yazmaçta. "Alan" konumu `i` (`−1..=7`): `Z1`'de üst
+/// piksel `i + 1`, `Z3`'te sol piksel `−1 − i` (ters); okuma `[−1, 7]`'ye
+/// kıstırılır. `v0` = konum `−1..=6`, `v1` = `0..=7`. Süzgeç / yukarı örnekleme
+/// yazmaçta; `16` piksel (`şerit 4r + c`) tek `tbl2` tablosundan.
+/// `Z1`: adım çarpanı `r + 1`, adım içi kayma `c`; `Z3`: `c + 1` ve `r`.
+#[target_feature(enable = "neon")]
+fn z13_4x4<const BPC: u32>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    angle_in: usize,
+    a: usize,
+    z3: bool,
+) {
+    const R1: [i16; 16] = [1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4];
+    const R0: [i16; 16] = [0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3];
+    const C0: [i16; 8] = [0, 1, 2, 3, 0, 1, 2, 3];
+    const C1: [i16; 8] = [1, 2, 3, 4, 1, 2, 3, 4];
+    let angle = angle_in & 511;
+    let is_sm = ((angle_in >> 9) & 1) == 1;
+    let enable = (angle_in >> 10) != 0;
+    let mut d = i32::from(DR_INTRA_DERIVATIVE[if z3 { 270 - angle } else { angle } >> 1]);
+    let (v0, v1) = if z3 {
+        let ters8 = |v: uint16x8_t| {
+            let r = vrev64q_u16(v);
+            vextq_u16::<4>(r, r)
+        };
+        (ters8(kenar8(edge, -7)), ters8(kenar8(edge, -8)))
+    } else {
+        (kenar8(edge, 0), kenar8(edge, 1))
+    };
+    let son = vdupq_laneq_u16::<7>(v1);
+    let dd = vextq_u16::<1>(v1, son);
+    let ee = vextq_u16::<2>(v1, son);
+    let up = enable && get_upsample(8, a, is_sm);
+    let (tab, mx) = if up {
+        d <<= 1;
+        let u = yukari8::<BPC>(v0, v1, dd, ee);
+        (
+            uint8x16x2_t(
+                vreinterpretq_u8_u16(vzip1q_u16(v1, u)),
+                vreinterpretq_u8_u16(vzip2q_u16(v1, u)),
+            ),
+            14i16,
+        )
+    } else {
+        let s = if enable {
+            get_filter_strength(8, a, is_sm)
+        } else {
+            0
+        };
+        let e = if s > 0 {
+            let aa = vextq_u16::<7>(vdupq_laneq_u16::<0>(v0), v0);
+            suz8(aa, v0, v1, dd, ee, s)
+        } else {
+            v1
+        };
+        let eb = vreinterpretq_u8_u16(e);
+        (uint8x16x2_t(eb, eb), 7i16)
+    };
+    let inc_kay = i16::from(up);
+    let mxv = vdupq_n_s16(mx);
+    let dv = vdupq_n_s16(d as i16);
+    let yari = |carpan: int16x8_t, kay: int16x8_t| -> uint16x8_t {
+        let pos = vmulq_s16(carpan, dv);
+        let i = vaddq_s16(vshrq_n_s16::<6>(pos), vshlq_s16(kay, vdupq_n_s16(inc_kay)));
+        let i0 = vminq_s16(i, mxv);
+        let i1 = vminq_s16(vaddq_s16(i, vdupq_n_s16(1)), mxv);
+        let b0 = vreinterpretq_u16_u8(vqtbl2q_u8(tab, bayt_idx(i0)));
+        let b1 = vreinterpretq_u16_u8(vqtbl2q_u8(tab, bayt_idx(i1)));
+        ara(b0, b1, vandq_s16(pos, vdupq_n_s16(0x3E)))
+    };
+    let (ca, ka, cb, kb) = if z3 {
+        let c1 = load_i16x8(&C1);
+        (
+            c1,
+            load_i16x8(chunk::<i16, 8>(&R0, 0)),
+            c1,
+            load_i16x8(chunk::<i16, 8>(&R0, 8)),
+        )
+    } else {
+        let c0 = load_i16x8(&C0);
+        (
+            load_i16x8(chunk::<i16, 8>(&R1, 0)),
+            c0,
+            load_i16x8(chunk::<i16, 8>(&R1, 8)),
+            c0,
+        )
+    };
+    let lo = yari(ca, ka);
+    let hi = yari(cb, kb);
+    let mut satir = |r: usize, v: uint16x4_t| {
+        store_u8x8(chunk_mut::<u8, 8>(dst, r * stride), vreinterpret_u8_u16(v));
+    };
+    satir(0, vget_low_u16(lo));
+    satir(1, vget_high_u16(lo));
+    satir(2, vget_low_u16(hi));
+    satir(3, vget_high_u16(hi));
 }
