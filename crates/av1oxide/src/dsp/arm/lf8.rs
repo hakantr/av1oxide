@@ -64,11 +64,11 @@ struct Grup {
     h: uint8x16_t,
 }
 
-/// Çağrı başı grup kurulum tabloları (dav1d `lpf_func` önsözü karşılığı): `LimLut` `e`/`i`
-/// dizilerinin bayt kopyası (`vqtbl4q`; `L >= 64` → 0) ve düzey baytı seçme dizinleri.
+/// Çağrı başı grup kurulum tabloları (dav1d `lpf_func` önsözü karşılığı): `LimLut` `i`
+/// dizisinin bayt kopyası (`vqtbl4q`; `L >= 64` → 0; `E` grup kurulumunda aritmetik) ve
+/// düzey baytı seçme dizinleri.
 #[derive(Clone, Copy)]
 pub(super) struct Tablo {
-    e: uint8x16x4_t,
     i: uint8x16x4_t,
     ix_v: uint8x16_t,
     ix_h: uint8x16_t,
@@ -82,12 +82,18 @@ impl Tablo {
         if lvl_idx >= 4 {
             return None;
         }
-        let mut e = [0u8; 64];
+        // `E = 2 · (L + 2) + I` (dav1d `lpf_func` gibi aritmetik): E tablosu yazmaç tutmaz
+        // (Katman 6, yazmaç baskısı). Kural tutmayan LUT'ta grup yolu kapalı (kenar başı yol).
+        // 8 bitte sarma: `(2 · (L + 2) + I) mod 256 == e as u8`.
         let mut i = [0u8; 64];
+        let mut fark = 0i32;
         for k in 0..64 {
-            // Eski `Grup::kur` ile aynı kesme (`as u8`).
-            e[k] = lut.e[k] as u8;
+            // Dalsız biriktirme (yöneyleşir); erken çıkışlı döngü çağrı başı ~800 komuttu.
+            fark |= lut.e[k] ^ (2 * (k as i32 + 2) + lut.i[k]);
             i[k] = lut.i[k] as u8;
+        }
+        if fark != 0 {
+            return None;
         }
         let q = |a: &[u8; 64]| {
             uint8x16x4_t(
@@ -100,7 +106,6 @@ impl Tablo {
         let idx = vdupq_n_u8(lvl_idx as u8);
         let ix_h_sol = vaddq_u8(load_u8x16(&YAY8), idx);
         Some(Self {
-            e: q(&e),
             i: q(&i),
             ix_v: vaddq_u8(load_u8x16(&YAY4), idx),
             ix_h: vaddq_u8(ix_h_sol, vdupq_n_u8(4)),
@@ -165,12 +170,14 @@ impl Grup {
         if vmaxvq_u8(var) == 0 {
             return None;
         }
+        let ic = vqtbl4q_u8(t.i, l);
+        let l2 = vaddq_u8(l, vdupq_n_u8(2));
         Some(Self {
             var,
             genis: serit(genis),
             uzun: serit(uzun),
-            e: vqtbl4q_u8(t.e, l),
-            i: vqtbl4q_u8(t.i, l),
+            e: vaddq_u8(vaddq_u8(l2, l2), ic),
+            i: ic,
             h: vshrq_n_u8::<4>(l),
         })
     }
