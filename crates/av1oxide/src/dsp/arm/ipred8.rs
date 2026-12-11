@@ -1299,6 +1299,14 @@ fn paeth16(
 /// 9 SMOOTH, 10 SMOOTH_V, 11 SMOOTH_H, 12 PAETH). Kenar `[−4, 4]`; hedef `3·stride + 4`.
 #[target_feature(enable = "neon")]
 pub(super) fn yonsuz_4x4<const MODE: usize>(dst: &mut [u8], stride: usize, edge: Edge<'_>) {
+    // Kipin okuma penceresi tek dilimle alınır (`topleft` sabit, uzunluk sabit):
+    // gövdedeki okumaların sınır denetimleri derlemede katlanır.
+    let edge = match MODE {
+        0 | 9..=12 => Edge::new(chunk::<u8, 9>(edge.bytes, edge.topleft.wrapping_sub(4)), 4),
+        1 | 4 => Edge::new(chunk::<u8, 5>(edge.bytes, edge.topleft), 0),
+        2 | 3 => Edge::new(chunk::<u8, 5>(edge.bytes, edge.topleft.wrapping_sub(4)), 4),
+        _ => edge,
+    };
     let sol = || vqtbl1q_u8(k4q(edge, -4), load_u8x16(&SOL_4X4));
     let out = match MODE {
         0 => {
