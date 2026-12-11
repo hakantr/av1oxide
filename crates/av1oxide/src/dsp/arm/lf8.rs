@@ -177,38 +177,37 @@ impl Grup {
 }
 
 /// Dar (`wd == 4`) süzgeç: `(p1', p0', q0', q1')`; `hev` şeritlerinde `p1`/`q1` değişmez.
-#[target_feature(enable = "neon")]
-#[inline]
-fn dar(
-    p1: uint8x16_t,
-    p0: uint8x16_t,
-    q0: uint8x16_t,
-    q1: uint8x16_t,
-    hev: uint8x16_t,
-) -> (uint8x16_t, uint8x16_t, uint8x16_t, uint8x16_t) {
-    let s80 = vdupq_n_u8(0x80);
-    let ps1 = vreinterpretq_s8_u8(veorq_u8(p1, s80));
-    let ps0 = vreinterpretq_s8_u8(veorq_u8(p0, s80));
-    let qs0 = vreinterpretq_s8_u8(veorq_u8(q0, s80));
-    let qs1 = vreinterpretq_s8_u8(veorq_u8(q1, s80));
-    // f = iclip_diff(p1 - q1) & hev
-    let f = vandq_s8(vqsubq_s8(ps1, qs1), vreinterpretq_s8_u8(hev));
-    // f = iclip_diff(3 * (q0 - p0) + f) (16 bit ara değer, doygun daraltma)
-    let d_lo = vmulq_n_s16(vsubl_s8(vget_low_s8(qs0), vget_low_s8(ps0)), 3);
-    let d_hi = vmulq_n_s16(vsubl_high_s8(qs0, ps0), 3);
-    let t_lo = vaddq_s16_w(d_lo, vget_low_s8(f));
-    let t_hi = vaddw_high_s8(d_hi, f);
-    let f = vcombine_s8(vqmovn_s16(t_lo), vqmovn_s16(t_hi));
-    // f1 = imin(f + 4, 127) >> 3, f2 = imin(f + 3, 127) >> 3
-    let f1 = vshrq_n_s8::<3>(vqaddq_s8(f, vdupq_n_s8(4)));
-    let f2 = vshrq_n_s8::<3>(vqaddq_s8(f, vdupq_n_s8(3)));
-    let np0 = veorq_u8(vreinterpretq_u8_s8(vqaddq_s8(ps0, f2)), s80);
-    let nq0 = veorq_u8(vreinterpretq_u8_s8(vqsubq_s8(qs0, f1)), s80);
-    // !hev: f3 = (f1 + 1) >> 1
-    let f3 = vrshrq_n_s8::<1>(f1);
-    let np1 = veorq_u8(vreinterpretq_u8_s8(vqaddq_s8(ps1, f3)), s80);
-    let nq1 = veorq_u8(vreinterpretq_u8_s8(vqsubq_s8(qs1, f3)), s80);
-    (vbslq_u8(hev, p1, np1), np0, nq0, vbslq_u8(hev, q1, nq1))
+macro_rules! dar {
+    ($p1:expr, $p0:expr, $q0:expr, $q1:expr, $hev:expr $(,)?) => {{
+        let p1: uint8x16_t = $p1;
+        let p0: uint8x16_t = $p0;
+        let q0: uint8x16_t = $q0;
+        let q1: uint8x16_t = $q1;
+        let hev: uint8x16_t = $hev;
+        let s80 = vdupq_n_u8(0x80);
+        let ps1 = vreinterpretq_s8_u8(veorq_u8(p1, s80));
+        let ps0 = vreinterpretq_s8_u8(veorq_u8(p0, s80));
+        let qs0 = vreinterpretq_s8_u8(veorq_u8(q0, s80));
+        let qs1 = vreinterpretq_s8_u8(veorq_u8(q1, s80));
+        // f = iclip_diff(p1 - q1) & hev
+        let f = vandq_s8(vqsubq_s8(ps1, qs1), vreinterpretq_s8_u8(hev));
+        // f = iclip_diff(3 * (q0 - p0) + f) (16 bit ara değer, doygun daraltma)
+        let d_lo = vmulq_n_s16(vsubl_s8(vget_low_s8(qs0), vget_low_s8(ps0)), 3);
+        let d_hi = vmulq_n_s16(vsubl_high_s8(qs0, ps0), 3);
+        let t_lo = vaddq_s16_w(d_lo, vget_low_s8(f));
+        let t_hi = vaddw_high_s8(d_hi, f);
+        let f = vcombine_s8(vqmovn_s16(t_lo), vqmovn_s16(t_hi));
+        // f1 = imin(f + 4, 127) >> 3, f2 = imin(f + 3, 127) >> 3
+        let f1 = vshrq_n_s8::<3>(vqaddq_s8(f, vdupq_n_s8(4)));
+        let f2 = vshrq_n_s8::<3>(vqaddq_s8(f, vdupq_n_s8(3)));
+        let np0 = veorq_u8(vreinterpretq_u8_s8(vqaddq_s8(ps0, f2)), s80);
+        let nq0 = veorq_u8(vreinterpretq_u8_s8(vqsubq_s8(qs0, f1)), s80);
+        // !hev: f3 = (f1 + 1) >> 1
+        let f3 = vrshrq_n_s8::<1>(f1);
+        let np1 = veorq_u8(vreinterpretq_u8_s8(vqaddq_s8(ps1, f3)), s80);
+        let nq1 = veorq_u8(vreinterpretq_u8_s8(vqsubq_s8(qs1, f3)), s80);
+        (vbslq_u8(hev, p1, np1), np0, nq0, vbslq_u8(hev, q1, nq1))
+    }};
 }
 
 /// `vaddw_s8` karşılığı (düşük yarı): `a + sext(b)`.
@@ -219,96 +218,97 @@ fn vaddq_s16_w(a: int16x8_t, b: int8x8_t) -> int16x8_t {
 }
 
 /// 8 dokunuşlu süzgeç (yarım şerit): `[p2', p1', p0', q0', q1', q2']`, `(Σ + 4) >> 3`.
-#[target_feature(enable = "neon")]
-#[inline]
-fn f8_yari(
-    p3: uint8x8_t,
-    p2: uint8x8_t,
-    p1: uint8x8_t,
-    p0: uint8x8_t,
-    q0: uint8x8_t,
-    q1: uint8x8_t,
-    q2: uint8x8_t,
-    q3: uint8x8_t,
-) -> [uint8x8_t; 6] {
-    // 3·p3 + 2·p2 + p1 + p0 + q0
-    let mut s: uint16x8_t = vaddl_u8(p3, p3);
-    s = vaddw_u8(s, p3);
-    s = vaddq_u16(s, vaddl_u8(p2, p2));
-    s = vaddq_u16(s, vaddl_u8(p1, p0));
-    s = vaddw_u8(s, q0);
-    let o0 = vrshrn_n_u16::<3>(s);
-    s = vaddq_u16(vsubq_u16(s, vaddl_u8(p3, p2)), vaddl_u8(p1, q1));
-    let o1 = vrshrn_n_u16::<3>(s);
-    s = vaddq_u16(vsubq_u16(s, vaddl_u8(p3, p1)), vaddl_u8(p0, q2));
-    let o2 = vrshrn_n_u16::<3>(s);
-    s = vaddq_u16(vsubq_u16(s, vaddl_u8(p3, p0)), vaddl_u8(q0, q3));
-    let o3 = vrshrn_n_u16::<3>(s);
-    s = vaddq_u16(vsubq_u16(s, vaddl_u8(p2, q0)), vaddl_u8(q1, q3));
-    let o4 = vrshrn_n_u16::<3>(s);
-    s = vaddq_u16(vsubq_u16(s, vaddl_u8(p1, q1)), vaddl_u8(q2, q3));
-    let o5 = vrshrn_n_u16::<3>(s);
-    [o0, o1, o2, o3, o4, o5]
+macro_rules! f8_yari {
+    ($p3:expr, $p2:expr, $p1:expr, $p0:expr, $q0:expr, $q1:expr, $q2:expr, $q3:expr $(,)?) => {{
+        let p3: uint8x8_t = $p3;
+        let p2: uint8x8_t = $p2;
+        let p1: uint8x8_t = $p1;
+        let p0: uint8x8_t = $p0;
+        let q0: uint8x8_t = $q0;
+        let q1: uint8x8_t = $q1;
+        let q2: uint8x8_t = $q2;
+        let q3: uint8x8_t = $q3;
+        // 3·p3 + 2·p2 + p1 + p0 + q0
+        let mut s: uint16x8_t = vaddl_u8(p3, p3);
+        s = vaddw_u8(s, p3);
+        s = vaddq_u16(s, vaddl_u8(p2, p2));
+        s = vaddq_u16(s, vaddl_u8(p1, p0));
+        s = vaddw_u8(s, q0);
+        let o0 = vrshrn_n_u16::<3>(s);
+        s = vaddq_u16(vsubq_u16(s, vaddl_u8(p3, p2)), vaddl_u8(p1, q1));
+        let o1 = vrshrn_n_u16::<3>(s);
+        s = vaddq_u16(vsubq_u16(s, vaddl_u8(p3, p1)), vaddl_u8(p0, q2));
+        let o2 = vrshrn_n_u16::<3>(s);
+        s = vaddq_u16(vsubq_u16(s, vaddl_u8(p3, p0)), vaddl_u8(q0, q3));
+        let o3 = vrshrn_n_u16::<3>(s);
+        s = vaddq_u16(vsubq_u16(s, vaddl_u8(p2, q0)), vaddl_u8(q1, q3));
+        let o4 = vrshrn_n_u16::<3>(s);
+        s = vaddq_u16(vsubq_u16(s, vaddl_u8(p1, q1)), vaddl_u8(q2, q3));
+        let o5 = vrshrn_n_u16::<3>(s);
+        [o0, o1, o2, o3, o4, o5]
+    }};
 }
 
 /// 6 dokunuşlu süzgeç (kroma, yarım şerit): `[p1', p0', q0', q1']`.
-#[target_feature(enable = "neon")]
-#[inline]
-fn f6_yari(
-    p2: uint8x8_t,
-    p1: uint8x8_t,
-    p0: uint8x8_t,
-    q0: uint8x8_t,
-    q1: uint8x8_t,
-    q2: uint8x8_t,
-) -> [uint8x8_t; 4] {
-    // 3·p2 + 2·p1 + 2·p0 + q0
-    let mut s: uint16x8_t = vaddl_u8(p2, p2);
-    s = vaddw_u8(s, p2);
-    s = vaddq_u16(s, vaddl_u8(p1, p1));
-    s = vaddq_u16(s, vaddl_u8(p0, p0));
-    s = vaddw_u8(s, q0);
-    let o0 = vrshrn_n_u16::<3>(s);
-    s = vaddq_u16(vsubq_u16(s, vaddl_u8(p2, p2)), vaddl_u8(q0, q1));
-    let o1 = vrshrn_n_u16::<3>(s);
-    s = vaddq_u16(vsubq_u16(s, vaddl_u8(p2, p1)), vaddl_u8(q1, q2));
-    let o2 = vrshrn_n_u16::<3>(s);
-    s = vaddq_u16(vsubq_u16(s, vaddl_u8(p1, p0)), vaddl_u8(q2, q2));
-    let o3 = vrshrn_n_u16::<3>(s);
-    [o0, o1, o2, o3]
+macro_rules! f6_yari {
+    ($p2:expr, $p1:expr, $p0:expr, $q0:expr, $q1:expr, $q2:expr $(,)?) => {{
+        let p2: uint8x8_t = $p2;
+        let p1: uint8x8_t = $p1;
+        let p0: uint8x8_t = $p0;
+        let q0: uint8x8_t = $q0;
+        let q1: uint8x8_t = $q1;
+        let q2: uint8x8_t = $q2;
+        // 3·p2 + 2·p1 + 2·p0 + q0
+        let mut s: uint16x8_t = vaddl_u8(p2, p2);
+        s = vaddw_u8(s, p2);
+        s = vaddq_u16(s, vaddl_u8(p1, p1));
+        s = vaddq_u16(s, vaddl_u8(p0, p0));
+        s = vaddw_u8(s, q0);
+        let o0 = vrshrn_n_u16::<3>(s);
+        s = vaddq_u16(vsubq_u16(s, vaddl_u8(p2, p2)), vaddl_u8(q0, q1));
+        let o1 = vrshrn_n_u16::<3>(s);
+        s = vaddq_u16(vsubq_u16(s, vaddl_u8(p2, p1)), vaddl_u8(q1, q2));
+        let o2 = vrshrn_n_u16::<3>(s);
+        s = vaddq_u16(vsubq_u16(s, vaddl_u8(p1, p0)), vaddl_u8(q2, q2));
+        let o3 = vrshrn_n_u16::<3>(s);
+        [o0, o1, o2, o3]
+    }};
 }
 
 /// 16 dokunuşlu süzgeç (yarım şerit): `[p5', p4', …, q5']`, `(Σ + 8) >> 4`.
-/// `r` = `[p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6]`.
-#[target_feature(enable = "neon")]
-#[inline]
-fn f16_yari(r: [uint8x8_t; 14]) -> [uint8x8_t; 12] {
-    let [p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6] = r;
-    // 7·p6 + 2·p5 + 2·p4 + p3 + p2 + p1 + p0 + q0
-    let mut s: uint16x8_t = vmull_u8(p6, vdup_n_u8(7));
-    s = vaddq_u16(s, vshll_n_u8::<1>(p5));
-    s = vaddq_u16(s, vshll_n_u8::<1>(p4));
-    s = vaddq_u16(s, vaddl_u8(p3, p2));
-    s = vaddq_u16(s, vaddl_u8(p1, p0));
-    s = vaddw_u8(s, q0);
-    let mut o = [vdup_n_u8(0); 12];
-    o[0] = vrshrn_n_u16::<4>(s);
-    let adim = |s: &mut uint16x8_t, a: uint8x8_t, b: uint8x8_t, c: uint8x8_t, d: uint8x8_t| {
-        *s = vaddq_u16(vsubq_u16(*s, vaddl_u8(a, b)), vaddl_u8(c, d));
-        vrshrn_n_u16::<4>(*s)
-    };
-    o[1] = adim(&mut s, p6, p6, p3, q1);
-    o[2] = adim(&mut s, p6, p5, p2, q2);
-    o[3] = adim(&mut s, p6, p4, p1, q3);
-    o[4] = adim(&mut s, p6, p3, p0, q4);
-    o[5] = adim(&mut s, p6, p2, q0, q5);
-    o[6] = adim(&mut s, p6, p1, q1, q6);
-    o[7] = adim(&mut s, p5, p0, q2, q6);
-    o[8] = adim(&mut s, p4, q0, q3, q6);
-    o[9] = adim(&mut s, p3, q1, q4, q6);
-    o[10] = adim(&mut s, p2, q2, q5, q6);
-    o[11] = adim(&mut s, p1, q3, q6, q6);
-    o
+/// `r` = `[p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6]`. Makro (metin olarak
+/// açılır): işlev biçimi satır kenarı döngüsünde satır içine açılmıyor, 14 + 12 yarım vektör
+/// yığından geçiyordu (Katman 6).
+macro_rules! f16_yari {
+    ($r:expr) => {{
+        let r: [uint8x8_t; 14] = $r;
+        let [p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6] = r;
+        // 7·p6 + 2·p5 + 2·p4 + p3 + p2 + p1 + p0 + q0
+        let mut s: uint16x8_t = vmull_u8(p6, vdup_n_u8(7));
+        s = vaddq_u16(s, vshll_n_u8::<1>(p5));
+        s = vaddq_u16(s, vshll_n_u8::<1>(p4));
+        s = vaddq_u16(s, vaddl_u8(p3, p2));
+        s = vaddq_u16(s, vaddl_u8(p1, p0));
+        s = vaddw_u8(s, q0);
+        let mut o = [vdup_n_u8(0); 12];
+        o[0] = vrshrn_n_u16::<4>(s);
+        let adim = |s: &mut uint16x8_t, a: uint8x8_t, b: uint8x8_t, c: uint8x8_t, d: uint8x8_t| {
+            *s = vaddq_u16(vsubq_u16(*s, vaddl_u8(a, b)), vaddl_u8(c, d));
+            vrshrn_n_u16::<4>(*s)
+        };
+        o[1] = adim(&mut s, p6, p6, p3, q1);
+        o[2] = adim(&mut s, p6, p5, p2, q2);
+        o[3] = adim(&mut s, p6, p4, p1, q3);
+        o[4] = adim(&mut s, p6, p3, p0, q4);
+        o[5] = adim(&mut s, p6, p2, q0, q5);
+        o[6] = adim(&mut s, p6, p1, q1, q6);
+        o[7] = adim(&mut s, p5, p0, q2, q6);
+        o[8] = adim(&mut s, p4, q0, q3, q6);
+        o[9] = adim(&mut s, p3, q1, q4, q6);
+        o[10] = adim(&mut s, p2, q2, q5, q6);
+        o[11] = adim(&mut s, p1, q3, q6, q6);
+        o
+    }};
 }
 
 /// Luma şerit süzgeci. `r` = `[p6, …, p0, q0, …, q6]`; `UZUN` değilse yalnız `r[3..=10]`
@@ -344,7 +344,7 @@ macro_rules! suz_luma {
             None
         } else {
             let hev = vcgtq_u8(max_ic, $g.h);
-            let (np1, np0, nq0, nq1) = dar(p1, p0, q0, q1, hev);
+            let (np1, np0, nq0, nq1) = dar!(p1, p0, q0, q1, hev);
             let mut op2 = p2;
             let mut op1 = vbslq_u8(fm, np1, p1);
             let mut op0 = vbslq_u8(fm, np0, p0);
@@ -379,7 +379,7 @@ macro_rules! suz_luma {
             let var8 = vmaxvq_u8(sel8) != 0;
             let var16 = $uzun && vmaxvq_u8(sel16) != 0;
             if var8 {
-                let lo = f8_yari(
+                let lo = f8_yari!(
                     vget_low_u8(p3),
                     vget_low_u8(p2),
                     vget_low_u8(p1),
@@ -389,7 +389,7 @@ macro_rules! suz_luma {
                     vget_low_u8(q2),
                     vget_low_u8(q3),
                 );
-                let hi = f8_yari(
+                let hi = f8_yari!(
                     vget_high_u8(p3),
                     vget_high_u8(p2),
                     vget_high_u8(p1),
@@ -413,8 +413,8 @@ macro_rules! suz_luma {
                     rl[k] = vget_low_u8($r[k]);
                     rh[k] = vget_high_u8($r[k]);
                 }
-                let lo = f16_yari(rl);
-                let hi = f16_yari(rh);
+                let lo = f16_yari!(rl);
+                let hi = f16_yari!(rh);
                 let s =
                     |k: usize, eski: uint8x16_t| vbslq_u8(sel16, vcombine_u8(lo[k], hi[k]), eski);
                 $r[1] = s(0, $r[1]);
@@ -454,6 +454,23 @@ fn suz_luma(r: &mut [uint8x16_t; 14], g: &Grup) -> Option<(usize, usize)> {
     suz_luma!(false, r, g)
 }
 
+/// [`satir_oku`] yazma karşılığı: `r[k]` → `dst[bas + k·stride ..][..16]` (aralık
+/// [`satir_oku`] ile denetlenmiş olmalı). Makro: işlev biçimi satır içine açılmayınca dizi
+/// yığından geçiyordu.
+macro_rules! satir_yaz {
+    ($dst:expr, $bas:expr, $stride:expr, $r:expr) => {{
+        let r = $r;
+        let stride: usize = $stride;
+        let mut w: &mut [u8] = &mut $dst[$bas..];
+        for k in 0..r.len() - 1 {
+            let (a, b) = w.split_at_mut(stride);
+            store_u8x16(a.first_chunk_mut::<16>().expect("stride >= 16"), r[k]);
+            w = b;
+        }
+        store_u8x16(chunk_mut::<u8, 16>(w, 0), r[r.len() - 1]);
+    }};
+}
+
 /// Sütun kenarı wd16 grubu (yükleme + 16×16 devrik + süzme + saklama) satır dışı: süzgeç
 /// gövdesi ve 16 satır yazmaçta kalır (eski `suz_luma_uzun` 14 vektörü bellekten geçiriyordu);
 /// sütun döngüsünün wd <= 8 yolunda yazmaç baskısı artmaz. `dst[bas + i·stride ..][..16]`
@@ -486,7 +503,7 @@ fn h_uzun(dst: &mut [u8], bas: usize, stride: usize, g: &Grup) {
         15 => c[15],
         _ => r[k - 1],
     });
-    satir_yaz::<16>(dst, bas, stride, &devrik16(c));
+    satir_yaz!(dst, bas, stride, devrik16(c));
 }
 
 /// Dar şerit süzgeci (LF-4 L2; dav1d `lpf_16_wd4`): grupta geniş sınıflı şerit yok
@@ -503,7 +520,7 @@ fn suz_dar(r: &mut [uint8x16_t; 4], g: &Grup) -> bool {
     if vmaxvq_u8(fm) == 0 {
         return false;
     }
-    let (np1, np0, nq0, nq1) = dar(p1, p0, q0, q1, vcgtq_u8(max_ic, g.h));
+    let (np1, np0, nq0, nq1) = dar!(p1, p0, q0, q1, vcgtq_u8(max_ic, g.h));
     *r = [
         vbslq_u8(fm, np1, p1),
         vbslq_u8(fm, np0, p0),
@@ -531,7 +548,7 @@ fn suz_kroma(r: &mut [uint8x16_t; 14], g: &Grup) -> Option<(usize, usize)> {
         return None;
     }
     let hev = vcgtq_u8(max_ic, g.h);
-    let (np1, np0, nq0, nq1) = dar(p1, p0, q0, q1, hev);
+    let (np1, np0, nq0, nq1) = dar!(p1, p0, q0, q1, hev);
     let mut op1 = vbslq_u8(fm, np1, p1);
     let mut op0 = vbslq_u8(fm, np0, p0);
     let mut oq0 = vbslq_u8(fm, nq0, q0);
@@ -542,7 +559,7 @@ fn suz_kroma(r: &mut [uint8x16_t; 14], g: &Grup) -> Option<(usize, usize)> {
     );
     let sel6 = vandq_u8(vandq_u8(fm, g.genis), flat6);
     if vmaxvq_u8(sel6) != 0 {
-        let lo = f6_yari(
+        let lo = f6_yari!(
             vget_low_u8(p2),
             vget_low_u8(p1),
             vget_low_u8(p0),
@@ -550,7 +567,7 @@ fn suz_kroma(r: &mut [uint8x16_t; 14], g: &Grup) -> Option<(usize, usize)> {
             vget_low_u8(q1),
             vget_low_u8(q2),
         );
-        let hi = f6_yari(
+        let hi = f6_yari!(
             vget_high_u8(p2),
             vget_high_u8(p1),
             vget_high_u8(p0),
@@ -641,20 +658,6 @@ fn satir_oku<const N: usize>(dst: &[u8], bas: usize, stride: usize) -> Option<[u
     Some(r)
 }
 
-/// [`satir_oku`] yazma karşılığı: `r[k]` → `dst[bas + k·stride ..][..16]` (aralık
-/// [`satir_oku`] ile denetlenmiş olmalı).
-#[target_feature(enable = "neon")]
-#[inline]
-fn satir_yaz<const N: usize>(dst: &mut [u8], bas: usize, stride: usize, r: &[uint8x16_t; N]) {
-    let mut w = &mut dst[bas..];
-    for k in 0..N - 1 {
-        let (a, b) = w.split_at_mut(stride);
-        store_u8x16(a.first_chunk_mut::<16>().expect("stride >= 16"), r[k]);
-        w = b;
-    }
-    store_u8x16(chunk_mut::<u8, 16>(w, 0), r[N - 1]);
-}
-
 /// Satır kenarı grubu (`dir == 1`, dikey süzme): `gy` satırında `gx0..gx0+4` sütun kenarları
 /// (`b[c] >> i` dörtlüsü). `false`: grup yolu uygun değil (kenar başı yol).
 #[target_feature(enable = "neon")]
@@ -692,7 +695,7 @@ pub(super) fn grup_v<const PLANE: usize>(
             return false;
         };
         if suz_dar(&mut r, &g) {
-            satir_yaz::<4>(dst, bas, stride, &r);
+            satir_yaz!(dst, bas, stride, r);
         }
         return true;
     }
@@ -717,7 +720,7 @@ pub(super) fn grup_v<const PLANE: usize>(
     macro_rules! sakla {
         ($a:literal, $b:literal) => {{
             let y: [uint8x16_t; $b - $a + 1] = core::array::from_fn(|k| r[$a + k]);
-            satir_yaz(dst, at($a), stride, &y);
+            satir_yaz!(dst, at($a), stride, y);
         }};
     }
     let aralik = if PLANE == 1 {
