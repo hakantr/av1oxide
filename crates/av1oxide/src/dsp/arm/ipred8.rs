@@ -1007,3 +1007,691 @@ pub(super) fn z3(
         x += xg;
     }
 }
+
+// ============================================================================
+// Yönsüz 8 bpc (DC / V / H / LEFT / TOP / 128 / SMOOTH* / PAETH / FILTER) — dav1d
+// `ipred_{dc,v,h,smooth,smooth_v,smooth_h,paeth,filter}_8bpc_neon` düzeni: `u8`
+// şeritler; SMOOTH `.8h` mod `2^16` `mla` (`alt·256 + w·(üst − alt)` gerçek değeri
+// `[0, 65 280]`) + `rshrn #8`, iki yön `uhadd` ile; PAETH `uabd` + `uqxtn`; FILTER
+// `.8h` + `sqrshrun #4`.
+// ============================================================================
+
+use super::mem::{load_u8x8, load_u16x8};
+use crate::dsp::ipred_tables::SM_WEIGHTS;
+use core::arch::aarch64::{
+    int16x4_t, uint16x8_t, vabdq_u8, vabdq_u16, vaddlv_u8, vaddlvq_u8, vaddlvq_u16, vandq_u8,
+    vcleq_u8, vcombine_u8, vcreate_u8, vdup_laneq_s16, vdup_n_s16, vdup_n_u32, vdupq_lane_u8,
+    vdupq_laneq_u16, vdupq_n_u16, vdupq_n_u32, vext_u8, vextq_s16, vextq_u16, vget_high_s16,
+    vget_lane_s16, vget_lane_u32, vget_low_s16, vgetq_lane_s16, vhaddq_u16, vmlaq_lane_s16,
+    vmlaq_u16, vmovl_u8, vmulq_lane_s16, vpadalq_u8, vpaddlq_u8, vqmovn_high_u16, vqmovn_u16,
+    vreinterpret_u32_u8, vreinterpretq_u8_u32, vset_lane_s16, vsubl_high_u8, vsubl_u8,
+};
+
+/// Kenar tamponundan tek piksel (`rel`: sol-üste göre).
+#[inline(always)]
+fn k1(edge: Edge<'_>, rel: isize) -> u8 {
+    edge.bytes[(edge.topleft as isize + rel) as usize]
+}
+
+/// `4` bayt, üst baytlar sıfır (`ldr s`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn k4z(edge: Edge<'_>, rel: isize) -> uint8x8_t {
+    let o = (edge.topleft as isize + rel) as usize;
+    vcreate_u8(u64::from(u32::from_le_bytes(*chunk::<u8, 4>(
+        edge.bytes, o,
+    ))))
+}
+
+/// `4` bayt iki kez (`ld1r {.2s}`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn k4d(edge: Edge<'_>, rel: isize) -> uint8x8_t {
+    let o = (edge.topleft as isize + rel) as usize;
+    vreinterpret_u8_u32(vdup_n_u32(u32::from_le_bytes(*chunk::<u8, 4>(
+        edge.bytes, o,
+    ))))
+}
+
+/// `4` bayt dört kez (`ld1r {.4s}`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn k4q(edge: Edge<'_>, rel: isize) -> uint8x16_t {
+    let o = (edge.topleft as isize + rel) as usize;
+    vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(*chunk::<u8, 4>(
+        edge.bytes, o,
+    ))))
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn k8(edge: Edge<'_>, rel: isize) -> uint8x8_t {
+    let o = (edge.topleft as isize + rel) as usize;
+    load_u8x8(chunk::<u8, 8>(edge.bytes, o))
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn k16(edge: Edge<'_>, rel: isize) -> uint8x16_t {
+    yukle(edge.bytes, (edge.topleft as isize + rel) as usize)
+}
+
+/// Sol `[l3, l2, l1, l0]` (`×4`) → satır `r` = `l_r ×4` (`tbl`).
+const SOL_4X4: [u8; 16] = [3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0];
+const W4: [u16; 4] = [
+    SM_WEIGHTS[4] as u16,
+    SM_WEIGHTS[5] as u16,
+    SM_WEIGHTS[6] as u16,
+    SM_WEIGHTS[7] as u16,
+];
+/// SMOOTH 4x4 ağırlıkları: satır çifti `0 | 1`, `2 | 3` ve sütun.
+const SM8_V01: [u16; 8] = [W4[0], W4[0], W4[0], W4[0], W4[1], W4[1], W4[1], W4[1]];
+const SM8_V23: [u16; 8] = [W4[2], W4[2], W4[2], W4[2], W4[3], W4[3], W4[3], W4[3]];
+const SM8_H: [u16; 8] = [W4[0], W4[1], W4[2], W4[3], W4[0], W4[1], W4[2], W4[3]];
+
+/// 4x4 yazımı (şerit `4r + c`); satırlar `split_at_mut` zinciriyle ayrılır.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yaz4(dst: &mut [u8], stride: usize, out: uint8x16_t) {
+    let o = vreinterpretq_u32_u8(out);
+    let (r0, k) = dst.split_at_mut(stride);
+    let (r1, k) = k.split_at_mut(stride);
+    let (r2, r3) = k.split_at_mut(stride);
+    r0[..4].copy_from_slice(&vgetq_lane_u32::<0>(o).to_le_bytes());
+    r1[..4].copy_from_slice(&vgetq_lane_u32::<1>(o).to_le_bytes());
+    r2[..4].copy_from_slice(&vgetq_lane_u32::<2>(o).to_le_bytes());
+    r3[..4].copy_from_slice(&vgetq_lane_u32::<3>(o).to_le_bytes());
+}
+
+/// PAETH (`16` şerit): `|üst − sk| ≤ |sol − sk|, |üst + sol − 2sk|` → sol;
+/// `|sol − sk| ≤ |üst + sol − 2sk|` → üst; değilse sk. `pl` = `|üst − sk|`,
+/// `tl2` = `2·sk` (`u16`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn paeth16(
+    ust: uint8x16_t,
+    sol: uint8x16_t,
+    sk: uint8x16_t,
+    pl: uint8x16_t,
+    tl2: uint16x8_t,
+) -> uint8x16_t {
+    let pt = vabdq_u8(sol, sk);
+    let lo = vabdq_u16(vaddl_u8(vget_low_u8(sol), vget_low_u8(ust)), tl2);
+    let hi = vabdq_u16(vaddl_high_u8(sol, ust), tl2);
+    let ptl = vqmovn_high_u16(vqmovn_u16(lo), hi);
+    let m1 = vandq_u8(vcleq_u8(pl, pt), vcleq_u8(pl, ptl));
+    let m2 = vcleq_u8(pt, ptl);
+    vbslq_u8(m1, sol, vbslq_u8(m2, ust, sk))
+}
+
+/// Yönsüz 4x4 gövdeleri, 8 bpc (`MODE`: 0 DC, 1 V, 2 H, 3 LEFT, 4 TOP, 5 DC_128,
+/// 9 SMOOTH, 10 SMOOTH_V, 11 SMOOTH_H, 12 PAETH). Kenar `[−4, 4]`; hedef `3·stride + 4`.
+#[target_feature(enable = "neon")]
+pub(super) fn yonsuz_4x4<const MODE: usize>(dst: &mut [u8], stride: usize, edge: Edge<'_>) {
+    let sol = || vqtbl1q_u8(k4q(edge, -4), load_u8x16(&SOL_4X4));
+    let out = match MODE {
+        0 => {
+            let s = u32::from(vaddlv_u8(k4z(edge, -4))) + u32::from(vaddlv_u8(k4z(edge, 1)));
+            vdupq_n_u8(((s + 4) >> 3) as u8)
+        }
+        1 => k4q(edge, 1),
+        2 => sol(),
+        3 => vdupq_n_u8(((u32::from(vaddlv_u8(k4z(edge, -4))) + 2) >> 2) as u8),
+        4 => vdupq_n_u8(((u32::from(vaddlv_u8(k4z(edge, 1))) + 2) >> 2) as u8),
+        5 => vdupq_n_u8(128),
+        9..=11 => {
+            let wh = load_u16x8(&SM8_H);
+            // Dikey: `alt·256 + wv·(üst − alt)`; yatay: `sağ·256 + wh·(sol − sağ)`.
+            let dikey = |alt: uint8x8_t| {
+                let d = vsubl_u8(vget_low_u8(k4q(edge, 1)), alt);
+                let b = vshll_n_u8::<8>(alt);
+                (
+                    vmlaq_u16(b, d, load_u16x8(&SM8_V01)),
+                    vmlaq_u16(b, d, load_u16x8(&SM8_V23)),
+                )
+            };
+            let yatay = |sag: uint8x16_t| {
+                let l = sol();
+                let b = vshll_n_u8::<8>(vget_low_u8(sag));
+                (
+                    vmlaq_u16(b, vsubl_u8(vget_low_u8(l), vget_low_u8(sag)), wh),
+                    vmlaq_u16(b, vsubl_high_u8(l, sag), wh),
+                )
+            };
+            let (a, b) = match MODE {
+                10 => dikey(vdup_n_u8(k1(edge, -4))),
+                11 => yatay(vdupq_n_u8(k1(edge, 4))),
+                _ => {
+                    let (v01, v23) = dikey(vdup_n_u8(k1(edge, -4)));
+                    let (h01, h23) = yatay(vdupq_n_u8(k1(edge, 4)));
+                    (vhaddq_u16(v01, h01), vhaddq_u16(v23, h23))
+                }
+            };
+            vrshrn_high_n_u16::<8>(vrshrn_n_u16::<8>(a), b)
+        }
+        _ => {
+            let t = k4q(edge, 1);
+            let sk = vdupq_n_u8(k1(edge, 0));
+            let tl2 = vshll_n_u8::<1>(vget_low_u8(sk));
+            paeth16(t, sol(), sk, vabdq_u8(t, sk), tl2)
+        }
+    };
+    yaz4(dst, stride, out);
+}
+
+/// FILTER `4x2` adımı (`.8h`): `sol` = `[p6, p5, p0, ·]`, `ust` = `p1..p4`.
+/// Dönüş `sqrshrun #4` öncesi toplam.
+#[target_feature(enable = "neon")]
+#[inline]
+fn suz8_4x2(f: &[int16x8_t; 7], ust: int16x4_t, sol: int16x4_t) -> int16x8_t {
+    let mut a = vmulq_lane_s16::<0>(f[1], ust);
+    a = vmlaq_lane_s16::<1>(a, f[2], ust);
+    a = vmlaq_lane_s16::<2>(a, f[3], ust);
+    a = vmlaq_lane_s16::<3>(a, f[4], ust);
+    a = vmlaq_lane_s16::<2>(a, f[0], sol);
+    a = vmlaq_lane_s16::<1>(a, f[5], sol);
+    vmlaq_lane_s16::<0>(a, f[6], sol)
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn genis(v: uint8x8_t) -> int16x8_t {
+    vreinterpretq_s16_u16(vmovl_u8(v))
+}
+
+/// FILTER 4x4, 8 bpc (`angle & 511` < 5). Kenar `[−4, 4]`.
+#[target_feature(enable = "neon")]
+pub(super) fn filter_4x4(dst: &mut [u8], stride: usize, edge: Edge<'_>, angle: usize) {
+    let t = &super::ipred::FILTER_TAPS_NEON[angle & 511];
+    let f: [int16x8_t; 7] = core::array::from_fn(|i| load_i16x8(&t[i]));
+    // `x` = konum `−4..=3`; satır 0 | 1 sol `[l1, l0, sk, ·]` = konum `−2..=1`.
+    let x = genis(k8(edge, -4));
+    let ust = vget_low_s16(genis(k4d(edge, 1)));
+    let a = vqrshrun_n_s16::<4>(suz8_4x2(&f, ust, vget_low_s16(vextq_s16::<2>(x, x))));
+    // Satır 2 | 3: üst = satır 1, sol `[l3, l2, l1, ·]`.
+    let b = vqrshrun_n_s16::<4>(suz8_4x2(&f, vget_high_s16(genis(a)), vget_low_s16(x)));
+    yaz4(dst, stride, vcombine_u8(a, b));
+}
+
+// ---------------------------------------------------------------------------
+// Genel gövde (`w × h`; 4x4 hafif yolda). Satır başına `N = max(W / 16, 1)` vektör
+// (`W = 4` / `8`'de ilk vektörün alt baytları); PAETH `W ≤ 8` dav1d gibi satır paketli
+// (`W = 4` dört, `W = 8` iki satır / vektör).
+// ---------------------------------------------------------------------------
+
+/// Satır yazımı: `W = 4` / `8` ilk vektörün alt baytları, diğerleri `N` vektör.
+#[target_feature(enable = "neon")]
+#[inline]
+fn satir8<const W: usize, const N: usize>(r: &mut [u8], v: &[uint8x16_t; N]) {
+    if W == 4 {
+        let d = vgetq_lane_u32::<0>(vreinterpretq_u32_u8(v[0]));
+        r[..4].copy_from_slice(&d.to_le_bytes());
+    } else if W == 8 {
+        store_u8x8(chunk_mut::<u8, 8>(r, 0), vget_low_u8(v[0]));
+    } else {
+        let (c, _) = r[..W].as_chunks_mut::<16>();
+        for (d, &x) in c.iter_mut().zip(v) {
+            store_u8x16(d, x);
+        }
+    }
+}
+
+/// `h` satırı sırayla `f(y, satır)` ile işler (ilk `h − 1` satır `chunks_exact_mut`).
+#[inline(always)]
+fn her_satir8(dst: &mut [u8], stride: usize, h: usize, mut f: impl FnMut(usize, &mut [u8])) {
+    let (ilk, son) = dst.split_at_mut((h - 1) * stride);
+    for (y, r) in ilk.chunks_exact_mut(stride).enumerate() {
+        f(y, r);
+    }
+    f(h - 1, son);
+}
+
+/// Üst kenarın `N` vektörü (`W = 4`: dört kez, `W = 8`: iki kez).
+#[target_feature(enable = "neon")]
+#[inline]
+fn ust8<const W: usize, const N: usize>(edge: Edge<'_>) -> [uint8x16_t; N] {
+    let mut v = [vdupq_n_u8(0); N];
+    for (i, x) in v.iter_mut().enumerate() {
+        *x = match W {
+            4 => k4q(edge, 1),
+            8 => {
+                let t = k8(edge, 1);
+                vcombine_u8(t, t)
+            }
+            _ => k16(edge, 1 + 16 * i as isize),
+        };
+    }
+    v
+}
+
+/// `n` piksellik kenar toplamı (`n ≤ 64`). Makro: satır içi kalsın.
+macro_rules! topla8 {
+    ($edge:expr, $rel:expr, $n:expr) => {{
+        let (edge, rel, n): (Edge<'_>, isize, usize) = ($edge, $rel, $n);
+        match n {
+            4 => u32::from(vaddlv_u8(k4z(edge, rel))),
+            8 => u32::from(vaddlv_u8(k8(edge, rel))),
+            16 => u32::from(vaddlvq_u8(k16(edge, rel))),
+            _ => {
+                let mut a = vpaddlq_u8(k16(edge, rel));
+                let mut i = 16;
+                while i < n {
+                    a = vpadalq_u8(a, k16(edge, rel + i as isize));
+                    i += 16;
+                }
+                vaddlvq_u16(a)
+            }
+        }
+    }};
+}
+
+/// DC / LEFT / TOP / DC_128 değeri (`MODE` 0, 3, 4, 5).
+#[target_feature(enable = "neon")]
+#[inline]
+fn dc8_degeri<const MODE: usize, const W: usize>(edge: Edge<'_>, h: usize) -> u8 {
+    match MODE {
+        0 => {
+            let mut dc =
+                ((W + h) >> 1) as u32 + topla8!(edge, 1, W) + topla8!(edge, -(h as isize), h);
+            dc >>= (W + h).trailing_zeros();
+            if W != h {
+                let mul = if W > h * 2 || h > W * 2 {
+                    0x6667u32
+                } else {
+                    0xAAAB
+                };
+                dc = (dc * mul) >> 17;
+            }
+            dc as u8
+        }
+        3 => ((topla8!(edge, -(h as isize), h) + (h as u32 >> 1)) >> h.trailing_zeros()) as u8,
+        4 => ((topla8!(edge, 1, W) + (W as u32 >> 1)) >> W.trailing_zeros()) as u8,
+        _ => 128,
+    }
+}
+
+/// V: üst satır her satıra.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn vert8_n<const W: usize, const N: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    h: usize,
+) {
+    let v = ust8::<W, N>(edge);
+    her_satir8(dst, stride, h, |_, r| satir8::<W, N>(r, &v));
+}
+
+/// DC / LEFT / TOP / DC_128 gövdesi.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn dc8_n<const MODE: usize, const W: usize, const N: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    h: usize,
+) {
+    let v = [vdupq_n_u8(dc8_degeri::<MODE, W>(edge, h)); N];
+    her_satir8(dst, stride, h, |_, r| satir8::<W, N>(r, &v));
+}
+
+/// Yönsüz genel gövdenin sabitleri (`N` `u8` vektör, `M` `u16` vektör / satır).
+struct Yonsuz8<const N: usize, const M: usize> {
+    ust: [uint8x16_t; N],
+    /// PAETH `|üst − sk|`.
+    pl: [uint8x16_t; N],
+    /// SMOOTH_V / SMOOTH: `üst − alt` (`u16`, mod `2^16`).
+    d: [uint16x8_t; M],
+    /// SMOOTH_H / SMOOTH: sütun ağırlıkları.
+    wx: [uint16x8_t; M],
+    /// `alt·256`, `sağ·256`.
+    ba: uint16x8_t,
+    bs: uint16x8_t,
+    sag: uint8x8_t,
+    sk: uint8x16_t,
+    tl2: uint16x8_t,
+}
+
+/// Bir satır: `l` = sol piksel yayılmış, `w` = satır ağırlığı yayılmış (`u16`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yonsuz8_satir<const MODE: usize, const N: usize, const M: usize>(
+    s: &Yonsuz8<N, M>,
+    l: uint8x16_t,
+    w: uint16x8_t,
+) -> [uint8x16_t; N] {
+    let mut r = s.ust;
+    if MODE == 2 {
+        return [l; N];
+    }
+    if MODE == 12 {
+        for i in 0..N {
+            r[i] = paeth16(s.ust[i], l, s.sk, s.pl[i], s.tl2);
+        }
+        return r;
+    }
+    let dl = vsubl_u8(vget_low_u8(l), s.sag);
+    let mut a = s.d;
+    for m in 0..M {
+        a[m] = match MODE {
+            10 => vmlaq_u16(s.ba, s.d[m], w),
+            11 => vmlaq_u16(s.bs, s.wx[m], dl),
+            _ => vhaddq_u16(vmlaq_u16(s.ba, s.d[m], w), vmlaq_u16(s.bs, s.wx[m], dl)),
+        };
+    }
+    if M == 1 {
+        let x = vrshrn_n_u16::<8>(a[0]);
+        r[0] = vcombine_u8(x, x);
+    } else {
+        for i in 0..N {
+            r[i] = vrshrn_high_n_u16::<8>(vrshrn_n_u16::<8>(a[2 * i]), a[2 * i + 1]);
+        }
+    }
+    r
+}
+
+/// `G` satırlık grup: sol `lv` (şerit `7 − j` = satır `j`), ağırlık `wv` (şerit `j`);
+/// her satırda şerit `7` / `0` yayılır, sonra vektörler bir şerit kaydırılır (`ext`):
+/// satır gövdesi sabit, açılmasa da şerit seçim tablosu yok.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yonsuz8_grup<
+    'a,
+    const MODE: usize,
+    const W: usize,
+    const N: usize,
+    const M: usize,
+    const G: usize,
+>(
+    dst: &'a mut [u8],
+    stride: usize,
+    son: bool,
+    s: &Yonsuz8<N, M>,
+    mut lv: uint8x8_t,
+    mut wv: uint16x8_t,
+) -> &'a mut [u8] {
+    let mut kalan = dst;
+    for j in 0..G {
+        let r = if son && j + 1 == G {
+            core::mem::take(&mut kalan)
+        } else {
+            let (r, k) = core::mem::take(&mut kalan).split_at_mut(stride);
+            kalan = k;
+            r
+        };
+        let l = vdupq_lane_u8::<7>(lv);
+        let w = vdupq_laneq_u16::<0>(wv);
+        lv = vext_u8::<7>(lv, lv);
+        wv = vextq_u16::<1>(wv, wv);
+        satir8::<W, N>(r, &yonsuz8_satir::<MODE, N, M>(s, l, w));
+    }
+    kalan
+}
+
+/// `SM_WEIGHTS[at..][..8]` (`u16`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn sm8(at: usize) -> uint16x8_t {
+    vmovl_u8(load_u8x8(chunk::<u8, 8>(&SM_WEIGHTS, at)))
+}
+
+/// PAETH `W ≤ 8` paket indisleri: grup içi vektör `k` için sol (`u8x8` şerit `7 − j` =
+/// satır `j`): `W = 4` dört satır, `W = 8` iki satır / vektör.
+const SOL_P4: [[u8; 16]; 2] = [
+    [7, 7, 7, 7, 6, 6, 6, 6, 5, 5, 5, 5, 4, 4, 4, 4],
+    [3, 3, 3, 3, 2, 2, 2, 2, 1, 1, 1, 1, 0, 0, 0, 0],
+];
+const SOL_P8: [[u8; 16]; 4] = [
+    [7, 7, 7, 7, 7, 7, 7, 7, 6, 6, 6, 6, 6, 6, 6, 6],
+    [5, 5, 5, 5, 5, 5, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4],
+    [3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2],
+    [1, 1, 1, 1, 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+];
+
+/// `P = 16 / W` satırlık paket yazımı (`r` ilk satırdan başlar).
+#[target_feature(enable = "neon")]
+#[inline]
+fn paket_yaz<const W: usize>(r: &mut [u8], stride: usize, v: uint8x16_t) {
+    if W == 4 {
+        let o = vreinterpretq_u32_u8(v);
+        let d = [
+            vgetq_lane_u32::<0>(o),
+            vgetq_lane_u32::<1>(o),
+            vgetq_lane_u32::<2>(o),
+            vgetq_lane_u32::<3>(o),
+        ];
+        for (k, x) in d.iter().enumerate() {
+            let at = k * stride;
+            r[at..at + 4].copy_from_slice(&x.to_le_bytes());
+        }
+    } else {
+        store_u8x8(chunk_mut::<u8, 8>(r, 0), vget_low_u8(v));
+        store_u8x8(chunk_mut::<u8, 8>(r, stride), vget_high_u8(v));
+    }
+}
+
+/// PAETH `W ≤ 8` paket gövdesi: sekiz (h = 4'te dört) satırlık grupta sol bir kez
+/// yüklenir, vektör `k` (`P = 16 / W` satır) `tbl` ile yayılır. Gruplar tek döngü
+/// yerinde (`split_at_mut`) ayrılır.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn paeth8_paket<const W: usize>(dst: &mut [u8], stride: usize, edge: Edge<'_>, h: usize) {
+    let ust = ust8::<W, 1>(edge)[0];
+    let sk = vdupq_n_u8(k1(edge, 0));
+    let tl2 = vshll_n_u8::<1>(vget_low_u8(sk));
+    let pl = vabdq_u8(ust, sk);
+    let p = 16 / W;
+    let gs = h.min(8);
+    let ng = if h == 4 { 1 } else { h >> 3 };
+    let mut kalan = dst;
+    for g in 0..ng {
+        let r = if g + 1 == ng {
+            core::mem::take(&mut kalan)
+        } else {
+            let (r, k) = core::mem::take(&mut kalan).split_at_mut(gs * stride);
+            kalan = k;
+            r
+        };
+        let lv = if gs == 4 {
+            vcombine_u8(k4d(edge, -4), vdup_n_u8(0))
+        } else {
+            vcombine_u8(k8(edge, -((g * 8 + 8) as isize)), vdup_n_u8(0))
+        };
+        for k in 0..gs / p {
+            let si = if W == 4 { &SOL_P4[k] } else { &SOL_P8[k] };
+            let l = vqtbl1q_u8(lv, load_u8x16(si));
+            paket_yaz::<W>(
+                &mut r[k * p * stride..],
+                stride,
+                paeth16(ust, l, sk, pl, tl2),
+            );
+        }
+    }
+}
+
+/// H / SMOOTH / SMOOTH_V / SMOOTH_H / PAETH gövdesi.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn yonsuz8_n<const MODE: usize, const W: usize, const N: usize, const M: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    h: usize,
+) {
+    let ust = if matches!(MODE, 9 | 10 | 12) {
+        ust8::<W, N>(edge)
+    } else {
+        [vdupq_n_u8(0); N]
+    };
+    let s0 = vdupq_n_u16(0);
+    let mut s = Yonsuz8 {
+        ust,
+        pl: ust,
+        d: [s0; M],
+        wx: [s0; M],
+        ba: s0,
+        bs: s0,
+        sag: vdup_n_u8(0),
+        sk: vdupq_n_u8(0),
+        tl2: s0,
+    };
+    if matches!(MODE, 9 | 10) {
+        let alt = vdupq_n_u8(k1(edge, -(h as isize)));
+        s.ba = vshll_n_u8::<8>(vget_low_u8(alt));
+        for m in 0..M {
+            s.d[m] = if m % 2 == 0 {
+                vsubl_u8(vget_low_u8(ust[m / 2]), vget_low_u8(alt))
+            } else {
+                vsubl_high_u8(ust[m / 2], alt)
+            };
+        }
+    }
+    if matches!(MODE, 9 | 11) {
+        s.sag = vdup_n_u8(k1(edge, W as isize));
+        s.bs = vshll_n_u8::<8>(s.sag);
+        for m in 0..M {
+            s.wx[m] = if W == 4 {
+                load_u16x8(&SM8_H)
+            } else {
+                sm8(W + 8 * m)
+            };
+        }
+    }
+    if MODE == 12 {
+        s.sk = vdupq_n_u8(k1(edge, 0));
+        s.tl2 = vshll_n_u8::<1>(vget_low_u8(s.sk));
+        for i in 0..N {
+            s.pl[i] = vabdq_u8(ust[i], s.sk);
+        }
+    }
+    if h == 4 {
+        let lv = if MODE == 10 {
+            vdup_n_u8(0)
+        } else {
+            k4d(edge, -4)
+        };
+        yonsuz8_grup::<MODE, W, N, M, 4>(dst, stride, true, &s, lv, sm8(4));
+        return;
+    }
+    let mut kalan = dst;
+    let mut g = 0;
+    while g < h {
+        let lv = if MODE == 10 {
+            vdup_n_u8(0)
+        } else {
+            k8(edge, -((g + 8) as isize))
+        };
+        let wv = if matches!(MODE, 9 | 10) {
+            sm8(h + g)
+        } else {
+            s0
+        };
+        g += 8;
+        kalan = yonsuz8_grup::<MODE, W, N, M, 8>(kalan, stride, g == h, &s, lv, wv);
+    }
+}
+
+/// Yönsüz kiplerin 8 bpc genel gövdesi (`MODE` 0–5, 9–12; `w ∈ {4, …, 64}`).
+#[target_feature(enable = "neon")]
+#[inline]
+pub(super) fn yonsuz<const MODE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    w: usize,
+    h: usize,
+) {
+    if MODE == 1 {
+        return match w {
+            4 => vert8_n::<4, 1>(dst, stride, edge, h),
+            8 => vert8_n::<8, 1>(dst, stride, edge, h),
+            16 => vert8_n::<16, 1>(dst, stride, edge, h),
+            32 => vert8_n::<32, 2>(dst, stride, edge, h),
+            _ => vert8_n::<64, 4>(dst, stride, edge, h),
+        };
+    }
+    if matches!(MODE, 0 | 3 | 4 | 5) {
+        return match w {
+            4 => dc8_n::<MODE, 4, 1>(dst, stride, edge, h),
+            8 => dc8_n::<MODE, 8, 1>(dst, stride, edge, h),
+            16 => dc8_n::<MODE, 16, 1>(dst, stride, edge, h),
+            32 => dc8_n::<MODE, 32, 2>(dst, stride, edge, h),
+            _ => dc8_n::<MODE, 64, 4>(dst, stride, edge, h),
+        };
+    }
+    match w {
+        4 if MODE == 12 => paeth8_paket::<4>(dst, stride, edge, h),
+        8 if MODE == 12 => paeth8_paket::<8>(dst, stride, edge, h),
+        4 => yonsuz8_n::<MODE, 4, 1, 1>(dst, stride, edge, h),
+        8 => yonsuz8_n::<MODE, 8, 1, 1>(dst, stride, edge, h),
+        16 => yonsuz8_n::<MODE, 16, 1, 2>(dst, stride, edge, h),
+        32 => yonsuz8_n::<MODE, 32, 2, 4>(dst, stride, edge, h),
+        _ => yonsuz8_n::<MODE, 64, 4, 8>(dst, stride, edge, h),
+    }
+}
+
+/// FILTER genel gövdesi, 8 bpc (dav1d `ipred_filter_8bpc` düzeni; `B = W / 4` blok).
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn filter8_n<const W: usize, const B: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    h: usize,
+    angle: usize,
+) {
+    let t = &super::ipred::FILTER_TAPS_NEON[angle & 511];
+    let f: [int16x8_t; 7] = core::array::from_fn(|i| load_i16x8(&t[i]));
+    let s4 = |rel: isize| vget_low_s16(genis(k4d(edge, rel)));
+    let mut ust: [int16x4_t; B] = core::array::from_fn(|b| s4(1 + 4 * b as isize));
+    let mut kalan = dst;
+    let mut y = 0;
+    while y < h {
+        let (r0, k) = core::mem::take(&mut kalan).split_at_mut(stride);
+        let r1 = if y + 2 == h {
+            k
+        } else {
+            let (r1, k) = k.split_at_mut(stride);
+            kalan = k;
+            r1
+        };
+        let (c0, _) = r0[..W].as_chunks_mut::<4>();
+        let (c1, _) = r1[..W].as_chunks_mut::<4>();
+        let mut sol = s4(-(y as isize) - 2);
+        let mut onceki_sk = vdup_n_s16(0);
+        for b in 0..B {
+            if b > 0 {
+                sol = vset_lane_s16::<2>(vget_lane_s16::<3>(onceki_sk), sol);
+            }
+            let o = vqrshrun_n_s16::<4>(suz8_4x2(&f, ust[b], sol));
+            let ow = vreinterpret_u32_u8(o);
+            c0[b].copy_from_slice(&vget_lane_u32::<0>(ow).to_le_bytes());
+            c1[b].copy_from_slice(&vget_lane_u32::<1>(ow).to_le_bytes());
+            let a = genis(o);
+            onceki_sk = ust[b];
+            ust[b] = vget_high_s16(a);
+            sol = vset_lane_s16::<1>(vgetq_lane_s16::<3>(a), vdup_laneq_s16::<7>(a));
+        }
+        y += 2;
+    }
+}
+
+/// FILTER 8 bpc genel gövdesi (`w, h ≤ 32`, süzgeç indisi `< 5`).
+#[target_feature(enable = "neon")]
+#[inline]
+pub(super) fn filter(
+    dst: &mut [u8],
+    stride: usize,
+    edge: Edge<'_>,
+    w: usize,
+    h: usize,
+    angle: usize,
+) {
+    match w {
+        4 => filter8_n::<4, 1>(dst, stride, edge, h, angle),
+        8 => filter8_n::<8, 2>(dst, stride, edge, h, angle),
+        16 => filter8_n::<16, 4>(dst, stride, edge, h, angle),
+        _ => filter8_n::<32, 8>(dst, stride, edge, h, angle),
+    }
+}
