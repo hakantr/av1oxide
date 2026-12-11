@@ -378,6 +378,12 @@ impl<T: Copy> ProgBuf<T> {
         self.keep.into_inner()
     }
 
+    /// Tahsisi dışarı alır (yerinde boş vektör bırakır). Yalnız yapı düşerken ya da benzersiz
+    /// sahiplikte çağrılır; sonrasında tamponun hiçbir okuması/yazması yapılmaz.
+    fn tahsisi_al(&self) -> Vec<T> {
+        core::mem::take(&mut *self.keep.lock())
+    }
+
     /// Tamamlanmış `v` tahsisini benimser (sıfır kopya); önceki tahsis `v`'ye geri verilir.
     /// Çağıran, hiçbir satırın yayınlanmadığını (okuyucunun işaretçiyi hiç yüklemediğini) ve
     /// ardından `Release` ile `DONE` yayınlayacağını garanti eder; uzunluklar eşit olmalıdır.
@@ -449,6 +455,21 @@ pub(crate) struct PixShared {
     writer_taken: AtomicBool,
     /// Satır satır değil, yalnız tamamlanınca (`publish_adopt`) yayınlanan çok karolu kare.
     yalniz_done: bool,
+    /// Son sahip bırakınca düzlem tamponlarının döneceği kareler arası havuz (M4-F2).
+    havuz: Mutex<alloc::sync::Weak<crate::decode::intra::DecodeBufPool>>,
+}
+
+impl Drop for PixShared {
+    /// Son sahip (referans yuvası, uçuş görevi, çıktı karesi; hangisi son bırakırsa) düzlemleri
+    /// havuza iade eder: kare başına büyük tahsis/serbest bırakma (mmap/munmap + sayfa hatası) kalkar.
+    fn drop(&mut self) {
+        let Some(havuz) = self.havuz.lock().upgrade() else {
+            return;
+        };
+        for p in &self.planes {
+            havuz.put_u8_vec(p.tahsisi_al(), false);
+        }
+    }
 }
 
 impl PixShared {
@@ -502,7 +523,16 @@ impl PixShared {
             gate: RowGate::new(if done { DONE } else { 0 }),
             writer_taken: AtomicBool::new(false),
             yalniz_done: false,
+            havuz: Mutex::new(alloc::sync::Weak::new()),
         }
+    }
+
+    /// Düzlemlerin son sahip bırakınca döneceği havuzu bağlar (bütçe sınırı yokken çağrılır).
+    pub(crate) fn havuz_bagla(
+        &self,
+        havuz: alloc::sync::Weak<crate::decode::intra::DecodeBufPool>,
+    ) {
+        *self.havuz.lock() = havuz;
     }
 
     /// Düzlemlerin yalnız kare tamamlanınca yayınlanacağını işaretler (çok karolu kareler).
@@ -524,9 +554,9 @@ impl PixShared {
 
     /// Düzlemleri geri çevirir (yalnız benzersiz sahiplikte; geri dönüşüm).
     pub(crate) fn into_pic(self) -> PicBuf {
-        let [y, u, v] = self.planes;
+        let [y, u, v] = &self.planes;
         PicBuf {
-            data: [y.into_vec(), u.into_vec(), v.into_vec()],
+            data: [y.tahsisi_al(), u.tahsisi_al(), v.tahsisi_al()],
             stride: self.stride,
             x_base: [0; 3],
             y_base: [0; 3],

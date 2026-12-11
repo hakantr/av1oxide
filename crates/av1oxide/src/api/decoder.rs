@@ -2030,6 +2030,9 @@ impl Decoder {
             self.parse.sequence_header_arc.clone(),
             0,
         ));
+        if !has_limit {
+            entry.pic.havuz_bagla(self.pool.buf_pool_weak());
+        }
         let cikti = match cikti {
             Some((Some(frame), tools)) => Some((frame, tools)),
             Some((None, mut tools)) => {
@@ -2600,6 +2603,9 @@ impl Decoder {
                         if let Some(t) = frame_tutucu {
                             tutucular.push(t);
                         }
+                        // Son sahip bırakınca düzlemler havuza döner (M4-F2: kare başına
+                        // 100 MB'lık tahsis/serbest bırakma ve sayfa hatası kalkar).
+                        let frame = pool_output_frame(&pool_w, frame, has_allocation_limit);
                         Some((frame, tools, capi_meta))
                     } else {
                         drop(frame_butce);
@@ -2635,6 +2641,10 @@ impl Decoder {
                         task_worker.task_id,
                     ))
                 };
+
+                if !has_allocation_limit {
+                    ref_frame.pic.havuz_bagla(pool_w.buf_pool_weak());
+                }
 
                 // Gecikmeli Film Grain örtüşmesi (`dav1d` `DAV1D_TASK_TYPE_FG_APPLY`):
                 // Loop Restoration biter bitmez grain'siz `RefFrame` anında `out_slot`'a
