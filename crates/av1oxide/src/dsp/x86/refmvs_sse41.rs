@@ -293,14 +293,31 @@ fn proje_satir(
             let lo_son = ((xx + run - 1) & !7).saturating_sub(8).max(c.col_start8) as i32;
             if pos_x0 >= lo_son && pos_x0 + run as i32 <= hi_ilk {
                 let bas = pos + pos_x0 as usize;
-                if run == 1 {
-                    // Tek hücre koşusu sık: açılmış kopya döngüsünün (6 baytlık
-                    // kayıt için `n / 6` kalan hesabı) giriş yükünü atlar.
-                    rp_proj[bas] = tmpl;
-                } else {
-                    for hucre in &mut rp_proj[bas..bas + run] {
-                        *hucre = tmpl;
+                // Koşular kısadır (ccvb: ortalama ~3,8 hücre): 6 baytlık kayıt için
+                // açılmış kopya döngüsünün `n / 6` kalan hesabı (`mul` + 7 komut)
+                // giriş yükünü kısa koşularda sabit saklamalarla atlar.
+                let dst = &mut rp_proj[bas..bas + run];
+                match dst {
+                    [a] => *a = tmpl,
+                    [a, b] => {
+                        *a = tmpl;
+                        *b = tmpl;
                     }
+                    [a, b, c] => {
+                        *a = tmpl;
+                        *b = tmpl;
+                        *c = tmpl;
+                    }
+                    [a, b, c, d, rest @ ..] => {
+                        *a = tmpl;
+                        *b = tmpl;
+                        *c = tmpl;
+                        *d = tmpl;
+                        for hucre in rest {
+                            *hucre = tmpl;
+                        }
+                    }
+                    [] => {}
                 }
             } else {
                 for k in 0..run {
