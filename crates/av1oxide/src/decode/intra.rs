@@ -14253,8 +14253,8 @@ fn decode_tiles_parallel(
         let lr_meta_w = Arc::clone(&lr_meta);
         let refmvs_meta_w = Arc::clone(&refmvs_meta);
         let tile_scratch_pool_w = Arc::clone(&tile_scratch_pool);
-        let mv_pool = reuse_mv_grids.then(|| pool.handle());
-        let px_pool = reuse_tile_px.then(|| pool.handle());
+        let mv_pool = reuse_mv_grids.then(|| pool.buf_pool_arc());
+        let px_pool = reuse_tile_px.then(|| pool.buf_pool_arc());
         let cancel_w = cancel.clone();
         let zaman_gorev = crate::decode::zaman::gorev();
         let erken_rf_w = erken_rf.clone();
@@ -14360,7 +14360,7 @@ fn decode_tiles_parallel(
                     w.col_start,
                     w.col_end_sb4,
                     allow_intrabc,
-                    px_pool.as_ref().map(|p| p.buf_pool()),
+                    px_pool.as_deref(),
                 )?;
                 let refmvs = w
                     .refmvs
@@ -14467,7 +14467,7 @@ fn decode_tiles_parallel(
                     w.col_start,
                     w.col_end_sb4,
                     allow_intrabc,
-                    px_pool.as_ref().map(|p| p.buf_pool()),
+                    px_pool.as_deref(),
                 )?
             };
             let lf = lf_meta_w
@@ -14494,7 +14494,7 @@ fn decode_tiles_parallel(
             };
             let old_grid = mv_pool
                 .as_ref()
-                .map_or_else(Vec::new, |p| p.buf_pool().take_tile_mv_grid());
+                .map_or_else(Vec::new, |p| p.take_tile_mv_grid());
             let refmvs = refmvs_meta_w.fork_for_tile(
                 TileBounds {
                     row_start: w.row_start,
@@ -14627,7 +14627,7 @@ fn decode_tiles_parallel(
             } else if res.is_ok()
                 && let Some(pool) = &mv_pool
             {
-                pool.buf_pool().put_tile_mv_grid(refmvs.grid);
+                pool.put_tile_mv_grid(refmvs.grid);
             }
             w.tools = tools;
             res
@@ -15506,7 +15506,7 @@ fn decode_tiles_parallel(
             });
 
             let works_for_workers = Arc::clone(&works_arc);
-            let mv_pool = reuse_mv_grids.then(|| pool.handle());
+            let mv_pool = reuse_mv_grids.then(|| pool.buf_pool_arc());
             pool.execute_tasks(&mut jobs, move |_wid, _jidx, job: &mut MergeComponent| {
                 match job {
                     MergeComponent::PicPlane {
@@ -15580,7 +15580,7 @@ fn decode_tiles_parallel(
                             };
                             other_rmv.save_tile_temporal(data, tmvs_stride, 0, row_end, col_end);
                             if let Some(pool) = &mv_pool {
-                                pool.buf_pool().put_tile_mv_grid(other_rmv.grid);
+                                pool.put_tile_mv_grid(other_rmv.grid);
                             }
                         }
                     }

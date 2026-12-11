@@ -553,8 +553,11 @@ impl FrameSlot {
 /// - `n_threads == 1` iken işletim sistemi iş parçacığı açmaz (`workers` boştur).
 /// - `n_threads >= 2` iken `n_threads - 1` yardımcı iş parçacığı açar; çağıran
 ///   iş parçacığı (`worker_id = 0`) görevlere katılır.
-/// - `Clone`: aynı `n_threads` kapasiteli **taze** bir `WorkerPool` kurar
-///   (klonlanan `Decoder`'ların iş parçacığı havuzları birbirinden bağımsızdır).
+/// - `Clone` **yoktur**: havuz işletim sistemi iş parçacıklarının sahibidir ve kopyalamak
+///   15 yeni iş parçacığı açmak demektir (M4-F1: görev kapanışlarının `f.clone()` çağrısı her
+///   karo fazında yeni havuz kuruyordu). Bağımsız havuz için [`WorkerPool::new`], iş
+///   parçacığı açmayan paylaşım için `handle()`, yalnız tampon havuzu için
+///   `buf_pool_arc()` kullanılır.
 pub struct WorkerPool {
     n_threads: usize,
     scratch: Arc<ScratchPool>,
@@ -570,12 +573,6 @@ impl core::fmt::Debug for WorkerPool {
             .field("n_threads", &self.n_threads)
             .field("spawned_workers", &self.spawned_workers())
             .finish()
-    }
-}
-
-impl Clone for WorkerPool {
-    fn clone(&self) -> Self {
-        Self::new(self.n_threads)
     }
 }
 
@@ -716,6 +713,12 @@ impl WorkerPool {
     #[must_use]
     pub(crate) fn buf_pool(&self) -> &DecodeBufPool {
         &self.buf_pool
+    }
+
+    /// Kareler arası tampon havuzunun sahipli tutamağı (kapanışlara ucuz `Arc` kopyası olarak
+    /// yakalanır; iş parçacığı açmaz, `WorkerPool` kopyalamaz).
+    pub(crate) fn buf_pool_arc(&self) -> Arc<DecodeBufPool> {
+        Arc::clone(&self.buf_pool)
     }
 
     /// Havuzun zayıf tutamağı (paylaşılan çıktı karelerinin geri dönüşü için).

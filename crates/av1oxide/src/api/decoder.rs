@@ -396,7 +396,7 @@ impl Clone for Decoder {
             state: self.state,
             cpu_flags: self.cpu_flags,
             dsp: self.dsp,
-            pool: self.pool.clone(),
+            pool: WorkerPool::new(self.pool.n_threads()),
             parse: self.parse.clone(),
             frame_outputs: self.frame_outputs.clone(),
             frame_output_flags: self.frame_output_flags.clone(),
