@@ -1591,19 +1591,49 @@ fn yonsuz8_grup<
     mut wv: uint16x8_t,
 ) -> &'a mut [u8] {
     let mut kalan = dst;
-    for j in 0..G {
-        let r = if son && j + 1 == G {
-            core::mem::take(&mut kalan)
-        } else {
-            let (r, k) = core::mem::take(&mut kalan).split_at_mut(stride);
-            kalan = k;
-            r
-        };
-        let l = vdupq_lane_u8::<7>(lv);
-        let w = vdupq_laneq_u16::<0>(wv);
-        lv = vext_u8::<7>(lv, lv);
-        wv = vextq_u16::<1>(wv, wv);
-        satir8::<W, N>(r, &yonsuz8_satir::<MODE, N, M>(s, l, w));
+    if MODE != 12 {
+        // SMOOTH* / H: döngü (açılmış biçim test17 / test55 SMOOTH'ta ölçülü kayıp).
+        for j in 0..G {
+            let r = if son && j + 1 == G {
+                core::mem::take(&mut kalan)
+            } else {
+                let (r, k) = core::mem::take(&mut kalan).split_at_mut(stride);
+                kalan = k;
+                r
+            };
+            let l = vdupq_lane_u8::<7>(lv);
+            let w = vdupq_laneq_u16::<0>(wv);
+            lv = vext_u8::<7>(lv, lv);
+            wv = vextq_u16::<1>(wv, wv);
+            satir8::<W, N>(r, &yonsuz8_satir::<MODE, N, M>(s, l, w));
+        }
+        return kalan;
+    }
+    // PAETH: satırlar makroyla açılır (derleyici `G = 8` döngüsünü açmıyordu); satır `j`
+    // solu `lv` şeridi `7 − j` (sabit şerit, `ext` zinciri yok).
+    macro_rules! satir {
+        ($j:literal) => {{
+            let r = if son && $j + 1 == G {
+                core::mem::take(&mut kalan)
+            } else {
+                let (r, k) = core::mem::take(&mut kalan).split_at_mut(stride);
+                kalan = k;
+                r
+            };
+            let l = vdupq_lane_u8::<{ 7 - $j }>(lv);
+            let w = vdupq_laneq_u16::<$j>(wv);
+            satir8::<W, N>(r, &yonsuz8_satir::<MODE, N, M>(s, l, w));
+        }};
+    }
+    satir!(0);
+    satir!(1);
+    satir!(2);
+    satir!(3);
+    if G == 8 {
+        satir!(4);
+        satir!(5);
+        satir!(6);
+        satir!(7);
     }
     kalan
 }
