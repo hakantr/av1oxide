@@ -1643,6 +1643,7 @@ pub(super) fn angular_neon<const BPC: u32, const MODE: usize>(
     max_height: usize,
 ) {
     match MODE {
+        0..=5 | 9..=12 if BPC > 8 => super::ipred16::yonsuz::<BPC, MODE>(dst, stride, edge, w, h),
         0 => splat_dc_neon::<BPC>(dst, stride, w, h, dc_gen_neon::<BPC>(edge, w, h) as u16),
         1 => vert_neon::<BPC>(dst, stride, edge, w, h),
         2 => hor_neon::<BPC>(dst, stride, edge, w, h),
@@ -1663,6 +1664,7 @@ pub(super) fn angular_neon<const BPC: u32, const MODE: usize>(
         10 => smooth_v_neon::<BPC>(dst, stride, edge, w, h),
         11 => smooth_h_neon::<BPC>(dst, stride, edge, w, h),
         12 => paeth_neon::<BPC>(dst, stride, edge, w, h),
+        _ if BPC > 8 => super::ipred16::filter::<BPC>(dst, stride, edge, w, h, angle),
         _ => filter_pred_neon::<BPC>(dst, stride, edge, w, h, angle),
     }
 }
