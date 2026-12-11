@@ -1,0 +1,666 @@
+//! Sürdürülebilir karo × SB satırı birimi ve tek iş parçacıklı kare düzeni (M4-D, K4 adım 1).
+//!
+//! ## Birim: [`KaroDurumu`] (dav1d `Dav1dTileState`)
+//!
+//! Bir karonun SB satırları arasında süren çözüm durumu (MSAC, CDF, `last_qidx`/`dq`,
+//! `last_delta_lf`/`lflvl`, `lr_ref`, karo sınırları ve sıradaki SB satırı) yığından çıkarılıp
+//! sahipli bir değere taşınmıştır. [`Dec`] görev bağlamıdır (dav1d `Dav1dTaskContext`): bir SB
+//! satırı çözülürken karo durumu `Dec`'e yüklenir, satır sonunda geri yazılır; bir sonraki çağrı
+//! kaldığı yerden sürer. Değer `Send`'dir: K4 adım 2'de görev kuyruğu karo × SB satırı
+//! görevlerini iş parçacıkları arasında bununla taşıyacak.
+//!
+//! Satır başına yeniden kurulan durum (sol blok bağlamı, sol palet, `cdef_idx`, refmvs karo
+//! satırı penceresi) dav1d'de de her `dav1d_decode_tile_sbrow` başında sıfırlanır; karo
+//! durumuna girmez.
+//!
+//! ## ST kare düzeni (dav1d `dav1d_decode_frame_main`, `decode.c:3242`)
+//!
+//! ```text
+//! her karo satırı r: her karo sütunu c için KaroDurumu(r, c) kurulur
+//!   her SB satırı s:
+//!     tmvs yükle(s)                         (load_tmvs: 16 satırlık pencere başında)
+//!     her karo sütunu c: KaroDurumu(r, c) ile SB satırı s'yi çöz
+//!     tmvs kaydet(s)                        (save_tmvs, yalnız kaydedilen inter karede)
+//!     süzgeç adımı(s − 1)                   (LF → LR yedeği → CDEF → LR)
+//!   karo sonu: izleyen bit denetimi, sonraki karo satırının LF üst bağlamı, kare sonu CDF'si
+//! süzgeç adımı(sbh − 1)
+//! ```
+//!
+//! Süzgeç adımı `k`, SB satırı boru hattı tüketicisinin (`decode::sbpipe`, `satir_suz_ve_sonrasi`)
+//! sırasıyla aynıdır: `LF(k)` → şerit sınırı yedeği (`k`) → CDEF bantları `[8k − 1, 8k + 7)`
+//! (son satırda kalan hepsi) → `LR(k)` (pencere `[64k − 8, 64k + 56)`). Kare sonu süzgeç
+//! sırasıyla bit düzeyinde aynıdır (gerekçe `decode::sbpipe` başındaki doğruluk notlarında).
+//!
+//! ### Neden bir SB satırı gecikme
+//!
+//! `s` satırının intra tahmini `s − 1`in son piksel satırını **süzülmemiş** okur (üst, sol üst
+//! ve sağ üst kenar). dav1d bunun için `backup_ipred_edge` yedeği tutar; burada tahmin kodu
+//! düzlemden okumayı sürdürür ve süzgeç adımı bir satır geride koşar: adım(`s − 1`) yalnız
+//! `s − 1` ve üstündeki satırları değiştirir (`LF(s − 1)`: `[64(s − 1) − 7, 64s)`, CDEF:
+//! `[64(s − 1) − 8, 64s − 8)`, LR: `[64(s − 1) − 8, 64s − 8)`), `s`yi okumaz (CDEF bandının
+//! altındaki iki satır ve LR şerit sınırı satırları `s − 1` içindedir). `s` çözülmüştür;
+//! `s + 1`in okuyacağı `s`nin son satırına adım(`s`) dokunur ve o `s + 1` çözüldükten sonra
+//! koşar.
+//!
+//! Kapsam (bu adım): havuz paralel değil (`n_threads == 1`), superres yok, bütçe sınırı yok,
+//! tanılama izleri kapalı, iki geçiş kapalı. MT yolu değişmez.
+
+#![forbid(unsafe_code)]
+
+use super::*;
+use crate::decode::cdef::CdefAkis;
+use crate::decode::loopfilter::LfLvlAll;
+use crate::decode::lr::{LrCdefBackup, LrKernels, LrUnit};
+use crate::frame::butce::Gecici;
+use alloc::boxed::Box;
+use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+
+/// `AV1OXIDE_M4D` bayrağının test/tanılama zorlaması (`255` = ortam değişkeni).
+static M4D_ZORLA: AtomicU8 = AtomicU8::new(255);
+/// ST kare düzeniyle çözülen kare sayısı (tanılama; testler yolun kullanıldığını doğrular).
+static M4D_KARE: AtomicU64 = AtomicU64::new(0);
+
+/// ST kare düzeninin kipi: `0` kapalı, `1` süzgeç bir SB satırı gecikmeli, `2` süzgeç hemen
+/// (intra kenar satırı takasıyla). Ortam: `AV1OXIDE_M4D=1|2`.
+pub(crate) fn m4d_kip() -> u8 {
+    match M4D_ZORLA.load(Ordering::Relaxed) {
+        255 => {}
+        k => return k,
+    }
+    static K: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *K.get_or_init(|| match std::env::var("AV1OXIDE_M4D").as_deref() {
+        Ok("1") => 1,
+        Ok("2") => 2,
+        _ => 0,
+    })
+}
+
+/// ST kare düzeni etkin mi?
+pub(crate) fn m4d_acik() -> bool {
+    m4d_kip() != 0
+}
+
+/// Bayrağı ortam değişkeninden bağımsız ayarlar: `0` kapalı, `1`/`2` kip, `255` ortama dön.
+pub(crate) fn m4d_kipi_ayarla(kip: u8) {
+    M4D_ZORLA.store(kip, Ordering::Relaxed);
+}
+
+/// Süreç boyunca ST kare düzeniyle çözülen kare sayısı.
+pub(crate) fn m4d_kare_sayisi() -> u64 {
+    M4D_KARE.load(Ordering::Relaxed)
+}
+
+/// Kare ST kare düzenine uygun mu? (Çağıran: havuz paralel değil, karo paralelliği yok, iz
+/// kapalı, iki geçiş kapalı, bütçe sınırı yok, erken yayın yok.)
+pub(super) fn uygun(hdr: &FrameHeader) -> bool {
+    m4d_acik()
+        && hdr.width[0] == hdr.width[1]
+        && !crate::decode::loopfilter::trace_on()
+        && crate::decode::cdef::iz_kapali()
+        && crate::decode::lr::iz_kapali()
+}
+
+/// Bir karonun SB satırları arasında süren çözüm durumu (dav1d `Dav1dTileState`).
+///
+/// Sahipli ve taşınabilir (`Send`): karo × SB satırı görevleri arasında el değiştirir.
+pub(super) struct KaroDurumu<'t> {
+    tile_row: usize,
+    tile_col: usize,
+    msac: MsacContext<'t>,
+    cdf: Box<CdfContext>,
+    /// Sıradaki SB satırı; karonun SB satırı aralığı `[row_start_sb, row_end_sb)`.
+    sby: usize,
+    row_start_sb: usize,
+    row_end_sb: usize,
+    /// `ts->tiling` (4×4 birimi).
+    col_start: usize,
+    col_end: usize,
+    row_start: usize,
+    row_end: usize,
+    /// Karo satırının üst blok bağlamı tabanı (`f->a` + `tile_row * sb128w`).
+    above_base: usize,
+    last_qidx: i32,
+    last_delta_lf: [i8; 4],
+    dq: [[[u16; 2]; 3]; 8],
+    lflvl: LfLvlAll,
+    /// `ts->lr_ref` (LR kapalıysa `None`).
+    lr_ref: Option<[LrUnit; 3]>,
+}
+
+// Görev kuyruğu (K4 adım 2) karo durumunu iş parçacıkları arasında taşır.
+const _: fn() = || {
+    fn send<T: Send>() {}
+    send::<KaroDurumu<'static>>();
+};
+
+impl KaroDurumu<'_> {
+    /// Karonun bütün SB satırları çözüldü mü?
+    fn bitti(&self) -> bool {
+        self.sby >= self.row_end_sb
+    }
+}
+
+/// ST kare düzeninin sonucu (çağıranın kare sonu süzgeçlerini atlaması için).
+pub(super) struct StSonuc {
+    /// LR şerit sınırı yedeği (yalnız geri dönüşüm için; LR uygulandı).
+    pub(super) pre: Option<LrCdefBackup>,
+}
+
+impl<'a> Dec<'a> {
+    /// Karo durumunu kurar (dav1d `setup_tile`, `decode.c:2468`). `cdf`, giriş bağlamıyla
+    /// tazelenmiş karo bağlamıdır.
+    fn karo_durumu_kur<'t>(
+        &mut self,
+        tile_row: usize,
+        tile_col: usize,
+        data: &'t [u8],
+        cdf: Box<CdfContext>,
+    ) -> KaroDurumu<'t> {
+        let row_start_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row]);
+        let row_end_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row + 1])
+            .min((self.bh + self.sb_step - 1) >> self.sb_shift);
+        let col_start = usize::from(self.hdr.tiling.col_start_sb[tile_col]) << self.sb_shift;
+        let col_end =
+            (usize::from(self.hdr.tiling.col_start_sb[tile_col + 1]) << self.sb_shift).min(self.bw);
+        let row_start = row_start_sb << self.sb_shift;
+        // dav1d `decode.c:2506`: SB'ye yuvarlanmış uç kare yüksekliğine kırpılır.
+        let row_end = (row_end_sb << self.sb_shift).min(self.bh);
+        let above_base = if self.blocks.above.len() <= self.sb128w {
+            0
+        } else {
+            tile_row * self.sb128w
+        };
+        // Karo başında `lr_ref` varsayılanları (`decode.c:2508-2531`).
+        let lr_ref = self.lr.as_mut().map(|lr| {
+            lr.tile_init(row_start, col_start);
+            lr.lr_ref_al()
+        });
+        KaroDurumu {
+            tile_row,
+            tile_col,
+            msac: MsacContext::init_with_isa(
+                data,
+                self.hdr.disable_cdf_update,
+                self.dsp.msac_isa(),
+            ),
+            cdf,
+            sby: row_start_sb,
+            row_start_sb,
+            row_end_sb,
+            col_start,
+            col_end,
+            row_start,
+            row_end,
+            above_base,
+            last_qidx: i32::from(self.hdr.quant.yac),
+            last_delta_lf: [0; 4],
+            dq: self.frame_dq,
+            lflvl: self.frame_lflvl,
+            lr_ref,
+        }
+    }
+
+    /// Karo durumunu görev bağlamına yükler.
+    #[inline]
+    fn karo_yukle(&mut self, kd: &KaroDurumu<'_>) {
+        self.col_start = kd.col_start;
+        self.col_end = kd.col_end;
+        self.row_start = kd.row_start;
+        self.row_end = kd.row_end;
+        self.above_base = kd.above_base;
+        self.last_qidx = kd.last_qidx;
+        self.last_delta_lf = kd.last_delta_lf;
+        self.dq = kd.dq;
+        self.lflvl = kd.lflvl;
+        if let (Some(lr), Some(r)) = (self.lr.as_mut(), kd.lr_ref) {
+            lr.lr_ref_koy(r);
+        }
+    }
+
+    /// Görev bağlamındaki karo durumunu geri yazar.
+    #[inline]
+    fn karo_sakla(&self, kd: &mut KaroDurumu<'_>) {
+        kd.last_qidx = self.last_qidx;
+        kd.last_delta_lf = self.last_delta_lf;
+        kd.dq = self.dq;
+        kd.lflvl = self.lflvl;
+        if let Some(lr) = self.lr.as_ref() {
+            kd.lr_ref = Some(lr.lr_ref_al());
+        }
+    }
+
+    /// Karonun sıradaki SB satırını çözer (dav1d `dav1d_decode_tile_sbrow`); durum `kd`de
+    /// kalır, sonraki çağrı kaldığı yerden sürer.
+    pub(super) fn karo_sb_satiri(&mut self, kd: &mut KaroDurumu<'_>) -> Result<()> {
+        if kd.bitti() {
+            return Err(Error::InvalidState("karo SB satırları bitti"));
+        }
+        self.karo_yukle(kd);
+        let r = self.karo_sb_satiri_ic(kd);
+        self.karo_sakla(kd);
+        kd.sby += 1;
+        r
+    }
+
+    fn karo_sb_satiri_ic(&mut self, kd: &mut KaroDurumu<'_>) -> Result<()> {
+        let sby = kd.sby;
+        let root_bl = if self.sb128 { BL_128X128 } else { BL_64X64 };
+        self.by = sby << self.sb_shift;
+        // dav1d `decode.c:2657`: her SB satırında `reset_context(&t->l, keyframe)`.
+        let keyframe = matches!(self.hdr.frame_type, FrameType::Key | FrameType::Intra);
+        reset_context(&mut self.blocks.left, keyframe);
+        self.blocks.left_pal = [[[0u16; 8]; 3]; 32];
+        self.blocks.left_pal_uv_sz = [0u8; 32];
+        let mut bx = kd.col_start;
+        while bx < kd.col_end {
+            self.bx = bx;
+            self.reset_cdef();
+            // SB başında LR birimleri (`decode.c:2669-2720`).
+            if let Some(lr) = self.lr.as_mut() {
+                lr.read_sb(
+                    &mut kd.msac,
+                    &mut kd.cdf,
+                    self.bx,
+                    self.by,
+                    self.sb_step,
+                    &mut self.lr_counts,
+                );
+            }
+            let node = edge_trees()[usize::from(!self.sb128)].root();
+            self.decode_sb(&mut kd.msac, &mut kd.cdf, root_bl, node)?;
+            self.cdef_state
+                .store_sb(self.bx, self.by, self.sb128, &self.cdef_idx);
+            bx += self.sb_step;
+        }
+        if kd.msac.cnt() <= -15 {
+            return Err(Error::InvalidData("MSAC veri sonu aşıldı"));
+        }
+        // Sağ kenar tx bağlamı (`decode.c:2739-2747`).
+        if let Some(lf) = self.lf.as_mut() {
+            let by = self.by;
+            let step = self.sb_step;
+            let yoff = by & 16;
+            let rel_by = by - lf.y_base;
+            let dst = if lf.tile_local {
+                rel_by
+            } else {
+                kd.tile_col * lf.align_h + by
+            };
+            self.blocks
+                .left
+                .lpf
+                .y_bayt(yoff, &mut lf.tx_right_y[dst..dst + step]);
+            let uvoff = yoff >> self.ss_ver;
+            let uvn = step >> self.ss_ver;
+            let uvdst = if lf.tile_local {
+                rel_by >> self.ss_ver
+            } else {
+                kd.tile_col * (lf.align_h >> self.ss_ver) + (by >> self.ss_ver)
+            };
+            self.blocks
+                .left
+                .lpf
+                .uv_bayt(uvoff, &mut lf.tx_right_uv[uvdst..uvdst + uvn]);
+        }
+        Ok(())
+    }
+
+    /// Karo sonu (dav1d `decode.c:2784-2792` ve `lf_apply_tmpl.c:374-`): katı kipte izleyen bit
+    /// denetimi; sonraki karo satırının deblocking okuması için üst `tx_lpf` bağlamının saklanması.
+    pub(super) fn karo_bitir(&mut self, kd: &KaroDurumu<'_>) -> Result<()> {
+        self.karo_yukle(kd);
+        let tile_row = kd.tile_row;
+        if self.strict_std_compliance
+            && kd.row_start_sb < kd.row_end_sb
+            && kd.row_end_sb >= usize::from(self.hdr.tiling.row_start_sb[tile_row + 1])
+            && !kd.msac.check_trailing_bits()
+        {
+            return Err(Error::InvalidData(
+                "katı kip: karo sonunda MSAC trailing bit veya sıfır dolgusu geçersiz",
+            ));
+        }
+        let (col_start, col_end) = (kd.col_start, kd.col_end);
+        if let Some(lf) = self
+            .lf
+            .as_mut()
+            .filter(|lf| tile_row + 1 < lf.n_rows && col_start < col_end)
+        {
+            let src_base = self.above_base;
+            let dst_base = if lf.tile_local {
+                0
+            } else {
+                tile_row * self.sb128w
+            };
+            let sb_x0 = col_start >> 5;
+            let sb_x1 = col_end.div_ceil(32).min(self.sb128w);
+            for sbx in sb_x0..sb_x1 {
+                let lx0 = col_start.saturating_sub(sbx * 32).min(32);
+                let lx1 = col_end.saturating_sub(sbx * 32).min(32);
+                if lx0 < lx1 {
+                    self.blocks.above[src_base + sbx]
+                        .lpf
+                        .y_bayt(lx0, &mut lf.row_lpf_y[dst_base + sbx][lx0..lx1]);
+                }
+                let uv_step = 32 >> self.ss_hor;
+                let uv_x0 = (col_start >> self.ss_hor)
+                    .saturating_sub(sbx * uv_step)
+                    .min(32);
+                let uv_x1 = ((col_end + self.ss_hor) >> self.ss_hor)
+                    .saturating_sub(sbx * uv_step)
+                    .min(32);
+                if uv_x0 < uv_x1 {
+                    self.blocks.above[src_base + sbx]
+                        .lpf
+                        .uv_bayt(uv_x0, &mut lf.row_lpf_uv[dst_base + sbx][uv_x0..uv_x1]);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Temporal MV ızgarasının SB satırı yükleme/kaydetme noktası (ST/MT kare düzeninde tek yer;
+/// dav1d `decode.c:3249-3252` `load_tmvs` ve `3258-3261` `dav1d_refmvs_save_tmvs`).
+struct TmvsSatir<'r, 'o> {
+    /// Tamamlanmış referans ızgaraları (`None`: bu karede SB satırı yüklemesi yok).
+    kaynak: Option<[Option<&'r [TemporalBlock]>; 7]>,
+    /// Kaydedilen ızgara ve satır adımı (`None`: kayıt yok).
+    hedef: Option<(&'o mut [TemporalBlock], usize)>,
+    /// SB satırının 8×8 satır sayısı.
+    sb8: usize,
+}
+
+impl TmvsSatir<'_, '_> {
+    /// SB satırı `sby` çözülmeden önce: satır 16'lık bir pencerenin başıysa o pencereyi yükler
+    /// (SB64'te iki SB satırı, SB128'de bir; `load_tmvs` sözleşmesi hizalı pencere ister).
+    fn yukle(&self, refmvs: &mut RefMvs, sby: usize) {
+        let r0 = sby * self.sb8;
+        if let Some(kaynak) = self.kaynak.as_ref()
+            && r0.is_multiple_of(16)
+        {
+            refmvs.load_temporal_pencere(kaynak, r0 / 16);
+        }
+    }
+
+    fn kaydet(&mut self, refmvs: &RefMvs, sby: usize) {
+        if let Some((out, stride)) = self.hedef.as_mut() {
+            let r0 = sby * self.sb8;
+            if let Some(dilim) = out.get_mut(r0 * *stride..) {
+                refmvs.save_temporal_rows(dilim, *stride, r0, r0 + self.sb8);
+            }
+        }
+    }
+}
+
+/// SB satırı süzgeç zinciri (LF → LR yedeği → CDEF → LR), `dec.pic` üzerinde yerinde.
+struct StSuzgec<'s> {
+    hdr: &'s FrameHeader,
+    butce: &'s Butce,
+    /// Deblocking açıksa karo satırı başlangıçları.
+    lf_baslari: Option<Gecici<'s, u8>>,
+    uv_lvl: bool,
+    cdef: Option<CdefAkis<'s>>,
+    /// LR açıksa şerit sınırı yedeği.
+    pre: Option<LrCdefBackup>,
+    lr_kernels: LrKernels,
+    sbh: usize,
+}
+
+impl StSuzgec<'_> {
+    /// Süzgeç adımı `k` (bkz. modül belgesi; `sbpipe::Tuketici::satir_suz_ve_sonrasi` sırası).
+    fn adim(&mut self, dec: &mut Dec<'_>, k: usize) -> Result<()> {
+        let sb_px = 64usize << usize::from(dec.sb128);
+        if let (Some(lf), Some(starts)) = (dec.lf.as_mut(), self.lf_baslari.as_ref())
+            && k < lf.sbh
+        {
+            lf.satir_suz(
+                &mut dec.pic,
+                self.hdr,
+                dec.frame_no,
+                dec.bdsp.lf(),
+                k,
+                starts,
+                dec.has_chroma,
+                self.uv_lvl,
+            );
+        }
+        let son = k + 1 >= self.sbh;
+        if let Some(pre) = self.pre.as_mut() {
+            pre.yakala(&dec.pic, k * sb_px, (k + 1) * sb_px);
+        }
+        if let Some(cdef) = self.cdef.as_mut() {
+            let bant = sb_px / 8;
+            let n = cdef.bant_sayisi();
+            let b0 = if k == 0 { 0 } else { k * bant - 1 };
+            let b1 = if son { n } else { (k + 1) * bant - 1 };
+            cdef.bantlar(
+                &mut dec.pic,
+                &dec.cdef_state,
+                &mut dec.tools,
+                dec.frame_no,
+                b0.min(n)..b1.min(n),
+            )?;
+        }
+        if let (Some(lr), Some(pre)) = (dec.lr.as_ref(), self.pre.as_ref())
+            && k < crate::decode::lr::sb_satir_sayisi(lr, dec.sb128)
+        {
+            crate::decode::lr::sb_satiri(
+                &mut dec.pic,
+                pre,
+                lr,
+                dec.sb128,
+                dec.bd,
+                &self.lr_kernels,
+                &mut dec.tools,
+                dec.frame_no,
+                self.butce,
+                k,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// Hemen yerleşimde (kip 2) SB satırının son piksel satırı (dav1d `backup_ipred_edge`): sonraki
+/// satırın intra tahmini **süzülmemiş** değeri okur, süzgeç zinciri süzülmüş değeri. Düzlemde bir
+/// anda biri durur, öteki burada.
+struct KenarSatiri {
+    yedek: [Vec<u8>; 3],
+}
+
+impl KenarSatiri {
+    /// Düzlem `p`de SB satırı `sby`nin son piksel satırının bayt aralığı.
+    fn aralik(pic: &PicBuf, p: usize, sby: usize, sb_px: usize) -> Option<(usize, usize)> {
+        if p > 0 && !pic.has_chroma {
+            return None;
+        }
+        let ss = if p == 0 { 0 } else { pic.ss_ver };
+        let y = (((sby + 1) * sb_px) >> ss).checked_sub(1)?;
+        let st = pic.stride[p];
+        let a = y.checked_sub(pic.y_base[p])?.checked_mul(st)?;
+        (a + st <= pic.data[p].len()).then_some((a, a + st))
+    }
+
+    /// Satırı yedeğe kopyalar.
+    fn sakla(&mut self, pic: &PicBuf, sby: usize, sb_px: usize) {
+        for p in 0..3 {
+            if let Some((a, b)) = Self::aralik(pic, p, sby, sb_px) {
+                self.yedek[p].clear();
+                self.yedek[p].extend_from_slice(&pic.data[p][a..b]);
+            }
+        }
+    }
+
+    /// Düzlemdeki satırla yedeği takas eder.
+    fn takas(&mut self, pic: &mut PicBuf, sby: usize, sb_px: usize) {
+        for p in 0..3 {
+            if let Some((a, b)) = Self::aralik(pic, p, sby, sb_px)
+                && self.yedek[p].len() == b - a
+            {
+                pic.data[p][a..b].swap_with_slice(&mut self.yedek[p]);
+            }
+        }
+    }
+}
+
+/// Tamamlanmış referansların temporal ızgaraları (SB satırı yüklemesi için); ilerlemeli
+/// (henüz bitmemiş) bir referans varsa `None` (o karede `Dec::new` tam kare yüklemiştir).
+fn ref_tmvs_tamam<'r>(
+    refs: &'r [Option<Arc<RefFrame>>; 8],
+    hdr: &FrameHeader,
+    bw: usize,
+    bh: usize,
+) -> Option<[Option<&'r [TemporalBlock]>; 7]> {
+    let mut out: [Option<&'r [TemporalBlock]>; 7] = [None; 7];
+    for (i, o) in out.iter_mut().enumerate() {
+        let slot = usize::from(hdr.refidx[i] as u8);
+        let r = refs.get(slot)?.as_ref()?;
+        if ref_tmvs_uygun(r, bw, bh) {
+            if !r.tmvs.is_done() {
+                return None;
+            }
+            *o = Some(r.tmvs.done_slice());
+        }
+    }
+    Some(out)
+}
+
+/// Kareyi ST kare düzeniyle çözer (bkz. modül belgesi). `tmvs`, kaydedilecekse kare temporal
+/// ızgarası ve satır adımıdır (varsayılanla dolu). Deblocking, CDEF ve LR burada biter.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn st_kare_coz<'s>(
+    dec: &mut Dec<'_>,
+    hdr: &'s FrameHeader,
+    tiles: &[&[u8]],
+    cdf_in: &CdfContext,
+    tile_cdfs: &mut Vec<CdfContext>,
+    butce: &'s Butce,
+    work_bufs: &mut WorkFrameBufs,
+    filtreler: (bool, bool, bool),
+    tmvs: Option<(&mut [TemporalBlock], usize)>,
+) -> Result<StSonuc> {
+    let (run_deblock, run_cdef, run_lr) = filtreler;
+    let n_cols = usize::from(hdr.tiling.cols);
+    let n_rows = usize::from(hdr.tiling.rows);
+    let upd = usize::from(hdr.tiling.update).min((n_rows * n_cols).saturating_sub(1));
+    let sbh = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
+    let sb_px = 64usize << usize::from(dec.sb128);
+
+    // --- süzgeç zinciri kurulumu (kare sonu yollarıyla aynı koşullar) -------
+    let lf_baslari = match dec.lf.as_ref().filter(|_| run_deblock) {
+        Some(lf) => Some(lf.karo_satiri_baslari(hdr, butce)?),
+        None => None,
+    };
+    let cdef = if run_cdef {
+        CdefAkis::yeni(
+            &dec.pic,
+            hdr,
+            dec.chroma,
+            dec.bd,
+            dec.bdsp.cdef(),
+            dec.bdsp.cdef_paketli8(),
+            dec.bdsp.cdef_paketli16(),
+            butce,
+        )?
+    } else {
+        None
+    };
+    let pre = match dec.lr.as_ref().filter(|_| run_lr) {
+        Some(lr) => {
+            let old_pre = work_bufs
+                .lr_cdef_backup
+                .take()
+                .unwrap_or_else(|| [Vec::new(), Vec::new(), Vec::new()]);
+            lr.sayac_baslat(&mut dec.tools);
+            Some(LrCdefBackup::ayir(
+                &dec.pic,
+                lr.restore_planes,
+                old_pre,
+                butce,
+            )?)
+        }
+        None => None,
+    };
+    let mut suz = StSuzgec {
+        hdr,
+        butce,
+        lf_baslari,
+        uv_lvl: hdr.loopfilter.level_u != 0 || hdr.loopfilter.level_v != 0,
+        cdef,
+        pre,
+        lr_kernels: LrKernels {
+            wiener: dec.bdsp.lr().wiener,
+            sgr: dec.bdsp.lr().sgr,
+        },
+        sbh,
+    };
+    let refs = dec.refs;
+    let mut tmvs_satir = TmvsSatir {
+        kaynak: if matches!(hdr.frame_type, FrameType::Inter | FrameType::Switch) {
+            ref_tmvs_tamam(refs, hdr, dec.bw, dec.bh)
+        } else {
+            None
+        },
+        hedef: tmvs,
+        sb8: sb_px >> 3,
+    };
+
+    // --- karo satırı → SB satırı → karo sütunu ------------------------------
+    let hemen = m4d_kip() == 2;
+    let mut kenar = KenarSatiri {
+        yedek: [Vec::new(), Vec::new(), Vec::new()],
+    };
+    let mut kutular: Vec<Box<CdfContext>> = Vec::new();
+    let mut karolar: Vec<KaroDurumu<'_>> = Vec::new();
+    for tile_row in 0..n_rows {
+        for tile_col in 0..n_cols {
+            let cdf = match kutular.pop() {
+                Some(mut k) => {
+                    k.copy_from(cdf_in);
+                    k
+                }
+                None => Box::new(cdf_in.clone()),
+            };
+            let idx = tile_row * n_cols + tile_col;
+            karolar.push(dec.karo_durumu_kur(tile_row, tile_col, tiles[idx], cdf));
+        }
+        let (s0, s1) = karolar
+            .first()
+            .map_or((0, 0), |k| (k.row_start_sb, k.row_end_sb));
+        for sby in s0..s1 {
+            tmvs_satir.yukle(&mut dec.refmvs, sby);
+            for kd in &mut karolar {
+                dec.karo_sb_satiri(kd)?;
+            }
+            tmvs_satir.kaydet(&dec.refmvs, sby);
+            if hemen {
+                // `sby − 1`in süzülmüş son satırı geri; `sby`nin süzülmemiş son satırı yedekte.
+                if sby > 0 {
+                    kenar.takas(&mut dec.pic, sby - 1, sb_px);
+                }
+                let sonraki = sby + 1 < sbh;
+                if sonraki {
+                    kenar.sakla(&dec.pic, sby, sb_px);
+                }
+                suz.adim(dec, sby)?;
+                if sonraki {
+                    kenar.takas(&mut dec.pic, sby, sb_px);
+                }
+            } else if sby > 0 {
+                suz.adim(dec, sby - 1)?;
+            }
+        }
+        for kd in karolar.drain(..) {
+            dec.karo_bitir(&kd)?;
+            if kd.tile_row * n_cols + kd.tile_col == upd {
+                tile_cdfs.push((*kd.cdf).clone());
+            }
+            kutular.push(kd.cdf);
+        }
+    }
+    if sbh > 0 && !hemen {
+        suz.adim(dec, sbh - 1)?;
+    }
+    M4D_KARE.fetch_add(1, Ordering::Relaxed);
+    Ok(StSonuc { pre: suz.pre })
+}

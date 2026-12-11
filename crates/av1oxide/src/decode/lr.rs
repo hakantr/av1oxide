@@ -354,6 +354,18 @@ impl LrState {
         }
     }
 
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// Karo durumu devri (`ts->lr_ref`; karo × SB satırı birimi, M4-D): geçerli değer.
+    pub(crate) fn lr_ref_al(&self) -> [LrUnit; 3] {
+        self.lr_ref
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// Karo durumu devri: karonun saklanan `lr_ref` değerini geri yükler.
+    pub(crate) fn lr_ref_koy(&mut self, r: [LrUnit; 3]) {
+        self.lr_ref = r;
+    }
+
     /// SB başında birim kapsamı ve okuma (`decode.c:2669-2720`, superres
     /// kapalı dal). `bx`/`by` 4×4 blok birimindedir; `decode_sb`'den
     /// **önce** çağrılır. Okunan birim sayısını türe göre `counts`'a ekler.

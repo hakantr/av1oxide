@@ -575,6 +575,62 @@ impl RefMvs {
         }
     }
 
+    /// [`Self::load_temporal`]'ın tek pencere sürümü (dav1d `dav1d_decode_frame_main`,
+    /// `decode.c:3249-3252`, SB satırı başına `load_tmvs`): yalnız `pencere`nin 16 satırı
+    /// (8×8 satırlar `[16·pencere, 16·pencere + 16)`) projekte edilir. Pencereler birbirinden
+    /// bağımsızdır (her çağrı yalnız kendi satırlarını geçersiz kılar, projeksiyon 8 satırlık hizalı
+    /// bandı aşmaz): pencereler sırayla yüklendiğinde tam kare yüklemesiyle aynı `rp_proj` oluşur.
+    ///
+    /// Pencere 16 satıra hizalıdır: `load_tmvs` sözleşmesi (`load_tmvs_sozlesmesi`) hizasız
+    /// başlangıçta 16 satırlık pencere ister; kare sonundaki kısa pencerede 8'e hizalı başlangıç
+    /// sözleşmeyi bozar ve yükleme **hiç yapılmaz** (skaler devir de sözleşmeye bakar).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn load_temporal_pencere(
+        &mut self,
+        refs: &[Option<&[TemporalBlock]>; 7],
+        pencere: usize,
+    ) {
+        if !self.use_ref_frame_mvs {
+            return;
+        }
+        let row0 = pencere * 16;
+        let row1 = row0 + 16;
+        if row0 == 0 {
+            static CALL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let call = CALL.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            trace::maybe_dump_refs(call, refs, self.rp_stride, self.iw4 >> 1);
+        }
+        let rp_stride = self.rp_stride;
+        let iw8 = self.iw4 >> 1;
+        let load = self.dsp.load_tmvs;
+        let mfmv = self.mfmv;
+        let rp_proj = alloc::sync::Arc::make_mut(&mut self.rp_proj);
+        let ih8 = rp_proj.len() / rp_stride.max(1);
+        let row1 = row1.min(ih8);
+        if rp_stride == 0 || row0 >= row1 {
+            return;
+        }
+        // `load_tmvs` 16 satırlık pencereye yazar: dilim pencere başından verilir (bkz.
+        // `load_temporal`).
+        let base = row0 * rp_stride;
+        crate::dsp::profil_olc!(
+            RefmvsLoadTmvs,
+            load(
+                &mut rp_proj[base..],
+                rp_stride,
+                iw8,
+                ih8.max(1),
+                &mfmv,
+                refs,
+                0,
+                0,
+                iw8,
+                row0,
+                row1,
+            )
+        );
+    }
+
     /// [`Self::load_temporal`]'ın ilerlemeli referans sürümü: her 16 satırlık pencere için,
     /// pencerede kullanılan referansların temporal ızgarasında pencere sonuna kadar olan 8×8
     /// satırlar kesinleşene dek bekler (dav1d `load_tmvs` + `entropy_progress`), sonra yalnız
@@ -2831,6 +2887,70 @@ mod tests {
                 "eksik kayıt"
             );
             assert!(rf.kayit_al(6).is_none(), "kayıt alındıktan sonra boş");
+        }
+    }
+
+    /// M4-D ST kare düzeni: 16 satırlık pencerelerin sırayla yüklenmesi (`load_temporal_pencere`)
+    /// tam kare yüklemesiyle aynı `rp_proj`'u üretmeli; yükseklik 16'nın katı değil (son pencere
+    /// kısa) ve algılanan ISA'nın `load_tmvs`'i kullanılır (sözleşme denetimli SIMD yolu). Önceki
+    /// 8 satır hizalı SB satırı yüklemesi son kısa pencerede sözleşmeyi bozup yüklemeyi atlıyordu.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32"), not(miri)))]
+    #[test]
+    fn load_temporal_pencere_tam_kareyle_ayni() {
+        use crate::{cpu::CpuFlags, dsp::DspDispatch};
+        use alloc::sync::Arc;
+        let dsp = *DspDispatch::select(CpuFlags::detect()).refmvs();
+        for (w, h) in [(432usize, 240usize), (256, 136), (128, 72)] {
+            let rp_stride = ((w + 127) & !127) >> 3;
+            let ih8 = h.div_ceil(8);
+            let kur = || {
+                let mut r = RefMvs::new_empty(w, h, dsp);
+                r.use_ref_frame_mvs = true;
+                r.rp_stride = rp_stride;
+                r.rp_proj = Arc::new(alloc::vec![
+                    TemporalBlock {
+                        mv: Mv { y: 7, x: 7 },
+                        ref_: 3,
+                    };
+                    rp_stride * ih8
+                ]);
+                r.mfmv = MfmvPlan {
+                    n_mfmvs: 1,
+                    mfmv_ref: [4, 0, 0],
+                    mfmv_ref2cur: [1, 0, 0],
+                    mfmv_ref2ref: [[1; 7]; 3],
+                };
+                r
+            };
+            let ref_izgara: Vec<TemporalBlock> = (0..rp_stride * ih8)
+                .map(|i| TemporalBlock {
+                    mv: Mv {
+                        y: ((i / rp_stride) % 5) as i16 * 9,
+                        x: ((i % rp_stride) % 3) as i16 * 11,
+                    },
+                    ref_: 1 + (i % 2) as u8,
+                })
+                .collect();
+            let mut refs: [Option<&[TemporalBlock]>; 7] = [None; 7];
+            refs[4] = Some(&ref_izgara[..]);
+            let mut tam = kur();
+            tam.load_temporal(&refs, None);
+            let mut pen = kur();
+            for p in 0..ih8.div_ceil(16) {
+                pen.load_temporal_pencere(&refs, p);
+            }
+            assert_eq!(
+                &**pen.rp_proj, &**tam.rp_proj,
+                "{w}x{h}: pencere yüklemesi tam kareden farklı"
+            );
+            // Bayat başlangıç değeri hiçbir satırda kalmamalı (her satır geçersiz kılınır).
+            let son = (ih8 - 1) * rp_stride;
+            assert!(
+                pen.rp_proj[son..son + w / 8]
+                    .iter()
+                    .all(|b| b.ref_ != 3 || b.mv != Mv { y: 7, x: 7 }),
+                "{w}x{h}: son satır yüklenmedi"
+            );
         }
     }
 

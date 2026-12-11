@@ -101,6 +101,21 @@ pub fn iki_gecis_karo_sayisi() -> usize {
     crate::decode::intra::iki_gecis_karo_sayisi()
 }
 
+/// M4-D tek iş parçacıklı kare düzenini (karo × SB satırı birimi, SB satırı başına süzgeç)
+/// ortam değişkeninden (`AV1OXIDE_M4D`) bağımsız ayarlar (test/tanılama): `0` kapalı, `1` açık,
+/// `255` ortam değişkenine dön.
+#[doc(hidden)]
+pub fn m4d_kipi_ayarla(kip: u8) {
+    crate::decode::intra::m4d_kipi_ayarla(kip);
+}
+
+/// Şimdiye dek M4-D tek iş parçacıklı kare düzeniyle çözülen kare sayısı (test/tanılama).
+#[doc(hidden)]
+#[must_use]
+pub fn m4d_kare_sayisi() -> u64 {
+    crate::decode::intra::m4d_kare_sayisi()
+}
+
 /// Çok karolu SB satırı akışı (M4b-2) etkin mi? Varsayılan KAPALI: gölge kareye yerleştirme ve yayın
 /// kopyaları CPU'yu ~%30 artırır ve ölçülen 8K fps kazancı yoktur (bkz. `ajan_kayit.md` M4b-2);
 /// `AV1OXIDE_M4_AKIS=1` açar. Testler [`akis_kipi_ayarla`] ile ortam değişkeninden bağımsız ayarlar.

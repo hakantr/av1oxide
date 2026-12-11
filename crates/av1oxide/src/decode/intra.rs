@@ -71,6 +71,10 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 mod iki_gecis;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+mod sb_dongusu;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) use sb_dongusu::{m4d_kare_sayisi, m4d_kipi_ayarla};
 
 /// İki geçişli karo çözüm kipini ortam değişkeninden bağımsız ayarlar (test/tanılama).
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
@@ -3315,6 +3319,23 @@ fn prev_segid_in_map(map: &[u8], stride: usize, by: usize, bx: usize, w4: usize,
     if seg_id >= 8 { 0 } else { seg_id }
 }
 
+/// dav1d `decode.c:3592-3605`: `ref_mvs[i]` yalnız referans karenin **kendi refmvs'i varsa**
+/// (inter/switch) ve boyutlar uyuşuyorsa dolar; `c->refs[].refmvs == NULL` olduğunda
+/// (anahtar/intra referans) temporal aday yoktur. Yalnız boyuta bakmak intra referansın sıfır
+/// dolu `tmvs` tamponunu "var" sayar, `mfmv` planına fazladan referans girer ve projeksiyon
+/// kayar (T40: `test4331_4344` k9; ref 6 dav1d'de NULL). `ref_w` referansın kodlanan
+/// genişliğinden (`ref_coded_width`, `decode.c:3595-3597`); superres'li referansın piksel
+/// tamponu büyütülmüş genişliktedir.
+fn ref_tmvs_uygun(r: &RefFrame, bw: usize, bh: usize) -> bool {
+    let ref_has_mvs = matches!(
+        r.hdr.frame_type,
+        crate::bitstream::frame_header::FrameType::Inter
+            | crate::bitstream::frame_header::FrameType::Switch
+    );
+    let ref_w = ((r.hdr.width[0] as usize + 7) >> 3) << 1;
+    ref_has_mvs && ref_w == bw && r.bh == bh && r.tmvs.total_len() == r.tmvs_stride * (r.bh / 2)
+}
+
 impl<'a> Dec<'a> {
     /// Kare çözücüyü kurar (kare düzeyi tablolar + tamponlar).
     #[allow(clippy::too_many_arguments)]
@@ -3331,6 +3352,7 @@ impl<'a> Dec<'a> {
         strict_std_compliance: bool,
         pool: Option<&crate::thread::WorkerPool>,
         cancel: Option<&'a core::sync::atomic::AtomicBool>,
+        tmvs_satirli: bool,
     ) -> Result<Self> {
         let bd = match seq.hbd {
             0 => BitDepth::Eight,
@@ -3536,28 +3558,8 @@ impl<'a> Dec<'a> {
                 };
                 refpoc[i] = r.hdr.frame_offset;
                 refrefpoc[i] = r.refpoc;
-                // dav1d `decode.c:3592-3605`: `ref_mvs[i]` yalnız referans
-                // karenin **kendi refmvs'i varsa** (inter/switch) ve
-                // boyutlar uyuşuyorsa dolar; `c->refs[].refmvs == NULL`
-                // olduğunda (anahtar/intra referans) temporal aday yoktur.
-                // Rust yalnız boyuta bakıyordu: intra referansın sıfır
-                // dolu `tmvs` tamponu da "var" sayılıyor, `mfmv` planına
-                // fazladan referans giriyor ve projeksiyon kayıyordu
-                // (T40: `test4331_4344` k9; ref 6 dav1d'de NULL).
-                let ref_has_mvs = matches!(
-                    r.hdr.frame_type,
-                    crate::bitstream::frame_header::FrameType::Inter
-                        | crate::bitstream::frame_header::FrameType::Switch
-                );
-                // dav1d `decode.c:3595-3597`: `ref_w` referansın kodlanan
-                // genişliğinden (`ref_coded_width`); superres'li referansın
-                // piksel tamponu büyütülmüş genişliktedir.
-                let ref_w = ((r.hdr.width[0] as usize + 7) >> 3) << 1;
-                if ref_has_mvs
-                    && ref_w == dec.bw
-                    && r.bh == dec.bh
-                    && r.tmvs.total_len() == r.tmvs_stride * (r.bh / 2)
-                {
+                // Uygunluk kuralı (`decode.c:3592-3605`): bkz. [`ref_tmvs_uygun`].
+                if ref_tmvs_uygun(r, dec.bw, dec.bh) {
                     if r.tmvs.is_done() {
                         ref_tmvs[i] = Some(r.tmvs.done_slice());
                     } else {
@@ -3664,7 +3666,8 @@ impl<'a> Dec<'a> {
                         cancel.unwrap_or(&NEVER_IPTAL),
                     )
                     .map_err(|_| Error::Unsupported("referans çözülmedi: inter referans"))?;
-            } else {
+            } else if !tmvs_satirli {
+                // `tmvs_satirli`: çağıran (ST kare düzeni) SB satırı başına yükler.
                 dec.refmvs.load_temporal(&ref_tmvs, pool);
             }
         }
@@ -12762,6 +12765,19 @@ pub(crate) fn decode_frame(
             }
         };
 
+    // M4-D ST kare düzeni (`AV1OXIDE_M4D=1`): SB satırı dış, karo sütunu iç döngü; tmvs ve
+    // süzgeçler SB satırı başına (bkz. `sb_dongusu`). Yalnız tek iş parçacıklı havuzda.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    let st_duzen = !pool.is_parallel()
+        && !parallel_tiles
+        && !trace_active
+        && !iki_gecis
+        && !has_limit
+        && !probe::enabled()
+        && erken.is_none()
+        && sb_dongusu::uygun(hdr);
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let st_duzen = false;
     let mut dec = Dec::new(
         seq,
         hdr,
@@ -12775,6 +12791,7 @@ pub(crate) fn decode_frame(
         strict_std_compliance,
         Some(pool),
         cancel.map(|c| &**c),
+        st_duzen,
     )?;
     if hdr.primary_ref_frame != 7 {
         dec.tools.cdf_load = 1;
@@ -13024,6 +13041,27 @@ pub(crate) fn decode_frame(
             grain_hazirla,
             erken_yayin.take(),
         )?;
+    } else if st_duzen {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        {
+            if save_tmvs {
+                tmvs = allocate_tmvs()?;
+            }
+            let sonuc = sb_dongusu::st_kare_coz(
+                &mut dec,
+                hdr,
+                tiles,
+                &cdf_in,
+                &mut tile_cdfs,
+                butce,
+                &mut work_bufs,
+                (run_deblock, run_cdef, run_lr),
+                save_tmvs.then_some((&mut tmvs[..], tmvs_stride)),
+            )?;
+            boru_pre = sonuc.pre;
+        }
+        // Süzgeçler ve tmvs kaydı SB satırı başına yapıldı.
+        (boru_lf, boru_cdef, boru_lr) = (true, true, true);
     } else {
         if save_tmvs {
             dec.refmvs.kayit_baslat(allocate_tmvs()?, tmvs_stride);
@@ -13175,7 +13213,7 @@ pub(crate) fn decode_frame(
         Some(kare_sonu_cdf(hdr, &cdf_in, &tile_cdfs)?)
     };
     // --- temporal MV ızgarası (dav1d `decode.c:2766, 3230-3236, 3720-3742`) --
-    if save_tmvs && !parallel_tiles && erken_bekci.is_none() {
+    if save_tmvs && !parallel_tiles && erken_bekci.is_none() && !st_duzen {
         let sb_satiri = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
         tmvs = match dec
             .refmvs
@@ -16694,6 +16732,7 @@ mod tests {
             false,
             None,
             None,
+            false,
         )
         .expect("Dec::new");
 
