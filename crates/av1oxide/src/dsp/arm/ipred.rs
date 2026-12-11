@@ -43,7 +43,7 @@ use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS, SM_WEIGHT
 
 /// `FILTER_INTRA_TAPS` tablosunun 8 çıktı (`yy=0..2 × xx=0..4`) × 7 girdi (`p0..p6`)
 /// için NEON dostu `i16` sütun düzeni (derleme zamanında hesaplanır).
-const FILTER_TAPS_NEON: [[[i16; 8]; 7]; 5] = {
+pub(super) const FILTER_TAPS_NEON: [[[i16; 8]; 7]; 5] = {
     let mut out = [[[0i16; 8]; 7]; 5];
     let mut fi = 0usize;
     while fi < 5 {

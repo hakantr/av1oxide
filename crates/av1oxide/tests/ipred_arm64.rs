@@ -678,3 +678,110 @@ fn f5d_ipred_arm64_large_c_oracle() {
         assert_eq!(ipred_skaler_devir_sayisi(), devir_once);
     }
 }
+
+/// C3: 10 / 12 bpc 4x4 hafif sözleşmesinin ve `Z2` küçük blok yazmaç gövdesinin sınırları.
+/// Bir bayt kısa hedef ve bir piksel kısa sol kenar skalere devreder (panik yok); `Z2`
+/// 4x8 / 8x4 / 8x8 dar sol-üst ofsetli (`2·h` bayt) ama geniş kenar tamponunda skalerle
+/// bit-aynı (yazmaç gövdesinin `±16` piksel kapsam koşulu genel yola düşer).
+#[test]
+fn c3_ipred16_hafif_sozlesme_ve_z2_kucuk_siniri() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _kilit = SAYAC
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let d_neon = DspDispatch::select(CpuFlags::detect());
+        for (bd_enum, bd_max) in [(BitDepth::Ten, 1023u16), (BitDepth::Twelve, 4095u16)] {
+            let neon = d_neon.for_bit_depth(bd_enum).ipred();
+            let skaler = if bd_enum == BitDepth::Ten {
+                IntraPredDsp::scalar::<10>()
+            } else {
+                IntraPredDsp::scalar::<12>()
+            };
+            let kenar = |n: usize| -> Vec<u8> {
+                (0..n)
+                    .flat_map(|i| (((i * 397 + 11) as u16) & bd_max).to_le_bytes())
+                    .collect()
+            };
+            let stride = 16usize;
+            let tam = 3 * stride + 8;
+            for mode_idx in 0..14usize {
+                let mode = IntraPredMode::from_index(mode_idx).unwrap();
+                let angle = match mode {
+                    IntraPredMode::Z1 => 45,
+                    IntraPredMode::Z2 => 135,
+                    IntraPredMode::Z3 => 225,
+                    IntraPredMode::Filter => 2,
+                    _ => 0,
+                };
+                let (back, front) = required_range(mode, 4, 4, angle);
+                let e = kenar(back + front + 1);
+                let once = ipred_skaler_devir_sayisi();
+                let mut dst = vec![0u8; tam - 1];
+                neon.intra_pred[mode_idx](
+                    &mut dst,
+                    stride,
+                    Edge::new(&e, 2 * back),
+                    4,
+                    4,
+                    angle,
+                    128,
+                    128,
+                    bd_enum,
+                    bd_max,
+                );
+                assert!(
+                    ipred_skaler_devir_sayisi() > once,
+                    "bir bayt kısa hedef skalere devretmeli: {mode:?}"
+                );
+                if back > 0 {
+                    let once = ipred_skaler_devir_sayisi();
+                    let mut dst = vec![0u8; tam];
+                    neon.intra_pred[mode_idx](
+                        &mut dst,
+                        stride,
+                        Edge::new(&e[2..], 2 * back - 2),
+                        4,
+                        4,
+                        angle,
+                        128,
+                        128,
+                        bd_enum,
+                        bd_max,
+                    );
+                    assert!(
+                        ipred_skaler_devir_sayisi() > once,
+                        "bir piksel kısa sol kenar skalere devretmeli: {mode:?}"
+                    );
+                }
+            }
+            let z2 = IntraPredMode::Z2 as usize;
+            for (w, h) in [(4usize, 8usize), (8, 4), (8, 8)] {
+                for taban in [93usize, 113, 126, 135, 144, 166, 177] {
+                    for bayrak in [0usize, 0x400, 0x600] {
+                        let angle = taban | bayrak;
+                        let e = kenar(h + 64);
+                        let dst_len = (h - 1) * 32 + 2 * w;
+                        let mut a = vec![0x5Au8; dst_len];
+                        let mut b = vec![0x5Au8; dst_len];
+                        for (d, tablo) in [(&mut a, neon), (&mut b, &skaler)] {
+                            tablo.intra_pred[z2](
+                                d,
+                                32,
+                                Edge::new(&e, 2 * h),
+                                w,
+                                h,
+                                angle,
+                                w,
+                                h,
+                                bd_enum,
+                                bd_max,
+                            );
+                        }
+                        assert_eq!(a, b, "Z2 {w}x{h} açı {angle:#x} dar sol-üst");
+                    }
+                }
+            }
+        }
+    }
+}

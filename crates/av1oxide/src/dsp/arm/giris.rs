@@ -33,7 +33,7 @@ use crate::dsp::fg::{
 use crate::dsp::ipred::{
     CflPredMode, Edge, IntraPredMode, angular_skaler_devret, angular_sozlesmesi,
     cfl_ac_skaler_devret, cfl_ac_sozlesmesi, cfl_pred_skaler_devret, cfl_pred_sozlesmesi,
-    pal_pred_skaler_devret, pal_pred_sozlesmesi,
+    kenar_okuma_araligi, pal_pred_skaler_devret, pal_pred_sozlesmesi,
 };
 use crate::dsp::itx::{TxSize, TxType, itx_skaler_devret};
 use crate::dsp::lf::{
@@ -588,6 +588,33 @@ pub(super) fn ipred_angular<const BPC: u32, const MODE: usize>(
     let Some(mode) = IntraPredMode::from_index(MODE) else {
         return;
     };
+    // Z2 4x4 kendi yazmaç gövdesine genel yoldan gider (hafif yol kazandırmıyor, genel
+    // Z2 kod üretimini bozuyor: tüm boylarda +25 komut).
+    if BPC > 8
+        && MODE != 7
+        && width == 4
+        && height == 4
+        && hizli_4x4::<BPC>(
+            mode,
+            dst.len(),
+            dst_stride,
+            edge,
+            angle,
+            bit_depth,
+            bitdepth_max,
+        )
+    {
+        // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`ipred::intra_pred_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: `hizli_4x4` 4x4 blok için `angular_sozlesmesi` ile aynı ölçütleri (bit derinliği, hizalama, `kenar_okuma_araligi` kenar aralığı, hedef bölgesi) denetledi; erişimler dilim/dizi denetimlidir. (3) hizalama/takma ad: `dst` tek `&mut`, `edge` `&`.
+        return unsafe {
+            match MODE {
+                0..=5 | 9..=12 => super::ipred16::yonsuz_4x4::<BPC, MODE>(dst, dst_stride, edge),
+                13 => super::ipred16::filter_4x4::<BPC>(dst, dst_stride, edge, angle),
+                _ => super::ipred::angular_neon::<BPC, MODE>(
+                    dst, dst_stride, edge, 4, 4, angle, max_width, max_height,
+                ),
+            }
+        };
+    }
     if !angular_sozlesmesi::<BPC>(
         mode,
         dst.len(),
@@ -618,6 +645,41 @@ pub(super) fn ipred_angular<const BPC: u32, const MODE: usize>(
             dst, dst_stride, edge, width, height, angle, max_width, max_height,
         )
     }
+}
+
+/// 10 / 12 bpc 4x4 hafif sözleşmesi: [`angular_sozlesmesi`]'nin `4x4` için
+/// sabitlenmiş biçimi (blok boyu denetimi yok; hedef bölgesi `3·stride + 8`).
+/// Geçmeyen girdi genel sözleşmeye düşer.
+#[inline(always)]
+fn hizli_4x4<const BPC: u32>(
+    mode: IntraPredMode,
+    dst_len: usize,
+    dst_stride: usize,
+    edge: Edge<'_>,
+    angle: usize,
+    bit_depth: BitDepth,
+    bitdepth_max: u16,
+) -> bool {
+    let Some((back, front)) = kenar_okuma_araligi(mode, 4, 4, angle) else {
+        return false;
+    };
+    bit_depth.bits() == BPC
+        && u32::from(bitdepth_max) == (1u32 << BPC) - 1
+        && (dst_stride | edge.topleft) & 1 == 0
+        // `3·stride + 8 ≤ dst_len`, satır yazımının `split_at_mut` zinciriyle aynı biçimde
+        // (derleyici yazımdaki denetimleri bununla birleştirir).
+        && dst_stride >= 8
+        && dst_len
+            .checked_sub(dst_stride)
+            .and_then(|k| k.checked_sub(dst_stride))
+            .and_then(|k| k.checked_sub(dst_stride))
+            .is_some_and(|k| k >= 8)
+        && edge.topleft >= 2 * back
+        && edge
+            .bytes
+            .len()
+            .checked_sub(edge.topleft)
+            .is_some_and(|r| r >= 2 * (front + 1))
 }
 
 /// `ipred_angular` sözleşme dışı yolu: skaler devir. Girişle aynı imza ve
