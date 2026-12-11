@@ -15507,6 +15507,7 @@ fn decode_tiles_parallel(
 
             let works_for_workers = Arc::clone(&works_arc);
             let mv_pool = reuse_mv_grids.then(|| pool.buf_pool_arc());
+            let px_pool_birlestir = reuse_tile_px.then(|| pool.buf_pool_arc());
             pool.execute_tasks(&mut jobs, move |_wid, _jidx, job: &mut MergeComponent| {
                 match job {
                     MergeComponent::PicPlane {
@@ -15565,6 +15566,10 @@ fn decode_tiles_parallel(
                                             &src_data[src_off..src_off + copy_bytes],
                                         );
                                     }
+                                }
+                                // Kopyalanan karo tamponu havuza döner (sonraki karenin `fork_for_tile`ı).
+                                if let Some(h) = &px_pool_birlestir {
+                                    h.put_tile_px(src_data);
                                 }
                             }
                         }
