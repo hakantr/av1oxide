@@ -176,6 +176,18 @@ pub(crate) struct RefMvs {
     force_integer_mv: bool,
     /// `rf->n_mfmvs`, `mfmv_ref`, `mfmv_ref2cur`, `mfmv_ref2ref`.
     mfmv: MfmvPlan,
+    /// SB satırı başına `save_tmvs` kaydı (dav1d `decode.c:2766, 3274`): kare
+    /// çözülürken her karo SB satırı bitince satırları sıcak ızgaradan yazar.
+    kayit: Option<TmvsKayit>,
+}
+
+/// SB satırı başına temporal MV kaydının çıktı tamponu (kare `tmvs` haritası).
+struct TmvsKayit {
+    out: Vec<TemporalBlock>,
+    stride: usize,
+    /// Kaydedilen (karo, SB satırı) sayısı: kare sonunda beklenenle eşleşmezse
+    /// (ör. iki geçişli yol kancayı çağırmaz) tüm kare yeniden kaydedilir.
+    sb_sayisi: usize,
 }
 
 impl RefMvs {
@@ -216,6 +228,7 @@ impl RefMvs {
             hp: false,
             force_integer_mv: false,
             mfmv: MfmvPlan::default(),
+            kayit: None,
         }
     }
 
@@ -279,6 +292,7 @@ impl RefMvs {
             hp: false,
             force_integer_mv: false,
             mfmv: MfmvPlan::default(),
+            kayit: None,
         })
     }
 
@@ -338,6 +352,7 @@ impl RefMvs {
             hp: self.hp,
             force_integer_mv: self.force_integer_mv,
             mfmv: self.mfmv,
+            kayit: None,
         })
     }
 
@@ -606,6 +621,73 @@ impl RefMvs {
             row = end;
         }
         Ok(())
+    }
+
+    /// SB satırı başına temporal MV kaydını başlatır (`out`: kare `tmvs` haritası,
+    /// varsayılanla doldurulmuş, `stride` öğe adımlı). Yalnız tam kare ızgarasında
+    /// (`x_base == y_base == 0`) etkindir.
+    pub(crate) fn kayit_baslat(&mut self, out: Vec<TemporalBlock>, stride: usize) {
+        if self.x_base == 0 && self.y_base == 0 {
+            self.kayit = Some(TmvsKayit {
+                out,
+                stride,
+                sb_sayisi: 0,
+            });
+        }
+    }
+
+    /// Bir karonun SB satırı bitti (`by4`, `sb_step4`, sütun aralığı 4×4
+    /// biriminde): bu bölgenin temporal MV'leri, ızgara henüz önbellekte
+    /// sıcakken kayda yazılır (dav1d `decode.c:2766`, karo SB satırı başına
+    /// `dav1d_refmvs_save_tmvs`). Kayıt yoksa hiçbir şey yapmaz.
+    #[inline]
+    pub(crate) fn sb_satiri_kaydet(
+        &mut self,
+        by4: usize,
+        sb_step4: usize,
+        col_start4: usize,
+        col_end4: usize,
+    ) {
+        let Some(k) = self.kayit.as_mut() else {
+            return;
+        };
+        k.sb_sayisi += 1;
+        let rows = (self.ih4 >> 1).max(1);
+        let cols = self.iw4 >> 1;
+        let r0 = by4 >> 1;
+        let r1 = ((by4 + sb_step4) >> 1).min(rows);
+        let c0 = col_start4 >> 1;
+        let c1 = (col_end4 >> 1).min(cols);
+        if r0 >= r1 || c0 >= c1 || self.grid.is_empty() || self.stride == 0 {
+            return;
+        }
+        let Some(out) = k.out.get_mut(r0 * k.stride..) else {
+            return;
+        };
+        crate::dsp::profil_olc!(
+            RefmvsSaveTmvs,
+            (self.dsp.save_tmvs)(
+                out,
+                k.stride,
+                &self.grid,
+                self.stride,
+                &self.mfmv_sign,
+                c1,
+                r1,
+                c0,
+                r0,
+            )
+        );
+    }
+
+    /// Kaydı bitirip kare `tmvs` haritasını döndürür. `beklenen_sb` (karo × SB
+    /// satırı) kadar kayıt yapılmadıysa tüm kare burada kaydedilir.
+    pub(crate) fn kayit_al(&mut self, beklenen_sb: usize) -> Option<Vec<TemporalBlock>> {
+        let mut k = self.kayit.take()?;
+        if k.sb_sayisi != beklenen_sb {
+            self.save_temporal(&mut k.out, k.stride);
+        }
+        Some(k.out)
     }
 
     /// `dav1d_refmvs_save_tmvs` (`refmvs.h:141-159`) — kare sonunda 8×8 ızgara.
@@ -2672,6 +2754,75 @@ mod tests {
             tam.rp_proj.iter().any(|b| b.ref_ != 0),
             "test projeksiyonu boş: veri içermiyor"
         );
+    }
+
+    /// SB satırı başına kayıt (`kayit_baslat` → karo sütunu × SB satırı
+    /// `sb_satiri_kaydet` → `kayit_al`) kare sonu `save_temporal` ile aynı haritayı
+    /// üretir; eksik kayıtta (ör. iki geçişli yol) kare sonunda tüm kare yeniden kaydedilir.
+    #[test]
+    fn sb_satiri_kaydi_kare_sonu_kaydiyla_ayni() {
+        use crate::{cpu::CpuFlags, dsp::DspDispatch};
+        let algilanan = *DspDispatch::select(CpuFlags::detect()).refmvs();
+        for dsp in [crate::dsp::refmvs::RefmvsDsp::SCALAR, algilanan] {
+            // 168x136 piksel: iw4 = 42, ih4 = 34 (son SB satırı ve son sütun kısmi).
+            let mut rf =
+                RefMvs::new(168, 136, dsp, &crate::frame::butce::Butce::sinirsiz()).expect("rf");
+            rf.mfmv_sign = [1, 0, 1, 1, 0, 1, 1];
+            let mut durum = 0x2545_f491_4f6c_dd1du64;
+            let mut sonraki = move || {
+                durum ^= durum << 13;
+                durum ^= durum >> 7;
+                durum ^= durum << 17;
+                durum
+            };
+            for by in (0..rf.ih4).step_by(2) {
+                for bx in (0..rf.iw4).step_by(2) {
+                    let mv = Mv {
+                        y: (sonraki() % 9000) as i16 - 4500,
+                        x: (sonraki() % 9000) as i16 - 4500,
+                    };
+                    if sonraki() % 5 == 0 {
+                        rf.splat_intra(bx, by, 2, 2, 17);
+                    } else {
+                        rf.splat_inter(bx, by, 2, 2, 17, mv, (sonraki() % 8) as i8, false, 3);
+                    }
+                }
+            }
+            let stride = 32;
+            let satir = (rf.ih4 >> 1).max(1);
+            let mut beklenen = alloc::vec![TemporalBlock::default(); stride * satir];
+            rf.save_temporal(&mut beklenen, stride);
+            assert!(beklenen.iter().any(|t| !t.is_empty()), "test haritası boş");
+
+            // İki karo sütunu (0..16, 16..42), 16'lık SB satırları: 2 x 3 kayıt.
+            rf.kayit_baslat(
+                alloc::vec![TemporalBlock::default(); stride * satir],
+                stride,
+            );
+            for by in (0..rf.ih4).step_by(16) {
+                for (c0, c1) in [(0, 16), (16, 42)] {
+                    rf.sb_satiri_kaydet(by, 16, c0, c1);
+                }
+            }
+            assert_eq!(
+                rf.kayit_al(6).as_deref(),
+                Some(&beklenen[..]),
+                "SB satırı kaydı"
+            );
+
+            // Eksik kayıt: kare sonunda tam kayda düşer.
+            rf.kayit_baslat(
+                alloc::vec![TemporalBlock::default(); stride * satir],
+                stride,
+            );
+            rf.sb_satiri_kaydet(0, 16, 0, 16);
+            assert_eq!(
+                rf.kayit_al(6).as_deref(),
+                Some(&beklenen[..]),
+                "eksik kayıt"
+            );
+            assert!(rf.kayit_al(6).is_none(), "kayıt alındıktan sonra boş");
+        }
     }
 
     #[test]

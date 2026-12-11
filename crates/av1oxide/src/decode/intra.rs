@@ -3947,6 +3947,10 @@ impl<'a> Dec<'a> {
                     .lpf
                     .uv_bayt(uvoff, &mut lf.tx_right_uv[uvdst..uvdst + uvn]);
             }
+            // dav1d `decode.c:2766`: karo SB satırının temporal MV'leri ızgara
+            // sıcakken kaydedilir (kayıt yalnız tek iş parçacıklı yolda açıktır).
+            self.refmvs
+                .sb_satiri_kaydet(self.by, self.sb_step, col_start, col_end);
             // SB satırı boru hattı: satır bitti (süzgeç verisi dâhil).
             if let Some(kanca) = satir_bitti.as_deref_mut() {
                 kanca(&*self, sby);
@@ -12871,6 +12875,9 @@ pub(crate) fn decode_frame(
             erken_yayin.take(),
         )?;
     } else {
+        if save_tmvs {
+            dec.refmvs.kayit_baslat(allocate_tmvs()?, tmvs_stride);
+        }
         dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, None, iki_gecis)?;
     }
     // --- deblocking (`recon_tmpl.c:1987-2020`): kare bittikten sonra,
@@ -13019,8 +13026,18 @@ pub(crate) fn decode_frame(
     };
     // --- temporal MV ızgarası (dav1d `decode.c:2766, 3230-3236, 3720-3742`) --
     if save_tmvs && !parallel_tiles && erken_bekci.is_none() {
-        tmvs = allocate_tmvs()?;
-        dec.refmvs.save_temporal(&mut tmvs, tmvs_stride);
+        let sb_satiri = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
+        tmvs = match dec
+            .refmvs
+            .kayit_al(usize::from(hdr.tiling.cols) * sb_satiri)
+        {
+            Some(t) => t,
+            None => {
+                let mut t = allocate_tmvs()?;
+                dec.refmvs.save_temporal(&mut t, tmvs_stride);
+                t
+            }
+        };
     }
 
     let bpp = dec.bd.bytes_per_sample();
