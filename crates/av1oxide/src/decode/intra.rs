@@ -70,6 +70,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
+mod baglam;
 mod iki_gecis;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod sb_dongusu;
@@ -3424,119 +3425,110 @@ impl<'a> Dec<'a> {
         };
         let old_segmap = buf_pool.take_segmap_vec(segmap_stride * segmap_height.max(1), has_limit);
         crate::dsp::profil_bd!(bd);
-        let mut dec = Self {
+        // Görev bağlamı ve hedefler (tahsis sırası eski kurulumla aynı: bütçe hatası aynı yerde).
+        let blocks = if parallel_tiles {
+            Blocks::new_empty()
+        } else {
+            Blocks::new_with_reuse(
+                sb128w,
+                usize::from(hdr.tiling.rows),
+                work_bufs.blocks.take(),
+                butce,
+            )?
+        };
+        let cdef_state = crate::decode::cdef::CdefState::new_with_reuse(
+            bw,
+            bh,
+            work_bufs.cdef_state.take(),
+            butce,
+        )?;
+        let lr = crate::decode::lr::LrState::new_with_reuse(
+            hdr,
+            chroma,
+            core::mem::take(&mut work_bufs.lr_mask),
+            butce,
+        )?;
+        let scratch = if parallel_tiles {
+            Scratch::new_empty()
+        } else {
+            Scratch::new_with_reuse(bd, work_bufs.scratch.take(), butce)?
+        };
+        let segmap = init_segmap_with_reuse(
+            hdr,
+            segmap_stride,
+            segmap_height,
+            prev_segmap.as_ref().map(|m| m.as_slice()),
+            old_segmap,
+            butce,
+        )?;
+        let refmvs = if !need_refmvs || parallel_tiles {
+            RefMvs::new_empty(width, height, *dsp.refmvs())
+        } else {
+            RefMvs::new_with_reuse(
+                width,
+                height,
+                *dsp.refmvs(),
+                core::mem::take(&mut work_bufs.refmvs_grid),
+                butce,
+            )?
+        };
+        let kare = baglam::KareBaglami {
             seq,
             hdr,
             dsp,
-            bdsp: dsp.for_bit_depth(bd),
-            bd,
-            chroma,
-            ss_hor,
-            ss_ver,
-            has_chroma: chroma.has_chroma(),
-            bw,
-            bh,
-            w4,
-            h4,
-            sb128,
-            sb_shift,
-            sb_step,
-            pic,
-            blocks: if parallel_tiles {
-                Blocks::new_empty()
-            } else {
-                Blocks::new_with_reuse(
-                    sb128w,
-                    usize::from(hdr.tiling.rows),
-                    work_bufs.blocks.take(),
-                    butce,
-                )?
-            },
-            above_base: 0,
-            sb128w,
-            bx: 0,
-            by: 0,
-            col_start: 0,
-            col_end: 0,
-            row_start: 0,
-            row_end: 0,
-            last_qidx: i32::from(hdr.quant.yac),
-            last_delta_lf: [0; 4],
-            frame_lflvl,
-            lflvl: frame_lflvl,
-            lf,
-            dq,
-            frame_dq: dq,
-            cdef_idx: [-1; 4],
-            cdef_state: crate::decode::cdef::CdefState::new_with_reuse(
-                bw,
-                bh,
-                work_bufs.cdef_state.take(),
-                butce,
-            )?,
-            lr: crate::decode::lr::LrState::new_with_reuse(
-                hdr,
-                chroma,
-                core::mem::take(&mut work_bufs.lr_mask),
-                butce,
-            )?,
-            lr_counts: crate::decode::lr::LrSyntaxCounts::default(),
-            scratch: if parallel_tiles {
-                Scratch::new_empty()
-            } else {
-                Scratch::new_with_reuse(bd, work_bufs.scratch.take(), butce)?
-            },
-            segmap: init_segmap_with_reuse(
-                hdr,
-                segmap_stride,
-                segmap_height,
-                prev_segmap.as_ref().map(|m| m.as_slice()),
-                old_segmap,
-                butce,
-            )?,
-            segmap_stride,
-            segmap_x_base: 0,
-            segmap_y_base: 0,
-            frame_segmap_stride: segmap_stride,
-            pal: [[0u16; 8]; 3],
-            frame_no: 0,
-            refmvs: if !need_refmvs || parallel_tiles {
-                RefMvs::new_empty(width, height, *dsp.refmvs())
-            } else {
-                RefMvs::new_with_reuse(
-                    width,
-                    height,
-                    *dsp.refmvs(),
-                    core::mem::take(&mut work_bufs.refmvs_grid),
-                    butce,
-                )?
-            },
             refs,
             prev_segmap,
-            refpoc: [0; 7],
-            refrefpoc: [[0; 7]; 7],
-            tl_4x4_filter: 0,
-            pass: 0,
-            tape: None,
-            svc: [[ScalableMotionParams::default(); 2]; 7],
-            mc_geo: [[McGeo::default(); 3]; 7],
-            mc_avail: [[i32::MAX; 3]; 7],
-            ilerlemeli_ref: false,
             cancel,
-            gmv_warp_allowed: [false; 7],
-            gmv_warp: [[0; 4]; 7],
-            jnt_weights: [[0; 7]; 7],
-            tools: ToolCounts::default(),
-            sb128_frame: false,
-            multi_tile_frame: false,
-            segmentation_frame: false,
-            qmatrix_frame: false,
-            strict_std_compliance,
+            sabit: baglam::KareSabit {
+                bd,
+                chroma,
+                ss_hor,
+                ss_ver,
+                has_chroma: chroma.has_chroma(),
+                bw,
+                bh,
+                w4,
+                h4,
+                sb128,
+                sb_shift,
+                sb_step,
+                sb128w,
+                frame_lflvl,
+                frame_dq: dq,
+                frame_segmap_stride: segmap_stride,
+                frame_no: 0,
+                refpoc: [0; 7],
+                refrefpoc: [[0; 7]; 7],
+                svc: [[ScalableMotionParams::default(); 2]; 7],
+                gmv_warp_allowed: [false; 7],
+                gmv_warp: [[0; 4]; 7],
+                jnt_weights: [[0; 7]; 7],
+                sb128_frame: sb128,
+                multi_tile_frame: usize::from(hdr.tiling.cols) * usize::from(hdr.tiling.rows) > 1,
+                segmentation_frame: hdr.segmentation.enabled,
+                qmatrix_frame: hdr.quant.qm,
+                strict_std_compliance,
+            },
         };
-        dec.sb128_frame = sb128;
-        dec.multi_tile_frame = usize::from(hdr.tiling.cols) * usize::from(hdr.tiling.rows) > 1;
-        dec.segmentation_frame = hdr.segmentation.enabled;
-        dec.qmatrix_frame = hdr.quant.qm;
+        let mut dec = Self::kur(
+            kare,
+            baglam::GorevBaglami { scratch },
+            baglam::KareHedefleri {
+                pic,
+                blocks,
+                lf,
+                cdef_state,
+                lr,
+                lr_counts: crate::decode::lr::LrSyntaxCounts::default(),
+                segmap,
+                segmap_stride,
+                segmap_x_base: 0,
+                segmap_y_base: 0,
+                refmvs,
+                tools: ToolCounts::default(),
+            },
+            baglam::McDurum::bos(),
+        );
         // Above bağlamları kare başında sıfırlanır (`reset_context`).
         let keyframe = matches!(hdr.frame_type, FrameType::Key | FrameType::Intra);
         for ctx in &mut dec.blocks.above {
@@ -14017,7 +14009,8 @@ fn decode_tiles_parallel(
         }
     }
 
-    // Faz 1 işçileri `(Scratch, Blocks)` tamponlarını dalgalar arasında yeniden kullanır.
+    // Faz 1 işçileri görev bağlamını (`Scratch`) ve karo blok bağlamlarını (`Blocks`) dalgalar
+    // arasında yeniden kullanır.
     let max_wave_tiles = wave_rows.saturating_mul(n_cols).max(1);
     let active_tile_workers = worker_cap.min(max_wave_tiles).min(tiles.len()).max(1);
     let shared_meta_bytes = n_rows
@@ -14057,11 +14050,16 @@ fn decode_tiles_parallel(
         row_bounds_sb4.push(row_bound_at(tile_row));
     }
 
-    let seq_owned = Arc::new(dec.seq.clone());
-    let hdr_owned = Arc::new(dec.hdr.clone());
-    let dsp_owned = Arc::new(*dec.dsp);
-    let refs_owned: Arc<[Option<Arc<RefFrame>>; 8]> = Arc::new(dec.refs.clone());
-    let prev_segmap = dec.prev_segmap.as_ref().map(Arc::clone);
+    // Kare bağlamı (K4 adım 2 §7.1): karo görevleri arasında tek `Arc` ile paylaşılır.
+    let kare_ortak = Arc::new(baglam::KareOrtak {
+        seq: dec.seq.clone(),
+        hdr: dec.hdr.clone(),
+        dsp: *dec.dsp,
+        refs: dec.refs.clone(),
+        prev_segmap: dec.prev_segmap.as_ref().map(Arc::clone),
+        cancel: cancel.clone(),
+        sabit: dec.kare_sabit(),
+    });
     let pic_meta = Arc::new(PicBuf {
         data: [Vec::new(), Vec::new(), Vec::new()],
         ..dec.pic
@@ -14097,29 +14095,10 @@ fn decode_tiles_parallel(
     let ss_hor = dec.ss_hor;
     let ss_ver = dec.ss_ver;
     let has_chroma = dec.has_chroma;
-    let bw = dec.bw;
-    let bh = dec.bh;
     let w4 = dec.w4;
     let h4 = dec.h4;
     let sb128 = dec.sb128;
-    let sb_shift = dec.sb_shift;
-    let sb_step = dec.sb_step;
     let sb128w = dec.sb128w;
-    let frame_lflvl = dec.frame_lflvl;
-    let frame_dq = dec.frame_dq;
-    let frame_segmap_stride = dec.frame_segmap_stride;
-    let frame_no = dec.frame_no;
-    let refpoc = dec.refpoc;
-    let refrefpoc = dec.refrefpoc;
-    let svc = dec.svc;
-    let gmv_warp_allowed = dec.gmv_warp_allowed;
-    let gmv_warp = dec.gmv_warp;
-    let jnt_weights = dec.jnt_weights;
-    let sb128_frame = dec.sb128_frame;
-    let multi_tile_frame = dec.multi_tile_frame;
-    let segmentation_frame = dec.segmentation_frame;
-    let qmatrix_frame = dec.qmatrix_frame;
-    let strict_std_compliance = dec.strict_std_compliance;
     let mut initial_scratch_vec: Vec<(Scratch, Blocks)> = Vec::new();
     initial_scratch_vec
         .try_reserve_exact(active_tile_workers)
@@ -14449,11 +14428,7 @@ fn decode_tiles_parallel(
             }
         }
 
-        let seq_w = Arc::clone(&seq_owned);
-        let hdr_w = Arc::clone(&hdr_owned);
-        let dsp_w = Arc::clone(&dsp_owned);
-        let refs_w = Arc::clone(&refs_owned);
-        let prev_seg_w = prev_segmap.as_ref().map(Arc::clone);
+        let ortak_w = Arc::clone(&kare_ortak);
         let pic_meta_w = Arc::clone(&pic_meta);
         let lf_meta_w = Arc::clone(&lf_meta);
         let cdef_meta_w = Arc::clone(&cdef_meta);
@@ -14462,7 +14437,6 @@ fn decode_tiles_parallel(
         let tile_scratch_pool_w = Arc::clone(&tile_scratch_pool);
         let mv_pool = reuse_mv_grids.then(|| pool.buf_pool_arc());
         let px_pool = reuse_tile_px.then(|| pool.buf_pool_arc());
-        let cancel_w = cancel.clone();
         let zaman_gorev = crate::decode::zaman::gorev();
         let erken_rf_w = erken_rf.clone();
         let cdf_in_w = Arc::clone(&cdf_in_arc);
@@ -14474,81 +14448,8 @@ fn decode_tiles_parallel(
 
         let decode_tile = move |_wid, _idx, w: &mut crate::frame::butce::Kutu<TileWork>| {
             let w: &mut TileWork = w;
-            macro_rules! kur_dec {
-                ($pic:expr, $blocks:expr, $scratch:expr, $lf:expr, $cdef_state:expr, $lr:expr,
-                 $lr_counts:expr, $segmap:expr, $refmvs:expr, $mc_geo:expr, $mc_avail:expr,
-                 $ilerlemeli_ref:expr, $tools:expr) => {
-                    Dec {
-                        seq: &seq_w,
-                        hdr: &hdr_w,
-                        dsp: &dsp_w,
-                        bdsp: dsp_w.for_bit_depth(bd),
-                        bd,
-                        chroma,
-                        ss_hor,
-                        ss_ver,
-                        has_chroma,
-                        bw,
-                        bh,
-                        w4,
-                        h4,
-                        sb128,
-                        sb_shift,
-                        sb_step,
-                        pic: $pic,
-                        blocks: $blocks,
-                        above_base: 0,
-                        sb128w,
-                        bx: 0,
-                        by: 0,
-                        col_start: 0,
-                        col_end: 0,
-                        row_start: 0,
-                        row_end: 0,
-                        last_qidx: i32::from(hdr_w.quant.yac),
-                        last_delta_lf: [0; 4],
-                        frame_lflvl,
-                        lflvl: frame_lflvl,
-                        lf: $lf,
-                        cdef_state: $cdef_state,
-                        lr: $lr,
-                        lr_counts: $lr_counts,
-                        dq: frame_dq,
-                        frame_dq,
-                        cdef_idx: [-1; 4],
-                        scratch: $scratch,
-                        segmap: $segmap,
-                        segmap_stride: w.tile_segmap_stride,
-                        segmap_x_base: w.col_start,
-                        segmap_y_base: w.row_start,
-                        frame_segmap_stride,
-                        pal: [[0u16; 8]; 3],
-                        frame_no,
-                        refmvs: $refmvs,
-                        refs: &refs_w,
-                        prev_segmap: prev_seg_w.as_ref().map(Arc::clone),
-                        refpoc,
-                        refrefpoc,
-                        tl_4x4_filter: 0,
-                        pass: 0,
-                        tape: None,
-                        svc,
-                        mc_geo: $mc_geo,
-                        mc_avail: $mc_avail,
-                        ilerlemeli_ref: $ilerlemeli_ref,
-                        cancel: cancel_w.as_deref(),
-                        gmv_warp_allowed,
-                        gmv_warp,
-                        jnt_weights,
-                        tools: $tools,
-                        sb128_frame,
-                        multi_tile_frame,
-                        segmentation_frame,
-                        qmatrix_frame,
-                        strict_std_compliance,
-                    }
-                };
-            }
+            let kare = ortak_w.baglam();
+            let hdr_w = kare.hdr;
             let (scratch, blocks) = match tile_scratch_pool_w.lock().pop() {
                 Some((s, mut b)) => {
                     b.reset_for_tile(w.col_start >> 5, w.col_end_sb4.div_ceil(32), keyframe);
@@ -14559,6 +14460,7 @@ fn decode_tiles_parallel(
                     Blocks::fork_for_tile(sb128w, keyframe)?,
                 ),
             };
+            let gorev = baglam::GorevBaglami { scratch };
             if let Some(c) = w.p1.take() {
                 // --- Ayrık geçiş 2 (M4c2): referanslar tamamlandı; piksel tamponları burada tahsis edilir.
                 let pic = pic_meta_w.fork_for_tile_havuzlu(
@@ -14573,8 +14475,7 @@ fn decode_tiles_parallel(
                     .refmvs
                     .take()
                     .ok_or(Error::InvalidState("ayrık geçiş 2: refmvs yok"))?;
-                let (mc_geo, mc_avail) = mc_geo_kur(&refs_w, &hdr_w.refidx, &svc, ss_hor, ss_ver);
-                let ilerlemeli_ref = mc_avail_ilerlemeli(&mc_avail);
+                let mc = baglam::McDurum::kur(&kare);
                 let bos_cdef = crate::decode::cdef::CdefState {
                     noskip: Vec::new(),
                     noskip_stride: 1,
@@ -14586,20 +14487,24 @@ fn decode_tiles_parallel(
                     sb64_x_base: 0,
                     sb64_y_base: 0,
                 };
-                let mut tdec = kur_dec!(
-                    pic,
-                    blocks,
-                    scratch,
-                    None,
-                    bos_cdef,
-                    None,
-                    crate::decode::lr::LrSyntaxCounts::default(),
-                    Vec::new(),
-                    refmvs,
-                    mc_geo,
-                    mc_avail,
-                    ilerlemeli_ref,
-                    core::mem::take(&mut w.tools)
+                let mut tdec = Dec::kur(
+                    kare,
+                    gorev,
+                    baglam::KareHedefleri {
+                        pic,
+                        blocks,
+                        lf: None,
+                        cdef_state: bos_cdef,
+                        lr: None,
+                        lr_counts: crate::decode::lr::LrSyntaxCounts::default(),
+                        segmap: Vec::new(),
+                        segmap_stride: w.tile_segmap_stride,
+                        segmap_x_base: w.col_start,
+                        segmap_y_base: w.row_start,
+                        refmvs,
+                        tools: core::mem::take(&mut w.tools),
+                    },
+                    mc,
                 );
                 tdec.above_base = c.above_base;
                 tdec.col_start = c.col_start;
@@ -14634,16 +14539,18 @@ fn decode_tiles_parallel(
                     let _ = &akis_g;
                     tdec.decode_tile_p2(w.tile_row, w.tile_col, &mut w.cdf, None)
                 };
-                let Dec {
-                    pic,
-                    blocks,
-                    scratch,
-                    refmvs,
-                    tools,
-                    ..
-                } = tdec;
+                let (
+                    gorev,
+                    baglam::KareHedefleri {
+                        pic,
+                        blocks,
+                        refmvs,
+                        tools,
+                        ..
+                    },
+                ) = tdec.ayir();
                 if res.is_ok() {
-                    tile_scratch_pool_w.lock().push((scratch, blocks));
+                    tile_scratch_pool_w.lock().push((gorev.scratch, blocks));
                 }
                 let [py, pu, pv] = pic.data;
                 w.pic_stride = pic.stride;
@@ -14712,22 +14619,25 @@ fn decode_tiles_parallel(
                 need_refmvs,
                 old_grid,
             )?;
-            let (mc_geo, mc_avail) = mc_geo_kur(&refs_w, &hdr_w.refidx, &svc, ss_hor, ss_ver);
-            let ilerlemeli_ref = mc_avail_ilerlemeli(&mc_avail);
-            let mut tdec = kur_dec!(
-                pic,
-                blocks,
-                scratch,
-                lf,
-                cdef_state,
-                lr,
-                w.lr_counts,
-                segmap,
-                refmvs,
-                mc_geo,
-                mc_avail,
-                ilerlemeli_ref,
-                ToolCounts::default()
+            let mc = baglam::McDurum::kur(&kare);
+            let mut tdec = Dec::kur(
+                kare,
+                gorev,
+                baglam::KareHedefleri {
+                    pic,
+                    blocks,
+                    lf,
+                    cdef_state,
+                    lr,
+                    lr_counts: w.lr_counts,
+                    segmap,
+                    segmap_stride: w.tile_segmap_stride,
+                    segmap_x_base: w.col_start,
+                    segmap_y_base: w.row_start,
+                    refmvs,
+                    tools: ToolCounts::default(),
+                },
+                mc,
             );
             let res = if ayrik {
                 crate::decode::zaman::gorev_ayarla(zaman_gorev);
@@ -14737,11 +14647,8 @@ fn decode_tiles_parallel(
                         && let Some(rf) = erken_rf_w.as_ref()
                         && !cdf_yayinlandi_w.swap(true, core::sync::atomic::Ordering::AcqRel)
                     {
-                        rf.cdf.set(kare_sonu_cdf(
-                            &hdr_w,
-                            &cdf_in_w,
-                            core::slice::from_ref(cdf),
-                        )?);
+                        rf.cdf
+                            .set(kare_sonu_cdf(hdr_w, &cdf_in_w, core::slice::from_ref(cdf))?);
                         crate::decode::zaman::olay("cdf_yayin", 0, 1);
                     }
                     Ok(())
@@ -14763,11 +14670,8 @@ fn decode_tiles_parallel(
                         && let Some(rf) = erken_rf_w.as_ref()
                         && !cdf_yayinlandi_w.swap(true, core::sync::atomic::Ordering::AcqRel)
                     {
-                        rf.cdf.set(kare_sonu_cdf(
-                            &hdr_w,
-                            &cdf_in_w,
-                            core::slice::from_ref(cdf),
-                        )?);
+                        rf.cdf
+                            .set(kare_sonu_cdf(hdr_w, &cdf_in_w, core::slice::from_ref(cdf))?);
                         crate::decode::zaman::olay("cdf_yayin", 0, 1);
                     }
                     Ok(())
@@ -14799,21 +14703,23 @@ fn decode_tiles_parallel(
                     tape: tdec.tape.take(),
                 });
             }
-            let Dec {
-                pic,
-                blocks,
-                lf,
-                cdef_state,
-                lr,
-                lr_counts,
-                scratch,
-                segmap,
-                refmvs,
-                tools,
-                ..
-            } = tdec;
+            let (
+                gorev,
+                baglam::KareHedefleri {
+                    pic,
+                    blocks,
+                    lf,
+                    cdef_state,
+                    lr,
+                    lr_counts,
+                    segmap,
+                    refmvs,
+                    tools,
+                    ..
+                },
+            ) = tdec.ayir();
             if res.is_ok() {
-                tile_scratch_pool_w.lock().push((scratch, blocks));
+                tile_scratch_pool_w.lock().push((gorev.scratch, blocks));
             }
             let [py, pu, pv] = pic.data;
             w.pic_stride = pic.stride;
@@ -15128,7 +15034,8 @@ fn decode_tiles_parallel(
                     if !keyframe && iki_gecis::p2_onbekle() {
                         let t0 = crate::decode::zaman::simdi();
                         for &ri in hdr.refidx.iter().take(7) {
-                            if let Some(r) = refs_owned
+                            if let Some(r) = kare_ortak
+                                .refs
                                 .get(usize::from(ri as u8))
                                 .and_then(|r| r.as_deref())
                             {
@@ -15925,11 +15832,7 @@ fn decode_tiles_parallel(
     drop((
         tile_scratch_pool,
         row_bounds_sb4,
-        seq_owned,
-        hdr_owned,
-        dsp_owned,
-        refs_owned,
-        prev_segmap,
+        kare_ortak,
         pic_meta,
         lf_meta,
         cdef_meta,
