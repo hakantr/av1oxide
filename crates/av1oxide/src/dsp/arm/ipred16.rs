@@ -334,8 +334,56 @@ pub(super) fn kenar_suz(
     kenar_suz_dizi(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
 }
 
-/// [`kenar_suz`]'un dizi yolu (`P` boyuna göre); `sz > 40` bilinen çağıranlar
-/// (`Z1` / `Z3` `N = 160`) doğrudan bunu çağırır.
+/// Büyük blok (`Z1` / `Z3` `N = 160`, `40 < sz ≤ 128`) süzgeci, güç `3`: çıkış
+/// sabit boylu, döngü üst sınırı sabit → tam açılır, sınır denetimi yok. `sz`'den
+/// `16`'nın katına kadar fazlası çöp.
+#[target_feature(enable = "neon")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn kenar_suz_160(
+    out: &mut [u16; 160],
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+) {
+    // `N = 160` boyları `w + h ∈ {48, 64, 80, 96, 128}`: `16` adım, ilk üçü koşulsuz.
+    assert!(sz > 40 && sz <= 128);
+    let mut p = [0u16; 144];
+    dolgu(&mut p, sz + 4, 2, edge, in_base, from, to);
+    for j in 0..8 {
+        let i = 16 * j;
+        if i >= sz {
+            break;
+        }
+        for i in [i, i + 8] {
+            let r = suz8(
+                yukle(&p, i),
+                yukle(&p, i + 1),
+                yukle(&p, i + 2),
+                yukle(&p, i + 3),
+                yukle(&p, i + 4),
+                3,
+            );
+            store_u16x8(chunk_mut::<u16, 8>(out, i), r);
+        }
+    }
+    let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
+    let filter_end = usize::try_from(lim_to).map_or(0, |v| v.min(sz));
+    if copy_end > 0 {
+        out[..copy_end].copy_from_slice(&p[2..copy_end + 2]);
+    }
+    let fe = filter_end.max(copy_end);
+    if fe < sz {
+        out[fe..sz].copy_from_slice(&p[fe + 2..sz + 2]);
+    }
+}
+
+/// [`kenar_suz`]'un dizi yolu (`P` boyuna göre); `Z1` / `Z3` `N = 160` güç `≠ 3`
+/// için doğrudan bunu çağırır (güç `3` → [`kenar_suz_160`]).
 #[target_feature(enable = "neon")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
@@ -1057,17 +1105,33 @@ fn z1_n<const BPC: u32, const N: usize>(
         };
         if s > 0 {
             if N > 64 {
-                kenar_suz_dizi(
-                    &mut t,
-                    w + h,
-                    0,
-                    (w + h) as isize,
-                    edge,
-                    1,
-                    -1,
-                    (w + w.min(h)) as isize,
-                    s,
-                );
+                match t.first_chunk_mut::<160>() {
+                    Some(o) if s == 3 => {
+                        kenar_suz_160(
+                            o,
+                            w + h,
+                            0,
+                            (w + h) as isize,
+                            edge,
+                            1,
+                            -1,
+                            (w + w.min(h)) as isize,
+                        );
+                    }
+                    _ => {
+                        kenar_suz_dizi(
+                            &mut t,
+                            w + h,
+                            0,
+                            (w + h) as isize,
+                            edge,
+                            1,
+                            -1,
+                            (w + w.min(h)) as isize,
+                            s,
+                        );
+                    }
+                }
             } else {
                 kenar_suz(
                     &mut t,
@@ -1311,17 +1375,33 @@ fn z3_n<const BPC: u32, const N: usize>(
         if s > 0 {
             let mut raw = [0u16; N];
             if N > 64 {
-                kenar_suz_dizi(
-                    &mut raw,
-                    w + h,
-                    0,
-                    (w + h) as isize,
-                    edge,
-                    -((w + h) as isize),
-                    w.saturating_sub(h) as isize,
-                    (w + h + 1) as isize,
-                    s,
-                );
+                match raw.first_chunk_mut::<160>() {
+                    Some(o) if s == 3 => {
+                        kenar_suz_160(
+                            o,
+                            w + h,
+                            0,
+                            (w + h) as isize,
+                            edge,
+                            -((w + h) as isize),
+                            w.saturating_sub(h) as isize,
+                            (w + h + 1) as isize,
+                        );
+                    }
+                    _ => {
+                        kenar_suz_dizi(
+                            &mut raw,
+                            w + h,
+                            0,
+                            (w + h) as isize,
+                            edge,
+                            -((w + h) as isize),
+                            w.saturating_sub(h) as isize,
+                            (w + h + 1) as isize,
+                            s,
+                        );
+                    }
+                }
             } else {
                 kenar_suz(
                     &mut raw,
