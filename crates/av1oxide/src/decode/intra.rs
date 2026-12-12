@@ -8046,6 +8046,107 @@ impl<'a> Dec<'a> {
         Ok(())
     }
 
+    /// Tanılama/probe açıkken itx çağrısı (varsayılan kapalı; sık yoldan ayrı tutulur).
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    #[inline(never)]
+    fn leaf_itx_tani(
+        &mut self,
+        plane: usize,
+        tx: u8,
+        dst_off: usize,
+        bx: usize,
+        by: usize,
+        ctw: usize,
+        cth: usize,
+        eob: i32,
+        txtp: u8,
+        itx: crate::dsp::itx::ItxFn,
+        stride: usize,
+        tx_size: TxSize,
+        tx_type: TxType,
+    ) {
+        let chroma = plane != 0;
+        // Yeniden oynatma probu (intrabc/intra yol): itx öncesi hedef ve
+        // katsayılar; çağrı sonrası hedef. Tanılama; varsayılan kapalı.
+        let (px, py) = if chroma {
+            ((bx >> self.ss_hor) * 4, (by >> self.ss_ver) * 4)
+        } else {
+            (bx * 4, by * 4)
+        };
+        if dsp_trace().on {
+            let dim = &t::TXFM_DIMENSIONS[usize::from(tx)];
+            let n = (usize::from(dim[0]) * 4).min(32) * (usize::from(dim[1]) * 4).min(32);
+            itx_trace_line(
+                self.frame_no,
+                plane,
+                px,
+                py,
+                tx,
+                txtp,
+                eob,
+                if self.bd.bytes_per_sample() > 1 {
+                    16
+                } else {
+                    8
+                },
+                n,
+                self.bd.max_sample(),
+                &self.scratch.cf,
+            );
+        }
+        let (pw, ph) = (ctw * 4, cth * 4);
+        let before = if probe::enabled() {
+            Some(self.probe_gather(plane, px, py, pw, ph))
+        } else {
+            None
+        };
+        let coeffs = if probe::enabled() {
+            Some(self.scratch.cf.clone())
+        } else {
+            None
+        };
+        let dst = &mut self.pic.data[plane];
+        crate::dsp::profil_olc!(
+            ItxfmAdd,
+            itx(
+                &mut dst[dst_off..],
+                stride,
+                &mut self.scratch.cf,
+                eob as usize,
+                tx_size,
+                tx_type,
+                self.bd,
+            )
+        );
+        if let (Some(before), Some(coeffs)) = (before, coeffs) {
+            let after = self.probe_gather(plane, px, py, pw, ph);
+            let layout = match self.chroma {
+                ChromaFormat::C420 => 1,
+                ChromaFormat::C422 => 2,
+                ChromaFormat::C444 => 3,
+                ChromaFormat::Monochrome => 0,
+            };
+            probe::tx_record(
+                plane as u8,
+                self.bd.bits() as u8,
+                layout,
+                px as u32,
+                py as u32,
+                pw as u32,
+                ph as u32,
+                tx,
+                txtp,
+                eob,
+                ((dst_off % stride) / self.bd.bytes_per_sample()) as u32,
+                (dst_off / stride) as u32,
+                &before,
+                &coeffs,
+                &after,
+            );
+        }
+    }
+
     /// Inter katsayı bloğu çözümü + itx (`decode_coefs` inter dalı).
     #[allow(clippy::too_many_arguments)]
     fn decode_inter_leaf(
@@ -8183,84 +8284,21 @@ impl<'a> Dec<'a> {
                 );
                 return Ok((result.eob, result.txtp));
             }
-            // Yeniden oynatma probu (intrabc/intra yol): itx öncesi hedef ve
-            // katsayılar; çağrı sonrası hedef. Tanılama; varsayılan kapalı.
-            let (px, py) = if chroma {
-                ((bx >> self.ss_hor) * 4, (by >> self.ss_ver) * 4)
-            } else {
-                (bx * 4, by * 4)
-            };
-            if dsp_trace().on {
-                let dim = &t::TXFM_DIMENSIONS[usize::from(tx)];
-                let n = (usize::from(dim[0]) * 4).min(32) * (usize::from(dim[1]) * 4).min(32);
-                itx_trace_line(
-                    self.frame_no,
-                    plane,
-                    px,
-                    py,
-                    tx,
-                    result.txtp,
-                    result.eob,
-                    if self.bd.bytes_per_sample() > 1 {
-                        16
-                    } else {
-                        8
-                    },
-                    n,
-                    self.bd.max_sample(),
-                    &self.scratch.cf,
-                );
-            }
-            let (pw, ph) = (ctw * 4, cth * 4);
-            let before = if probe::enabled() {
-                Some(self.probe_gather(plane, px, py, pw, ph))
-            } else {
-                None
-            };
-            let coeffs = if probe::enabled() {
-                Some(self.scratch.cf.clone())
-            } else {
-                None
-            };
-            let dst = &mut self.pic.data[plane];
-            crate::dsp::profil_olc!(
-                ItxfmAdd,
-                itx(
-                    &mut dst[dst_off..],
-                    stride,
-                    &mut self.scratch.cf,
-                    result.eob as usize,
-                    tx_size,
-                    tx_type,
-                    self.bd,
-                )
+            self.leaf_itx_tani(
+                plane,
+                tx,
+                dst_off,
+                bx,
+                by,
+                ctw,
+                cth,
+                result.eob,
+                result.txtp,
+                itx,
+                stride,
+                tx_size,
+                tx_type,
             );
-            if let (Some(before), Some(coeffs)) = (before, coeffs) {
-                let after = self.probe_gather(plane, px, py, pw, ph);
-                let layout = match self.chroma {
-                    ChromaFormat::C420 => 1,
-                    ChromaFormat::C422 => 2,
-                    ChromaFormat::C444 => 3,
-                    ChromaFormat::Monochrome => 0,
-                };
-                probe::tx_record(
-                    plane as u8,
-                    self.bd.bits() as u8,
-                    layout,
-                    px as u32,
-                    py as u32,
-                    pw as u32,
-                    ph as u32,
-                    tx,
-                    result.txtp,
-                    result.eob,
-                    ((dst_off % stride) / self.bd.bytes_per_sample()) as u32,
-                    (dst_off / stride) as u32,
-                    &before,
-                    &coeffs,
-                    &after,
-                );
-            }
         }
         Ok((result.eob, result.txtp))
     }
