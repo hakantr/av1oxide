@@ -365,6 +365,15 @@ impl RefMvs {
         self.grid[(y - self.y_base) * self.stride + (x - self.x_base)]
     }
 
+    /// [`Self::block_at`] ile aynı hücre; konumun ızgara içinde olduğu çağıranca
+    /// kanıtlıdır (aynı karo içinde, kare sınırının içinde). Aralık denetimi yoktur;
+    /// yanlış konum yine de dilim indeks denetimine takılır (bellek güvenliği korunur).
+    #[must_use]
+    #[inline(always)]
+    pub(crate) fn block_in_tile(&self, x: usize, y: usize) -> RefBlock {
+        self.grid[y.wrapping_sub(self.y_base) * self.stride + x.wrapping_sub(self.x_base)]
+    }
+
     /// `dav1d_refmvs_init_frame` (`refmvs.c:833-931`) — temporal durum.
     ///
     /// `ref_poc[i]` = `f->refpoc[i]` (7 referansın `frame_offset`'ı),

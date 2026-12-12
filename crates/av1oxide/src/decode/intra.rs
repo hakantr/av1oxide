@@ -8604,7 +8604,7 @@ impl<'a> Dec<'a> {
             && self.bx + bw4 < self.col_end
             && edge_flags & EDGE_I444_TOP_HAS_RIGHT != 0;
         if have_top {
-            let mut b = self.refmvs.block_at(self.bx, self.by - 1);
+            let mut b = self.refmvs.block_in_tile(self.bx, self.by - 1);
             if matches(b) {
                 masks[0] |= 1;
                 count = 1;
@@ -8622,7 +8622,7 @@ impl<'a> Dec<'a> {
                 let mut mask = 1u64 << aw4;
                 let mut x = aw4;
                 while x < w4 {
-                    b = self.refmvs.block_at(self.bx + x, self.by - 1);
+                    b = self.refmvs.block_in_tile(self.bx + x, self.by - 1);
                     if matches(b) {
                         masks[0] |= mask;
                         count += 1;
@@ -8637,7 +8637,7 @@ impl<'a> Dec<'a> {
             }
         }
         if have_left {
-            let mut b = self.refmvs.block_at(self.bx - 1, self.by);
+            let mut b = self.refmvs.block_in_tile(self.bx - 1, self.by);
             if matches(b) {
                 masks[1] |= 1;
                 count += 1;
@@ -8654,7 +8654,7 @@ impl<'a> Dec<'a> {
                 let mut mask = 1u64 << lh4;
                 let mut y = lh4;
                 while y < h4 {
-                    b = self.refmvs.block_at(self.bx - 1, self.by + y);
+                    b = self.refmvs.block_in_tile(self.bx - 1, self.by + y);
                     if matches(b) {
                         masks[1] |= mask;
                         count += 1;
@@ -8668,14 +8668,14 @@ impl<'a> Dec<'a> {
                 }
             }
         }
-        if have_topleft && matches(self.refmvs.block_at(self.bx - 1, self.by - 1)) {
+        if have_topleft && matches(self.refmvs.block_in_tile(self.bx - 1, self.by - 1)) {
             masks[1] |= 1u64 << 32;
             count += 1;
             if count >= 8 {
                 return masks;
             }
         }
-        if have_topright && matches(self.refmvs.block_at(self.bx + bw4, self.by - 1)) {
+        if have_topright && matches(self.refmvs.block_in_tile(self.bx + bw4, self.by - 1)) {
             masks[0] |= 1u64 << 32;
         }
         masks
@@ -8731,61 +8731,27 @@ impl<'a> Dec<'a> {
         }
     }
 
-    /// Inter blok sözdizimi + yeniden yapılandırma (dav1d `decode.c:1388-1980`).
-    ///
-    /// Kapsam: tek/çift referans, skip mode, compound (ortalama, mesafe
-    /// ağırlıklı, wedge, fark ağırlıklı), interintra (smooth/wedge), OBMC,
-    /// yerel warp, çeviri dışı global motion ve ölçekli referans.
+    /// skip_mode ve compound inter blok (`decode.c:1405-1619`): referans, mod, drl, mv ve
+    /// karışım türü okumaları. Tek referanslı sık yoldan ayrı tutulur (kayıt baskısı).
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn decode_inter_block(
+    #[inline(never)]
+    fn decode_comp_modes(
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
         bs: u8,
         edge_flags: u8,
         b: &mut Av1Block,
-        seg: Option<SegmentationData>,
-        seg_pred: u8,
-    ) -> Result<()> {
+        tile: TileBounds,
+        bx4: usize,
+        by4: usize,
+        have_top: bool,
+        have_left: bool,
+    ) -> Result<bool> {
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
         let bw4 = usize::from(b_dim[0]);
         let bh4 = usize::from(b_dim[1]);
-        let bx4 = self.bx & 31;
-        let by4 = self.by & 31;
-        let ai = self.bx >> 5;
-        let w4 = bw4.min(self.bw - self.bx);
-        let h4 = bh4.min(self.bh - self.by);
-        let have_left = self.bx > self.col_start;
-        let have_top = self.by > self.row_start;
-        // dav1d `decode.c:702-704`: kroma **blok düzeyinde** var mı? 4:2:0'da
-        // 4x4 luma bloğunun kroması yalnız tek (bx,by) konumunda taşınır.
-        // Bağlam güncellemesi bu bayrağa bağlıdır (`decode.c:1934`); yalnız
-        // kare düzeyi bayrağa bakmak, kromasız inter bloğun `uvmode` üst
-        // bağlamını DC_PRED ile **ezmesine** yol açar (T41: test6158 k5).
-        let has_chroma = self.has_chroma
-            && (bw4 > self.ss_hor || self.bx & 1 != 0)
-            && (bh4 > self.ss_ver || self.by & 1 != 0);
-
-        let tile = TileBounds {
-            row_start: self.row_start,
-            row_end: self.row_end,
-            col_start: self.col_start,
-            col_end: self.col_end,
-        };
-
-        // --- compound bayrağı (`decode.c:1388-1403`) ----------------------
-        let seg_allows = seg.is_none_or(|s| s.reference == -1 && !s.globalmv && !s.skip);
-        let mut is_comp = b.skip_mode;
-        if !b.skip_mode && seg_allows && self.hdr.switchable_comp_refs && bw4.min(bh4) > 1 {
-            let ctx = self.get_comp_ctx(bx4, by4, have_top, have_left);
-            is_comp = msac.decode_bool_adapt(
-                &mut cdf.cells_mut()[layout::CDF_m + layout::MODE_comp + ctx * 2..],
-            ) != 0;
-        }
-        b.comp_type = COMP_INTER_NONE;
-        b.ref1 = -1;
         let mut has_subpel_filter: bool;
-
         if b.skip_mode {
             // `decode.c:1405-1428`
             b.ref0 = self.hdr.skip_mode_refs[0];
@@ -8808,7 +8774,7 @@ impl<'a> Dec<'a> {
             fix_mv_precision(self.hdr, &mut b.mv[1]);
             self.tools.temporal_candidate += u64::from(hits);
             self.tools.skip_mode += 1;
-        } else if is_comp {
+        } else {
             // `decode.c:1429-1619`
             let base = layout::CDF_m;
             let dir_ctx = self.get_comp_dir_ctx(bx4, by4, have_top, have_left);
@@ -9017,6 +8983,69 @@ impl<'a> Dec<'a> {
                 }
             }
             self.tools.compound += 1;
+        }
+        Ok(has_subpel_filter)
+    }
+
+    /// Inter blok sözdizimi + yeniden yapılandırma (dav1d `decode.c:1388-1980`).
+    ///
+    /// Kapsam: tek/çift referans, skip mode, compound (ortalama, mesafe
+    /// ağırlıklı, wedge, fark ağırlıklı), interintra (smooth/wedge), OBMC,
+    /// yerel warp, çeviri dışı global motion ve ölçekli referans.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn decode_inter_block(
+        &mut self,
+        msac: &mut MsacContext<'_>,
+        cdf: &mut CdfContext,
+        bs: u8,
+        edge_flags: u8,
+        b: &mut Av1Block,
+        seg: Option<SegmentationData>,
+        seg_pred: u8,
+    ) -> Result<()> {
+        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
+        let bw4 = usize::from(b_dim[0]);
+        let bh4 = usize::from(b_dim[1]);
+        let bx4 = self.bx & 31;
+        let by4 = self.by & 31;
+        let ai = self.bx >> 5;
+        let w4 = bw4.min(self.bw - self.bx);
+        let h4 = bh4.min(self.bh - self.by);
+        let have_left = self.bx > self.col_start;
+        let have_top = self.by > self.row_start;
+        // dav1d `decode.c:702-704`: kroma **blok düzeyinde** var mı? 4:2:0'da
+        // 4x4 luma bloğunun kroması yalnız tek (bx,by) konumunda taşınır.
+        // Bağlam güncellemesi bu bayrağa bağlıdır (`decode.c:1934`); yalnız
+        // kare düzeyi bayrağa bakmak, kromasız inter bloğun `uvmode` üst
+        // bağlamını DC_PRED ile **ezmesine** yol açar (T41: test6158 k5).
+        let has_chroma = self.has_chroma
+            && (bw4 > self.ss_hor || self.bx & 1 != 0)
+            && (bh4 > self.ss_ver || self.by & 1 != 0);
+
+        let tile = TileBounds {
+            row_start: self.row_start,
+            row_end: self.row_end,
+            col_start: self.col_start,
+            col_end: self.col_end,
+        };
+
+        // --- compound bayrağı (`decode.c:1388-1403`) ----------------------
+        let seg_allows = seg.is_none_or(|s| s.reference == -1 && !s.globalmv && !s.skip);
+        let mut is_comp = b.skip_mode;
+        if !b.skip_mode && seg_allows && self.hdr.switchable_comp_refs && bw4.min(bh4) > 1 {
+            let ctx = self.get_comp_ctx(bx4, by4, have_top, have_left);
+            is_comp = msac.decode_bool_adapt(
+                &mut cdf.cells_mut()[layout::CDF_m + layout::MODE_comp + ctx * 2..],
+            ) != 0;
+        }
+        b.comp_type = COMP_INTER_NONE;
+        b.ref1 = -1;
+        let mut has_subpel_filter: bool;
+
+        if b.skip_mode || is_comp {
+            has_subpel_filter = self.decode_comp_modes(
+                msac, cdf, bs, edge_flags, b, tile, bx4, by4, have_top, have_left,
+            )?;
         } else {
             // Tek referans (`decode.c:1620-1780`).
             b.comp_type = COMP_INTER_NONE;
