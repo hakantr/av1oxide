@@ -370,3 +370,70 @@ fn f5d_msac_arm64_oracle_altin_ozet_ve_overread() {
         }
     }
 }
+
+/// `adapt8` / `adapt16` dalsız NEON CDF uyarlaması: sınır CDF değerleri (`0`, `1`, `63`, `64`,
+/// `32704`, `32767`, `32768`), sayaç (`0`, `15`, `16`, `31`, `32`) ve her `val` konumu skaler
+/// yolla birebir; `nsym` üstü dolgu hücreleri (`0xDEAD`) değişmez.
+#[test]
+fn msac_arm64_neon_cdf_guncelleme_sinir_degerleri() {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let neon_isa = DspDispatch::select(CpuFlags::detect()).msac_isa();
+        assert!(matches!(neon_isa, MsacIsa::Neon(_)));
+        const SINIR: [u16; 7] = [0, 1, 63, 64, 32704, 32767, 32768];
+        const SAYAC: [u16; 5] = [0, 15, 16, 31, 32];
+        let mut rng = 0x6d73_6163_2026_1212u64;
+        let mut val_gorulen = [[false; 16]; 16];
+        let mut cagri = 0u64;
+        for genis in [8usize, 16] {
+            let azami = genis - 1;
+            for nsym in 1..=azami {
+                for tur in 0..96usize {
+                    let mut cdf = [0xDEADu16; 16];
+                    for (i, h) in cdf.iter_mut().take(nsym).enumerate() {
+                        *h = if tur < 48 {
+                            SINIR[(tur + i * 3) % SINIR.len()]
+                        } else {
+                            (rng_next(&mut rng) % 32769) as u16
+                        };
+                    }
+                    sort_desc(&mut cdf[..nsym]);
+                    cdf[nsym] = SAYAC[tur % SAYAC.len()];
+                    let mut buf = [0u8; 24];
+                    for b in &mut buf {
+                        *b = rng_next(&mut rng) as u8;
+                    }
+                    let mut a = cdf;
+                    let mut b = cdf;
+                    let mut sa = MsacContext::init_with_isa(&buf, false, neon_isa);
+                    let mut sb = MsacContext::init_with_isa(&buf, false, MsacIsa::Scalar);
+                    for c in 0..6 {
+                        let va = if genis == 8 {
+                            sa.decode_symbol_adapt8(&mut a, nsym)
+                        } else {
+                            sa.decode_symbol_adapt16(&mut a, nsym)
+                        };
+                        let vb = sb.decode_symbol_adapt(&mut b, nsym);
+                        assert_eq!(va, vb, "genis={genis} nsym={nsym} tur={tur} c={c} val");
+                        assert_eq!(a, b, "genis={genis} nsym={nsym} tur={tur} c={c} CDF");
+                        assert_eq!(
+                            (sa.dif(), sa.rng(), sa.cnt(), sa.buf_pos()),
+                            (sb.dif(), sb.rng(), sb.cnt(), sb.buf_pos()),
+                            "genis={genis} nsym={nsym} tur={tur} c={c} durum"
+                        );
+                        assert!(a[nsym + 1..].iter().all(|&h| h == 0xDEAD), "dolgu kirlendi");
+                        if tur >= 48 {
+                            val_gorulen[nsym][va.min(15)] = true;
+                        }
+                        cagri += 1;
+                    }
+                }
+            }
+        }
+        assert!(cagri >= 10_000, "çağrı sayısı {cagri}");
+        // Rastgele CDF'lerde her `nsym` için iki uç `val` (`0` ve `nsym`) görülmüş olmalı.
+        for (nsym, g) in val_gorulen.iter().enumerate().take(16).skip(1) {
+            assert!(g[0] && g[nsym], "nsym={nsym} val kapsamı yetersiz: {g:?}");
+        }
+    }
+}

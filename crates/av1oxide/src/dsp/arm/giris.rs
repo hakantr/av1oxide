@@ -1419,7 +1419,8 @@ pub fn msac_decode_symbol_adapt8(
     cdf: &mut [u16; 8],
     n_symbols: usize,
 ) -> usize {
-    super::msac::adapt8_neon(s, cdf, n_symbols)
+    // SAFETY: (1) ISA: `NeonToken` NEON tespitinin kanıtıdır; `adapt_neon_guncelle` yalnız `neon` ister. (2) sınır: `cdf` sabit boyutlu `&mut [u16; 8]`; vektör yükleme/saklama `mem::chunk` ile `[0..8)` içinde, skaler erişim `nsym <= 7`. (3) hizalama/takma ad: `vld1q_u16` / `vst1q_u16` hizalama istemez; `cdf` ve `s` tek `&mut` yoldur.
+    unsafe { super::msac::adapt_neon_guncelle::<8, 7>(s, cdf, n_symbols) }
 }
 
 /// `dav1d_msac_decode_symbol_adapt16_neon` (`1 <= n_symbols <= 15`, `cdf.len() >= 16`).
@@ -1430,7 +1431,8 @@ pub fn msac_decode_symbol_adapt16(
     cdf: &mut [u16; 16],
     n_symbols: usize,
 ) -> usize {
-    super::msac::adapt16_neon(s, cdf, n_symbols)
+    // SAFETY: (1) ISA: `NeonToken` NEON tespitinin kanıtıdır; `adapt_neon_guncelle` yalnız `neon` ister. (2) sınır: `cdf` sabit boyutlu `&mut [u16; 16]`; vektör yükleme/saklama `mem::chunk` ile `[0..16)` içinde, skaler erişim `nsym <= 15`. (3) hizalama/takma ad: `vld1q_u16` / `vst1q_u16` hizalama istemez; `cdf` ve `s` tek `&mut` yoldur.
+    unsafe { super::msac::adapt_neon_guncelle::<16, 15>(s, cdf, n_symbols) }
 }
 
 /// `dav1d_msac_decode_hi_tok_neon` (`cdf.len() >= 4`).

@@ -13,18 +13,33 @@
 //!   16-bit yükleme/saklama genişliğini korur (Apple M4 LSU'da 128b vektör saklama
 //!   → 16b skaler yükleme genişlik uyumsuzluğu stall'unu önler) ve yeniden
 //!   ölçeklemede 64-bit tek yüklemeli [`ctx_norm_fast`] / [`ctx_refill_fast`] kullanır.
+//! - `adapt8` / `adapt16`: arama skaler kalır (tahmin edilen dal, kısa gecikme), CDF
+//!   uyarlaması dalsız NEON ile yapılır ([`adapt_neon_guncelle`]); skaler güncellemenin
+//!   `val`'e bağlı iki döngüsü (15 öğeye kadar) kalkar. `adapt4` / `hi_tok` skaler kalır:
+//!   aynı CDF'nin hemen ardından okunduğu yerde vektör saklamadan skaler yüklemeye aktarım
+//!   gecikmesi kritik yola girer (gerçek girdi oynatmasında ölçüldü).
 
 #![forbid(unsafe_code)]
 
+use core::arch::aarch64::{
+    uint16x8_t, vaddq_u16, vbslq_u16, vceqq_u16, vcltq_u16, vdupq_n_s16, vdupq_n_u16, vshlq_u16,
+    vsubq_u16,
+};
+
+use crate::dsp::arm::mem;
 use crate::entropy::msac::{MsacContext, ctx_norm_fast, ctx_refill_fast};
 
+/// Şerit dizinleri `0..16`.
+const SERIT16: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+
+/// Skaler sıralı sembol araması, aralık doğrulaması ve normalizasyon (`msac.c:126-165`).
+/// Bozuk aralıkta durumu değiştirmeden `None` döner.
 #[inline(always)]
-fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
+fn sembol_ara<const N: usize>(
     s: &mut MsacContext<'_>,
-    cdf: &mut [u16; N],
-    n_symbols: usize,
-) -> usize {
-    let nsym = n_symbols.min(MAX_SYM);
+    cdf: &[u16; N],
+    nsym: usize,
+) -> Option<usize> {
     let c = (s.dif >> 48) as u32;
     let r = s.rng >> 8;
     let mut v = s.rng;
@@ -46,13 +61,23 @@ fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
         v = 0;
     }
 
-    let Some((new_dif, new_rng)) = s.symbol_interval(u, v) else {
-        return 0;
-    };
+    let (new_dif, new_rng) = s.symbol_interval(u, v)?;
     ctx_norm_fast(
         s.buf, &mut s.pos, &mut s.dif, &mut s.rng, &mut s.cnt, new_dif, new_rng,
     );
+    Some(val)
+}
 
+#[inline(always)]
+fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
+    s: &mut MsacContext<'_>,
+    cdf: &mut [u16; N],
+    n_symbols: usize,
+) -> usize {
+    let nsym = n_symbols.min(MAX_SYM);
+    let Some(val) = sembol_ara(s, cdf, nsym) else {
+        return 0;
+    };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
         let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
@@ -80,24 +105,59 @@ pub(super) fn adapt4_neon(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols
     adapt_symbol_fixed::<4, 3>(s, cdf, n_symbols)
 }
 
-#[inline(always)]
-pub(super) fn adapt8_neon(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) -> usize {
-    if n_symbols == 0 {
-        return 0;
-    }
-    adapt_symbol_fixed::<8, 7>(s, cdf, n_symbols)
+/// 8 şeritlik dalsız CDF uyarlaması: `i < val` şeritleri `cdf + (32768 − cdf) >> rate`,
+/// `val <= i < nsym` şeritleri `cdf − cdf >> rate`, `nsym` şeridi sayaç, üstü değişmez
+/// (skaler döngüyle bit eşdeğer; `32768 − cdf` `cdf <= 32768` için `u16`'ya sığar).
+#[target_feature(enable = "neon")]
+#[inline]
+fn guncelle8(
+    c: uint16x8_t,
+    io: uint16x8_t,
+    valv: uint16x8_t,
+    nv: uint16x8_t,
+    sayac: uint16x8_t,
+    eksi_rate: i16,
+) -> uint16x8_t {
+    let lt = vcltq_u16(io, valv);
+    let a = vbslq_u16(lt, vsubq_u16(vdupq_n_u16(32768), c), c);
+    let t = vshlq_u16(a, vdupq_n_s16(eksi_rate));
+    let y = vbslq_u16(lt, vaddq_u16(c, t), vsubq_u16(c, t));
+    let y = vbslq_u16(vcltq_u16(io, nv), y, c);
+    vbslq_u16(vceqq_u16(io, nv), sayac, y)
 }
 
-#[inline(always)]
-pub(super) fn adapt16_neon(
+/// `adapt8` (`N = 8`, `MAX_SYM = 7`) / `adapt16` (`N = 16`, `MAX_SYM = 15`): skaler arama,
+/// dalsız NEON CDF uyarlaması.
+#[target_feature(enable = "neon")]
+#[inline]
+pub(super) fn adapt_neon_guncelle<const N: usize, const MAX_SYM: usize>(
     s: &mut MsacContext<'_>,
-    cdf: &mut [u16; 16],
+    cdf: &mut [u16; N],
     n_symbols: usize,
 ) -> usize {
     if n_symbols == 0 {
         return 0;
     }
-    adapt_symbol_fixed::<16, 15>(s, cdf, n_symbols)
+    let nsym = n_symbols.min(MAX_SYM);
+    let Some(val) = sembol_ara(s, cdf, nsym) else {
+        return 0;
+    };
+    if s.allow_update_cdf {
+        let count = u32::from(cdf[nsym]);
+        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
+        let sayac = vdupq_n_u16((count + u32::from(count < 32)) as u16);
+        let valv = vdupq_n_u16(val as u16);
+        let nv = vdupq_n_u16(nsym as u16);
+        let mut k = 0;
+        while k < N {
+            let c = mem::load_u16x8(mem::chunk::<u16, 8>(cdf, k));
+            let io = mem::load_u16x8(mem::chunk::<u16, 8>(&SERIT16, k));
+            let y = guncelle8(c, io, valv, nv, sayac, -(rate as i16));
+            mem::store_u16x8(mem::chunk_mut::<u16, 8>(cdf, k), y);
+            k += 8;
+        }
+    }
+    val
 }
 
 #[inline(always)]
