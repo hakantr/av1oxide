@@ -4953,26 +4953,32 @@ impl<'a> Dec<'a> {
 
         // --- araç kapsamı sayaçları (tanılama; davranışı değiştirmez) -------
         self.tools.blocks += 1;
-        if !b.intra && !is_inter_frame {
-            self.tools.intrabc += 1;
-        }
-        if b.pal_sz[0] != 0 {
-            self.tools.palette_y += 1;
-        }
-        if b.pal_sz[1] != 0 {
-            self.tools.palette_uv += 1;
-        }
-        if has_chroma && b.uv_mode == CFL_PRED {
-            self.tools.cfl += 1;
-        }
-        if b.y_mode == FILTER_PRED {
-            self.tools.filter_intra += 1;
-        }
-        if (VERT_PRED..=VERT_LEFT_PRED).contains(&b.y_mode) {
-            self.tools.directional += 1;
-            if b.y_angle != 0 {
-                self.tools.angle_delta += 1;
+        if b.intra {
+            // Palet / CFL / filtre / yön kipleri yalnız intra bloklarda ayarlanır
+            // (inter ve intrabc bloklarda varsayılan DC_PRED, palet 0'dır).
+            if b.pal_sz[0] != 0 {
+                self.tools.palette_y += 1;
             }
+            if b.pal_sz[1] != 0 {
+                self.tools.palette_uv += 1;
+            }
+            if has_chroma && b.uv_mode == CFL_PRED {
+                self.tools.cfl += 1;
+            }
+            if b.y_mode == FILTER_PRED {
+                self.tools.filter_intra += 1;
+            }
+            if (VERT_PRED..=VERT_LEFT_PRED).contains(&b.y_mode) {
+                self.tools.directional += 1;
+                if b.y_angle != 0 {
+                    self.tools.angle_delta += 1;
+                }
+            }
+            if b.tx != t::MAX_TXFM_SIZE_FOR_BS[usize::from(bs)][0] {
+                self.tools.tx_split += 1;
+            }
+        } else if !is_inter_frame {
+            self.tools.intrabc += 1;
         }
         if self.hdr.segmentation.lossless[usize::from(b.seg_id)] {
             self.tools.lossless_wht += 1;
@@ -4982,9 +4988,6 @@ impl<'a> Dec<'a> {
         }
         if b.seg_id != 0 {
             self.tools.seg_block += 1;
-        }
-        if b.intra && b.tx != t::MAX_TXFM_SIZE_FOR_BS[usize::from(bs)][0] {
-            self.tools.tx_split += 1;
         }
 
         // --- bağlam güncellemesi ------------------------------------------
