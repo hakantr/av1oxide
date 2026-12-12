@@ -55,22 +55,18 @@ pub(crate) struct NodeId {
     pub idx: u16,
 }
 
+/// Tek düğüm tipi: dal (`EdgeBranch`) ve 8x8 yaprak (`EdgeTip`) aynı dizide
+/// tutulur; böylece erişim `tip` dallanması ve iki ayrı dizi aramasından arınır.
+/// Yaprakta `split` çocukları kullanılmaz (`tip_split` bayrakları kullanılır), dalda tersi.
 #[derive(Clone, Copy, Debug, Default)]
-struct EdgeBranch {
+struct EdgeNode {
     o: u8,
     h: [u8; 2],
     v: [u8; 2],
     h4: u8,
     v4: u8,
+    tip_split: [u8; 3],
     split: [NodeId; 4],
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct EdgeTip {
-    o: u8,
-    h: [u8; 2],
-    v: [u8; 2],
-    split: [u8; 3],
 }
 
 const NO_NODE: NodeId = NodeId { tip: false, idx: 0 };
@@ -78,8 +74,7 @@ const NO_NODE: NodeId = NodeId { tip: false, idx: 0 };
 /// Bir süper blok boyutu için kenar ağacı (`branch_sb128` / `branch_sb64`).
 #[derive(Clone, Debug)]
 pub(crate) struct EdgeTree {
-    branches: Vec<EdgeBranch>,
-    tips: Vec<EdgeTip>,
+    nodes: Vec<EdgeNode>,
     root: NodeId,
 }
 
@@ -87,8 +82,7 @@ impl EdgeTree {
     /// Ağacı kurar: `root_bl` = 0 (`BL_128X128`) veya 1 (`BL_64X64`).
     pub(crate) fn build(root_bl: u8) -> Self {
         let mut tree = Self {
-            branches: Vec::with_capacity(if root_bl == 0 { 85 } else { 21 }),
-            tips: Vec::with_capacity(if root_bl == 0 { 256 } else { 64 }),
+            nodes: Vec::with_capacity(if root_bl == 0 { 341 } else { 85 }),
             root: NO_NODE,
         };
         tree.root = tree.build_node(root_bl, true, false);
@@ -108,27 +102,25 @@ impl EdgeTree {
             0
         });
         if bl == BL_8X8 {
-            let idx = self.tips.len() as u16;
-            let mut tip = EdgeTip {
+            let idx = self.nodes.len() as u16;
+            let mut tip = EdgeNode {
                 o: flags,
-                h: [0; 2],
-                v: [0; 2],
-                split: [0; 3],
+                ..EdgeNode::default()
             };
             tip.h[0] = flags | EDGE_ALL_LEFT_HAS_BOTTOM;
             tip.v[0] = flags | EDGE_ALL_TOP_HAS_RIGHT;
             tip.h[1] = flags & (EDGE_ALL_LEFT_HAS_BOTTOM | EDGE_I420_TOP_HAS_RIGHT);
             tip.v[1] = flags
                 & (EDGE_ALL_TOP_HAS_RIGHT | EDGE_I420_LEFT_HAS_BOTTOM | EDGE_I422_LEFT_HAS_BOTTOM);
-            tip.split[0] = (flags & EDGE_ALL_TOP_HAS_RIGHT) | EDGE_I422_LEFT_HAS_BOTTOM;
-            tip.split[1] = flags | EDGE_I444_TOP_HAS_RIGHT;
-            tip.split[2] = flags
+            tip.tip_split[0] = (flags & EDGE_ALL_TOP_HAS_RIGHT) | EDGE_I422_LEFT_HAS_BOTTOM;
+            tip.tip_split[1] = flags | EDGE_I444_TOP_HAS_RIGHT;
+            tip.tip_split[2] = flags
                 & (EDGE_I420_TOP_HAS_RIGHT | EDGE_I420_LEFT_HAS_BOTTOM | EDGE_I422_LEFT_HAS_BOTTOM);
-            self.tips.push(tip);
+            self.nodes.push(tip);
             return NodeId { tip: true, idx };
         }
-        let idx = self.branches.len() as u16;
-        self.branches.push(EdgeBranch {
+        let idx = self.nodes.len() as u16;
+        self.nodes.push(EdgeNode {
             o: flags,
             h: [
                 flags | EDGE_ALL_LEFT_HAS_BOTTOM,
@@ -140,6 +132,7 @@ impl EdgeTree {
             ],
             h4: EDGE_ALL_LEFT_HAS_BOTTOM,
             v4: EDGE_ALL_TOP_HAS_RIGHT,
+            tip_split: [0; 3],
             split: [NO_NODE; 4],
         });
         // `BL_16X16` = 3 (dav1d `intra_edge.c:100-105`: `if (bl == BL_16X16)`).
@@ -150,8 +143,8 @@ impl EdgeTree {
         // henüz çözülmemiş (sıfır) piksellerin tahmine girmesine yol açıyordu.
         if bl == 3 {
             // BL_16X16: `h4`/`v4` ek bayrakları.
-            self.branches[idx as usize].h4 |= flags & EDGE_I420_TOP_HAS_RIGHT;
-            self.branches[idx as usize].v4 |=
+            self.nodes[idx as usize].h4 |= flags & EDGE_I420_TOP_HAS_RIGHT;
+            self.nodes[idx as usize].v4 |=
                 flags & (EDGE_I420_LEFT_HAS_BOTTOM | EDGE_I422_LEFT_HAS_BOTTOM);
         }
         let mut splits = [NO_NODE; 4];
@@ -160,7 +153,7 @@ impl EdgeTree {
             let child_left = n == 0 || (n == 2 && left_has_bottom);
             *slot = self.build_node(bl + 1, child_top, child_left);
         }
-        self.branches[idx as usize].split = splits;
+        self.nodes[idx as usize].split = splits;
         NodeId { tip: false, idx }
     }
 
@@ -168,73 +161,60 @@ impl EdgeTree {
         self.root
     }
 
-    fn branch(&self, id: NodeId) -> &EdgeBranch {
-        const EMPTY: EdgeBranch = EdgeBranch {
+    #[inline(always)]
+    fn node(&self, id: NodeId) -> &EdgeNode {
+        const EMPTY: EdgeNode = EdgeNode {
             o: 0,
             h: [0; 2],
             v: [0; 2],
             h4: 0,
             v4: 0,
+            tip_split: [0; 3],
             split: [NO_NODE; 4],
         };
-        self.branches.get(id.idx as usize).unwrap_or(&EMPTY)
-    }
-
-    fn tip(&self, id: NodeId) -> &EdgeTip {
-        const EMPTY: EdgeTip = EdgeTip {
-            o: 0,
-            h: [0; 2],
-            v: [0; 2],
-            split: [0; 3],
-        };
-        self.tips.get(id.idx as usize).unwrap_or(&EMPTY)
+        self.nodes.get(id.idx as usize).unwrap_or(&EMPTY)
     }
 
     /// `node->o`.
+    #[inline(always)]
     pub(crate) fn o(&self, id: NodeId) -> u8 {
-        if id.tip {
-            self.tip(id).o
-        } else {
-            self.branch(id).o
-        }
+        self.node(id).o
     }
 
     /// `node->h[i]`.
+    #[inline(always)]
     pub(crate) fn h(&self, id: NodeId, i: usize) -> u8 {
-        if id.tip {
-            self.tip(id).h[i]
-        } else {
-            self.branch(id).h[i]
-        }
+        self.node(id).h[i]
     }
 
     /// `node->v[i]`.
+    #[inline(always)]
     pub(crate) fn v(&self, id: NodeId, i: usize) -> u8 {
-        if id.tip {
-            self.tip(id).v[i]
-        } else {
-            self.branch(id).v[i]
-        }
+        self.node(id).v[i]
     }
 
     /// `EdgeBranch::h4` (yalnız dal düğümü).
+    #[inline(always)]
     pub(crate) fn h4(&self, id: NodeId) -> u8 {
-        self.branch(id).h4
+        self.node(id).h4
     }
 
     /// `EdgeBranch::v4` (yalnız dal düğümü).
+    #[inline(always)]
     pub(crate) fn v4(&self, id: NodeId) -> u8 {
-        self.branch(id).v4
+        self.node(id).v4
     }
 
     /// `INTRA_EDGE_SPLIT(node, i)` — dal düğümünün çocuğu.
+    #[inline(always)]
     pub(crate) fn split_node(&self, id: NodeId, i: usize) -> NodeId {
-        self.branch(id).split[i]
+        self.node(id).split[i]
     }
 
     /// `EdgeTip::split[i]` — 8×8 yaprak düğümünün bayrağı.
+    #[inline(always)]
     pub(crate) fn split_tip(&self, id: NodeId, i: usize) -> u8 {
-        self.tip(id).split[i]
+        self.node(id).tip_split[i]
     }
 }
 
@@ -258,11 +238,17 @@ mod tests {
     #[test]
     fn dugum_sayilari_dav1d_dizileriyle_ayni() {
         let t = EdgeTree::build(0);
-        assert_eq!(t.branches.len(), 1 + 4 + 16 + 64);
-        assert_eq!(t.tips.len(), 256);
+        assert_eq!(t.nodes.len(), (1 + 4 + 16 + 64) + 256);
+        assert_eq!(
+            t.nodes.iter().filter(|n| n.split[0] != NO_NODE).count(),
+            1 + 4 + 16 + 64
+        );
         let t = EdgeTree::build(1);
-        assert_eq!(t.branches.len(), 1 + 4 + 16);
-        assert_eq!(t.tips.len(), 64);
+        assert_eq!(t.nodes.len(), (1 + 4 + 16) + 64);
+        assert_eq!(
+            t.nodes.iter().filter(|n| n.split[0] != NO_NODE).count(),
+            1 + 4 + 16
+        );
     }
 
     #[test]
