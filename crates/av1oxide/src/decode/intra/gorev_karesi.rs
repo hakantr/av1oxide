@@ -30,6 +30,9 @@
 //! * Kare sonunda (bütün görevler bitince) karo durumlarından segment haritası, temporal MV ızgarası,
 //!   sayaçlar ve güncelleme karosunun CDF'si alınır.
 //!
+//! Tanılama: `AV1OXIDE_M4_ZAMAN=<dosya>` ile görev, birleştirme ve süzgeç adımı süreleri zaman
+//! çizelgesine yazılır (`g_*` olayları; kapalıyken kanca başına tek `bool` okuması).
+//!
 //! Kapsam: havuz paralel, iz yok, iki geçiş yok, erken yayın yok (`max_frame_delay = 1`), bellek
 //! bütçesi yok, superres yok, `allow_intrabc` yok (bu kareler eski yola düşer), karo satırları kareyi
 //! boşluksuz örter.
@@ -40,6 +43,7 @@ use super::baglam::{GorevBaglami, KareBaglami, KareHedefleri, McDurum};
 use super::sb_dongusu::{KaroDurumu, StSuzgec};
 use super::*;
 use crate::decode::gorev::{Gorev, GorevTuru, Grafik, Zamanlayici};
+use crate::decode::zaman;
 use crate::sync::Mutex;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -70,14 +74,30 @@ pub(crate) fn m4d_mt_kare_sayisi() -> u64 {
 }
 
 /// Kare görev grafiğine uygun mu? (Çağıran: havuz paralel, iz/iki geçiş/bütçe/erken yayın yok.)
+/// Bayrak açıkken eski yola düşen kareler nedeniyle zaman çizelgesine yazılır (`g_eski`:
+/// 1 `allow_intrabc`, 2 superres, 3 karo satırları, 4 süzgeç izi).
 pub(super) fn uygun(hdr: &FrameHeader, sb128: bool) -> bool {
-    m4d_mt_acik()
-        && !hdr.allow_intrabc
-        && hdr.width[0] == hdr.width[1]
-        && karo_satirlari_duzgun(hdr, sb128)
-        && !crate::decode::loopfilter::trace_on()
-        && crate::decode::cdef::iz_kapali()
-        && crate::decode::lr::iz_kapali()
+    if !m4d_mt_acik() {
+        return false;
+    }
+    let neden = if hdr.allow_intrabc {
+        1
+    } else if hdr.width[0] != hdr.width[1] {
+        2
+    } else if !karo_satirlari_duzgun(hdr, sb128) {
+        3
+    } else if crate::decode::loopfilter::trace_on()
+        || !crate::decode::cdef::iz_kapali()
+        || !crate::decode::lr::iz_kapali()
+    {
+        4
+    } else {
+        0
+    };
+    if neden != 0 {
+        crate::decode::zaman::olay("g_eski", 0, neden);
+    }
+    neden == 0
 }
 
 /// Karo satırları SB satırlarını boşluksuz ve çakışmasız örtüyor mu (her SB satırı tam bir karo
@@ -410,7 +430,9 @@ impl<'g> KareGrafigi<'g, '_> {
     /// bırakır. Satırın son parçası gelince `Suzgec(s)` hazır olabilir.
     fn teslim(&self, z: &Zamanlayici, s: usize, t: usize, p: SatirParcasi) {
         if let Some(mut sh) = self.sahip.try_lock() {
+            let t0 = zaman::simdi();
             self.birlestir(sh.dec, t, p);
+            zaman::bekleme("g_bir_s", t as u64, s as u64, t0);
         } else {
             self.satirlar[s].yatan.lock().push((t, p));
         }
@@ -422,13 +444,21 @@ impl<'g> KareGrafigi<'g, '_> {
 
     /// `Suzgec(s)`: satırın bırakılmış parçalarını birleştirir, süzgeç adımı `s`yi koşar.
     fn suzgec(&self, s: usize) -> Result<()> {
+        let t0 = zaman::simdi();
         let mut sh = self.sahip.lock();
+        zaman::bekleme("g_kilit_z", 0, s as u64, t0);
+        let t1 = zaman::simdi();
         let yatan = core::mem::take(&mut *self.satirlar[s].yatan.lock());
+        let n = yatan.len();
         for (t, p) in yatan {
             self.birlestir(sh.dec, t, p);
         }
+        zaman::bekleme("g_bir_z", n as u64, s as u64, t1);
+        let t2 = zaman::simdi();
         let Sahip { dec, suz } = &mut *sh;
-        suz.adim(dec, s)
+        let sonuc = suz.adim(dec, s);
+        zaman::bekleme("g_suz", 0, s as u64, t2);
+        sonuc
     }
 }
 
@@ -458,6 +488,7 @@ impl Grafik for KareGrafigi<'_, '_> {
                     z.tamamla(kalan);
                     return None;
                 }
+                let t0 = zaman::simdi();
                 let sonuc =
                     std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| -> Result<_> {
                         let mut kilit = self.karolar[t].is.lock();
@@ -468,6 +499,7 @@ impl Grafik for KareGrafigi<'_, '_> {
                         self.karo_satiri(t, s, isi, isci)
                     }))
                     .unwrap_or(Err(Error::InvalidState("paralel işçi görevi panikledi")));
+                zaman::bekleme("g_karo", t as u64, s as u64, t0);
                 match sonuc {
                     Ok((son, parca)) => {
                         self.teslim(z, s, t, parca);
@@ -537,6 +569,7 @@ pub(super) fn kare_coz<'g>(
     filtreler: (bool, bool, bool),
     pool: &'g crate::thread::WorkerPool,
 ) -> Result<GorevSonuc> {
+    let t_kare = zaman::simdi();
     let n_rows = usize::from(hdr.tiling.rows);
     let n_cols = usize::from(hdr.tiling.cols);
     let keyframe = matches!(hdr.frame_type, FrameType::Key | FrameType::Intra);
@@ -693,6 +726,7 @@ pub(super) fn kare_coz<'g>(
     }
     kare_sonu(dec, hdr, &karolar, tile_cdfs, tmvs, tmvs_stride);
     M4D_MT_KARE.fetch_add(1, Ordering::Relaxed);
+    zaman::bekleme("g_kare", n_karo as u64, sbh as u64, t_kare);
     Ok(GorevSonuc { pre })
 }
 
