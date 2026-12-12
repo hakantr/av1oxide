@@ -40,7 +40,7 @@ use core::arch::aarch64::{
     vextq_u8, vget_high_u8, vget_low_u8, vgetq_lane_u32, vmaxq_s8, vminq_s8, vminq_s16,
     vmlal_high_u8, vmlal_u8, vmlsq_s16, vmovn_high_s16, vmovn_s16, vmull_high_u8, vmull_u8,
     vmulq_n_u16, vmulq_s16, vqrshrun_high_n_s16, vqrshrun_n_s16, vqtbl1q_u8, vqtbl2q_u8,
-    vqtbl4q_u8, vqtbx1q_u8, vqtbx2_u8, vqtbx2q_u8, vreinterpret_u8_u32, vreinterpret_u16_u8,
+    vqtbl4q_u8, vqtbx1q_u8, vqtbx2q_u8, vreinterpret_u8_u32, vreinterpret_u16_u8,
     vreinterpret_u32_u16, vreinterpretq_s8_u8, vreinterpretq_s16_u16, vreinterpretq_u8_s8,
     vreinterpretq_u32_u8, vrev64q_u8, vrshrn_high_n_u16, vrshrn_n_u16, vshll_high_n_u8, vshll_n_u8,
     vshlq_n_u16, vshlq_s16, vshrq_n_s16, vsubq_s16, vsubq_u8, vtrn1_u8, vtrn1_u16, vtrn1_u32,
@@ -902,13 +902,6 @@ fn devrik8(c: [uint8x8_t; 8]) -> [uint8x8_t; 8] {
     ]
 }
 
-/// `8` şeritli ara değer: `(b0·w0 + b1·w1 + 32) >> 6`.
-#[target_feature(enable = "neon")]
-#[inline]
-fn ara8(b0: uint8x8_t, b1: uint8x8_t, w0: uint8x8_t, w1: uint8x8_t) -> uint8x8_t {
-    vrshrn_n_u16::<6>(vmlal_u8(vmull_u8(b0, w0), b1, w1))
-}
-
 /// `5` musluklu süzgeç, şerit `j` = süzülmüş `v[j + 2]` (musluklar `ext(v0, v1, 0..=4)`).
 #[target_feature(enable = "neon")]
 #[inline]
@@ -993,50 +986,8 @@ fn z3_orta<const W: usize, const H: usize>(
         vbslq_u8(vcgtq_u8(s, mv), fv, l0),
         vbslq_u8(vcgtq_u8(vaddq_u8(s, vdupq_n_u8(16)), mv), fv, l1),
     );
-    // Şerit `y` → `l[taban + inc·y]`, `l[taban + inc·y + 1]`; `32`'yi aşan indis dolgu.
-    let s0 = if inc == 2 { vaddq_u8(s, s) } else { s };
-    let s1 = vaddq_u8(s0, vdupq_n_u8(1));
-    let sifir8 = vdup_n_u8(0);
-    let mut lo = [sifir8; W];
-    let mut hi = [sifir8; W];
-    for x in 0..W {
-        let ypos = (x as i32 + 1) * dy;
-        let taban = vdupq_n_u8((ypos >> 6).min(32) as u8);
-        let frac = (ypos & 0x3E) as u8;
-        let i0 = vaddq_u8(taban, s0);
-        let i1 = vaddq_u8(taban, s1);
-        if H <= 8 {
-            let b0 = vqtbx2_u8(vget_low_u8(fv), tab, vget_low_u8(i0));
-            let b1 = vqtbx2_u8(vget_low_u8(fv), tab, vget_low_u8(i1));
-            lo[x] = ara8(b0, b1, vdup_n_u8(64 - frac), vdup_n_u8(frac));
-        } else {
-            let b0 = vqtbx2q_u8(fv, tab, i0);
-            let b1 = vqtbx2q_u8(fv, tab, i1);
-            let v = ara(b0, b1, vdupq_n_u8(64 - frac), vdupq_n_u8(frac));
-            lo[x] = vget_low_u8(v);
-            hi[x] = vget_high_u8(v);
-        }
-    }
-    let grup = |c: &[uint8x8_t; W], g: usize| -> [uint8x8_t; 8] {
-        let mut k = [sifir8; 8];
-        for j in 0..W.min(8) {
-            k[j] = c[8 * g + j];
-        }
-        devrik8(k)
-    };
-    for yari in 0..H.div_ceil(8) {
-        let c = if yari == 0 { &lo } else { &hi };
-        let a = grup(c, 0);
-        let b = if W == 16 { grup(c, 1) } else { a };
-        for r in 0..H.min(8) {
-            let off = (8 * yari + r) * stride;
-            if W == 16 {
-                store_u8x16(chunk_mut::<u8, 16>(dst, off), vcombine_u8(a[r], b[r]));
-            } else {
-                yaz8(dst, off, W, a[r]);
-            }
-        }
-    }
+    // `32`'yi aşan indis dolgu.
+    z3_satir(dst, stride, W, H, dy, inc, |i| vqtbx2q_u8(fv, tab, i));
 }
 
 /// `Z3` (`180 < açı < 270`), 8 bpc.
@@ -1062,6 +1013,56 @@ pub(super) fn z3(
         (16, 8) => z3_orta::<16, 8>(dst, stride, edge, angle_in),
         (16, 16) => z3_orta::<16, 16>(dst, stride, edge, angle_in),
         _ => z3_genel(dst, stride, edge, w, h, angle_in),
+    }
+}
+
+/// `Z3` satır gövdesi (dav1d `ipred_z3_fill1` / `fill2` düzeni, devrik yok). `t` =
+/// tablo `tbx`'i (tablo dışı indis dolgu). `16` sütunluk parçada sütun `x` tabanı /
+/// kesri bir kez (`ypos = (x + 1)·dy`); satır `y` = `l[taban + inc·y]`,
+/// `l[taban + inc·y + 1]` ara değeri. `inc = 1`'de satır `y + 1`'in ilk toplaması satır
+/// `y`'nin ikincisidir: satır başına tek `tbx`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn z3_satir(
+    dst: &mut [u8],
+    stride: usize,
+    w: usize,
+    h: usize,
+    dy: i32,
+    inc: usize,
+    t: impl Fn(uint8x16_t) -> uint8x16_t,
+) {
+    let s = load_u8x16(&SERIT);
+    let bir = vdupq_n_u8(1);
+    let mut cx = 0;
+    while cx < w {
+        // `(x + 1)·dy ≤ 64·1023` `u16`'ya sığar; taban doygun (`uqshrn`), tablo dışı dolgu.
+        let b = vdupq_n_u16((cx + 1) as u16);
+        let y0 = vmulq_n_u16(vaddq_u16(vmovl_u8(vget_low_u8(s)), b), dy as u16);
+        let y1 = vmulq_n_u16(vaddq_u16(vmovl_high_u8(s), b), dy as u16);
+        let mut i = vqshrn_high_n_u16::<6>(vqshrn_n_u16::<6>(y0), y1);
+        let f = vandq_u8(vmovn_high_u16(vmovn_u16(y0), y1), vdupq_n_u8(0x3E));
+        let nf = vsubq_u8(vdupq_n_u8(64), f);
+        let mut v0 = t(i);
+        for y in 0..h {
+            let v1 = if inc == 1 {
+                i = vqaddq_u8(i, bir);
+                t(i)
+            } else {
+                let v1 = t(vqaddq_u8(i, bir));
+                i = vqaddq_u8(i, vdupq_n_u8(2));
+                v1
+            };
+            let o = ara(v0, v1, nf, f);
+            let off = y * stride + cx;
+            if w >= 16 {
+                store_u8x16(chunk_mut::<u8, 16>(dst, off), o);
+            } else {
+                yaz8(dst, off, w, vget_low_u8(o));
+            }
+            v0 = if inc == 1 { v1 } else { t(i) };
+        }
+        cx += 16;
     }
 }
 
@@ -1118,8 +1119,15 @@ fn z3_genel(dst: &mut [u8], stride: usize, edge: Edge<'_>, w: usize, h: usize, a
         (1usize, m)
     };
     let fill = l[m];
-    l[m + 1..m + 49].fill(fill);
+    l[m + 1..(m + 49).max(64)].fill(fill);
     let fv = vdupq_n_u8(fill);
+    // Satır yolu (dav1d `ipred_z3_fill1` `160 / 320 / 640:`): `m < 64` ve `inc = 1` iken
+    // `l[0..64]` dört yazmaçta, devrik yok.
+    if inc == 1 && m < 64 && w >= 8 {
+        let tab = uint8x16x4_t(yukle(&l, 0), yukle(&l, 16), yukle(&l, 32), yukle(&l, 48));
+        z3_satir(dst, stride, w, h, dy, 1, |i| vqtbx4q_u8(fv, tab, i));
+        return;
+    }
 
     let xg = w.min(8);
     let mut x = 0usize;
@@ -1914,6 +1922,10 @@ pub(super) fn filter(
 // ---------------------------------------------------------------------------
 
 use core::arch::aarch64::{vcltzq_s8, vdupq_laneq_u8, vqmovn_high_s16, vqmovn_s16, vsraq_n_s16};
+use core::arch::aarch64::{
+    vmovl_high_u8, vmovn_high_u16, vmovn_u16, vqaddq_u8, vqshrn_high_n_u16, vqshrn_n_u16,
+    vqtbx4q_u8,
+};
 
 /// Çizgi kaynak indisi: şerit `j` (`yari` ise `16 + j`) → konum `clamp(j − 1, 0, n)`.
 /// Kaynak `tbl2` çifti: üst `l0` = konum `0..16`, `l1` = konum `1..17` (konum `16`
