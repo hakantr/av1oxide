@@ -345,6 +345,13 @@ impl CdefState {
         let y1 = ((by4 + bh4 - 1) >> 1)
             .saturating_sub(self.noskip_y_base)
             .min(self.noskip_h - 1);
+        if x0 == x1 {
+            // Tek sütun (8x8 ve dar bloklar): satır başına tek bayt saklama.
+            for y in y0..=y1 {
+                self.noskip[y * self.noskip_stride + x0] = 1;
+            }
+            return;
+        }
         for y in y0..=y1 {
             let base = y * self.noskip_stride;
             let row = &mut self.noskip[base + x0..=base + x1];
