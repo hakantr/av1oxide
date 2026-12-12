@@ -12834,7 +12834,7 @@ pub(crate) fn decode_frame(
         && !has_limit
         && !probe::enabled()
         && erken.is_none()
-        && gorev_karesi::uygun(hdr);
+        && gorev_karesi::uygun(hdr, seq.sb128);
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let gorevli = false;
     let mut dec = Dec::new(
@@ -13003,7 +13003,7 @@ pub(crate) fn decode_frame(
             if save_tmvs {
                 tmvs = allocate_tmvs()?;
             }
-            gorev_karesi::kare_coz(
+            let sonuc = gorev_karesi::kare_coz(
                 &mut dec,
                 hdr,
                 tiles,
@@ -13011,9 +13011,14 @@ pub(crate) fn decode_frame(
                 &mut tile_cdfs,
                 &mut tmvs,
                 tmvs_stride,
+                butce,
+                &mut work_bufs,
+                (run_deblock, run_cdef, run_lr),
                 pool,
-                cancel.cloned(),
             )?;
+            // Süzgeçler `Suzgec(s)` zincirinde bitti: kare sonu süzgeçleri atlanır.
+            boru_pre = sonuc.pre;
+            (boru_lf, boru_cdef, boru_lr) = (true, true, true);
         }
     } else if parallel_tiles {
         if save_tmvs {

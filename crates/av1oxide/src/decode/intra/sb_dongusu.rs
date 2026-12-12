@@ -430,7 +430,7 @@ impl TmvsSatir<'_, '_> {
 }
 
 /// SB satırı süzgeç zinciri (LF → LR yedeği → CDEF → LR), `dec.pic` üzerinde yerinde.
-struct StSuzgec<'s> {
+pub(super) struct StSuzgec<'s> {
     hdr: &'s FrameHeader,
     butce: &'s Butce,
     /// Deblocking açıksa karo satırı başlangıçları.
@@ -443,9 +443,73 @@ struct StSuzgec<'s> {
     sbh: usize,
 }
 
-impl StSuzgec<'_> {
+impl<'s> StSuzgec<'s> {
+    /// Zinciri kare sonu yollarıyla aynı koşullarla kurar (`filtreler`: deblocking, CDEF, LR
+    /// açık mı). LR açıksa araç sayaçları başlatılır ve şerit sınırı yedeği ayrılır.
+    pub(super) fn kur(
+        dec: &mut Dec<'_>,
+        hdr: &'s FrameHeader,
+        butce: &'s Butce,
+        work_bufs: &mut WorkFrameBufs,
+        (run_deblock, run_cdef, run_lr): (bool, bool, bool),
+    ) -> Result<Self> {
+        let sbh = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
+        let lf_baslari = match dec.lf.as_ref().filter(|_| run_deblock) {
+            Some(lf) => Some(lf.karo_satiri_baslari(hdr, butce)?),
+            None => None,
+        };
+        let cdef = if run_cdef {
+            CdefAkis::yeni(
+                &dec.pic,
+                hdr,
+                dec.chroma,
+                dec.bd,
+                dec.bdsp.cdef(),
+                dec.bdsp.cdef_paketli8(),
+                dec.bdsp.cdef_paketli16(),
+                butce,
+            )?
+        } else {
+            None
+        };
+        let pre = match dec.lr.as_ref().filter(|_| run_lr) {
+            Some(lr) => {
+                let old_pre = work_bufs
+                    .lr_cdef_backup
+                    .take()
+                    .unwrap_or_else(|| [Vec::new(), Vec::new(), Vec::new()]);
+                lr.sayac_baslat(&mut dec.tools);
+                Some(LrCdefBackup::ayir(
+                    &dec.pic,
+                    lr.restore_planes,
+                    old_pre,
+                    butce,
+                )?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            hdr,
+            butce,
+            lf_baslari,
+            uv_lvl: hdr.loopfilter.level_u != 0 || hdr.loopfilter.level_v != 0,
+            cdef,
+            pre,
+            lr_kernels: LrKernels {
+                wiener: dec.bdsp.lr().wiener,
+                sgr: dec.bdsp.lr().sgr,
+            },
+            sbh,
+        })
+    }
+
+    /// Şerit sınırı yedeği (kare sonu LR yoluna ya da çalışma tamponlarına döner).
+    pub(super) fn yedek_al(self) -> Option<LrCdefBackup> {
+        self.pre
+    }
+
     /// Süzgeç adımı `k` (bkz. modül belgesi; `sbpipe::Tuketici::satir_suz_ve_sonrasi` sırası).
-    fn adim(&mut self, dec: &mut Dec<'_>, k: usize) -> Result<()> {
+    pub(super) fn adim(&mut self, dec: &mut Dec<'_>, k: usize) -> Result<()> {
         let sb_px = 64usize << usize::from(dec.sb128);
         if let (Some(lf), Some(starts)) = (dec.lf.as_mut(), self.lf_baslari.as_ref())
             && k < lf.sbh
@@ -593,53 +657,7 @@ pub(super) fn st_kare_coz<'s>(
     let sb_px = 64usize << usize::from(dec.sb128);
 
     // --- süzgeç zinciri kurulumu (kare sonu yollarıyla aynı koşullar) -------
-    let lf_baslari = match dec.lf.as_ref().filter(|_| run_deblock) {
-        Some(lf) => Some(lf.karo_satiri_baslari(hdr, butce)?),
-        None => None,
-    };
-    let cdef = if run_cdef {
-        CdefAkis::yeni(
-            &dec.pic,
-            hdr,
-            dec.chroma,
-            dec.bd,
-            dec.bdsp.cdef(),
-            dec.bdsp.cdef_paketli8(),
-            dec.bdsp.cdef_paketli16(),
-            butce,
-        )?
-    } else {
-        None
-    };
-    let pre = match dec.lr.as_ref().filter(|_| run_lr) {
-        Some(lr) => {
-            let old_pre = work_bufs
-                .lr_cdef_backup
-                .take()
-                .unwrap_or_else(|| [Vec::new(), Vec::new(), Vec::new()]);
-            lr.sayac_baslat(&mut dec.tools);
-            Some(LrCdefBackup::ayir(
-                &dec.pic,
-                lr.restore_planes,
-                old_pre,
-                butce,
-            )?)
-        }
-        None => None,
-    };
-    let mut suz = StSuzgec {
-        hdr,
-        butce,
-        lf_baslari,
-        uv_lvl: hdr.loopfilter.level_u != 0 || hdr.loopfilter.level_v != 0,
-        cdef,
-        pre,
-        lr_kernels: LrKernels {
-            wiener: dec.bdsp.lr().wiener,
-            sgr: dec.bdsp.lr().sgr,
-        },
-        sbh,
-    };
+    let mut suz = StSuzgec::kur(dec, hdr, butce, work_bufs, (run_deblock, run_cdef, run_lr))?;
     let refs = dec.refs;
     let mut tmvs_satir = TmvsSatir {
         kaynak: if matches!(hdr.frame_type, FrameType::Inter | FrameType::Switch) {

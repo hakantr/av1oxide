@@ -71,7 +71,6 @@ pub(crate) enum GorevTuru {
     /// Karo `karo`'nun SB satırı `s` (dav1d `TILE_RECONSTRUCTION`).
     Karo,
     /// SB satırı `s`'nin süzgeç zinciri (dav1d `DEBLOCK_COLS … LR`).
-    #[cfg_attr(not(test), allow(dead_code, reason = "§7.3 Suzgec(s) görevi"))]
     Suzgec,
 }
 
@@ -125,7 +124,6 @@ impl Zamanlayici {
     }
 
     /// Görevi kuyruğa ekler (dav1d `add_pending`) ve gerekirse bir işçi uyandırır.
-    #[cfg_attr(not(test), allow(dead_code, reason = "§7.3 Suzgec(s) görevi"))]
     pub(crate) fn ekle(&self, g: Gorev) {
         {
             let mut k = self.kilit.lock();

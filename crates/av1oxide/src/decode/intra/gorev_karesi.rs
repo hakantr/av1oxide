@@ -1,34 +1,48 @@
-//! Kare içi görev grafiğiyle çok iş parçacıklı kare çözümü (M4-D K4 adım 2 §7.2, `AV1OXIDE_M4D_MT=1`).
+//! Kare içi görev grafiğiyle çok iş parçacıklı kare çözümü (M4-D K4 adım 2, `AV1OXIDE_M4D_MT=1`).
 //!
-//! Birim, adım 1'in karo × SB satırıdır (`Karo(t, s)`, dav1d `TILE_RECONSTRUCTION`). Görevler
-//! [`crate::decode::gorev::Zamanlayici`] kuyruğundan yürür; aynı karonun sıradaki satırı kilitsiz
-//! sürdürülür (dav1d `found_unlocked`).
+//! Görevler (dav1d `thread_task.c`; kuyruk [`crate::decode::gorev::Zamanlayici`]):
 //!
-//! ## Veri akışı (2a, sahiplik devri; `unsafe` yok)
+//! * `Karo(t, s)` (dav1d `TILE_RECONSTRUCTION`): karo `t`nin SB satırı `s`. Aynı karonun sıradaki
+//!   satırı kilitsiz sürdürülür (dav1d `found_unlocked`).
+//! * `Suzgec(s)` (dav1d `DEBLOCK_COLS → … → LR`, kaynaşık): satır `s`nin kareye birleştirilmemiş
+//!   parçalarını birleştirir, ardından süzgeç adımı `s`yi (`StSuzgec::adim`: LF → LR yedeği → CDEF
+//!   bantları → LR) kare düzleminde koşar. Hazırlık: satır `s`nin bütün karo parçaları geldi ve
+//!   `Suzgec(s − 1)` bitti (zincir). `Karo` görevleri kare düzlemini okumadığından (intra kenarı
+//!   şeritte) satır gecikmesi gerekmez: süzgeç adımı `s`, `s + 1`in çözümüyle eşzamanlıdır.
+//! * `Yayin(s)` (dav1d `RECONSTRUCTION_PROGRESS`): ayrı görev değil, `Suzgec(s)` sonunda süzgeç
+//!   ilerlemesinin atomik yayını (`max_frame_delay = 1`de bekleyen yoktur; D4 referans satırları).
+//!
+//! ## Veri akışı (sahiplik devri; `unsafe` yok)
 //!
 //! * Karo boyunca süren durum ([`KaroIsi`]): `KaroDurumu` (MSAC, CDF, `dq`, `lflvl`, `lr_ref`),
 //!   blok bağlamları, refmvs karo ızgarası, segment haritası (komşu satır okunur), sayaçlar. Bir
 //!   anda yalnız o karonun görevi tutar.
 //! * Satır başına çatallanan hedefler ([`SatirParcasi`]): piksel şeridi (`PicBuf::serit`; intra
-//!   kenarı için önceki şeridin son 4 satırı kopyalanır), LF maskeleri, CDEF girdileri, LR işlem
-//!   günlüğü. Görev bitince parça kareye devredilir (taşıma, kopya değil).
-//! * Bu adımda parçalar kare sonunda karo sırasıyla, satırlar artan sırada kareye birleştirilir
-//!   (eski karo birleştirmesiyle aynı yazım sırası); süzgeçler kare sonu yolunda koşar. §7.3'te
-//!   birleştirme ve süzgeç `Suzgec(s)` görevine geçer.
+//!   kenarı için önceki şeridin süzülmemiş son 4 satırı kopyalanır), LF maskeleri, CDEF girdileri,
+//!   LR işlem günlüğü.
+//! * Kare hedefleri (düzlem, LF/CDEF/LR durumu, süzgeç zinciri) tek sahipte ([`Sahip`]) kilit
+//!   altındadır. `Karo(t, s)` biter bitmez sahibi `try_lock` ile almayı dener: alırsa parçayı
+//!   hemen (şerit L2'deyken) birleştirir; sahip meşgulse (süzgeç adımı ya da başka birleştirme)
+//!   parçayı satırın yuvasına bırakır, `Suzgec(s)` kendisi birleştirir. Birleştirmeler satır ve
+//!   karo sütunu bölgelerinde ayrıktır; LF bit maskeleri VEYA'lanır, LR işlem günlüğünün karo içi
+//!   sırası (karo başı önce) karonun ilk satır parçasında korunur, bu yüzden satırlar arası
+//!   birleştirme sırası sonucu değiştirmez.
+//! * Kare sonunda (bütün görevler bitince) karo durumlarından segment haritası, temporal MV ızgarası,
+//!   sayaçlar ve güncelleme karosunun CDF'si alınır.
 //!
-//! Kapsam: havuz paralel, karo paralelliği uygun (iz yok), iki geçiş yok, erken yayın yok
-//! (`max_frame_delay = 1`), bellek bütçesi yok, superres yok, `allow_intrabc` yok (bu kareler eski
-//! yola düşer).
+//! Kapsam: havuz paralel, iz yok, iki geçiş yok, erken yayın yok (`max_frame_delay = 1`), bellek
+//! bütçesi yok, superres yok, `allow_intrabc` yok (bu kareler eski yola düşer), karo satırları kareyi
+//! boşluksuz örter.
 
 #![forbid(unsafe_code)]
 
-use super::baglam::{GorevBaglami, KareHedefleri, KareOrtak, McDurum};
-use super::sb_dongusu::KaroDurumu;
+use super::baglam::{GorevBaglami, KareBaglami, KareHedefleri, McDurum};
+use super::sb_dongusu::{KaroDurumu, StSuzgec};
 use super::*;
 use crate::decode::gorev::{Gorev, GorevTuru, Grafik, Zamanlayici};
 use crate::sync::Mutex;
 use alloc::boxed::Box;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 /// `AV1OXIDE_M4D_MT` zorlaması (`255` = ortam değişkeni).
 static M4D_MT_ZORLA: AtomicU8 = AtomicU8::new(255);
@@ -56,13 +70,36 @@ pub(crate) fn m4d_mt_kare_sayisi() -> u64 {
 }
 
 /// Kare görev grafiğine uygun mu? (Çağıran: havuz paralel, iz/iki geçiş/bütçe/erken yayın yok.)
-pub(super) fn uygun(hdr: &FrameHeader) -> bool {
+pub(super) fn uygun(hdr: &FrameHeader, sb128: bool) -> bool {
     m4d_mt_acik()
         && !hdr.allow_intrabc
         && hdr.width[0] == hdr.width[1]
+        && karo_satirlari_duzgun(hdr, sb128)
         && !crate::decode::loopfilter::trace_on()
         && crate::decode::cdef::iz_kapali()
         && crate::decode::lr::iz_kapali()
+}
+
+/// Karo satırları SB satırlarını boşluksuz ve çakışmasız örtüyor mu (her SB satırı tam bir karo
+/// satırında)? `Suzgec(s)` hazırlığı satır başına karo sütunu sayısını bekler.
+fn karo_satirlari_duzgun(hdr: &FrameHeader, sb128: bool) -> bool {
+    let n_rows = usize::from(hdr.tiling.rows);
+    let sb_shift = 4 + usize::from(sb128);
+    let bh = ((hdr.height as usize + 7) >> 3) << 1;
+    let sbh = (bh + (1 << sb_shift) - 1) >> sb_shift;
+    if n_rows == 0 || usize::from(hdr.tiling.cols) == 0 {
+        return false;
+    }
+    let mut onceki = 0usize;
+    for r in 0..n_rows {
+        let s0 = usize::from(hdr.tiling.row_start_sb[r]);
+        let s1 = usize::from(hdr.tiling.row_start_sb[r + 1]).min(sbh);
+        if s0 != onceki || s0 >= s1 {
+            return false;
+        }
+        onceki = s1;
+    }
+    onceki == sbh
 }
 
 /// Kare içinde değişmeyen karo geometrisi (4×4 birimi; `*_sb4` SB'ye yuvarlanmış uç).
@@ -106,51 +143,75 @@ struct KaroIsi {
     tools: ToolCounts,
     /// Önceki şeridin son [`UST_SATIR`] luma satırı (düzlem başına tam adım satırları).
     ust: Option<[Vec<u8>; 3]>,
-    parcalar: Vec<SatirParcasi>,
 }
 
 /// Şeride kopyalanan üst kenar luma satırı sayısı (intra kenarı 1 satır okur; kroma 4:2:0'da 2).
 const UST_SATIR: usize = 4;
 
-struct KaroYuvasi {
+struct KaroYuvasi<'t> {
     bilgi: KaroBilgi,
-    data: Vec<u8>,
+    data: &'t [u8],
     is: Mutex<Option<KaroIsi>>,
 }
 
-struct KareGrafigi {
-    ortak: Arc<KareOrtak>,
+/// SB satırı yuvası: gelen karo parçası sayısı ve sahip meşgulken bırakılan parçalar.
+struct SatirYuvasi {
+    gelen: AtomicU32,
+    yatan: Mutex<Vec<(usize, SatirParcasi)>>,
+}
+
+/// Kare hedeflerinin tek sahibi (birleştirme ve süzgeç adımları bunun kilidi altında).
+struct Sahip<'g, 'd> {
+    dec: &'g mut Dec<'d>,
+    suz: StSuzgec<'g>,
+}
+
+struct KareGrafigi<'g, 'd> {
+    kare: KareBaglami<'g>,
     pic_meta: PicBuf,
     lf_meta: Option<crate::decode::loopfilter::LfFrame>,
     cdef_meta: crate::decode::cdef::CdefState,
     lr_meta: Option<crate::decode::lr::LrState>,
     refmvs_meta: RefMvs,
-    karolar: Vec<KaroYuvasi>,
-    cdf_in: CdfContext,
+    karolar: Vec<KaroYuvasi<'g>>,
+    satirlar: Vec<SatirYuvasi>,
+    n_cols: u32,
+    sbh: usize,
+    /// Süzgeç zincirinin sıradaki satırı (`Yayin`: `Suzgec(s)` sonunda `s + 1`).
+    suz_ilerleme: AtomicUsize,
+    sahip: Mutex<Sahip<'g, 'd>>,
+    cdf_in: &'g CdfContext,
     keyframe: bool,
     need_refmvs: bool,
     need_segmap: bool,
     sr_mul: usize,
-    havuz: Arc<DecodeBufPool>,
+    havuz: &'g DecodeBufPool,
+    /// Herhangi bir hata: süzgeç zinciri boş geçer.
+    hata_var: AtomicBool,
     /// Hata veren en küçük karo indeksi (`usize::MAX` = yok). Daha büyük indeksli karoların
     /// kalan satırları atlanır; en küçük hatalı karo hep sonuna dek koşar, dönen hata
-    /// `n_threads = 1` ile aynıdır (eski yolun `first_error_idx` kuralı).
+    /// `n_threads = 1` ile aynıdır (eski yolun `first_error_idx` kuralı). Süzgeç hatası karo
+    /// hatalarından sonra gelir (eski yolda süzgeçler kare sonunda).
     hata_ilk: AtomicUsize,
     hata: Mutex<Option<(usize, Error)>>,
 }
 
-impl KareGrafigi {
+/// Süzgeç zinciri hatasının sıra anahtarı (bütün karo indekslerinden büyük).
+const SUZGEC_HATA: usize = usize::MAX - 1;
+
+impl<'g> KareGrafigi<'g, '_> {
     fn hata_kaydet(&self, t: usize, e: Error) {
         let mut h = self.hata.lock();
         if h.as_ref().is_none_or(|(i, _)| t < *i) {
             *h = Some((t, e));
         }
         self.hata_ilk.fetch_min(t, Ordering::AcqRel);
+        self.hata_var.store(true, Ordering::Release);
     }
 
     /// Karonun ilk görevinde karo durumunu kurar.
     fn karo_isi_kur(&self, b: &KaroBilgi) -> Result<KaroIsi> {
-        let sabit = &self.ortak.sabit;
+        let sabit = &self.kare.sabit;
         let segmap = if self.need_segmap {
             let tile_seg_h = b.row_end_sb4.saturating_sub(b.row_start).max(32);
             crate::frame::butce::dolu_vec(b.tile_segmap_stride * tile_seg_h, 0u8)?
@@ -175,21 +236,20 @@ impl KareGrafigi {
             lr_counts: crate::decode::lr::LrSyntaxCounts::default(),
             tools: ToolCounts::default(),
             ust: None,
-            parcalar: Vec::new(),
         })
     }
 
-    /// `Karo(t, s)`: SB satırı `s`yi çözer, satır parçasını devreder. Dönüş: karo bitti mi.
+    /// `Karo(t, s)`: SB satırı `s`yi çözer. Dönüş: karo bitti mi ve satır parçası.
     fn karo_satiri(
         &self,
         t: usize,
         s: usize,
         isi: &mut KaroIsi,
         scratch: &mut Option<Scratch>,
-    ) -> Result<bool> {
+    ) -> Result<(bool, SatirParcasi)> {
         let yuva = &self.karolar[t];
         let b = yuva.bilgi;
-        let sabit = &self.ortak.sabit;
+        let sabit = &self.kare.sabit;
         let sb_px = 64usize << usize::from(sabit.sb128);
         let y0 = (s << sabit.sb_shift).max(b.row_start);
         let y1_sb = ((s + 1) << sabit.sb_shift).min(b.row_end_sb4);
@@ -200,7 +260,7 @@ impl KareGrafigi {
         let py1 = y1_sb * 4;
         let mut pic =
             self.pic_meta
-                .serit(py0, py1, b.col_start, b.col_end_sb4, Some(&self.havuz))?;
+                .serit(py0, py1, b.col_start, b.col_end_sb4, Some(self.havuz))?;
         if let Some(u) = isi.ust.take() {
             for (d, k) in pic.data.iter_mut().zip(u.iter()) {
                 if !k.is_empty() {
@@ -224,7 +284,7 @@ impl KareGrafigi {
             }
             None => None,
         };
-        let kare = self.ortak.baglam();
+        let kare = self.kare.clone();
         let mc = McDurum::kur(&kare);
         let scr = match scratch.take() {
             Some(x) => x,
@@ -246,7 +306,7 @@ impl KareGrafigi {
                 segmap_y_base: b.row_start,
                 refmvs: core::mem::replace(
                     &mut isi.refmvs,
-                    RefMvs::new_empty(0, 0, *self.ortak.dsp.refmvs()),
+                    RefMvs::new_empty(0, 0, *self.kare.dsp.refmvs()),
                 ),
                 tools: isi.tools,
             },
@@ -254,16 +314,16 @@ impl KareGrafigi {
         );
         if isi.kd.is_none() {
             let cdf = Box::new(self.cdf_in.clone());
-            isi.kd = Some(dec.karo_durumu_kur(b.tile_row, b.tile_col, &yuva.data, cdf));
+            isi.kd = Some(dec.karo_durumu_kur(b.tile_row, b.tile_col, yuva.data, cdf));
         }
         let kd = isi
             .kd
             .as_mut()
             .ok_or(Error::InvalidState("karo durumu yok"))?;
-        let mut sonuc = dec.karo_sb_satiri(kd, &yuva.data);
+        let mut sonuc = dec.karo_sb_satiri(kd, yuva.data);
         let son = kd.bitti();
         if sonuc.is_ok() && son {
-            sonuc = dec.karo_bitir(kd, &yuva.data);
+            sonuc = dec.karo_bitir(kd, yuva.data);
         }
         let (gorev, hedef) = dec.ayir();
         *scratch = Some(gorev.scratch);
@@ -286,7 +346,7 @@ impl KareGrafigi {
         isi.tools = tools;
         sonuc?;
         if !son {
-            // Sonraki satırın intra kenarı: şeridin son `UST_SATIR` satırı (düzlem başına tam satır).
+            // Sonraki satırın intra kenarı: şeridin süzülmemiş son `UST_SATIR` satırı.
             let mut u: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
             for (p, k) in u.iter_mut().enumerate() {
                 if pic.stride[p] == 0 {
@@ -300,91 +360,199 @@ impl KareGrafigi {
             }
             isi.ust = Some(u);
         }
-        isi.parcalar.push(SatirParcasi {
-            y0,
-            y1_sb,
-            y1,
+        Ok((
             son,
-            pic,
-            lf,
-            cdef: cdef_state,
-            lr,
-        });
-        Ok(son)
+            SatirParcasi {
+                y0,
+                y1_sb,
+                y1,
+                son,
+                pic,
+                lf,
+                cdef: cdef_state,
+                lr,
+            },
+        ))
+    }
+
+    /// Satır parçasını kareye birleştirir (sahip kilidi altında) ve şeridi havuza iade eder.
+    fn birlestir(&self, dec: &mut Dec<'_>, t: usize, p: SatirParcasi) {
+        let b = self.karolar[t].bilgi;
+        let (w4, h4) = (dec.w4, dec.h4);
+        dec.pic
+            .merge_tile_from(&p.pic, p.y0, p.y1_sb, b.col_start, b.col_end_sb4);
+        if let (Some(dst), Some(src)) = (dec.lf.as_mut(), p.lf.as_ref()) {
+            // Sonraki karo satırının LF üst bağlamı (`row_lpf`) yalnız son satır parçasında dolu;
+            // diğer parçalarda bu kopya atlanır (geçersiz karo satırı indisi).
+            let tr = if p.son { b.tile_row } else { usize::MAX >> 1 };
+            dst.merge_tile_from(
+                src,
+                tr,
+                b.tile_col,
+                p.y0.min(h4),
+                p.y1.min(h4),
+                b.col_start.min(w4),
+                b.col_end.min(w4),
+            );
+        }
+        dec.cdef_state
+            .merge_tile_from(&p.cdef, p.y0, p.y1, b.col_start, b.col_end);
+        if let (Some(dst), Some(src)) = (dec.lr.as_mut(), p.lr.as_ref()) {
+            dst.merge_tile_from(src);
+        }
+        let [py, pu, pv] = p.pic.data;
+        self.havuz.put_tile_px(py);
+        self.havuz.put_tile_px(pu);
+        self.havuz.put_tile_px(pv);
+    }
+
+    /// Satır parçasını teslim eder: sahip boştaysa hemen birleştirir, değilse satır yuvasına
+    /// bırakır. Satırın son parçası gelince `Suzgec(s)` hazır olabilir.
+    fn teslim(&self, z: &Zamanlayici, s: usize, t: usize, p: SatirParcasi) {
+        if let Some(mut sh) = self.sahip.try_lock() {
+            self.birlestir(sh.dec, t, p);
+        } else {
+            self.satirlar[s].yatan.lock().push((t, p));
+        }
+        let n = self.satirlar[s].gelen.fetch_add(1, Ordering::AcqRel) + 1;
+        if n == self.n_cols {
+            z.uyandir_gerekirse();
+        }
+    }
+
+    /// `Suzgec(s)`: satırın bırakılmış parçalarını birleştirir, süzgeç adımı `s`yi koşar.
+    fn suzgec(&self, s: usize) -> Result<()> {
+        let mut sh = self.sahip.lock();
+        let yatan = core::mem::take(&mut *self.satirlar[s].yatan.lock());
+        for (t, p) in yatan {
+            self.birlestir(sh.dec, t, p);
+        }
+        let Sahip { dec, suz } = &mut *sh;
+        suz.adim(dec, s)
     }
 }
 
-impl Grafik for KareGrafigi {
+impl Grafik for KareGrafigi<'_, '_> {
     type Isci = Option<Scratch>;
 
     fn hazir(&self, g: &Gorev) -> bool {
-        // n_fc = 1: karo kendi önceki satırına bağlıdır, o da zincirle sıralıdır.
-        g.tur == GorevTuru::Karo
+        match g.tur {
+            // n_fc = 1: karo kendi önceki satırına bağlıdır, o da zincirle sıralıdır.
+            GorevTuru::Karo => true,
+            GorevTuru::Suzgec => {
+                let s = g.s as usize;
+                self.hata_var.load(Ordering::Acquire)
+                    || (self.suz_ilerleme.load(Ordering::Acquire) == s
+                        && self.satirlar[s].gelen.load(Ordering::Acquire) == self.n_cols)
+            }
+        }
     }
 
     fn yurut(&self, g: Gorev, z: &Zamanlayici, isci: &mut Option<Scratch>) -> Option<Gorev> {
-        let t = g.karo as usize;
         let s = g.s as usize;
-        let b = self.karolar[t].bilgi;
-        let kalan = b.s1 - s;
-        if self.hata_ilk.load(Ordering::Acquire) < t {
-            z.tamamla(kalan);
-            return None;
-        }
-        let sonuc = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| -> Result<bool> {
-            let mut kilit = self.karolar[t].is.lock();
-            if kilit.is_none() {
-                *kilit = Some(self.karo_isi_kur(&b)?);
+        match g.tur {
+            GorevTuru::Karo => {
+                let t = g.karo as usize;
+                let kalan = self.karolar[t].bilgi.s1 - s;
+                if self.hata_ilk.load(Ordering::Acquire) < t {
+                    z.tamamla(kalan);
+                    return None;
+                }
+                let sonuc =
+                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| -> Result<_> {
+                        let mut kilit = self.karolar[t].is.lock();
+                        if kilit.is_none() {
+                            *kilit = Some(self.karo_isi_kur(&self.karolar[t].bilgi)?);
+                        }
+                        let isi = kilit.as_mut().ok_or(Error::InvalidState("karo işi yok"))?;
+                        self.karo_satiri(t, s, isi, isci)
+                    }))
+                    .unwrap_or(Err(Error::InvalidState("paralel işçi görevi panikledi")));
+                match sonuc {
+                    Ok((son, parca)) => {
+                        self.teslim(z, s, t, parca);
+                        z.tamamla(1);
+                        (!son).then_some(Gorev { s: g.s + 1, ..g })
+                    }
+                    Err(e) => {
+                        self.hata_kaydet(t, e);
+                        z.tamamla(kalan);
+                        z.uyandir_gerekirse();
+                        None
+                    }
+                }
             }
-            let isi = kilit.as_mut().ok_or(Error::InvalidState("karo işi yok"))?;
-            self.karo_satiri(t, s, isi, isci)
-        }))
-        .unwrap_or(Err(Error::InvalidState("paralel işçi görevi panikledi")));
-        match sonuc {
-            Ok(son) => {
+            GorevTuru::Suzgec => {
+                let kalan = self.sbh - s;
+                if self.hata_var.load(Ordering::Acquire) {
+                    z.tamamla(kalan);
+                    return None;
+                }
+                let sonuc =
+                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| self.suzgec(s)))
+                        .unwrap_or(Err(Error::InvalidState("paralel işçi görevi panikledi")));
+                if let Err(e) = sonuc {
+                    self.hata_kaydet(SUZGEC_HATA, e);
+                    z.tamamla(kalan);
+                    z.uyandir_gerekirse();
+                    return None;
+                }
+                // Yayin(s): süzgeç ilerlemesi.
+                self.suz_ilerleme.store(s + 1, Ordering::Release);
+                let sonraki = (s + 1 < self.sbh).then_some(Gorev { s: g.s + 1, ..g });
+                let devam = match sonraki {
+                    Some(n) if self.hazir(&n) => Some(n),
+                    Some(n) => {
+                        z.ekle(n);
+                        None
+                    }
+                    None => None,
+                };
                 z.tamamla(1);
-                z.uyandir_gerekirse();
-                (!son).then_some(Gorev { s: g.s + 1, ..g })
-            }
-            Err(e) => {
-                self.hata_kaydet(t, e);
-                z.tamamla(kalan);
-                None
+                devam
             }
         }
     }
 }
 
-/// Kareyi görev grafiğiyle çözer ve parçaları kareye birleştirir (süzgeçler çağıranda, kare sonu).
-/// `tmvs` boş değilse kaydedilen temporal ızgaradır.
+/// Görev grafiği sonucu: LR şerit sınırı yedeği (çalışma tamponlarına döner) ve süzgeçler
+/// satır başına yapıldı mı (kare sonu süzgeçleri atlanır).
+pub(super) struct GorevSonuc {
+    pub(super) pre: Option<crate::decode::lr::LrCdefBackup>,
+}
+
+/// Kareyi görev grafiğiyle çözer: karo × SB satırı görevleri ve süzgeç zinciri; deblocking,
+/// CDEF ve LR burada biter. `tmvs` boş değilse kaydedilen temporal ızgaradır.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn kare_coz(
-    dec: &mut Dec<'_>,
-    hdr: &FrameHeader,
-    tiles: &[&[u8]],
-    cdf_in: &CdfContext,
+pub(super) fn kare_coz<'g>(
+    dec: &'g mut Dec<'_>,
+    hdr: &'g FrameHeader,
+    tiles: &'g [&'g [u8]],
+    cdf_in: &'g CdfContext,
     tile_cdfs: &mut Vec<CdfContext>,
     tmvs: &mut [TemporalBlock],
     tmvs_stride: usize,
-    pool: &crate::thread::WorkerPool,
-    cancel: Option<Arc<AtomicBool>>,
-) -> Result<()> {
+    butce: &'g Butce,
+    work_bufs: &mut WorkFrameBufs,
+    filtreler: (bool, bool, bool),
+    pool: &'g crate::thread::WorkerPool,
+) -> Result<GorevSonuc> {
     let n_rows = usize::from(hdr.tiling.rows);
     let n_cols = usize::from(hdr.tiling.cols);
     let keyframe = matches!(hdr.frame_type, FrameType::Key | FrameType::Intra);
-    let max_sb_rows = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
+    let sbh = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
     let max_sb_cols = (dec.bw + dec.sb_step - 1) >> dec.sb_shift;
     let mut karolar = Vec::new();
     karolar
         .try_reserve_exact(n_rows * n_cols)
         .map_err(|_| Error::AllocationFailed {
-            requested: n_rows * n_cols * core::mem::size_of::<KaroYuvasi>(),
+            requested: n_rows * n_cols * core::mem::size_of::<KaroYuvasi<'_>>(),
         })?;
     let mut ilk = Vec::new();
-    let mut toplam = 0usize;
+    let mut toplam = sbh;
     for tile_row in 0..n_rows {
         let s0 = usize::from(hdr.tiling.row_start_sb[tile_row]);
-        let s1 = usize::from(hdr.tiling.row_start_sb[tile_row + 1]).min(max_sb_rows);
+        let s1 = usize::from(hdr.tiling.row_start_sb[tile_row + 1]).min(sbh);
         let row_start = s0 << dec.sb_shift;
         let row_end_sb4 = s1 << dec.sb_shift;
         let row_end = row_end_sb4.min(dec.bh);
@@ -394,14 +562,12 @@ pub(super) fn kare_coz(
             let col_start = c0 << dec.sb_shift;
             let col_end_sb4 = c1 << dec.sb_shift;
             let t = karolar.len();
-            if s0 < s1 {
-                ilk.push(Gorev {
-                    s: s0 as u32,
-                    tur: GorevTuru::Karo,
-                    karo: t as u32,
-                });
-                toplam += s1 - s0;
-            }
+            ilk.push(Gorev {
+                s: s0 as u32,
+                tur: GorevTuru::Karo,
+                karo: t as u32,
+            });
+            toplam += s1 - s0;
             karolar.push(KaroYuvasi {
                 bilgi: KaroBilgi {
                     tile_row,
@@ -416,122 +582,136 @@ pub(super) fn kare_coz(
                     s1,
                     tile_segmap_stride: col_end_sb4.saturating_sub(col_start).max(32),
                 },
-                data: crate::frame::butce::kopya_vec(tiles[t])?,
+                data: tiles[t],
                 is: Mutex::new(None),
             });
         }
     }
-    let graf = Arc::new(KareGrafigi {
-        ortak: Arc::new(KareOrtak {
-            seq: dec.seq.clone(),
-            hdr: dec.hdr.clone(),
-            dsp: *dec.dsp,
-            refs: dec.refs.clone(),
-            prev_segmap: dec.prev_segmap.as_ref().map(Arc::clone),
-            cancel,
-            sabit: dec.kare_sabit(),
-        }),
-        pic_meta: PicBuf {
-            data: [Vec::new(), Vec::new(), Vec::new()],
-            ..dec.pic
-        },
-        lf_meta: dec
-            .lf
-            .as_ref()
-            .map(crate::decode::loopfilter::LfFrame::meta_template),
-        cdef_meta: crate::decode::cdef::CdefState {
-            noskip: Vec::new(),
-            noskip_stride: dec.cdef_state.noskip_stride,
-            noskip_h: dec.cdef_state.noskip_h,
-            noskip_x_base: 0,
-            noskip_y_base: 0,
-            idx64: Vec::new(),
-            sb64w: dec.cdef_state.sb64w,
-            sb64_x_base: 0,
-            sb64_y_base: 0,
-        },
-        lr_meta: dec
-            .lr
-            .as_ref()
-            .map(crate::decode::lr::LrState::fork_for_tile),
-        refmvs_meta: dec
-            .refmvs
-            .fork_for_tile(TileBounds::default(), false, Vec::new())?,
+    if sbh > 0 {
+        ilk.push(Gorev {
+            s: 0,
+            tur: GorevTuru::Suzgec,
+            karo: 0,
+        });
+    }
+    let mut satirlar = Vec::new();
+    satirlar
+        .try_reserve_exact(sbh)
+        .map_err(|_| Error::AllocationFailed {
+            requested: sbh * core::mem::size_of::<SatirYuvasi>(),
+        })?;
+    satirlar.extend((0..sbh).map(|_| SatirYuvasi {
+        gelen: AtomicU32::new(0),
+        yatan: Mutex::new(Vec::new()),
+    }));
+    let kare = KareBaglami {
+        seq: dec.seq,
+        hdr: dec.hdr,
+        dsp: dec.dsp,
+        refs: dec.refs,
+        prev_segmap: dec.prev_segmap.as_ref().map(Arc::clone),
+        cancel: dec.cancel,
+        sabit: dec.kare_sabit(),
+    };
+    let pic_meta = PicBuf {
+        data: [Vec::new(), Vec::new(), Vec::new()],
+        ..dec.pic
+    };
+    let lf_meta = dec
+        .lf
+        .as_ref()
+        .map(crate::decode::loopfilter::LfFrame::meta_template);
+    let cdef_meta = crate::decode::cdef::CdefState {
+        noskip: Vec::new(),
+        noskip_stride: dec.cdef_state.noskip_stride,
+        noskip_h: dec.cdef_state.noskip_h,
+        noskip_x_base: 0,
+        noskip_y_base: 0,
+        idx64: Vec::new(),
+        sb64w: dec.cdef_state.sb64w,
+        sb64_x_base: 0,
+        sb64_y_base: 0,
+    };
+    let lr_meta = dec
+        .lr
+        .as_ref()
+        .map(crate::decode::lr::LrState::fork_for_tile);
+    let refmvs_meta = dec
+        .refmvs
+        .fork_for_tile(TileBounds::default(), false, Vec::new())?;
+    let suz = StSuzgec::kur(dec, hdr, butce, work_bufs, filtreler)?;
+    let n_karo = karolar.len();
+    let graf = KareGrafigi {
+        kare,
+        pic_meta,
+        lf_meta,
+        cdef_meta,
+        lr_meta,
+        refmvs_meta,
         karolar,
-        cdf_in: cdf_in.clone(),
+        satirlar,
+        n_cols: n_cols as u32,
+        sbh,
+        suz_ilerleme: AtomicUsize::new(0),
+        sahip: Mutex::new(Sahip { dec, suz }),
+        cdf_in,
         keyframe,
         need_refmvs: !keyframe || hdr.allow_intrabc,
         need_segmap: hdr.segmentation.enabled && hdr.segmentation.update_map,
         sr_mul: if hdr.width[0] != hdr.width[1] { 2 } else { 1 },
-        havuz: pool.buf_pool_arc(),
+        havuz: pool.buf_pool(),
+        hata_var: AtomicBool::new(false),
         hata_ilk: AtomicUsize::new(usize::MAX),
         hata: Mutex::new(None),
-    });
-    let z = Arc::new(Zamanlayici::new(ilk, toplam));
-    let n_isci = pool.n_threads().min(graf.karolar.len()).max(1);
-    {
-        let (g, z) = (Arc::clone(&graf), Arc::clone(&z));
-        pool.execute_indexed(n_isci, move |_wid, _i| {
-            let mut scratch: Option<Scratch> = None;
-            z.isci(&*g, &mut scratch);
-            Ok(())
-        })?;
-    }
-    if let Some((_, e)) = graf.hata.lock().take() {
+    };
+    let z = Zamanlayici::new(ilk, toplam);
+    // Karo zincirleri + süzgeç zinciri kadar işçi (çağıran dahil; dav1d n_fc = 1).
+    let n_isci = pool.n_threads().min(n_karo + 1).max(1);
+    let guard = pool.acquire_scope_workers(n_isci - 1);
+    let run = || {
+        let mut scratch: Option<Scratch> = None;
+        z.isci(&graf, &mut scratch);
+    };
+    let panikledi = pool.scoped_run(guard.total_threads() - 1, &run);
+    drop(guard);
+    let KareGrafigi {
+        karolar,
+        sahip,
+        hata,
+        ..
+    } = graf;
+    let Sahip { dec, suz } = sahip.into_inner();
+    let pre = suz.yedek_al();
+    if let Some((_, e)) = hata.into_inner() {
         return Err(e);
+    }
+    if panikledi {
+        return Err(Error::InvalidState("paralel işçi görevi panikledi"));
     }
     if !z.bitti() {
         return Err(Error::InvalidState("görev grafiği tamamlanmadı"));
     }
-    birlestir(dec, &graf, hdr, tile_cdfs, tmvs, tmvs_stride)?;
+    kare_sonu(dec, hdr, &karolar, tile_cdfs, tmvs, tmvs_stride);
     M4D_MT_KARE.fetch_add(1, Ordering::Relaxed);
-    Ok(())
+    Ok(GorevSonuc { pre })
 }
 
-/// Satır parçalarını ve karo durumlarını kareye birleştirir (karo sırası, artan satır).
-fn birlestir(
+/// Karo durumlarından kare sonu verileri: segment haritası, temporal MV ızgarası, sayaçlar,
+/// güncelleme karosunun CDF'si.
+fn kare_sonu(
     dec: &mut Dec<'_>,
-    graf: &KareGrafigi,
     hdr: &FrameHeader,
+    karolar: &[KaroYuvasi<'_>],
     tile_cdfs: &mut Vec<CdfContext>,
     tmvs: &mut [TemporalBlock],
     tmvs_stride: usize,
-) -> Result<()> {
-    let n_tiles = graf.karolar.len();
-    let upd = usize::from(hdr.tiling.update).min(n_tiles.saturating_sub(1));
-    let (w4, h4) = (dec.w4, dec.h4);
-    for (t, yuva) in graf.karolar.iter().enumerate() {
+) {
+    let upd = usize::from(hdr.tiling.update).min(karolar.len().saturating_sub(1));
+    for (t, yuva) in karolar.iter().enumerate() {
         let b = yuva.bilgi;
-        let Some(mut isi) = yuva.is.lock().take() else {
+        let Some(isi) = yuva.is.lock().take() else {
             continue;
         };
-        for p in isi.parcalar.drain(..) {
-            dec.pic
-                .merge_tile_from(&p.pic, p.y0, p.y1_sb, b.col_start, b.col_end_sb4);
-            if let (Some(dst), Some(src)) = (dec.lf.as_mut(), p.lf.as_ref()) {
-                // Sonraki karo satırının LF üst bağlamı (`row_lpf`) yalnız son satır parçasında
-                // dolu; diğer parçalarda bu kopya atlanır (geçersiz karo satırı indisi).
-                let tr = if p.son { b.tile_row } else { usize::MAX >> 1 };
-                dst.merge_tile_from(
-                    src,
-                    tr,
-                    b.tile_col,
-                    p.y0.min(h4),
-                    p.y1.min(h4),
-                    b.col_start.min(w4),
-                    b.col_end.min(w4),
-                );
-            }
-            dec.cdef_state
-                .merge_tile_from(&p.cdef, p.y0, p.y1, b.col_start, b.col_end);
-            if let (Some(dst), Some(src)) = (dec.lr.as_mut(), p.lr.as_ref()) {
-                dst.merge_tile_from(src);
-            }
-            let [py, pu, pv] = p.pic.data;
-            graf.havuz.put_tile_px(py);
-            graf.havuz.put_tile_px(pu);
-            graf.havuz.put_tile_px(pv);
-        }
         if !isi.segmap.is_empty() {
             let segmap_stride = dec.segmap_stride;
             let sy0 = b.row_start.min(dec.bh);
@@ -565,5 +745,4 @@ fn birlestir(
             tile_cdfs.push(kd.cdf().clone());
         }
     }
-    Ok(())
 }

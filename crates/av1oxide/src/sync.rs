@@ -37,6 +37,12 @@ mod imp {
             self.0.lock()
         }
 
+        /// Kilit boştaysa alır; doluysa beklemeden `None` döner.
+        #[inline]
+        pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+            self.0.try_lock()
+        }
+
         /// Kilidi tüketerek iç değeri kilitsiz biçimde döndürür.
         #[inline]
         pub(crate) fn into_inner(self) -> T {
@@ -101,6 +107,17 @@ mod imp {
             self.0
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
+        }
+
+        /// Kilit boştaysa alır (zehirlenmişse iç veriyi kurtarır); doluysa `None` döner.
+        #[inline]
+        #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+        pub(crate) fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+            match self.0.try_lock() {
+                Ok(g) => Some(g),
+                Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => None,
+            }
         }
 
         /// Kilidi tüketerek iç değeri döndürür.
