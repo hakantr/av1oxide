@@ -151,8 +151,13 @@ const _: fn() = || {
 
 impl KaroDurumu {
     /// Karonun bütün SB satırları çözüldü mü?
-    fn bitti(&self) -> bool {
+    pub(super) fn bitti(&self) -> bool {
         self.sby >= self.row_end_sb
+    }
+
+    /// Karonun (son satırdan sonra kare sonu) CDF bağlamı.
+    pub(super) fn cdf(&self) -> &CdfContext {
+        &self.cdf
     }
 }
 
@@ -178,7 +183,7 @@ enum Yerlesim {
 impl<'a> Dec<'a> {
     /// Karo durumunu kurar (dav1d `setup_tile`, `decode.c:2468`). `cdf`, giriş bağlamıyla
     /// tazelenmiş karo bağlamıdır.
-    fn karo_durumu_kur(
+    pub(super) fn karo_durumu_kur(
         &mut self,
         tile_row: usize,
         tile_col: usize,

@@ -27,6 +27,8 @@ pub mod cdef;
 pub mod coef;
 pub mod edge_tree;
 pub mod filmgrain;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) mod gorev;
 pub mod intra;
 pub mod ipred_prepare;
 pub mod loopfilter;

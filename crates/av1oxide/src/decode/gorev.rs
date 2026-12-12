@@ -1,0 +1,398 @@
+//! Kare içi görev zamanlayıcısı (M4-D K4 adım 2 §1.2–1.5; dav1d `thread_task.c`).
+//!
+//! * **Tek kuyruk** (dav1d `ttd->lock` + `f->task_thread.task_head`): bekleyen görevler anahtar
+//!   sırasıyla (`s`, tür, karo) tutulur. İşçi kilit altında ilk **hazır** görevi çıkarır; hazırlık
+//!   denetimi ([`Grafik::hazir`]) yalnız atomik yükleme yapar. Hazır olmayan görev yerinde kalır
+//!   (yeniden kuyruk), işçi bloklanmaz; görev gövdesinde bekleme yoktur.
+//! * **Kilitsiz devam** (dav1d `goto found_unlocked`): [`Grafik::yurut`] aynı zincirin sıradaki
+//!   görevini döndürürse işçi kuyruğa dönmeden onu sürer.
+//! * **Tek uyandırma** (dav1d `cond_signaled`): bir anda en çok bir uyandırma yoldadır. Görevi alan
+//!   işçi başka hazır görev görürse bir sonrakini uyandırır (zincir); kilit dışı ilerleme yayını
+//!   [`Zamanlayici::uyandir_gerekirse`] çağırır. `notify_all` yalnız kare bitişindedir.
+//!
+//! ## Kayıp uyandırma yok
+//!
+//! Uyandıran: ilerleme yayını → `fence(SeqCst)` → `uyandiriliyor.swap(true)`; `false` gördüyse
+//! kilidi alıp bırakır (tarayan işçiyle sıralanır) ve `notify_one`. Park eden işçi (kilit altında):
+//! `uyandiriliyor = false` → `fence(SeqCst)` → yeniden tarama → yoksa `wait`; uyanınca bayrağı
+//! yine temizler ve çitten sonra tarar. İki çit `SeqCst` toplam sırasında sıralanır: işçinin çiti
+//! önceyse uyandıran `false` görür ve bildirir (işçi ya bekliyordur ya kilidi bırakınca bekler);
+//! uyandıranın çiti önceyse işçinin taraması yayını görür. `loom` modeli (`loom_modeli`) iki işçi,
+//! iki karo × iki satır ve süzgeç zinciriyle bütün serpiştirmeleri dener.
+
+#![forbid(unsafe_code)]
+
+use alloc::vec::Vec;
+
+#[cfg(not(loom))]
+use crate::sync::{Condvar, Mutex};
+#[cfg(not(loom))]
+use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+
+#[cfg(loom)]
+use loom::sync::atomic::{AtomicBool, AtomicUsize, Ordering, fence};
+#[cfg(loom)]
+use loom_sarmal::{Condvar, Mutex};
+
+#[cfg(loom)]
+mod loom_sarmal {
+    pub(super) struct Mutex<T>(loom::sync::Mutex<T>);
+    impl<T> Mutex<T> {
+        pub(super) fn new(v: T) -> Self {
+            Self(loom::sync::Mutex::new(v))
+        }
+        pub(super) fn lock(&self) -> loom::sync::MutexGuard<'_, T> {
+            self.0.lock().unwrap()
+        }
+    }
+    pub(super) struct Condvar(loom::sync::Condvar);
+    impl Condvar {
+        pub(super) fn new() -> Self {
+            Self(loom::sync::Condvar::new())
+        }
+        pub(super) fn wait<'a, T>(
+            &self,
+            g: loom::sync::MutexGuard<'a, T>,
+        ) -> loom::sync::MutexGuard<'a, T> {
+            self.0.wait(g).unwrap()
+        }
+        pub(super) fn notify_one(&self) {
+            self.0.notify_one();
+        }
+        pub(super) fn notify_all(&self) {
+            self.0.notify_all();
+        }
+    }
+}
+
+/// Görev türü; anahtar sırasında aynı `s`'de `Karo` (kritik yol) `Suzgec`'ten önce gelir.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum GorevTuru {
+    /// Karo `karo`'nun SB satırı `s` (dav1d `TILE_RECONSTRUCTION`).
+    Karo,
+    /// SB satırı `s`'nin süzgeç zinciri (dav1d `DEBLOCK_COLS … LR`).
+    #[cfg_attr(not(test), allow(dead_code, reason = "§7.3 Suzgec(s) görevi"))]
+    Suzgec,
+}
+
+/// Görev; alan sırası kuyruk önceliğidir (dav1d `insert_tasks`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Gorev {
+    pub(crate) s: u32,
+    pub(crate) tur: GorevTuru,
+    pub(crate) karo: u32,
+}
+
+/// Görev grafiği: hazırlık denetimi ve yürütme.
+pub(crate) trait Grafik: Sync {
+    /// İşçi başına sahipli bağlam (dav1d `Dav1dTaskContext`).
+    type Isci;
+    /// Görev hazır mı? Kilit altında çağrılır; yalnız atomik yükleme yapmalıdır.
+    fn hazir(&self, g: &Gorev) -> bool;
+    /// Görevi kilitsiz yürütür. Dönüş: aynı zincirde kilitsiz sürdürülecek sıradaki görev.
+    /// Tamamlanan her görev için tam bir kez [`Zamanlayici::tamamla`] çağrılmalıdır.
+    fn yurut(&self, g: Gorev, z: &Zamanlayici, isci: &mut Self::Isci) -> Option<Gorev>;
+}
+
+struct Durum {
+    /// Anahtar sırasıyla bekleyen görevler (karo sayısı + süzgeç yuvası kadar küçük).
+    bekleyen: Vec<Gorev>,
+    bitti: bool,
+}
+
+/// Bir karenin görev kuyruğu (n_fc = 1; D4'te kareler dizisi).
+pub(crate) struct Zamanlayici {
+    kilit: Mutex<Durum>,
+    cv: Condvar,
+    uyandiriliyor: AtomicBool,
+    /// Tamamlanmamış görev sayısı; sıfıra inince kare biter.
+    kalan: AtomicUsize,
+}
+
+impl Zamanlayici {
+    /// `gorevler` başlangıç kuyruğu (sıralanır), `kalan` toplam görev sayısı.
+    pub(crate) fn new(mut gorevler: Vec<Gorev>, kalan: usize) -> Self {
+        gorevler.sort_unstable();
+        Self {
+            kilit: Mutex::new(Durum {
+                bekleyen: gorevler,
+                bitti: kalan == 0,
+            }),
+            cv: Condvar::new(),
+            uyandiriliyor: AtomicBool::new(false),
+            kalan: AtomicUsize::new(kalan),
+        }
+    }
+
+    /// Görevi kuyruğa ekler (dav1d `add_pending`) ve gerekirse bir işçi uyandırır.
+    #[cfg_attr(not(test), allow(dead_code, reason = "§7.3 Suzgec(s) görevi"))]
+    pub(crate) fn ekle(&self, g: Gorev) {
+        {
+            let mut k = self.kilit.lock();
+            let i = k.bekleyen.partition_point(|x| *x < g);
+            k.bekleyen.insert(i, g);
+        }
+        self.uyandir_gerekirse();
+    }
+
+    /// `n` görev tamamlandı; son görevde kare biter ve bütün işçiler serbest kalır.
+    pub(crate) fn tamamla(&self, n: usize) {
+        if n == 0 {
+            return;
+        }
+        if self.kalan.fetch_sub(n, Ordering::AcqRel) == n {
+            self.kilit.lock().bitti = true;
+            self.cv.notify_all();
+        }
+    }
+
+    /// Kare bitti mi (bütün görevler tamamlandı)?
+    pub(crate) fn bitti(&self) -> bool {
+        self.kalan.load(Ordering::Acquire) == 0
+    }
+
+    /// Kilit dışı ilerleme yayınından sonra (dav1d `signal_if_ready`).
+    pub(crate) fn uyandir_gerekirse(&self) {
+        fence(Ordering::SeqCst);
+        if !self.uyandiriliyor.swap(true, Ordering::SeqCst) {
+            drop(self.kilit.lock());
+            self.cv.notify_one();
+        }
+    }
+
+    /// İşçi döngüsü (dav1d `dav1d_worker_task`): kare bitene dek hazır görevleri yürütür.
+    pub(crate) fn isci<G: Grafik>(&self, graf: &G, isci: &mut G::Isci) {
+        let mut k = self.kilit.lock();
+        loop {
+            if k.bitti {
+                return;
+            }
+            if let Some(i) = k.bekleyen.iter().position(|g| graf.hazir(g)) {
+                let g = k.bekleyen.remove(i);
+                // dav1d `unlock_and_signal`: başka hazır görev varsa bir işçi daha uyandır.
+                let sinyal = k.bekleyen.iter().any(|g| graf.hazir(g))
+                    && !self.uyandiriliyor.swap(true, Ordering::SeqCst);
+                drop(k);
+                if sinyal {
+                    self.cv.notify_one();
+                }
+                let mut sira = Some(g);
+                while let Some(g) = sira {
+                    sira = graf.yurut(g, self, isci);
+                }
+                k = self.kilit.lock();
+                continue;
+            }
+            // Park: bayrağı temizle, çitten sonra yeniden tara; yoksa bekle.
+            self.uyandiriliyor.store(false, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+            if k.bitti || k.bekleyen.iter().any(|g| graf.hazir(g)) {
+                continue;
+            }
+            k = self.cv.wait(k);
+            self.uyandiriliyor.store(false, Ordering::SeqCst);
+            fence(Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(all(test, not(loom), feature = "std", not(target_arch = "wasm32")))]
+mod testler {
+    use super::*;
+    use alloc::sync::Arc;
+    use core::sync::atomic::AtomicU32;
+
+    /// Oyuncak grafik: `n_karo` karo × `n_s` satır zinciri + süzgeç zinciri (`Suzgec(s)` bütün
+    /// karolar `s`yi bitirince ve `Suzgec(s − 1)`den sonra). Sıra ihlali paniğe yol açar.
+    struct Oyuncak {
+        n_s: u32,
+        ilerleme: Vec<AtomicU32>,
+        suz: AtomicU32,
+        sira: crate::sync::Mutex<Vec<Gorev>>,
+    }
+
+    impl Grafik for Oyuncak {
+        type Isci = ();
+        fn hazir(&self, g: &Gorev) -> bool {
+            match g.tur {
+                GorevTuru::Karo => true,
+                GorevTuru::Suzgec => {
+                    self.suz.load(Ordering::Acquire) == g.s
+                        && self
+                            .ilerleme
+                            .iter()
+                            .all(|p| p.load(Ordering::Acquire) > g.s)
+                }
+            }
+        }
+        fn yurut(&self, g: Gorev, z: &Zamanlayici, _: &mut ()) -> Option<Gorev> {
+            self.sira.lock().push(g);
+            match g.tur {
+                GorevTuru::Karo => {
+                    let p = &self.ilerleme[g.karo as usize];
+                    assert_eq!(p.load(Ordering::Relaxed), g.s);
+                    p.store(g.s + 1, Ordering::Release);
+                    z.tamamla(1);
+                    z.uyandir_gerekirse();
+                    (g.s + 1 < self.n_s).then_some(Gorev { s: g.s + 1, ..g })
+                }
+                GorevTuru::Suzgec => {
+                    assert!(
+                        self.ilerleme
+                            .iter()
+                            .all(|p| p.load(Ordering::Acquire) > g.s)
+                    );
+                    self.suz.store(g.s + 1, Ordering::Release);
+                    if g.s + 1 < self.n_s {
+                        z.ekle(Gorev { s: g.s + 1, ..g });
+                    }
+                    z.tamamla(1);
+                    None
+                }
+            }
+        }
+    }
+
+    fn kos(n_karo: u32, n_s: u32, n_isci: usize) {
+        let graf = Arc::new(Oyuncak {
+            n_s,
+            ilerleme: (0..n_karo).map(|_| AtomicU32::new(0)).collect(),
+            suz: AtomicU32::new(0),
+            sira: crate::sync::Mutex::new(Vec::new()),
+        });
+        let mut ilk: Vec<Gorev> = (0..n_karo)
+            .map(|k| Gorev {
+                s: 0,
+                tur: GorevTuru::Karo,
+                karo: k,
+            })
+            .collect();
+        ilk.push(Gorev {
+            s: 0,
+            tur: GorevTuru::Suzgec,
+            karo: 0,
+        });
+        let z = Arc::new(Zamanlayici::new(ilk, (n_karo * n_s + n_s) as usize));
+        std::thread::scope(|sc| {
+            for _ in 0..n_isci {
+                let (g, z) = (Arc::clone(&graf), Arc::clone(&z));
+                sc.spawn(move || z.isci(&*g, &mut ()));
+            }
+        });
+        assert!(z.bitti());
+        let sira = graf.sira.lock();
+        assert_eq!(sira.len(), (n_karo * n_s + n_s) as usize);
+        assert_eq!(graf.suz.load(Ordering::Relaxed), n_s);
+    }
+
+    #[test]
+    fn grafik_tamamlanir_ve_bagimliliklar_korunur() {
+        for n_isci in [1, 2, 3, 8] {
+            for _ in 0..50 {
+                kos(3, 7, n_isci);
+            }
+        }
+        kos(1, 1, 4);
+    }
+
+    #[test]
+    fn bos_kare_hemen_biter() {
+        let z = Zamanlayici::new(Vec::new(), 0);
+        let graf = Oyuncak {
+            n_s: 0,
+            ilerleme: Vec::new(),
+            suz: AtomicU32::new(0),
+            sira: crate::sync::Mutex::new(Vec::new()),
+        };
+        z.isci(&graf, &mut ());
+        assert!(z.bitti());
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_modeli {
+    use super::*;
+    use loom::sync::Arc;
+    use loom::sync::atomic::AtomicU32;
+
+    struct Oyuncak {
+        ilerleme: [AtomicU32; 2],
+        suz: AtomicU32,
+    }
+
+    const N_S: u32 = 2;
+
+    impl Grafik for Oyuncak {
+        type Isci = ();
+        fn hazir(&self, g: &Gorev) -> bool {
+            match g.tur {
+                GorevTuru::Karo => true,
+                GorevTuru::Suzgec => {
+                    self.suz.load(Ordering::Acquire) == g.s
+                        && self
+                            .ilerleme
+                            .iter()
+                            .all(|p| p.load(Ordering::Acquire) > g.s)
+                }
+            }
+        }
+        fn yurut(&self, g: Gorev, z: &Zamanlayici, _: &mut ()) -> Option<Gorev> {
+            match g.tur {
+                GorevTuru::Karo => {
+                    self.ilerleme[g.karo as usize].store(g.s + 1, Ordering::Release);
+                    z.tamamla(1);
+                    z.uyandir_gerekirse();
+                    (g.s + 1 < N_S).then_some(Gorev { s: g.s + 1, ..g })
+                }
+                GorevTuru::Suzgec => {
+                    assert!(
+                        self.ilerleme
+                            .iter()
+                            .all(|p| p.load(Ordering::Acquire) > g.s)
+                    );
+                    self.suz.store(g.s + 1, Ordering::Release);
+                    if g.s + 1 < N_S {
+                        z.ekle(Gorev { s: g.s + 1, ..g });
+                    }
+                    z.tamamla(1);
+                    None
+                }
+            }
+        }
+    }
+
+    /// İki işçi, iki karo × iki satır, süzgeç zinciri: kilitlenme ve kayıp uyandırma yok.
+    #[test]
+    fn iki_isci_iki_karo_suzgec_zinciri() {
+        loom::model(|| {
+            let graf = Arc::new(Oyuncak {
+                ilerleme: [AtomicU32::new(0), AtomicU32::new(0)],
+                suz: AtomicU32::new(0),
+            });
+            let ilk = alloc::vec![
+                Gorev {
+                    s: 0,
+                    tur: GorevTuru::Karo,
+                    karo: 0
+                },
+                Gorev {
+                    s: 0,
+                    tur: GorevTuru::Karo,
+                    karo: 1
+                },
+                Gorev {
+                    s: 0,
+                    tur: GorevTuru::Suzgec,
+                    karo: 0
+                },
+            ];
+            let z = Arc::new(Zamanlayici::new(ilk, (2 * N_S + N_S) as usize));
+            let (g2, z2) = (Arc::clone(&graf), Arc::clone(&z));
+            let t = loom::thread::spawn(move || z2.isci(&*g2, &mut ()));
+            z.isci(&*graf, &mut ());
+            t.join().unwrap();
+            assert!(z.bitti());
+            assert_eq!(graf.suz.load(Ordering::Relaxed), N_S);
+        });
+    }
+}

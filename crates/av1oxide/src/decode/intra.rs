@@ -71,9 +71,13 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 mod baglam;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+mod gorev_karesi;
 mod iki_gecis;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod sb_dongusu;
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) use gorev_karesi::{m4d_mt_ayarla, m4d_mt_kare_sayisi};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) use sb_dongusu::{m4d_kare_sayisi, m4d_kipi_ayarla};
 
@@ -552,6 +556,57 @@ impl PicBuf {
             y_base: [y0_y, y0_uv, y0_uv],
             alloc_w: col_end_4 * 4,
             alloc_h: row_end_4 * 4,
+            ..*self
+        })
+    }
+
+    /// Karo × SB satırı şeridi (M4-D K4 adım 2a): luma satırları `[y0, y1)`, sütunlar karonun
+    /// `[col_start_4, col_end_4)` aralığı. [`Self::fork_for_tile_havuzlu`] ile aynı adım ve kuyruk
+    /// kuralı; yükseklik 128'e değil 8'e yuvarlanır (şerit bir SB satırı + üst kenar satırlarıdır).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn serit(
+        &self,
+        y0: usize,
+        y1: usize,
+        col_start_4: usize,
+        col_end_4: usize,
+        havuz: Option<&DecodeBufPool>,
+    ) -> Result<Self> {
+        use crate::frame::butce::zeroed_vec;
+        let tampon = |len: usize| -> Result<Vec<u8>> {
+            if let Some(h) = havuz {
+                let v = h.take_tile_px(len);
+                if v.len() == len {
+                    return Ok(v);
+                }
+            }
+            zeroed_vec(len)
+        };
+        let x0_y = col_start_4 * 4;
+        let x0_uv = x0_y >> self.ss_hor;
+        let y0_uv = y0 >> self.ss_ver;
+        let tile_w_luma = ((col_end_4 * 4).saturating_sub(x0_y).max(128) + 127) & !127;
+        let h_luma = (y1.saturating_sub(y0) + 7) & !7;
+        let y_stride = crate::frame::kume_dolgulu_adim(tile_w_luma * self.bpp, 64)?;
+        let uv_stride = if self.has_chroma {
+            crate::frame::kume_dolgulu_adim((tile_w_luma >> self.ss_hor) * self.bpp, 64)?
+        } else {
+            0
+        };
+        let kuyruk = crate::dsp::mc::MC_KUYRUK;
+        let y_len = y_stride * (h_luma + 1) + kuyruk;
+        let uv_len = if self.has_chroma {
+            uv_stride * ((h_luma >> self.ss_ver) + 1) + kuyruk
+        } else {
+            0
+        };
+        Ok(Self {
+            data: [tampon(y_len)?, tampon(uv_len)?, tampon(uv_len)?],
+            stride: [y_stride, uv_stride, uv_stride],
+            x_base: [x0_y, x0_uv, x0_uv],
+            y_base: [y0, y0_uv, y0_uv],
+            alloc_w: col_end_4 * 4,
+            alloc_h: y1,
             ..*self
         })
     }
@@ -12770,6 +12825,18 @@ pub(crate) fn decode_frame(
         && sb_dongusu::uygun(hdr);
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let st_duzen = false;
+    // M4-D K4 adım 2 görev grafiği (`AV1OXIDE_M4D_MT=1`): paralel havuzda karo × SB satırı
+    // görevleri (bkz. `gorev_karesi`). `max_frame_delay = 1` (erken yayın yok) karelerinde.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    let gorevli = pool.is_parallel()
+        && !trace_active
+        && !iki_gecis
+        && !has_limit
+        && !probe::enabled()
+        && erken.is_none()
+        && gorev_karesi::uygun(hdr);
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let gorevli = false;
     let mut dec = Dec::new(
         seq,
         hdr,
@@ -12779,7 +12846,7 @@ pub(crate) fn decode_frame(
         &mut work_bufs,
         buf_pool,
         butce,
-        parallel_tiles,
+        parallel_tiles || gorevli,
         strict_std_compliance,
         Some(pool),
         cancel.map(|c| &**c),
@@ -12817,7 +12884,7 @@ pub(crate) fn decode_frame(
     let run_cdef = inloop_filters.contains(crate::api::InloopFilters::CDEF) && !dt.cdef_off;
     let run_lr = inloop_filters.contains(crate::api::InloopFilters::RESTORATION) && !dt.lr_off;
     // SB satırı boru hattı: son süzgeçler giriş çözümüyle örtüşür (bkz. `decode::sbpipe`).
-    let boru = if parallel_tiles || n_tiles != 1 || trace_active || iki_gecis {
+    let boru = if parallel_tiles || gorevli || n_tiles != 1 || trace_active || iki_gecis {
         None
     } else {
         boru_uygun(&dec, hdr, pool, run_deblock, run_cdef, run_lr)
@@ -12930,7 +12997,25 @@ pub(crate) fn decode_frame(
     // Kare sonu bağlamı yalnız `tiling.update` karosundan türetilir; diğer
     // karoların bağlamı saklanmaz (dav1d `decode.c:3317-3320`).
     let mut tile_cdfs: Vec<CdfContext> = butce.kapasite(1)?;
-    if parallel_tiles {
+    if gorevli {
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        {
+            if save_tmvs {
+                tmvs = allocate_tmvs()?;
+            }
+            gorev_karesi::kare_coz(
+                &mut dec,
+                hdr,
+                tiles,
+                &cdf_in,
+                &mut tile_cdfs,
+                &mut tmvs,
+                tmvs_stride,
+                pool,
+                cancel.cloned(),
+            )?;
+        }
+    } else if parallel_tiles {
         if save_tmvs {
             tmvs = allocate_tmvs()?;
         }
@@ -13207,7 +13292,7 @@ pub(crate) fn decode_frame(
         Some(kare_sonu_cdf(hdr, &cdf_in, &tile_cdfs)?)
     };
     // --- temporal MV ızgarası (dav1d `decode.c:2766, 3230-3236, 3720-3742`) --
-    if save_tmvs && !parallel_tiles && erken_bekci.is_none() && !st_duzen {
+    if save_tmvs && !parallel_tiles && !gorevli && erken_bekci.is_none() && !st_duzen {
         let sb_satiri = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
         tmvs = match dec
             .refmvs
