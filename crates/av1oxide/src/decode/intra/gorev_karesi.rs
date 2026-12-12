@@ -1079,9 +1079,12 @@ pub(super) fn kare_coz<'g>(
         scratchlar: Mutex::new(scratchlar),
     };
     let z = Zamanlayici::new(ilk, toplam);
-    // İşçi sayısı `n_threads` (çağıran dahil; dav1d n_fc = 1): satır süzgeç görevleri karo sayısından
-    // bağımsız paralellik verir.
-    let n_isci = pool.n_threads().max(1);
+    // İşçi sayısı (çağıran dahil; dav1d n_fc = 1): karo başına bir çözücü, süzgeç zinciri için bir ve
+    // her dört SB satırı için bir bölge işçisi, en çok `n_threads` (bölgeler karo sayısından bağımsız
+    // paralellik verir). Fazlası iş bulamaz ama kare başında uyanıp kare sonunda birleşir: küçük tek
+    // karolu karelerde (ccvb, fg10: 1 karo, 4–5 satır) `n_threads` işçi t16'da %15–22 gerilemeydi;
+    // 8K'da (4 karo, 34–68 satır) sınır `n_threads`tir (ölçüm: M4-D (b) işçi sınırı deneyi).
+    let n_isci = pool.n_threads().min(n_karo + 1 + sbh / 4).max(1);
     let guard = pool.acquire_scope_workers(n_isci - 1);
     let run = || {
         let mut isci = Isci {
