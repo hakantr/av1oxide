@@ -11895,6 +11895,13 @@ impl<'a> Dec<'a> {
     #[inline(always)]
     fn recon_b_inter_tahmin<const ICL: bool>(&mut self, bs: u8, b: &Av1Block) -> Result<()> {
         if b.comp_type != COMP_INTER_NONE {
+            if ICL
+                && (b.comp_type == COMP_INTER_AVG || b.comp_type == COMP_INTER_WEIGHTED_AVG)
+                && let Some(tok) = self.bdsp.mc_paketli8()
+                && self.recon_compound_avg_icl8(tok, bs, b)?
+            {
+                return Ok(());
+            }
             self.recon_b_inter_compound::<ICL>(bs, b)
         } else {
             let hizli =
@@ -11936,6 +11943,89 @@ impl<'a> Dec<'a> {
             self.recon_b_inter_tahmin::<false>(bs, b)?;
         }
         self.recon_b_inter_coefs(msac, cdf, bs, b)
+    }
+
+    /// Compound `avg` / `w_avg`, 8 bpc AVX512ICL hızlı gövdesi: warp, iz ve profil
+    /// kolu yok; çıktı [`Self::recon_b_inter_compound`] ile aynıdır. Koşullar
+    /// sağlanmazsa yan etkisiz `Ok(false)`; çağıran genel gövdeye düşer.
+    #[inline(never)]
+    fn recon_compound_avg_icl8(
+        &mut self,
+        tok: crate::cpu::Avx512IclToken,
+        bs: u8,
+        b: &Av1Block,
+    ) -> Result<bool> {
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (tok, bs, b);
+            Ok(false)
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (r0, r1) = (usize::from(b.ref0 as u8), usize::from(b.ref1 as u8));
+            if (b.inter_mode == 6 && (self.gmv_warp_allowed[r0] | self.gmv_warp_allowed[r1]))
+                || dsp_trace().frame_ok(self.frame_no)
+            {
+                return Ok(false);
+            }
+            let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
+            let (bw4, bh4) = (usize::from(b_dim[0]), usize::from(b_dim[1]));
+            let (lw, lh) = (bw4 * 4, bh4 * 4);
+            let wavg = b.comp_type == COMP_INTER_WEIGHTED_AVG;
+            let w = i32::from(self.jnt_weights[r0][r1]);
+            let planes = if self.has_chroma { 3 } else { 1 };
+            let mut tmp = core::mem::take(&mut self.scratch.compinter);
+            let avg = crate::dsp::x86::mc_bilesik_avx512::avg_fn(tok);
+            let w_avg = crate::dsp::x86::mc_bilesik_avx512::w_avg_fn(tok);
+            let bd = self.bd;
+            for pl in 0..planes {
+                let (pw, ph) = if pl == 0 {
+                    (lw, lh)
+                } else {
+                    (lw >> self.ss_hor, lh >> self.ss_ver)
+                };
+                let n = pw * ph;
+                if tmp.len() < 2 * n {
+                    self.scratch.compinter = tmp;
+                    return Ok(false);
+                }
+                for i in 0..2 {
+                    let r = self.mc_block::<true>(
+                        pl,
+                        if i == 0 { r0 } else { r1 },
+                        self.bx,
+                        self.by,
+                        bw4,
+                        bh4,
+                        b.mv[i],
+                        b.filter2d,
+                        McOut::Prep {
+                            tmp: &mut tmp[i * n..(i + 1) * n],
+                        },
+                    );
+                    if let Err(e) = r {
+                        self.scratch.compinter = tmp;
+                        return Err(e);
+                    }
+                }
+                let (dx, dy) = if pl == 0 {
+                    (self.bx * 4, self.by * 4)
+                } else {
+                    ((self.bx >> self.ss_hor) * 4, (self.by >> self.ss_ver) * 4)
+                };
+                let off = self.pic.off(pl, dx, dy);
+                let stride = self.pic.stride[pl];
+                let dst = &mut self.pic.data[pl][off..];
+                let (t1, t2) = (&tmp[..n], &tmp[n..2 * n]);
+                if wavg {
+                    w_avg(dst, stride, t1, t2, pw, ph, w, bd, 255);
+                } else {
+                    avg(dst, stride, t1, t2, pw, ph, bd, 255);
+                }
+            }
+            self.scratch.compinter = tmp;
+            Ok(true)
+        }
     }
 
     /// Compound tahmin (`recon_tmpl.c:1780-1905`).
