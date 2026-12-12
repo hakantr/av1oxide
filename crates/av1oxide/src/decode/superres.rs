@@ -341,6 +341,7 @@ pub(crate) fn upscale_lr_backup(
         data,
         stride,
         n_boundaries: src.n_boundaries,
+        k0: src.k0,
     })
 }
 

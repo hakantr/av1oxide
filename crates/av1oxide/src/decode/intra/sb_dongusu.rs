@@ -508,16 +508,13 @@ impl<'s> StSuzgec<'s> {
         self.pre
     }
 
-    /// Süzgeç adımı `k` (bkz. modül belgesi; `sbpipe::Tuketici::satir_suz_ve_sonrasi` sırası).
-    pub(super) fn adim(&mut self, dec: &mut Dec<'_>, k: usize) -> Result<()> {
-        let sb_px = 64usize << usize::from(dec.sb128);
-        // Süzgeçler tam kare penceresinde (`row0 == 0`).
-        let mut win = dec.pic.as_win();
+    /// Deblocking satırı `k`yi `win` penceresinde koşar (açıksa).
+    pub(super) fn lf_satiri(&self, dec: &mut Dec<'_>, win: &mut PicWin<'_>, k: usize) {
         if let (Some(lf), Some(starts)) = (dec.lf.as_mut(), self.lf_baslari.as_ref())
             && k < lf.sbh
         {
             lf.satir_suz(
-                &mut win,
+                win,
                 self.hdr,
                 dec.frame_no,
                 dec.bdsp.lf(),
@@ -527,9 +524,31 @@ impl<'s> StSuzgec<'s> {
                 self.uv_lvl,
             );
         }
+    }
+
+    /// Süzgeç adımı `k` (bkz. modül belgesi; `sbpipe::Tuketici::satir_suz_ve_sonrasi` sırası).
+    pub(super) fn adim(&mut self, dec: &mut Dec<'_>, k: usize) -> Result<()> {
+        let sb_px = 64usize << usize::from(dec.sb128);
+        // Pencere `dec.pic`i ödünç alırken `dec`in diğer alanları da gerekir: düzlem geçici olarak
+        // dışarı alınır (veri taşınmaz; yerinde geometri taşıyıcısı kalır).
+        let geo = dec.pic.geometri_bos();
+        let mut pic = core::mem::replace(&mut dec.pic, geo);
+        let sonuc = self.adim_pencerede(dec, &mut pic.as_win(), k, sb_px);
+        dec.pic = pic;
+        sonuc
+    }
+
+    fn adim_pencerede(
+        &mut self,
+        dec: &mut Dec<'_>,
+        win: &mut PicWin<'_>,
+        k: usize,
+        sb_px: usize,
+    ) -> Result<()> {
+        self.lf_satiri(dec, win, k);
         let son = k + 1 >= self.sbh;
         if let Some(pre) = self.pre.as_mut() {
-            pre.yakala_pencere(&win, k * sb_px, (k + 1) * sb_px);
+            pre.yakala_pencere(win, k * sb_px, (k + 1) * sb_px);
         }
         if let Some(cdef) = self.cdef.as_mut() {
             let bant = sb_px / 8;
@@ -537,7 +556,7 @@ impl<'s> StSuzgec<'s> {
             let b0 = if k == 0 { 0 } else { k * bant - 1 };
             let b1 = if son { n } else { (k + 1) * bant - 1 };
             cdef.bantlar(
-                &mut win,
+                win,
                 &dec.cdef_state,
                 &mut dec.tools,
                 dec.frame_no,
@@ -548,8 +567,8 @@ impl<'s> StSuzgec<'s> {
             && k < crate::decode::lr::sb_satir_sayisi(lr, dec.sb128)
         {
             crate::decode::lr::sb_satiri(
-                &mut win,
-                pre,
+                win,
+                crate::decode::lr::SinirYedegi::Kare(pre),
                 lr,
                 dec.sb128,
                 dec.bd,

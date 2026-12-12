@@ -435,6 +435,32 @@ impl CdefState {
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// Görev grafiğinde SB satırı `sby`nin süzgeç bölgesinin (`[sb_px·sby − 8, sb_px·(sby + 1) − 8)`,
+    /// [`CdefAkis::bolge`]) okuduğu CDEF girdilerinin kopyası: bir önceki satırın son 8×8 satırı dâhil.
+    /// Kopya kare dizinlemesini `noskip_y_base` / `sb64_y_base` ile korur.
+    pub(crate) fn satir_kopyasi(&self, sby: usize, sb_px: usize) -> crate::error::Result<Self> {
+        let n8 = sb_px / 8;
+        let n1 = ((sby + 1) * n8).min(self.noskip_h);
+        let n0 = (sby * n8).saturating_sub(1).min(n1);
+        let toplam64 = self.idx64.len() / self.sb64w.max(1);
+        let q1 = ((sby + 1) * sb_px).div_ceil(64).min(toplam64);
+        let q0 = ((sby * sb_px).saturating_sub(8) / 64).min(q1);
+        Ok(Self {
+            noskip: crate::frame::butce::kopya_vec(
+                &self.noskip[n0 * self.noskip_stride..n1 * self.noskip_stride],
+            )?,
+            noskip_stride: self.noskip_stride,
+            noskip_h: n1 - n0,
+            noskip_x_base: 0,
+            noskip_y_base: n0,
+            idx64: crate::frame::butce::kopya_vec(&self.idx64[q0 * self.sb64w..q1 * self.sb64w])?,
+            sb64w: self.sb64w,
+            sb64_x_base: 0,
+            sb64_y_base: q0,
+        })
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     /// Bir SB satırının en çok `(noskip, idx64)` öğe sayısı (tampon ayırmada).
     pub(crate) fn satir_sayilari(&self, sb_px: usize) -> (usize, usize) {
         let (n, q) = self.satir_araliklari(0, sb_px);
@@ -988,6 +1014,162 @@ impl<'a> CdefAkis<'a> {
     }
 }
 
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+/// Görev grafiğinde süzgeç görevinin CDEF çalışma tamponları (işçi başına; kare boyunca yeniden
+/// kullanılır): sıralı durum ve dikiş bandı tamponu (bant + altındaki iki satır, düzlem başına).
+pub(crate) struct CdefKaynak<'a> {
+    durum: Option<SiraliDurum<'a>>,
+    dikis: [crate::frame::butce::Gecici<'a, u8>; 3],
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl<'a> CdefAkis<'a> {
+    /// [`Self::bolge`] için işçi tamponları (bütçe defterinden).
+    pub(crate) fn kaynak_ayir(
+        &self,
+        butce: &'a crate::frame::butce::Butce,
+    ) -> crate::error::Result<CdefKaynak<'a>> {
+        let o = &self.ortak;
+        let bpp = if o.bit_depth == CdefBitDepth::B8 {
+            1
+        } else {
+            2
+        };
+        let ss_ver = o.chroma.chroma_shift().1 as usize;
+        let mk = |stride: usize, h: usize| butce.gecici((h + 2) * stride + LINE_SUFFIX, 0u8);
+        Ok(CdefKaynak {
+            durum: Some(SiraliDurum::yeni(butce, bpp, o.y_stride, o.uv_stride)?),
+            dikis: [
+                mk(o.y_stride, 8)?,
+                mk(o.uv_stride, 8 >> ss_ver)?,
+                mk(o.uv_stride, 8 >> ss_ver)?,
+            ],
+        })
+    }
+
+    /// Görev grafiğinin süzgeç bölgesi (dav1d `DAV1D_TASK_TYPE_CDEF`): `bands` bantlarını `pic`
+    /// penceresinde, başka bölgelerle eşzamanlı süzer. Bölgenin ilk bandının üstündeki iki satır
+    /// (deblocking sonrası, CDEF öncesi) `ust`ten gelir (`None`: karenin ilk bandı). `alt` verilirse
+    /// son bandın altındaki iki satır (aynı anda başka bir görevin penceresinde) oradan okunur: son
+    /// bant, bant + iki satırlık dikiş tamponunda süzülüp pencereye geri kopyalanır (dav1d bu satırları
+    /// `lf.cdef_line` / `lr_lpf` yedeğinden okur). Çıktı sıralı [`Self::bantlar`] ile aynıdır.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bolge(
+        &self,
+        pic: &mut PicWin<'_>,
+        state: &CdefState,
+        tools: &mut ToolCounts,
+        frame_no: u32,
+        bands: core::ops::Range<usize>,
+        ust: Option<[&[u8]; 3]>,
+        alt: Option<[&[u8]; 3]>,
+        k: &mut CdefKaynak<'a>,
+    ) -> crate::error::Result<()> {
+        let o = &self.ortak;
+        let ss = o.chroma.chroma_shift();
+        let bpp = if o.bit_depth == CdefBitDepth::B8 {
+            1
+        } else {
+            2
+        };
+        let a = (pic, state, tools, frame_no, bands, ust, alt, k);
+        match (bpp, ss.0 as usize, ss.1 as usize) {
+            (1, 1, 1) => self.bolge_t::<1, 1, 1>(a),
+            (1, 1, 0) => self.bolge_t::<1, 1, 0>(a),
+            (1, 0, 0) => self.bolge_t::<1, 0, 0>(a),
+            (2, 1, 1) => self.bolge_t::<2, 1, 1>(a),
+            (2, 1, 0) => self.bolge_t::<2, 1, 0>(a),
+            (2, 0, 0) => self.bolge_t::<2, 0, 0>(a),
+            (b, h, v) => unreachable!("CDEF: desteklenmeyen düzen bpp={b} ss=({h},{v})"),
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn bolge_t<const BPP: usize, const SSH: usize, const SSV: usize>(
+        &self,
+        (pic, state, tools, frame_no, bands, ust, alt, k): (
+            &mut PicWin<'_>,
+            &CdefState,
+            &mut ToolCounts,
+            u32,
+            core::ops::Range<usize>,
+            Option<[&[u8]; 3]>,
+            Option<[&[u8]; 3]>,
+            &mut CdefKaynak<'a>,
+        ),
+    ) -> crate::error::Result<()> {
+        let o = &self.ortak;
+        let Some(mut d) = k.durum.take() else {
+            return Err(crate::error::Error::InvalidState("CDEF akışı bozuk"));
+        };
+        let plane_stride = |p: usize| if p == 0 { o.y_stride } else { o.uv_stride };
+        let prefix = 2 * BPP;
+        if let Some(u) = ust {
+            for (p, src) in u.iter().enumerate().take(o.n_planes) {
+                let st = plane_stride(p);
+                d.top_cur[p][prefix..prefix + 2 * st].copy_from_slice(&src[..2 * st]);
+            }
+        }
+        let son = alt
+            .filter(|_| !bands.is_empty())
+            .map(|a| (bands.end - 1, a));
+        let govde = bands.start..son.map_or(bands.end, |(b, _)| b);
+        if !govde.is_empty() {
+            d = apply_sirali_aralik::<BPP, SSH, SSV>(
+                o, pic, state, tools, frame_no, None, d, govde,
+            )?;
+        }
+        if let Some((band, a)) = son {
+            let plane_y = |p: usize| if p == 0 { band * 8 } else { (band * 8) >> SSV };
+            let plane_h = |p: usize| if p == 0 { 8usize } else { 8usize >> SSV };
+            let mut row0 = [0usize; 3];
+            for p in 0..o.n_planes {
+                let (st, y0, h) = (plane_stride(p), plane_y(p), plane_h(p));
+                let so = (y0 - pic.row0[p]) * st;
+                k.dikis[p][..h * st].copy_from_slice(&pic.data[p][so..so + h * st]);
+                k.dikis[p][h * st..(h + 2) * st].copy_from_slice(&a[p][..2 * st]);
+                row0[p] = y0;
+            }
+            {
+                let [d0, d1, d2] = &mut k.dikis;
+                let mut w = PicWin {
+                    data: [&mut d0[..], &mut d1[..], &mut d2[..]],
+                    row0,
+                    stride: pic.stride,
+                    width: pic.width,
+                    height: pic.height,
+                    cw: pic.cw,
+                    ch: pic.ch,
+                    bpp: pic.bpp,
+                    has_chroma: pic.has_chroma,
+                    ss_ver: pic.ss_ver,
+                };
+                if o.n_planes == 1 {
+                    w.data[1] = &mut [];
+                    w.data[2] = &mut [];
+                }
+                d = apply_sirali_aralik::<BPP, SSH, SSV>(
+                    o,
+                    &mut w,
+                    state,
+                    tools,
+                    frame_no,
+                    None,
+                    d,
+                    band..band + 1,
+                )?;
+            }
+            for p in 0..o.n_planes {
+                let (st, y0, h) = (plane_stride(p), plane_y(p), plane_h(p));
+                let so = (y0 - pic.row0[p]) * st;
+                pic.data[p][so..so + h * st].copy_from_slice(&k.dikis[p][..h * st]);
+            }
+        }
+        k.durum = Some(d);
+        Ok(())
+    }
+}
+
 /// Sıralı CDEF (`dav1d_cdef_brow`), bütün bantlar.
 fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
     o: &SiraliOrtak<'_>,
@@ -1100,9 +1282,14 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
         // `prev_flag` bandın tamamı boyunca yaşar (`cdef_apply_tmpl.c:143`);
         // 64×64 atlanınca sıfırlanır (`:154`).
         let mut prev_saved = [false; 2];
+        // SB satırı kopyasında (görev grafiği) diziler `*_y_base` satırından başlar; tam karede 0.
+        let sb64_satir = sb64y.checked_sub(state.sb64_y_base);
+        let noskip_satir = (by >> 1).checked_sub(state.noskip_y_base);
         for sbx in 0..state.sb64w {
-            let row = sb64y * state.sb64w + sbx;
-            let idx_raw = state.idx64.get(row).copied().unwrap_or(-1);
+            let idx_raw = sb64_satir
+                .and_then(|r| state.idx64.get(r * state.sb64w + sbx))
+                .copied()
+                .unwrap_or(-1);
             let Some(idx) = usize::try_from(idx_raw)
                 .ok()
                 .filter(|&i| i < cdef.y_strength.len())
@@ -1131,14 +1318,18 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
             // SB'nin 8×8 blokları için süzülme bayrakları (bit k = blok k).
             let mut nmask = 0u8;
             let n8 = (bx_end - (sbx << 4)) >> 1;
-            let satir = (by >> 1) * state.noskip_stride + (sbx << 3);
-            if let Some(row) = state.noskip.get(satir..satir + n8) {
+            let satir = noskip_satir.map(|r| r * state.noskip_stride + (sbx << 3));
+            if let Some(row) = satir.and_then(|a| state.noskip.get(a..a + n8)) {
                 for (k, &b) in row.iter().enumerate() {
                     nmask |= u8::from(b != 0) << k;
                 }
             } else {
                 for k in 0..n8 {
-                    let ok = state.noskip.get(satir + k).copied().unwrap_or(0) != 0;
+                    let ok = satir
+                        .and_then(|a| state.noskip.get(a + k))
+                        .copied()
+                        .unwrap_or(0)
+                        != 0;
                     nmask |= u8::from(ok) << k;
                 }
             }
@@ -3630,6 +3821,223 @@ mod tests {
                 assert!(
                     a.data[p] == b.data[p],
                     "düzlem {p} farklı (tur {it}, {w}x{h})"
+                );
+            }
+            assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
+        }
+    }
+
+    /// Görev grafiğinin CDEF bölgeleri ([`CdefAkis::bolge`]): `R(s) = [S·s − 8, S·s + S − 8)` bölgeleri
+    /// rastgele sırada (eşzamanlı görevlerin herhangi bir serileştirmesi), satır kopyası girdileri
+    /// ([`CdefState::satir_kopyasi`]) ve sınır yedekleriyle (filtre öncesi) süzülünce kare sıralı CDEF ile
+    /// bit ve sayaç düzeyinde aynı olmalı. Bir bölge komşu bölgenin satırını canlı okursa sıra sonucu
+    /// değiştirir ve test düşer.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn bolgeler_rastgele_sirada_sirali_ile_ayni() {
+        use crate::bitstream::frame_header::CdefParams;
+        let butce = crate::frame::butce::Butce::sinirsiz();
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        let tok = crate::dsp::CdefSbToken::new(crate::cpu::CpuFlags::detect());
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let tok: Option<crate::dsp::CdefSbToken> = None;
+        let mut rng = 0x5EED_C0DE_1234_9876u64;
+        let mut rnd = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        };
+        for it in 0..96usize {
+            let (bd, cbd, min8) = match it % 3 {
+                0 => (BitDepth::Eight, CdefBitDepth::B8, 0u32),
+                1 => (BitDepth::Ten, CdefBitDepth::B10, 2),
+                _ => (BitDepth::Twelve, CdefBitDepth::B12, 4),
+            };
+            let bpp = if it % 3 == 0 { 1usize } else { 2 };
+            let chroma = [
+                ChromaFormat::C420,
+                ChromaFormat::C422,
+                ChromaFormat::C444,
+                ChromaFormat::Monochrome,
+            ][(it / 3) % 4];
+            let sb_px = if (it / 12) % 2 == 0 { 64usize } else { 128 };
+            let dsp = CdefDsp::scalar_for(cbd);
+            let w = 16 + (rnd() % 200) as usize;
+            let h = 16 + (rnd() % 330) as usize;
+            let mut pic = PicBuf::new(w, h, chroma, bd, &butce).expect("pic");
+            let maxv = (1u64 << (8 + min8)) - 1;
+            for p in 0..3 {
+                if bpp == 1 {
+                    for x in pic.data[p].iter_mut() {
+                        *x = rnd() as u8;
+                    }
+                } else {
+                    let mx = [maxv, 255, 63][it % 3] + 1;
+                    for c in pic.data[p].as_chunks_mut::<2>().0 {
+                        *c = ((rnd() % mx) as u16).to_le_bytes();
+                    }
+                }
+            }
+            let bw = ((pic.width + 7) >> 3) << 1;
+            let bh = ((pic.height + 7) >> 3) << 1;
+            let mut state = CdefState::new(bw, bh, &butce).expect("durum");
+            for b in state.noskip.iter_mut() {
+                *b = u8::from(rnd() % 8 != 0);
+            }
+            for v in state.idx64.iter_mut() {
+                *v = if rnd() % 7 == 0 {
+                    -1
+                } else {
+                    (rnd() % 8) as i32
+                };
+            }
+            let mut cdef = CdefParams {
+                damping: (3 + rnd() % 4) as u8,
+                ..CdefParams::default()
+            };
+            for i in 0..8 {
+                cdef.y_strength[i] = if rnd() % 5 == 0 {
+                    0
+                } else {
+                    (rnd() % 64) as u8
+                };
+                cdef.uv_strength[i] = if rnd() % 4 == 0 {
+                    0
+                } else {
+                    (rnd() % 64) as u8
+                };
+            }
+            let has_chroma = chroma.has_chroma();
+            let uv_idx = match chroma {
+                ChromaFormat::C444 => 0,
+                ChromaFormat::C422 => 1,
+                _ => 2,
+            };
+            let uv_size = CdefBlockSize::ALL[uv_idx];
+            let ortak = SiraliOrtak {
+                cdef: &cdef,
+                chroma,
+                bit_depth: cbd,
+                bitdepth_min_8: min8,
+                damping: u32::from(cdef.damping) + min8,
+                has_chroma,
+                uv_size,
+                uv_dir: &UV_DIRS[usize::from(chroma == ChromaFormat::C422)],
+                dir_fn: dsp.dir,
+                fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
+                fb_uv: dsp.fb[uv_size.index()],
+                paketli8: if bpp == 1 { tok } else { None },
+                paketli16: if bpp == 2 { tok } else { None },
+                bw,
+                bh,
+                n_planes: if has_chroma { 3 } else { 1 },
+                y_stride: pic.stride[0],
+                uv_stride: pic.stride[1],
+                n_bands: (bh + 1) >> 1,
+            };
+            let n = ortak.n_bands;
+            // Sıralı başvuru.
+            let mut sirali = CdefAkis {
+                ortak,
+                durum: Some(
+                    SiraliDurum::yeni(&butce, bpp, pic.stride[0], pic.stride[1]).expect("durum"),
+                ),
+            };
+            let mut a = pic.clone();
+            let mut ta = ToolCounts::default();
+            sirali
+                .bantlar(&mut a.as_win(), &state, &mut ta, 0, 0..n)
+                .expect("sıralı");
+            let akis = CdefAkis {
+                ortak: sirali.ortak,
+                durum: None,
+            };
+            // Bölgeler: sınır yedekleri filtre öncesi kareden (deblocking yok).
+            let sbh = ((h + 7) & !7).div_ceil(sb_px);
+            let n_planes = if has_chroma { 3 } else { 1 };
+            let ss_ver = pic.ss_ver;
+            let ssv = |p: usize| if p == 0 { 0 } else { ss_ver };
+            let yedek: Vec<[Vec<u8>; 3]> = (0..sbh.saturating_sub(1))
+                .map(|s| {
+                    let mut y = [Vec::new(), Vec::new(), Vec::new()];
+                    for (p, d) in y.iter_mut().enumerate().take(n_planes) {
+                        let b = ((s + 1) * sb_px - 8) >> ssv(p);
+                        let st = pic.stride[p];
+                        *d = pic.data[p][(b - 2) * st..(b + 2) * st].to_vec();
+                    }
+                    y
+                })
+                .collect();
+            let mut sira: Vec<usize> = (0..sbh).collect();
+            for i in (1..sira.len()).rev() {
+                let j = (rnd() % (i as u64 + 1)) as usize;
+                sira.swap(i, j);
+            }
+            let mut b = pic.clone();
+            let mut tb = ToolCounts::default();
+            let mut k = akis.kaynak_ayir(&butce).expect("kaynak");
+            let bant = sb_px / 8;
+            for &s in &sira {
+                let son = s + 1 == sbh;
+                let r0 = (s * sb_px).saturating_sub(8);
+                let r1 = (s + 1) * sb_px - 8;
+                let stride = b.stride;
+                let aralik = |p: usize, len: usize| {
+                    let a0 = ((r0 >> ssv(p)) * stride[p]).min(len);
+                    let a1 = if son {
+                        len
+                    } else {
+                        ((r1 >> ssv(p)) * stride[p]).min(len)
+                    };
+                    a0..a1
+                };
+                let [dy, du, dv] = &mut b.data;
+                let (ry, ru, rv) = (
+                    aralik(0, dy.len()),
+                    aralik(1, du.len()),
+                    aralik(2, dv.len()),
+                );
+                let mut win = PicWin {
+                    data: [&mut dy[ry], &mut du[ru], &mut dv[rv]],
+                    row0: [r0, r0 >> ss_ver, r0 >> ss_ver],
+                    stride,
+                    width: pic.width,
+                    height: pic.height,
+                    cw: pic.cw,
+                    ch: pic.ch,
+                    bpp: pic.bpp,
+                    has_chroma,
+                    ss_ver,
+                };
+                let st = state.satir_kopyasi(s, sb_px).expect("satır kopyası");
+                let ust = (s > 0).then(|| {
+                    let y = &yedek[s - 1];
+                    [&y[0][..], &y[1][..], &y[2][..]]
+                });
+                let alt = (!son).then(|| {
+                    let y = &yedek[s];
+                    let a = |p: usize| y[p].get(2 * stride[p]..).unwrap_or(&[]);
+                    [a(0), a(1), a(2)]
+                });
+                let b0 = if s == 0 { 0 } else { s * bant - 1 };
+                let b1 = if son { n } else { (s + 1) * bant - 1 };
+                akis.bolge(
+                    &mut win,
+                    &st,
+                    &mut tb,
+                    0,
+                    b0.min(n)..b1.min(n),
+                    ust,
+                    alt,
+                    &mut k,
+                )
+                .expect("bölge");
+            }
+            for p in 0..3 {
+                assert!(
+                    a.data[p] == b.data[p],
+                    "düzlem {p} farklı (tur {it}, {w}x{h}, {chroma:?}, sb {sb_px}, sıra {sira:?})"
                 );
             }
             assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");

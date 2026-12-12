@@ -96,6 +96,9 @@ pub(crate) struct LrState {
     pub(crate) sb128w: usize,
     /// `f->lf.lr_mask` (`sr_sb128w * sb128h`).
     pub(crate) mask: Vec<[[LrUnit; 4]; 3]>,
+    /// `mask`ın ilk öğesinin kare dizisindeki indeksi (tam karede `0`; SB satırı kopyasında
+    /// kopyalanan ilk 128×128 satırının başı).
+    mask_taban: usize,
     /// Paralel tile modunda kaydedilen işlemler (`None` = doğrudan `mask`'a yaz).
     tile_ops: Option<Vec<LrTileOp>>,
     /// `ts->lr_ref` (değer kopyası).
@@ -149,6 +152,39 @@ impl LrState {
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// SB satırı `sby`nin LR'sinin ([`sb_satiri`]) okuduğu birim satırlarının kopyası (görev
+    /// grafiği: süzgeç görevi, kare ızgarasına sonraki satırlar birleştirilirken bu kopyayı okur).
+    pub(crate) fn satir_kopyasi(&self, sby: usize, sb128: bool) -> crate::error::Result<Self> {
+        let w = self.sb128w.max(1);
+        let satirlar = self.mask.len() / w;
+        let r = sb_satiri_maske_satirlari(self, sb128, sby);
+        let (a, b) = (r.start.min(satirlar), r.end.min(satirlar));
+        let mut mask = Vec::new();
+        mask.try_reserve_exact((b - a.min(b)) * w).map_err(|_| {
+            crate::error::Error::AllocationFailed {
+                requested: (b - a.min(b)) * w * core::mem::size_of::<[[LrUnit; 4]; 3]>(),
+            }
+        })?;
+        mask.extend_from_slice(&self.mask[a.min(b) * w..b * w]);
+        Ok(Self {
+            restore_planes: self.restore_planes,
+            sb128w: self.sb128w,
+            mask,
+            mask_taban: a.min(b) * w,
+            tile_ops: None,
+            lr_ref: self.lr_ref,
+            kind: self.kind,
+            unit_size: self.unit_size,
+            width: self.width,
+            height: self.height,
+            coded_width: self.coded_width,
+            sr_denom: self.sr_denom,
+            ss_hor: self.ss_hor,
+            ss_ver: self.ss_ver,
+        })
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     /// `apply`'ın çözüm başı sayaç ayarı (birim boyutu); boru hattı da kullanır.
     pub(crate) fn sayac_baslat(&self, tools: &mut ToolCounts) {
         if self.restore_planes & 1 != 0 {
@@ -194,6 +230,7 @@ impl LrState {
                 sb128w * sb128h.max(1),
                 [[LrUnit::default(); 4]; 3],
             )?,
+            mask_taban: 0,
             tile_ops: None,
             lr_ref: [LrUnit::default(); 3],
             kind: r.kind,
@@ -215,6 +252,7 @@ impl LrState {
             restore_planes: self.restore_planes,
             sb128w: self.sb128w,
             mask: Vec::new(),
+            mask_taban: 0,
             tile_ops: Some(Vec::new()),
             lr_ref: [LrUnit::default(); 3],
             kind: self.kind,
@@ -239,6 +277,7 @@ impl LrState {
             restore_planes: self.restore_planes,
             sb128w: self.sb128w,
             mask: Vec::new(),
+            mask_taban: 0,
             tile_ops: Some(ops),
             lr_ref: [LrUnit::default(); 3],
             kind: self.kind,
@@ -626,6 +665,47 @@ pub(crate) struct LrCdefBackup {
     pub(crate) data: [Vec<u8>; 3],
     pub(crate) stride: [usize; 3],
     pub(crate) n_boundaries: [usize; 3],
+    /// İlk saklanan sınırın indeksi (tam kare yedeğinde `0`; SB satırı yedeğinde satırın ilk sınırı).
+    pub(crate) k0: usize,
+}
+
+/// LR'nin şerit sınırı yedeğine erişimi: tam kare yedeği ya da (görev grafiği) SB satırı başına
+/// ayrı yedekler (her biri `k0`dan başlayan ardışık sınırlar).
+#[derive(Clone, Copy)]
+pub(crate) enum SinirYedegi<'a> {
+    Kare(&'a LrCdefBackup),
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    Satirlar(&'a [&'a LrCdefBackup]),
+}
+
+impl<'a> SinirYedegi<'a> {
+    /// Düzlem `p`de sınır `k`nin dört satırı (`b − 2 .. b + 1`) ve satır adımı. Sınır yoksa boş
+    /// dilim (kopya sınır denetiminde durur).
+    fn sinir(self, p: usize, k: usize) -> (&'a [u8], usize) {
+        let y = match self {
+            Self::Kare(y) => Some(y),
+            Self::Satirlar(d) => d
+                .iter()
+                .copied()
+                .find(|y| k >= y.k0 && k - y.k0 < y.n_boundaries[p]),
+        };
+        let Some(y) = y else {
+            return (&[], 0);
+        };
+        let s = y.stride[p];
+        let j = k.wrapping_sub(y.k0);
+        let a = j.saturating_mul(4 * s);
+        (y.data[p].get(a..a.saturating_add(4 * s)).unwrap_or(&[]), s)
+    }
+}
+
+/// Satır `y`deki (`b_k`) şerit sınırının indeksi `k` (düzlem alt örneklemesi `ss_ver`).
+#[inline]
+fn sinir_k(y: usize, ss_ver: usize) -> usize {
+    (y - (56 >> ss_ver)) >> (6 - ss_ver)
 }
 
 impl LrCdefBackup {
@@ -676,7 +756,51 @@ impl LrCdefBackup {
             data,
             stride,
             n_boundaries,
+            k0: 0,
         })
+    }
+
+    /// SB satırı yedeği (görev grafiği): luma satırı `[y0, y1)` aralığına düşen şerit sınırlarının
+    /// dört satırını `pic` penceresinden yeni bir yedeğe (`k0` = aralığın ilk sınırı) kopyalar.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn satir_yakala(
+        pic: &PicWin<'_>,
+        restore_planes: u8,
+        y0: usize,
+        y1: usize,
+    ) -> crate::error::Result<Self> {
+        let ka = if y0 > 56 { (y0 - 56).div_ceil(64) } else { 0 };
+        let kb = if y1 > 56 { (y1 - 56).div_ceil(64) } else { 0 };
+        let mut data = [Vec::new(), Vec::new(), Vec::new()];
+        let mut stride = [0usize; 3];
+        let mut n_boundaries = [0usize; 3];
+        for p in 0..3 {
+            if (restore_planes >> p) & 1 == 0 || (p > 0 && !pic.has_chroma) {
+                continue;
+            }
+            let ss_ver = if p == 0 { 0 } else { pic.ss_ver };
+            let plane_h = if p == 0 { pic.height } else { pic.ch };
+            let first_b = 56 >> ss_ver;
+            let step_b = 64 >> ss_ver;
+            let toplam = if plane_h > first_b {
+                1 + (plane_h - 1 - first_b) / step_b
+            } else {
+                0
+            };
+            let n_b = kb.min(toplam).saturating_sub(ka);
+            let s = pic.stride[p];
+            data[p] = crate::frame::butce::dolu_vec(4 * n_b * s, 0u8)?;
+            stride[p] = s;
+            n_boundaries[p] = n_b;
+        }
+        let mut yedek = Self {
+            data,
+            stride,
+            n_boundaries,
+            k0: ka,
+        };
+        yedek.yakala_pencere(pic, y0, y1);
+        Ok(yedek)
     }
 
     /// Luma satırı `[y0, y1)` aralığına düşen şerit sınırlarının dört satırını
@@ -726,14 +850,14 @@ impl LrCdefBackup {
             let step_b = 64 >> ss_ver;
             let (py0, py1) = (y0 >> ss_ver, y1 >> ss_ver);
             let s = self.stride[p];
-            for k in 0..n_b {
-                let b = first_b + k * step_b;
+            for j in 0..n_b {
+                let b = first_b + (self.k0 + j) * step_b;
                 if b < py0 || b >= py1 {
                     continue;
                 }
                 let src_rows = [b - 2, b - 1, b, (b + 1).min(plane_h - 1)];
                 for (r, &sy) in src_rows.iter().enumerate() {
-                    let doff = (4 * k + r) * s;
+                    let doff = (4 * j + r) * s;
                     let soff = (sy - row0[p]) * s;
                     self.data[p][doff..doff + s].copy_from_slice(&data[p][soff..soff + s]);
                 }
@@ -759,9 +883,22 @@ impl LrCdefBackup {
         col_lo: usize,
         col_hi: usize,
     ) {
-        let k = (y - (56 >> ss_ver)) >> (6 - ss_ver);
+        let k = sinir_k(y, ss_ver);
+        Self::copy_top_rows(&pre[4 * k * ps..], ps, lpf, stride, col_lo, col_hi);
+    }
+
+    /// Sınır yedeğinin (dört satır) ilk iki satırını `lpf` satır 0, 1'e kopyalar.
+    #[inline]
+    fn copy_top_rows(
+        pre: &[u8],
+        ps: usize,
+        lpf: &mut [u8],
+        stride: usize,
+        col_lo: usize,
+        col_hi: usize,
+    ) {
         for r in 0..2 {
-            let so = (4 * k + r) * ps;
+            let so = r * ps;
             lpf[r * stride + col_lo..r * stride + col_hi]
                 .copy_from_slice(&pre[so + col_lo..so + col_hi]);
         }
@@ -779,9 +916,22 @@ impl LrCdefBackup {
         col_lo: usize,
         col_hi: usize,
     ) {
-        let k = (b - (56 >> ss_ver)) >> (6 - ss_ver);
+        let k = sinir_k(b, ss_ver);
+        Self::copy_bottom_rows(&pre[4 * k * ps..], ps, lpf, stride, col_lo, col_hi);
+    }
+
+    /// Sınır yedeğinin (dört satır) son iki satırını `lpf` satır 6, 7'ye kopyalar.
+    #[inline]
+    fn copy_bottom_rows(
+        pre: &[u8],
+        ps: usize,
+        lpf: &mut [u8],
+        stride: usize,
+        col_lo: usize,
+        col_hi: usize,
+    ) {
         for r in 0..2 {
-            let so = (4 * k + 2 + r) * ps;
+            let so = (2 + r) * ps;
             lpf[(6 + r) * stride + col_lo..(6 + r) * stride + col_hi]
                 .copy_from_slice(&pre[so + col_lo..so + col_hi]);
         }
@@ -792,7 +942,7 @@ impl LrCdefBackup {
 struct Apply<'a> {
     st: &'a LrState,
     /// Deblocking sonrası, CDEF öncesi şerit sınırı satırları (`dav1d_copy_lpf`).
-    pre_cdef: &'a LrCdefBackup,
+    pre_cdef: SinirYedegi<'a>,
     kernels: &'a LrKernels,
     bpp: usize,
     lbd: LrBitDepth,
@@ -854,7 +1004,16 @@ pub(crate) fn apply(
     let mut win = pic.as_win();
     for sby in 0..sbh {
         sb_satiri(
-            &mut win, pre_cdef, st, sb128, bd, kernels, tools, frame_no, butce, sby,
+            &mut win,
+            SinirYedegi::Kare(pre_cdef),
+            st,
+            sb128,
+            bd,
+            kernels,
+            tools,
+            frame_no,
+            butce,
+            sby,
         )?;
     }
     Ok(())
@@ -874,7 +1033,7 @@ pub(crate) fn sb_satir_sayisi(st: &LrState, sb128: bool) -> usize {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb_satiri(
     pic: &mut PicWin<'_>,
-    pre_cdef: &LrCdefBackup,
+    pre_cdef: SinirYedegi<'_>,
     st: &LrState,
     sb128: bool,
     bd: BitDepth,
@@ -1827,6 +1986,42 @@ fn apply_parallel_sbrows(
     wave_res
 }
 
+/// `lr_sbrow`ın birim satırı: şerit başı `y` (düzlem satırı), düzlem yüksekliği `h`; dönüş luma
+/// ölçeğinde hizalı birim konumu (`aligned_unit_pos << ss_ver`).
+fn hizali_birim_konumu(st: &LrState, p: usize, y: usize, h: usize) -> usize {
+    let (_, ss_ver) = st.plane_ss(p);
+    let unit_size = 1usize << usize::from(st.unit_size[usize::from(p != 0)]);
+    let half_unit_size = unit_size >> 1;
+    // SB satırının y'si (y, row_y'nin 8 luma satırı üstüdür).
+    let row_y = y + if y != 0 { 8 >> ss_ver } else { 0 };
+    let mut aligned_unit_pos = row_y & !(unit_size - 1);
+    if aligned_unit_pos != 0 && aligned_unit_pos + half_unit_size > h {
+        aligned_unit_pos -= unit_size;
+    }
+    aligned_unit_pos << ss_ver
+}
+
+/// [`sb_satiri`]nın okuduğu 128×128 birim satırları (`mask` satır aralığı).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn sb_satiri_maske_satirlari(st: &LrState, sb128: bool, sby: usize) -> core::ops::Range<usize> {
+    let sb128_u = usize::from(sb128);
+    let offset_y = if sby != 0 { 8 } else { 0 };
+    let mut a = usize::MAX;
+    let mut b = 0usize;
+    for p in 0..3 {
+        if (st.restore_planes >> p) & 1 == 0 {
+            continue;
+        }
+        let (_, ss_ver) = st.plane_ss(p);
+        let h = (st.height + ss_ver) >> ss_ver;
+        let y_stripe = (sby << ((6 - ss_ver) + sb128_u)) - (offset_y >> ss_ver);
+        let m = hizali_birim_konumu(st, p, y_stripe, h) >> 7;
+        a = a.min(m);
+        b = b.max(m + 1);
+    }
+    if a > b { 0..0 } else { a..b }
+}
+
 impl Apply<'_> {
     /// `lr_sbrow` (`lr_apply_tmpl.c:107-167`).
     #[allow(clippy::too_many_arguments)]
@@ -1841,27 +2036,26 @@ impl Apply<'_> {
         p: usize,
     ) -> crate::error::Result<()> {
         let st = self.st;
-        let (ss_hor, ss_ver) = st.plane_ss(p);
+        let (ss_hor, _) = st.plane_ss(p);
         let bpp = self.bpp;
         let unit_size_log2 = usize::from(st.unit_size[usize::from(p != 0)]);
         let unit_size = 1usize << unit_size_log2;
         let half_unit_size = unit_size >> 1;
         let max_unit_size = unit_size + half_unit_size;
-        // SB satırının y'si (y, row_y'nin 8 luma satırı üstüdür).
-        let row_y = y + if y != 0 { 8 >> ss_ver } else { 0 };
         let shift_hor = 7 - ss_hor;
         let mut edges = LrEdgeFlags::HAVE_RIGHT;
         if y > 0 {
             edges = edges.union(LrEdgeFlags::HAVE_TOP);
         }
-        let mut aligned_unit_pos = row_y & !(unit_size - 1);
-        if aligned_unit_pos != 0 && aligned_unit_pos + half_unit_size > h {
-            aligned_unit_pos -= unit_size;
-        }
-        aligned_unit_pos <<= ss_ver;
+        let aligned_unit_pos = hizali_birim_konumu(st, p, y, h);
         let sb_idx = (aligned_unit_pos >> 7) * st.sb128w;
         let unit_idx = ((aligned_unit_pos >> 6) & 1) << 1;
-        let unit_at = |sb: usize, u: usize| st.mask.get(sb).map_or(LrUnit::default(), |s| s[p][u]);
+        // SB satırı kopyasında `mask` kare dizisinin `mask_taban`dan başlayan dilimidir.
+        let unit_at = |sb: usize, u: usize| {
+            st.mask
+                .get(sb.wrapping_sub(st.mask_taban))
+                .map_or(LrUnit::default(), |s| s[p][u])
+        };
         let mut lr = [unit_at(sb_idx, unit_idx), LrUnit::default()];
         let mut restore = lr[0].kind != LR_NONE;
         let mut x = 0usize;
@@ -2020,8 +2214,6 @@ impl Apply<'_> {
         // satır 6,7 = altındaki iki satır (`lpf + 6 * stride`).
         let col_lo = x.saturating_sub(16) * bpp;
         let col_hi = ((x + unit_w + 32) * bpp).min(stride);
-        let pre = &self.pre_cdef.data[p];
-        let ps = self.pre_cdef.stride[p];
         while y + stripe_h <= row_h {
             let have_bottom = sby + 1 != self.sbh || y + stripe_h != row_h;
             edges = LrEdgeFlags::from_bits(
@@ -2033,11 +2225,13 @@ impl Apply<'_> {
                     },
             );
             if edges.contains(LrEdgeFlags::HAVE_TOP) {
-                LrCdefBackup::copy_top_slices(pre, ps, y, ss_ver, lpf, stride, col_lo, col_hi);
+                let (pre, ps) = self.pre_cdef.sinir(p, sinir_k(y, ss_ver));
+                LrCdefBackup::copy_top_rows(pre, ps, lpf, stride, col_lo, col_hi);
             }
             if have_bottom {
                 let b = y + stripe_h;
-                LrCdefBackup::copy_bottom_slices(pre, ps, b, ss_ver, lpf, stride, col_lo, col_hi);
+                let (pre, ps) = self.pre_cdef.sinir(p, sinir_k(b, ss_ver));
+                LrCdefBackup::copy_bottom_rows(pre, ps, lpf, stride, col_lo, col_hi);
             }
             let _ = plane_h;
             let off = pic.ofs(p, y, x * bpp);
@@ -2131,6 +2325,7 @@ mod tests {
             restore_planes: 0b101,
             sb128w: 2,
             mask: vec![[[LrUnit::default(); 4]; 3]; 4],
+            mask_taban: 0,
             tile_ops: None,
             lr_ref: [LrUnit::default(); 3],
             kind: [

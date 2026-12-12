@@ -706,6 +706,28 @@ impl<'a> PicWin<'a> {
             ss_ver: geo.ss_ver,
         }
     }
+
+    /// Birim penceresinden ([`crate::decode::progress::BirimPencereleri::al`]) türeyen pencere
+    /// (pencere düşene dek ödünç).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn birimden(
+        w: &'a mut crate::decode::progress::BirimPenceresi<'_>,
+        geo: &PicBuf,
+    ) -> Self {
+        let [y, u, v] = &mut w.data;
+        Self {
+            data: [&mut **y, &mut **u, &mut **v],
+            row0: w.row0,
+            stride: geo.stride,
+            width: geo.width,
+            height: geo.height,
+            cw: geo.cw,
+            ch: geo.ch,
+            bpp: geo.bpp,
+            has_chroma: geo.has_chroma,
+            ss_ver: geo.ss_ver,
+        }
+    }
 }
 
 impl PicBuf {

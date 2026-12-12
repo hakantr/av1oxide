@@ -798,7 +798,7 @@ impl Tuketici<'_> {
         {
             crate::decode::lr::sb_satiri(
                 win,
-                pre,
+                crate::decode::lr::SinirYedegi::Kare(pre),
                 lr,
                 self.sb128,
                 self.bd,

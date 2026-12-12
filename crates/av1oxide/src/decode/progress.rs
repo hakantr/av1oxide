@@ -24,7 +24,14 @@
 //!    kipte ([`PixWriter::parcali`]) jeton ikiye bölünür: [`ParcaYazar`] (karo iş parçacıkları; her
 //!    `(SB satırı, karo sütunu)` parçası **bir kez** talep edilir ve her karo sütununun bayt aralığı
 //!    kurulumda ayrık doğrulanır) ve [`PencereYazar`] (tüketici; yalnız **tamamlanmış** SB
-//!    satırlarında, yayınlanmamış bölgede, `&mut self` ile tek pencere).
+//!    satırlarında, yayınlanmamış bölgede, `&mut self` ile tek pencere). Süzgeç görevleri paralel
+//!    koşacaksa [`PencereYazar`] [`BirimPencereleri`]ne dönüşür (`&mut self` yerine birim
+//!    talepleri): düzlem satırları kurulumda ayrık, ardışık **birimlere** bölünür; bir pencere
+//!    ardışık birimlerin birleşimidir ve yalnız (i) pencereye değen tüm SB satırları tamamken
+//!    (artık parça yazılamaz) ve (ii) pencerenin bütün birimleri boştayken verilir (talep
+//!    `swap(1, Acquire)`, bırakma `store(0, Release)`; ikinci talep `panic!`). Eşzamanlı
+//!    pencereler bu yüzden ayrık bayt aralıklarıdır. Bu kipte satır yayını yoktur: tek pencereli
+//!    jeton yalnız bütün pencereler bırakılınca ([`BirimPencereleri::bitir`] `self` tüketir) geri döner.
 //! 2. **Yalnız yayınlanmamış bölgeye yazım.** Yazılan öğe aralığı daima
 //!    `>= yayınlanan_satır * adım` ve `publish` yazımdan **sonra** (Release) gelir; ihlal
 //!    çalışma zamanında `assert!` ile reddedilir.
@@ -427,7 +434,8 @@ impl<T: Copy> ProgBuf<T> {
     /// `[a, b)` öğelerinin **ayrıcalıklı** (`&mut`) penceresi. Çağıran: (i) aralığın yayınlanmamış
     /// (hiçbir okuyucu diliminin içinde olmayan) bölgede kaldığını, (ii) aralığa yazan tüm parça
     /// yazımlarının bittiğini (Acquire ile görüldü) ve artık yazım talep edilemeyeceğini, (iii) dönen
-    /// pencere yaşadıkça aynı aralıktan başka dilim/yazım olmadığını (`&mut` kaynağı) garanti eder.
+    /// pencere yaşadıkça aynı aralıktan başka dilim/yazım olmadığını (`&mut` kaynağı) garanti eder
+    /// (`&mut PencereYazar` ya da [`BirimPencereleri`] birim talebi).
     #[allow(clippy::mut_from_ref)]
     fn window_mut(&self, a: usize, b: usize) -> &mut [T] {
         assert!(
@@ -441,7 +449,7 @@ impl<T: Copy> ProgBuf<T> {
         assert!(!ptr.is_null(), "ilerlemeli arabellek: tahsissiz pencere");
         // SAFETY: (1) ISA koşulu yoktur (taşınabilir dilim oluşturma; `ptr`, `keep` tahsisinin başıdır ve `self` yaşadıkça geçerlidir).
         // (2) sınır: `a <= b <= len` yukarıda `assert!` ile denetlenir ve `ptr` boş değildir; çağıran aralığın yayınlanmamış, tüm parça yazımlarının bittiği (Acquire) ve artık yazılamayan bölge olduğunu garanti eder.
-        // (3) hizalama/takma ad: `ptr` `Vec<T>`'nin kendi işaretçisidir (hizalı; `u8`); dönen `&mut` yalnız çağıranın tek yazar jetonundan (`&mut PencereYazar`) türer, aynı aralık için başka dilim ya da yazım yoktur.
+        // (3) hizalama/takma ad: `ptr` `Vec<T>`'nin kendi işaretçisidir (hizalı; `u8`); dönen `&mut` yalnız çağıranın tek yazar jetonundan (`&mut PencereYazar`) ya da `BirimPencereleri`nin birim talebinden (ayrık birimler, birim başına tek tutucu) türer, aynı aralık için başka dilim ya da yazım yoktur.
         unsafe { core::slice::from_raw_parts_mut(ptr.add(a), b - a) }
     }
 
@@ -1126,6 +1134,169 @@ impl PencereYazar {
     }
 }
 
+/// Birim talep protokolü: birim başına `0` boş / `1` tutuluyor. Talep `swap(1, Acquire)` (önceki
+/// tutanın yazımlarını görür), bırakma `store(0, Release)`. Veri yolundan bağımsızdır, `loom` ile
+/// tüm serileştirmelerde denenir.
+pub(crate) struct BirimKilidi {
+    tutulan: Vec<AtomicU32>,
+}
+
+impl BirimKilidi {
+    pub(crate) fn new(n: usize) -> Self {
+        let mut tutulan = Vec::new();
+        tutulan.resize_with(n, || AtomicU32::new(0));
+        Self { tutulan }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.tutulan.len()
+    }
+
+    /// `[i0, i1)` birimlerini talep eder; birim tutuluyorsa bu çağrıda alınanlar geri bırakılır ve
+    /// `false` döner (hiçbir birim alınmamış olur).
+    pub(crate) fn al(&self, i0: usize, i1: usize) -> bool {
+        assert!(i0 < i1 && i1 <= self.tutulan.len(), "birim aralığı");
+        for (i, b) in self.tutulan[i0..i1].iter().enumerate() {
+            if b.swap(1, Ordering::Acquire) != 0 {
+                for a in &self.tutulan[i0..i0 + i] {
+                    a.store(0, Ordering::Release);
+                }
+                return false;
+            }
+        }
+        true
+    }
+
+    /// `[i0, i1)` birimlerini bırakır (yalnız [`Self::al`] ile alınmışken).
+    pub(crate) fn birak(&self, i0: usize, i1: usize) {
+        for b in &self.tutulan[i0..i1] {
+            let onceki = b.swap(0, Ordering::Release);
+            debug_assert_eq!(onceki, 1, "tutulmayan birim bırakıldı");
+        }
+    }
+}
+
+/// [`PencereYazar`]ın paralel süzgeç görevleri için birimlere bölünmüş biçimi (bkz. SAFETY madde 1):
+/// düzlem luma satırı sınırlarıyla `[sinir[i], sinir[i + 1])` birimlerine ayrılır (son birim düzlem
+/// sonuna, kuyruk dolgusu dâhil, uzanır). [`Self::al`] ardışık birimlerin **ayrıcalıklı** penceresini
+/// verir; pencere düşünce birimler bırakılır. Satır yayını yoktur.
+pub(crate) struct BirimPencereleri {
+    w: PixWriter,
+    o: Arc<ParcaOrtak>,
+    /// `n + 1` luma satırı sınırı: `sinir[0] == 0`, kesin artan, kroma alt örneklemesine hizalı.
+    sinir: Vec<usize>,
+    kilit: BirimKilidi,
+}
+
+/// Ardışık birimlerin ayrıcalıklı penceresi (düştüğünde birimler bırakılır).
+pub(crate) struct BirimPenceresi<'a> {
+    b: &'a BirimPencereleri,
+    birimler: (usize, usize),
+    /// Düzlem başına pencere dilimi ve ilk satırın düzlem satırı.
+    pub(crate) data: [&'a mut [u8]; 3],
+    pub(crate) row0: [usize; 3],
+}
+
+impl Drop for BirimPenceresi<'_> {
+    fn drop(&mut self) {
+        // Dilimler birimler bırakılmadan önce düşer: bırakmadan sonra aynı baytlara yeni bir
+        // pencere verilebilir.
+        self.data = [&mut [], &mut [], &mut []];
+        self.b.kilit.birak(self.birimler.0, self.birimler.1);
+    }
+}
+
+impl PencereYazar {
+    /// Satır birimlerine böler (hiçbir satır yayınlanmamış olmalı). `sinir`: `n + 1` luma satırı,
+    /// `sinir[0] == 0`, kesin artan, son değer görünür yükseklik, kroma alt örneklemesine hizalı;
+    /// aksi hâlde jeton geri döner.
+    pub(crate) fn birimlere_bol(self, sinir: Vec<usize>) -> Result<BirimPencereleri, Self> {
+        let pix = &*self.o.pix;
+        let hiza = (1usize << pix.ss_ver) - 1;
+        let gecerli = self.w.next == 0
+            && sinir.len() >= 2
+            && sinir[0] == 0
+            && sinir.windows(2).all(|w| w[0] < w[1])
+            && sinir.last() == Some(&pix.height)
+            && sinir[..sinir.len() - 1].iter().all(|&r| r & hiza == 0);
+        if !gecerli {
+            return Err(self);
+        }
+        let kilit = BirimKilidi::new(sinir.len() - 1);
+        Ok(BirimPencereleri {
+            w: self.w,
+            o: self.o,
+            sinir,
+            kilit,
+        })
+    }
+}
+
+impl BirimPencereleri {
+    /// Birim sayısı.
+    pub(crate) fn birim_sayisi(&self) -> usize {
+        self.kilit.len()
+    }
+
+    /// `[i0, i1)` birimlerinin ayrıcalıklı penceresi. Denetimler (ihlalde `panic!`): pencereye değen
+    /// tüm SB satırları tamamdır (tüm karo parçaları bitti, artık talep edilemez) ve birimlerin hiçbiri
+    /// başka bir pencerede değildir.
+    pub(crate) fn al(&self, i0: usize, i1: usize) -> BirimPenceresi<'_> {
+        let o = &*self.o;
+        let pix = &*o.pix;
+        assert!(i0 < i1 && i1 <= self.kilit.len(), "birim aralığı");
+        let (r0, r1) = (self.sinir[i0], self.sinir[i1]);
+        let s_ilk = r0 / o.geo.sb_px;
+        let s_son = ((r1 - 1) / o.geo.sb_px).min(o.geo.sbh - 1);
+        for s in s_ilk..=s_son {
+            assert!(o.kapi.tamam(s), "birim penceresi: SB satırı tamamlanmadı");
+        }
+        assert!(
+            self.kilit.al(i0, i1),
+            "birim penceresi: birim başka pencerede"
+        );
+        let son = i1 == self.kilit.len();
+        let n_planes = if pix.has_chroma { 3 } else { 1 };
+        let mut row0 = [0usize; 3];
+        let mut aralik = [(0usize, 0usize); 3];
+        for p in 0..n_planes {
+            let ss = if p == 0 { 0 } else { pix.ss_ver };
+            let len = pix.planes[p].len;
+            let a = ((r0 >> ss) * pix.stride[p]).min(len);
+            let b = if son {
+                len
+            } else {
+                ((r1 >> ss) * pix.stride[p]).min(len)
+            };
+            row0[p] = r0 >> ss;
+            aralik[p] = (a, b.max(a));
+        }
+        let [y, u, v] = aralik;
+        let pencere = |p: usize, (a, b): (usize, usize)| -> &mut [u8] {
+            if p < n_planes {
+                pix.planes[p].window_mut(a, b)
+            } else {
+                &mut []
+            }
+        };
+        BirimPenceresi {
+            b: self,
+            birimler: (i0, i1),
+            data: [pencere(0, y), pencere(1, u), pencere(2, v)],
+            row0,
+        }
+    }
+
+    /// Bütün pencereler bırakıldı (`self` tüketilir): tek pencereli tüketici jetonu geri döner
+    /// (yerinde yayın [`PencereYazar::yayinla`] ile).
+    pub(crate) fn bitir(self) -> PencereYazar {
+        PencereYazar {
+            w: self.w,
+            o: self.o,
+        }
+    }
+}
+
 /// Paylaşılan 8×8 temporal MV ızgarası (ilerlemeli; sayaç 8×8 satır cinsindendir).
 pub(crate) struct TmvsShared {
     stride: usize,
@@ -1689,6 +1860,136 @@ mod tests {
         let _ = pen.pencere_mut(0, 0);
     }
 
+    /// Birim kipi: 256x128 4:2:0, SB satırı 64; birimler `[0, 56)`, `[56, 64)`, `[64, 120)`,
+    /// `[120, 128)` (M4-D görev grafiğinin A/B birimleri).
+    fn birimler_kur() -> (Arc<PixShared>, BirimPencereleri, ParcaYazar, PicBuf) {
+        let (pix, pen, yaz, src, _geo) = parcali_kur(2, 128);
+        let b = pen
+            .birimlere_bol(alloc::vec![0, 56, 64, 120, 128])
+            .ok()
+            .expect("birim kipi");
+        (pix, b, yaz, src)
+    }
+
+    /// Karo parçaları yazılır; dört iş parçacığı ayrık birim pencerelerini eşzamanlı değiştirir; jeton
+    /// geri dönünce yerinde yayınlanan kare, her birimin kendi işaretini taşır.
+    #[test]
+    fn birim_pencereleri_eszamanli_ayrik() {
+        let (pix, b, yaz, src) = birimler_kur();
+        let exp = src.data.clone();
+        std::thread::scope(|sc| {
+            for col in 0..2usize {
+                let yaz = yaz.clone();
+                let src = &src;
+                sc.spawn(move || {
+                    for sby in 0..2 {
+                        yaz.yaz(sby, col, kaynak(src));
+                    }
+                });
+            }
+        });
+        std::thread::scope(|sc| {
+            for i in 0..4usize {
+                let b = &b;
+                sc.spawn(move || {
+                    let mut w = b.al(i, i + 1);
+                    for d in &mut w.data {
+                        for x in d.iter_mut() {
+                            *x = x.wrapping_add(1 + i as u8);
+                        }
+                    }
+                });
+            }
+        });
+        let mut pen = b.bitir();
+        pen.yayinla(128);
+        assert!(pix.is_done());
+        let sinir = [0usize, 56, 64, 120, 128];
+        for (p, e) in exp.iter().enumerate() {
+            let ss = if p == 0 { 0 } else { 1 };
+            let st = src.stride[p];
+            let pl = pix.plane(p);
+            let gorunur = (128 >> ss) * st;
+            for i in 0..4 {
+                let a = (sinir[i] >> ss) * st;
+                let z = if i == 3 {
+                    pl.len()
+                } else {
+                    (sinir[i + 1] >> ss) * st
+                };
+                // Kuyruk dolgusu (görünür satırların ötesi) denetlenmez.
+                for k in a..z.min(gorunur) {
+                    assert_eq!(pl[k], e[k].wrapping_add(1 + i as u8), "düzlem {p} bayt {k}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "başka pencerede")]
+    fn birim_ikinci_pencere_reddedilir() {
+        let (_pix, b, yaz, src) = birimler_kur();
+        for sby in 0..2 {
+            for c in 0..2 {
+                yaz.yaz(sby, c, kaynak(&src));
+            }
+        }
+        let w = b.al(0, 2);
+        drop(b.al(2, 4));
+        let _ = b.al(1, 3);
+        drop(w);
+    }
+
+    #[test]
+    fn birim_birakilinca_yeniden_alinir() {
+        let (_pix, b, yaz, src) = birimler_kur();
+        for sby in 0..2 {
+            for c in 0..2 {
+                yaz.yaz(sby, c, kaynak(&src));
+            }
+        }
+        let w = b.al(1, 3);
+        assert_eq!(w.row0, [56, 28, 28]);
+        assert_eq!(w.data[0].len(), (120 - 56) * src.stride[0]);
+        drop(w);
+        let w = b.al(0, 4);
+        assert_eq!(w.data[1].len(), src.data[1].len());
+    }
+
+    #[test]
+    #[should_panic(expected = "tamamlanmadı")]
+    fn birim_tamamlanmamis_satirda_reddedilir() {
+        let (_pix, b, yaz, src) = birimler_kur();
+        for c in 0..2 {
+            yaz.yaz(0, c, kaynak(&src));
+        }
+        // SB satırı 0'ın birimleri hazır; `[56, 64)` yalnız satır 0'dandır.
+        drop(b.al(0, 2));
+        // `[64, 120)` satır 1'dendir: henüz gelmedi.
+        let _ = b.al(2, 3);
+    }
+
+    #[test]
+    fn birim_sinirlari_dogrulanir() {
+        let (_pix, pen, _yaz, _src, _geo) = parcali_kur(2, 128);
+        // Kroma 4:2:0'da tek satır sınırı hizasız.
+        let pen = pen
+            .birimlere_bol(alloc::vec![0, 55, 128])
+            .err()
+            .expect("hizasız");
+        // Görünür yükseklikte bitmeli.
+        let pen = pen
+            .birimlere_bol(alloc::vec![0, 64, 120])
+            .err()
+            .expect("eksik");
+        // Kesin artan.
+        let pen = pen
+            .birimlere_bol(alloc::vec![0, 64, 64, 128])
+            .err()
+            .expect("boş birim");
+        assert!(pen.birimlere_bol(alloc::vec![0, 64, 128]).is_ok());
+    }
+
     #[test]
     #[should_panic(expected = "yayınlanmış satıra")]
     fn pencere_yayinlanmis_satira_reddedilir() {
@@ -1913,6 +2214,47 @@ mod loom_modeli {
             for t in ts {
                 t.join().unwrap();
             }
+        });
+    }
+
+    /// Birim talebi karşılıklı dışlamadır ve devirde yazımlar görünür: iki iş parçacığı örtüşen birim
+    /// aralıklarını (`[0, 2)`, `[1, 3)`) talep eder; tutarken sayaca (Relaxed) ekler. İçeride aynı anda
+    /// en çok bir tutucu olur, başarılı girişler kaybolmaz (bırakma Release → talep Acquire).
+    #[test]
+    fn birim_kilidi_karsilikli_dislama() {
+        loom::model(|| {
+            struct K {
+                kilit: BirimKilidi,
+                icerde: AtomicU32,
+                sayac: AtomicU32,
+                giris: AtomicU32,
+            }
+            let k = LArc::new(K {
+                kilit: BirimKilidi::new(3),
+                icerde: AtomicU32::new(0),
+                sayac: AtomicU32::new(0),
+                giris: AtomicU32::new(0),
+            });
+            let is = |k: &K, i0: usize| {
+                if k.kilit.al(i0, i0 + 2) {
+                    assert_eq!(k.icerde.fetch_add(1, Ordering::Relaxed), 0, "iki tutucu");
+                    let v = k.sayac.load(Ordering::Relaxed);
+                    k.sayac.store(v + 1, Ordering::Relaxed);
+                    k.icerde.fetch_sub(1, Ordering::Relaxed);
+                    k.giris.fetch_add(1, Ordering::Relaxed);
+                    k.kilit.birak(i0, i0 + 2);
+                }
+            };
+            let k2 = LArc::clone(&k);
+            let t = thread::spawn(move || is(&k2, 1));
+            is(&k, 0);
+            t.join().unwrap();
+            // Her iki taraf da bittikten sonra bütün birimler boştur.
+            assert!(k.kilit.al(0, 3));
+            assert_eq!(
+                k.sayac.load(Ordering::Relaxed),
+                k.giris.load(Ordering::Relaxed)
+            );
         });
     }
 
