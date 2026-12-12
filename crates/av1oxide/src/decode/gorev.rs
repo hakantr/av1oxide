@@ -73,10 +73,8 @@ pub(crate) enum GorevTuru {
     Karo,
     /// SB satırı `s`'nin satırlar arası sıralı süzgeç zinciri (dav1d `DEBLOCK_COLS/ROWS`).
     Suzgec,
-    /// SB satırı `s`'nin satırlar arası paralel CDEF bölgesi (dav1d `CDEF`; birleşik kipte LR de).
+    /// SB satırı `s`'nin satırlar arası paralel süzgeç bölgesi: CDEF + LR (dav1d `CDEF` → `LOOP_RESTORATION`).
     Cdef,
-    /// SB satırı `s`'nin satırlar arası paralel LR bölgesi (dav1d `LOOP_RESTORATION`).
-    Lr,
 }
 
 /// Görev; alan sırası kuyruk önceliğidir (dav1d `insert_tasks`).
@@ -219,7 +217,7 @@ mod testler {
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
                 GorevTuru::Karo => true,
-                GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Lr => {
+                GorevTuru::Suzgec | GorevTuru::Cdef => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
                             .ilerleme
@@ -239,7 +237,7 @@ mod testler {
                     z.uyandir_gerekirse();
                     (g.s + 1 < self.n_s).then_some(Gorev { s: g.s + 1, ..g })
                 }
-                GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Lr => {
+                GorevTuru::Suzgec | GorevTuru::Cdef => {
                     assert!(
                         self.ilerleme
                             .iter()
@@ -330,7 +328,7 @@ mod loom_modeli {
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
                 GorevTuru::Karo => true,
-                GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Lr => {
+                GorevTuru::Suzgec | GorevTuru::Cdef => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
                             .ilerleme
@@ -347,7 +345,7 @@ mod loom_modeli {
                     z.uyandir_gerekirse();
                     (g.s + 1 < N_S).then_some(Gorev { s: g.s + 1, ..g })
                 }
-                GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Lr => {
+                GorevTuru::Suzgec | GorevTuru::Cdef => {
                     assert!(
                         self.ilerleme
                             .iter()

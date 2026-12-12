@@ -159,18 +159,15 @@ fn gorev_grafigi_tek_is_parcacigiyla_bit_ayni() {
             m4d_mt_ayarla(0);
             let eski = coz(&p, 1, strict);
             assert!(!eski.0.is_empty(), "{ad}: referans kare üretmedi");
-            // Kip 1: satır süzgeç görevi CDEF + LR; kip 2: `Cdef(s)` ve `Lr(s)` ayrı görevler.
-            for kip in [1u8, 2] {
-                m4d_mt_ayarla(kip);
-                for n in [2usize, 3, 4, 8] {
-                    let once = m4d_mt_kare_sayisi();
-                    let yeni = coz(&p, n, strict);
-                    kullanildi += m4d_mt_kare_sayisi() - once;
-                    assert_eq!(
-                        yeni, eski,
-                        "{ad}: strict={strict} kip={kip} n_threads={n} görev grafiği çıktısı farklı"
-                    );
-                }
+            m4d_mt_ayarla(1);
+            for n in [2usize, 3, 4, 8] {
+                let once = m4d_mt_kare_sayisi();
+                let yeni = coz(&p, n, strict);
+                kullanildi += m4d_mt_kare_sayisi() - once;
+                assert_eq!(
+                    yeni, eski,
+                    "{ad}: strict={strict} n_threads={n} görev grafiği çıktısı farklı"
+                );
             }
             // Tek iş parçacığında görev grafiği kullanılmaz.
             let once = m4d_mt_kare_sayisi();
@@ -221,12 +218,12 @@ fn bozuk_akista_gorev_grafigi_tek_is_parcacigiyla_ayni() {
             }
             m4d_mt_ayarla(0);
             let eski = coz(&p, 1, false);
-            for (kip, n) in [(1u8, 2usize), (1, 4), (2, 4)] {
-                m4d_mt_ayarla(kip);
+            m4d_mt_ayarla(1);
+            for n in [2usize, 4, 8] {
                 let yeni = coz(&p, n, false);
                 assert_eq!(
                     yeni, eski,
-                    "{ad}: bozuk paket {k}: kip={kip} n_threads={n} görev grafiği farklı"
+                    "{ad}: bozuk paket {k}: n_threads={n} görev grafiği farklı"
                 );
             }
         }
