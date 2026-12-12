@@ -685,6 +685,24 @@ pub(crate) fn put_dogrudan_onayli(
     }
 }
 
+/// [`put_dogrudan_onayli`]'nin satır dışı kopyası: kod boyutu duyarlı çağıranlar
+/// (OBMC komşu hızlı yolu) için; sözleşme aynıdır.
+#[inline(never)]
+pub(crate) fn put_dogrudan_onayli_sd(
+    t: Avx512IclToken,
+    f: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    src: &[u8],
+    src_stride: usize,
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
+    put_dogrudan_onayli(t, f, dst, dst_stride, src, src_stride, w, h, mx, my)
+}
+
 /// [`put_dogrudan_icl`]'in `prep` karşılığı (`mct[f]` yuvası).
 #[inline(never)]
 pub(crate) fn prep_dogrudan_icl(

@@ -1897,7 +1897,10 @@ fn obmc_nb_hizli<const YATAY: bool, const NPL: usize, const B16: bool>(
                     crate::dsp::x86::mc16_karisim::blend_v16_onayli(t, d, ds, lap, pw, bh);
                 }
             } else {
-                mc_put_onayli(t, fi, lap, pw, src, g.stride, pw, ph, mx_put, my_put);
+                #[cfg(target_arch = "x86_64")]
+                crate::dsp::x86::mc_avx512::put_dogrudan_onayli_sd(
+                    t, fi, lap, pw, src, g.stride, pw, ph, mx_put, my_put,
+                );
                 if YATAY {
                     crate::dsp::x86::mc_avx512::blend_h_onayli(t, d, ds, lap, pw, bh);
                 } else {

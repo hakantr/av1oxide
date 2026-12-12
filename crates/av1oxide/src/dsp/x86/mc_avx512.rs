@@ -35,6 +35,7 @@ use super::mc as avx2;
 use super::mc::{BILIN, Hedef, filtre_satiri};
 pub(crate) use super::mc::{
     prep_dogrudan_icl, prep_dogrudan_onayli, put_dogrudan_icl, put_dogrudan_onayli,
+    put_dogrudan_onayli_sd,
 };
 /// Çözücünün doğrudan çağrıları (`decode::intra`): gövde AVX2 modülündedir.
 pub(crate) use super::mc_karisim::{blend_h_onayli, blend_v_onayli};
