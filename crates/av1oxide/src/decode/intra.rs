@@ -2226,6 +2226,9 @@ struct WorkFrameBufs {
     cdef_state: Option<crate::decode::cdef::CdefState>,
     lr_mask: Vec<[[crate::decode::lr::LrUnit; 4]; 3]>,
     scratch: Option<Scratch>,
+    /// Görev grafiği işçilerinin karo çözüm tamponları (ana `scratch` dışındakiler; kareler arası).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    gorev_scratch: Vec<Scratch>,
     refmvs_grid: Vec<RefBlock>,
     refmvs_rp_proj: Vec<TemporalBlock>,
     lr_cdef_backup: Option<[Vec<u8>; 3]>,

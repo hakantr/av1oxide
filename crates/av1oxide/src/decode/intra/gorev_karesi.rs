@@ -294,6 +294,9 @@ struct KareGrafigi<'g, 'd> {
     /// hatalarından sonra gelir (eski yolda süzgeçler kare sonunda).
     hata_ilk: AtomicUsize,
     hata: Mutex<Option<(usize, Error)>>,
+    /// Boştaki karo çözüm tamponları (kareler arası yeniden kullanılır; işçi ilk `Karo` görevinde alır,
+    /// bitince geri bırakır).
+    scratchlar: Mutex<Vec<Scratch>>,
 }
 
 /// Süzgeç zinciri hatasının sıra anahtarı (bütün karo indekslerinden büyük).
@@ -326,7 +329,12 @@ impl<'g> KareGrafigi<'g, '_> {
                 col_end: b.col_end,
             },
             self.need_refmvs,
-            Vec::new(),
+            // Kareler arası karo MV ızgarası havuzu (eski paralel karo yolu gibi; kirli yeniden kullanım).
+            if self.need_refmvs {
+                self.havuz.take_tile_mv_grid()
+            } else {
+                Vec::new()
+            },
         )?;
         Ok(KaroIsi {
             kd: None,
@@ -388,7 +396,14 @@ impl<'g> KareGrafigi<'g, '_> {
         let mc = McDurum::kur(&kare);
         let scr = match scratch.take() {
             Some(x) => x,
-            None => Scratch::fork_for_tile(sabit.bd)?,
+            None => {
+                let bos = self.scratchlar.lock().pop();
+                match bos {
+                    // Kirli yeniden kullanım (eski yolun kareler arası sözleşmesi; boyut bit derinliğine göre).
+                    Some(x) => Scratch::new_with_reuse(sabit.bd, Some(x), self.suzgecler.butce)?,
+                    None => Scratch::fork_for_tile(sabit.bd)?,
+                }
+            }
         };
         let mut dec = Dec::kur(
             kare,
@@ -1024,6 +1039,13 @@ pub(super) fn kare_coz<'g>(
         ));
     };
     let n_karo = karolar.len();
+    // Karo çözüm tamponları: ana `Dec`inki (tek karolu karelerde kurulmuştur) ve önceki karelerin
+    // işçi tamponları; kare sonunda geri bırakılır.
+    let mut scratchlar = core::mem::take(&mut work_bufs.gorev_scratch);
+    scratchlar.extend(work_bufs.scratch.take());
+    if !dec.scratch.emu_edge.is_empty() {
+        scratchlar.push(core::mem::replace(&mut dec.scratch, Scratch::new_empty()));
+    }
     let graf = KareGrafigi {
         kare,
         geo,
@@ -1054,6 +1076,7 @@ pub(super) fn kare_coz<'g>(
         hata_var: AtomicBool::new(false),
         hata_ilk: AtomicUsize::new(usize::MAX),
         hata: Mutex::new(None),
+        scratchlar: Mutex::new(scratchlar),
     };
     let z = Zamanlayici::new(ilk, toplam);
     // İşçi sayısı `n_threads` (çağıran dahil; dav1d n_fc = 1): satır süzgeç görevleri karo sayısından
@@ -1068,6 +1091,9 @@ pub(super) fn kare_coz<'g>(
         };
         z.isci(&graf, &mut isci);
         graf.araclar.lock().merge_from(&isci.tools);
+        if let Some(x) = isci.scratch.take() {
+            graf.scratchlar.lock().push(x);
+        }
     };
     let panikledi = pool.scoped_run(guard.total_threads() - 1, &run);
     drop(guard);
@@ -1078,9 +1104,18 @@ pub(super) fn kare_coz<'g>(
         birimler,
         parca,
         araclar,
+        scratchlar,
         ..
     } = graf;
     let Sahip { dec, suz } = sahip.into_inner();
+    // Karo çözüm tamponları kareler arası: biri ana `Dec`e (eski yolun `work_bufs.scratch`ı), kalanı
+    // (en çok `n_threads`) işçi havuzuna.
+    let mut scratchlar = scratchlar.into_inner();
+    if let Some(x) = scratchlar.pop() {
+        dec.scratch = x;
+    }
+    scratchlar.truncate(pool.n_threads());
+    work_bufs.gorev_scratch = scratchlar;
     let pre = suz.yedek_al();
     // Düzlem geri: işçiler bitti, bütün pencereler bırakıldı; jetonlar düşünce düzlem tek sahiplidir.
     drop(birimler.bitir());
@@ -1098,7 +1133,15 @@ pub(super) fn kare_coz<'g>(
     if !z.bitti() {
         return Err(Error::InvalidState("görev grafiği tamamlanmadı"));
     }
-    kare_sonu(dec, hdr, &karolar, tile_cdfs, tmvs, tmvs_stride);
+    kare_sonu(
+        dec,
+        hdr,
+        &karolar,
+        tile_cdfs,
+        tmvs,
+        tmvs_stride,
+        pool.buf_pool(),
+    );
     M4D_MT_KARE.fetch_add(1, Ordering::Relaxed);
     zaman::bekleme("g_kare", n_karo as u64, sbh as u64, t_kare);
     Ok(GorevSonuc { pre })
@@ -1113,6 +1156,7 @@ fn kare_sonu(
     tile_cdfs: &mut Vec<CdfContext>,
     tmvs: &mut [TemporalBlock],
     tmvs_stride: usize,
+    havuz: &DecodeBufPool,
 ) {
     let upd = usize::from(hdr.tiling.update).min(karolar.len().saturating_sub(1));
     for (t, yuva) in karolar.iter().enumerate() {
@@ -1152,5 +1196,6 @@ fn kare_sonu(
         {
             tile_cdfs.push(kd.cdf().clone());
         }
+        havuz.put_tile_mv_grid(isi.refmvs.grid);
     }
 }
