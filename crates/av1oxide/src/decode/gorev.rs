@@ -65,13 +65,18 @@ mod loom_sarmal {
     }
 }
 
-/// Görev türü; anahtar sırasında aynı `s`'de `Karo` (kritik yol) `Suzgec`'ten önce gelir.
+/// Görev türü; anahtar sırasında aynı `s`'de `Karo` (kritik yol) `Suzgec`'ten, o da satır içi
+/// süzgeç görevlerinden (`Cdef`, `Lr`) önce gelir (dav1d `insert_tasks` sırası).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum GorevTuru {
     /// Karo `karo`'nun SB satırı `s` (dav1d `TILE_RECONSTRUCTION`).
     Karo,
-    /// SB satırı `s`'nin süzgeç zinciri (dav1d `DEBLOCK_COLS … LR`).
+    /// SB satırı `s`'nin satırlar arası sıralı süzgeç zinciri (dav1d `DEBLOCK_COLS/ROWS`).
     Suzgec,
+    /// SB satırı `s`'nin satırlar arası paralel CDEF bölgesi (dav1d `CDEF`; birleşik kipte LR de).
+    Cdef,
+    /// SB satırı `s`'nin satırlar arası paralel LR bölgesi (dav1d `LOOP_RESTORATION`).
+    Lr,
 }
 
 /// Görev; alan sırası kuyruk önceliğidir (dav1d `insert_tasks`).
@@ -214,7 +219,7 @@ mod testler {
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
                 GorevTuru::Karo => true,
-                GorevTuru::Suzgec => {
+                GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Lr => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
                             .ilerleme
@@ -234,7 +239,7 @@ mod testler {
                     z.uyandir_gerekirse();
                     (g.s + 1 < self.n_s).then_some(Gorev { s: g.s + 1, ..g })
                 }
-                GorevTuru::Suzgec => {
+                GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Lr => {
                     assert!(
                         self.ilerleme
                             .iter()
@@ -325,7 +330,7 @@ mod loom_modeli {
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
                 GorevTuru::Karo => true,
-                GorevTuru::Suzgec => {
+                GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Lr => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
                             .ilerleme
@@ -342,7 +347,7 @@ mod loom_modeli {
                     z.uyandir_gerekirse();
                     (g.s + 1 < N_S).then_some(Gorev { s: g.s + 1, ..g })
                 }
-                GorevTuru::Suzgec => {
+                GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Lr => {
                     assert!(
                         self.ilerleme
                             .iter()
