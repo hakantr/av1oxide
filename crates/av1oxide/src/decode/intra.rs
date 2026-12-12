@@ -13123,6 +13123,7 @@ pub(crate) fn decode_frame(
             if save_tmvs {
                 tmvs = allocate_tmvs()?;
             }
+            let grain = grain_istegi(hdr, dec.bd, dec.chroma, dec.bdsp, grain_hazirla);
             let sonuc = gorev_karesi::kare_coz(
                 &mut dec,
                 hdr,
@@ -13135,9 +13136,11 @@ pub(crate) fn decode_frame(
                 &mut work_bufs,
                 (run_deblock, run_cdef, run_lr),
                 pool,
+                grain,
             )?;
             // Süzgeçler `Suzgec(s)` zincirinde bitti: kare sonu süzgeçleri atlanır.
             boru_pre = sonuc.pre;
+            grain_prep = sonuc.grain;
             (boru_lf, boru_cdef, boru_lr) = (true, true, true);
         }
     } else if parallel_tiles {
@@ -13535,6 +13538,27 @@ pub(crate) fn decode_frame(
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 const BORU_EN_AZ_SB_SATIRI: usize = 3;
 
+/// Film grain şablonlarının boşta işçide ön hazırlık isteği (SB satırı boru hattı ve görev grafiği):
+/// kare grain taşıyorsa ve çıktı aşaması hazır şablon kabul ediyorsa (`grain_hazirla`).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn grain_istegi<'a>(
+    hdr: &'a FrameHeader,
+    bd: BitDepth,
+    chroma: crate::frame::ChromaFormat,
+    bdsp: &'a BitDepthDsp,
+    grain_hazirla: bool,
+) -> Option<crate::decode::sbpipe::GrainIstegi<'a>> {
+    (grain_hazirla
+        && crate::decode::filmgrain::has_grain(&hdr.film_grain.data)
+        && !crate::decode::filmgrain::iz_ayarli())
+    .then(|| crate::decode::sbpipe::GrainIstegi {
+        bd,
+        chroma,
+        data: &hdr.film_grain.data,
+        dsp: bdsp.fg(),
+    })
+}
+
 /// Kare `sbh` SB satırıyla boru hattına yetecek kadar yüksek mi?
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 fn boru_satiri_yeterli(sbh: usize) -> bool {
@@ -13827,19 +13851,7 @@ fn boru_hatti_coz(
         sb128: dec.sb128,
         butce,
         yayin: erken_pix,
-        grain: if grain_hazirla
-            && crate::decode::filmgrain::has_grain(&hdr.film_grain.data)
-            && !crate::decode::filmgrain::iz_ayarli()
-        {
-            Some(crate::decode::sbpipe::GrainIstegi {
-                bd,
-                chroma,
-                data: &hdr.film_grain.data,
-                dsp: dec.bdsp.fg(),
-            })
-        } else {
-            None
-        },
+        grain: grain_istegi(hdr, bd, chroma, dec.bdsp, grain_hazirla),
         pool: None,
     };
     // --- eşzamanlı çalıştırma ---------------------------------------------

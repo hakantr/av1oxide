@@ -77,6 +77,8 @@ pub(crate) enum GorevTuru {
     Suzgec,
     /// SB satırı `s`'nin satırlar arası paralel süzgeç bölgesi: CDEF + LR (dav1d `CDEF` → `LOOP_RESTORATION`).
     Cdef,
+    /// Film grain şablonlarının kare başı hazırlığı (ilk SB satırı çözülürken boştaki işçide).
+    Grain,
 }
 
 /// Görev; alan sırası kuyruk önceliğidir (dav1d `insert_tasks`).
@@ -230,7 +232,7 @@ mod testler {
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
                 GorevTuru::Karo => true,
-                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef => {
+                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Grain => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
                             .ilerleme
@@ -250,7 +252,7 @@ mod testler {
                     z.uyandir_gerekirse();
                     (g.s + 1 < self.n_s).then_some(Gorev { s: g.s + 1, ..g })
                 }
-                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef => {
+                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Grain => {
                     assert!(
                         self.ilerleme
                             .iter()
@@ -341,7 +343,7 @@ mod loom_modeli {
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
                 GorevTuru::Karo => true,
-                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef => {
+                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Grain => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
                             .ilerleme
@@ -358,7 +360,7 @@ mod loom_modeli {
                     z.uyandir_gerekirse();
                     (g.s + 1 < N_S).then_some(Gorev { s: g.s + 1, ..g })
                 }
-                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef => {
+                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Grain => {
                     assert!(
                         self.ilerleme
                             .iter()

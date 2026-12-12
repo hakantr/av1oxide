@@ -309,6 +309,9 @@ struct KareGrafigi<'g, 'd> {
     /// Boştaki karo çözüm tamponları (kareler arası yeniden kullanılır; işçi ilk `Karo` görevinde alır,
     /// bitince geri bırakır).
     scratchlar: Mutex<Vec<Scratch>>,
+    /// Film grain şablonları isteği (`Grain` görevi) ve sonucu (çıktı aşamasına).
+    grain: Option<crate::decode::sbpipe::GrainIstegi<'g>>,
+    grain_sonuc: Mutex<Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>>,
 }
 
 /// Süzgeç zinciri hatasının sıra anahtarı (bütün karo indekslerinden büyük).
@@ -766,7 +769,7 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
     fn hazir(&self, g: &Gorev) -> bool {
         match g.tur {
             // n_fc = 1: karo kendi önceki satırına bağlıdır, o da zincirle sıralıdır.
-            GorevTuru::Karo | GorevTuru::Yaz => true,
+            GorevTuru::Karo | GorevTuru::Yaz | GorevTuru::Grain => true,
             GorevTuru::Suzgec => {
                 let s = g.s as usize;
                 self.hata_var.load(Ordering::Acquire)
@@ -890,6 +893,20 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                 z.tamamla(1);
                 devam
             }
+            GorevTuru::Grain => {
+                if let Some(gi) = self.grain.as_ref() {
+                    let t0 = zaman::simdi();
+                    // Panik (olmamalı) yalnız ön hazırlığı düşürür: çıktı aşaması şablonları kendisi üretir.
+                    if let Ok(p) = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+                        crate::decode::filmgrain::on_hazirla(gi.bd, gi.chroma, gi.data, gi.dsp)
+                    })) {
+                        *self.grain_sonuc.lock() = Some(p);
+                    }
+                    zaman::bekleme("g_grain", 0, 0, t0);
+                }
+                z.tamamla(1);
+                None
+            }
             GorevTuru::Cdef => {
                 if self.hata_var.load(Ordering::Acquire) {
                     z.tamamla(1);
@@ -915,6 +932,8 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
 /// satır başına yapıldı mı (kare sonu süzgeçleri atlanır).
 pub(super) struct GorevSonuc {
     pub(super) pre: Option<crate::decode::lr::LrCdefBackup>,
+    /// Kare başında hazırlanan film grain şablonları (istenmediyse ya da hazırlanamadıysa `None`).
+    pub(super) grain: Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
 }
 
 /// Kareyi görev grafiğiyle çözer: karo × SB satırı görevleri ve süzgeç zinciri; deblocking,
@@ -932,6 +951,7 @@ pub(super) fn kare_coz<'g>(
     work_bufs: &mut WorkFrameBufs,
     filtreler: (bool, bool, bool),
     pool: &'g crate::thread::WorkerPool,
+    grain: Option<crate::decode::sbpipe::GrainIstegi<'g>>,
 ) -> Result<GorevSonuc> {
     let t_kare = zaman::simdi();
     let n_rows = usize::from(hdr.tiling.rows);
@@ -992,6 +1012,16 @@ pub(super) fn kare_coz<'g>(
             tur: GorevTuru::Suzgec,
             karo: 0,
         });
+    }
+    // sbpipe tüketicisi gibi: film grain şablonları ilk SB satırı çözülürken boştaki işçide hazırlanır,
+    // çıktı aşaması kritik yolda üretmez.
+    if grain.is_some() {
+        ilk.push(Gorev {
+            s: 0,
+            tur: GorevTuru::Grain,
+            karo: 0,
+        });
+        toplam += 1;
     }
     let mut satirlar = Vec::new();
     satirlar
@@ -1153,6 +1183,8 @@ pub(super) fn kare_coz<'g>(
         hata_ilk: AtomicUsize::new(usize::MAX),
         hata: Mutex::new(None),
         scratchlar: Mutex::new(scratchlar),
+        grain,
+        grain_sonuc: Mutex::new(None),
     };
     let z = Zamanlayici::new(ilk, toplam);
     // İşçi sayısı (çağıran dahil; dav1d n_fc = 1): karo başına bir çözücü, süzgeç zinciri için bir ve
@@ -1184,6 +1216,7 @@ pub(super) fn kare_coz<'g>(
         parca,
         araclar,
         scratchlar,
+        grain_sonuc,
         ..
     } = graf;
     let Sahip { dec, suz } = sahip.into_inner();
@@ -1223,7 +1256,10 @@ pub(super) fn kare_coz<'g>(
     );
     M4D_MT_KARE.fetch_add(1, Ordering::Relaxed);
     zaman::bekleme("g_kare", n_karo as u64, sbh as u64, t_kare);
-    Ok(GorevSonuc { pre })
+    Ok(GorevSonuc {
+        pre,
+        grain: grain_sonuc.into_inner(),
+    })
 }
 
 /// Karo durumlarından kare sonu verileri: segment haritası, temporal MV ızgarası, sayaçlar,
