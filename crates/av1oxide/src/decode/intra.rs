@@ -50,7 +50,7 @@ use crate::decode::ipred_prepare::{
 };
 use crate::decode::loopfilter::LpfCtx;
 use crate::decode::probe;
-use crate::decode::refmvs::{Candidate, Mv, RefBlock, RefMvs, TileBounds, get_gmv_2d};
+use crate::decode::refmvs::{Candidate, Mv, RefBlock, RefMvs, TileBounds, TmvsSatir, get_gmv_2d};
 use crate::decode::refmvs_tmvs::TemporalBlock;
 use crate::decode::warpv;
 use crate::dsp::ipred::Edge;
@@ -4133,11 +4133,8 @@ impl<'a> Dec<'a> {
                     .lpf
                     .uv_bayt(uvoff, &mut lf.tx_right_uv[uvdst..uvdst + uvn]);
             }
-            // dav1d `decode.c:2766`: karo SB satırının temporal MV'leri ızgara
-            // sıcakken kaydedilir (kayıt yalnız tek iş parçacıklı yolda açıktır).
-            self.refmvs
-                .sb_satiri_kaydet(self.by, self.sb_step, col_start, col_end);
-            // SB satırı boru hattı: satır bitti (süzgeç verisi dâhil).
+            // Karo SB satırı bitti (süzgeç verisi dâhil): SB satırı boru hattı ya da tek iş
+            // parçacıklı yolun temporal MV kaydı (`TmvsSatir`, dav1d `decode.c:2766`).
             if let Some(kanca) = satir_bitti.as_deref_mut() {
                 kanca(&*self, sby);
             }
@@ -13001,6 +12998,8 @@ pub(crate) fn decode_frame(
         butce.reuse_vec(old_tmvs, tmvs_len, TemporalBlock::default())
     };
     let mut tmvs = Vec::new();
+    // Tmvs SB satırı başına kaydedildi mi (`TmvsSatir`: ST kare düzeni ya da karo sıralı yol)?
+    let mut tmvs_satirli = st_duzen;
     let run_deblock = inloop_filters.contains(crate::api::InloopFilters::DEBLOCK) && !dt.lf_off;
     let run_cdef = inloop_filters.contains(crate::api::InloopFilters::CDEF) && !dt.cdef_off;
     let run_lr = inloop_filters.contains(crate::api::InloopFilters::RESTORATION) && !dt.lr_off;
@@ -13266,10 +13265,20 @@ pub(crate) fn decode_frame(
                 (boru_lf, boru_cdef, boru_lr) = (true, true, true);
             }
         }
+    } else if save_tmvs && !iki_gecis {
+        // dav1d `decode.c:2766`: karo SB satırının temporal MV'leri ızgara önbellekte sıcakken
+        // kaydedilir (ST kare düzeniyle aynı mekanizma; iki geçişli yol kancayı çağırmaz).
+        tmvs = allocate_tmvs()?;
+        let mut tmvs_satir =
+            TmvsSatir::new(None, Some((&mut tmvs[..], tmvs_stride)), dec.sb_step >> 1);
+        let mut kanca = |d: &Dec<'_>, sby: usize| {
+            tmvs_satir.kaydet(&d.refmvs, sby, d.col_start, d.col_end);
+        };
+        dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, Some(&mut kanca), false)?;
+        let sb_satiri = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
+        tmvs_satir.tamamla(&dec.refmvs, usize::from(hdr.tiling.cols) * sb_satiri);
+        tmvs_satirli = true;
     } else {
-        if save_tmvs {
-            dec.refmvs.kayit_baslat(allocate_tmvs()?, tmvs_stride);
-        }
         dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, None, iki_gecis)?;
     }
     // --- deblocking (`recon_tmpl.c:1987-2020`): kare bittikten sonra,
@@ -13417,19 +13426,9 @@ pub(crate) fn decode_frame(
         Some(kare_sonu_cdf(hdr, &cdf_in, &tile_cdfs)?)
     };
     // --- temporal MV ızgarası (dav1d `decode.c:2766, 3230-3236, 3720-3742`) --
-    if save_tmvs && !parallel_tiles && !gorevli && erken_bekci.is_none() && !st_duzen {
-        let sb_satiri = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
-        tmvs = match dec
-            .refmvs
-            .kayit_al(usize::from(hdr.tiling.cols) * sb_satiri)
-        {
-            Some(t) => t,
-            None => {
-                let mut t = allocate_tmvs()?;
-                dec.refmvs.save_temporal(&mut t, tmvs_stride);
-                t
-            }
-        };
+    if save_tmvs && !parallel_tiles && !gorevli && erken_bekci.is_none() && !tmvs_satirli {
+        tmvs = allocate_tmvs()?;
+        dec.refmvs.save_temporal(&mut tmvs, tmvs_stride);
     }
 
     let bpp = dec.bd.bytes_per_sample();

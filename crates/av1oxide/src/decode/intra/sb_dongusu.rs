@@ -396,39 +396,6 @@ impl<'a> Dec<'a> {
     }
 }
 
-/// Temporal MV ızgarasının SB satırı yükleme/kaydetme noktası (ST/MT kare düzeninde tek yer;
-/// dav1d `decode.c:3249-3252` `load_tmvs` ve `3258-3261` `dav1d_refmvs_save_tmvs`).
-struct TmvsSatir<'r, 'o> {
-    /// Tamamlanmış referans ızgaraları (`None`: bu karede SB satırı yüklemesi yok).
-    kaynak: Option<[Option<&'r [TemporalBlock]>; 7]>,
-    /// Kaydedilen ızgara ve satır adımı (`None`: kayıt yok).
-    hedef: Option<(&'o mut [TemporalBlock], usize)>,
-    /// SB satırının 8×8 satır sayısı.
-    sb8: usize,
-}
-
-impl TmvsSatir<'_, '_> {
-    /// SB satırı `sby` çözülmeden önce: satır 16'lık bir pencerenin başıysa o pencereyi yükler
-    /// (SB64'te iki SB satırı, SB128'de bir; `load_tmvs` sözleşmesi hizalı pencere ister).
-    fn yukle(&self, refmvs: &mut RefMvs, sby: usize) {
-        let r0 = sby * self.sb8;
-        if let Some(kaynak) = self.kaynak.as_ref()
-            && r0.is_multiple_of(16)
-        {
-            refmvs.load_temporal_pencere(kaynak, r0 / 16);
-        }
-    }
-
-    fn kaydet(&mut self, refmvs: &RefMvs, sby: usize) {
-        if let Some((out, stride)) = self.hedef.as_mut() {
-            let r0 = sby * self.sb8;
-            if let Some(dilim) = out.get_mut(r0 * *stride..) {
-                refmvs.save_temporal_rows(dilim, *stride, r0, r0 + self.sb8);
-            }
-        }
-    }
-}
-
 /// SB satırı süzgeç zinciri (LF → LR yedeği → CDEF → LR), `dec.pic` üzerinde yerinde.
 pub(super) struct StSuzgec<'s> {
     hdr: &'s FrameHeader,
@@ -680,15 +647,15 @@ pub(super) fn st_kare_coz<'s>(
     // --- süzgeç zinciri kurulumu (kare sonu yollarıyla aynı koşullar) -------
     let mut suz = StSuzgec::kur(dec, hdr, butce, work_bufs, (run_deblock, run_cdef, run_lr))?;
     let refs = dec.refs;
-    let mut tmvs_satir = TmvsSatir {
-        kaynak: if matches!(hdr.frame_type, FrameType::Inter | FrameType::Switch) {
+    let mut tmvs_satir = TmvsSatir::new(
+        if matches!(hdr.frame_type, FrameType::Inter | FrameType::Switch) {
             ref_tmvs_tamam(refs, hdr, dec.bw, dec.bh)
         } else {
             None
         },
-        hedef: tmvs,
-        sb8: sb_px >> 3,
-    };
+        tmvs,
+        sb_px >> 3,
+    );
 
     // --- karo satırı → SB satırı → karo sütunu ------------------------------
     let mut kenar = KenarSatiri {
@@ -718,7 +685,8 @@ pub(super) fn st_kare_coz<'s>(
                 let idx = kd.tile_row * n_cols + kd.tile_col;
                 dec.karo_sb_satiri(kd, tiles[idx])?;
             }
-            tmvs_satir.kaydet(&dec.refmvs, sby);
+            // SB satırının bütün karo sütunları çözüldü: satır tek çağrıda kaydedilir.
+            tmvs_satir.kaydet(&dec.refmvs, sby, 0, dec.bw);
             match yer {
                 Yerlesim::Gecikmeli if sby > 0 => suz.adim(dec, sby - 1)?,
                 Yerlesim::Hemen => {
@@ -746,6 +714,7 @@ pub(super) fn st_kare_coz<'s>(
             kutular.push(kd.cdf);
         }
     }
+    tmvs_satir.tamamla(&dec.refmvs, sbh);
     if sbh > 0 && yer == Yerlesim::Gecikmeli {
         suz.adim(dec, sbh - 1)?;
     }
