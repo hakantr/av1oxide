@@ -20,8 +20,6 @@
 
 #![forbid(unsafe_code)]
 
-use alloc::vec::Vec;
-
 /// Blok seviyesi: 8×8 (`BL_8X8`).
 pub(crate) const BL_8X8: u8 = 4;
 
@@ -71,10 +69,19 @@ struct EdgeNode {
 
 const NO_NODE: NodeId = NodeId { tip: false, idx: 0 };
 
+/// En büyük ağacın (`BL_128X128`) düğüm sayısı: 85 dal + 256 yaprak.
+const MAX_NODES: usize = 341;
+
 /// Bir süper blok boyutu için kenar ağacı (`branch_sb128` / `branch_sb64`).
+///
+/// Düğümler sabit boylu dizide tutulur: ağaç süreç genelinde tek kez kurulan
+/// statikte yaşar ve yığın ayırması yapmaz (çözücünün ayırma bütçesi dışında
+/// kalan bir ayırma oluşmaz). Kullanılmayan yuvalar `EdgeNode::default()` olup
+/// boş düğümle aynıdır.
 #[derive(Clone, Debug)]
 pub(crate) struct EdgeTree {
-    nodes: Vec<EdgeNode>,
+    nodes: [EdgeNode; MAX_NODES],
+    len: u16,
     root: NodeId,
 }
 
@@ -82,7 +89,8 @@ impl EdgeTree {
     /// Ağacı kurar: `root_bl` = 0 (`BL_128X128`) veya 1 (`BL_64X64`).
     pub(crate) fn build(root_bl: u8) -> Self {
         let mut tree = Self {
-            nodes: Vec::with_capacity(if root_bl == 0 { 341 } else { 85 }),
+            nodes: [EdgeNode::default(); MAX_NODES],
+            len: 0,
             root: NO_NODE,
         };
         tree.root = tree.build_node(root_bl, true, false);
@@ -102,7 +110,7 @@ impl EdgeTree {
             0
         });
         if bl == BL_8X8 {
-            let idx = self.nodes.len() as u16;
+            let idx = self.len;
             let mut tip = EdgeNode {
                 o: flags,
                 ..EdgeNode::default()
@@ -116,11 +124,11 @@ impl EdgeTree {
             tip.tip_split[1] = flags | EDGE_I444_TOP_HAS_RIGHT;
             tip.tip_split[2] = flags
                 & (EDGE_I420_TOP_HAS_RIGHT | EDGE_I420_LEFT_HAS_BOTTOM | EDGE_I422_LEFT_HAS_BOTTOM);
-            self.nodes.push(tip);
+            self.push(tip);
             return NodeId { tip: true, idx };
         }
-        let idx = self.nodes.len() as u16;
-        self.nodes.push(EdgeNode {
+        let idx = self.len;
+        self.push(EdgeNode {
             o: flags,
             h: [
                 flags | EDGE_ALL_LEFT_HAS_BOTTOM,
@@ -155,6 +163,12 @@ impl EdgeTree {
         }
         self.nodes[idx as usize].split = splits;
         NodeId { tip: false, idx }
+    }
+
+    /// Düğümü sıradaki yuvaya yazar (kurulum sırası dav1d `init_mode_node` ile aynı).
+    fn push(&mut self, node: EdgeNode) {
+        self.nodes[usize::from(self.len)] = node;
+        self.len += 1;
     }
 
     pub(crate) fn root(&self) -> NodeId {
@@ -238,15 +252,17 @@ mod tests {
     #[test]
     fn dugum_sayilari_dav1d_dizileriyle_ayni() {
         let t = EdgeTree::build(0);
-        assert_eq!(t.nodes.len(), (1 + 4 + 16 + 64) + 256);
+        let n = &t.nodes[..usize::from(t.len)];
+        assert_eq!(n.len(), (1 + 4 + 16 + 64) + 256);
         assert_eq!(
-            t.nodes.iter().filter(|n| n.split[0] != NO_NODE).count(),
+            n.iter().filter(|n| n.split[0] != NO_NODE).count(),
             1 + 4 + 16 + 64
         );
         let t = EdgeTree::build(1);
-        assert_eq!(t.nodes.len(), (1 + 4 + 16) + 64);
+        let n = &t.nodes[..usize::from(t.len)];
+        assert_eq!(n.len(), (1 + 4 + 16) + 64);
         assert_eq!(
-            t.nodes.iter().filter(|n| n.split[0] != NO_NODE).count(),
+            n.iter().filter(|n| n.split[0] != NO_NODE).count(),
             1 + 4 + 16
         );
     }
