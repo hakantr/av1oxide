@@ -71,6 +71,8 @@ mod loom_sarmal {
 pub(crate) enum GorevTuru {
     /// Karo `karo`'nun SB satırı `s` (dav1d `TILE_RECONSTRUCTION`).
     Karo,
+    /// Karo `karo`'nun çözülmüş SB satırı `s` şeridinin kare düzlemine yazımı (kopya kritik yol dışında).
+    Yaz,
     /// SB satırı `s`'nin satırlar arası sıralı süzgeç zinciri (dav1d `DEBLOCK_COLS/ROWS`).
     Suzgec,
     /// SB satırı `s`'nin satırlar arası paralel süzgeç bölgesi: CDEF + LR (dav1d `CDEF` → `LOOP_RESTORATION`).
@@ -109,6 +111,8 @@ pub(crate) struct Zamanlayici {
     uyandiriliyor: AtomicBool,
     /// Tamamlanmamış görev sayısı; sıfıra inince kare biter.
     kalan: AtomicUsize,
+    /// Koşul değişkeninde bekleyen (iş bulamamış) işçi sayısı.
+    bosta: AtomicUsize,
 }
 
 impl Zamanlayici {
@@ -123,6 +127,7 @@ impl Zamanlayici {
             cv: Condvar::new(),
             uyandiriliyor: AtomicBool::new(false),
             kalan: AtomicUsize::new(kalan),
+            bosta: AtomicUsize::new(0),
         }
     }
 
@@ -145,6 +150,12 @@ impl Zamanlayici {
             self.kilit.lock().bitti = true;
             self.cv.notify_all();
         }
+    }
+
+    /// İş bekleyen (parkta) işçi var mı? Kuyruğa eklenen görevi hemen alacak işçi olup olmadığının
+    /// ipucudur (kesin değil: işçi uyanırken ya da parka girerken değişir).
+    pub(crate) fn bosta_isci_var(&self) -> bool {
+        self.bosta.load(Ordering::Relaxed) > 0
     }
 
     /// Kare bitti mi (bütün görevler tamamlandı)?
@@ -190,7 +201,9 @@ impl Zamanlayici {
             if k.bitti || k.bekleyen.iter().any(|g| graf.hazir(g)) {
                 continue;
             }
+            self.bosta.fetch_add(1, Ordering::Relaxed);
             k = self.cv.wait(k);
+            self.bosta.fetch_sub(1, Ordering::Relaxed);
             self.uyandiriliyor.store(false, Ordering::SeqCst);
             fence(Ordering::SeqCst);
         }
@@ -217,7 +230,7 @@ mod testler {
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
                 GorevTuru::Karo => true,
-                GorevTuru::Suzgec | GorevTuru::Cdef => {
+                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
                             .ilerleme
@@ -237,7 +250,7 @@ mod testler {
                     z.uyandir_gerekirse();
                     (g.s + 1 < self.n_s).then_some(Gorev { s: g.s + 1, ..g })
                 }
-                GorevTuru::Suzgec | GorevTuru::Cdef => {
+                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef => {
                     assert!(
                         self.ilerleme
                             .iter()
@@ -328,7 +341,7 @@ mod loom_modeli {
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
                 GorevTuru::Karo => true,
-                GorevTuru::Suzgec | GorevTuru::Cdef => {
+                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
                             .ilerleme
@@ -345,7 +358,7 @@ mod loom_modeli {
                     z.uyandir_gerekirse();
                     (g.s + 1 < N_S).then_some(Gorev { s: g.s + 1, ..g })
                 }
-                GorevTuru::Suzgec | GorevTuru::Cdef => {
+                GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef => {
                     assert!(
                         self.ilerleme
                             .iter()

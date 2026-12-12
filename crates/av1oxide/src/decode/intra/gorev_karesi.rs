@@ -242,7 +242,19 @@ struct KaroYuvasi<'t> {
     bilgi: KaroBilgi,
     data: &'t [u8],
     is: Mutex<Option<KaroIsi>>,
+    /// `Yaz(t, s)` görevini bekleyen çözülmüş satırlar (en çok [`YAZ_BEKLEME_SINIRI`]).
+    yazilacak: Mutex<Vec<(usize, YazIsi)>>,
 }
+
+/// Kare düzlemine yazımı `Yaz(t, s)` görevine bırakılan satır: karo şeridi ve metaveri parçası.
+struct YazIsi {
+    pic: PicBuf,
+    parca: SatirParcasi,
+}
+
+/// Karo başına en çok kaç satırın kopyası bekleyebilir: aşılırsa (işçiler karo zincirleriyle
+/// doluyken) kopya karo görevinde yapılır; bekleyen şerit belleği kare boyuna büyümez.
+const YAZ_BEKLEME_SINIRI: usize = 2;
 
 /// SB satırı yuvası: gelen karo parçası sayısı ve sahip meşgulken bırakılan parçalar.
 struct SatirYuvasi {
@@ -354,7 +366,7 @@ impl<'g> KareGrafigi<'g, '_> {
         s: usize,
         isi: &mut KaroIsi,
         scratch: &mut Option<Scratch>,
-    ) -> Result<(bool, SatirParcasi)> {
+    ) -> Result<(bool, YazIsi)> {
         let yuva = &self.karolar[t];
         let b = yuva.bilgi;
         let sabit = &self.kare.sabit;
@@ -460,16 +472,6 @@ impl<'g> KareGrafigi<'g, '_> {
         isi.lr_counts = lr_counts;
         isi.tools = tools;
         sonuc?;
-        // Satırın pikselleri: şeritten paylaşılan düzlemin karo sütunu aralığına.
-        let ks = |p: usize| ParcaKaynak {
-            data: &pic.data[p],
-            stride: pic.stride[p],
-            y_base: pic.y_base[p],
-            x_base_bayt: pic.x_base[p] * pic.bpp,
-        };
-        let t_yaz = zaman::simdi();
-        self.parca.yaz(s, b.tile_col, [ks(0), ks(1), ks(2)]);
-        zaman::bekleme("g_yaz", t as u64, s as u64, t_yaz);
         if !son {
             // Sonraki satırın intra kenarı: şeridin süzülmemiş son `UST_SATIR` satırı.
             let mut u: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
@@ -485,21 +487,52 @@ impl<'g> KareGrafigi<'g, '_> {
             }
             isi.ust = Some(u);
         }
+        Ok((
+            son,
+            YazIsi {
+                pic,
+                parca: SatirParcasi {
+                    y0,
+                    y1,
+                    son,
+                    lf,
+                    cdef: cdef_state,
+                    lr,
+                },
+            },
+        ))
+    }
+
+    /// `Yaz(t, s)`: satır şeridini paylaşılan düzlemin karo sütunu aralığına yazar, şerit
+    /// tamponlarını havuza döndürür ve satır parçasını teslim eder (`Suzgec(s)` satırın bütün
+    /// parçaları teslim edilince hazırdır).
+    fn satir_yaz(&self, z: &Zamanlayici, t: usize, s: usize, y: YazIsi) {
+        let YazIsi { pic, parca } = y;
+        let ks = |p: usize| ParcaKaynak {
+            data: &pic.data[p],
+            stride: pic.stride[p],
+            y_base: pic.y_base[p],
+            x_base_bayt: pic.x_base[p] * pic.bpp,
+        };
+        let t_yaz = zaman::simdi();
+        self.parca
+            .yaz(s, self.karolar[t].bilgi.tile_col, [ks(0), ks(1), ks(2)]);
+        zaman::bekleme("g_yaz", t as u64, s as u64, t_yaz);
         let [py, pu, pv] = pic.data;
         self.havuz.put_tile_px(py);
         self.havuz.put_tile_px(pu);
         self.havuz.put_tile_px(pv);
-        Ok((
-            son,
-            SatirParcasi {
-                y0,
-                y1,
-                son,
-                lf,
-                cdef: cdef_state,
-                lr,
-            },
-        ))
+        self.teslim(z, s, t, parca);
+    }
+
+    /// [`Self::satir_yaz`]; panik (parça sözleşmesi ihlali) karo hatası olarak kaydedilir.
+    fn satir_yaz_korumali(&self, z: &Zamanlayici, t: usize, s: usize, y: YazIsi) {
+        let sonuc =
+            std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| self.satir_yaz(z, t, s, y)));
+        if sonuc.is_err() {
+            self.hata_kaydet(t, Error::InvalidState("paralel işçi görevi panikledi"));
+            z.uyandir_gerekirse();
+        }
     }
 
     /// Satır parçasının metaverisini kareye birleştirir (sahip kilidi altında).
@@ -733,7 +766,7 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
     fn hazir(&self, g: &Gorev) -> bool {
         match g.tur {
             // n_fc = 1: karo kendi önceki satırına bağlıdır, o da zincirle sıralıdır.
-            GorevTuru::Karo => true,
+            GorevTuru::Karo | GorevTuru::Yaz => true,
             GorevTuru::Suzgec => {
                 let s = g.s as usize;
                 self.hata_var.load(Ordering::Acquire)
@@ -750,7 +783,8 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
         match g.tur {
             GorevTuru::Karo => {
                 let t = g.karo as usize;
-                let kalan = self.karolar[t].bilgi.s1 - s;
+                // Kalan satırların karo ve yazım görevleri.
+                let kalan = 2 * (self.karolar[t].bilgi.s1 - s);
                 if self.hata_ilk.load(Ordering::Acquire) < t {
                     z.tamamla(kalan);
                     return None;
@@ -768,9 +802,35 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                     .unwrap_or(Err(Error::InvalidState("paralel işçi görevi panikledi")));
                 zaman::bekleme("g_karo", t as u64, s as u64, t0);
                 match sonuc {
-                    Ok((son, parca)) => {
-                        self.teslim(z, s, t, parca);
-                        z.tamamla(1);
+                    Ok((son, y)) => {
+                        // Kopya kritik yoldan çıkar: boşta işçi varsa `Yaz(t, s)` kuyruğa girer, işçi
+                        // `Karo(t, s + 1)` ile sürer. Son satırda (sürecek karo görevi yok), boşta işçi
+                        // yokken (işçiler karo zincirleriyle dolu: ertelenen kopya süzgeç zincirini
+                        // geciktirir) ya da yazım birikmişken kopya burada yapılır.
+                        let yerinde = if son || !z.bosta_isci_var() {
+                            Some(y)
+                        } else {
+                            let mut bek = self.karolar[t].yazilacak.lock();
+                            if bek.len() < YAZ_BEKLEME_SINIRI {
+                                bek.push((s, y));
+                                None
+                            } else {
+                                Some(y)
+                            }
+                        };
+                        match yerinde {
+                            None => {
+                                z.ekle(Gorev {
+                                    tur: GorevTuru::Yaz,
+                                    ..g
+                                });
+                                z.tamamla(1);
+                            }
+                            Some(y) => {
+                                self.satir_yaz_korumali(z, t, s, y);
+                                z.tamamla(2);
+                            }
+                        }
                         (!son).then_some(Gorev { s: g.s + 1, ..g })
                     }
                     Err(e) => {
@@ -780,6 +840,20 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                         None
                     }
                 }
+            }
+            GorevTuru::Yaz => {
+                let t = g.karo as usize;
+                let y = {
+                    let mut bek = self.karolar[t].yazilacak.lock();
+                    bek.iter()
+                        .position(|(r, _)| *r == s)
+                        .map(|i| bek.swap_remove(i).1)
+                };
+                if let Some(y) = y {
+                    self.satir_yaz_korumali(z, t, s, y);
+                }
+                z.tamamla(1);
+                None
             }
             GorevTuru::Suzgec => {
                 if self.hata_var.load(Ordering::Acquire) {
@@ -890,7 +964,8 @@ pub(super) fn kare_coz<'g>(
                 tur: GorevTuru::Karo,
                 karo: t as u32,
             });
-            toplam += s1 - s0;
+            // Satır başına karo ve yazım görevi.
+            toplam += 2 * (s1 - s0);
             karolar.push(KaroYuvasi {
                 bilgi: KaroBilgi {
                     tile_row,
@@ -907,6 +982,7 @@ pub(super) fn kare_coz<'g>(
                 },
                 data: tiles[t],
                 is: Mutex::new(None),
+                yazilacak: Mutex::new(Vec::new()),
             });
         }
     }
