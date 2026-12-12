@@ -9861,6 +9861,7 @@ impl<'a> Dec<'a> {
             return false;
         }
         let bpp = 1 + usize::from(B16);
+        let (bd, bmax) = (self.bd, self.bd.max_sample() as u16);
         let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
         let mx_put = ((mvx & g.mmx) << g.shx) as u8;
         let my_put = ((mvy & g.mmy) << g.shy) as u8;
@@ -9869,6 +9870,51 @@ impl<'a> Dec<'a> {
         let (pwi, phi) = (pw as i32, ph as i32);
         let (mxn, myn) = (i32::from(mx_put != 0), i32::from(my_put != 0));
         let ss = g.stride;
+        // Tam piksel (kesir yok) ve blok düzlemin içinde: süzgeç payı gerekmez
+        // (dav1d `mc()` koşulu); dolgu tamponu yerine doğrudan kopya.
+        if (mx_put | my_put) == 0
+            && (dx >= 0)
+            && (dy >= 0)
+            && (dx + pwi <= g.w)
+            && (dy + phi <= g.h)
+        {
+            let so = dy as usize * ss + dx as usize * bpp;
+            let satir = pw * bpp;
+            if ss >= satir && (ph - 1) * ss + satir <= g.data.len().saturating_sub(so) {
+                match out {
+                    McOut::Bytes { dst, stride, off } => {
+                        if *stride >= satir && (ph - 1) * *stride + satir <= dst.len() - *off {
+                            for r in 0..ph {
+                                dst[*off + r * *stride..][..satir]
+                                    .copy_from_slice(&g.data[so + r * ss..][..satir]);
+                            }
+                            return true;
+                        }
+                    }
+                    McOut::Prep { tmp } => {
+                        if pw * ph <= tmp.len() {
+                            let ib = if bmax == 4095 { 2 } else { 4 };
+                            for r in 0..ph {
+                                let s = &g.data[so + r * ss..][..satir];
+                                let d = &mut tmp[r * pw..][..pw];
+                                if B16 {
+                                    for (o, c) in d.iter_mut().zip(s.chunks_exact(2)) {
+                                        let p = u16::from_le_bytes([c[0], c[1]]);
+                                        *o = ((p << ib) as i16).wrapping_sub(8192);
+                                    }
+                                } else {
+                                    for (o, &p) in d.iter_mut().zip(s) {
+                                        *o = i16::from(p) << 4;
+                                    }
+                                }
+                            }
+                            return true;
+                        }
+                    }
+                    McOut::Pic { .. } => {}
+                }
+            }
+        }
         let dolgu_ofs = (i64::from(dy) - 3) * ss as i64 + (i64::from(dx) - 3) * bpp as i64;
         let dogrudan = !((dx < 3 * mxn)
             | (dy < 3 * myn)
@@ -9882,7 +9928,6 @@ impl<'a> Dec<'a> {
                 .and_then(|v| v.checked_add(dolgu_ofs as usize))
                 .is_some_and(|son| son <= g.data.len());
         let f = usize::from(filter2d);
-        let (bd, bmax) = (self.bd, self.bd.max_sample() as u16);
         let emu = self.bdsp.mc().emu_edge;
         let (src, sstride): (&[u8], usize) = if dogrudan {
             (&g.data[dolgu_ofs as usize..], ss)
