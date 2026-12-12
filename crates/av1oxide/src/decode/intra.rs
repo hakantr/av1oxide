@@ -4389,6 +4389,71 @@ fn gather_left_partition_prob(cdf: &[u16], bl: u8) -> u32 {
 }
 
 impl<'a> Dec<'a> {
+    /// Blok izi (AV1OXIDE_TRACE; varsayılan kapalı): intra blok özeti.
+    #[cold]
+    #[inline(never)]
+    fn iz_blok_intra(&self, bs: u8, b: &Av1Block, cnt: i32) {
+        crate::trace_eprintln!(
+            "B bx={} by={} bs={} skip={} seg={} y={} uv={} tx={} cnt={} intra={} mv={} maxytx={} split={:x}/{:x}",
+            self.bx,
+            self.by,
+            bs,
+            b.skip,
+            b.seg_id,
+            b.y_mode,
+            b.uv_mode,
+            b.tx,
+            cnt,
+            u8::from(b.intra),
+            ((b.mv[0].y as i32) << 16) | (b.mv[0].x as u16 as i32),
+            b.max_ytx,
+            b.tx_split[0],
+            b.tx_split[1]
+        );
+    }
+
+    /// Blok izi (AV1OXIDE_TRACE; varsayılan kapalı): kare, blok konumu, araç seçimleri.
+    #[cold]
+    #[inline(never)]
+    fn iz_blok_son(&self, blk_bx: usize, blk_by: usize, bs: u8, b: &Av1Block) {
+        crate::trace_eprintln!(
+            "K {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
+            self.frame_no,
+            blk_bx,
+            blk_by,
+            bs,
+            u8::from(b.intra),
+            b.comp_type,
+            b.interintra_type,
+            b.motion_mode,
+            b.filter2d,
+            b.ref0,
+            b.ref1,
+            b.mv[0].x,
+            b.mv[0].y,
+            u8::from(b.skip_mode),
+            u8::from(b.skip)
+        );
+    }
+
+    /// Ölçekli referans sayaçları (tanılama).
+    #[cold]
+    #[inline(never)]
+    fn olcekli_ref_say(&mut self, ref0: i8, ref1: i8, is_comp: bool) {
+        self.tools.scaled_ref += 1;
+        // Superres'li (büyütülmüş) referanstan ölçekli MC (tanılama).
+        let sr_ref = |r: i8| {
+            usize::try_from(r)
+                .ok()
+                .and_then(|i| self.refs.get(usize::from(self.hdr.refidx[i] as u8)))
+                .and_then(|r| r.as_ref())
+                .is_some_and(|r| r.hdr.width[0] != r.hdr.width[1])
+        };
+        if sr_ref(ref0) || (is_comp && sr_ref(ref1)) {
+            self.tools.sr_ref_scaled += 1;
+        }
+    }
+
     /// `decode_b` intra yolu (`decode.c:683-1260`, `else` inter dalları hariç).
     #[allow(clippy::too_many_lines)]
     fn decode_b(
@@ -4821,23 +4886,7 @@ impl<'a> Dec<'a> {
             }
 
             if dsp_trace().blk_trace {
-                crate::trace_eprintln!(
-                    "B bx={} by={} bs={} skip={} seg={} y={} uv={} tx={} cnt={} intra={} mv={} maxytx={} split={:x}/{:x}",
-                    self.bx,
-                    self.by,
-                    bs,
-                    b.skip,
-                    b.seg_id,
-                    b.y_mode,
-                    b.uv_mode,
-                    b.tx,
-                    msac.cnt(),
-                    u8::from(b.intra),
-                    ((b.mv[0].y as i32) << 16) | (b.mv[0].x as u16 as i32),
-                    b.max_ytx,
-                    b.tx_split[0],
-                    b.tx_split[1]
-                );
+                self.iz_blok_intra(bs, &b, msac.cnt());
             }
             if b.pal_sz[0] != 0 {
                 self.read_pal_indices(msac, cdf, b.pal_sz[0] as usize, 0, w4, h4, bw4, bh4)?;
@@ -5067,26 +5116,7 @@ impl<'a> Dec<'a> {
             }
         }
         if dsp_trace().blk_trace {
-            // Blok düzeyi tanılama (varsayılan kapalı): kare, blok konumu,
-            // araç seçimleri. Farklı karelerde ilk farklı bloğu bulmak için.
-            crate::trace_eprintln!(
-                "K {} {} {} {} {} {} {} {} {} {} {} {} {} {} {}",
-                self.frame_no,
-                blk_bx,
-                blk_by,
-                bs,
-                u8::from(b.intra),
-                b.comp_type,
-                b.interintra_type,
-                b.motion_mode,
-                b.filter2d,
-                b.ref0,
-                b.ref1,
-                b.mv[0].x,
-                b.mv[0].y,
-                u8::from(b.skip_mode),
-                u8::from(b.skip)
-            );
+            self.iz_blok_son(blk_bx, blk_by, bs, &b);
         }
         Ok(())
     }
@@ -9298,18 +9328,7 @@ impl<'a> Dec<'a> {
         if self.svc[usize::from(b.ref0 as u8)][0].scale != 0
             || (is_comp && self.svc[usize::from(b.ref1 as u8)][0].scale != 0)
         {
-            self.tools.scaled_ref += 1;
-            // Superres'li (büyütülmüş) referanstan ölçekli MC (tanılama).
-            let sr_ref = |r: i8| {
-                usize::try_from(r)
-                    .ok()
-                    .and_then(|i| self.refs.get(usize::from(self.hdr.refidx[i] as u8)))
-                    .and_then(|r| r.as_ref())
-                    .is_some_and(|r| r.hdr.width[0] != r.hdr.width[1])
-            };
-            if sr_ref(b.ref0) || (is_comp && sr_ref(b.ref1)) {
-                self.tools.sr_ref_scaled += 1;
-            }
+            self.olcekli_ref_say(b.ref0, b.ref1, is_comp);
         }
 
         // --- interp filtresi (`decode.c:1835-1874`) -----------------------
