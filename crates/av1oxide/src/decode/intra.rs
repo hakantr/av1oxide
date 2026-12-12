@@ -14181,12 +14181,15 @@ fn decode_tiles_parallel(
         Vec::new(),
     )?);
     let bd = dec.bd;
+    // Yalnız SB satırı akışı (`std`, wasm dışı) kullanır.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     let chroma = dec.chroma;
     let ss_hor = dec.ss_hor;
     let ss_ver = dec.ss_ver;
     let has_chroma = dec.has_chroma;
     let w4 = dec.w4;
     let h4 = dec.h4;
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     let sb128 = dec.sb128;
     let sb128w = dec.sb128w;
     let mut initial_scratch_vec: Vec<(Scratch, Blocks)> = Vec::new();

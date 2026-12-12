@@ -219,6 +219,10 @@ fn ctx_refill_tail_val(buf: &[u8], pos: usize, dif: u64, cnt: i32, c: i32) -> (u
 
 /// [`MsacContext`]'in tampon dışı durumu: karo × SB satırı görevleri arasında taşınır, tampon
 /// görev başına yeniden ödünç alınır ([`MsacContext::durum`] / [`MsacContext::surdur`]).
+#[cfg_attr(
+    not(all(feature = "std", not(target_arch = "wasm32"))),
+    allow(dead_code, reason = "kullanıcı sb_dongusu std ister")
+)]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct MsacDurum {
     pos: usize,
@@ -303,6 +307,10 @@ impl<'a> MsacContext<'a> {
     /// Tampon dışı durum (bkz. [`MsacDurum`]).
     #[inline]
     #[must_use]
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code, reason = "kullanıcı sb_dongusu std ister")
+    )]
     pub(crate) fn durum(&self) -> MsacDurum {
         MsacDurum {
             pos: self.pos,
@@ -318,6 +326,10 @@ impl<'a> MsacContext<'a> {
     /// kesintisiz bağlamla bit düzeyinde aynıdır).
     #[inline]
     #[must_use]
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code, reason = "kullanıcı sb_dongusu std ister")
+    )]
     pub(crate) fn surdur(buf: &'a [u8], d: MsacDurum) -> Self {
         Self {
             buf,
@@ -1008,6 +1020,7 @@ pub fn inv_recenter(r: u32, v: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
 
     /// Boş tamponda `ctx_refill`: kalan bütün bitler 1, sayaç `-15`.
     #[test]
