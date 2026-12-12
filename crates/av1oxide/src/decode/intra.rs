@@ -9573,6 +9573,39 @@ impl<'a> Dec<'a> {
         let (src, sstride): (&[u8], usize) = if dogrudan {
             (&g.data[dolgu_ofs as usize..], ss)
         } else {
+            // 8 bpc: işlev işaretçisi ve genel giriş denetimleri atlanır (aynı çıktı).
+            #[cfg(target_arch = "x86_64")]
+            if !B16 {
+                crate::dsp::x86::mc_kenar::emu_edge_icl_dogrudan(
+                    t,
+                    pw + 7,
+                    ph + 7,
+                    g.w as usize,
+                    g.h as usize,
+                    dx - 3,
+                    dy - 3,
+                    &mut self.scratch.emu_edge,
+                    192,
+                    g.data,
+                    ss,
+                );
+            } else {
+                emu(
+                    pw + 7,
+                    ph + 7,
+                    g.w as usize,
+                    g.h as usize,
+                    dx - 3,
+                    dy - 3,
+                    &mut self.scratch.emu_edge,
+                    192 * bpp,
+                    g.data,
+                    ss,
+                    bd,
+                    bmax,
+                );
+            }
+            #[cfg(not(target_arch = "x86_64"))]
             emu(
                 pw + 7,
                 ph + 7,

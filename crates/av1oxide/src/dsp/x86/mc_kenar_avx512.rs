@@ -47,7 +47,7 @@ static IOTA: [u8; 64] = iota();
 /// ofsetlerle ilerler (dilim yineleyicisi yok); parça dizinleri ve maske
 /// uzunlukları blok başına bir kez kurulur.
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
-pub(super) fn emu_govde_icl<const NCH: usize>(
+pub(super) fn emu_govde_icl<const NCH: usize, const HIZLI: bool>(
     bw: usize,
     g: KenarGeo,
     dst: &mut [u8],
@@ -86,7 +86,13 @@ pub(super) fn emu_govde_icl<const NCH: usize>(
             let so: usize = $so;
             let mut v = [z; NCH];
             for j in 0..NCH {
-                let w = load_u8_kn(&src[so + taban[j]..], n_in[j]);
+                let w = if HIZLI {
+                    // Kaynak satırından 64 baytın tamamı okunabilir (blok başına denetlendi).
+                    let a: &[u8; 64] = src[so + taban[j]..][..64].try_into().unwrap();
+                    load_u8x64(a)
+                } else {
+                    load_u8_kn(&src[so + taban[j]..], n_in[j])
+                };
                 v[j] = if duz {
                     w
                 } else {
@@ -120,6 +126,63 @@ pub(super) fn emu_govde_icl<const NCH: usize>(
     }
     // Alt satırlar: son merkez satırın kopyası.
     for _ in 0..alt {
+        yaz!(dof, son);
+        dof += ds;
+    }
+}
+
+/// `bw ≤ 64` (tek parça) `emu_edge` gövdesi: [`emu_govde_icl`]`::<1, _>`'in dizi/döngü kurulumu
+/// atılmış hâli (blok başına sabit iş: bir dizin vektörü + iki maske). Çağıran `g` geometrisini
+/// [`crate::dsp::mc::kenar_geo`] ile ya da eşdeğer denetimle doğrulamıştır.
+/// `HIZLI`: kaynak satırından 64 baytın tamamı okunabilir (maskesiz yükleme).
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+pub(super) fn emu_govde_1<const HIZLI: bool>(
+    bw: usize,
+    g: KenarGeo,
+    dst: &mut [u8],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
+) {
+    let mw = g.mw;
+    // Çıkış baytı `i` → kaynak `clamp(i - sol, 0, mw - 1)`.
+    let t = _mm512_subs_epu8(load_u8x64(&IOTA), _mm512_set1_epi8(g.sol as i8));
+    let idx = _mm512_min_epu8(t, _mm512_set1_epi8((mw - 1) as i8));
+    let duz = g.sol == 0 && mw == bw;
+    macro_rules! uret {
+        ($so:expr) => {{
+            let so: usize = $so;
+            let w = if HIZLI {
+                let a: &[u8; 64] = src[so..][..64].try_into().unwrap();
+                load_u8x64(a)
+            } else {
+                load_u8_kn(&src[so..], mw)
+            };
+            if duz {
+                w
+            } else {
+                _mm512_permutexvar_epi8(idx, w)
+            }
+        }};
+    }
+    macro_rules! yaz {
+        ($do:expr, $v:expr) => {
+            store_u8x64_kn(&mut dst[$do..], $v, bw)
+        };
+    }
+    let (mut so, mut dof) = (g.ref_row, 0usize);
+    let mut son = uret!(so);
+    for _ in 0..=g.ust {
+        yaz!(dof, son);
+        dof += ds;
+    }
+    for _ in 1..g.mh {
+        so += ss;
+        son = uret!(so);
+        yaz!(dof, son);
+        dof += ds;
+    }
+    for _ in 0..g.alt {
         yaz!(dof, son);
         dof += ds;
     }

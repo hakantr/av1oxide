@@ -325,12 +325,125 @@ fn emu_edge_icl_giris(
     // `src` `&`.
     unsafe {
         use super::mc_kenar_avx512::emu_govde_icl;
+        // En kötü satır okuması: son merkez satırın `mw + 64` baytı (maskesiz 64 baytlık yükleme).
+        let hizli = g
+            .ref_row
+            .checked_add((g.mh - 1) * ss)
+            .and_then(|v| v.checked_add(g.mw + 64))
+            .is_some_and(|v| v <= src.len());
+        macro_rules! cagir {
+            ($n:literal) => {
+                if hizli {
+                    emu_govde_icl::<$n, true>(bw, g, dst, ds, src, ss)
+                } else {
+                    emu_govde_icl::<$n, false>(bw, g, dst, ds, src, ss)
+                }
+            };
+        }
         if bw <= 64 {
-            emu_govde_icl::<1>(bw, g, dst, ds, src, ss)
+            if hizli {
+                super::mc_kenar_avx512::emu_govde_1::<true>(bw, g, dst, ds, src, ss)
+            } else {
+                super::mc_kenar_avx512::emu_govde_1::<false>(bw, g, dst, ds, src, ss)
+            }
         } else if bw <= 128 {
-            emu_govde_icl::<2>(bw, g, dst, ds, src, ss)
+            cagir!(2)
         } else {
-            emu_govde_icl::<3>(bw, g, dst, ds, src, ss)
+            cagir!(3)
+        }
+    }
+}
+
+/// Çözücünün doğrudan `emu_edge` girişi (`decode::intra::mc_kenar_icl`, 8 bpc): işlev işaretçisini,
+/// bit derinliği denetimini ve genel [`kenar_geo`] taşma denetimlerini atlar. Girdiler çözücünün
+/// kendi sınırlı değerleridir (`bw ≤ 192`, `bh ≤ 255`, düzlem boyutları 1..=65536, adımlar < 2^32);
+/// bunlardan biri sağlanmazsa genel girişe düşer. Çıktı [`emu_edge_icl_giris`] ile birebir aynıdır.
+#[inline(never)]
+pub(crate) fn emu_edge_icl_dogrudan(
+    _avx512: Avx512IclToken,
+    bw: usize,
+    bh: usize,
+    iw: usize,
+    ih: usize,
+    x: i32,
+    y: i32,
+    dst: &mut [u8],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
+) {
+    let kucuk = (bw.wrapping_sub(1) < 192)
+        & (bh.wrapping_sub(1) < 255)
+        & (iw.wrapping_sub(1) < 65_536)
+        & (ih.wrapping_sub(1) < 65_536)
+        & ((ds | ss) >> 32 == 0);
+    if !kucuk {
+        return emu_edge_icl_giris(bw, bh, iw, ih, x, y, dst, ds, src, ss, BitDepth::Eight, 255);
+    }
+    let [bw_i, bh_i, iw_i, ih_i] = [bw, bh, iw, ih].map(|v| v as i64);
+    let (x, y) = (i64::from(x), i64::from(y));
+    let sol = (-x).clamp(0, bw_i - 1);
+    let sag = (x + bw_i - iw_i).clamp(0, bw_i - 1);
+    let ust = (-y).clamp(0, bh_i - 1);
+    let alt = (y + bh_i - ih_i).clamp(0, bh_i - 1);
+    let (mw, mh) = (bw_i - sol - sag, bh_i - ust - alt);
+    let (cx, cy) = (x.clamp(0, iw_i - 1) as usize, y.clamp(0, ih_i - 1) as usize);
+    let (mw_u, mh_u) = (mw as usize, mh as usize);
+    let ref_row = cy * ss + cx;
+    if mw < 1
+        || mh < 1
+        || ds < bw
+        || dst.len() < (bh - 1) * ds + bw
+        || src.len() < (cy + mh_u - 1) * ss + cx + mw_u
+    {
+        return emu_edge_icl_giris(
+            bw,
+            bh,
+            iw,
+            ih,
+            x as i32,
+            y as i32,
+            dst,
+            ds,
+            src,
+            ss,
+            BitDepth::Eight,
+            255,
+        );
+    }
+    let g = crate::dsp::mc::KenarGeo {
+        sol: sol as usize,
+        ust: ust as usize,
+        alt: alt as usize,
+        mw: mw_u,
+        mh: mh_u,
+        ref_row,
+    };
+    // En kötü satır okuması: son merkez satırın `mw + 64` baytı (maskesiz 64 baytlık yükleme).
+    let hizli = ref_row + (mh_u - 1) * ss + mw_u + 64 <= src.len();
+    // SAFETY: (1) ISA: `_avx512` (`Avx512IclToken`) AVX512ICL (VBMI dahil) tespiti + maske
+    // izninin kanıtıdır. (2) sınır: yukarıdaki denetimler `kenar_geo` ile aynı geometriyi kurar:
+    // kırpılmış okuma penceresi kaynak diliminde, hedefte `bh` satır × `bw` bayt vardır;
+    // erişimler maskeli yükleme/saklama yardımcılarıyla ve dilim denetimlidir. (3) hizalama/takma
+    // ad: hizasız erişim; `dst` tek `&mut`, `src` `&`.
+    unsafe {
+        use super::mc_kenar_avx512::{emu_govde_1, emu_govde_icl};
+        if bw <= 64 {
+            if hizli {
+                emu_govde_1::<true>(bw, g, dst, ds, src, ss)
+            } else {
+                emu_govde_1::<false>(bw, g, dst, ds, src, ss)
+            }
+        } else if bw <= 128 {
+            if hizli {
+                emu_govde_icl::<2, true>(bw, g, dst, ds, src, ss)
+            } else {
+                emu_govde_icl::<2, false>(bw, g, dst, ds, src, ss)
+            }
+        } else if hizli {
+            emu_govde_icl::<3, true>(bw, g, dst, ds, src, ss)
+        } else {
+            emu_govde_icl::<3, false>(bw, g, dst, ds, src, ss)
         }
     }
 }
