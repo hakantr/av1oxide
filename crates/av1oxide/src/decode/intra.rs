@@ -13151,7 +13151,20 @@ pub(crate) fn decode_frame(
     let parallel_tiles = pool.is_parallel() && n_tiles > 1 && !trace_active;
     // İki geçişli çözüm (M4c1): ayrıştırma / geri çatım ayrımı. Tanılama izleri, probe ve bellek
     // bütçesi varken kapalı (bant bütçe dışı tahsis eder); aksi hâlde ortam kipine göre.
+    // M4-E: kareler arası hatta görev grafiği (`AV1OXIDE_M4E=1`): iki geçiş ve karo paralel yol yerine.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    let m4e_graf = kare_hatti
+        && gorev_karesi::m4e_acik()
+        && (!(hdr.refresh_context && hdr.refresh_frame_flags != 0) || gorev_karesi::m4e_hepsi())
+        && pool.is_parallel()
+        && !has_limit
+        && !trace_active
+        && !probe::enabled()
+        && gorev_karesi::uygun(hdr, seq.sb128);
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let m4e_graf = false;
     let iki_gecis = !trace_active
+        && !m4e_graf
         && !probe::enabled()
         && !has_limit
         && match iki_gecis::kip() {
@@ -13193,11 +13206,10 @@ pub(crate) fn decode_frame(
     // başında belirlenimli olarak defterden ayrılır (`gorev_karesi` modül belgesi, bellek bütçesi).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     let gorevli = pool.is_parallel()
-        && !kare_hatti
+        && (m4e_graf || (!kare_hatti && erken.is_none()))
         && !trace_active
         && !iki_gecis
         && !probe::enabled()
-        && erken.is_none()
         && gorev_karesi::uygun(hdr, seq.sb128);
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let gorevli = {
@@ -13268,6 +13280,7 @@ pub(crate) fn decode_frame(
     if let (Some(istek), true) = (
         erken.as_ref(),
         (boru.is_some()
+            || (gorevli && m4e_graf)
             || (parallel_tiles
                 && hdr.width[0] == hdr.width[1]
                 // Karo sayısı havuzun yarısını aşan karede bağımlı kare karo görevlerini yine de
@@ -13281,8 +13294,16 @@ pub(crate) fn decode_frame(
     ) {
         // Çok karolu kare (akış kapalı): düzlemler/tmvs yalnız bitince `publish_adopt` ile gelir;
         // iskelet tahsissizdir (ikinci bir tam kare tahsisi ve ızgara doldurma yok; M4-R2).
-        let ertelenmis = boru.is_none() && !akis_acik();
-        let pix_pic = if ertelenmis {
+        let graf_iskelet = gorevli && m4e_graf;
+        let ertelenmis = boru.is_none() && !akis_acik() && !graf_iskelet;
+        let pix_pic = if graf_iskelet {
+            // Görev grafiği: çalışma düzlemi iskeletin kendisidir (ikinci tahsis yok).
+            let bos = PicBuf {
+                data: [Vec::new(), Vec::new(), Vec::new()],
+                ..dec.pic
+            };
+            core::mem::replace(&mut dec.pic, bos)
+        } else if ertelenmis {
             PicBuf {
                 data: [Vec::new(), Vec::new(), Vec::new()],
                 ..dec.pic
@@ -13304,7 +13325,7 @@ pub(crate) fn decode_frame(
             dec.pic.data[2].len(),
         ];
         let (tmvs_cell, tmvs_w) = if save_tmvs {
-            let t = Arc::new(if ertelenmis {
+            let t = Arc::new(if ertelenmis || graf_iskelet {
                 crate::decode::progress::TmvsShared::new_pending_deferred(tmvs_len, tmvs_stride)
             } else {
                 crate::decode::progress::TmvsShared::new_pending(allocate_tmvs()?, tmvs_stride)
@@ -13373,20 +13394,86 @@ pub(crate) fn decode_frame(
                 tmvs = allocate_tmvs()?;
             }
             let grain = grain_istegi(hdr, dec.bd, dec.chroma, dec.bdsp, grain_hazirla);
+            let iskelet = erken_yayin
+                .as_mut()
+                .and_then(|e| e.pix.take().map(|w| (Arc::clone(&e.rf.pic), w)));
+            let tmvs_m = crate::sync::Mutex::new(core::mem::take(&mut tmvs));
+            let cdfs_m = crate::sync::Mutex::new(core::mem::take(&mut tile_cdfs));
+            // M4-E: kare sonu yayınları (CDF, tmvs, segmap) görev grafiğinden, ilgili karolar bitince
+            // yapılır (bkz. `gorev_karesi::Kancalar`); süzgeçler sürerken bağımlı kare bunları kullanır.
+            struct Yayin<'y, 'z, F: Fn(&[CdfContext]) -> Result<CdfContext> + Sync> {
+                ey: &'y crate::sync::Mutex<Option<ErkenYayin>>,
+                tmvs: &'y crate::sync::Mutex<Vec<TemporalBlock>>,
+                butce: &'y Butce,
+                buf_pool: &'y DecodeBufPool,
+                has_limit: bool,
+                cdf_hesapla: F,
+                _z: core::marker::PhantomData<&'z ()>,
+            }
+            impl<F: Fn(&[CdfContext]) -> Result<CdfContext> + Sync> gorev_karesi::Kancalar
+                for Yayin<'_, '_, F>
+            {
+                fn cdf(&self, c: &[CdfContext]) {
+                    let g = self.ey.lock();
+                    let Some(ey) = g.as_ref() else { return };
+                    match (self.cdf_hesapla)(c) {
+                        Ok(x) => ey.rf.cdf.set(x),
+                        Err(_) => ey.rf.fail_all(),
+                    }
+                }
+                fn karolar_bitti(&self, d: &mut Dec<'_>) {
+                    let mut g = self.ey.lock();
+                    let Some(ey) = g.as_mut() else { return };
+                    if let Some(tw) = ey.tmvs.as_mut() {
+                        let mut t = self.tmvs.lock();
+                        tw.publish_adopt(&mut t);
+                        self.butce
+                            .birak(t.len() * core::mem::size_of::<TemporalBlock>());
+                        self.buf_pool.recycle_segmap_tmvs(
+                            Vec::new(),
+                            core::mem::take(&mut *t),
+                            self.has_limit,
+                        );
+                    }
+                    ey.rf.segmap.set(core::mem::take(&mut d.segmap));
+                }
+                fn hata(&self) {
+                    if let Some(ey) = self.ey.lock().as_ref() {
+                        ey.rf.fail_all();
+                    }
+                }
+            }
+            let ey_var = erken_yayin.is_some();
+            let ey_m = crate::sync::Mutex::new(erken_yayin.take());
+            let yayin = Yayin {
+                ey: &ey_m,
+                tmvs: &tmvs_m,
+                butce,
+                buf_pool,
+                has_limit,
+                cdf_hesapla: |c: &[CdfContext]| kare_sonu_cdf(hdr, &cdf_in, c),
+                _z: core::marker::PhantomData,
+            };
             let sonuc = gorev_karesi::kare_coz(
                 &mut dec,
                 hdr,
                 tiles,
                 &cdf_in,
-                &mut tile_cdfs,
-                &mut tmvs,
+                &cdfs_m,
+                &tmvs_m,
                 tmvs_stride,
                 butce,
                 &mut work_bufs,
                 (run_deblock, run_cdef, run_lr),
                 pool,
                 grain,
-            )?;
+                iskelet,
+                ey_var.then_some(&yayin as &dyn gorev_karesi::Kancalar),
+            );
+            erken_yayin = ey_m.into_inner();
+            tmvs = tmvs_m.into_inner();
+            tile_cdfs = cdfs_m.into_inner();
+            let sonuc = sonuc?;
             // Süzgeçler `Suzgec(s)` zincirinde bitti: kare sonu süzgeçleri atlanır.
             boru_pre = sonuc.pre;
             grain_prep = sonuc.grain;

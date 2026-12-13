@@ -115,6 +115,11 @@ pub(crate) struct Zamanlayici {
     kalan: AtomicUsize,
     /// Koşul değişkeninde bekleyen (iş bulamamış) işçi sayısı.
     bosta: AtomicUsize,
+    /// Elastik yardımcılar (M4-E): etkin yardımcı sayısı (kilit altında değişir) ve tavanı.
+    yardimci_aktif: AtomicUsize,
+    yardimci_tavan: AtomicUsize,
+    /// Tanılama: yeniden atılan yardımcı sayısı.
+    yeniden_atilan: AtomicUsize,
 }
 
 impl Zamanlayici {
@@ -130,7 +135,20 @@ impl Zamanlayici {
             uyandiriliyor: AtomicBool::new(false),
             kalan: AtomicUsize::new(kalan),
             bosta: AtomicUsize::new(0),
+            yardimci_aktif: AtomicUsize::new(0),
+            yardimci_tavan: AtomicUsize::new(0),
+            yeniden_atilan: AtomicUsize::new(0),
         }
+    }
+
+    /// Elastik yardımcı tavanı (kare başına eşzamanlı yardımcı işçi üst sınırı; çağıran hariç).
+    pub(crate) fn yardimci_tavani_ayarla(&self, n: usize) {
+        self.yardimci_tavan.store(n, Ordering::Relaxed);
+    }
+
+    /// Tanılama: yardımcı atma sayısı.
+    pub(crate) fn yeniden_atilan(&self) -> usize {
+        self.yeniden_atilan.load(Ordering::Relaxed)
     }
 
     /// Görevi kuyruğa ekler (dav1d `add_pending`) ve gerekirse bir işçi uyandırır.
@@ -174,8 +192,57 @@ impl Zamanlayici {
         }
     }
 
+    /// Kilit altında: hazır görev kalmış ve yardımcı tavanı dolmamışsa bir yardımcı atılması gerekir.
+    fn yardimci_gerek<G: Grafik>(&self, k: &Durum, graf: &G) -> bool {
+        let a = self.yardimci_aktif.load(Ordering::Relaxed);
+        if a >= self.yardimci_tavan.load(Ordering::Relaxed) || k.bitti {
+            return false;
+        }
+        if k.bekleyen.iter().any(|g| graf.hazir(g)) {
+            self.yardimci_aktif.store(a + 1, Ordering::Relaxed);
+            self.yeniden_atilan.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Elastik yardımcı (M4-E): hazır görev yoksa **park etmeden çıkar** (iş parçacığı başka karenin
+    /// işine serbest kalır); kare sahibinin [`Self::isci`] döngüsü yeni hazır iş çıkınca `at` ile
+    /// yeni yardımcı atar. `at` atılmış yardımcı sayısını [`Self::yardimci_gerek`] ile artırmıştır.
+    pub(crate) fn yardimci<G: Grafik>(&self, graf: &G, isci: &mut G::Isci, at: &dyn Fn()) {
+        let mut k = self.kilit.lock();
+        loop {
+            if k.bitti {
+                break;
+            }
+            let Some(i) = k.bekleyen.iter().position(|g| graf.hazir(g)) else {
+                break;
+            };
+            let g = k.bekleyen.remove(i);
+            let daha = self.yardimci_gerek(&k, graf);
+            drop(k);
+            if daha {
+                at();
+            }
+            let mut sira = Some(g);
+            while let Some(g) = sira {
+                sira = graf.yurut(g, self, isci);
+            }
+            k = self.kilit.lock();
+        }
+        let a = self.yardimci_aktif.load(Ordering::Relaxed);
+        self.yardimci_aktif
+            .store(a.saturating_sub(1), Ordering::Relaxed);
+    }
+
     /// İşçi döngüsü (dav1d `dav1d_worker_task`): kare bitene dek hazır görevleri yürütür.
     pub(crate) fn isci<G: Grafik>(&self, graf: &G, isci: &mut G::Isci) {
+        self.isci_at(graf, isci, &|| {});
+    }
+
+    /// [`Self::isci`] + elastik yardımcı atma (`at`): kare sahibi döngüsü.
+    pub(crate) fn isci_at<G: Grafik>(&self, graf: &G, isci: &mut G::Isci, at: &dyn Fn()) {
         let mut k = self.kilit.lock();
         loop {
             if k.bitti {
@@ -183,6 +250,10 @@ impl Zamanlayici {
             }
             if let Some(i) = k.bekleyen.iter().position(|g| graf.hazir(g)) {
                 let g = k.bekleyen.remove(i);
+                let daha = self.yardimci_gerek(&k, graf);
+                if daha {
+                    at();
+                }
                 // dav1d `unlock_and_signal`: başka hazır görev varsa bir işçi daha uyandır.
                 let sinyal = k.bekleyen.iter().any(|g| graf.hazir(g))
                     && !self.uyandiriliyor.swap(true, Ordering::SeqCst);

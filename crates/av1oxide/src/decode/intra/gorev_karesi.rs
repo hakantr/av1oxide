@@ -82,7 +82,9 @@ use super::*;
 use crate::decode::cdef::{CdefAkis, CdefKaynak, CdefState};
 use crate::decode::gorev::{Gorev, GorevTuru, Grafik, Zamanlayici};
 use crate::decode::lr::{LrCdefBackup, LrKernels, LrState, SinirYedegi};
-use crate::decode::progress::{BirimPencereleri, ParcaGeo, ParcaKaynak, ParcaYazar, PixShared};
+use crate::decode::progress::{
+    BirimPencereleri, ParcaGeo, ParcaKaynak, ParcaYazar, PixShared, PixWriter,
+};
 use crate::decode::zaman;
 use crate::sync::Mutex;
 use alloc::boxed::Box;
@@ -148,6 +150,19 @@ pub(crate) fn m4d_mt_ayarla(k: u8) {
 /// Süreç boyunca görev grafiğiyle çözülen kare sayısı.
 pub(crate) fn m4d_mt_kare_sayisi() -> u64 {
     M4D_MT_KARE.load(Ordering::Relaxed)
+}
+
+/// Kareler arası hatta (`n_fc > 1`) kare görev grafiği (`AV1OXIDE_M4E=1`; M4-E, varsayılan kapalı).
+pub(crate) fn m4e_acik() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| matches!(std::env::var("AV1OXIDE_M4E").as_deref(), Ok("1" | "2")))
+}
+
+/// `AV1OXIDE_M4E=2`: kare sonu CDF'si karo çözümüne bağlı (`refresh_context`) kareler de grafikte
+/// (varsayılan `1`: yalnız CDF'si kare başında bilinen kareler; ötekiler iki geçişli eski yolda).
+pub(crate) fn m4e_hepsi() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("AV1OXIDE_M4E").as_deref() == Ok("2"))
 }
 
 /// Kare görev grafiğine uygun mu? (Çağıran: havuz paralel, iz/iki geçiş/erken yayın yok.)
@@ -406,6 +421,27 @@ struct KareGrafigi<'g, 'd> {
     yatan: Mutex<Vec<(usize, SatirParcasi)>>,
     yatan_sayi: AtomicUsize,
     yatan_tavan: usize,
+    /// M4-E kareler arası hat: kancalar, kare sonu girdileri ve satır yayını.
+    kanca: Option<&'g dyn Kancalar>,
+    tile_cdfs: &'g Mutex<Vec<CdfContext>>,
+    tmvs_m: &'g Mutex<Vec<TemporalBlock>>,
+    tmvs_stride: usize,
+    karo_biten: AtomicUsize,
+    karo_sonu_yapildi: AtomicBool,
+    pix_yayin: Option<Arc<PixShared>>,
+    satir_ok: Vec<AtomicBool>,
+    yayin_sonraki: Mutex<usize>,
+}
+
+/// Kareler arası hat kancaları (M4-E): karo çözümü bitişlerinde tmvs / segmap / CDF yayını, kare düzlemi
+/// satır ilerlemesi. Çağıran (`decode_frame`) uygular.
+pub(crate) trait Kancalar: Sync {
+    /// Güncelleme karosu bitti: kare sonu CDF'sinin girdisi (`tile_cdfs`) hazır.
+    fn cdf(&self, c: &[CdfContext]);
+    /// Bütün karolar bitti ve `kare_sonu` yapıldı (tmvs ızgarası, segment haritası kesinleşti).
+    fn karolar_bitti(&self, d: &mut Dec<'_>);
+    /// Kare hatayla bitti: bağımlıları serbest bırak.
+    fn hata(&self);
 }
 
 /// Süzgeç zinciri hatasının sıra anahtarı (bütün karo indekslerinden büyük).
@@ -946,6 +982,57 @@ impl<'g> KareGrafigi<'g, '_> {
 }
 
 impl<'g> KareGrafigi<'g, '_> {
+    /// Karo `t`nin bütün SB satırları çözüldü (M4-E): güncelleme karosunda kare sonu CDF'si, son karoda
+    /// kare sonu işleri (segmap, tmvs, sayaçlar) kancalara yayınlanır; süzgeçler sürerken bağımlı kare
+    /// bunları hemen kullanabilir.
+    fn karo_bitti(&self, t: usize) {
+        let Some(kanca) = self.kanca else { return };
+        if t == self.upd && self.kare.hdr.refresh_context {
+            let c = self.karolar[t]
+                .is
+                .lock()
+                .as_ref()
+                .and_then(|i| i.kd.as_ref().map(|kd| kd.cdf().clone()));
+            if let Some(c) = c {
+                let mut v = self.tile_cdfs.lock();
+                v.push(c);
+                kanca.cdf(&v);
+            }
+        }
+        if self.karo_biten.fetch_add(1, Ordering::AcqRel) + 1 == self.karolar.len() {
+            let mut sh = self.sahip.lock();
+            kare_sonu(
+                &mut *sh.dec,
+                self.kare.hdr,
+                &self.karolar,
+                &mut self.tile_cdfs.lock(),
+                &mut self.tmvs_m.lock(),
+                self.tmvs_stride,
+                (!self.sinirli).then_some(self.havuz),
+                true,
+            );
+            kanca.karolar_bitti(&mut *sh.dec);
+            self.karo_sonu_yapildi.store(true, Ordering::Release);
+        }
+    }
+
+    /// SB satırı `s` süzgeçlerden çıktı (`Cdef(s)` ya da süzgeç görevi yoksa `Suzgec(s)`): ardışık biten
+    /// önek için kesinleşen luma satırları `[0, S·(k + 1) − 8)` iskelete yayınlanır.
+    fn satir_bitti(&self, s: usize) {
+        let Some(pix) = self.pix_yayin.as_ref() else {
+            return;
+        };
+        self.satir_ok[s].store(true, Ordering::Release);
+        let mut k = self.yayin_sonraki.lock();
+        let eski = *k;
+        while *k < self.sbh && self.satir_ok[*k].load(Ordering::Acquire) {
+            *k += 1;
+        }
+        if *k > eski && *k < self.sbh {
+            pix.satir_yayinla((self.sb_px * *k - 8) as u32);
+        }
+    }
+
     /// Karo `t`nin ve bütün karelerin ertelenmiş şerit sayısı tavanların altındaysa bir yer ayırır
     /// (yazım bitince düşülür). Karo sayacını yalnız karonun zinciri artırır.
     fn yaz_erteleyebilir(&self, t: usize) -> bool {
@@ -1037,6 +1124,9 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                                 z.tamamla(2);
                             }
                         }
+                        if son {
+                            self.karo_bitti(t);
+                        }
                         (!son).then_some(Gorev { s: g.s + 1, ..g })
                     }
                     Err(e) => {
@@ -1078,6 +1168,9 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                     return None;
                 }
                 self.suz_ilerleme.store(s + 1, Ordering::Release);
+                if self.suzgecler.satir_gorevi() == 0 {
+                    self.satir_bitti(s);
+                }
                 // Zincir kritik yoldadır: hazırsa `Suzgec(s + 1)` bu işçide sürer, satırın süzgeç
                 // görevi kuyruğa girer; değilse işçi süzgeç görevini sürer.
                 let bolge = self.suzgecler.ilk_gorev(g.s);
@@ -1127,6 +1220,7 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                     z.uyandir_gerekirse();
                     return None;
                 }
+                self.satir_bitti(s);
                 z.tamamla(1);
                 None
             }
@@ -1426,14 +1520,16 @@ pub(super) fn kare_coz<'g>(
     hdr: &'g FrameHeader,
     tiles: &'g [&'g [u8]],
     cdf_in: &'g CdfContext,
-    tile_cdfs: &mut Vec<CdfContext>,
-    tmvs: &mut [TemporalBlock],
+    tile_cdfs: &Mutex<Vec<CdfContext>>,
+    tmvs: &Mutex<Vec<TemporalBlock>>,
     tmvs_stride: usize,
     butce: &'g Butce,
     work_bufs: &mut WorkFrameBufs,
     filtreler: (bool, bool, bool),
     pool: &'g crate::thread::WorkerPool,
     grain: Option<crate::decode::sbpipe::GrainIstegi<'g>>,
+    iskelet: Option<(Arc<PixShared>, PixWriter)>,
+    kanca: Option<&'g dyn Kancalar>,
 ) -> Result<GorevSonuc> {
     let t_kare = zaman::simdi();
     let n_rows = usize::from(hdr.tiling.rows);
@@ -1648,8 +1744,15 @@ pub(super) fn kare_coz<'g>(
     // Kare düzlemi görev boyunca paylaşılan düzlemde: karo parçaları ve süzgeç birimleri jetonlarla.
     let sb_px = 64usize << usize::from(dec.sb128);
     let geo = dec.pic.geometri_bos();
-    let pic = core::mem::replace(&mut dec.pic, geo.geometri_bos());
-    let pix = Arc::new(PixShared::new(pic, false));
+    // İskelet (kareler arası hat): düzlem çağıranın kurduğu paylaşılan iskelette; sonuç orada kalır.
+    let (pix, iskelet_yazar) = match iskelet {
+        Some((p, w)) => (p, Some(w)),
+        None => {
+            let pic = core::mem::replace(&mut dec.pic, geo.geometri_bos());
+            (Arc::new(PixShared::new(pic, false)), None)
+        }
+    };
+    let iskeletli = iskelet_yazar.is_some();
     let jetonlar = {
         let n_pl = if geo.has_chroma { 3 } else { 1 };
         let kolonlar: Vec<[(usize, usize); 3]> = karolar[..n_cols.min(karolar.len())]
@@ -1673,14 +1776,17 @@ pub(super) fn kare_coz<'g>(
             sinir.push(s * sb_px);
         }
         sinir.push(geo.height);
-        pix.writer()
+        iskelet_yazar
+            .map_or_else(|| pix.writer(), Some)
             .and_then(|w| w.parcali(ParcaGeo { sb_px, sbh }, kolonlar).ok())
             .and_then(|(pen, parca)| pen.birimlere_bol(sinir).ok().map(|b| (b, parca)))
     };
     let Some((birimler, parca)) = jetonlar else {
-        dec.pic = Arc::try_unwrap(pix)
-            .map_err(|_| Error::InvalidState("kare düzlemi paylaşımda kaldı"))?
-            .into_pic();
+        if !iskeletli {
+            dec.pic = Arc::try_unwrap(pix)
+                .map_err(|_| Error::InvalidState("kare düzlemi paylaşımda kaldı"))?
+                .into_pic();
+        }
         return Err(Error::InvalidState(
             "görev grafiği: düzlem jetonları kurulamadı",
         ));
@@ -1735,23 +1841,71 @@ pub(super) fn kare_coz<'g>(
         yatan: Mutex::new(Vec::new()),
         yatan_sayi: AtomicUsize::new(0),
         yatan_tavan: zincir * YATAN_SINIRI,
+        kanca,
+        tile_cdfs,
+        tmvs_m: tmvs,
+        tmvs_stride,
+        karo_biten: AtomicUsize::new(0),
+        karo_sonu_yapildi: AtomicBool::new(false),
+        pix_yayin: iskeletli.then(|| Arc::clone(&pix)),
+        satir_ok: (0..sbh).map(|_| AtomicBool::new(false)).collect(),
+        yayin_sonraki: Mutex::new(0),
     };
+    // CDF'si kare başında bilinen kare (`refresh_context` kapalı: kare sonu CDF'si = girdi): bağımlı kare
+    // hemen başlayabilir.
+    if let Some(k) = graf.kanca
+        && !hdr.refresh_context
+    {
+        k.cdf(&[]);
+    }
     let z = Zamanlayici::new(ilk, toplam);
-    let guard = pool.acquire_scope_workers(n_isci - 1);
-    let run = || {
+    let isci_kos = |at: Option<&dyn Fn()>, yardimci: bool| {
         let mut isci = Isci {
             scratch: None,
             tools: ToolCounts::default(),
             cdef: None,
         };
-        z.isci(&graf, &mut isci);
+        match (yardimci, at) {
+            (true, Some(at)) => z.yardimci(&graf, &mut isci, at),
+            (false, Some(at)) => z.isci_at(&graf, &mut isci, at),
+            _ => z.isci(&graf, &mut isci),
+        }
         graf.araclar.lock().merge_from(&isci.tools);
         if let Some(x) = isci.scratch.take() {
             graf.scratchlar.lock().push(x);
         }
     };
-    let panikledi = pool.scoped_run(guard.total_threads() - 1, &run);
-    drop(guard);
+    let panikledi = if iskeletli || m4e_acik() {
+        // M4-E: elastik yardımcılar (kareler arası hat; iş parçacıkları kareler arası dinamik paylaşılır).
+        z.yardimci_tavani_ayarla(n_isci - 1);
+        // Kare sahibi döngüsü bitince, kapsam (scope) çıkışından ÖNCE kare sonu işleri ve yayın yapılır:
+        // kuyrukta henüz başlamamış yardımcı görevler (iş parçacığı bulamadıkları için) kapsam çıkışını
+        // bekletir; bağımlı karelerin bekleyenleri yayını görmeden o iş parçacıkları serbest kalmaz.
+        let sahip = |at: &(dyn Fn() + Sync)| {
+            isci_kos(Some(at), false);
+            if !iskeletli {
+                return;
+            }
+            let ok = z.bitti() && graf.hata.lock().is_none();
+            if ok {
+                pix.tamamla_yayinla();
+            } else {
+                pix.fail();
+                if let Some(k) = graf.kanca {
+                    k.hata();
+                }
+            }
+        };
+        let yard = |at: &(dyn Fn() + Sync)| isci_kos(Some(at), true);
+        pool.elastik_kos(&sahip, &yard)
+    } else {
+        let guard = pool.acquire_scope_workers(n_isci - 1);
+        let run = || isci_kos(None, false);
+        let p = pool.scoped_run(guard.total_threads() - 1, &run);
+        drop(guard);
+        p
+    };
+    zaman::olay("g_yardimci_atma", z.yeniden_atilan() as u64, n_isci as u64);
     let KareGrafigi {
         karolar,
         sahip,
@@ -1763,10 +1917,12 @@ pub(super) fn kare_coz<'g>(
         grain_sonuc,
         yaz_tepe,
         yatan_tepe,
+        karo_sonu_yapildi,
         ..
     } = graf;
     let Sahip { dec, suz } = sahip.into_inner();
     let (yaz_tepe, yatan_tepe) = (yaz_tepe.into_inner(), yatan_tepe.into_inner());
+    let karo_sonu_yapildi = karo_sonu_yapildi.into_inner();
     let gercek = ic.tepe();
     M4D_U_TOPLAM.fetch_add(u as u64, Ordering::Relaxed);
     M4D_GERCEK_TOPLAM.fetch_add(gercek as u64, Ordering::Relaxed);
@@ -1799,11 +1955,17 @@ pub(super) fn kare_coz<'g>(
     work_bufs.gorev_scratch = scratchlar;
     let pre = suz.yedek_al();
     // Düzlem geri: işçiler bitti, bütün pencereler bırakıldı; jetonlar düşünce düzlem tek sahiplidir.
-    drop(birimler.bitir());
+    let yazar = birimler.bitir();
     drop(parca);
-    dec.pic = Arc::try_unwrap(pix)
-        .map_err(|_| Error::InvalidState("kare düzlemi paylaşımda kaldı"))?
-        .into_pic();
+    if iskeletli {
+        // Kesin düzlem iskelette; DONE kapsam çıkışından önce yayınlandı (sahip döngüsü).
+        drop(yazar);
+    } else {
+        drop(yazar);
+        dec.pic = Arc::try_unwrap(pix)
+            .map_err(|_| Error::InvalidState("kare düzlemi paylaşımda kaldı"))?
+            .into_pic();
+    }
     dec.tools.merge_from(&araclar.into_inner());
     if let Some((_, e)) = hata.into_inner() {
         return Err(e);
@@ -1814,15 +1976,18 @@ pub(super) fn kare_coz<'g>(
     if !z.bitti() {
         return Err(Error::InvalidState("görev grafiği tamamlanmadı"));
     }
-    kare_sonu(
-        dec,
-        hdr,
-        &karolar,
-        tile_cdfs,
-        tmvs,
-        tmvs_stride,
-        (!butce.has_limit()).then(|| pool.buf_pool()),
-    );
+    if !karo_sonu_yapildi {
+        kare_sonu(
+            dec,
+            hdr,
+            &karolar,
+            &mut tile_cdfs.lock(),
+            &mut tmvs.lock(),
+            tmvs_stride,
+            (!butce.has_limit()).then(|| pool.buf_pool()),
+            false,
+        );
+    }
     M4D_MT_KARE.fetch_add(1, Ordering::Relaxed);
     zaman::bekleme("g_kare", n_karo as u64, sbh as u64, t_kare);
     Ok(GorevSonuc {
@@ -1841,6 +2006,7 @@ fn kare_sonu(
     tmvs: &mut [TemporalBlock],
     tmvs_stride: usize,
     havuz: Option<&DecodeBufPool>,
+    cdf_erken: bool,
 ) {
     let upd = usize::from(hdr.tiling.update).min(karolar.len().saturating_sub(1));
     for (t, yuva) in karolar.iter().enumerate() {
@@ -1876,6 +2042,7 @@ fn kare_sonu(
         dec.lr_counts.sgr_units += isi.lr_counts.sgr_units;
         dec.tools.merge_from(&isi.tools);
         if t == upd
+            && !cdf_erken
             && let Some(kd) = isi.kd.as_ref()
         {
             tile_cdfs.push(kd.cdf().clone());

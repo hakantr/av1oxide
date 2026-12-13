@@ -934,6 +934,45 @@ impl WorkerPool {
         res.is_err() || panicked.load(Ordering::Acquire)
     }
 
+    /// Elastik çalıştırma (M4-E): `sahip` çağıran iş parçacığında koşar ve `at` ile kalıcı havuza yardımcı
+    /// görevi atar; yardımcı görevi `yardimci`yı çalıştırır (o da `at` çağırabilir). Yardımcılar FIFO
+    /// sırasıyla alınır (eski karenin yardımcıları önce). Dönüş: panik oldu mu. Kalıcı havuz yoksa
+    /// yalnız `sahip` koşar (`at` işlevsizdir).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn elastik_kos(
+        &self,
+        sahip: &(dyn Fn(&(dyn Fn() + Sync)) + Sync),
+        yardimci: &(dyn Fn(&(dyn Fn() + Sync)) + Sync),
+    ) -> bool {
+        fn at<'s>(
+            s: &rayon_core::ScopeFifo<'s>,
+            yardimci: &'s (dyn Fn(&(dyn Fn() + Sync)) + Sync),
+        ) {
+            s.spawn_fifo(move |s2| {
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    yardimci(&|| at(s2, yardimci));
+                }));
+            });
+        }
+        let panikledi = AtomicBool::new(false);
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if let Some(tp) = self.scoped_pool() {
+                tp.in_place_scope_fifo(|s| {
+                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        sahip(&|| at(s, yardimci));
+                    }))
+                    .is_err()
+                    {
+                        panikledi.store(true, Ordering::Release);
+                    }
+                });
+            } else {
+                sahip(&|| {});
+            }
+        }));
+        res.is_err() || panikledi.load(Ordering::Acquire)
+    }
+
     /// SB satırı boru hattı için bir kalıcı işçi rezerve eder (tüketici iş parçacığı):
     /// havuz kurulamadıysa ya da işçi bütçesi doluysa `None`. Bekçi düşünce bütçe iade edilir.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

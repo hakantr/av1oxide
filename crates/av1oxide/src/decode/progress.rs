@@ -661,6 +661,17 @@ impl PixShared {
         if self.is_done() { self.plane(p) } else { &[] }
     }
 
+    /// Luma satırları `[0, rows)` kesinleşti (kesinleşmiş satırlara artık yazan yok): ilerlemeyi yayınlar.
+    pub(crate) fn satir_yayinla(&self, rows: u32) {
+        self.gate.publish(rows);
+    }
+
+    /// Kareyi tamamlandı (`DONE`) yayınlar: bütün yazımlar bitmiş ve bütün pencereler bırakılmış olmalı
+    /// (görev grafiği: bütün görevler tamam).
+    pub(crate) fn tamamla_yayinla(&self) {
+        self.gate.publish(DONE);
+    }
+
     /// Başarısız olarak işaretler (bağımlı kareleri uyandırır).
     pub(crate) fn fail(&self) {
         self.gate.fail();
