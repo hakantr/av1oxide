@@ -139,6 +139,14 @@ pub fn m4d_rezervasyon_olcumu() -> (u64, u64, u64) {
     crate::decode::intra::m4d_rezervasyon_olcumu()
 }
 
+/// Görev grafiğinin bellek kısması ölçümü (test/tanılama): (işçi sayısı azaltılan kare sayısı,
+/// azaltılan işçi toplamı); süreç başından birikir.
+#[doc(hidden)]
+#[must_use]
+pub fn m4d_kisma_olcumu() -> (u64, u64) {
+    crate::decode::intra::m4d_kisma_olcumu()
+}
+
 /// Çok karolu SB satırı akışı (M4b-2) etkin mi? Varsayılan KAPALI: gölge kareye yerleştirme ve yayın
 /// kopyaları CPU'yu ~%30 artırır ve ölçülen 8K fps kazancı yoktur (bkz. `ajan_kayit.md` M4b-2);
 /// `AV1OXIDE_M4_AKIS=1` açar. Testler [`akis_kipi_ayarla`] ile ortam değişkeninden bağımsız ayarlar.

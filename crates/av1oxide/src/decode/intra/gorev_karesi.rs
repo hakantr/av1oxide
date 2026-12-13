@@ -51,13 +51,19 @@
 //! (`Config::allocation_limit`, `Decoder::allocation_peak`) bu yüzden görevlerden yazılmaz: kare
 //! başında, tek iş parçacığında, görevlerin aynı anda tutabileceği bütün tamponların üst sınırı `U`
 //! ([`Rezervasyon`]) defterden ayrılır ve kare sonunda bırakılır. `U` yalnız başlık, karo
-//! geometrisi ve `n_threads`e bağlıdır; aynı girdi ve yapılandırmayla tepe her koşuda aynıdır.
+//! geometrisi, `n_threads` ve kare başı canlı deftere bağlıdır; aynı girdi ve yapılandırmayla tepe
+//! her koşuda aynıdır.
 //! Görevlerin gerçek ayırmaları ayrı, sınırsız bir ölçüm defterine yazılır; kare sonunda tepesi
 //! `U` ile karşılaştırılır ([`m4d_rezervasyon_olcumu`]). Üst sınırı belirlenimli kılan yapısal
 //! sınırlar: karo zinciri kesintisiz tek işçide koşar (eşzamanlı zincir ≤ `min(n_isci, n_karo)`),
 //! ertelenen yazım ve bekleyen parça sayıları zincir başına sınırlıdır ([`YAZ_BEKLEME_SINIRI`],
 //! [`YATAN_SINIRI`]). Sınır verilmişken düzlem şeridi ve MV ızgarası havuzları kullanılmaz (eski
 //! yolun havuz kuralı).
+//!
+//! Bellek kısması: `U`, kare başındaki canlı defter (kalıcı taban + bu karenin tamponları) ile tek
+//! işçili `U(1)` toplamını aşarsa işçi sayısı buna sığana dek azaltılır (en az bir işçi). Karenin
+//! tepesi böylece tek işçili grafiğin kare tepesinin iki katını aşmaz; karar sınırdan bağımsızdır
+//! ([`m4d_kisma_olcumu`]).
 //!
 //! Tanılama: `AV1OXIDE_M4_ZAMAN=<dosya>` ile görev, birleştirme ve süzgeç adımı süreleri zaman
 //! çizelgesine yazılır (`g_*` olayları; kapalıyken kanca başına tek `bool` okuması).
@@ -90,6 +96,9 @@ static M4D_MT_KARE: AtomicU64 = AtomicU64::new(0);
 static M4D_U_TOPLAM: AtomicU64 = AtomicU64::new(0);
 static M4D_GERCEK_TOPLAM: AtomicU64 = AtomicU64::new(0);
 static M4D_U_ASIM: AtomicU64 = AtomicU64::new(0);
+/// Bellek kısması (tanılama): işçi sayısı azaltılan kare sayısı ve azaltılan işçi toplamı.
+static M4D_KISMA_KARE: AtomicU64 = AtomicU64::new(0);
+static M4D_KISMA_ISCI: AtomicU64 = AtomicU64::new(0);
 
 /// Rezervasyon ölçümü: (`U` toplamı, ölçülen görev tepesi toplamı, tepenin `U`yu aştığı kare
 /// sayısı). Süreç başından beri biriken değerlerdir; testler fark alır.
@@ -99,6 +108,16 @@ pub(crate) fn m4d_rezervasyon_olcumu() -> (u64, u64, u64) {
         M4D_U_TOPLAM.load(Ordering::Relaxed),
         M4D_GERCEK_TOPLAM.load(Ordering::Relaxed),
         M4D_U_ASIM.load(Ordering::Relaxed),
+    )
+}
+
+/// Bellek kısması ölçümü: (işçi sayısı azaltılan kare sayısı, azaltılan işçi toplamı). Süreç
+/// başından beri biriken değerlerdir; testler fark alır.
+#[must_use]
+pub(crate) fn m4d_kisma_olcumu() -> (u64, u64) {
+    (
+        M4D_KISMA_KARE.load(Ordering::Relaxed),
+        M4D_KISMA_ISCI.load(Ordering::Relaxed),
     )
 }
 
@@ -128,7 +147,7 @@ pub(crate) fn m4d_mt_kare_sayisi() -> u64 {
     M4D_MT_KARE.load(Ordering::Relaxed)
 }
 
-/// Kare görev grafiğine uygun mu? (Çağıran: havuz paralel, iz/iki geçiş/bütçe/erken yayın yok.)
+/// Kare görev grafiğine uygun mu? (Çağıran: havuz paralel, iz/iki geçiş/erken yayın yok.)
 /// Bayrak açıkken eski yola düşen kareler nedeniyle zaman çizelgesine yazılır (`g_eski`:
 /// 1 `allow_intrabc`, 2 superres, 3 karo satırları, 4 süzgeç izi).
 pub(super) fn uygun(hdr: &FrameHeader, sb128: bool) -> bool {
@@ -1164,8 +1183,8 @@ impl Rezervasyon {
     }
 }
 
-/// Kare başı rezervasyonun ölçümleri (her kare için aynı; yalnız başlık, karo geometrisi ve
-/// `n_isci`ye bağlıdır).
+/// Kare başı rezervasyonun girdileri (yalnız başlık ve karo geometrisi; işçi sayısı
+/// [`RezervasyonTabani::rezervasyon`]a verilir).
 struct RezervasyonGirdisi<'a, 'd> {
     dec: &'a Dec<'d>,
     karolar: &'a [KaroYuvasi<'a>],
@@ -1173,7 +1192,6 @@ struct RezervasyonGirdisi<'a, 'd> {
     cdef: Option<&'a CdefAkis<'a>>,
     lr_acik: bool,
     restore_planes: u8,
-    n_isci: usize,
     sbh: usize,
     n_cols: usize,
     need_segmap: bool,
@@ -1209,114 +1227,172 @@ fn en_buyukler(v: &[usize], tekrar: usize, k: usize) -> usize {
     toplam
 }
 
-/// Rezervasyonu hesaplar (tek iş parçacığında, görevler başlamadan).
-fn rezervasyon(g: &RezervasyonGirdisi<'_, '_>) -> Result<Rezervasyon> {
-    use core::mem::size_of;
-    let dec = g.dec;
-    let pic = &dec.pic;
-    let sb_px = 64usize << usize::from(dec.sb128);
-    let sb_step = dec.sb_step;
-    let n_karo = g.karolar.len();
-    let zincir = zincir_sayisi(g.n_isci, n_karo);
-    let yaz_tavan = yaz_tavani(g.n_isci, zincir);
-    let bolge = g.n_isci.min(g.sbh).max(1);
-    // Süren zincirin blok bağlamı ve CDF'si; biten karolardan yalnız güncelleme karosunun CDF'si.
-    let mut r = Rezervasyon {
-        scratch: zincir * Scratch::tile_byte_len(dec.bd),
-        karo: zincir * (Blocks::tile_byte_len(dec.sb128w) + size_of::<CdfContext>())
-            + size_of::<CdfContext>(),
-        ..Rezervasyon::default()
-    };
-    // Karo başına şerit, üst kenar ve satır parçası baytı (zincirler ayrı karolardadır: en büyük
-    // `zincir` karonunki).
-    let mut serit = Vec::with_capacity(n_karo);
-    let mut ust = Vec::with_capacity(n_karo);
-    let mut parca = Vec::with_capacity(n_karo);
-    for k in g.karolar {
-        let b = k.bilgi;
-        if g.need_segmap {
-            r.karo += b.tile_segmap_stride * b.row_end_sb4.saturating_sub(b.row_start).max(32);
+/// Rezervasyonun işçi sayısından bağımsız ölçümleri (kare başında bir kez, tek iş parçacığında,
+/// görevler başlamadan); [`Self::rezervasyon`] işçi sayısına göre yalnız toplar.
+struct RezervasyonTabani {
+    /// Zincir başına `Scratch`.
+    scratch_zincir: usize,
+    /// Zincir başına süren karonun blok bağlamı ve CDF'si.
+    karo_zincir: usize,
+    /// Biten karolardan güncelleme karosunun CDF'si + bütün karoların segment haritası ve MV
+    /// ızgarası.
+    karo_sabit: usize,
+    /// Karo başına şerit, üst kenar ve satır parçası baytı (azalan sıralı).
+    serit: Vec<usize>,
+    ust: Vec<usize>,
+    parca: Vec<usize>,
+    yedek: usize,
+    meta: usize,
+    /// Bölge başına CDEF kaynak satırları ve LR geçici tamponu.
+    cdef_bolge: usize,
+    lr_bolge: usize,
+    grain: usize,
+    /// Grafik yapılarının işçi sayısından bağımsız kısmı.
+    kurulum_sabit: usize,
+    n_karo: usize,
+    sbh: usize,
+}
+
+impl RezervasyonTabani {
+    fn yeni(g: &RezervasyonGirdisi<'_, '_>) -> Result<Self> {
+        use core::mem::size_of;
+        let dec = g.dec;
+        let pic = &dec.pic;
+        let sb_px = 64usize << usize::from(dec.sb128);
+        let sb_step = dec.sb_step;
+        let n_karo = g.karolar.len();
+        let mut karo_sabit = size_of::<CdfContext>();
+        // Karo başına şerit, üst kenar ve satır parçası baytı (zincirler ayrı karolardadır: en
+        // büyük `zincir` karonunki).
+        let mut serit = Vec::with_capacity(n_karo);
+        let mut ust = Vec::with_capacity(n_karo);
+        let mut parca = Vec::with_capacity(n_karo);
+        for k in g.karolar {
+            let b = k.bilgi;
+            if g.need_segmap {
+                karo_sabit +=
+                    b.tile_segmap_stride * b.row_end_sb4.saturating_sub(b.row_start).max(32);
+            }
+            if g.need_refmvs {
+                karo_sabit += g.refmvs_meta.karo_izgara_bayti(TileBounds {
+                    row_start: b.row_start,
+                    row_end: b.row_end,
+                    col_start: b.col_start,
+                    col_end: b.col_end,
+                });
+            }
+            serit.push(pic.serit_bayti(sb_px + UST_SATIR, b.col_start, b.col_end_sb4)?);
+            let (y_st, uv_st) = pic.serit_adimlari(b.col_start, b.col_end_sb4)?;
+            ust.push(UST_SATIR * y_st + 2 * (UST_SATIR >> pic.ss_ver) * uv_st);
+            // Satır parçası: LF maske tabanı 32 satıra hizalı olduğundan tek ve çift SB satırları
+            // (64 piksel SB'de) farklı boyutludur; karonun ilk iki satırının büyüğü.
+            let mut p_max = 0usize;
+            for s in b.s0..b.s1.min(b.s0 + 2) {
+                let (y0, y1) = (s * sb_step, (s + 1) * sb_step);
+                let lf = dec
+                    .lf
+                    .as_ref()
+                    .map_or(0, |lf| lf.fork_bayti(y0, y1, b.col_start, b.col_end_sb4));
+                let cdef = CdefState::fork_bayti(y0, y1, b.col_start, b.col_end_sb4);
+                let lr = if dec.lr.is_some() {
+                    let sx = ((b.col_end_sb4 + 15) >> 4).saturating_sub(b.col_start >> 4) + 1;
+                    let sy = ((y1 - y0) >> 4) + 1;
+                    LrState::fork_bayti(sx * g.sr_mul * sy * 3 + 6)
+                } else {
+                    0
+                };
+                p_max = p_max.max(lf + cdef + lr);
+            }
+            parca.push(p_max);
         }
-        if g.need_refmvs {
-            r.karo += g.refmvs_meta.karo_izgara_bayti(TileBounds {
-                row_start: b.row_start,
-                row_end: b.row_end,
-                col_start: b.col_start,
-                col_end: b.col_end,
-            });
+        for v in [&mut serit, &mut ust, &mut parca] {
+            v.sort_unstable_by(|a, b| b.cmp(a));
         }
-        serit.push(pic.serit_bayti(sb_px + UST_SATIR, b.col_start, b.col_end_sb4)?);
-        let (y_st, uv_st) = pic.serit_adimlari(b.col_start, b.col_end_sb4)?;
-        ust.push(UST_SATIR * y_st + 2 * (UST_SATIR >> pic.ss_ver) * uv_st);
-        // Satır parçası: LF maske tabanı 32 satıra hizalı olduğundan tek ve çift SB satırları
-        // (64 piksel SB'de) farklı boyutludur; karonun ilk iki satırının büyüğü.
-        let mut p_max = 0usize;
-        for s in b.s0..b.s1.min(b.s0 + 2) {
-            let (y0, y1) = (s * sb_step, (s + 1) * sb_step);
-            let lf = dec
-                .lf
-                .as_ref()
-                .map_or(0, |lf| lf.fork_bayti(y0, y1, b.col_start, b.col_end_sb4));
-            let cdef = CdefState::fork_bayti(y0, y1, b.col_start, b.col_end_sb4);
-            let lr = if dec.lr.is_some() {
-                let sx = ((b.col_end_sb4 + 15) >> 4).saturating_sub(b.col_start >> 4) + 1;
-                let sy = ((y1 - y0) >> 4) + 1;
-                LrState::fork_bayti(sx * g.sr_mul * sy * 3 + 6)
+        let n_planes = if pic.has_chroma { 3 } else { 1 };
+        let dikis = 4 * pic.stride[..n_planes].iter().sum::<usize>();
+        let (mut yedek, mut meta) = (0usize, 0usize);
+        for s in 0..g.sbh {
+            if g.lr_acik {
+                yedek += LrCdefBackup::satir_yakala_bayti(
+                    pic,
+                    g.restore_planes,
+                    s * sb_px,
+                    (s + 1) * sb_px,
+                );
+                if let Some(lr) = dec.lr.as_ref() {
+                    meta += lr.satir_kopyasi_bayti(s, dec.sb128);
+                }
+            }
+            if g.cdef.is_some() {
+                if s + 1 < g.sbh {
+                    yedek += dikis;
+                }
+                meta += dec.cdef_state.satir_kopyasi_bayti(s, sb_px);
+            }
+        }
+        let kurulum_sabit = n_karo
+            * (size_of::<KaroYuvasi<'_>>() + 4 * size_of::<(usize, YazIsi)>() + size_of::<Gorev>())
+            + g.sbh
+                * (size_of::<SatirYuvasi>()
+                    + size_of::<OnceLock<SatirYedegi>>()
+                    + size_of::<Mutex<SatirMeta>>()
+                    + 2 * size_of::<usize>()
+                    + g.n_cols
+                    + 4 * size_of::<u32>())
+            + g.n_cols * size_of::<[(usize, usize); 3]>()
+            + 2 * g.gorev_sayisi * size_of::<Gorev>()
+            + 1024;
+        Ok(Self {
+            scratch_zincir: Scratch::tile_byte_len(dec.bd),
+            karo_zincir: Blocks::tile_byte_len(dec.sb128w) + size_of::<CdfContext>(),
+            karo_sabit,
+            serit,
+            ust,
+            parca,
+            yedek,
+            meta,
+            cdef_bolge: g.cdef.map_or(0, |a| a.kaynak_bayti()),
+            lr_bolge: if g.lr_acik {
+                crate::decode::lr::sb_satiri_gecici_bayti(pic.stride[0], pic.bpp, dec.sb128)
             } else {
                 0
-            };
-            p_max = p_max.max(lf + cdef + lr);
+            },
+            grain: if g.grain {
+                crate::decode::filmgrain::on_hazirla_bayti()
+            } else {
+                0
+            },
+            kurulum_sabit,
+            n_karo,
+            sbh: g.sbh,
+        })
+    }
+
+    /// `n_isci` işçili rezervasyon (yalnız toplamalar).
+    fn rezervasyon(&self, n_isci: usize) -> Rezervasyon {
+        let zincir = zincir_sayisi(n_isci, self.n_karo);
+        let yaz_tavan = yaz_tavani(n_isci, zincir);
+        let bolge = n_isci.min(self.sbh).max(1);
+        // Zincir başına çözülen bir şerit ve parça, ertelenmiş en çok `yaz_tavan` şerit ve parça
+        // (karo başına en çok `YAZ_BEKLEME_SINIRI`), bekleyen en çok `zincir · YATAN_SINIRI` parça.
+        Rezervasyon {
+            scratch: zincir * self.scratch_zincir,
+            karo: zincir * self.karo_zincir + self.karo_sabit,
+            serit: en_buyukler(&self.serit, 1, zincir)
+                + en_buyukler(&self.serit, YAZ_BEKLEME_SINIRI, yaz_tavan),
+            ust: en_buyukler(&self.ust, 1, zincir),
+            parca: en_buyukler(&self.parca, 1, zincir)
+                + en_buyukler(&self.parca, YAZ_BEKLEME_SINIRI, yaz_tavan)
+                + zincir * YATAN_SINIRI * self.parca.first().copied().unwrap_or(0),
+            yedek: self.yedek,
+            meta: self.meta,
+            cdef: bolge * self.cdef_bolge,
+            lr: bolge * self.lr_bolge,
+            grain: self.grain,
+            kurulum: self.kurulum_sabit
+                + 2 * zincir * YATAN_SINIRI * core::mem::size_of::<(usize, SatirParcasi)>(),
         }
-        parca.push(p_max);
     }
-    for v in [&mut serit, &mut ust, &mut parca] {
-        v.sort_unstable_by(|a, b| b.cmp(a));
-    }
-    // Zincir başına çözülen bir şerit ve parça, ertelenmiş en çok `yaz_tavan` şerit ve parça (karo
-    // başına en çok `YAZ_BEKLEME_SINIRI`), bekleyen en çok `zincir · YATAN_SINIRI` parça.
-    r.serit = en_buyukler(&serit, 1, zincir) + en_buyukler(&serit, YAZ_BEKLEME_SINIRI, yaz_tavan);
-    r.ust = en_buyukler(&ust, 1, zincir);
-    r.parca = en_buyukler(&parca, 1, zincir)
-        + en_buyukler(&parca, YAZ_BEKLEME_SINIRI, yaz_tavan)
-        + zincir * YATAN_SINIRI * parca.first().copied().unwrap_or(0);
-    let n_planes = if pic.has_chroma { 3 } else { 1 };
-    let dikis = 4 * pic.stride[..n_planes].iter().sum::<usize>();
-    for s in 0..g.sbh {
-        if g.lr_acik {
-            r.yedek +=
-                LrCdefBackup::satir_yakala_bayti(pic, g.restore_planes, s * sb_px, (s + 1) * sb_px);
-            if let Some(lr) = dec.lr.as_ref() {
-                r.meta += lr.satir_kopyasi_bayti(s, dec.sb128);
-            }
-        }
-        if g.cdef.is_some() {
-            if s + 1 < g.sbh {
-                r.yedek += dikis;
-            }
-            r.meta += dec.cdef_state.satir_kopyasi_bayti(s, sb_px);
-        }
-    }
-    r.cdef = g.cdef.map_or(0, |a| bolge * a.kaynak_bayti());
-    if g.lr_acik {
-        r.lr = bolge * crate::decode::lr::sb_satiri_gecici_bayti(pic.stride[0], pic.bpp, dec.sb128);
-    }
-    if g.grain {
-        r.grain = crate::decode::filmgrain::on_hazirla_bayti();
-    }
-    r.kurulum = n_karo
-        * (size_of::<KaroYuvasi<'_>>() + 4 * size_of::<(usize, YazIsi)>() + size_of::<Gorev>())
-        + g.sbh
-            * (size_of::<SatirYuvasi>()
-                + size_of::<OnceLock<SatirYedegi>>()
-                + size_of::<Mutex<SatirMeta>>()
-                + 2 * size_of::<usize>()
-                + g.n_cols
-                + 4 * size_of::<u32>())
-        + g.n_cols * size_of::<[(usize, usize); 3]>()
-        + 2 * zincir * YATAN_SINIRI * size_of::<(usize, SatirParcasi)>()
-        + 2 * g.gorev_sayisi * size_of::<Gorev>()
-        + 1024;
-    Ok(r)
 }
 
 /// Rezervasyonu kare sonunda (her çıkış yolunda) defterden düşer.
@@ -1519,20 +1595,18 @@ pub(super) fn kare_coz<'g>(
     // paralellik verir). Fazlası iş bulamaz ama kare başında uyanıp kare sonunda birleşir: küçük tek
     // karolu karelerde (ccvb, fg10: 1 karo, 4–5 satır) `n_threads` işçi t16'da %15–22 gerilemeydi;
     // 8K'da (4 karo, 34–68 satır) sınır `n_threads`tir (ölçüm: M4-D (b) işçi sınırı deneyi).
-    let n_isci = pool.n_threads().min(n_karo + 1 + sbh / 4).max(1);
-    let zincir = zincir_sayisi(n_isci, n_karo);
+    let n_isci_tam = pool.n_threads().min(n_karo + 1 + sbh / 4).max(1);
     let need_refmvs = !keyframe || hdr.allow_intrabc;
     let need_segmap = hdr.segmentation.enabled && hdr.segmentation.update_map;
     let sr_mul = if hdr.width[0] != hdr.width[1] { 2 } else { 1 };
     // Kare başı rezervasyon (tek iş parçacığında, belirlenimli): görevler deftere yazmaz.
-    let rez = rezervasyon(&RezervasyonGirdisi {
+    let taban = RezervasyonTabani::yeni(&RezervasyonGirdisi {
         dec,
         karolar: &karolar,
         refmvs_meta: &refmvs_meta,
         cdef: suzgecler.cdef.as_ref(),
         lr_acik,
         restore_planes,
-        n_isci,
         sbh,
         n_cols,
         need_segmap,
@@ -1541,6 +1615,29 @@ pub(super) fn kare_coz<'g>(
         grain: grain.is_some(),
         gorev_sayisi: toplam,
     })?;
+    // Bellek kısması: `U`, kare başındaki canlı defter (kalıcı taban + bu karenin tamponları) ile
+    // tek işçili rezervasyonun toplamını aşıyorsa işçi sayısı buna sığana dek azaltılır (en az bir
+    // işçi, bir zincir). Böylece karenin tepesi (canlı + `U`) tek işçili grafiğin kare tepesinin
+    // (canlı + `U(1)`) iki katını aşmaz: küçük, çok karolu karelerde zincir başı tamponlar
+    // düzlemlerden büyüktür. Eşik yalnız canlı defter olsaydı referanssız anahtar karelerde (canlı
+    // küçük) akış tepesinden uzakken de kısılırdı (fg10 / t10103 t8 duvar süresi +%3 / +%5). Karar
+    // bütçe sınırından bağımsızdır (P / P − 1 sözleşmesi korunur) ve tek kare uçuştayken
+    // belirlenimlidir. `U` işçi sayısıyla azalmayan olduğundan ilk uyan en büyük işçi sayısıdır.
+    let esik = butce
+        .ust_canli()
+        .saturating_add(taban.rezervasyon(1).toplam());
+    let mut n_isci = n_isci_tam;
+    let mut rez = taban.rezervasyon(n_isci);
+    while rez.toplam() > esik && n_isci > 1 {
+        n_isci -= 1;
+        rez = taban.rezervasyon(n_isci);
+    }
+    drop(taban);
+    if n_isci < n_isci_tam {
+        M4D_KISMA_KARE.fetch_add(1, Ordering::Relaxed);
+        M4D_KISMA_ISCI.fetch_add((n_isci_tam - n_isci) as u64, Ordering::Relaxed);
+    }
+    let zincir = zincir_sayisi(n_isci, n_karo);
     let u = rez.toplam();
     butce.ayir(u)?;
     let _rezervasyon = RezervasyonBekcisi { butce, bayt: u };
@@ -1676,7 +1773,7 @@ pub(super) fn kare_coz<'g>(
     if rezervasyon_izi() {
         std::eprintln!(
             "m4d_u kare={} {}x{} n_isci={n_isci} n_karo={n_karo} sbh={sbh} sinirli={} canli={} \
-             U={u} gercek={gercek} yaz_tepe={yaz_tepe} yatan_tepe={yatan_tepe} {rez:?}",
+             kisma={n_isci_tam}->{n_isci} esik={esik} U={u} gercek={gercek} yaz_tepe={yaz_tepe} yatan_tepe={yatan_tepe} {rez:?}",
             dec.frame_no,
             dec.pic.width,
             dec.pic.height,

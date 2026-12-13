@@ -12,7 +12,9 @@
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
 
 use av1oxide::api::{Config, Decoder, Packet};
-use av1oxide::decode::sbpipe::{m4d_mt_ayarla, m4d_mt_kare_sayisi, m4d_rezervasyon_olcumu};
+use av1oxide::decode::sbpipe::{
+    m4d_kisma_olcumu, m4d_mt_ayarla, m4d_mt_kare_sayisi, m4d_rezervasyon_olcumu,
+};
 use av1oxide::error::Error;
 use av1oxide::frame::{Frame, PlaneType};
 use std::path::{Path, PathBuf};
@@ -391,5 +393,39 @@ fn kareler_arasi_boru_hattinda_gorev_grafigi_kullanilmaz() {
         once,
         "kareler arası boru hattında görev grafiği kullanıldı"
     );
+    m4d_mt_ayarla(255);
+}
+
+/// Bellek kısması: küçük, çok karolu karede (240×100, 8 karo) zincir başı tamponlar düzlemlerden
+/// büyüktür; işçi sayısı kare başı canlı defter + tek işçili rezervasyona göre azaltılır, çıktı
+/// `n_threads = 1` ile aynı kalır ve tepe onun iki katını aşmaz (kısmasız t8'de ~3,5 kat).
+#[test]
+fn gorev_grafigi_kucuk_karede_bellek_kismasi() {
+    let yol = kok().join(".cache/dav1d-test-data/8-bit/features/redundant_frame_header.ivf");
+    if !yol.exists() {
+        return;
+    }
+    let _k = SIRA.lock().unwrap_or_else(|e| e.into_inner());
+    let p = paketler(&yol);
+    m4d_mt_ayarla(1);
+    let (ref_cikti, h, ref_tepe) = coz_sinirli(&p, 1, None);
+    assert!(h.is_none(), "n_threads=1 hata: {h:?}");
+    for n in [2usize, 4, 8] {
+        let (kare0, isci0) = m4d_kisma_olcumu();
+        let (cikti, h, tepe) = coz_sinirli(&p, n, None);
+        assert!(h.is_none(), "n_threads={n} hata: {h:?}");
+        assert_eq!(cikti, ref_cikti, "n_threads={n} çıktı farklı");
+        assert!(
+            tepe <= ref_tepe.saturating_mul(2),
+            "n_threads={n} allocation_peak {tepe} > 2 × {ref_tepe}"
+        );
+        if !cfg!(feature = "msac-trace") {
+            let (kare1, isci1) = m4d_kisma_olcumu();
+            assert!(
+                kare1 > kare0 && isci1 > isci0,
+                "n_threads={n}: bellek kısması uygulanmadı"
+            );
+        }
+    }
     m4d_mt_ayarla(255);
 }

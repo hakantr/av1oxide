@@ -319,6 +319,15 @@ impl Butce {
         Self::yeni(None, 0)
     }
 
+    /// Bağlı olduğu boru hattı defterinin (alt defter değilse kendisinin) canlı baytı: kalıcı
+    /// taban + uçuştaki karelerin kare içi tamponları (görev grafiğinin bellek kısması).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn ust_canli(&self) -> usize {
+        self.ust
+            .as_ref()
+            .map_or_else(|| self.canli(), |u| u.canli())
+    }
+
     /// Şu an sayılan canlı bayt.
     pub(crate) fn canli(&self) -> usize {
         // ORDERING: Önceki `ayir`/`birak` atomik yazımlarının
