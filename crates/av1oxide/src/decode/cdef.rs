@@ -1317,13 +1317,18 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
         // 64×64 atlanınca sıfırlanır (`:154`).
         let mut prev_saved = [false; 2];
         // SB satırı kopyasında (görev grafiği) diziler `*_y_base` satırından başlar; tam karede 0.
-        let sb64_satir = sb64y.checked_sub(state.sb64_y_base);
-        let noskip_satir = (by >> 1).checked_sub(state.noskip_y_base);
+        // Bant başına bir kez: satır başından dizinin sonuna dilim (kopyada satır yoksa boş), SB
+        // döngüsünde yalnız sütun ofseti.
+        let idx_satir: &[i32] = sb64y
+            .checked_sub(state.sb64_y_base)
+            .and_then(|r| state.idx64.get(r * state.sb64w..))
+            .unwrap_or(&[]);
+        let noskip_satir: &[u8] = (by >> 1)
+            .checked_sub(state.noskip_y_base)
+            .and_then(|r| state.noskip.get(r * state.noskip_stride..))
+            .unwrap_or(&[]);
         for sbx in 0..state.sb64w {
-            let idx_raw = sb64_satir
-                .and_then(|r| state.idx64.get(r * state.sb64w + sbx))
-                .copied()
-                .unwrap_or(-1);
+            let idx_raw = idx_satir.get(sbx).copied().unwrap_or(-1);
             let Some(idx) = usize::try_from(idx_raw)
                 .ok()
                 .filter(|&i| i < cdef.y_strength.len())
@@ -1352,18 +1357,14 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
             // SB'nin 8×8 blokları için süzülme bayrakları (bit k = blok k).
             let mut nmask = 0u8;
             let n8 = (bx_end - (sbx << 4)) >> 1;
-            let satir = noskip_satir.map(|r| r * state.noskip_stride + (sbx << 3));
-            if let Some(row) = satir.and_then(|a| state.noskip.get(a..a + n8)) {
+            let satir = sbx << 3;
+            if let Some(row) = noskip_satir.get(satir..satir + n8) {
                 for (k, &b) in row.iter().enumerate() {
                     nmask |= u8::from(b != 0) << k;
                 }
             } else {
                 for k in 0..n8 {
-                    let ok = satir
-                        .and_then(|a| state.noskip.get(a + k))
-                        .copied()
-                        .unwrap_or(0)
-                        != 0;
+                    let ok = noskip_satir.get(satir + k).copied().unwrap_or(0) != 0;
                     nmask |= u8::from(ok) << k;
                 }
             }
