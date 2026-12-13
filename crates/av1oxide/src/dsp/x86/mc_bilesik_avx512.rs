@@ -22,8 +22,8 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mc_bilesik::{self as avx2, AVG, Girdi, W_AVG};
-use super::mem::{chunk, chunk_mut, load_i16x32, load_u8x32, store_u8x32, store_u8x64};
+use super::mc_bilesik::{self as avx2, AVG, Girdi, MASK, W_AVG};
+use super::mem::{PencereMut, chunk, chunk_mut, load_i16x32, load_u8x32, store_u8x32, store_u8x64};
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{AvgFn, MaskFn, WAvgFn, WMaskFn};
 use core::arch::x86_64::{
@@ -35,23 +35,24 @@ use core::arch::x86_64::{
     _mm512_srli_epi16, _mm512_sub_epi16, _mm512_subs_epu16,
 };
 
-/// 32 öğenin `i16` sonucu, öğe ofseti `o`.
+/// 32 öğenin `i16` sonucu: `a`, `b` girdi öğeleri, `m` maske baytları (yalnız `MASK`),
+/// `k` `w_avg` çarpanı.
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline]
-fn hesap32<const OP: u8>(g: &Girdi<'_>, o: usize) -> __m512i {
-    let a = load_i16x32(chunk(g.t1, o));
-    let b = load_i16x32(chunk(g.t2, o));
+fn hesap32<const OP: u8>(a: &[i16; 32], b: &[i16; 32], m: &[u8; 32], k: i16) -> __m512i {
+    let a = load_i16x32(a);
+    let b = load_i16x32(b);
     match OP {
         AVG => _mm512_mulhrs_epi16(_mm512_add_epi16(a, b), _mm512_set1_epi16(1024)),
         W_AVG => {
             let r = _mm512_add_epi16(
                 a,
-                _mm512_mulhi_epi16(_mm512_sub_epi16(a, b), _mm512_set1_epi16(g.k)),
+                _mm512_mulhi_epi16(_mm512_sub_epi16(a, b), _mm512_set1_epi16(k)),
             );
             _mm512_mulhrs_epi16(r, _mm512_set1_epi16(2048))
         }
         _ => {
-            let m = _mm512_cvtepu8_epi16(load_u8x32(chunk(g.mask, o)));
+            let m = _mm512_cvtepu8_epi16(load_u8x32(m));
             let k = _mm512_slli_epi16::<9>(_mm512_sub_epi16(_mm512_setzero_si512(), m));
             let d = _mm512_slli_epi16::<1>(_mm512_sub_epi16(b, a));
             let r = _mm512_add_epi16(b, _mm512_mulhi_epi16(d, k));
@@ -87,14 +88,45 @@ fn sakla64<const W: usize>(dst: &mut [u8], ds: usize, o: usize, p: __m512i) {
     }
 }
 
-/// `avg` / `w_avg` / `mask` gövdesi, `W ≥ 32` sütun.
+/// `avg` / `w_avg` / `mask` gövdesi, `W ≥ 32` sütun. Girdi dilimleri ve hedef penceresi bir kez
+/// denetlenir (`n` 64'ün katı); döngüde dilim denetimi yok.
 #[target_feature(enable = "avx512f,avx512bw")]
 fn bidir<const OP: u8, const W: usize>(dst: &mut [u8], ds: usize, n: usize, g: &Girdi<'_>) {
-    let mut o = 0;
-    while o < n {
-        let p = paketle64(hesap32::<OP>(g, o), hesap32::<OP>(g, o + 32));
-        sakla64::<W>(dst, ds, o, p);
-        o += 64;
+    let h = n / W;
+    let t1 = g.t1[..n].as_chunks::<32>().0;
+    let t2 = g.t2[..n].as_chunks::<32>().0;
+    let mask: &[[u8; 32]] = if OP == MASK {
+        g.mask[..n].as_chunks::<32>().0
+    } else {
+        &[]
+    };
+    let mut dw = PencereMut::yeni(dst, 0, ds, h, W).expect("bidir: hedef dilim sınırını aşıyor");
+    let mut im = dw.imlec::<W>(0);
+    let k = g.k;
+    let p64 = |i: usize| {
+        let m = |j: usize| if OP == MASK { &mask[i + j] } else { &[0u8; 32] };
+        paketle64(
+            hesap32::<OP>(&t1[i], &t2[i], m(0), k),
+            hesap32::<OP>(&t1[i + 1], &t2[i + 1], m(1), k),
+        )
+    };
+    if W == 32 {
+        // Bir adım iki satır.
+        for i in (0..t1.len()).step_by(2) {
+            let [d0, d1] = im.satirlar_mut::<2, 32>();
+            let p = p64(i);
+            store_u8x32(d0, _mm512_castsi512_si256(p));
+            store_u8x32(d1, _mm512_extracti64x4_epi64::<1>(p));
+        }
+        return;
+    }
+    let mut i = 0;
+    for _ in 0..h {
+        let [satir] = im.satirlar_mut::<1, W>();
+        for d in satir.as_mut_slice().as_chunks_mut::<64>().0 {
+            store_u8x64(d, p64(i));
+            i += 2;
+        }
     }
 }
 

@@ -36,7 +36,8 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::mem::{
-    chunk, chunk_mut, load_i16x16, load_u8x16, store_u8x4, store_u8x8, store_u8x16, store_u8x32,
+    ImlecMut, PencereMut, chunk, chunk_mut, load_i16x16, load_u8x16, store_u8x4, store_u8x8,
+    store_u8x16, store_u8x32,
 };
 use crate::cpu::Avx2Token;
 use crate::dsp::mc::{AvgFn, MaskFn, WAvgFn, WMaskFn, bilesik_sozlesmesi, skaler_devri_say};
@@ -71,23 +72,24 @@ pub(super) struct Girdi<'a> {
     pub(super) k: i16,
 }
 
-/// 16 öğenin `i16` sonucu (doyurmalı `packuswb`'ye hazır), öğe ofseti `o`.
+/// 16 öğenin `i16` sonucu (doyurmalı `packuswb`'ye hazır): `a`, `b` girdi öğeleri,
+/// `m` maske baytları (yalnız `MASK`), `k` `w_avg` çarpanı.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn hesap16<const OP: u8>(g: &Girdi<'_>, o: usize) -> __m256i {
-    let a = load_i16x16(chunk(g.t1, o));
-    let b = load_i16x16(chunk(g.t2, o));
+fn hesap16<const OP: u8>(a: &[i16; 16], b: &[i16; 16], m: &[u8; 16], k: i16) -> __m256i {
+    let a = load_i16x16(a);
+    let b = load_i16x16(b);
     match OP {
         AVG => _mm256_mulhrs_epi16(_mm256_add_epi16(a, b), _mm256_set1_epi16(1024)),
         W_AVG => {
             let r = _mm256_add_epi16(
                 a,
-                _mm256_mulhi_epi16(_mm256_sub_epi16(a, b), _mm256_set1_epi16(g.k)),
+                _mm256_mulhi_epi16(_mm256_sub_epi16(a, b), _mm256_set1_epi16(k)),
             );
             _mm256_mulhrs_epi16(r, _mm256_set1_epi16(2048))
         }
         _ => {
-            let m = _mm256_cvtepu8_epi16(load_u8x16(chunk(g.mask, o)));
+            let m = _mm256_cvtepu8_epi16(load_u8x16(m));
             let k = _mm256_slli_epi16::<9>(_mm256_sub_epi16(_mm256_setzero_si256(), m));
             let d = _mm256_slli_epi16::<1>(_mm256_sub_epi16(b, a));
             let r = _mm256_add_epi16(b, _mm256_mulhi_epi16(d, k));
@@ -104,10 +106,10 @@ fn paketle32(r0: __m256i, r1: __m256i) -> __m256i {
 }
 
 /// Öğe ofseti `o`'dan başlayan sıralı 32 pikseli (`W` sütunlu bitişik satırlar)
-/// hedefe yazar; `W ≥ 32`'de tek satır parçası.
+/// hedefe yazar (dilim denetimli; `w_mask` yolu); `W ≥ 32`'de tek satır parçası.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn sakla32<const W: usize>(dst: &mut [u8], ds: usize, o: usize, p: __m256i) {
+fn sakla32_dilim<const W: usize>(dst: &mut [u8], ds: usize, o: usize, p: __m256i) {
     let (y, x) = (o / W, o % W);
     let lo = _mm256_castsi256_si128(p);
     let hi = _mm256_extracti128_si256::<1>(p);
@@ -138,12 +140,61 @@ fn sakla32<const W: usize>(dst: &mut [u8], ds: usize, o: usize, p: __m256i) {
     }
 }
 
+/// `W < 32`: 32 pikseli (`W` sütunlu bitişik satırlar) `32 / W` hedef satırına yazar.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn sakla32<const W: usize>(im: &mut ImlecMut<'_, W>, p: __m256i) {
+    let lo = _mm256_castsi256_si128(p);
+    let hi = _mm256_extracti128_si256::<1>(p);
+    // Her kolda satır sayısı o kolun genişliğine göredir; öteki `W` örneklerinde kol ölüdür.
+    match W {
+        4 => {
+            let d = im.satirlar_mut::<8, W>();
+            let mut v = lo;
+            for (i, d) in d.into_iter().enumerate() {
+                if i == 4 {
+                    v = hi;
+                }
+                store_u8x4(kisim::<4>(d), v);
+                v = _mm_srli_si128::<4>(v);
+            }
+        }
+        8 => {
+            let [d0, d1, d2, d3] = im.satirlar_mut::<4, W>();
+            store_u8x8(kisim::<8>(d0), lo);
+            store_u8x8(kisim::<8>(d1), _mm_srli_si128::<8>(lo));
+            store_u8x8(kisim::<8>(d2), hi);
+            store_u8x8(kisim::<8>(d3), _mm_srli_si128::<8>(hi));
+        }
+        _ => {
+            let [d0, d1] = im.satirlar_mut::<2, W>();
+            store_u8x16(kisim::<16>(d0), lo);
+            store_u8x16(kisim::<16>(d1), hi);
+        }
+    }
+}
+
+/// Satırın ilk `N` baytı (`W ≥ N` kolunda sabit; ölü kolda panik yoluna düşer).
+#[inline(always)]
+fn kisim<const N: usize>(d: &mut [u8]) -> &mut [u8; N] {
+    d.first_chunk_mut::<N>().expect("bidir: satır dar")
+}
+
 /// `avg` / `w_avg` / `mask` gövdesi: `W` sütun (`W = 32` ⇒ `w ≥ 32`).
 #[target_feature(enable = "avx2")]
 fn bidir<const OP: u8, const W: usize>(dst: &mut [u8], ds: usize, n: usize, g: &Girdi<'_>) {
     if n == 16 {
         // 4×4: tek yazmaç, dört satır.
-        let r = hesap16::<OP>(g, 0);
+        let r = hesap16::<OP>(
+            chunk(g.t1, 0),
+            chunk(g.t2, 0),
+            if OP == MASK {
+                chunk(g.mask, 0)
+            } else {
+                &[0; 16]
+            },
+            g.k,
+        );
         let p = _mm256_packus_epi16(r, r);
         let lo = _mm256_castsi256_si128(p);
         let hi = _mm256_extracti128_si256::<1>(p);
@@ -153,11 +204,39 @@ fn bidir<const OP: u8, const W: usize>(dst: &mut [u8], ds: usize, n: usize, g: &
         store_u8x4(chunk_mut(dst, 3 * ds), _mm_srli_si128::<4>(hi));
         return;
     }
-    let mut o = 0;
-    while o < n {
-        let p = paketle32(hesap16::<OP>(g, o), hesap16::<OP>(g, o + 16));
-        sakla32::<W>(dst, ds, o, p);
-        o += 32;
+    // `n` 32'nin katı (`w·h ≥ 32`, ikinin kuvvetleri). Girdi dilimleri ve hedef penceresi bir kez
+    // denetlenir; döngüde dilim denetimi yok.
+    let h = n / W;
+    let t1 = g.t1[..n].as_chunks::<16>().0;
+    let t2 = g.t2[..n].as_chunks::<16>().0;
+    let mask: &[[u8; 16]] = if OP == MASK {
+        g.mask[..n].as_chunks::<16>().0
+    } else {
+        &[]
+    };
+    let mut dw = PencereMut::yeni(dst, 0, ds, h, W).expect("bidir: hedef dilim sınırını aşıyor");
+    let mut im = dw.imlec::<W>(0);
+    let k = g.k;
+    let p32 = |i: usize| {
+        let m = |j: usize| if OP == MASK { &mask[i + j] } else { &[0u8; 16] };
+        paketle32(
+            hesap16::<OP>(&t1[i], &t2[i], m(0), k),
+            hesap16::<OP>(&t1[i + 1], &t2[i + 1], m(1), k),
+        )
+    };
+    if W >= 32 {
+        let mut i = 0;
+        for _ in 0..h {
+            let [satir] = im.satirlar_mut::<1, W>();
+            for d in satir.as_mut_slice().as_chunks_mut::<32>().0 {
+                store_u8x32(d, p32(i));
+                i += 2;
+            }
+        }
+        return;
+    }
+    for i in (0..t1.len()).step_by(2) {
+        sakla32::<W>(&mut im, p32(i));
     }
 }
 
@@ -218,7 +297,7 @@ fn w_mask_govde<const SUB: usize, const W: usize>(
         while o < n {
             let (r0, k0) = wm16(t1, t2, o);
             let (r1, k1) = wm16(t1, t2, o + 16);
-            sakla32::<W>(dst, ds, o, paketle32(r0, r1));
+            sakla32_dilim::<W>(dst, ds, o, paketle32(r0, r1));
             let (m, ikili) = m_bayt_ve_ikili(k0, k1);
             if SUB == 0 {
                 store_u8x32(chunk_mut(mask, o), m);
@@ -243,8 +322,8 @@ fn w_mask_govde<const SUB: usize, const W: usize>(
             let (r1, k1) = wm16(t1, t2, o + 16);
             let (r2, k2) = wm16(t1, t2, o1);
             let (r3, k3) = wm16(t1, t2, o1 + 16);
-            sakla32::<W>(dst, ds, o, paketle32(r0, r1));
-            sakla32::<W>(dst, ds, o1, paketle32(r2, r3));
+            sakla32_dilim::<W>(dst, ds, o, paketle32(r0, r1));
+            sakla32_dilim::<W>(dst, ds, o1, paketle32(r2, r3));
             let (_, s0) = m_bayt_ve_ikili(k0, k1);
             let (_, s1) = m_bayt_ve_ikili(k2, k3);
             let t = _mm256_add_epi16(s0, s1);
@@ -259,7 +338,7 @@ fn w_mask_govde<const SUB: usize, const W: usize>(
             // `W = 16`: 32 öğe = satır ikilisi; `W = 8`: iki satır ikilisi.
             let (r0, k0) = wm16(t1, t2, o);
             let (r1, k1) = wm16(t1, t2, o + 16);
-            sakla32::<W>(dst, ds, o, paketle32(r0, r1));
+            sakla32_dilim::<W>(dst, ds, o, paketle32(r0, r1));
             let (_, s) = m_bayt_ve_ikili(k0, k1);
             let lo = _mm256_castsi256_si128(s);
             let hi = _mm256_extracti128_si256::<1>(s);
