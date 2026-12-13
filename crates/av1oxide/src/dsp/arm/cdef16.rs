@@ -159,7 +159,7 @@ fn cdef_find_dir_16bpc_neon(img: &[u8], stride: usize, bit_depth: CdefBitDepth) 
         load_dir_row_16bpc(img, 6 * stride, v_shift, v_128),
         load_dir_row_16bpc(img, 7 * stride, v_shift, v_128),
     ];
-    compute_dir_from_rows_neon(&rows)
+    compute_dir_from_rows_neon::<16>(&rows)
 }
 
 #[inline]

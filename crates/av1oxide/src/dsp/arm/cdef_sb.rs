@@ -304,6 +304,24 @@ pub(super) fn sb_govde<
     let ust_alt = p.have_top && p.have_bottom;
     let y_alt = p.y_row + 8 * ys;
     let uv_alt = p.uv_row + uh * uvs;
+    // SB düzeyi pencere denetimi: blok koşulları `bx`'te tekdüzedir (alt sınır `x ≥ 2·bpp`
+    // ilk blokta, üst sınırlar son blokta en sıkı), ilk ve son blok yeterse aradakiler de
+    // yeter; o zaman blok başına denetim atlanır. Yetmezse blok başına denetim sürer.
+    let pencere = |b: usize| {
+        let (x, xuv) = (b * 4 * BPP, ((b * 4) >> SSH) * BPP);
+        pencere_tamam::<8, BPP>(dy.len(), tops[0].len(), ys, x, y_alt)
+            && if SSH == 1 {
+                pencere_tamam::<4, BPP>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
+                    && pencere_tamam::<4, BPP>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
+            } else {
+                pencere_tamam::<8, BPP>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
+                    && pencere_tamam::<8, BPP>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
+            }
+    };
+    let hepsi = bx < bx_end && {
+        let son = bx + ((bx_end - bx - 1) & !1);
+        ust_alt && bx > 0 && son + 2 < p.bw && pencere(bx) && pencere(son)
+    };
     while bx < bx_end {
         let i = ((bx - bx0) >> 1) & 7;
         if (noskip >> i) & 1 == 0 {
@@ -334,18 +352,20 @@ pub(super) fn sb_govde<
         // Kenar blokları (`edges != ALL`) ve pencereleri yetmeyen bloklar genel yola.
         // Bayt ofsetleri (`bpp = 1 + (BPC > 8)`).
         let (x, xuv) = (bx * 4 * BPP, ((bx * 4) >> SSH) * BPP);
-        let tam = ust_alt && bx > 0 && bx + 2 < p.bw;
-        let y_ok = !luma || pencere_tamam::<8, BPP>(dy.len(), tops[0].len(), ys, x, y_alt);
-        let uv_ok = !chroma
-            || if SSH == 1 {
-                pencere_tamam::<4, BPP>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
-                    && pencere_tamam::<4, BPP>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
-            } else {
-                pencere_tamam::<8, BPP>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
-                    && pencere_tamam::<8, BPP>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
-            };
-        if !(tam && y_ok && uv_ok) {
-            break;
+        if !hepsi {
+            let tam = ust_alt && bx > 0 && bx + 2 < p.bw;
+            let y_ok = !luma || pencere_tamam::<8, BPP>(dy.len(), tops[0].len(), ys, x, y_alt);
+            let uv_ok = !chroma
+                || if SSH == 1 {
+                    pencere_tamam::<4, BPP>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
+                        && pencere_tamam::<4, BPP>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
+                } else {
+                    pencere_tamam::<8, BPP>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
+                        && pencere_tamam::<8, BPP>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
+                };
+            if !(tam && y_ok && uv_ok) {
+                break;
+            }
         }
         let (lb, rb) = if bit == 0 {
             let (a, b) = lr.split_at_mut(1);
@@ -440,4 +460,63 @@ pub(super) fn sb_govde<
     durum.bit = bit;
     durum.prev_saved = prev;
     bx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::CpuFlags;
+    use alloc::vec;
+
+    /// SB düzeyi pencere denetimi: ilk bloğun penceresi yeter, sonrakilerinki yetmez (luma
+    /// düzlemi kısa). Döngü ilk bloğu süzmeli, pencere yetmeyen ilk blokta (`bx = 4`) hiçbir
+    /// şey okumadan durmalı. Yalnız ilk bloğa bakan bir denetim taşan okumayla panikler.
+    #[test]
+    fn sb_pencere_son_blok_yetmezse_blok_basina_denetim() {
+        let Some(t) = NeonToken::new(CpuFlags::detect()) else {
+            return;
+        };
+        let (ys, uvs) = (64usize, 32usize);
+        // Luma alt satırları `8·ys` baytında başlar; bx = 2 (x = 8) için 594 bayt yeter,
+        // bx = 4 (x = 16) için 602 bayt gerekir.
+        let mut dy = vec![128u8; 600];
+        let mut du = vec![128u8; 256];
+        let mut dv = vec![128u8; 256];
+        for (i, b) in dy.iter_mut().enumerate() {
+            *b = (i * 37 % 251) as u8;
+        }
+        let ty = vec![100u8; 128];
+        let tu = vec![90u8; 64];
+        let tv = vec![80u8; 64];
+        let mut data: [&mut [u8]; 3] = [&mut dy, &mut du, &mut dv];
+        let tops: [&[u8]; 3] = [&ty, &tu, &tv];
+        let mut lr = [[[0u8; 32]; 3]; 2];
+        let mut durum = Sb420Durum {
+            bit: 0,
+            prev_saved: [false; 2],
+        };
+        let p = Sb420Par {
+            ys,
+            uvs,
+            y_row: 0,
+            uv_row: 0,
+            bw: 16,
+            have_top: true,
+            have_bottom: true,
+            y_pri: 4,
+            y_sec: 2,
+            uv_pri: 3,
+            uv_sec: 1,
+            damping: 4,
+            chroma: true,
+            dir_var: true,
+        };
+        let mut say = Sb420Say::default();
+        let yonler = [(3u8, 1000u32); 8];
+        let son = sb420(
+            t, &mut data, &tops, &mut lr, &mut durum, &p, &mut say, 0xff, &yonler, 2, 14, 0,
+        );
+        assert_eq!(son, 4);
+        assert_eq!(say.filtered8, 1);
+    }
 }

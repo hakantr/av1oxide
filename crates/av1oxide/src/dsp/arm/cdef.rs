@@ -288,8 +288,11 @@ fn cost_alt_neon(
 }
 
 /// 8×8 merkezlenmiş (`px ∈ [-128, 127]`) NEON satırlarından 8 yön maliyetini ve en iyi yönü hesaplar.
+/// `K` (8 / 16 bpc çağıranı) her çağıran için ayrı örnek üretir: tek çağrı yerli örnek satır içine
+/// alınır (ayrı çağrıda 8 satır yığın üzerinden geçiyordu: 8 depo + 8 yükleme + çağrı).
+#[inline]
 #[target_feature(enable = "neon")]
-pub(crate) fn compute_dir_from_rows_neon(rows: &[int16x8_t; 8]) -> CdefDirResult {
+pub(crate) fn compute_dir_from_rows_neon<const K: u8>(rows: &[int16x8_t; 8]) -> CdefDirResult {
     let zero = vdupq_n_s16(0);
     let zero4 = vdup_n_s16(0);
     let [r0, r1, r2, r3, r4, r5, r6, r7] = *rows;
@@ -400,30 +403,18 @@ pub(crate) fn compute_dir_from_rows_neon(rows: &[int16x8_t; 8]) -> CdefDirResult
     }
 }
 
-#[inline]
-#[target_feature(enable = "neon")]
-fn load_dir_row_8bpc(img: &[u8], off: usize, v_128: core::arch::aarch64::uint8x8_t) -> int16x8_t {
-    if let Some(src8) = img.get(off..).and_then(|s| s.first_chunk::<8>()) {
-        vreinterpretq_s16_u16(vsubl_u8(mem::load_u8x8(src8), v_128))
-    } else {
-        vdupq_n_s16(0)
-    }
-}
-
+/// Çağıran (`find_dir_8bpc_neon`) `img.len() ≥ 7·stride + 8` denetledi: satırlar doğrudan
+/// yüklenir. Sınır denetimleri alınmayan (soğuk) panik dallarıdır; önceki sıfır yedekli
+/// yüklemede geçerli yol her satırda alınan dal oluyordu.
 #[target_feature(enable = "neon")]
 fn cdef_find_dir_8bpc_neon(img: &[u8], stride: usize) -> CdefDirResult {
     let v_128 = vdup_n_u8(128);
-    let rows = [
-        load_dir_row_8bpc(img, 0, v_128),
-        load_dir_row_8bpc(img, stride, v_128),
-        load_dir_row_8bpc(img, 2 * stride, v_128),
-        load_dir_row_8bpc(img, 3 * stride, v_128),
-        load_dir_row_8bpc(img, 4 * stride, v_128),
-        load_dir_row_8bpc(img, 5 * stride, v_128),
-        load_dir_row_8bpc(img, 6 * stride, v_128),
-        load_dir_row_8bpc(img, 7 * stride, v_128),
-    ];
-    compute_dir_from_rows_neon(&rows)
+    let mut rows = [vdupq_n_s16(0); 8];
+    for (r, row) in rows.iter_mut().enumerate() {
+        let src8 = mem::chunk::<u8, 8>(img, r * stride);
+        *row = vreinterpretq_s16_u16(vsubl_u8(mem::load_u8x8(src8), v_128));
+    }
+    compute_dir_from_rows_neon::<8>(&rows)
 }
 
 macro_rules! cdef_constrain_i16x8 {
@@ -1257,14 +1248,10 @@ fn tam8_w4x4<const PRI: bool, const SEC: bool>(
     // Satırlar (`H + 4` adet, 8 bayt): 0–1 üst, 2..H+2 sol + dst + sağ, H+2.. alt. dst
     // satırı dav1d `padding4_edged` gibi 4 + 2 bayt okunur (önceki 4 baytlık `dst`
     // depolarıyla hizalı; depodan yüklemeye aktarım bozulmaz).
-    let sol = &left[..2 * H];
+    // Sol iki sütun (`H` satır × 2 bayt = 8 bayt) tek yüklemede.
+    let sol = u64::from_le_bytes(*mem::chunk::<u8, { 2 * H }>(left, 0));
     let satir = |s: &[u8], at: usize| u64::from_le_bytes(*mem::chunk::<u8, 8>(s, at));
-    let orta = |y: usize| {
-        let d = u32::from_le_bytes(*mem::chunk::<u8, 4>(dst, y * stride));
-        let r = u16::from_le_bytes(*mem::chunk::<u8, 2>(dst, y * stride + 4));
-        let l = u16::from_le_bytes([sol[2 * y], sol[2 * y + 1]]);
-        u64::from(l) | u64::from(d) << 16 | u64::from(r) << 48
-    };
+    let orta = |y: usize| t4_orta(dst, stride, sol, y);
     let cift = |a: u64, b: u64| vcombine_u8(vcreate_u8(a), vcreate_u8(b));
     // 8 satır = 64 bayt = 4 yazmaç (`tbl` tablosu): üst, dst 0–1, dst 2–3, alt.
     let tablo = uint8x16x4_t(
@@ -1332,6 +1319,16 @@ fn tam8_w4x4<const PRI: bool, const SEC: bool>(
     *mem::chunk_mut::<u8, 4>(dst, stride) = sat(vgetq_lane_u32::<1>(o));
     *mem::chunk_mut::<u8, 4>(dst, 2 * stride) = sat(vgetq_lane_u32::<2>(o));
     *mem::chunk_mut::<u8, 4>(dst, 3 * stride) = sat(vgetq_lane_u32::<3>(o));
+}
+
+/// 4×4 tablosunun orta satırı `y`: sol 2 + `dst` 4 + sağ 2 bayt (küçük uçlu `u64`). Kapanış
+/// yerine her zaman satır içi işlev: kapanış satır içine alınmadığında satır başına çağrı ve
+/// tablo yazmaçlarının yığına taşması oluşuyordu.
+#[inline(always)]
+fn t4_orta(dst: &[u8], stride: usize, sol: u64, y: usize) -> u64 {
+    let d = u32::from_le_bytes(*mem::chunk::<u8, 4>(dst, y * stride));
+    let r = u16::from_le_bytes(*mem::chunk::<u8, 2>(dst, y * stride + 4));
+    (sol >> (16 * y)) & 0xffff | u64::from(d) << 16 | u64::from(r) << 48
 }
 
 /// 4×8 kaydırma penceresi: iki 4'lü grup (`i ∈ {0, 32}`) × satır başına 4 baytlık şerit
