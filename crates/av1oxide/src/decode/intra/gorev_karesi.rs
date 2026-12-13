@@ -418,18 +418,22 @@ impl<'g> KareGrafigi<'g, '_> {
         } else {
             Vec::new()
         };
+        let sinirlar = TileBounds {
+            row_start: b.row_start,
+            row_end: b.row_end,
+            col_start: b.col_start,
+            col_end: b.col_end,
+        };
         let refmvs = self.refmvs_meta.fork_for_tile(
-            TileBounds {
-                row_start: b.row_start,
-                row_end: b.row_end,
-                col_start: b.col_start,
-                col_end: b.col_end,
-            },
+            sinirlar,
             self.need_refmvs,
             // Kareler arası karo MV ızgarası havuzu (eski paralel karo yolu gibi; kirli yeniden
-            // kullanım; bellek sınırı verilmişken kullanılmaz).
+            // kullanım; yalnız tam boyutlu ızgara; bellek sınırı verilmişken kullanılmaz).
             if self.need_refmvs && !self.sinirli {
-                self.havuz.take_tile_mv_grid()
+                self.havuz.take_tile_mv_grid_tam(
+                    self.refmvs_meta.karo_izgara_bayti(sinirlar)
+                        / core::mem::size_of::<crate::decode::refmvs::RefBlock>(),
+                )
             } else {
                 Vec::new()
             },

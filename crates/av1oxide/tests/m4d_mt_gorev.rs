@@ -3,13 +3,17 @@
 //! `m4d_mt_ayarla` ile kapalıyken `n_threads = 1` referans çıktı alınır; açıkken aynı akışlar
 //! `n_threads = 2, 3, 4, 8` ile (`max_frame_delay = 1`) çözülür, kare özetleri **bit düzeyinde
 //! aynı** olmalıdır. Görev grafiği sayacının artması beklenir (yolun gerçekten denendiğini
-//! kanıtlar). Bozuk akışta kare çıktısı ve hata görünürlüğü de aynı olmalıdır.
+//! kanıtlar). Bozuk akışta kare çıktısı ve hata görünürlüğü de aynı olmalıdır. Bellek bütçesi:
+//! görev grafiğinde `allocation_peak` belirlenimlidir, `allocation_limit = Some(P)` aynı çıktıyla
+//! geçer, `P − 1` tam `P` istekli `BudgetExceeded` verir; görevlerin ölçülen tepesi kare başı
+//! rezervasyonu aşmaz.
 
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
 
 use av1oxide::api::{Config, Decoder, Packet};
-use av1oxide::decode::sbpipe::{m4d_mt_ayarla, m4d_mt_kare_sayisi};
+use av1oxide::decode::sbpipe::{m4d_mt_ayarla, m4d_mt_kare_sayisi, m4d_rezervasyon_olcumu};
+use av1oxide::error::Error;
 use av1oxide::frame::{Frame, PlaneType};
 use std::path::{Path, PathBuf};
 
@@ -229,4 +233,115 @@ fn bozuk_akista_gorev_grafigi_tek_is_parcacigiyla_ayni() {
         }
     }
     m4d_mt_ayarla(255);
+}
+
+/// Bütçe sınırıyla çözüm: kare özetleri, ilk hata ve `allocation_peak`.
+fn coz_sinirli(
+    paketler: &[Vec<u8>],
+    n_threads: usize,
+    sinir: Option<usize>,
+) -> (Vec<[u64; 3]>, Option<Error>, usize) {
+    let mut dec = Decoder::new(Config {
+        n_threads,
+        max_frame_delay: 1,
+        allocation_limit: sinir,
+        apply_grain: true,
+        output_invisible_frames: true,
+        ..Config::default()
+    })
+    .expect("çözücü");
+    let mut out = Vec::new();
+    let mut hata = None;
+    'dis: for p in paketler {
+        if let Err(e) = dec.send_packet(&Packet::new(p)) {
+            hata = Some(e);
+            break;
+        }
+        loop {
+            match dec.receive_frame() {
+                Ok(Some(f)) => out.push(ozet(&f)),
+                Ok(None) => break,
+                Err(e) => {
+                    hata = Some(e);
+                    break 'dis;
+                }
+            }
+        }
+    }
+    if hata.is_none() {
+        dec.flush();
+        loop {
+            match dec.receive_frame() {
+                Ok(Some(f)) => out.push(ozet(&f)),
+                Ok(None) => break,
+                Err(e) => {
+                    hata = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    (out, hata, dec.allocation_peak())
+}
+
+/// Görev grafiği bellek bütçesi sözleşmesi: tepe belirlenimli, `P` geçer, `P − 1` tam `P` istekli
+/// `BudgetExceeded`; sınır altında da görev grafiği kullanılır; görevlerin ölçülen tepesi kare
+/// başı rezervasyonu aşmaz.
+#[test]
+fn gorev_grafigi_butce_tepesi_belirlenimli_ve_rezervasyon_yeterli() {
+    let _k = SIRA.lock().unwrap_or_else(|e| e.into_inner());
+    m4d_mt_ayarla(1);
+    let (_, _, asim0) = m4d_rezervasyon_olcumu();
+    let mut gordu = false;
+    for (ad, p) in akislar() {
+        if !matches!(ad, "tiling" | "ccvb" | "422_10b" | "mfmv" | "vq006") {
+            continue;
+        }
+        gordu = true;
+        for n in [2usize, 4, 8] {
+            let (cikti, hata, tepe) = coz_sinirli(&p, n, None);
+            assert!(
+                hata.is_none(),
+                "{ad}: n_threads={n} sınırsız hata: {hata:?}"
+            );
+            for _ in 0..2 {
+                let (_, _, t) = coz_sinirli(&p, n, None);
+                assert_eq!(
+                    t, tepe,
+                    "{ad}: n_threads={n} allocation_peak belirlenimli değil"
+                );
+            }
+            let once = m4d_mt_kare_sayisi();
+            let (c, h, t) = coz_sinirli(&p, n, Some(tepe));
+            assert!(
+                h.is_none(),
+                "{ad}: n_threads={n} sınır = P hata verdi: {h:?}"
+            );
+            assert_eq!(c, cikti, "{ad}: n_threads={n} sınır = P çıktısı farklı");
+            assert_eq!(t, tepe, "{ad}: n_threads={n} sınır = P tepesi farklı");
+            if !cfg!(feature = "msac-trace") {
+                assert!(
+                    m4d_mt_kare_sayisi() > once,
+                    "{ad}: n_threads={n} sınır altında görev grafiği kullanılmadı"
+                );
+            }
+            let (_, h, _) = coz_sinirli(&p, n, Some(tepe - 1));
+            match h {
+                Some(Error::BudgetExceeded { requested, limit }) => {
+                    assert_eq!(requested, tepe, "{ad}: n_threads={n} P − 1 isteği");
+                    assert_eq!(limit, tepe - 1);
+                }
+                other => panic!("{ad}: n_threads={n} P − 1 BudgetExceeded vermedi: {other:?}"),
+            }
+        }
+    }
+    m4d_mt_ayarla(255);
+    let (u, gercek, asim) = m4d_rezervasyon_olcumu();
+    assert_eq!(asim, asim0, "görevlerin ölçülen tepesi rezervasyonu aştı");
+    if gordu && !cfg!(feature = "msac-trace") {
+        assert!(
+            u >= gercek && gercek > 0,
+            "rezervasyon ölçümü: U {u}, gerçek {gercek}"
+        );
+    }
 }

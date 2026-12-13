@@ -2401,6 +2401,23 @@ impl DecodeBufPool {
         }
     }
 
+    /// Tam `len` öğelik (kapasite = uzunluk) karo MV ızgarası; yoksa boş. Görev grafiği yalnız
+    /// tam boyutlu ızgarayı yeniden kullanır: yığın baytı kare başı rezervasyonun formülüyle aynıdır.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn take_tile_mv_grid_tam(&self, len: usize) -> Vec<RefBlock> {
+        let mut g = self.inner.lock();
+        let Some(pos) = g
+            .tile_mv_grids
+            .iter()
+            .rposition(|v| v.len() == len && v.capacity() == len)
+        else {
+            return Vec::new();
+        };
+        #[cfg(test)]
+        HAVUZ_ISABET[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        g.tile_mv_grids.swap_remove(pos)
+    }
+
     fn take_tile_mv_grid(&self) -> Vec<RefBlock> {
         let g = self.inner.lock().tile_mv_grids.pop().unwrap_or_default();
         #[cfg(test)]
