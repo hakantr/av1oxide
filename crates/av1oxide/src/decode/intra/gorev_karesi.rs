@@ -176,6 +176,12 @@ pub(crate) fn m4e_tmvs_satir() -> bool {
     *K.get_or_init(|| std::env::var("AV1OXIDE_M4E_TMVS").as_deref() != Ok("0"))
 }
 
+/// M4-E: CDF zinciri kareleri için güncelleme karosunun yalnız ayrıştırma ön geçişi (`AV1OXIDE_M4E_ONPASS=1`).
+pub(crate) fn m4e_on_gecis() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("AV1OXIDE_M4E_ONPASS").as_deref() == Ok("1"))
+}
+
 /// `AV1OXIDE_M4E=3`: CDF zinciri üreten kareler yalnız eski yolun iki geçişli bölünmesi (büyük, az karolu
 /// kareler) devredeyse eski yolda; ötekiler grafikte.
 pub(crate) fn m4e_iki_gecise_birak() -> bool {
@@ -445,6 +451,9 @@ struct KareGrafigi<'g, 'd> {
     tmvs_m: &'g Mutex<Vec<TemporalBlock>>,
     tmvs_stride: usize,
     karo_biten: AtomicUsize,
+    /// Ön geçiş (yalnız ayrıştırma) durumu: güncelleme karosunun ayrı karo işi, etkin mi, CDF yayınlandı mı.
+    on_is: Mutex<Option<KaroIsi>>,
+    on_bitti: AtomicBool,
     /// Karo başına kesinleşen 8×8 satır sınırı (mutlak) ve yayınlanan önek (tmvs satır yayını).
     tmvs_il: Mutex<(Vec<usize>, usize)>,
     tmvs_satirli: bool,
@@ -545,6 +554,7 @@ impl<'g> KareGrafigi<'g, '_> {
         s: usize,
         isi: &mut KaroIsi,
         scratch: &mut Option<Scratch>,
+        on_gecis: bool,
     ) -> Result<(bool, YazIsi)> {
         let yuva = &self.karolar[t];
         let b = yuva.bilgi;
@@ -629,6 +639,9 @@ impl<'g> KareGrafigi<'g, '_> {
             },
             mc,
         );
+        if on_gecis {
+            dec.on_gecis_baslat();
+        }
         if isi.kd.is_none() {
             let cdf = Box::new(self.cdf_in.clone());
             isi.kd = Some(dec.karo_durumu_kur(b.tile_row, b.tile_col, yuva.data, cdf));
@@ -638,6 +651,9 @@ impl<'g> KareGrafigi<'g, '_> {
             .as_mut()
             .ok_or(Error::InvalidState("karo durumu yok"))?;
         let mut sonuc = dec.karo_sb_satiri(kd, yuva.data);
+        if on_gecis {
+            dec.on_gecis_bitir();
+        }
         let son = kd.bitti();
         if sonuc.is_ok() && son {
             sonuc = dec.karo_bitir(kd, yuva.data);
@@ -672,7 +688,7 @@ impl<'g> KareGrafigi<'g, '_> {
                 bayt += core::mem::size_of::<CdfContext>();
             }
             self.olc_dus(bayt);
-        } else {
+        } else if !on_gecis {
             // Sonraki satırın intra kenarı: şeridin süzülmemiş son `UST_SATIR` satırı.
             let mut u: [Vec<u8>; 3] = [Vec::new(), Vec::new(), Vec::new()];
             for (p, k) in u.iter_mut().enumerate() {
@@ -1010,7 +1026,8 @@ impl<'g> KareGrafigi<'g, '_> {
     /// bunları hemen kullanabilir.
     fn karo_bitti(&self, t: usize) {
         let Some(kanca) = self.kanca else { return };
-        if t == self.upd && self.kare.hdr.refresh_context {
+        if t == self.upd && self.kare.hdr.refresh_context && !self.on_bitti.load(Ordering::Acquire)
+        {
             let c = self.karolar[t]
                 .is
                 .lock()
@@ -1127,7 +1144,7 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
     fn hazir(&self, g: &Gorev) -> bool {
         match g.tur {
             // n_fc = 1: karo kendi önceki satırına bağlıdır, o da zincirle sıralıdır.
-            GorevTuru::Karo | GorevTuru::Yaz | GorevTuru::Grain => true,
+            GorevTuru::OnCdf | GorevTuru::Karo | GorevTuru::Yaz | GorevTuru::Grain => true,
             GorevTuru::Suzgec => {
                 let s = g.s as usize;
                 self.hata_var.load(Ordering::Acquire)
@@ -1158,7 +1175,7 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                             *kilit = Some(self.karo_isi_kur(&self.karolar[t].bilgi)?);
                         }
                         let isi = kilit.as_mut().ok_or(Error::InvalidState("karo işi yok"))?;
-                        let r = self.karo_satiri(t, s, isi, &mut isci.scratch)?;
+                        let r = self.karo_satiri(t, s, isi, &mut isci.scratch, false)?;
                         self.tmvs_satiri(t, s, isi);
                         Ok(r)
                     }))
@@ -1199,6 +1216,49 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                         self.hata_kaydet(t, e);
                         z.tamamla(kalan);
                         z.uyandir_gerekirse();
+                        None
+                    }
+                }
+            }
+            GorevTuru::OnCdf => {
+                let t = g.karo as usize;
+                let kalan = self.karolar[t].bilgi.s1 - s;
+                if self.hata_var.load(Ordering::Acquire) {
+                    z.tamamla(kalan);
+                    return None;
+                }
+                let sonuc =
+                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| -> Result<bool> {
+                        let mut kilit = self.on_is.lock();
+                        if kilit.is_none() {
+                            *kilit = Some(self.karo_isi_kur(&self.karolar[t].bilgi)?);
+                        }
+                        let isi = kilit
+                            .as_mut()
+                            .ok_or(Error::InvalidState("ön geçiş işi yok"))?;
+                        let (son, y) = self.karo_satiri(t, s, isi, &mut isci.scratch, true)?;
+                        self.olc_dus(y.parca.bayt + y.bayt);
+                        if son {
+                            let c = isi.kd.as_ref().map(|kd| kd.cdf().clone());
+                            if let (Some(c), Some(kanca)) = (c, self.kanca) {
+                                let mut v = self.tile_cdfs.lock();
+                                v.push(c);
+                                kanca.cdf(&v);
+                                self.on_bitti.store(true, Ordering::Release);
+                            }
+                            *kilit = None;
+                        }
+                        Ok(son)
+                    }))
+                    .unwrap_or(Err(Error::InvalidState("ön geçiş görevi panikledi")));
+                match sonuc {
+                    Ok(son) => {
+                        z.tamamla(1);
+                        (!son).then_some(Gorev { s: g.s + 1, ..g })
+                    }
+                    // Hata: yayın yok; normal karo zinciri aynı hatayı raporlar (ya da CDF'yi kendisi yayınlar).
+                    Err(_) => {
+                        z.tamamla(kalan);
                         None
                     }
                 }
@@ -1652,6 +1712,16 @@ pub(super) fn kare_coz<'g>(
             });
         }
     }
+    let upd_t = usize::from(hdr.tiling.update).min(karolar.len().saturating_sub(1));
+    if kanca.is_some() && m4e_on_gecis() && hdr.refresh_context && hdr.refresh_frame_flags != 0 {
+        let b = &karolar[upd_t].bilgi;
+        ilk.push(Gorev {
+            s: b.s0 as u32,
+            tur: GorevTuru::OnCdf,
+            karo: upd_t as u32,
+        });
+        toplam += b.s1 - b.s0;
+    }
     if sbh > 0 {
         ilk.push(Gorev {
             s: 0,
@@ -1914,6 +1984,8 @@ pub(super) fn kare_coz<'g>(
         tmvs_m: tmvs,
         tmvs_stride,
         karo_biten: AtomicUsize::new(0),
+        on_is: Mutex::new(None),
+        on_bitti: AtomicBool::new(false),
         tmvs_il: Mutex::new((tmvs_baslangic, 0)),
         tmvs_satirli: kanca.is_some() && m4e_tmvs_satir() && !tmvs.lock().is_empty(),
         karo_sonu_yapildi: AtomicBool::new(false),

@@ -639,6 +639,18 @@ impl<'a> Dec<'a> {
         }
     }
 
+    /// Ön geçiş (M4-E): yalnız ayrıştırma; bant satır sonunda atılır (piksele dokunulmaz).
+    pub(super) fn on_gecis_baslat(&mut self) {
+        self.tape = Some(TileTape::new());
+        self.pass = 1;
+    }
+
+    /// Ön geçiş satırı bitti: bant atılır, tek geçişli kipe dönülür.
+    pub(super) fn on_gecis_bitir(&mut self) {
+        self.pass = 0;
+        self.tape = None;
+    }
+
     /// Karo çözümü, iki geçişli: geçiş 1 (`decode_tile`, piksel yok) ardından geçiş 2.
     ///
     /// `p1_bitti`, geçiş 1'in başarıyla bittiği anda (CDF ve karo bağlamları kesinleşti; geçiş 2
