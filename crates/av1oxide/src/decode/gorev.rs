@@ -382,6 +382,51 @@ mod testler {
         kos(1, 1, 4);
     }
 
+    /// Elastik kip (M4-E): sahip `isci_at` ile, yardımcılar `yardimci` ile (park etmeden çıkar, hazır iş
+    /// çıkınca yeniden atılır); tavan aşılmaz, kare biter.
+    fn kos_elastik(n_karo: u32, n_s: u32, tavan: usize) {
+        let graf = Oyuncak {
+            n_s,
+            ilerleme: (0..n_karo).map(|_| AtomicU32::new(0)).collect(),
+            suz: AtomicU32::new(0),
+            sira: crate::sync::Mutex::new(Vec::new()),
+        };
+        let mut ilk: Vec<Gorev> = (0..n_karo)
+            .map(|k| Gorev {
+                s: 0,
+                tur: GorevTuru::Karo,
+                karo: k,
+            })
+            .collect();
+        ilk.push(Gorev {
+            s: 0,
+            tur: GorevTuru::Suzgec,
+            karo: 0,
+        });
+        let z = Zamanlayici::new(ilk, (n_karo * n_s + n_s) as usize);
+        z.yardimci_tavani_ayarla(tavan);
+        fn at<'s, 'e>(sc: &'s std::thread::Scope<'s, 'e>, z: &'e Zamanlayici, g: &'e Oyuncak) {
+            sc.spawn(move || z.yardimci(g, &mut (), &|| at(sc, z, g)));
+        }
+        std::thread::scope(|sc| {
+            z.isci_at(&graf, &mut (), &|| at(sc, &z, &graf));
+        });
+        assert!(z.bitti());
+        assert_eq!(graf.sira.lock().len(), (n_karo * n_s + n_s) as usize);
+        assert!(z.yeniden_atilan() <= (n_karo * n_s + n_s) as usize);
+        assert_eq!(z.yardimci_aktif.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn elastik_yardimcilar_tamamlar_ve_tavani_asmaz() {
+        for tavan in [0, 1, 3, 7] {
+            for _ in 0..50 {
+                kos_elastik(3, 7, tavan);
+            }
+        }
+        kos_elastik(1, 1, 4);
+    }
+
     #[test]
     fn bos_kare_hemen_biter() {
         let z = Zamanlayici::new(Vec::new(), 0);

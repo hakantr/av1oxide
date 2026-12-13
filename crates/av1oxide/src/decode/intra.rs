@@ -13155,6 +13155,8 @@ pub(crate) fn decode_frame(
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     let m4e_graf = kare_hatti
         && gorev_karesi::m4e_acik()
+        // Tek karolu karede paralellik yalnız süzgeçlerdedir; SB satırı boru hattı (eski yol) daha iyi.
+        && usize::from(hdr.tiling.rows) * usize::from(hdr.tiling.cols) >= 2
         && (!(hdr.refresh_context && hdr.refresh_frame_flags != 0) || gorev_karesi::m4e_hepsi())
         && pool.is_parallel()
         && !has_limit
