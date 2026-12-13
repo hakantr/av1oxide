@@ -1,4 +1,4 @@
-//! M4-D K4 adım 2: kare içi görev grafiği (`AV1OXIDE_M4D_MT=1|2`) doğruluk testi.
+//! M4-D K4 adım 2: kare içi görev grafiği (varsayılan yol; `AV1OXIDE_M4D_MT=0` kapatır) doğruluk testi.
 //!
 //! `m4d_mt_ayarla` ile kapalıyken `n_threads = 1` referans çıktı alınır; açıkken aynı akışlar
 //! `n_threads = 2, 3, 4, 8` ile (`max_frame_delay = 1`) çözülür, kare özetleri **bit düzeyinde

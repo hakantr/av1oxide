@@ -13005,9 +13005,11 @@ pub(crate) fn decode_frame(
         && sb_dongusu::uygun(hdr);
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let st_duzen = false;
-    // M4-D K4 adım 2 görev grafiği (`AV1OXIDE_M4D_MT=1`): paralel havuzda karo × SB satırı
-    // görevleri (bkz. `gorev_karesi`). Yalnız `n_fc = 1` karelerinde (kareler arası boru hattında
-    // değil: hatta erken yayın yalnız sınırsız koşuda olduğundan sınırlı koşu başka yoldan giderdi).
+    // M4-D K4 adım 2 görev grafiği (varsayılan; `AV1OXIDE_M4D_MT=0` eski yol): paralel havuzda
+    // karo × SB satırı görevleri (bkz. `gorev_karesi`). Yalnız `n_fc = 1` karelerinde (kareler arası
+    // boru hattında değil: hatta erken yayın yalnız sınırsız koşuda olduğundan sınırlı koşu başka
+    // yoldan giderdi); uygun olmayan kareler (intrabc, superres, düzensiz karo satırları, iz) eski
+    // yolda.
     // Bellek sınırı verilmiş ve verilmemiş koşular aynı yoldan gider: görevlerin belleği kare
     // başında belirlenimli olarak defterden ayrılır (`gorev_karesi` modül belgesi, bellek bütçesi).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

@@ -1,4 +1,6 @@
-//! Kare içi görev grafiğiyle çok iş parçacıklı kare çözümü (M4-D K4 adım 2, `AV1OXIDE_M4D_MT=1`).
+//! Kare içi görev grafiğiyle çok iş parçacıklı kare çözümü (M4-D K4 adım 2). Varsayılan yol:
+//! uygun her MT karesi (`max_frame_delay = 1`) bununla çözülür; `AV1OXIDE_M4D_MT=0` geçiş dönemi
+//! boyunca eski yola (SB satırı boru hattı / karo paralel birleştirme) döner.
 //!
 //! Görevler (dav1d `thread_task.c`; kuyruk [`crate::decode::gorev::Zamanlayici`]):
 //!
@@ -87,7 +89,7 @@ use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
-/// `AV1OXIDE_M4D_MT` zorlaması (`255` = ortam değişkeni).
+/// Görev grafiği yolu zorlaması (`255` = ortam değişkeni `AV1OXIDE_M4D_MT`).
 static M4D_MT_ZORLA: AtomicU8 = AtomicU8::new(255);
 /// Görev grafiğiyle çözülen kare sayısı (tanılama; testler yolun kullanıldığını doğrular).
 static M4D_MT_KARE: AtomicU64 = AtomicU64::new(0);
@@ -127,14 +129,15 @@ fn rezervasyon_izi() -> bool {
     *K.get_or_init(|| std::env::var("AV1OXIDE_M4D_U_IZ").as_deref() == Ok("1"))
 }
 
-/// Görev grafiği yolu açık mı? (`AV1OXIDE_M4D_MT=1`; zorlama [`m4d_mt_ayarla`].)
+/// Görev grafiği yolu açık mı? Varsayılan açık; `AV1OXIDE_M4D_MT=0` eski yola dönüş anahtarıdır
+/// (zorlama [`m4d_mt_ayarla`]).
 pub(crate) fn m4d_mt_acik() -> bool {
     match M4D_MT_ZORLA.load(Ordering::Relaxed) {
         255 => {}
         k => return k != 0,
     }
     static K: OnceLock<bool> = OnceLock::new();
-    *K.get_or_init(|| std::env::var("AV1OXIDE_M4D_MT").as_deref() == Ok("1"))
+    *K.get_or_init(|| std::env::var("AV1OXIDE_M4D_MT").as_deref() != Ok("0"))
 }
 
 /// Yolu ortamdan bağımsız ayarlar: `0` kapalı, `1` açık, `255` ortama dön.

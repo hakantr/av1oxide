@@ -117,8 +117,8 @@ pub fn m4d_kare_sayisi() -> u64 {
     crate::decode::intra::m4d_kare_sayisi()
 }
 
-/// M4-D K4 adım 2 görev grafiği yolunu (`AV1OXIDE_M4D_MT`) ortam değişkeninden bağımsız ayarlar
-/// (test/tanılama): `0` kapalı, `1` açık, `255` ortam değişkenine dön.
+/// M4-D K4 adım 2 görev grafiği yolunu (varsayılan açık; `AV1OXIDE_M4D_MT=0` kapatır) ortam
+/// değişkeninden bağımsız ayarlar (test/tanılama): `0` kapalı, `1` açık, `255` ortam değişkenine dön.
 #[doc(hidden)]
 pub fn m4d_mt_ayarla(k: u8) {
     crate::decode::intra::m4d_mt_ayarla(k);

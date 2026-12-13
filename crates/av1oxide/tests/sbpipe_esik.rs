@@ -4,6 +4,9 @@
 //!
 //! Kare sayacı süreç geneli olduğundan bu dosyada tek test vardır (ayrı süreç;
 //! başka bir testin hattı sayacı oynatamaz).
+//!
+//! Hat eski yoldadır (`AV1OXIDE_M4D_MT=0`; varsayılan görev grafiği hattın
+//! yerini alır): test eski yola sabitlenir.
 
 #![forbid(unsafe_code)]
 #![cfg(all(
@@ -58,6 +61,7 @@ fn coz(paketler: &[Vec<u8>], n_threads: usize) {
 
 #[test]
 fn boru_hatti_kucuk_karede_kapali_buyuk_karede_acik() {
+    av1oxide::decode::sbpipe::m4d_mt_ayarla(0);
     let root = repo_root();
     let kucuk = root.join(
         "crates/av1oxide/tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf",
@@ -86,4 +90,5 @@ fn boru_hatti_kucuk_karede_kapali_buyuk_karede_acik() {
             "eşik üstü karede boru hattı kullanılmadı"
         );
     }
+    av1oxide::decode::sbpipe::m4d_mt_ayarla(255);
 }

@@ -18,6 +18,51 @@ use av1oxide::error::Error;
 use av1oxide::frame::{Frame, PlaneType};
 use std::path::{Path, PathBuf};
 
+/// Görev grafiği yolu anahtarı (`m4d_mt_ayarla`) süreç genelidir: eski yola sabitleyen testler
+/// yazma, varsayılan yolu (görev grafiği) deneyen testler okuma kilidi alır; eşzamanlı testler
+/// birbirinin yolunu değiştirmez.
+static YOL: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// Varsayılan yol süresince tutulur.
+fn varsayilan_yol() -> std::sync::RwLockReadGuard<'static, ()> {
+    YOL.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Eski yol (`AV1OXIDE_M4D_MT=0`: SB satırı boru hattı, karo paralel birleştirme) süresince
+/// tutulur; düşünce anahtar ortama döner, sonra kilit bırakılır.
+struct EskiYol(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+
+fn eski_yol() -> EskiYol {
+    let g = YOL.write().unwrap_or_else(|e| e.into_inner());
+    yol_ayarla(0);
+    EskiYol(g)
+}
+
+impl Drop for EskiYol {
+    fn drop(&mut self) {
+        yol_ayarla(255);
+    }
+}
+
+fn yol_ayarla(k: u8) {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    av1oxide::decode::sbpipe::m4d_mt_ayarla(k);
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let _ = k;
+}
+
+/// Görev grafiğiyle çözülen kare sayısı (yol yoksa `0`).
+fn grafik_kare_sayisi() -> u64 {
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    {
+        av1oxide::decode::sbpipe::m4d_mt_kare_sayisi()
+    }
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    {
+        0
+    }
+}
+
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -231,8 +276,35 @@ fn decode_stream(
     })
 }
 
+/// Varsayılan yol (görev grafiği): çıktı `n_threads = 1` ile bit özdeş, tepe ≤ 2 × t1; grafik
+/// kullanılır.
 #[test]
 fn kare_ici_paralellik_1_2_3_4_8_16_0_thread_bit_ayni() {
+    let _y = varsayilan_yol();
+    let once = grafik_kare_sayisi();
+    kare_ici_paralellik();
+    if cfg!(all(feature = "std", not(target_arch = "wasm32"))) && !cfg!(feature = "msac-trace") {
+        assert!(
+            grafik_kare_sayisi() > once,
+            "varsayılan yolda görev grafiği kullanılmadı"
+        );
+    }
+}
+
+/// Eski yol (`AV1OXIDE_M4D_MT=0`) aynı denetimlerle; görev grafiği kullanılmaz.
+#[test]
+fn kare_ici_paralellik_eski_yol_bit_ayni() {
+    let _y = eski_yol();
+    let once = grafik_kare_sayisi();
+    kare_ici_paralellik();
+    assert_eq!(
+        grafik_kare_sayisi(),
+        once,
+        "eski yolda görev grafiği kullanıldı"
+    );
+}
+
+fn kare_ici_paralellik() {
     let root = repo_root();
     let quick = std::env::var_os("AV1OXIDE_THREAD_TEST_QUICK").is_some();
     let argon =
@@ -314,9 +386,11 @@ fn boru_kare_sayisi() -> u64 {
 /// örtüşür. Hattın gerçekten kullanıldığı (kare sayacı artar) ve çıktının
 /// `n_threads = 1` (boru hattı yok) ile iş parçacığı sayısından bağımsız bit
 /// özdeş olduğu doğrulanır. ccvb (480p, 4 SB satırı) hattı kullanır; 432x240
-/// fixture'ları eşiğin altındadır (bkz. `sbpipe_esik.rs`).
+/// fixture'ları eşiğin altındadır (bkz. `sbpipe_esik.rs`). Hat eski yoldadır
+/// (`AV1OXIDE_M4D_MT=0`); test eski yola sabitlenir.
 #[test]
 fn sb_satiri_boru_hatti_kullanilir_ve_iki_ucta_bit_ayni() {
+    let _y = eski_yol();
     let root = repo_root();
     let mut candidates: Vec<PathBuf> = vec![
         root.join("crates/av1oxide/tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_001_vq_aom_ctest_4.2.stripped.ivf"),
@@ -364,6 +438,7 @@ fn sb_satiri_boru_hatti_kullanilir_ve_iki_ucta_bit_ayni() {
 /// üretici ayırmalarıyla yarışmaz; paketler ve gölge durum önceden ayrılır).
 #[test]
 fn sb_satiri_boru_hatti_butce_tepesi_belirlenimli() {
+    let _y = eski_yol();
     let root = repo_root();
     let path = root.join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
     if !path.exists() {
@@ -371,6 +446,7 @@ fn sb_satiri_boru_hatti_butce_tepesi_belirlenimli() {
     }
     let mut packets = read_packets(&path);
     packets.truncate(12);
+    let boru_once = boru_kare_sayisi();
     for n_threads in [2usize, 4, 8] {
         let ref_run = decode_stream(&packets, n_threads, None).expect("sınırsız");
         for _ in 0..4 {
@@ -394,10 +470,18 @@ fn sb_satiri_boru_hatti_butce_tepesi_belirlenimli() {
             }
         );
     }
+    // Eski yol gerçekten denendi: SB satırı boru hattı kullanıldı.
+    if cfg!(all(feature = "std", not(target_arch = "wasm32"))) && !cfg!(feature = "msac-trace") {
+        assert!(
+            boru_kare_sayisi() > boru_once,
+            "eski yolda SB satırı boru hattı kullanılmadı"
+        );
+    }
 }
 
 #[test]
 fn test25_8k_1_2_4_8_thread_bit_ayni() {
+    let _y = varsayilan_yol();
     if std::env::var_os("AV1OXIDE_THREAD_TEST_QUICK").is_some() {
         return;
     }
@@ -428,6 +512,7 @@ fn test25_8k_1_2_4_8_thread_bit_ayni() {
 
 #[test]
 fn test54_8k_paralel_karo_tepe_butcesini_dusurur() {
+    let _y = varsayilan_yol();
     if std::env::var_os("AV1OXIDE_THREAD_TEST_QUICK").is_some() {
         return;
     }
@@ -453,6 +538,7 @@ fn test54_8k_paralel_karo_tepe_butcesini_dusurur() {
 
 #[test]
 fn bozuk_tile_ve_butce_siniri_altinda_deterministik_hata_ve_sifir_deadlock() {
+    let _y = varsayilan_yol();
     let root = repo_root();
     let quick = std::env::var_os("AV1OXIDE_THREAD_TEST_QUICK").is_some();
     let argon =
@@ -516,6 +602,7 @@ fn bozuk_tile_ve_butce_siniri_altinda_deterministik_hata_ve_sifir_deadlock() {
 
 #[test]
 fn paralel_karo_temporal_hits_ve_tmvs_atlama_tutarliligi() {
+    let _y = varsayilan_yol();
     let root = repo_root();
     let stream_path = root.join(
         "crates/av1oxide/tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf",
@@ -569,6 +656,7 @@ fn paralel_karo_temporal_hits_ve_tmvs_atlama_tutarliligi() {
 
 #[test]
 fn cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz() {
+    let _y = varsayilan_yol();
     // 2 karolu `allow_intrabc = true` gömülü AV1 OBU akışları (`test12259.obu` ve `test8810.obu`).
     const EMBEDDED_MULTI_TILE_INTRABC_1: &[u8] = &[
         18, 128, 0, 10, 142, 128, 128, 128, 128, 128, 128, 0, 16, 0, 0, 4, 36, 165, 226, 95, 127,
@@ -705,6 +793,7 @@ fn cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz() {
 /// çağrılarından önceki atomik sayaçla ölçülen 99, 138).
 #[test]
 fn temporal_candidate_sayaci_zamansal_akista_korunur() {
+    let _y = varsayilan_yol();
     let path = repo_root().join("crates/av1oxide/tests/fixtures/streams/00001105.ivf");
     let packets = read_packets(&path);
     let run = |n_threads: usize| {
@@ -763,6 +852,7 @@ fn decode_stream_mfd(
 /// 0/1/2/4 bit düzeyinde aynı çıktıyı verir. Kilitlenmeye karşı zaman aşımı vardır.
 #[test]
 fn buyuk_karede_is_parcacigi_ve_kare_gecikmesi_matrisi_bit_ayni_zaman_asimli() {
+    let _y = varsayilan_yol();
     if std::env::var_os("AV1OXIDE_THREAD_TEST_QUICK").is_some() {
         return;
     }
