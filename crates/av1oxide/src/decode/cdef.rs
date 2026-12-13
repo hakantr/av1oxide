@@ -798,60 +798,24 @@ pub(crate) fn apply(
         n_bands,
     };
     match (bpp, ss_hor, ss_ver) {
-        (1, 1, 1) => apply_sirali::<1, 1, 1>(
-            &ortak,
-            &mut pic.as_win(),
-            state,
-            tools,
-            frame_no,
-            butce,
-            trace.as_ref(),
-        ),
-        (1, 1, 0) => apply_sirali::<1, 1, 0>(
-            &ortak,
-            &mut pic.as_win(),
-            state,
-            tools,
-            frame_no,
-            butce,
-            trace.as_ref(),
-        ),
-        (1, 0, 0) => apply_sirali::<1, 0, 0>(
-            &ortak,
-            &mut pic.as_win(),
-            state,
-            tools,
-            frame_no,
-            butce,
-            trace.as_ref(),
-        ),
-        (2, 1, 1) => apply_sirali::<2, 1, 1>(
-            &ortak,
-            &mut pic.as_win(),
-            state,
-            tools,
-            frame_no,
-            butce,
-            trace.as_ref(),
-        ),
-        (2, 1, 0) => apply_sirali::<2, 1, 0>(
-            &ortak,
-            &mut pic.as_win(),
-            state,
-            tools,
-            frame_no,
-            butce,
-            trace.as_ref(),
-        ),
-        (2, 0, 0) => apply_sirali::<2, 0, 0>(
-            &ortak,
-            &mut pic.as_win(),
-            state,
-            tools,
-            frame_no,
-            butce,
-            trace.as_ref(),
-        ),
+        (1, 1, 1) => {
+            apply_sirali::<1, 1, 1>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (1, 1, 0) => {
+            apply_sirali::<1, 1, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (1, 0, 0) => {
+            apply_sirali::<1, 0, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (2, 1, 1) => {
+            apply_sirali::<2, 1, 1>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (2, 1, 0) => {
+            apply_sirali::<2, 1, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
+        (2, 0, 0) => {
+            apply_sirali::<2, 0, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+        }
         (b, h, v) => unreachable!("CDEF: desteklenmeyen düzen bpp={b} ss=({h},{v})"),
     }
 }
@@ -1228,10 +1192,12 @@ impl<'a> CdefAkis<'a> {
     }
 }
 
-/// Sıralı CDEF (`dav1d_cdef_brow`), bütün bantlar.
+/// Sıralı CDEF (`dav1d_cdef_brow`), bütün bantlar. Tam kare penceresi (`row0 == 0`) burada,
+/// satır içi gövdenin ([`apply_sirali_aralik`]) yanında kurulur: pencere tabanı derleme zamanında
+/// sıfır katlanır, blok başına taban çıkarması kalmaz (tek iş parçacıklı kare sonu yolu).
 fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
     o: &SiraliOrtak<'_>,
-    pic: &mut PicWin<'_>,
+    pic: &mut PicBuf,
     state: &CdefState,
     tools: &mut ToolCounts,
     frame_no: u32,
@@ -1239,8 +1205,18 @@ fn apply_sirali<const BPP: usize, const SSH: usize, const SSV: usize>(
     trace: Option<&TraceCfg>,
 ) -> crate::error::Result<()> {
     let durum = SiraliDurum::yeni(butce, BPP, o.y_stride, o.uv_stride)?;
-    apply_sirali_aralik::<BPP, SSH, SSV>(o, pic, state, tools, frame_no, trace, durum, 0..o.n_bands)
-        .map(|_| ())
+    let mut win = pic.as_win();
+    apply_sirali_aralik::<BPP, SSH, SSV>(
+        o,
+        &mut win,
+        state,
+        tools,
+        frame_no,
+        trace,
+        durum,
+        0..o.n_bands,
+    )
+    .map(|_| ())
 }
 
 /// Sıralı CDEF'in `bands` bant aralığı: bayt/piksel ve kroma alt örnekleme
@@ -3460,26 +3436,10 @@ mod tests {
             let mut a = pic.clone();
             let mut b = pic.clone();
             let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            apply_sirali::<1, 1, 1>(
-                &ortak(None),
-                &mut a.as_win(),
-                &state,
-                &mut ta,
-                0,
-                &butce,
-                None,
-            )
-            .expect("skaler");
-            apply_sirali::<1, 1, 1>(
-                &ortak(Some(tok)),
-                &mut b.as_win(),
-                &state,
-                &mut tb,
-                0,
-                &butce,
-                None,
-            )
-            .expect("paketli");
+            apply_sirali::<1, 1, 1>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                .expect("skaler");
+            apply_sirali::<1, 1, 1>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
+                .expect("paketli");
             for p in 0..3 {
                 assert!(
                     a.data[p] == b.data[p],
@@ -3581,26 +3541,10 @@ mod tests {
             let mut a = pic.clone();
             let mut b = pic.clone();
             let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            apply_sirali::<1, 1, 0>(
-                &ortak(None),
-                &mut a.as_win(),
-                &state,
-                &mut ta,
-                0,
-                &butce,
-                None,
-            )
-            .expect("skaler");
-            apply_sirali::<1, 1, 0>(
-                &ortak(Some(tok)),
-                &mut b.as_win(),
-                &state,
-                &mut tb,
-                0,
-                &butce,
-                None,
-            )
-            .expect("paketli");
+            apply_sirali::<1, 1, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                .expect("skaler");
+            apply_sirali::<1, 1, 0>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
+                .expect("paketli");
             for p in 0..3 {
                 assert!(
                     a.data[p] == b.data[p],
@@ -3712,19 +3656,11 @@ mod tests {
             let mut b = pic.clone();
             let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
             if mono {
-                apply_sirali::<2, 0, 0>(
-                    &ortak(None),
-                    &mut a.as_win(),
-                    &state,
-                    &mut ta,
-                    0,
-                    &butce,
-                    None,
-                )
-                .expect("skaler");
+                apply_sirali::<2, 0, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                    .expect("skaler");
                 apply_sirali::<2, 0, 0>(
                     &ortak(Some(tok)),
-                    &mut b.as_win(),
+                    &mut b,
                     &state,
                     &mut tb,
                     0,
@@ -3733,19 +3669,11 @@ mod tests {
                 )
                 .expect("paketli");
             } else {
-                apply_sirali::<2, 1, 1>(
-                    &ortak(None),
-                    &mut a.as_win(),
-                    &state,
-                    &mut ta,
-                    0,
-                    &butce,
-                    None,
-                )
-                .expect("skaler");
+                apply_sirali::<2, 1, 1>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                    .expect("skaler");
                 apply_sirali::<2, 1, 1>(
                     &ortak(Some(tok)),
-                    &mut b.as_win(),
+                    &mut b,
                     &state,
                     &mut tb,
                     0,
@@ -3855,26 +3783,10 @@ mod tests {
             let mut a = pic.clone();
             let mut b = pic.clone();
             let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            apply_sirali::<1, 0, 0>(
-                &ortak(None),
-                &mut a.as_win(),
-                &state,
-                &mut ta,
-                0,
-                &butce,
-                None,
-            )
-            .expect("skaler");
-            apply_sirali::<1, 0, 0>(
-                &ortak(Some(tok)),
-                &mut b.as_win(),
-                &state,
-                &mut tb,
-                0,
-                &butce,
-                None,
-            )
-            .expect("paketli");
+            apply_sirali::<1, 0, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                .expect("skaler");
+            apply_sirali::<1, 0, 0>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
+                .expect("paketli");
             for p in 0..3 {
                 assert!(
                     a.data[p] == b.data[p],
