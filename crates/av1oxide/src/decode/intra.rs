@@ -9901,8 +9901,8 @@ impl<'a> Dec<'a> {
                                 let s = &g.data[so + r * ss..][..satir];
                                 let d = &mut tmp[r * pw..][..pw];
                                 if B16 {
-                                    for (o, c) in d.iter_mut().zip(s.chunks_exact(2)) {
-                                        let p = u16::from_le_bytes([c[0], c[1]]);
+                                    for (o, c) in d.iter_mut().zip(s.as_chunks::<2>().0) {
+                                        let p = u16::from_le_bytes(*c);
                                         *o = ((p << ib) as i16).wrapping_sub(8192);
                                     }
                                 } else {
