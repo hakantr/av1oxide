@@ -40,8 +40,8 @@ pub(crate) use super::mc::{
 /// Çözücünün doğrudan çağrıları (`decode::intra`): gövde AVX2 modülündedir.
 pub(crate) use super::mc_karisim::{blend_h_onayli, blend_v_onayli};
 use super::mem::{
-    chunk, chunk_mut, kopya_satirlar, load_u8_kz, load_u8x16, load_u8x32, load_u8x64, store_i16x16,
-    store_i16x32, store_u8x16, store_u8x32, store_u8x64,
+    Pencere, PencereMut, chunk, chunk_mut, kopya_satirlar, load_u8_kz, load_u8x16, load_u8x32,
+    load_u8x64, store_i16x32, store_u8x16, store_u8x32, store_u8x64,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Filter2d, McPrepFn, McPutFn};
@@ -418,6 +418,11 @@ fn hv4_vnni<const NP: usize, const PREP: bool>(
         *gm = dortluk(m);
     }
     let baslangic = _mm512_set1_epi32(if PREP { -480 } else { 0 });
+    let hh = h.next_multiple_of(4);
+    let mut dw = put_penceresi::<PREP>(&mut *hd.dst, hd.ds, hh, 4);
+    let mut di = dw.as_mut().map(|w| w.imlec::<4>(0));
+    let mut tw = prep_penceresi::<PREP>(&mut *hd.tmp, hh / 4, 32, 32);
+    let mut ti = tw.as_mut().map(|w| w.imlec::<32>(0));
     let mut y = 0;
     loop {
         let mut acc = baslangic;
@@ -435,15 +440,18 @@ fn hv4_vnni<const NP: usize, const PREP: bool>(
         }
         if PREP {
             let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(acc));
-            store_i16x16(chunk_mut(hd.tmp, y * 4), r);
-        } else {
+            if let Some(ti) = ti.as_mut() {
+                let [d] = ti.satirlar_mut::<1, 32>();
+                store_u8x32(d, r);
+            }
+        } else if let Some(di) = di.as_mut() {
             let r = _mm512_max_epi32(_mm512_srai_epi32::<16>(acc), _mm512_setzero_si512());
             let b = _mm512_cvtusepi32_epi8(r);
-            let ds = hd.ds;
-            *chunk_mut::<u8, 4>(hd.dst, y * ds) = _mm_cvtsi128_si32(b).to_le_bytes();
-            *chunk_mut::<u8, 4>(hd.dst, (y + 1) * ds) = _mm_extract_epi32::<1>(b).to_le_bytes();
-            *chunk_mut::<u8, 4>(hd.dst, (y + 2) * ds) = _mm_extract_epi32::<2>(b).to_le_bytes();
-            *chunk_mut::<u8, 4>(hd.dst, (y + 3) * ds) = _mm_extract_epi32::<3>(b).to_le_bytes();
+            let [d0, d1, d2, d3] = di.satirlar_mut::<4, 4>();
+            *d0 = _mm_cvtsi128_si32(b).to_le_bytes();
+            *d1 = _mm_extract_epi32::<1>(b).to_le_bytes();
+            *d2 = _mm_extract_epi32::<2>(b).to_le_bytes();
+            *d3 = _mm_extract_epi32::<3>(b).to_le_bytes();
         }
         y += 4;
         if y >= h {
@@ -513,9 +521,26 @@ fn hv16_vnni<const NP: usize, const PREP: bool>(
     let pen = [load_u8x64(&HV16_PENCERE[0]), load_u8x64(&HV16_PENCERE[1])];
     let cv: [__m512i; NP] = core::array::from_fn(|k| _mm512_set1_epi32(fvp[k]));
     let idx = super::mem::load_i16x32(&HV16_CIFT);
+    // Kaynak satırları `s0 .. s0 + h + 2 NP - 1` sırayla tüketilir (32 bayt/satır); çıkış satırları
+    // `0 .. h` (16 bayt/sütun). Sınır denetimi pencere kurulurken bir kez yapılır (döngüde satır
+    // başına dilim denetimi yok).
+    let sw = super::mem::Pencere::yeni(src, s0 * ss, ss, h + 2 * NP - 1, 32)
+        .expect("SIMD yüklemesi dilim sınırını aşıyor");
+    let mut si = sw.imlec::<32>(0);
+    let mut dw = if PREP {
+        None
+    } else {
+        Some(
+            super::mem::PencereMut::yeni(&mut *hd.dst, 0, hd.ds, h, 16)
+                .expect("SIMD saklaması dilim sınırını aşıyor"),
+        )
+    };
+    let mut di = dw.as_mut().map(|w| w.imlec::<16>(0));
+    let mut tw = prep_penceresi::<PREP>(&mut *hd.tmp, h, 2 * ts, 32);
+    let mut ti = tw.as_mut().map(|w| w.imlec::<32>(0));
     // Kaynak satırı `r`'nin 16 ara değeri.
-    let yatay = |r: usize| {
-        let v = _mm512_castsi256_si512(load_u8x32(chunk(src, r * ss)));
+    let yatay = |v: &[u8; 32]| {
+        let v = _mm512_castsi256_si512(load_u8x32(v));
         let acc = _mm512_dpbusd_epi32(
             _mm512_set1_epi32(34),
             _mm512_permutexvar_epi8(pen[0], v),
@@ -527,12 +552,14 @@ fn hv16_vnni<const NP: usize, const PREP: bool>(
     let cift = |a: __m256i, b: __m256i| {
         _mm512_permutex2var_epi16(_mm512_castsi256_si512(a), idx, _mm512_castsi256_si512(b))
     };
-    let mut onceki = yatay(s0);
+    let [r0] = si.satirlar::<1, 32>();
+    let mut onceki = yatay(r0);
     let mut a: [__m512i; NP] = [_mm512_setzero_si512(); NP];
     let mut b: [__m512i; NP] = [_mm512_setzero_si512(); NP];
     for k in 0..NP {
-        let r1 = yatay(s0 + 2 * k + 1);
-        let r2 = yatay(s0 + 2 * k + 2);
+        let [q1, q2] = si.satirlar::<2, 32>();
+        let r1 = yatay(q1);
+        let r2 = yatay(q2);
         a[k] = cift(onceki, r1);
         b[k] = cift(r1, r2);
         onceki = r2;
@@ -545,22 +572,28 @@ fn hv16_vnni<const NP: usize, const PREP: bool>(
             ua = _mm512_dpwssd_epi32(ua, a[k], cv[k]);
             ub = _mm512_dpwssd_epi32(ub, b[k], cv[k]);
         }
-        for (j, u) in [ua, ub].into_iter().enumerate() {
-            if PREP {
-                let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(u));
-                store_i16x16(chunk_mut(hd.tmp, (y + j) * ts), r);
-            } else {
+        if PREP {
+            if let Some(ti) = ti.as_mut() {
+                let [d0, d1] = ti.satirlar_mut::<2, 32>();
+                for (d, u) in [d0, d1].into_iter().zip([ua, ub]) {
+                    let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(u));
+                    store_u8x32(d, r);
+                }
+            }
+        } else if let Some(di) = di.as_mut() {
+            let [d0, d1] = di.satirlar_mut::<2, 16>();
+            for (d, u) in [d0, d1].into_iter().zip([ua, ub]) {
                 let r = _mm512_max_epi32(_mm512_srai_epi32::<16>(u), _mm512_setzero_si512());
-                let ds = hd.ds;
-                store_u8x16(chunk_mut(hd.dst, (y + j) * ds), _mm512_cvtusepi32_epi8(r));
+                store_u8x16(d, _mm512_cvtusepi32_epi8(r));
             }
         }
         y += 2;
         if y >= h {
             break;
         }
-        let r1 = yatay(y + s0 + 2 * NP - 1);
-        let r2 = yatay(y + s0 + 2 * NP);
+        let [q1, q2] = si.satirlar::<2, 32>();
+        let r1 = yatay(q1);
+        let r2 = yatay(q2);
         let yeni_a = cift(onceki, r1);
         let yeni_b = cift(r1, r2);
         a = core::array::from_fn(|k| if k + 1 < NP { a[k + 1] } else { yeni_a });
@@ -808,6 +841,11 @@ fn hv8_vnni<const NP: usize, const PREP: bool>(
         t = yeni;
     }
     let baslangic = _mm512_set1_epi32(if PREP { -480 } else { 0 });
+    let hh = h.next_multiple_of(2);
+    let mut dw = put_penceresi::<PREP>(&mut *hd.dst, hd.ds, hh, 8);
+    let mut di = dw.as_mut().map(|w| w.imlec::<8>(0));
+    let mut tw = prep_penceresi::<PREP>(&mut *hd.tmp, hh / 2, 32, 32);
+    let mut ti = tw.as_mut().map(|w| w.imlec::<32>(0));
     let mut y = 0;
     loop {
         let mut acc = baslangic;
@@ -816,13 +854,16 @@ fn hv8_vnni<const NP: usize, const PREP: bool>(
         }
         if PREP {
             let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(acc));
-            store_i16x16(chunk_mut(hd.tmp, y * 8), r);
-        } else {
+            if let Some(ti) = ti.as_mut() {
+                let [d] = ti.satirlar_mut::<1, 32>();
+                store_u8x32(d, r);
+            }
+        } else if let Some(di) = di.as_mut() {
             let r = _mm512_max_epi32(_mm512_srai_epi32::<16>(acc), _mm512_setzero_si512());
             let b = _mm512_cvtusepi32_epi8(r);
-            let ds = hd.ds;
-            *chunk_mut::<u8, 8>(hd.dst, y * ds) = _mm_cvtsi128_si64(b).to_le_bytes();
-            *chunk_mut::<u8, 8>(hd.dst, (y + 1) * ds) = _mm_extract_epi64::<1>(b).to_le_bytes();
+            let [d0, d1] = di.satirlar_mut::<2, 8>();
+            *d0 = _mm_cvtsi128_si64(b).to_le_bytes();
+            *d1 = _mm_extract_epi64::<1>(b).to_le_bytes();
         }
         y += 2;
         if y >= h {
@@ -857,6 +898,40 @@ pub(super) fn yol_h_vnni<const FH: usize, const PREP: bool>(
     }
 }
 
+/// `put` çıkışı için `h` satır × `w` bayt yazılabilir pencere (`PREP` iken yok): denetim bir kez.
+#[inline(always)]
+fn put_penceresi<'a, const PREP: bool>(
+    dst: &'a mut [u8],
+    ds: usize,
+    h: usize,
+    w: usize,
+) -> Option<PencereMut<'a>> {
+    if PREP {
+        None
+    } else {
+        Some(PencereMut::yeni(dst, 0, ds, h, w).expect("SIMD saklaması dilim sınırını aşıyor"))
+    }
+}
+
+/// `prep` çıkışı (`i16` ara tampon) için bayt penceresi: `n` saklama, her biri `w` bayt, saklamalar
+/// arası adım `adim` bayt (`PREP` değilse yok). Denetim bir kez.
+#[inline(always)]
+fn prep_penceresi<'a, const PREP: bool>(
+    tmp: &'a mut [i16],
+    n: usize,
+    adim: usize,
+    w: usize,
+) -> Option<PencereMut<'a>> {
+    if PREP {
+        Some(
+            PencereMut::yeni(bytemuck::cast_slice_mut::<i16, u8>(tmp), 0, adim, n, w)
+                .expect("SIMD saklaması dilim sınırını aşıyor"),
+        )
+    } else {
+        None
+    }
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
 fn h16_vnni_yatay<const PREP: bool>(
     hd: &mut Hedef<'_>,
@@ -872,16 +947,27 @@ fn h16_vnni_yatay<const PREP: bool>(
     let p0 = load_u8x64(&HV16_PENCERE[0]);
     let p1 = load_u8x64(&HV16_PENCERE[1]);
     let bas = _mm512_set1_epi32(if PREP { 2 } else { 34 });
-    for y in 0..h {
-        let v = _mm512_castsi256_si512(load_u8x32(chunk(src, (y + 3) * ss)));
+    let sw = Pencere::yeni(src, 3 * ss, ss, h, 32).expect("SIMD yüklemesi dilim sınırını aşıyor");
+    let mut si = sw.imlec::<32>(0);
+    let mut dw = put_penceresi::<PREP>(&mut *hd.dst, hd.ds, h, 16);
+    let mut di = dw.as_mut().map(|w| w.imlec::<16>(0));
+    let mut tw = prep_penceresi::<PREP>(&mut *hd.tmp, h, 32, 32);
+    let mut ti = tw.as_mut().map(|w| w.imlec::<32>(0));
+    for _ in 0..h {
+        let [sr] = si.satirlar::<1, 32>();
+        let v = _mm512_castsi256_si512(load_u8x32(sr));
         let acc = _mm512_dpbusd_epi32(bas, _mm512_permutexvar_epi8(p0, v), c0);
         let acc = _mm512_dpbusd_epi32(acc, _mm512_permutexvar_epi8(p1, v), c1);
         if PREP {
             let r = _mm512_cvtsepi32_epi16(_mm512_srai_epi32::<2>(acc));
-            store_i16x16(chunk_mut(hd.tmp, y * 16), r);
-        } else {
+            if let Some(ti) = ti.as_mut() {
+                let [d] = ti.satirlar_mut::<1, 32>();
+                store_u8x32(d, r);
+            }
+        } else if let Some(di) = di.as_mut() {
             let r = _mm512_max_epi32(_mm512_srai_epi32::<6>(acc), _mm512_setzero_si512());
-            store_u8x16(chunk_mut(hd.dst, y * hd.ds), _mm512_cvtusepi32_epi8(r));
+            let [d] = di.satirlar_mut::<1, 16>();
+            store_u8x16(d, _mm512_cvtusepi32_epi8(r));
         }
     }
 }
@@ -899,21 +985,32 @@ fn h8_vnni_yatay<const PREP: bool>(
     let c = [_mm512_set1_epi32(b4(0)), _mm512_set1_epi32(b4(4))];
     let kar = [load_u8x64(&HV8_KARISTIR[0]), load_u8x64(&HV8_KARISTIR[1])];
     let bas = _mm512_set1_epi32(if PREP { 2 } else { 34 });
-    for y in (0..h).step_by(2) {
-        let a = load_u8x16(chunk(src, (y + 3) * ss));
-        let b = load_u8x16(chunk(src, (y + 4) * ss));
+    let hh = h.next_multiple_of(2);
+    let sw = Pencere::yeni(src, 3 * ss, ss, hh, 16).expect("SIMD yüklemesi dilim sınırını aşıyor");
+    let mut si = sw.imlec::<16>(0);
+    let mut dw = put_penceresi::<PREP>(&mut *hd.dst, hd.ds, hh, 8);
+    let mut di = dw.as_mut().map(|w| w.imlec::<8>(0));
+    let mut tw = prep_penceresi::<PREP>(&mut *hd.tmp, hh / 2, 32, 32);
+    let mut ti = tw.as_mut().map(|w| w.imlec::<32>(0));
+    for _ in (0..h).step_by(2) {
+        let [ra, rb] = si.satirlar::<2, 16>();
+        let a = load_u8x16(ra);
+        let b = load_u8x16(rb);
         let v = _mm512_mask_broadcast_i32x4(_mm512_broadcast_i32x4(a), 0xff00, b);
         let acc = _mm512_dpbusd_epi32(bas, _mm512_shuffle_epi8(v, kar[0]), c[0]);
         let acc = _mm512_dpbusd_epi32(acc, _mm512_shuffle_epi8(v, kar[1]), c[1]);
         if PREP {
             let r = _mm512_cvtsepi32_epi16(_mm512_srai_epi32::<2>(acc));
-            store_i16x16(chunk_mut(hd.tmp, y * 8), r);
-        } else {
+            if let Some(ti) = ti.as_mut() {
+                let [d] = ti.satirlar_mut::<1, 32>();
+                store_u8x32(d, r);
+            }
+        } else if let Some(di) = di.as_mut() {
             let r = _mm512_max_epi32(_mm512_srai_epi32::<6>(acc), _mm512_setzero_si512());
             let b8 = _mm512_cvtusepi32_epi8(r);
-            let ds = hd.ds;
-            *chunk_mut::<u8, 8>(hd.dst, y * ds) = _mm_cvtsi128_si64(b8).to_le_bytes();
-            *chunk_mut::<u8, 8>(hd.dst, (y + 1) * ds) = _mm_extract_epi64::<1>(b8).to_le_bytes();
+            let [d0, d1] = di.satirlar_mut::<2, 8>();
+            *d0 = _mm_cvtsi128_si64(b8).to_le_bytes();
+            *d1 = _mm_extract_epi64::<1>(b8).to_le_bytes();
         }
     }
 }
@@ -969,15 +1066,24 @@ fn v16_avx512<const N: usize, const PREP: bool>(
     let s = (8 - N) / 2;
     let n = N / 2;
     let perm = load_u8x64(&V16_PERM);
-    let yuk = |j: usize| load_u8x16(chunk(src, j * ss + 3));
+    // Kaynak satırları `s .. s + h + N - 1` (sütun 3'ten 16 bayt) sırayla tüketilir.
+    let sw = Pencere::yeni(src, s * ss + 3, ss, h + N - 1, 16)
+        .expect("SIMD yüklemesi dilim sınırını aşıyor");
+    let mut si = sw.imlec::<16>(0);
+    let mut dw = put_penceresi::<PREP>(&mut *hd.dst, hd.ds, h, 16);
+    let mut di = dw.as_mut().map(|w| w.imlec::<16>(0));
+    let hh = h.next_multiple_of(2);
+    let mut tw = prep_penceresi::<PREP>(&mut *hd.tmp, hh / 2, 64, 64);
+    let mut ti = tw.as_mut().map(|w| w.imlec::<64>(0));
     let kur = |r0: __m128i, r1: __m128i, r2: __m128i| {
         let z =
             _mm512_inserti32x4::<2>(_mm512_inserti32x4::<1>(_mm512_castsi128_si512(r0), r1), r2);
         _mm512_permutexvar_epi8(perm, z)
     };
     let mut satir = [_mm_setzero_si128(); 9];
-    for (j, sj) in satir.iter_mut().enumerate().take(N + 1) {
-        *sj = yuk(s + j);
+    for sj in satir.iter_mut().take(N + 1) {
+        let [r] = si.satirlar::<1, 16>();
+        *sj = load_u8x16(r);
     }
     let mut p = [_mm512_setzero_si512(); 4];
     for (k, pk) in p.iter_mut().enumerate().take(n) {
@@ -985,7 +1091,6 @@ fn v16_avx512<const N: usize, const PREP: bool>(
     }
     let mut son = satir[N];
     let mut y = 0;
-    let mut oa = (s + N + 1) * ss + 3;
     loop {
         let mut acc = _mm512_maddubs_epi16(p[0], c[0]);
         for k in 1..n {
@@ -993,23 +1098,23 @@ fn v16_avx512<const N: usize, const PREP: bool>(
         }
         let v = yuv_v::<PREP, false>(acc);
         if PREP {
-            store_i16x32(chunk_mut(hd.tmp, y * 16), v);
-        } else {
+            if let Some(ti) = ti.as_mut() {
+                let [d] = ti.satirlar_mut::<1, 64>();
+                store_u8x64(d, v);
+            }
+        } else if let Some(di) = di.as_mut() {
             let b = _mm512_cvtusepi16_epi8(_mm512_max_epi16(v, _mm512_setzero_si512()));
-            let ds = hd.ds;
-            store_u8x16(chunk_mut(hd.dst, y * ds), _mm256_castsi256_si128(b));
-            store_u8x16(
-                chunk_mut(hd.dst, (y + 1) * ds),
-                _mm256_extracti128_si256::<1>(b),
-            );
+            let [d0, d1] = di.satirlar_mut::<2, 16>();
+            store_u8x16(d0, _mm256_castsi256_si128(b));
+            store_u8x16(d1, _mm256_extracti128_si256::<1>(b));
         }
         y += 2;
         if y >= h {
             break;
         }
-        let a = load_u8x16(chunk(src, oa));
-        let b = load_u8x16(chunk(src, oa + ss));
-        oa += 2 * ss;
+        let [ra, rb] = si.satirlar::<2, 16>();
+        let a = load_u8x16(ra);
+        let b = load_u8x16(rb);
         let nw = kur(son, a, b);
         p = core::array::from_fn(|k| if k + 1 < n { p[k + 1] } else { nw });
         son = b;
