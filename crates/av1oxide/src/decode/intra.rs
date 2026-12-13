@@ -13471,6 +13471,7 @@ pub(crate) fn decode_frame(
                 grain,
                 iskelet,
                 ey_var.then_some(&yayin as &dyn gorev_karesi::Kancalar),
+                m4e_graf,
             );
             erken_yayin = ey_m.into_inner();
             tmvs = tmvs_m.into_inner();

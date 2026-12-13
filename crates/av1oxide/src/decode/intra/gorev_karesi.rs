@@ -1530,6 +1530,7 @@ pub(super) fn kare_coz<'g>(
     grain: Option<crate::decode::sbpipe::GrainIstegi<'g>>,
     iskelet: Option<(Arc<PixShared>, PixWriter)>,
     kanca: Option<&'g dyn Kancalar>,
+    elastik: bool,
 ) -> Result<GorevSonuc> {
     let t_kare = zaman::simdi();
     let n_rows = usize::from(hdr.tiling.rows);
@@ -1875,7 +1876,7 @@ pub(super) fn kare_coz<'g>(
             graf.scratchlar.lock().push(x);
         }
     };
-    let panikledi = if iskeletli || m4e_acik() {
+    let panikledi = if elastik {
         // M4-E: elastik yardımcılar (kareler arası hat; iş parçacıkları kareler arası dinamik paylaşılır).
         z.yardimci_tavani_ayarla(n_isci - 1);
         // Kare sahibi döngüsü bitince, kapsam (scope) çıkışından ÖNCE kare sonu işleri ve yayın yapılır:
