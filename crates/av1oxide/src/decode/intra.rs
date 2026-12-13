@@ -13334,11 +13334,13 @@ pub(crate) fn decode_frame(
             dec.pic.data[2].len(),
         ];
         let (tmvs_cell, tmvs_w) = if save_tmvs {
-            let t = Arc::new(if ertelenmis || graf_iskelet {
-                crate::decode::progress::TmvsShared::new_pending_deferred(tmvs_len, tmvs_stride)
-            } else {
-                crate::decode::progress::TmvsShared::new_pending(allocate_tmvs()?, tmvs_stride)
-            });
+            let t = Arc::new(
+                if ertelenmis || (graf_iskelet && !gorev_karesi::m4e_tmvs_satir()) {
+                    crate::decode::progress::TmvsShared::new_pending_deferred(tmvs_len, tmvs_stride)
+                } else {
+                    crate::decode::progress::TmvsShared::new_pending(allocate_tmvs()?, tmvs_stride)
+                },
+            );
             let w = t.writer();
             (t, w)
         } else {
@@ -13430,12 +13432,31 @@ pub(crate) fn decode_frame(
                         Err(_) => ey.rf.fail_all(),
                     }
                 }
+                fn tmvs_satirlar(&self, grid: &[TemporalBlock], rows: usize) {
+                    let mut g = self.ey.lock();
+                    let Some(ey) = g.as_mut() else { return };
+                    if let Some(tw) = ey.tmvs.as_mut() {
+                        let stride = grid.len() / tw.total_rows().max(1);
+                        let r0 = tw.published();
+                        if rows > r0 && stride != 0 {
+                            tw.publish_rows(r0, &grid[r0 * stride..rows * stride]);
+                        }
+                    }
+                }
                 fn karolar_bitti(&self, d: &mut Dec<'_>) {
                     let mut g = self.ey.lock();
                     let Some(ey) = g.as_mut() else { return };
                     if let Some(tw) = ey.tmvs.as_mut() {
                         let mut t = self.tmvs.lock();
-                        tw.publish_adopt(&mut t);
+                        if tw.published() == 0 {
+                            tw.publish_adopt(&mut t);
+                        } else {
+                            let stride = t.len() / tw.total_rows().max(1);
+                            let r0 = tw.published();
+                            if r0 < tw.total_rows() && stride != 0 {
+                                tw.publish_rows(r0, &t[r0 * stride..]);
+                            }
+                        }
                         self.butce
                             .birak(t.len() * core::mem::size_of::<TemporalBlock>());
                         self.buf_pool.recycle_segmap_tmvs(

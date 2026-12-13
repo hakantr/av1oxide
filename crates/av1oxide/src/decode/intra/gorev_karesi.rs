@@ -170,6 +170,12 @@ pub(crate) fn m4e_hepsi() -> bool {
     *K.get_or_init(|| std::env::var("AV1OXIDE_M4E").as_deref() == Ok("2"))
 }
 
+/// M4-E: tmvs ızgarası SB satırı başına yayınlanır (`AV1OXIDE_M4E_TMVS=0` kapatır; dav1d `entropy_progress`).
+pub(crate) fn m4e_tmvs_satir() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("AV1OXIDE_M4E_TMVS").as_deref() != Ok("0"))
+}
+
 /// `AV1OXIDE_M4E=3`: CDF zinciri üreten kareler yalnız eski yolun iki geçişli bölünmesi (büyük, az karolu
 /// kareler) devredeyse eski yolda; ötekiler grafikte.
 pub(crate) fn m4e_iki_gecise_birak() -> bool {
@@ -439,6 +445,9 @@ struct KareGrafigi<'g, 'd> {
     tmvs_m: &'g Mutex<Vec<TemporalBlock>>,
     tmvs_stride: usize,
     karo_biten: AtomicUsize,
+    /// Karo başına kesinleşen 8×8 satır sınırı (mutlak) ve yayınlanan önek (tmvs satır yayını).
+    tmvs_il: Mutex<(Vec<usize>, usize)>,
+    tmvs_satirli: bool,
     karo_sonu_yapildi: AtomicBool,
     pix_yayin: Option<Arc<PixShared>>,
     satir_ok: Vec<AtomicBool>,
@@ -452,6 +461,8 @@ pub(crate) trait Kancalar: Sync {
     fn cdf(&self, c: &[CdfContext]);
     /// Bütün karolar bitti ve `kare_sonu` yapıldı (tmvs ızgarası, segment haritası kesinleşti).
     fn karolar_bitti(&self, d: &mut Dec<'_>);
+    /// Kare tmvs ızgarasının ilk `rows` 8×8 satırı kesinleşti (`grid`, kare ızgarasının tamamıdır).
+    fn tmvs_satirlar(&self, grid: &[TemporalBlock], rows: usize);
     /// Kare hatayla bitti: bağımlıları serbest bırak.
     fn hata(&self);
 }
@@ -1022,9 +1033,50 @@ impl<'g> KareGrafigi<'g, '_> {
                 self.tmvs_stride,
                 (!self.sinirli).then_some(self.havuz),
                 true,
+                self.tmvs_satirli,
             );
             kanca.karolar_bitti(&mut *sh.dec);
             self.karo_sonu_yapildi.store(true, Ordering::Release);
+        }
+    }
+
+    /// Karo `t`nin SB satırı `s` çözüldü: tmvs satırları kare ızgarasına yazılır; bütün karoların
+    /// kesinleştirdiği önek (dav1d `entropy_progress`) bağımlı kareye yayınlanır.
+    fn tmvs_satiri(&self, t: usize, s: usize, isi: &KaroIsi) {
+        if !self.tmvs_satirli {
+            return;
+        }
+        let Some(kanca) = self.kanca else { return };
+        let b = self.karolar[t].bilgi;
+        let sb4 = 1usize << self.kare.sabit.sb_shift;
+        let y0 = (s * sb4).max(b.row_start);
+        let y1 = ((s + 1) * sb4).min(b.row_end);
+        let lo = y0 >> 1;
+        let hi = y1 >> 1;
+        let stride = self.tmvs_stride;
+        let mut g = self.tmvs_m.lock();
+        let toplam = g.len() / stride.max(1);
+        if hi > lo && hi <= toplam {
+            isi.refmvs.save_tile_temporal_dilim(
+                &mut g[lo * stride..hi * stride],
+                stride,
+                lo,
+                b.row_end,
+                b.col_end,
+            );
+        }
+        let mut il = self.tmvs_il.lock();
+        il.0[t] = il.0[t].max(hi);
+        let mut r = toplam;
+        for (k, y) in self.karolar.iter().zip(il.0.iter()) {
+            let uc = k.bilgi.row_end >> 1;
+            if *y < uc.min(toplam) {
+                r = r.min(*y);
+            }
+        }
+        if r > il.1 && r < toplam {
+            il.1 = r;
+            kanca.tmvs_satirlar(&g, r);
         }
     }
 
@@ -1106,7 +1158,9 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                             *kilit = Some(self.karo_isi_kur(&self.karolar[t].bilgi)?);
                         }
                         let isi = kilit.as_mut().ok_or(Error::InvalidState("karo işi yok"))?;
-                        self.karo_satiri(t, s, isi, &mut isci.scratch)
+                        let r = self.karo_satiri(t, s, isi, &mut isci.scratch)?;
+                        self.tmvs_satiri(t, s, isi);
+                        Ok(r)
                     }))
                     .unwrap_or(Err(Error::InvalidState("paralel işçi görevi panikledi")));
                 zaman::bekleme("g_karo", t as u64, s as u64, t0);
@@ -1811,6 +1865,7 @@ pub(super) fn kare_coz<'g>(
     if !dec.scratch.emu_edge.is_empty() {
         scratchlar.push(core::mem::replace(&mut dec.scratch, Scratch::new_empty()));
     }
+    let tmvs_baslangic: Vec<usize> = karolar.iter().map(|k| k.bilgi.row_start >> 1).collect();
     let graf = KareGrafigi {
         kare,
         geo,
@@ -1859,6 +1914,8 @@ pub(super) fn kare_coz<'g>(
         tmvs_m: tmvs,
         tmvs_stride,
         karo_biten: AtomicUsize::new(0),
+        tmvs_il: Mutex::new((tmvs_baslangic, 0)),
+        tmvs_satirli: kanca.is_some() && m4e_tmvs_satir() && !tmvs.lock().is_empty(),
         karo_sonu_yapildi: AtomicBool::new(false),
         pix_yayin: iskeletli.then(|| Arc::clone(&pix)),
         satir_ok: (0..sbh).map(|_| AtomicBool::new(false)).collect(),
@@ -1999,6 +2056,7 @@ pub(super) fn kare_coz<'g>(
             tmvs_stride,
             (!butce.has_limit()).then(|| pool.buf_pool()),
             false,
+            false,
         );
     }
     M4D_MT_KARE.fetch_add(1, Ordering::Relaxed);
@@ -2020,6 +2078,7 @@ fn kare_sonu(
     tmvs_stride: usize,
     havuz: Option<&DecodeBufPool>,
     cdf_erken: bool,
+    tmvs_erken: bool,
 ) {
     let upd = usize::from(hdr.tiling.update).min(karolar.len().saturating_sub(1));
     for (t, yuva) in karolar.iter().enumerate() {
@@ -2044,7 +2103,7 @@ fn kare_sonu(
                 }
             }
         }
-        if !tmvs.is_empty() {
+        if !tmvs.is_empty() && !tmvs_erken {
             isi.refmvs
                 .save_tile_temporal(tmvs, tmvs_stride, 0, b.row_end, b.col_end);
         }
