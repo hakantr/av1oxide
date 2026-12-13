@@ -131,6 +131,14 @@ pub fn m4d_mt_kare_sayisi() -> u64 {
     crate::decode::intra::m4d_mt_kare_sayisi()
 }
 
+/// Görev grafiğinin kare başı bellek rezervasyonu ölçümü (test/tanılama): (`U` toplamı, görevlerde
+/// ölçülen tepe toplamı, tepenin `U`yu aştığı kare sayısı); süreç başından birikir.
+#[doc(hidden)]
+#[must_use]
+pub fn m4d_rezervasyon_olcumu() -> (u64, u64, u64) {
+    crate::decode::intra::m4d_rezervasyon_olcumu()
+}
+
 /// Çok karolu SB satırı akışı (M4b-2) etkin mi? Varsayılan KAPALI: gölge kareye yerleştirme ve yayın
 /// kopyaları CPU'yu ~%30 artırır ve ölçülen 8K fps kazancı yoktur (bkz. `ajan_kayit.md` M4b-2);
 /// `AV1OXIDE_M4_AKIS=1` açar. Testler [`akis_kipi_ayarla`] ile ortam değişkeninden bağımsız ayarlar.

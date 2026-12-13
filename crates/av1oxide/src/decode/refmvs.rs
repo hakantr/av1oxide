@@ -367,6 +367,24 @@ impl RefMvs {
 
     /// Salt okunur temporal projeksiyonu paylaşır ve karo ızgarasını geçersiz
     /// bloklarla başlatır. Kapasitesi uygunsa geri dönen ızgarayı kullanır.
+    /// [`Self::fork_for_tile`]in `need_grid` ile ayıracağı ızgara baytı (havuzdan dönen ızgara
+    /// aynı uzunlukta kullanılır).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn karo_izgara_bayti(&self, tile: TileBounds) -> usize {
+        let s = tile
+            .col_end
+            .min(self.iw4)
+            .saturating_sub(tile.col_start.min(self.iw4))
+            .max(32);
+        let rows = tile
+            .row_end
+            .min(self.ih4)
+            .saturating_sub(tile.row_start.min(self.ih4))
+            .max(32);
+        s.saturating_mul(rows)
+            .saturating_mul(core::mem::size_of::<RefBlock>())
+    }
+
     pub(crate) fn fork_for_tile(
         &self,
         tile: TileBounds,

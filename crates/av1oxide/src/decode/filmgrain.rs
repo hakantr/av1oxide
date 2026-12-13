@@ -372,6 +372,12 @@ fn prep_grain_into(
     });
 }
 
+/// [`on_hazirla`]nın yığın baytı için üst sınır (şablonlar + 8 bpc `i8` tabloları).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) fn on_hazirla_bayti() -> usize {
+    core::mem::size_of::<GrainPrep>() + 3 * core::mem::size_of::<crate::dsp::fg::GrainLut8>() + 64
+}
+
 /// Grain şablonlarını kare çözülürken (resim verisinden bağımsız) üretir.
 #[must_use]
 #[cfg_attr(

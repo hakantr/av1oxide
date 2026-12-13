@@ -445,6 +445,42 @@ impl LfFrame {
         }
     }
 
+    /// [`Self::fork_for_tile`]in aynı dikdörtgen için ayıracağı yığın baytı (görev grafiğinin kare
+    /// başı bütçe rezervasyonu; formül `fork_for_tile` ile aynıdır, birim testi eşitliği denetler).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn fork_bayti(
+        &self,
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+    ) -> usize {
+        let x_base = col_start.min(self.bw) & !1;
+        let y_base = row_start.min(self.bh) & !1;
+        let stride_y = col_end.min(self.bw).saturating_sub(x_base).max(32);
+        let rows_y = ((row_end.min(self.bh).saturating_sub(y_base).max(32) + 31) & !31).max(32);
+        let rows_uv = ((rows_y + self.ss_ver) >> self.ss_ver).max(16);
+        let sbm_x0 = x_base >> 5;
+        let sbm_y0 = y_base >> 5;
+        let sbm_w = ((x_base + stride_y + 31) >> 5) - sbm_x0;
+        let sbm_h = ((y_base + rows_y + 31) >> 5) - sbm_y0;
+        (stride_y.saturating_mul(rows_y) + stride_y).saturating_mul(4)
+            + (sbm_w * sbm_h).saturating_mul(core::mem::size_of::<Av1Filter>())
+            + rows_y
+            + rows_uv
+            + 2 * self.sb128w * 32
+    }
+
+    /// Tamponların yığın baytı (kapasite; görev grafiğinin gerçek bellek ölçümü).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn yigin_bayti(&self) -> usize {
+        self.level.capacity() * 4
+            + self.sbm.capacity() * core::mem::size_of::<Av1Filter>()
+            + self.tx_right_y.capacity()
+            + self.tx_right_uv.capacity()
+            + (self.row_lpf_y.capacity() + self.row_lpf_uv.capacity()) * 32
+    }
+
     /// Paralel tile çözümü için yalnız tile dikdörtgeni (`[row_start..row_end) × [col_start..col_end)`)
     /// boyutunda geçici `LfFrame` oluşturur (`F8b-2`).
     ///

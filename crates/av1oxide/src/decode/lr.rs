@@ -185,6 +185,32 @@ impl LrState {
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// [`Self::satir_kopyasi`]nın ayıracağı yığın baytı.
+    pub(crate) fn satir_kopyasi_bayti(&self, sby: usize, sb128: bool) -> usize {
+        let w = self.sb128w.max(1);
+        let satirlar = self.mask.len() / w;
+        let r = sb_satiri_maske_satirlari(self, sb128, sby);
+        let (a, b) = (r.start.min(satirlar), r.end.min(satirlar));
+        (b - a.min(b)) * w * core::mem::size_of::<[[LrUnit; 4]; 3]>()
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// [`Self::fork_for_tile_with_cap`]in ayıracağı yığın baytı.
+    pub(crate) fn fork_bayti(cap: usize) -> usize {
+        cap.saturating_mul(core::mem::size_of::<LrTileOp>())
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    /// Tamponların yığın baytı (kapasite).
+    pub(crate) fn yigin_bayti(&self) -> usize {
+        self.mask.capacity() * core::mem::size_of::<[[LrUnit; 4]; 3]>()
+            + self
+                .tile_ops
+                .as_ref()
+                .map_or(0, |o| o.capacity() * core::mem::size_of::<LrTileOp>())
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     /// `apply`'ın çözüm başı sayaç ayarı (birim boyutu); boru hattı da kullanır.
     pub(crate) fn sayac_baslat(&self, tools: &mut ToolCounts) {
         if self.restore_planes & 1 != 0 {
@@ -760,6 +786,41 @@ impl LrCdefBackup {
         })
     }
 
+    /// [`Self::satir_yakala`]nın ayıracağı yığın baytı (`pic` geometrisi: adım, yükseklikler, kroma).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn satir_yakala_bayti(
+        pic: &crate::decode::intra::PicBuf,
+        restore_planes: u8,
+        y0: usize,
+        y1: usize,
+    ) -> usize {
+        let ka = if y0 > 56 { (y0 - 56).div_ceil(64) } else { 0 };
+        let kb = if y1 > 56 { (y1 - 56).div_ceil(64) } else { 0 };
+        let mut bayt = 0usize;
+        for p in 0..3 {
+            if (restore_planes >> p) & 1 == 0 || (p > 0 && !pic.has_chroma) {
+                continue;
+            }
+            let ss_ver = if p == 0 { 0 } else { pic.ss_ver };
+            let plane_h = if p == 0 { pic.height } else { pic.ch };
+            let first_b = 56 >> ss_ver;
+            let step_b = 64 >> ss_ver;
+            let toplam = if plane_h > first_b {
+                1 + (plane_h - 1 - first_b) / step_b
+            } else {
+                0
+            };
+            bayt += 4 * kb.min(toplam).saturating_sub(ka) * pic.stride[p];
+        }
+        bayt
+    }
+
+    /// Tamponların yığın baytı (kapasite).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn yigin_bayti(&self) -> usize {
+        self.data.iter().map(Vec::capacity).sum()
+    }
+
     /// SB satırı yedeği (görev grafiği): luma satırı `[y0, y1)` aralığına düşen şerit sınırlarının
     /// dört satırını `pic` penceresinden yeni bir yedeğe (`k0` = aralığın ilk sınırı) kopyalar.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -1024,6 +1085,15 @@ pub(crate) fn sb_satir_sayisi(st: &LrState, sb128: bool) -> usize {
     let sb_shift = 4 + usize::from(sb128);
     let bh4 = ((st.height + 7) >> 3) << 1;
     (bh4 + (1 << sb_shift) - 1) >> sb_shift
+}
+
+/// [`sb_satiri`]nin bir çağrıda defterden aldığı en büyük geçici bayt (düzlemler sırayla süzülür;
+/// sınır sütunları `2 × satır × 4 × bpp`, şerit satırları `8 × adım`). `satir`: bir SB satırı + 8
+/// (önceki satırın kaydırılmış son satırları), en büyük adım luma adımıdır.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) fn sb_satiri_gecici_bayti(stride: usize, bpp: usize, sb128: bool) -> usize {
+    let satir = (64usize << usize::from(sb128)) + 8;
+    2 * satir * 4 * bpp + 8 * stride
 }
 
 /// Bir SB satırının (`sby`) LR şeritleri (`apply`'ın tek iş parçacıklı gövdesi;

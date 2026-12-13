@@ -286,6 +286,42 @@ impl CdefState {
         })
     }
 
+    /// [`Self::fork_for_tile`]in ayıracağı yığın baytı (görev grafiğinin kare başı rezervasyonu).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn fork_bayti(
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+    ) -> usize {
+        let noskip_stride = ((col_end + 1) >> 1).saturating_sub(col_start >> 1).max(1);
+        let noskip_h = ((row_end + 1) >> 1).saturating_sub(row_start >> 1).max(1);
+        let sb64w = ((col_end + 15) >> 4).saturating_sub(col_start >> 4).max(1);
+        let sb64h = ((row_end + 15) >> 4).saturating_sub(row_start >> 4).max(1);
+        noskip_stride.saturating_mul(noskip_h)
+            + sb64w
+                .saturating_mul(sb64h)
+                .saturating_mul(core::mem::size_of::<i32>())
+    }
+
+    /// [`Self::satir_kopyasi`]nın ayıracağı yığın baytı.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn satir_kopyasi_bayti(&self, sby: usize, sb_px: usize) -> usize {
+        let n8 = sb_px / 8;
+        let n1 = ((sby + 1) * n8).min(self.noskip_h);
+        let n0 = (sby * n8).saturating_sub(1).min(n1);
+        let toplam64 = self.idx64.len() / self.sb64w.max(1);
+        let q1 = ((sby + 1) * sb_px).div_ceil(64).min(toplam64);
+        let q0 = ((sby * sb_px).saturating_sub(8) / 64).min(q1);
+        (n1 - n0) * self.noskip_stride + (q1 - q0) * self.sb64w * core::mem::size_of::<i32>()
+    }
+
+    /// Tamponların yığın baytı (kapasite).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn yigin_bayti(&self) -> usize {
+        self.noskip.capacity() + self.idx64.capacity() * core::mem::size_of::<i32>()
+    }
+
     /// Tile yerel `other` `noskip` ve `idx64` alanlarını (`[row_start..row_end) × [col_start..col_end)`)
     /// kare `CdefState` içine birleştirir.
     pub(crate) fn merge_tile_from(
@@ -1024,6 +1060,28 @@ pub(crate) struct CdefKaynak<'a> {
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 impl<'a> CdefAkis<'a> {
+    /// [`Self::kaynak_ayir`]ın defterden ayıracağı bayt (görev grafiğinin kare başı rezervasyonu).
+    pub(crate) fn kaynak_bayti(&self) -> usize {
+        let o = &self.ortak;
+        let bpp = if o.bit_depth == CdefBitDepth::B8 {
+            1
+        } else {
+            2
+        };
+        let ss_ver = o.chroma.chroma_shift().1 as usize;
+        let satir = |stride: usize| 2 * bpp + 2 * stride + LINE_SUFFIX;
+        let dikis = |stride: usize, h: usize| (h + 2) * stride + LINE_SUFFIX;
+        3 * (satir(o.y_stride) + 2 * satir(o.uv_stride))
+            + dikis(o.y_stride, 8)
+            + 2 * dikis(o.uv_stride, 8 >> ss_ver)
+    }
+
+    /// Kare başında ayrılan sıralı durum tamponlarını bırakır (görev grafiği bölgeleri işçi
+    /// tamponlarıyla süzer; sıralı [`Self::bantlar`] yolu kullanılmaz).
+    pub(crate) fn sirali_durumu_birak(&mut self) {
+        self.durum = None;
+    }
+
     /// [`Self::bolge`] için işçi tamponları (bütçe defterinden).
     pub(crate) fn kaynak_ayir(
         &self,

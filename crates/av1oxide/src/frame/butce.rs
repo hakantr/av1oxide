@@ -313,8 +313,8 @@ impl Butce {
         })
     }
 
-    /// Sınırsız, boş defter (birim testleri).
-    #[cfg(test)]
+    /// Sınırsız, boş defter (birim testleri; görev grafiğinin görev içi ölçüm defteri).
+    #[cfg(any(test, all(feature = "std", not(target_arch = "wasm32"))))]
     pub(crate) fn sinirsiz() -> Self {
         Self::yeni(None, 0)
     }

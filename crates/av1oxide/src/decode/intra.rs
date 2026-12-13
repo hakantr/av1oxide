@@ -77,7 +77,7 @@ mod iki_gecis;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod sb_dongusu;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use gorev_karesi::{m4d_mt_ayarla, m4d_mt_kare_sayisi};
+pub(crate) use gorev_karesi::{m4d_mt_ayarla, m4d_mt_kare_sayisi, m4d_rezervasyon_olcumu};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) use sb_dongusu::{m4d_kare_sayisi, m4d_kipi_ayarla};
 
@@ -558,6 +558,44 @@ impl PicBuf {
             alloc_h: row_end_4 * 4,
             ..*self
         })
+    }
+
+    /// [`Self::serit`]in karo sütunu `[col_start_4, col_end_4)` şeridindeki luma ve kroma satır
+    /// adımları (kroma yoksa `0`).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn serit_adimlari(
+        &self,
+        col_start_4: usize,
+        col_end_4: usize,
+    ) -> Result<(usize, usize)> {
+        let x0_y = col_start_4 * 4;
+        let tile_w_luma = ((col_end_4 * 4).saturating_sub(x0_y).max(128) + 127) & !127;
+        let y_stride = crate::frame::kume_dolgulu_adim(tile_w_luma * self.bpp, 64)?;
+        let uv_stride = if self.has_chroma {
+            crate::frame::kume_dolgulu_adim((tile_w_luma >> self.ss_hor) * self.bpp, 64)?
+        } else {
+            0
+        };
+        Ok((y_stride, uv_stride))
+    }
+
+    /// [`Self::serit`]in `h` luma satırlık şeridi için ayıracağı bayt (görev grafiğinin kare başı
+    /// rezervasyonu; formül `serit` ile aynıdır).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn serit_bayti(
+        &self,
+        h: usize,
+        col_start_4: usize,
+        col_end_4: usize,
+    ) -> Result<usize> {
+        let (y_stride, uv_stride) = self.serit_adimlari(col_start_4, col_end_4)?;
+        let h_luma = (h + 7) & !7;
+        let kuyruk = crate::dsp::mc::MC_KUYRUK;
+        let mut bayt = y_stride * (h_luma + 1) + kuyruk;
+        if self.has_chroma {
+            bayt += 2 * (uv_stride * ((h_luma >> self.ss_ver) + 1) + kuyruk);
+        }
+        Ok(bayt)
     }
 
     /// Karo × SB satırı şeridi (M4-D K4 adım 2a): luma satırları `[y0, y1)`, sütunlar karonun
@@ -12944,12 +12982,13 @@ pub(crate) fn decode_frame(
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let st_duzen = false;
     // M4-D K4 adım 2 görev grafiği (`AV1OXIDE_M4D_MT=1`): paralel havuzda karo × SB satırı
-    // görevleri (bkz. `gorev_karesi`). `max_frame_delay = 1` (erken yayın yok) karelerinde.
+    // görevleri (bkz. `gorev_karesi`). `max_frame_delay = 1` (erken yayın yok) karelerinde. Bellek
+    // sınırı verilmiş ve verilmemiş koşular aynı yoldan gider: görevlerin belleği kare başında
+    // belirlenimli olarak defterden ayrılır (`gorev_karesi` modül belgesi, bellek bütçesi).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     let gorevli = pool.is_parallel()
         && !trace_active
         && !iki_gecis
-        && !has_limit
         && !probe::enabled()
         && erken.is_none()
         && gorev_karesi::uygun(hdr, seq.sb128);
