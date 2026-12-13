@@ -155,7 +155,12 @@ pub(crate) fn m4d_mt_kare_sayisi() -> u64 {
 /// Kareler arası hatta (`n_fc > 1`) kare görev grafiği (`AV1OXIDE_M4E=1`; M4-E, varsayılan kapalı).
 pub(crate) fn m4e_acik() -> bool {
     static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| matches!(std::env::var("AV1OXIDE_M4E").as_deref(), Ok("1" | "2")))
+    *K.get_or_init(|| {
+        matches!(
+            std::env::var("AV1OXIDE_M4E").as_deref(),
+            Ok("1" | "2" | "3")
+        )
+    })
 }
 
 /// `AV1OXIDE_M4E=2`: kare sonu CDF'si karo çözümüne bağlı (`refresh_context`) kareler de grafikte
@@ -163,6 +168,13 @@ pub(crate) fn m4e_acik() -> bool {
 pub(crate) fn m4e_hepsi() -> bool {
     static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *K.get_or_init(|| std::env::var("AV1OXIDE_M4E").as_deref() == Ok("2"))
+}
+
+/// `AV1OXIDE_M4E=3`: CDF zinciri üreten kareler yalnız eski yolun iki geçişli bölünmesi (büyük, az karolu
+/// kareler) devredeyse eski yolda; ötekiler grafikte.
+pub(crate) fn m4e_iki_gecise_birak() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("AV1OXIDE_M4E").as_deref() == Ok("3"))
 }
 
 /// Kare görev grafiğine uygun mu? (Çağıran: havuz paralel, iz/iki geçiş/erken yayın yok.)

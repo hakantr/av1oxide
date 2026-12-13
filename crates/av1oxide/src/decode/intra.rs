@@ -13157,7 +13157,14 @@ pub(crate) fn decode_frame(
         && gorev_karesi::m4e_acik()
         // Tek karolu karede paralellik yalnız süzgeçlerdedir; SB satırı boru hattı (eski yol) daha iyi.
         && usize::from(hdr.tiling.rows) * usize::from(hdr.tiling.cols) >= 2
-        && (!(hdr.refresh_context && hdr.refresh_frame_flags != 0) || gorev_karesi::m4e_hepsi())
+        && (!(hdr.refresh_context && hdr.refresh_frame_flags != 0)
+            || gorev_karesi::m4e_hepsi()
+            || (gorev_karesi::m4e_iki_gecise_birak()
+                && !(parallel_tiles
+                    && erken.is_some()
+                    && n_tiles <= 16
+                    && n_tiles <= pool.n_threads()
+                    && (hdr.width[0] as usize).saturating_mul(hdr.height as usize) >= 16_000_000)))
         && pool.is_parallel()
         && !has_limit
         && !trace_active
