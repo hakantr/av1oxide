@@ -4,6 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "common/on_kosul.rs"]
+mod on_kosul;
+
 use av1oxide::api::{Config, Decoder, DecoderState, Error, Packet};
 use av1oxide::frame::{Frame, PlaneType};
 use std::path::{Path, PathBuf};
@@ -265,7 +269,10 @@ fn kareler_arasi_paralellik_each_ve_sendall_tum_matris_bit_ayni() {
     };
     for rel in rels {
         let p = argon.join(rel);
-        if p.exists() {
+        if on_kosul::akis(
+            "threading_frame_delay::kareler_arasi_paralellik_each_ve_sendall_tum_matris_bit_ayni",
+            &p,
+        ) {
             candidates.push(p);
         }
     }
@@ -273,7 +280,10 @@ fn kareler_arasi_paralellik_each_ve_sendall_tum_matris_bit_ayni() {
     let mut tested = 0usize;
     let mut all_packet_sets: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
     for path in &candidates {
-        if !path.exists() {
+        if !on_kosul::akis(
+            "threading_frame_delay::kareler_arasi_paralellik_each_ve_sendall_tum_matris_bit_ayni",
+            path,
+        ) {
             continue;
         }
         let mut packets = read_packets(path);

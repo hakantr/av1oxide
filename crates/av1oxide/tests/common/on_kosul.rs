@@ -5,7 +5,7 @@
 //! noktalar [`eksik`] çağırır; çağıran ardından döner (ya da döngüde
 //! `continue` eder).
 //!
-//! Davranış üç ortam değişkenine bağlıdır (kapılar üçünü de ayarlar):
+//! Davranış dört ortam değişkenine bağlıdır (kapılar hepsini ayarlar):
 //!
 //! - [`ZORUNLU`] (`AV1OXIDE_ORACLES_REQUIRED`) ayarlıysa eksik ön koşul **FAIL**
 //!   olur (panik) — yalnız `(test, neden)` çifti [`BEKLENEN`] listesinde
@@ -15,6 +15,10 @@
 //!   da eklenir; kapı atlamaları sayar ve beklenen listeyle karşılaştırır.
 //!   Zorunlu kipte beklenmeyen eksiklik paniklemeden önce `BEKLENMEYEN <test>
 //!   <neden>` satırı yazar (P30 düzeltme 1).
+//!
+//! - [`AKIS_GEREKLI`] (`AV1OXIDE_TEST_AKIS_GEREKLI`) ayarlıysa önbellekteki
+//!   test bit akışının (`.cache/…`) yokluğu da **FAIL** olur ([`akis`]).
+//!   Akış arayan testler yoklukta artık sessizce dönmez (Aşama 2 F0.9).
 //!
 //! Beklenen atlama listeleri `docs/beklenen-atlamalar/<hedef>.txt`: satır başına
 //! `<test> <neden>`; `#` yorum. Neden anahtarları sabit kümedir ([`Neden`]).
@@ -29,6 +33,8 @@ pub const ZORUNLU: &str = "AV1OXIDE_ORACLES_REQUIRED";
 pub const BEKLENEN: &str = "AV1OXIDE_BEKLENEN_ATLAMALAR";
 /// Atlamaların eklendiği kayıt dosyası.
 pub const KAYIT: &str = "AV1OXIDE_ATLAMA_KAYDI";
+/// Önbellekteki test bit akışının yokluğunu FAIL yapan değişken (F0.9).
+pub const AKIS_GEREKLI: &str = "AV1OXIDE_TEST_AKIS_GEREKLI";
 
 /// Atlama nedeni (beklenen atlama listesinin ikinci sütunu).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +48,8 @@ pub enum Neden {
     /// İşlemci (ya da maske) bir ISA düzeyini açmıyor (P30: SSSE3, SSE4.1,
     /// AVX512ICL gövdeleri; x86_64'te).
     IsaYok,
+    /// Önbellekteki test bit akışı (`.cache/…` ya da depo dışı derlem) yok.
+    AkisYok,
 }
 
 impl Neden {
@@ -75,6 +83,7 @@ impl Neden {
             Self::OracleVerisiYok => "oracle-verisi-yok",
             Self::X86Degil => "x86-degil",
             Self::IsaYok => "isa-yok",
+            Self::AkisYok => "akis-yok",
         }
     }
 }
@@ -124,6 +133,21 @@ pub fn eksik(test: &str, neden: Neden, ayrinti: &str) {
     eksik_ayarla(&Ayar::ortamdan(), test, neden, ayrinti);
 }
 
+/// Test bit akışı (ya da akış dizini) var mı? Yoksa `akis-yok` nedeniyle
+/// [`eksik`] gibi bildirir ve `false` döner; çağıran döner ya da `continue`
+/// eder. [`AKIS_GEREKLI`] ya da [`ZORUNLU`] ayarlıysa beklenen listede
+/// olmayan yokluk panik verir.
+#[track_caller]
+pub fn akis(test: &str, yol: &std::path::Path) -> bool {
+    if yol.exists() {
+        return true;
+    }
+    let mut ayar = Ayar::ortamdan();
+    ayar.zorunlu |= std::env::var_os(AKIS_GEREKLI).is_some();
+    eksik_ayarla(&ayar, test, Neden::AkisYok, &yol.display().to_string());
+    false
+}
+
 /// [`eksik`]in açık ayarlı biçimi. Zorunlu kipte beklenmeyen eksiklik
 /// paniklemeden **önce** kayda `BEKLENMEYEN <test> <neden>` yazar (P30
 /// düzeltme 1, bulgu c): kapı özeti (`on_kosul_ozet`) bunu beklenmeyen sayar
@@ -135,8 +159,13 @@ pub fn eksik_ayarla(ayar: &Ayar, test: &str, neden: Neden, ayrinti: &str) {
         if let Some(yol) = &ayar.kayit {
             kayda_ekle(yol, &format!("BEKLENMEYEN {test} {}", neden.anahtar()));
         }
+        let degisken = if neden == Neden::AkisYok {
+            AKIS_GEREKLI
+        } else {
+            ZORUNLU
+        };
         panic!(
-            "ÖN KOŞUL EKSİK {test} {} — {ayrinti} ({ZORUNLU} ayarlı, beklenen atlama listesinde yok)",
+            "ÖN KOŞUL EKSİK {test} {} — {ayrinti} ({degisken} ayarlı, beklenen atlama listesinde yok)",
             neden.anahtar()
         );
     }

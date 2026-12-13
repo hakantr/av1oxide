@@ -13,6 +13,10 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "common/on_kosul.rs"]
+mod on_kosul;
+
 use av1oxide::api::{Config, Decoder, Packet};
 use av1oxide::error::Error;
 use av1oxide::frame::{Frame, PlaneType};
@@ -331,7 +335,7 @@ fn kare_ici_paralellik() {
         ]
     };
     for p in extra {
-        if p.exists() {
+        if on_kosul::akis("threading_intra_frame::kare_ici_paralellik", p) {
             candidates.push(p.clone());
         }
     }
@@ -400,7 +404,10 @@ fn sb_satiri_boru_hatti_kullanilir_ve_iki_ucta_bit_ayni() {
         root.join(".cache/dav1d-test-data/10-bit/film_grain/422_oddheight.ivf"),
         root.join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf"),
     ] {
-        if p.exists() {
+        if on_kosul::akis(
+            "threading_intra_frame::sb_satiri_boru_hatti_kullanilir_ve_iki_ucta_bit_ayni",
+            &p,
+        ) {
             candidates.push(p);
         }
     }
@@ -441,7 +448,10 @@ fn sb_satiri_boru_hatti_butce_tepesi_belirlenimli() {
     let _y = eski_yol();
     let root = repo_root();
     let path = root.join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
-    if !path.exists() {
+    if !on_kosul::akis(
+        "threading_intra_frame::sb_satiri_boru_hatti_butce_tepesi_belirlenimli",
+        &path,
+    ) {
         return;
     }
     let mut packets = read_packets(&path);
@@ -489,7 +499,10 @@ fn test25_8k_1_2_4_8_thread_bit_ayni() {
     let test25 = root.join(
         ".cache/argon/extracted/argon_coveragetool_av1_base_and_extended_profiles_v2.1/profile2_not_annexb_special/streams/test25.obu",
     );
-    if !test25.exists() {
+    if !on_kosul::akis(
+        "threading_intra_frame::test25_8k_1_2_4_8_thread_bit_ayni",
+        &test25,
+    ) {
         return;
     }
     let packets = read_packets(&test25);
@@ -520,6 +533,11 @@ fn test54_8k_paralel_karo_tepe_butcesini_dusurur() {
     let test54 = root.join(
         ".cache/argon/extracted/argon_coveragetool_av1_base_and_extended_profiles_v2.1/profile0_not_annexb/streams/test54.obu",
     );
+    // R-T54 (F0.9, 14.12.2026): yol 6394153'ten beri yanlış (akış
+    // `profile0_not_annexb_special` altında), bu yüzden test hiç koşmadı. Doğru yolla
+    // koşulunca "en az 16 MB düşüş" iddiası ne 6394153'te ne 31ef31f'de tutuyor (iki
+    // tepe eşit). Önceki davranış değiştirilmeden bırakıldı; çözüm açık araştırma
+    // kalemi (PERFORMANS-IYILESTIRME.md Faz 3, R-T54) ve kullanıcı kararı bekliyor.
     if !test54.exists() {
         return;
     }
@@ -547,7 +565,10 @@ fn bozuk_tile_ve_butce_siniri_altinda_deterministik_hata_ve_sifir_deadlock() {
         root.join("crates/av1oxide/tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf")
     } else {
         let p = argon.join("profile0_core/streams/test10103.obu");
-        if p.exists() {
+        if on_kosul::akis(
+            "threading_intra_frame::bozuk_tile_ve_butce_siniri_altinda_deterministik_hata_ve_sifir_deadlock",
+            &p,
+        ) {
             p
         } else {
             root.join("crates/av1oxide/tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf")
@@ -720,7 +741,10 @@ fn cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz() {
         "profile0_core/streams/test7294.obu",
     ] {
         let p = argon.join(rel);
-        if p.exists() {
+        if on_kosul::akis(
+            "threading_intra_frame::cok_karolu_intrabc_paralel_ve_seri_bit_ozdes_ve_paniksiz",
+            &p,
+        ) {
             packet_sets.push(read_packets(&p));
         }
     }
@@ -862,11 +886,17 @@ fn buyuk_karede_is_parcacigi_ve_kare_gecikmesi_matrisi_bit_ayni_zaman_asimli() {
     // test25: çok karolu 12 bit 8K; test54: çok karo satırlı 8K (satır dilimli birleştirme).
     let mut streams: Vec<Vec<Vec<u8>>> = Vec::new();
     let t25 = argon.join("profile2_not_annexb_special/streams/test25.obu");
-    if t25.exists() {
+    if on_kosul::akis(
+        "threading_intra_frame::buyuk_karede_is_parcacigi_ve_kare_gecikmesi_matrisi_bit_ayni_zaman_asimli",
+        &t25,
+    ) {
         streams.push(read_packets(&t25));
     }
-    let t54 = argon.join("profile0_not_annexb/streams/test54.obu");
-    if t54.exists() {
+    let t54 = argon.join("profile0_not_annexb_special/streams/test54.obu");
+    if on_kosul::akis(
+        "threading_intra_frame::buyuk_karede_is_parcacigi_ve_kare_gecikmesi_matrisi_bit_ayni_zaman_asimli",
+        &t54,
+    ) {
         let mut p = read_packets(&t54);
         p.truncate(2);
         streams.push(p);

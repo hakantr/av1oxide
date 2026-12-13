@@ -11,6 +11,10 @@
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
 
+#[allow(dead_code)]
+#[path = "common/on_kosul.rs"]
+mod on_kosul;
+
 use av1oxide::api::{Config, Decoder, Packet};
 use av1oxide::decode::sbpipe::{
     akis_kare_sayisi, akis_kipi_ayarla, ayrik_kare_sayisi, ayrik_kipi_ayarla,
@@ -214,7 +218,7 @@ fn akislar() -> Vec<(String, Vec<Vec<u8>>)> {
     ];
     let mut v = Vec::new();
     for (ad, yol, n) in adaylar {
-        if yol.exists() {
+        if on_kosul::akis("m4c_iki_gecis::akislar", &yol) {
             let mut p = paketler(&yol);
             p.truncate(n);
             v.push((ad.to_string(), p));
@@ -314,7 +318,10 @@ fn iki_gecis_kipleri_bit_ayni() {
 fn bozuk_akista_iki_gecis_tek_gecisle_ayni() {
     let _k = SIRA.lock().unwrap_or_else(|e| e.into_inner());
     let td = kok().join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
-    if !td.exists() {
+    if !on_kosul::akis(
+        "m4c_iki_gecis::bozuk_akista_iki_gecis_tek_gecisle_ayni",
+        &td,
+    ) {
         return;
     }
     let mut temiz = paketler(&td);

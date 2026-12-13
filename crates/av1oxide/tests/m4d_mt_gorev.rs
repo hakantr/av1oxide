@@ -11,6 +11,10 @@
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
 
+#[allow(dead_code)]
+#[path = "common/on_kosul.rs"]
+mod on_kosul;
+
 use av1oxide::api::{Config, Decoder, Packet};
 use av1oxide::decode::sbpipe::{
     m4d_kisma_olcumu, m4d_mt_ayarla, m4d_mt_kare_sayisi, m4d_rezervasyon_olcumu,
@@ -145,7 +149,7 @@ fn akislar() -> Vec<(&'static str, Vec<Vec<u8>>)> {
     ];
     let mut v = Vec::new();
     for (ad, yol, n) in adaylar {
-        if yol.exists() {
+        if on_kosul::akis("m4d_mt_gorev::akislar", &yol) {
             let mut p = paketler(&yol);
             p.truncate(n);
             v.push((ad, p));
@@ -202,7 +206,10 @@ fn bozuk_akista_gorev_grafigi_tek_is_parcacigiyla_ayni() {
         ("ccvb_film_grain.ivf", 8),
     ] {
         let yol = td.join(ad);
-        if !yol.exists() {
+        if !on_kosul::akis(
+            "m4d_mt_gorev::bozuk_akista_gorev_grafigi_tek_is_parcacigiyla_ayni",
+            &yol,
+        ) {
             continue;
         }
         let mut temiz = paketler(&yol);
@@ -354,7 +361,10 @@ fn gorev_grafigi_butce_tepesi_belirlenimli_ve_rezervasyon_yeterli() {
 #[test]
 fn kareler_arasi_boru_hattinda_gorev_grafigi_kullanilmaz() {
     let yol = kok().join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
-    if !yol.exists() {
+    if !on_kosul::akis(
+        "m4d_mt_gorev::kareler_arasi_boru_hattinda_gorev_grafigi_kullanilmaz",
+        &yol,
+    ) {
         return;
     }
     let _k = SIRA.lock().unwrap_or_else(|e| e.into_inner());
@@ -402,7 +412,10 @@ fn kareler_arasi_boru_hattinda_gorev_grafigi_kullanilmaz() {
 #[test]
 fn gorev_grafigi_kucuk_karede_bellek_kismasi() {
     let yol = kok().join(".cache/dav1d-test-data/8-bit/features/redundant_frame_header.ivf");
-    if !yol.exists() {
+    if !on_kosul::akis(
+        "m4d_mt_gorev::gorev_grafigi_kucuk_karede_bellek_kismasi",
+        &yol,
+    ) {
         return;
     }
     let _k = SIRA.lock().unwrap_or_else(|e| e.into_inner());

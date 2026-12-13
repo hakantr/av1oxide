@@ -2,6 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "common/on_kosul.rs"]
+mod on_kosul;
+
 use std::path::{Path, PathBuf};
 
 use av1oxide::container::annexb::{AnnexBDemuxer, read_leb128};
@@ -354,7 +358,10 @@ fn ivf_parser_ve_reader_gercek_fixture_akislarinda_bit_birebir_md5_verir() {
 fn annexb_demuxer_gercek_argon_akislari_referans_md5_ile_birebir_eslesir() {
     let argon_root = workspace_root()
         .join(".cache/argon/extracted/argon_coveragetool_av1_base_and_extended_profiles_v2.1");
-    if !argon_root.exists() {
+    if !on_kosul::akis(
+        "container_readers::annexb_demuxer_gercek_argon_akislari_referans_md5_ile_birebir_eslesir",
+        &argon_root,
+    ) {
         return;
     }
 
@@ -363,8 +370,10 @@ fn annexb_demuxer_gercek_argon_akislari_referans_md5_ile_birebir_eslesir() {
         ("profile0_core", "test10041"),
         ("profile0_core", "test10046"),
         ("profile0_core", "test10051"),
-        ("profile1_core", "test10002"),
-        ("profile2_core", "test10003"),
+        // F0.9: önceki test10002/test10003 Argon kümesinde yok; sessizce atlanıyor ve
+        // test yalnız profil 0'ı sınıyordu. Var olan profil 1/2 akışlarıyla değiştirildi.
+        ("profile1_core", "test1007"),
+        ("profile2_core", "test10019"),
     ];
 
     let mut verified = 0usize;
@@ -377,7 +386,13 @@ fn annexb_demuxer_gercek_argon_akislari_referans_md5_ile_birebir_eslesir() {
             .join(suite)
             .join("md5_ref")
             .join(format!("{stem}.md5"));
-        if !obu_path.exists() || !md5_path.exists() {
+        if !on_kosul::akis(
+            "container_readers::annexb_demuxer_gercek_argon_akislari_referans_md5_ile_birebir_eslesir",
+            &obu_path,
+        ) || !on_kosul::akis(
+            "container_readers::annexb_demuxer_gercek_argon_akislari_referans_md5_ile_birebir_eslesir",
+            &md5_path,
+        ) {
             continue;
         }
         let raw = std::fs::read(&obu_path).expect("Argon .obu okunmalı");
@@ -407,7 +422,11 @@ fn annexb_demuxer_gercek_argon_akislari_referans_md5_ile_birebir_eslesir() {
         );
         verified += 1;
     }
-    assert!(verified >= 4, "en az 4 Argon Annex-B akışı doğrulanmalı");
+    assert_eq!(
+        verified,
+        cases.len(),
+        "bütün Argon Annex-B akışları (profil 0/1/2) doğrulanmalı"
+    );
 }
 
 #[test]

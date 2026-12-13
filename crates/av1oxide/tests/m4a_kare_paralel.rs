@@ -13,6 +13,10 @@
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
 
+#[allow(dead_code)]
+#[path = "common/on_kosul.rs"]
+mod on_kosul;
+
 use av1oxide::api::{Config, Decoder, Packet};
 use av1oxide::frame::{Frame, PlaneType};
 use std::path::{Path, PathBuf};
@@ -193,7 +197,7 @@ fn akislar() -> Vec<(String, Vec<Vec<u8>>)> {
     ];
     let mut v = Vec::new();
     for (ad, yol, n) in adaylar {
-        if yol.exists() {
+        if on_kosul::akis("m4a_kare_paralel::akislar", &yol) {
             let mut p = paketler(&yol);
             p.truncate(n);
             v.push((ad.to_string(), p));
@@ -271,7 +275,10 @@ fn kare_paralelligi_matrisi_bit_ayni_ve_kilitlenmez() {
 #[test]
 fn ucustaki_karelerle_reset_ve_drop_kilitlenmez() {
     let td = kok().join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
-    if !td.exists() {
+    if !on_kosul::akis(
+        "m4a_kare_paralel::ucustaki_karelerle_reset_ve_drop_kilitlenmez",
+        &td,
+    ) {
         return;
     }
     let mut p = paketler(&td);
@@ -315,7 +322,10 @@ fn ucustaki_karelerle_reset_ve_drop_kilitlenmez() {
 #[test]
 fn bozuk_akista_bagimlilar_kilitlenmez_ve_cikti_ayni() {
     let td = kok().join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
-    if !td.exists() {
+    if !on_kosul::akis(
+        "m4a_kare_paralel::bozuk_akista_bagimlilar_kilitlenmez_ve_cikti_ayni",
+        &td,
+    ) {
         return;
     }
     let mut temiz = paketler(&td);

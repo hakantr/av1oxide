@@ -129,14 +129,18 @@ fn depo_akislari_her_cpu_duzeyinde_dav1d_md5() {
 fn onbellek_akislari_her_cpu_duzeyinde_dav1d_md5() {
     // `.cache` depo kökündedir (crate dizininin iki üstü).
     let dizin = kok().join("../../.cache/dav1d-test-data");
-    if !dizin.exists() {
-        eprintln!("ATLANDI onbellek_akislari: .cache/dav1d-test-data yok");
+    if !common::on_kosul::akis(
+        "akis_dav1d_md5::onbellek_akislari_her_cpu_duzeyinde_dav1d_md5",
+        &dizin,
+    ) {
         return;
     }
     for (ad, beklenen) in ONBELLEK_AKISLARI {
         let yol = dizin.join(ad);
-        if !yol.exists() {
-            eprintln!("ATLANDI {ad}: önbellekte yok");
+        if !common::on_kosul::akis(
+            "akis_dav1d_md5::onbellek_akislari_her_cpu_duzeyinde_dav1d_md5",
+            &yol,
+        ) {
             continue;
         }
         for seviye in CpuLevel::ALL {

@@ -3,6 +3,10 @@
 
 #![allow(unsafe_code)]
 
+#[allow(dead_code)]
+#[path = "../../av1oxide/tests/common/on_kosul.rs"]
+mod on_kosul;
+
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::io::Cursor;
@@ -792,8 +796,13 @@ fn with_config_strict_threshold_sweep_never_exceeds_allocation_limit() {
         candidates
             .push(parent.join("av1oxide_planlar/avif_dogrulama/kaynaklar/libavif/tests/data"));
     }
-    let corpus_dir = candidates.into_iter().find(|p| p.exists());
+    let corpus_dir = candidates.iter().find(|p| p.exists()).cloned();
     let Some(corpus_dir) = corpus_dir else {
+        // F0.9: libavif test verisi yoksa sessiz dönme; `akis-yok` bildir.
+        on_kosul::akis(
+            "image_budget_precheck::with_config_strict_threshold_sweep_never_exceeds_allocation_limit",
+            &candidates[0],
+        );
         return;
     };
 

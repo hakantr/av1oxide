@@ -15,6 +15,10 @@
     not(feature = "msac-trace")
 ))]
 
+#[allow(dead_code)]
+#[path = "common/on_kosul.rs"]
+mod on_kosul;
+
 use av1oxide::api::{Config, Decoder, Packet};
 use std::path::{Path, PathBuf};
 
@@ -80,7 +84,10 @@ fn boru_hatti_kucuk_karede_kapali_buyuk_karede_acik() {
     }
     // 480p ccvb (4 SB satırı >= eşik): hat devreye girmeli (akış önbellekte yoksa atlanır).
     let buyuk = root.join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
-    if buyuk.exists() {
+    if on_kosul::akis(
+        "sbpipe_esik::boru_hatti_kucuk_karede_kapali_buyuk_karede_acik",
+        &buyuk,
+    ) {
         let mut p = paketler(&buyuk);
         p.truncate(40);
         let once = av1oxide::decode::sbpipe::kare_sayisi();

@@ -11,6 +11,10 @@
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
 
+#[allow(dead_code)]
+#[path = "common/on_kosul.rs"]
+mod on_kosul;
+
 use av1oxide::api::{Config, Decoder, Packet};
 use av1oxide::decode::sbpipe::{m4d_kare_sayisi, m4d_kipi_ayarla};
 use av1oxide::frame::{Frame, PlaneType};
@@ -144,7 +148,7 @@ fn akislar() -> Vec<(&'static str, Vec<Vec<u8>>)> {
     ];
     let mut v = Vec::new();
     for (ad, yol, n) in adaylar {
-        if yol.exists() {
+        if on_kosul::akis("m4d_st_duzen::akislar", &yol) {
             let mut p = paketler(&yol);
             p.truncate(n);
             v.push((ad, p));
@@ -204,7 +208,10 @@ fn bozuk_akista_st_duzeni_eski_duzenle_ayni() {
         ("ccvb_film_grain.ivf", 8),
     ] {
         let yol = td.join(ad);
-        if !yol.exists() {
+        if !on_kosul::akis(
+            "m4d_st_duzen::bozuk_akista_st_duzeni_eski_duzenle_ayni",
+            &yol,
+        ) {
             continue;
         }
         let mut temiz = paketler(&yol);
