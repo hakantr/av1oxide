@@ -345,3 +345,51 @@ fn gorev_grafigi_butce_tepesi_belirlenimli_ve_rezervasyon_yeterli() {
         );
     }
 }
+
+/// Görev grafiği yalnız `n_fc = 1`de: kareler arası boru hattında (`max_frame_delay = 2`) bellek
+/// sınırı verilince erken yayın kapanır ama kareler yine eski yoldan gider (sınırlı ve sınırsız
+/// koşu aynı yol; `allocation_peak` sınır olarak geçer).
+#[test]
+fn kareler_arasi_boru_hattinda_gorev_grafigi_kullanilmaz() {
+    let yol = kok().join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
+    if !yol.exists() {
+        return;
+    }
+    let _k = SIRA.lock().unwrap_or_else(|e| e.into_inner());
+    let mut p = paketler(&yol);
+    p.truncate(8);
+    m4d_mt_ayarla(1);
+    let coz_hat = |sinir: Option<usize>| -> (Vec<[u64; 3]>, usize) {
+        let mut dec = Decoder::new(Config {
+            n_threads: 4,
+            max_frame_delay: 2,
+            allocation_limit: sinir,
+            apply_grain: true,
+            output_invisible_frames: true,
+            ..Config::default()
+        })
+        .expect("çözücü");
+        let mut out = Vec::new();
+        for q in &p {
+            dec.send_packet(&Packet::new(q)).expect("paket");
+            while let Some(f) = dec.receive_frame().expect("kare") {
+                out.push(ozet(&f));
+            }
+        }
+        dec.flush();
+        while let Some(f) = dec.receive_frame().expect("kare") {
+            out.push(ozet(&f));
+        }
+        (out, dec.allocation_peak())
+    };
+    let once = m4d_mt_kare_sayisi();
+    let (cikti, tepe) = coz_hat(None);
+    let (c, _) = coz_hat(Some(tepe));
+    assert_eq!(c, cikti, "sınır = P çıktısı farklı");
+    assert_eq!(
+        m4d_mt_kare_sayisi(),
+        once,
+        "kareler arası boru hattında görev grafiği kullanıldı"
+    );
+    m4d_mt_ayarla(255);
+}

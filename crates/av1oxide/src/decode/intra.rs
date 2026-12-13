@@ -12864,6 +12864,10 @@ pub(crate) fn validate_frame_refs(
 /// kalan [`Error::Unsupported`] gerekçeleri yalnız eksik referans
 /// ("referans çözülmedi"), `show_existing_frame` (bu yola gelmez) ve geçersiz
 /// `seq.hbd`'dir; bu durumda **hiçbir çıktı üretilmez**.
+///
+/// `kare_hatti`: kareler arası boru hattında (`n_fc >= 2`) çağrıldı. Hatta bellek sınırı
+/// verildiğinde `erken` yoktur; görev grafiği yalnız `n_fc = 1`de kullanılır (sınırlı ve sınırsız
+/// koşu aynı yoldan gider: `allocation_peak` sözleşmesi).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_frame(
     seq: &SequenceHeader,
@@ -12878,6 +12882,7 @@ pub(crate) fn decode_frame(
     grain_hazirla: bool,
     cancel: Option<&Arc<core::sync::atomic::AtomicBool>>,
     erken: Option<ErkenIstegi<'_>>,
+    kare_hatti: bool,
 ) -> Result<DecodedFrame> {
     if hdr.show_existing_frame {
         return Err(Error::Unsupported("show_existing_frame"));
@@ -12999,18 +13004,23 @@ pub(crate) fn decode_frame(
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let st_duzen = false;
     // M4-D K4 adım 2 görev grafiği (`AV1OXIDE_M4D_MT=1`): paralel havuzda karo × SB satırı
-    // görevleri (bkz. `gorev_karesi`). `max_frame_delay = 1` (erken yayın yok) karelerinde. Bellek
-    // sınırı verilmiş ve verilmemiş koşular aynı yoldan gider: görevlerin belleği kare başında
-    // belirlenimli olarak defterden ayrılır (`gorev_karesi` modül belgesi, bellek bütçesi).
+    // görevleri (bkz. `gorev_karesi`). Yalnız `n_fc = 1` karelerinde (kareler arası boru hattında
+    // değil: hatta erken yayın yalnız sınırsız koşuda olduğundan sınırlı koşu başka yoldan giderdi).
+    // Bellek sınırı verilmiş ve verilmemiş koşular aynı yoldan gider: görevlerin belleği kare
+    // başında belirlenimli olarak defterden ayrılır (`gorev_karesi` modül belgesi, bellek bütçesi).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     let gorevli = pool.is_parallel()
+        && !kare_hatti
         && !trace_active
         && !iki_gecis
         && !probe::enabled()
         && erken.is_none()
         && gorev_karesi::uygun(hdr, seq.sb128);
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-    let gorevli = false;
+    let gorevli = {
+        let _ = kare_hatti;
+        false
+    };
     let mut dec = Dec::new(
         seq,
         hdr,

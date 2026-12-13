@@ -1812,6 +1812,7 @@ impl Decoder {
                     && crate::decode::filmgrain::has_grain(&header.film_grain.data),
                 Some(&self.cancel_flag),
                 None,
+                false,
             )
         });
         self.tepe_kat(&butce);
@@ -2531,6 +2532,7 @@ impl Decoder {
                         seq_hdr: seq_arc_w.clone(),
                         origin_task_id: task_worker.task_id,
                     }),
+                    true,
                 )?;
                 drop(tiles);
                 drop(resolved_refs);
