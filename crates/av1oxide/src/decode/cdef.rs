@@ -688,12 +688,9 @@ pub(crate) fn apply(
         BitDepth::Ten => CdefBitDepth::B10,
         BitDepth::Twelve => CdefBitDepth::B12,
     };
-    let bpp = bd.bytes_per_sample();
     let bitdepth_min_8 = bit_depth.min_8();
     let damping = u32::from(cdef.damping) + bitdepth_min_8;
     let has_chroma = chroma.has_chroma();
-    let (ss_hor, ss_ver) = chroma.chroma_shift();
-    let (ss_hor, ss_ver) = (ss_hor as usize, ss_ver as usize);
     let uv_idx = match chroma {
         ChromaFormat::C444 => 0,
         ChromaFormat::C422 => 1,
@@ -714,68 +711,6 @@ pub(crate) fn apply(
     let uv_stride = pic.stride[1];
 
     let n_bands = (bh + 1) >> 1;
-    if pool.is_parallel() && n_bands > 1 && trace.is_none() {
-        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        if n_bands >= 8 && bw.saturating_mul(bh) >= 4096 {
-            return apply_parallel_inplace(
-                pic,
-                cdef,
-                chroma,
-                bit_depth,
-                bpp,
-                bitdepth_min_8,
-                damping,
-                has_chroma,
-                ss_hor,
-                ss_ver,
-                uv_size,
-                uv_dir,
-                dir_fn,
-                fb_y,
-                fb_uv,
-                paketli8,
-                bw,
-                bh,
-                n_planes,
-                y_stride,
-                uv_stride,
-                n_bands,
-                state,
-                tools,
-                butce,
-                pool,
-            );
-        }
-        return apply_parallel_bands(
-            pic,
-            cdef,
-            chroma,
-            bit_depth,
-            bpp,
-            bitdepth_min_8,
-            damping,
-            has_chroma,
-            ss_hor,
-            ss_ver,
-            uv_size,
-            uv_dir,
-            dir_fn,
-            fb_y,
-            fb_uv,
-            paketli8,
-            bw,
-            bh,
-            n_planes,
-            y_stride,
-            uv_stride,
-            n_bands,
-            state,
-            tools,
-            butce,
-            pool,
-        );
-    }
-
     let ortak = SiraliOrtak {
         cdef,
         chroma,
@@ -797,25 +732,39 @@ pub(crate) fn apply(
         uv_stride,
         n_bands,
     };
-    match (bpp, ss_hor, ss_ver) {
-        (1, 1, 1) => {
-            apply_sirali::<1, 1, 1>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (1, 1, 0) => {
-            apply_sirali::<1, 1, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (1, 0, 0) => {
-            apply_sirali::<1, 0, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (2, 1, 1) => {
-            apply_sirali::<2, 1, 1>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (2, 1, 0) => {
-            apply_sirali::<2, 1, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
-        (2, 0, 0) => {
-            apply_sirali::<2, 0, 0>(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
-        }
+    // Küçük karelerde (8 banttan az ya da 4096 4×4 birimden küçük) bölgelere bölmek kazandırmaz.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    if pool.is_parallel() && trace.is_none() && n_bands >= 8 && bw.saturating_mul(bh) >= 4096 {
+        return apply_parallel_bolgeler(ortak, pic, state, tools, frame_no, butce, pool);
+    }
+    #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+    let _ = pool;
+    sirali_cagir(&ortak, pic, state, tools, frame_no, butce, trace.as_ref())
+}
+
+/// Sıralı CDEF'i karenin bayt/piksel ve kroma alt örnekleme düzenine göre çağırır.
+fn sirali_cagir(
+    ortak: &SiraliOrtak<'_>,
+    pic: &mut PicBuf,
+    state: &CdefState,
+    tools: &mut ToolCounts,
+    frame_no: u32,
+    butce: &crate::frame::butce::Butce,
+    trace: Option<&TraceCfg>,
+) -> crate::error::Result<()> {
+    let bpp = if ortak.bit_depth == CdefBitDepth::B8 {
+        1
+    } else {
+        2
+    };
+    let (ss_hor, ss_ver) = ortak.chroma.chroma_shift();
+    match (bpp, ss_hor as usize, ss_ver as usize) {
+        (1, 1, 1) => apply_sirali::<1, 1, 1>(ortak, pic, state, tools, frame_no, butce, trace),
+        (1, 1, 0) => apply_sirali::<1, 1, 0>(ortak, pic, state, tools, frame_no, butce, trace),
+        (1, 0, 0) => apply_sirali::<1, 0, 0>(ortak, pic, state, tools, frame_no, butce, trace),
+        (2, 1, 1) => apply_sirali::<2, 1, 1>(ortak, pic, state, tools, frame_no, butce, trace),
+        (2, 1, 0) => apply_sirali::<2, 1, 0>(ortak, pic, state, tools, frame_no, butce, trace),
+        (2, 0, 0) => apply_sirali::<2, 0, 0>(ortak, pic, state, tools, frame_no, butce, trace),
         (b, h, v) => unreachable!("CDEF: desteklenmeyen düzen bpp={b} ss=({h},{v})"),
     }
 }
@@ -1854,31 +1803,6 @@ fn apply_sirali_aralik<'b, const BPP: usize, const SSH: usize, const SSV: usize>
     })
 }
 
-/// `fb` çağrısı; 8 bpc AVX512ICL'de paketli çekirdeğe doğrudan
-/// (bkz. [`filter_block_inplace`]).
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-fn fb_cagir(
-    fb: CdefFilterFn,
-    paketli8: Option<crate::dsp::CdefSbToken>,
-    dst: &mut [u8],
-    stride: usize,
-    left: &[u8],
-    top: &[u8],
-    bottom: &[u8],
-    params: CdefFilterParams,
-) {
-    #[cfg(target_arch = "x86_64")]
-    if let Some(t) = paketli8 {
-        return crate::dsp::x86::cdef_avx512::suz_dogrudan(
-            t, dst, stride, left, top, bottom, params,
-        );
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    let _ = paketli8;
-    fb(dst, stride, left, top, bottom, params);
-}
-
 /// Dilim sonundaki sağ-alt köşe bloğunda (`dst_slice.len() < (h - 1) * stride + (w + 2) * bpp`)
 /// CDEF SIMD sözleşmesini bozmadan küçük yığın tamponu üzerinden filtreler;
 /// diğer tüm bloklarda doğrudan `fb(dst_slice, stride, ...)` çağırır (`5.C.1`).
@@ -1996,130 +1920,47 @@ fn filter_block_corner(
     }
 }
 
-/// 8-satırlık CDEF bantlarını `pic.data` üzerinde doğrudan yerinde (`in-place`)
-/// ve sıfır-kopya `split_at_mut` şeritleriyle paralel süzer (`5.C.1`).
-///
-/// Yalnızca şerit sınırlarındaki 2+2 komşu satır (`~2 MiB`) önceden yedeklenir;
-/// tam kare kopyası (`~99 MiB`) ve seri geri birleştirme tamamen ortadan kalkar.
+/// Kareyi bitişik bant bölgelerine ayırıp bölgeleri paralel süzer (sıralı yolun bölge biçimi,
+/// [`CdefAkis::bolge`]; görev grafiğiyle aynı çekirdek). Kopya hacmi sıralı yolla aynıdır: bant
+/// başına yalnız alt komşu varken iki satır yedeği (dav1d `backup2lines`). Ayrıca bölge sınırı başına
+/// düzlem başına dört satır dikiş yedeği ve bölgenin son bandı için bir bant + iki satırlık dikiş
+/// kopyası gelir. İşçi alınamazsa, ya da düzlem uzunlukları bant ızgarasını karşılamıyorsa,
+/// sıralı yol kullanılır.
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-// Satır dışı: `apply` içine açılınca (apply_sirali gövdelerinin satır içi açılmasından sonra
-// devasa bir çerçeve) işçi kapanışı vq002_t8'de ~%35 daha çok örnek topluyor (kare başına
-// ~0,35 ms duvar); ayrı çerçevede kapanış eski hızına döner.
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
-fn apply_parallel_inplace(
+fn apply_parallel_bolgeler<'o>(
+    ortak: SiraliOrtak<'o>,
     pic: &mut PicBuf,
-    cdef: &crate::bitstream::frame_header::CdefParams,
-    chroma: ChromaFormat,
-    bit_depth: CdefBitDepth,
-    bpp: usize,
-    bitdepth_min_8: u32,
-    damping: u32,
-    has_chroma: bool,
-    ss_hor: usize,
-    ss_ver: usize,
-    uv_size: CdefBlockSize,
-    uv_dir: &'static [u8; 8],
-    dir_fn: crate::dsp::cdef::CdefDirFn,
-    fb_y: CdefFilterFn,
-    fb_uv: CdefFilterFn,
-    paketli8: Option<crate::dsp::CdefSbToken>,
-    bw: usize,
-    bh: usize,
-    n_planes: usize,
-    y_stride: usize,
-    uv_stride: usize,
-    n_bands: usize,
     state: &CdefState,
     tools: &mut ToolCounts,
-    butce: &crate::frame::butce::Butce,
+    frame_no: u32,
+    butce: &'o crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
 ) -> crate::error::Result<()> {
-    use crate::frame::butce::dolu_vec;
-
-    let guard = pool.acquire_scope_workers(pool.n_threads().saturating_sub(1));
-    let total_threads = guard.total_threads();
-    if total_threads <= 1 {
-        drop(guard);
-        return apply_parallel_bands(
-            pic,
-            cdef,
-            chroma,
-            bit_depth,
-            bpp,
-            bitdepth_min_8,
-            damping,
-            has_chroma,
-            ss_hor,
-            ss_ver,
-            uv_size,
-            uv_dir,
-            dir_fn,
-            fb_y,
-            fb_uv,
-            paketli8,
-            bw,
-            bh,
-            n_planes,
-            y_stride,
-            uv_stride,
-            n_bands,
-            state,
-            tools,
-            butce,
-            pool,
-        );
-    }
-
-    let n_chunks = (total_threads * 2).clamp(2, n_bands);
-    let prefix = 2 * bpp;
+    let n_bands = ortak.n_bands;
+    let n_planes = ortak.n_planes;
+    let ss_ver = ortak.chroma.chroma_shift().1 as usize;
+    let (y_stride, uv_stride) = (ortak.y_stride, ortak.uv_stride);
     let plane_stride = |p: usize| if p == 0 { y_stride } else { uv_stride };
     let plane_h = |p: usize| if p == 0 { 8usize } else { 8usize >> ss_ver };
-    let plane_y = |p: usize, by4: usize| {
-        if p == 0 { by4 * 4 } else { (by4 * 4) >> ss_ver }
-    };
-
-    // Düzlem dilim uzunluklarını doğrula.
-    for p in 0..n_planes {
-        let need_bytes = n_bands * plane_h(p) * plane_stride(p);
-        if pic.data[p].len() < need_bytes {
-            drop(guard);
-            return apply_parallel_bands(
-                pic,
-                cdef,
-                chroma,
-                bit_depth,
-                bpp,
-                bitdepth_min_8,
-                damping,
-                has_chroma,
-                ss_hor,
-                ss_ver,
-                uv_size,
-                uv_dir,
-                dir_fn,
-                fb_y,
-                fb_uv,
-                paketli8,
-                bw,
-                bh,
-                n_planes,
-                y_stride,
-                uv_stride,
-                n_bands,
-                state,
-                tools,
-                butce,
-                pool,
-            );
-        }
+    let sigar = (0..n_planes).all(|p| {
+        n_bands
+            .checked_mul(plane_h(p) * plane_stride(p))
+            .is_some_and(|n| n <= pic.data[p].len())
+    });
+    let guard = pool.acquire_scope_workers(pool.n_threads().saturating_sub(1));
+    let total_threads = guard.total_threads();
+    if total_threads <= 1 || !sigar {
+        drop(guard);
+        return sirali_cagir(&ortak, pic, state, tools, frame_no, butce, None);
     }
 
-    struct CdefTempBudgetGuard<'a> {
+    struct MetaBudgetGuard<'a> {
         butce: &'a crate::frame::butce::Butce,
         bytes: usize,
     }
-    impl Drop for CdefTempBudgetGuard<'_> {
+    impl Drop for MetaBudgetGuard<'_> {
         fn drop(&mut self) {
             if self.bytes > 0 {
                 self.butce.birak(self.bytes);
@@ -2127,1100 +1968,203 @@ fn apply_parallel_inplace(
         }
     }
 
-    struct InplaceChunk<'a> {
-        band_start: usize,
-        band_end: usize,
-        dst: [&'a mut [u8]; 3],
-        seam_top: [&'a [u8]; 3],
-        seam_bot: [&'a [u8]; 3],
+    struct Bolge<'p> {
+        bands: core::ops::Range<usize>,
+        win: PicWin<'p>,
+        /// Bölge dizini: üst dikişi sınır `sinir - 1` (ilk bölgede yok), alt dikişi sınır `sinir`
+        /// (son bölgede yok).
+        sinir: usize,
     }
 
-    // 1. Paralel yerinde yazma başlamadan önce şerit sınırlarının 2 üst + 2 alt
-    // filtre öncesi satırlarını kaydet (kalıcı thread'de yaşar ve düşer; scoped
-    // işçilerde 0 alloc / 0 free).
-    let mut actual_chunks = 0usize;
-    let mut seam_bytes = 0usize;
-    for c in 0..n_chunks {
-        let band_start = (c * n_bands) / n_chunks;
-        let band_end = ((c + 1) * n_bands) / n_chunks;
-        if band_start >= band_end {
-            continue;
-        }
-        actual_chunks += 1;
-        let by0 = band_start * 2;
-        let by1 = band_end * 2;
-        if by0 > 0 {
-            for p in 0..n_planes {
-                seam_bytes = seam_bytes.saturating_add(prefix + 2 * plane_stride(p));
-            }
-        }
-        if by1 < bh {
-            for p in 0..n_planes {
-                seam_bytes = seam_bytes.saturating_add(prefix + 2 * plane_stride(p));
-            }
-        }
+    struct Isci<'a> {
+        k: CdefKaynak<'a>,
+        tools: ToolCounts,
+        hata: Option<crate::error::Error>,
     }
-    let n_workers = total_threads.min(actual_chunks).max(1);
-    let one_worker_buf_bytes = 3 * ((prefix + 2 * y_stride) + 2 * (prefix + 2 * uv_stride));
-    let vec_meta_bytes = actual_chunks.saturating_mul(
-        core::mem::size_of::<(usize, usize)>()
-            + 2 * core::mem::size_of::<[Vec<u8>; 3]>()
-            + core::mem::size_of::<InplaceChunk<'_>>(),
-    );
-    // Tüm `n_workers` işçinin 9'ar satır tamponunu, şerit dikiş yedeklerini ve görev vektörlerini deftere işle.
-    let extra_cdef_bytes = seam_bytes
-        .saturating_add(n_workers.saturating_mul(one_worker_buf_bytes))
-        .saturating_add(vec_meta_bytes);
-    butce.ayir(extra_cdef_bytes)?;
-    let _cdef_budget_guard = CdefTempBudgetGuard {
+
+    let n_chunks = (total_threads * 2).clamp(2, n_bands);
+    let n_workers = total_threads.min(n_chunks);
+    let meta_bytes = n_chunks
+        .saturating_mul(
+            core::mem::size_of::<Bolge<'_>>()
+                + core::mem::size_of::<[crate::frame::butce::Gecici<'_, u8>; 3]>(),
+        )
+        .saturating_add(n_workers.saturating_mul(core::mem::size_of::<Isci<'_>>()));
+    butce.ayir(meta_bytes)?;
+    let _meta_guard = MetaBudgetGuard {
         butce,
-        bytes: extra_cdef_bytes,
+        bytes: meta_bytes,
     };
 
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    ranges
-        .try_reserve_exact(actual_chunks)
+    // 1. Bölge sınırlarının filtre öncesi dört satırı (sınırın üstünde iki, altında iki):
+    // üst bölgenin son bandı alt iki satırı, alt bölgenin ilk bandı üst iki satırı buradan okur.
+    let sinir_bandi = |c: usize| (c * n_bands) / n_chunks;
+    let mut dikisler: Vec<[crate::frame::butce::Gecici<'_, u8>; 3]> = Vec::new();
+    dikisler.try_reserve_exact(n_chunks - 1).map_err(|_| {
+        crate::error::Error::AllocationFailed {
+            requested: (n_chunks - 1)
+                * core::mem::size_of::<[crate::frame::butce::Gecici<'_, u8>; 3]>(),
+        }
+    })?;
+    for c in 1..n_chunks {
+        let band = sinir_bandi(c);
+        let mk = |p: usize| -> crate::error::Result<crate::frame::butce::Gecici<'_, u8>> {
+            if p >= n_planes {
+                return butce.gecici(0, 0u8);
+            }
+            let st = plane_stride(p);
+            let y = band * plane_h(p);
+            let mut buf = butce.gecici(4 * st, 0u8)?;
+            buf.copy_from_slice(&pic.data[p][(y - 2) * st..(y + 2) * st]);
+            Ok(buf)
+        };
+        dikisler.push([mk(0)?, mk(1)?, mk(2)?]);
+    }
+
+    // 2. Düzlemleri bölge pencerelerine ayır (`split_at_mut`; son bölge düzlemin kalanını alır).
+    let geo = (
+        pic.stride,
+        pic.width,
+        pic.height,
+        pic.cw,
+        pic.ch,
+        pic.bpp,
+        pic.has_chroma,
+        pic.ss_ver,
+    );
+    let [y_plane, u_plane, v_plane] = &mut pic.data;
+    let mut kalan: [&mut [u8]; 3] = [
+        y_plane.as_mut_slice(),
+        u_plane.as_mut_slice(),
+        v_plane.as_mut_slice(),
+    ];
+    let mut bolgeler: Vec<Bolge<'_>> = Vec::new();
+    bolgeler
+        .try_reserve_exact(n_chunks)
         .map_err(|_| crate::error::Error::AllocationFailed {
-            requested: actual_chunks * core::mem::size_of::<(usize, usize)>(),
+            requested: n_chunks * core::mem::size_of::<Bolge<'_>>(),
         })?;
     for c in 0..n_chunks {
-        let band_start = (c * n_bands) / n_chunks;
-        let band_end = ((c + 1) * n_bands) / n_chunks;
-        if band_start >= band_end {
+        let (b0, b1) = (sinir_bandi(c), sinir_bandi(c + 1));
+        let son = c + 1 == n_chunks;
+        let mut data: [&mut [u8]; 3] = [&mut [], &mut [], &mut []];
+        let mut row0 = [0usize; 3];
+        for p in 0..3 {
+            let parca = core::mem::take(&mut kalan[p]);
+            if p >= n_planes {
+                kalan[p] = parca;
+                continue;
+            }
+            row0[p] = b0 * plane_h(p);
+            let n = if son {
+                parca.len()
+            } else {
+                (b1 - b0) * plane_h(p) * plane_stride(p)
+            };
+            let (bas, geri) = parca.split_at_mut(n);
+            data[p] = bas;
+            kalan[p] = geri;
+        }
+        bolgeler.push(Bolge {
+            bands: b0..b1,
+            win: PicWin {
+                data,
+                row0,
+                stride: geo.0,
+                width: geo.1,
+                height: geo.2,
+                cw: geo.3,
+                ch: geo.4,
+                bpp: geo.5,
+                has_chroma: geo.6,
+                ss_ver: geo.7,
+            },
+            sinir: c,
+        });
+    }
+    // Kuyruk sondan alır: bölgeleri ters çevir ki işçiler kareyi yukarıdan aşağı süzsün.
+    bolgeler.reverse();
+
+    // 3. İşçi tamponları çağıran iş parçacığında ayrılır (kapsamlı işçiler ayırma yapmaz).
+    let akis = CdefAkis { ortak, durum: None };
+    let mut isciler: Vec<Isci<'_>> = Vec::new();
+    isciler
+        .try_reserve_exact(n_workers)
+        .map_err(|_| crate::error::Error::AllocationFailed {
+            requested: n_workers * core::mem::size_of::<Isci<'_>>(),
+        })?;
+    for _ in 0..n_workers {
+        isciler.push(Isci {
+            k: akis.kaynak_ayir(butce)?,
+            tools: ToolCounts::default(),
+            hata: None,
+        });
+    }
+
+    let kuyruk = crate::sync::Mutex::new(bolgeler);
+    // Sınır `i` (bölge `i` ile `i + 1` arası) dikişinin üst yarısı (sınırın üstündeki iki satır:
+    // alt bölgenin `ust`u) ya da alt yarısı (altındaki iki satır: üst bölgenin `alt`ı).
+    let dikis = |i: usize, alt_yari: bool| -> [&[u8]; 3] {
+        let d = &dikisler[i];
+        let a = |p: usize| -> &[u8] {
+            let st = plane_stride(p);
+            if p >= n_planes {
+                &[]
+            } else if alt_yari {
+                &d[p][2 * st..]
+            } else {
+                &d[p][..2 * st]
+            }
+        };
+        [a(0), a(1), a(2)]
+    };
+    let calis = |w: &mut Isci<'o>| loop {
+        let Some(mut b) = kuyruk.lock().pop() else {
+            break;
+        };
+        if w.hata.is_some() {
             continue;
         }
-        ranges.push((band_start, band_end));
-    }
-
-    let mut seam_tops: Vec<[Vec<u8>; 3]> = Vec::new();
-    seam_tops.try_reserve_exact(actual_chunks).map_err(|_| {
-        crate::error::Error::AllocationFailed {
-            requested: actual_chunks * core::mem::size_of::<[Vec<u8>; 3]>(),
-        }
-    })?;
-    let mut seam_bots: Vec<[Vec<u8>; 3]> = Vec::new();
-    seam_bots.try_reserve_exact(actual_chunks).map_err(|_| {
-        crate::error::Error::AllocationFailed {
-            requested: actual_chunks * core::mem::size_of::<[Vec<u8>; 3]>(),
-        }
-    })?;
-    for &(band_start, band_end) in &ranges {
-        let by0 = band_start * 2;
-        let by1 = band_end * 2;
-        let mut st = [Vec::new(), Vec::new(), Vec::new()];
-        let mut sb = [Vec::new(), Vec::new(), Vec::new()];
-        if by0 > 0 {
-            for p in 0..n_planes {
-                let stride = plane_stride(p);
-                let y0 = plane_y(p, by0);
-                let mut buf = dolu_vec(prefix + 2 * stride, 0u8)?;
-                let src = &pic.data[p];
-                for r in 0..2 {
-                    let so = (y0 - 2 + r) * stride;
-                    let dof = prefix + r * stride;
-                    buf[dof..dof + stride].copy_from_slice(&src[so..so + stride]);
-                }
-                st[p] = buf;
-            }
-        }
-        if by1 < bh {
-            for p in 0..n_planes {
-                let stride = plane_stride(p);
-                let y1 = plane_y(p, by1);
-                let mut buf = dolu_vec(prefix + 2 * stride, 0u8)?;
-                let src = &pic.data[p];
-                for r in 0..2 {
-                    let so = (y1 + r) * stride;
-                    let dof = prefix + r * stride;
-                    buf[dof..dof + stride].copy_from_slice(&src[so..so + stride]);
-                }
-                sb[p] = buf;
-            }
-        }
-        seam_tops.push(st);
-        seam_bots.push(sb);
-    }
-
-    // 2. `pic.data[0..3]` düzlemlerini `split_at_mut` ile ayrık şeritlere böl.
-    let [y_plane, u_plane, v_plane] = &mut pic.data;
-    let mut rem_y = y_plane.as_mut_slice();
-    let mut rem_u = u_plane.as_mut_slice();
-    let mut rem_v = v_plane.as_mut_slice();
-
-    let mut chunks: Vec<InplaceChunk<'_>> = Vec::new();
-    chunks
-        .try_reserve_exact(actual_chunks)
-        .map_err(|_| crate::error::Error::AllocationFailed {
-            requested: actual_chunks * core::mem::size_of::<InplaceChunk<'_>>(),
-        })?;
-    for (ci, ((band_start, band_end), (st, sb))) in ranges
-        .into_iter()
-        .zip(seam_tops.iter().zip(seam_bots.iter()))
-        .enumerate()
-    {
-        let chunk_bands = band_end - band_start;
-        let is_last = ci + 1 == actual_chunks;
-        let y_bytes = if is_last {
-            rem_y.len()
-        } else {
-            chunk_bands * 8 * y_stride
-        };
-        let (dy, ry) = rem_y.split_at_mut(y_bytes);
-        rem_y = ry;
-        let (du, dv) = if has_chroma {
-            let uv_bytes = if is_last {
-                rem_u.len()
-            } else {
-                chunk_bands * (8 >> ss_ver) * uv_stride
-            };
-            let (bu, ru) = rem_u.split_at_mut(uv_bytes);
-            rem_u = ru;
-            let (bv, rv) = rem_v.split_at_mut(if is_last { rem_v.len() } else { uv_bytes });
-            rem_v = rv;
-            (bu, bv)
-        } else {
-            (&mut [][..], &mut [][..])
-        };
-        chunks.push(InplaceChunk {
-            band_start,
-            band_end,
-            dst: [dy, du, dv],
-            seam_top: [st[0].as_slice(), st[1].as_slice(), st[2].as_slice()],
-            seam_bot: [sb[0].as_slice(), sb[1].as_slice(), sb[2].as_slice()],
-        });
-    }
-
-    let noskip = state.noskip.as_slice();
-    let idx64 = state.idx64.as_slice();
-    let sb64w = state.sb64w;
-    let noskip_stride = state.noskip_stride;
-    let cdef_hdr = *cdef;
-
-    // İşçi başına geçici satır tamponlarını çağıran (kalıcı) iş parçacığında
-    // önceden ayır: scoped işçiler `0 alloc / 0 free` çalıştığından yeni
-    // glibc malloc arenası açılmaz (RSS kararlılığı).
-    struct WorkerScratchBufs {
-        top_cur: [Vec<u8>; 3],
-        top_next: [Vec<u8>; 3],
-        bot_buf: [Vec<u8>; 3],
-        tools: ToolCounts,
-    }
-    let n_workers = total_threads.min(actual_chunks).max(1);
-    let mut worker_bufs: Vec<WorkerScratchBufs> = Vec::new();
-    worker_bufs.try_reserve_exact(n_workers).map_err(|_| {
-        crate::error::Error::AllocationFailed {
-            requested: n_workers * core::mem::size_of::<WorkerScratchBufs>(),
-        }
-    })?;
-    for _ in 0..n_workers {
-        worker_bufs.push(WorkerScratchBufs {
-            top_cur: [
-                dolu_vec(prefix + 2 * y_stride, 0u8)?,
-                dolu_vec(prefix + 2 * uv_stride, 0u8)?,
-                dolu_vec(prefix + 2 * uv_stride, 0u8)?,
-            ],
-            top_next: [
-                dolu_vec(prefix + 2 * y_stride, 0u8)?,
-                dolu_vec(prefix + 2 * uv_stride, 0u8)?,
-                dolu_vec(prefix + 2 * uv_stride, 0u8)?,
-            ],
-            bot_buf: [
-                dolu_vec(prefix + 2 * y_stride, 0u8)?,
-                dolu_vec(prefix + 2 * uv_stride, 0u8)?,
-                dolu_vec(prefix + 2 * uv_stride, 0u8)?,
-            ],
-            tools: ToolCounts::default(),
-        });
-    }
-
-    let queue = crate::sync::Mutex::new(chunks);
-
-    let run_worker = |wb: &mut WorkerScratchBufs| {
-        let local_tools = &mut wb.tools;
-        let top_cur = &mut wb.top_cur;
-        let top_next = &mut wb.top_next;
-        let bot_buf = &mut wb.bot_buf;
-        let mut left_bak = [[0u8; 32]; 3];
-        let mut right_save = [[0u8; 32]; 3];
-
-        loop {
-            let Some(chunk) = queue.lock().pop() else {
-                break;
-            };
-            // İlk bandın üst iki satırı: chunk başlangıç dikiş yedeğinden yükle.
-            if chunk.band_start > 0 {
-                for p in 0..n_planes {
-                    top_cur[p].copy_from_slice(chunk.seam_top[p]);
-                }
-            }
-
-            for band in chunk.band_start..chunk.band_end {
-                let local_band = band - chunk.band_start;
-                let band_y_off = [
-                    local_band * 8 * y_stride,
-                    local_band * (8 >> ss_ver) * uv_stride,
-                    local_band * (8 >> ss_ver) * uv_stride,
-                ];
-                let by = band * 2;
-                let have_top = by > 0;
-                let have_bottom = by + 2 < bh;
-                let is_last_in_chunk = band + 1 == chunk.band_end;
-
-                // Sonraki bant için bu bandın filtre öncesi son iki satırını yedekle;
-                // alt iki satır chunk içindeyse canlıdan, son bantta ise dikiş yedeğinden al.
-                for p in 0..n_planes {
-                    let stride = if p == 0 { y_stride } else { uv_stride };
-                    let h = if p == 0 { 8usize } else { 8usize >> ss_ver };
-                    if !is_last_in_chunk {
-                        let base = band_y_off[p];
-                        for r in 0..2 {
-                            let so = base + (h - 2 + r) * stride;
-                            let dof = prefix + r * stride;
-                            top_next[p][dof..dof + stride]
-                                .copy_from_slice(&chunk.dst[p][so..so + stride]);
-                        }
-                        if have_bottom {
-                            for r in 0..2 {
-                                let so = base + (h + r) * stride;
-                                let dof = prefix + r * stride;
-                                bot_buf[p][dof..dof + stride]
-                                    .copy_from_slice(&chunk.dst[p][so..so + stride]);
-                            }
-                        }
-                    } else if have_bottom {
-                        bot_buf[p].copy_from_slice(chunk.seam_bot[p]);
-                    }
-                }
-
-                let mut band_edges = CdefEdgeFlags::NONE;
-                if have_top {
-                    band_edges = band_edges.union(CdefEdgeFlags::HAVE_TOP);
-                }
-                if have_bottom {
-                    band_edges = band_edges.union(CdefEdgeFlags::HAVE_BOTTOM);
-                }
-
-                let sb64y = by >> 4;
-                let mut prev_saved = [false; 2];
-                for sbx in 0..sb64w {
-                    let row = sb64y * sb64w + sbx;
-                    let idx_raw = idx64.get(row).copied().unwrap_or(-1);
-                    let Some(idx) = usize::try_from(idx_raw)
-                        .ok()
-                        .filter(|&i| i < cdef_hdr.y_strength.len())
-                    else {
-                        local_tools.cdef_skipped64 += 1;
-                        prev_saved = [false; 2];
-                        continue;
-                    };
-                    let y_lvl = cdef_hdr.y_strength[idx];
-                    let uv_lvl = if has_chroma {
-                        cdef_hdr.uv_strength[idx]
-                    } else {
-                        0
-                    };
-                    if y_lvl == 0 && uv_lvl == 0 {
-                        local_tools.cdef_skipped64 += 1;
-                        prev_saved = [false; 2];
-                        continue;
-                    }
-                    let y_pri_lvl = (i32::from(y_lvl) >> 2) << bitdepth_min_8;
-                    let mut y_sec_lvl = i32::from(y_lvl & 3);
-                    y_sec_lvl += i32::from(y_sec_lvl == 3);
-                    y_sec_lvl <<= bitdepth_min_8;
-                    let uv_pri_lvl = (i32::from(uv_lvl) >> 2) << bitdepth_min_8;
-                    let mut uv_sec_lvl = i32::from(uv_lvl & 3);
-                    uv_sec_lvl += i32::from(uv_sec_lvl == 3);
-                    uv_sec_lvl <<= bitdepth_min_8;
-
-                    let bx_end = ((sbx + 1) << 4).min(bw);
-                    let noskip_at = |bx: usize| {
-                        noskip
-                            .get((by >> 1) * noskip_stride + (bx >> 1))
-                            .copied()
-                            .unwrap_or(0)
-                            != 0
-                    };
-                    // Yönler süper blok başına önceden (bkz. sıralı yol).
-                    let mut yonler = [(0u8, 0u32); 8];
-                    if y_pri_lvl != 0 || uv_pri_lvl != 0 {
-                        let mut b = sbx << 4;
-                        while b < bx_end {
-                            if noskip_at(b) {
-                                let off = band_y_off[0] + (b * 4) * bpp;
-                                let res = crate::dsp::profil_olc!(
-                                    CdefDir,
-                                    dir_fn(&chunk.dst[0][off..], y_stride, bit_depth)
-                                );
-                                yonler[(b - (sbx << 4)) >> 1] = (res.dir, res.var);
-                            }
-                            b += 2;
-                        }
-                    }
-                    let mut bx = sbx << 4;
-                    while bx < bx_end {
-                        let have_left = bx > 0;
-                        let have_right = bx + 2 < bw;
-                        let noskip_ok = noskip_at(bx);
-                        if !noskip_ok {
-                            local_tools.cdef_skipped8 += 1;
-                            prev_saved = [false; 2];
-                            bx += 2;
-                            continue;
-                        }
-
-                        let flag = [y_lvl != 0, has_chroma && uv_lvl != 0];
-                        if have_left {
-                            for p in 0..n_planes {
-                                let group = usize::from(p != 0);
-                                let h = if p == 0 { 8usize } else { 8usize >> ss_ver };
-                                if prev_saved[group] {
-                                    left_bak[p] = right_save[p];
-                                } else {
-                                    let stride = if p == 0 { y_stride } else { uv_stride };
-                                    let x0 = (if p == 0 { bx * 4 } else { (bx * 4) >> ss_hor }) - 2;
-                                    for r in 0..h {
-                                        let so = band_y_off[p] + r * stride + x0 * bpp;
-                                        let dof = r * 2 * bpp;
-                                        copy_2px(&mut left_bak[p][dof..], &chunk.dst[p][so..], bpp);
-                                    }
-                                }
-                            }
-                        }
-
-                        let mut new_saved = [false; 2];
-                        if have_right {
-                            for p in 0..n_planes {
-                                let group = usize::from(p != 0);
-                                if !flag[group] {
-                                    continue;
-                                }
-                                let stride = if p == 0 { y_stride } else { uv_stride };
-                                let x0 = (if p == 0 { bx * 4 } else { (bx * 4) >> ss_hor })
-                                    + (if p == 0 { 8usize } else { 8usize >> ss_hor })
-                                    - 2;
-                                let h = if p == 0 { 8usize } else { 8usize >> ss_ver };
-                                for r in 0..h {
-                                    let so = band_y_off[p] + r * stride + x0 * bpp;
-                                    let dof = r * 2 * bpp;
-                                    copy_2px(&mut right_save[p][dof..], &chunk.dst[p][so..], bpp);
-                                }
-                                new_saved[group] = true;
-                            }
-                        }
-
-                        let mut dir = 0u8;
-                        let mut variance = 0u32;
-                        if y_pri_lvl != 0 || uv_pri_lvl != 0 {
-                            (dir, variance) = yonler[(bx - (sbx << 4)) >> 1];
-                            local_tools.cdef_dir_hist[usize::from(dir & 7)] += 1;
-                        }
-
-                        let mut edges = band_edges;
-                        if have_left {
-                            edges = edges.union(CdefEdgeFlags::HAVE_LEFT);
-                        }
-                        if have_right {
-                            edges = edges.union(CdefEdgeFlags::HAVE_RIGHT);
-                        }
-
-                        let mut any = false;
-                        let x_y = bx * 4;
-                        if y_pri_lvl != 0 {
-                            let adj = adjust_strength(y_pri_lvl, variance);
-                            if adj != 0 || y_sec_lvl != 0 {
-                                let left_s = if have_left {
-                                    &left_bak[0][..8 * 2 * bpp]
-                                } else {
-                                    &[]
-                                };
-                                let top_s = if have_top {
-                                    &top_cur[0][x_y * bpp..]
-                                } else {
-                                    &[]
-                                };
-                                let bot_s = if have_bottom {
-                                    &bot_buf[0][x_y * bpp..]
-                                } else {
-                                    &[]
-                                };
-                                let params = CdefFilterParams {
-                                    bit_depth,
-                                    size: CdefBlockSize::W8H8,
-                                    pri_strength: adj as u8,
-                                    sec_strength: y_sec_lvl as u8,
-                                    dir: dir & 7,
-                                    damping: damping as u8,
-                                    edges,
-                                };
-                                filter_block_inplace(
-                                    fb_y,
-                                    paketli8,
-                                    &mut chunk.dst[0][band_y_off[0] + x_y * bpp..],
-                                    y_stride,
-                                    left_s,
-                                    top_s,
-                                    bot_s,
-                                    have_top,
-                                    have_bottom,
-                                    bpp,
-                                    params,
-                                );
-                                local_tools.cdef_luma_blocks += 1;
-                                any = true;
-                            } else {
-                                local_tools.cdef_adj_zero += 1;
-                            }
-                        } else if y_sec_lvl != 0 {
-                            let left_s = if have_left {
-                                &left_bak[0][..8 * 2 * bpp]
-                            } else {
-                                &[]
-                            };
-                            let top_s = if have_top {
-                                &top_cur[0][x_y * bpp..]
-                            } else {
-                                &[]
-                            };
-                            let bot_s = if have_bottom {
-                                &bot_buf[0][x_y * bpp..]
-                            } else {
-                                &[]
-                            };
-                            let params = CdefFilterParams {
-                                bit_depth,
-                                size: CdefBlockSize::W8H8,
-                                pri_strength: 0,
-                                sec_strength: y_sec_lvl as u8,
-                                dir: 0,
-                                damping: damping as u8,
-                                edges,
-                            };
-                            filter_block_inplace(
-                                fb_y,
-                                paketli8,
-                                &mut chunk.dst[0][band_y_off[0] + x_y * bpp..],
-                                y_stride,
-                                left_s,
-                                top_s,
-                                bot_s,
-                                have_top,
-                                have_bottom,
-                                bpp,
-                                params,
-                            );
-                            local_tools.cdef_luma_blocks += 1;
-                            any = true;
-                        }
-
-                        if has_chroma && uv_lvl != 0 {
-                            let uvdir = if uv_pri_lvl != 0 {
-                                uv_dir[usize::from(dir & 7)]
-                            } else {
-                                0
-                            };
-                            if uv_pri_lvl != 0 && chroma == ChromaFormat::C422 {
-                                local_tools.cdef_uv422_pri += 1;
-                            }
-                            let x_uv = (bx * 4) >> ss_hor;
-                            let h_uv = uv_size.h();
-                            for p in 1..3 {
-                                let left_s = if have_left {
-                                    &left_bak[p][..h_uv * 2 * bpp]
-                                } else {
-                                    &[]
-                                };
-                                let top_s = if have_top {
-                                    &top_cur[p][x_uv * bpp..]
-                                } else {
-                                    &[]
-                                };
-                                let bot_s = if have_bottom {
-                                    &bot_buf[p][x_uv * bpp..]
-                                } else {
-                                    &[]
-                                };
-                                let params = CdefFilterParams {
-                                    bit_depth,
-                                    size: uv_size,
-                                    pri_strength: uv_pri_lvl as u8,
-                                    sec_strength: uv_sec_lvl as u8,
-                                    dir: uvdir & 7,
-                                    damping: (damping - 1) as u8,
-                                    edges,
-                                };
-                                filter_block_inplace(
-                                    fb_uv,
-                                    paketli8,
-                                    &mut chunk.dst[p][band_y_off[p] + x_uv * bpp..],
-                                    uv_stride,
-                                    left_s,
-                                    top_s,
-                                    bot_s,
-                                    have_top,
-                                    have_bottom,
-                                    bpp,
-                                    params,
-                                );
-                                local_tools.cdef_chroma_blocks += 1;
-                                any = true;
-                            }
-                        }
-                        if any {
-                            local_tools.cdef_8x8_filtered += 1;
-                        }
-                        prev_saved = new_saved;
-                        bx += 2;
-                    }
-                }
-                if !is_last_in_chunk {
-                    core::mem::swap(top_cur, top_next);
-                }
-            }
+        let ust = (b.sinir > 0).then(|| dikis(b.sinir - 1, false));
+        let alt = (b.sinir + 1 < n_chunks).then(|| dikis(b.sinir, true));
+        if let Err(e) = akis.bolge(
+            &mut b.win,
+            state,
+            &mut w.tools,
+            frame_no,
+            b.bands.clone(),
+            ust,
+            alt,
+            &mut w.k,
+        ) {
+            w.hata = Some(e);
         }
     };
 
     let mut scope_failed = false;
-    if let Some((first_wb, rest_wbs)) = worker_bufs.split_first_mut() {
-        scope_failed = pool.scoped_run_each(first_wb, rest_wbs, &run_worker);
+    if let Some((ilk, kalanlar)) = isciler.split_first_mut() {
+        scope_failed = pool.scoped_run_each(ilk, kalanlar, &calis);
     }
-    drop(queue);
+    drop(kuyruk);
     drop(guard);
     if scope_failed {
         return Err(crate::error::Error::InvalidState(
             "paralel işçi görevi panikledi",
         ));
     }
-
-    for wb in &worker_bufs {
-        tools.cdef_skipped64 += wb.tools.cdef_skipped64;
-        tools.cdef_skipped8 += wb.tools.cdef_skipped8;
-        tools.cdef_8x8_filtered += wb.tools.cdef_8x8_filtered;
-        tools.cdef_luma_blocks += wb.tools.cdef_luma_blocks;
-        tools.cdef_chroma_blocks += wb.tools.cdef_chroma_blocks;
-        tools.cdef_adj_zero += wb.tools.cdef_adj_zero;
-        tools.cdef_uv422_pri += wb.tools.cdef_uv422_pri;
+    for w in &mut isciler {
+        if let Some(e) = w.hata.take() {
+            return Err(e);
+        }
+        tools.cdef_skipped64 += w.tools.cdef_skipped64;
+        tools.cdef_skipped8 += w.tools.cdef_skipped8;
+        tools.cdef_8x8_filtered += w.tools.cdef_8x8_filtered;
+        tools.cdef_luma_blocks += w.tools.cdef_luma_blocks;
+        tools.cdef_chroma_blocks += w.tools.cdef_chroma_blocks;
+        tools.cdef_adj_zero += w.tools.cdef_adj_zero;
+        tools.cdef_uv422_pri += w.tools.cdef_uv422_pri;
         for d in 0..8 {
-            tools.cdef_dir_hist[d] += wb.tools.cdef_dir_hist[d];
-        }
-    }
-    Ok(())
-}
-
-/// 8-satırlık CDEF bantlarını `WorkerPool` üzerinde paralel süzüp
-/// deterministik bant sırasıyla `pic.data` ve `tools` içine birleştirir.
-fn apply_parallel_bands(
-    pic: &mut PicBuf,
-    cdef: &crate::bitstream::frame_header::CdefParams,
-    chroma: ChromaFormat,
-    bit_depth: CdefBitDepth,
-    bpp: usize,
-    bitdepth_min_8: u32,
-    damping: u32,
-    has_chroma: bool,
-    ss_hor: usize,
-    ss_ver: usize,
-    uv_size: CdefBlockSize,
-    uv_dir: &'static [u8; 8],
-    dir_fn: crate::dsp::cdef::CdefDirFn,
-    fb_y: CdefFilterFn,
-    fb_uv: CdefFilterFn,
-    paketli8: Option<crate::dsp::CdefSbToken>,
-    bw: usize,
-    bh: usize,
-    n_planes: usize,
-    y_stride: usize,
-    uv_stride: usize,
-    n_bands: usize,
-    state: &CdefState,
-    tools: &mut ToolCounts,
-    butce: &crate::frame::butce::Butce,
-    pool: &crate::thread::WorkerPool,
-) -> crate::error::Result<()> {
-    use crate::frame::butce::{dolu_vec, kopya_vec};
-    use alloc::sync::Arc;
-
-    struct BandChunk {
-        band_start: usize,
-        band_end: usize,
-        dst: [Vec<u8>; 3],
-        tools: ToolCounts,
-    }
-
-    struct CdefBandsBudgetGuard<'a> {
-        butce: &'a crate::frame::butce::Butce,
-        bytes: usize,
-    }
-    impl Drop for CdefBandsBudgetGuard<'_> {
-        fn drop(&mut self) {
-            if self.bytes > 0 {
-                self.butce.birak(self.bytes);
-            }
-        }
-    }
-
-    let plane_stride = |p: usize| if p == 0 { y_stride } else { uv_stride };
-    let plane_y = |p: usize, by4: usize| {
-        if p == 0 { by4 * 4 } else { (by4 * 4) >> ss_ver }
-    };
-    let plane_h = |p: usize| if p == 0 { 8usize } else { 8usize >> ss_ver };
-
-    let n_chunks = (pool.n_threads() * 2).clamp(1, n_bands);
-    let bands_per_chunk = n_bands.div_ceil(n_chunks);
-
-    // Her bant dilimi için filtre öncesi satırların yerel kopyasını (+ `2 * bpp` sağ
-    // kenar SIMD dolgu payı) oluştur; `pic.data` ise komşu `top`/`bottom`
-    // okumaları için salt-okunur kalır.
-    let mut total_band_bytes = state
-        .noskip
-        .len()
-        .saturating_add(state.idx64.len() * core::mem::size_of::<i32>());
-    let mut actual_chunks = 0usize;
-    let mut band_cur = 0usize;
-    while band_cur < n_bands {
-        let band_end = (band_cur + bands_per_chunk).min(n_bands);
-        let chunk_bands = band_end - band_cur;
-        for p in 0..n_planes {
-            total_band_bytes = total_band_bytes
-                .saturating_add(plane_h(p) * chunk_bands * plane_stride(p) + 2 * bpp);
-        }
-        actual_chunks += 1;
-        band_cur = band_end;
-    }
-    let active_workers = pool.n_threads().min(actual_chunks).max(1);
-    let per_worker_line_bytes = 2 * ((2 * bpp + 2 * y_stride) + 2 * (2 * bpp + 2 * uv_stride));
-    let vec_meta_bytes = actual_chunks.saturating_mul(
-        core::mem::size_of::<BandChunk>()
-            + core::mem::size_of::<crate::sync::Mutex<Option<BandChunk>>>(),
-    );
-    total_band_bytes = total_band_bytes
-        .saturating_add(active_workers.saturating_mul(per_worker_line_bytes))
-        .saturating_add(vec_meta_bytes);
-    butce.ayir(total_band_bytes)?;
-    let _bands_guard = CdefBandsBudgetGuard {
-        butce,
-        bytes: total_band_bytes,
-    };
-
-    let mut jobs: Vec<BandChunk> = Vec::new();
-    jobs.try_reserve_exact(actual_chunks)
-        .map_err(|_| crate::error::Error::AllocationFailed {
-            requested: actual_chunks * core::mem::size_of::<BandChunk>(),
-        })?;
-    let mut band_cur = 0usize;
-    while band_cur < n_bands {
-        let band_end = (band_cur + bands_per_chunk).min(n_bands);
-        jobs.push(BandChunk {
-            band_start: band_cur,
-            band_end,
-            dst: [Vec::new(), Vec::new(), Vec::new()],
-            tools: ToolCounts::default(),
-        });
-        band_cur = band_end;
-    }
-
-    // Salt-okunur pre-CDEF düzlemlerini ve CDEF durumunu sıfır-kopya paylaşmak
-    // için geçici olarak `Arc` içine taşı, paralel bantlar bittiğinde geri al.
-    let noskip = Arc::new(kopya_vec(&state.noskip)?);
-    let idx64 = Arc::new(kopya_vec(&state.idx64)?);
-    let pre_p0 = Arc::new(core::mem::take(&mut pic.data[0]));
-    let pre_p1 = Arc::new(core::mem::take(&mut pic.data[1]));
-    let pre_p2 = Arc::new(core::mem::take(&mut pic.data[2]));
-    let sb64w = state.sb64w;
-    let noskip_stride = state.noskip_stride;
-    let cdef_hdr = *cdef;
-
-    let p0_w = Arc::clone(&pre_p0);
-    let p1_w = Arc::clone(&pre_p1);
-    let p2_w = Arc::clone(&pre_p2);
-
-    let res = pool.execute_tasks(&mut jobs, move |_wid, _idx, job: &mut BandChunk| {
-        let pre_planes: [&[u8]; 3] = [p0_w.as_slice(), p1_w.as_slice(), p2_w.as_slice()];
-        let chunk_bands = job.band_end - job.band_start;
-        let by0 = job.band_start * 2;
-        for p in 0..n_planes {
-            let stride = if p == 0 { y_stride } else { uv_stride };
-            let y0 = if p == 0 { by0 * 4 } else { (by0 * 4) >> ss_ver };
-            let h = (if p == 0 { 8usize } else { 8usize >> ss_ver }) * chunk_bands;
-            let byte_len = h * stride;
-            let mut buf = dolu_vec(byte_len + 2 * bpp, 0u8)?;
-            let src_end = (y0 * stride + byte_len).min(pre_planes[p].len());
-            if y0 * stride < src_end {
-                let copy_len = src_end - y0 * stride;
-                buf[..copy_len].copy_from_slice(&pre_planes[p][y0 * stride..src_end]);
-            }
-            job.dst[p] = buf;
-        }
-
-        let mut top_buf = [
-            dolu_vec(2 * bpp + 2 * y_stride, 0u8)?,
-            dolu_vec(2 * bpp + 2 * uv_stride, 0u8)?,
-            dolu_vec(2 * bpp + 2 * uv_stride, 0u8)?,
-        ];
-        let mut bot_buf = [
-            dolu_vec(2 * bpp + 2 * y_stride, 0u8)?,
-            dolu_vec(2 * bpp + 2 * uv_stride, 0u8)?,
-            dolu_vec(2 * bpp + 2 * uv_stride, 0u8)?,
-        ];
-        let mut left_bak = [[0u8; 32]; 3];
-        let mut right_save = [[0u8; 32]; 3];
-        let prefix = 2 * bpp;
-
-        for band in job.band_start..job.band_end {
-            let local_band = band - job.band_start;
-            let band_y_off = [
-                local_band * 8 * y_stride,
-                local_band * (8 >> ss_ver) * uv_stride,
-                local_band * (8 >> ss_ver) * uv_stride,
-            ];
-            let by = band * 2;
-            let have_top = by > 0;
-            let have_bottom = by + 2 < bh;
-
-            for p in 0..n_planes {
-                let stride = if p == 0 { y_stride } else { uv_stride };
-                let y0 = if p == 0 { by * 4 } else { (by * 4) >> ss_ver };
-                let h = if p == 0 { 8usize } else { 8usize >> ss_ver };
-                let src = pre_planes[p];
-                if have_top {
-                    for r in 0..2 {
-                        let srow = y0 - 2 + r;
-                        let so = srow * stride;
-                        let dof = prefix + r * stride;
-                        top_buf[p][dof..dof + stride].copy_from_slice(&src[so..so + stride]);
-                    }
-                }
-                if have_bottom {
-                    for r in 0..2 {
-                        let srow = y0 + h + r;
-                        let so = srow * stride;
-                        let dof = prefix + r * stride;
-                        bot_buf[p][dof..dof + stride].copy_from_slice(&src[so..so + stride]);
-                    }
-                }
-            }
-
-            let mut band_edges = CdefEdgeFlags::NONE;
-            if have_top {
-                band_edges = band_edges.union(CdefEdgeFlags::HAVE_TOP);
-            }
-            if have_bottom {
-                band_edges = band_edges.union(CdefEdgeFlags::HAVE_BOTTOM);
-            }
-
-            let sb64y = by >> 4;
-            let mut prev_saved = [false; 2];
-            for sbx in 0..sb64w {
-                let row = sb64y * sb64w + sbx;
-                let idx_raw = idx64.get(row).copied().unwrap_or(-1);
-                let Some(idx) = usize::try_from(idx_raw)
-                    .ok()
-                    .filter(|&i| i < cdef_hdr.y_strength.len())
-                else {
-                    job.tools.cdef_skipped64 += 1;
-                    prev_saved = [false; 2];
-                    continue;
-                };
-                let y_lvl = cdef_hdr.y_strength[idx];
-                let uv_lvl = if has_chroma {
-                    cdef_hdr.uv_strength[idx]
-                } else {
-                    0
-                };
-                if y_lvl == 0 && uv_lvl == 0 {
-                    job.tools.cdef_skipped64 += 1;
-                    prev_saved = [false; 2];
-                    continue;
-                };
-                let y_pri_lvl = (i32::from(y_lvl) >> 2) << bitdepth_min_8;
-                let mut y_sec_lvl = i32::from(y_lvl & 3);
-                y_sec_lvl += i32::from(y_sec_lvl == 3);
-                y_sec_lvl <<= bitdepth_min_8;
-                let uv_pri_lvl = (i32::from(uv_lvl) >> 2) << bitdepth_min_8;
-                let mut uv_sec_lvl = i32::from(uv_lvl & 3);
-                uv_sec_lvl += i32::from(uv_sec_lvl == 3);
-                uv_sec_lvl <<= bitdepth_min_8;
-
-                let bx_end = ((sbx + 1) << 4).min(bw);
-                let noskip_at = |bx: usize| {
-                    noskip
-                        .get((by >> 1) * noskip_stride + (bx >> 1))
-                        .copied()
-                        .unwrap_or(0)
-                        != 0
-                };
-                // Yönler süper blok başına önceden (bkz. sıralı yol).
-                let mut yonler = [(0u8, 0u32); 8];
-                if y_pri_lvl != 0 || uv_pri_lvl != 0 {
-                    let mut b = sbx << 4;
-                    while b < bx_end {
-                        if noskip_at(b) {
-                            let off = band_y_off[0] + (b * 4) * bpp;
-                            let res = crate::dsp::profil_olc!(
-                                CdefDir,
-                                dir_fn(&job.dst[0][off..], y_stride, bit_depth)
-                            );
-                            yonler[(b - (sbx << 4)) >> 1] = (res.dir, res.var);
-                        }
-                        b += 2;
-                    }
-                }
-                let mut bx = sbx << 4;
-                while bx < bx_end {
-                    let have_left = bx > 0;
-                    let have_right = bx + 2 < bw;
-                    let noskip_ok = noskip_at(bx);
-                    if !noskip_ok {
-                        job.tools.cdef_skipped8 += 1;
-                        prev_saved = [false; 2];
-                        bx += 2;
-                        continue;
-                    }
-
-                    let flag = [y_lvl != 0, has_chroma && uv_lvl != 0];
-                    if have_left {
-                        for p in 0..n_planes {
-                            let group = usize::from(p != 0);
-                            let h = if p == 0 { 8usize } else { 8usize >> ss_ver };
-                            if prev_saved[group] {
-                                left_bak[p] = right_save[p];
-                            } else {
-                                let stride = if p == 0 { y_stride } else { uv_stride };
-                                let x0 = (if p == 0 { bx * 4 } else { (bx * 4) >> ss_hor }) - 2;
-                                for r in 0..h {
-                                    let so = band_y_off[p] + r * stride + x0 * bpp;
-                                    let dof = r * 2 * bpp;
-                                    copy_2px(&mut left_bak[p][dof..], &job.dst[p][so..], bpp);
-                                }
-                            }
-                        }
-                    }
-
-                    let mut new_saved = [false; 2];
-                    if have_right {
-                        for p in 0..n_planes {
-                            let group = usize::from(p != 0);
-                            if !flag[group] {
-                                continue;
-                            }
-                            let stride = if p == 0 { y_stride } else { uv_stride };
-                            let x0 = (if p == 0 { bx * 4 } else { (bx * 4) >> ss_hor })
-                                + (if p == 0 { 8usize } else { 8usize >> ss_hor })
-                                - 2;
-                            let h = if p == 0 { 8usize } else { 8usize >> ss_ver };
-                            for r in 0..h {
-                                let so = band_y_off[p] + r * stride + x0 * bpp;
-                                let dof = r * 2 * bpp;
-                                copy_2px(&mut right_save[p][dof..], &job.dst[p][so..], bpp);
-                            }
-                            new_saved[group] = true;
-                        }
-                    }
-
-                    let mut dir = 0u8;
-                    let mut variance = 0u32;
-                    if y_pri_lvl != 0 || uv_pri_lvl != 0 {
-                        (dir, variance) = yonler[(bx - (sbx << 4)) >> 1];
-                        job.tools.cdef_dir_hist[usize::from(dir & 7)] += 1;
-                    }
-
-                    let mut edges = band_edges;
-                    if have_left {
-                        edges = edges.union(CdefEdgeFlags::HAVE_LEFT);
-                    }
-                    if have_right {
-                        edges = edges.union(CdefEdgeFlags::HAVE_RIGHT);
-                    }
-
-                    let mut any = false;
-                    let x_y = bx * 4;
-                    if y_pri_lvl != 0 {
-                        let adj = adjust_strength(y_pri_lvl, variance);
-                        if adj != 0 || y_sec_lvl != 0 {
-                            let left_s = if have_left {
-                                &left_bak[0][..8 * 2 * bpp]
-                            } else {
-                                &[]
-                            };
-                            let top_s = if have_top {
-                                &top_buf[0][x_y * bpp..]
-                            } else {
-                                &[]
-                            };
-                            let bot_s = if have_bottom {
-                                &bot_buf[0][x_y * bpp..]
-                            } else {
-                                &[]
-                            };
-                            let params = CdefFilterParams {
-                                bit_depth,
-                                size: CdefBlockSize::W8H8,
-                                pri_strength: adj as u8,
-                                sec_strength: y_sec_lvl as u8,
-                                dir: dir & 7,
-                                damping: damping as u8,
-                                edges,
-                            };
-                            crate::dsp::profil_olc!(
-                                CdefFb,
-                                fb_cagir(
-                                    fb_y,
-                                    paketli8,
-                                    &mut job.dst[0][band_y_off[0] + x_y * bpp..],
-                                    y_stride,
-                                    left_s,
-                                    top_s,
-                                    bot_s,
-                                    params
-                                )
-                            );
-                            job.tools.cdef_luma_blocks += 1;
-                            any = true;
-                        } else {
-                            job.tools.cdef_adj_zero += 1;
-                        }
-                    } else if y_sec_lvl != 0 {
-                        let left_s = if have_left {
-                            &left_bak[0][..8 * 2 * bpp]
-                        } else {
-                            &[]
-                        };
-                        let top_s = if have_top {
-                            &top_buf[0][x_y * bpp..]
-                        } else {
-                            &[]
-                        };
-                        let bot_s = if have_bottom {
-                            &bot_buf[0][x_y * bpp..]
-                        } else {
-                            &[]
-                        };
-                        let params = CdefFilterParams {
-                            bit_depth,
-                            size: CdefBlockSize::W8H8,
-                            pri_strength: 0,
-                            sec_strength: y_sec_lvl as u8,
-                            dir: 0,
-                            damping: damping as u8,
-                            edges,
-                        };
-                        crate::dsp::profil_olc!(
-                            CdefFb,
-                            fb_cagir(
-                                fb_y,
-                                paketli8,
-                                &mut job.dst[0][band_y_off[0] + x_y * bpp..],
-                                y_stride,
-                                left_s,
-                                top_s,
-                                bot_s,
-                                params
-                            )
-                        );
-                        job.tools.cdef_luma_blocks += 1;
-                        any = true;
-                    }
-
-                    if has_chroma && uv_lvl != 0 {
-                        let uvdir = if uv_pri_lvl != 0 {
-                            uv_dir[usize::from(dir & 7)]
-                        } else {
-                            0
-                        };
-                        if uv_pri_lvl != 0 && chroma == ChromaFormat::C422 {
-                            job.tools.cdef_uv422_pri += 1;
-                        }
-                        let x_uv = (bx * 4) >> ss_hor;
-                        let h_uv = uv_size.h();
-                        for p in 1..3 {
-                            let left_s = if have_left {
-                                &left_bak[p][..h_uv * 2 * bpp]
-                            } else {
-                                &[]
-                            };
-                            let top_s = if have_top {
-                                &top_buf[p][x_uv * bpp..]
-                            } else {
-                                &[]
-                            };
-                            let bot_s = if have_bottom {
-                                &bot_buf[p][x_uv * bpp..]
-                            } else {
-                                &[]
-                            };
-                            let params = CdefFilterParams {
-                                bit_depth,
-                                size: uv_size,
-                                pri_strength: uv_pri_lvl as u8,
-                                sec_strength: uv_sec_lvl as u8,
-                                dir: uvdir & 7,
-                                damping: (damping - 1) as u8,
-                                edges,
-                            };
-                            crate::dsp::profil_olc!(
-                                CdefFb,
-                                fb_cagir(
-                                    fb_uv,
-                                    paketli8,
-                                    &mut job.dst[p][band_y_off[p] + x_uv * bpp..],
-                                    uv_stride,
-                                    left_s,
-                                    top_s,
-                                    bot_s,
-                                    params
-                                )
-                            );
-                            job.tools.cdef_chroma_blocks += 1;
-                            any = true;
-                        }
-                    }
-                    if any {
-                        job.tools.cdef_8x8_filtered += 1;
-                    }
-                    prev_saved = new_saved;
-                    bx += 2;
-                }
-            }
-        }
-        Ok(())
-    });
-
-    // `Arc` sahipliklerini `pic.data` içine geri taşı (kopyasız).
-    pic.data[0] = Arc::try_unwrap(pre_p0).map_err(|_| {
-        crate::error::Error::InvalidState("paralel CDEF p0 referansı serbest bırakılmadı")
-    })?;
-    pic.data[1] = Arc::try_unwrap(pre_p1).map_err(|_| {
-        crate::error::Error::InvalidState("paralel CDEF p1 referansı serbest bırakılmadı")
-    })?;
-    pic.data[2] = Arc::try_unwrap(pre_p2).map_err(|_| {
-        crate::error::Error::InvalidState("paralel CDEF p2 referansı serbest bırakılmadı")
-    })?;
-    res?;
-
-    // Bant dilimi çıktılarını ve araç sayaçlarını deterministik sırayla birleştir.
-    for job in jobs {
-        let chunk_bands = job.band_end - job.band_start;
-        let by0 = job.band_start * 2;
-        for p in 0..n_planes {
-            let stride = plane_stride(p);
-            let y0 = plane_y(p, by0);
-            let h = plane_h(p) * chunk_bands;
-            let byte_len = h * stride;
-            let dst_end = (y0 * stride + byte_len).min(pic.data[p].len());
-            if y0 * stride < dst_end {
-                let copy_len = dst_end - y0 * stride;
-                pic.data[p][y0 * stride..dst_end].copy_from_slice(&job.dst[p][..copy_len]);
-            }
-        }
-        tools.cdef_skipped64 += job.tools.cdef_skipped64;
-        tools.cdef_skipped8 += job.tools.cdef_skipped8;
-        tools.cdef_8x8_filtered += job.tools.cdef_8x8_filtered;
-        tools.cdef_luma_blocks += job.tools.cdef_luma_blocks;
-        tools.cdef_chroma_blocks += job.tools.cdef_chroma_blocks;
-        tools.cdef_adj_zero += job.tools.cdef_adj_zero;
-        tools.cdef_uv422_pri += job.tools.cdef_uv422_pri;
-        for d in 0..8 {
-            tools.cdef_dir_hist[d] += job.tools.cdef_dir_hist[d];
+            tools.cdef_dir_hist[d] += w.tools.cdef_dir_hist[d];
         }
     }
     Ok(())
