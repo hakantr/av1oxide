@@ -4585,7 +4585,8 @@ mod tests {
 
 /// Yerel tek karşılaştırmalı [`chunk`] / [`chunk_mut`]'ın sınır anlamı
 /// [`crate::dsp::arm::mem`] biçimiyle aynı: içerideyse doğru dilim, dışarıdaysa panik.
-#[cfg(test)]
+/// `catch_unwind` `std` ister; `--no-default-features` (no_std) test derlemesinde bu modül yoktur.
+#[cfg(all(test, feature = "std"))]
 mod chunk_sinir {
     use super::{chunk, chunk_mut};
     use crate::dsp::arm::mem;
