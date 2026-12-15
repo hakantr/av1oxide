@@ -3489,6 +3489,48 @@ fn bilesik8<const BPC: u32, const TUR: u8>(
     kirp16(lo, hi, maxv)
 }
 
+/// 8 bpc: `tmp1`/`tmp2` (ve `mask`) `i`. öğesinden 8 bileşik ara değer, `i16` aritmetiğiyle
+/// (dav1d yöntemi); [`bilesik8_dar`] ile piksele daraltılır. 8 bpc ara değerleri
+/// `|x| < 2^14` olduğundan:
+/// - `avg`: `sqadd` taşmaz; `sqrshrun #5` = `(a + b + 16) >> 5` kırpılmış.
+/// - `w_avg`: `d = sqdmulh(b − a, −(w << 11)) = ⌊(a − b)·w / 16⌋` (`w = 16`'da sabit
+///   `−32768`; doyma yalnız `b − a = −32768`'de, olanaksız); `sqrshrun(b + d, #4)` =
+///   `⌊(⌊(a−b)w/16⌋ + b + 8) / 16⌋ = ⌊(a·w + b·(16−w) + 128) / 256⌋`.
+/// - `mask`: `d = sqdmulh(b − a, −(m << 9)) = ⌊(a − b)·m / 64⌋` (`m = 64`'te `−32768`);
+///   `sqrshrun(b + d, #4)` = `⌊(a·m + b·(64−m) + 512) / 1024⌋`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn bilesik8_u8<const TUR: u8>(
+    tmp1: &[i16],
+    tmp2: &[i16],
+    mask: &[u8],
+    i: usize,
+    wc: int16x8_t,
+) -> int16x8_t {
+    let a = load_i16x8(chunk(tmp1, i));
+    let b = load_i16x8(chunk(tmp2, i));
+    match TUR {
+        B_AVG => vqaddq_s16(a, b),
+        B_WAVG => vaddq_s16(b, vqdmulhq_s16(vsubq_s16(b, a), wc)),
+        _ => {
+            let m = vreinterpretq_s16_u16(vmovl_u8(load_u8x8(chunk(mask, i))));
+            let c = vshlq_n_s16::<9>(vnegq_s16(m));
+            vaddq_s16(b, vqdmulhq_s16(vsubq_s16(b, a), c))
+        }
+    }
+}
+
+/// [`bilesik8_u8`] ara sonucunu 8 bpc piksele daraltır (`avg` `#5`, diğerleri `#4`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn bilesik8_dar<const TUR: u8>(t: int16x8_t) -> uint8x8_t {
+    if TUR == B_AVG {
+        vqrshrun_n_s16::<5>(t)
+    } else {
+        vqrshrun_n_s16::<4>(t)
+    }
+}
+
 /// `avg` / `w_avg` / `mask` gövdesi (sözleşme girişte denetlendi; `TUR` = [`B_AVG`] /
 /// [`B_WAVG`] / [`B_MASK`], tür başına ayrı gövde). `tmp` satırları bitişiktir; `w >= 8`'de
 /// satır başına 8'lik öbekler, `w = 4`'te iki satırlık 8'lik öbekler (bölme yok).
@@ -3513,6 +3555,29 @@ pub(super) fn bilesik_neon<const BPC: u32, const TUR: u8>(
     let sap = vdupq_n_s32(sapma);
     let maxv = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
     let wt = weight as i16;
+    if BPC == 8 {
+        let wc = vdupq_n_s16((-weight * 2048) as i16);
+        if w >= 8 {
+            for y in 0..h {
+                let mut x = 0;
+                while x < w {
+                    let t = bilesik8_u8::<TUR>(tmp1, tmp2, mask, y * w + x, wc);
+                    store_u8x8(chunk_mut(dst, y * ds + x), bilesik8_dar::<TUR>(t));
+                    x += 8;
+                }
+            }
+        } else {
+            let mut y = 0;
+            while y < h {
+                let t = bilesik8_u8::<TUR>(tmp1, tmp2, mask, y * 4, wc);
+                let v = vreinterpret_u32_u8(bilesik8_dar::<TUR>(t));
+                *chunk_mut::<u8, 4>(dst, y * ds) = vget_lane_u32::<0>(v).to_ne_bytes();
+                *chunk_mut::<u8, 4>(dst, (y + 1) * ds) = vget_lane_u32::<1>(v).to_ne_bytes();
+                y += 2;
+            }
+        }
+        return;
+    }
     if w >= 8 {
         for y in 0..h {
             let mut x = 0;
