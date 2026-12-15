@@ -236,6 +236,9 @@ fn put_8tap_bpc<const BPC: u32>(
     if !dst_ok || !src_ok {
         return;
     }
+    if BPC == 8 && sekiz::put(dst, dst_stride, src, src_stride, w, h, fh, fv) {
+        return;
+    }
 
     match (fh, fv) {
         // ---- iki boyutlu: yatay ara tampon + dikey ----
@@ -332,6 +335,9 @@ fn prep_8tap_bpc<const BPC: u32>(
     if !src_ok {
         return;
     }
+    if BPC == 8 && sekiz::prep(tmp, src, src_stride, w, h, fh, fv) {
+        return;
+    }
 
     match (fh, fv) {
         (Some(fh), Some(fv)) => {
@@ -387,6 +393,280 @@ fn prep_8tap_bpc<const BPC: u32>(
                 for x in 0..w {
                     let p = load::<BPC>(src, srow + x * bpp);
                     store_tmp(tmp, y * w + x, (p << ib) - bias);
+                }
+            }
+        }
+    }
+}
+
+/// 8 bpc `put_8tap` / `prep_8tap` gövdesi `i16` şeritlerde.
+///
+/// Süzgeç katsayıları toplamı 64 olan yarım tablodur; pozitif katsayıların toplamı en çok 92,
+/// negatiflerinki en az −28 ([`MC_SUBPEL_FILTERS`]). Bu yüzden 8 bpc pikseller üzerindeki
+/// her kısmi toplam `[−28·255, 92·255] = [−7140, 23460]` aralığındadır ve `i16`ya sığar:
+/// yatay geçiş ile yalnız dikey geçiş `i16` çarpma/toplamayla (SSE2 `pmullw`/`paddw`)
+/// bit düzeyinde aynıdır. Ara (`mid`) satırlar üzerindeki dikey geçiş `i32` toplar; çarpanlar
+/// iki `i16` olduğundan `pmullw`/`pmulhw` ile genişletilir (`i32` çarpma öykünmesi yok).
+/// Parçalar sabit boylu dizilerdir; dizin denetimi parça başına bire iner.
+mod sekiz {
+    use super::{MC_MAX_W, MC_TAPS, MID_RING};
+
+    /// `N` çıktılık yatay süzgeç toplamı; `src` en az `N + 7` bayt.
+    #[inline(always)]
+    fn yatay<const N: usize>(src: &[u8], f: &[i16; MC_TAPS]) -> [i16; N] {
+        let mut acc = [0i16; N];
+        for (k, &c) in f.iter().enumerate() {
+            let s = &src[k..k + N];
+            for x in 0..N {
+                acc[x] = acc[x].wrapping_add(c.wrapping_mul(i16::from(s[x])));
+            }
+        }
+        acc
+    }
+
+    /// `N` çıktılık dikey süzgeç toplamı (8 bpc pikseller); `src` tap 0'ın ilk baytından.
+    #[inline(always)]
+    fn dikey<const N: usize>(src: &[u8], stride: usize, f: &[i16; MC_TAPS]) -> [i16; N] {
+        let mut acc = [0i16; N];
+        for (k, &c) in f.iter().enumerate() {
+            let s = &src[k * stride..k * stride + N];
+            for x in 0..N {
+                acc[x] = acc[x].wrapping_add(c.wrapping_mul(i16::from(s[x])));
+            }
+        }
+        acc
+    }
+
+    /// `mid` halkası üzerinde `N` çıktılık dikey toplam (`i32`).
+    #[inline(always)]
+    fn ara_dikey<const N: usize>(
+        mid: &[[i16; MC_MAX_W]; MID_RING],
+        y: usize,
+        x0: usize,
+        f: &[i16; MC_TAPS],
+    ) -> [i32; N] {
+        let mut acc = [0i32; N];
+        for (k, &c) in f.iter().enumerate() {
+            let r = &mid[(y + k) & (MID_RING - 1)][x0..x0 + N];
+            for x in 0..N {
+                acc[x] = acc[x].wrapping_add(i32::from(c) * i32::from(r[x]));
+            }
+        }
+        acc
+    }
+
+    /// `mid` halkasının `row` satırı: `(toplam + 2) >> 2`.
+    #[inline(always)]
+    fn ara_satir<const N: usize>(
+        mid: &mut [[i16; MC_MAX_W]; MID_RING],
+        row: usize,
+        src: &[u8],
+        stride: usize,
+        w: usize,
+        f: &[i16; MC_TAPS],
+    ) {
+        let s = &src[row * stride..];
+        let m = &mut mid[row & (MID_RING - 1)];
+        for x0 in (0..w).step_by(N) {
+            let a = yatay::<N>(&s[x0..x0 + N + 7], f);
+            let o = &mut m[x0..x0 + N];
+            for x in 0..N {
+                o[x] = a[x].wrapping_add(2) >> 2;
+            }
+        }
+    }
+
+    fn genislet(f: &[i8; MC_TAPS]) -> [i16; MC_TAPS] {
+        f.map(i16::from)
+    }
+
+    /// Parça genişliği: `w` 2, 4 ya da 8'in katı olmalı; değilse `None` (genel gövde).
+    #[inline(always)]
+    fn parca(w: usize) -> Option<usize> {
+        match w {
+            2 | 4 | 8 => Some(w),
+            _ if w.is_multiple_of(16) => Some(16),
+            _ => None,
+        }
+    }
+
+    /// `put_8tap` 8 bpc; çağıran boyut ve dilim sınırlarını denetlemiştir. `false`:
+    /// genişlik desteklenmiyor, genel gövde kullanılır.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn put(
+        dst: &mut [u8],
+        dst_stride: usize,
+        src: &[u8],
+        src_stride: usize,
+        w: usize,
+        h: usize,
+        fh: Option<&[i8; MC_TAPS]>,
+        fv: Option<&[i8; MC_TAPS]>,
+    ) -> bool {
+        match parca(w) {
+            Some(2) => put_n::<2>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+            Some(4) => put_n::<4>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+            Some(8) => put_n::<8>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+            Some(_) => put_n::<16>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+            None => return false,
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn put_n<const N: usize>(
+        dst: &mut [u8],
+        dst_stride: usize,
+        src: &[u8],
+        src_stride: usize,
+        w: usize,
+        h: usize,
+        fh: Option<&[i8; MC_TAPS]>,
+        fv: Option<&[i8; MC_TAPS]>,
+    ) {
+        match (fh, fv) {
+            (Some(fh), Some(fv)) => {
+                let (fh, fv) = (genislet(fh), genislet(fv));
+                let mut mid = [[0i16; MC_MAX_W]; MID_RING];
+                for row in 0..MID_RING {
+                    ara_satir::<N>(&mut mid, row, src, src_stride, w, &fh);
+                }
+                for y in 0..h {
+                    let d = &mut dst[y * dst_stride..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = ara_dikey::<N>(&mid, y, x0, &fv);
+                        let o = &mut d[x0..x0 + N];
+                        for x in 0..N {
+                            o[x] = (a[x].wrapping_add(512) >> 10).clamp(0, 255) as u8;
+                        }
+                    }
+                    if y + MID_RING < h + 7 {
+                        ara_satir::<N>(&mut mid, y + MID_RING, src, src_stride, w, &fh);
+                    }
+                }
+            }
+            (Some(fh), None) => {
+                let fh = genislet(fh);
+                for y in 0..h {
+                    let s = &src[(y + 3) * src_stride..];
+                    let d = &mut dst[y * dst_stride..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = yatay::<N>(&s[x0..x0 + N + 7], &fh);
+                        let o = &mut d[x0..x0 + N];
+                        for x in 0..N {
+                            o[x] = (a[x].wrapping_add(34) >> 6).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            }
+            (None, Some(fv)) => {
+                let fv = genislet(fv);
+                for y in 0..h {
+                    let s = &src[y * src_stride + 3..];
+                    let d = &mut dst[y * dst_stride..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = dikey::<N>(&s[x0..], src_stride, &fv);
+                        let o = &mut d[x0..x0 + N];
+                        for x in 0..N {
+                            o[x] = (a[x].wrapping_add(32) >> 6).clamp(0, 255) as u8;
+                        }
+                    }
+                }
+            }
+            (None, None) => {
+                for y in 0..h {
+                    let s = (y + 3) * src_stride + 3;
+                    let d = y * dst_stride;
+                    dst[d..d + w].copy_from_slice(&src[s..s + w]);
+                }
+            }
+        }
+    }
+
+    /// `prep_8tap` 8 bpc; `false`: genişlik desteklenmiyor.
+    pub(super) fn prep(
+        tmp: &mut [i16],
+        src: &[u8],
+        src_stride: usize,
+        w: usize,
+        h: usize,
+        fh: Option<&[i8; MC_TAPS]>,
+        fv: Option<&[i8; MC_TAPS]>,
+    ) -> bool {
+        match parca(w) {
+            Some(2) => prep_n::<2>(tmp, src, src_stride, w, h, fh, fv),
+            Some(4) => prep_n::<4>(tmp, src, src_stride, w, h, fh, fv),
+            Some(8) => prep_n::<8>(tmp, src, src_stride, w, h, fh, fv),
+            Some(_) => prep_n::<16>(tmp, src, src_stride, w, h, fh, fv),
+            None => return false,
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn prep_n<const N: usize>(
+        tmp: &mut [i16],
+        src: &[u8],
+        src_stride: usize,
+        w: usize,
+        h: usize,
+        fh: Option<&[i8; MC_TAPS]>,
+        fv: Option<&[i8; MC_TAPS]>,
+    ) {
+        let tmp = &mut tmp[..w * h];
+        match (fh, fv) {
+            (Some(fh), Some(fv)) => {
+                let (fh, fv) = (genislet(fh), genislet(fv));
+                let mut mid = [[0i16; MC_MAX_W]; MID_RING];
+                for row in 0..MID_RING {
+                    ara_satir::<N>(&mut mid, row, src, src_stride, w, &fh);
+                }
+                for (y, t) in tmp.chunks_exact_mut(w).enumerate() {
+                    for x0 in (0..w).step_by(N) {
+                        let a = ara_dikey::<N>(&mid, y, x0, &fv);
+                        let o = &mut t[x0..x0 + N];
+                        for x in 0..N {
+                            o[x] = (a[x].wrapping_add(32) >> 6) as i16;
+                        }
+                    }
+                    if y + MID_RING < h + 7 {
+                        ara_satir::<N>(&mut mid, y + MID_RING, src, src_stride, w, &fh);
+                    }
+                }
+            }
+            (Some(fh), None) => {
+                let fh = genislet(fh);
+                for (y, t) in tmp.chunks_exact_mut(w).enumerate() {
+                    let s = &src[(y + 3) * src_stride..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = yatay::<N>(&s[x0..x0 + N + 7], &fh);
+                        let o = &mut t[x0..x0 + N];
+                        for x in 0..N {
+                            o[x] = a[x].wrapping_add(2) >> 2;
+                        }
+                    }
+                }
+            }
+            (None, Some(fv)) => {
+                let fv = genislet(fv);
+                for (y, t) in tmp.chunks_exact_mut(w).enumerate() {
+                    let s = &src[y * src_stride + 3..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = dikey::<N>(&s[x0..], src_stride, &fv);
+                        let o = &mut t[x0..x0 + N];
+                        for x in 0..N {
+                            o[x] = a[x].wrapping_add(2) >> 2;
+                        }
+                    }
+                }
+            }
+            (None, None) => {
+                for (y, t) in tmp.chunks_exact_mut(w).enumerate() {
+                    let s = &src[(y + 3) * src_stride + 3..][..w];
+                    for (o, &p) in t.iter_mut().zip(s) {
+                        *o = i16::from(p) << 4;
+                    }
                 }
             }
         }
@@ -2077,5 +2357,167 @@ mod tests {
             255,
         );
         assert_eq!(dst, [40, 0]);
+    }
+}
+
+/// 8 bpc `i16` şeritli gövdenin (`sekiz`) bağımsız `i32` başvurusuyla (dav1d `mc_tmpl.c`
+/// formülleri, tam `mid` tamponu) bit düzeyinde eşitliği: tüm süzgeç birleşimleri, tüm
+/// alt piksel konumları, tüm genişlikler; rastgele ve uç (katsayı işaretine göre 0/255) girdiler.
+#[cfg(test)]
+mod sekiz_testi {
+    use super::{h_filter, prep_8tap_bpc, put_8tap_bpc, v_filter};
+    use crate::dsp::mc::Filter2d;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn tap(src: &[u8], off: usize, step: usize, f: &[i8; 8]) -> i32 {
+        (0..8)
+            .map(|k| i32::from(f[k]) * i32::from(src[off + k * step]))
+            .sum()
+    }
+
+    /// `(put, prep)` başvuru çıktısı.
+    #[allow(clippy::too_many_arguments)]
+    fn basvuru(
+        src: &[u8],
+        ss: usize,
+        w: usize,
+        h: usize,
+        mx: u8,
+        my: u8,
+        filter: Filter2d,
+    ) -> (Vec<u8>, Vec<i16>) {
+        let fh = h_filter(filter, w, mx);
+        let fv = v_filter(filter, h, my);
+        let mut put = vec![0u8; w * h];
+        let mut prep = vec![0i16; w * h];
+        match (fh, fv) {
+            (Some(fh), Some(fv)) => {
+                let mut mid = vec![0i32; (h + 7) * w];
+                for y in 0..h + 7 {
+                    for x in 0..w {
+                        mid[y * w + x] = (tap(src, y * ss + x, 1, fh) + 2) >> 2;
+                    }
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let s: i32 = (0..8)
+                            .map(|k| i32::from(fv[k]) * mid[(y + k) * w + x])
+                            .sum();
+                        put[y * w + x] = ((s + 512) >> 10).clamp(0, 255) as u8;
+                        prep[y * w + x] = ((s + 32) >> 6) as i16;
+                    }
+                }
+            }
+            (Some(fh), None) => {
+                for y in 0..h {
+                    for x in 0..w {
+                        let s = tap(src, (y + 3) * ss + x, 1, fh);
+                        put[y * w + x] = ((s + 34) >> 6).clamp(0, 255) as u8;
+                        prep[y * w + x] = ((s + 2) >> 2) as i16;
+                    }
+                }
+            }
+            (None, Some(fv)) => {
+                for y in 0..h {
+                    for x in 0..w {
+                        let s = tap(src, y * ss + x + 3, ss, fv);
+                        put[y * w + x] = ((s + 32) >> 6).clamp(0, 255) as u8;
+                        prep[y * w + x] = ((s + 2) >> 2) as i16;
+                    }
+                }
+            }
+            (None, None) => {
+                for y in 0..h {
+                    for x in 0..w {
+                        let p = src[(y + 3) * ss + x + 3];
+                        put[y * w + x] = p;
+                        prep[y * w + x] = i16::from(p) << 4;
+                    }
+                }
+            }
+        }
+        (put, prep)
+    }
+
+    #[test]
+    fn sekiz_bpc_govdesi_basvuruyla_ayni() {
+        let mut tohum = 0x2545_f491_4f6c_dd1du64;
+        let mut rast = move || {
+            tohum ^= tohum << 13;
+            tohum ^= tohum >> 7;
+            tohum ^= tohum << 17;
+            tohum
+        };
+        for &(w, h) in &[
+            (2, 2),
+            (2, 4),
+            (2, 8),
+            (4, 2),
+            (4, 4),
+            (4, 16),
+            (8, 4),
+            (8, 8),
+            (8, 32),
+            (16, 4),
+            (16, 16),
+            (32, 8),
+            (32, 32),
+            (64, 16),
+            (128, 128),
+            (128, 4),
+        ] {
+            let ss = w + 7 + (rast() % 5) as usize;
+            let n = (h + 7) * ss;
+            for filter in Filter2d::ALL {
+                if filter == Filter2d::Bilinear {
+                    continue;
+                }
+                // Küçük bloklarda tüm alt piksel konumları; büyüklerde uçlar ve ortalar.
+                let konum: &[u8] = if w * h <= 256 {
+                    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+                } else {
+                    &[0, 1, 8, 15]
+                };
+                for &mx in konum {
+                    for &my in konum {
+                        // 0: rastgele; 1/2: yatay süzgecin en büyük / en küçük toplamı
+                        // (katsayı işaretine göre 255/0 deseni); 3/4: dikey süzgeç için aynısı.
+                        let kip = (rast() % 5) as usize;
+                        let fh = h_filter(filter, w, mx);
+                        let fv = v_filter(filter, h, my);
+                        let src: Vec<u8> = (0..n)
+                            .map(|i| {
+                                let (x, y) = (i % ss, i / ss);
+                                let uc = |f: Option<&[i8; 8]>, j: usize, ters: bool| {
+                                    let c = f.map_or(0, |f| f[j % 8]);
+                                    if (c > 0) != ters { 255 } else { 0 }
+                                };
+                                match kip {
+                                    1 => uc(fh, x, false),
+                                    2 => uc(fh, x, true),
+                                    3 => uc(fv, y, false),
+                                    4 => uc(fv, y, true),
+                                    _ => rast() as u8,
+                                }
+                            })
+                            .collect();
+                        let (bput, bprep) = basvuru(&src, ss, w, h, mx, my, filter);
+                        let mut put = vec![0u8; w * h];
+                        put_8tap_bpc::<8>(&mut put, w, &src, ss, w, h, mx, my, filter);
+                        assert_eq!(
+                            put, bput,
+                            "put w={w} h={h} {filter:?} mx={mx} my={my} kip={kip}"
+                        );
+                        let mut prep = vec![0i16; w * h];
+                        prep_8tap_bpc::<8>(&mut prep, &src, ss, w, h, mx, my, filter);
+                        assert_eq!(
+                            prep, bprep,
+                            "prep w={w} h={h} {filter:?} mx={mx} my={my} kip={kip}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
