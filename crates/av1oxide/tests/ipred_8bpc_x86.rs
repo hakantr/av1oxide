@@ -930,3 +930,137 @@ fn p45_ipred_8bpc_x86_isa_siniri_objdump_denetimi() {
     assert!(avx2_bulundu >= 1, "x86::ipred (AVX2) sembolü bulunmalı");
     assert!(avx512_bulundu >= 1, "ipred_avx512 sembolü bulunmalı");
 }
+
+/// Yönlü kipler (Z1/Z2/Z3): tüm geçerli AV1 açıları × süzgeç/yumuşak bayrakları × tüm blok
+/// boyutları × görünür boy (`max_width`/`max_height`) varyantları × rastgele kenarlar. Her SIMD
+/// düzeyi skalerle bit düzeyinde aynı olmalı; izinli kenar aralığı dışındaki dolgu (iki ayrı
+/// desen) çıktıyı değiştirmemeli. Yazmaç pencereli küçük blok yollarının (dizin kırpma, dolgu,
+/// yukarı örnekleme, sol/üst geçişi) tamamını tarar.
+#[test]
+fn p45_ipred_8bpc_x86_yonlu_tum_acilar() {
+    let Some(t) = ipred8_tablolari("ipred_8bpc_x86::p45_ipred_8bpc_x86_yonlu_tum_acilar") else {
+        return;
+    };
+    let _kilit = SAYAC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let devir_once = ipred_skaler_devir_sayisi();
+    let bd = BitDepth::Eight;
+    let kenarlar = [4usize, 8, 16, 32, 64];
+    let boyutlar: Vec<(usize, usize)> = kenarlar
+        .iter()
+        .flat_map(|&w| kenarlar.iter().map(move |&h| (w, h)))
+        .filter(|&(w, h)| w <= 4 * h && h <= 4 * w)
+        .collect();
+    let mut acilar = Vec::new();
+    for taban in [45i32, 67, 90, 113, 135, 157, 180, 203] {
+        for d in -3i32..=3 {
+            let a = taban + 3 * d;
+            if a > 0 && a < 270 && a != 90 && a != 180 {
+                acilar.push(a as usize);
+            }
+        }
+    }
+    acilar.sort_unstable();
+    acilar.dedup();
+    let mut durum = 0x2545_f491_4f6c_dd1du64;
+    let mut rastgele = move || {
+        durum ^= durum << 13;
+        durum ^= durum >> 7;
+        durum ^= durum << 17;
+        durum
+    };
+    let dolgu = 64usize;
+    let mut sayi = 0usize;
+    for &a in &acilar {
+        let mode = if a < 90 {
+            IntraPredMode::Z1
+        } else if a < 180 {
+            IntraPredMode::Z2
+        } else {
+            IntraPredMode::Z3
+        };
+        for bayrak in [0usize, 1 << 10, (1 << 10) | (1 << 9), 1 << 9] {
+            let angle = a | bayrak;
+            for &(w, h) in &boyutlar {
+                for &(mw, mh) in &[(w, h), (4usize, 4usize), (w, 4), (4, h)] {
+                    let (back, front) = required_range(mode, w, h, angle);
+                    let data_len = back + front + 1;
+                    let stride = w + 3;
+                    let out_len = (h - 1) * stride + w;
+                    // Kenar: yarısı tam aralık rastgele, yarısı uçlara (0/255) yakın.
+                    let uc = rastgele() & 1 == 1;
+                    let veri: Vec<u8> = (0..data_len)
+                        .map(|_| {
+                            let r = rastgele();
+                            if uc {
+                                if r & 1 == 0 {
+                                    (r >> 8) as u8 & 7
+                                } else {
+                                    255 - ((r >> 8) as u8 & 7)
+                                }
+                            } else {
+                                (r >> 8) as u8
+                            }
+                        })
+                        .collect();
+                    let girdi = |p: u8| {
+                        let mut v = vec![p; dolgu + data_len + dolgu];
+                        v[dolgu..dolgu + data_len].copy_from_slice(&veri);
+                        v
+                    };
+                    let (ga, gb) = (girdi(0x00), girdi(0xFF));
+                    let topleft = dolgu + back;
+                    let mut beklenen = vec![0u8; out_len];
+                    (t.skaler.intra_pred[mode.index()])(
+                        &mut beklenen,
+                        stride,
+                        Edge::new(&ga, topleft),
+                        w,
+                        h,
+                        angle,
+                        mw,
+                        mh,
+                        bd,
+                        255,
+                    );
+                    for (isa_ad, dsp) in [
+                        ("ssse3", &t.ssse3),
+                        ("avx2", &t.avx2),
+                        ("avx512icl", &t.avx512),
+                    ] {
+                        for (pd, g) in [("00", &ga), ("FF", &gb)] {
+                            let mut cikti = vec![0u8; out_len];
+                            (dsp.intra_pred[mode.index()])(
+                                &mut cikti,
+                                stride,
+                                Edge::new(g, topleft),
+                                w,
+                                h,
+                                angle,
+                                mw,
+                                mh,
+                                bd,
+                                255,
+                            );
+                            for y in 0..h {
+                                assert_eq!(
+                                    &cikti[y * stride..y * stride + w],
+                                    &beklenen[y * stride..y * stride + w],
+                                    "{isa_ad} {mode:?} {w}x{h} angle={a}|{bayrak:#x} mw={mw} mh={mh} dolgu={pd} y={y}"
+                                );
+                            }
+                        }
+                    }
+                    sayi += 1;
+                }
+            }
+        }
+    }
+    assert!(sayi > 10_000, "beklenenden az durum: {sayi}");
+    assert_eq!(
+        ipred_skaler_devir_sayisi(),
+        devir_once,
+        "yönlü taramada skaler devir olmamalı"
+    );
+}

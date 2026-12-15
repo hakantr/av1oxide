@@ -1155,7 +1155,7 @@ fn upsample_edge8_dolgu(
 /// Çağıran `-32 ≤ from ≤ 0 < to ≤ 128` ve `-2 ≤ k0 ≤ 126` sağlar.
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn pencere32(
+pub(super) fn pencere32(
     bytes: &[u8],
     base: isize,
     k0: isize,
@@ -1195,63 +1195,44 @@ fn pencere32(
     Some((topla(0), topla(16)))
 }
 
-/// 8 bpc kenar süzgeci (dav1d `filter_edge`), SSSE3: her 16 çıktılık blok için `[c − 2, c + 30)`
-/// penceresi yazmaçta kurulur ([`pencere32`]), beş dokunuş `palignr` kaydırmalarıdır; süzgeç
-/// `maddubs` ile, kopya bölgeleri (`i < lim_from`, `i ≥ lim_to`) maskeyle harmanlanır.
-/// Pencere kaynağın sonunu aşarsa dolgulu yol, 128'den büyük boylar ve olağan dışı aralıklar
-/// ortak yol. AVX2 yolu da bunu kullanır.
-#[target_feature(enable = "ssse3")]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn filter_edge8(
-    out: &mut [u8],
-    sz: usize,
-    lim_from: isize,
-    lim_to: isize,
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-    strength: usize,
-) {
-    if sz == 0
-        || sz > 128
-        || !(1..=3).contains(&strength)
-        || from < -(KD as isize)
-        || from > 0
-        || to <= 0
-        || to > 128
-    {
-        return filter_edge_u8(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+/// [`filter_edge8`] ve [`filter_edge8_yz`]'nin ortak 16 çıktılık bloğu: süzgeç
+/// katsayıları ve kopya/süzgeç sınırları.
+#[derive(Clone, Copy)]
+struct FiltreKur {
+    w01: __m128i,
+    w23: __m128i,
+    w4: __m128i,
+    alt: __m128i,
+    ust: __m128i,
+}
+
+impl FiltreKur {
+    #[target_feature(enable = "ssse3")]
+    #[inline]
+    fn yeni(sz: usize, lim_from: isize, lim_to: isize, strength: usize) -> Self {
+        const KERNEL: [[i8; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+        let k = KERNEL[strength - 1];
+        let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
+        let filter_end = usize::try_from(lim_to)
+            .map_or(0, |v| v.min(sz))
+            .max(copy_end);
+        FiltreKur {
+            w01: _mm_set1_epi16(i16::from_le_bytes([k[0] as u8, k[1] as u8])),
+            w23: _mm_set1_epi16(i16::from_le_bytes([k[2] as u8, k[3] as u8])),
+            w4: _mm_set1_epi16(i16::from(k[4])),
+            alt: _mm_set1_epi8(copy_end as u8 as i8),
+            ust: _mm_set1_epi8(filter_end as u8 as i8),
+        }
     }
-    let base = edge.topleft as isize + in_base;
-    let son_c = (sz - 1) & !15;
-    // Pencere başlangıcı `c` ile artar: son bloğun penceresi sığıyorsa hepsi sığar.
-    let w_son = (son_c as isize - 2).max(from).min(to - 1);
-    if usize::try_from(base + w_son).map_or(true, |s| s + 32 > edge.bytes.len()) {
-        return filter_edge8_dolgu(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
-    }
-    const KERNEL: [[i8; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
-    let k = KERNEL[strength - 1];
-    let w01 = _mm_set1_epi16(i16::from_le_bytes([k[0] as u8, k[1] as u8]));
-    let w23 = _mm_set1_epi16(i16::from_le_bytes([k[2] as u8, k[3] as u8]));
-    let w4 = _mm_set1_epi16(i16::from(k[4]));
-    let z = _mm_setzero_si128();
-    let r8 = _mm_set1_epi16(8);
-    let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
-    let filter_end = usize::try_from(lim_to)
-        .map_or(0, |v| v.min(sz))
-        .max(copy_end);
-    let alt = _mm_set1_epi8(copy_end as u8 as i8);
-    let ust = _mm_set1_epi8(filter_end as u8 as i8);
-    let rampa = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
-    let mut tmp = [0u8; 128];
-    let mut c = 0;
-    while c < sz {
-        let Some((e0, e1)) = pencere32(edge.bytes, base, c as isize - 2, from, to) else {
-            return filter_edge8_dolgu(
-                out, sz, lim_from, lim_to, edge, in_base, from, to, strength,
-            );
-        };
+
+    /// Çıktı `[c, c + 16)`: `(e0, e1)` = `[c − 2, c + 30)` penceresi ([`pencere32`]); beş
+    /// dokunuş `palignr` kaydırmalarıdır, kopya bölgeleri (`i < lim_from`, `i ≥ lim_to`)
+    /// maskeyle harmanlanır.
+    #[target_feature(enable = "ssse3")]
+    #[inline]
+    fn blok(&self, e0: __m128i, e1: __m128i, c: usize) -> __m128i {
+        let z = _mm_setzero_si128();
+        let r8 = _mm_set1_epi16(8);
         let (p0, p1, p2, p3, p4) = (
             e0,
             _mm_alignr_epi8::<1>(e1, e0),
@@ -1261,8 +1242,11 @@ pub(super) fn filter_edge8(
         );
         let topla = |a: __m128i, b: __m128i, e: __m128i| {
             _mm_srli_epi16::<4>(_mm_add_epi16(
-                _mm_add_epi16(_mm_maddubs_epi16(a, w01), _mm_maddubs_epi16(b, w23)),
-                _mm_add_epi16(_mm_maddubs_epi16(e, w4), r8),
+                _mm_add_epi16(
+                    _mm_maddubs_epi16(a, self.w01),
+                    _mm_maddubs_epi16(b, self.w23),
+                ),
+                _mm_add_epi16(_mm_maddubs_epi16(e, self.w4), r8),
             ))
         };
         let lo = topla(
@@ -1276,23 +1260,104 @@ pub(super) fn filter_edge8(
             _mm_unpackhi_epi8(p4, z),
         );
         let filt = _mm_packus_epi16(lo, hi);
+        let rampa = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
         let i = _mm_add_epi8(rampa, _mm_set1_epi8(c as u8 as i8));
-        let ge_alt = _mm_cmpeq_epi8(_mm_max_epu8(i, alt), i);
-        let ge_ust = _mm_cmpeq_epi8(_mm_max_epu8(i, ust), i);
+        let ge_alt = _mm_cmpeq_epi8(_mm_max_epu8(i, self.alt), i);
+        let ge_ust = _mm_cmpeq_epi8(_mm_max_epu8(i, self.ust), i);
         let m = _mm_andnot_si128(ge_ust, ge_alt);
-        mem::store_u8x16(
-            mem::chunk_mut::<u8, 16>(&mut tmp, c),
-            _mm_or_si128(_mm_and_si128(m, filt), _mm_andnot_si128(m, p2)),
-        );
+        _mm_or_si128(_mm_and_si128(m, filt), _mm_andnot_si128(m, p2))
+    }
+}
+
+/// Kenar süzgeci girdisi ortak SIMD yolunun sınırları içinde mi.
+#[inline]
+fn filtre_girdi_uygun(sz: usize, strength: usize, from: isize, to: isize) -> bool {
+    sz != 0
+        && sz <= 128
+        && (1..=3).contains(&strength)
+        && from >= -(KD as isize)
+        && from <= 0
+        && to > 0
+        && to <= 128
+}
+
+/// 8 bpc kenar süzgeci (dav1d `filter_edge`), SSSE3: her 16 çıktılık blok için `[c − 2, c + 30)`
+/// penceresi yazmaçta kurulur ([`pencere32`]), süzgeç [`FiltreKur::blok`]. Pencere kaynağın
+/// sonunu aşarsa dolgulu yol, 128'den büyük boylar ve olağan dışı aralıklar ortak yol. AVX2
+/// yolu da bunu kullanır.
+#[target_feature(enable = "ssse3")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_edge8(
+    out: &mut [u8],
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    strength: usize,
+) {
+    if !filtre_girdi_uygun(sz, strength, from, to) {
+        return filter_edge_u8(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+    }
+    let base = edge.topleft as isize + in_base;
+    let son_c = (sz - 1) & !15;
+    // Pencere başlangıcı `c` ile artar: son bloğun penceresi sığıyorsa hepsi sığar.
+    let w_son = (son_c as isize - 2).max(from).min(to - 1);
+    if usize::try_from(base + w_son).map_or(true, |s| s + 32 > edge.bytes.len()) {
+        return filter_edge8_dolgu(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+    }
+    let kur = FiltreKur::yeni(sz, lim_from, lim_to, strength);
+    let mut tmp = [0u8; 128];
+    let mut c = 0;
+    while c < sz {
+        let Some((e0, e1)) = pencere32(edge.bytes, base, c as isize - 2, from, to) else {
+            return filter_edge8_dolgu(
+                out, sz, lim_from, lim_to, edge, in_base, from, to, strength,
+            );
+        };
+        mem::store_u8x16(mem::chunk_mut::<u8, 16>(&mut tmp, c), kur.blok(e0, e1, c));
         c += 16;
     }
     out[..sz].copy_from_slice(&tmp[..sz]);
 }
 
+/// [`filter_edge8`]'in `sz ≤ 32` yazmaç çıktılı eşi: `(out[0..16), out[16..32))`; `sz`'den
+/// sonraki baytlar tanımsızdır (çağıran dizinleri `sz − 1`'e keser). Girdi ortak yola ya da
+/// dolgulu yola düşecekse `None`: çağıran bellek yolunu kullanır.
+#[target_feature(enable = "ssse3")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_edge8_yz(
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    strength: usize,
+) -> Option<(__m128i, __m128i)> {
+    if sz > 32 || !filtre_girdi_uygun(sz, strength, from, to) {
+        return None;
+    }
+    let base = edge.topleft as isize + in_base;
+    let kur = FiltreKur::yeni(sz, lim_from, lim_to, strength);
+    let (e0, e1) = pencere32(edge.bytes, base, -2, from, to)?;
+    let o0 = kur.blok(e0, e1, 0);
+    let o1 = if sz > 16 {
+        let (e0, e1) = pencere32(edge.bytes, base, 14, from, to)?;
+        kur.blok(e0, e1, 16)
+    } else {
+        o0
+    };
+    Some((o0, o1))
+}
+
 /// 8 bpc kenar yukarı örneklemesi (dav1d `upsample_edge`), SSSE3: `[−1, 31)` penceresi
-/// yazmaçta kurulur ([`pencere32`]), dört dokunuş `palignr` kaydırmalarıdır; `maddubs` ile
-/// `(9 (b + c) − a − d + 8) >> 4`, `packus` ile kırpma ve özgün örneklerle serpiştirme. Pencere
-/// sığmazsa dolgulu yol; `hsz > 16` ortak yol. AVX2 yolu da bunu kullanır.
+/// yazmaçta kurulur ([`pencere32`]), çekirdek [`upsample_edge8_yz`]. Pencere sığmazsa dolgulu
+/// yol; `hsz > 16` ortak yol. AVX2 yolu da bunu kullanır.
 #[target_feature(enable = "ssse3")]
 pub(super) fn upsample_edge8(
     out: &mut [u8],
@@ -1305,10 +1370,33 @@ pub(super) fn upsample_edge8(
     if hsz == 0 || hsz > 16 || from < -(KD as isize) || from > 0 || to <= 0 || to > 128 {
         return upsample_edge_u8(out, hsz, edge, in_base, from, to);
     }
-    let base = edge.topleft as isize + in_base;
-    let Some((e0, e1)) = pencere32(edge.bytes, base, -1, from, to) else {
+    let Some((o0, o1)) = upsample_edge8_yz(hsz, edge, in_base, from, to) else {
         return upsample_edge8_dolgu(out, hsz, edge, in_base, from, to);
     };
+    let mut tmp = [0u8; 32];
+    mem::store_u8x16(mem::chunk_mut::<u8, 16>(&mut tmp, 0), o0);
+    mem::store_u8x16(mem::chunk_mut::<u8, 16>(&mut tmp, 16), o1);
+    out[..2 * hsz - 1].copy_from_slice(&tmp[..2 * hsz - 1]);
+}
+
+/// [`upsample_edge8`]'in yazmaç çıktılı çekirdeği: `(out[0..16), out[16..32))`, geçerli
+/// uzunluk `2·hsz − 1`. Dört dokunuş `palignr` kaydırmalarıdır; `maddubs` ile
+/// `(9 (b + c) − a − d + 8) >> 4`, `packus` ile kırpma ve özgün örneklerle serpiştirme.
+/// Girdi olağan dışıysa ya da pencere sığmazsa `None`.
+#[target_feature(enable = "ssse3")]
+#[inline]
+pub(super) fn upsample_edge8_yz(
+    hsz: usize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+) -> Option<(__m128i, __m128i)> {
+    if hsz == 0 || hsz > 16 || from < -(KD as isize) || from > 0 || to <= 0 || to > 128 {
+        return None;
+    }
+    let base = edge.topleft as isize + in_base;
+    let (e0, e1) = pencere32(edge.bytes, base, -1, from, to)?;
     let (p0, p1, p2, p3) = (
         e0,
         _mm_alignr_epi8::<1>(e1, e0),
@@ -1327,16 +1415,7 @@ pub(super) fn upsample_edge8(
     let lo = f(_mm_unpacklo_epi8(p0, p1), _mm_unpacklo_epi8(p2, p3));
     let hi = f(_mm_unpackhi_epi8(p0, p1), _mm_unpackhi_epi8(p2, p3));
     let filt = _mm_packus_epi16(lo, hi);
-    let mut tmp = [0u8; 32];
-    mem::store_u8x16(
-        mem::chunk_mut::<u8, 16>(&mut tmp, 0),
-        _mm_unpacklo_epi8(p1, filt),
-    );
-    mem::store_u8x16(
-        mem::chunk_mut::<u8, 16>(&mut tmp, 16),
-        _mm_unpackhi_epi8(p1, filt),
-    );
-    out[..2 * hsz - 1].copy_from_slice(&tmp[..2 * hsz - 1]);
+    Some((_mm_unpacklo_epi8(p1, filt), _mm_unpackhi_epi8(p1, filt)))
 }
 
 /// Z1: `buf[0..=max_base_x]` hazırlandıktan sonra `max_base_x` sonrasını
