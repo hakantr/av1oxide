@@ -189,6 +189,8 @@ pub(crate) struct RefMvs {
     hdr_use_ref_frame_mvs: bool,
     /// `rf->rp_proj` — geçerli karenin projeksiyonu (tam kare, 8×8; paralel tile'lar arasında sıfır-kopya paylaşılır).
     pub(crate) rp_proj: alloc::sync::Arc<Vec<TemporalBlock>>,
+    /// Tembel (pencere pencere) projeksiyon: doluysa `rp_proj` boştur ve okuyucular bunu kullanır.
+    rp_tembel: Option<alloc::sync::Arc<crate::decode::refmvs_tembel::RpTembel>>,
     /// `rf->rp_stride`.
     rp_stride: usize,
     /// `frm_hdr->gmv[7]`.
@@ -317,6 +319,7 @@ impl RefMvs {
             use_ref_frame_mvs: false,
             hdr_use_ref_frame_mvs: false,
             rp_proj: alloc::sync::Arc::new(Vec::new()),
+            rp_tembel: None,
             rp_stride: 0,
             gmv: [WarpedMotionParams::default(); 7],
             hp: false,
@@ -380,6 +383,7 @@ impl RefMvs {
             use_ref_frame_mvs: false,
             hdr_use_ref_frame_mvs: false,
             rp_proj: alloc::sync::Arc::new(Vec::new()),
+            rp_tembel: None,
             rp_stride: 0,
             gmv: [WarpedMotionParams::default(); 7],
             hp: false,
@@ -457,6 +461,7 @@ impl RefMvs {
             use_ref_frame_mvs: self.use_ref_frame_mvs,
             hdr_use_ref_frame_mvs: self.hdr_use_ref_frame_mvs,
             rp_proj: alloc::sync::Arc::clone(&self.rp_proj),
+            rp_tembel: self.rp_tembel.clone(),
             rp_stride: self.rp_stride,
             gmv: self.gmv,
             hp: self.hp,
@@ -498,6 +503,7 @@ impl RefMvs {
         ref_ref_poc: &[[u8; 7]; 7],
         ref_tmvs: &[Option<&[TemporalBlock]>; 7],
         old_rp_proj: Vec<TemporalBlock>,
+        rp_tembel: bool,
         butce: &crate::frame::butce::Butce,
     ) -> crate::error::Result<()> {
         self.hp = hdr.hp;
@@ -516,11 +522,27 @@ impl RefMvs {
         // `rp_stride`, kare genişliği 128'e hizalanmış 8×8 sütun sayısıdır.
         self.rp_stride = ((hdr.width[0] as usize + 127) & !127) >> 3;
         let ih8 = (hdr.height as usize + 7) >> 3;
-        self.rp_proj = alloc::sync::Arc::new(butce.reuse_vec(
-            old_rp_proj,
-            self.rp_stride * ih8.max(1),
-            TemporalBlock::default(),
-        )?);
+        self.rp_tembel = None;
+        if rp_tembel {
+            // Tembel projeksiyon (`tembel_kur`): toplam bayt istekli yüklemeyle aynı kare başında deftere
+            // yazılır; pencereler yüklenirken ayrıca yazılmaz ve tampon ayrılmaz.
+            let bayt = (self.rp_stride * ih8.max(1))
+                .checked_mul(core::mem::size_of::<TemporalBlock>())
+                .ok_or(crate::error::Error::SizeOverflow {
+                    stage: crate::error::SizeStage::PlaneArea,
+                    lhs: self.rp_stride,
+                    rhs: ih8,
+                })?;
+            butce.ayir(bayt)?;
+            drop(old_rp_proj);
+            self.rp_proj = alloc::sync::Arc::new(Vec::new());
+        } else {
+            self.rp_proj = alloc::sync::Arc::new(butce.reuse_vec(
+                old_rp_proj,
+                self.rp_stride * ih8.max(1),
+                TemporalBlock::default(),
+            )?);
+        }
 
         // Temporal MV kurulumu (`refmvs.c:889-931`).
         let mut plan = MfmvPlan::default();
@@ -572,6 +594,66 @@ impl RefMvs {
         self.mfmv = plan;
         self.use_ref_frame_mvs = plan.n_mfmvs > 0;
         Ok(())
+    }
+
+    /// Tembel projeksiyonu kurar (`init_frame(.., rp_tembel = true, ..)`'den sonra): kaynaklar referans
+    /// tmvs ızgaralarıdır, `ilerlemeli[i]` kurulum anında bitmemiş olanları işaretler.
+    pub(crate) fn tembel_kur(
+        &mut self,
+        kaynak: [Option<alloc::sync::Arc<crate::decode::progress::TmvsShared>>; 7],
+        ilerlemeli: [bool; 7],
+        iptal: alloc::sync::Arc<core::sync::atomic::AtomicBool>,
+    ) {
+        if !self.use_ref_frame_mvs {
+            return;
+        }
+        let ih8 = (self.ih4 >> 1).max(1);
+        self.rp_tembel = Some(alloc::sync::Arc::new(
+            crate::decode::refmvs_tembel::RpTembel::yeni(
+                self.rp_stride,
+                self.iw4 >> 1,
+                ih8,
+                self.dsp.load_tmvs,
+                self.mfmv,
+                kaynak,
+                ilerlemeli,
+                iptal,
+            ),
+        ));
+    }
+
+    /// Tembel projeksiyonda 8×8 satırlar `[a, b)` için pencereleri yükler (istekli kipte işlevsiz).
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn rp_pencere_hazirla(
+        &self,
+        a: usize,
+        b: usize,
+    ) -> core::result::Result<(), crate::decode::progress::Iptal> {
+        match &self.rp_tembel {
+            Some(t) => t.hazirla(a, b),
+            None => Ok(()),
+        }
+    }
+
+    /// Tembel pencere yükleme hatası oldu mu?
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn rp_basarisiz(&self) -> bool {
+        self.rp_tembel.as_ref().is_some_and(|t| t.basarisiz())
+    }
+
+    /// `rp_proj[idx]` (kare dışı indeks varsayılan; tembel kipte pencere gerekirse yüklenir).
+    #[inline(always)]
+    fn rp_hucre(&self, idx: usize) -> TemporalBlock {
+        match &self.rp_tembel {
+            Some(t) => t.hucre(idx),
+            None => self.rp_proj.get(idx).copied().unwrap_or_default(),
+        }
     }
 
     /// `load_tmvs` (`refmvs.c:719-790`) — kare başına bir kez, bütün satırlar.
@@ -1545,7 +1627,7 @@ impl RefMvs {
                     }
                 } else {
                     while x < w8 {
-                        kosu_adimi!(paketle_hucre(rp.get(row + x).copied().unwrap_or_default()));
+                        kosu_adimi!(paketle_hucre(self.rp_hucre(row + x)));
                         x += step_h;
                     }
                 }
@@ -1563,7 +1645,7 @@ impl RefMvs {
                 let row = (by8 + bh8) * stride;
                 let has_bottom = by8 + bh8 < (tile.row_end >> 1).min((by8 & !7) + 8);
                 if has_bottom && bx8 > (tile.col_start >> 1).max(bx8 & !7) {
-                    let rb = self.rp_proj.get(row + bx8 - 1).copied().unwrap_or_default();
+                    let rb = self.rp_hucre(row + bx8 - 1);
                     hits += add_temporal_candidate(
                         &tp,
                         &mut stack,
@@ -1575,11 +1657,7 @@ impl RefMvs {
                 }
                 if bx8 + bw8 < (tile.col_end >> 1).min((bx8 & !7) + 8) {
                     if has_bottom {
-                        let rb = self
-                            .rp_proj
-                            .get(row + bx8 + bw8)
-                            .copied()
-                            .unwrap_or_default();
+                        let rb = self.rp_hucre(row + bx8 + bw8);
                         hits += add_temporal_candidate(
                             &tp,
                             &mut stack,
@@ -1604,11 +1682,7 @@ impl RefMvs {
                         // **düşürüyordu** (T40: `test5883_3500` k5, kare alt
                         // satırı, ağırlık 2 ↔ 4). Doğru indeks doğrudan
                         // `(by8 + bh8 - 1) * stride + bx8 + bw8`'dir.
-                        let rb = self
-                            .rp_proj
-                            .get(row + bx8 + bw8 - stride)
-                            .copied()
-                            .unwrap_or_default();
+                        let rb = self.rp_hucre(row + bx8 + bw8 - stride);
                         hits += add_temporal_candidate(
                             &tp,
                             &mut stack,
@@ -2898,6 +2972,118 @@ mod tests {
             tam.rp_proj.iter().any(|b| b.ref_ != 0),
             "test projeksiyonu boş: veri içermiyor"
         );
+    }
+
+    /// Tembel pencere yükleme, pencere sırası karıştırılmış okumada bile istekli ilerlemeli yükleme
+    /// ile aynı `rp_proj`'u verir (kısa son pencere dahil; kaynak satırları eşzamanlı yayınlanırken).
+    #[cfg(feature = "std")]
+    #[test]
+    fn tembel_pencere_istekli_yuklemeyle_ayni() {
+        use crate::decode::progress::TmvsShared;
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+        let (w, h) = (256usize, 264usize);
+        let rp_stride = w / 8;
+        let ih8 = h.div_ceil(8);
+        assert_eq!(ih8, 33, "son pencere 1 satır");
+        let kur = || {
+            let mut r = RefMvs::new_empty(w, h, crate::dsp::refmvs::RefmvsDsp::SCALAR);
+            r.use_ref_frame_mvs = true;
+            r.rp_stride = rp_stride;
+            r.rp_proj = Arc::new(alloc::vec![TemporalBlock::default(); rp_stride * ih8]);
+            r.mfmv = MfmvPlan {
+                n_mfmvs: 1,
+                mfmv_ref: [4, 0, 0],
+                mfmv_ref2cur: [1, 0, 0],
+                mfmv_ref2ref: [[1; 7]; 3],
+            };
+            r
+        };
+        let ref_izgara: Vec<TemporalBlock> = (0..rp_stride * ih8)
+            .map(|i| TemporalBlock {
+                mv: Mv {
+                    y: (i / rp_stride) as i16 % 5,
+                    x: (i % 7) as i16,
+                },
+                ref_: 1 + (i % 3) as u8,
+            })
+            .collect();
+        let yeni_kaynak = || {
+            let t = Arc::new(TmvsShared::new_pending(
+                alloc::vec![TemporalBlock::default(); rp_stride * ih8],
+                rp_stride,
+            ));
+            let mut yazar = t.writer().expect("yazar");
+            let kaynak = ref_izgara.clone();
+            let th = std::thread::spawn(move || {
+                for r in 0..ih8 {
+                    std::thread::sleep(core::time::Duration::from_millis(1));
+                    yazar.publish_rows(r, &kaynak[r * rp_stride..(r + 1) * rp_stride]);
+                }
+            });
+            (t, th)
+        };
+        // İstekli referans.
+        let (t, th) = yeni_kaynak();
+        let mut istekli = kur();
+        {
+            let mut refs: [Option<&[TemporalBlock]>; 7] = [None; 7];
+            refs[4] = Some(&[]);
+            let mut pg: [Option<&TmvsShared>; 7] = [None; 7];
+            pg[4] = Some(&t);
+            istekli
+                .load_temporal_ilerlemeli(&refs, &pg, &AtomicBool::new(false))
+                .expect("istekli yükleme");
+        }
+        th.join().expect("yazar");
+        assert!(
+            istekli.rp_proj.iter().any(|b| b.ref_ != 0),
+            "test projeksiyonu boş"
+        );
+        // Tembel: pencereler son → ilk → ikinci sırayla, sonra hücre hücre okunarak karşılaştırılır.
+        let (t, th) = yeni_kaynak();
+        let mut tembel = kur();
+        tembel.rp_proj = Arc::new(Vec::new());
+        let mut kaynak: [Option<Arc<TmvsShared>>; 7] = [None, None, None, None, None, None, None];
+        kaynak[4] = Some(Arc::clone(&t));
+        let mut ilerlemeli = [false; 7];
+        ilerlemeli[4] = true;
+        tembel.tembel_kur(kaynak, ilerlemeli, Arc::new(AtomicBool::new(false)));
+        assert!(tembel.rp_tembel.is_some());
+        let pencere_say = ih8.div_ceil(16);
+        for k in [pencere_say - 1, 0, 1] {
+            tembel
+                .rp_pencere_hazirla(k * 16, (k * 16 + 16).min(ih8))
+                .expect("pencere");
+        }
+        for idx in 0..rp_stride * ih8 {
+            assert_eq!(
+                tembel.rp_hucre(idx),
+                istekli.rp_proj[idx],
+                "hücre {idx} istekli yüklemeden farklı"
+            );
+        }
+        // Kare dışı indeks varsayılan.
+        assert_eq!(
+            tembel.rp_hucre(rp_stride * ih8 + 5),
+            TemporalBlock::default()
+        );
+        assert!(!tembel.rp_basarisiz());
+        th.join().expect("yazar");
+        // İptal: yayınlanmayan kaynakta yükleme hata verir ve başarısızlığı işaretler.
+        let bos = Arc::new(TmvsShared::new_pending(
+            alloc::vec![TemporalBlock::default(); rp_stride * ih8],
+            rp_stride,
+        ));
+        let mut iptalli = kur();
+        iptalli.rp_proj = Arc::new(Vec::new());
+        let mut kaynak: [Option<Arc<TmvsShared>>; 7] = [None, None, None, None, None, None, None];
+        kaynak[4] = Some(bos);
+        let mut ilerlemeli = [false; 7];
+        ilerlemeli[4] = true;
+        iptalli.tembel_kur(kaynak, ilerlemeli, Arc::new(AtomicBool::new(true)));
+        assert!(iptalli.rp_pencere_hazirla(0, 16).is_err());
+        assert!(iptalli.rp_basarisiz());
     }
 
     /// SB satırı başına kayıt ([`TmvsSatir`]: karo sütunu × SB satırı `kaydet` → `tamamla`) kare

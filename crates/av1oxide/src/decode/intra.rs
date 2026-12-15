@@ -3735,6 +3735,7 @@ impl<'a> Dec<'a> {
         pool: Option<&crate::thread::WorkerPool>,
         cancel: Option<&'a core::sync::atomic::AtomicBool>,
         tmvs_satirli: bool,
+        tmvs_tembel: Option<Arc<core::sync::atomic::AtomicBool>>,
     ) -> Result<Self> {
         let bd = match seq.hbd {
             0 => BitDepth::Eight,
@@ -3924,6 +3925,9 @@ impl<'a> Dec<'a> {
             // 16 satırlık pencereler yüklenir (`load_temporal_ilerlemeli`).
             let mut ref_tmvs_pg: [Option<&crate::decode::progress::TmvsShared>; 7] = [None; 7];
             let mut ilerlemeli_tmvs = false;
+            let mut tembel_kaynak: [Option<Arc<crate::decode::progress::TmvsShared>>; 7] =
+                [None, None, None, None, None, None, None];
+            let mut tembel_ilerlemeli = [false; 7];
             for i in 0..7 {
                 let slot = usize::from(hdr.refidx[i] as u8);
                 let Some(r) = refs.get(slot).and_then(|r| r.as_ref()) else {
@@ -3933,6 +3937,8 @@ impl<'a> Dec<'a> {
                 refrefpoc[i] = r.refpoc;
                 // Uygunluk kuralı (`decode.c:3592-3605`): bkz. [`ref_tmvs_uygun`].
                 if ref_tmvs_uygun(r, dec.bw, dec.bh) {
+                    tembel_kaynak[i] = Some(Arc::clone(&r.tmvs));
+                    tembel_ilerlemeli[i] = !r.tmvs.is_done();
                     if r.tmvs.is_done() {
                         ref_tmvs[i] = Some(r.tmvs.done_slice());
                     } else {
@@ -4022,6 +4028,8 @@ impl<'a> Dec<'a> {
                     }
                 }
             }
+            // Tembel projeksiyon: yalnız bitmemiş (ilerlemeli) referans varken; aksi hâlde istekli yükleme.
+            let tembel = tmvs_tembel.is_some() && ilerlemeli_tmvs;
             dec.refmvs.init_frame(
                 hdr,
                 seq.order_hint_n_bits,
@@ -4029,9 +4037,13 @@ impl<'a> Dec<'a> {
                 &refrefpoc,
                 &ref_tmvs,
                 core::mem::take(&mut work_bufs.refmvs_rp_proj),
+                tembel,
                 butce,
             )?;
-            if ilerlemeli_tmvs {
+            if let Some(iptal) = tmvs_tembel.filter(|_| tembel) {
+                dec.refmvs
+                    .tembel_kur(tembel_kaynak, tembel_ilerlemeli, iptal);
+            } else if ilerlemeli_tmvs {
                 dec.refmvs
                     .load_temporal_ilerlemeli(
                         &ref_tmvs,
@@ -13378,6 +13390,14 @@ pub(crate) fn decode_frame(
         Some(pool),
         cancel.map(|c| &**c),
         st_duzen,
+        // Kareler arası hatta görev grafiğinde temporal MV pencereleri tembel yüklenir (kurulum ve
+        // iskelet yayını referansın tmvs satırlarını beklemez).
+        (gorevli && m4e_graf).then(|| {
+            cancel.map_or_else(
+                || Arc::new(core::sync::atomic::AtomicBool::new(false)),
+                Arc::clone,
+            )
+        }),
     )?;
     if hdr.primary_ref_frame != 7 {
         dec.tools.cdf_load = 1;
@@ -13785,7 +13805,14 @@ pub(crate) fn decode_frame(
         let mut kanca = |d: &Dec<'_>, sby: usize| {
             tmvs_satir.kaydet(&d.refmvs, sby, d.col_start, d.col_end);
         };
-        dec.decode_tiles_sirali(hdr, tiles, &*cdf_gir.al()?, &mut tile_cdfs, Some(&mut kanca), false)?;
+        dec.decode_tiles_sirali(
+            hdr,
+            tiles,
+            &*cdf_gir.al()?,
+            &mut tile_cdfs,
+            Some(&mut kanca),
+            false,
+        )?;
         let sb_satiri = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
         tmvs_satir.tamamla(&dec.refmvs, usize::from(hdr.tiling.cols) * sb_satiri);
         tmvs_satirli = true;
@@ -17680,6 +17707,7 @@ mod tests {
             None,
             None,
             false,
+            None,
         )
         .expect("Dec::new");
 

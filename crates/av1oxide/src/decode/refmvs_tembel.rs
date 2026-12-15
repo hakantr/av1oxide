@@ -1,0 +1,179 @@
+//! Temporal MV projeksiyonunun (`rp_proj`) pencere pencere **tembel** yüklenmesi (kareler arası hat).
+//!
+//! `load_temporal_ilerlemeli` bütün pencereleri `Dec::new` içinde ilerlemeli referansın tmvs satırları
+//! kesinleşene dek bekleyerek yükler: kare N'nin kurulumu, iskelet yayını ve karo çözümü, kare N-1'in
+//! tmvs ızgarasının tamamı (karo çözümünün sonu) yayınlanana dek başlayamaz ve kareler arası örtüşme
+//! kare süresine kilitlenir. dav1d `load_tmvs`'ı SB satırı başına çağırır; burada aynısı yapılır:
+//! her 16 satırlık (8×8 satırlar) pencere, ilk gereken anda (karo satırı görevi ya da okuyucu) bir
+//! kez yüklenir ve `OnceLock`ta yayınlanır. Yüklenmemiş pencere **okunamaz**: okuyucu pencereyi
+//! kendisi yükler (ya da yükleyen bitene dek bekler); sessiz sıfır okuma yoktur.
+//!
+//! Toplam bellek baytı istekli yüklemeyle aynıdır (kare başında deftere tamamı bir kez yazılır;
+//! pencereler deftere ayrıca yazılmaz).
+
+#![forbid(unsafe_code)]
+
+use alloc::boxed::Box;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
+
+use crate::decode::progress::{Iptal, TmvsShared};
+use crate::decode::refmvs_tmvs::{MfmvPlan, TemporalBlock};
+use crate::dsp::refmvs::LoadTmvsFn;
+use crate::sync::OnceLock;
+
+/// Pencere yüksekliği (8×8 satır): `load_tmvs` sözleşmesi 16 satırlık pencere ister.
+pub(crate) const PENCERE_SATIR: usize = 16;
+
+/// Tembel `rp_proj`: kare boyunca paylaşılır (`Arc`); karo çözümleri okur, ilk gereken yükler.
+pub(crate) struct RpTembel {
+    stride: usize,
+    iw8: usize,
+    ih8: usize,
+    yukle_fn: LoadTmvsFn,
+    mfmv: MfmvPlan,
+    /// Referans `i`nin tmvs ızgarası (`None`: kullanılmaz); `ilerlemeli[i]`: kurulum anında bitmemişti.
+    kaynak: [Option<Arc<TmvsShared>>; 7],
+    ilerlemeli: [bool; 7],
+    iptal: Arc<AtomicBool>,
+    /// `None` değeri: yükleme başarısız (iptal / referans hatası); okuma `Err(Iptal)` döner.
+    pencere: Vec<OnceLock<Option<Box<[TemporalBlock]>>>>,
+    basarisiz: AtomicBool,
+}
+
+impl RpTembel {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn yeni(
+        stride: usize,
+        iw8: usize,
+        ih8: usize,
+        yukle_fn: LoadTmvsFn,
+        mfmv: MfmvPlan,
+        kaynak: [Option<Arc<TmvsShared>>; 7],
+        ilerlemeli: [bool; 7],
+        iptal: Arc<AtomicBool>,
+    ) -> Self {
+        let n = ih8.max(1).div_ceil(PENCERE_SATIR);
+        Self {
+            stride,
+            iw8,
+            ih8,
+            yukle_fn,
+            mfmv,
+            kaynak,
+            ilerlemeli,
+            iptal,
+            pencere: (0..n).map(|_| OnceLock::new()).collect(),
+            basarisiz: AtomicBool::new(false),
+        }
+    }
+
+    /// Pencere `k`yi (`[16k, 16k + 16)` 8×8 satırları) istekli yüklemeyle aynı çağrıyla üretir.
+    fn uret(&self, k: usize) -> Option<Box<[TemporalBlock]>> {
+        let row0 = k * PENCERE_SATIR;
+        let end = (row0 + PENCERE_SATIR).min(self.ih8);
+        let mut win_refs: [Option<&[TemporalBlock]>; 7] = [None; 7];
+        for (i, kay) in self.kaynak.iter().enumerate() {
+            if let Some(t) = kay {
+                win_refs[i] = Some(if self.ilerlemeli[i] {
+                    &[][..]
+                } else {
+                    t.done_slice()
+                });
+            }
+        }
+        for &mref in self.mfmv.mfmv_ref.iter().take(self.mfmv.n_mfmvs.min(3)) {
+            let r = usize::from(mref);
+            if self.ilerlemeli[r]
+                && let Some(t) = self.kaynak[r].as_ref()
+            {
+                let t0 = crate::decode::zaman::simdi();
+                t.wait_rows(end, &self.iptal).ok()?;
+                crate::decode::zaman::bekleme("bekle_tmvs", 0, end as u64, t0);
+                win_refs[r] = Some(t.prefix());
+            }
+        }
+        let mut win =
+            crate::frame::butce::dolu_vec((end - row0) * self.stride, TemporalBlock::default())
+                .ok()?;
+        crate::dsp::profil_olc!(
+            RefmvsLoadTmvs,
+            (self.yukle_fn)(
+                &mut win,
+                self.stride,
+                self.iw8,
+                self.ih8.max(1),
+                &self.mfmv,
+                &win_refs,
+                0,
+                0,
+                self.iw8,
+                row0,
+                end,
+            )
+        );
+        Some(win.into_boxed_slice())
+    }
+
+    /// Pencere `k`: yüklenmemişse bu çağrı yükler (eşzamanlı çağrılar yükleyenin bitmesini bekler).
+    fn pencere(&self, k: usize) -> Result<&[TemporalBlock], Iptal> {
+        let Some(h) = self.pencere.get(k) else {
+            return Err(Iptal);
+        };
+        match h.get_or_init(|| self.uret(k)) {
+            Some(w) => Ok(w),
+            None => {
+                self.basarisiz.store(true, Ordering::Release);
+                Err(Iptal)
+            }
+        }
+    }
+
+    /// 8×8 satırlar `[a, b)` için gereken pencereleri yükler (karo satırı görevi başında).
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn hazirla(&self, a: usize, b: usize) -> Result<(), Iptal> {
+        let b = b.min(self.ih8);
+        if a >= b {
+            return Ok(());
+        }
+        for k in (a / PENCERE_SATIR)..=((b - 1) / PENCERE_SATIR) {
+            self.pencere(k)?;
+        }
+        Ok(())
+    }
+
+    /// Düzleştirilmiş `rp_proj[idx]` (istekli yüklemedeki `get(idx).copied().unwrap_or_default()`
+    /// ile aynı değer; kare dışı indeks varsayılandır).
+    #[inline]
+    pub(crate) fn hucre(&self, idx: usize) -> TemporalBlock {
+        if self.stride == 0 {
+            return TemporalBlock::default();
+        }
+        let row = idx / self.stride;
+        if row >= self.ih8 {
+            return TemporalBlock::default();
+        }
+        let k = row / PENCERE_SATIR;
+        match self.pencere(k) {
+            Ok(w) => w
+                .get(idx - k * PENCERE_SATIR * self.stride)
+                .copied()
+                .unwrap_or_default(),
+            // İptal ya da referans hatası: kare başarısız olur (`basarisiz`), değer kullanılmaz.
+            Err(_) => TemporalBlock::default(),
+        }
+    }
+
+    /// Bir pencere yüklenemedi mi (iptal / referans hatası)?
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn basarisiz(&self) -> bool {
+        self.basarisiz.load(Ordering::Acquire)
+    }
+}

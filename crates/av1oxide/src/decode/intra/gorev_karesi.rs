@@ -609,6 +609,11 @@ impl<'g> KareGrafigi<'g, '_> {
         let b = yuva.bilgi;
         let sabit = &self.kare.sabit;
         let sb_px = 64usize << usize::from(sabit.sb128);
+        // Tembel temporal MV projeksiyonu: bu SB satırının 8×8 satır pencereleri (referansın tmvs
+        // satırları kesinleşmişse) şimdi yüklenir; kurulum ve öteki karolar beklemez.
+        isi.refmvs
+            .rp_pencere_hazirla((s * sb_px) >> 3, ((s + 1) * sb_px) >> 3)
+            .map_err(|_| Error::Unsupported("referans çözülmedi: inter referans"))?;
         let y0 = (s << sabit.sb_shift).max(b.row_start);
         let y1_sb = ((s + 1) << sabit.sb_shift).min(b.row_end_sb4);
         let y1 = y1_sb.min(b.row_end);
@@ -2271,6 +2276,10 @@ pub(super) fn kare_coz<'g>(
     }
     if !z.bitti() {
         return Err(Error::InvalidState("görev grafiği tamamlanmadı"));
+    }
+    // Tembel temporal MV penceresi yüklenemediyse (iptal / referans hatası) kare başarısızdır.
+    if dec.refmvs.rp_basarisiz() {
+        return Err(Error::Unsupported("referans çözülmedi: inter referans"));
     }
     if !karo_sonu_yapildi {
         kare_sonu(
