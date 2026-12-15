@@ -8106,6 +8106,44 @@ impl<'a> Dec<'a> {
         let tx_split = b.tx_split;
         let bx0 = self.bx;
         let by0 = self.by;
+        // Katsayı çevresi blok ve düzlem başına bir kez (yaprak başına `hdr` okumaları
+        // ve segment dizin denetimleri yerine); yaprakta yalnız `qm.tx` ve kroma
+        // `txtp_hint` yamalanır.
+        let seg_id = usize::from(b.seg_id);
+        let dq_seg = self.dq[seg_id];
+        let env_y = CoefEnv {
+            lossless: self.hdr.segmentation.lossless[seg_id],
+            reduced_txtp: self.hdr.reduced_txtp_set,
+            seg_qidx: self.hdr.segmentation.qidx[seg_id],
+            bit_depth: self.bd,
+            ss_ver: ss_ver != 0,
+            ss_hor: ss_hor != 0,
+            dq: &dq_seg,
+            qm: if self.hdr.quant.qm {
+                Some(crate::decode::coef::QmSel {
+                    level: self.hdr.quant.qm_y,
+                    class: 0,
+                    tx: 0,
+                })
+            } else {
+                None
+            },
+            inter: true,
+            txtp_hint: 0,
+        };
+        let env_kroma = |level: u8| CoefEnv {
+            qm: env_y.qm.map(|_| crate::decode::coef::QmSel {
+                level,
+                class: 1,
+                tx: 0,
+            }),
+            ..env_y
+        };
+        let envler = [
+            env_y,
+            env_kroma(self.hdr.quant.qm_u),
+            env_kroma(self.hdr.quant.qm_v),
+        ];
 
         // `txtp_map` yalnız kroma varken okunur (`recon_tmpl.c:795-801`);
         // her `[init_y..sub_h4, init_x..sub_w4]` alt-bloğunda luma `read_coef_tree`
@@ -8128,6 +8166,7 @@ impl<'a> Dec<'a> {
                         self.read_coef_tree(
                             msac,
                             cdf,
+                            &envler[0],
                             bs,
                             b,
                             b.max_ytx,
@@ -8167,6 +8206,7 @@ impl<'a> Dec<'a> {
                                 self.decode_inter_leaf(
                                     msac,
                                     cdf,
+                                    &envler[plane],
                                     bs,
                                     b,
                                     plane,
@@ -8195,6 +8235,7 @@ impl<'a> Dec<'a> {
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
+        env: &CoefEnv<'_>,
         bs: u8,
         b: &Av1Block,
         ytx: u8,
@@ -8220,6 +8261,7 @@ impl<'a> Dec<'a> {
             self.read_coef_tree(
                 msac,
                 cdf,
+                env,
                 bs,
                 b,
                 sub,
@@ -8235,6 +8277,7 @@ impl<'a> Dec<'a> {
                 self.read_coef_tree(
                     msac,
                     cdf,
+                    env,
                     bs,
                     b,
                     sub,
@@ -8251,6 +8294,7 @@ impl<'a> Dec<'a> {
                 self.read_coef_tree(
                     msac,
                     cdf,
+                    env,
                     bs,
                     b,
                     sub,
@@ -8266,6 +8310,7 @@ impl<'a> Dec<'a> {
                     self.read_coef_tree(
                         msac,
                         cdf,
+                        env,
                         bs,
                         b,
                         sub,
@@ -8283,7 +8328,8 @@ impl<'a> Dec<'a> {
             }
             return Ok(());
         }
-        let (_eob, txtp) = self.decode_inter_leaf(msac, cdf, bs, b, 0, ytx, dst_off, bx, by, 0)?;
+        let (_eob, txtp) =
+            self.decode_inter_leaf(msac, cdf, env, bs, b, 0, ytx, dst_off, bx, by, 0)?;
         // `txtp_map` (dav1d `recon_tmpl.c:795-801`): dav1d bunu `eob`'dan
         // **bağımsız** doldurur — `decode_coefs` atlanan blokta da `txtp`
         // yazar (`lossless ? WHT_WHT : DCT_DCT`). Kroma `txtp` ipucu bu
@@ -8413,6 +8459,7 @@ impl<'a> Dec<'a> {
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
+        env_pl: &CoefEnv<'_>,
         bs: u8,
         b: &Av1Block,
         plane: usize,
@@ -8434,31 +8481,11 @@ impl<'a> Dec<'a> {
         let t_dim = &t::TXFM_DIMENSIONS[usize::from(tx)];
         let txw = usize::from(t_dim[0]);
         let txh = usize::from(t_dim[1]);
-        let seg_id = usize::from(b.seg_id);
-        let env = CoefEnv {
-            lossless: self.hdr.segmentation.lossless[seg_id],
-            reduced_txtp: self.hdr.reduced_txtp_set,
-            seg_qidx: self.hdr.segmentation.qidx[seg_id],
-            bit_depth: self.bd,
-            ss_ver: self.ss_ver != 0,
-            ss_hor: self.ss_hor != 0,
-            dq: &self.dq[seg_id],
-            qm: if self.hdr.quant.qm {
-                Some(crate::decode::coef::QmSel {
-                    level: match plane {
-                        0 => self.hdr.quant.qm_y,
-                        1 => self.hdr.quant.qm_u,
-                        _ => self.hdr.quant.qm_v,
-                    },
-                    class: usize::from(chroma),
-                    tx,
-                })
-            } else {
-                None
-            },
-            inter: true,
-            txtp_hint,
-        };
+        let mut env = *env_pl;
+        env.txtp_hint = txtp_hint;
+        if let Some(q) = env.qm.as_mut() {
+            q.tx = tx;
+        }
         let (a, l): (&[u8], &[u8]) = if chroma {
             let pl = plane - 1;
             (
