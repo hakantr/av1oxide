@@ -182,10 +182,11 @@ pub(crate) fn m4e_tmvs_satir() -> bool {
     *K.get_or_init(|| std::env::var("AV1OXIDE_M4E_TMVS").as_deref() != Ok("0"))
 }
 
-/// M4-E: CDF zinciri kareleri için güncelleme karosunun yalnız ayrıştırma ön geçişi (`AV1OXIDE_M4E_ONPASS=1`).
+/// M4-E: CDF zinciri kareleri için güncelleme karosunun yalnız ayrıştırma ön geçişi (varsayılan açık;
+/// `AV1OXIDE_M4E_ONPASS=0` kapatır). Kare sonu CDF'si bağımlı kareye karo çözümünü beklemeden gider.
 pub(crate) fn m4e_on_gecis() -> bool {
     static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("AV1OXIDE_M4E_ONPASS").as_deref() == Ok("1"))
+    *K.get_or_init(|| std::env::var("AV1OXIDE_M4E_ONPASS").as_deref() != Ok("0"))
 }
 
 /// Kip `3`: CDF zinciri üreten kareler yalnız eski yolun iki geçişli bölünmesi (büyük, az karolu
