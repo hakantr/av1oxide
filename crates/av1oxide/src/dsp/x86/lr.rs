@@ -28,11 +28,13 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_packus_epi16, _mm256_add_epi16, _mm256_add_epi32, _mm256_castsi256_si128,
-    _mm256_cvtepu8_epi16, _mm256_cvtepu8_epi32, _mm256_extracti128_si256, _mm256_madd_epi16,
-    _mm256_max_epi32, _mm256_min_epi32, _mm256_mullo_epi32, _mm256_packs_epi32,
-    _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setzero_si256,
-    _mm256_srai_epi32, _mm256_sub_epi32, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
+    __m128i, __m256i, _mm_packus_epi16, _mm256_add_epi16, _mm256_add_epi32, _mm256_adds_epi16,
+    _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_cvtepu8_epi32, _mm256_extracti128_si256,
+    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_mullo_epi32,
+    _mm256_packs_epi32, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi8,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srai_epi32, _mm256_sub_epi32,
+    _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
 };
 
 use crate::cpu::Avx2Token;
@@ -281,9 +283,42 @@ fn sgr_8bpc_avx2<const SGR_IDX: usize>(
 // Wiener AVX2 (256-bit, 16 piksel / adım)
 // ---------------------------------------------------------------------------
 
+// W1: dav1d `wiener_filter7_8bpc_avx2` yöntemi. Yatay geçiş bayt alanında: 32 piksel
+// için iki 32 baytlık yükleme (`pad[x]`, `pad[x + 8]`), `pshufb` ile simetrik dokunuş
+// çiftleri ve `pmaddubsw`; merkez `pmullw` + `p << 7`. Ara değer `hor' = hor − 2040`
+// (`paddsw` doyması C'nin `[0, 8191]` kırpmasıdır). Dikey geçişte `Σ f1 = 128` olduğundan
+// ofset ve yuvarlama sadeleşir: `v = clip((Σ f1[k] · hor'_k) >> 11, 0, 255)`.
+// Ara satırlar 7 yuvalı halkada; yeni satır boş yuvaya doğrudan yazılır (kopya yok).
+// Yatay çıktı 32'lik parça içinde `[A | B]` düzenindedir (A şeritleri: x..x+8, x+16..x+24;
+// B: x+8..x+16, x+24..x+32); dikey geçiş aynı düzende okur, `packuswb(A, B)` doğal sırayı verir.
+
+/// Şerit başına dokunuş seçme maskeleri (`pad[x]` tabanlı; iki şeritte aynı):
+/// 0: `(p[−3], p[+3])`, 1: `(p[−2], p[−1])`, 2: `(p[+2], p[+1])`, 3: merkez `u16`.
+const WIENER_SEC: [[u8; 32]; 4] = {
+    let mut t = [[0u8; 32]; 4];
+    let mut yari = 0;
+    while yari < 2 {
+        let mut j = 0;
+        while j < 8 {
+            let o = yari * 16 + 2 * j;
+            t[0][o] = j as u8;
+            t[0][o + 1] = (j + 6) as u8;
+            t[1][o] = (j + 1) as u8;
+            t[1][o + 1] = (j + 2) as u8;
+            t[2][o] = (j + 5) as u8;
+            t[2][o + 1] = (j + 4) as u8;
+            t[3][o] = (j + 3) as u8;
+            t[3][o + 1] = 0x80;
+            j += 1;
+        }
+        yari += 1;
+    }
+    t
+};
+
 #[target_feature(enable = "avx2")]
 #[inline]
-fn wiener_filter_h_avx2<const FIVE_TAP: bool>(
+fn wiener_h8_avx2<const FIVE_TAP: bool>(
     out: &mut [i16; HOR_STRIDE],
     c: &LrCtx<'_>,
     dst: &[u8],
@@ -292,126 +327,95 @@ fn wiener_filter_h_avx2<const FIVE_TAP: bool>(
 ) {
     let mut pad = [0u8; PAD_ROW_LEN];
     pad_row_8bpc::<3>(&mut pad, c, dst, row);
-
-    let z = _mm256_setzero_si256();
-    let c06 = _mm256_set1_epi32((i32::from(fh[0]) & 0xffff) | ((i32::from(fh[6]) & 0xffff) << 16));
-    let c15 = _mm256_set1_epi32((i32::from(fh[1]) & 0xffff) | ((i32::from(fh[5]) & 0xffff) << 16));
-    let c24 = _mm256_set1_epi32((i32::from(fh[2]) & 0xffff) | ((i32::from(fh[4]) & 0xffff) << 16));
-    let c3 = _mm256_set1_epi32(((i32::from(fh[3]) + 128) & 0xffff) | (16388 << 16));
-    let one16 = _mm256_set1_epi16(1);
-    let max_h = _mm256_set1_epi32(8191);
-
+    let s0 = mem::load_u8x32(&WIENER_SEC[0]);
+    let s1 = mem::load_u8x32(&WIENER_SEC[1]);
+    let s2 = mem::load_u8x32(&WIENER_SEC[2]);
+    let s3 = mem::load_u8x32(&WIENER_SEC[3]);
+    // Katsayılar `i8` (`f0 ∈ [−5, 10]`, `f1 ∈ [−23, 8]`, `f2 ∈ [−17, 46]`); merkez
+    // (128'siz) `f3 = −2(f0 + f1 + f2)` `i16`.
+    let k0 = _mm256_set1_epi8(fh[0] as i8);
+    let k12 = _mm256_set1_epi16(i16::from_le_bytes([fh[1] as i8 as u8, fh[2] as i8 as u8]));
+    let k3 = _mm256_set1_epi16(fh[3]);
+    let ofs = _mm256_set1_epi16(-16380);
+    let ek = _mm256_set1_epi16(2056);
+    let blok = |r: __m256i| {
+        let mut t = _mm256_add_epi16(
+            _mm256_maddubs_epi16(_mm256_shuffle_epi8(r, s1), k12),
+            _mm256_maddubs_epi16(_mm256_shuffle_epi8(r, s2), k12),
+        );
+        if !FIVE_TAP {
+            t = _mm256_add_epi16(t, _mm256_maddubs_epi16(_mm256_shuffle_epi8(r, s0), k0));
+        }
+        let p = _mm256_shuffle_epi8(r, s3);
+        t = _mm256_add_epi16(t, _mm256_mullo_epi16(p, k3));
+        let t = _mm256_adds_epi16(t, _mm256_add_epi16(_mm256_slli_epi16::<7>(p), ofs));
+        _mm256_add_epi16(_mm256_srai_epi16::<3>(t), ek)
+    };
     let mut x = 0usize;
     while x < c.w {
-        let p1 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&pad, x + 1)));
-        let p2 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&pad, x + 2)));
-        let p3 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&pad, x + 3)));
-        let p4 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&pad, x + 4)));
-        let p5 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&pad, x + 5)));
-
-        let mut s_lo = _mm256_add_epi32(
-            _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_unpacklo_epi16(p1, p5), c15),
-                _mm256_madd_epi16(_mm256_unpacklo_epi16(p2, p4), c24),
-            ),
-            _mm256_madd_epi16(_mm256_unpacklo_epi16(p3, one16), c3),
-        );
-        let mut s_hi = _mm256_add_epi32(
-            _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_unpackhi_epi16(p1, p5), c15),
-                _mm256_madd_epi16(_mm256_unpackhi_epi16(p2, p4), c24),
-            ),
-            _mm256_madd_epi16(_mm256_unpackhi_epi16(p3, one16), c3),
-        );
-
-        if !FIVE_TAP {
-            let p0 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&pad, x)));
-            let p6 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&pad, x + 6)));
-            s_lo = _mm256_add_epi32(s_lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(p0, p6), c06));
-            s_hi = _mm256_add_epi32(s_hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(p0, p6), c06));
-        }
-
-        s_lo = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<3>(s_lo), z), max_h);
-        s_hi = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<3>(s_hi), z), max_h);
-
-        let r = _mm256_packs_epi32(s_lo, s_hi);
-        mem::store_i16x16(mem::chunk_mut::<i16, 16>(out, x), r);
-        x += 16;
+        let a = mem::load_u8x32(mem::chunk::<u8, 32>(&pad, x));
+        let b = mem::load_u8x32(mem::chunk::<u8, 32>(&pad, x + 8));
+        mem::store_i16x16(mem::chunk_mut::<i16, 16>(out, x), blok(a));
+        mem::store_i16x16(mem::chunk_mut::<i16, 16>(out, x + 16), blok(b));
+        x += 32;
     }
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn wiener_filter_v_row_avx2<const FIVE_TAP: bool>(
+fn wiener_v8_avx2<const FIVE_TAP: bool>(
     dst: &mut [u8],
     c: &LrCtx<'_>,
     p_row: usize,
-    r0: &[i16; HOR_STRIDE],
-    r1: &[i16; HOR_STRIDE],
-    r2: &[i16; HOR_STRIDE],
-    r3: &[i16; HOR_STRIDE],
-    r4: &[i16; HOR_STRIDE],
-    r5: &[i16; HOR_STRIDE],
-    r6: &[i16; HOR_STRIDE],
+    r: [&[i16; HOR_STRIDE]; 7],
     fv: &[i16; 8],
 ) {
+    let cift = |a: i16, b: i16| _mm256_set1_epi32(i32::from(a as u16) | (i32::from(b) << 16));
+    let (ka, kb) = if FIVE_TAP {
+        (cift(fv[1], fv[2]), cift(fv[3], 0))
+    } else {
+        (cift(fv[0], fv[1]), cift(fv[2], fv[3]))
+    };
     let z = _mm256_setzero_si256();
-    let c06 = _mm256_set1_epi32((i32::from(fv[0]) & 0xffff) | ((i32::from(fv[6]) & 0xffff) << 16));
-    let c15 = _mm256_set1_epi32((i32::from(fv[1]) & 0xffff) | ((i32::from(fv[5]) & 0xffff) << 16));
-    let c24 = _mm256_set1_epi32((i32::from(fv[2]) & 0xffff) | ((i32::from(fv[4]) & 0xffff) << 16));
-    let c3 = _mm256_set1_epi32(i32::from(fv[3]) & 0xffff);
-    let bias = _mm256_set1_epi32(-261120);
-
-    let mut out_row = [0u8; HOR_STRIDE];
+    let blok = |o: usize| {
+        let y = |k: usize| mem::load_i16x16(mem::chunk::<i16, 16>(r[k], o));
+        let v1 = _mm256_add_epi16(y(1), y(5));
+        let v2 = _mm256_add_epi16(y(2), y(4));
+        let v3 = y(3);
+        let (a, b) = if FIVE_TAP {
+            (v1, v2)
+        } else {
+            (_mm256_add_epi16(y(0), y(6)), v1)
+        };
+        let (cc, d) = if FIVE_TAP { (v3, z) } else { (v2, v3) };
+        let lo = _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), ka),
+            _mm256_madd_epi16(_mm256_unpacklo_epi16(cc, d), kb),
+        );
+        let hi = _mm256_add_epi32(
+            _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), ka),
+            _mm256_madd_epi16(_mm256_unpackhi_epi16(cc, d), kb),
+        );
+        _mm256_packs_epi32(_mm256_srai_epi32::<11>(lo), _mm256_srai_epi32::<11>(hi))
+    };
+    let base = p_row * c.stride;
     let mut x = 0usize;
     while x < c.w {
-        let v1 = mem::load_i16x16(mem::chunk::<i16, 16>(r1, x));
-        let v2 = mem::load_i16x16(mem::chunk::<i16, 16>(r2, x));
-        let v3 = mem::load_i16x16(mem::chunk::<i16, 16>(r3, x));
-        let v4 = mem::load_i16x16(mem::chunk::<i16, 16>(r4, x));
-        let v5 = mem::load_i16x16(mem::chunk::<i16, 16>(r5, x));
-
-        let mut s_lo = _mm256_add_epi32(
-            _mm256_add_epi32(bias, _mm256_madd_epi16(_mm256_unpacklo_epi16(v1, v5), c15)),
-            _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_unpacklo_epi16(v2, v4), c24),
-                _mm256_madd_epi16(_mm256_unpacklo_epi16(v3, z), c3),
-            ),
-        );
-        let mut s_hi = _mm256_add_epi32(
-            _mm256_add_epi32(bias, _mm256_madd_epi16(_mm256_unpackhi_epi16(v1, v5), c15)),
-            _mm256_add_epi32(
-                _mm256_madd_epi16(_mm256_unpackhi_epi16(v2, v4), c24),
-                _mm256_madd_epi16(_mm256_unpackhi_epi16(v3, z), c3),
-            ),
-        );
-
-        if !FIVE_TAP {
-            let v0 = mem::load_i16x16(mem::chunk::<i16, 16>(r0, x));
-            let v6 = mem::load_i16x16(mem::chunk::<i16, 16>(r6, x));
-            s_lo = _mm256_add_epi32(s_lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(v0, v6), c06));
-            s_hi = _mm256_add_epi32(s_hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(v0, v6), c06));
+        let v = _mm256_packus_epi16(blok(x), blok(x + 16));
+        if x + 32 <= c.w {
+            mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, base + x), v);
+        } else {
+            let mut t = [0u8; 32];
+            mem::store_u8x32(&mut t, v);
+            let n = c.w - x;
+            dst[base + x..base + c.w].copy_from_slice(&t[..n]);
         }
-
-        let max_v = _mm256_set1_epi32(255);
-        s_lo = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<11>(s_lo), z), max_v);
-        s_hi = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32::<11>(s_hi), z), max_v);
-        let packed16 = _mm256_packs_epi32(s_lo, s_hi);
-        let bytes = _mm_packus_epi16(
-            _mm256_castsi256_si128(packed16),
-            _mm256_extracti128_si256::<1>(packed16),
-        );
-        mem::store_u8x16(mem::chunk_mut::<u8, 16>(&mut out_row, x), bytes);
-        x += 16;
+        x += 32;
     }
-
-    let p = p_row * c.stride;
-    dst[p..p + c.w].copy_from_slice(&out_row[..c.w]);
 }
 
 struct WienerAvx2State {
-    hor: [[i16; HOR_STRIDE]; 6],
-    tmp: [i16; HOR_STRIDE],
+    hor: [[i16; HOR_STRIDE]; 7],
     ptrs: [usize; 7],
 }
 
@@ -426,7 +430,7 @@ impl WienerAvx2State {
         r: usize,
         fh: &[i16; 8],
     ) {
-        wiener_filter_h_avx2::<FIVE_TAP>(&mut self.hor[r], c, dst, row, fh);
+        wiener_h8_avx2::<FIVE_TAP>(&mut self.hor[r], c, dst, row, fh);
     }
 
     #[target_feature(enable = "avx2")]
@@ -438,17 +442,15 @@ impl WienerAvx2State {
         p_row: usize,
         fv: &[i16; 8],
     ) {
-        wiener_filter_v_row_avx2::<FIVE_TAP>(
+        let p = self.ptrs;
+        let h = &self.hor;
+        wiener_v8_avx2::<FIVE_TAP>(
             dst,
             c,
             p_row,
-            &self.hor[self.ptrs[0]],
-            &self.hor[self.ptrs[1]],
-            &self.hor[self.ptrs[2]],
-            &self.hor[self.ptrs[3]],
-            &self.hor[self.ptrs[4]],
-            &self.hor[self.ptrs[5]],
-            &self.hor[self.ptrs[5]],
+            [
+                &h[p[0]], &h[p[1]], &h[p[2]], &h[p[3]], &h[p[4]], &h[p[5]], &h[p[5]],
+            ],
             fv,
         );
         self.ptrs.copy_within(1..6, 0);
@@ -464,25 +466,22 @@ impl WienerAvx2State {
         row: RowRef,
         filter: &[[i16; 8]; 2],
     ) {
-        wiener_filter_h_avx2::<FIVE_TAP>(&mut self.tmp, c, dst, row, &filter[0]);
-        wiener_filter_v_row_avx2::<FIVE_TAP>(
+        // `ptrs[0..6]` en çok 6 yuva kullanır; 7 yuvanın biri her zaman boştur.
+        let p = self.ptrs;
+        let bos = (0..7).find(|s| !p[..6].contains(s)).unwrap_or(6);
+        wiener_h8_avx2::<FIVE_TAP>(&mut self.hor[bos], c, dst, row, &filter[0]);
+        let h = &self.hor;
+        wiener_v8_avx2::<FIVE_TAP>(
             dst,
             c,
             p_row,
-            &self.hor[self.ptrs[0]],
-            &self.hor[self.ptrs[1]],
-            &self.hor[self.ptrs[2]],
-            &self.hor[self.ptrs[3]],
-            &self.hor[self.ptrs[4]],
-            &self.hor[self.ptrs[5]],
-            &self.tmp,
+            [
+                &h[p[0]], &h[p[1]], &h[p[2]], &h[p[3]], &h[p[4]], &h[p[5]], &h[bos],
+            ],
             &filter[1],
         );
-        let dst_row = self.ptrs[6];
-        let n = (c.w + 15) & !15;
-        self.hor[dst_row][..n].copy_from_slice(&self.tmp[..n]);
-        self.ptrs.copy_within(1..7, 0);
-        self.ptrs[6] = self.ptrs[0];
+        self.ptrs.copy_within(1..6, 0);
+        self.ptrs[5] = bos;
     }
 }
 
@@ -496,8 +495,7 @@ fn wiener_avx2_giris<const FIVE_TAP: bool>(
     let fh = &filter[0];
     let fv = &filter[1];
     let mut st = WienerAvx2State {
-        hor: [[0; HOR_STRIDE]; 6],
-        tmp: [0; HOR_STRIDE],
+        hor: [[0; HOR_STRIDE]; 7],
         ptrs: [0; 7],
     };
     let mut h = h;
