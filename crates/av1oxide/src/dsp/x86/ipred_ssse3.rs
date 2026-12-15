@@ -31,13 +31,14 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m128i, _mm_abs_epi16, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_and_si128,
-    _mm_andnot_si128, _mm_avg_epu16, _mm_cmpeq_epi8, _mm_cmpgt_epi16, _mm_cvtsi32_si128,
-    _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_madd_epi16, _mm_maddubs_epi16, _mm_max_epu8,
-    _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8,
-    _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32,
-    _mm_sign_epi16, _mm_slli_epi16, _mm_srai_epi16, _mm_srli_epi16, _mm_sub_epi16,
-    _mm_unpackhi_epi8, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
+    __m128i, _mm_abs_epi16, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_alignr_epi8,
+    _mm_and_si128, _mm_andnot_si128, _mm_avg_epu16, _mm_cmpeq_epi8, _mm_cmpgt_epi8,
+    _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_madd_epi16,
+    _mm_maddubs_epi16, _mm_max_epu8, _mm_min_epu8, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128,
+    _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8,
+    _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16,
+    _mm_srai_epi16, _mm_srli_epi16, _mm_sub_epi8, _mm_sub_epi16, _mm_unpackhi_epi8,
+    _mm_unpackhi_epi64, _mm_unpacklo_epi8,
 };
 
 use crate::cpu::Ssse3Token;
@@ -1029,7 +1030,7 @@ fn kenar_dolgu8(
 /// dışı aralıklar ortak yola düşer. AVX2 yolu da bunu kullanır.
 #[target_feature(enable = "ssse3")]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn filter_edge8(
+fn filter_edge8_dolgu(
     out: &mut [u8],
     sz: usize,
     lim_from: isize,
@@ -1108,7 +1109,7 @@ pub(super) fn filter_edge8(
 /// kırpma ve özgün örneklerle serpiştirme. `hsz > 16` ortak yola düşer (çağıranlarda yukarı
 /// örnekleme yalnız `w + h ≤ 16`). AVX2 yolu da bunu kullanır.
 #[target_feature(enable = "ssse3")]
-pub(super) fn upsample_edge8(
+fn upsample_edge8_dolgu(
     out: &mut [u8],
     hsz: usize,
     edge: Edge<'_>,
@@ -1123,6 +1124,197 @@ pub(super) fn upsample_edge8(
     kenar_dolgu8(&mut pad, edge, in_base, from, to, 18);
     let yk = |d: usize| mem::load_u8x16(mem::chunk::<u8, 16>(&pad, KD + d - 1));
     let (p0, p1, p2, p3) = (yk(0), yk(1), yk(2), yk(3));
+    let wa = _mm_set1_epi16(i16::from_le_bytes([(-1i8) as u8, 9]));
+    let wb = _mm_set1_epi16(i16::from_le_bytes([9, (-1i8) as u8]));
+    let r8 = _mm_set1_epi16(8);
+    let f = |a: __m128i, b: __m128i| {
+        _mm_srai_epi16::<4>(_mm_add_epi16(
+            _mm_add_epi16(_mm_maddubs_epi16(a, wa), _mm_maddubs_epi16(b, wb)),
+            r8,
+        ))
+    };
+    let lo = f(_mm_unpacklo_epi8(p0, p1), _mm_unpacklo_epi8(p2, p3));
+    let hi = f(_mm_unpackhi_epi8(p0, p1), _mm_unpackhi_epi8(p2, p3));
+    let filt = _mm_packus_epi16(lo, hi);
+    let mut tmp = [0u8; 32];
+    mem::store_u8x16(
+        mem::chunk_mut::<u8, 16>(&mut tmp, 0),
+        _mm_unpacklo_epi8(p1, filt),
+    );
+    mem::store_u8x16(
+        mem::chunk_mut::<u8, 16>(&mut tmp, 16),
+        _mm_unpackhi_epi8(p1, filt),
+    );
+    out[..2 * hsz - 1].copy_from_slice(&tmp[..2 * hsz - 1]);
+}
+
+/// 32 baytlık kenar penceresi yazmaçlarda: `E[m] = in[clip(k0 + m, from, to − 1)]`,
+/// `m ∈ [0, 32)`; `in[k] = edge.bytes[base + k]`. Kaynak tek seferde iki 16 baytlık yüklemeyle
+/// (`clip(k0)`'dan) okunur, uçlardaki tekrar `pshufb` dizinleriyle kurulur (bellekte dolgu
+/// tamponu ve değişken boylu kopya yok). Pencere kaynağın sonunu aşarsa `None`.
+/// Çağıran `-32 ≤ from ≤ 0 < to ≤ 128` ve `-2 ≤ k0 ≤ 126` sağlar.
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn pencere32(
+    bytes: &[u8],
+    base: isize,
+    k0: isize,
+    from: isize,
+    to: isize,
+) -> Option<(__m128i, __m128i)> {
+    let w = k0.max(from).min(to - 1);
+    let s = usize::try_from(base + w).ok()?;
+    if s.checked_add(32)? > bytes.len() {
+        return None;
+    }
+    let v0 = mem::load_u8x16(mem::chunk::<u8, 16>(bytes, s));
+    let v1 = mem::load_u8x16(mem::chunk::<u8, 16>(bytes, s + 16));
+    if k0 >= from && k0 + 31 < to {
+        return Some((v0, v1));
+    }
+    // Dizinler 64 kaymalı işaretsiz baytta kesilir: `k0 + m − w ∈ [−2, 141]`.
+    let kay = (k0 - w + 64) as u8 as i8;
+    let alt = _mm_set1_epi8((from - w + 64).max(0) as u8 as i8);
+    let ust = _mm_set1_epi8((to - 1 - w + 64) as u8 as i8);
+    let k64 = _mm_set1_epi8(64);
+    let on5 = _mm_set1_epi8(15);
+    let rampa = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let topla = |ek: i8| {
+        let r = _mm_add_epi8(rampa, _mm_set1_epi8(kay.wrapping_add(ek)));
+        let idx = _mm_sub_epi8(_mm_min_epu8(_mm_max_epu8(r, alt), ust), k64);
+        // `idx ∈ [0, 32)`: alt yarı `v0`dan, üst yarı `v1`den (bit 7 = sıfırla).
+        let ust_yari = _mm_cmpgt_epi8(idx, on5);
+        _mm_or_si128(
+            _mm_shuffle_epi8(v0, _mm_or_si128(idx, ust_yari)),
+            _mm_shuffle_epi8(
+                v1,
+                _mm_or_si128(idx, _mm_andnot_si128(ust_yari, _mm_set1_epi8(-128))),
+            ),
+        )
+    };
+    Some((topla(0), topla(16)))
+}
+
+/// 8 bpc kenar süzgeci (dav1d `filter_edge`), SSSE3: her 16 çıktılık blok için `[c − 2, c + 30)`
+/// penceresi yazmaçta kurulur ([`pencere32`]), beş dokunuş `palignr` kaydırmalarıdır; süzgeç
+/// `maddubs` ile, kopya bölgeleri (`i < lim_from`, `i ≥ lim_to`) maskeyle harmanlanır.
+/// Pencere kaynağın sonunu aşarsa dolgulu yol, 128'den büyük boylar ve olağan dışı aralıklar
+/// ortak yol. AVX2 yolu da bunu kullanır.
+#[target_feature(enable = "ssse3")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn filter_edge8(
+    out: &mut [u8],
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    strength: usize,
+) {
+    if sz == 0
+        || sz > 128
+        || !(1..=3).contains(&strength)
+        || from < -(KD as isize)
+        || from > 0
+        || to <= 0
+        || to > 128
+    {
+        return filter_edge_u8(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+    }
+    let base = edge.topleft as isize + in_base;
+    let son_c = (sz - 1) & !15;
+    // Pencere başlangıcı `c` ile artar: son bloğun penceresi sığıyorsa hepsi sığar.
+    let w_son = (son_c as isize - 2).max(from).min(to - 1);
+    if usize::try_from(base + w_son).map_or(true, |s| s + 32 > edge.bytes.len()) {
+        return filter_edge8_dolgu(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+    }
+    const KERNEL: [[i8; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+    let k = KERNEL[strength - 1];
+    let w01 = _mm_set1_epi16(i16::from_le_bytes([k[0] as u8, k[1] as u8]));
+    let w23 = _mm_set1_epi16(i16::from_le_bytes([k[2] as u8, k[3] as u8]));
+    let w4 = _mm_set1_epi16(i16::from(k[4]));
+    let z = _mm_setzero_si128();
+    let r8 = _mm_set1_epi16(8);
+    let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
+    let filter_end = usize::try_from(lim_to)
+        .map_or(0, |v| v.min(sz))
+        .max(copy_end);
+    let alt = _mm_set1_epi8(copy_end as u8 as i8);
+    let ust = _mm_set1_epi8(filter_end as u8 as i8);
+    let rampa = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let mut tmp = [0u8; 128];
+    let mut c = 0;
+    while c < sz {
+        let Some((e0, e1)) = pencere32(edge.bytes, base, c as isize - 2, from, to) else {
+            return filter_edge8_dolgu(
+                out, sz, lim_from, lim_to, edge, in_base, from, to, strength,
+            );
+        };
+        let (p0, p1, p2, p3, p4) = (
+            e0,
+            _mm_alignr_epi8::<1>(e1, e0),
+            _mm_alignr_epi8::<2>(e1, e0),
+            _mm_alignr_epi8::<3>(e1, e0),
+            _mm_alignr_epi8::<4>(e1, e0),
+        );
+        let topla = |a: __m128i, b: __m128i, e: __m128i| {
+            _mm_srli_epi16::<4>(_mm_add_epi16(
+                _mm_add_epi16(_mm_maddubs_epi16(a, w01), _mm_maddubs_epi16(b, w23)),
+                _mm_add_epi16(_mm_maddubs_epi16(e, w4), r8),
+            ))
+        };
+        let lo = topla(
+            _mm_unpacklo_epi8(p0, p1),
+            _mm_unpacklo_epi8(p2, p3),
+            _mm_unpacklo_epi8(p4, z),
+        );
+        let hi = topla(
+            _mm_unpackhi_epi8(p0, p1),
+            _mm_unpackhi_epi8(p2, p3),
+            _mm_unpackhi_epi8(p4, z),
+        );
+        let filt = _mm_packus_epi16(lo, hi);
+        let i = _mm_add_epi8(rampa, _mm_set1_epi8(c as u8 as i8));
+        let ge_alt = _mm_cmpeq_epi8(_mm_max_epu8(i, alt), i);
+        let ge_ust = _mm_cmpeq_epi8(_mm_max_epu8(i, ust), i);
+        let m = _mm_andnot_si128(ge_ust, ge_alt);
+        mem::store_u8x16(
+            mem::chunk_mut::<u8, 16>(&mut tmp, c),
+            _mm_or_si128(_mm_and_si128(m, filt), _mm_andnot_si128(m, p2)),
+        );
+        c += 16;
+    }
+    out[..sz].copy_from_slice(&tmp[..sz]);
+}
+
+/// 8 bpc kenar yukarı örneklemesi (dav1d `upsample_edge`), SSSE3: `[−1, 31)` penceresi
+/// yazmaçta kurulur ([`pencere32`]), dört dokunuş `palignr` kaydırmalarıdır; `maddubs` ile
+/// `(9 (b + c) − a − d + 8) >> 4`, `packus` ile kırpma ve özgün örneklerle serpiştirme. Pencere
+/// sığmazsa dolgulu yol; `hsz > 16` ortak yol. AVX2 yolu da bunu kullanır.
+#[target_feature(enable = "ssse3")]
+pub(super) fn upsample_edge8(
+    out: &mut [u8],
+    hsz: usize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+) {
+    if hsz == 0 || hsz > 16 || from < -(KD as isize) || from > 0 || to <= 0 || to > 128 {
+        return upsample_edge_u8(out, hsz, edge, in_base, from, to);
+    }
+    let base = edge.topleft as isize + in_base;
+    let Some((e0, e1)) = pencere32(edge.bytes, base, -1, from, to) else {
+        return upsample_edge8_dolgu(out, hsz, edge, in_base, from, to);
+    };
+    let (p0, p1, p2, p3) = (
+        e0,
+        _mm_alignr_epi8::<1>(e1, e0),
+        _mm_alignr_epi8::<2>(e1, e0),
+        _mm_alignr_epi8::<3>(e1, e0),
+    );
     let wa = _mm_set1_epi16(i16::from_le_bytes([(-1i8) as u8, 9]));
     let wb = _mm_set1_epi16(i16::from_le_bytes([9, (-1i8) as u8]));
     let r8 = _mm_set1_epi16(8);
