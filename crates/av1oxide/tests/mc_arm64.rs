@@ -785,7 +785,7 @@ mod arm {
     /// 8 bpc `warp8x8` / `warp8x8t` uç değerleri: her filtre satırı (`a = b = 0`, `mx` satırı seçer)
     /// en büyük artı ve eksi toplamı veren 0/255 deseniyle (NEON yatay geçişi `p − 128` işaretli
     /// bayt çarpımı ve `i16` toplama ağacı kullanır; taşma sınırı bu desenlerde zorlanır), ayrıca
-    /// yalnız 0/255 içeren rastgele kaynaklarla rastgele afin parametreler.
+    /// yalnız 0/255 içeren rastgele kaynaklarla rastgele afin parametreler (bileşenler %50 sıfır).
     #[test]
     fn f3_warp_8bpc_uc_deger_desenleri() {
         let (neon, _, skaler) = tablolar();
@@ -832,7 +832,14 @@ mod arm {
         let mut r = Rng(0x0ff0_55aa_1234_9876);
         let mut gecerli = 0usize;
         for _ in 0..2000 {
-            let abcd: [i16; 4] = core::array::from_fn(|_| (r.aralik(2049) as i32 - 1024) as i16);
+            // Her bileşen %50 sıfır: `a == 0` / `b == 0` / `c == 0` / `d == 0` uzmanlaşmaları.
+            let abcd: [i16; 4] = core::array::from_fn(|_| {
+                if r.aralik(2) == 0 {
+                    0
+                } else {
+                    (r.aralik(2049) as i32 - 1024) as i16
+                }
+            });
             let mx = r.aralik(8192) as i32 - 4096;
             let my = r.aralik(8192) as i32 - 4096;
             if !av1oxide::dsp::mc::warp_indeksleri_icinde(&abcd, mx, my) {

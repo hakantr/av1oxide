@@ -4073,7 +4073,18 @@ const fn warp_filtre_u8() -> [[u8; 8]; N_WARP_FILTERS] {
     t
 }
 
-/// 8 bpc warp yatay satırı: `(Σ p·f + 4) >> 3`, 8 çıktı.
+/// 8 sütunun warp filtre satırları (`f_x`, `x = 0..8`; `t + x·a` ile seçilir) işaretli bayt olarak.
+#[target_feature(enable = "neon")]
+#[inline]
+fn warp_filtre8_i8(t: i32, a: i32) -> [int8x8_t; 8] {
+    core::array::from_fn(|x| {
+        vreinterpret_s8_u8(load_u8x8(
+            &WARP_FILTRE_U8[(64 + ((t + x as i32 * a + 512) >> 10)) as usize],
+        ))
+    })
+}
+
+/// 8 bpc warp yatay satırı: `(Σ p·f + 4) >> 3`, 8 çıktı, sütun başına ayrı filtre (`f[x]`).
 ///
 /// Piksel `p − 128` işaretli bayta indirgenir (`p ^ 0x80`); her çıktı için o sütunun filtresiyle
 /// `vmull_s8` (8 × `i16` çarpım), ardından `vpaddq_s16` ağacı (4 + 2 + 1). `Σ f = 128` olduğundan
@@ -4081,27 +4092,38 @@ const fn warp_filtre_u8() -> [[u8; 8]; N_WARP_FILTERS] {
 /// `≤ 22766` (tablo taraması) `i16`'ya sığar. `(s + 16384 + 4) >> 3 = ((s + 4) >> 3) + 2048`.
 #[target_feature(enable = "neon")]
 #[inline]
-fn warp_yatay8_i8(src: &[u8], off: usize, t: i32, a: i32, c80: uint8x16_t) -> int16x8_t {
+fn warp_yatay8_i8(src: &[u8], off: usize, f: &[int8x8_t; 8], c80: uint8x16_t) -> int16x8_t {
     let s = vreinterpretq_s8_u8(veorq_u8(load_u8x16(chunk(src, off)), c80));
     let (lo, hi) = (vget_low_s8(s), vget_high_s8(s));
-    macro_rules! f {
-        ($x:literal) => {
-            vreinterpret_s8_u8(load_u8x8(
-                &WARP_FILTRE_U8[(64 + ((t + $x * a + 512) >> 10)) as usize],
-            ))
-        };
-    }
-    let p0 = vmull_s8(lo, f!(0));
-    let p1 = vmull_s8(vext_s8::<1>(lo, hi), f!(1));
-    let p2 = vmull_s8(vext_s8::<2>(lo, hi), f!(2));
-    let p3 = vmull_s8(vext_s8::<3>(lo, hi), f!(3));
-    let p4 = vmull_s8(vext_s8::<4>(lo, hi), f!(4));
-    let p5 = vmull_s8(vext_s8::<5>(lo, hi), f!(5));
-    let p6 = vmull_s8(vext_s8::<6>(lo, hi), f!(6));
-    let p7 = vmull_s8(vext_s8::<7>(lo, hi), f!(7));
+    let p0 = vmull_s8(lo, f[0]);
+    let p1 = vmull_s8(vext_s8::<1>(lo, hi), f[1]);
+    let p2 = vmull_s8(vext_s8::<2>(lo, hi), f[2]);
+    let p3 = vmull_s8(vext_s8::<3>(lo, hi), f[3]);
+    let p4 = vmull_s8(vext_s8::<4>(lo, hi), f[4]);
+    let p5 = vmull_s8(vext_s8::<5>(lo, hi), f[5]);
+    let p6 = vmull_s8(vext_s8::<6>(lo, hi), f[6]);
+    let p7 = vmull_s8(vext_s8::<7>(lo, hi), f[7]);
     let r0 = vpaddq_s16(vpaddq_s16(p0, p1), vpaddq_s16(p2, p3));
     let r1 = vpaddq_s16(vpaddq_s16(p4, p5), vpaddq_s16(p6, p7));
     vaddq_s16(vrshrq_n_s16::<3>(vpaddq_s16(r0, r1)), vdupq_n_s16(2048))
+}
+
+/// 8 bpc warp yatay satırı, `a == 0` (bütün sütunlar aynı filtre `f`): `vmull_s8` / `vmlal_s8`
+/// birikimi (tap başına yayılmış katsayı). Ara toplamlar `Σ|f|·128 ≤ 28416` ile sınırlı.
+#[target_feature(enable = "neon")]
+#[inline]
+fn warp_yatay8_tek(src: &[u8], off: usize, f: int8x8_t, c80: uint8x16_t) -> int16x8_t {
+    let s = vreinterpretq_s8_u8(veorq_u8(load_u8x16(chunk(src, off)), c80));
+    let (lo, hi) = (vget_low_s8(s), vget_high_s8(s));
+    let mut acc = vmull_s8(lo, vdup_lane_s8::<0>(f));
+    acc = vmlal_s8(acc, vext_s8::<1>(lo, hi), vdup_lane_s8::<1>(f));
+    acc = vmlal_s8(acc, vext_s8::<2>(lo, hi), vdup_lane_s8::<2>(f));
+    acc = vmlal_s8(acc, vext_s8::<3>(lo, hi), vdup_lane_s8::<3>(f));
+    acc = vmlal_s8(acc, vext_s8::<4>(lo, hi), vdup_lane_s8::<4>(f));
+    acc = vmlal_s8(acc, vext_s8::<5>(lo, hi), vdup_lane_s8::<5>(f));
+    acc = vmlal_s8(acc, vext_s8::<6>(lo, hi), vdup_lane_s8::<6>(f));
+    acc = vmlal_s8(acc, vext_s8::<7>(lo, hi), vdup_lane_s8::<7>(f));
+    vaddq_s16(vrshrq_n_s16::<3>(acc), vdupq_n_s16(2048))
 }
 
 /// Warp gövdesi (`T`: `warp8x8t`, `i16` çıktı). Sözleşme girişte denetlendi.
@@ -4123,9 +4145,37 @@ pub(super) fn warp_neon<const BPC: u32, const T: bool>(
     let c128 = vdup_n_u8(128);
     let mut mid = [vdupq_n_s16(0); 15];
     if BPC == 8 {
+        // `a == 0`: satırdaki bütün sütunlar aynı filtre; `b == 0`: bütün satırlar aynı filtreler.
         let c80q = vdupq_n_u8(0x80);
-        for (r, m) in mid.iter_mut().enumerate() {
-            *m = warp_yatay8_i8(src, r * ss, mx + r as i32 * b, a, c80q);
+        let tek = |t: i32| {
+            vreinterpret_s8_u8(load_u8x8(
+                &WARP_FILTRE_U8[(64 + ((t + 512) >> 10)) as usize],
+            ))
+        };
+        match (a == 0, b == 0) {
+            (true, true) => {
+                let f = tek(mx);
+                for (r, m) in mid.iter_mut().enumerate() {
+                    *m = warp_yatay8_tek(src, r * ss, f, c80q);
+                }
+            }
+            (true, false) => {
+                for (r, m) in mid.iter_mut().enumerate() {
+                    *m = warp_yatay8_tek(src, r * ss, tek(mx + r as i32 * b), c80q);
+                }
+            }
+            (false, true) => {
+                let f = warp_filtre8_i8(mx, a);
+                for (r, m) in mid.iter_mut().enumerate() {
+                    *m = warp_yatay8_i8(src, r * ss, &f, c80q);
+                }
+            }
+            (false, false) => {
+                for (r, m) in mid.iter_mut().enumerate() {
+                    let f = warp_filtre8_i8(mx + r as i32 * b, a);
+                    *m = warp_yatay8_i8(src, r * ss, &f, c80q);
+                }
+            }
         }
     } else {
         for (r, m) in mid.iter_mut().enumerate() {
@@ -4155,8 +4205,17 @@ pub(super) fn warp_neon<const BPC: u32, const T: bool>(
     let maxv = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
     let nv = vdupq_n_s32(-(7 + ib));
     let bias = vdupq_n_s32(if BPC == 8 { 0 } else { 8192 });
+    // `d == 0`: bütün çıktı satırları aynı sütun katsayılarını kullanır (bir kez hesaplanır).
+    let k_sabit = if d == 0 {
+        Some(warp_katsayi_vec!(my, c, c80, c128))
+    } else {
+        None
+    };
     for y in 0..8 {
-        let k = warp_katsayi_vec!(my + y as i32 * d, c, c80, c128);
+        let k = match k_sabit {
+            Some(k) => k,
+            None => warp_katsayi_vec!(my + y as i32 * d, c, c80, c128),
+        };
         let mut lo = vmull_s16(vget_low_s16(mid[y]), vget_low_s16(k[0]));
         let mut hi = vmull_high_s16(mid[y], k[0]);
         for j in 1..8 {
