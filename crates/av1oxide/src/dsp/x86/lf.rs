@@ -42,6 +42,7 @@ use crate::dsp::lf::{
     BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
     SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
 };
+use crate::dsp::x86::lf_genis::{Birimler, lpf_h_genis_avx2, lpf_v_genis_avx2};
 use crate::dsp::x86::mem;
 
 /// 8 bpc `loop_filter_sb[plane][dir]` AVX2 kurucusu (`D02703`, `D02709`,
@@ -1258,8 +1259,46 @@ fn lpf_h_sb_avx2_giris<const PLANE: usize, K: MaskeKaynagi>(
     let mut max_wd = 0usize;
     let max_v = if PLANE == 0 { 3 } else { 2 };
     let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
-    while let Some((gx, gy0, _, kd)) = gezgin.sonraki() {
+    while let Some((gx, gy0, nrow, kd)) = gezgin.sonraki() {
         let mut bitler = kd.hepsi();
+        // Geniş yol (32 satırlık parçalar, `gx ≥ 2`): sütundaki en az dört birimlik
+        // parçalar tek geçişte süzülür; işlenen birimler kenar başına yoldan çıkarılır.
+        // Parçanın satırları birbirinden bağımsızdır; önceki sütunun toplu işi
+        // (`count > 1`) sütun sonunda boşaltıldığından sıra korunur.
+        if count >= 4 && gx >= 2 {
+            let mut s = 0usize;
+            while s < nrow {
+                let nu = (nrow - s).min(8);
+                let parca = (bitler >> s) & ((1u32 << nu) - 1);
+                if parca != 0 && nu >= 4 {
+                    let mut b = Birimler::default();
+                    let mut it = parca;
+                    while it != 0 {
+                        let u = it.trailing_zeros() as usize;
+                        it &= it - 1;
+                        let gy = gy0 + s + u;
+                        let v = kd.kod(s + u);
+                        if v == 0 || v > max_v {
+                            continue;
+                        }
+                        let l = level_or(
+                            level,
+                            gy * lvl_stride + gx,
+                            gy * lvl_stride + gx - 1,
+                            lvl_idx,
+                        );
+                        if l == 0 || l >= 64 {
+                            continue;
+                        }
+                        b.koy(u, v, l, lut);
+                    }
+                    if lpf_h_genis_avx2::<PLANE>(dst, stride, 4 * gx, 4 * (gy0 + s), &b, nu) {
+                        bitler &= !(parca << s);
+                    }
+                }
+                s += nu;
+            }
+        }
         while bitler != 0 {
             let r = bitler.trailing_zeros() as usize;
             bitler &= bitler - 1;
@@ -1334,8 +1373,46 @@ fn lpf_v_sb_avx2_giris<const PLANE: usize, K: MaskeKaynagi>(
         let mut n = 0usize;
         let mut max_wd = 0usize;
         let mut pencere = PencereGezgini::yeni(mk.pencere_log2(), w4);
-        while let Some((gx0, _, kd)) = pencere.sonraki(&mk, gy) {
+        while let Some((gx0, ncols, kd)) = pencere.sonraki(&mk, gy) {
             let mut bitler = kd.hepsi();
+            // Geniş yol (32 piksellik parçalar): en az dört birimlik parçalar tek geçişte
+            // süzülür; işlenen birimler kenar başına yoldan çıkarılır (sütunlar bağımsız).
+            let mut s = 0usize;
+            while s < ncols {
+                let nu = (ncols - s).min(8);
+                let parca = (bitler >> s) & ((1u32 << nu) - 1);
+                if parca != 0 && nu >= 4 {
+                    let mut b = Birimler::default();
+                    let mut it = parca;
+                    while it != 0 {
+                        let u = it.trailing_zeros() as usize;
+                        it &= it - 1;
+                        let gx = gx0 + s + u;
+                        let v = kd.kod(s + u);
+                        if v == 0 || v > max_v {
+                            continue;
+                        }
+                        // Kenar başına yolla aynı: ilk satırdaki wd16 kenarı atlanır.
+                        if gy == 1 && edge_wd::<PLANE>(v) > 8 {
+                            continue;
+                        }
+                        let l = level_or(
+                            level,
+                            gy * lvl_stride + gx,
+                            (gy - 1) * lvl_stride + gx,
+                            lvl_idx,
+                        );
+                        if l == 0 || l >= 64 {
+                            continue;
+                        }
+                        b.koy(u, v, l, lut);
+                    }
+                    if lpf_v_genis_avx2::<PLANE>(dst, stride, 4 * gy, 4 * (gx0 + s), &b, nu) {
+                        bitler &= !(parca << s);
+                    }
+                }
+                s += nu;
+            }
             while bitler != 0 {
                 let x = bitler.trailing_zeros() as usize;
                 bitler &= bitler - 1;

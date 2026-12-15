@@ -1,0 +1,653 @@
+//! 8 bpc geniş (32 şeritli, bayt aritmetikli) loop filter çekirdeği, AVX2.
+//!
+//! AVX512ICL geniş yolunun ([`super::lf_avx512`]; dav1d `lpf_{h,v}_sb_*_8bpc`
+//! yöntemi) AVX2 karşılığı: bir kenar satırının ya da sütununun 8 birimi
+//! (32 piksel) tek geçişte süzülür, süzgeç genişliği şerit (bayt) maskeleriyle
+//! seçilir. Maske yazmaçları yerine `0x00`/`0xFF` bayt vektörleri ve `vpblendvb`
+//! kullanılır; seviye tablosu aramaları birim başına skaler yapılıp `vpshufb`
+//! ile piksellere yayılır.
+//!
+//! Sınır-güvenli: satırlar sabit boyutlu dizi sarmalayıcılarıyla (`mem`) ve
+//! sınır denetimli dilimlerle okunur/yazılır; erişim sınırı aşacaksa işlev
+//! `false` döner ve çağıran parçayı kenar başına yoldan işler.
+
+#![allow(clippy::too_many_arguments)]
+
+use core::arch::x86_64::{
+    __m128i, __m256i, _mm_cvtsi64_si128, _mm_setzero_si128, _mm256_add_epi16, _mm256_adds_epi8,
+    _mm256_adds_epu8, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
+    _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
+    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_maddubs_epi16, _mm256_min_epu8,
+    _mm256_mulhrs_epi16, _mm256_or_si256, _mm256_packus_epi16, _mm256_set1_epi8, _mm256_set1_epi16,
+    _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16,
+    _mm256_srai_epi16, _mm256_srli_epi16, _mm256_sub_epi16, _mm256_subs_epi8, _mm256_subs_epu8,
+    _mm256_testz_si256, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32,
+    _mm256_unpackhi_epi64, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
+    _mm256_unpacklo_epi64, _mm256_xor_si256,
+};
+
+use crate::dsp::lf::LimLut;
+use crate::dsp::x86::mem;
+
+/// Bir parçanın (en çok 8 birim) birim başına değerleri. Etkin olmayan birimin
+/// `kod`u 0'dır (süzülmez).
+#[derive(Clone, Copy, Default)]
+pub(super) struct Birimler {
+    /// Kenar kodu (0 = yok, 1/2/3 = sınıf; kroma en çok 2).
+    pub kod: [u8; 8],
+    /// `E` eşiği (`lut.e[l]`).
+    pub e: [u8; 8],
+    /// `I` eşiği (`lut.i[l]`).
+    pub i: [u8; 8],
+    /// `H` eşiği (`l >> 4`).
+    pub h: [u8; 8],
+}
+
+impl Birimler {
+    /// `u`. birimi `kod` ve seviye `l` (`1..64`) ile etkinleştirir.
+    #[inline(always)]
+    pub fn koy(&mut self, u: usize, kod: u8, l: usize, lut: &LimLut) {
+        self.kod[u] = kod;
+        self.e[u] = lut.e[l].clamp(0, 255) as u8;
+        self.i[u] = lut.i[l].clamp(0, 255) as u8;
+        self.h[u] = (l >> 4) as u8;
+    }
+
+    /// En büyük kod (0 = parçada süzülecek kenar yok).
+    #[inline(always)]
+    fn en_buyuk(&self) -> u8 {
+        let mut m = 0;
+        for &k in &self.kod {
+            m = m.max(k);
+        }
+        m
+    }
+}
+
+/// `[u0×4, u1×4, u2×4, u3×4 | u4×4, …, u7×4]`: birim değerini dört piksel şeridine yayar.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yay(v: &[u8; 8]) -> __m256i {
+    let x = _mm_cvtsi64_si128(i64::from_le_bytes(*v));
+    let idx = _mm256_setr_epi8(
+        0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7,
+        7, 7,
+    );
+    _mm256_shuffle_epi8(_mm256_broadcastsi128_si256(x), idx)
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn fark_u8(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_or_si256(_mm256_subs_epu8(a, b), _mm256_subs_epu8(b, a))
+}
+
+/// İşaretsiz `a ≤ b` bayt maskesi.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn le(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_cmpeq_epi8(_mm256_min_epu8(a, b), a)
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn hic(m: __m256i) -> bool {
+    _mm256_testz_si256(m, m) != 0
+}
+
+/// `m` şeritlerinde `b`, diğerlerinde `a`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn sec(m: __m256i, a: __m256i, b: __m256i) -> __m256i {
+    _mm256_blendv_epi8(a, b, m)
+}
+
+/// İşaretli bayt aritmetik sağa kaydırma (`N` bit).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn sra_i8<const N: i32>(x: __m256i) -> __m256i {
+    let hi = _mm256_and_si256(
+        _mm256_srai_epi16::<N>(x),
+        _mm256_set1_epi16(0xFF00u16 as i16),
+    );
+    let lo = _mm256_srli_epi16::<8>(_mm256_srai_epi16::<N>(_mm256_slli_epi16::<8>(x)));
+    _mm256_or_si256(hi, lo)
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn t16(a: __m256i, b: __m256i) -> __m256i {
+    _mm256_add_epi16(a, b)
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn k2(a: __m256i) -> __m256i {
+    _mm256_slli_epi16::<1>(a)
+}
+
+/// `s + a + b − c − d` (16 bit kayan toplam adımı).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn kaydir16(s: __m256i, a: __m256i, b: __m256i, c: __m256i, d: __m256i) -> __m256i {
+    _mm256_sub_epi16(
+        _mm256_add_epi16(s, _mm256_add_epi16(a, b)),
+        _mm256_add_epi16(c, d),
+    )
+}
+
+// Süzgeç parçaları makrodur (AVX512 yolundaki gerekçeyle): `fn` olarak ayrı
+// kalınca 14 ymm'lik dizi çağrı sınırında yığına iniyordu.
+
+/// Dar süzgeç (dav1d `loop_filter` wd4 dalı): `use4` şeritlerinde `p1..q1`.
+macro_rules! g_dar {
+    ($o:expr, $h:expr, $use4:expr) => {{
+        let o: &mut [__m256i; 14] = $o;
+        let (h, use4) = ($h, $use4);
+        let (p1, p0, q0, q1) = (o[5], o[6], o[7], o[8]);
+        let dusuk = _mm256_and_si256(le(fark_u8(p1, p0), h), le(fark_u8(q1, q0), h));
+        let hev = _mm256_xor_si256(dusuk, _mm256_cmpeq_epi8(dusuk, dusuk));
+        let sb = _mm256_set1_epi8(-128);
+        let (ps1, ps0) = (_mm256_xor_si256(p1, sb), _mm256_xor_si256(p0, sb));
+        let (qs0, qs1) = (_mm256_xor_si256(q0, sb), _mm256_xor_si256(q1, sb));
+        let mut f = _mm256_and_si256(hev, _mm256_subs_epi8(ps1, qs1));
+        let t = _mm256_subs_epi8(qs0, ps0);
+        f = _mm256_adds_epi8(f, t);
+        f = _mm256_adds_epi8(f, t);
+        f = _mm256_adds_epi8(f, t);
+        let f1 = sra_i8::<3>(_mm256_adds_epi8(f, _mm256_set1_epi8(4)));
+        let f2 = sra_i8::<3>(_mm256_adds_epi8(f, _mm256_set1_epi8(3)));
+        let np0 = _mm256_xor_si256(_mm256_adds_epi8(ps0, f2), sb);
+        let nq0 = _mm256_xor_si256(_mm256_subs_epi8(qs0, f1), sb);
+        let f3 = sra_i8::<1>(_mm256_adds_epi8(f1, _mm256_set1_epi8(1)));
+        let np1 = _mm256_xor_si256(_mm256_adds_epi8(ps1, f3), sb);
+        let nq1 = _mm256_xor_si256(_mm256_subs_epi8(qs1, f3), sb);
+        o[6] = sec(use4, o[6], np0);
+        o[7] = sec(use4, o[7], nq0);
+        let nh = _mm256_andnot_si256(hev, use4);
+        o[5] = sec(nh, o[5], np1);
+        o[8] = sec(nh, o[8], nq1);
+    }};
+}
+
+/// Bir yarıda wd8 çıktıları (`p2..q2`): kayan toplam.
+macro_rules! g_duz8_yari {
+    ($x:expr) => {{
+        let x: &[__m256i; 14] = $x;
+        let (p3, p2, p1, p0, q0, q1, q2, q3) = (x[3], x[4], x[5], x[6], x[7], x[8], x[9], x[10]);
+        let sh = |v: __m256i| _mm256_srli_epi16::<3>(v);
+        // 3·p3 + 2·p2 + p1 + p0 + q0 + 4
+        let mut s = t16(
+            t16(t16(k2(p3), p3), k2(p2)),
+            t16(t16(p1, p0), t16(q0, _mm256_set1_epi16(4))),
+        );
+        let mut o = [s; 6];
+        o[0] = sh(s);
+        s = kaydir16(s, p1, q1, p3, p2);
+        o[1] = sh(s);
+        s = kaydir16(s, p0, q2, p3, p1);
+        o[2] = sh(s);
+        s = kaydir16(s, q0, q3, p3, p0);
+        o[3] = sh(s);
+        s = kaydir16(s, q1, q3, p2, q0);
+        o[4] = sh(s);
+        s = kaydir16(s, q2, q3, p1, q1);
+        o[5] = sh(s);
+        o
+    }};
+}
+
+/// Bir yarıda wd6 çıktıları (`p1..q1`): kayan toplam.
+macro_rules! g_duz6_yari {
+    ($x:expr) => {{
+        let x: &[__m256i; 14] = $x;
+        let (p2, p1, p0, q0, q1, q2) = (x[4], x[5], x[6], x[7], x[8], x[9]);
+        let sh = |v: __m256i| _mm256_srli_epi16::<3>(v);
+        // 3·p2 + 2·p1 + 2·p0 + q0 + 4
+        let mut s = t16(
+            t16(t16(k2(p2), p2), t16(k2(p1), k2(p0))),
+            t16(q0, _mm256_set1_epi16(4)),
+        );
+        let mut o = [s; 4];
+        o[0] = sh(s);
+        s = kaydir16(s, q0, q1, p2, p2);
+        o[1] = sh(s);
+        s = kaydir16(s, q1, q2, p2, p1);
+        o[2] = sh(s);
+        s = kaydir16(s, q2, q2, p1, p0);
+        o[3] = sh(s);
+        o
+    }};
+}
+
+/// Luma wd8 düz süzgeci: `m` şeritlerinde `p2..q2`.
+macro_rules! g_duz8 {
+    ($o:expr, $m:expr) => {{
+        let o: &mut [__m256i; 14] = $o;
+        let m: __m256i = $m;
+        let z = _mm256_setzero_si256();
+        let (mut lo, mut hi) = ([z; 14], [z; 14]);
+        for k in 3..11 {
+            lo[k] = _mm256_unpacklo_epi8(o[k], z);
+            hi[k] = _mm256_unpackhi_epi8(o[k], z);
+        }
+        let a = g_duz8_yari!(&lo);
+        let b = g_duz8_yari!(&hi);
+        for j in 0..6 {
+            o[4 + j] = sec(m, o[4 + j], _mm256_packus_epi16(a[j], b[j]));
+        }
+    }};
+}
+
+/// Kroma wd6 düz süzgeci: `m` şeritlerinde `p1..q1`.
+macro_rules! g_duz6 {
+    ($o:expr, $m:expr) => {{
+        let o: &mut [__m256i; 14] = $o;
+        let m: __m256i = $m;
+        let z = _mm256_setzero_si256();
+        let (mut lo, mut hi) = ([z; 14], [z; 14]);
+        for k in 4..10 {
+            lo[k] = _mm256_unpacklo_epi8(o[k], z);
+            hi[k] = _mm256_unpackhi_epi8(o[k], z);
+        }
+        let a = g_duz6_yari!(&lo);
+        let b = g_duz6_yari!(&hi);
+        for j in 0..4 {
+            o[5 + j] = sec(m, o[5 + j], _mm256_packus_epi16(a[j], b[j]));
+        }
+    }};
+}
+
+/// Luma wd16 düz süzgeci: `m` şeritlerinde `p5..q5` (bayt çifti `pmaddubsw`, kayan toplam
+/// iki 16 bit yazmaçta, çıktı `pmulhrsw` ile `(s + 8) >> 4`).
+macro_rules! g_duz16 {
+    ($o:expr, $m:expr) => {{
+        let o: &mut [__m256i; 14] = $o;
+        let m: __m256i = $m;
+        let (p6, p5, p4, p3, p2, p1, p0) = (o[0], o[1], o[2], o[3], o[4], o[5], o[6]);
+        let (q0, q1, q2, q3, q4, q5, q6) = (o[7], o[8], o[9], o[10], o[11], o[12], o[13]);
+        let w71 = _mm256_set1_epi16(0x0107);
+        let w22 = _mm256_set1_epi16(0x0202);
+        let w11 = _mm256_set1_epi16(0x0101);
+        let wm1 = _mm256_set1_epi16(0x01FF); // (-1, +1)
+        let r2048 = _mm256_set1_epi16(2048);
+        macro_rules! cift {
+            ($a:expr, $b:expr) => {{
+                let (a, b) = ($a, $b);
+                (_mm256_unpacklo_epi8(a, b), _mm256_unpackhi_epi8(a, b))
+            }};
+        }
+        macro_rules! topla {
+            ($s:expr, $c:expr, $w:expr) => {{
+                let (c, w) = ($c, $w);
+                (
+                    _mm256_add_epi16($s.0, _mm256_maddubs_epi16(c.0, w)),
+                    _mm256_add_epi16($s.1, _mm256_maddubs_epi16(c.1, w)),
+                )
+            }};
+        }
+        macro_rules! cikti {
+            ($s:expr) => {{
+                let s = $s;
+                _mm256_packus_epi16(
+                    _mm256_mulhrs_epi16(s.0, r2048),
+                    _mm256_mulhrs_epi16(s.1, r2048),
+                )
+            }};
+        }
+        // p6·7 + p5·2 + p4·2 + p3 + p2 + p1 + p0 + q0
+        let c63 = cift!(p6, p3);
+        let mut s = (
+            _mm256_maddubs_epi16(c63.0, w71),
+            _mm256_maddubs_epi16(c63.1, w71),
+        );
+        s = topla!(s, cift!(p5, p4), w22);
+        s = topla!(s, cift!(p2, p1), w11);
+        s = topla!(s, cift!(p0, q0), w11);
+        let mut r = [p5; 12];
+        r[0] = cikti!(s);
+        s = topla!(s, c63, wm1);
+        let c61 = cift!(p6, q1);
+        s = topla!(s, c61, wm1);
+        r[1] = cikti!(s);
+        s = topla!(s, cift!(p6, p2), wm1);
+        let c52 = cift!(p5, q2);
+        s = topla!(s, c52, wm1);
+        r[2] = cikti!(s);
+        s = topla!(s, cift!(p6, p1), wm1);
+        let c43 = cift!(p4, q3);
+        s = topla!(s, c43, wm1);
+        r[3] = cikti!(s);
+        s = topla!(s, cift!(p6, p0), wm1);
+        let c34 = cift!(p3, q4);
+        s = topla!(s, c34, wm1);
+        r[4] = cikti!(s);
+        s = topla!(s, cift!(p6, q0), wm1);
+        let c25 = cift!(p2, q5);
+        s = topla!(s, c25, wm1);
+        r[5] = cikti!(s);
+        let c16 = cift!(p1, q6);
+        s = topla!(s, c61, wm1);
+        s = topla!(s, c16, wm1);
+        r[6] = cikti!(s);
+        s = topla!(s, c52, wm1);
+        s = topla!(s, cift!(p0, q6), wm1);
+        r[7] = cikti!(s);
+        s = topla!(s, c43, wm1);
+        s = topla!(s, cift!(q0, q6), wm1);
+        r[8] = cikti!(s);
+        s = topla!(s, c34, wm1);
+        s = topla!(s, cift!(q1, q6), wm1);
+        r[9] = cikti!(s);
+        s = topla!(s, c25, wm1);
+        s = topla!(s, cift!(q2, q6), wm1);
+        r[10] = cikti!(s);
+        s = topla!(s, c16, wm1);
+        s = topla!(s, cift!(q3, q6), wm1);
+        r[11] = cikti!(s);
+        for j in 0..12 {
+            o[1 + j] = sec(m, o[1 + j], r[j]);
+        }
+    }};
+}
+
+/// Ortak süzgeç gövdesi: `$o` (`0 = p6 … 13 = q6`) yerinde süzülür; değişen aralık
+/// `(w0, w1)` döner (`w0 >= w1`: değişiklik yok).
+macro_rules! g_suz {
+    ($plane:expr, $o:expr, $e:expr, $iv:expr, $h:expr, $act:expr, $wide:expr, $w16:expr) => {{
+        let (e, iv, h, act, wide, w16) = ($e, $iv, $h, $act, $wide, $w16);
+        let o: &mut [__m256i; 14] = $o;
+        'suz: {
+            let r = &*o;
+            let (p3, p2, p1, p0) = (r[3], r[4], r[5], r[6]);
+            let (q0, q1, q2, q3) = (r[7], r[8], r[9], r[10]);
+            let (p6, p5, p4, q4, q5, q6) = (r[0], r[1], r[2], r[11], r[12], r[13]);
+            let one = _mm256_set1_epi8(1);
+            let ap1p0 = fark_u8(p1, p0);
+            let aq1q0 = fark_u8(q1, q0);
+            let ap0q0 = fark_u8(p0, q0);
+            let ap1q1 = fark_u8(p1, q1);
+            let half = _mm256_and_si256(_mm256_srli_epi16::<1>(ap1q1), _mm256_set1_epi8(0x7F));
+            let mut fm = _mm256_and_si256(
+                _mm256_and_si256(le(ap1p0, iv), le(aq1q0, iv)),
+                _mm256_and_si256(
+                    le(_mm256_adds_epu8(_mm256_adds_epu8(ap0q0, ap0q0), half), e),
+                    act,
+                ),
+            );
+            let mut flat8in = _mm256_setzero_si256();
+            if !hic(wide) {
+                let c6 = _mm256_and_si256(le(fark_u8(p2, p1), iv), le(fark_u8(q2, q1), iv));
+                let mut f_in = _mm256_and_si256(
+                    _mm256_and_si256(le(fark_u8(p2, p0), one), le(ap1p0, one)),
+                    _mm256_and_si256(le(aq1q0, one), le(fark_u8(q2, q0), one)),
+                );
+                let c = if $plane == 0 {
+                    f_in = _mm256_and_si256(
+                        f_in,
+                        _mm256_and_si256(le(fark_u8(p3, p0), one), le(fark_u8(q3, q0), one)),
+                    );
+                    _mm256_and_si256(
+                        c6,
+                        _mm256_and_si256(le(fark_u8(p3, p2), iv), le(fark_u8(q3, q2), iv)),
+                    )
+                } else {
+                    c6
+                };
+                // fm &= !wide | c
+                fm = _mm256_andnot_si256(_mm256_andnot_si256(c, wide), fm);
+                flat8in = _mm256_and_si256(f_in, wide);
+            }
+            if hic(fm) {
+                break 'suz (0usize, 0usize);
+            }
+            let mut use16 = _mm256_setzero_si256();
+            if !hic(w16) {
+                let f_out = _mm256_and_si256(
+                    _mm256_and_si256(
+                        _mm256_and_si256(le(fark_u8(p6, p0), one), le(fark_u8(p5, p0), one)),
+                        le(fark_u8(p4, p0), one),
+                    ),
+                    _mm256_and_si256(
+                        _mm256_and_si256(le(fark_u8(q4, q0), one), le(fark_u8(q5, q0), one)),
+                        le(fark_u8(q6, q0), one),
+                    ),
+                );
+                use16 = _mm256_and_si256(
+                    _mm256_and_si256(fm, w16),
+                    _mm256_and_si256(flat8in, f_out),
+                );
+            }
+            let use_flat = _mm256_andnot_si256(
+                use16,
+                _mm256_and_si256(_mm256_and_si256(fm, wide), flat8in),
+            );
+            let use4 = _mm256_andnot_si256(use_flat, _mm256_andnot_si256(use16, fm));
+            if !hic(use4) {
+                g_dar!(o, h, use4);
+            }
+            let flat_var = !hic(use_flat);
+            if flat_var {
+                if $plane == 0 {
+                    g_duz8!(o, use_flat);
+                } else {
+                    g_duz6!(o, use_flat);
+                }
+            }
+            if !hic(use16) {
+                g_duz16!(o, use16);
+                (1, 13)
+            } else if flat_var {
+                if $plane == 0 { (4, 10) } else { (5, 9) }
+            } else {
+                (5, 9)
+            }
+        }
+    }};
+}
+
+/// Kod vektöründen etkin / geniş / wd16 şerit maskeleri.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn maskeler<const PLANE: usize>(code: __m256i) -> (__m256i, __m256i, __m256i) {
+    let z = _mm256_setzero_si256();
+    let sifir = _mm256_cmpeq_epi8(code, z);
+    let act = _mm256_xor_si256(sifir, _mm256_cmpeq_epi8(z, z));
+    let wide = le(_mm256_set1_epi8(2), code);
+    let w16 = if PLANE == 0 {
+        _mm256_cmpeq_epi8(code, _mm256_set1_epi8(3))
+    } else {
+        z
+    };
+    (act, wide, w16)
+}
+
+/// Yatay kenar (dav1d `lpf_v_sb`): `row` (= 4·gy) satırının üstündeki kenarı
+/// `x0..x0 + 4·n_units` (`n_units ≤ 8`) pikselleri boyunca süzer. Erişim sınırı
+/// aşacaksa `false` (çağıran kenar başına yola düşer).
+#[target_feature(enable = "avx2")]
+pub(super) fn lpf_v_genis_avx2<const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    row: usize,
+    x0: usize,
+    b: &Birimler,
+    n_units: usize,
+) -> bool {
+    let en = b.en_buyuk();
+    if en == 0 {
+        return true;
+    }
+    let n_px = 4 * n_units;
+    let (back, fwd) = match (PLANE, en) {
+        (0, 3) => (7usize, 6usize),
+        (0, 2) => (4, 3),
+        (_, 2) => (3, 2),
+        _ => (2, 1),
+    };
+    if n_units == 0 || n_units > 8 || row < back || stride > (1 << 40) {
+        return false;
+    }
+    let Some(son) = (row + fwd)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(x0 + n_px))
+    else {
+        return false;
+    };
+    if son > dst.len() {
+        return false;
+    }
+    let e = yay(&b.e);
+    let iv = yay(&b.i);
+    let h = yay(&b.h);
+    let (act, wide, w16) = maskeler::<PLANE>(yay(&b.kod));
+    let z = _mm256_setzero_si256();
+    let first = 7 - back;
+    let last = 8 + fwd;
+    let mut r = [z; 14];
+    if n_px == 32 {
+        for k in first..last {
+            r[k] = mem::load_u8x32(mem::chunk::<u8, 32>(dst, (row + k - 7) * stride + x0));
+        }
+    } else {
+        for k in first..last {
+            let o = (row + k - 7) * stride + x0;
+            let mut t = [0u8; 32];
+            t[..n_px].copy_from_slice(&dst[o..o + n_px]);
+            r[k] = mem::load_u8x32(&t);
+        }
+    }
+    let (w0, w1) = g_suz!(PLANE, &mut r, e, iv, h, act, wide, w16);
+    if n_px == 32 {
+        for k in w0..w1 {
+            mem::store_u8x32(
+                mem::chunk_mut::<u8, 32>(dst, (row + k - 7) * stride + x0),
+                r[k],
+            );
+        }
+    } else {
+        for k in w0..w1 {
+            let o = (row + k - 7) * stride + x0;
+            let mut t = [0u8; 32];
+            mem::store_u8x32(&mut t, r[k]);
+            dst[o..o + n_px].copy_from_slice(&t[..n_px]);
+        }
+    }
+    true
+}
+
+/// İki 128 bit şeritte aynı anda 16×16 bayt devrik (şerit içi; iki kez uygulanınca kimlik).
+macro_rules! g_devrik16 {
+    ($z:expr) => {{
+        let z: &mut [__m256i; 16] = $z;
+        let mut s1 = *z;
+        for i in 0..8 {
+            s1[i] = _mm256_unpacklo_epi8(z[2 * i], z[2 * i + 1]);
+            s1[i + 8] = _mm256_unpackhi_epi8(z[2 * i], z[2 * i + 1]);
+        }
+        let mut s2 = s1;
+        for g in 0..2 {
+            for j in 0..4 {
+                let (a, b) = (s1[8 * g + 2 * j], s1[8 * g + 2 * j + 1]);
+                s2[8 * g + j] = _mm256_unpacklo_epi16(a, b);
+                s2[8 * g + 4 + j] = _mm256_unpackhi_epi16(a, b);
+            }
+        }
+        let mut s3 = s2;
+        for q in 0..4 {
+            for k in 0..2 {
+                let (a, b) = (s2[4 * q + 2 * k], s2[4 * q + 2 * k + 1]);
+                s3[4 * q + k] = _mm256_unpacklo_epi32(a, b);
+                s3[4 * q + 2 + k] = _mm256_unpackhi_epi32(a, b);
+            }
+        }
+        for p in 0..8 {
+            let (a, b) = (s3[2 * p], s3[2 * p + 1]);
+            z[2 * p] = _mm256_unpacklo_epi64(a, b);
+            z[2 * p + 1] = _mm256_unpackhi_epi64(a, b);
+        }
+    }};
+}
+
+/// Dikey kenar (dav1d `lpf_h_sb`): `x` (= 4·gx, `≥ 8`) sütununun solundaki kenarı
+/// `row0..row0 + 4·n_units` (`n_units ≤ 8`) satırları boyunca süzer: satırlar 16 bayt
+/// (`x − 8 .. x + 8`) okunur, şerit içi devrikle sütun vektörlerine çevrilir (şerit 0:
+/// satır 0–15, şerit 1: satır 16–31), ortak gövdeyle süzülüp geri devrilerek yazılır.
+/// Erişim sınırı aşacaksa `false`.
+#[target_feature(enable = "avx2")]
+pub(super) fn lpf_h_genis_avx2<const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    x: usize,
+    row0: usize,
+    b: &Birimler,
+    n_units: usize,
+) -> bool {
+    if b.en_buyuk() == 0 {
+        return true;
+    }
+    let n_rows = 4 * n_units;
+    if n_units == 0 || n_units > 8 || x < 8 || stride > (1 << 40) {
+        return false;
+    }
+    let Some(son) = (row0 + n_rows - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(x + 8))
+    else {
+        return false;
+    };
+    if son > dst.len() {
+        return false;
+    }
+    let e = yay(&b.e);
+    let iv = yay(&b.i);
+    let h = yay(&b.h);
+    let (act, wide, w16) = maskeler::<PLANE>(yay(&b.kod));
+    let base = row0 * stride + x - 8;
+    let satir = |j: usize| mem::load_u8x16(mem::chunk::<u8, 16>(dst, base + j * stride));
+    let z = _mm256_setzero_si256();
+    let mut zr = [z; 16];
+    if n_rows == 32 {
+        for (r, v) in zr.iter_mut().enumerate() {
+            *v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(satir(r)), satir(16 + r));
+        }
+    } else {
+        for (r, v) in zr.iter_mut().enumerate() {
+            let a = if r < n_rows {
+                satir(r)
+            } else {
+                _mm_setzero_si128()
+            };
+            let c: __m128i = if 16 + r < n_rows {
+                satir(16 + r)
+            } else {
+                _mm_setzero_si128()
+            };
+            *v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), c);
+        }
+    }
+    g_devrik16!(&mut zr);
+    let Ok(sutun) = <&mut [__m256i; 14]>::try_from(&mut zr[1..15]) else {
+        return false;
+    };
+    let (w0, w1) = g_suz!(PLANE, sutun, e, iv, h, act, wide, w16);
+    if w0 >= w1 {
+        return true;
+    }
+    g_devrik16!(&mut zr);
+    for (r, v) in zr.iter().enumerate() {
+        if r < n_rows {
+            mem::store_u8x16(
+                mem::chunk_mut::<u8, 16>(dst, base + r * stride),
+                _mm256_castsi256_si128(*v),
+            );
+        }
+        if 16 + r < n_rows {
+            mem::store_u8x16(
+                mem::chunk_mut::<u8, 16>(dst, base + (16 + r) * stride),
+                _mm256_extracti128_si256::<1>(*v),
+            );
+        }
+    }
+    true
+}

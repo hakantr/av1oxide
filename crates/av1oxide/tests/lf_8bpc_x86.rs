@@ -579,6 +579,7 @@ fn p46_lf_8bpc_x86_isa_siniri_objdump_denetimi() {
                 aktif_kip = Some("avx512");
                 avx512_bulundu += 1;
             } else if satir.contains("dsp3x862lf")
+                || satir.contains("lf_genis")
                 || satir.contains("lpf_h_sb_avx2")
                 || satir.contains("lpf_v_sb_avx2")
                 || satir.contains("filter_batch_avx2")
