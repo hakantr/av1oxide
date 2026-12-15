@@ -3557,23 +3557,37 @@ pub(super) fn bilesik_neon<const BPC: u32, const TUR: u8>(
     let wt = weight as i16;
     if BPC == 8 {
         let wc = vdupq_n_s16((-weight * 2048) as i16);
-        if w >= 8 {
+        // 16 piksellik adımlar: w >= 16 satır içinde, w = 8 iki satır, w = 4 dört satır.
+        let n16 = |i: usize| -> uint8x16_t {
+            let t0 = bilesik8_u8::<TUR>(tmp1, tmp2, mask, i, wc);
+            let t1 = bilesik8_u8::<TUR>(tmp1, tmp2, mask, i + 8, wc);
+            vcombine_u8(bilesik8_dar::<TUR>(t0), bilesik8_dar::<TUR>(t1))
+        };
+        if w >= 16 {
             for y in 0..h {
                 let mut x = 0;
                 while x < w {
-                    let t = bilesik8_u8::<TUR>(tmp1, tmp2, mask, y * w + x, wc);
-                    store_u8x8(chunk_mut(dst, y * ds + x), bilesik8_dar::<TUR>(t));
-                    x += 8;
+                    store_u8x16(chunk_mut(dst, y * ds + x), n16(y * w + x));
+                    x += 16;
                 }
+            }
+        } else if w == 8 {
+            let mut y = 0;
+            while y < h {
+                let v = vreinterpretq_u64_u8(n16(y * 8));
+                *chunk_mut::<u8, 8>(dst, y * ds) = vgetq_lane_u64::<0>(v).to_ne_bytes();
+                *chunk_mut::<u8, 8>(dst, (y + 1) * ds) = vgetq_lane_u64::<1>(v).to_ne_bytes();
+                y += 2;
             }
         } else {
             let mut y = 0;
             while y < h {
-                let t = bilesik8_u8::<TUR>(tmp1, tmp2, mask, y * 4, wc);
-                let v = vreinterpret_u32_u8(bilesik8_dar::<TUR>(t));
-                *chunk_mut::<u8, 4>(dst, y * ds) = vget_lane_u32::<0>(v).to_ne_bytes();
-                *chunk_mut::<u8, 4>(dst, (y + 1) * ds) = vget_lane_u32::<1>(v).to_ne_bytes();
-                y += 2;
+                let v = vreinterpretq_u32_u8(n16(y * 4));
+                *chunk_mut::<u8, 4>(dst, y * ds) = vgetq_lane_u32::<0>(v).to_ne_bytes();
+                *chunk_mut::<u8, 4>(dst, (y + 1) * ds) = vgetq_lane_u32::<1>(v).to_ne_bytes();
+                *chunk_mut::<u8, 4>(dst, (y + 2) * ds) = vgetq_lane_u32::<2>(v).to_ne_bytes();
+                *chunk_mut::<u8, 4>(dst, (y + 3) * ds) = vgetq_lane_u32::<3>(v).to_ne_bytes();
+                y += 4;
             }
         }
         return;
