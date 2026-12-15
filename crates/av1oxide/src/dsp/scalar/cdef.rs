@@ -263,36 +263,6 @@ fn filter_bpc<const BPC: u32>(
         return;
     }
 
-    // Dolgu: tampon önce baştan sona `TMP_FILL`; okunabilen bölgeler satır satır kopyalanır.
-    // Yukarıdaki denetimler her satır diliminin sınır içinde olduğunu gösterir.
-    let mut tmp = [TMP_FILL; TMP_BUF_LEN];
-    let kenar = (x_start + 2) as usize * bpp;
-    if has_top {
-        for row in 0..2usize {
-            satir_kopyala::<BPC>(
-                &mut tmp,
-                row as i32 - 2,
-                x_start,
-                x_end,
-                &top[row * stride + kenar..],
-            );
-        }
-    }
-    if has_left {
-        for y in 0..h {
-            satir_kopyala::<BPC>(&mut tmp, y as i32, -2, 0, &left[y * 2 * bpp..]);
-        }
-    }
-    for y in 0..h {
-        satir_kopyala::<BPC>(&mut tmp, y as i32, 0, x_end, &dst[y * stride..]);
-    }
-    if has_bottom {
-        for row in 0..2usize {
-            let y = h as i32 + row as i32;
-            satir_kopyala::<BPC>(&mut tmp, y, x_start, x_end, &bottom[row * stride + kenar..]);
-        }
-    }
-
     // Dokunuşlar (dav1d `src/cdef_tmpl.c:121-164`): öncelikli yön `dir`, ikincil `dir ± 2`.
     let dir = usize::from(params.dir & 7);
     let mut dokunus = [Dokunus::BOS; 12];
@@ -336,9 +306,61 @@ fn filter_bpc<const BPC: u32>(
     }
     let dokunus = &dokunus[..n];
 
+    // `i16` şeritli gövde ([`satirlar16`]) her dokunuşta `16384 >> kayma ≥ esik` ise bit düzeyinde
+    // aynıdır (gerçek akışlarda 8 ve 10 bpc'de her zaman); o zaman dolgu `DOLGU16` olur.
+    let kisa = dokunus.iter().all(|d| (16384i32 >> d.kayma) >= d.esik);
+    // Dolgu: tampon önce baştan sona dolgu değeri; okunabilen bölgeler satır satır kopyalanır.
+    // Yukarıdaki denetimler her satır diliminin sınır içinde olduğunu gösterir.
+    let mut tmp = [if kisa { DOLGU16 } else { TMP_FILL }; TMP_BUF_LEN];
+    let kenar = (x_start + 2) as usize * bpp;
+    if has_top {
+        for row in 0..2usize {
+            satir_kopyala::<BPC>(
+                &mut tmp,
+                row as i32 - 2,
+                x_start,
+                x_end,
+                &top[row * stride + kenar..],
+            );
+        }
+    }
+    if has_left {
+        for y in 0..h {
+            satir_kopyala::<BPC>(&mut tmp, y as i32, -2, 0, &left[y * 2 * bpp..]);
+        }
+    }
+    for y in 0..h {
+        satir_kopyala::<BPC>(&mut tmp, y as i32, 0, x_end, &dst[y * stride..]);
+    }
+    if has_bottom {
+        for row in 0..2usize {
+            let y = h as i32 + row as i32;
+            satir_kopyala::<BPC>(&mut tmp, y, x_start, x_end, &bottom[row * stride + kenar..]);
+        }
+    }
+
     // Yalnız iki güç birlikte sıfırdan farklıyken sonuç komşuların [min, max] aralığına
     // kırpılır (dav1d `src/cdef_tmpl.c:165`); tek güçlü kiplerde kırpma yoktur.
     let kirp = pri_strength != 0 && sec_strength != 0;
+    if kisa {
+        let mut d16 = [Dokunus16::BOS; 12];
+        for (o, d) in d16.iter_mut().zip(dokunus) {
+            *o = Dokunus16 {
+                konum: d.konum,
+                agirlik: d.agirlik as i16,
+                esik: d.esik as i16,
+                kayma: d.kayma,
+            };
+        }
+        let d16 = &d16[..n];
+        match (w, kirp) {
+            (8, true) => satirlar16::<BPC, 8, true>(dst, stride, &tmp, h, d16),
+            (8, false) => satirlar16::<BPC, 8, false>(dst, stride, &tmp, h, d16),
+            (_, true) => satirlar16::<BPC, 4, true>(dst, stride, &tmp, h, d16),
+            (_, false) => satirlar16::<BPC, 4, false>(dst, stride, &tmp, h, d16),
+        }
+        return;
+    }
     match (w, kirp) {
         (8, true) => satirlar::<BPC, 8, true>(dst, stride, &tmp, h, dokunus),
         (8, false) => satirlar::<BPC, 8, false>(dst, stride, &tmp, h, dokunus),
@@ -357,6 +379,27 @@ struct Dokunus {
 }
 
 impl Dokunus {
+    const BOS: Self = Self {
+        konum: 0,
+        agirlik: 0,
+        esik: 0,
+        kayma: 0,
+    };
+}
+
+/// [`satirlar16`] için dolgu değeri (bkz. eşdeğerlik koşulu).
+const DOLGU16: i16 = -16384;
+
+/// [`Dokunus`]un `i16` şeritli gövde biçimi.
+#[derive(Clone, Copy)]
+struct Dokunus16 {
+    konum: isize,
+    agirlik: i16,
+    esik: i16,
+    kayma: u32,
+}
+
+impl Dokunus16 {
     const BOS: Self = Self {
         konum: 0,
         agirlik: 0,
@@ -443,6 +486,83 @@ fn satirlar<const BPC: u32, const W: usize, const KIRP: bool>(
             };
         }
         // Yazım `px_put` ile aynı: 8 bitte `v` mod 256 (kırpmasız kipte taşma tanımlıdır).
+        if BPC == 8 {
+            for (o, &v) in satir.iter_mut().zip(&deger) {
+                *o = v as u8;
+            }
+        } else {
+            for (o, &v) in satir.as_chunks_mut::<2>().0.iter_mut().zip(&deger) {
+                *o = (v as u16).to_ne_bytes();
+            }
+        }
+    }
+}
+
+/// [`satirlar`]ın `i16` şeritli biçimi: yazmaç başına iki kat şerit, `i16` çarpma ve `i16`
+/// min/maks (SSE2'de doğrudan komutlar); doygun işlem yok (skaler derlemede de ucuz).
+///
+/// Bit düzeyinde eşdeğerlik (çağıran her dokunuşta `16384 >> kayma ≥ esik` denetler ve
+/// dolguyu `DOLGU16 = −16384` yazar):
+/// - Piksel `[0, 4095]`, dolgu −16384: her fark `[−20479, 4095]`, taşmaz. Gerçek piksel
+///   farkı eski gövdeyle aynıdır.
+/// - Dolgu farkı `|fark| ≥ 16384`; `|fark| >> kayma ≥ 16384 >> kayma ≥ esik` olduğundan sınır
+///   0'a, kısıtlanmış değer 0'a iner. Eski gövdede de (dolgu `i16::MIN`, `i32` fark) aynı.
+/// - Kırpmada dolgu `u16` olarak 49152 (en küçükten), `i16` olarak −16384 (en büyükten)
+///   dışarıda kalır; eski dolgu da öyleydi.
+/// - Toplam `≤ 12 · 4 · esik` (`esik ≤ 15 << 4`) `i16`ya sığar; merkez + yuvarlanmış toplam da.
+/// - `kayma < 15` (koşuldan, `esik ≥ 1`): `i16` kaydırma tanımlı.
+#[inline(always)]
+fn satirlar16<const BPC: u32, const W: usize, const KIRP: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    tmp: &[i16; TMP_BUF_LEN],
+    h: usize,
+    dokunus: &[Dokunus16],
+) {
+    let bpp = if BPC == 8 { 1usize } else { 2 };
+    for y in 0..h {
+        let taban = TMP_BASE + y * TMP_STRIDE;
+        let merkez: &[i16; W] = pencere(tmp, taban, 0);
+        let mut toplam = [0i16; W];
+        let mut alt = [0u16; W];
+        let mut ust = [0i16; W];
+        if KIRP {
+            for x in 0..W {
+                alt[x] = merkez[x] as u16;
+                ust[x] = merkez[x];
+            }
+        }
+        for d in dokunus {
+            let p: &[i16; W] = pencere(tmp, taban, d.konum);
+            for x in 0..W {
+                let fark = p[x].wrapping_sub(merkez[x]);
+                let ad = fark.wrapping_abs();
+                // `max(0, s0) = (s0 + |s0|) / 2` (çift toplam, taşma yok: |s0| ≤ 20479). `.max(0)`
+                // ve `[−sınır, sınır]` kırpması skaler kodda x86 cmov dönüştürücüsünce dala
+                // çevriliyor, gürültülü içerikte yanlış tahmin ediliyordu (S0 t17 +79 ms);
+                // `abs` neg/cmovs olarak kalır, `min` cmov kalır: gövde dalsızdır.
+                let s0 = d.esik - ad.wrapping_shr(d.kayma);
+                let sinir = s0.wrapping_add(s0.wrapping_abs()) >> 1;
+                let isaret = fark >> 15;
+                let c = (ad.min(sinir) ^ isaret) - isaret;
+                toplam[x] = toplam[x].wrapping_add(d.agirlik.wrapping_mul(c));
+                if KIRP {
+                    alt[x] = alt[x].min(p[x] as u16);
+                    ust[x] = ust[x].max(p[x]);
+                }
+            }
+        }
+        let satir = &mut dst[y * stride..][..W * bpp];
+        let mut deger = [0i16; W];
+        for x in 0..W {
+            let t = toplam[x];
+            let v = merkez[x] + ((t - i16::from(t < 0) + 8) >> 4);
+            deger[x] = if KIRP {
+                v.max(alt[x] as i16).min(ust[x])
+            } else {
+                v
+            };
+        }
         if BPC == 8 {
             for (o, &v) in satir.iter_mut().zip(&deger) {
                 *o = v as u8;
