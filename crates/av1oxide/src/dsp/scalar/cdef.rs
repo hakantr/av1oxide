@@ -1,15 +1,17 @@
 //! CDEF skaler (referans) çekirdekleri — S15.4 pilotu.
 //!
-//! Bu modül dav1d `src/cdef_tmpl.c`'nin **birebir** portudur; satır referansları
-//! ilgili kodun yanındadır. Amaç bit-exact davranıştır: C'nin tanımsız davranışı
-//! (negatif kaydırma, `ulog2(0)`) **taşınmaz**, yerine tanımlı ve belgelenmiş
-//! davranış konur; geri kalan her aritmetik açık genişletme (`i32`) ya da
-//! `wrapping_*` ile tanımlıdır.
+//! Sonuçlar dav1d `src/cdef_tmpl.c` ile bit düzeyinde aynıdır; satır referansları
+//! ilgili kodun yanındadır. `dir` çekirdeği C'nin satır satır portudur. `filter`
+//! çekirdeği aynı sonucu farklı bir düzenle hesaplar: dokunuşlar blok başına bir kez
+//! çıkarılır, her satır `W` şeritlik dizilerde süzülür (bkz. `filter_bpc`). Eski
+//! piksel kipi gövde testte başvuru olarak durur. C'nin tanımsız davranışı (negatif
+//! kaydırma, `ulog2(0)`) **taşınmaz**, yerine tanımlı ve belgelenmiş davranış konur;
+//! geri kalan her aritmetik açık genişletme (`i32`) ile tanımlıdır.
 //!
 //! ## Bit derinliği monomorfizasyonu
 //!
 //! Gövdeler `const BPC: u32` ile tek yazılır; `8`/`10`/`12` için üç ayrı
-//! örnekleme üretilir. Böylece piksel erişimi ([`px_at`], [`px_put`]) ve
+//! örnekleme üretilir. Böylece piksel erişimi ([`px_at`] ve satır kopyaları) ve
 //! `bitdepth_min_8` dalları derleme zamanında kaybolur.
 //!
 //! ## Sözleşme dışı girdiler
@@ -25,10 +27,12 @@
 #![allow(clippy::needless_range_loop)]
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+use crate::dsp::cdef::px_put;
 use crate::dsp::cdef::{
     CDEF_DIRECTIONS, CdefBitDepth, CdefDirResult, CdefEdgeFlags, CdefFilterParams,
-    DIR_CENTER_WEIGHT, DIV_TABLE, TMP_BUF_LEN, TMP_FILL, clamped_shift, constrain, px_at, px_put,
-    tmp_index, ulog2,
+    DIR_CENTER_WEIGHT, DIV_TABLE, TMP_BASE, TMP_BUF_LEN, TMP_FILL, TMP_STRIDE, clamped_shift,
+    constrain, px_at, tmp_index, ulog2,
 };
 
 /// `apply_sign`in `umin`/`imax`/`iclip` yardımcıları (dav1d `include/common/intops.h:35-53`).
@@ -36,11 +40,13 @@ use crate::dsp::cdef::{
 /// `umin` C'de **unsigned** parametre alır; `INT16_MIN` dolgusunun "unsigned'da
 /// büyük" davranışı buna dayanır (`src/cdef_tmpl.c:47-48`), bu yüzden burada da
 /// bit deseni `u32` üzerinden karşılaştırılır.
+#[cfg(test)]
 #[inline]
 fn umin(a: i32, b: i32) -> i32 {
     if (a as u32) < (b as u32) { a } else { b }
 }
 
+#[cfg(test)]
 #[inline]
 fn imax(a: i32, b: i32) -> i32 {
     if a > b { a } else { b }
@@ -191,8 +197,268 @@ pub fn filter<const BPC: u32>(
     filter_bpc::<BPC>(dst, stride, left, top, bottom, params);
 }
 
-/// `filter` gövdesi — dav1d `src/cdef_tmpl.c:104-216`.
+/// `filter` gövdesi: satır kipinde süzgeç (S profilleri ve SIMD'siz işlemciler).
+///
+/// Sonuç dav1d `src/cdef_tmpl.c:104-216` ile bit düzeyinde aynıdır; hesap düzeni farklıdır:
+/// - Dolgu tamponu satır dilimleriyle doldurulur (piksel başına denetim yok).
+/// - Bloğun 4, 8 ya da 12 dokunuşunun göreli konumu bir kez çıkarılır ([`Dokunus`]).
+/// - Her satırda dokunuş başına tek bir `[i16; W]` penceresi alınır, toplam ve sınırlar
+///   `W` şeritlik dizilerde birikir. İç döngüde dilim denetimi yoktur; derleyici
+///   vektörleştirebiliyorsa (S1) şeritleri paketler, S0'da düz döngü kalır.
+///
+/// Eşdeğerlik notları:
+/// - Merkez piksel `tmp`ten okunur; `tmp` gövdesi `dst`nin süzülmemiş kopyasıdır ve
+///   dokunuşlar yalnız `tmp`i okur.
+/// - dav1d'nin `umin`'i (işaretsiz karşılaştırma) `u16` alt sınırla yapılır: dolgu
+///   `i16::MIN` `u16`'da 32768'dir, 12 bitlik pikselden büyüktür; bu yüzden alt sınıra
+///   hiçbir zaman girmez. Üst sınır işaretli `i16` ile alınır, dolgu ona da girmez.
+/// - Tamsayı toplamı ve sınırlar sıradan bağımsızdır; ara değerler taşmaz.
 fn filter_bpc<const BPC: u32>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    params: CdefFilterParams,
+) {
+    let bpp = if BPC == 8 { 1usize } else { 2 };
+    let w = params.size.w();
+    let h = params.size.h();
+    if u32::from(params.pri_strength) > (15 << (BPC - 8))
+        || u32::from(params.sec_strength) > (4 << (BPC - 8))
+    {
+        return;
+    }
+    let pri_strength = i32::from(params.pri_strength);
+    let sec_strength = i32::from(params.sec_strength);
+    // dav1d `src/cdef_tmpl.c:190-191`: ikisi de sıfırsa sonuç "değişiklik yok"tur.
+    if pri_strength == 0 && sec_strength == 0 {
+        return;
+    }
+
+    let has_left = params.edges.contains(CdefEdgeFlags::HAVE_LEFT);
+    let has_right = params.edges.contains(CdefEdgeFlags::HAVE_RIGHT);
+    let has_top = params.edges.contains(CdefEdgeFlags::HAVE_TOP);
+    let has_bottom = params.edges.contains(CdefEdgeFlags::HAVE_BOTTOM);
+
+    // dav1d `src/cdef_tmpl.c:63-79` — okuma penceresinin sınırları.
+    let x_start: i32 = if has_left { -2 } else { 0 };
+    let x_end: i32 = if has_right { w as i32 + 2 } else { w as i32 };
+    let dst_row_bytes = (x_end as usize) * bpp;
+    let tb_row_bytes = ((x_end + 2) as usize) * bpp;
+    let dst_ok = (h - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(dst_row_bytes))
+        .is_some_and(|need| dst.len() >= need);
+    let left_ok = !has_left || left.len() >= h * 2 * bpp;
+    let top_ok = !has_top
+        || stride
+            .checked_add(tb_row_bytes)
+            .is_some_and(|need| top.len() >= need);
+    let bottom_ok = !has_bottom
+        || stride
+            .checked_add(tb_row_bytes)
+            .is_some_and(|need| bottom.len() >= need);
+    if !dst_ok || !left_ok || !top_ok || !bottom_ok {
+        return;
+    }
+
+    // Dolgu: tampon önce baştan sona `TMP_FILL`; okunabilen bölgeler satır satır kopyalanır.
+    // Yukarıdaki denetimler her satır diliminin sınır içinde olduğunu gösterir.
+    let mut tmp = [TMP_FILL; TMP_BUF_LEN];
+    let kenar = (x_start + 2) as usize * bpp;
+    if has_top {
+        for row in 0..2usize {
+            satir_kopyala::<BPC>(
+                &mut tmp,
+                row as i32 - 2,
+                x_start,
+                x_end,
+                &top[row * stride + kenar..],
+            );
+        }
+    }
+    if has_left {
+        for y in 0..h {
+            satir_kopyala::<BPC>(&mut tmp, y as i32, -2, 0, &left[y * 2 * bpp..]);
+        }
+    }
+    for y in 0..h {
+        satir_kopyala::<BPC>(&mut tmp, y as i32, 0, x_end, &dst[y * stride..]);
+    }
+    if has_bottom {
+        for row in 0..2usize {
+            let y = h as i32 + row as i32;
+            satir_kopyala::<BPC>(&mut tmp, y, x_start, x_end, &bottom[row * stride + kenar..]);
+        }
+    }
+
+    // Dokunuşlar (dav1d `src/cdef_tmpl.c:121-164`): öncelikli yön `dir`, ikincil `dir ± 2`.
+    let dir = usize::from(params.dir & 7);
+    let mut dokunus = [Dokunus::BOS; 12];
+    let mut n = 0usize;
+    if pri_strength != 0 {
+        let pri_tap = 4 - ((u32::from(params.pri_strength) >> (BPC - 8)) & 1) as i32;
+        let kayma =
+            clamped_shift(i32::from(params.damping) - ulog2(u32::from(params.pri_strength)) as i32);
+        for k in 0..2usize {
+            // dav1d `src/cdef_tmpl.c:138-139`: ikinci halkada 4 → 2, 3 → 3.
+            let agirlik = if k == 0 { pri_tap } else { (pri_tap & 3) | 2 };
+            let o = isize::from(CDEF_DIRECTIONS[dir + 2][k]);
+            for konum in [o, -o] {
+                dokunus[n] = Dokunus {
+                    konum,
+                    agirlik,
+                    esik: pri_strength,
+                    kayma,
+                };
+                n += 1;
+            }
+        }
+    }
+    if sec_strength != 0 {
+        let kayma =
+            clamped_shift(i32::from(params.damping) - ulog2(u32::from(params.sec_strength)) as i32);
+        for k in 0..2usize {
+            let agirlik = 2 - k as i32; // dav1d `src/cdef_tmpl.c:151`
+            let o2 = isize::from(CDEF_DIRECTIONS[dir + 4][k]); // dir + 2
+            let o3 = isize::from(CDEF_DIRECTIONS[dir][k]); // dir - 2
+            for konum in [o2, -o2, o3, -o3] {
+                dokunus[n] = Dokunus {
+                    konum,
+                    agirlik,
+                    esik: sec_strength,
+                    kayma,
+                };
+                n += 1;
+            }
+        }
+    }
+    let dokunus = &dokunus[..n];
+
+    // Yalnız iki güç birlikte sıfırdan farklıyken sonuç komşuların [min, max] aralığına
+    // kırpılır (dav1d `src/cdef_tmpl.c:165`); tek güçlü kiplerde kırpma yoktur.
+    let kirp = pri_strength != 0 && sec_strength != 0;
+    match (w, kirp) {
+        (8, true) => satirlar::<BPC, 8, true>(dst, stride, &tmp, h, dokunus),
+        (8, false) => satirlar::<BPC, 8, false>(dst, stride, &tmp, h, dokunus),
+        (_, true) => satirlar::<BPC, 4, true>(dst, stride, &tmp, h, dokunus),
+        (_, false) => satirlar::<BPC, 4, false>(dst, stride, &tmp, h, dokunus),
+    }
+}
+
+/// Bir süzgeç dokunuşu: `tmp` içindeki göreli konum, ağırlık, eşik (güç) ve kayma.
+#[derive(Clone, Copy)]
+struct Dokunus {
+    konum: isize,
+    agirlik: i32,
+    esik: i32,
+    kayma: u32,
+}
+
+impl Dokunus {
+    const BOS: Self = Self {
+        konum: 0,
+        agirlik: 0,
+        esik: 0,
+        kayma: 0,
+    };
+}
+
+/// `src` piksellerini `tmp`in `y` satırına, `[x0, x1)` sütunlarına yazar (16 bitte yerel
+/// bayt sırası, `px_at` ile aynı yorum).
+#[inline(always)]
+fn satir_kopyala<const BPC: u32>(
+    tmp: &mut [i16; TMP_BUF_LEN],
+    y: i32,
+    x0: i32,
+    x1: i32,
+    src: &[u8],
+) {
+    let n = (x1 - x0) as usize;
+    let hedef = &mut tmp[tmp_index(x0, y)..][..n];
+    if BPC == 8 {
+        for (o, &s) in hedef.iter_mut().zip(&src[..n]) {
+            *o = i16::from(s);
+        }
+    } else {
+        for (o, s) in hedef.iter_mut().zip(src[..2 * n].as_chunks::<2>().0) {
+            *o = u16::from_ne_bytes(*s) as i16;
+        }
+    }
+}
+
+/// `tmp`te `taban + konum` konumundan başlayan `W` öğelik pencere (tek dilim denetimi).
+#[inline(always)]
+fn pencere<const W: usize>(tmp: &[i16; TMP_BUF_LEN], taban: usize, konum: isize) -> &[i16; W] {
+    let bas = taban.wrapping_add_signed(konum);
+    match tmp[bas..bas + W].try_into() {
+        Ok(p) => p,
+        // Uzunluk her zaman `W`; dal derleyicide kaybolur.
+        Err(_) => unreachable!(),
+    }
+}
+
+/// Satır kipinde süzgeç çekirdeği: `h` satırın her birinde `W` şerit.
+#[inline(always)]
+fn satirlar<const BPC: u32, const W: usize, const KIRP: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    tmp: &[i16; TMP_BUF_LEN],
+    h: usize,
+    dokunus: &[Dokunus],
+) {
+    let bpp = if BPC == 8 { 1usize } else { 2 };
+    for y in 0..h {
+        let taban = TMP_BASE + y * TMP_STRIDE;
+        let merkez: &[i16; W] = pencere(tmp, taban, 0);
+        let mut toplam = [0i32; W];
+        let mut alt = [0u16; W];
+        let mut ust = [0i16; W];
+        if KIRP {
+            for x in 0..W {
+                alt[x] = merkez[x] as u16;
+                ust[x] = merkez[x];
+            }
+        }
+        for d in dokunus {
+            let p: &[i16; W] = pencere(tmp, taban, d.konum);
+            for x in 0..W {
+                let fark = i32::from(p[x]) - i32::from(merkez[x]);
+                toplam[x] += d.agirlik * constrain(fark, d.esik, d.kayma);
+                if KIRP {
+                    alt[x] = alt[x].min(p[x] as u16);
+                    ust[x] = ust[x].max(p[x]);
+                }
+            }
+        }
+        let satir = &mut dst[y * stride..][..W * bpp];
+        let mut deger = [0i32; W];
+        for x in 0..W {
+            let v = i32::from(merkez[x]) + round_shift(toplam[x]);
+            deger[x] = if KIRP {
+                iclip(v, i32::from(alt[x]), i32::from(ust[x]))
+            } else {
+                v
+            };
+        }
+        // Yazım `px_put` ile aynı: 8 bitte `v` mod 256 (kırpmasız kipte taşma tanımlıdır).
+        if BPC == 8 {
+            for (o, &v) in satir.iter_mut().zip(&deger) {
+                *o = v as u8;
+            }
+        } else {
+            for (o, &v) in satir.as_chunks_mut::<2>().0.iter_mut().zip(&deger) {
+                *o = (v as u16).to_ne_bytes();
+            }
+        }
+    }
+}
+
+/// Eski (piksel başına, her dokunuşta dilim denetimli) gövde — dav1d `src/cdef_tmpl.c:104-216`
+/// satır satır portu. Yalnız testte, yeni satır gövdesinin bit düzeyinde başvurusu olarak kalır.
+#[cfg(test)]
+fn filter_bpc_eski<const BPC: u32>(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -458,4 +724,87 @@ fn filter_bpc<const BPC: u32>(
 #[inline(always)]
 fn round_shift(sum: i32) -> i32 {
     (sum - i32::from(sum < 0) + 8) >> 4
+}
+
+/// Satır kipindeki gövde, eski piksel kipi gövdeyle bit düzeyinde aynı mı? Rastgele
+/// girdiler: üç blok boyu, 16 kenar birleşimi, sıfır/sınır/aralık dışı güçler, bütün
+/// `dir` baytları, geniş sönümleme aralığı, düz ve gürültülü pikseller, kısa tamponlar.
+#[cfg(test)]
+mod satir_testi {
+    use super::{filter_bpc, filter_bpc_eski};
+    use crate::dsp::cdef::{CdefBitDepth, CdefBlockSize, CdefEdgeFlags, CdefFilterParams};
+
+    struct Xs(u64);
+
+    impl Xs {
+        fn s(&mut self) -> u32 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 32) as u32
+        }
+    }
+
+    fn doldur(r: &mut Xs, buf: &mut [u8], bpp: usize, azami: u32, zemin: u32) {
+        for px in buf.chunks_exact_mut(bpp) {
+            let v = if r.s().is_multiple_of(4) {
+                r.s() % (azami + 1)
+            } else {
+                (zemin + r.s() % 9).saturating_sub(4).min(azami)
+            };
+            if bpp == 1 {
+                px[0] = v as u8;
+            } else {
+                px.copy_from_slice(&(v as u16).to_ne_bytes());
+            }
+        }
+    }
+
+    fn tara<const BPC: u32>(bit_depth: CdefBitDepth, tur: usize, tohum: u64) {
+        let mut r = Xs(tohum);
+        let bpp = bit_depth.bytes();
+        let m = BPC - 8;
+        let azami = (1u32 << BPC) - 1;
+        let stride = (16 + (r.s() % 4) as usize) * bpp;
+        for i in 0..tur {
+            let params = CdefFilterParams {
+                bit_depth,
+                size: CdefBlockSize::ALL[(r.s() % 3) as usize],
+                pri_strength: (r.s() % ((15 << m) + 3)) as u8,
+                sec_strength: if r.s().is_multiple_of(5) {
+                    0
+                } else {
+                    (r.s() % ((4 << m) + 2)) as u8
+                },
+                dir: r.s() as u8,
+                damping: (r.s() % (8 + m)) as u8,
+                edges: CdefEdgeFlags::from_bits((r.s() & 15) as u8).unwrap_or(CdefEdgeFlags::NONE),
+            };
+            let zemin = r.s() % (azami + 1);
+            let mut dst = alloc::vec![0u8; 8 * stride];
+            let mut left = alloc::vec![0u8; 16 * bpp];
+            let mut top = alloc::vec![0u8; 2 * stride];
+            let mut bottom = alloc::vec![0u8; 2 * stride];
+            doldur(&mut r, &mut dst, bpp, azami, zemin);
+            doldur(&mut r, &mut left, bpp, azami, zemin);
+            doldur(&mut r, &mut top, bpp, azami, zemin);
+            doldur(&mut r, &mut bottom, bpp, azami, zemin);
+            // Ara sıra kısa tampon: iki gövde de dokunmadan dönmeli.
+            if r.s().is_multiple_of(64) {
+                let kes = (r.s() as usize) % dst.len();
+                dst.truncate(kes);
+            }
+            let mut eski = dst.clone();
+            filter_bpc::<BPC>(&mut dst, stride, &left, &top, &bottom, params);
+            filter_bpc_eski::<BPC>(&mut eski, stride, &left, &top, &bottom, params);
+            assert_eq!(dst, eski, "{BPC} bit, tur {i}: {params:?}");
+        }
+    }
+
+    #[test]
+    fn satir_govdesi_eski_govdeyle_ayni() {
+        tara::<8>(CdefBitDepth::B8, 40_000, 0x9e37_79b9_7f4a_7c15);
+        tara::<10>(CdefBitDepth::B10, 40_000, 0xd1b5_4a32_d192_ed03);
+        tara::<12>(CdefBitDepth::B12, 40_000, 0x8cb9_2ba7_2f3d_8dd7);
+    }
 }
