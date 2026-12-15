@@ -4557,6 +4557,50 @@ fn doldur<const BPC: u32>(dst: &mut [u8], bas: usize, n: usize, p: u16) {
     }
 }
 
+/// [`emu_satirlar`] geometrisi.
+struct EmuSatir {
+    ref_row: usize,
+    ss: usize,
+    ds: usize,
+    ust: usize,
+    ch: usize,
+    sol: usize,
+    sag: usize,
+    cw: usize,
+}
+
+/// `emu_edge` orta satırları: `kopya(dst, d, s)` satırın iç kısmını kopyalar (uzunluğa göre
+/// monomorf), kenarlar [`doldur`] ile.
+#[target_feature(enable = "neon")]
+#[inline]
+fn emu_satirlar<const BPC: u32>(
+    dst: &mut [u8],
+    g: &EmuSatir,
+    kopya: impl Fn(&mut [u8], usize, usize),
+) {
+    let bpp = if BPC == 8 { 1 } else { 2 };
+    let piksel = |s: &[u8], o: usize| -> u16 {
+        if BPC == 8 {
+            u16::from(s[o])
+        } else {
+            u16::from_ne_bytes([s[o], s[o + 1]])
+        }
+    };
+    for row in 0..g.ch {
+        let s = g.ref_row + row * g.ss;
+        let d = (g.ust + row) * g.ds;
+        kopya(dst, d + g.sol * bpp, s);
+        if g.sol > 0 {
+            let p = piksel(dst, d + g.sol * bpp);
+            doldur::<BPC>(dst, d, g.sol, p);
+        }
+        if g.sag > 0 {
+            let p = piksel(dst, d + (g.sol + g.cw - 1) * bpp);
+            doldur::<BPC>(dst, d + (g.sol + g.cw) * bpp, g.sag, p);
+        }
+    }
+}
+
 /// `emu_edge` gövdesi (`_memcpy` / `_memmove` çağrısız NEON satır kopyalama ve çoğaltma).
 #[target_feature(enable = "neon")]
 pub(super) fn emu_edge_neon<const BPC: u32>(
@@ -4572,13 +4616,6 @@ pub(super) fn emu_edge_neon<const BPC: u32>(
     ss: usize,
 ) {
     let bpp = if BPC == 8 { 1 } else { 2 };
-    let piksel = |s: &[u8], o: usize| -> u16 {
-        if BPC == 8 {
-            u16::from(s[o])
-        } else {
-            u16::from_ne_bytes([s[o], s[o + 1]])
-        }
-    };
     let [bw_i, bh_i, iw_i, ih_i] = [bw, bh, iw, ih].map(|v| v as i64);
     let (x64, y64) = (i64::from(x), i64::from(y));
     let ref_row = y64.clamp(0, ih_i - 1) as usize * ss + x64.clamp(0, iw_i - 1) as usize * bpp;
@@ -4588,18 +4625,34 @@ pub(super) fn emu_edge_neon<const BPC: u32>(
     let alt = (y64 + bh_i - ih_i).clamp(0, bh_i - 1) as usize;
     let cw = bw - sol - sag;
     let ch = bh - ust - alt;
-    for row in 0..ch {
-        let s = ref_row + row * ss;
-        let d = (ust + row) * ds;
-        kopyala_bayt_neon(dst, d + sol * bpp, src, s, cw * bpp);
-        if sol > 0 {
-            let p = piksel(dst, d + sol * bpp);
-            doldur::<BPC>(dst, d, sol, p);
-        }
-        if sag > 0 {
-            let p = piksel(dst, d + (sol + cw - 1) * bpp);
-            doldur::<BPC>(dst, d + (sol + cw) * bpp, sag, p);
-        }
+    // Satır kopyası uzunluk sınıfına göre bir kez seçilir (satır döngüsünde uzunluk dalı yok):
+    // 16..=32 ve 33..=64 bayt iki çakışan sabit boyutlu kopya (`dst` / `src` ayrı dilimler).
+    let n = cw * bpp;
+    let g = EmuSatir {
+        ref_row,
+        ss,
+        ds,
+        ust,
+        ch,
+        sol,
+        sag,
+        cw,
+    };
+    match n {
+        16..=32 => emu_satirlar::<BPC>(dst, &g, |dst, d, s| {
+            let (a, b) = (
+                load_u8x16(chunk(src, s)),
+                load_u8x16(chunk(src, s + n - 16)),
+            );
+            store_u8x16(chunk_mut(dst, d), a);
+            store_u8x16(chunk_mut(dst, d + n - 16), b);
+        }),
+        33..=64 => emu_satirlar::<BPC>(dst, &g, |dst, d, s| {
+            let (a, b) = (*chunk::<u8, 32>(src, s), *chunk::<u8, 32>(src, s + n - 32));
+            *chunk_mut::<u8, 32>(dst, d) = a;
+            *chunk_mut::<u8, 32>(dst, d + n - 32) = b;
+        }),
+        _ => emu_satirlar::<BPC>(dst, &g, |dst, d, s| kopyala_bayt_neon(dst, d, src, s, n)),
     }
     let n = bw * bpp;
     cogalt_satirlar_neon(dst, ust * ds, 0, ds, n, ust);
