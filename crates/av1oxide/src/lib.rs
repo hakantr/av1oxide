@@ -180,6 +180,12 @@ pub mod trace;
 
 pub use api::{Config, DecodeFrameType, Decoder, DecoderState, InloopFilters, Packet};
 pub use error::{Error, Result, SizeStage};
+
+/// Kare bellek rezervasyonunun (`U`) aşıldığı ayırma sayısı (test ve tanılama; formül yeterliyse `0`).
+#[doc(hidden)]
+pub fn kare_butce_asimlari() -> usize {
+    frame::butce::kare_butce_asimlari()
+}
 pub use frame::{BitDepth, ChromaFormat, Frame, FrameMetadata, FramePlane, PlaneLayout, PlaneType};
 
 /// Kütüphane sürümü (`Cargo.toml` içindeki `package.version`).

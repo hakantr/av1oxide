@@ -1662,6 +1662,11 @@ pub unsafe extern "C" fn dav1d_send_data(c: *mut Dav1dContext, in_data: *mut Dav
             data_unref_value(data_ref);
             return 0;
         }
+        // Bütçeli çözümde çıktı kuyruğu doluysa (dav1d `EAGAIN`): veri tüketilmeden döner.
+        if ctx.decoder.cikti_kuyrugu_dolu() {
+            return dav1d_err(EAGAIN);
+        }
+        ctx.decoder.cikti_paket_basla();
 
         if ctx.packet_props.len() < 1024 && ctx.packet_props.try_reserve(1).is_err() {
             return dav1d_err(ENOMEM);

@@ -21,7 +21,7 @@ use crate::capi::types::{
     Dav1dFrameHeaderTiling, Dav1dInloopFilterType, Dav1dLoopfilterModeRefDeltas, Dav1dPixelLayout,
     Dav1dSegmentationData, Dav1dSegmentationDataSet, Dav1dSequenceHeader,
     Dav1dSequenceHeaderOperatingParameterInfo, Dav1dSequenceHeaderOperatingPoint, Dav1dSettings,
-    Dav1dWarpedMotionParams, EINVAL, ENOENT, ENOMEM, ERANGE, dav1d_err,
+    Dav1dWarpedMotionParams, EAGAIN, EINVAL, ENOENT, ENOMEM, ERANGE, dav1d_err,
 };
 use crate::decode::warpv::get_shear_params;
 use crate::error::{BitstreamErrorKind, Error};
@@ -160,6 +160,7 @@ pub(crate) fn settings_to_config(s: &Dav1dSettings) -> Result<Config, c_int> {
 /// `av1oxide::Error` değerini negatif `DAV1D_ERR(...)` C hata koduna dönüştürür.
 pub(crate) fn error_to_dav1d(err: &Error) -> c_int {
     match err {
+        Error::TryAgain => dav1d_err(EAGAIN),
         Error::AllocationFailed { .. }
         | Error::BudgetExceeded { .. }
         | Error::SizeOverflow { .. } => dav1d_err(ENOMEM),

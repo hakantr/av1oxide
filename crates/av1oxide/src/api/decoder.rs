@@ -112,6 +112,9 @@ pub(crate) struct OutputCapiMeta {
     pub prealloc_id: u64,
     /// Bu çıktı karesi `show_existing_frame` yoluyla mı üretildi?
     pub is_show_existing: bool,
+    /// Kare hattı (n_fc > 1) gönderim sırası (`InFlightDecodeTask::task_id`); `0` = yok.
+    /// Bütçe tabanı yalnız devredilmiş (sıra <= devir sınırı) çıktıları sayar.
+    pub sira: u64,
 }
 
 /// Özel `Dav1dPicAllocator` için kare gönderim aşamasında (`dav1d_submit_frame` eşleniği)
@@ -264,6 +267,30 @@ impl InFlightDecodeTask {
     }
 }
 
+/// Kare hattı mantıksal devir penceresi kaydı (teslim zamanı ile muhasebe zamanı ayrımı): her
+/// gönderim için bir kayıt; kare erken emekliye ayrılsa (çıktı teslim edilse) bile bayt muhasebesi
+/// yalnız belirlenimli devir olayında (`n_fc` dolunca gönderimde, bkz. `devir_ilerlet`) değişir.
+struct DevirKaydi {
+    /// Gönderim sırası (`task_id` ya da `show_existing` sırası).
+    sira: u64,
+    /// `Decode` kaydı mı (`false` = `show_existing`).
+    decode: bool,
+    /// Emekliye ayrılınca devralınan bekçiler (referans, çıktı, kalan rezervasyon); devirde bırakılır.
+    tutucular: Vec<ButceTutucu>,
+    /// Emekliye ayrılan çıktının sayılan baytı (kare + meta); devirde çıktı penceresine girer.
+    cikti_bayt: usize,
+    /// `show_existing` girdisinin gönderimde bilinen meta baytı (devire kadar sayılır).
+    meta_bayt: usize,
+    /// Karenin yenilediği yuvalar (`refresh_frame_flags`; `show_existing` KEY: `0xFF`).
+    yenilenen: u8,
+    /// Yenilenen yuvalara girecek referans kimliği (`Decode`: kendi sırası; `show`: gösterilen).
+    yeni_kimlik: u64,
+    /// Gönderimde başvurulan girdi referans kimlikleri (tüketici bitene dek sayılır).
+    girdiler: Vec<u64>,
+    /// Çözme hatayla bitti (devirde yuvalar boşalır).
+    basarisiz: bool,
+}
+
 /// Gösterim sırasını (`display order`) koruyan uçuş kuyruğu öğesi (`F7b`).
 #[allow(clippy::large_enum_variant)]
 enum InFlightEntry {
@@ -276,10 +303,21 @@ enum InFlightEntry {
         refresh_all_key: bool,
         capi_meta: OutputCapiMeta,
         packet_timestamp: Option<i64>,
+        /// Gönderim sırası (devir kaydı kimliği).
+        sira: u64,
+        /// Gönderimde kök defterde ayrılan çıktı kopyası rezervasyonu (`U_show`).
+        rez: Option<ButceTutucu>,
     },
 }
 
 impl InFlightEntry {
+    fn sira(&self) -> u64 {
+        match self {
+            Self::Decode(task) => task.task_id,
+            Self::ShowExisting { sira, .. } => *sira,
+        }
+    }
+
     fn is_done_nonblocking(&self) -> bool {
         match self {
             Self::Decode(task) => task.is_done_nonblocking(),
@@ -323,6 +361,33 @@ pub struct Decoder {
     frame_output_flags: Vec<bool>,
     /// Çıktı sırasıyla biriken kareler / desteklenmeyen çıktılar.
     outputs: VecDeque<OutputEntry>,
+    /// Kare hattı (n_fc > 1) çıktı payı penceresi: emekliye ayrılan son `2 * n_fc` çıktının
+    /// `(emeklilik sırası, bayt)` kayıtları. Bütçe tabanı çıktıları tüketimden bağımsız bu
+    /// pencereden sayar (tüketim deftere dokunmaz).
+    cikti_log: VecDeque<(u64, usize)>,
+    /// Mantıksal devir penceresi (gönderim sırasıyla; bkz. [`DevirKaydi`]).
+    devir: VecDeque<DevirKaydi>,
+    /// Son devredilen gönderim sırası: bütçe tabanı yalnız `sıra <= devir_siniri` öğeleri sayar.
+    devir_siniri: u64,
+    /// Mantıksal yuva gölgesi, gönderim durumu: yuvadaki referansın kimliği (`0` = boş). Yalnız
+    /// gönderim dizisinin işlevidir (erken emeklilikten, tüketimden ve zamanlamadan bağımsız).
+    golge_g: [u64; 8],
+    /// Mantıksal yuva gölgesi, devir durumu (devredilen karelerin etkisi uygulanmış).
+    golge_d: [u64; 8],
+    /// Emekliye ayrılan karelerin referans baytları (kimlik -> bayt).
+    ref_bayt: alloc::collections::BTreeMap<u64, usize>,
+    /// Emekliye ayrılan çıktı sayısı (`cikti_log` sırası).
+    cikti_sayac: u64,
+    /// Tanı: bu kodlayıcıda hesaplanan en büyük kare rezervasyonu `U` (bayt).
+    kare_u_max: usize,
+    /// Tanı: çıktı penceresinin (`cikti_log`) görülen en büyük bayt toplamı.
+    cikti_pencere_max: usize,
+    /// Bütçe ayarlı kip: mevcut `send_packet` çağrısında kuyruğa eklenen çıktı sayısı (`f_paket`).
+    cikti_f_paket: usize,
+    /// Bir pakette görülen en çok kare gönderimi (çıktı penceresi uzunluğu için; akışa özgü).
+    cikti_f_en_cok: usize,
+    /// Bütçe ayarlı kip: dört çıktı kuyruğunun hedef kapasitesi (yalnız artar; sayım bunun işlevidir).
+    cikti_kap_max: usize,
     /// `outputs` ile hizalı tanılama metinleri (çerçeve başına).
     output_errors: VecDeque<Option<String>>,
     /// `outputs` ile hizalı araç sayaçları: **çıktı karesinin kendi**
@@ -401,6 +466,18 @@ impl Clone for Decoder {
             frame_outputs: self.frame_outputs.clone(),
             frame_output_flags: self.frame_output_flags.clone(),
             outputs: self.outputs.clone(),
+            cikti_log: self.cikti_log.clone(),
+            devir: VecDeque::new(),
+            devir_siniri: self.devir_siniri,
+            golge_g: self.golge_g,
+            golge_d: self.golge_d,
+            ref_bayt: self.ref_bayt.clone(),
+            cikti_sayac: self.cikti_sayac,
+            cikti_f_paket: 0,
+            cikti_f_en_cok: 0,
+            cikti_kap_max: self.cikti_kap_max,
+            kare_u_max: self.kare_u_max,
+            cikti_pencere_max: self.cikti_pencere_max,
             output_errors: self.output_errors.clone(),
             output_tools: self.output_tools.clone(),
             output_capi_meta: self.output_capi_meta.clone(),
@@ -435,6 +512,7 @@ impl Clone for Decoder {
                     refresh_all_key,
                     capi_meta,
                     packet_timestamp,
+                    ..
                 } => {
                     while !promise.is_done_nonblocking() {
                         if let Some(work) = self.pool.try_pop_async_task() {
@@ -730,6 +808,18 @@ impl Decoder {
             frame_outputs: Vec::new(),
             frame_output_flags: Vec::new(),
             outputs: VecDeque::new(),
+            cikti_log: VecDeque::new(),
+            devir: VecDeque::new(),
+            devir_siniri: 0,
+            golge_g: [0; 8],
+            golge_d: [0; 8],
+            ref_bayt: alloc::collections::BTreeMap::new(),
+            cikti_sayac: 0,
+            cikti_f_paket: 0,
+            cikti_f_en_cok: 0,
+            cikti_kap_max: 0,
+            kare_u_max: 0,
+            cikti_pencere_max: 0,
             output_errors: VecDeque::new(),
             output_tools: VecDeque::new(),
             output_capi_meta: VecDeque::new(),
@@ -781,8 +871,16 @@ impl Decoder {
         let mut toplam = 0usize;
         let mut seen_refs: [*const RefFrame; 64] = [core::ptr::null(); 64];
         let mut seen_len = 0usize;
+        let pipeline_modu = self.config.effective_frame_delay() > 1;
+        let devir_siniri = self.devir_siniri;
         let mut count_ref = |r: &Arc<RefFrame>, require_retired: bool| {
-            if require_retired && !self.is_ref_retired(r) {
+            if pipeline_modu {
+                // Devir sınırının ötesindeki kareler (erken emekli olsalar da) kare
+                // rezervasyonunun (U) içindedir; tabana girmez.
+                if r.origin_task_id != 0 && r.origin_task_id > devir_siniri {
+                    return;
+                }
+            } else if require_retired && !self.is_ref_retired(r) {
                 return;
             }
             let ptr = Arc::as_ptr(r);
@@ -795,9 +893,13 @@ impl Decoder {
             }
         };
         for r in self.pixel_refs.iter().flatten() {
-            count_ref(r, false);
+            if !pipeline_modu {
+                count_ref(r, false);
+            }
         }
-        if let Some(r) = held_ref {
+        if let Some(r) = held_ref
+            && !pipeline_modu
+        {
             count_ref(r, true);
         }
         for r in self
@@ -806,14 +908,18 @@ impl Decoder {
             .flatten()
             .filter_map(|p| p.peek_ready())
         {
-            count_ref(&r, true);
+            if !pipeline_modu {
+                count_ref(&r, true);
+            }
         }
-        for entry in &self.in_flight {
+        for entry in self.in_flight.iter().filter(|_| !pipeline_modu) {
             match entry {
                 InFlightEntry::Decode(task) => {
                     let input_refs = task.input_refs.lock();
-                    for r in input_refs.active.iter().flatten() {
-                        count_ref(r, true);
+                    if !pipeline_modu {
+                        for r in input_refs.active.iter().flatten() {
+                            count_ref(r, true);
+                        }
                     }
                     for p in input_refs.slots.iter().flatten() {
                         if let Some(r) = p.peek_ready() {
@@ -832,21 +938,84 @@ impl Decoder {
                 }
             }
         }
-        toplam = toplam.saturating_add(
-            self.outputs
-                .capacity()
-                .saturating_mul(core::mem::size_of::<OutputEntry>()),
-        );
-        for entry in &self.outputs {
+        let pipeline = self.config.effective_frame_delay() > 1;
+        if pipeline {
+            // Referanslar gerçek duruma değil mantıksal gölgeye göre sayılır (belirlenimli).
+            toplam = toplam.saturating_add(self.golge_ref_bayti());
+        }
+        // Kare hattında çıktı kuyruğu kapasiteleri (VecDeque büyüme geçmişi tüketim desenine
+        // bağlıdır) sabit bir alt sınırla (`4 * n_fc + 4` girdi) birlikte `max` alınır.
+        let q_len = if self.config.allocation_limit.is_some() {
+            self.cikti_kap_max
+                .max((16 * self.config.effective_frame_delay() + 16).next_power_of_two())
+        } else {
+            (16 * self.config.effective_frame_delay() + 16).next_power_of_two()
+        };
+        // Kuyruk uzunluğu üst sınırı (bütçe ayarlı kip, geri basınç kuralı): `send_packet` yalnız
+        // `outputs.len() < n_fc` iken paket kabul eder; kabul edilen tek pakette en çok `n_fc`
+        // uçuştaki kare + pakette gönderilen `F` kare emekliye ayrılabilir. Bekleyen çıktı en çok
+        // `(n_fc - 1) + n_fc + F`; `16 * n_fc + 16` bu sınırı `F <= 14 * n_fc + 17` kareye kadar
+        // karşılar (bir paketteki kare sayısı için pratik üst sınır). Aşılırsa kapasite büyür ve
+        // sayım gerçek kapasiteye döner (geçmişe bağlı); hata ayıklama derlemesi bunu yakalar.
+        #[cfg(debug_assertions)]
+        if pipeline && self.config.allocation_limit.is_some() {
+            debug_assert!(
+                self.outputs.len() <= self.outputs.capacity()
+                    && self.outputs.capacity() <= q_len
+                    && self.output_errors.capacity() <= q_len
+                    && self.output_tools.capacity() <= q_len
+                    && self.output_capi_meta.capacity() <= q_len,
+                "çıktı kuyruğu kapasitesi hedefi aştı: kapasite {} > {q_len}",
+                self.outputs.capacity()
+            );
+        }
+        let kap = |gercek: usize, boyut: usize| -> usize {
+            let g = gercek.saturating_mul(boyut);
+            if pipeline {
+                g.max(q_len.saturating_mul(boyut))
+            } else {
+                g
+            }
+        };
+        toplam = toplam.saturating_add(kap(
+            self.outputs.capacity(),
+            core::mem::size_of::<OutputEntry>(),
+        ));
+        let mut cikti_gercek = 0usize;
+        for (i, entry) in self.outputs.iter().enumerate() {
             if let OutputEntry::Frame(f) = entry {
-                toplam = toplam.saturating_add(f.allocation_bytes());
+                let sira = self.output_capi_meta.get(i).map_or(0, |m| m.sira);
+                if pipeline && sira > devir_siniri {
+                    continue;
+                }
+                cikti_gercek = cikti_gercek.saturating_add(f.allocation_bytes());
             }
         }
-        toplam = toplam.saturating_add(
-            self.output_errors
-                .capacity()
-                .saturating_mul(core::mem::size_of::<Option<String>>()),
-        );
+        // Kare hattında (n_fc > 1) çıktı payı: son `2 * n_fc` emeklilik penceresindeki çıktılar
+        // tüketilmiş olsun olmasın sayılır (tüketim deftere dokunmaz); pencereden eski ama hâlâ
+        // kuyrukta bekleyenler gerçek sayımla korunur (sınır asla gevşemez).
+        let mut meta_gercek = 0usize;
+        for meta in &self.output_capi_meta {
+            if pipeline && meta.sira > devir_siniri {
+                continue;
+            }
+            meta_gercek = meta_gercek.saturating_add(itut_t35_vec_bytes(&meta.itut_t35));
+            if meta.frame_hdr.is_some() {
+                meta_gercek = meta_gercek.saturating_add(core::mem::size_of::<FrameHeader>());
+            }
+        }
+        let cikti_gercek = cikti_gercek.saturating_add(if pipeline { meta_gercek } else { 0 });
+        let cikti_sayilan = if pipeline {
+            let pencere: usize = self.cikti_log.iter().map(|&(_, b)| b).sum();
+            cikti_gercek.max(pencere)
+        } else {
+            cikti_gercek
+        };
+        toplam = toplam.saturating_add(cikti_sayilan);
+        toplam = toplam.saturating_add(kap(
+            self.output_errors.capacity(),
+            core::mem::size_of::<Option<String>>(),
+        ));
         for err_str in self.output_errors.iter().flatten() {
             toplam = toplam.saturating_add(err_str.capacity());
         }
@@ -860,31 +1029,47 @@ impl Decoder {
             toplam = toplam.saturating_add(group.data.capacity());
         }
         toplam = toplam.saturating_add(itut_t35_vec_bytes(&self.parse.itut_t35));
-        toplam = toplam.saturating_add(
-            self.output_capi_meta
-                .capacity()
-                .saturating_mul(core::mem::size_of::<OutputCapiMeta>()),
-        );
-        for meta in &self.output_capi_meta {
-            toplam = toplam.saturating_add(itut_t35_vec_bytes(&meta.itut_t35));
-            if meta.frame_hdr.is_some() {
-                toplam = toplam.saturating_add(core::mem::size_of::<FrameHeader>());
-            }
+        // `OutputCapiMeta::sira` (kare hattı devir sırası) yalnız `n_fc > 1` içindir; `n_fc = 1`
+        // sayımı ve tepesi bu alandan etkilenmemelidir (aynı bayt boyutu sayılır).
+        let meta_boyut = if pipeline {
+            core::mem::size_of::<OutputCapiMeta>()
+        } else {
+            core::mem::size_of::<OutputCapiMeta>() - core::mem::size_of::<u64>()
+        };
+        toplam = toplam.saturating_add(kap(self.output_capi_meta.capacity(), meta_boyut));
+        if !pipeline {
+            toplam = toplam.saturating_add(meta_gercek);
         }
-        toplam = toplam.saturating_add(
-            self.in_flight
-                .capacity()
-                .saturating_mul(core::mem::size_of::<InFlightEntry>()),
-        );
-        for entry in &self.in_flight {
-            match entry {
-                InFlightEntry::Decode(_) => {
-                    toplam = toplam.saturating_add(core::mem::size_of::<InFlightDecodeTask>());
-                }
-                InFlightEntry::ShowExisting { capi_meta, .. } => {
-                    toplam = toplam.saturating_add(itut_t35_vec_bytes(&capi_meta.itut_t35));
-                    if capi_meta.frame_hdr.is_some() {
-                        toplam = toplam.saturating_add(core::mem::size_of::<FrameHeader>());
+        if pipeline {
+            // Uçuş kuyruğu terimleri gönderim dizisinin işlevidir: sabit pay (`n_fc` girdi) +
+            // devre kadar sayılan `show_existing` meta baytları (erken emeklilikten bağımsız).
+            let n_fc = self.config.effective_frame_delay();
+            toplam = toplam.saturating_add(kap(
+                self.in_flight.capacity(),
+                core::mem::size_of::<InFlightEntry>(),
+            ));
+            toplam = toplam.saturating_add(
+                (n_fc + 1).saturating_mul(core::mem::size_of::<InFlightDecodeTask>()),
+            );
+            for k in &self.devir {
+                toplam = toplam.saturating_add(k.meta_bayt);
+            }
+        } else {
+            toplam = toplam.saturating_add(
+                self.in_flight
+                    .capacity()
+                    .saturating_mul(core::mem::size_of::<InFlightEntry>()),
+            );
+            for entry in &self.in_flight {
+                match entry {
+                    InFlightEntry::Decode(_) => {
+                        toplam = toplam.saturating_add(core::mem::size_of::<InFlightDecodeTask>());
+                    }
+                    InFlightEntry::ShowExisting { capi_meta, .. } => {
+                        toplam = toplam.saturating_add(itut_t35_vec_bytes(&capi_meta.itut_t35));
+                        if capi_meta.frame_hdr.is_some() {
+                            toplam = toplam.saturating_add(core::mem::size_of::<FrameHeader>());
+                        }
                     }
                 }
             }
@@ -905,13 +1090,311 @@ impl Decoder {
                     .capacity()
                     .saturating_mul(core::mem::size_of::<crate::decode::intra::ToolCounts>()),
             )
-            .saturating_add(
-                self.output_tools
-                    .capacity()
-                    .saturating_mul(
-                        core::mem::size_of::<Option<crate::decode::intra::ToolCounts>>(),
-                    ),
-            )
+            .saturating_add(kap(
+                self.output_tools.capacity(),
+                core::mem::size_of::<Option<crate::decode::intra::ToolCounts>>(),
+            ))
+    }
+
+    /// Kare hattı (n_fc > 1) karesinin bellek rezervasyonu `U` (bayt): kareyi çözen işçinin kare
+    /// içi ayırmalarının (düzlemler, süzgeç ve hareket vektörü yapıları, karo tamponları, döngü
+    /// süzgeçleri, çıktı kopyası) başlıktan ve yapılandırmadan hesaplanan, içerikten bağımsız
+    /// üst sınırı. Aşım kök deftere taşar ve sayılır ([`crate::kare_butce_asimlari`]).
+    fn kare_rezervasyonu(
+        &self,
+        header: &FrameHeader,
+        chroma: ChromaFormat,
+        bd: BitDepth,
+        sb128: bool,
+        tile_bayti: usize,
+        want_output: bool,
+    ) -> Result<usize> {
+        let w = header.width[0].max(header.width[1]).max(1) as usize;
+        let h = header.height.max(1) as usize;
+        let [y, u, v] = crate::decode::intra::PicBuf::plane_byte_lens(w, h, chroma, bd)?;
+        let p = y.saturating_add(u).saturating_add(v);
+        let px = w.saturating_mul(h);
+        let bpp = bd.bytes_per_sample();
+        let n_karo = usize::from(header.tiling.cols) * usize::from(header.tiling.rows);
+        let n_scr = self.pool.n_threads().min(n_karo.max(1)).saturating_add(1);
+        let scratch = n_scr.saturating_mul(256_000usize.saturating_mul(bpp));
+        let cikti = if want_output { p } else { 0 };
+        // Döngü süzgeçleri: CDEF/LR kopyaları kare ortası tepeyi belirler (en çok bir tanesi).
+        // SB satırı boru hattı (`boru_hatti_coz`) tam bir gölge resim (`g_pic`, `p` bayt) ayırır:
+        // 4:4:4'te `2 * y < p` olduğundan terim en az `p`dir.
+        let dongu = (y.saturating_mul(2)).max(p);
+        // Erken yayın iskeleti (`decode_frame`, `!has_limit`): bütçe sınırı yokken yenilenen
+        // kareler ikinci bir tam piksel kümesi (`pix_pic`) ayırır; sınır varken kapalıdır.
+        let erken = if header.refresh_frame_flags != 0 && !self.pipeline_butce.has_limit() {
+            p
+        } else {
+            0
+        };
+        // Çok karolu kare (`decode_tiles_parallel`): en büyük karo dalgasının geçici tamponları ve
+        // ham karo verisi kopyaları (tahsisle aynı işlevlerle; `intra::DalgaGirdi`).
+        let karo_dalga = match crate::decode::intra::karo_dalgasi_ust_siniri(
+            header,
+            chroma,
+            bd,
+            sb128,
+            self.pool.n_threads(),
+        )? {
+            0 => 0,
+            dalga => dalga.saturating_add(tile_bayti),
+        };
+        // SB satırı boru hattı paketleri (`std`, wasm dışı).
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let sb_paketleri = crate::decode::sbpipe::paket_ust_siniri(128, w, h, p);
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let sb_paketleri = 0usize;
+        // Ham karo verisi `grup_bayti` (T.35 yükü ve başlık dahil) kare tutucusunda ayrıca sayılır;
+        // burada yalnız karo baytı kopyaları (tek karolu karede de ayrılan işlem tamponu payı).
+        Ok(tile_bayti
+            .saturating_add(karo_dalga)
+            .saturating_add(p)
+            .saturating_add(erken)
+            .saturating_add(cikti)
+            .saturating_add(px / 2)
+            .saturating_add(px / 8)
+            .saturating_add(px)
+            .saturating_add(scratch)
+            .saturating_add(dongu)
+            .saturating_add(sb_paketleri)
+            .saturating_add(64 * 1024))
+    }
+
+    /// Mantıksal gölgeye göre sayılan referans baytı: devredilmiş yuva durumu ile henüz
+    /// devredilmemiş kayıtların girdi referanslarının (kimliğe göre tekilleştirilmiş) toplamı.
+    /// Yalnız devredilmiş (`kimlik <= devir_siniri`) kareler sayılır; ötekiler kare rezervasyonundadır.
+    fn golge_ref_bayti(&self) -> usize {
+        let mut gorulen: Vec<u64> = Vec::new();
+        let mut toplam = 0usize;
+        let mut ekle = |kimlik: u64| {
+            if kimlik == 0 || kimlik > self.devir_siniri || gorulen.contains(&kimlik) {
+                return;
+            }
+            gorulen.push(kimlik);
+            toplam = toplam.saturating_add(self.ref_bayt.get(&kimlik).copied().unwrap_or(0));
+        };
+        for &k in &self.golge_d {
+            ekle(k);
+        }
+        for kayit in &self.devir {
+            for &k in &kayit.girdiler {
+                ekle(k);
+            }
+        }
+        toplam
+    }
+
+    /// Tanı (test): şimdiye kadar hesaplanan en büyük kare rezervasyonu `U` (bayt); yalnız kare hattı.
+    #[doc(hidden)]
+    pub fn kare_rezervasyon_en_buyuk(&self) -> usize {
+        self.kare_u_max
+    }
+
+    /// Tanı (test): çıktı penceresinin görülen en büyük bayt toplamı; yalnız kare hattı.
+    #[doc(hidden)]
+    pub fn cikti_penceresi_en_buyuk(&self) -> usize {
+        self.cikti_pencere_max
+    }
+
+    /// Hata ayıklama derlemesinde değişmez: gerçek durumdaki (yuvalar, vaatler, uçuştaki girdiler)
+    /// devredilmiş referansların kimliğe göre tekilleştirilmiş baytı, mantıksal gölgenin sayımını
+    /// aşamaz (`gercek <= sayilan`). Bütçe gerçek belleği sınırlar.
+    #[cfg(debug_assertions)]
+    fn golge_denetimi(&self) {
+        if self.config.effective_frame_delay() <= 1 {
+            return;
+        }
+        let mut gorulen: Vec<*const RefFrame> = Vec::new();
+        let mut gercek = 0usize;
+        let sinir = self.devir_siniri;
+        let mut say = |r: &Arc<RefFrame>| {
+            if r.origin_task_id == 0 || r.origin_task_id > sinir {
+                return;
+            }
+            let p = Arc::as_ptr(r);
+            if !gorulen.contains(&p) {
+                gorulen.push(p);
+                gercek = gercek.saturating_add(r.bayt());
+            }
+        };
+        for r in self.pixel_refs.iter().flatten() {
+            say(r);
+        }
+        for r in self
+            .slot_promises
+            .iter()
+            .flatten()
+            .filter_map(|p| p.peek_ready())
+        {
+            say(&r);
+        }
+        for e in &self.in_flight {
+            match e {
+                InFlightEntry::Decode(t) => {
+                    let g = t.input_refs.lock();
+                    for r in g.active.iter().flatten() {
+                        say(r);
+                    }
+                    for p in g.slots.iter().flatten() {
+                        if let Some(r) = p.peek_ready() {
+                            say(&r);
+                        }
+                    }
+                }
+                InFlightEntry::ShowExisting { promise, .. } => {
+                    if let Some(r) = promise.peek_ready() {
+                        say(&r);
+                    }
+                }
+            }
+        }
+        let sayilan = self.golge_ref_bayti();
+        debug_assert!(
+            gercek <= sayilan,
+            "bütçe gölgesi gerçek referans belleğinin altında: gerçek {gercek} > sayılan {sayilan}"
+        );
+    }
+
+    /// Emekliye ayrılan kare için devir kaydını doldurur (bekçiler ve çıktı baytı); muhasebe
+    /// devir olayına (`devir_ilerlet`) kadar değişmez. Kayıt yoksa (sıfırlama sonrası) bekçiler
+    /// hemen bırakılır.
+    fn devir_kaydet(&mut self, sira: u64, mut tutucular: Vec<ButceTutucu>, cikti_bayt: usize) {
+        if let Some(k) = self.devir.iter_mut().find(|k| k.sira == sira) {
+            k.tutucular.append(&mut tutucular);
+            k.cikti_bayt = cikti_bayt;
+        }
+    }
+
+    /// Kare hattı devir olayı: mantıksal pencerede `n_fc` dolu iken en eski kayıtları devreder
+    /// (`sayac_hepsi`: pencere doluluğu tüm girdilerle mi yoksa yalnız `Decode` girdileriyle mi
+    /// ölçülür). Devredilen karelerin bekçileri ve çıktı payı tek bir net taban güncellemesiyle
+    /// uygulanır. Gerçek emeklilik teslim zamanında (erken ya da gönderimde) olur; muhasebe yalnız
+    /// buradadır, böylece tepe iş parçacığı zamanlamasından ve erken tesliminden bağımsızdır.
+    fn devir_ilerlet(&mut self, sayac_hepsi: bool) -> Result<()> {
+        let n_fc = self.config.effective_frame_delay();
+        let mut birakilacak: Vec<ButceTutucu> = Vec::new();
+        let mut degisti = false;
+        loop {
+            let dolu = if sayac_hepsi {
+                self.devir.len()
+            } else {
+                self.devir.iter().filter(|k| k.decode).count()
+            };
+            if dolu < n_fc {
+                break;
+            }
+            let Some(sira) = self.devir.front().map(|k| k.sira) else {
+                break;
+            };
+            while self.in_flight.front().is_some_and(|e| e.sira() <= sira) {
+                self.retire_front_in_flight(true)?;
+            }
+            let Some(mut k) = self.devir.pop_front() else {
+                break;
+            };
+            self.devir_siniri = k.sira;
+            for (yuva, d) in self.golge_d.iter_mut().enumerate() {
+                if k.yenilenen & (1 << yuva) != 0 {
+                    *d = if k.basarisiz { 0 } else { k.yeni_kimlik };
+                }
+            }
+            birakilacak.append(&mut k.tutucular);
+            if k.cikti_bayt > 0 {
+                self.cikti_kaydet(k.cikti_bayt);
+            }
+            degisti = true;
+        }
+        if degisti {
+            let sinir = self.devir_siniri;
+            let mut kullanilan: Vec<u64> = self
+                .golge_d
+                .iter()
+                .chain(self.golge_g.iter())
+                .copied()
+                .collect();
+            for k in &self.devir {
+                kullanilan.extend(k.girdiler.iter().copied());
+            }
+            self.ref_bayt
+                .retain(|kimlik, _| *kimlik > sinir || kullanilan.contains(kimlik));
+            self.pipeline_butce
+                .taban_guncelle_ve_tutuculari_birak(self.kalici_bayt(), birakilacak);
+            self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
+        }
+        #[cfg(debug_assertions)]
+        self.golge_denetimi();
+        Ok(())
+    }
+
+    /// Emekliye ayrılan bir çıktının `bayt`ını pencereye ekler ve pencere dışına çıkanları atar.
+    fn cikti_kaydet(&mut self, bayt: usize) {
+        self.cikti_sayac = self.cikti_sayac.wrapping_add(1);
+        self.cikti_log.push_back((self.cikti_sayac, bayt));
+        self.cikti_pencere_max = self
+            .cikti_pencere_max
+            .max(self.cikti_log.iter().map(|&(_, b)| b).sum());
+        // Kuyrukta (sınır `n_fc`, paket içinde paket başına kare sayısı kadar aşılabilir) bekleyen
+        // devredilmiş girdiler en son `n_fc + f` çıktının içindedir: pencere bunu kapsar.
+        let n_fc = self.config.effective_frame_delay();
+        let pencere = (2 * n_fc).max(n_fc + self.cikti_f_en_cok) as u64;
+        while let Some(&(sira, _)) = self.cikti_log.front() {
+            if self.cikti_sayac.wrapping_sub(sira) >= pencere {
+                self.cikti_log.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Yeni paket gönderiminin başlangıcı: paket başına çıktı sayacı (`f_paket`) sıfırlanır.
+    pub(crate) fn cikti_paket_basla(&mut self) {
+        self.cikti_f_paket = 0;
+    }
+
+    /// Bütçe ayarlı kipte (`n_fc > 1`), her kare gönderiminde (gösterilen/gösterilmeyen çözme
+    /// görevi ya da `show_existing`; bu karenin herhangi bir çıktısı kuyruğa girmeden önce)
+    /// dört çıktı kuyruğunun kapasitesini akışın kendisine bağlı hedefe önceden büyütür:
+    /// `hedef = next_pow2(max(16 * n_fc + 16, (n_fc - 1) + n_fc + f_paket))`; `f_paket` bu
+    /// pakette gönderilen kare sayısıdır (yalnız akışa bağlı; erken emeklilikle gelen eski
+    /// kareler `n_fc` teriminde). Her gönderilen kare (başarısızı dâhil) en çok bir girdi ekler.
+    /// Geri basınç kuralı gereği `len <= (n_fc - 1) + n_fc + f_paket <= hedef`. Hedef yalnız
+    /// artar; kapasite `reserve_exact` ile önceden büyütülür. Sayım (`kalici_bayt`) gerçek
+    /// kapasiteyi değil `hedef_max * girdi boyutu`nu kullanır: tüketim desenine ve zamanlamaya
+    /// bağlı değildir.
+    fn cikti_hazirla(&mut self) {
+        let n_fc = self.config.effective_frame_delay();
+        if n_fc <= 1 || self.config.allocation_limit.is_none() {
+            return;
+        }
+        self.cikti_f_paket += 1;
+        self.cikti_f_en_cok = self.cikti_f_en_cok.max(self.cikti_f_paket);
+        let hedef = (16 * n_fc + 16)
+            .max(2 * n_fc - 1 + self.cikti_f_paket)
+            .next_power_of_two();
+        self.cikti_kap_max = self.cikti_kap_max.max(hedef);
+        let h = self.cikti_kap_max;
+        macro_rules! buyut {
+            ($q:expr) => {
+                if $q.capacity() < h {
+                    let ek = h - $q.len();
+                    $q.reserve_exact(ek);
+                }
+            };
+        }
+        buyut!(self.outputs);
+        buyut!(self.output_errors);
+        buyut!(self.output_tools);
+        buyut!(self.output_capi_meta);
+    }
+
+    /// Çıktı kuyruğu dolu mu (geri basınç): yalnız `allocation_limit` ayarlıyken ve `n_fc > 1`
+    /// iken kuyrukta `n_fc` ya da daha çok çıktı bekliyorsa `true` (bkz. [`Error::TryAgain`]).
+    pub(crate) fn cikti_kuyrugu_dolu(&self) -> bool {
+        let n_fc = self.config.effective_frame_delay();
+        self.config.allocation_limit.is_some() && n_fc > 1 && self.outputs.len() >= n_fc
     }
 
     /// `ek` bayt daha canlıyken yeni bütçe defteri.
@@ -1083,6 +1566,14 @@ impl Decoder {
     /// belirlenimlidir). Sayılan ve sayılmayan ayırmalar:
     /// `docs/baseline/kaynak-siniri.md`. [`Decoder::reset`] bu değeri
     /// sıfırlamaz.
+    ///
+    /// **Kareler arası boru hattı (`n_fc > 1`):** `P` ve `P − 1` sözleşmesi ile belirlenimlilik
+    /// **bütçe ayarlı** koşuda geçerlidir. `P`, `allocation_limit = Some(büyük)` ile ölçülür
+    /// (ör. `Some(1 << 40)`): bu kipte çıktı kuyruğu sınırlıdır ve paket `Error::TryAgain` ile
+    /// geri çevrilebilir, böylece sayılan tepe tüketim zamanından bağımsızdır. Sınırsız
+    /// (`None`) `n_fc > 1` koşuda geri basınç yoktur; tepe, çağıranın kareleri ne zaman
+    /// tükettiğine bağlı olabilir ve `P` olarak kullanılmamalıdır. `n_fc = 1` için her iki kipte
+    /// sayım aynıdır.
     #[must_use]
     pub fn allocation_peak(&self) -> usize {
         self.allocation_peak.max(self.pipeline_butce.tepe())
@@ -1206,6 +1697,10 @@ impl Decoder {
     ///   bir OBU ayrıştırılamadı ya da tamamlanan kare çözülemedi. dav1d gibi
     ///   paketin **kalanı atılır**, hatadan önceki OBU'ların etkisi (ve
     ///   çıktıları) kalır (`src/lib.c:416-431`).
+    /// - [`Error::TryAgain`]: yalnız `allocation_limit` ayarlıyken ve `n_fc > 1` iken, çıktı
+    ///   kuyruğu doluysa. Paket **hiç tüketilmez**, durum değişmez; önce
+    ///   [`Decoder::receive_frame`] ile kare alıp **aynı paketi** yeniden gönderin
+    ///   (dav1d `dav1d_send_data` `EAGAIN`).
     pub fn send_packet(&mut self, packet: &Packet<'_>) -> Result<()> {
         self.send_packet_capi(packet, 0)
     }
@@ -1217,6 +1712,10 @@ impl Decoder {
                 "flush sonrası send_packet: önce reset() çağrılmalı",
             ));
         }
+        if self.cikti_kuyrugu_dolu() {
+            return Err(Error::TryAgain);
+        }
+        self.cikti_paket_basla();
         self.last_error_packet_tag = None;
         self.parse.current_packet_tag = packet_tag;
         self.parse.current_packet_timestamp = packet.timestamp();
@@ -1337,6 +1836,8 @@ impl Decoder {
                         self.parse.pending_event_flags |= 1;
                         self.pixel_refs = [None, None, None, None, None, None, None, None];
                         self.slot_promises = [None, None, None, None, None, None, None, None];
+                        self.golge_g = [0; 8];
+                        self.golge_d = [0; 8];
                         self.pool.clear_buf_pool();
                         self.pipeline_butce.taban_guncelle(self.kalici_bayt());
                         self.parse.sequence_header_arc = Some(Arc::new(header.clone()));
@@ -1634,6 +2135,7 @@ impl Decoder {
                 if header.refresh_frame_flags & (1 << slot) != 0 {
                     self.pixel_refs[slot] = None;
                     self.slot_promises[slot] = None;
+                    self.golge_g[slot] = 0;
                 }
             }
             self.parse.pending_groups.clear();
@@ -1928,6 +2430,7 @@ impl Decoder {
                     new_temporal_unit,
                     prealloc_id,
                     is_show_existing: false,
+                    sira: 0,
                 };
                 self.outputs.push_back(OutputEntry::Frame(frame));
                 self.outputs_pushed += 1;
@@ -2120,6 +2623,7 @@ impl Decoder {
                 new_temporal_unit,
                 prealloc_id,
                 is_show_existing: false,
+                sira: 0,
             };
             self.outputs.push_back(OutputEntry::Frame(frame));
             self.outputs_pushed += 1;
@@ -2151,7 +2655,8 @@ impl Decoder {
                 self.retire_front_in_flight(true)?;
             }
         } else {
-            // 1. Zaten tamamlanmış ön uçuş görevlerini bloklamadan emekliye ayır.
+            // 1. Zaten tamamlanmış ön uçuş görevlerini bloklamadan emekliye ayır (teslim). Bütçe
+            //    muhasebesi buna bağlı değildir: yalnız `devir_ilerlet` olayında değişir.
             while self
                 .in_flight
                 .front()
@@ -2165,6 +2670,7 @@ impl Decoder {
                 self.retire_front_in_flight(true)?;
             }
         }
+        self.devir_ilerlet(self.capi_strict_frame_delay)?;
         // 3. Erken doğrulama (`validate_frame_refs_slots`): hata durumunda yuvalar değişmez.
         //    Yarışlı ana-iş-parçacığı `is_failed_nonblocking()` kısa devresi yapılmaz;
         //    bağımlı kare işçi görevinde deterministik olarak hata verir (`dav1d` `decode.c:3452-3474`).
@@ -2282,6 +2788,25 @@ impl Decoder {
         let grup_tutucu = in_flight_butce.devret(grup_bayti);
         let pre_tutucu = in_flight_butce.devret(in_flight_butce.canli());
         drop(in_flight_butce);
+        let kare_u = frame_format(seq).and_then(|(chroma, bd)| {
+            self.kare_rezervasyonu(&header, chroma, bd, seq.sb128, groups_bytes, want_output)
+        });
+        if let Ok(u) = &kare_u {
+            self.kare_u_max = self.kare_u_max.max(*u);
+        }
+        let kare_tutucu = match kare_u.and_then(|u| Butce::tut(&self.pipeline_butce, u)) {
+            Ok(t) => t,
+            Err(err) => {
+                self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
+                drop((grup_tutucu, pre_tutucu));
+                self.pipeline_butce.taban_guncelle(self.kalici_bayt());
+                self.clear_slots_late_error(header.refresh_frame_flags);
+                self.unsupported_frames += 1;
+                self.last_decode_error = Some(format!("{err}"));
+                self.last_error_packet_tag = Some(self.parse.current_packet_tag);
+                return Err(err);
+            }
+        };
 
         // 6. Yalnızca bu karenin gerçekte başvuracağı girdi referans yuvası vaatlerini
         //    yakala ve bu karenin yenilediği yuvalara yeni `Pending` `FrameSlot` vaadini yerleştir.
@@ -2311,8 +2836,19 @@ impl Decoder {
             prealloc_id,
         );
         let has_limit = self.config.allocation_limit.is_some();
+        let task_id = NEXT_IN_FLIGHT_TASK_ID.fetch_add(1, Ordering::Relaxed);
+        let mut girdi_kimlikleri: Vec<u64> = Vec::new();
+        for (slot, vaat) in needed_slots.iter().enumerate() {
+            if vaat.is_some()
+                && self.golge_g[slot] != 0
+                && !girdi_kimlikleri.contains(&self.golge_g[slot])
+            {
+                girdi_kimlikleri.push(self.golge_g[slot]);
+            }
+        }
         for (slot, promise) in self.slot_promises.iter_mut().enumerate() {
             if header.refresh_frame_flags & (1 << slot) != 0 {
+                self.golge_g[slot] = task_id;
                 *promise = Some(Arc::clone(&out_slot));
                 if let Some(old_rf) = self.pixel_refs[slot].take()
                     && let Ok(rf) = Arc::try_unwrap(old_rf)
@@ -2358,12 +2894,12 @@ impl Decoder {
                 new_temporal_unit,
                 prealloc_id,
                 is_show_existing: false,
+                sira: 0,
             })
         } else {
             None
         };
 
-        let task_id = NEXT_IN_FLIGHT_TASK_ID.fetch_add(1, Ordering::Relaxed);
         let task = Arc::new(InFlightDecodeTask {
             task_id,
             refresh_frame_flags: header.refresh_frame_flags,
@@ -2381,6 +2917,18 @@ impl Decoder {
         });
         self.in_flight
             .push_back(InFlightEntry::Decode(Arc::clone(&task)));
+        self.cikti_hazirla();
+        self.devir.push_back(DevirKaydi {
+            sira: task.task_id,
+            decode: true,
+            tutucular: Vec::new(),
+            cikti_bayt: 0,
+            meta_bayt: 0,
+            yenilenen: header.refresh_frame_flags,
+            yeni_kimlik: task.task_id,
+            girdiler: girdi_kimlikleri,
+            basarisiz: false,
+        });
         self.pipeline_butce.taban_guncelle_ve_tutuculari_birak(
             self.kalici_bayt(),
             pre_tutucu.into_iter().collect(),
@@ -2394,7 +2942,6 @@ impl Decoder {
         let groups_w = groups;
         let dsp_w = self.dsp;
         let pool_w = self.pool.handle();
-        let pipeline_butce_w = Arc::clone(&self.pipeline_butce);
         let cancel_worker = Arc::clone(&self.cancel_flag);
         let apply_grain_flag = self.config.apply_grain;
         let has_allocation_limit = self.config.allocation_limit.is_some();
@@ -2508,7 +3055,7 @@ impl Decoder {
                     return Err(Error::InvalidState("iptal edildi"));
                 }
 
-                let frame_butce = Butce::alt_defter(&pipeline_butce_w);
+                let frame_butce = Butce::kare_defteri(kare_tutucu);
                 let tiles = split_tile_groups(&groups_w, &hdr_w, &frame_butce)?;
                 let mc_identity = seq_w.mtrx == 0;
                 let decoded = decode_frame(
@@ -2571,7 +3118,6 @@ impl Decoder {
                         let (_, frame_total) =
                             Frame::plane_byte_lens_and_total(pic.width, pic.height, chroma, bd)?;
                         let frame_tutucu = frame_butce.devret(frame_total);
-                        drop(frame_butce);
                         let mut frame = Frame::from_owned_pic(
                             pic.width,
                             pic.height,
@@ -2586,7 +3132,7 @@ impl Decoder {
                             && crate::decode::filmgrain::has_grain(&hdr_w.film_grain.data)
                         {
                             fill_fg_tools(&hdr_w.film_grain, &mut tools);
-                            let fg_butce = Butce::alt_defter(&pipeline_butce_w);
+                            let fg_butce = &frame_butce;
                             let fg_pool = pool_w.single_thread_handle();
                             crate::dsp::profil_bd!(bd);
                             crate::decode::filmgrain::apply_grain_in_place(
@@ -2595,7 +3141,7 @@ impl Decoder {
                                 mc_identity,
                                 dsp_w.for_bit_depth(bd).fg(),
                                 crate::decode::filmgrain::trace_picture(output_seq),
-                                &fg_butce,
+                                fg_butce,
                                 &fg_pool,
                             )?;
                         }
@@ -2610,10 +3156,12 @@ impl Decoder {
                         let frame = pool_output_frame(&pool_w, frame, has_allocation_limit);
                         Some((frame, tools, capi_meta))
                     } else {
-                        drop(frame_butce);
                         pool_w.buf_pool().recycle_pic(pic, has_allocation_limit);
                         None
                     };
+                    if let Some(t) = frame_butce.kare_bitir() {
+                        tutucular.push(t);
+                    }
                     return Ok(CompletedFrame {
                         ref_frame: None,
                         decoded_tools,
@@ -2624,7 +3172,6 @@ impl Decoder {
 
                 let decoded_bytes = decoded.bayt();
                 let ref_tutucu = frame_butce.devret(decoded_bytes);
-                drop(frame_butce);
 
                 let ref_frame = if let Some(rf) = decoded.early.take() {
                     // İskelet zaten yayınlandı ve tüm hücreleri tamamlandı; çalışma düzlemi boştur.
@@ -2664,7 +3211,7 @@ impl Decoder {
                 }
 
                 let output = if let Some(capi_meta) = capi_meta_w {
-                    let out_butce = Butce::alt_defter(&pipeline_butce_w);
+                    let out_butce = &frame_butce;
                     let mut tools = decoded_tools;
                     let output_pool = pipeline_output_pool(
                         &pool_w,
@@ -2679,7 +3226,7 @@ impl Decoder {
                         &ref_frame,
                         output_seq,
                         &mut tools,
-                        &out_butce,
+                        out_butce,
                     )?;
                     if packet_timestamp.is_some() {
                         frame.metadata_mut().timestamp = packet_timestamp;
@@ -2687,7 +3234,6 @@ impl Decoder {
                     if let Some(t) = out_butce.devret(frame.allocation_bytes()) {
                         tutucular.push(t);
                     }
-                    drop(out_butce);
                     Some((frame, tools, capi_meta))
                 } else {
                     None
@@ -2700,6 +3246,9 @@ impl Decoder {
                     }
                 }
 
+                if let Some(t) = frame_butce.kare_bitir() {
+                    tutucular.push(t);
+                }
                 Ok(CompletedFrame {
                     ref_frame: Some(ref_frame),
                     decoded_tools,
@@ -2741,6 +3290,7 @@ impl Decoder {
             if refresh_frame_flags & (1 << slot) != 0 {
                 self.pixel_refs[slot] = None;
                 self.slot_promises[slot] = None;
+                self.golge_g[slot] = 0;
             }
         }
     }
@@ -2769,6 +3319,8 @@ impl Decoder {
                 refresh_all_key,
                 mut capi_meta,
                 packet_timestamp,
+                sira,
+                rez,
             } => {
                 while !promise.is_done_nonblocking() {
                     if let Some(work) = self.pool.try_pop_async_task() {
@@ -2782,7 +3334,8 @@ impl Decoder {
                     // `show_existing_frame` kendi çözme görevi üretmez (`retval == 0`); referans
                     // karesi `FRAME_ERROR` ile başarısız olduysa kare sessizce atılır ve yeni
                     // gelen paketler/süper-kare OBU'ları kesilmez.
-                    self.pipeline_butce.taban_guncelle(self.kalici_bayt());
+                    // Muhasebe devir olayında (`devir_ilerlet`): rezervasyon kayıtta kalır.
+                    self.devir_kaydet(sira, rez.into_iter().collect(), 0);
                     return Ok(true);
                 };
                 capi_meta.event_flags = entry_rf.event_flags;
@@ -2794,12 +3347,11 @@ impl Decoder {
                     0
                 };
                 let meta_t35_bytes = itut_t35_vec_bytes(&capi_meta.itut_t35);
-                self.pipeline_butce.taban_guncelle(
-                    self.kalici_bayt_with_ref(Some(&entry_rf))
-                        .saturating_add(hdr_bytes)
-                        .saturating_add(meta_t35_bytes),
-                );
-                let out_butce = Butce::alt_defter(&self.pipeline_butce);
+                let _ = (hdr_bytes, meta_t35_bytes);
+                let out_butce = match rez {
+                    Some(t) => Butce::kare_defteri(t),
+                    None => Butce::alt_defter(&self.pipeline_butce),
+                };
                 let mut tools = ToolCounts::default();
                 let output_pool = pipeline_output_pool(
                     &self.pool,
@@ -2825,27 +3377,27 @@ impl Decoder {
                     Ok(frame) => frame,
                     Err(err) => {
                         drop((entry_rf, promise));
-                        drop(out_butce);
+                        let kalan = out_butce.kare_bitir();
+                        self.devir_kaydet(sira, kalan.into_iter().collect(), 0);
                         if !self.capi_strict_frame_delay {
                             self.last_decode_error = Some(format!("{err}"));
                             self.last_error_packet_tag = Some(capi_meta.packet_tag);
                             drop(capi_meta);
-                            self.pipeline_butce.taban_guncelle(self.kalici_bayt());
                             return Err(err);
                         }
                         self.outputs.push_back(OutputEntry::DelayedError(err));
                         self.output_errors.push_back(None);
                         self.output_tools.push_back(None);
                         self.output_capi_meta.push_back(capi_meta);
-                        self.pipeline_butce.taban_guncelle(self.kalici_bayt());
                         return Ok(true);
                     }
                 };
                 if packet_timestamp.is_some() {
                     frame.metadata_mut().timestamp = packet_timestamp;
                 }
-                let out_tutucu = out_butce.devret(out_butce.canli());
-                drop(out_butce);
+                let mut out_tutucu: Vec<ButceTutucu> =
+                    out_butce.devret(out_butce.canli()).into_iter().collect();
+                out_tutucu.extend(out_butce.kare_bitir());
                 if refresh_all_key {
                     for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
                         if self.slot_promises[slot]
@@ -2857,14 +3409,20 @@ impl Decoder {
                     }
                 }
                 drop((entry_rf, promise));
+                let cikti_bayt = frame
+                    .allocation_bytes()
+                    .saturating_add(itut_t35_vec_bytes(&capi_meta.itut_t35))
+                    .saturating_add(if capi_meta.frame_hdr.is_some() {
+                        core::mem::size_of::<FrameHeader>()
+                    } else {
+                        0
+                    });
+                capi_meta.sira = sira;
                 self.outputs.push_back(OutputEntry::Frame(frame));
                 self.output_errors.push_back(None);
                 self.output_tools.push_back(Some(tools));
                 self.output_capi_meta.push_back(capi_meta);
-                self.pipeline_butce.taban_guncelle_ve_tutuculari_birak(
-                    self.kalici_bayt(),
-                    out_tutucu.into_iter().collect(),
-                );
+                self.devir_kaydet(sira, out_tutucu, cikti_bayt);
                 self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
                 Ok(true)
             }
@@ -2903,6 +3461,7 @@ impl Decoder {
                         }
                         let mut evicted: [Option<Arc<RefFrame>>; 8] = [const { None }; 8];
                         if let Some(rf_arc) = completed.ref_frame {
+                            self.ref_bayt.insert(task.task_id, rf_arc.bayt());
                             let mut placed_any = false;
                             for (slot, reference) in self.pixel_refs.iter_mut().enumerate() {
                                 if task.refresh_frame_flags & (1 << slot) != 0
@@ -2930,17 +3489,25 @@ impl Decoder {
                                 self.pool.buf_pool().recycle_ref_frame(rf, has_limit);
                             }
                         }
-                        if let Some((frame, tools, capi_meta)) = completed.output {
+                        let mut cikti_bayt = 0usize;
+                        if let Some((frame, tools, mut capi_meta)) = completed.output {
+                            capi_meta.sira = task.task_id;
+                            cikti_bayt = frame
+                                .allocation_bytes()
+                                .saturating_add(itut_t35_vec_bytes(&capi_meta.itut_t35))
+                                .saturating_add(if capi_meta.frame_hdr.is_some() {
+                                    core::mem::size_of::<FrameHeader>()
+                                } else {
+                                    0
+                                });
                             self.outputs.push_back(OutputEntry::Frame(frame));
                             self.output_errors.push_back(None);
                             self.output_tools.push_back(Some(tools));
                             self.output_capi_meta.push_back(capi_meta);
                         }
+                        let sira = task.task_id;
                         drop(task);
-                        self.pipeline_butce.taban_guncelle_ve_tutuculari_birak(
-                            self.kalici_bayt(),
-                            completed._butce_tutucu,
-                        );
+                        self.devir_kaydet(sira, completed._butce_tutucu, cikti_bayt);
                         self.allocation_peak = self.allocation_peak.max(self.pipeline_butce.tepe());
                         Ok(true)
                     }
@@ -2955,6 +3522,10 @@ impl Decoder {
                             }
                         }
                         self.unsupported_frames += 1;
+                        let hata_sira = task.task_id;
+                        if let Some(k) = self.devir.iter_mut().find(|k| k.sira == hata_sira) {
+                            k.basarisiz = true;
+                        }
                         self.outputs.push_back(OutputEntry::DelayedError(err));
                         self.output_errors.push_back(None);
                         self.output_tools.push_back(None);
@@ -2964,7 +3535,6 @@ impl Decoder {
                             ..OutputCapiMeta::default()
                         });
                         drop(task);
-                        self.pipeline_butce.taban_guncelle(self.kalici_bayt());
                         Ok(true)
                     }
                 }
@@ -3134,6 +3704,7 @@ impl Decoder {
             new_temporal_unit: core::mem::take(&mut self.parse.pending_new_temporal_unit),
             prealloc_id: entry.capi_pic_id,
             is_show_existing: true,
+            sira: 0,
         };
         self.outputs.push_back(OutputEntry::Frame(frame));
         self.outputs_pushed += 1;
@@ -3185,6 +3756,7 @@ impl Decoder {
                 self.retire_front_in_flight(true)?;
             }
         }
+        self.devir_ilerlet(true)?;
         let Some(promise) = self.slot_promises.get(slot).and_then(Clone::clone) else {
             return fail("show_existing_frame: referans resmi yok (obu.c 1544)");
         };
@@ -3215,6 +3787,27 @@ impl Decoder {
         let pre_tutucu = se_butce.devret(se_butce.canli());
         drop(se_butce);
 
+        let show_rez = Frame::plane_byte_lens_and_total(
+            promise.width,
+            promise.height,
+            promise.chroma,
+            promise.bd,
+        )
+        .map(|(_, toplam)| {
+            let kat = if self.config.apply_grain { 2 } else { 1 };
+            toplam.saturating_mul(kat).saturating_add(4096)
+        })
+        .and_then(|u| Butce::tut(&self.pipeline_butce, u));
+        let show_rez = match show_rez {
+            Ok(t) => t,
+            Err(err) => {
+                self.pipeline_butce.taban_guncelle_ve_tutuculari_birak(
+                    self.kalici_bayt(),
+                    pre_tutucu.into_iter().collect(),
+                );
+                return Err(err);
+            }
+        };
         self.parse.dangling_show_existing = None;
         let Some(displayed) = self.parse.header_state.show_existing(slot) else {
             self.pipeline_butce.taban_guncelle_ve_tutuculari_birak(
@@ -3234,8 +3827,10 @@ impl Decoder {
         let refresh_all_key = displayed.frame_type == FrameType::Key;
         if refresh_all_key {
             let has_limit = self.config.allocation_limit.is_some();
+            let kaynak_kimlik = self.golge_g[slot];
             for (i, slot_promise) in self.slot_promises.iter_mut().enumerate() {
                 if i != slot {
+                    self.golge_g[i] = kaynak_kimlik;
                     *slot_promise = Some(Arc::clone(&promise));
                     if let Some(old_rf) = self.pixel_refs[i].take()
                         && let Ok(rf) = Arc::try_unwrap(old_rf)
@@ -3256,13 +3851,36 @@ impl Decoder {
             new_temporal_unit: core::mem::take(&mut self.parse.pending_new_temporal_unit),
             prealloc_id,
             is_show_existing: true,
+            sira: 0,
         };
+        let sira = NEXT_IN_FLIGHT_TASK_ID.fetch_add(1, Ordering::Relaxed);
+        let meta_bayt = itut_t35_vec_bytes(&capi_meta.itut_t35)
+            .saturating_add(core::mem::size_of::<FrameHeader>());
+        let gosterilen = self.golge_g[slot];
         self.in_flight.push_back(InFlightEntry::ShowExisting {
             promise,
             output_seq,
             refresh_all_key,
             capi_meta,
             packet_timestamp: self.parse.current_packet_timestamp,
+            sira,
+            rez: Some(show_rez),
+        });
+        self.cikti_hazirla();
+        self.devir.push_back(DevirKaydi {
+            sira,
+            decode: false,
+            tutucular: Vec::new(),
+            cikti_bayt: 0,
+            meta_bayt,
+            yenilenen: if refresh_all_key { 0xFF } else { 0 },
+            yeni_kimlik: gosterilen,
+            girdiler: if gosterilen != 0 {
+                alloc::vec![gosterilen]
+            } else {
+                Vec::new()
+            },
+            basarisiz: false,
         });
         self.pipeline_butce.taban_guncelle_ve_tutuculari_birak(
             self.kalici_bayt(),
@@ -3340,7 +3958,9 @@ impl Decoder {
                         Err(err)
                     }
                 };
-                self.sync_shared_kalici();
+                if self.config.effective_frame_delay() <= 1 {
+                    self.sync_shared_kalici();
+                }
                 return out;
             }
             if !block && self.capi_strict_frame_delay && self.config.effective_frame_delay() > 1 {
@@ -3581,6 +4201,12 @@ impl Decoder {
         self.frame_outputs = Vec::new();
         self.frame_output_flags = Vec::new();
         self.outputs = VecDeque::new();
+        self.cikti_log.clear();
+        self.devir.clear();
+        self.devir_siniri = 0;
+        self.golge_g = [0; 8];
+        self.golge_d = [0; 8];
+        self.ref_bayt.clear();
         self.output_errors = VecDeque::new();
         self.output_tools = VecDeque::new();
         self.output_capi_meta = VecDeque::new();

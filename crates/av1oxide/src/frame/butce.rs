@@ -32,6 +32,14 @@ use core::ops::{Deref, DerefMut};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use crossbeam_utils::{Backoff, CachePadded};
 
+/// Kare rezervasyonunun (`U`) aşıldığı ayırma sayısı (süreç boyunca; test ve tanılama).
+static KARE_ASIM: AtomicUsize = AtomicUsize::new(0);
+
+/// Kare rezervasyonu (`U`) aşım sayacı: formül yeterliyse `0` kalır.
+pub(crate) fn kare_butce_asimlari() -> usize {
+    KARE_ASIM.load(Ordering::Relaxed)
+}
+
 /// Canlı ayırma defteri (atomik sayaçlarla iş parçacıkları arasında `&Butce` veya `Arc<Butce>` ile paylaşılır; BLK-08).
 #[derive(Debug)]
 pub(crate) struct Butce {
@@ -40,6 +48,9 @@ pub(crate) struct Butce {
     tepe: AtomicUsize,
     taban: AtomicUsize,
     ust: Option<Arc<Butce>>,
+    /// Kare rezervasyon kipi (`Some`): kök defterde bu kare için `rez` bayt önceden ayrılmıştır;
+    /// kare içi ayırma/bırakma rezervasyon içinde kök deftere yansımaz, yalnız aşan kısım yansır.
+    rez: Option<AtomicUsize>,
 }
 
 /// Paylaşılan kök `Arc<Butce>` üzerinde tutulan ve düşürüldüğünde (`Drop`)
@@ -128,8 +139,12 @@ impl Drop for Butce {
             // ORDERING: Alt defterin ömrü bittiğinde üzerinde kalan kare-içi
             // canlı baytları üst (paylaşılan boru hattı) defterinden düşer.
             let kalan = self.canli.swap(0, Ordering::Acquire);
-            if kalan > 0 {
-                ust.birak(kalan);
+            let katki = self
+                .rez
+                .as_ref()
+                .map_or(kalan, |r| kalan.max(r.load(Ordering::Acquire)));
+            if katki > 0 {
+                ust.birak(katki);
             }
         }
     }
@@ -144,6 +159,7 @@ impl Butce {
             tepe: AtomicUsize::new(0),
             taban: AtomicUsize::new(taban),
             ust: None,
+            rez: None,
         }
     }
 
@@ -183,6 +199,24 @@ impl Butce {
             tepe: AtomicUsize::new(0),
             taban: AtomicUsize::new(0),
             ust: Some(Arc::clone(ust)),
+            rez: None,
+        }
+    }
+
+    /// Kare rezervasyonlu alt defter: `tutucu`nun kök defterde ayırdığı `U` bayt bu karenin
+    /// rezervasyonudur (gönderimde, kök defter üzerinde belirlenimli sırada ayrılmıştır). Kare içi
+    /// ayırmalar `U` içinde kök deftere yansımaz; kök defterin katkısı her an `max(canlı, U)`dur.
+    /// Aşan kısım kök deftere taşar (sınır asla delinmez) ve [`kare_butce_asimlari`] sayacı artar.
+    pub(crate) fn kare_defteri(mut tutucu: ButceTutucu) -> Self {
+        let u = core::mem::take(&mut tutucu.bayt);
+        let ust = Arc::clone(&tutucu.ust);
+        Self {
+            sinir: ust.sinir,
+            canli: CachePadded::new(AtomicUsize::new(0)),
+            tepe: AtomicUsize::new(0),
+            taban: AtomicUsize::new(0),
+            ust: Some(ust),
+            rez: Some(AtomicUsize::new(u)),
         }
     }
 
@@ -199,6 +233,7 @@ impl Butce {
             tepe: AtomicUsize::new(ek_taban),
             taban: AtomicUsize::new(0),
             ust: Some(Arc::clone(ust)),
+            rez: None,
         }
     }
 
@@ -307,9 +342,28 @@ impl Butce {
                 }
             }
         };
+        if let Some(ref rez) = self.rez {
+            // Kök katkısı değişmez: devredilen bayt rezervasyondan düşer (`max(canlı, U)` korunur).
+            let r = rez.load(Ordering::Acquire);
+            rez.store(r.saturating_sub(aktarilan), Ordering::Release);
+        }
         Some(ButceTutucu {
             ust: Arc::clone(ust),
             bayt: aktarilan,
+        })
+    }
+
+    /// Rezervasyonlu kare defterini bitirir: kök katkısı `max(canlı, kalan U)` serbest bırakılmaz,
+    /// çağıran bekçiye (kare emekliye ayrılana dek) devredilir. Böylece kök defter, işçinin bitiş
+    /// zamanından bağımsız olarak karenin devrine kadar aynı baytı sayar.
+    pub(crate) fn kare_bitir(self) -> Option<ButceTutucu> {
+        let rez = self.rez.as_ref()?;
+        let ust = self.ust.as_ref()?;
+        let kalan = self.canli.swap(0, Ordering::AcqRel);
+        let katki = kalan.max(rez.swap(0, Ordering::AcqRel));
+        Some(ButceTutucu {
+            ust: Arc::clone(ust),
+            bayt: katki,
         })
     }
 
@@ -353,6 +407,9 @@ impl Butce {
     /// [`Error::BudgetExceeded`]: `canlı + bayt` sınırı aşıyor;
     /// [`Error::SizeOverflow`]: toplam `usize` aralığını aşıyor.
     pub(crate) fn ayir(&self, bayt: usize) -> Result<()> {
+        if let Some(ref rez) = self.rez {
+            return self.ayir_rezervli(bayt, rez.load(Ordering::Acquire));
+        }
         if let Some(ref ust) = self.ust {
             ust.ayir(bayt)?;
         }
@@ -409,8 +466,82 @@ impl Butce {
         }
     }
 
+    /// Rezervasyon kipinde ayırma: yerel sayaç artar; kök deftere yalnız `max(canlı, U)` artışı
+    /// yansır (rezervasyon içinde sıfır).
+    fn ayir_rezervli(&self, bayt: usize, rez: usize) -> Result<()> {
+        let Some(ust) = self.ust.as_ref() else {
+            return Ok(());
+        };
+        let backoff = Backoff::new();
+        let mut canli = self.canli.load(Ordering::Relaxed);
+        let istenen = loop {
+            let Some(istenen) = canli.checked_add(bayt) else {
+                return Err(Error::SizeOverflow {
+                    stage: SizeStage::TotalAllocation,
+                    lhs: canli,
+                    rhs: bayt,
+                });
+            };
+            match self.canli.compare_exchange_weak(
+                canli,
+                istenen,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break istenen,
+                Err(guncel) => {
+                    canli = guncel;
+                    backoff.spin();
+                }
+            }
+        };
+        let delta = istenen.max(rez) - canli.max(rez);
+        if delta > 0 {
+            if let Err(e) = ust.ayir(delta) {
+                self.canli.fetch_sub(bayt, Ordering::AcqRel);
+                return Err(e);
+            }
+            KARE_ASIM.fetch_add(1, Ordering::Relaxed);
+            debug_assert!(
+                false,
+                "kare rezervasyonu (U) aşıldı: canlı {istenen} > U {rez}"
+            );
+        }
+        if istenen > self.tepe.load(Ordering::Relaxed) {
+            self.tepe.fetch_max(istenen, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
     /// Daha önce [`Butce::ayir`] ile yazılmış `bayt`'ı defterden düşer.
     pub(crate) fn birak(&self, bayt: usize) {
+        if let Some(ref rez) = self.rez {
+            let rez = rez.load(Ordering::Acquire);
+            let backoff = Backoff::new();
+            let mut canli = self.canli.load(Ordering::Relaxed);
+            let (eski, yeni) = loop {
+                let yeni = canli - bayt.min(canli);
+                match self.canli.compare_exchange_weak(
+                    canli,
+                    yeni,
+                    Ordering::Release,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break (canli, yeni),
+                    Err(guncel) => {
+                        canli = guncel;
+                        backoff.spin();
+                    }
+                }
+            };
+            let delta = eski.max(rez) - yeni.max(rez);
+            if delta > 0
+                && let Some(ref ust) = self.ust
+            {
+                ust.birak(delta);
+            }
+            return;
+        }
         // ORDERING: Bırakılan bütçenin sonraki `ayir` CAS okumalarına
         // görünür olmasını sağlar (`Release`).
         let backoff = Backoff::new();

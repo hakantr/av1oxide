@@ -112,6 +112,12 @@ pub enum Error {
         /// Kullanıcının verdiği üst sınır.
         limit: usize,
     },
+    /// Çıktı kuyruğu dolu (yalnız `Config::allocation_limit` ayarlıyken ve `n_fc > 1` iken):
+    /// [`Decoder::send_packet`](crate::Decoder::send_packet) paketin **hiçbir OBU'sunu
+    /// tüketmeden** bu hatayı döner ve çözücü durumu değişmez. Çağıran önce
+    /// [`Decoder::receive_frame`](crate::Decoder::receive_frame) ile kare almalı, sonra **aynı
+    /// paketi yeniden göndermelidir** (dav1d `dav1d_send_data`'nın `EAGAIN` anlamı).
+    TryAgain,
     /// Bellek ayırıcısı isteği karşılayamadı (P38, GUV-09): düşebilir ayırma
     /// (`try_reserve`) başarısız oldu; panik/abort yerine bu hata döner.
     AllocationFailed {
@@ -135,6 +141,10 @@ impl fmt::Display for Error {
             Self::BudgetExceeded { requested, limit } => write!(
                 f,
                 "tahsis bütçesi aşıldı: istenen {requested} bayt, sınır {limit} bayt"
+            ),
+            Self::TryAgain => write!(
+                f,
+                "çıktı kuyruğu dolu: önce receive_frame ile kare alın, paket tüketilmedi; yeniden gönderin"
             ),
             Self::AllocationFailed { requested } => {
                 write!(f, "bellek ayrılamadı: istenen {requested} bayt")

@@ -63,6 +63,18 @@ pub struct Config {
     ///
     /// BLK-07: Bu, AV1'in **normatif** boyut sınırlarından **ayrı** bir
     /// uygulama sınırıdır. Aşımda `Result` ile hata döner, panik olmaz.
+    ///
+    /// Kareler arası boru hattında (`effective_frame_delay() > 1`) sınır verilince bellek
+    /// belirlenimli sayılır: her kare gönderiminde en kötü durum rezervasyonu ayrılır ve çıktı
+    /// kuyruğu sınırlıdır. Kuyruk dolunca [`Decoder::send_packet`](crate::Decoder::send_packet)
+    /// paketi tüketmeden [`Error::TryAgain`](crate::Error::TryAgain) döner (C-ABI: `-EAGAIN`);
+    /// önce kare alınmalı, sonra paket yeniden gönderilmelidir. Sınır `None` iken bu geri
+    /// basınç yoktur.
+    ///
+    /// Bu kipte sayılan bellek, gerçek tepenin üst sınırıdır: kare başına en kötü durum
+    /// rezervasyonu `n_fc` kez ayrılır. Büyük karelerde (8K sınıfı) ve yüksek `n_fc`'de gereken
+    /// sınır, `max_frame_delay = 1` ile gerekenin birkaç katı (ölçülen: 3–12 kat) olabilir;
+    /// sınırlı ortamda `max_frame_delay` düşürülebilir.
     pub allocation_limit: Option<usize>,
     /// Kapatılacak CPU yollarının maskesi (DSP-01/5).
     ///

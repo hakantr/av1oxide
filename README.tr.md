@@ -445,6 +445,7 @@ Katsayı ayrıştırma artık dav1d'den hızlı; entropi çözme, blok ayrışt�
 
 ### `0.6.1`'den bu yana değişenler
 
+- `Config::allocation_limit` ayarlıyken ve kareler arası paralellikte (`n_fc > 1`) bellek bütçesi belirlenimlidir: her kare gönderimde en kötü durum sınırını ayırır, çıktı kuyruğu sınırlıdır (kuyruk doluysa `Decoder::send_packet` paketi tüketmeden `Error::TryAgain`, C-ABI `-EAGAIN` döner). Gereken sınır yaklaşık `n_fc` kare rezervasyonu kadardır: büyük karelerde (8K sınıfı) ve yüksek `n_fc`'de ölçülen değer `max_frame_delay = 1` için gerekenin 3–12 katıdır; bellek kısıtlı ortamlarda `max_frame_delay` düşürülebilir. `allocation_peak()` ile `P` / `P − 1` sözleşmesi bütçe ayarlı koşuda geçerlidir; sınırsız `n_fc > 1` koşuda tepe, karelerin ne zaman tüketildiğine bağlı olabilir.
 - Çok iş parçacıklı çözme, son süzgeç aşamalarını (deblock, CDEF, döngü onarımı) ve karo birleştirmeyi kalıcı bir işçi havuzunda çalıştırır. Önceden her karenin her aşaması kendi iş parçacıklarını açıyordu; küçük karelerde bu, paralel işin kazandırdığından fazlasına mal oluyordu.
 - Entropi çözme, uyarlanan her CDF'yi tek vektör saklamasıyla yazar; bu, bir sonraki sembolde oluşan yazma→yükleme iletimi (store-to-load forwarding) takılmasını kaldırır. Sembol aralık uçları ve boolean CDF güncellemeleri dalsız seçilir.
 - Deblock, 16 sütunun maske ve süzgeç seviyelerini tek 16×16 bayt devrikle toplar, satırları dalsız yükler ve yazar. Süzgeç gövdeleri vektörlerini yazmaçlarda tutar.

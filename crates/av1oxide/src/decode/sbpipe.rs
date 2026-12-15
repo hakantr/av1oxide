@@ -385,6 +385,32 @@ impl Drop for PaketBekcisi<'_> {
     }
 }
 
+/// [`paket_ayir`]ın toplam ayırmasının geometriden türetilen üst sınırı (kare rezervasyonu `U`
+/// bunu kullanır). `p_bayt`: üç düzlemin toplam bayt uzunluğu, `h`: kare yüksekliği (piksel),
+/// `w`: genişlik. Düzlem tamponları bir SB satırı (artı en çok bir kuyruk dolgusu satırı payı) ile
+/// sınırlıdır; süzgeç/CDEF/LR satır tamponları SB sütun sayısı ile doğrusal büyür.
+pub(crate) fn paket_ust_siniri(sb_px: usize, w: usize, h: usize, p_bayt: usize) -> usize {
+    let h = h.max(1);
+    // Düzlem tamponları: bir paket en çok `sb_px + 64` satır (bayt oranıyla).
+    let px = p_bayt.saturating_mul(sb_px + 64).div_ceil(h).min(p_bayt);
+    let sb_w = w.div_ceil(64) + 2;
+    let hucre = (w / 4 + 2).saturating_mul(sb_px / 4 + 8);
+    let lf = hucre.saturating_mul(2 * 2 + 2).saturating_add(
+        sb_w.saturating_mul(2)
+            .saturating_mul(core::mem::size_of::<crate::dsp::lf::Av1Filter>()),
+    );
+    let cdef = sb_w
+        .saturating_mul(sb_px / 4 + 8)
+        .saturating_mul(1 + core::mem::size_of::<i32>());
+    let lr = sb_w.saturating_mul(core::mem::size_of::<[[LrUnit; 4]; 3]>());
+    PAKET_SAYISI.saturating_mul(
+        px.saturating_add(lf)
+            .saturating_add(cdef)
+            .saturating_add(lr)
+            .saturating_add(4096),
+    )
+}
+
 /// `PAKET_SAYISI` paketin tamponlarını kapasiteyle (sıfırlamadan) ayırır; her
 /// ayırma defterden geçer, böylece tepe bütçe zamanlamadan bağımsızdır.
 pub(crate) fn paket_ayir<'b>(

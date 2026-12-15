@@ -7,10 +7,12 @@
 //! 1. kilitlenme yok (zaman aşımı), panik yok;
 //! 2. iptalden sonra **aynı** çözücüyle baştan çözüm, başvuru çözümüyle bit
 //!    düzeyinde aynı kare dizisini verir (iptal durum sızdırmaz);
-//! 3. `n_fc = 1`'de (kare gecikmesi 1) başvurunun `allocation_peak` değeri
-//!    sınır olarak verildiğinde iptal deseni de `BudgetExceeded` almadan geçer
-//!    (tepe iptal anından bağımsız). `n_fc > 1` için tepe belirlenimliliği
-//!    KH-butce işinde kapanacak; orada yalnız 1 ve 2 denetlenir.
+//! 3. Başvurunun `allocation_peak` değeri sınır olarak verildiğinde iptal deseni
+//!    de `BudgetExceeded` almadan geçer (tepe iptal anından bağımsız). `n_fc = 1`'de
+//!    başvuru bütçesiz koşunun tepesidir; `n_fc > 1`'de P bütçe ayarlı koşuda
+//!    (`Some(1 << 40)`) ölçülür (bütçesiz kipte kare hattı tepesi tüketim zamanına bağlı
+//!    olabilir; bkz. `Decoder::allocation_peak`). `n_fc > 1` her iptal deseni hem bütçesiz
+//!    hem bütçeli koşar; debug derlemede bütçe gölgesi değişmezi bu yollarda da denetlenir.
 
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -189,6 +191,20 @@ fn iptal_matrisi_kilitlenmez_durum_sizdirmaz_ve_tepeyi_asmaz() {
             "t={t} mfd={m}: başvuru kare üretmedi"
         );
         let tepe = ref_dec.allocation_peak();
+        let n_fc = yapilandirma(t, m, None).effective_frame_delay();
+        // `n_fc > 1`: P bütçe ayarlı koşuda ölçülür.
+        let tepe_b = if n_fc > 1 {
+            let mut d = Decoder::new(yapilandirma(t, m, Some(1 << 40))).expect("çözücü");
+            let (c, h) = tam_coz(&mut d, &p);
+            assert!(h.is_none(), "t={t} mfd={m}: bütçeli başvuru hata {h:?}");
+            assert_eq!(
+                c, ref_cikti,
+                "t={t} mfd={m}: bütçeli başvuru çıktısı farklı"
+            );
+            Some(d.allocation_peak())
+        } else {
+            None
+        };
         drop(ref_dec);
         for iptal in [
             Iptal::Bas,
@@ -197,9 +213,16 @@ fn iptal_matrisi_kilitlenmez_durum_sizdirmaz_ve_tepeyi_asmaz() {
             Iptal::Orta(13),
             Iptal::Son,
         ] {
-            for drop_sonu in [false, true] {
-                // n_fc = 1: tepe iptal deseninden bağımsız olmalı (sınır = başvuru tepesi).
-                let sinir = (m == 1).then_some(tepe);
+            for (drop_sonu, sinir) in [false, true].into_iter().flat_map(|d| {
+                // Bütçesiz; n_fc = 1: sınır = başvuru tepesi; n_fc > 1: bütçeli P.
+                let mut v = vec![(d, None)];
+                if n_fc == 1 {
+                    v.push((d, Some(tepe)));
+                } else {
+                    v.push((d, tepe_b));
+                }
+                v
+            }) {
                 let (tx, rx) = mpsc::channel();
                 let pp = std::sync::Arc::clone(&p);
                 std::thread::spawn(move || {

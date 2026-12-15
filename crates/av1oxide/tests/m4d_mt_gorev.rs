@@ -356,8 +356,10 @@ fn gorev_grafigi_butce_tepesi_belirlenimli_ve_rezervasyon_yeterli() {
 }
 
 /// Görev grafiği yalnız `n_fc = 1`de: kareler arası boru hattında (`max_frame_delay = 2`) bellek
-/// sınırı verilince erken yayın kapanır ama kareler yine eski yoldan gider (sınırlı ve sınırsız
-/// koşu aynı yol; `allocation_peak` sınır olarak geçer).
+/// sınırı verilince erken yayın kapanır ama kareler yine eski yoldan gider. `n_fc > 1`de
+/// `allocation_peak` bütçe ayarlı koşuda (`Some(büyük)`) ölçülür: `Some(P)` aynı çıktıyı hatasız
+/// verir, `Some(P − 1)` `BudgetExceeded { requested: P }` verir; döngü `TryAgain`'i işler
+/// (önce kareler alınır, sonra paket yeniden gönderilir).
 #[test]
 fn kareler_arasi_boru_hattinda_gorev_grafigi_kullanilmaz() {
     let yol = kok().join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
@@ -371,7 +373,7 @@ fn kareler_arasi_boru_hattinda_gorev_grafigi_kullanilmaz() {
     let mut p = paketler(&yol);
     p.truncate(8);
     m4d_mt_ayarla(1);
-    let coz_hat = |sinir: Option<usize>| -> (Vec<[u64; 3]>, usize) {
+    let coz_hat = |sinir: Option<usize>| -> (Vec<[u64; 3]>, Option<Error>, usize) {
         let mut dec = Decoder::new(Config {
             n_threads: 4,
             max_frame_delay: 2,
@@ -382,22 +384,66 @@ fn kareler_arasi_boru_hattinda_gorev_grafigi_kullanilmaz() {
         })
         .expect("çözücü");
         let mut out = Vec::new();
-        for q in &p {
-            dec.send_packet(&Packet::new(q)).expect("paket");
-            while let Some(f) = dec.receive_frame().expect("kare") {
-                out.push(ozet(&f));
+        let mut hata = None;
+        'dis: for q in &p {
+            loop {
+                match dec.send_packet(&Packet::new(q)) {
+                    Ok(()) => break,
+                    Err(Error::TryAgain) => {
+                        while let Some(f) = dec.receive_frame().expect("kare") {
+                            out.push(ozet(&f));
+                        }
+                    }
+                    Err(e) => {
+                        hata = Some(e);
+                        break 'dis;
+                    }
+                }
+            }
+            loop {
+                match dec.receive_frame() {
+                    Ok(Some(f)) => out.push(ozet(&f)),
+                    Ok(None) => break,
+                    Err(e) => {
+                        hata = Some(e);
+                        break 'dis;
+                    }
+                }
             }
         }
-        dec.flush();
-        while let Some(f) = dec.receive_frame().expect("kare") {
-            out.push(ozet(&f));
+        if hata.is_none() {
+            dec.flush();
+            loop {
+                match dec.receive_frame() {
+                    Ok(Some(f)) => out.push(ozet(&f)),
+                    Ok(None) => break,
+                    Err(e) => {
+                        hata = Some(e);
+                        break;
+                    }
+                }
+            }
         }
-        (out, dec.allocation_peak())
+        (out, hata, dec.allocation_peak())
     };
     let once = m4d_mt_kare_sayisi();
-    let (cikti, tepe) = coz_hat(None);
-    let (c, _) = coz_hat(Some(tepe));
+    let (cikti, h0, _) = coz_hat(None);
+    assert!(h0.is_none(), "sınırsız koşu hata verdi: {h0:?}");
+    let (c0, h1, tepe) = coz_hat(Some(1 << 40));
+    assert!(h1.is_none(), "geniş sınırlı koşu hata verdi: {h1:?}");
+    assert_eq!(c0, cikti, "Some(1 << 40) çıktısı sınırsızdan farklı");
+    let (c, h2, tepe2) = coz_hat(Some(tepe));
+    assert!(h2.is_none(), "sınır = P hata verdi: {h2:?}");
     assert_eq!(c, cikti, "sınır = P çıktısı farklı");
+    assert_eq!(tepe2, tepe, "P belirlenimli değil");
+    let (_, h3, _) = coz_hat(Some(tepe - 1));
+    match h3 {
+        Some(Error::BudgetExceeded { requested, limit }) => {
+            assert_eq!(requested, tepe, "P − 1 isteği");
+            assert_eq!(limit, tepe - 1);
+        }
+        other => panic!("P − 1 BudgetExceeded vermedi: {other:?}"),
+    }
     assert_eq!(
         m4d_mt_kare_sayisi(),
         once,
