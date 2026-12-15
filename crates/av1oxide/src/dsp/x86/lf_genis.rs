@@ -11,6 +11,7 @@
 //! sınır denetimli dilimlerle okunur/yazılır; erişim sınırı aşacaksa işlev
 //! `false` döner ve çağıran parçayı kenar başına yoldan işler.
 
+#![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::x86_64::{
