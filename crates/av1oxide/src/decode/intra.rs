@@ -5334,11 +5334,10 @@ impl<'a> Dec<'a> {
             let stride = self.segmap_stride;
             let rel_bx = self.bx - self.segmap_x_base;
             let rel_by = self.by - self.segmap_y_base;
-            for y in 0..bh4 {
+            // Satır sınırı blok başına bir kez (önceden her satırda tamsayı bölmesi vardı).
+            let satir = (self.segmap.len() / stride).saturating_sub(rel_by).min(bh4);
+            for y in 0..satir {
                 let row = rel_by + y;
-                if row >= self.segmap.len() / stride {
-                    break;
-                }
                 let base = row * stride + rel_bx;
                 if base + bw4 > self.segmap.len() {
                     break;
