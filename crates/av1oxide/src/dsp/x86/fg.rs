@@ -46,16 +46,17 @@ use crate::dsp::fg::{
 use crate::dsp::fg_tables::GAUSSIAN_SEQUENCE;
 use crate::dsp::scalar::fg as scalar;
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_max_epu8, _mm_min_epu8, _mm_packus_epi16, _mm_set1_epi8, _mm_xor_si128,
-    _mm256_add_epi16, _mm256_add_epi32, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
-    _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_insert_epi16,
-    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_epi16, _mm256_max_epi32, _mm256_max_epu8,
-    _mm256_min_epi16, _mm256_min_epi32, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
-    _mm256_packs_epi16, _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256,
-    _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_setr_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srai_epi32,
-    _mm256_srli_epi16, _mm256_sub_epi8, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16,
-    _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_xor_si256,
+    __m128i, __m256i, _mm_insert_epi8, _mm_max_epu8, _mm_min_epu8, _mm_packus_epi16, _mm_set1_epi8,
+    _mm_xor_si128, _mm256_add_epi16, _mm256_add_epi32, _mm256_blendv_epi8,
+    _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cvtepu8_epi16,
+    _mm256_extracti128_si256, _mm256_insert_epi16, _mm256_madd_epi16, _mm256_maddubs_epi16,
+    _mm256_max_epi16, _mm256_max_epi32, _mm256_max_epu8, _mm256_min_epi16, _mm256_min_epi32,
+    _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_mullo_epi16, _mm256_packs_epi16,
+    _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256, _mm256_permute4x64_epi64,
+    _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srai_epi32, _mm256_srli_epi16,
+    _mm256_sub_epi8, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpacklo_epi8,
+    _mm256_unpacklo_epi16, _mm256_xor_si256,
 };
 
 /// Örtüşme ağırlıkları `[alt örnekleme][konum] = [eski, yeni]` (skaler
@@ -632,6 +633,82 @@ fn fguv444_parca32_8(
     );
 }
 
+/// Kroma yatay örtüşmesinin tek örneği (`sx = 1`, `x = 0`): `clamp(round2(eski · 23 +
+/// yeni · 22, 5))`.
+#[inline(always)]
+fn yatay8_bir(eski: u8, yeni: u8) -> i8 {
+    let x = i32::from(eski as i8) * W[1][0][0] + i32::from(yeni as i8) * W[1][0][1];
+    ((x + 16) >> 5).clamp(GRAIN_MIN, GRAIN_MAX) as i8
+}
+
+/// 4:2:0 / 4:2:2 kroma, iki satır (`y`, `y + 1`; 16'şar piksel), tahıl `i8`. Yazmaç
+/// sırası `[y 0..8, y+1 0..8 ‖ y 8..16, y+1 8..16]` (`packuswb` sırası; `g` bu sırada
+/// verilir): `punpcklbw` `y` satırını, `punpckhbw` `y + 1` satırını `u16` yapar.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn fguv_alt8_iki<const SY: usize>(
+    dst: &mut [u8],
+    src: &[u8],
+    luma: &[u8],
+    k: &FguvBaglam,
+    x: usize,
+    y: usize,
+    g8: __m256i,
+    lut: &BaytLut,
+) {
+    let z = _mm256_setzero_si256();
+    let i0 = y * k.stride + x;
+    let i1 = i0 + k.stride;
+    let s = _mm256_permute4x64_epi64::<0xD8>(_mm256_set_m128i(
+        load_u8x16(chunk(src, i1)),
+        load_u8x16(chunk(src, i0)),
+    ));
+    let (s0, s1) = (_mm256_unpacklo_epi8(s, z), _mm256_unpackhi_epi8(s, z));
+    let lx0 = (y << SY) * k.luma_stride + (x << 1);
+    let lx1 = lx0 + (k.luma_stride << SY);
+    let ort = |lx: usize| {
+        let t = _mm256_maddubs_epi16(load_u8x32(chunk(luma, lx)), _mm256_set1_epi8(1));
+        _mm256_srli_epi16::<1>(_mm256_add_epi16(t, _mm256_set1_epi16(1)))
+    };
+    // `a0`/`a1`: satırın 16 ortalaması (`[0..8 ‖ 8..16]`), `s0`/`s1` ile aynı sıra.
+    let (a0, a1) = (ort(lx0), ort(lx1));
+    let dizin = if k.csfl {
+        _mm256_packus_epi16(a0, a1)
+    } else {
+        // `v ∈ [−1276, 1275]`: iki doyurmalı paketleme `clamp(v, 0, 255)`'tir.
+        let birlesik = |p: __m256i| {
+            _mm256_add_epi32(
+                _mm256_srai_epi32::<6>(_mm256_madd_epi16(p, k.carpan_uv)),
+                k.ofs,
+            )
+        };
+        let yarim = |a: __m256i, b: __m256i| {
+            _mm256_packus_epi32(
+                birlesik(_mm256_unpacklo_epi16(a, b)),
+                birlesik(_mm256_unpackhi_epi16(a, b)),
+            )
+        };
+        _mm256_packus_epi16(yarim(a0, s0), yarim(a1, s1))
+    };
+    let sc = lut.ara(dizin);
+    let nl = _mm256_mulhrs_epi16(
+        _mm256_maddubs_epi16(_mm256_unpacklo_epi8(sc, z), _mm256_unpacklo_epi8(g8, z)),
+        k.carpan,
+    );
+    let nh = _mm256_mulhrs_epi16(
+        _mm256_maddubs_epi16(_mm256_unpackhi_epi8(sc, z), _mm256_unpackhi_epi8(g8, z)),
+        k.carpan,
+    );
+    let b = _mm256_packus_epi16(_mm256_add_epi16(s0, nl), _mm256_add_epi16(s1, nh));
+    let (vmin, vmax) = (
+        _mm256_broadcastsi128_si256(k.vmin),
+        _mm256_broadcastsi128_si256(k.vmax),
+    );
+    let v = _mm256_permute4x64_epi64::<0xD8>(_mm256_max_epu8(_mm256_min_epu8(b, vmax), vmin));
+    store_u8x16(chunk_mut(dst, i0), _mm256_castsi256_si128(v));
+    store_u8x16(chunk_mut(dst, i1), _mm256_extracti128_si256::<1>(v));
+}
+
 #[target_feature(enable = "avx2")]
 fn fguv_govde<const SX: usize, const SY: usize>(
     dst: &mut [u8],
@@ -668,7 +745,7 @@ fn fguv_govde<const SX: usize, const SY: usize>(
     let carpan_uv = _mm256_set1_epi32((lm & 0xFFFF) | (m << 16));
     let ofs = _mm256_set1_epi32(off);
     let bstep = FG_BLOCK_SIZE >> SX;
-    let bl = if SX == 0 && l8o.is_some() {
+    let bl = if l8o.is_some() {
         Some(BaytLut::yeni(scaling))
     } else {
         None
@@ -772,7 +849,31 @@ fn fguv_govde<const SX: usize, const SY: usize>(
                 bx += bstep;
                 continue;
             }
-            for y in ystart..bh {
+            // 4:2:0 / 4:2:2 tam blok, `i8` tahıl: satır çiftleri tek yazmaçta; tek kalan satır
+            // aşağıdaki `i16` yoluyla.
+            let mut y_bas = ystart;
+            if let (1, 16, Some(l8), Some(bl)) = (SX, bw, l8o, &bl) {
+                let satir8 = |y: usize| {
+                    let satir = &l8[of.o.1 + y];
+                    let g = load_u8x16(chunk(satir, of.o.0));
+                    if xstart > 0 {
+                        let eski = l8[of.sol.1 + y][of.sol.0 + 16];
+                        _mm_insert_epi8::<0>(g, i32::from(yatay8_bir(eski, satir[of.o.0])))
+                    } else {
+                        g
+                    }
+                };
+                while y_bas + 1 < bh {
+                    let y = y_bas;
+                    let g = _mm256_permute4x64_epi64::<0xD8>(_mm256_set_m128i(
+                        satir8(y + 1),
+                        satir8(y),
+                    ));
+                    fguv_alt8_iki::<SY>(dst, src, luma, &k, bx, y, g, bl);
+                    y_bas += 2;
+                }
+            }
+            for y in y_bas..bh {
                 let lut_satir = &lut[of.o.1 + y];
                 for &x0 in &bas[..n] {
                     let g = if x0 > 0 && x0 < xstart {
@@ -1500,7 +1601,8 @@ fn fgy8_giris(
     }
 }
 
-/// `fguv` `i8` yuvaları: 4:4:4 tam blok satırları `i8` tahılla, diğerleri `i16` tablo yolunda.
+/// `fguv` `i8` yuvaları: tam blok satırları `i8` tahıl ve `pshufb` ölçeklemeyle; dikey
+/// örtüşme satırları ve kısmi bloklar `i16` tablo yolunda.
 macro_rules! fguv8_sarmal {
     ($ad:ident, $ic:ident) => {
         fn $ad(
