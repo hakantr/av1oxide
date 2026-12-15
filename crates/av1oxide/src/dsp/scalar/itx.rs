@@ -227,8 +227,86 @@ fn add_bpc<const BPC: u32>(
     };
     assert!(last_nonzero_col < sh, "last_nonzero_col < sh ihlali");
 
+    // IS1: ara tampon yalnız `w·h` öğe (önceki 64×64'lük sabit tampon her çağrıda 32 KiB
+    // sıfırlanıyordu; 4×4 dönüşümde bile).
+    let p = Gecis {
+        w,
+        h,
+        sw,
+        sh,
+        bpp,
+        dst_stride,
+        last_nonzero_col,
+        is_rect2,
+        first_1d,
+        second_1d,
+        row_clip_min,
+        row_clip_max,
+        col_clip_min,
+        col_clip_max,
+        rnd,
+        shift,
+        max_sample,
+    };
+    match w * h {
+        16 => gecisler::<BPC, 16>(&p, dst, coeff),
+        32 => gecisler::<BPC, 32>(&p, dst, coeff),
+        64 => gecisler::<BPC, 64>(&p, dst, coeff),
+        128 => gecisler::<BPC, 128>(&p, dst, coeff),
+        256 => gecisler::<BPC, 256>(&p, dst, coeff),
+        512 => gecisler::<BPC, 512>(&p, dst, coeff),
+        1024 => gecisler::<BPC, 1024>(&p, dst, coeff),
+        2048 => gecisler::<BPC, 2048>(&p, dst, coeff),
+        _ => gecisler::<BPC, 4096>(&p, dst, coeff),
+    }
+}
+
+/// [`gecisler`] parametreleri.
+#[derive(Clone, Copy)]
+struct Gecis {
+    w: usize,
+    h: usize,
+    sw: usize,
+    sh: usize,
+    bpp: usize,
+    dst_stride: usize,
+    last_nonzero_col: usize,
+    is_rect2: bool,
+    first_1d: crate::dsp::scalar::itx_1d::Itx1dFn,
+    second_1d: crate::dsp::scalar::itx_1d::Itx1dFn,
+    row_clip_min: i64,
+    row_clip_max: i64,
+    col_clip_min: i64,
+    col_clip_max: i64,
+    rnd: i64,
+    shift: u32,
+    max_sample: i64,
+}
+
+/// İki 1B geçiş ve piksele ekleme (`N = w·h` öğelik ara tampon).
+#[inline(never)]
+fn gecisler<const BPC: u32, const N: usize>(p: &Gecis, dst: &mut [u8], coeff: &mut [i32]) {
+    let Gecis {
+        w,
+        h,
+        sw,
+        sh,
+        bpp,
+        dst_stride,
+        last_nonzero_col,
+        is_rect2,
+        first_1d,
+        second_1d,
+        row_clip_min,
+        row_clip_max,
+        col_clip_min,
+        col_clip_max,
+        rnd,
+        shift,
+        max_sample,
+    } = *p;
     // --- ilk 1B geçiş: dav1d src/itx_tmpl.c:96-104 ------------------------
-    let mut tmp = [0i64; 64 * 64];
+    let mut tmp = [0i64; N];
     for y in 0..=last_nonzero_col {
         let base = y * w;
         if is_rect2 {
