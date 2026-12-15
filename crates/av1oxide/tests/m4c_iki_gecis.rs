@@ -367,3 +367,122 @@ fn bozuk_akista_iki_gecis_tek_gecisle_ayni() {
     ayrik_kipi_ayarla(255);
     akis_kipi_ayarla(255);
 }
+
+/// Bütçe ayarlı çözüm (`allocation_limit = sinir`): kare özetleri, ilk hata ve `allocation_peak`.
+/// `TryAgain` işlenir (önce kareler alınır, sonra paket yeniden gönderilir).
+fn coz_sinirli(
+    paketler: &[Vec<u8>],
+    n_threads: usize,
+    mfd: usize,
+    sinir: usize,
+) -> (Vec<[u64; 3]>, Option<av1oxide::error::Error>, usize) {
+    let mut dec = Decoder::new(Config {
+        n_threads,
+        max_frame_delay: mfd,
+        allocation_limit: Some(sinir),
+        apply_grain: true,
+        output_invisible_frames: true,
+        ..Config::default()
+    })
+    .expect("çözücü");
+    let mut out = Vec::new();
+    let mut hata = None;
+    'dis: for p in paketler {
+        loop {
+            match dec.send_packet(&Packet::new(p)) {
+                Ok(()) => break,
+                Err(av1oxide::error::Error::TryAgain) => {
+                    while let Some(f) = dec.receive_frame().expect("kare") {
+                        out.push(ozet(&f));
+                    }
+                }
+                Err(e) => {
+                    hata = Some(e);
+                    break 'dis;
+                }
+            }
+        }
+        loop {
+            match dec.receive_frame() {
+                Ok(Some(f)) => out.push(ozet(&f)),
+                Ok(None) => break,
+                Err(e) => {
+                    hata = Some(e);
+                    break 'dis;
+                }
+            }
+        }
+    }
+    if hata.is_none() {
+        dec.flush();
+        loop {
+            match dec.receive_frame() {
+                Ok(Some(f)) => out.push(ozet(&f)),
+                Ok(None) => break,
+                Err(e) => {
+                    hata = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    (out, hata, dec.allocation_peak())
+}
+
+/// İki geçişli karo bantları sabit boyutludur ve kare başı bütçeden ayrılır: zorlanmış iki geçişli
+/// çözümde (bütçe sınırı varken de) `P` (bütçe ayarlı koşuda ölçülür) belirlenimlidir, `Some(P)` aynı
+/// çıktıyı hatasız verir, `Some(P - 1)` `BudgetExceeded { requested: P }` verir ve kare rezervasyonu
+/// (`U`) bandı kapsar (`kare_butce_asimlari` artmaz).
+#[test]
+fn iki_gecis_sabit_bant_butcede_belirlenimli() {
+    let _k = SIRA.lock().unwrap_or_else(|e| e.into_inner());
+    let yapilandirmalar = [(1usize, 1usize), (4, 1), (4, 2), (8, 4)];
+    let mut zorla_karo = 0usize;
+    let mut gordu = false;
+    for (ad, p) in akislar() {
+        gordu = true;
+        iki_gecis_kipi_ayarla(0);
+        let ref_ozet = coz(&p, 1, 1);
+        for &(t, m) in &yapilandirmalar {
+            iki_gecis_kipi_ayarla(1);
+            let asim0 = av1oxide::kare_butce_asimlari();
+            let once = iki_gecis_karo_sayisi();
+            let (o, h, tepe) = coz_sinirli(&p, t, m, 1usize << 40);
+            zorla_karo += iki_gecis_karo_sayisi() - once;
+            assert!(h.is_none(), "{ad} t={t} mfd={m}: geniş sınırda hata: {h:?}");
+            assert_eq!(o, ref_ozet, "{ad} t={t} mfd={m}: çıktı referanstan farklı");
+            let (o2, h2, tepe2) = coz_sinirli(&p, t, m, 1usize << 40);
+            assert!(
+                h2.is_none() && o2 == o,
+                "{ad} t={t} mfd={m}: ikinci koşu farklı"
+            );
+            assert_eq!(tepe2, tepe, "{ad} t={t} mfd={m}: P belirlenimli değil");
+            let (o3, h3, _) = coz_sinirli(&p, t, m, tepe);
+            assert!(
+                h3.is_none(),
+                "{ad} t={t} mfd={m}: sınır = P hata verdi: {h3:?}"
+            );
+            assert_eq!(o3, ref_ozet, "{ad} t={t} mfd={m}: sınır = P çıktısı farklı");
+            let (_, h4, _) = coz_sinirli(&p, t, m, tepe - 1);
+            match h4 {
+                Some(av1oxide::error::Error::BudgetExceeded { requested, limit }) => {
+                    assert_eq!(requested, tepe, "{ad} t={t} mfd={m}: P − 1 isteği");
+                    assert_eq!(limit, tepe - 1);
+                }
+                other => panic!("{ad} t={t} mfd={m}: P − 1 BudgetExceeded vermedi: {other:?}"),
+            }
+            assert_eq!(
+                av1oxide::kare_butce_asimlari(),
+                asim0,
+                "{ad} t={t} mfd={m}: kare rezervasyonu (U) bandı kapsamadı"
+            );
+        }
+    }
+    iki_gecis_kipi_ayarla(255);
+    if gordu && !cfg!(feature = "msac-trace") {
+        assert!(
+            zorla_karo > 0,
+            "zorla kipte hiçbir karo iki geçişli çözülmedi: yol denenmedi"
+        );
+    }
+}

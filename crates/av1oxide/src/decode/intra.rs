@@ -13047,8 +13047,8 @@ pub(crate) fn validate_frame_refs(
 /// `seq.hbd`'dir; bu durumda **hiçbir çıktı üretilmez**.
 ///
 /// `kare_hatti`: kareler arası boru hattında (`n_fc >= 2`) çağrıldı. Hatta bellek sınırı
-/// verildiğinde `erken` yoktur; görev grafiği yalnız `n_fc = 1`de kullanılır (sınırlı ve sınırsız
-/// koşu aynı yoldan gider: `allocation_peak` sözleşmesi).
+/// verildiğinde `erken` yoktur; görev grafiği (`AV1OXIDE_M4E`) sınır varken kullanılmaz. İki geçişli
+/// çözümün sabit boyutlu karo bantları kare başında bütçeden ayrılır (sınır varken de açıktır).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_frame(
     seq: &SequenceHeader,
@@ -13149,8 +13149,8 @@ pub(crate) fn decode_frame(
     let dt = dsp_trace();
     let trace_active = dt.on || dt.refmvs_trace || dt.lf_blk || cfg!(feature = "msac-trace");
     let parallel_tiles = pool.is_parallel() && n_tiles > 1 && !trace_active;
-    // İki geçişli çözüm (M4c1): ayrıştırma / geri çatım ayrımı. Tanılama izleri, probe ve bellek
-    // bütçesi varken kapalı (bant bütçe dışı tahsis eder); aksi hâlde ortam kipine göre.
+    // İki geçişli çözüm (M4c1): ayrıştırma / geri çatım ayrımı. Tanılama izleri ve probe varken
+    // kapalı; aksi hâlde ortam kipine göre (bant sabit boyutlu ve kare başında bütçeden ayrılır).
     // M4-E: kareler arası hatta görev grafiği (`AV1OXIDE_M4E=1`): iki geçiş ve karo paralel yol yerine.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     let m4e_graf = kare_hatti
@@ -13175,7 +13175,6 @@ pub(crate) fn decode_frame(
     let iki_gecis = !trace_active
         && !m4e_graf
         && !probe::enabled()
-        && !has_limit
         && match iki_gecis::kip() {
             iki_gecis::Kip::Kapali => false,
             iki_gecis::Kip::Zorla => true,
@@ -13192,6 +13191,17 @@ pub(crate) fn decode_frame(
                     && (hdr.width[0] as usize).saturating_mul(hdr.height as usize) >= 16_000_000
             }
         };
+
+    // İki geçişli çözümün karo bantları sabit boyutludur (`iki_gecis::bant_ust_siniri`: kare
+    // geometrisinden içerikten bağımsız en kötü durum); bütçeden kare başında bir kez ayrılır ve
+    // kare sonunda bırakılır (bant belirlenimli sayılır; sınır varken de kullanılabilir).
+    let _bant_bekcisi = if iki_gecis {
+        let bayt = iki_gecis::bant_ust_siniri(hdr, chroma, seq.sb128);
+        butce.ayir(bayt)?;
+        Some(iki_gecis::BantBekcisi { butce, bayt })
+    } else {
+        None
+    };
 
     // M4-D ST kare düzeni (`AV1OXIDE_M4D=1`): SB satırı dış, karo sütunu iç döngü; tmvs ve
     // süzgeçler SB satırı başına (bkz. `sb_dongusu`). Yalnız tek iş parçacıklı havuzda.
@@ -13333,14 +13343,16 @@ pub(crate) fn decode_frame(
             dec.pic.data[1].len(),
             dec.pic.data[2].len(),
         ];
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let tmvs_satir_acik = gorev_karesi::m4e_tmvs_satir();
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let tmvs_satir_acik = false;
         let (tmvs_cell, tmvs_w) = if save_tmvs {
-            let t = Arc::new(
-                if ertelenmis || (graf_iskelet && !gorev_karesi::m4e_tmvs_satir()) {
-                    crate::decode::progress::TmvsShared::new_pending_deferred(tmvs_len, tmvs_stride)
-                } else {
-                    crate::decode::progress::TmvsShared::new_pending(allocate_tmvs()?, tmvs_stride)
-                },
-            );
+            let t = Arc::new(if ertelenmis || (graf_iskelet && !tmvs_satir_acik) {
+                crate::decode::progress::TmvsShared::new_pending_deferred(tmvs_len, tmvs_stride)
+            } else {
+                crate::decode::progress::TmvsShared::new_pending(allocate_tmvs()?, tmvs_stride)
+            });
             let w = t.writer();
             (t, w)
         } else {
@@ -14769,6 +14781,58 @@ impl DalgaGirdi<'_> {
             }
         }
         Ok(wave_bytes)
+    }
+}
+
+/// Kare başı rezervasyon `U` için görev grafiğinin ikinci tmvs ızgarası (bayt): SB satırı başına
+/// tmvs yayını ([`gorev_karesi::m4e_tmvs_satir`]) bağımlı kareye giden paylaşılan ızgarayı çalışma
+/// ızgarasından ayrı tahsis eder (`decode_frame`: `tmvs_len` öğe). Tahsisle aynı formül; yalnız görev
+/// grafiği açıkken ve temporal MV kaydeden (yenileyen inter) karelerde sıfırdan farklıdır.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) fn kare_tmvs_ikinci_kopya_bayti(hdr: &FrameHeader) -> usize {
+    let is_inter = matches!(hdr.frame_type, FrameType::Inter | FrameType::Switch);
+    if !(gorev_karesi::m4e_acik() && gorev_karesi::m4e_tmvs_satir())
+        || !is_inter
+        || hdr.refresh_frame_flags == 0
+    {
+        return 0;
+    }
+    let bh = ((hdr.height as usize + 7) >> 3) << 1;
+    let stride = ((hdr.width[0] as usize + 127) & !127) >> 3;
+    stride
+        .saturating_mul((bh >> 1).max(1))
+        .saturating_mul(core::mem::size_of::<TemporalBlock>())
+}
+
+/// Kare başı rezervasyon `U` için iki geçişli karo bantlarının üst sınırı (bayt): kare iki geçişli
+/// çözülecekse ([`decode_frame`]'deki seçim kuralının başlık ve yapılandırmaya bağlı üst kümesi;
+/// `erken`: kare erken yayın iskeleti taşır) kare geometrisinden içerikten bağımsız en kötü durum,
+/// değilse `0`. Tahsisle aynı işlev: [`iki_gecis::bant_ust_siniri`].
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) fn kare_bant_ust_siniri(
+    hdr: &FrameHeader,
+    chroma: ChromaFormat,
+    sb128: bool,
+    n_threads: usize,
+    erken: bool,
+) -> usize {
+    let n_tiles = usize::from(hdr.tiling.rows) * usize::from(hdr.tiling.cols);
+    let uygun = match iki_gecis::kip() {
+        iki_gecis::Kip::Kapali => false,
+        iki_gecis::Kip::Zorla => true,
+        iki_gecis::Kip::Otomatik => {
+            n_threads > 1
+                && n_tiles > 1
+                && erken
+                && n_tiles <= 16
+                && n_tiles <= n_threads
+                && (hdr.width[0] as usize).saturating_mul(hdr.height as usize) >= 16_000_000
+        }
+    };
+    if uygun {
+        iki_gecis::bant_ust_siniri(hdr, chroma, sb128)
+    } else {
+        0
     }
 }
 

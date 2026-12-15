@@ -1142,6 +1142,24 @@ impl Decoder {
             0 => 0,
             dalga => dalga.saturating_add(tile_bayti),
         };
+        // İki geçişli karo bantları (sabit boyutlu, içerikten bağımsız; yalnız iki geçişli
+        // çözülebilecek karelerde): `decode_frame` bant toplamını kare başında defterden ayırır.
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let bant = crate::decode::intra::kare_bant_ust_siniri(
+            header,
+            chroma,
+            sb128,
+            self.pool.n_threads(),
+            // `decode_frame` her karede (yenilemeyenlerde de) erken yayın isteği alır: yalnız sınırsız.
+            !self.pipeline_butce.has_limit(),
+        );
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let bant = 0usize;
+        // Görev grafiği (`AV1OXIDE_M4E`) tmvs satır yayını: ikinci tmvs ızgarası.
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let tmvs2 = crate::decode::intra::kare_tmvs_ikinci_kopya_bayti(header);
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let tmvs2 = 0usize;
         // SB satırı boru hattı paketleri (`std`, wasm dışı).
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         let sb_paketleri = crate::decode::sbpipe::paket_ust_siniri(128, w, h, p);
@@ -1160,6 +1178,8 @@ impl Decoder {
             .saturating_add(scratch)
             .saturating_add(dongu)
             .saturating_add(sb_paketleri)
+            .saturating_add(bant)
+            .saturating_add(tmvs2)
             .saturating_add(64 * 1024))
     }
 

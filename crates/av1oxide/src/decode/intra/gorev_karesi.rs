@@ -2141,6 +2141,7 @@ pub(super) fn kare_coz<'g>(
 
 /// Karo durumlarından kare sonu verileri: segment haritası, temporal MV ızgarası, sayaçlar,
 /// güncelleme karosunun CDF'si.
+#[allow(clippy::too_many_arguments)]
 fn kare_sonu(
     dec: &mut Dec<'_>,
     hdr: &FrameHeader,

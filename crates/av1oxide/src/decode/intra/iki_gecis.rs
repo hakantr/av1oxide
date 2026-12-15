@@ -21,9 +21,14 @@
 //!
 //! Tek iş parçacığı ve `mfd == 1` yolu bu modülü hiç çağırmaz (`pass == 0`).
 //!
-//! Bellek: bant yalnız tahsis bütçesiz (`Butce` sınırsız) karelerde açılır; büyüme
-//! `try_reserve` ile yapılır ve [`BANT_KATSAYI_TAVANI`] kelimeyi aşamaz (hata:
-//! `AllocationFailed`).
+//! Bellek: karo bantları **sabit boyutludur** (dav1d `frame_thread.cf` modeli): her karo için üç
+//! tampon (kayıtlar, katsayılar, palet) karo geometrisinden hesaplanan, içerikten bağımsız en kötü
+//! durum kapasitesiyle ([`BantKapasitesi`]) bir kez ayrılır ve büyümez; kapasite aşılırsa kayıt
+//! `AllocationFailed` verir (yapısal olarak olmamalıdır). Kare bantlarının toplamı
+//! ([`bant_ust_siniri`]) `decode_frame` başında bütçeden bir kez ayrılır ve kare sonunda bırakılır;
+//! kareler arası hatta aynı toplam kare rezervasyonuna (`Decoder::kare_rezervasyonu`) girer. Bant
+//! böylece zamanlamadan ve içerikten bağımsız sayılır ve bütçe sınırı varken de kullanılabilir.
+//! Katsayı bandı [`BANT_KATSAYI_TAVANI`] kelimeyi aşamaz (büyüyen M4-E ön geçiş bandı için).
 
 #![forbid(unsafe_code)]
 
@@ -54,6 +59,53 @@ pub(super) struct BlkRec {
     pub b: Av1Block,
 }
 
+/// Bir karonun bandı için içerikten bağımsız en kötü durum kapasitesi (dav1d `frame_thread.cf`
+/// modeli: kare geometrisinden sabit boyut). Karonun SB'ye hizalı alanı `n4` (4x4 birim) ve kroma
+/// birimi `cn4 = n4 >> (ss_hor + ss_ver)` için:
+///
+/// * kayıtlar: her blok en az bir 4x4 birim kaplar: `n4` kayıt;
+/// * katsayılar: dönüşüm bloğu başına en çok `2` kelime başlık (`[hdr, n]`) ve kapladığı pikselden
+///   fazla olmayan `(rc, değer)` çifti (`2` kelime): luma `n4` blok ve `16 * n4` piksel, iki kroma
+///   düzlemi `2 * cn4` blok ve `32 * cn4` piksel. Dönüşüm bloğu SB sınırını aşmaz;
+/// * palet: en çok `n4 / 4` palet bloğu (en küçüğü 8x8), blok başına `48` bayt renk, luma ve kroma
+///   indeksleri piksel başına yarım bayt (`8 * n4` ve `8 * cn4`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BantKapasitesi {
+    /// `BlkRec` sayısı.
+    pub recs: usize,
+    /// `i32` kelime sayısı.
+    pub coefs: usize,
+    /// Palet bayt sayısı.
+    pub pal: usize,
+}
+
+impl BantKapasitesi {
+    /// SB'ye hizalı `n4` birimlik, `cn4` kroma birimli (tek kroma düzlemi) karo için.
+    pub(crate) fn karo(n4: usize, cn4: usize) -> Self {
+        let tx_bloklari = n4.saturating_add(cn4.saturating_mul(2));
+        let piksel = n4.saturating_add(cn4.saturating_mul(2)).saturating_mul(16);
+        Self {
+            recs: n4,
+            coefs: tx_bloklari
+                .saturating_mul(2)
+                .saturating_add(piksel.saturating_mul(2)),
+            pal: (n4 / 4)
+                .saturating_add(1)
+                .saturating_mul(48)
+                .saturating_add(n4.saturating_mul(8))
+                .saturating_add(cn4.saturating_mul(8)),
+        }
+    }
+
+    /// Bant ayak izi (bayt).
+    pub(crate) fn bayt(&self) -> usize {
+        self.recs
+            .saturating_mul(core::mem::size_of::<BlkRec>())
+            .saturating_add(self.coefs.saturating_mul(4))
+            .saturating_add(self.pal)
+    }
+}
+
 /// Bir karonun geçiş 1 çıktısı.
 pub(super) struct TileTape {
     pub recs: Vec<BlkRec>,
@@ -64,23 +116,52 @@ pub(super) struct TileTape {
     pub pal: Vec<u8>,
     /// Geçiş 2 okuma imleci (`coefs`).
     pub rd: usize,
+    /// Sabit kapasite (`Some`): tamponlar bir kez tam boyda ayrılır, büyümez; aşım hata verir.
+    sabit: Option<BantKapasitesi>,
 }
 
 impl TileTape {
+    /// Büyüyen bant (M4-E ön geçişi: satır sonunda atılır).
     pub(super) fn new() -> Self {
         Self {
             recs: Vec::new(),
             coefs: Vec::new(),
             pal: Vec::new(),
             rd: 0,
+            sabit: None,
         }
     }
 
-    /// Bant ayak izi (bayt).
+    /// Sabit boyutlu bant: üç tampon `kap` kadar bir kez ayrılır (içerikten bağımsız, belirlenimli
+    /// ayak izi); kapasite aşılırsa kayıt hata verir, yeniden tahsis yoktur.
+    pub(super) fn sabit(kap: BantKapasitesi) -> Result<Self> {
+        let mut t = Self::new();
+        t.recs
+            .try_reserve_exact(kap.recs)
+            .map_err(|_| bellek_hatasi(kap.bayt()))?;
+        t.coefs
+            .try_reserve_exact(kap.coefs)
+            .map_err(|_| bellek_hatasi(kap.bayt()))?;
+        t.pal
+            .try_reserve_exact(kap.pal)
+            .map_err(|_| bellek_hatasi(kap.bayt()))?;
+        t.sabit = Some(kap);
+        Ok(t)
+    }
+
+    /// Bant ayak izi (bayt): sabit bantta ayrılan kapasite, büyüyen bantta Vec kapasiteleri.
     pub(super) fn bayt(&self) -> usize {
+        if let Some(k) = self.sabit {
+            return k.bayt();
+        }
         self.recs.capacity() * core::mem::size_of::<BlkRec>()
             + self.coefs.capacity() * 4
             + self.pal.capacity()
+    }
+
+    /// Kullanılan bant baytı (tanılama; sabit bantta kapasiteden küçüktür).
+    pub(super) fn kullanilan(&self) -> usize {
+        self.recs.len() * core::mem::size_of::<BlkRec>() + self.coefs.len() * 4 + self.pal.len()
     }
 }
 
@@ -94,6 +175,7 @@ fn bellek_hatasi(bayt: usize) -> Error {
     Error::AllocationFailed { requested: bayt }
 }
 
+#[cfg(test)]
 /// Bir dönüşüm bloğunu banda yazar: `[hdr, n, (rc, değer) * n]` (eob < 0 ise yalnız `hdr`;
 /// `hdr = (eob + 1) | txtp << 16`). `cf[..area]` içindeki sıfırdan farklı katsayılar yazılır ve
 /// sıfırlanır. Bant [`BANT_KATSAYI_TAVANI`] kelimeyi aşamaz.
@@ -162,7 +244,82 @@ pub(super) fn coef_oku(coefs: &[i32], rd: &mut usize, cf: &mut [i32]) -> Option<
     Some((eob, txtp))
 }
 
+/// Karo bantlarının kare başı rezervasyonunu kare sonunda (her çıkış yolunda) defterden düşer.
+pub(super) struct BantBekcisi<'b> {
+    pub(super) butce: &'b Butce,
+    pub(super) bayt: usize,
+}
+
+impl Drop for BantBekcisi<'_> {
+    fn drop(&mut self) {
+        self.butce.birak(self.bayt);
+    }
+}
+
+/// Karonun SB'ye hizalı 4x4 birim sayısı ve tek kroma düzleminin birim sayısı.
+#[allow(clippy::too_many_arguments)]
+fn karo_birimleri(
+    hdr: &FrameHeader,
+    sb_shift: u32,
+    sb_cols: usize,
+    tile_row: usize,
+    tile_col: usize,
+    ss_hor: usize,
+    ss_ver: usize,
+    chroma: bool,
+) -> (usize, usize) {
+    let sb_step = 1usize << sb_shift;
+    let s0 = usize::from(hdr.tiling.row_start_sb[tile_row]);
+    let s1 = usize::from(hdr.tiling.row_start_sb[tile_row + 1]);
+    let c0 = usize::from(hdr.tiling.col_start_sb[tile_col]);
+    let c1 = usize::from(hdr.tiling.col_start_sb[tile_col + 1]).min(sb_cols);
+    let n4 = (c1.saturating_sub(c0) * sb_step) * (s1.saturating_sub(s0) * sb_step);
+    (n4, if chroma { n4 >> (ss_hor + ss_ver) } else { 0 })
+}
+
+/// Karelerin iki geçişli bantları için içerikten bağımsız en kötü durum bayt toplamı (bütün karolar
+/// birlikte uçuştaysa): kare geometrisinden ve başlıktan hesaplanır (bkz. [`BantKapasitesi`]).
+pub(crate) fn bant_ust_siniri(hdr: &FrameHeader, chroma: ChromaFormat, sb128: bool) -> usize {
+    let (ss_hor, ss_ver) = chroma.chroma_shift();
+    let has_chroma = !matches!(chroma, ChromaFormat::Monochrome);
+    let sb_shift = 4 + u32::from(sb128);
+    let bw = ((hdr.width[0] as usize + 7) >> 3) << 1;
+    let sb_cols = (bw + (1usize << sb_shift) - 1) >> sb_shift;
+    let mut toplam = 0usize;
+    for tr in 0..usize::from(hdr.tiling.rows) {
+        for tc in 0..usize::from(hdr.tiling.cols) {
+            let (n4, cn4) = karo_birimleri(
+                hdr,
+                sb_shift,
+                sb_cols,
+                tr,
+                tc,
+                ss_hor as usize,
+                ss_ver as usize,
+                has_chroma,
+            );
+            toplam = toplam.saturating_add(BantKapasitesi::karo(n4, cn4).bayt());
+        }
+    }
+    toplam
+}
+
 impl<'a> Dec<'a> {
+    /// Karonun bandının sabit kapasitesi (içerikten bağımsız).
+    pub(super) fn bant_kapasitesi(&self, tile_row: usize, tile_col: usize) -> BantKapasitesi {
+        let (n4, cn4) = karo_birimleri(
+            self.hdr,
+            self.sb_shift,
+            (self.bw + self.sb_step - 1) >> self.sb_shift,
+            tile_row,
+            tile_col,
+            self.ss_hor,
+            self.ss_ver,
+            self.has_chroma,
+        );
+        BantKapasitesi::karo(n4, cn4)
+    }
+
     /// Geçiş 1: bloğun geri çatım girdisini banda yazar (tahmin/itx yok).
     pub(super) fn p1_kayit(&mut self, kind: u8, bs: u8, edge: u8, b: &Av1Block) -> Result<()> {
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
@@ -193,9 +350,15 @@ impl<'a> Dec<'a> {
                 0
             };
             let toplam = 48 + n_y + n_uv;
-            tape.pal
-                .try_reserve(toplam)
-                .map_err(|_| bellek_hatasi(toplam))?;
+            if tape.sabit.is_some() {
+                if tape.pal.capacity() - tape.pal.len() < toplam {
+                    return Err(bellek_hatasi(toplam));
+                }
+            } else {
+                tape.pal
+                    .try_reserve(toplam)
+                    .map_err(|_| bellek_hatasi(toplam))?;
+            }
             pal_off = u32::try_from(tape.pal.len()).map_err(|_| bellek_hatasi(toplam))?;
             for plane in &pal {
                 for c in plane {
@@ -205,9 +368,15 @@ impl<'a> Dec<'a> {
             tape.pal.extend_from_slice(&self.scratch.pal_idx_y[..n_y]);
             tape.pal.extend_from_slice(&self.scratch.pal_idx_uv[..n_uv]);
         }
-        tape.recs
-            .try_reserve(1)
-            .map_err(|_| bellek_hatasi(core::mem::size_of::<BlkRec>()))?;
+        if tape.sabit.is_some() {
+            if tape.recs.len() >= tape.recs.capacity() {
+                return Err(bellek_hatasi(core::mem::size_of::<BlkRec>()));
+            }
+        } else {
+            tape.recs
+                .try_reserve(1)
+                .map_err(|_| bellek_hatasi(core::mem::size_of::<BlkRec>()))?;
+        }
         tape.recs.push(BlkRec {
             bx: bx as u32,
             by: by as u32,
@@ -236,7 +405,16 @@ impl<'a> Dec<'a> {
         } else {
             area
         };
-        coef_yaz(&mut tape.coefs, &mut self.scratch.cf, area, eob, txtp)
+        // Sabit bantta tavan ayrılan kapasitedir (büyüme yok).
+        let tavan = tape.sabit.map_or(BANT_KATSAYI_TAVANI, |k| k.coefs);
+        coef_yaz_tavanli(
+            &mut tape.coefs,
+            &mut self.scratch.cf,
+            area,
+            eob,
+            txtp,
+            tavan,
+        )
     }
 
     /// Geçiş 2: bir dönüşüm bloğunun katsayılarını banttan `cf`'ye yükler.
@@ -640,12 +818,14 @@ impl<'a> Dec<'a> {
     }
 
     /// Ön geçiş (M4-E): yalnız ayrıştırma; bant satır sonunda atılır (piksele dokunulmaz).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub(super) fn on_gecis_baslat(&mut self) {
         self.tape = Some(TileTape::new());
         self.pass = 1;
     }
 
     /// Ön geçiş satırı bitti: bant atılır, tek geçişli kipe dönülür.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub(super) fn on_gecis_bitir(&mut self) {
         self.pass = 0;
         self.tape = None;
@@ -682,7 +862,7 @@ impl<'a> Dec<'a> {
         p1_bitti: Option<&mut P1Kancasi<'_>>,
     ) -> Result<()> {
         IKI_GECIS_KARO.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        self.tape = Some(TileTape::new());
+        self.tape = Some(TileTape::sabit(self.bant_kapasitesi(tile_row, tile_col))?);
         self.pass = 1;
         let t0 = crate::decode::zaman::simdi();
         let r1 = self.decode_tile(tile_row, tile_col, data, cdf, None);
@@ -711,7 +891,8 @@ impl<'a> Dec<'a> {
         crate::decode::zaman::bekleme("p2", 0, (tile_row * 16 + tile_col) as u64, t1);
         // Bant karo bitince bırakılır (bir sonraki karo/kare yeniden tahsis eder).
         if let Some(tape) = self.tape.take() {
-            BANT_ENCOK_BAYT.fetch_max(tape.bayt(), core::sync::atomic::Ordering::Relaxed);
+            BANT_ENCOK_BAYT.fetch_max(tape.kullanilan(), core::sync::atomic::Ordering::Relaxed);
+            BANT_KAPASITE_ENCOK.fetch_max(tape.bayt(), core::sync::atomic::Ordering::Relaxed);
             crate::decode::zaman::olay(
                 "bant_bayt",
                 tile_row as u64 * 16 + tile_col as u64,
@@ -799,7 +980,11 @@ impl<'a> Dec<'a> {
     }
 }
 
-/// Karo bandının görülen en büyük ayak izi (bayt; tanılama).
+/// Karo bandının görülen en büyük sabit kapasitesi (bayt; tanılama).
+pub(crate) static BANT_KAPASITE_ENCOK: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Karo bandının görülen en büyük kullanılan ayak izi (bayt; tanılama).
 pub(crate) static BANT_ENCOK_BAYT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
@@ -986,6 +1171,58 @@ mod testler {
         // n taşması.
         let mut rd = 0;
         assert!(coef_oku(&[4, i32::MAX, 1, 7], &mut rd, &mut cf).is_none());
+    }
+
+    #[test]
+    fn sabit_bant_kapasitesi_en_kotu_durumu_kapsar() {
+        // 64x64 SB'li 128x64 karo (2 SB): n4 = 32 * 16 = 512 birim; 4:2:0 kroma 128 birim.
+        let kap = BantKapasitesi::karo(512, 128);
+        assert_eq!(kap.recs, 512);
+        // En kötü durum: bütün luma 4x4 dönüşüm blokları (512 x (2 + 2 x 16)) ve iki kroma
+        // düzleminin 4x4 blokları (256 x (2 + 2 x 16)) yoğun.
+        let en_kotu = 512 * (2 + 2 * 16) + 256 * (2 + 2 * 16);
+        assert!(kap.coefs >= en_kotu, "{} < {en_kotu}", kap.coefs);
+        // Tek 64x64 luma dönüşümü (32x32 kodlanır) 2 + 2 x 1024 kelime yazar; 4096 luma pikseli
+        // 256 birimdir, kapasite bunu karşılar.
+        assert!(kap.coefs >= 2 + 2 * 1024);
+        // En kötü palet: 8x8 bloklar (128 blok): 48 + 32 (luma) + 8 (kroma) bayt.
+        assert!(kap.pal >= 128 * (48 + 32 + 8));
+        assert!(kap.bayt() > 0);
+        let mono = BantKapasitesi::karo(512, 0);
+        assert!(mono.coefs < kap.coefs && mono.pal < kap.pal);
+    }
+
+    #[test]
+    fn sabit_bant_buyumez_ve_asimda_hata_verir() {
+        let kap = BantKapasitesi {
+            recs: 2,
+            coefs: 36,
+            pal: 8,
+        };
+        let mut t = TileTape::sabit(kap).unwrap();
+        let (r0, c0, p0) = (
+            t.recs.as_ptr() as usize,
+            t.coefs.as_ptr() as usize,
+            t.pal.as_ptr() as usize,
+        );
+        let mut cf = vec![0i32; 1024];
+        cf[3] = 9;
+        let tavan = t.sabit.map_or(BANT_KATSAYI_TAVANI, |k| k.coefs);
+        // area 16 -> ek 34: ilki sığar (kapasite 36), ikincisi sığmaz; bant yer değiştirmez.
+        assert!(coef_yaz_tavanli(&mut t.coefs, &mut cf, 16, 5, 0, tavan).is_ok());
+        cf[3] = 9;
+        assert!(coef_yaz_tavanli(&mut t.coefs, &mut cf, 16, 5, 0, tavan).is_err());
+        assert_eq!(
+            t.coefs.as_ptr() as usize,
+            c0,
+            "sabit bant yeniden tahsis etmemeli"
+        );
+        assert_eq!(
+            (t.recs.as_ptr() as usize, t.pal.as_ptr() as usize),
+            (r0, p0)
+        );
+        assert_eq!(t.bayt(), kap.bayt(), "sabit bantta ayak izi kapasitedir");
+        assert!(t.kullanilan() < t.bayt());
     }
 
     #[test]
