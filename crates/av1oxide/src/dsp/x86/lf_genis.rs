@@ -11,7 +11,7 @@
 //! sınır denetimli dilimlerle okunur/yazılır; erişim sınırı aşacaksa işlev
 //! `false` döner ve çağıran parçayı kenar başına yoldan işler.
 
-#![allow(clippy::too_many_arguments)]
+#![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_cvtsi64_si128, _mm_setzero_si128, _mm256_add_epi16, _mm256_adds_epi8,
