@@ -36,14 +36,13 @@ use core::arch::x86_64::{
     _mm_maddubs_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16,
     _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128,
     _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16, _mm_srai_epi16,
-    _mm_srli_epi16, _mm_sub_epi16, _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpackhi_epi32,
-    _mm_unpackhi_epi64, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
-    _mm256_abs_epi16, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256,
-    _mm256_andnot_si256, _mm256_avg_epu16, _mm256_blendv_epi8, _mm256_castsi256_si128,
-    _mm256_cmpeq_epi8, _mm256_cmpgt_epi16, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
-    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_epu8, _mm256_mulhrs_epi16,
-    _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64,
-    _mm256_sad_epu8, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi64x, _mm256_setr_epi8,
+    _mm_srli_epi16, _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
+    _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm256_abs_epi16, _mm256_add_epi16,
+    _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_avg_epu16,
+    _mm256_castsi256_si128, _mm256_cmpgt_epi16, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
+    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
+    _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_sad_epu8,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi64x, _mm256_setr_epi8,
     _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi16, _mm256_slli_epi16,
     _mm256_srli_epi16, _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
 };
@@ -56,7 +55,7 @@ use crate::dsp::ipred::{
 };
 // Kenar süzgeci / yukarı örnekleme: desteklenmeyen boylarda SSSE3 ve AVX512 yollarıyla ortak,
 // kesmesiz orta bölgesi vektörlenen biçime düşülür.
-use crate::dsp::ipred::{filter_edge_u8, upsample_edge_u8};
+use super::ipred_ssse3::{filter_edge8, upsample_edge8};
 use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -1052,170 +1051,6 @@ fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
 #[inline(always)]
 fn get_upsample(wh: usize, angle: usize, is_sm: bool) -> bool {
     angle < 40 && wh <= (16 >> usize::from(is_sm))
-}
-
-/// Kenar dolgu tamponunda `k = 0`ın yeri (`pad[KD + k]`).
-const KD: usize = 32;
-/// Dolgu tamponu boyu: `k ∈ [-KD, 128 + 34)` ve sağ dolgunun son 32 baytlık saklaması.
-const KD_LEN: usize = KD + 192;
-
-/// Kenar girdisinin uçları tekrarlanmış kopyası: `k ∈ [-KD, n_ust)` için
-/// `pad[KD + k] = in[clip(k, from, to - 1)]`, `in[k] = edge.bytes[topleft + in_base + k]`.
-/// Çağıran `-KD ≤ from ≤ 0 < to ≤ 128` ve `n_ust ≤ 130` sağlar.
-#[target_feature(enable = "avx2")]
-#[inline]
-fn kenar_dolgu8(
-    pad: &mut [u8; KD_LEN],
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-    n_ust: usize,
-) {
-    let s0 = (edge.topleft as isize + in_base + from) as usize;
-    let len = (to - from) as usize;
-    let src = &edge.bytes[s0..s0 + len];
-    let d0 = (KD as isize + from) as usize;
-    // Sol uç (`k < from`, `from ≤ 0`): `[0, 32)` yeterli; kopya `d0`dan başlayarak üstüne yazar.
-    mem::store_u8x32(
-        mem::chunk_mut::<u8, 32>(pad, 0),
-        _mm256_set1_epi8(src[0] as i8),
-    );
-    pad[d0..d0 + len].copy_from_slice(src);
-    // Sağ uç (`k ≥ to`).
-    let sag = _mm256_set1_epi8(src[len - 1] as i8);
-    let mut p = d0 + len;
-    while p < KD + n_ust {
-        mem::store_u8x32(mem::chunk_mut::<u8, 32>(pad, p), sag);
-        p += 32;
-    }
-}
-
-/// 8 bpc kenar süzgeci (dav1d `filter_edge`), AVX2: girdi uçları tekrarlanmış dolgu tamponuna
-/// alınır, beş dokunuş kaydırılmış 32 baytlık yüklemelerle `maddubs` üzerinden süzülür, kopya
-/// bölgeleri (`i < lim_from`, `i ≥ lim_to`) maskeyle harmanlanır. 128'den büyük boylar ve
-/// olağan dışı aralıklar ortak yola düşer.
-#[target_feature(enable = "avx2")]
-#[allow(clippy::too_many_arguments)]
-fn filter_edge8(
-    out: &mut [u8],
-    sz: usize,
-    lim_from: isize,
-    lim_to: isize,
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-    strength: usize,
-) {
-    if sz == 0
-        || sz > 128
-        || !(1..=3).contains(&strength)
-        || from < -(KD as isize)
-        || from > 0
-        || to <= 0
-        || to > 128
-    {
-        return filter_edge_u8(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
-    }
-    const KERNEL: [[i8; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
-    let son_c = (sz - 1) & !31;
-    let mut pad = [0u8; KD_LEN];
-    kenar_dolgu8(&mut pad, edge, in_base, from, to, son_c + 34);
-    let k = KERNEL[strength - 1];
-    let w01 = _mm256_set1_epi16(i16::from_le_bytes([k[0] as u8, k[1] as u8]));
-    let w23 = _mm256_set1_epi16(i16::from_le_bytes([k[2] as u8, k[3] as u8]));
-    let w4 = _mm256_set1_epi16(i16::from(k[4]));
-    let z = _mm256_setzero_si256();
-    let r8 = _mm256_set1_epi16(8);
-    let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
-    let filter_end = usize::try_from(lim_to)
-        .map_or(0, |v| v.min(sz))
-        .max(copy_end);
-    // `i ≥ copy_end` ve `i < filter_end` (işaretsiz bayt karşılaştırması; `i, uçlar ≤ 128`).
-    let alt = _mm256_set1_epi8(copy_end as u8 as i8);
-    let ust = _mm256_set1_epi8(filter_end as u8 as i8);
-    let rampa = _mm256_setr_epi8(
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
-        25, 26, 27, 28, 29, 30, 31,
-    );
-    let mut tmp = [0u8; 128];
-    let mut c = 0;
-    while c < sz {
-        let yk = |d: usize| mem::load_u8x32(mem::chunk::<u8, 32>(&pad, KD + c + d - 2));
-        let (p0, p1, p2, p3, p4) = (yk(0), yk(1), yk(2), yk(3), yk(4));
-        let topla = |a: __m256i, b: __m256i, e: __m256i| {
-            _mm256_srli_epi16::<4>(_mm256_add_epi16(
-                _mm256_add_epi16(_mm256_maddubs_epi16(a, w01), _mm256_maddubs_epi16(b, w23)),
-                _mm256_add_epi16(_mm256_maddubs_epi16(e, w4), r8),
-            ))
-        };
-        let lo = topla(
-            _mm256_unpacklo_epi8(p0, p1),
-            _mm256_unpacklo_epi8(p2, p3),
-            _mm256_unpacklo_epi8(p4, z),
-        );
-        let hi = topla(
-            _mm256_unpackhi_epi8(p0, p1),
-            _mm256_unpackhi_epi8(p2, p3),
-            _mm256_unpackhi_epi8(p4, z),
-        );
-        let filt = _mm256_packus_epi16(lo, hi);
-        let i = _mm256_add_epi8(rampa, _mm256_set1_epi8(c as u8 as i8));
-        let ge_alt = _mm256_cmpeq_epi8(_mm256_max_epu8(i, alt), i);
-        let ge_ust = _mm256_cmpeq_epi8(_mm256_max_epu8(i, ust), i);
-        let m = _mm256_andnot_si256(ge_ust, ge_alt);
-        mem::store_u8x32(
-            mem::chunk_mut::<u8, 32>(&mut tmp, c),
-            _mm256_blendv_epi8(p2, filt, m),
-        );
-        c += 32;
-    }
-    out[..sz].copy_from_slice(&tmp[..sz]);
-}
-
-/// 8 bpc kenar yukarı örneklemesi (dav1d `upsample_edge`), AVX2: dolgu tamponundan dört
-/// kaydırılmış 16 baytlık yükleme, `maddubs` ile `(9 (b + c) − a − d + 8) >> 4`, `packus` ile
-/// kırpma ve özgün örneklerle serpiştirme. `hsz > 16` ortak yola düşer (çağıranlarda yukarı
-/// örnekleme yalnız `w + h ≤ 16`).
-#[target_feature(enable = "avx2")]
-fn upsample_edge8(
-    out: &mut [u8],
-    hsz: usize,
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-) {
-    if hsz == 0 || hsz > 16 || from < -(KD as isize) || from > 0 || to <= 0 || to > 128 {
-        return upsample_edge_u8(out, hsz, edge, in_base, from, to);
-    }
-    let mut pad = [0u8; KD_LEN];
-    kenar_dolgu8(&mut pad, edge, in_base, from, to, 18);
-    let yk = |d: usize| mem::load_u8x16(mem::chunk::<u8, 16>(&pad, KD + d - 1));
-    let (p0, p1, p2, p3) = (yk(0), yk(1), yk(2), yk(3));
-    let wa = _mm_set1_epi16(i16::from_le_bytes([(-1i8) as u8, 9]));
-    let wb = _mm_set1_epi16(i16::from_le_bytes([9, (-1i8) as u8]));
-    let r8 = _mm_set1_epi16(8);
-    let f = |a: __m128i, b: __m128i| {
-        _mm_srai_epi16::<4>(_mm_add_epi16(
-            _mm_add_epi16(_mm_maddubs_epi16(a, wa), _mm_maddubs_epi16(b, wb)),
-            r8,
-        ))
-    };
-    let lo = f(_mm_unpacklo_epi8(p0, p1), _mm_unpacklo_epi8(p2, p3));
-    let hi = f(_mm_unpackhi_epi8(p0, p1), _mm_unpackhi_epi8(p2, p3));
-    let filt = _mm_packus_epi16(lo, hi);
-    let mut tmp = [0u8; 32];
-    mem::store_u8x16(
-        mem::chunk_mut::<u8, 16>(&mut tmp, 0),
-        _mm_unpacklo_epi8(p1, filt),
-    );
-    mem::store_u8x16(
-        mem::chunk_mut::<u8, 16>(&mut tmp, 16),
-        _mm_unpackhi_epi8(p1, filt),
-    );
-    out[..2 * hsz - 1].copy_from_slice(&tmp[..2 * hsz - 1]);
 }
 
 #[target_feature(enable = "avx2")]
