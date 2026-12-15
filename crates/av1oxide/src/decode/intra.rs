@@ -970,6 +970,96 @@ fn tmvs_satir_yayinla(
     tw.publish_rows(r0, scratch);
 }
 
+/// Birincil referansın kare sonu CDF'si (ya da öntanımlı). Öteki yollar değeri `hazir_yap` ile kare
+/// başında bekler ve yığında tutar (ek tahsis yok); görev grafiği kurulumdan sonra ilk `al` çağrısında
+/// bekler: bekleme kurulum işini CDF zincirine sokmaz.
+pub(crate) struct CdfGirdisi<'a> {
+    hdr: &'a FrameHeader,
+    refs: &'a [Option<Arc<RefFrame>>; 8],
+    qcat: u8,
+    iptal: &'a core::sync::atomic::AtomicBool,
+    hazir: Option<CdfContext>,
+    paylasilan: crate::sync::Mutex<Option<Arc<CdfContext>>>,
+}
+
+/// [`CdfGirdisi::al`] sonucu: yığındaki değere ya da paylaşılan (`Arc`) değere referans.
+pub(crate) enum CdfRef<'a> {
+    Ham(&'a CdfContext),
+    Paylasilan(Arc<CdfContext>),
+}
+
+impl core::ops::Deref for CdfRef<'_> {
+    type Target = CdfContext;
+    fn deref(&self) -> &CdfContext {
+        match self {
+            Self::Ham(c) => c,
+            Self::Paylasilan(a) => a,
+        }
+    }
+}
+
+impl<'a> CdfGirdisi<'a> {
+    fn yeni(
+        hdr: &'a FrameHeader,
+        refs: &'a [Option<Arc<RefFrame>>; 8],
+        qcat: u8,
+        iptal: &'a core::sync::atomic::AtomicBool,
+    ) -> Self {
+        Self {
+            hdr,
+            refs,
+            qcat,
+            iptal,
+            hazir: None,
+            paylasilan: crate::sync::Mutex::new(None),
+        }
+    }
+
+    /// Birincil referansın CDF'si (bitene dek bekler); öntanımlıysa hemen.
+    fn bekle(&self) -> Result<Arc<CdfContext>> {
+        let pr = usize::from(self.hdr.primary_ref_frame);
+        let slot = usize::from(self.hdr.refidx[pr] as u8);
+        let r = self
+            .refs
+            .get(slot)
+            .and_then(|r| r.as_ref())
+            .ok_or(Error::Unsupported("referans çözülmedi: primary_ref_frame"))?;
+        // İlerlemeli referansta CDF karenin son karosu bitince yazılır (dav1d `in_cdf.progress`).
+        let t0 = crate::decode::zaman::simdi();
+        let cdf = r
+            .cdf
+            .get(self.iptal)
+            .map_err(|_| Error::Unsupported("referans çözülmedi: primary_ref_frame"))?;
+        crate::decode::zaman::bekleme("bekle_cdf", r.origin_task_id, 0, t0);
+        Ok(cdf)
+    }
+
+    /// Değeri şimdi alıp yığında saklar (öteki yollar; öntanımlı CDF de burada kurulur).
+    fn hazir_yap(&mut self) -> Result<()> {
+        if self.hazir.is_some() {
+            return Ok(());
+        }
+        self.hazir = Some(if self.hdr.primary_ref_frame == 7 {
+            CdfContext::from_default(self.qcat)
+        } else {
+            (*self.bekle()?).clone()
+        });
+        Ok(())
+    }
+
+    pub(crate) fn al(&self) -> Result<CdfRef<'_>> {
+        if let Some(h) = &self.hazir {
+            return Ok(CdfRef::Ham(h));
+        }
+        if let Some(v) = self.paylasilan.lock().as_ref() {
+            return Ok(CdfRef::Paylasilan(Arc::clone(v)));
+        }
+        let v = self.bekle()?;
+        *self.paylasilan.lock() = Some(Arc::clone(&v));
+        Ok(CdfRef::Paylasilan(v))
+    }
+}
+
 /// Kare sonu CDF'si (`refresh_context` güncellemesiyle) — `decode.c:3317-3320`.
 fn kare_sonu_cdf(
     hdr: &FrameHeader,
@@ -13151,24 +13241,7 @@ pub(crate) fn decode_frame(
 
     // --- CDF girişi (dav1d `decode.c:3481-3490`) -------------------------
     let qcat = crate::entropy::cdf::qcat_for_qidx(hdr.quant.yac);
-    let cdf_in = if hdr.primary_ref_frame == 7 {
-        CdfContext::from_default(qcat)
-    } else {
-        let pr = usize::from(hdr.primary_ref_frame);
-        let slot = usize::from(hdr.refidx[pr] as u8);
-        let r = refs
-            .get(slot)
-            .and_then(|r| r.as_ref())
-            .ok_or(Error::Unsupported("referans çözülmedi: primary_ref_frame"))?;
-        // İlerlemeli referansta CDF karenin son karosu bitince yazılır (dav1d `in_cdf.progress`).
-        let t0 = crate::decode::zaman::simdi();
-        let cdf = r
-            .cdf
-            .get(cancel.map_or(&NEVER_IPTAL, |c| &**c))
-            .map_err(|_| Error::Unsupported("referans çözülmedi: primary_ref_frame"))?;
-        crate::decode::zaman::bekleme("bekle_cdf", r.origin_task_id, 0, t0);
-        (*cdf).clone()
-    };
+    let mut cdf_gir = CdfGirdisi::yeni(hdr, refs, qcat, cancel.map_or(&NEVER_IPTAL, |c| &**c));
 
     // --- önceki segment haritası (dav1d `decode.c:3617-3651`) -------------
     let has_limit = butce.has_limit();
@@ -13285,6 +13358,12 @@ pub(crate) fn decode_frame(
         let _ = kare_hatti;
         false
     };
+    // Kareler arası hatta görev grafiğinde birincil referansın CDF'si kurulum bittikten sonra, grafik
+    // çalışmadan hemen önce beklenir (iskelet yayını ve kurulum CDF zincirinin dışında kalır);
+    // öteki yollar CDF'yi burada bekler.
+    if !(gorevli && m4e_graf) || hdr.primary_ref_frame == 7 {
+        cdf_gir.hazir_yap()?;
+    }
     let mut dec = Dec::new(
         seq,
         hdr,
@@ -13543,14 +13622,14 @@ pub(crate) fn decode_frame(
                 butce,
                 buf_pool,
                 has_limit,
-                cdf_hesapla: |c: &[CdfContext]| kare_sonu_cdf(hdr, &cdf_in, c),
+                cdf_hesapla: |c: &[CdfContext]| kare_sonu_cdf(hdr, &*cdf_gir.al()?, c),
                 _z: core::marker::PhantomData,
             };
             let sonuc = gorev_karesi::kare_coz(
                 &mut dec,
                 hdr,
                 tiles,
-                &cdf_in,
+                &cdf_gir,
                 &cdfs_m,
                 &tmvs_m,
                 tmvs_stride,
@@ -13618,7 +13697,7 @@ pub(crate) fn decode_frame(
                 &mut dec,
                 hdr,
                 tiles,
-                &cdf_in,
+                &*cdf_gir.al()?,
                 &mut tile_cdfs,
                 &mut tmvs,
                 tmvs_stride,
@@ -13665,7 +13744,7 @@ pub(crate) fn decode_frame(
             &mut dec,
             hdr,
             tiles,
-            &cdf_in,
+            &*cdf_gir.al()?,
             &mut tile_cdfs,
             butce,
             pool,
@@ -13684,7 +13763,7 @@ pub(crate) fn decode_frame(
                 &mut dec,
                 hdr,
                 tiles,
-                &cdf_in,
+                &*cdf_gir.al()?,
                 &mut tile_cdfs,
                 butce,
                 &mut work_bufs,
@@ -13706,12 +13785,12 @@ pub(crate) fn decode_frame(
         let mut kanca = |d: &Dec<'_>, sby: usize| {
             tmvs_satir.kaydet(&d.refmvs, sby, d.col_start, d.col_end);
         };
-        dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, Some(&mut kanca), false)?;
+        dec.decode_tiles_sirali(hdr, tiles, &*cdf_gir.al()?, &mut tile_cdfs, Some(&mut kanca), false)?;
         let sb_satiri = (dec.bh + dec.sb_step - 1) >> dec.sb_shift;
         tmvs_satir.tamamla(&dec.refmvs, usize::from(hdr.tiling.cols) * sb_satiri);
         tmvs_satirli = true;
     } else {
-        dec.decode_tiles_sirali(hdr, tiles, &cdf_in, &mut tile_cdfs, None, iki_gecis)?;
+        dec.decode_tiles_sirali(hdr, tiles, &*cdf_gir.al()?, &mut tile_cdfs, None, iki_gecis)?;
     }
     // --- deblocking (`recon_tmpl.c:1987-2020`): kare bittikten sonra,
     // SB satırı sırasıyla önce dikey sonra yatay kenarlar. Intra tahmin
@@ -13855,7 +13934,7 @@ pub(crate) fn decode_frame(
     let cdf_out = if erken_bekci.is_some() {
         None
     } else {
-        Some(kare_sonu_cdf(hdr, &cdf_in, &tile_cdfs)?)
+        Some(kare_sonu_cdf(hdr, &*cdf_gir.al()?, &tile_cdfs)?)
     };
     // --- temporal MV ızgarası (dav1d `decode.c:2766, 3230-3236, 3720-3742`) --
     if save_tmvs && !parallel_tiles && !gorevli && erken_bekci.is_none() && !tmvs_satirli {

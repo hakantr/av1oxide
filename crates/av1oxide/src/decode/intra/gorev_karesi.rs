@@ -453,7 +453,7 @@ struct KareGrafigi<'g, 'd> {
     /// Süzgeç zincirinin sıradaki satırı (`Suzgec(s)` sonunda `s + 1`).
     suz_ilerleme: AtomicUsize,
     sahip: Mutex<Sahip<'g, 'd>>,
-    cdf_in: &'g CdfContext,
+    cdf_in: &'g super::CdfGirdisi<'g>,
     keyframe: bool,
     /// Kare sonu CDF'sinin alındığı karo (`tiling.update`).
     upd: usize,
@@ -692,7 +692,7 @@ impl<'g> KareGrafigi<'g, '_> {
             dec.on_gecis_baslat();
         }
         if isi.kd.is_none() {
-            let cdf = Box::new(self.cdf_in.clone());
+            let cdf = Box::new((*self.cdf_in.al()?).clone());
             isi.kd = Some(dec.karo_durumu_kur(b.tile_row, b.tile_col, yuva.data, cdf));
         }
         let kd = isi
@@ -1808,7 +1808,7 @@ pub(super) fn kare_coz<'g>(
     dec: &'g mut Dec<'_>,
     hdr: &'g FrameHeader,
     tiles: &'g [&'g [u8]],
-    cdf_in: &'g CdfContext,
+    cdf_in: &'g super::CdfGirdisi<'g>,
     tile_cdfs: &Mutex<Vec<CdfContext>>,
     tmvs: &Mutex<Vec<TemporalBlock>>,
     tmvs_stride: usize,
@@ -2148,6 +2148,11 @@ pub(super) fn kare_coz<'g>(
         && !hdr.refresh_context
     {
         k.cdf(&[]);
+    }
+    // Birincil referansın CDF'si kurulum bittikten sonra beklenir (kare sahibi iş parçacığında); hata
+    // olursa karo görevleri başlamadan hata olarak kaydedilir ve grafik kendini boşaltır.
+    if let Err(e) = graf.cdf_in.al() {
+        graf.hata_kaydet(0, e);
     }
     let z = Zamanlayici::new(ilk, toplam);
     let isci_kos = |at: Option<&dyn Fn()>, yardimci: bool| {
