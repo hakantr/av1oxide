@@ -3,7 +3,8 @@
 //! - **Eşitlik:** rastgele `abcd` ∈ [−4096, 4096] ve filtre indeksini köşelerde
 //!   [0, 192]'de tutan `mx`/`my` (alt uç, üst uç, iç nokta) × kaynak satır
 //!   adımı {15, 20, 47} × piksel deseni (rastgele, 0, 255, 0/255 dama) için
-//!   AVX2 çıktısı skaler gövdeyle bit-exact.
+//!   AVX2 çıktısı skaler gövdeyle bit-exact. Denemelerin yarısında `a, b, c, d`'nin bir alt
+//!   kümesi sıfırdır (sabit katsayı yolları: `a == 0` yatay, `c == 0` dikey).
 //! - **Sentinel:** kaynak dilimi okuma bölgesi (`15 × 15`) + `MC_KUYRUK`'ta
 //!   biter; hedefte satır aralarına ve sona nöbetçi konur (`8` ötesine yazma 0).
 //! - **Devir sayacı:** sözleşmedeki çağrılarda skaler devir 0; indeksi
@@ -106,8 +107,16 @@ fn p33_warp_avx2_skalerle_bit_exact_ve_sentinel() {
     let mut rng = Rng(0x005e_ed0f_3a3a_1234);
     let bd = BitDepth::Eight;
     let mut cagri = 0usize;
-    for ps in 0..90u32 {
-        let abcd: [i16; 4] = core::array::from_fn(|_| rng.aralik(-4096, 4096) as i16);
+    for ps in 0..180u32 {
+        let mut abcd: [i16; 4] = core::array::from_fn(|_| rng.aralik(-4096, 4096) as i16);
+        // İkinci yarı: `a, b, c, d`'nin her alt kümesi sıfır (sabit katsayı yolları).
+        if ps >= 90 {
+            for (k, v) in abcd.iter_mut().enumerate() {
+                if ((ps - 90) >> k) & 1 == 1 {
+                    *v = 0;
+                }
+            }
+        }
         let mx = baslangic(&mut rng, i32::from(abcd[1]), i32::from(abcd[0]), 14, ps % 3);
         let my = baslangic(
             &mut rng,

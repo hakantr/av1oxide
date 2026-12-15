@@ -35,14 +35,14 @@ use crate::dsp::mc_tables::{MC_WARP_FILTER, N_WARP_FILTERS};
 use crate::dsp::scalar::mc as scalar;
 use crate::frame::BitDepth;
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_packs_epi32, _mm_packus_epi16, _mm_set_epi64x, _mm_setzero_si128,
-    _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
-    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_add_epi32, _mm256_alignr_epi8,
-    _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
+    __m128i, __m256i, _mm_cvtepi8_epi16, _mm_cvtsi64_si128, _mm_packs_epi32, _mm_packus_epi16,
+    _mm_set_epi64x, _mm_setzero_si128, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
+    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_add_epi32,
+    _mm256_alignr_epi8, _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
     _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_madd_epi16, _mm256_maddubs_epi16,
     _mm256_permutevar8x32_epi32, _mm256_set_m128i, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setr_epi64x, _mm256_shuffle_epi8,
-    _mm256_srai_epi32,
+    _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setr_epi64x,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_srai_epi32,
 };
 
 /// Yatay geçiş filtre tablosu: her satır `(f0, f4, f1, f5, f2, f6, f3, f7)`
@@ -124,11 +124,30 @@ fn yatay(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32) -> [__m128i; 16] {
     let (a, b) = (i32::from(abcd[0]), i32::from(abcd[1]));
     let mut ara = [_mm_setzero_si128(); 16];
     let mut t0 = mx;
+    // WD: `a == 0` → satırın sekiz sütunu aynı süzgeci kullanır (tek arama, yayma);
+    // `b == 0` da ise süzgeç bütün satırlarda aynıdır.
+    let sabit = |t: i32| _mm256_set1_epi64x(WARP_H[indeks(t)]);
+    let (mut s0, mut s1) = if a == 0 {
+        let k = sabit(t0);
+        (k, k)
+    } else {
+        (_mm256_setzero_si256(), _mm256_setzero_si256())
+    };
     for (r, satir) in ara.iter_mut().enumerate().take(15) {
         let s = _mm256_broadcastsi128_si256(load_u8x16(chunk(src, r * ss)));
-        let f = |x: i32| WARP_H[indeks(t0 + x * a)];
-        let f0 = _mm256_setr_epi64x(f(0), f(1), f(2), f(3));
-        let f1 = _mm256_setr_epi64x(f(4), f(5), f(6), f(7));
+        let (f0, f1) = if a != 0 {
+            let f = |x: i32| WARP_H[indeks(t0 + x * a)];
+            (
+                _mm256_setr_epi64x(f(0), f(1), f(2), f(3)),
+                _mm256_setr_epi64x(f(4), f(5), f(6), f(7)),
+            )
+        } else {
+            if b != 0 && r > 0 {
+                let k = sabit(t0);
+                (s0, s1) = (k, k);
+            }
+            (s0, s1)
+        };
         let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(s, m0), f0), bir);
         let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(s, m1), f1), bir);
         // [x0, x1, x4, x5 | x2, x3, x6, x7]
@@ -203,6 +222,10 @@ fn warp_govde<const T: bool>(
     my: i32,
 ) {
     let ara = yatay(src, ss, abcd, mx);
+    if abcd[2] == 0 {
+        dikey_c0::<T>(dst, tmp, ds, &ara, i32::from(abcd[3]), my);
+        return;
+    }
     let ust = aktar(&ara, 0);
     let alt = aktar(&ara, 8);
     // Sütun ikilileri (x, x+1): üst 8 satır ve alt 8 satır (son satır 0).
@@ -223,6 +246,69 @@ fn warp_govde<const T: bool>(
         // [x0, x2, x4, x6 | x1, x3, x5, x7] → x sırası.
         let s = _mm256_hadd_epi32(_mm256_hadd_epi32(m[0], m[1]), _mm256_hadd_epi32(m[2], m[3]));
         let s = _mm256_add_epi32(_mm256_permutevar8x32_epi32(s, sira), yuv);
+        let v = if T {
+            _mm256_srai_epi32::<7>(s)
+        } else {
+            _mm256_srai_epi32::<11>(s)
+        };
+        let p16 = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        if T {
+            store_i16x8(chunk_mut(tmp, y * ds), p16);
+        } else {
+            store_u8x8(chunk_mut(dst, y * ds), _mm_packus_epi16(p16, p16));
+        }
+        t0 += d;
+    }
+}
+
+/// WD: `c == 0` dikey geçişi. Her çıktı satırı tek süzgeç kullanır; sütun aktarımı yerine ara
+/// satır ikilileri `(ara[j], ara[j + 1])` `i16` serpiştirilir ve `pmaddwd` katsayı çiftleriyle
+/// (`(f0, f1)`, …, `(f6, f7)`) çarpılır. Toplam ve yuvarlama genel yolla aynıdır. `d == 0` ise
+/// süzgeç bir kez kurulur.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn dikey_c0<const T: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    ds: usize,
+    ara: &[__m128i; 16],
+    d: i32,
+    my: i32,
+) {
+    let ikili: [__m256i; 14] = core::array::from_fn(|j| {
+        _mm256_set_m128i(
+            _mm_unpackhi_epi16(ara[j], ara[j + 1]),
+            _mm_unpacklo_epi16(ara[j], ara[j + 1]),
+        )
+    });
+    let katsayi = |t: i32| {
+        let k =
+            _mm256_broadcastsi128_si256(_mm_cvtepi8_epi16(_mm_cvtsi64_si128(WARP_V[indeks(t)])));
+        [
+            _mm256_shuffle_epi32::<0x00>(k),
+            _mm256_shuffle_epi32::<0x55>(k),
+            _mm256_shuffle_epi32::<0xAA>(k),
+            _mm256_shuffle_epi32::<0xFF>(k),
+        ]
+    };
+    let yuv = _mm256_set1_epi32(if T { 64 } else { 1024 });
+    let mut kat = katsayi(my);
+    let mut t0 = my;
+    for y in 0..8 {
+        if d != 0 && y > 0 {
+            kat = katsayi(t0);
+        }
+        let s = _mm256_add_epi32(
+            _mm256_add_epi32(
+                _mm256_madd_epi16(ikili[y], kat[0]),
+                _mm256_madd_epi16(ikili[y + 2], kat[1]),
+            ),
+            _mm256_add_epi32(
+                _mm256_madd_epi16(ikili[y + 4], kat[2]),
+                _mm256_madd_epi16(ikili[y + 6], kat[3]),
+            ),
+        );
+        let s = _mm256_add_epi32(s, yuv);
         let v = if T {
             _mm256_srai_epi32::<7>(s)
         } else {
