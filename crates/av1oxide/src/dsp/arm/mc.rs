@@ -289,78 +289,6 @@ fn yaz_i16_kisa(tmp: &mut [i16], off: usize, v: int16x8_t, n: usize) {
     tmp[off..off + n].copy_from_slice(&t[..n]);
 }
 
-/// `n ≤ 8` öğeyi sıfır dolgulu okur (`_memcpy` çağrısız; dar bloklarda okuma `n`'de kalır).
-#[target_feature(enable = "neon")]
-#[inline]
-fn oku_kismi_u8(s: &[u8], off: usize, n: usize) -> uint8x8_t {
-    if n >= 8 {
-        load_u8x8(chunk(s, off))
-    } else {
-        let w = match n {
-            6 => {
-                let a = u32::from_ne_bytes(*chunk::<u8, 4>(s, off));
-                let b = u16::from_ne_bytes(*chunk::<u8, 2>(s, off + 4));
-                u64::from(a) | (u64::from(b) << 32)
-            }
-            4 => u64::from(u32::from_ne_bytes(*chunk::<u8, 4>(s, off))),
-            3 => {
-                let a = u16::from_ne_bytes(*chunk::<u8, 2>(s, off));
-                u64::from(a) | (u64::from(s[off + 2]) << 16)
-            }
-            2 => u64::from(u16::from_ne_bytes(*chunk::<u8, 2>(s, off))),
-            1 => u64::from(s[off]),
-            _ => {
-                let mut t = [0u8; 8];
-                t[..n].copy_from_slice(&s[off..off + n]);
-                u64::from_ne_bytes(t)
-            }
-        };
-        load_u8x8(&w.to_ne_bytes())
-    }
-}
-
-/// `n ≤ 8` adet 16 bpc pikseli sıfır dolgulu okur (`_memcpy` çağrısız).
-#[target_feature(enable = "neon")]
-#[inline]
-fn oku_kismi_u16(s: &[u8], off: usize, n: usize) -> uint16x8_t {
-    if n >= 8 {
-        oku_u16(s, off)
-    } else {
-        match n {
-            6 => {
-                let lo = u64::from_ne_bytes(*chunk::<u8, 8>(s, off));
-                let hi = u64::from(u32::from_ne_bytes(*chunk::<u8, 4>(s, off + 8)));
-                vcombine_u16(vcreate_u16(lo), vcreate_u16(hi))
-            }
-            4 => {
-                let lo = u64::from_ne_bytes(*chunk::<u8, 8>(s, off));
-                vcombine_u16(vcreate_u16(lo), vdup_n_u16(0))
-            }
-            3 => {
-                let a = u32::from_ne_bytes(*chunk::<u8, 4>(s, off));
-                let b = u16::from_ne_bytes(*chunk::<u8, 2>(s, off + 4));
-                vcombine_u16(
-                    vcreate_u16(u64::from(a) | (u64::from(b) << 32)),
-                    vdup_n_u16(0),
-                )
-            }
-            2 => {
-                let lo = u64::from(u32::from_ne_bytes(*chunk::<u8, 4>(s, off)));
-                vcombine_u16(vcreate_u16(lo), vdup_n_u16(0))
-            }
-            1 => {
-                let lo = u64::from(u16::from_ne_bytes(*chunk::<u8, 2>(s, off)));
-                vcombine_u16(vcreate_u16(lo), vdup_n_u16(0))
-            }
-            _ => {
-                let mut t = [0u8; 16];
-                t[..2 * n].copy_from_slice(&s[off..off + 2 * n]);
-                vreinterpretq_u16_u8(load_u8x16(&t))
-            }
-        }
-    }
-}
-
 // ---------------------------------------------------------------------------
 // 8-tap filtre yardımcıları
 // ---------------------------------------------------------------------------
@@ -3870,6 +3798,54 @@ fn karis16(a: uint16x8_t, b: uint16x8_t, m: uint16x8_t) -> uint16x8_t {
     vcombine_u16(vrshrn_n_u32::<6>(lo), vrshrn_n_u32::<6>(hi))
 }
 
+/// Dar karışım (`w` = 2 / 4) okuması: `w` bayt, kalan şeritler 0.
+#[target_feature(enable = "neon")]
+#[inline]
+fn oku_dar_u8(s: &[u8], off: usize, w: usize) -> uint8x8_t {
+    let v = if w == 4 {
+        u64::from(u32::from_ne_bytes(*chunk::<u8, 4>(s, off)))
+    } else {
+        u64::from(u16::from_ne_bytes(*chunk::<u8, 2>(s, off)))
+    };
+    vcreate_u8(v)
+}
+
+/// Dar karışım (`w` = 2 / 4) yazması.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yaz_dar_u8(d: &mut [u8], off: usize, v: uint8x8_t, w: usize) {
+    let x = vget_lane_u64::<0>(vreinterpret_u64_u8(v));
+    if w == 4 {
+        *chunk_mut::<u8, 4>(d, off) = (x as u32).to_ne_bytes();
+    } else {
+        *chunk_mut::<u8, 2>(d, off) = (x as u16).to_ne_bytes();
+    }
+}
+
+/// 16 bpc dar karışım (`w` = 2 / 4) okuması: `2w` bayt.
+#[target_feature(enable = "neon")]
+#[inline]
+fn oku_dar_u16(s: &[u8], off: usize, w: usize) -> uint16x8_t {
+    let v = if w == 4 {
+        u64::from_ne_bytes(*chunk::<u8, 8>(s, off))
+    } else {
+        u64::from(u32::from_ne_bytes(*chunk::<u8, 4>(s, off)))
+    };
+    vreinterpretq_u16_u64(vcombine_u64(vcreate_u64(v), vcreate_u64(0)))
+}
+
+/// 16 bpc dar karışım (`w` = 2 / 4) yazması.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yaz_dar_u16(d: &mut [u8], off: usize, v: uint16x8_t, w: usize) {
+    let x = vgetq_lane_u64::<0>(vreinterpretq_u64_u16(v));
+    if w == 4 {
+        *chunk_mut::<u8, 8>(d, off) = x.to_ne_bytes();
+    } else {
+        *chunk_mut::<u8, 4>(d, off) = (x as u32).to_ne_bytes();
+    }
+}
+
 /// `blend` / `blend_v` / `blend_h` gövdesi (sözleşme girişte denetlendi).
 #[target_feature(enable = "neon")]
 pub(super) fn karisim_neon<const BPC: u32>(
@@ -3883,85 +3859,44 @@ pub(super) fn karisim_neon<const BPC: u32>(
 ) {
     match tur {
         Karisim::V => {
-            let sutun = (w * 3) >> 2;
-            let rem = sutun & 7;
-            let mv0 = if sutun >= 8 {
-                load_u8x8(chunk(&OBMC_MASKS, w))
+            // OBMC_MASKS'ta 3w/4'ten sonraki değerler 0'dır: m = 0'da `karis` sonucu `dst`'nin
+            // kendisidir ((64·a + 32) >> 6 = a). Bu yüzden kısmi okuma/yazma yerine maskesi
+            // sıfır olmayan 8'lik öbekler tam genişlikte işlenir (w = 2 / 4 tek dar öbek).
+            if w <= 4 {
+                let m8 = oku_dar_u8(&OBMC_MASKS, w, w);
+                let m16 = vmovl_u8(m8);
+                for y in 0..h {
+                    if BPC == 8 {
+                        let a = oku_dar_u8(dst, y * ds, w);
+                        let b = oku_dar_u8(tmp, y * w, w);
+                        yaz_dar_u8(dst, y * ds, karis8(a, b, m8), w);
+                    } else {
+                        let a = oku_dar_u16(dst, y * ds, w);
+                        let b = oku_dar_u16(tmp, 2 * y * w, w);
+                        yaz_dar_u16(dst, y * ds, karis16(a, b, m16), w);
+                    }
+                }
             } else {
-                vdup_n_u8(0)
-            };
-            let mv1 = if sutun >= 16 {
-                load_u8x8(chunk(&OBMC_MASKS, w + 8))
-            } else {
-                vdup_n_u8(0)
-            };
-            let mv2 = if sutun >= 24 {
-                load_u8x8(chunk(&OBMC_MASKS, w + 16))
-            } else {
-                vdup_n_u8(0)
-            };
-            let mv_rem = if rem != 0 {
-                oku_kismi_u8(&OBMC_MASKS, w + (sutun & !7), rem)
-            } else {
-                vdup_n_u8(0)
-            };
-            let m16_0 = vmovl_u8(mv0);
-            let m16_1 = vmovl_u8(mv1);
-            let m16_2 = vmovl_u8(mv2);
-            let m16_rem = vmovl_u8(mv_rem);
-            let rem_x = sutun & !7;
-
-            for y in 0..h {
-                if BPC == 8 {
-                    if sutun >= 8 {
-                        let a0 = load_u8x8(chunk(dst, y * ds));
-                        let b0 = load_u8x8(chunk(tmp, y * w));
-                        store_u8x8(chunk_mut(dst, y * ds), karis8(a0, b0, mv0));
-                    }
-                    if sutun >= 16 {
-                        let a1 = load_u8x8(chunk(dst, y * ds + 8));
-                        let b1 = load_u8x8(chunk(tmp, y * w + 8));
-                        store_u8x8(chunk_mut(dst, y * ds + 8), karis8(a1, b1, mv1));
-                    }
-                    if sutun >= 24 {
-                        let a2 = load_u8x8(chunk(dst, y * ds + 16));
-                        let b2 = load_u8x8(chunk(tmp, y * w + 16));
-                        store_u8x8(chunk_mut(dst, y * ds + 16), karis8(a2, b2, mv2));
-                    }
-                    if rem != 0 {
-                        let ar = oku_kismi_u8(dst, y * ds + rem_x, rem);
-                        let br = oku_kismi_u8(tmp, y * w + rem_x, rem);
-                        yaz_u8(dst, y * ds + rem_x, karis8(ar, br, mv_rem), rem);
-                    }
-                } else {
-                    if sutun >= 8 {
-                        let a0 = oku_u16(dst, y * ds);
-                        let b0 = oku_u16(tmp, 2 * y * w);
-                        store_u8x16(
-                            chunk_mut(dst, y * ds),
-                            vreinterpretq_u8_u16(karis16(a0, b0, m16_0)),
-                        );
-                    }
-                    if sutun >= 16 {
-                        let a1 = oku_u16(dst, y * ds + 16);
-                        let b1 = oku_u16(tmp, 2 * (y * w + 8));
-                        store_u8x16(
-                            chunk_mut(dst, y * ds + 16),
-                            vreinterpretq_u8_u16(karis16(a1, b1, m16_1)),
-                        );
-                    }
-                    if sutun >= 24 {
-                        let a2 = oku_u16(dst, y * ds + 32);
-                        let b2 = oku_u16(tmp, 2 * (y * w + 16));
-                        store_u8x16(
-                            chunk_mut(dst, y * ds + 32),
-                            vreinterpretq_u8_u16(karis16(a2, b2, m16_2)),
-                        );
-                    }
-                    if rem != 0 {
-                        let ar = oku_kismi_u16(dst, y * ds + 2 * rem_x, rem);
-                        let br = oku_kismi_u16(tmp, 2 * (y * w + rem_x), rem);
-                        yaz_u16(dst, y * ds + 2 * rem_x, karis16(ar, br, m16_rem), rem);
+                let obek = ((w * 3) >> 2).div_ceil(8);
+                let mut mv = [vdup_n_u8(0); 3];
+                for (k, m) in mv.iter_mut().enumerate().take(obek) {
+                    *m = load_u8x8(chunk(&OBMC_MASKS, w + 8 * k));
+                }
+                for y in 0..h {
+                    for (k, &m8) in mv.iter().enumerate().take(obek) {
+                        let x = 8 * k;
+                        if BPC == 8 {
+                            let a = load_u8x8(chunk(dst, y * ds + x));
+                            let b = load_u8x8(chunk(tmp, y * w + x));
+                            store_u8x8(chunk_mut(dst, y * ds + x), karis8(a, b, m8));
+                        } else {
+                            let a = oku_u16(dst, y * ds + 2 * x);
+                            let b = oku_u16(tmp, 2 * (y * w + x));
+                            store_u8x16(
+                                chunk_mut(dst, y * ds + 2 * x),
+                                vreinterpretq_u8_u16(karis16(a, b, vmovl_u8(m8))),
+                            );
+                        }
                     }
                 }
             }
@@ -4009,13 +3944,13 @@ pub(super) fn karisim_neon<const BPC: u32>(
                     let m8 = vdup_n_u8(OBMC_MASKS[h + y]);
                     let m16 = vmovl_u8(m8);
                     if BPC == 8 {
-                        let a = oku_kismi_u8(dst, y * ds, w);
-                        let b = oku_kismi_u8(tmp, y * w, w);
-                        yaz_u8(dst, y * ds, karis8(a, b, m8), w);
+                        let a = oku_dar_u8(dst, y * ds, w);
+                        let b = oku_dar_u8(tmp, y * w, w);
+                        yaz_dar_u8(dst, y * ds, karis8(a, b, m8), w);
                     } else {
-                        let a = oku_kismi_u16(dst, y * ds, w);
-                        let b = oku_kismi_u16(tmp, 2 * y * w, w);
-                        yaz_u16(dst, y * ds, karis16(a, b, m16), w);
+                        let a = oku_dar_u16(dst, y * ds, w);
+                        let b = oku_dar_u16(tmp, 2 * y * w, w);
+                        yaz_dar_u16(dst, y * ds, karis16(a, b, m16), w);
                     }
                 }
             }
@@ -4058,15 +3993,15 @@ pub(super) fn karisim_neon<const BPC: u32>(
                 }
             } else {
                 for y in 0..h {
-                    let m8 = oku_kismi_u8(mask, y * w, w);
+                    let m8 = oku_dar_u8(mask, y * w, w);
                     if BPC == 8 {
-                        let a = oku_kismi_u8(dst, y * ds, w);
-                        let b = oku_kismi_u8(tmp, y * w, w);
-                        yaz_u8(dst, y * ds, karis8(a, b, m8), w);
+                        let a = oku_dar_u8(dst, y * ds, w);
+                        let b = oku_dar_u8(tmp, y * w, w);
+                        yaz_dar_u8(dst, y * ds, karis8(a, b, m8), w);
                     } else {
-                        let a = oku_kismi_u16(dst, y * ds, w);
-                        let b = oku_kismi_u16(tmp, 2 * y * w, w);
-                        yaz_u16(dst, y * ds, karis16(a, b, vmovl_u8(m8)), w);
+                        let a = oku_dar_u16(dst, y * ds, w);
+                        let b = oku_dar_u16(tmp, 2 * y * w, w);
+                        yaz_dar_u16(dst, y * ds, karis16(a, b, vmovl_u8(m8)), w);
                     }
                 }
             }
