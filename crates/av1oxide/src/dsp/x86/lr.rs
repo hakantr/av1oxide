@@ -28,12 +28,13 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_packus_epi16, _mm256_add_epi16, _mm256_add_epi32, _mm256_adds_epi16,
-    _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_cvtepu8_epi32, _mm256_extracti128_si256,
-    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16, _mm256_mullo_epi32,
-    _mm256_packs_epi32, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_set1_epi8,
-    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8,
-    _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srai_epi32, _mm256_sub_epi32,
+    __m128i, __m256i, _mm_alignr_epi8, _mm_cvtsi32_si128, _mm_packus_epi16, _mm_set1_epi8,
+    _mm_slli_si128, _mm256_add_epi16, _mm256_add_epi32, _mm256_adds_epi16, _mm256_blendv_epi8,
+    _mm256_castsi256_si128, _mm256_cmpgt_epi8, _mm256_cvtepu8_epi16, _mm256_cvtepu8_epi32,
+    _mm256_extracti128_si256, _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mullo_epi16,
+    _mm256_mullo_epi32, _mm256_packs_epi32, _mm256_packus_epi16, _mm256_permute4x64_epi64,
+    _mm256_set_m128i, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setzero_si256,
+    _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srai_epi32, _mm256_sub_epi32,
     _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
 };
 
@@ -210,8 +211,9 @@ fn wiener_8bpc_avx2<const FIVE_TAP: bool>(
     };
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir (`wiener_filter_fn`);
     // belirteç AVX2 tespiti + maske izninin kanıtıdır. (2) sınır: `wiener_sozlesmesi::<8>` `dst`,
-    // `left` ve `lpf` dilimlerinin sınırlarını O(1) doğruladı; `pad_row_8bpc` yalnız
-    // izinli pikselleri yığın tamponuna kopyalar ve çıktı yalnız `[0, w)` aralığına
+    // `left` ve `lpf` dilimlerinin sınırlarını O(1) doğruladı; yatay geçiş kaynak satırları
+    // sınır denetimli dilimlerden (`yukle32` / `yukle16`) yükler, `w + 3` ötesindeki baytlar
+    // yalnız kullanılmayan çıktı sütunlarına karışır ve çıktı yalnız `[0, w)` aralığına
     // yazılır. (3) hizalama/takma ad: tüm vektör yükleme ve saklamaları `mem`
     // içindeki hizasız sabit boyutlu dizi yardımcılarıyla yapılır.
     unsafe {
@@ -316,6 +318,48 @@ const WIENER_SEC: [[u8; 32]; 4] = {
     t
 };
 
+/// `0, 1, …, 31`.
+const SIRA32: [u8; 32] = {
+    let mut t = [0u8; 32];
+    let mut i = 0;
+    while i < 32 {
+        t[i] = i as u8;
+        i += 1;
+    }
+    t
+};
+
+/// `src[o..o + 32]`; dilim sonunu aşan kısım (yalnız düzlem sonundaki satırlarda) sıfırdır.
+/// Aşan baytlar `w + 3` ötesindedir ve geçerli çıktıya karışmaz.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yukle32(src: &[u8], o: usize) -> __m256i {
+    if let Some(p) = src.get(o..o + 32) {
+        mem::load_u8x32(mem::chunk::<u8, 32>(p, 0))
+    } else {
+        let mut t = [0u8; 32];
+        let kalan = src.get(o..).unwrap_or(&[]);
+        let n = kalan.len().min(32);
+        t[..n].copy_from_slice(&kalan[..n]);
+        mem::load_u8x32(&t)
+    }
+}
+
+/// `src[o..o + 16]`; aşan kısım [`yukle32`] gibi.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yukle16(src: &[u8], o: usize) -> __m128i {
+    if let Some(p) = src.get(o..o + 16) {
+        mem::load_u8x16(mem::chunk::<u8, 16>(p, 0))
+    } else {
+        let mut t = [0u8; 16];
+        let kalan = src.get(o..).unwrap_or(&[]);
+        let n = kalan.len().min(16);
+        t[..n].copy_from_slice(&kalan[..n]);
+        mem::load_u8x16(&t)
+    }
+}
+
 #[target_feature(enable = "avx2")]
 #[inline]
 fn wiener_h8_avx2<const FIVE_TAP: bool>(
@@ -325,8 +369,41 @@ fn wiener_h8_avx2<const FIVE_TAP: bool>(
     row: RowRef,
     fh: &[i16; 8],
 ) {
-    let mut pad = [0u8; PAD_ROW_LEN];
-    pad_row_8bpc::<3>(&mut pad, c, dst, row);
+    // Dolgu tamponu yok: satır kaynaktan doğrudan yüklenir, kenarlar yazmaçta kurulur
+    // (bayt saklamalarının ardından gelen geniş yüklemelerdeki saklama→yükleme iletimi
+    // bozulması ve satır kopyası kalkar). `P[k]` = satırın `k`. pikseli; `a = P[x−3..x+29]`,
+    // `b = P[x+5..x+37]`.
+    let w = c.w;
+    let have_left = c.edges.contains(LrEdgeFlags::HAVE_LEFT);
+    let have_right = c.edges.contains(LrEdgeFlags::HAVE_RIGHT);
+    let (src, base) = match row {
+        RowRef::Main(r) => (dst, r * c.stride),
+        RowRef::Lpf(k) => (c.lpf, k * c.lpf_stride + c.lpf_x),
+    };
+    // `P[−3..0]` 13..16. baytlarda.
+    let sol = if have_left {
+        let d = match row {
+            RowRef::Main(r) => {
+                let l = &c.left[r * 4..r * 4 + 4];
+                i32::from_le_bytes([l[0], l[1], l[2], l[3]])
+            }
+            RowRef::Lpf(_) => i32::from_le_bytes([0, src[base - 3], src[base - 2], src[base - 1]]),
+        };
+        _mm_slli_si128::<12>(_mm_cvtsi32_si128(d))
+    } else {
+        _mm_set1_epi8(src[base] as i8)
+    };
+    let son = _mm256_set1_epi8(src[base + w - 1] as i8);
+    let sira = mem::load_u8x32(&SIRA32);
+    // `!have_right`: `P[k ≥ w]` = `P[w − 1]`; `ilk` vektörün 0. baytının `P` dizini.
+    let sag = |v: __m256i, ilk: isize| {
+        let lim = (w as isize - 1 - ilk).clamp(-1, 127) as i8;
+        if have_right || lim >= 31 {
+            v
+        } else {
+            _mm256_blendv_epi8(v, son, _mm256_cmpgt_epi8(sira, _mm256_set1_epi8(lim)))
+        }
+    };
     let s0 = mem::load_u8x32(&WIENER_SEC[0]);
     let s1 = mem::load_u8x32(&WIENER_SEC[1]);
     let s2 = mem::load_u8x32(&WIENER_SEC[2]);
@@ -352,9 +429,15 @@ fn wiener_h8_avx2<const FIVE_TAP: bool>(
         _mm256_add_epi16(_mm256_srai_epi16::<3>(t), ek)
     };
     let mut x = 0usize;
-    while x < c.w {
-        let a = mem::load_u8x32(mem::chunk::<u8, 32>(&pad, x));
-        let b = mem::load_u8x32(mem::chunk::<u8, 32>(&pad, x + 8));
+    while x < w {
+        let a = if x == 0 {
+            let lo = _mm_alignr_epi8::<13>(yukle16(src, base), sol);
+            _mm256_set_m128i(yukle16(src, base + 13), lo)
+        } else {
+            yukle32(src, base + x - 3)
+        };
+        let a = sag(a, x as isize - 3);
+        let b = sag(yukle32(src, base + x + 5), x as isize + 5);
         mem::store_i16x16(mem::chunk_mut::<i16, 16>(out, x), blok(a));
         mem::store_i16x16(mem::chunk_mut::<i16, 16>(out, x + 16), blok(b));
         x += 32;
