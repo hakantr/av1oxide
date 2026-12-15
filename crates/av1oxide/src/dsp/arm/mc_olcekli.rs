@@ -23,11 +23,12 @@
 #![allow(clippy::too_many_arguments)]
 
 use core::arch::aarch64::{
-    int16x8_t, int32x4_t, vaddq_s32, vdupq_n_s32, vget_high_s16, vget_lane_u32, vget_lane_u64,
-    vget_low_s16, vmaxq_s32, vminq_s32, vmlal_high_s16, vmlal_n_s16, vmovl_u8, vmovn_high_u32,
-    vmovn_u16, vmovn_u32, vmull_high_s16, vmull_s16, vpaddq_s32, vqmovn_high_s32, vqmovn_s32,
-    vreinterpret_u32_s16, vreinterpret_u32_u8, vreinterpret_u64_s16, vreinterpret_u64_u16,
-    vreinterpretq_s16_u8, vreinterpretq_s16_u16, vreinterpretq_u32_s32, vshrq_n_s32, vsubq_s32,
+    int16x8_t, int32x4_t, vaddq_s32, vdupq_n_s16, vdupq_n_s32, vget_high_s16, vget_lane_u32,
+    vget_lane_u64, vget_low_s16, vmaxq_s32, vminq_s32, vmlal_high_laneq_s16, vmlal_high_s16,
+    vmlal_laneq_s16, vmlal_n_s16, vmovl_u8, vmovn_high_u32, vmovn_u16, vmovn_u32, vmull_high_s16,
+    vmull_s16, vpaddq_s32, vqmovn_high_s32, vqmovn_s32, vreinterpret_u32_s16, vreinterpret_u32_u8,
+    vreinterpret_u64_s16, vreinterpret_u64_u16, vreinterpretq_s16_u8, vreinterpretq_s16_u16,
+    vreinterpretq_u32_s32, vshrq_n_s32, vsubq_s32,
 };
 
 use super::giris::store_i16x8;
@@ -370,6 +371,88 @@ fn olcekli8_neon<const BPC: u32, const PREP: bool, const N: usize>(
     }
 }
 
+/// 8-tap ölçekli NEON çekirdeği, w <= 8: tek 8 sütunluk grup; dikey pencere 8 yazmaçta
+/// (yeni satır girdikçe kaydırılır), yerel halka tablosu ve sıfırlaması yok; w <= 4
+/// için yatay geçiş yalnız 4 sütun. Dikey
+/// katsayılar şerit dizinli (`vmlal_laneq`). [`olcekli8_neon`] ile bit-birebir.
+#[target_feature(enable = "neon")]
+fn olcekli8_dar_neon<const BPC: u32, const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: i32,
+    my: i32,
+    dx: i32,
+    dy: i32,
+    f: Filter2d,
+) {
+    let (th, tv) = tablolar(f, w, h);
+    let mut ofs = [0usize; 8];
+    let mut fil = [0u8; 8];
+    let mut x = 0usize;
+    while x < 8 {
+        if x < w {
+            let t = mx + x as i32 * dx;
+            ofs[x] = (t >> 10) as usize;
+            fil[x] = ((t & 1023) >> 6) as u8;
+        } else {
+            ofs[x] = ofs[w - 1];
+            fil[x] = 0;
+        }
+        x += 1;
+    }
+    let gw = if w <= 4 { 4 } else { 8 };
+    let mut ara = [0i16; 8];
+    let mut p = [vdupq_n_s16(0); 8];
+    let mut in_y: i32 = -8;
+    let mut my = my;
+    let yuv_v = vdupq_n_s32(if PREP {
+        32
+    } else if BPC == 12 {
+        128
+    } else {
+        512
+    });
+    for y in 0..h {
+        let hedef_y = my >> 10;
+        while in_y < hedef_y {
+            yatay8_satir::<BPC, 8>(&mut ara, src, (in_y + 8) as usize * ss, &ofs, &fil, th, gw);
+            p = [p[1], p[2], p[3], p[4], p[5], p[6], p[7], load_i16x8(&ara)];
+            in_y += 1;
+        }
+        let fv = load_i16x8(&FILTRE_I16[tv][((my & 1023) >> 6) as usize]);
+        let mut lo = vmlal_laneq_s16::<0>(yuv_v, vget_low_s16(p[0]), fv);
+        let mut hi = vmlal_high_laneq_s16::<0>(yuv_v, p[0], fv);
+        macro_rules! adim {
+            ($($j:literal)*) => {$(
+                lo = vmlal_laneq_s16::<$j>(lo, vget_low_s16(p[$j]), fv);
+                hi = vmlal_high_laneq_s16::<$j>(hi, p[$j], fv);
+            )*};
+        }
+        adim!(1 2 3 4 5 6 7);
+        if PREP {
+            sakla_prep::<BPC>(tmp, y, 0, w, vshrq_n_s32::<6>(lo), vshrq_n_s32::<6>(hi));
+        } else if BPC == 12 {
+            sakla_put::<BPC>(dst, ds, y, 0, w, vshrq_n_s32::<8>(lo), vshrq_n_s32::<8>(hi));
+        } else {
+            sakla_put::<BPC>(
+                dst,
+                ds,
+                y,
+                0,
+                w,
+                vshrq_n_s32::<10>(lo),
+                vshrq_n_s32::<10>(hi),
+            );
+        }
+        my += dy;
+    }
+}
+
 /// Bilinear ölçekli NEON çekirdeği (`PREP = false` → `put`, `PREP = true` → `prep`).
 /// `N`: yerel tablo genişliği ([`olcekli8_neon`] gibi).
 #[target_feature(enable = "neon")]
@@ -509,7 +592,7 @@ pub(super) fn put_scaled_neon<const BPC: u32, const FI: usize>(
             olcekli2_neon::<BPC, false, 136>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy)
         }
         (false, true) => {
-            olcekli8_neon::<BPC, false, 8>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f)
+            olcekli8_dar_neon::<BPC, false>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f)
         }
         (false, false) => {
             olcekli8_neon::<BPC, false, 136>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f)
@@ -539,7 +622,7 @@ pub(super) fn prep_scaled_neon<const BPC: u32, const FI: usize>(
             olcekli2_neon::<BPC, true, 136>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy)
         }
         (false, true) => {
-            olcekli8_neon::<BPC, true, 8>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f)
+            olcekli8_dar_neon::<BPC, true>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f)
         }
         (false, false) => {
             olcekli8_neon::<BPC, true, 136>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f)
