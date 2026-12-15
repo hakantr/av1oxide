@@ -16,9 +16,9 @@
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8,
     _mm_cvtsi64_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setr_epi8,
-    _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_unpacklo_epi32, _mm_xor_si128,
-    _mm256_add_epi16, _mm256_adds_epi8, _mm256_adds_epu8, _mm256_and_si256, _mm256_andnot_si256,
-    _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_castsi128_si256,
+    _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi32,
+    _mm_xor_si128, _mm256_add_epi16, _mm256_adds_epi8, _mm256_adds_epu8, _mm256_and_si256,
+    _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_castsi128_si256,
     _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_extracti128_si256, _mm256_inserti128_si256,
     _mm256_maddubs_epi16, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_or_si256,
     _mm256_packus_epi16, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setr_epi8,
@@ -704,12 +704,17 @@ pub(super) fn lpf_h_genis_avx2<const PLANE: usize>(
     b: &BirimVek,
     n_units: usize,
 ) -> bool {
-    if b.en == 0 {
+    let en = b.en;
+    if en == 0 {
         return true;
     }
     let n_rows = 4 * n_units;
     if n_units == 0 || n_units > 8 || x < 8 || stride > (1 << 40) {
         return false;
+    }
+    if en <= 2 {
+        // wd ≤ 8: `p3..q3` yeter; satır başına 8 bayt ve 8×32 devrik.
+        return lpf_h_dar_avx2::<PLANE>(dst, stride, x, row0, b, n_rows);
     }
     let Some(son) = (row0 + n_rows - 1)
         .checked_mul(stride)
@@ -769,6 +774,153 @@ pub(super) fn lpf_h_genis_avx2<const PLANE: usize>(
                 _mm256_extracti128_si256::<1>(*v),
             );
         }
+    }
+    true
+}
+
+/// 8 baytlık satır (`x − 4 .. x + 4`), `i64` olarak (`movq`).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yukle8(dst: &[u8], at: usize) -> __m128i {
+    _mm_cvtsi64_si128(i64::from_le_bytes(*mem::chunk::<u8, 8>(dst, at)))
+}
+
+/// Dikey kenar, wd ≤ 8 (dav1d `lpf_h_sb` `FILTER 4/6/8`): satır başına yalnız
+/// `x − 4 .. x + 4` okunur; 32 satır × 8 bayt üç aşamalı şerit içi devrikle sekiz
+/// sütun vektörüne (`p3..q3`) çevrilir, ortak gövdeyle süzülüp geri devrilir.
+/// `n_rows` = `4 · n_units` (`≤ 32`); çağıran `x ≥ 8` ve `en ≤ 2`'yi denetledi.
+#[target_feature(enable = "avx2")]
+fn lpf_h_dar_avx2<const PLANE: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    x: usize,
+    row0: usize,
+    b: &BirimVek,
+    n_rows: usize,
+) -> bool {
+    let Some(son) = (row0 + n_rows - 1)
+        .checked_mul(stride)
+        .and_then(|v| v.checked_add(x + 4))
+    else {
+        return false;
+    };
+    if son > dst.len() || n_rows == 0 || n_rows > 32 {
+        return false;
+    }
+    let e = yay(b.e);
+    let iv = yay(b.i);
+    let h = yay(b.h);
+    let (act, wide, _) = maskeler::<PLANE>(yay(b.kod));
+    let base = row0 * stride + x - 4;
+    let z = _mm256_setzero_si256();
+    // Satır `r` şerit 0'ın alt 8 baytında, satır `16 + r` şerit 1'in alt 8 baytında.
+    let mut xr = [z; 16];
+    macro_rules! yukle {
+        ($n:expr) => {{
+            let n: usize = $n;
+            for (r, v) in xr.iter_mut().enumerate() {
+                let a = if r < n {
+                    yukle8(dst, base + r * stride)
+                } else {
+                    _mm_setzero_si128()
+                };
+                let c = if 16 + r < n {
+                    yukle8(dst, base + (16 + r) * stride)
+                } else {
+                    _mm_setzero_si128()
+                };
+                *v = _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(a), c);
+            }
+        }};
+    }
+    if n_rows == 32 {
+        yukle!(32);
+    } else {
+        yukle!(n_rows);
+    }
+    // 1: satır çiftleri (16 bit: sütun c, satır 2i/2i+1).
+    let mut s1 = [z; 8];
+    for i in 0..8 {
+        s1[i] = _mm256_unpacklo_epi8(xr[2 * i], xr[2 * i + 1]);
+    }
+    // 2: dört satırlık gruplar (32 bit): t[2g] sütun 0–3, t[2g+1] sütun 4–7.
+    let mut t = [z; 8];
+    for g in 0..4 {
+        t[2 * g] = _mm256_unpacklo_epi16(s1[2 * g], s1[2 * g + 1]);
+        t[2 * g + 1] = _mm256_unpackhi_epi16(s1[2 * g], s1[2 * g + 1]);
+    }
+    // 3: sekiz satırlık gruplar (64 bit): u[4h + 2k + j] = sütun 4h + 2j (+1), satır 8k..8k+7.
+    let mut u = [z; 8];
+    for hh in 0..2 {
+        for k in 0..2 {
+            let (a, c) = (t[2 * (2 * k) + hh], t[2 * (2 * k + 1) + hh]);
+            u[4 * hh + 2 * k] = _mm256_unpacklo_epi32(a, c);
+            u[4 * hh + 2 * k + 1] = _mm256_unpackhi_epi32(a, c);
+        }
+    }
+    // 4: sütun vektörleri; `o[3 + c]` = sütun c (`p3..q3`).
+    let mut o = [z; 14];
+    for hh in 0..2 {
+        for j in 0..2 {
+            let (lo, hi) = (u[4 * hh + j], u[4 * hh + 2 + j]);
+            o[3 + 4 * hh + 2 * j] = _mm256_unpacklo_epi64(lo, hi);
+            o[3 + 4 * hh + 2 * j + 1] = _mm256_unpackhi_epi64(lo, hi);
+        }
+    }
+    let (w0, w1) = g_suz!(PLANE, &mut o, e, iv, h, act, wide, z);
+    if w0 >= w1 {
+        return true;
+    }
+    // Geri devrik: 1) sütun çiftleri (16 bit: satır r), 2) dört sütun (32 bit),
+    // 3) satır başına 8 bayt (64 bit: her yazmaçta şerit başına iki satır).
+    let mut a = [z; 8];
+    for k in 0..4 {
+        a[k] = _mm256_unpacklo_epi8(o[3 + 2 * k], o[3 + 2 * k + 1]);
+        a[4 + k] = _mm256_unpackhi_epi8(o[3 + 2 * k], o[3 + 2 * k + 1]);
+    }
+    let mut bb = [z; 8];
+    for yarim in 0..2 {
+        for m in 0..2 {
+            let (p, q) = (a[4 * yarim + 2 * m], a[4 * yarim + 2 * m + 1]);
+            bb[4 * yarim + m] = _mm256_unpacklo_epi16(p, q);
+            bb[4 * yarim + 2 + m] = _mm256_unpackhi_epi16(p, q);
+        }
+    }
+    macro_rules! sakla {
+        ($n:expr) => {{
+            let n: usize = $n;
+            for yarim in 0..2 {
+                for q in 0..2 {
+                    let (p0, p1) = (bb[4 * yarim + 2 * q], bb[4 * yarim + 2 * q + 1]);
+                    let r0 = 8 * yarim + 4 * q;
+                    for (d, v) in [
+                        (0usize, _mm256_unpacklo_epi32(p0, p1)),
+                        (2, _mm256_unpackhi_epi32(p0, p1)),
+                    ] {
+                        let alt = _mm256_castsi256_si128(v);
+                        let ust = _mm256_extracti128_si256::<1>(v);
+                        for (rr, w) in [
+                            (r0 + d, alt),
+                            (r0 + d + 1, _mm_unpackhi_epi64(alt, alt)),
+                            (16 + r0 + d, ust),
+                            (16 + r0 + d + 1, _mm_unpackhi_epi64(ust, ust)),
+                        ] {
+                            if rr < n {
+                                mem::store_u8x8(
+                                    mem::chunk_mut::<u8, 8>(dst, base + rr * stride),
+                                    w,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }};
+    }
+    if n_rows == 32 {
+        sakla!(32);
+    } else {
+        sakla!(n_rows);
     }
     true
 }
