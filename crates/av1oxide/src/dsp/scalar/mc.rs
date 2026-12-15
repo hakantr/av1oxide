@@ -239,6 +239,20 @@ fn put_8tap_bpc<const BPC: u32>(
     if BPC == 8 && sekiz::put(dst, dst_stride, src, src_stride, w, h, fh, fv) {
         return;
     }
+    if BPC != 8
+        && onalti::put(
+            dst,
+            dst_stride,
+            src,
+            src_stride,
+            (w, h),
+            (fh, fv),
+            intermediate_bits_of(BPC),
+            (1i32 << BPC) - 1,
+        )
+    {
+        return;
+    }
 
     match (fh, fv) {
         // ---- iki boyutlu: yatay ara tampon + dikey ----
@@ -336,6 +350,18 @@ fn prep_8tap_bpc<const BPC: u32>(
         return;
     }
     if BPC == 8 && sekiz::prep(tmp, src, src_stride, w, h, fh, fv) {
+        return;
+    }
+    if BPC != 8
+        && onalti::prep(
+            tmp,
+            src,
+            src_stride,
+            (w, h),
+            (fh, fv),
+            intermediate_bits_of(BPC),
+        )
+    {
         return;
     }
 
@@ -666,6 +692,318 @@ mod sekiz {
                     let s = &src[(y + 3) * src_stride + 3..][..w];
                     for (o, &p) in t.iter_mut().zip(s) {
                         *o = i16::from(p) << 4;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 10/12 bpc `put_8tap` / `prep_8tap` gövdesi: pikseller `i16`, toplamlar `i32`.
+///
+/// Pikseller `[0, 4095]` aralığında olduğundan `i16`ya kayıpsız sığar; katsayılar da `i16`.
+/// Çarpımlar böylece iki `i16`nın `i32` çarpımıdır (SSE2 `pmullw`/`pmulhw`; `i32` çarpma
+/// öykünmesi yok). Ara (`mid`) satırlar `(toplam + yuv) >> (6 − ib)` ile `[−7166, 23546]`
+/// aralığında kalır ve `i16`ya sığar (genel gövdedeki `as i16` ile aynı). 10 ve 12 bpc tek
+/// gövdeyi paylaşır: ara bit sayısı ve piksel üst sınırı çalışma anında verilir (kod boyutu).
+#[allow(clippy::needless_range_loop)]
+mod onalti {
+    use super::{MC_MAX_W, MC_TAPS, MID_RING};
+
+    /// Bayt dilimindeki `i`. piksel (yerel bayt sırası; `[0, 4095]` ⊂ `i16`).
+    #[inline(always)]
+    fn px(s: &[u8], i: usize) -> i16 {
+        i16::from_ne_bytes([s[2 * i], s[2 * i + 1]])
+    }
+
+    /// `N` çıktılık yatay toplam; `src` en az `2 · M` bayt, `M = N + 7`.
+    #[inline(always)]
+    fn yatay<const N: usize, const M: usize>(src: &[u8], f: &[i16; MC_TAPS]) -> [i32; N] {
+        const { assert!(M == N + 7) };
+        let s = &src[..2 * M];
+        let mut p = [0i16; M];
+        for (i, o) in p.iter_mut().enumerate() {
+            *o = px(s, i);
+        }
+        let mut acc = [0i32; N];
+        for (k, &c) in f.iter().enumerate() {
+            for x in 0..N {
+                acc[x] += i32::from(c) * i32::from(p[x + k]);
+            }
+        }
+        acc
+    }
+
+    /// `N` çıktılık dikey toplam (pikseller); `src` tap 0 satırının `x0` baytından.
+    #[inline(always)]
+    fn dikey<const N: usize>(src: &[u8], stride: usize, f: &[i16; MC_TAPS]) -> [i32; N] {
+        let mut acc = [0i32; N];
+        for (k, &c) in f.iter().enumerate() {
+            let s = &src[k * stride..k * stride + 2 * N];
+            for x in 0..N {
+                acc[x] += i32::from(c) * i32::from(px(s, x));
+            }
+        }
+        acc
+    }
+
+    /// `mid` halkası üzerinde `N` çıktılık dikey toplam.
+    #[inline(always)]
+    fn ara_dikey<const N: usize>(
+        mid: &[[i16; MC_MAX_W]; MID_RING],
+        y: usize,
+        x0: usize,
+        f: &[i16; MC_TAPS],
+    ) -> [i32; N] {
+        let mut acc = [0i32; N];
+        for (k, &c) in f.iter().enumerate() {
+            let r = &mid[(y + k) & (MID_RING - 1)][x0..x0 + N];
+            for x in 0..N {
+                acc[x] += i32::from(c) * i32::from(r[x]);
+            }
+        }
+        acc
+    }
+
+    /// `mid` halkasının `row` satırı: `(toplam + yuv) >> kay`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn ara_satir<const N: usize, const M: usize>(
+        mid: &mut [[i16; MC_MAX_W]; MID_RING],
+        row: usize,
+        src: &[u8],
+        stride: usize,
+        w: usize,
+        f: &[i16; MC_TAPS],
+        yuv: i32,
+        kay: u32,
+    ) {
+        let s = &src[row * stride..];
+        let m = &mut mid[row & (MID_RING - 1)];
+        for x0 in (0..w).step_by(N) {
+            let a = yatay::<N, M>(&s[2 * x0..], f);
+            let o = &mut m[x0..x0 + N];
+            for x in 0..N {
+                o[x] = ((a[x] + yuv) >> kay) as i16;
+            }
+        }
+    }
+
+    fn genislet(f: &[i8; MC_TAPS]) -> [i16; MC_TAPS] {
+        f.map(i16::from)
+    }
+
+    #[inline(always)]
+    fn yaz(d: &mut [u8], x: usize, v: i32) {
+        d[2 * x..2 * x + 2].copy_from_slice(&(v as u16).to_ne_bytes());
+    }
+
+    type Suzgec<'a> = (Option<&'a [i8; MC_TAPS]>, Option<&'a [i8; MC_TAPS]>);
+
+    /// `put_8tap` 10/12 bpc; çağıran boyut ve dilim sınırlarını denetlemiştir. `false`:
+    /// genişlik desteklenmiyor (2, 4 ya da 8'in katı değil), genel gövde kullanılır.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) fn put(
+        dst: &mut [u8],
+        dst_stride: usize,
+        src: &[u8],
+        src_stride: usize,
+        (w, h): (usize, usize),
+        f: Suzgec<'_>,
+        ib: u32,
+        max: i32,
+    ) -> bool {
+        match w {
+            2 => put_n::<2, 9>(dst, dst_stride, src, src_stride, (w, h), f, ib, max),
+            4 => put_n::<4, 11>(dst, dst_stride, src, src_stride, (w, h), f, ib, max),
+            8 => put_n::<8, 15>(dst, dst_stride, src, src_stride, (w, h), f, ib, max),
+            _ if w.is_multiple_of(16) => {
+                put_n::<16, 23>(dst, dst_stride, src, src_stride, (w, h), f, ib, max);
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn put_n<const N: usize, const M: usize>(
+        dst: &mut [u8],
+        dst_stride: usize,
+        src: &[u8],
+        src_stride: usize,
+        (w, h): (usize, usize),
+        (fh, fv): Suzgec<'_>,
+        ib: u32,
+        max: i32,
+    ) {
+        let kay_ara = 6 - ib;
+        let yuv_ara = (1i32 << kay_ara) >> 1;
+        match (fh, fv) {
+            (Some(fh), Some(fv)) => {
+                let (fh, fv) = (genislet(fh), genislet(fv));
+                let kay = 6 + ib;
+                let yuv = (1i32 << kay) >> 1;
+                let mut mid = [[0i16; MC_MAX_W]; MID_RING];
+                for row in 0..MID_RING {
+                    ara_satir::<N, M>(&mut mid, row, src, src_stride, w, &fh, yuv_ara, kay_ara);
+                }
+                for y in 0..h {
+                    let d = &mut dst[y * dst_stride..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = ara_dikey::<N>(&mid, y, x0, &fv);
+                        let o = &mut d[2 * x0..2 * (x0 + N)];
+                        for x in 0..N {
+                            yaz(o, x, ((a[x] + yuv) >> kay).clamp(0, max));
+                        }
+                    }
+                    if y + MID_RING < h + 7 {
+                        ara_satir::<N, M>(
+                            &mut mid,
+                            y + MID_RING,
+                            src,
+                            src_stride,
+                            w,
+                            &fh,
+                            yuv_ara,
+                            kay_ara,
+                        );
+                    }
+                }
+            }
+            (Some(fh), None) => {
+                let fh = genislet(fh);
+                let yuv = 32 + yuv_ara;
+                for y in 0..h {
+                    let s = &src[(y + 3) * src_stride..];
+                    let d = &mut dst[y * dst_stride..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = yatay::<N, M>(&s[2 * x0..], &fh);
+                        let o = &mut d[2 * x0..2 * (x0 + N)];
+                        for x in 0..N {
+                            yaz(o, x, ((a[x] + yuv) >> 6).clamp(0, max));
+                        }
+                    }
+                }
+            }
+            (None, Some(fv)) => {
+                let fv = genislet(fv);
+                for y in 0..h {
+                    let s = &src[y * src_stride + 6..];
+                    let d = &mut dst[y * dst_stride..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = dikey::<N>(&s[2 * x0..], src_stride, &fv);
+                        let o = &mut d[2 * x0..2 * (x0 + N)];
+                        for x in 0..N {
+                            yaz(o, x, ((a[x] + 32) >> 6).clamp(0, max));
+                        }
+                    }
+                }
+            }
+            (None, None) => {
+                for y in 0..h {
+                    let s = (y + 3) * src_stride + 6;
+                    let d = y * dst_stride;
+                    dst[d..d + 2 * w].copy_from_slice(&src[s..s + 2 * w]);
+                }
+            }
+        }
+    }
+
+    /// `prep_8tap` 10/12 bpc; `false`: genişlik desteklenmiyor.
+    #[inline(never)]
+    pub(super) fn prep(
+        tmp: &mut [i16],
+        src: &[u8],
+        src_stride: usize,
+        (w, h): (usize, usize),
+        f: Suzgec<'_>,
+        ib: u32,
+    ) -> bool {
+        match w {
+            2 => prep_n::<2, 9>(tmp, src, src_stride, (w, h), f, ib),
+            4 => prep_n::<4, 11>(tmp, src, src_stride, (w, h), f, ib),
+            8 => prep_n::<8, 15>(tmp, src, src_stride, (w, h), f, ib),
+            _ if w.is_multiple_of(16) => prep_n::<16, 23>(tmp, src, src_stride, (w, h), f, ib),
+            _ => return false,
+        }
+        true
+    }
+
+    #[inline(always)]
+    fn prep_n<const N: usize, const M: usize>(
+        tmp: &mut [i16],
+        src: &[u8],
+        src_stride: usize,
+        (w, h): (usize, usize),
+        (fh, fv): Suzgec<'_>,
+        ib: u32,
+    ) {
+        const BIAS: i32 = 8192;
+        let kay_ara = 6 - ib;
+        let yuv_ara = (1i32 << kay_ara) >> 1;
+        let tmp = &mut tmp[..w * h];
+        match (fh, fv) {
+            (Some(fh), Some(fv)) => {
+                let (fh, fv) = (genislet(fh), genislet(fv));
+                let mut mid = [[0i16; MC_MAX_W]; MID_RING];
+                for row in 0..MID_RING {
+                    ara_satir::<N, M>(&mut mid, row, src, src_stride, w, &fh, yuv_ara, kay_ara);
+                }
+                for (y, t) in tmp.chunks_exact_mut(w).enumerate() {
+                    for x0 in (0..w).step_by(N) {
+                        let a = ara_dikey::<N>(&mid, y, x0, &fv);
+                        let o = &mut t[x0..x0 + N];
+                        for x in 0..N {
+                            o[x] = (((a[x] + 32) >> 6) - BIAS) as i16;
+                        }
+                    }
+                    if y + MID_RING < h + 7 {
+                        ara_satir::<N, M>(
+                            &mut mid,
+                            y + MID_RING,
+                            src,
+                            src_stride,
+                            w,
+                            &fh,
+                            yuv_ara,
+                            kay_ara,
+                        );
+                    }
+                }
+            }
+            (Some(fh), None) => {
+                let fh = genislet(fh);
+                for (y, t) in tmp.chunks_exact_mut(w).enumerate() {
+                    let s = &src[(y + 3) * src_stride..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = yatay::<N, M>(&s[2 * x0..], &fh);
+                        let o = &mut t[x0..x0 + N];
+                        for x in 0..N {
+                            o[x] = (((a[x] + yuv_ara) >> kay_ara) - BIAS) as i16;
+                        }
+                    }
+                }
+            }
+            (None, Some(fv)) => {
+                let fv = genislet(fv);
+                for (y, t) in tmp.chunks_exact_mut(w).enumerate() {
+                    let s = &src[y * src_stride + 6..];
+                    for x0 in (0..w).step_by(N) {
+                        let a = dikey::<N>(&s[2 * x0..], src_stride, &fv);
+                        let o = &mut t[x0..x0 + N];
+                        for x in 0..N {
+                            o[x] = (((a[x] + yuv_ara) >> kay_ara) - BIAS) as i16;
+                        }
+                    }
+                }
+            }
+            (None, None) => {
+                for (y, t) in tmp.chunks_exact_mut(w).enumerate() {
+                    let s = &src[(y + 3) * src_stride + 6..][..2 * w];
+                    for (x, o) in t.iter_mut().enumerate() {
+                        *o = ((i32::from(px(s, x)) << ib) - BIAS) as i16;
                     }
                 }
             }
@@ -2519,5 +2857,168 @@ mod sekiz_testi {
                 }
             }
         }
+    }
+}
+
+/// 10/12 bpc gövdesinin (`onalti`) bağımsız `i32` başvurusuyla (dav1d `mc_tmpl.c` formülleri,
+/// tam `mid` tamponu) bit düzeyinde eşitliği: tüm süzgeç birleşimleri, alt piksel konumları,
+/// genişlikler; rastgele ve uç (katsayı işaretine göre 0 / en büyük piksel) girdiler.
+#[cfg(test)]
+mod onalti_testi {
+    use super::{h_filter, prep_8tap_bpc, put_8tap_bpc, v_filter};
+    use crate::dsp::mc::Filter2d;
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    fn px(src: &[u16], off: usize) -> i32 {
+        i32::from(src[off])
+    }
+
+    fn tap(src: &[u16], off: usize, step: usize, f: &[i8; 8]) -> i32 {
+        (0..8)
+            .map(|k| i32::from(f[k]) * px(src, off + k * step))
+            .sum()
+    }
+
+    /// `(put, prep)` başvuru çıktısı; `src` piksel dizisi, `ss` piksel cinsinden adım.
+    #[allow(clippy::too_many_arguments)]
+    fn basvuru(
+        bpc: u32,
+        src: &[u16],
+        ss: usize,
+        w: usize,
+        h: usize,
+        mx: u8,
+        my: u8,
+        filter: Filter2d,
+    ) -> (Vec<u16>, Vec<i16>) {
+        let ib = 14 - bpc;
+        let max = (1i32 << bpc) - 1;
+        let (sm, rm) = (6 - ib, (1i32 << (6 - ib)) >> 1);
+        let (sv, rv) = (6 + ib, (1i32 << (6 + ib)) >> 1);
+        let fh = h_filter(filter, w, mx);
+        let fv = v_filter(filter, h, my);
+        let mut put = vec![0u16; w * h];
+        let mut prep = vec![0i16; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let i = y * w + x;
+                let (p, q) = match (fh, fv) {
+                    (Some(fh), Some(fv)) => {
+                        let s: i32 = (0..8)
+                            .map(|k| {
+                                let m = ((tap(src, (y + k) * ss + x, 1, fh) + rm) >> sm) as i16;
+                                i32::from(fv[k]) * i32::from(m)
+                            })
+                            .sum();
+                        (((s + rv) >> sv).clamp(0, max), ((s + 32) >> 6) - 8192)
+                    }
+                    (Some(fh), None) => {
+                        let s = tap(src, (y + 3) * ss + x, 1, fh);
+                        (((s + 32 + rm) >> 6).clamp(0, max), ((s + rm) >> sm) - 8192)
+                    }
+                    (None, Some(fv)) => {
+                        let s = tap(src, y * ss + x + 3, ss, fv);
+                        (((s + 32) >> 6).clamp(0, max), ((s + rm) >> sm) - 8192)
+                    }
+                    (None, None) => {
+                        let p = px(src, (y + 3) * ss + x + 3);
+                        (p, (p << ib) - 8192)
+                    }
+                };
+                put[i] = p as u16;
+                prep[i] = q as i16;
+            }
+        }
+        (put, prep)
+    }
+
+    fn tara<const BPC: u32>(tohum: u64) {
+        let mut tohum = tohum;
+        let mut rast = move || {
+            tohum ^= tohum << 13;
+            tohum ^= tohum >> 7;
+            tohum ^= tohum << 17;
+            tohum
+        };
+        let max = (1u16 << BPC) - 1;
+        for &(w, h) in &[
+            (2, 2),
+            (2, 8),
+            (4, 4),
+            (4, 16),
+            (8, 4),
+            (8, 32),
+            (16, 16),
+            (32, 8),
+            (64, 16),
+            (128, 128),
+        ] {
+            let ss = w + 7 + (rast() % 5) as usize;
+            let n = (h + 7) * ss;
+            for filter in Filter2d::ALL {
+                if filter == Filter2d::Bilinear {
+                    continue;
+                }
+                let konum: &[u8] = if w * h <= 256 {
+                    &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+                } else {
+                    &[0, 1, 8, 15]
+                };
+                for &mx in konum {
+                    for &my in konum {
+                        let kip = (rast() % 5) as usize;
+                        let fh = h_filter(filter, w, mx);
+                        let fv = v_filter(filter, h, my);
+                        let src: Vec<u16> = (0..n)
+                            .map(|i| {
+                                let (x, y) = (i % ss, i / ss);
+                                let uc = |f: Option<&[i8; 8]>, j: usize, ters: bool| {
+                                    let c = f.map_or(0, |f| f[j % 8]);
+                                    if (c > 0) != ters { max } else { 0 }
+                                };
+                                match kip {
+                                    1 => uc(fh, x, false),
+                                    2 => uc(fh, x, true),
+                                    3 => uc(fv, y, false),
+                                    4 => uc(fv, y, true),
+                                    _ => (rast() as u16) & max,
+                                }
+                            })
+                            .collect();
+                        let bayt: Vec<u8> = src.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                        let (bput, bprep) = basvuru(BPC, &src, ss, w, h, mx, my, filter);
+                        let mut put = vec![0u8; 2 * w * h];
+                        put_8tap_bpc::<BPC>(&mut put, 2 * w, &bayt, 2 * ss, w, h, mx, my, filter);
+                        let put: Vec<u16> = put
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|c| u16::from_ne_bytes(*c))
+                            .collect();
+                        assert_eq!(
+                            put, bput,
+                            "put {BPC} w={w} h={h} {filter:?} mx={mx} my={my} kip={kip}"
+                        );
+                        let mut prep = vec![0i16; w * h];
+                        prep_8tap_bpc::<BPC>(&mut prep, &bayt, 2 * ss, w, h, mx, my, filter);
+                        assert_eq!(
+                            prep, bprep,
+                            "prep {BPC} w={w} h={h} {filter:?} mx={mx} my={my} kip={kip}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn on_bpc_govdesi_basvuruyla_ayni() {
+        tara::<10>(0x9e37_79b9_7f4a_7c15);
+    }
+
+    #[test]
+    fn oniki_bpc_govdesi_basvuruyla_ayni() {
+        tara::<12>(0xd1b5_4a32_d192_ed03);
     }
 }
