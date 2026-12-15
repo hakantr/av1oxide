@@ -950,15 +950,12 @@ fn finish_filter_row1_avx2<const K: usize>(
     let c4 = _mm256_set1_epi32(4);
     let c3 = _mm256_set1_epi32(3);
     let rnd = _mm256_set1_epi32(1 << 8);
-    let mut src_row = [0u8; HOR_STRIDE];
-    src_row[..w].copy_from_slice(&dst[row_off..row_off + w]);
-
+    // Kaynak satır doğrudan `dst`'ten (satır kopyası yok). `w`'yi aşan baytlar yalnız
+    // `tmp[w..]` öğelerini etkiler; çıktıya karışmaz.
     let mut i = 0usize;
     while i < w {
-        let s16 = mem::load_u8x16(mem::chunk::<u8, 16>(&src_row, i));
-        let s_lo = _mm256_cvtepu8_epi32(s16);
-        // Shift upper 8 bytes down via a second load at `i + 8`.
-        let s_hi = _mm256_cvtepu8_epi32(mem::load_u8x16(mem::chunk::<u8, 16>(&src_row, i + 8)));
+        let s_lo = _mm256_cvtepu8_epi32(yukle16(dst, row_off + i));
+        let s_hi = _mm256_cvtepu8_epi32(yukle16(dst, row_off + i + 8));
 
         for (off, src_v) in [(i, s_lo), (i + 8, s_hi)] {
             let j = off + 1;
@@ -1043,13 +1040,10 @@ fn finish_filter2_avx2(
     let c6 = _mm256_set1_epi32(6);
     let c5 = _mm256_set1_epi32(5);
     let rnd0 = _mm256_set1_epi32(1 << 8);
-    let mut src0_row = [0u8; HOR_STRIDE];
-    src0_row[..w].copy_from_slice(&dst[r0_off..r0_off + w]);
-
     let mut i = 0usize;
     while i < w {
-        let s_lo = _mm256_cvtepu8_epi32(mem::load_u8x16(mem::chunk::<u8, 16>(&src0_row, i)));
-        let s_hi = _mm256_cvtepu8_epi32(mem::load_u8x16(mem::chunk::<u8, 16>(&src0_row, i + 8)));
+        let s_lo = _mm256_cvtepu8_epi32(yukle16(dst, r0_off + i));
+        let s_hi = _mm256_cvtepu8_epi32(yukle16(dst, r0_off + i + 8));
 
         for (off, src_v) in [(i, s_lo), (i + 8, s_hi)] {
             let j = off + 1;
@@ -1103,13 +1097,10 @@ fn finish_filter2_avx2(
     }
 
     let rnd1 = _mm256_set1_epi32(1 << 7);
-    let mut src1_row = [0u8; HOR_STRIDE];
-    src1_row[..w].copy_from_slice(&dst[r1_off..r1_off + w]);
-
     let mut i = 0usize;
     while i < w {
-        let s_lo = _mm256_cvtepu8_epi32(mem::load_u8x16(mem::chunk::<u8, 16>(&src1_row, i)));
-        let s_hi = _mm256_cvtepu8_epi32(mem::load_u8x16(mem::chunk::<u8, 16>(&src1_row, i + 8)));
+        let s_lo = _mm256_cvtepu8_epi32(yukle16(dst, r1_off + i));
+        let s_hi = _mm256_cvtepu8_epi32(yukle16(dst, r1_off + i + 8));
 
         for (off, src_v) in [(i, s_lo), (i + 8, s_hi)] {
             let j = off + 1;
@@ -1157,12 +1148,10 @@ fn pack_i32x16_to_u8x16(d16: __m256i, v_lo: __m256i, v_hi: __m256i) -> __m128i {
 fn weighted_row1_avx2(dst: &mut [u8], off: usize, t1: &[i32], w: usize, w1: i32) {
     let w1_v = _mm256_set1_epi32(w1);
     let rnd = _mm256_set1_epi32(1 << 10);
-    let mut io_row = [0u8; HOR_STRIDE];
-    io_row[..w].copy_from_slice(&dst[off..off + w]);
-
+    // Satır yerinde: doğrudan yükleme, son parça kısmi saklama (satır kopyası yok).
     let mut i = 0usize;
     while i < w {
-        let d16 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&io_row, i)));
+        let d16 = _mm256_cvtepu8_epi16(yukle16(dst, off + i));
         let v_lo = _mm256_srai_epi32::<11>(_mm256_add_epi32(
             _mm256_mullo_epi32(mem::load_i32x8(mem::chunk::<i32, 8>(t1, i)), w1_v),
             rnd,
@@ -1172,11 +1161,9 @@ fn weighted_row1_avx2(dst: &mut [u8], off: usize, t1: &[i32], w: usize, w1: i32)
             rnd,
         ));
         let out = pack_i32x16_to_u8x16(d16, v_lo, v_hi);
-        mem::store_u8x16(mem::chunk_mut::<u8, 16>(&mut io_row, i), out);
+        mem::store_u8_kismi(dst, off + i, out, (w - i).min(16));
         i += 16;
     }
-
-    dst[off..off + w].copy_from_slice(&io_row[..w]);
 }
 
 #[target_feature(enable = "avx2")]
@@ -1199,12 +1186,9 @@ fn weighted2_avx2(
     for j in 0..h {
         let row = off + j * stride;
         let t = j * SGR_OUT_STRIDE;
-        let mut io_row = [0u8; HOR_STRIDE];
-        io_row[..w].copy_from_slice(&dst[row..row + w]);
-
         let mut i = 0usize;
         while i < w {
-            let d16 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(&io_row, i)));
+            let d16 = _mm256_cvtepu8_epi16(yukle16(dst, row + i));
             let v_lo = _mm256_srai_epi32::<11>(_mm256_add_epi32(
                 _mm256_add_epi32(
                     _mm256_mullo_epi32(mem::load_i32x8(mem::chunk::<i32, 8>(t1, t + i)), w0_v),
@@ -1220,11 +1204,9 @@ fn weighted2_avx2(
                 rnd,
             ));
             let out = pack_i32x16_to_u8x16(d16, v_lo, v_hi);
-            mem::store_u8x16(mem::chunk_mut::<u8, 16>(&mut io_row, i), out);
+            mem::store_u8_kismi(dst, row + i, out, (w - i).min(16));
             i += 16;
         }
-
-        dst[row..row + w].copy_from_slice(&io_row[..w]);
     }
 }
 

@@ -397,6 +397,40 @@ pub fn store_u8x16(dst: &mut [u8; 16], v: __m128i) {
     unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast::<__m128i>(), v) }
 }
 
+/// `v`'nin ilk `n ≤ 16` baytını `dst[at..at + n]`'e yazar: 16 ise tek saklama, değilse
+/// 8/4/2/1 baytlık saklamalar ve sabit kaydırmalar (yığın tamponu ve değişken boylu kopya yok;
+/// `n`'den sonraki baytlara dokunulmaz).
+#[target_feature(enable = "sse2")]
+#[inline]
+pub fn store_u8_kismi(dst: &mut [u8], at: usize, v: __m128i, n: usize) {
+    debug_assert!(n <= 16);
+    if n >= 16 {
+        store_u8x16(chunk_mut::<u8, 16>(dst, at), v);
+        return;
+    }
+    let (mut at, mut v) = (at, v);
+    if n & 8 != 0 {
+        store_u8x8(chunk_mut::<u8, 8>(dst, at), v);
+        v = core::arch::x86_64::_mm_srli_si128::<8>(v);
+        at += 8;
+    }
+    if n & 4 != 0 {
+        store_u8x4(chunk_mut::<u8, 4>(dst, at), v);
+        v = core::arch::x86_64::_mm_srli_si128::<4>(v);
+        at += 4;
+    }
+    let x = core::arch::x86_64::_mm_cvtsi128_si32(v) as u32;
+    if n & 2 != 0 {
+        dst[at..at + 2].copy_from_slice(&(x as u16).to_le_bytes());
+        at += 2;
+        if n & 1 != 0 {
+            dst[at] = (x >> 16) as u8;
+        }
+    } else if n & 1 != 0 {
+        dst[at] = x as u8;
+    }
+}
+
 /// Alt 64 bit lane'i 8 bayt olarak saklar (`movq`).
 #[target_feature(enable = "sse2")]
 #[inline]
