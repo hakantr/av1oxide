@@ -152,22 +152,28 @@ pub(crate) fn m4d_mt_kare_sayisi() -> u64 {
     M4D_MT_KARE.load(Ordering::Relaxed)
 }
 
-/// Kareler arası hatta (`n_fc > 1`) kare görev grafiği (`AV1OXIDE_M4E=1`; M4-E, varsayılan kapalı).
-pub(crate) fn m4e_acik() -> bool {
-    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| {
-        matches!(
-            std::env::var("AV1OXIDE_M4E").as_deref(),
-            Ok("1" | "2" | "3")
-        )
+/// M4-E kipi (`AV1OXIDE_M4E`): ayarsızken `2` (varsayılan açık); `0` kapatır (eski yol: iki geçiş /
+/// karo paralel). `1`: yalnız CDF'si kare başında bilinen kareler grafikte; `3`: CDF zinciri üreten
+/// büyük, az karolu kareler eski yolun iki geçişli bölünmesinde. Tanınmayan değer `0`dır.
+fn m4e_kip() -> u8 {
+    static K: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *K.get_or_init(|| match std::env::var("AV1OXIDE_M4E").as_deref() {
+        Err(_) | Ok("2") => 2,
+        Ok("1") => 1,
+        Ok("3") => 3,
+        Ok(_) => 0,
     })
 }
 
-/// `AV1OXIDE_M4E=2`: kare sonu CDF'si karo çözümüne bağlı (`refresh_context`) kareler de grafikte
-/// (varsayılan `1`: yalnız CDF'si kare başında bilinen kareler; ötekiler iki geçişli eski yolda).
+/// Kareler arası hatta (`n_fc > 1`) kare görev grafiği açık mı (varsayılan açık; `AV1OXIDE_M4E=0` kapatır).
+pub(crate) fn m4e_acik() -> bool {
+    m4e_kip() != 0
+}
+
+/// Kip `2`: kare sonu CDF'si karo çözümüne bağlı (`refresh_context`) kareler de grafikte
+/// (kip `1`: yalnız CDF'si kare başında bilinen kareler; ötekiler iki geçişli eski yolda).
 pub(crate) fn m4e_hepsi() -> bool {
-    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("AV1OXIDE_M4E").as_deref() == Ok("2"))
+    m4e_kip() == 2
 }
 
 /// M4-E: tmvs ızgarası SB satırı başına yayınlanır (`AV1OXIDE_M4E_TMVS=0` kapatır; dav1d `entropy_progress`).
@@ -182,11 +188,10 @@ pub(crate) fn m4e_on_gecis() -> bool {
     *K.get_or_init(|| std::env::var("AV1OXIDE_M4E_ONPASS").as_deref() == Ok("1"))
 }
 
-/// `AV1OXIDE_M4E=3`: CDF zinciri üreten kareler yalnız eski yolun iki geçişli bölünmesi (büyük, az karolu
+/// Kip `3`: CDF zinciri üreten kareler yalnız eski yolun iki geçişli bölünmesi (büyük, az karolu
 /// kareler) devredeyse eski yolda; ötekiler grafikte.
 pub(crate) fn m4e_iki_gecise_birak() -> bool {
-    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("AV1OXIDE_M4E").as_deref() == Ok("3"))
+    m4e_kip() == 3
 }
 
 /// Kare görev grafiğine uygun mu? (Çağıran: havuz paralel, iz/iki geçiş/erken yayın yok.)
@@ -236,6 +241,8 @@ pub(crate) fn m4e_graf_kosulu(
     let n_tiles = usize::from(hdr.tiling.rows) * usize::from(hdr.tiling.cols);
     let parallel_tiles = paralel && n_tiles > 1;
     m4e_acik()
+        // Zorlanmış iki geçişli çözüm (testler, `AV1OXIDE_M4_IKIGECIS=1`) eski yolu sınar.
+        && !matches!(super::iki_gecis::kip(), super::iki_gecis::Kip::Zorla)
         // Tek karolu karede paralellik yalnız süzgeçlerdedir; SB satırı boru hattı (eski yol) daha iyi.
         && n_tiles >= 2
         && (!(hdr.refresh_context && hdr.refresh_frame_flags != 0)

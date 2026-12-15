@@ -621,6 +621,7 @@ Production (`libyuv = ON`, system `libyuv 1913` NEON, `AUTOMATIC`) comparison an
 #### Resource Checks with Negligible Runtime Cost (`~0%` Impact)
 
 - Memory budget and frame dimension checks (`Config::allocation_limit`, `Config::frame_size_limit`) execute only during frame and buffer allocation rather than inside pixel or block loops; they have no measurable impact on frame decoding speed.
+- **Memory budget with inter-frame pipelining (`n_fc > 1`):** multi-threaded frames are decoded by a per-frame task graph (default; `AV1OXIDE_M4E=0` selects the previous two-pass / tile-parallel path). The graph reserves a worst-case upper bound derived from the frame header (tile geometry, in-loop filter strips, per-chain scratch) before the frame starts, so the allocation peak `P` measured in a budgeted run is larger than on the previous path (for example about 2.7 GB for 8K 10-bit at 16 threads and `max_frame_delay = 4`). The contract is unchanged: `P` is deterministic, `allocation_limit = Some(P)` decodes with identical output, and `Some(P - 1)` fails with `Error::BudgetExceeded { requested: P, .. }`. Callers that size `allocation_limit` from an earlier measurement should re-measure, or set `max_frame_delay = 1` / `AV1OXIDE_M4E=0` to keep the earlier footprint.
 
 #### Measured Technical Factors Behind the AV1 Runtime Difference (`~1.41×–1.68×`)
 

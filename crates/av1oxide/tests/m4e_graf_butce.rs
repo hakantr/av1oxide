@@ -6,7 +6,7 @@
 //! `BudgetExceeded` verir ve kare rezervasyonu aşımı (`kare_butce_asimlari`) artmaz.
 //!
 //! Ortam değişkeni süreç başında okunur (testler `unsafe` kullanamaz): test kendini
-//! `AV1OXIDE_M4E=2` ile alt süreçte yeniden çalıştırır.
+//! `AV1OXIDE_M4E=2` (grafik) ve `AV1OXIDE_M4E=0` (eski yol) ile alt süreçte yeniden çalıştırır.
 
 #![forbid(unsafe_code)]
 #![cfg(all(feature = "std", not(target_arch = "wasm32")))]
@@ -186,24 +186,28 @@ const COCUK: &str = "AV1OXIDE_M4E_GRAF_BUTCE_COCUK";
 
 #[test]
 fn m4e_graf_sinirli_kosu_belirlenimli() {
-    if std::env::var_os(COCUK).is_none() {
+    let Some(kip) = std::env::var_os(COCUK) else {
+        // İki yol da yaşar: grafik (varsayılan, `AV1OXIDE_M4E=2`) ve eski yol (`AV1OXIDE_M4E=0`).
         let exe = std::env::current_exe().expect("test ikilisi");
-        let durum = std::process::Command::new(exe)
-            .args([
-                "--exact",
-                "m4e_graf_sinirli_kosu_belirlenimli",
-                "--nocapture",
-            ])
-            .env("AV1OXIDE_M4E", "2")
-            .env(COCUK, "1")
-            .status()
-            .expect("alt süreç");
-        assert!(
-            durum.success(),
-            "AV1OXIDE_M4E=2 alt süreci başarısız: {durum:?}"
-        );
+        for kip in ["2", "0"] {
+            let durum = std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "m4e_graf_sinirli_kosu_belirlenimli",
+                    "--nocapture",
+                ])
+                .env("AV1OXIDE_M4E", kip)
+                .env(COCUK, kip)
+                .status()
+                .expect("alt süreç");
+            assert!(
+                durum.success(),
+                "AV1OXIDE_M4E={kip} alt süreci başarısız: {durum:?}"
+            );
+        }
         return;
-    }
+    };
+    let graf_beklenir = kip == "2";
     let mut sorunlar: Vec<String> = Vec::new();
     let mut graf_kare = 0u64;
     let asim0 = av1oxide::kare_butce_asimlari();
@@ -264,9 +268,13 @@ fn m4e_graf_sinirli_kosu_belirlenimli() {
         sorunlar.push("kare rezervasyonu (U) aşıldı".to_string());
     }
     // `msac-trace` özelliği açıkken izleme etkindir ve grafik hiç kullanılmaz (`trace_active`).
-    assert!(
-        cfg!(feature = "msac-trace") || graf_kare > 0,
-        "görev grafiği hiç kullanılmadı (akış bulunamadı?)"
-    );
+    if graf_beklenir {
+        assert!(
+            cfg!(feature = "msac-trace") || graf_kare > 0,
+            "görev grafiği hiç kullanılmadı (akış bulunamadı?)"
+        );
+    } else {
+        assert_eq!(graf_kare, 0, "AV1OXIDE_M4E=0: grafik kullanılmamalı");
+    }
     assert!(sorunlar.is_empty(), "{}", sorunlar.join("\n"));
 }
