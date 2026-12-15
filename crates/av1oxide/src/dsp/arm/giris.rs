@@ -372,6 +372,46 @@ pub(super) fn mc_warp_t<const BPC: u32>(
     unsafe { k::warp_neon::<BPC, true>(&mut [], tmp, ts, src, ss, abcd, mx, my) }
 }
 
+/// `warp8x8` 8 bpc DOTPROD girişi.
+pub(super) fn mc_warp_dot(
+    dst: &mut [u8],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
+    abcd: &[i16; 4],
+    mx: i32,
+    my: i32,
+    bd: BitDepth,
+    bdmax: u16,
+) {
+    if !k::warp_kabul::<8, false>(src.len(), ss, abcd, mx, my, dst.len(), ds, bd, bdmax) {
+        skaler_devri_say();
+        return (McDsp::scalar_for(bd).warp8x8)(dst, ds, src, ss, abcd, mx, my, bd, bdmax);
+    }
+    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `DotprodToken` ile (`mc::warp_dot_fn`) verilir; belirteç NEON + DOTPROD tespitinin kanıtıdır. (2) sınır: `warp_kabul` 15×15 okuma bölgesini + `MC_KUYRUK`'u, 8×8 hedefi ve filtre dizinlerinin `[0, 192]` aralığını denetledi; erişimler denetimlidir. (3) hizalama/takma ad: `dst` tek `&mut`, `src` `&`.
+    unsafe { k::warp_dot::<false>(dst, &mut [], ds, src, ss, abcd, mx, my) }
+}
+
+/// `warp8x8t` 8 bpc DOTPROD girişi.
+pub(super) fn mc_warp_t_dot(
+    tmp: &mut [i16],
+    ts: usize,
+    src: &[u8],
+    ss: usize,
+    abcd: &[i16; 4],
+    mx: i32,
+    my: i32,
+    bd: BitDepth,
+    bdmax: u16,
+) {
+    if !k::warp_kabul::<8, true>(src.len(), ss, abcd, mx, my, tmp.len(), ts, bd, bdmax) {
+        skaler_devri_say();
+        return (McDsp::scalar_for(bd).warp8x8t)(tmp, ts, src, ss, abcd, mx, my, bd, bdmax);
+    }
+    // SAFETY: (1) ISA: Bu köprünün adresi yalnız `DotprodToken` ile (`mc::warp_t_dot_fn`) verilir; belirteç NEON + DOTPROD tespitinin kanıtıdır. (2) sınır: `warp_kabul` 15×15 okuma bölgesini + `MC_KUYRUK`'u, 8×8 `tmp` hedefini ve filtre dizinlerini denetledi; erişimler denetimlidir. (3) hizalama/takma ad: `tmp` tek `&mut`, `src` `&`.
+    unsafe { k::warp_dot::<true>(&mut [], tmp, ts, src, ss, abcd, mx, my) }
+}
+
 /// `emu_edge` NEON girişi.
 pub(super) fn mc_emu_edge<const BPC: u32>(
     bw: usize,

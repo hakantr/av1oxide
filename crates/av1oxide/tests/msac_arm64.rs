@@ -132,7 +132,7 @@ fn f5d_msac_arm64_aday_ve_767_yuva_kurulumu() {
             "eksik ARM64 MSAC adayı: msac/{field}"
         );
     }
-    assert_eq!(ARM_ISA_CANDIDATES.len(), 785);
+    assert_eq!(ARM_ISA_CANDIDATES.len(), 787);
 
     let d_none = DspDispatch::select(CpuFlags::NONE);
     assert_eq!(d_none.msac_isa(), MsacIsa::Scalar);

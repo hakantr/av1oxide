@@ -86,7 +86,7 @@ const fn arm_neon_aday(family: &'static str, field: &'static str, bit_depth: u8)
     }
 }
 
-const ARM_DOTPROD_KARAR: &str = "varsayılan (P52 / F5b WP-08, aarch64 neon_dotprod): 8 bpc 8-tap mc/mct yatay geçişi kararlı vdotq_s32 (sdot) ile; DotprodToken yetki belirteciyle kapılanır, isa_rank 2 > neon 1 (rust_method: core::arch)";
+const ARM_DOTPROD_KARAR: &str = "varsayılan (P52 / F5b WP-08, aarch64 neon_dotprod): 8 bpc 8-tap mc/mct ve warp8x8/warp8x8t yatay geçişi kararlı vdotq_s32 (sdot) ile; DotprodToken yetki belirteciyle kapılanır, isa_rank 2 > neon 1 (rust_method: core::arch)";
 
 const fn arm_dotprod_aday(field: &'static str) -> IsaCandidate {
     IsaCandidate {
@@ -197,7 +197,7 @@ const RESIZE_NEON: [IsaCandidate; 3] = [
     arm_neon_aday("resize", "resize", 12),
 ];
 
-const F5B_MC_DOTPROD: [IsaCandidate; 18] = [
+const F5B_MC_DOTPROD: [IsaCandidate; 20] = [
     arm_dotprod_aday("mc[FILTER_2D_8TAP_REGULAR]"),
     arm_dotprod_aday("mc[FILTER_2D_8TAP_REGULAR_SMOOTH]"),
     arm_dotprod_aday("mc[FILTER_2D_8TAP_REGULAR_SHARP]"),
@@ -216,6 +216,8 @@ const F5B_MC_DOTPROD: [IsaCandidate; 18] = [
     arm_dotprod_aday("mct[FILTER_2D_8TAP_SMOOTH_REGULAR]"),
     arm_dotprod_aday("mct[FILTER_2D_8TAP_SMOOTH]"),
     arm_dotprod_aday("mct[FILTER_2D_8TAP_SMOOTH_SHARP]"),
+    arm_dotprod_aday("warp8x8"),
+    arm_dotprod_aday("warp8x8t"),
 ];
 
 /// P53 (`F5c`) ITX adayı (`neon`, alan `itx_alanlari::ITX_NEON_ALANLARI`).
@@ -430,15 +432,15 @@ const fn birlestir<const N: usize>() -> [IsaCandidate; N] {
     out
 }
 
-/// Toplam `aarch64` aday sayısı (`16` F5a + `156` MC NEON + `3` Resize NEON + `18` MC DOTPROD
-/// + `468` ITX NEON + `66` IPRED + `24` FG + `12` LF + `15` LR + `7` MSAC = `785` aday, `767` tekil yuva).
-const ARM_ADAY_SAYISI: usize = 16 + 3 * 52 + 3 + 18 + 3 * 156 + 3 * 22 + 3 * 8 + 3 * 4 + 15 + 7;
+/// Toplam `aarch64` aday sayısı (`16` F5a + `156` MC NEON + `3` Resize NEON + `20` MC DOTPROD
+/// + `468` ITX NEON + `66` IPRED + `24` FG + `12` LF + `15` LR + `7` MSAC = `787` aday, `767` tekil yuva).
+const ARM_ADAY_SAYISI: usize = 16 + 3 * 52 + 3 + 20 + 3 * 156 + 3 * 22 + 3 * 8 + 3 * 4 + 15 + 7;
 static ARM_ADAYLAR: [IsaCandidate; ARM_ADAY_SAYISI] = birlestir::<ARM_ADAY_SAYISI>();
 
-/// `aarch64` ISA adayları (`785` aday / `767` tekil `DspDispatch` yuvası):
+/// `aarch64` ISA adayları (`787` aday / `767` tekil `DspDispatch` yuvası):
 /// - `F5a` / `P51`: `F5-CDEF` (`12` yuva), `F5-REFMVS` (`3`), `F5-PAL` (`1`)
 /// - `F5b` / `P52` + `4.A.3`: `F5-MC` `neon` (`156` yuva: `96` temel + `60` ölçekli)
-///   + `resize` (`3` yuva) + `neon_dotprod` (`18` üst kademe adayı)
+///   + `resize` (`3` yuva) + `neon_dotprod` (`20` üst kademe adayı: 8-tap `mc`/`mct` + `warp8x8`/`warp8x8t`)
 /// - `F5c` / `P53`: `F5-ITX` `neon` (`468` yuva, `WHT_WHT` dâhil)
 /// - `F5d` / `P54` + `4.A.3`: `F5-IPRED` (`66`), `F5-FG` (`24`), `F5-LF` (`12`), `F5-LR` (`15`), `F5-MSAC` (`7`)
 pub const ARM_ISA_CANDIDATES: &[IsaCandidate] = &ARM_ADAYLAR;
@@ -585,11 +587,16 @@ fn mc_neon_entry(candidate: &IsaCandidate, neon: NeonToken) -> Option<IsaEntry> 
     }
 }
 
-/// `mc` 8 bpc DOTPROD yuva eşlemesi (yalnız 8-tap `mc[0..8]` / `mct[0..8]`, P52).
+/// `mc` 8 bpc DOTPROD yuva eşlemesi (8-tap `mc[0..8]` / `mct[0..8]`, P52; `warp8x8` / `warp8x8t`, F3).
 #[cfg(target_arch = "aarch64")]
 fn mc_dotprod_entry(candidate: &IsaCandidate, dot: DotprodToken) -> Option<IsaEntry> {
     if candidate.family != "mc" || candidate.bit_depth != 8 {
         return None;
+    }
+    match candidate.field {
+        "warp8x8" => return Some(IsaEntry::Warp(mc::warp_dot_fn(dot))),
+        "warp8x8t" => return Some(IsaEntry::WarpT(mc::warp_t_dot_fn(dot))),
+        _ => {}
     }
     let (prep, i) = mc_alan(candidate.field)?;
     if i >= mc::BILIN {

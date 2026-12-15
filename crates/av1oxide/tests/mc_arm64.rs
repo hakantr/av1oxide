@@ -42,13 +42,13 @@ fn p52_arm64_mc_aday_sayilari() {
     assert_eq!(resize, 3, "resize neon adayı: 8 / 10 / 12 bpc");
     assert_eq!(
         ARM_ISA_CANDIDATES.len(),
-        785,
-        "toplam ARM64 aday sayısı 785 (767 NEON + 18 DOTPROD) olmalı"
+        787,
+        "toplam ARM64 aday sayısı 787 (767 NEON + 20 DOTPROD) olmalı"
     );
     assert_eq!(
         dot.len(),
-        18,
-        "mc neon_dotprod adayı: 8 bpc mc[0..8] + mct[0..8]"
+        20,
+        "mc neon_dotprod adayı: 8 bpc mc[0..8] + mct[0..8] + warp8x8 + warp8x8t"
     );
     for c in &dot {
         assert_eq!(c.bit_depth, 8);
@@ -191,6 +191,13 @@ mod arm {
                 tam.slot_implementation(BitDepth::Ten, "mc", "mc[FILTER_2D_8TAP_SHARP]"),
                 "neon"
             );
+            for alan in ["warp8x8", "warp8x8t"] {
+                assert_eq!(
+                    tam.slot_implementation(BitDepth::Eight, "mc", alan),
+                    "neon_dotprod"
+                );
+                assert_eq!(tam.slot_implementation(BitDepth::Ten, "mc", alan), "neon");
+            }
         }
         let mc_neon = neon
             .slot_states()
@@ -204,7 +211,7 @@ mod arm {
             .filter(|s| s.key.family == "mc" && s.implementation == "neon_dotprod")
             .count();
         if tam.dotprod_token().is_some() {
-            assert_eq!(mc_dot, 18, "mc: 18 DOTPROD yuvası NEON'un üzerine yazmalı");
+            assert_eq!(mc_dot, 20, "mc: 20 DOTPROD yuvası NEON'un üzerine yazmalı");
         }
     }
 
@@ -788,10 +795,25 @@ mod arm {
     /// yalnız 0/255 içeren rastgele kaynaklarla rastgele afin parametreler (bileşenler %50 sıfır).
     #[test]
     fn f3_warp_8bpc_uc_deger_desenleri() {
-        let (neon, _, skaler) = tablolar();
+        let (neon, tam, skaler) = tablolar();
         let bd = BitDepth::Eight;
-        let (tn, ts): (McDsp, McDsp) =
-            (*neon.for_bit_depth(bd).mc(), *skaler.for_bit_depth(bd).mc());
+        let ts: McDsp = *skaler.for_bit_depth(bd).mc();
+        // NEON yuvası ve (varsa) DOTPROD yuvası (`sdot` yatay geçiş) ayrı ayrı.
+        for tablo in [&neon, &tam] {
+            f3_warp_8bpc_uc_deger_tablo(*tablo.for_bit_depth(bd).mc(), ts);
+        }
+        assert_eq!(
+            tam.slot_implementation(bd, "mc", "warp8x8"),
+            if tam.dotprod_token().is_some() {
+                "neon_dotprod"
+            } else {
+                "neon"
+            }
+        );
+    }
+
+    fn f3_warp_8bpc_uc_deger_tablo(tn: McDsp, ts: McDsp) {
+        let bd = BitDepth::Eight;
         let ss = 16usize;
         let src_len = 14 * ss + 15 + MC_KUYRUK;
         let karsilastir = |src: &[u8], abcd: &[i16; 4], mx: i32, my: i32| {

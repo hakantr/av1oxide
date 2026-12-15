@@ -4108,6 +4108,58 @@ fn warp_yatay8_i8(src: &[u8], off: usize, f: &[int8x8_t; 8], c80: uint8x16_t) ->
     vaddq_s16(vrshrq_n_s16::<3>(vpaddq_s16(r0, r1)), vdupq_n_s16(2048))
 }
 
+/// sdot için hazırlanmış warp sütun filtreleri: `lo03 = [f0[0..4], f1[0..4], f2[0..4], f3[0..4]]`,
+/// `hi03` aynı sütunların `4..8` baytları; `lo47` / `hi47` sütun 4..7.
+#[derive(Clone, Copy)]
+struct WarpDot {
+    lo03: int8x16_t,
+    hi03: int8x16_t,
+    lo47: int8x16_t,
+    hi47: int8x16_t,
+}
+
+#[target_feature(enable = "neon")]
+#[inline]
+fn warp_dot_filtre(t: i32, a: i32) -> WarpDot {
+    macro_rules! r {
+        ($x:literal) => {
+            load_u8x8(&WARP_FILTRE_U8[(64 + ((t + $x * a + 512) >> 10)) as usize])
+        };
+    }
+    let q01 = vreinterpretq_u32_u8(vcombine_u8(r!(0), r!(1)));
+    let q23 = vreinterpretq_u32_u8(vcombine_u8(r!(2), r!(3)));
+    let q45 = vreinterpretq_u32_u8(vcombine_u8(r!(4), r!(5)));
+    let q67 = vreinterpretq_u32_u8(vcombine_u8(r!(6), r!(7)));
+    WarpDot {
+        lo03: vreinterpretq_s8_u32(vuzp1q_u32(q01, q23)),
+        hi03: vreinterpretq_s8_u32(vuzp2q_u32(q01, q23)),
+        lo47: vreinterpretq_s8_u32(vuzp1q_u32(q45, q67)),
+        hi47: vreinterpretq_s8_u32(vuzp2q_u32(q45, q67)),
+    }
+}
+
+/// 8 bpc warp yatay satırı, `sdot` ile (sütun başına filtre; [`warp_yatay8_i8`] ile aynı sonuç).
+/// Kaynak `p ^ 0x80` işaretli bayt; `DOT_IDX` pencereleri; toplam `i32`'de (taşma yok).
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+fn warp_yatay8_sdot(
+    src: &[u8],
+    off: usize,
+    f: &WarpDot,
+    c80: uint8x16_t,
+    idx: &[uint8x16_t; 3],
+) -> int16x8_t {
+    let s = vreinterpretq_s8_u8(veorq_u8(load_u8x16(chunk(src, off)), c80));
+    let wa = vqtbl1q_s8(s, idx[0]);
+    let wb = vqtbl1q_s8(s, idx[1]);
+    let wc = vqtbl1q_s8(s, idx[2]);
+    let z = vdupq_n_s32(0);
+    let a03 = vdotq_s32(vdotq_s32(z, wa, f.lo03), wb, f.hi03);
+    let a47 = vdotq_s32(vdotq_s32(z, wb, f.lo47), wc, f.hi47);
+    let s16 = vcombine_s16(vmovn_s32(a03), vmovn_s32(a47));
+    vaddq_s16(vrshrq_n_s16::<3>(s16), vdupq_n_s16(2048))
+}
+
 /// 8 bpc warp yatay satırı, `a == 0` (bütün sütunlar aynı filtre `f`): `vmull_s8` / `vmlal_s8`
 /// birikimi (tap başına yayılmış katsayı). Ara toplamlar `Σ|f|·128 ≤ 28416` ile sınırlı.
 #[target_feature(enable = "neon")]
@@ -4126,86 +4178,129 @@ fn warp_yatay8_tek(src: &[u8], off: usize, f: int8x8_t, c80: uint8x16_t) -> int1
     vaddq_s16(vrshrq_n_s16::<3>(acc), vdupq_n_s16(2048))
 }
 
-/// Warp gövdesi (`T`: `warp8x8t`, `i16` çıktı). Sözleşme girişte denetlendi.
+/// 8 bpc warp yatay geçişi, `a == 0` (satırdaki bütün sütunlar aynı filtre; `b == 0`'da bütün
+/// satırlar da aynı filtre, bir kez yüklenir).
 #[target_feature(enable = "neon")]
-pub(super) fn warp_neon<const BPC: u32, const T: bool>(
-    dst: &mut [u8],
-    tmp: &mut [i16],
-    ds: usize,
-    src: &[u8],
-    ss: usize,
-    abcd: &[i16; 4],
-    mx: i32,
-    my: i32,
-) {
-    let ib = if BPC == 8 { 4 } else { 14 - BPC as i32 };
-    let [a, b, c, d] = abcd.map(i32::from);
-    let nh = vdupq_n_s32(-(7 - ib));
+#[inline]
+fn warp_yatay8_a0(src: &[u8], ss: usize, mx: i32, b: i32, mid: &mut [int16x8_t; 15]) {
     let c80 = vdupq_n_u8(0x80);
-    let c128 = vdup_n_u8(128);
-    let mut mid = [vdupq_n_s16(0); 15];
-    if BPC == 8 {
-        // `a == 0`: satırdaki bütün sütunlar aynı filtre; `b == 0`: bütün satırlar aynı filtreler.
-        let c80q = vdupq_n_u8(0x80);
-        let tek = |t: i32| {
-            vreinterpret_s8_u8(load_u8x8(
-                &WARP_FILTRE_U8[(64 + ((t + 512) >> 10)) as usize],
-            ))
-        };
-        match (a == 0, b == 0) {
-            (true, true) => {
-                let f = tek(mx);
-                for (r, m) in mid.iter_mut().enumerate() {
-                    *m = warp_yatay8_tek(src, r * ss, f, c80q);
-                }
-            }
-            (true, false) => {
-                for (r, m) in mid.iter_mut().enumerate() {
-                    *m = warp_yatay8_tek(src, r * ss, tek(mx + r as i32 * b), c80q);
-                }
-            }
-            (false, true) => {
-                let f = warp_filtre8_i8(mx, a);
-                for (r, m) in mid.iter_mut().enumerate() {
-                    *m = warp_yatay8_i8(src, r * ss, &f, c80q);
-                }
-            }
-            (false, false) => {
-                for (r, m) in mid.iter_mut().enumerate() {
-                    let f = warp_filtre8_i8(mx + r as i32 * b, a);
-                    *m = warp_yatay8_i8(src, r * ss, &f, c80q);
-                }
-            }
+    let tek = |t: i32| {
+        vreinterpret_s8_u8(load_u8x8(
+            &WARP_FILTRE_U8[(64 + ((t + 512) >> 10)) as usize],
+        ))
+    };
+    if b == 0 {
+        let f = tek(mx);
+        for (r, m) in mid.iter_mut().enumerate() {
+            *m = warp_yatay8_tek(src, r * ss, f, c80);
         }
     } else {
         for (r, m) in mid.iter_mut().enumerate() {
-            let k = warp_katsayi_vec!(mx + r as i32 * b, a, c80, c128);
-            let (pa, pb) = if BPC == 8 {
-                let v = load_u8x16(chunk(src, r * ss));
-                (
-                    vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))),
-                    vreinterpretq_s16_u16(vmovl_high_u8(v)),
-                )
-            } else {
-                (oku_p16(src, r * ss), oku_p16(src, r * ss + 16))
-            };
-            let mut lo = vmull_s16(vget_low_s16(pa), vget_low_s16(k[0]));
-            let mut hi = vmull_high_s16(pa, k[0]);
-            macro_rules! adim {
+            *m = warp_yatay8_tek(src, r * ss, tek(mx + r as i32 * b), c80);
+        }
+    }
+}
+
+/// 8 bpc warp yatay geçişi (NEON): `a == 0` → [`warp_yatay8_a0`]; aksi halde sütun başına
+/// `vmull_s8` + toplama ağacı, `b == 0`'da sütun filtreleri bir kez yüklenir.
+#[target_feature(enable = "neon")]
+#[inline]
+fn warp_yatay8_neon(src: &[u8], ss: usize, mx: i32, a: i32, b: i32, mid: &mut [int16x8_t; 15]) {
+    if a == 0 {
+        return warp_yatay8_a0(src, ss, mx, b, mid);
+    }
+    let c80 = vdupq_n_u8(0x80);
+    if b == 0 {
+        let f = warp_filtre8_i8(mx, a);
+        for (r, m) in mid.iter_mut().enumerate() {
+            *m = warp_yatay8_i8(src, r * ss, &f, c80);
+        }
+    } else {
+        for (r, m) in mid.iter_mut().enumerate() {
+            let f = warp_filtre8_i8(mx + r as i32 * b, a);
+            *m = warp_yatay8_i8(src, r * ss, &f, c80);
+        }
+    }
+}
+
+/// 8 bpc warp yatay geçişi (DOTPROD): `a == 0` → [`warp_yatay8_a0`]; aksi halde `sdot`
+/// ([`warp_yatay8_sdot`]), `b == 0`'da sütun filtreleri bir kez hazırlanır.
+#[target_feature(enable = "neon,dotprod")]
+#[inline]
+fn warp_yatay8_dot(src: &[u8], ss: usize, mx: i32, a: i32, b: i32, mid: &mut [int16x8_t; 15]) {
+    if a == 0 {
+        return warp_yatay8_a0(src, ss, mx, b, mid);
+    }
+    let c80 = vdupq_n_u8(0x80);
+    let idx = [
+        load_u8x16(&DOT_IDX[0]),
+        load_u8x16(&DOT_IDX[1]),
+        load_u8x16(&DOT_IDX[2]),
+    ];
+    if b == 0 {
+        let f = warp_dot_filtre(mx, a);
+        for (r, m) in mid.iter_mut().enumerate() {
+            *m = warp_yatay8_sdot(src, r * ss, &f, c80, &idx);
+        }
+    } else {
+        for (r, m) in mid.iter_mut().enumerate() {
+            let f = warp_dot_filtre(mx + r as i32 * b, a);
+            *m = warp_yatay8_sdot(src, r * ss, &f, c80, &idx);
+        }
+    }
+}
+
+/// 10 / 12 bpc warp yatay geçişi (`i16` piksel, 32 bit birikim).
+#[target_feature(enable = "neon")]
+#[inline]
+fn warp_yatay16<const BPC: u32>(
+    src: &[u8],
+    ss: usize,
+    mx: i32,
+    a: i32,
+    b: i32,
+    mid: &mut [int16x8_t; 15],
+) {
+    let ib = 14 - BPC as i32;
+    let nh = vdupq_n_s32(-(7 - ib));
+    let c80 = vdupq_n_u8(0x80);
+    let c128 = vdup_n_u8(128);
+    for (r, m) in mid.iter_mut().enumerate() {
+        let k = warp_katsayi_vec!(mx + r as i32 * b, a, c80, c128);
+        let (pa, pb) = (oku_p16(src, r * ss), oku_p16(src, r * ss + 16));
+        let mut lo = vmull_s16(vget_low_s16(pa), vget_low_s16(k[0]));
+        let mut hi = vmull_high_s16(pa, k[0]);
+        macro_rules! adim {
             ($($j:literal)*) => {$(
                 let e = vextq_s16::<$j>(pa, pb);
                 lo = vmlal_s16(lo, vget_low_s16(e), vget_low_s16(k[$j]));
                 hi = vmlal_high_s16(hi, e, k[$j]);
             )*};
         }
-            adim!(1 2 3 4 5 6 7);
-            *m = dar16(vrshlq_s32(lo, nh), vrshlq_s32(hi, nh));
-        }
+        adim!(1 2 3 4 5 6 7);
+        *m = dar16(vrshlq_s32(lo, nh), vrshlq_s32(hi, nh));
     }
+}
+
+/// Warp dikey geçişi ve yazım (`T`: `warp8x8t`, `i16` çıktı). `d == 0`'da sütun katsayıları bir
+/// kez hesaplanır.
+#[target_feature(enable = "neon")]
+#[inline]
+fn warp_dikey<const BPC: u32, const T: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    ds: usize,
+    mid: &[int16x8_t; 15],
+    c: i32,
+    d: i32,
+    my: i32,
+) {
+    let ib = if BPC == 8 { 4 } else { 14 - BPC as i32 };
+    let c80 = vdupq_n_u8(0x80);
+    let c128 = vdup_n_u8(128);
     let maxv = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
     let nv = vdupq_n_s32(-(7 + ib));
     let bias = vdupq_n_s32(if BPC == 8 { 0 } else { 8192 });
-    // `d == 0`: bütün çıktı satırları aynı sütun katsayılarını kullanır (bir kez hesaplanır).
     let k_sabit = if d == 0 {
         Some(warp_katsayi_vec!(my, c, c80, c128))
     } else {
@@ -4234,6 +4329,46 @@ pub(super) fn warp_neon<const BPC: u32, const T: bool>(
             yaz_u16(dst, y * ds, v, 8);
         }
     }
+}
+
+/// Warp gövdesi, NEON (`T`: `warp8x8t`, `i16` çıktı). Sözleşme girişte denetlendi.
+#[target_feature(enable = "neon")]
+pub(super) fn warp_neon<const BPC: u32, const T: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
+    abcd: &[i16; 4],
+    mx: i32,
+    my: i32,
+) {
+    let [a, b, c, d] = abcd.map(i32::from);
+    let mut mid = [vdupq_n_s16(0); 15];
+    if BPC == 8 {
+        warp_yatay8_neon(src, ss, mx, a, b, &mut mid);
+    } else {
+        warp_yatay16::<BPC>(src, ss, mx, a, b, &mut mid);
+    }
+    warp_dikey::<BPC, T>(dst, tmp, ds, &mid, c, d, my);
+}
+
+/// Warp gövdesi, 8 bpc DOTPROD (yatay geçiş `sdot`; dikey geçiş [`warp_neon`] ile ortak).
+#[target_feature(enable = "neon,dotprod")]
+pub(super) fn warp_dot<const T: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
+    abcd: &[i16; 4],
+    mx: i32,
+    my: i32,
+) {
+    let [a, b, c, d] = abcd.map(i32::from);
+    let mut mid = [vdupq_n_s16(0); 15];
+    warp_yatay8_dot(src, ss, mx, a, b, &mut mid);
+    warp_dikey::<8, T>(dst, tmp, ds, &mid, c, d, my);
 }
 
 /// `warp8x8` / `warp8x8t` sözleşmesi (`oge_bayt`: `warp8x8` 16 bpc'de 2, `warp8x8t` 1).
@@ -4278,6 +4413,18 @@ pub const fn warp_fn<const BPC: u32>(_neon: NeonToken) -> Warp8x8Fn {
 #[must_use]
 pub const fn warp_t_fn<const BPC: u32>(_neon: NeonToken) -> Warp8x8tFn {
     giris::mc_warp_t::<BPC>
+}
+
+/// `warp8x8` 8 bpc DOTPROD yuvası; yalnız [`DotprodToken`] ile.
+#[must_use]
+pub const fn warp_dot_fn(_dot: DotprodToken) -> Warp8x8Fn {
+    giris::mc_warp_dot
+}
+
+/// `warp8x8t` 8 bpc DOTPROD yuvası; yalnız [`DotprodToken`] ile.
+#[must_use]
+pub const fn warp_t_dot_fn(_dot: DotprodToken) -> Warp8x8tFn {
+    giris::mc_warp_t_dot
 }
 
 // ---------------------------------------------------------------------------
