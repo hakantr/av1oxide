@@ -53,7 +53,7 @@ use crate::dsp::mc::{
     karisim16_sozlesmesi, kenar_sozlesmesi, kenar16_sozlesmesi, simd_sozlesmesi, simd16_sozlesmesi,
     skaler_devri_say, warp_sozlesmesi, warp16_sozlesmesi,
 };
-use crate::dsp::mc_tables::{MC_SUBPEL_FILTERS, MC_WARP_FILTER, OBMC_MASKS};
+use crate::dsp::mc_tables::{MC_SUBPEL_FILTERS, MC_WARP_FILTER, N_WARP_FILTERS, OBMC_MASKS};
 use crate::frame::BitDepth;
 
 /// `s[at .. at + N]` sabit boyutlu dizi referansı; aşımda panik ([`crate::dsp::arm::mem`]
@@ -4056,6 +4056,54 @@ macro_rules! warp_katsayi_vec {
     }};
 }
 
+/// `MC_WARP_FILTER` satırlarının bayt kopyası (`vld1_u8` + `vreinterpret_s8_u8` ile `i8x8`).
+static WARP_FILTRE_U8: [[u8; 8]; N_WARP_FILTERS] = warp_filtre_u8();
+
+const fn warp_filtre_u8() -> [[u8; 8]; N_WARP_FILTERS] {
+    let mut t = [[0u8; 8]; N_WARP_FILTERS];
+    let mut i = 0;
+    while i < N_WARP_FILTERS {
+        let mut j = 0;
+        while j < 8 {
+            t[i][j] = MC_WARP_FILTER[i][j] as u8;
+            j += 1;
+        }
+        i += 1;
+    }
+    t
+}
+
+/// 8 bpc warp yatay satırı: `(Σ p·f + 4) >> 3`, 8 çıktı.
+///
+/// Piksel `p − 128` işaretli bayta indirgenir (`p ^ 0x80`); her çıktı için o sütunun filtresiyle
+/// `vmull_s8` (8 × `i16` çarpım), ardından `vpaddq_s16` ağacı (4 + 2 + 1). `Σ f = 128` olduğundan
+/// `Σ p·f = Σ (p − 128)·f + 16384`; `|Σ (p − 128)·f| ≤ 28369` ve ara ikili/dörtlü toplamlar
+/// `≤ 22766` (tablo taraması) `i16`'ya sığar. `(s + 16384 + 4) >> 3 = ((s + 4) >> 3) + 2048`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn warp_yatay8_i8(src: &[u8], off: usize, t: i32, a: i32, c80: uint8x16_t) -> int16x8_t {
+    let s = vreinterpretq_s8_u8(veorq_u8(load_u8x16(chunk(src, off)), c80));
+    let (lo, hi) = (vget_low_s8(s), vget_high_s8(s));
+    macro_rules! f {
+        ($x:literal) => {
+            vreinterpret_s8_u8(load_u8x8(
+                &WARP_FILTRE_U8[(64 + ((t + $x * a + 512) >> 10)) as usize],
+            ))
+        };
+    }
+    let p0 = vmull_s8(lo, f!(0));
+    let p1 = vmull_s8(vext_s8::<1>(lo, hi), f!(1));
+    let p2 = vmull_s8(vext_s8::<2>(lo, hi), f!(2));
+    let p3 = vmull_s8(vext_s8::<3>(lo, hi), f!(3));
+    let p4 = vmull_s8(vext_s8::<4>(lo, hi), f!(4));
+    let p5 = vmull_s8(vext_s8::<5>(lo, hi), f!(5));
+    let p6 = vmull_s8(vext_s8::<6>(lo, hi), f!(6));
+    let p7 = vmull_s8(vext_s8::<7>(lo, hi), f!(7));
+    let r0 = vpaddq_s16(vpaddq_s16(p0, p1), vpaddq_s16(p2, p3));
+    let r1 = vpaddq_s16(vpaddq_s16(p4, p5), vpaddq_s16(p6, p7));
+    vaddq_s16(vrshrq_n_s16::<3>(vpaddq_s16(r0, r1)), vdupq_n_s16(2048))
+}
+
 /// Warp gövdesi (`T`: `warp8x8t`, `i16` çıktı). Sözleşme girişte denetlendi.
 #[target_feature(enable = "neon")]
 pub(super) fn warp_neon<const BPC: u32, const T: bool>(
@@ -4074,28 +4122,35 @@ pub(super) fn warp_neon<const BPC: u32, const T: bool>(
     let c80 = vdupq_n_u8(0x80);
     let c128 = vdup_n_u8(128);
     let mut mid = [vdupq_n_s16(0); 15];
-    for (r, m) in mid.iter_mut().enumerate() {
-        let k = warp_katsayi_vec!(mx + r as i32 * b, a, c80, c128);
-        let (pa, pb) = if BPC == 8 {
-            let v = load_u8x16(chunk(src, r * ss));
-            (
-                vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))),
-                vreinterpretq_s16_u16(vmovl_high_u8(v)),
-            )
-        } else {
-            (oku_p16(src, r * ss), oku_p16(src, r * ss + 16))
-        };
-        let mut lo = vmull_s16(vget_low_s16(pa), vget_low_s16(k[0]));
-        let mut hi = vmull_high_s16(pa, k[0]);
-        macro_rules! adim {
+    if BPC == 8 {
+        let c80q = vdupq_n_u8(0x80);
+        for (r, m) in mid.iter_mut().enumerate() {
+            *m = warp_yatay8_i8(src, r * ss, mx + r as i32 * b, a, c80q);
+        }
+    } else {
+        for (r, m) in mid.iter_mut().enumerate() {
+            let k = warp_katsayi_vec!(mx + r as i32 * b, a, c80, c128);
+            let (pa, pb) = if BPC == 8 {
+                let v = load_u8x16(chunk(src, r * ss));
+                (
+                    vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(v))),
+                    vreinterpretq_s16_u16(vmovl_high_u8(v)),
+                )
+            } else {
+                (oku_p16(src, r * ss), oku_p16(src, r * ss + 16))
+            };
+            let mut lo = vmull_s16(vget_low_s16(pa), vget_low_s16(k[0]));
+            let mut hi = vmull_high_s16(pa, k[0]);
+            macro_rules! adim {
             ($($j:literal)*) => {$(
                 let e = vextq_s16::<$j>(pa, pb);
                 lo = vmlal_s16(lo, vget_low_s16(e), vget_low_s16(k[$j]));
                 hi = vmlal_high_s16(hi, e, k[$j]);
             )*};
         }
-        adim!(1 2 3 4 5 6 7);
-        *m = dar16(vrshlq_s32(lo, nh), vrshlq_s32(hi, nh));
+            adim!(1 2 3 4 5 6 7);
+            *m = dar16(vrshlq_s32(lo, nh), vrshlq_s32(hi, nh));
+        }
     }
     let maxv = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
     let nv = vdupq_n_s32(-(7 + ib));

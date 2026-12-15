@@ -782,6 +782,71 @@ mod arm {
         assert_eq!(skaler_devir_sayisi(), devir0);
     }
 
+    /// 8 bpc `warp8x8` / `warp8x8t` uç değerleri: her filtre satırı (`a = b = 0`, `mx` satırı seçer)
+    /// en büyük artı ve eksi toplamı veren 0/255 deseniyle (NEON yatay geçişi `p − 128` işaretli
+    /// bayt çarpımı ve `i16` toplama ağacı kullanır; taşma sınırı bu desenlerde zorlanır), ayrıca
+    /// yalnız 0/255 içeren rastgele kaynaklarla rastgele afin parametreler.
+    #[test]
+    fn f3_warp_8bpc_uc_deger_desenleri() {
+        let (neon, _, skaler) = tablolar();
+        let bd = BitDepth::Eight;
+        let (tn, ts): (McDsp, McDsp) =
+            (*neon.for_bit_depth(bd).mc(), *skaler.for_bit_depth(bd).mc());
+        let ss = 16usize;
+        let src_len = 14 * ss + 15 + MC_KUYRUK;
+        let karsilastir = |src: &[u8], abcd: &[i16; 4], mx: i32, my: i32| {
+            let ds = 8usize;
+            let mut d_ref = vec![0u8; 64];
+            let mut d = vec![0u8; 64];
+            (ts.warp8x8)(&mut d_ref, ds, src, ss, abcd, mx, my, bd, 255);
+            (tn.warp8x8)(&mut d, ds, src, ss, abcd, mx, my, bd, 255);
+            assert_eq!(d, d_ref, "warp8x8 abcd={abcd:?} mx={mx} my={my}");
+            let mut t_ref = vec![0i16; 64];
+            let mut t = vec![0i16; 64];
+            (ts.warp8x8t)(&mut t_ref, 8, src, ss, abcd, mx, my, bd, 255);
+            (tn.warp8x8t)(&mut t, 8, src, ss, abcd, mx, my, bd, 255);
+            assert_eq!(t, t_ref, "warp8x8t abcd={abcd:?} mx={mx} my={my}");
+        };
+        let mut satir = 0usize;
+        for idx in 0..av1oxide::dsp::mc_tables::N_WARP_FILTERS {
+            let f = av1oxide::dsp::mc_tables::MC_WARP_FILTER[idx];
+            let mx = (idx as i32 - 64) * 1024;
+            let abcd = [0i16; 4];
+            if !av1oxide::dsp::mc::warp_indeksleri_icinde(&abcd, mx, 0) {
+                continue;
+            }
+            satir += 1;
+            for isaret in [true, false] {
+                // Desen 8'lik dönemle tekrarlanır: 0. sütunun penceresi (`0..8`) en kötü toplamı
+                // görür; öteki sütunlar aynı filtreyi kaydırılmış desenle sınar.
+                let src: Vec<u8> = (0..src_len)
+                    .map(|i| {
+                        let k = (i % ss) % 8;
+                        if (f[k] > 0) == isaret { 255 } else { 0 }
+                    })
+                    .collect();
+                karsilastir(&src, &abcd, mx, 0);
+            }
+        }
+        assert!(satir > 150, "denenen filtre satırı: {satir}");
+        let mut r = Rng(0x0ff0_55aa_1234_9876);
+        let mut gecerli = 0usize;
+        for _ in 0..2000 {
+            let abcd: [i16; 4] = core::array::from_fn(|_| (r.aralik(2049) as i32 - 1024) as i16);
+            let mx = r.aralik(8192) as i32 - 4096;
+            let my = r.aralik(8192) as i32 - 4096;
+            if !av1oxide::dsp::mc::warp_indeksleri_icinde(&abcd, mx, my) {
+                continue;
+            }
+            gecerli += 1;
+            let src: Vec<u8> = (0..src_len)
+                .map(|_| if r.aralik(2) == 0 { 0 } else { 255 })
+                .collect();
+            karsilastir(&src, &abcd, mx, my);
+        }
+        assert!(gecerli > 1000, "geçerli warp örneği: {gecerli}");
+    }
+
     /// `emu_edge` (rastgele konum/boyut, negatif ve taşan koordinatlar).
     #[test]
     fn p52_emu_edge_8_10_12bpc_bit_exact_sentinel() {
