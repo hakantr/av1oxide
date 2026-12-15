@@ -1350,7 +1350,7 @@ fn z1_yazmac_avx2<const W: usize>(
 }
 
 #[target_feature(enable = "avx2")]
-fn ipred_z1_avx2_giris(
+pub(super) fn ipred_z1_avx2_giris(
     dst: &mut [u8],
     stride: usize,
     edge: Edge<'_>,
@@ -1661,7 +1661,7 @@ fn z2_pencere_avx2<const W: usize>(
 }
 
 #[target_feature(enable = "avx2")]
-fn ipred_z2_avx2_giris(
+pub(super) fn ipred_z2_avx2_giris(
     dst: &mut [u8],
     stride: usize,
     edge: Edge<'_>,
@@ -1997,7 +1997,7 @@ fn z3_yazmac_avx2<const W: usize>(
 }
 
 #[target_feature(enable = "avx2")]
-fn ipred_z3_avx2_giris(
+pub(super) fn ipred_z3_avx2_giris(
     dst: &mut [u8],
     stride: usize,
     edge: Edge<'_>,

@@ -1275,6 +1275,11 @@ fn ipred_z1_avx512_giris(
     if width == 4 && height == 4 && edge.bytes.len() >= edge.topleft + 16 {
         return z1_4x4_8bpc_avx512(dst, stride, edge, angle);
     }
+    // Küçük bloklar: AVX2 yazmaç kenarlı yol (kenar ≤ 32 bayt yazmaçta; ara tampon,
+    // kopya ve yazma→yükleme iletim duraksaması yok).
+    if width == 4 || (width == 8 && height <= 16) {
+        return super::ipred::ipred_z1_avx2_giris(dst, stride, edge, width, height, angle);
+    }
     let is_sm = (angle >> 9) & 1 == 1;
     let enable = (angle >> 10) != 0;
     let base_angle = angle & 511;
@@ -2099,6 +2104,10 @@ fn ipred_z3_avx512_giris(
 ) {
     if width == 4 && height == 4 && edge.topleft >= 8 && edge.bytes.len() >= edge.topleft + 8 {
         return z3_4x4_8bpc_avx512(dst, stride, edge, angle);
+    }
+    // Küçük bloklar: AVX2 yazmaç kenarlı yol (bkz. `ipred_z1_avx512_giris`).
+    if (width == 4 || width == 8 || width == 16) && width + height <= 32 {
+        return super::ipred::ipred_z3_avx2_giris(dst, stride, edge, width, height, angle);
     }
     let is_sm = (angle >> 9) & 1 == 1;
     let enable = (angle >> 10) != 0;
