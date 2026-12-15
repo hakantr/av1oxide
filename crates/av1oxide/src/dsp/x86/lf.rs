@@ -42,7 +42,9 @@ use crate::dsp::lf::{
     BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
     SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
 };
-use crate::dsp::x86::lf_genis::{Birimler, lpf_h_genis_avx2, lpf_v_genis_avx2};
+use crate::dsp::x86::lf_genis::{
+    SeviyeTablo, birim_kur, lpf_h_genis_avx2, lpf_v_genis_avx2, seviye8_satir, seviye8_sutun,
+};
 use crate::dsp::x86::mem;
 
 /// 8 bpc `loop_filter_sb[plane][dir]` AVX2 kurucusu (`D02703`, `D02709`,
@@ -1258,6 +1260,7 @@ fn lpf_h_sb_avx2_giris<const PLANE: usize, K: MaskeKaynagi>(
     let mut n = 0usize;
     let mut max_wd = 0usize;
     let max_v = if PLANE == 0 { 3 } else { 2 };
+    let tab = SeviyeTablo::yeni(lut);
     let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
     while let Some((gx, gy0, nrow, kd)) = gezgin.sonraki() {
         let mut bitler = kd.hepsi();
@@ -1271,27 +1274,17 @@ fn lpf_h_sb_avx2_giris<const PLANE: usize, K: MaskeKaynagi>(
                 let nu = (nrow - s).min(8);
                 let parca = (bitler >> s) & ((1u32 << nu) - 1);
                 if parca != 0 && nu >= 4 {
-                    let mut b = Birimler::default();
-                    let mut it = parca;
-                    while it != 0 {
-                        let u = it.trailing_zeros() as usize;
-                        it &= it - 1;
-                        let gy = gy0 + s + u;
-                        let v = kd.kod(s + u);
-                        if v == 0 || v > max_v {
-                            continue;
-                        }
-                        let l = level_or(
-                            level,
-                            gy * lvl_stride + gx,
-                            gy * lvl_stride + gx - 1,
-                            lvl_idx,
-                        );
-                        if l == 0 || l >= 64 {
-                            continue;
-                        }
-                        b.koy(u, v, l, lut);
-                    }
+                    // Birim değerleri SIMD ile (kod bitleri, seviye, `E`/`I`/`H` tablosu).
+                    let um = (1u32 << nu) - 1;
+                    let w = [
+                        (kd.0[0] >> s) & um,
+                        (kd.0[1] >> s) & um,
+                        (kd.0[2] >> s) & um,
+                    ];
+                    let at = (gy0 + s) * lvl_stride + gx;
+                    let lc = seviye8_sutun(level, at, lvl_stride, lvl_idx, nu);
+                    let lp = seviye8_sutun(level, at - 1, lvl_stride, lvl_idx, nu);
+                    let b = birim_kur::<PLANE>(w, lc, lp, false, &tab);
                     if lpf_h_genis_avx2::<PLANE>(dst, stride, 4 * gx, 4 * (gy0 + s), &b, nu) {
                         bitler &= !(parca << s);
                     }
@@ -1366,6 +1359,7 @@ fn lpf_v_sb_avx2_giris<const PLANE: usize, K: MaskeKaynagi>(
 ) {
     let mut batch = Batch4::default();
     let max_v = if PLANE == 0 { 3 } else { 2 };
+    let tab = SeviyeTablo::yeni(lut);
     for gy in y0..y0 + count {
         if gy == 0 {
             continue;
@@ -1382,31 +1376,17 @@ fn lpf_v_sb_avx2_giris<const PLANE: usize, K: MaskeKaynagi>(
                 let nu = (ncols - s).min(8);
                 let parca = (bitler >> s) & ((1u32 << nu) - 1);
                 if parca != 0 && nu >= 4 {
-                    let mut b = Birimler::default();
-                    let mut it = parca;
-                    while it != 0 {
-                        let u = it.trailing_zeros() as usize;
-                        it &= it - 1;
-                        let gx = gx0 + s + u;
-                        let v = kd.kod(s + u);
-                        if v == 0 || v > max_v {
-                            continue;
-                        }
-                        // Kenar başına yolla aynı: ilk satırdaki wd16 kenarı atlanır.
-                        if gy == 1 && edge_wd::<PLANE>(v) > 8 {
-                            continue;
-                        }
-                        let l = level_or(
-                            level,
-                            gy * lvl_stride + gx,
-                            (gy - 1) * lvl_stride + gx,
-                            lvl_idx,
-                        );
-                        if l == 0 || l >= 64 {
-                            continue;
-                        }
-                        b.koy(u, v, l, lut);
-                    }
+                    // Birim değerleri SIMD ile; kenar başına yolla aynı: ilk satırdaki wd16
+                    // kenarı atlanır.
+                    let um = (1u32 << nu) - 1;
+                    let w = [
+                        (kd.0[0] >> s) & um,
+                        (kd.0[1] >> s) & um,
+                        (kd.0[2] >> s) & um,
+                    ];
+                    let lc = seviye8_satir(level, gy * lvl_stride + gx0 + s, lvl_idx);
+                    let lp = seviye8_satir(level, (gy - 1) * lvl_stride + gx0 + s, lvl_idx);
+                    let b = birim_kur::<PLANE>(w, lc, lp, gy == 1, &tab);
                     if lpf_v_genis_avx2::<PLANE>(dst, stride, 4 * gy, 4 * (gx0 + s), &b, nu) {
                         bitler &= !(parca << s);
                     }

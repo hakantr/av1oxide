@@ -14,61 +14,182 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_cvtsi64_si128, _mm_setzero_si128, _mm256_add_epi16, _mm256_adds_epi8,
-    _mm256_adds_epu8, _mm256_and_si256, _mm256_andnot_si256, _mm256_blendv_epi8,
-    _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
-    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_maddubs_epi16, _mm256_min_epu8,
-    _mm256_mulhrs_epi16, _mm256_or_si256, _mm256_packus_epi16, _mm256_set1_epi8, _mm256_set1_epi16,
-    _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16,
-    _mm256_srai_epi16, _mm256_srli_epi16, _mm256_sub_epi16, _mm256_subs_epi8, _mm256_subs_epu8,
-    _mm256_testz_si256, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32,
-    _mm256_unpackhi_epi64, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
-    _mm256_unpacklo_epi64, _mm256_xor_si256,
+    __m128i, __m256i, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8,
+    _mm_cvtsi64_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setr_epi8,
+    _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_unpacklo_epi32, _mm_xor_si128,
+    _mm256_add_epi16, _mm256_adds_epi8, _mm256_adds_epu8, _mm256_and_si256, _mm256_andnot_si256,
+    _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_castsi128_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_extracti128_si256, _mm256_inserti128_si256,
+    _mm256_maddubs_epi16, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_or_si256,
+    _mm256_packus_epi16, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setr_epi8,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srai_epi16,
+    _mm256_srli_epi16, _mm256_sub_epi16, _mm256_subs_epi8, _mm256_subs_epu8, _mm256_testz_si256,
+    _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64,
+    _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+    _mm256_xor_si256,
 };
 
 use crate::dsp::lf::LimLut;
 use crate::dsp::x86::mem;
 
-/// Bir parçanın (en çok 8 birim) birim başına değerleri. Etkin olmayan birimin
-/// `kod`u 0'dır (süzülmez).
-#[derive(Clone, Copy, Default)]
-pub(super) struct Birimler {
-    /// Kenar kodu (0 = yok, 1/2/3 = sınıf; kroma en çok 2).
-    pub kod: [u8; 8],
-    /// `E` eşiği (`lut.e[l]`).
-    pub e: [u8; 8],
-    /// `I` eşiği (`lut.i[l]`).
-    pub i: [u8; 8],
-    /// `H` eşiği (`l >> 4`).
-    pub h: [u8; 8],
+/// Birim değerleri yazmaçta (alt 8 bayt, birim başına bir bayt) ve en büyük kod.
+#[derive(Clone, Copy)]
+pub(super) struct BirimVek {
+    kod: __m128i,
+    e: __m128i,
+    i: __m128i,
+    h: __m128i,
+    en: u8,
 }
 
-impl Birimler {
-    /// `u`. birimi `kod` ve seviye `l` (`1..64`) ile etkinleştirir.
-    #[inline(always)]
-    pub fn koy(&mut self, u: usize, kod: u8, l: usize, lut: &LimLut) {
-        self.kod[u] = kod;
-        self.e[u] = lut.e[l].clamp(0, 255) as u8;
-        self.i[u] = lut.i[l].clamp(0, 255) as u8;
-        self.h[u] = (l >> 4) as u8;
-    }
+/// Seviye → `E`/`I` bayt tabloları (seviye `< 64`); `pshufb` aramaları için.
+pub(super) struct SeviyeTablo {
+    e: [u8; 64],
+    i: [u8; 64],
+}
 
-    /// En büyük kod (0 = parçada süzülecek kenar yok).
-    #[inline(always)]
-    fn en_buyuk(&self) -> u8 {
-        let mut m = 0;
-        for &k in &self.kod {
-            m = m.max(k);
+impl SeviyeTablo {
+    /// `lut`'tan (değerler `0..=255`'e kırpılır).
+    pub(super) fn yeni(lut: &LimLut) -> Self {
+        let mut e = [0u8; 64];
+        let mut i = [0u8; 64];
+        for l in 0..64 {
+            e[l] = lut.e[l].clamp(0, 255) as u8;
+            i[l] = lut.i[l].clamp(0, 255) as u8;
         }
-        m
+        Self { e, i }
     }
+}
+
+/// SIMD birim kurulumu (dav1d `lpf_*_sb` giriş yöntemi): `w` parçanın sınıf bitleri
+/// (bit `u` = birim `u < 8`), `lc`/`lp` birimlerin kendi ve komşu seviyeleri (alt 8 bayt).
+/// Kenar başına yolla aynı süzme: kod `1..=max_v`, seviye `l = lc ≠ 0 ? lc : lp`,
+/// `0 < l < 64`; `wd16_yok` ise luma wd16 (kod 3) birimleri atlanır.
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) fn birim_kur<const PLANE: usize>(
+    w: [u32; 3],
+    lc: __m128i,
+    lp: __m128i,
+    wd16_yok: bool,
+    t: &SeviyeTablo,
+) -> BirimVek {
+    let z = _mm_setzero_si128();
+    let hepsi = _mm_cmpeq_epi8(z, z);
+    let sec = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0);
+    let bit = |b: u32| {
+        let v = _mm_set1_epi8(b as u8 as i8);
+        _mm_xor_si128(_mm_cmpeq_epi8(_mm_and_si128(v, sec), z), hepsi)
+    };
+    let k = _mm_or_si128(
+        _mm_or_si128(
+            _mm_and_si128(bit(w[0]), _mm_set1_epi8(1)),
+            _mm_and_si128(bit(w[1]), _mm_set1_epi8(2)),
+        ),
+        _mm_and_si128(bit(w[2]), _mm_set1_epi8(3)),
+    );
+    let max_v: i8 = if PLANE == 0 { 3 } else { 2 };
+    let l = _mm_or_si128(lc, _mm_and_si128(lp, _mm_cmpeq_epi8(lc, z)));
+    let l_gecerli = _mm_andnot_si128(
+        _mm_cmpeq_epi8(l, z),
+        _mm_cmpeq_epi8(_mm_min_epu8(l, _mm_set1_epi8(63)), l),
+    );
+    let mut gecerli = _mm_and_si128(
+        l_gecerli,
+        _mm_cmpeq_epi8(_mm_min_epu8(k, _mm_set1_epi8(max_v)), k),
+    );
+    if PLANE == 0 && wd16_yok {
+        gecerli = _mm_andnot_si128(_mm_cmpeq_epi8(k, _mm_set1_epi8(3)), gecerli);
+    }
+    let kod = _mm_and_si128(k, gecerli);
+    let hi = _mm_and_si128(_mm_srli_epi16::<4>(l), _mm_set1_epi8(0x0F));
+    let ara = |tab: &[u8; 64]| {
+        let mut r = z;
+        for q in 0..4 {
+            let tq = _mm_shuffle_epi8(mem::load_u8x16(mem::chunk::<u8, 16>(tab, 16 * q)), l);
+            r = _mm_or_si128(
+                r,
+                _mm_and_si128(tq, _mm_cmpeq_epi8(hi, _mm_set1_epi8(q as i8))),
+            );
+        }
+        r
+    };
+    let m3 = _mm_movemask_epi8(_mm_cmpeq_epi8(kod, _mm_set1_epi8(3))) & 0xFF;
+    let m2 = _mm_movemask_epi8(_mm_cmpeq_epi8(kod, _mm_set1_epi8(2))) & 0xFF;
+    let m0 = _mm_movemask_epi8(_mm_cmpeq_epi8(kod, z)) & 0xFF;
+    let en = if m3 != 0 {
+        3
+    } else if m2 != 0 {
+        2
+    } else if m0 != 0xFF {
+        1
+    } else {
+        0
+    };
+    BirimVek {
+        kod,
+        e: ara(&t.e),
+        i: ara(&t.i),
+        h: hi,
+        en,
+    }
+}
+
+/// Bir satırdaki 8 ardışık birimin seviyeleri (`level[at + u][idx]`, alt 8 bayt): sınır
+/// içindeyse iki 16 baytlık yükleme ve `pshufb`, değilse skaler.
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) fn seviye8_satir(level: &[[u8; 4]], at: usize, idx: usize) -> __m128i {
+    let idx = idx & 3;
+    let flat = level.as_flattened();
+    if at * 4 + 32 <= flat.len() {
+        let sec = _mm_add_epi8(
+            _mm_setr_epi8(
+                0, 4, 8, 12, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128,
+            ),
+            _mm_set1_epi8(idx as i8),
+        );
+        let a = _mm_shuffle_epi8(mem::load_u8x16(mem::chunk::<u8, 16>(flat, at * 4)), sec);
+        let b = _mm_shuffle_epi8(
+            mem::load_u8x16(mem::chunk::<u8, 16>(flat, at * 4 + 16)),
+            sec,
+        );
+        _mm_unpacklo_epi32(a, b)
+    } else {
+        let mut t = [0u8; 8];
+        for (u, v) in t.iter_mut().enumerate() {
+            if let Some(e) = level.get(at + u) {
+                *v = e[idx];
+            }
+        }
+        _mm_cvtsi64_si128(i64::from_le_bytes(t))
+    }
+}
+
+/// Bir sütundaki `nu` (`≤ 8`) birimin seviyeleri (`level[at + u·adim][idx]`, alt 8 bayt).
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) fn seviye8_sutun(
+    level: &[[u8; 4]],
+    at: usize,
+    adim: usize,
+    idx: usize,
+    nu: usize,
+) -> __m128i {
+    let idx = idx & 3;
+    let mut t = [0u8; 8];
+    for (u, v) in t.iter_mut().enumerate().take(nu) {
+        if let Some(e) = level.get(at + u * adim) {
+            *v = e[idx];
+        }
+    }
+    _mm_cvtsi64_si128(i64::from_le_bytes(t))
 }
 
 /// `[u0×4, u1×4, u2×4, u3×4 | u4×4, …, u7×4]`: birim değerini dört piksel şeridine yayar.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn yay(v: &[u8; 8]) -> __m256i {
-    let x = _mm_cvtsi64_si128(i64::from_le_bytes(*v));
+fn yay(x: __m128i) -> __m256i {
     let idx = _mm256_setr_epi8(
         0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 6, 6, 7, 7,
         7, 7,
@@ -471,10 +592,10 @@ pub(super) fn lpf_v_genis_avx2<const PLANE: usize>(
     stride: usize,
     row: usize,
     x0: usize,
-    b: &Birimler,
+    b: &BirimVek,
     n_units: usize,
 ) -> bool {
-    let en = b.en_buyuk();
+    let en = b.en;
     if en == 0 {
         return true;
     }
@@ -497,10 +618,10 @@ pub(super) fn lpf_v_genis_avx2<const PLANE: usize>(
     if son > dst.len() {
         return false;
     }
-    let e = yay(&b.e);
-    let iv = yay(&b.i);
-    let h = yay(&b.h);
-    let (act, wide, w16) = maskeler::<PLANE>(yay(&b.kod));
+    let e = yay(b.e);
+    let iv = yay(b.i);
+    let h = yay(b.h);
+    let (act, wide, w16) = maskeler::<PLANE>(yay(b.kod));
     let z = _mm256_setzero_si256();
     let first = 7 - back;
     let last = 8 + fwd;
@@ -580,10 +701,10 @@ pub(super) fn lpf_h_genis_avx2<const PLANE: usize>(
     stride: usize,
     x: usize,
     row0: usize,
-    b: &Birimler,
+    b: &BirimVek,
     n_units: usize,
 ) -> bool {
-    if b.en_buyuk() == 0 {
+    if b.en == 0 {
         return true;
     }
     let n_rows = 4 * n_units;
@@ -599,10 +720,10 @@ pub(super) fn lpf_h_genis_avx2<const PLANE: usize>(
     if son > dst.len() {
         return false;
     }
-    let e = yay(&b.e);
-    let iv = yay(&b.i);
-    let h = yay(&b.h);
-    let (act, wide, w16) = maskeler::<PLANE>(yay(&b.kod));
+    let e = yay(b.e);
+    let iv = yay(b.i);
+    let h = yay(b.h);
+    let (act, wide, w16) = maskeler::<PLANE>(yay(b.kod));
     let base = row0 * stride + x - 8;
     let satir = |j: usize| mem::load_u8x16(mem::chunk::<u8, 16>(dst, base + j * stride));
     let z = _mm256_setzero_si256();
