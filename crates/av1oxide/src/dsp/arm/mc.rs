@@ -3531,6 +3531,66 @@ fn bilesik8_dar<const TUR: u8>(t: int16x8_t) -> uint8x8_t {
     }
 }
 
+/// 8 bpc 16 piksellik bileşik öbek ([`bilesik8_u8`] × 2, daraltılmış).
+#[target_feature(enable = "neon")]
+#[inline]
+fn bilesik8_16<const TUR: u8>(
+    tmp1: &[i16],
+    tmp2: &[i16],
+    mask: &[u8],
+    i: usize,
+    wc: int16x8_t,
+) -> uint8x16_t {
+    let t0 = bilesik8_u8::<TUR>(tmp1, tmp2, mask, i, wc);
+    let t1 = bilesik8_u8::<TUR>(tmp1, tmp2, mask, i + 8, wc);
+    vcombine_u8(bilesik8_dar::<TUR>(t0), bilesik8_dar::<TUR>(t1))
+}
+
+/// 8 bpc bileşik gövdesi, genişliğe göre monomorf (`W` ∈ {4, 8, 16, 32, 64, 128}; satır içi
+/// 16'lık öbekler derleme zamanında açılır; w = 8 iki, w = 4 dört satır birlikte).
+#[target_feature(enable = "neon")]
+#[inline(never)]
+fn bilesik8_w<const TUR: u8, const W: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp1: &[i16],
+    tmp2: &[i16],
+    mask: &[u8],
+    h: usize,
+    wc: int16x8_t,
+) {
+    if W >= 16 {
+        for y in 0..h {
+            let mut x = 0;
+            while x < W {
+                store_u8x16(
+                    chunk_mut(dst, y * ds + x),
+                    bilesik8_16::<TUR>(tmp1, tmp2, mask, y * W + x, wc),
+                );
+                x += 16;
+            }
+        }
+    } else if W == 8 {
+        let mut y = 0;
+        while y < h {
+            let v = vreinterpretq_u64_u8(bilesik8_16::<TUR>(tmp1, tmp2, mask, y * 8, wc));
+            *chunk_mut::<u8, 8>(dst, y * ds) = vgetq_lane_u64::<0>(v).to_ne_bytes();
+            *chunk_mut::<u8, 8>(dst, (y + 1) * ds) = vgetq_lane_u64::<1>(v).to_ne_bytes();
+            y += 2;
+        }
+    } else {
+        let mut y = 0;
+        while y < h {
+            let v = vreinterpretq_u32_u8(bilesik8_16::<TUR>(tmp1, tmp2, mask, y * 4, wc));
+            *chunk_mut::<u8, 4>(dst, y * ds) = vgetq_lane_u32::<0>(v).to_ne_bytes();
+            *chunk_mut::<u8, 4>(dst, (y + 1) * ds) = vgetq_lane_u32::<1>(v).to_ne_bytes();
+            *chunk_mut::<u8, 4>(dst, (y + 2) * ds) = vgetq_lane_u32::<2>(v).to_ne_bytes();
+            *chunk_mut::<u8, 4>(dst, (y + 3) * ds) = vgetq_lane_u32::<3>(v).to_ne_bytes();
+            y += 4;
+        }
+    }
+}
+
 /// `avg` / `w_avg` / `mask` gövdesi (sözleşme girişte denetlendi; `TUR` = [`B_AVG`] /
 /// [`B_WAVG`] / [`B_MASK`], tür başına ayrı gövde). `tmp` satırları bitişiktir; `w >= 8`'de
 /// satır başına 8'lik öbekler, `w = 4`'te iki satırlık 8'lik öbekler (bölme yok).
@@ -3557,38 +3617,13 @@ pub(super) fn bilesik_neon<const BPC: u32, const TUR: u8>(
     let wt = weight as i16;
     if BPC == 8 {
         let wc = vdupq_n_s16((-weight * 2048) as i16);
-        // 16 piksellik adımlar: w >= 16 satır içinde, w = 8 iki satır, w = 4 dört satır.
-        let n16 = |i: usize| -> uint8x16_t {
-            let t0 = bilesik8_u8::<TUR>(tmp1, tmp2, mask, i, wc);
-            let t1 = bilesik8_u8::<TUR>(tmp1, tmp2, mask, i + 8, wc);
-            vcombine_u8(bilesik8_dar::<TUR>(t0), bilesik8_dar::<TUR>(t1))
-        };
-        if w >= 16 {
-            for y in 0..h {
-                let mut x = 0;
-                while x < w {
-                    store_u8x16(chunk_mut(dst, y * ds + x), n16(y * w + x));
-                    x += 16;
-                }
-            }
-        } else if w == 8 {
-            let mut y = 0;
-            while y < h {
-                let v = vreinterpretq_u64_u8(n16(y * 8));
-                *chunk_mut::<u8, 8>(dst, y * ds) = vgetq_lane_u64::<0>(v).to_ne_bytes();
-                *chunk_mut::<u8, 8>(dst, (y + 1) * ds) = vgetq_lane_u64::<1>(v).to_ne_bytes();
-                y += 2;
-            }
-        } else {
-            let mut y = 0;
-            while y < h {
-                let v = vreinterpretq_u32_u8(n16(y * 4));
-                *chunk_mut::<u8, 4>(dst, y * ds) = vgetq_lane_u32::<0>(v).to_ne_bytes();
-                *chunk_mut::<u8, 4>(dst, (y + 1) * ds) = vgetq_lane_u32::<1>(v).to_ne_bytes();
-                *chunk_mut::<u8, 4>(dst, (y + 2) * ds) = vgetq_lane_u32::<2>(v).to_ne_bytes();
-                *chunk_mut::<u8, 4>(dst, (y + 3) * ds) = vgetq_lane_u32::<3>(v).to_ne_bytes();
-                y += 4;
-            }
+        match w {
+            4 => bilesik8_w::<TUR, 4>(dst, ds, tmp1, tmp2, mask, h, wc),
+            8 => bilesik8_w::<TUR, 8>(dst, ds, tmp1, tmp2, mask, h, wc),
+            16 => bilesik8_w::<TUR, 16>(dst, ds, tmp1, tmp2, mask, h, wc),
+            32 => bilesik8_w::<TUR, 32>(dst, ds, tmp1, tmp2, mask, h, wc),
+            64 => bilesik8_w::<TUR, 64>(dst, ds, tmp1, tmp2, mask, h, wc),
+            _ => bilesik8_w::<TUR, 128>(dst, ds, tmp1, tmp2, mask, h, wc),
         }
         return;
     }
