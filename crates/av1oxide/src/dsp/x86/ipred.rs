@@ -53,6 +53,9 @@ use crate::dsp::ipred::{
     angular_skaler_devret, angular_sozlesmesi, cfl_ac_skaler_devret, cfl_ac_sozlesmesi,
     cfl_pred_skaler_devret, cfl_pred_sozlesmesi, pal_pred_skaler_devret, pal_pred_sozlesmesi,
 };
+// Kenar süzgeci / yukarı örnekleme: SSSE3 ve AVX512 yollarıyla ortak, kesmesiz orta bölgesi
+// vektörlenen biçim (satır içine alınır, bu dosyanın AVX2 özellikleriyle derlenir).
+use crate::dsp::ipred::{filter_edge_u8 as filter_edge8, upsample_edge_u8 as upsample_edge8};
 use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -990,16 +993,6 @@ fn ipred_filter_avx2_giris(
 // ---------------------------------------------------------------------------
 
 #[inline(always)]
-fn clip_isize(value: isize, low: isize, high: isize) -> isize {
-    value.max(low).min(high)
-}
-
-#[inline(always)]
-fn read_edge8(edge: Edge<'_>, relative: isize) -> i32 {
-    i32::from(edge.bytes[(edge.topleft as isize + relative) as usize])
-}
-
-#[inline(always)]
 fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
     if is_sm {
         if wh <= 8 {
@@ -1058,72 +1051,6 @@ fn get_filter_strength(wh: usize, angle: usize, is_sm: bool) -> usize {
 #[inline(always)]
 fn get_upsample(wh: usize, angle: usize, is_sm: bool) -> bool {
     angle < 40 && wh <= (16 >> usize::from(is_sm))
-}
-
-fn filter_edge8(
-    out: &mut [u8],
-    sz: usize,
-    lim_from: isize,
-    lim_to: isize,
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-    strength: usize,
-) {
-    const KERNEL: [[i32; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
-    let copy_end = if lim_from < 0 {
-        0
-    } else {
-        sz.min(lim_from as usize)
-    };
-    let mut i = 0;
-    while i < copy_end {
-        out[i] = read_edge8(edge, in_base + clip_isize(i as isize, from, to - 1)) as u8;
-        i += 1;
-    }
-    let filter_end = if lim_to < 0 {
-        0
-    } else {
-        sz.min(lim_to as usize)
-    };
-    while i < filter_end {
-        let mut sum = 0;
-        for (j, weight) in KERNEL[strength - 1].iter().enumerate() {
-            let position = clip_isize(i as isize - 2 + j as isize, from, to - 1);
-            sum += read_edge8(edge, in_base + position) * weight;
-        }
-        out[i] = ((sum + 8) >> 4) as u8;
-        i += 1;
-    }
-    while i < sz {
-        out[i] = read_edge8(edge, in_base + clip_isize(i as isize, from, to - 1)) as u8;
-        i += 1;
-    }
-}
-
-fn upsample_edge8(
-    out: &mut [u8],
-    hsz: usize,
-    edge: Edge<'_>,
-    in_base: isize,
-    from: isize,
-    to: isize,
-) {
-    const KERNEL: [i32; 4] = [-1, 9, 9, -1];
-    let mut i = 0;
-    while i < hsz - 1 {
-        out[i * 2] = read_edge8(edge, in_base + clip_isize(i as isize, from, to - 1)) as u8;
-        let mut sum = 0;
-        for (j, weight) in KERNEL.iter().enumerate() {
-            let position = clip_isize(i as isize + j as isize - 1, from, to - 1);
-            sum += read_edge8(edge, in_base + position) * weight;
-        }
-        out[i * 2 + 1] = ((sum + 8) >> 4).clamp(0, 255) as u8;
-        i += 1;
-    }
-    out[(hsz - 1) * 2] =
-        read_edge8(edge, in_base + clip_isize(hsz as isize - 1, from, to - 1)) as u8;
 }
 
 #[target_feature(enable = "avx2")]
