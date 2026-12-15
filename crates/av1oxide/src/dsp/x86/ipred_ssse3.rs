@@ -37,7 +37,7 @@ use core::arch::x86_64::{
     _mm_maddubs_epi16, _mm_max_epu8, _mm_min_epu8, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128,
     _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8,
     _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16,
-    _mm_srai_epi16, _mm_srli_epi16, _mm_sub_epi8, _mm_sub_epi16, _mm_unpackhi_epi8,
+    _mm_srai_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_sub_epi8, _mm_sub_epi16, _mm_unpackhi_epi8,
     _mm_unpackhi_epi64, _mm_unpacklo_epi8,
 };
 
@@ -1309,7 +1309,9 @@ pub(super) fn filter_edge8(
         return filter_edge8_dolgu(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
     }
     let kur = FiltreKur::yeni(sz, lim_from, lim_to, strength);
-    let mut tmp = [0u8; 128];
+    // Bloklar doğrudan `out`'a (ara tampon ve değişken boylu kopya yok; son blok yazmaçtan
+    // parça parça yazılır). Dolgulu yola düşülürse o yol `out[..sz]`'nin tamamını yeniden
+    // yazar; önceden yazılmış bloklar sonucu etkilemez.
     let mut c = 0;
     while c < sz {
         let Some((e0, e1)) = pencere32(edge.bytes, base, c as isize - 2, from, to) else {
@@ -1317,10 +1319,41 @@ pub(super) fn filter_edge8(
                 out, sz, lim_from, lim_to, edge, in_base, from, to, strength,
             );
         };
-        mem::store_u8x16(mem::chunk_mut::<u8, 16>(&mut tmp, c), kur.blok(e0, e1, c));
+        yaz_kismi(out, c, kur.blok(e0, e1, c), (sz - c).min(16));
         c += 16;
     }
-    out[..sz].copy_from_slice(&tmp[..sz]);
+}
+
+/// `v`'nin ilk `n ≤ 16` baytını `out[at..at + n]`'e yazar; bellek üzerinden ara kopya yok
+/// (8/4/2/1 baytlık saklamalar, sabit kaydırmalar).
+#[target_feature(enable = "ssse3")]
+#[inline]
+pub(super) fn yaz_kismi(out: &mut [u8], at: usize, v: __m128i, n: usize) {
+    debug_assert!(n <= 16);
+    if n == 16 {
+        mem::store_u8x16(mem::chunk_mut::<u8, 16>(out, at), v);
+        return;
+    }
+    let (mut at, mut v) = (at, v);
+    if n & 8 != 0 {
+        mem::store_u8x8(mem::chunk_mut::<u8, 8>(out, at), v);
+        v = _mm_srli_si128::<8>(v);
+        at += 8;
+    }
+    if n & 4 != 0 {
+        mem::store_u8x4(mem::chunk_mut::<u8, 4>(out, at), v);
+        v = _mm_srli_si128::<4>(v);
+        at += 4;
+    }
+    if n & 2 != 0 {
+        let x = _mm_cvtsi128_si32(v) as u16;
+        out[at..at + 2].copy_from_slice(&x.to_le_bytes());
+        v = _mm_srli_si128::<2>(v);
+        at += 2;
+    }
+    if n & 1 != 0 {
+        out[at] = _mm_cvtsi128_si32(v) as u8;
+    }
 }
 
 /// [`filter_edge8`]'in `sz ≤ 32` yazmaç çıktılı eşi: `(out[0..16), out[16..32))`; `sz`'den
@@ -1373,10 +1406,11 @@ pub(super) fn upsample_edge8(
     let Some((o0, o1)) = upsample_edge8_yz(hsz, edge, in_base, from, to) else {
         return upsample_edge8_dolgu(out, hsz, edge, in_base, from, to);
     };
-    let mut tmp = [0u8; 32];
-    mem::store_u8x16(mem::chunk_mut::<u8, 16>(&mut tmp, 0), o0);
-    mem::store_u8x16(mem::chunk_mut::<u8, 16>(&mut tmp, 16), o1);
-    out[..2 * hsz - 1].copy_from_slice(&tmp[..2 * hsz - 1]);
+    let n = 2 * hsz - 1;
+    yaz_kismi(out, 0, o0, n.min(16));
+    if n > 16 {
+        yaz_kismi(out, 16, o1, n - 16);
+    }
 }
 
 /// [`upsample_edge8`]'in yazmaç çıktılı çekirdeği: `(out[0..16), out[16..32))`, geçerli
