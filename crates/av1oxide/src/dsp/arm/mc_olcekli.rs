@@ -118,12 +118,12 @@ fn yukle_8_kaynak<const BPC: u32>(src: &[u8], taban: usize, ofs_px: usize) -> in
 
 #[target_feature(enable = "neon")]
 #[inline]
-fn yatay8_satir<const BPC: u32>(
-    ara: &mut [i16; 136],
+fn yatay8_satir<const BPC: u32, const N: usize>(
+    ara: &mut [i16; N],
     src: &[u8],
     taban: usize,
-    ofs: &[usize; 136],
-    fil: &[u8; 136],
+    ofs: &[usize; N],
+    fil: &[u8; N],
     th: usize,
     gw: usize,
 ) {
@@ -132,7 +132,8 @@ fn yatay8_satir<const BPC: u32>(
     while g < gw {
         let mut s_v = [yuv; 2];
         let mut half = 0usize;
-        while half < 2 {
+        // w <= 4: `gw = 4`, yalnız ilk yarı (4 sütun) hesaplanır.
+        while half < 2 && g + half * 4 < gw {
             let b = g + half * 4;
             let p0 = yukle_8_kaynak::<BPC>(src, taban, ofs[b]);
             let f0 = load_i16x8(&FILTRE_I16[th][usize::from(fil[b])]);
@@ -271,8 +272,10 @@ fn sakla_prep<const BPC: u32>(
 }
 
 /// 8-tap ölçekli NEON çekirdeği (`PREP = false` → `put`, `PREP = true` → `prep`).
+/// `N`: yerel tablo genişliği (`w <= 8` → 8, aksi 136); küçük bloklarda çağrı başı
+/// tablo sıfırlaması 3,4 KB yerine ~200 bayt.
 #[target_feature(enable = "neon")]
-fn olcekli8_neon<const BPC: u32, const PREP: bool>(
+fn olcekli8_neon<const BPC: u32, const PREP: bool, const N: usize>(
     dst: &mut [u8],
     ds: usize,
     tmp: &mut [i16],
@@ -287,9 +290,10 @@ fn olcekli8_neon<const BPC: u32, const PREP: bool>(
     f: Filter2d,
 ) {
     let (th, tv) = tablolar(f, w, h);
-    let gw = w.max(8);
-    let mut ofs = [0usize; 136];
-    let mut fil = [0u8; 136];
+    // Yatay geçiş genişliği: w <= 4'te 4 sütun (yarım grup), aksi 8'in katı.
+    let gw = if w <= 4 { 4 } else { w.max(8) };
+    let mut ofs = [0usize; N];
+    let mut fil = [0u8; N];
     let mut x = 0usize;
     while x < gw {
         if x < w {
@@ -303,7 +307,7 @@ fn olcekli8_neon<const BPC: u32, const PREP: bool>(
         x += 1;
     }
 
-    let mut halka = [[0i16; 136]; 8];
+    let mut halka = [[0i16; N]; 8];
     let mut bas = 0usize;
     let mut in_y: i32 = -8;
     let mut my = my;
@@ -319,7 +323,7 @@ fn olcekli8_neon<const BPC: u32, const PREP: bool>(
     while y < h {
         let hedef_y = my >> 10;
         while in_y < hedef_y {
-            yatay8_satir::<BPC>(
+            yatay8_satir::<BPC, N>(
                 &mut halka[bas],
                 src,
                 (in_y + 8) as usize * ss,
@@ -367,8 +371,9 @@ fn olcekli8_neon<const BPC: u32, const PREP: bool>(
 }
 
 /// Bilinear ölçekli NEON çekirdeği (`PREP = false` → `put`, `PREP = true` → `prep`).
+/// `N`: yerel tablo genişliği ([`olcekli8_neon`] gibi).
 #[target_feature(enable = "neon")]
-fn olcekli2_neon<const BPC: u32, const PREP: bool>(
+fn olcekli2_neon<const BPC: u32, const PREP: bool, const N: usize>(
     dst: &mut [u8],
     ds: usize,
     tmp: &mut [i16],
@@ -382,8 +387,8 @@ fn olcekli2_neon<const BPC: u32, const PREP: bool>(
     dy: i32,
 ) {
     let gw = w.max(8);
-    let mut ofs = [0usize; 136];
-    let mut agr_m = [0i16; 136];
+    let mut ofs = [0usize; N];
+    let mut agr_m = [0i16; N];
     let mut x = 0usize;
     while x < gw {
         if x < w {
@@ -397,7 +402,7 @@ fn olcekli2_neon<const BPC: u32, const PREP: bool>(
         x += 1;
     }
 
-    let mut halka = [[0i16; 136]; 2];
+    let mut halka = [[0i16; N]; 2];
     let mut in_y: i32 = -2;
     let mut my = my;
     let yuv_h = vdupq_n_s32(2);
@@ -495,11 +500,20 @@ pub(super) fn put_scaled_neon<const BPC: u32, const FI: usize>(
     dx: i32,
     dy: i32,
 ) {
-    if FI == BILIN {
-        olcekli2_neon::<BPC, false>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy);
-    } else {
-        let f = Filter2d::from_index(FI).unwrap_or(Filter2d::Regular);
-        olcekli8_neon::<BPC, false>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f);
+    let f = Filter2d::from_index(FI).unwrap_or(Filter2d::Regular);
+    match (FI == BILIN, w <= 8) {
+        (true, true) => {
+            olcekli2_neon::<BPC, false, 8>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy)
+        }
+        (true, false) => {
+            olcekli2_neon::<BPC, false, 136>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy)
+        }
+        (false, true) => {
+            olcekli8_neon::<BPC, false, 8>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f)
+        }
+        (false, false) => {
+            olcekli8_neon::<BPC, false, 136>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f)
+        }
     }
 }
 
@@ -516,10 +530,19 @@ pub(super) fn prep_scaled_neon<const BPC: u32, const FI: usize>(
     dx: i32,
     dy: i32,
 ) {
-    if FI == BILIN {
-        olcekli2_neon::<BPC, true>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy);
-    } else {
-        let f = Filter2d::from_index(FI).unwrap_or(Filter2d::Regular);
-        olcekli8_neon::<BPC, true>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f);
+    let f = Filter2d::from_index(FI).unwrap_or(Filter2d::Regular);
+    match (FI == BILIN, w <= 8) {
+        (true, true) => {
+            olcekli2_neon::<BPC, true, 8>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy)
+        }
+        (true, false) => {
+            olcekli2_neon::<BPC, true, 136>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy)
+        }
+        (false, true) => {
+            olcekli8_neon::<BPC, true, 8>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f)
+        }
+        (false, false) => {
+            olcekli8_neon::<BPC, true, 136>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f)
+        }
     }
 }
