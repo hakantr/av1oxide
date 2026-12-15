@@ -4432,30 +4432,44 @@ pub const fn warp_t_dot_fn(_dot: DotprodToken) -> Warp8x8tFn {
 // ---------------------------------------------------------------------------
 
 /// `_memcpy` çağrısız NEON bayt kopyası (`dst[d_off..d_off+len] <- src[s_off..s_off+len]`).
+/// Kuyruk çakışan son yüklemeyle (`len - 16` / `len - 8` / ...): dal zinciri yerine tek
+/// ek kopya; `dst` ile `src` ayrı dilimler olduğundan çakışan yazım aynı veriyi yazar.
 #[target_feature(enable = "neon")]
 #[inline]
 fn kopyala_bayt_neon(dst: &mut [u8], d_off: usize, src: &[u8], s_off: usize, len: usize) {
-    let mut i = 0usize;
-    while i + 16 <= len {
-        let v = load_u8x16(chunk(src, s_off + i));
-        store_u8x16(chunk_mut(dst, d_off + i), v);
-        i += 16;
-    }
-    if i + 8 <= len {
-        let v = load_u8x8(chunk(src, s_off + i));
-        store_u8x8(chunk_mut(dst, d_off + i), v);
-        i += 8;
-    }
-    if i + 4 <= len {
-        *chunk_mut::<u8, 4>(dst, d_off + i) = *chunk::<u8, 4>(src, s_off + i);
-        i += 4;
-    }
-    if i + 2 <= len {
-        *chunk_mut::<u8, 2>(dst, d_off + i) = *chunk::<u8, 2>(src, s_off + i);
-        i += 2;
-    }
-    if i < len {
-        dst[d_off + i] = src[s_off + i];
+    if len >= 16 {
+        let mut i = 0usize;
+        while i + 16 <= len {
+            store_u8x16(chunk_mut(dst, d_off + i), load_u8x16(chunk(src, s_off + i)));
+            i += 16;
+        }
+        if i < len {
+            let k = len - 16;
+            store_u8x16(chunk_mut(dst, d_off + k), load_u8x16(chunk(src, s_off + k)));
+        }
+    } else if len >= 8 {
+        let (a, b) = (
+            load_u8x8(chunk(src, s_off)),
+            load_u8x8(chunk(src, s_off + len - 8)),
+        );
+        store_u8x8(chunk_mut(dst, d_off), a);
+        store_u8x8(chunk_mut(dst, d_off + len - 8), b);
+    } else if len >= 4 {
+        let (a, b) = (
+            *chunk::<u8, 4>(src, s_off),
+            *chunk::<u8, 4>(src, s_off + len - 4),
+        );
+        *chunk_mut::<u8, 4>(dst, d_off) = a;
+        *chunk_mut::<u8, 4>(dst, d_off + len - 4) = b;
+    } else if len >= 2 {
+        let (a, b) = (
+            *chunk::<u8, 2>(src, s_off),
+            *chunk::<u8, 2>(src, s_off + len - 2),
+        );
+        *chunk_mut::<u8, 2>(dst, d_off) = a;
+        *chunk_mut::<u8, 2>(dst, d_off + len - 2) = b;
+    } else if len == 1 {
+        dst[d_off] = src[s_off];
     }
 }
 
@@ -4534,26 +4548,30 @@ fn doldur<const BPC: u32>(dst: &mut [u8], bas: usize, n: usize, p: u16) {
         vreinterpretq_u8_u16(vdupq_n_u16(p))
     };
     let w64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vget_low_u8(v)));
-    let son = bas + n * bpp;
-    let mut o = bas;
-    while o + 16 <= son {
-        store_u8x16(chunk_mut(dst, o), v);
-        o += 16;
-    }
-    if o + 8 <= son {
-        *chunk_mut::<u8, 8>(dst, o) = w64.to_ne_bytes();
-        o += 8;
-    }
-    if o + 4 <= son {
-        *chunk_mut::<u8, 4>(dst, o) = (w64 as u32).to_ne_bytes();
-        o += 4;
-    }
-    if o + 2 <= son {
-        *chunk_mut::<u8, 2>(dst, o) = (w64 as u16).to_ne_bytes();
-        o += 2;
-    }
-    if o < son {
-        dst[o] = w64 as u8;
+    // Kuyruk çakışan son saklamayla (aynı değer yazılır); 16 bpc'de `len` çifttir, çakışan
+    // saklama başlangıçları da çift kalır (piksel hizası korunur).
+    let len = n * bpp;
+    let son = bas + len;
+    if len >= 16 {
+        let mut o = bas;
+        while o + 16 <= son {
+            store_u8x16(chunk_mut(dst, o), v);
+            o += 16;
+        }
+        if o < son {
+            store_u8x16(chunk_mut(dst, son - 16), v);
+        }
+    } else if len >= 8 {
+        *chunk_mut::<u8, 8>(dst, bas) = w64.to_ne_bytes();
+        *chunk_mut::<u8, 8>(dst, son - 8) = w64.to_ne_bytes();
+    } else if len >= 4 {
+        *chunk_mut::<u8, 4>(dst, bas) = (w64 as u32).to_ne_bytes();
+        *chunk_mut::<u8, 4>(dst, son - 4) = (w64 as u32).to_ne_bytes();
+    } else if len >= 2 {
+        *chunk_mut::<u8, 2>(dst, bas) = (w64 as u16).to_ne_bytes();
+        *chunk_mut::<u8, 2>(dst, son - 2) = (w64 as u16).to_ne_bytes();
+    } else if len == 1 {
+        dst[bas] = w64 as u8;
     }
 }
 
