@@ -32,19 +32,20 @@
 
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_abs_epi16, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128,
-    _mm_avg_epu16, _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32,
-    _mm_maddubs_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128, _mm_packus_epi16,
-    _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128,
-    _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16, _mm_srai_epi16,
-    _mm_srli_epi16, _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
-    _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm256_abs_epi16, _mm256_add_epi16,
-    _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_avg_epu16,
+    _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_maddubs_epi16,
+    _mm_mulhrs_epi16, _mm_or_si128, _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16,
+    _mm_set1_epi32, _mm_set1_epi64x, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8,
+    _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16, _mm_srai_epi16, _mm_srli_epi16,
+    _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
+    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm256_abs_epi16, _mm256_add_epi16, _mm256_add_epi32,
+    _mm256_and_si256, _mm256_andnot_si256, _mm256_avg_epu16, _mm256_broadcastsi128_si256,
     _mm256_castsi256_si128, _mm256_cmpgt_epi16, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
-    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
-    _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_sad_epu8,
-    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi64x, _mm256_setr_epi8,
+    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_mulhrs_epi16, _mm256_or_si256,
+    _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_sad_epu8, _mm256_set1_epi8,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi8,
     _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi16, _mm256_slli_epi16,
-    _mm256_srli_epi16, _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+    _mm256_srli_epi16, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_unpackhi_epi8,
+    _mm256_unpacklo_epi8, _mm256_xor_si256,
 };
 
 use crate::cpu::Avx2Token;
@@ -544,32 +545,160 @@ fn ipred_paeth_avx2_giris(
 // 3. SMOOTH / SMOOTH_V / SMOOTH_H (`D01668`, `D01673`, `D01678`) — 128/256-bit AVX2
 // ---------------------------------------------------------------------------
 
+// S1 ailesi. Tek yönlü (V/H) çıktı `b + mulhrs(a − b, w << 7)`; bu, `(w·a + (256 − w)·b + 128) >> 8`
+// ile bit düzeyinde aynıdır (`256·b` tam bölünür, `pmulhrsw` `(x·128 + 2^14) >> 15` = `(x + 128) >> 8`).
+// İki yönlü çıktıda her terim bayt alanında: `pmaddubsw((a, b), (w − 128, 128 − w)) + 128·(a + b)`
+// (`|(w − 128)(a − b)| ≤ 127·255`, doyma yok; toplam `u16` kipinde tam), dikey terime `+255`,
+// birleşim `pavgw` ve `>> 8` (= `(v + h + 256) >> 9`). `w = 4`'te bir yazmaç dört, `w = 8`'de iki
+// satır taşır; satır ağırlıkları genişletilmiş tablolardan tek yüklemeyle gelir.
+
+const fn sm_w7<const R: usize, const N: usize>() -> [i16; N] {
+    let mut t = [0i16; N];
+    let mut i = 0;
+    while i < 128 {
+        let mut k = 0;
+        while k < R {
+            t[i * R + k] = (SM_WEIGHTS[i] as i16) << 7;
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+}
+
+const fn sm_cift<const R: usize, const N: usize>() -> [i16; N] {
+    let mut t = [0i16; N];
+    let mut i = 0;
+    while i < 128 {
+        let w = SM_WEIGHTS[i] as i16;
+        let c = ((w - 128) as u8 as u16) | (((128 - w) as u8 as u16) << 8);
+        let mut k = 0;
+        while k < R {
+            t[i * R + k] = c as i16;
+            k += 1;
+        }
+        i += 1;
+    }
+    t
+}
+
+/// `w << 7` (`pmulhrsw` çarpanı); `_4` / `_8` her girdiyi 4 / 8 kez yineler.
+static SM_W7_1: [i16; 128] = sm_w7::<1, 128>();
+static SM_W7_4: [i16; 512] = sm_w7::<4, 512>();
+static SM_W7_8: [i16; 1024] = sm_w7::<8, 1024>();
+/// `pmaddubsw` ağırlık çifti `(w − 128, 128 − w)` (`i8` × 2); yinelemeler yukarıdaki gibi.
+static SM_CIFT_1: [i16; 128] = sm_cift::<1, 128>();
+static SM_CIFT_4: [i16; 512] = sm_cift::<4, 512>();
+static SM_CIFT_8: [i16; 1024] = sm_cift::<8, 1024>();
+/// `w = 4` sütun ağırlıkları (`SM_WEIGHTS[4..8]`) dört satır için yinelenmiş.
+static SM_W7_H4: [i16; 16] = sutun4(&sm_w7::<1, 128>());
+static SM_CIFT_H4: [i16; 16] = sutun4(&sm_cift::<1, 128>());
+
+const fn sutun4(t: &[i16; 128]) -> [i16; 16] {
+    let mut o = [0i16; 16];
+    let mut i = 0;
+    while i < 16 {
+        o[i] = t[4 + i % 4];
+        i += 1;
+    }
+    o
+}
+
+/// Dört satırın sol pikselleri (`y..y + 4`): `left[h − 4 − y..h − y]` dörtlüsü (ters sıra:
+/// bayt 3 = satır `y`), 32 bitlik öbek olarak.
+#[inline(always)]
+fn sol4(left: &[u8], height: usize, y: usize) -> i32 {
+    let o = height - 4 - y;
+    i32::from_le_bytes([left[o], left[o + 1], left[o + 2], left[o + 3]])
+}
+
+/// Kelime yayma maskesi: şerit 0 `(a × n, b × n)`, şerit 1 `(c × n, d × n)` kelimeleri
+/// (`n = 4`: dört satır × dört sütun; `n = 8`: şerit başına bir satır).
+const fn kelime_maske(s0: [u8; 2], s1: [u8; 2], n: usize) -> [u8; 32] {
+    let mut m = [0u8; 32];
+    let mut i = 0;
+    while i < 8 {
+        let k0 = if n == 8 { s0[0] } else { s0[i / 4] };
+        let k1 = if n == 8 { s1[0] } else { s1[i / 4] };
+        m[2 * i] = 2 * k0;
+        m[2 * i + 1] = 2 * k0 + 1;
+        m[16 + 2 * i] = 2 * k1;
+        m[16 + 2 * i + 1] = 2 * k1 + 1;
+        i += 1;
+    }
+    m
+}
+
+/// `w = 4`: dört satır `[y, y+1 | y+2, y+3]` (sol dörtlüde kelime 3 = satır `y`).
+const SM_M4: [u8; 32] = kelime_maske([3, 2], [1, 0], 4);
+/// `w = 8` / `16`: şerit 0 satır `y` / `y + 2`, şerit 1 satır `y + 1` / `y + 3`.
+const SM_M8A: [u8; 32] = kelime_maske([3, 3], [2, 2], 8);
+const SM_M8B: [u8; 32] = kelime_maske([1, 1], [0, 0], 8);
+/// Satır `y + k` kelimesi iki şeritte de (`w ≥ 32`).
+const SM_MK: [[u8; 32]; 4] = [
+    kelime_maske([3, 3], [3, 3], 8),
+    kelime_maske([2, 2], [2, 2], 8),
+    kelime_maske([1, 1], [1, 1], 8),
+    kelime_maske([0, 0], [0, 0], 8),
+];
+
+/// `packuswb(v, v)` ya da `packuswb(v0, v1)` ile oluşan 4×4 düzeni (şerit 0: satır `y`, `y+1`;
+/// şerit 1: `y+2`, `y+3`) yazar.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn smooth_term8_avx2(
-    a16: __m128i,
-    b16: __m128i,
-    w16: __m128i,
-    inv_w16: __m128i,
-    bias16: __m128i,
-) -> __m128i {
-    let p0 = _mm_mullo_epi16(a16, w16);
-    let p1 = _mm_mullo_epi16(b16, inv_w16);
-    _mm_add_epi16(_mm_add_epi16(p0, p1), bias16)
+fn yaz4x4(dst: &mut [u8], stride: usize, y: usize, p: __m256i) {
+    let lo = _mm256_castsi256_si128(p);
+    let hi = _mm256_extracti128_si256::<1>(p);
+    mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, y * stride), lo);
+    mem::store_u8x4(
+        mem::chunk_mut::<u8, 4>(dst, (y + 1) * stride),
+        _mm_shuffle_epi32::<0x55>(lo),
+    );
+    mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, (y + 2) * stride), hi);
+    mem::store_u8x4(
+        mem::chunk_mut::<u8, 4>(dst, (y + 3) * stride),
+        _mm_shuffle_epi32::<0x55>(hi),
+    );
+}
+
+/// `packuswb(v01, v23)` düzeni (şerit 0: satır `y` | `y+2`; şerit 1: `y+1` | `y+3`) 8 baytlık
+/// dört satıra.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yaz8x4(dst: &mut [u8], stride: usize, y: usize, p: __m256i) {
+    let lo = _mm256_castsi256_si128(p);
+    let hi = _mm256_extracti128_si256::<1>(p);
+    mem::store_u8x8(mem::chunk_mut::<u8, 8>(dst, y * stride), lo);
+    mem::store_u8x8(mem::chunk_mut::<u8, 8>(dst, (y + 1) * stride), hi);
+    mem::store_u8x8(
+        mem::chunk_mut::<u8, 8>(dst, (y + 2) * stride),
+        _mm_unpackhi_epi64(lo, lo),
+    );
+    mem::store_u8x8(
+        mem::chunk_mut::<u8, 8>(dst, (y + 3) * stride),
+        _mm_unpackhi_epi64(hi, hi),
+    );
+}
+
+/// `packuswb(r0, r1)` + `vpermq 0xD8`: şerit 0 satır `y`, şerit 1 satır `y + 1` (16 bayt).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yaz16x2(dst: &mut [u8], stride: usize, y: usize, r0: __m256i, r1: __m256i) {
+    let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(r0, r1));
+    mem::store_u8x16(
+        mem::chunk_mut::<u8, 16>(dst, y * stride),
+        _mm256_castsi256_si128(p),
+    );
+    mem::store_u8x16(
+        mem::chunk_mut::<u8, 16>(dst, (y + 1) * stride),
+        _mm256_extracti128_si256::<1>(p),
+    );
 }
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn smooth_term16_avx2(
-    a16: __m256i,
-    b16: __m256i,
-    w16: __m256i,
-    inv_w16: __m256i,
-    bias16: __m256i,
-) -> __m256i {
-    let p0 = _mm256_mullo_epi16(a16, w16);
-    let p1 = _mm256_mullo_epi16(b16, inv_w16);
-    _mm256_add_epi16(_mm256_add_epi16(p0, p1), bias16)
+fn yukle_i16x16(t: &[i16], o: usize) -> __m256i {
+    mem::load_i16x16(mem::chunk::<i16, 16>(t, o))
 }
 
 #[target_feature(enable = "avx2")]
@@ -580,89 +709,84 @@ fn ipred_smooth_v_avx2_giris(
     width: usize,
     height: usize,
 ) {
-    let weights_ver = &SM_WEIGHTS[height..2 * height];
-    let bottom = i16::from(edge.bytes[edge.topleft - height]);
-    let top_slice = &edge.bytes[edge.topleft + 1..edge.topleft + 1 + width];
-
-    if width <= 8 {
-        let zero = _mm_setzero_si128();
-        let bottom16 = _mm_set1_epi16(bottom);
-        let bias128 = _mm_set1_epi16(128);
-        let mut top_buf = [0u8; 8];
-        top_buf[..width].copy_from_slice(top_slice);
-        let top16 = _mm_unpacklo_epi8(_mm_cvtsi64_si128(u64::from_le_bytes(top_buf) as i64), zero);
-        for y in 0..height {
-            let wv = i16::from(weights_ver[y]);
-            let wv16 = _mm_set1_epi16(wv);
-            let inv_wv16 = _mm_set1_epi16(256 - wv);
-            let s0 =
-                _mm_srli_epi16::<8>(smooth_term8_avx2(top16, bottom16, wv16, inv_wv16, bias128));
-            let packed = _mm_packus_epi16(s0, s0);
-            let row = y * dst_stride;
-            if width == 4 {
-                mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, row), packed);
-            } else {
-                mem::store_u8x8(mem::chunk_mut::<u8, 8>(dst, row), packed);
+    let b = i16::from(edge.bytes[edge.topleft - height]);
+    let top = &edge.bytes[edge.topleft + 1..edge.topleft + 1 + width];
+    let bv = _mm256_set1_epi16(b);
+    let h = height;
+    match width {
+        4 => {
+            let t = i32::from_le_bytes([top[0], top[1], top[2], top[3]]);
+            let d = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_set1_epi32(t)), bv);
+            let mut y = 0;
+            while y < h {
+                let v = _mm256_add_epi16(
+                    _mm256_mulhrs_epi16(d, yukle_i16x16(&SM_W7_4, (h + y) * 4)),
+                    bv,
+                );
+                yaz4x4(dst, dst_stride, y, _mm256_packus_epi16(v, v));
+                y += 4;
             }
         }
-        return;
-    }
-
-    let bottom256 = _mm256_set1_epi16(bottom);
-    let bias128 = _mm256_set1_epi16(128);
-    let mut top256 = [_mm256_setzero_si256(); 4];
-    let chunks16 = width / 16;
-    for c in 0..chunks16 {
-        top256[c] = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(top_slice, c * 16)));
-    }
-
-    for y in 0..height {
-        let wv = i16::from(weights_ver[y]);
-        let wv256 = _mm256_set1_epi16(wv);
-        let inv_wv256 = _mm256_set1_epi16(256 - wv);
-        let row = y * dst_stride;
-        match width {
-            16 => {
-                let s0 = _mm256_srli_epi16::<8>(smooth_term16_avx2(
-                    top256[0], bottom256, wv256, inv_wv256, bias128,
-                ));
-                let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s0));
-                mem::store_u8x16(
-                    mem::chunk_mut::<u8, 16>(dst, row),
-                    _mm256_castsi256_si128(packed),
+        8 => {
+            let t = i64::from_le_bytes([
+                top[0], top[1], top[2], top[3], top[4], top[5], top[6], top[7],
+            ]);
+            let d = _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_set1_epi64x(t)), bv);
+            let mut y = 0;
+            while y < h {
+                let v0 = _mm256_add_epi16(
+                    _mm256_mulhrs_epi16(d, yukle_i16x16(&SM_W7_8, (h + y) * 8)),
+                    bv,
                 );
+                let v1 = _mm256_add_epi16(
+                    _mm256_mulhrs_epi16(d, yukle_i16x16(&SM_W7_8, (h + y + 2) * 8)),
+                    bv,
+                );
+                yaz8x4(dst, dst_stride, y, _mm256_packus_epi16(v0, v1));
+                y += 4;
             }
-            32 => {
-                let s0 = _mm256_srli_epi16::<8>(smooth_term16_avx2(
-                    top256[0], bottom256, wv256, inv_wv256, bias128,
-                ));
-                let s1 = _mm256_srli_epi16::<8>(smooth_term16_avx2(
-                    top256[1], bottom256, wv256, inv_wv256, bias128,
-                ));
-                let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s1));
-                mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row), packed);
+        }
+        16 => {
+            let d = _mm256_sub_epi16(
+                _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(top, 0))),
+                bv,
+            );
+            let mut y = 0;
+            while y < h {
+                let r0 = _mm256_add_epi16(
+                    _mm256_mulhrs_epi16(d, _mm256_set1_epi16(SM_W7_1[h + y])),
+                    bv,
+                );
+                let r1 = _mm256_add_epi16(
+                    _mm256_mulhrs_epi16(d, _mm256_set1_epi16(SM_W7_1[h + y + 1])),
+                    bv,
+                );
+                yaz16x2(dst, dst_stride, y, r0, r1);
+                y += 2;
             }
-            64 => {
-                for g in 0..2 {
-                    let s0 = _mm256_srli_epi16::<8>(smooth_term16_avx2(
-                        top256[2 * g],
-                        bottom256,
-                        wv256,
-                        inv_wv256,
-                        bias128,
-                    ));
-                    let s1 = _mm256_srli_epi16::<8>(smooth_term16_avx2(
-                        top256[2 * g + 1],
-                        bottom256,
-                        wv256,
-                        inv_wv256,
-                        bias128,
-                    ));
-                    let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s1));
-                    mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row + g * 32), packed);
+        }
+        _ => {
+            // 32 / 64: 32 sütunluk öbekler; `unpack` şerit düzeni `packuswb` ile doğal sıraya döner.
+            let z = _mm256_setzero_si256();
+            let mut dl = [z; 2];
+            let mut dh = [z; 2];
+            let n = width / 32;
+            for c in 0..n {
+                let t = mem::load_u8x32(mem::chunk::<u8, 32>(top, c * 32));
+                dl[c] = _mm256_sub_epi16(_mm256_unpacklo_epi8(t, z), bv);
+                dh[c] = _mm256_sub_epi16(_mm256_unpackhi_epi8(t, z), bv);
+            }
+            for y in 0..h {
+                let w = _mm256_set1_epi16(SM_W7_1[h + y]);
+                for c in 0..n {
+                    let lo = _mm256_add_epi16(_mm256_mulhrs_epi16(dl[c], w), bv);
+                    let hi = _mm256_add_epi16(_mm256_mulhrs_epi16(dh[c], w), bv);
+                    mem::store_u8x32(
+                        mem::chunk_mut::<u8, 32>(dst, y * dst_stride + c * 32),
+                        _mm256_packus_epi16(lo, hi),
+                    );
                 }
             }
-            _ => unreachable!(),
         }
     }
 }
@@ -675,107 +799,83 @@ fn ipred_smooth_h_avx2_giris(
     width: usize,
     height: usize,
 ) {
-    let weights_hor = &SM_WEIGHTS[width..2 * width];
-    let right = i16::from(edge.bytes[edge.topleft + width]);
-    let left_slice = &edge.bytes[edge.topleft - height..edge.topleft];
-
-    if width <= 8 {
-        let zero = _mm_setzero_si128();
-        let right16 = _mm_set1_epi16(right);
-        let bias128 = _mm_set1_epi16(128);
-        let c256 = _mm_set1_epi16(256);
-        let mut wh_buf = [0u8; 8];
-        wh_buf[..width].copy_from_slice(weights_hor);
-        let wh16 = _mm_unpacklo_epi8(_mm_cvtsi64_si128(u64::from_le_bytes(wh_buf) as i64), zero);
-        let inv_wh16 = _mm_sub_epi16(c256, wh16);
-        for y in 0..height {
-            let l16 = _mm_set1_epi16(i16::from(left_slice[height - 1 - y]));
-            let s0 = _mm_srli_epi16::<8>(smooth_term8_avx2(l16, right16, wh16, inv_wh16, bias128));
-            let packed = _mm_packus_epi16(s0, s0);
-            let row = y * dst_stride;
-            if width == 4 {
-                mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, row), packed);
-            } else {
-                mem::store_u8x8(mem::chunk_mut::<u8, 8>(dst, row), packed);
-            }
-        }
-        return;
-    }
-
-    let right256 = _mm256_set1_epi16(right);
-    let bias128 = _mm256_set1_epi16(128);
-    let c256 = _mm256_set1_epi16(256);
+    let r = i16::from(edge.bytes[edge.topleft + width]);
+    let left = &edge.bytes[edge.topleft - height..edge.topleft];
+    let rv = _mm256_set1_epi16(r);
+    let h = height;
+    // Dört satırın `l − r` kelimeleri (`[l(y+3), l(y+2), l(y+1), l(y)]`, her şeritte iki kez).
+    let sol =
+        |y: usize| _mm256_sub_epi16(_mm256_cvtepu8_epi16(_mm_set1_epi32(sol4(left, h, y))), rv);
     match width {
+        4 => {
+            let w = yukle_i16x16(&SM_W7_H4, 0);
+            let m = mem::load_u8x32(&SM_M4);
+            let mut y = 0;
+            while y < h {
+                let l = _mm256_shuffle_epi8(sol(y), m);
+                let v = _mm256_add_epi16(_mm256_mulhrs_epi16(l, w), rv);
+                yaz4x4(dst, dst_stride, y, _mm256_packus_epi16(v, v));
+                y += 4;
+            }
+        }
+        8 => {
+            let w = _mm256_broadcastsi128_si256(mem::load_i16x8(mem::chunk::<i16, 8>(&SM_W7_1, 8)));
+            let ma = mem::load_u8x32(&SM_M8A);
+            let mb = mem::load_u8x32(&SM_M8B);
+            let mut y = 0;
+            while y < h {
+                let s = sol(y);
+                let v0 = _mm256_add_epi16(_mm256_mulhrs_epi16(_mm256_shuffle_epi8(s, ma), w), rv);
+                let v1 = _mm256_add_epi16(_mm256_mulhrs_epi16(_mm256_shuffle_epi8(s, mb), w), rv);
+                yaz8x4(dst, dst_stride, y, _mm256_packus_epi16(v0, v1));
+                y += 4;
+            }
+        }
         16 => {
-            let w0 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(weights_hor, 0)));
-            let r0 = _mm256_add_epi16(
-                _mm256_mullo_epi16(right256, _mm256_sub_epi16(c256, w0)),
-                bias128,
-            );
-            for y in 0..height {
-                let l256 = _mm256_set1_epi16(i16::from(left_slice[height - 1 - y]));
-                let s0 = _mm256_srli_epi16::<8>(_mm256_add_epi16(_mm256_mullo_epi16(l256, w0), r0));
-                let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s0));
-                mem::store_u8x16(
-                    mem::chunk_mut::<u8, 16>(dst, y * dst_stride),
-                    _mm256_castsi256_si128(packed),
-                );
+            let w = yukle_i16x16(&SM_W7_1, 16);
+            let mk = SM_MK.map(|m| mem::load_u8x32(&m));
+            let mut y = 0;
+            while y < h {
+                let s = sol(y);
+                let mut r4 = [_mm256_setzero_si256(); 4];
+                for k in 0..4 {
+                    r4[k] =
+                        _mm256_add_epi16(_mm256_mulhrs_epi16(_mm256_shuffle_epi8(s, mk[k]), w), rv);
+                }
+                yaz16x2(dst, dst_stride, y, r4[0], r4[1]);
+                yaz16x2(dst, dst_stride, y + 2, r4[2], r4[3]);
+                y += 4;
             }
         }
-        32 => {
-            let w0 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(weights_hor, 0)));
-            let w1 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(weights_hor, 16)));
-            let r0 = _mm256_add_epi16(
-                _mm256_mullo_epi16(right256, _mm256_sub_epi16(c256, w0)),
-                bias128,
-            );
-            let r1 = _mm256_add_epi16(
-                _mm256_mullo_epi16(right256, _mm256_sub_epi16(c256, w1)),
-                bias128,
-            );
-            for y in 0..height {
-                let l256 = _mm256_set1_epi16(i16::from(left_slice[height - 1 - y]));
-                let s0 = _mm256_srli_epi16::<8>(_mm256_add_epi16(_mm256_mullo_epi16(l256, w0), r0));
-                let s1 = _mm256_srli_epi16::<8>(_mm256_add_epi16(_mm256_mullo_epi16(l256, w1), r1));
-                let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s1));
-                mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, y * dst_stride), packed);
+        _ => {
+            // 32 / 64: ağırlıklar `unpack` şerit düzeninde (şerit 0: 0..8 | 8..16, şerit 1: 16..24 | 24..32).
+            let z = _mm256_setzero_si256();
+            let mut wl = [z; 2];
+            let mut wh = [z; 2];
+            let n = width / 32;
+            for c in 0..n {
+                let wb = mem::load_u8x32(mem::chunk::<u8, 32>(&SM_WEIGHTS, width + c * 32));
+                wl[c] = _mm256_slli_epi16::<7>(_mm256_unpacklo_epi8(wb, z));
+                wh[c] = _mm256_slli_epi16::<7>(_mm256_unpackhi_epi8(wb, z));
+            }
+            let mk = SM_MK.map(|m| mem::load_u8x32(&m));
+            let mut y = 0;
+            while y < h {
+                let s = sol(y);
+                for k in 0..4 {
+                    let l = _mm256_shuffle_epi8(s, mk[k]);
+                    for c in 0..n {
+                        let lo = _mm256_add_epi16(_mm256_mulhrs_epi16(l, wl[c]), rv);
+                        let hi = _mm256_add_epi16(_mm256_mulhrs_epi16(l, wh[c]), rv);
+                        mem::store_u8x32(
+                            mem::chunk_mut::<u8, 32>(dst, (y + k) * dst_stride + c * 32),
+                            _mm256_packus_epi16(lo, hi),
+                        );
+                    }
+                }
+                y += 4;
             }
         }
-        64 => {
-            let w0 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(weights_hor, 0)));
-            let w1 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(weights_hor, 16)));
-            let w2 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(weights_hor, 32)));
-            let w3 = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(weights_hor, 48)));
-            let r0 = _mm256_add_epi16(
-                _mm256_mullo_epi16(right256, _mm256_sub_epi16(c256, w0)),
-                bias128,
-            );
-            let r1 = _mm256_add_epi16(
-                _mm256_mullo_epi16(right256, _mm256_sub_epi16(c256, w1)),
-                bias128,
-            );
-            let r2 = _mm256_add_epi16(
-                _mm256_mullo_epi16(right256, _mm256_sub_epi16(c256, w2)),
-                bias128,
-            );
-            let r3 = _mm256_add_epi16(
-                _mm256_mullo_epi16(right256, _mm256_sub_epi16(c256, w3)),
-                bias128,
-            );
-            for y in 0..height {
-                let l256 = _mm256_set1_epi16(i16::from(left_slice[height - 1 - y]));
-                let row = y * dst_stride;
-                let s0 = _mm256_srli_epi16::<8>(_mm256_add_epi16(_mm256_mullo_epi16(l256, w0), r0));
-                let s1 = _mm256_srli_epi16::<8>(_mm256_add_epi16(_mm256_mullo_epi16(l256, w1), r1));
-                let packed0 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s1));
-                mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row), packed0);
-                let s2 = _mm256_srli_epi16::<8>(_mm256_add_epi16(_mm256_mullo_epi16(l256, w2), r2));
-                let s3 = _mm256_srli_epi16::<8>(_mm256_add_epi16(_mm256_mullo_epi16(l256, w3), r3));
-                let packed1 = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s2, s3));
-                mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row + 32), packed1);
-            }
-        }
-        _ => unreachable!(),
     }
 }
 
@@ -787,111 +887,159 @@ fn ipred_smooth_avx2_giris(
     width: usize,
     height: usize,
 ) {
-    let weights_hor = &SM_WEIGHTS[width..2 * width];
-    let weights_ver = &SM_WEIGHTS[height..2 * height];
-    let right = i16::from(edge.bytes[edge.topleft + width]);
-    let bottom = i16::from(edge.bytes[edge.topleft - height]);
-    let top_slice = &edge.bytes[edge.topleft + 1..edge.topleft + 1 + width];
-    let left_slice = &edge.bytes[edge.topleft - height..edge.topleft];
-
-    if width <= 8 {
-        let zero = _mm_setzero_si128();
-        let right16 = _mm_set1_epi16(right);
-        let bottom16 = _mm_set1_epi16(bottom);
-        let bias255 = _mm_set1_epi16(255);
-        let c256 = _mm_set1_epi16(256);
-        let mut top_buf = [0u8; 8];
-        top_buf[..width].copy_from_slice(top_slice);
-        let top16 = _mm_unpacklo_epi8(_mm_cvtsi64_si128(u64::from_le_bytes(top_buf) as i64), zero);
-        let mut wh_buf = [0u8; 8];
-        wh_buf[..width].copy_from_slice(weights_hor);
-        let wh16 = _mm_unpacklo_epi8(_mm_cvtsi64_si128(u64::from_le_bytes(wh_buf) as i64), zero);
-        let inv_wh16 = _mm_sub_epi16(c256, wh16);
-        for y in 0..height {
-            let wv = i16::from(weights_ver[y]);
-            let wv16 = _mm_set1_epi16(wv);
-            let inv_wv16 = _mm_set1_epi16(256 - wv);
-            let l16 = _mm_set1_epi16(i16::from(left_slice[height - 1 - y]));
-            let v = smooth_term8_avx2(top16, bottom16, wv16, inv_wv16, bias255);
-            let h = smooth_term8_avx2(l16, right16, wh16, inv_wh16, zero);
-            let s0 = _mm_srli_epi16::<8>(_mm_avg_epu16(v, h));
-            let packed = _mm_packus_epi16(s0, s0);
-            let row = y * dst_stride;
-            if width == 4 {
-                mem::store_u8x4(mem::chunk_mut::<u8, 4>(dst, row), packed);
-            } else {
-                mem::store_u8x8(mem::chunk_mut::<u8, 8>(dst, row), packed);
+    let r = edge.bytes[edge.topleft + width];
+    let b = edge.bytes[edge.topleft - height];
+    let top = &edge.bytes[edge.topleft + 1..edge.topleft + 1 + width];
+    let left = &edge.bytes[edge.topleft - height..edge.topleft];
+    let h = height;
+    let z = _mm256_setzero_si256();
+    let b8 = _mm256_set1_epi8(b as i8);
+    let r8 = _mm256_set1_epi8(r as i8);
+    let bw = _mm256_set1_epi16(i16::from(b));
+    let c255 = _mm256_set1_epi16(255);
+    let bir = _mm256_set1_epi16(0x0101);
+    // Dört satırın `(l, r)` bayt çiftleri (kelime 3 = satır `y`), her şeritte iki kez.
+    let sol = |y: usize| _mm256_unpacklo_epi8(_mm256_set1_epi32(sol4(left, h, y)), r8);
+    // `h` terimi: `(w − 128)(l − r) + 128(l + r)`.
+    let yatay = |lr: __m256i, wc: __m256i| {
+        _mm256_add_epi16(
+            _mm256_maddubs_epi16(lr, wc),
+            _mm256_slli_epi16::<7>(_mm256_maddubs_epi16(lr, bir)),
+        )
+    };
+    let birles = |v: __m256i, hh: __m256i| _mm256_srli_epi16::<8>(_mm256_avg_epu16(v, hh));
+    // `(t, b)` çiftleri ve `128(t + b) + 255` (`t`: sütun kelimeleri).
+    let dikey_k =
+        |t: __m256i| _mm256_add_epi16(_mm256_slli_epi16::<7>(_mm256_add_epi16(t, bw)), c255);
+    match width {
+        4 => {
+            let t32 = _mm256_set1_epi32(i32::from_le_bytes([top[0], top[1], top[2], top[3]]));
+            let tb = _mm256_unpacklo_epi8(t32, b8);
+            let kv = dikey_k(_mm256_unpacklo_epi8(t32, z));
+            let wc = yukle_i16x16(&SM_CIFT_H4, 0);
+            let m = mem::load_u8x32(&SM_M4);
+            let mut y = 0;
+            while y < h {
+                let v = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(tb, yukle_i16x16(&SM_CIFT_4, (h + y) * 4)),
+                    kv,
+                );
+                let hh = yatay(_mm256_shuffle_epi8(sol(y), m), wc);
+                let o = birles(v, hh);
+                yaz4x4(dst, dst_stride, y, _mm256_packus_epi16(o, o));
+                y += 4;
             }
         }
-        return;
-    }
-
-    let zero256 = _mm256_setzero_si256();
-    let right256 = _mm256_set1_epi16(right);
-    let bottom256 = _mm256_set1_epi16(bottom);
-    let bias255 = _mm256_set1_epi16(255);
-    let c256 = _mm256_set1_epi16(256);
-
-    let mut top256 = [_mm256_setzero_si256(); 4];
-    let mut wh256 = [_mm256_setzero_si256(); 4];
-    let mut inv_wh256 = [_mm256_setzero_si256(); 4];
-    let chunks16 = width / 16;
-    for c in 0..chunks16 {
-        top256[c] = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(top_slice, c * 16)));
-        let w = _mm256_cvtepu8_epi16(mem::load_u8x16(mem::chunk::<u8, 16>(weights_hor, c * 16)));
-        wh256[c] = w;
-        inv_wh256[c] = _mm256_sub_epi16(c256, w);
-    }
-
-    for y in 0..height {
-        let wv = i16::from(weights_ver[y]);
-        let wv256 = _mm256_set1_epi16(wv);
-        let inv_wv256 = _mm256_set1_epi16(256 - wv);
-        let l256 = _mm256_set1_epi16(i16::from(left_slice[height - 1 - y]));
-        let row = y * dst_stride;
-        match width {
-            16 => {
-                let v = smooth_term16_avx2(top256[0], bottom256, wv256, inv_wv256, bias255);
-                let h = smooth_term16_avx2(l256, right256, wh256[0], inv_wh256[0], zero256);
-                let s0 = _mm256_srli_epi16::<8>(_mm256_avg_epu16(v, h));
-                let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s0));
-                mem::store_u8x16(
-                    mem::chunk_mut::<u8, 16>(dst, row),
-                    _mm256_castsi256_si128(packed),
+        8 => {
+            let t64 = _mm256_set1_epi64x(i64::from_le_bytes([
+                top[0], top[1], top[2], top[3], top[4], top[5], top[6], top[7],
+            ]));
+            let tb = _mm256_unpacklo_epi8(t64, b8);
+            let kv = dikey_k(_mm256_unpacklo_epi8(t64, z));
+            let wc =
+                _mm256_broadcastsi128_si256(mem::load_i16x8(mem::chunk::<i16, 8>(&SM_CIFT_1, 8)));
+            let ma = mem::load_u8x32(&SM_M8A);
+            let mb = mem::load_u8x32(&SM_M8B);
+            let mut y = 0;
+            while y < h {
+                let s = sol(y);
+                let v0 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(tb, yukle_i16x16(&SM_CIFT_8, (h + y) * 8)),
+                    kv,
                 );
+                let v1 = _mm256_add_epi16(
+                    _mm256_maddubs_epi16(tb, yukle_i16x16(&SM_CIFT_8, (h + y + 2) * 8)),
+                    kv,
+                );
+                let o0 = birles(v0, yatay(_mm256_shuffle_epi8(s, ma), wc));
+                let o1 = birles(v1, yatay(_mm256_shuffle_epi8(s, mb), wc));
+                yaz8x4(dst, dst_stride, y, _mm256_packus_epi16(o0, o1));
+                y += 4;
             }
-            32 => {
-                let v0 = smooth_term16_avx2(top256[0], bottom256, wv256, inv_wv256, bias255);
-                let h0 = smooth_term16_avx2(l256, right256, wh256[0], inv_wh256[0], zero256);
-                let s0 = _mm256_srli_epi16::<8>(_mm256_avg_epu16(v0, h0));
-                let v1 = smooth_term16_avx2(top256[1], bottom256, wv256, inv_wv256, bias255);
-                let h1 = smooth_term16_avx2(l256, right256, wh256[1], inv_wh256[1], zero256);
-                let s1 = _mm256_srli_epi16::<8>(_mm256_avg_epu16(v1, h1));
-                let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s1));
-                mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row), packed);
-            }
-            64 => {
-                for g in 0..2 {
-                    let v0 =
-                        smooth_term16_avx2(top256[2 * g], bottom256, wv256, inv_wv256, bias255);
-                    let h0 =
-                        smooth_term16_avx2(l256, right256, wh256[2 * g], inv_wh256[2 * g], zero256);
-                    let s0 = _mm256_srli_epi16::<8>(_mm256_avg_epu16(v0, h0));
-                    let v1 =
-                        smooth_term16_avx2(top256[2 * g + 1], bottom256, wv256, inv_wv256, bias255);
-                    let h1 = smooth_term16_avx2(
-                        l256,
-                        right256,
-                        wh256[2 * g + 1],
-                        inv_wh256[2 * g + 1],
-                        zero256,
+        }
+        16 => {
+            // Şerit 0 satır `y`, şerit 1 satır `y + 1`; her şerit 16 sütun (`unpacklo` 0..8, `unpackhi` 8..16).
+            let t = _mm256_broadcastsi128_si256(mem::load_u8x16(mem::chunk::<u8, 16>(top, 0)));
+            let tbl = _mm256_unpacklo_epi8(t, b8);
+            let tbh = _mm256_unpackhi_epi8(t, b8);
+            let kvl = dikey_k(_mm256_unpacklo_epi8(t, z));
+            let kvh = dikey_k(_mm256_unpackhi_epi8(t, z));
+            let wb =
+                _mm256_broadcastsi128_si256(mem::load_u8x16(mem::chunk::<u8, 16>(&SM_WEIGHTS, 16)));
+            let wm = _mm256_xor_si256(wb, _mm256_set1_epi8(-128));
+            let wn = _mm256_sub_epi8(z, wm);
+            let wcl = _mm256_unpacklo_epi8(wm, wn);
+            let wch = _mm256_unpackhi_epi8(wm, wn);
+            let ma = mem::load_u8x32(&SM_M8A);
+            let mb = mem::load_u8x32(&SM_M8B);
+            let mut y = 0;
+            while y < h {
+                let s = sol(y);
+                for (k, m) in [(0, ma), (2, mb)] {
+                    let wv = yukle_i16x16(&SM_CIFT_8, (h + y + k) * 8);
+                    let lr = _mm256_shuffle_epi8(s, m);
+                    let lo = birles(
+                        _mm256_add_epi16(_mm256_maddubs_epi16(tbl, wv), kvl),
+                        yatay(lr, wcl),
                     );
-                    let s1 = _mm256_srli_epi16::<8>(_mm256_avg_epu16(v1, h1));
-                    let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(s0, s1));
-                    mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row + g * 32), packed);
+                    let hi = birles(
+                        _mm256_add_epi16(_mm256_maddubs_epi16(tbh, wv), kvh),
+                        yatay(lr, wch),
+                    );
+                    let p = _mm256_packus_epi16(lo, hi);
+                    mem::store_u8x16(
+                        mem::chunk_mut::<u8, 16>(dst, (y + k) * dst_stride),
+                        _mm256_castsi256_si128(p),
+                    );
+                    mem::store_u8x16(
+                        mem::chunk_mut::<u8, 16>(dst, (y + k + 1) * dst_stride),
+                        _mm256_extracti128_si256::<1>(p),
+                    );
                 }
+                y += 4;
             }
-            _ => unreachable!(),
+        }
+        _ => {
+            let n = width / 32;
+            let mut tbl = [z; 2];
+            let mut tbh = [z; 2];
+            let mut kvl = [z; 2];
+            let mut kvh = [z; 2];
+            let mut wcl = [z; 2];
+            let mut wch = [z; 2];
+            for c in 0..n {
+                let t = mem::load_u8x32(mem::chunk::<u8, 32>(top, c * 32));
+                tbl[c] = _mm256_unpacklo_epi8(t, b8);
+                tbh[c] = _mm256_unpackhi_epi8(t, b8);
+                kvl[c] = dikey_k(_mm256_unpacklo_epi8(t, z));
+                kvh[c] = dikey_k(_mm256_unpackhi_epi8(t, z));
+                let wb = mem::load_u8x32(mem::chunk::<u8, 32>(&SM_WEIGHTS, width + c * 32));
+                let wm = _mm256_xor_si256(wb, _mm256_set1_epi8(-128));
+                let wn = _mm256_sub_epi8(z, wm);
+                wcl[c] = _mm256_unpacklo_epi8(wm, wn);
+                wch[c] = _mm256_unpackhi_epi8(wm, wn);
+            }
+            let mk = SM_MK.map(|m| mem::load_u8x32(&m));
+            let mut y = 0;
+            while y < h {
+                let s = sol(y);
+                for k in 0..4 {
+                    let wv = _mm256_set1_epi16(SM_CIFT_1[h + y + k]);
+                    let lr = _mm256_shuffle_epi8(s, mk[k]);
+                    let hk = _mm256_slli_epi16::<7>(_mm256_maddubs_epi16(lr, bir));
+                    for c in 0..n {
+                        let vl = _mm256_add_epi16(_mm256_maddubs_epi16(tbl[c], wv), kvl[c]);
+                        let vh = _mm256_add_epi16(_mm256_maddubs_epi16(tbh[c], wv), kvh[c]);
+                        let hl = _mm256_add_epi16(_mm256_maddubs_epi16(lr, wcl[c]), hk);
+                        let hh = _mm256_add_epi16(_mm256_maddubs_epi16(lr, wch[c]), hk);
+                        mem::store_u8x32(
+                            mem::chunk_mut::<u8, 32>(dst, (y + k) * dst_stride + c * 32),
+                            _mm256_packus_epi16(birles(vl, hl), birles(vh, hh)),
+                        );
+                    }
+                }
+                y += 4;
+            }
         }
     }
 }
