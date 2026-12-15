@@ -473,9 +473,13 @@ fn ipred_paeth_avx2_giris(
     if width <= 8 {
         let zero = _mm_setzero_si128();
         let tl16 = _mm_set1_epi16(tl);
-        let mut top_buf = [0u8; 8];
-        top_buf[..width].copy_from_slice(top_slice);
-        let raw8 = u64::from_le_bytes(top_buf);
+        // Üst satır doğrudan 4/8 baytlık tek yüklemeyle (sıfırlanmış yığın tamponuna değişken
+        // boylu kopya + 8 baytlık yükleme, yazma→yükleme iletimini her blokta bozuyordu).
+        let raw8 = if width == 4 {
+            u64::from(u32::from_le_bytes(*mem::chunk::<u8, 4>(top_slice, 0)))
+        } else {
+            u64::from_le_bytes(*mem::chunk::<u8, 8>(top_slice, 0))
+        };
         let t16 = _mm_unpacklo_epi8(_mm_cvtsi64_si128(raw8 as i64), zero);
         let ldiff16 = _mm_abs_epi16(_mm_sub_epi16(t16, tl16));
         for y in 0..height {
