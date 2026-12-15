@@ -263,8 +263,9 @@ fn m4e_graf_sinirli_kosu_belirlenimli() {
     if av1oxide::kare_butce_asimlari() != asim0 {
         sorunlar.push("kare rezervasyonu (U) aşıldı".to_string());
     }
+    // `msac-trace` özelliği açıkken izleme etkindir ve grafik hiç kullanılmaz (`trace_active`).
     assert!(
-        graf_kare > 0,
+        cfg!(feature = "msac-trace") || graf_kare > 0,
         "görev grafiği hiç kullanılmadı (akış bulunamadı?)"
     );
     assert!(sorunlar.is_empty(), "{}", sorunlar.join("\n"));
