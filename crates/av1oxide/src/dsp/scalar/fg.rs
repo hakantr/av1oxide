@@ -331,11 +331,13 @@ pub fn fgy_32x32xn<const BPC: u32>(
     const W: [[i32; 2]; 2] = [[27, 17], [17, 27]];
 
     let stride_samples = stride / bpp;
-    let mut add_noise = |idx: usize, grain: i32| {
+    let add_noise = |dst: &mut [u8], idx: usize, grain: i32| {
         let s = load::<BPC>(src, idx);
         let noise = round2(i32::from(scaling[(s & max) as usize]) * grain, shift);
         store::<BPC>(dst, idx, (s + noise).clamp(min_value, max_value));
     };
+    let yuv = (1i32 << shift) >> 1;
+    let sc8 = scaling.first_chunk::<256>();
 
     let mut bx = 0usize;
     while bx < pw {
@@ -359,16 +361,28 @@ pub fn fgy_32x32xn<const BPC: u32>(
         for y in ystart..bh {
             let row = y * stride_samples + bx;
             let grains = &grain_lut[grain_y + y][grain_x..grain_x + bw];
-            // Örtüşmesiz bölge.
-            for (x, &grain) in grains.iter().enumerate().skip(xstart) {
-                add_noise(row + x, i32::from(grain));
+            // Örtüşmesiz bölge: satır dilimleri üzerinde (piksel başına dizin denetimi yok).
+            let (a, b) = (row + xstart, row + bw);
+            match (BPC, sc8) {
+                (8, Some(sc)) => {
+                    for ((d, &s), &g) in dst[a..b].iter_mut().zip(&src[a..b]).zip(&grains[xstart..])
+                    {
+                        let noise = (i32::from(sc[usize::from(s)]) * i32::from(g) + yuv) >> shift;
+                        *d = (i32::from(s) + noise).clamp(min_value, max_value) as u8;
+                    }
+                }
+                _ => {
+                    for (x, &grain) in grains.iter().enumerate().skip(xstart) {
+                        add_noise(dst, row + x, i32::from(grain));
+                    }
+                }
             }
             // Örtüşen sütun.
             for x in 0..xstart {
                 let grain = sample_lut(grain_lut, &offsets, 0, 0, 0, 0, x, y);
                 let old = sample_lut(grain_lut, &offsets, 0, 0, 1, 0, x, y);
                 let grain = round2(old * W[x][0] + grain * W[x][1], 5);
-                add_noise(row + x, grain.clamp(grain_min, grain_max));
+                add_noise(dst, row + x, grain.clamp(grain_min, grain_max));
             }
         }
         for y in 0..ystart {
@@ -378,7 +392,7 @@ pub fn fgy_32x32xn<const BPC: u32>(
                 let grain = sample_lut(grain_lut, &offsets, 0, 0, 0, 0, x, y);
                 let old = sample_lut(grain_lut, &offsets, 0, 0, 0, 1, x, y);
                 let grain = round2(old * W[y][0] + grain * W[y][1], 5);
-                add_noise(row + x, grain.clamp(grain_min, grain_max));
+                add_noise(dst, row + x, grain.clamp(grain_min, grain_max));
             }
             // Çift örtüşen köşe.
             for x in 0..xstart {
@@ -391,10 +405,44 @@ pub fn fgy_32x32xn<const BPC: u32>(
                 let grain = round2(old * W[x][0] + grain * W[x][1], 5).clamp(grain_min, grain_max);
 
                 let grain = round2(top * W[y][0] + grain * W[y][1], 5);
-                add_noise(row + x, grain.clamp(grain_min, grain_max));
+                add_noise(dst, row + x, grain.clamp(grain_min, grain_max));
             }
         }
         bx += FG_BLOCK_SIZE;
+    }
+}
+
+/// 8 bpc kroma satırı için sabitler (FS1).
+struct FguvSatir8<'a> {
+    sc: &'a [u8; 256],
+    csfl: bool,
+    uv_luma_mult: i64,
+    uv_mult: i64,
+    uv_offset: i64,
+    yuv: i32,
+    shift: u32,
+    min_value: i32,
+    max_value: i32,
+}
+
+/// FS1: 8 bpc kroma satırının örtüşmesiz bölümü dilimler üzerinde (piksel başına dizin
+/// denetimi yok). `SX = 1`'de luma iki pikselin yuvarlanmış ortalamasıdır.
+#[inline(always)]
+fn fguv_satir8<const SX: usize>(o: &FguvSatir8<'_>, d: &mut [u8], s: &[u8], l: &[u8], g: &[i16]) {
+    for (((d, &s), l), &g) in d.iter_mut().zip(s).zip(l.chunks_exact(1 << SX)).zip(g) {
+        let avg = if SX != 0 {
+            (i32::from(l[0]) + i32::from(l[1]) + 1) >> 1
+        } else {
+            i32::from(l[0])
+        };
+        let val = if o.csfl {
+            avg
+        } else {
+            let c = i64::from(avg) * o.uv_luma_mult + i64::from(s) * o.uv_mult;
+            ((c >> 6) + o.uv_offset).clamp(0, 255) as i32
+        };
+        let noise = (i32::from(o.sc[val as usize & 255]) * i32::from(g) + o.yuv) >> o.shift;
+        *d = (i32::from(s) + noise).clamp(o.min_value, o.max_value) as u8;
     }
 }
 
@@ -481,7 +529,7 @@ fn fguv_32x32xn<const BPC: u32>(
 
     let stride_samples = stride / bpp;
     let luma_stride_samples = luma_stride / bpp;
-    let mut add_noise = |idx: usize, luma_idx: usize, grain: i32| {
+    let add_noise = |dst: &mut [u8], idx: usize, luma_idx: usize, grain: i32| {
         let mut avg = load::<BPC>(luma, luma_idx);
         if sx != 0 {
             avg = (avg + load::<BPC>(luma, luma_idx + 1) + 1) >> 1;
@@ -495,6 +543,8 @@ fn fguv_32x32xn<const BPC: u32>(
         let noise = round2(i32::from(scaling[(val & max) as usize]) * grain, shift);
         store::<BPC>(dst, idx, (s + noise).clamp(min_value, max_value));
     };
+    let yuv = (1i32 << shift) >> 1;
+    let sc8 = scaling.first_chunk::<256>();
 
     let bstep = FG_BLOCK_SIZE >> sx;
     let mut bx = 0usize;
@@ -524,14 +574,41 @@ fn fguv_32x32xn<const BPC: u32>(
             let row = y * stride_samples + bx;
             let luma_row = (y << sy) * luma_stride_samples + (bx << sx);
             let grains = &grain_lut[grain_y + y][grain_x..grain_x + bw];
-            for (x, &grain) in grains.iter().enumerate().skip(xstart) {
-                add_noise(row + x, luma_row + (x << sx), i32::from(grain));
+            let (a, b) = (row + xstart, row + bw);
+            let (la, lb) = (luma_row + (xstart << sx), luma_row + (bw << sx));
+            match (BPC, sc8) {
+                (8, Some(sc)) => {
+                    let ortak = FguvSatir8 {
+                        sc,
+                        csfl,
+                        uv_luma_mult,
+                        uv_mult,
+                        uv_offset,
+                        yuv,
+                        shift,
+                        min_value,
+                        max_value,
+                    };
+                    let (d, s8, l8, g8) =
+                        (&mut dst[a..b], &src[a..b], &luma[la..lb], &grains[xstart..]);
+                    if sx != 0 {
+                        fguv_satir8::<1>(&ortak, d, s8, l8, g8);
+                    } else {
+                        fguv_satir8::<0>(&ortak, d, s8, l8, g8);
+                    }
+                }
+                _ => {
+                    for (x, &grain) in grains.iter().enumerate().skip(xstart) {
+                        add_noise(dst, row + x, luma_row + (x << sx), i32::from(grain));
+                    }
+                }
             }
             for x in 0..xstart {
                 let grain = sample_lut(grain_lut, &offsets, sx, sy, 0, 0, x, y);
                 let old = sample_lut(grain_lut, &offsets, sx, sy, 1, 0, x, y);
                 let grain = round2(old * W[sx][x][0] + grain * W[sx][x][1], 5);
                 add_noise(
+                    dst,
                     row + x,
                     luma_row + (x << sx),
                     grain.clamp(grain_min, grain_max),
@@ -546,6 +623,7 @@ fn fguv_32x32xn<const BPC: u32>(
                 let old = sample_lut(grain_lut, &offsets, sx, sy, 0, 1, x, y);
                 let grain = round2(old * W[sy][y][0] + grain * W[sy][y][1], 5);
                 add_noise(
+                    dst,
                     row + x,
                     luma_row + (x << sx),
                     grain.clamp(grain_min, grain_max),
@@ -564,6 +642,7 @@ fn fguv_32x32xn<const BPC: u32>(
 
                 let grain = round2(top * W[sy][y][0] + grain * W[sy][y][1], 5);
                 add_noise(
+                    dst,
                     row + x,
                     luma_row + (x << sx),
                     grain.clamp(grain_min, grain_max),
