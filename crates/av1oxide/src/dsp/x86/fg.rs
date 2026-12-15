@@ -46,15 +46,16 @@ use crate::dsp::fg::{
 use crate::dsp::fg_tables::GAUSSIAN_SEQUENCE;
 use crate::dsp::scalar::fg as scalar;
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_max_epu8, _mm_min_epu8, _mm_packus_epi16, _mm_set1_epi8,
-    _mm256_add_epi16, _mm256_add_epi32, _mm256_broadcastsi128_si256, _mm256_castsi256_si128,
-    _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_insert_epi16, _mm256_madd_epi16,
-    _mm256_maddubs_epi16, _mm256_max_epi16, _mm256_max_epi32, _mm256_max_epu8, _mm256_min_epi16,
-    _mm256_min_epi32, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_mullo_epi16, _mm256_packs_epi16,
-    _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256, _mm256_permute4x64_epi64,
-    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16,
-    _mm256_setzero_si256, _mm256_srai_epi32, _mm256_srli_epi16, _mm256_unpackhi_epi8,
-    _mm256_unpackhi_epi16, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
+    __m128i, __m256i, _mm_max_epu8, _mm_min_epu8, _mm_packus_epi16, _mm_set1_epi8, _mm_xor_si128,
+    _mm256_add_epi16, _mm256_add_epi32, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
+    _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_insert_epi16,
+    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_epi16, _mm256_max_epi32, _mm256_max_epu8,
+    _mm256_min_epi16, _mm256_min_epi32, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
+    _mm256_packs_epi16, _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256,
+    _mm256_permute4x64_epi64, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
+    _mm256_setr_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_srai_epi32,
+    _mm256_srli_epi16, _mm256_sub_epi8, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16,
+    _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_xor_si256,
 };
 
 /// Örtüşme ağırlıkları `[alt örnekleme][konum] = [eski, yeni]` (skaler
@@ -580,29 +581,26 @@ fn fguv444_parca32_8(
     src: &[u8],
     luma: &[u8],
     k: &FguvBaglam,
-    scaling: &[u8; OLCEKLEME_TOPLAMA],
     x: usize,
     y: usize,
     g8: __m256i,
+    lut: &BaytLut,
 ) {
     let z = _mm256_setzero_si256();
     let l = load_u8x32(chunk(luma, y * k.luma_stride + x));
     let i = y * k.stride + x;
     let s = load_u8x32(chunk(src, i));
     let (slo, shi) = (_mm256_unpacklo_epi8(s, z), _mm256_unpackhi_epi8(s, z));
-    let (sl, sh) = if k.csfl {
-        let (_, _, sl, sh) = olcekleme32(scaling, l);
-        (sl, sh)
+    let dizin = if k.csfl {
+        l
     } else {
         let (llo, lhi) = (_mm256_unpacklo_epi8(l, z), _mm256_unpackhi_epi8(l, z));
+        // `v ∈ [−1276, 1275]`: `packus_epi32` negatifi 0'a, `packus_epi16` 255'i aşanı
+        // 255'e doyurur; bu `clamp(v, 0, 255)`'tir.
         let birlesik = |p: __m256i| {
-            let v = _mm256_add_epi32(
+            _mm256_add_epi32(
                 _mm256_srai_epi32::<6>(_mm256_madd_epi16(p, k.carpan_uv)),
                 k.ofs,
-            );
-            gather_u8_256(
-                scaling,
-                _mm256_min_epi32(_mm256_max_epi32(v, z), _mm256_set1_epi32(255)),
             )
         };
         let yarim = |a: __m256i, b: __m256i| {
@@ -611,8 +609,10 @@ fn fguv444_parca32_8(
                 birlesik(_mm256_unpackhi_epi16(a, b)),
             )
         };
-        (yarim(llo, slo), yarim(lhi, shi))
+        _mm256_packus_epi16(yarim(llo, slo), yarim(lhi, shi))
     };
+    let sc = lut.ara(dizin);
+    let (sl, sh) = (_mm256_unpacklo_epi8(sc, z), _mm256_unpackhi_epi8(sc, z));
     let nl = _mm256_mulhrs_epi16(
         _mm256_maddubs_epi16(sl, _mm256_unpacklo_epi8(g8, z)),
         k.carpan,
@@ -668,6 +668,11 @@ fn fguv_govde<const SX: usize, const SY: usize>(
     let carpan_uv = _mm256_set1_epi32((lm & 0xFFFF) | (m << 16));
     let ofs = _mm256_set1_epi32(off);
     let bstep = FG_BLOCK_SIZE >> SX;
+    let bl = if SX == 0 && l8o.is_some() {
+        Some(BaytLut::yeni(scaling))
+    } else {
+        None
+    };
     let mut seed = scalar::row_seeds(data, row_num, rows);
     let mut offsets = [[0i32; 2]; 2];
     let mut bx = 0usize;
@@ -739,7 +744,7 @@ fn fguv_govde<const SX: usize, const SY: usize>(
                 }
             }
             let sol = |y: usize| iki_ornek(&lut[of.sol.1 + y], of.sol.0 + bstep);
-            if let (0, FG_BLOCK_SIZE, Some(l8)) = (SX, bw, l8o) {
+            if let (0, FG_BLOCK_SIZE, Some(l8), Some(bl)) = (SX, bw, l8o, &bl) {
                 // 4:4:4 tam blok, `i8` tahıl (luma yolu gibi tek yükleme, `pmaddubsw`).
                 for y in ystart..bh {
                     let satir = &l8[of.o.1 + y];
@@ -749,7 +754,7 @@ fn fguv_govde<const SX: usize, const SY: usize>(
                         let yeni = *chunk::<u8, 2>(satir, of.o.0);
                         g = _mm256_insert_epi16::<0>(g, yatay8_iki(eski, yeni));
                     }
-                    fguv444_parca32_8(dst, src, luma, &k, scaling, bx, y, g);
+                    fguv444_parca32_8(dst, src, luma, &k, bx, y, g, bl);
                 }
                 bx += bstep;
                 continue;
@@ -1217,6 +1222,54 @@ fn lut_i8(lut: &GrainLut) -> GrainLut8 {
     o
 }
 
+/// 256 girişli ölçekleme tablosunun `pshufb` araması (toplama yok). `d[i]` (`i < 8`) alt
+/// yarının, `d[8 + i]` üst yarının 16 baytlık dilimlerinin ardışık farklarıdır
+/// (`T_i ^ T_{i−1}`, ilk dilim kendisi), iki şeride yayılmış. `x − 16i` dizini bit 7'si
+/// temizken `pshufb` `d[i][x & 15]`'i verir; `16i ≤ x` olan bütün `i`'lerin XOR'u
+/// teleskoplanır ve `T_{x >> 4}[x & 15]` kalır. Üst yarı aynı zinciri `x ^ 0x80` ile
+/// kurar, `x`'in bit 7'si iki sonucu seçer.
+struct BaytLut([__m256i; 16]);
+
+impl BaytLut {
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn yeni(t: &[u8; OLCEKLEME_TOPLAMA]) -> Self {
+        let mut d = [_mm256_setzero_si256(); 16];
+        let mut onceki = load_u8x16(chunk(t, 0));
+        for (i, di) in d.iter_mut().enumerate() {
+            let ti = load_u8x16(chunk(t, 16 * i));
+            let fark = if i % 8 == 0 {
+                ti
+            } else {
+                _mm_xor_si128(ti, onceki)
+            };
+            *di = _mm256_broadcastsi128_si256(fark);
+            onceki = ti;
+        }
+        Self(d)
+    }
+
+    /// `t[x]` (32 bayt, aynı sıra).
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    fn ara(&self, x: __m256i) -> __m256i {
+        let on6 = _mm256_set1_epi8(16);
+        let ust = _mm256_set1_epi8(i8::MIN);
+        let mut a = _mm256_shuffle_epi8(self.0[0], x);
+        let mut b = _mm256_shuffle_epi8(self.0[8], _mm256_xor_si256(x, ust));
+        let mut y = x;
+        for i in 1..8 {
+            y = _mm256_sub_epi8(y, on6);
+            a = _mm256_xor_si256(a, _mm256_shuffle_epi8(self.0[i], y));
+            b = _mm256_xor_si256(
+                b,
+                _mm256_shuffle_epi8(self.0[8 + i], _mm256_xor_si256(y, ust)),
+            );
+        }
+        _mm256_blendv_epi8(a, b, x)
+    }
+}
+
 /// `fgy` tam blok satırı (32 piksel), tahıl `i8` (`g8`, doğal sırada 32 bayt).
 #[target_feature(enable = "avx2")]
 #[inline]
@@ -1225,13 +1278,16 @@ fn fgy8_parca32(
     src: &[u8],
     i: usize,
     g8: __m256i,
-    scaling: &[u8; OLCEKLEME_TOPLAMA],
+    lut: &BaytLut,
     carpan: __m256i,
     vmin: __m256i,
     vmax: __m256i,
 ) {
-    let (lo, hi, sl, sh) = olcekleme32(scaling, load_u8x32(chunk(src, i)));
+    let s = load_u8x32(chunk(src, i));
+    let sc = lut.ara(s);
     let z = _mm256_setzero_si256();
+    let (lo, hi) = (_mm256_unpacklo_epi8(s, z), _mm256_unpackhi_epi8(s, z));
+    let (sl, sh) = (_mm256_unpacklo_epi8(sc, z), _mm256_unpackhi_epi8(sc, z));
     // Sözcük = [ölçek, 0] × [tahıl, 0]: `pmaddubsw` işaretsiz × işaretli çarpımı verir
     // (`|ölçek · tahıl| ≤ 255 · 128` taşmaz).
     let nl = _mm256_mulhrs_epi16(
@@ -1289,6 +1345,7 @@ fn fgy8_govde(
         _mm256_set1_epi8(sinir.0 as i8),
         _mm256_set1_epi8(sinir.1 as u8 as i8),
     );
+    let bl = BaytLut::yeni(scaling);
     let mut seed = scalar::row_seeds(data, row_num, rows);
     let mut offsets = [[0i32; 2]; 2];
     let mut bx = 0usize;
@@ -1349,16 +1406,7 @@ fn fgy8_govde(
                         let yeni = *chunk::<u8, 2>(satir, of.o.0);
                         g = _mm256_insert_epi16::<0>(g, yatay8_iki(eski, yeni));
                     }
-                    fgy8_parca32(
-                        dst,
-                        src,
-                        y * stride + bx,
-                        g,
-                        scaling,
-                        carpan,
-                        vmin32,
-                        vmax32,
-                    );
+                    fgy8_parca32(dst, src, y * stride + bx, g, &bl, carpan, vmin32, vmax32);
                 }
             } else {
                 let sol = |y: usize| iki_ornek(&lut[of.sol.1 + y], of.sol.0 + FG_BLOCK_SIZE);
