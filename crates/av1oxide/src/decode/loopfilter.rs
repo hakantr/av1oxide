@@ -446,20 +446,21 @@ impl LfFrame {
     }
 
     /// [`Self::fork_for_tile`]in aynı dikdörtgen için ayıracağı yığın baytı (görev grafiğinin kare
-    /// başı bütçe rezervasyonu; formül `fork_for_tile` ile aynıdır, birim testi eşitliği denetler).
+    /// başı rezervasyonu); `(bw, bh, ss_ver, sb128w)` kare geometrisidir (`new_with_reuse`
+    /// bağımsız değişkenleri; kare başlığından hesaplanır, tahsis gerekmez).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub(crate) fn fork_bayti(
-        &self,
+    pub(crate) fn fork_bayti_geo(
+        (bw, bh, ss_ver, sb128w): (usize, usize, usize, usize),
         row_start: usize,
         row_end: usize,
         col_start: usize,
         col_end: usize,
     ) -> usize {
-        let x_base = col_start.min(self.bw) & !1;
-        let y_base = row_start.min(self.bh) & !1;
-        let stride_y = col_end.min(self.bw).saturating_sub(x_base).max(32);
-        let rows_y = ((row_end.min(self.bh).saturating_sub(y_base).max(32) + 31) & !31).max(32);
-        let rows_uv = ((rows_y + self.ss_ver) >> self.ss_ver).max(16);
+        let x_base = col_start.min(bw) & !1;
+        let y_base = row_start.min(bh) & !1;
+        let stride_y = col_end.min(bw).saturating_sub(x_base).max(32);
+        let rows_y = ((row_end.min(bh).saturating_sub(y_base).max(32) + 31) & !31).max(32);
+        let rows_uv = ((rows_y + ss_ver) >> ss_ver).max(16);
         let sbm_x0 = x_base >> 5;
         let sbm_y0 = y_base >> 5;
         let sbm_w = ((x_base + stride_y + 31) >> 5) - sbm_x0;
@@ -468,7 +469,7 @@ impl LfFrame {
             + (sbm_w * sbm_h).saturating_mul(core::mem::size_of::<Av1Filter>())
             + rows_y
             + rows_uv
-            + 2 * self.sb128w * 32
+            + 2 * sb128w * 32
     }
 
     /// Tamponların yığın baytı (kapasite; görev grafiğinin gerçek bellek ölçümü).

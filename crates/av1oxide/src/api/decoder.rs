@@ -1144,15 +1144,35 @@ impl Decoder {
         };
         // İki geçişli karo bantları (sabit boyutlu, içerikten bağımsız; yalnız iki geçişli
         // çözülebilecek karelerde): `decode_frame` bant toplamını kare başında defterden ayırır.
+        // Görev grafiği (`AV1OXIDE_M4E`) bu kareyi çözecekse iki geçiş kapalıdır ve rezervasyon
+        // başlıktan hesaplanan görev grafiği üst sınırıdır (`decode_frame` ile aynı koşul işlevi).
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-        let bant = crate::decode::intra::kare_bant_ust_siniri(
+        let graf = if crate::decode::intra::graf_kosulu(
             header,
-            chroma,
             sb128,
             self.pool.n_threads(),
-            // `decode_frame` her karede (yenilemeyenlerde de) erken yayın isteği alır: yalnız sınırsız.
+            self.pool.is_parallel(),
             !self.pipeline_butce.has_limit(),
-        );
+        ) {
+            crate::decode::intra::graf_ust_siniri(header, chroma, bd, sb128, self.pool.n_threads())?
+        } else {
+            0
+        };
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let graf = 0usize;
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let bant = if graf != 0 {
+            0
+        } else {
+            crate::decode::intra::kare_bant_ust_siniri(
+                header,
+                chroma,
+                sb128,
+                self.pool.n_threads(),
+                // `decode_frame` her karede (yenilemeyenlerde de) erken yayın isteği alır: yalnız sınırsız.
+                !self.pipeline_butce.has_limit(),
+            )
+        };
         #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
         let bant = 0usize;
         // Görev grafiği (`AV1OXIDE_M4E`) tmvs satır yayını: ikinci tmvs ızgarası.
@@ -1179,6 +1199,7 @@ impl Decoder {
             .saturating_add(dongu)
             .saturating_add(sb_paketleri)
             .saturating_add(bant)
+            .saturating_add(graf)
             .saturating_add(tmvs2)
             .saturating_add(64 * 1024))
     }

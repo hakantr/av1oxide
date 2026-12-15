@@ -417,6 +417,61 @@ impl PicBuf {
         Ok([y_len, uv_len, uv_len])
     }
 
+    /// Yalnız geometri: `new_with_reuse` ile aynı adım ve boyutlar, düzlem depoları boş (görev
+    /// grafiği rezervasyonu başlıktan hesaplanır; tahsis yok). Birim testi eşitliği denetler.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn geometri(
+        width: usize,
+        height: usize,
+        chroma: ChromaFormat,
+        bd: BitDepth,
+    ) -> Result<Self> {
+        let bpp = bd.bytes_per_sample();
+        let has_chroma = chroma.has_chroma();
+        let (ss_hor, ss_ver) = chroma.chroma_shift();
+        let (ss_hor, ss_ver) = (ss_hor as usize, ss_ver as usize);
+        let tasma = |stage, lhs, rhs| Error::SizeOverflow { stage, lhs, rhs };
+        let hizala = |v: usize| {
+            v.checked_add(127)
+                .map(|n| n & !127)
+                .ok_or(tasma(SizeStage::Stride, v, 127))
+        };
+        let aligned_w = hizala(width)?;
+        let aligned_h = hizala(height)?;
+        let y_stride = crate::frame::kume_dolgulu_adim(
+            aligned_w
+                .checked_mul(bpp)
+                .ok_or(tasma(SizeStage::RowBytes, aligned_w, bpp))?,
+            64,
+        )?;
+        let uv_stride = if has_chroma {
+            crate::frame::kume_dolgulu_adim((aligned_w >> ss_hor) * bpp, 64)?
+        } else {
+            0
+        };
+        let (cw, ch) = if has_chroma {
+            ((width + ss_hor) >> ss_hor, (height + ss_ver) >> ss_ver)
+        } else {
+            (0, 0)
+        };
+        Ok(Self {
+            data: [Vec::new(), Vec::new(), Vec::new()],
+            stride: [y_stride, uv_stride, uv_stride],
+            x_base: [0; 3],
+            y_base: [0; 3],
+            alloc_w: aligned_w,
+            alloc_h: aligned_h,
+            width,
+            height,
+            cw,
+            ch,
+            bpp,
+            has_chroma,
+            ss_hor,
+            ss_ver,
+        })
+    }
+
     /// Düzlem depolarının toplam baytı (bütçe defteri).
     pub(crate) fn bayt(&self) -> usize {
         self.data.iter().map(Vec::len).sum()
@@ -13047,8 +13102,9 @@ pub(crate) fn validate_frame_refs(
 /// `seq.hbd`'dir; bu durumda **hiçbir çıktı üretilmez**.
 ///
 /// `kare_hatti`: kareler arası boru hattında (`n_fc >= 2`) çağrıldı. Hatta bellek sınırı
-/// verildiğinde `erken` yoktur; görev grafiği (`AV1OXIDE_M4E`) sınır varken kullanılmaz. İki geçişli
-/// çözümün sabit boyutlu karo bantları kare başında bütçeden ayrılır (sınır varken de açıktır).
+/// verildiğinde `erken` yoktur. Görev grafiği (`AV1OXIDE_M4E`) sınır varken de açıktır: kare başı
+/// rezervasyonu kare başlığından hesaplanır (`gorev_karesi::graf_ust_siniri`, gönderimde `U`ya girenle
+/// aynı). İki geçişli çözümün sabit boyutlu karo bantları kare başında bütçeden ayrılır.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_frame(
     seq: &SequenceHeader,
@@ -13154,22 +13210,16 @@ pub(crate) fn decode_frame(
     // M4-E: kareler arası hatta görev grafiği (`AV1OXIDE_M4E=1`): iki geçiş ve karo paralel yol yerine.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     let m4e_graf = kare_hatti
-        && gorev_karesi::m4e_acik()
-        // Tek karolu karede paralellik yalnız süzgeçlerdedir; SB satırı boru hattı (eski yol) daha iyi.
-        && usize::from(hdr.tiling.rows) * usize::from(hdr.tiling.cols) >= 2
-        && (!(hdr.refresh_context && hdr.refresh_frame_flags != 0)
-            || gorev_karesi::m4e_hepsi()
-            || (gorev_karesi::m4e_iki_gecise_birak()
-                && !(parallel_tiles
-                    && erken.is_some()
-                    && n_tiles <= 16
-                    && n_tiles <= pool.n_threads()
-                    && (hdr.width[0] as usize).saturating_mul(hdr.height as usize) >= 16_000_000)))
-        && pool.is_parallel()
-        && !has_limit
         && !trace_active
         && !probe::enabled()
-        && gorev_karesi::uygun(hdr, seq.sb128);
+        && gorev_karesi::m4e_graf_kosulu(
+            hdr,
+            seq.sb128,
+            pool.n_threads(),
+            pool.is_parallel(),
+            erken.is_some(),
+            true,
+        );
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
     let m4e_graf = false;
     let iki_gecis = !trace_active
@@ -14834,6 +14884,31 @@ pub(crate) fn kare_bant_ust_siniri(
     } else {
         0
     }
+}
+
+/// Kareler arası hatta görev grafiği bu kareyi çözecek mi (gönderimde `U` için; `decode_frame` ile
+/// aynı koşul işlevi `gorev_karesi::m4e_graf_kosulu`; iz/probe kapalıyken).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) fn graf_kosulu(
+    hdr: &FrameHeader,
+    sb128: bool,
+    n_threads: usize,
+    paralel: bool,
+    erken_var: bool,
+) -> bool {
+    gorev_karesi::m4e_graf_kosulu(hdr, sb128, n_threads, paralel, erken_var, false)
+}
+
+/// Görev grafiği kare başı rezervasyonu üst sınırı (başlıktan; bkz. `gorev_karesi::graf_ust_siniri`).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+pub(crate) fn graf_ust_siniri(
+    hdr: &FrameHeader,
+    chroma: ChromaFormat,
+    bd: BitDepth,
+    sb128: bool,
+    n_threads: usize,
+) -> Result<usize> {
+    gorev_karesi::graf_ust_siniri(hdr, chroma, bd, sb128, n_threads)
 }
 
 /// Çok karolu karenin (`decode_tiles_parallel`) en büyük karo dalgası geçici tampon baytı:

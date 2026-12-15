@@ -185,10 +185,15 @@ impl LrState {
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    /// [`Self::satir_kopyasi`]nın ayıracağı yığın baytı.
-    pub(crate) fn satir_kopyasi_bayti(&self, sby: usize, sb128: bool) -> usize {
+    /// [`Self::satir_kopyasi`]nın ayıracağı yığın baytı; `satirlar` birim satırı sayısıdır
+    /// (`mask.len() / sb128w`; [`Self::geometri`] durumunda `mask` boştur).
+    pub(crate) fn satir_kopyasi_bayti_satirli(
+        &self,
+        satirlar: usize,
+        sby: usize,
+        sb128: bool,
+    ) -> usize {
         let w = self.sb128w.max(1);
-        let satirlar = self.mask.len() / w;
         let r = sb_satiri_maske_satirlari(self, sb128, sby);
         let (a, b) = (r.start.min(satirlar), r.end.min(satirlar));
         (b - a.min(b)) * w * core::mem::size_of::<[[LrUnit; 4]; 3]>()
@@ -229,12 +234,22 @@ impl LrState {
         old_mask: Vec<[[LrUnit; 4]; 3]>,
         butce: &crate::frame::butce::Butce,
     ) -> crate::error::Result<Option<Self>> {
+        let Some((mut st, birim_sayisi)) = Self::geometri(hdr, chroma) else {
+            return Ok(None);
+        };
+        st.mask = butce.reuse_vec(old_mask, birim_sayisi, [[LrUnit::default(); 4]; 3])?;
+        Ok(Some(st))
+    }
+
+    /// Kare başlığından geometri: `mask` boş, ikinci öğe `mask`ın kurulacağı uzunluk (görev
+    /// grafiği rezervasyonu başlıktan hesaplanır; tahsis yok). `None`: LR kapalı.
+    pub(crate) fn geometri(hdr: &FrameHeader, chroma: ChromaFormat) -> Option<(Self, usize)> {
         let r = &hdr.restoration;
         let restore_planes = u8::from(r.kind[0] != RestorationType::None)
             | (u8::from(r.kind[1] != RestorationType::None) << 1)
             | (u8::from(r.kind[2] != RestorationType::None) << 2);
         if restore_planes == 0 {
-            return Ok(None);
+            return None;
         }
         // `f->sr_sb128w = (sr_cur.p.p.w + 127) >> 7` (`decode.c:3025`).
         let width = hdr.width[1] as usize;
@@ -248,26 +263,25 @@ impl LrState {
         };
         let sb128h = ((((height + 7) >> 3) << 1) + 31) >> 5;
         let (ss_hor, ss_ver) = chroma.chroma_shift();
-        Ok(Some(Self {
-            restore_planes,
-            sb128w,
-            mask: butce.reuse_vec(
-                old_mask,
-                sb128w * sb128h.max(1),
-                [[LrUnit::default(); 4]; 3],
-            )?,
-            mask_taban: 0,
-            tile_ops: None,
-            lr_ref: [LrUnit::default(); 3],
-            kind: r.kind,
-            unit_size: r.unit_size,
-            width,
-            height,
-            coded_width,
-            sr_denom,
-            ss_hor: ss_hor as usize,
-            ss_ver: ss_ver as usize,
-        }))
+        Some((
+            Self {
+                restore_planes,
+                sb128w,
+                mask: Vec::new(),
+                mask_taban: 0,
+                tile_ops: None,
+                lr_ref: [LrUnit::default(); 3],
+                kind: r.kind,
+                unit_size: r.unit_size,
+                width,
+                height,
+                coded_width,
+                sr_denom,
+                ss_hor: ss_hor as usize,
+                ss_ver: ss_ver as usize,
+            },
+            sb128w * sb128h.max(1),
+        ))
     }
 
     /// Paralel tile çözümü için bağımsız `lr_ref` ve işlem günlüğü (`tile_ops`)

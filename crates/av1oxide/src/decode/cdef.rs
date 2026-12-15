@@ -305,16 +305,31 @@ impl CdefState {
                 .saturating_mul(core::mem::size_of::<i32>())
     }
 
-    /// [`Self::satir_kopyasi`]nın ayıracağı yığın baytı.
+    /// Tam kare `CdefState` geometrisi `(noskip_stride, noskip_h, sb64w, sb64h)` (kare `bw`, `bh`
+    /// 4×4 birimi; [`Self::new_with_reuse`] ile aynı formül, tahsis yok).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    pub(crate) fn satir_kopyasi_bayti(&self, sby: usize, sb_px: usize) -> usize {
+    pub(crate) fn kare_geometrisi(bw: usize, bh: usize) -> (usize, usize, usize, usize) {
+        (
+            ((bw + 1) >> 1).max(1),
+            ((bh + 1) >> 1).max(1),
+            ((bw + 15) >> 4).max(1),
+            ((bh + 15) >> 4).max(1),
+        )
+    }
+
+    /// [`Self::satir_kopyasi`]nın ayıracağı yığın baytı (bkz. [`Self::kare_geometrisi`]).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn satir_kopyasi_bayti_geo(
+        (noskip_stride, noskip_h, sb64w, toplam64): (usize, usize, usize, usize),
+        sby: usize,
+        sb_px: usize,
+    ) -> usize {
         let n8 = sb_px / 8;
-        let n1 = ((sby + 1) * n8).min(self.noskip_h);
+        let n1 = ((sby + 1) * n8).min(noskip_h);
         let n0 = (sby * n8).saturating_sub(1).min(n1);
-        let toplam64 = self.idx64.len() / self.sb64w.max(1);
         let q1 = ((sby + 1) * sb_px).div_ceil(64).min(toplam64);
         let q0 = ((sby * sb_px).saturating_sub(8) / 64).min(q1);
-        (n1 - n0) * self.noskip_stride + (q1 - q0) * self.sb64w * core::mem::size_of::<i32>()
+        (n1 - n0) * noskip_stride + (q1 - q0) * sb64w * core::mem::size_of::<i32>()
     }
 
     /// Tamponların yığın baytı (kapasite).
@@ -974,20 +989,19 @@ pub(crate) struct CdefKaynak<'a> {
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 impl<'a> CdefAkis<'a> {
-    /// [`Self::kaynak_ayir`]ın defterden ayıracağı bayt (görev grafiğinin kare başı rezervasyonu).
-    pub(crate) fn kaynak_bayti(&self) -> usize {
-        let o = &self.ortak;
-        let bpp = if o.bit_depth == CdefBitDepth::B8 {
-            1
-        } else {
-            2
-        };
-        let ss_ver = o.chroma.chroma_shift().1 as usize;
+    /// [`Self::kaynak_ayir`]ın defterden ayıracağı bayt (görev grafiğinin kare başı rezervasyonu;
+    /// kare başlığından, `CdefAkis` kurulmadan).
+    pub(crate) fn kaynak_bayti_geo(
+        bpp: usize,
+        ss_ver: usize,
+        y_stride: usize,
+        uv_stride: usize,
+    ) -> usize {
         let satir = |stride: usize| 2 * bpp + 2 * stride + LINE_SUFFIX;
         let dikis = |stride: usize, h: usize| (h + 2) * stride + LINE_SUFFIX;
-        3 * (satir(o.y_stride) + 2 * satir(o.uv_stride))
-            + dikis(o.y_stride, 8)
-            + 2 * dikis(o.uv_stride, 8 >> ss_ver)
+        3 * (satir(y_stride) + 2 * satir(uv_stride))
+            + dikis(y_stride, 8)
+            + 2 * dikis(uv_stride, 8 >> ss_ver)
     }
 
     /// Kare başında ayrılan sıralı durum tamponlarını bırakır (görev grafiği bölgeleri işçi
