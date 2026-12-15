@@ -40,8 +40,8 @@ use crate::bitstream::frame_header::FilmGrainData;
 use crate::cpu::Avx2Token;
 use crate::dsp::fg::{
     FG_BLOCK_SIZE, FgBitDepth, FguvFn, FgyFn, GRAIN_HEIGHT, GRAIN_WIDTH, GenerateGrainUvFn,
-    GenerateGrainYFn, GrainLut, SUB_GRAIN_HEIGHT, SUB_GRAIN_WIDTH, fg_skaler_devri_say,
-    fguv_sozlesmesi, fgy_sozlesmesi,
+    GenerateGrainYFn, GrainLut, GrainLut8, LUT8_SATIR, SUB_GRAIN_HEIGHT, SUB_GRAIN_WIDTH,
+    fg_skaler_devri_say, fguv_sozlesmesi, fgy_sozlesmesi,
 };
 use crate::dsp::fg_tables::GAUSSIAN_SEQUENCE;
 use crate::dsp::scalar::fg as scalar;
@@ -50,11 +50,11 @@ use core::arch::x86_64::{
     _mm256_add_epi16, _mm256_add_epi32, _mm256_broadcastsi128_si256, _mm256_castsi256_si128,
     _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_insert_epi16, _mm256_madd_epi16,
     _mm256_maddubs_epi16, _mm256_max_epi16, _mm256_max_epi32, _mm256_max_epu8, _mm256_min_epi16,
-    _mm256_min_epi32, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
-    _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256, _mm256_set1_epi8,
-    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16, _mm256_setzero_si256,
-    _mm256_srai_epi32, _mm256_srli_epi16, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16,
-    _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
+    _mm256_min_epi32, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_mullo_epi16, _mm256_packs_epi16,
+    _mm256_packus_epi16, _mm256_packus_epi32, _mm256_permute2x128_si256, _mm256_permute4x64_epi64,
+    _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16,
+    _mm256_setzero_si256, _mm256_srai_epi32, _mm256_srli_epi16, _mm256_unpackhi_epi8,
+    _mm256_unpackhi_epi16, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
 };
 
 /// Örtüşme ağırlıkları `[alt örnekleme][konum] = [eski, yeni]` (skaler
@@ -1075,5 +1075,347 @@ pub fn fguv_fn(_avx2: Avx2Token, duzen: usize) -> FguvFn {
         0 => fguv_420_giris,
         1 => fguv_422_giris,
         _ => fguv_444_giris,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Kare başına `i8` tahıl tablosu yolu (`Fg8Dsp`; dav1d `filmgrain_avx2.asm`
+// `fgy_32x32xn` yöntemi): tam blok satırı tek 32 baytlık tahıl yüklemesiyle,
+// gürültü `pmaddubsw` (ölçekleme × tahıl) + `pmulhrsw` ile; tahıl ve kaynak aynı
+// `punpck{l,h}bw` şerit sırasında olduğundan permütasyon gerekmez. Yatay örtüşmenin
+// iki örneği skaler hesaplanıp ilk sözcüğe yazılır; dikey örtüşme satırları ve
+// kısmi bloklar `i16` tablo yolunda kalır.
+// ---------------------------------------------------------------------------
+
+/// `i16` tablosunun `i8` kopyası (satır başı 80 bayt; okunan en büyük sütun 75).
+#[target_feature(enable = "avx2")]
+fn lut_i8(lut: &GrainLut) -> GrainLut8 {
+    const { assert!(GRAIN_MIN >= -128 && GRAIN_MAX <= 127) };
+    let mut o = [[0u8; LUT8_SATIR]; 73];
+    for (d, satir) in o.iter_mut().zip(lut.iter()) {
+        // Sütun 0..32, 32..64 ve (örtüşmeli) 48..80.
+        for ofs in [0usize, 32, 48] {
+            let a = load_i16x16(chunk(satir, ofs));
+            let b = load_i16x16(chunk(satir, ofs + 16));
+            let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi16(a, b));
+            store_u8x32(chunk_mut(d, ofs), p);
+        }
+    }
+    o
+}
+
+/// `fgy` tam blok satırı (32 piksel), tahıl `i8` (`g8`, doğal sırada 32 bayt).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn fgy8_parca32(
+    dst: &mut [u8],
+    src: &[u8],
+    i: usize,
+    g8: __m256i,
+    scaling: &[u8; OLCEKLEME_TOPLAMA],
+    carpan: __m256i,
+    vmin: __m256i,
+    vmax: __m256i,
+) {
+    let (lo, hi, sl, sh) = olcekleme32(scaling, load_u8x32(chunk(src, i)));
+    let z = _mm256_setzero_si256();
+    // Sözcük = [ölçek, 0] × [tahıl, 0]: `pmaddubsw` işaretsiz × işaretli çarpımı verir
+    // (`|ölçek · tahıl| ≤ 255 · 128` taşmaz).
+    let nl = _mm256_mulhrs_epi16(
+        _mm256_maddubs_epi16(sl, _mm256_unpacklo_epi8(g8, z)),
+        carpan,
+    );
+    let nh = _mm256_mulhrs_epi16(
+        _mm256_maddubs_epi16(sh, _mm256_unpackhi_epi8(g8, z)),
+        carpan,
+    );
+    let b = _mm256_packus_epi16(_mm256_add_epi16(lo, nl), _mm256_add_epi16(hi, nh));
+    store_u8x32(
+        chunk_mut(dst, i),
+        _mm256_max_epu8(_mm256_min_epu8(b, vmax), vmin),
+    );
+}
+
+/// Luma yatay örtüşmesinin iki örneği (`x = 0, 1`): `clamp(round2(eski · w0 + yeni · w1, 5))`.
+#[inline(always)]
+fn yatay8_iki(eski: [u8; 2], yeni: [u8; 2]) -> i16 {
+    let f = |e: u8, y: u8, w: [i32; 2]| {
+        let x = i32::from(e as i8) * w[0] + i32::from(y as i8) * w[1];
+        ((x + 16) >> 5).clamp(GRAIN_MIN, GRAIN_MAX) as i8 as u8
+    };
+    i16::from_le_bytes([f(eski[0], yeni[0], W[0][0]), f(eski[1], yeni[1], W[0][1])])
+}
+
+#[target_feature(enable = "avx2")]
+fn fgy8_govde(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8; OLCEKLEME_TOPLAMA],
+    lut: &GrainLut,
+    l8: &GrainLut8,
+    bh: usize,
+    row_num: usize,
+) {
+    let overlap = data.overlap_flag;
+    let rows = 1 + usize::from(overlap && row_num > 0);
+    let sinir = if data.clip_to_restricted_range {
+        (16, 235)
+    } else {
+        (0, 255)
+    };
+    let shift = data.scaling_shift as u32;
+    let carpan = _mm256_set1_epi16(1 << (15 - shift));
+    let (vmin, vmax) = (
+        _mm_set1_epi8(sinir.0 as i8),
+        _mm_set1_epi8(sinir.1 as u8 as i8),
+    );
+    let (vmin32, vmax32) = (
+        _mm256_set1_epi8(sinir.0 as i8),
+        _mm256_set1_epi8(sinir.1 as u8 as i8),
+    );
+    let mut seed = scalar::row_seeds(data, row_num, rows);
+    let mut offsets = [[0i32; 2]; 2];
+    let mut bx = 0usize;
+    while bx < pw {
+        let bw = FG_BLOCK_SIZE.min(pw - bx);
+        if overlap && bx != 0 {
+            for i in 0..rows {
+                offsets[1][i] = offsets[0][i];
+            }
+        }
+        for i in 0..rows {
+            offsets[0][i] = scalar::get_random_number(8, &mut seed[i]);
+        }
+        let ystart = if overlap && row_num != 0 {
+            bh.min(2)
+        } else {
+            0
+        };
+        let xstart = if overlap && bx != 0 { bw.min(2) } else { 0 };
+        if bw < 16 {
+            let (ox, oy) = ofset(offsets[0][0], 0, 0);
+            for y in 0..bh {
+                for x in 0..bw {
+                    let g = if x < xstart || y < ystart {
+                        kenar_grain(lut, &offsets, 0, 0, x, y, xstart, ystart)
+                    } else {
+                        i32::from(lut[oy + y][ox + x])
+                    };
+                    let i = y * stride + bx + x;
+                    let s = i32::from(src[i]);
+                    dst[i] = skaler_piksel(s, src[i] as usize, g, scaling, shift, sinir);
+                }
+            }
+        } else {
+            let (bas, n) = parcalar(bw);
+            let of = Ofsetler::yeni(&offsets, 0, 0);
+            for y in 0..ystart {
+                for &x0 in &bas[..n] {
+                    let g = grain_parca(lut, &offsets, &of, 0, 0, x0, y, xstart, ystart);
+                    fgy_parca(
+                        dst,
+                        src,
+                        y * stride + bx + x0,
+                        g,
+                        scaling,
+                        carpan,
+                        vmin,
+                        vmax,
+                    );
+                }
+            }
+            if bw == FG_BLOCK_SIZE {
+                for y in ystart..bh {
+                    let satir = &l8[of.o.1 + y];
+                    let mut g = load_u8x32(chunk(satir, of.o.0));
+                    if xstart > 0 {
+                        let eski = *chunk::<u8, 2>(&l8[of.sol.1 + y], of.sol.0 + FG_BLOCK_SIZE);
+                        let yeni = *chunk::<u8, 2>(satir, of.o.0);
+                        g = _mm256_insert_epi16::<0>(g, yatay8_iki(eski, yeni));
+                    }
+                    fgy8_parca32(
+                        dst,
+                        src,
+                        y * stride + bx,
+                        g,
+                        scaling,
+                        carpan,
+                        vmin32,
+                        vmax32,
+                    );
+                }
+            } else {
+                let sol = |y: usize| iki_ornek(&lut[of.sol.1 + y], of.sol.0 + FG_BLOCK_SIZE);
+                for y in ystart..bh {
+                    let lut_satir = &lut[of.o.1 + y];
+                    for &x0 in &bas[..n] {
+                        let g = if x0 > 0 && x0 < xstart {
+                            grain_parca(lut, &offsets, &of, 0, 0, x0, y, xstart, ystart)
+                        } else {
+                            let g = load_i16x16(chunk(lut_satir, of.o.0 + x0));
+                            if x0 == 0 && xstart > 0 {
+                                yatay_harmanla(sol(y), g, 0)
+                            } else {
+                                g
+                            }
+                        };
+                        fgy_parca(
+                            dst,
+                            src,
+                            y * stride + bx + x0,
+                            g,
+                            scaling,
+                            carpan,
+                            vmin,
+                            vmax,
+                        );
+                    }
+                }
+            }
+        }
+        bx += FG_BLOCK_SIZE;
+    }
+}
+
+/// Ölçekleme tablosunun toplama için 259 baytlık görünümü: tablo yeterince uzunsa kendisi,
+/// 256..259 bayt ise `yerel`e kopyası, daha kısaysa `None` (skaler devir).
+fn olcekleme_tablosu<'a>(
+    scaling: &'a [u8],
+    yerel: &'a mut [u8; OLCEKLEME_TOPLAMA],
+) -> Option<&'a [u8; OLCEKLEME_TOPLAMA]> {
+    if let Some(t) = scaling.first_chunk::<OLCEKLEME_TOPLAMA>() {
+        return Some(t);
+    }
+    let t = scaling.first_chunk::<256>()?;
+    yerel[..256].copy_from_slice(t);
+    Some(yerel)
+}
+
+/// Kare başına `i8` tabloyla `fgy` (bkz. [`grain8_uret_fn`]).
+fn fgy8_giris(
+    dst: &mut [u8],
+    src: &[u8],
+    stride: usize,
+    data: &FilmGrainData,
+    pw: usize,
+    scaling: &[u8],
+    grain_lut: &GrainLut,
+    l8: &GrainLut8,
+    bh: usize,
+    row_num: usize,
+    bd: FgBitDepth,
+) {
+    // `fg8` sözleşmesi 256 baytlık tabloyu kabul eder; toplama (`vpgatherdd`) dizinin ardından
+    // 3 bayt okuduğundan kısa tablo çağrı başına 259 baytlık yerel kopyaya alınır (çözme
+    // hattının tablosu zaten uzundur, kopya yapılmaz).
+    let mut yerel = [0u8; OLCEKLEME_TOPLAMA];
+    let tablo = olcekleme_tablosu(scaling, &mut yerel);
+    let Some(tablo) = tablo.filter(|_| {
+        bd == FgBitDepth::B8 && fgy_sozlesmesi(dst.len(), src.len(), stride, pw, bh, data)
+    }) else {
+        fg_skaler_devri_say();
+        let f = match bd {
+            FgBitDepth::B8 => scalar::fgy_32x32xn::<8>,
+            FgBitDepth::B10 => scalar::fgy_32x32xn::<10>,
+            FgBitDepth::B12 => scalar::fgy_32x32xn::<12>,
+        };
+        return f(
+            dst, src, stride, data, pw, scaling, grain_lut, bh, row_num, bd,
+        );
+    };
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir
+    // (`fgy8_fn`); belirteç AVX2 tespiti + maske izninin kanıtıdır. (2) sınır:
+    // `fgy_sozlesmesi` `src`/`dst`'nin `(bh−1)·stride + pw` baytı kapsadığını ve
+    // `stride ≥ pw`'yi, `first_chunk` tablonun 259 baytını garanti eder; `l8`
+    // sabit boyutlu dizidir; bütün erişimler denetimli dilim/dizi erişimidir.
+    // (3) hizalama/takma ad: `dst` tek `&mut`, diğerleri `&`.
+    unsafe {
+        fgy8_govde(
+            dst, src, stride, data, pw, tablo, grain_lut, l8, bh, row_num,
+        )
+    }
+}
+
+/// `fguv` `i8` yuvaları: kroma bu ailede `i16` tablo yolunda kalır.
+macro_rules! fguv8_sarmal {
+    ($ad:ident, $ic:ident) => {
+        fn $ad(
+            dst: &mut [u8],
+            src: &[u8],
+            stride: usize,
+            data: &FilmGrainData,
+            pw: usize,
+            scaling: &[u8],
+            grain_lut: &GrainLut,
+            _l8: &GrainLut8,
+            bh: usize,
+            row_num: usize,
+            luma: &[u8],
+            luma_stride: usize,
+            uv: usize,
+            is_id: bool,
+            bd: FgBitDepth,
+        ) {
+            let mut yerel = [0u8; OLCEKLEME_TOPLAMA];
+            let scaling: &[u8] = match olcekleme_tablosu(scaling, &mut yerel) {
+                Some(t) => t,
+                None => scaling,
+            };
+            $ic(
+                dst,
+                src,
+                stride,
+                data,
+                pw,
+                scaling,
+                grain_lut,
+                bh,
+                row_num,
+                luma,
+                luma_stride,
+                uv,
+                is_id,
+                bd,
+            );
+        }
+    };
+}
+
+fguv8_sarmal!(fguv8_420_giris, fguv_420_giris);
+fguv8_sarmal!(fguv8_422_giris, fguv_422_giris);
+fguv8_sarmal!(fguv8_444_giris, fguv_444_giris);
+
+/// 8 bpc tahıl tablosunu kare başına bir kez `i8` kopyaya çevirir.
+fn grain8_uret_giris(lut: &GrainLut) -> alloc::boxed::Box<GrainLut8> {
+    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir
+    // (`grain8_uret_fn`); belirteç AVX2 tespiti + maske izninin kanıtıdır.
+    // (2) sınır: `lut_i8` tabloyu sabit boyutlu dizi sarmalayıcılarıyla
+    // (`chunk`/`chunk_mut`) okur ve yazar, denetimlidir. (3) hizalama/takma ad:
+    // `lut` `&`, çıktı yeni sahipli dizidir.
+    alloc::boxed::Box::new(unsafe { lut_i8(lut) })
+}
+
+/// Tahıl `i8` dönüşümü yuvası (yalnız belirteçle).
+#[must_use]
+pub fn grain8_uret_fn(_avx2: Avx2Token) -> fn(&GrainLut) -> alloc::boxed::Box<GrainLut8> {
+    grain8_uret_giris
+}
+
+/// Kare başına `i8` tabloyla `fgy` yuvası.
+#[must_use]
+pub fn fgy8_fn(_avx2: Avx2Token) -> crate::dsp::fg::Fgy8Fn {
+    fgy8_giris
+}
+
+/// Kare başına `i8` tabloyla `fguv` yuvaları (`0` = 4:2:0, `1` = 4:2:2, `2` = 4:4:4).
+#[must_use]
+pub fn fguv8_fn(_avx2: Avx2Token, duzen: usize) -> crate::dsp::fg::Fguv8Fn {
+    match duzen {
+        0 => fguv8_420_giris,
+        1 => fguv8_422_giris,
+        _ => fguv8_444_giris,
     }
 }

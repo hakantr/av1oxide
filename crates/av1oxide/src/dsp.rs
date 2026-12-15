@@ -641,6 +641,7 @@ impl DspDispatch {
         let mut mc_icl16 = [0u32; 2];
         // 8 bpc AVX512ICL ile kurulan `fgy` + `fguv[0..3]` yuvası sayısı (4 = hepsi).
         let mut fg_icl8 = 0u32;
+        let mut fg_avx2_8 = 0u32;
         // Bit derinliği ve `[düzlem][yön]` başına `loop_filter_sb` yuvasını kuran düzey
         // (0 = yok, 1 = SSSE3, 2 = AVX2, 3 = AVX512ICL): bit maskeli girişler yuvayı kuran
         // düzeyden seçilir.
@@ -729,11 +730,17 @@ impl DspDispatch {
                             fg_icl8 += u32::from(
                                 candidate.bit_depth == 8 && candidate.implementation == "avx512icl",
                             );
+                            fg_avx2_8 += u32::from(
+                                candidate.bit_depth == 8 && candidate.implementation == "avx2",
+                            );
                         }
                         IsaEntry::Fguv(i, f) => {
                             t.fg.fguv_32x32xn[i] = f;
                             fg_icl8 += u32::from(
                                 candidate.bit_depth == 8 && candidate.implementation == "avx512icl",
+                            );
+                            fg_avx2_8 += u32::from(
+                                candidate.bit_depth == 8 && candidate.implementation == "avx2",
                             );
                         }
                         IsaEntry::Itx(tx_i, txtp_i, f) => t.itx.itxfm_add[tx_i][txtp_i] = f,
@@ -816,11 +823,23 @@ impl DspDispatch {
                         x86::fg_avx512::fguv8_fn(t, 2),
                     ],
                 }),
-                _ => None,
+                // Dört 8 bpc fg yuvasının kazananı AVX2 ise AVX2 `i8` tahıl yolu.
+                _ => match self.avx2 {
+                    Some(t) if fg_avx2_8 == 4 => Some(fg::Fg8Dsp {
+                        uret: x86::fg::grain8_uret_fn(t),
+                        fgy: x86::fg::fgy8_fn(t),
+                        fguv: [
+                            x86::fg::fguv8_fn(t, 0),
+                            x86::fg::fguv8_fn(t, 1),
+                            x86::fg::fguv8_fn(t, 2),
+                        ],
+                    }),
+                    _ => None,
+                },
             };
         }
         #[cfg(not(target_arch = "x86_64"))]
-        let _ = fg_icl8;
+        let _ = (fg_icl8, fg_avx2_8);
     }
 
     /// Bit maskeli `loop_filter` girişleri: her yuva, `loop_filter_sb` yuvasını kuran

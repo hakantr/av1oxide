@@ -1,6 +1,6 @@
 //! Alan O — 8 bpc kare başına `i8` tahıl yolu (`Fg8Dsp`: `uret` + `fgy` + `fguv[3]`) skalerle
 //! bit düzeyinde aynı olmalı. Mimariden bağımsızdır: ana makinenin `DspDispatch` tablosundaki
-//! `fg8` yuvasını (x86_64 AVX512ICL, aarch64 NEON, wasm32 simd128) sınar; yuva yoksa ön koşul
+//! `fg8` yuvalarını (x86_64 AVX512ICL ve AVX2, aarch64 NEON, wasm32 simd128) sınar; yuva yoksa ön koşul
 //! ilkesiyle atlanır.
 //!
 //! - **`uret`:** her satırın ilk 80 sütunu `i16` tablonun `i8` karşılığıdır.
@@ -52,17 +52,32 @@ impl Rng {
     }
 }
 
-fn fg8_yuvasi(test: &str) -> Option<Fg8Dsp> {
-    let d = DspDispatch::select(CpuFlags::detect());
-    let fg8 = d.for_bit_depth(BitDepth::Eight).fg().fg8;
-    if fg8.is_none() {
+/// Ana makinede kurulabilen bütün `fg8` yuvaları: varsayılan seçim ve (x86_64) her CPU düzeyi
+/// sınırının kazananı; aynı yuva bir kez. Hiçbiri yoksa ön koşul ilkesiyle boş.
+fn fg8_yuvalari(test: &str) -> Vec<Fg8Dsp> {
+    let mut v: Vec<Fg8Dsp> = Vec::new();
+    let mut ekle = |d: DspDispatch| {
+        if let Some(f) = d.for_bit_depth(BitDepth::Eight).fg().fg8
+            && !v.iter().any(|g| std::ptr::fn_addr_eq(g.fgy, f.fgy))
+        {
+            v.push(f);
+        }
+    };
+    ekle(DspDispatch::select(CpuFlags::detect()));
+    #[cfg(target_arch = "x86_64")]
+    for seviye in av1oxide::cpu::CpuLevel::ALL {
+        ekle(DspDispatch::select(
+            CpuFlags::detect().intersection(seviye.allowed()),
+        ));
+    }
+    if v.is_empty() {
         on_kosul::eksik(
             test,
             Neden::isa(),
             "[Alan O] 8 bpc kare başına i8 tahıl yolu bu makinede kurulmuyor",
         );
     }
-    fg8
+    v
 }
 
 /// Rastgele film grain parametreleri (`uc`: uç değerler ağırlıklı).
@@ -131,16 +146,15 @@ fn tampon(r: &mut Rng, pw: usize, bh: usize, stride: usize, kip: u32) -> (Vec<u8
 
 #[test]
 fn fg8_uret_ilk_80_sutun_i8_karsiligi() {
-    let Some(f8) = fg8_yuvasi("fg8_isa::fg8_uret_ilk_80_sutun_i8_karsiligi") else {
-        return;
-    };
-    let mut r = Rng(0x4F30_0001);
-    for uc in [false, true, false, true] {
-        let l = lut(&mut r, uc);
-        let l8 = (f8.uret)(&l);
-        for (satir, (a, b)) in l8.iter().zip(l.iter()).enumerate() {
-            for c in 0..LUT8_SATIR {
-                assert_eq!(a[c], b[c] as i8 as u8, "i8 tablo satır {satir} sütun {c}");
+    for f8 in fg8_yuvalari("fg8_isa::fg8_uret_ilk_80_sutun_i8_karsiligi") {
+        let mut r = Rng(0x4F30_0001);
+        for uc in [false, true, false, true] {
+            let l = lut(&mut r, uc);
+            let l8 = (f8.uret)(&l);
+            for (satir, (a, b)) in l8.iter().zip(l.iter()).enumerate() {
+                for c in 0..LUT8_SATIR {
+                    assert_eq!(a[c], b[c] as i8 as u8, "i8 tablo satır {satir} sütun {c}");
+                }
             }
         }
     }
@@ -199,88 +213,85 @@ fn fgy_dene(f8: &Fg8Dsp, r: &mut Rng, vaka: usize, pw: usize) {
 /// Küçük ve kenar genişlikler: 8'in altı, 8/16/32 sınırları ve çok bloklu (örtüşme) kenar sütunları.
 #[test]
 fn fg8_kenar_sutunlari_ve_ortusme_skalerle_bit_exact() {
-    let Some(f8) = fg8_yuvasi("fg8_isa::fg8_kenar_sutunlari_ve_ortusme_skalerle_bit_exact") else {
-        return;
-    };
-    let _kilit = SAYAC
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let devir0 = fg_skaler_devir_sayisi();
-    const PW: [usize; 28] = [
-        1, 2, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 47, 48, 49, 63, 64, 65, 95, 96,
-        97, 127, 129, 255,
-    ];
-    let mut r = Rng(0x4F30_0002);
-    for vaka in 0..1400usize {
-        fgy_dene(&f8, &mut r, vaka, PW[vaka % PW.len()]);
+    for f8 in fg8_yuvalari("fg8_isa::fg8_kenar_sutunlari_ve_ortusme_skalerle_bit_exact") {
+        let _kilit = SAYAC
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let devir0 = fg_skaler_devir_sayisi();
+        const PW: [usize; 28] = [
+            1, 2, 3, 7, 8, 9, 15, 16, 17, 23, 24, 25, 31, 32, 33, 40, 47, 48, 49, 63, 64, 65, 95,
+            96, 97, 127, 129, 255,
+        ];
+        let mut r = Rng(0x4F30_0002);
+        for vaka in 0..1400usize {
+            fgy_dene(&f8, &mut r, vaka, PW[vaka % PW.len()]);
+        }
+        assert_eq!(
+            fg_skaler_devir_sayisi(),
+            devir0,
+            "sözleşmedeki çağrıda skaler devir olmamalı"
+        );
     }
-    assert_eq!(
-        fg_skaler_devir_sayisi(),
-        devir0,
-        "sözleşmedeki çağrıda skaler devir olmamalı"
-    );
 }
 
 /// Geniş düzlemler (`pw ≥ 2048`) skalerle bit düzeyinde aynı olmalı.
 #[test]
 fn fg8_genis_duzlem_skalerle_bit_exact() {
-    let Some(f8) = fg8_yuvasi("fg8_isa::fg8_genis_duzlem_skalerle_bit_exact") else {
-        return;
-    };
-    let _kilit = SAYAC
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let devir0 = fg_skaler_devir_sayisi();
-    const GENIS: [usize; 8] = [1023, 2047, 2048, 2049, 4095, 4096, 4097, 4352];
-    let mut r = Rng(0x4F30_0003);
-    for vaka in 0..64usize {
-        fgy_dene(&f8, &mut r, vaka, GENIS[vaka % GENIS.len()]);
+    for f8 in fg8_yuvalari("fg8_isa::fg8_genis_duzlem_skalerle_bit_exact") {
+        let _kilit = SAYAC
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let devir0 = fg_skaler_devir_sayisi();
+        const GENIS: [usize; 8] = [1023, 2047, 2048, 2049, 4095, 4096, 4097, 4352];
+        let mut r = Rng(0x4F30_0003);
+        for vaka in 0..64usize {
+            fgy_dene(&f8, &mut r, vaka, GENIS[vaka % GENIS.len()]);
+        }
+        assert_eq!(fg_skaler_devir_sayisi(), devir0);
     }
-    assert_eq!(fg_skaler_devir_sayisi(), devir0);
 }
 
 #[test]
 fn fg8_sozlesme_disi_skalere_devreder_ve_sayilir() {
-    let Some(f8) = fg8_yuvasi("fg8_isa::fg8_sozlesme_disi_skalere_devreder_ve_sayilir") else {
-        return;
-    };
-    let _kilit = SAYAC
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let sk = FgDsp::scalar_for(BD);
-    let mut r = Rng(0x4F30_0004);
-    let l = lut(&mut r, false);
-    let l8 = (f8.uret)(&l);
-    let (pw, bh, stride) = (40usize, 16usize, 40usize);
+    for f8 in fg8_yuvalari("fg8_isa::fg8_sozlesme_disi_skalere_devreder_ve_sayilir") {
+        let _kilit = SAYAC
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sk = FgDsp::scalar_for(BD);
+        let mut r = Rng(0x4F30_0004);
+        let l = lut(&mut r, false);
+        let l8 = (f8.uret)(&l);
+        let (pw, bh, stride) = (40usize, 16usize, 40usize);
 
-    // `uv_mult` > 127: 8 bit sözleşme aralığı dışında.
-    let mut d = veri(&mut r, true, false, false, false);
-    d.uv_mult[0] = 200;
-    let (src, mut dst_s) = tampon(&mut r, pw, bh, stride, 3);
-    let mut dst_a = dst_s.clone();
-    let luma = baytlar(&mut r, 15 * 128 + 80, 3);
-    let scaling = baytlar(&mut r, 256, 3);
-    let devir0 = fg_skaler_devir_sayisi();
-    (sk.fguv_32x32xn[0])(
-        &mut dst_s, &src, stride, &d, pw, &scaling, &l, bh, 1, &luma, 128, 0, false, BD,
-    );
-    (f8.fguv[0])(
-        &mut dst_a, &src, stride, &d, pw, &scaling, &l, &l8, bh, 1, &luma, 128, 0, false, BD,
-    );
-    assert_eq!(dst_a, dst_s);
-    assert_eq!(fg_skaler_devir_sayisi(), devir0 + 1);
+        // `uv_mult` > 127: 8 bit sözleşme aralığı dışında.
+        let mut d = veri(&mut r, true, false, false, false);
+        d.uv_mult[0] = 200;
+        let (src, mut dst_s) = tampon(&mut r, pw, bh, stride, 3);
+        let mut dst_a = dst_s.clone();
+        let luma = baytlar(&mut r, 15 * 128 + 80, 3);
+        let scaling = baytlar(&mut r, 256, 3);
+        let devir0 = fg_skaler_devir_sayisi();
+        (sk.fguv_32x32xn[0])(
+            &mut dst_s, &src, stride, &d, pw, &scaling, &l, bh, 1, &luma, 128, 0, false, BD,
+        );
+        (f8.fguv[0])(
+            &mut dst_a, &src, stride, &d, pw, &scaling, &l, &l8, bh, 1, &luma, 128, 0, false, BD,
+        );
+        assert_eq!(dst_a, dst_s);
+        assert_eq!(fg_skaler_devir_sayisi(), devir0 + 1);
 
-    // Ölçekleme tablosu 256 bayttan kısa (fgy).
-    let d = veri(&mut r, true, false, false, false);
-    let kisa = baytlar(&mut r, 255, 3);
-    // Piksel hep 0: skaler gövde yalnız `kisa[0]`'ı okur.
-    let (src, mut dst_s) = tampon(&mut r, pw, bh, stride, 0);
-    let mut dst_a = dst_s.clone();
-    let devir1 = fg_skaler_devir_sayisi();
-    (sk.fgy_32x32xn)(&mut dst_s, &src, stride, &d, pw, &kisa, &l, bh, 1, BD);
-    (f8.fgy)(&mut dst_a, &src, stride, &d, pw, &kisa, &l, &l8, bh, 1, BD);
-    assert_eq!(dst_a, dst_s);
-    assert_eq!(fg_skaler_devir_sayisi(), devir1 + 1);
+        // Ölçekleme tablosu 256 bayttan kısa (fgy).
+        let d = veri(&mut r, true, false, false, false);
+        let kisa = baytlar(&mut r, 255, 3);
+        // Piksel hep 0: skaler gövde yalnız `kisa[0]`'ı okur.
+        let (src, mut dst_s) = tampon(&mut r, pw, bh, stride, 0);
+        let mut dst_a = dst_s.clone();
+        let devir1 = fg_skaler_devir_sayisi();
+        (sk.fgy_32x32xn)(&mut dst_s, &src, stride, &d, pw, &kisa, &l, bh, 1, BD);
+        (f8.fgy)(&mut dst_a, &src, stride, &d, pw, &kisa, &l, &l8, bh, 1, BD);
+        assert_eq!(dst_a, dst_s);
+        assert_eq!(fg_skaler_devir_sayisi(), devir1 + 1);
+    }
 }
 
 /// Tahıl üretimi (`generate_grain_y` / `generate_grain_uv[3]`, 8/10/12 bpc: Gauss doldurma + AR
