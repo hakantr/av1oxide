@@ -572,6 +572,66 @@ fn fguv444_parca32(
     );
 }
 
+/// `fguv` 4:4:4 tam blok, tahıl `i8` (`g8`, doğal sırada 32 bayt): gürültü `pmaddubsw`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn fguv444_parca32_8(
+    dst: &mut [u8],
+    src: &[u8],
+    luma: &[u8],
+    k: &FguvBaglam,
+    scaling: &[u8; OLCEKLEME_TOPLAMA],
+    x: usize,
+    y: usize,
+    g8: __m256i,
+) {
+    let z = _mm256_setzero_si256();
+    let l = load_u8x32(chunk(luma, y * k.luma_stride + x));
+    let i = y * k.stride + x;
+    let s = load_u8x32(chunk(src, i));
+    let (slo, shi) = (_mm256_unpacklo_epi8(s, z), _mm256_unpackhi_epi8(s, z));
+    let (sl, sh) = if k.csfl {
+        let (_, _, sl, sh) = olcekleme32(scaling, l);
+        (sl, sh)
+    } else {
+        let (llo, lhi) = (_mm256_unpacklo_epi8(l, z), _mm256_unpackhi_epi8(l, z));
+        let birlesik = |p: __m256i| {
+            let v = _mm256_add_epi32(
+                _mm256_srai_epi32::<6>(_mm256_madd_epi16(p, k.carpan_uv)),
+                k.ofs,
+            );
+            gather_u8_256(
+                scaling,
+                _mm256_min_epi32(_mm256_max_epi32(v, z), _mm256_set1_epi32(255)),
+            )
+        };
+        let yarim = |a: __m256i, b: __m256i| {
+            _mm256_packus_epi32(
+                birlesik(_mm256_unpacklo_epi16(a, b)),
+                birlesik(_mm256_unpackhi_epi16(a, b)),
+            )
+        };
+        (yarim(llo, slo), yarim(lhi, shi))
+    };
+    let nl = _mm256_mulhrs_epi16(
+        _mm256_maddubs_epi16(sl, _mm256_unpacklo_epi8(g8, z)),
+        k.carpan,
+    );
+    let nh = _mm256_mulhrs_epi16(
+        _mm256_maddubs_epi16(sh, _mm256_unpackhi_epi8(g8, z)),
+        k.carpan,
+    );
+    let b = _mm256_packus_epi16(_mm256_add_epi16(slo, nl), _mm256_add_epi16(shi, nh));
+    let (vmin, vmax) = (
+        _mm256_broadcastsi128_si256(k.vmin),
+        _mm256_broadcastsi128_si256(k.vmax),
+    );
+    store_u8x32(
+        chunk_mut(dst, i),
+        _mm256_max_epu8(_mm256_min_epu8(b, vmax), vmin),
+    );
+}
+
 #[target_feature(enable = "avx2")]
 fn fguv_govde<const SX: usize, const SY: usize>(
     dst: &mut [u8],
@@ -581,6 +641,7 @@ fn fguv_govde<const SX: usize, const SY: usize>(
     pw: usize,
     scaling: &[u8; OLCEKLEME_TOPLAMA],
     lut: &GrainLut,
+    l8o: Option<&GrainLut8>,
     bh: usize,
     row_num: usize,
     luma: &[u8],
@@ -678,6 +739,21 @@ fn fguv_govde<const SX: usize, const SY: usize>(
                 }
             }
             let sol = |y: usize| iki_ornek(&lut[of.sol.1 + y], of.sol.0 + bstep);
+            if let (0, FG_BLOCK_SIZE, Some(l8)) = (SX, bw, l8o) {
+                // 4:4:4 tam blok, `i8` tahıl (luma yolu gibi tek yükleme, `pmaddubsw`).
+                for y in ystart..bh {
+                    let satir = &l8[of.o.1 + y];
+                    let mut g = load_u8x32(chunk(satir, of.o.0));
+                    if xstart > 0 {
+                        let eski = *chunk::<u8, 2>(&l8[of.sol.1 + y], of.sol.0 + FG_BLOCK_SIZE);
+                        let yeni = *chunk::<u8, 2>(satir, of.o.0);
+                        g = _mm256_insert_epi16::<0>(g, yatay8_iki(eski, yeni));
+                    }
+                    fguv444_parca32_8(dst, src, luma, &k, scaling, bx, y, g);
+                }
+                bx += bstep;
+                continue;
+            }
             if SX == 0 && bw == FG_BLOCK_SIZE {
                 for y in ystart..bh {
                     let lut_satir = &lut[of.o.1 + y];
@@ -973,7 +1049,7 @@ fn fgy_giris(
 }
 
 macro_rules! fguv_giris {
-    ($ad:ident, $sx:literal, $sy:literal, $skaler:ident) => {
+    ($ad:ident, $ic:ident, $sx:literal, $sy:literal, $skaler:ident) => {
         fn $ad(
             dst: &mut [u8],
             src: &[u8],
@@ -982,6 +1058,42 @@ macro_rules! fguv_giris {
             pw: usize,
             scaling: &[u8],
             grain_lut: &GrainLut,
+            bh: usize,
+            row_num: usize,
+            luma: &[u8],
+            luma_stride: usize,
+            uv: usize,
+            is_id: bool,
+            bd: FgBitDepth,
+        ) {
+            $ic(
+                dst,
+                src,
+                stride,
+                data,
+                pw,
+                scaling,
+                grain_lut,
+                None,
+                bh,
+                row_num,
+                luma,
+                luma_stride,
+                uv,
+                is_id,
+                bd,
+            );
+        }
+
+        fn $ic(
+            dst: &mut [u8],
+            src: &[u8],
+            stride: usize,
+            data: &FilmGrainData,
+            pw: usize,
+            scaling: &[u8],
+            grain_lut: &GrainLut,
+            l8o: Option<&GrainLut8>,
             bh: usize,
             row_num: usize,
             luma: &[u8],
@@ -1045,6 +1157,7 @@ macro_rules! fguv_giris {
                     pw,
                     tablo,
                     grain_lut,
+                    l8o,
                     bh,
                     row_num,
                     luma,
@@ -1057,9 +1170,9 @@ macro_rules! fguv_giris {
     };
 }
 
-fguv_giris!(fguv_420_giris, 1, 1, fguv_32x32xn_420);
-fguv_giris!(fguv_422_giris, 1, 0, fguv_32x32xn_422);
-fguv_giris!(fguv_444_giris, 0, 0, fguv_32x32xn_444);
+fguv_giris!(fguv_420_giris, fguv_420_ic, 1, 1, fguv_32x32xn_420);
+fguv_giris!(fguv_422_giris, fguv_422_ic, 1, 0, fguv_32x32xn_422);
+fguv_giris!(fguv_444_giris, fguv_444_ic, 0, 0, fguv_32x32xn_444);
 
 /// `fgy_32x32xn` 8 bpc AVX2 yuvası (yalnız belirteçle).
 #[must_use]
@@ -1339,7 +1452,7 @@ fn fgy8_giris(
     }
 }
 
-/// `fguv` `i8` yuvaları: kroma bu ailede `i16` tablo yolunda kalır.
+/// `fguv` `i8` yuvaları: 4:4:4 tam blok satırları `i8` tahılla, diğerleri `i16` tablo yolunda.
 macro_rules! fguv8_sarmal {
     ($ad:ident, $ic:ident) => {
         fn $ad(
@@ -1350,7 +1463,7 @@ macro_rules! fguv8_sarmal {
             pw: usize,
             scaling: &[u8],
             grain_lut: &GrainLut,
-            _l8: &GrainLut8,
+            l8: &GrainLut8,
             bh: usize,
             row_num: usize,
             luma: &[u8],
@@ -1372,6 +1485,7 @@ macro_rules! fguv8_sarmal {
                 pw,
                 scaling,
                 grain_lut,
+                Some(l8),
                 bh,
                 row_num,
                 luma,
@@ -1384,9 +1498,9 @@ macro_rules! fguv8_sarmal {
     };
 }
 
-fguv8_sarmal!(fguv8_420_giris, fguv_420_giris);
-fguv8_sarmal!(fguv8_422_giris, fguv_422_giris);
-fguv8_sarmal!(fguv8_444_giris, fguv_444_giris);
+fguv8_sarmal!(fguv8_420_giris, fguv_420_ic);
+fguv8_sarmal!(fguv8_422_giris, fguv_422_ic);
+fguv8_sarmal!(fguv8_444_giris, fguv_444_ic);
 
 /// 8 bpc tahıl tablosunu kare başına bir kez `i8` kopyaya çevirir.
 fn grain8_uret_giris(lut: &GrainLut) -> alloc::boxed::Box<GrainLut8> {
