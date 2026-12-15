@@ -167,7 +167,7 @@ pub(super) fn mc_avg<const BPC: u32>(
         return (McDsp::scalar_for(bd).avg)(dst, ds, tmp1, tmp2, w, h, bd, bdmax);
     }
     // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`mc::avg_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: `bilesik_kabul` `tmp1`/`tmp2`'nin `w·h` öğesini ve hedefte `h` satır × `w` pikseli denetledi; erişimler denetimlidir. (3) hizalama/takma ad: `dst` tek `&mut`, girdiler `&`.
-    unsafe { k::bilesik_neon::<BPC>(t, dst, ds, tmp1, tmp2, w, h, 0, &[]) }
+    unsafe { k::bilesik_neon::<BPC, { k::B_AVG }>(dst, ds, tmp1, tmp2, w, h, 0, &[]) }
 }
 
 /// `w_avg` NEON girişi.
@@ -200,7 +200,7 @@ pub(super) fn mc_w_avg<const BPC: u32>(
         return (McDsp::scalar_for(bd).w_avg)(dst, ds, tmp1, tmp2, w, h, weight, bd, bdmax);
     }
     // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`mc::w_avg_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: `bilesik_kabul` `tmp1`/`tmp2`'nin `w·h` öğesini, hedefi ve `weight ∈ [0, 16]`'yı denetledi; erişimler denetimlidir. (3) hizalama/takma ad: `dst` tek `&mut`, girdiler `&`.
-    unsafe { k::bilesik_neon::<BPC>(t, dst, ds, tmp1, tmp2, w, h, weight, &[]) }
+    unsafe { k::bilesik_neon::<BPC, { k::B_WAVG }>(dst, ds, tmp1, tmp2, w, h, weight, &[]) }
 }
 
 /// `mask` NEON girişi.
@@ -233,7 +233,7 @@ pub(super) fn mc_mask<const BPC: u32>(
         return (McDsp::scalar_for(bd).mask)(dst, ds, tmp1, tmp2, w, h, mask, bd, bdmax);
     }
     // SAFETY: (1) ISA: Bu köprünün adresi yalnız `NeonToken` ile (`mc::mask_fn`) verilir; belirteç NEON tespitinin kanıtıdır. (2) sınır: `bilesik_kabul` `tmp1`/`tmp2`/`mask`'ın `w·h` öğesini ve hedefi denetledi; erişimler denetimlidir. (3) hizalama/takma ad: `dst` tek `&mut`, girdiler `&`.
-    unsafe { k::bilesik_neon::<BPC>(t, dst, ds, tmp1, tmp2, w, h, 0, mask) }
+    unsafe { k::bilesik_neon::<BPC, { k::B_MASK }>(dst, ds, tmp1, tmp2, w, h, 0, mask) }
 }
 
 /// `w_mask[SUB]` NEON girişi.

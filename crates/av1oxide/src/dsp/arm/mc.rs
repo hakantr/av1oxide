@@ -3446,12 +3446,54 @@ fn bilesik_toplam(
     }
 }
 
-/// `avg` / `w_avg` / `mask` gövdesi (sözleşme girişte denetlendi). `tmp` satırları
-/// bitişiktir; `w ≥ 4` ve `w·h ≥ 16` olduğundan 8 öğelik doğrusal öbekler en çok iki
-/// satıra yayılır (`w = 4`).
+/// [`bilesik_neon`] tür sabitleri (`TUR`).
+pub(super) const B_AVG: u8 = 0;
+pub(super) const B_WAVG: u8 = 1;
+pub(super) const B_MASK: u8 = 2;
+
+/// `TUR` sabitinden [`Bilesik`] türü.
+#[inline(always)]
+const fn bilesik_turu(tur: u8) -> Bilesik {
+    match tur {
+        B_AVG => Bilesik::Avg,
+        B_WAVG => Bilesik::WAvg,
+        _ => Bilesik::Mask,
+    }
+}
+
+/// `tmp1`/`tmp2` (ve `mask`) `i`. öğesinden 8 bileşik piksel (`u16`, kırpılmış).
 #[target_feature(enable = "neon")]
-pub(super) fn bilesik_neon<const BPC: u32>(
-    tur: Bilesik,
+#[inline]
+fn bilesik8<const BPC: u32, const TUR: u8>(
+    tmp1: &[i16],
+    tmp2: &[i16],
+    mask: &[u8],
+    i: usize,
+    weight: i16,
+    nk: int32x4_t,
+    sap: int32x4_t,
+    maxv: uint16x8_t,
+) -> uint16x8_t {
+    let tur = bilesik_turu(TUR);
+    let a = load_i16x8(chunk(tmp1, i));
+    let b = load_i16x8(chunk(tmp2, i));
+    let m = if TUR == B_MASK {
+        vreinterpretq_s16_u16(vmovl_u8(load_u8x8(chunk(mask, i))))
+    } else {
+        vdupq_n_s16(0)
+    };
+    let (lo, hi) = bilesik_toplam(tur, a, b, weight, m);
+    // `(x + sapma + (1 << (k−1))) >> k` = `srshl(x + sapma, −k)` (taşmasız).
+    let lo = vrshlq_s32(vaddq_s32(lo, sap), nk);
+    let hi = vrshlq_s32(vaddq_s32(hi, sap), nk);
+    kirp16(lo, hi, maxv)
+}
+
+/// `avg` / `w_avg` / `mask` gövdesi (sözleşme girişte denetlendi; `TUR` = [`B_AVG`] /
+/// [`B_WAVG`] / [`B_MASK`], tür başına ayrı gövde). `tmp` satırları bitişiktir; `w >= 8`'de
+/// satır başına 8'lik öbekler, `w = 4`'te iki satırlık 8'lik öbekler (bölme yok).
+#[target_feature(enable = "neon")]
+pub(super) fn bilesik_neon<const BPC: u32, const TUR: u8>(
     dst: &mut [u8],
     ds: usize,
     tmp1: &[i16],
@@ -3462,7 +3504,7 @@ pub(super) fn bilesik_neon<const BPC: u32>(
     mask: &[u8],
 ) {
     let ib = if BPC == 8 { 4 } else { 14 - BPC as i32 };
-    let (kaydirma, sapma) = match tur {
+    let (kaydirma, sapma) = match bilesik_turu(TUR) {
         Bilesik::Avg => (ib + 1, if BPC == 8 { 0 } else { 8192 * 2 }),
         Bilesik::WAvg => (ib + 4, if BPC == 8 { 0 } else { 8192 * 16 }),
         Bilesik::Mask => (ib + 6, if BPC == 8 { 0 } else { 8192 * 64 }),
@@ -3470,42 +3512,35 @@ pub(super) fn bilesik_neon<const BPC: u32>(
     let nk = vdupq_n_s32(-kaydirma);
     let sap = vdupq_n_s32(sapma);
     let maxv = vdupq_n_u16(((1u32 << BPC) - 1) as u16);
-    let bpp = if BPC == 8 { 1 } else { 2 };
-    let n = w * h;
-    let mut i = 0;
-    while i < n {
-        let a = load_i16x8(chunk(tmp1, i));
-        let b = load_i16x8(chunk(tmp2, i));
-        let m = if tur == Bilesik::Mask {
-            vreinterpretq_s16_u16(vmovl_u8(load_u8x8(chunk(mask, i))))
-        } else {
-            vdupq_n_s16(0)
-        };
-        let (lo, hi) = bilesik_toplam(tur, a, b, weight as i16, m);
-        // `(x + sapma + (1 << (k−1))) >> k` = `srshl(x + sapma, −k)` (taşmasız).
-        let lo = vrshlq_s32(vaddq_s32(lo, sap), nk);
-        let hi = vrshlq_s32(vaddq_s32(hi, sap), nk);
-        let px = kirp16(lo, hi, maxv);
-        let (y, x) = (i / w, i % w);
-        if BPC == 8 {
-            let p8 = vmovn_u16(px);
-            if w >= 8 {
-                store_u8x8(chunk_mut(dst, y * ds + x), p8);
-            } else {
-                let mut t = [0u8; 8];
-                store_u8x8(&mut t, p8);
-                dst[y * ds..y * ds + 4].copy_from_slice(&t[..4]);
-                dst[(y + 1) * ds..(y + 1) * ds + 4].copy_from_slice(&t[4..]);
+    let wt = weight as i16;
+    if w >= 8 {
+        for y in 0..h {
+            let mut x = 0;
+            while x < w {
+                let px = bilesik8::<BPC, TUR>(tmp1, tmp2, mask, y * w + x, wt, nk, sap, maxv);
+                if BPC == 8 {
+                    store_u8x8(chunk_mut(dst, y * ds + x), vmovn_u16(px));
+                } else {
+                    store_u8x16(chunk_mut(dst, y * ds + 2 * x), vreinterpretq_u8_u16(px));
+                }
+                x += 8;
             }
-        } else if w >= 8 {
-            yaz_u16(dst, y * ds + bpp * x, px, 8);
-        } else {
-            let mut t = [0u8; 16];
-            store_u8x16(&mut t, vreinterpretq_u8_u16(px));
-            dst[y * ds..y * ds + 8].copy_from_slice(&t[..8]);
-            dst[(y + 1) * ds..(y + 1) * ds + 8].copy_from_slice(&t[8..]);
         }
-        i += 8;
+    } else {
+        let mut y = 0;
+        while y < h {
+            let px = bilesik8::<BPC, TUR>(tmp1, tmp2, mask, y * 4, wt, nk, sap, maxv);
+            if BPC == 8 {
+                let v = vreinterpret_u32_u8(vmovn_u16(px));
+                *chunk_mut::<u8, 4>(dst, y * ds) = vget_lane_u32::<0>(v).to_ne_bytes();
+                *chunk_mut::<u8, 4>(dst, (y + 1) * ds) = vget_lane_u32::<1>(v).to_ne_bytes();
+            } else {
+                let v = vreinterpretq_u64_u16(px);
+                *chunk_mut::<u8, 8>(dst, y * ds) = vgetq_lane_u64::<0>(v).to_ne_bytes();
+                *chunk_mut::<u8, 8>(dst, (y + 1) * ds) = vgetq_lane_u64::<1>(v).to_ne_bytes();
+            }
+            y += 2;
+        }
     }
 }
 
