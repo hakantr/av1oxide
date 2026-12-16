@@ -67,17 +67,19 @@ pub(crate) fn loop_filter<const BPC: u32>(
         let mut p3 = 0;
         let mut q2 = 0;
         let mut q3 = 0;
-        let mut fm = (p1 - p0).abs() <= i
-            && (q1 - q0).abs() <= i
-            && (p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) <= e;
+        // Karar maskeleri kısa devresiz (`&`): `&&` zinciri piksel başına veri bağımlı
+        // dallara derleniyor ve gürültülü içerikte yanlış tahmin ediliyordu.
+        let mut fm = ((p1 - p0).abs() <= i)
+            & ((q1 - q0).abs() <= i)
+            & ((p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) <= e);
         if wd > 4 {
             p2 = get(data, off - 3 * stride_b);
             q2 = get(data, off + 2 * stride_b);
-            fm &= (p2 - p1).abs() <= i && (q2 - q1).abs() <= i;
+            fm &= ((p2 - p1).abs() <= i) & ((q2 - q1).abs() <= i);
             if wd > 6 {
                 p3 = get(data, off - 4 * stride_b);
                 q3 = get(data, off + 3 * stride_b);
-                fm &= (p3 - p2).abs() <= i && (q3 - q2).abs() <= i;
+                fm &= ((p3 - p2).abs() <= i) & ((q3 - q2).abs() <= i);
             }
         }
         if !fm {
@@ -99,21 +101,21 @@ pub(crate) fn loop_filter<const BPC: u32>(
             q4 = get(data, off + 4 * stride_b);
             q5 = get(data, off + 5 * stride_b);
             q6 = get(data, off + 6 * stride_b);
-            flat8out = (p6 - p0).abs() <= f
-                && (p5 - p0).abs() <= f
-                && (p4 - p0).abs() <= f
-                && (q4 - q0).abs() <= f
-                && (q5 - q0).abs() <= f
-                && (q6 - q0).abs() <= f;
+            flat8out = ((p6 - p0).abs() <= f)
+                & ((p5 - p0).abs() <= f)
+                & ((p4 - p0).abs() <= f)
+                & ((q4 - q0).abs() <= f)
+                & ((q5 - q0).abs() <= f)
+                & ((q6 - q0).abs() <= f);
         }
         if wd >= 6 {
-            flat8in = (p2 - p0).abs() <= f
-                && (p1 - p0).abs() <= f
-                && (q1 - q0).abs() <= f
-                && (q2 - q0).abs() <= f;
+            flat8in = ((p2 - p0).abs() <= f)
+                & ((p1 - p0).abs() <= f)
+                & ((q1 - q0).abs() <= f)
+                & ((q2 - q0).abs() <= f);
         }
         if wd >= 8 {
-            flat8in &= (p3 - p0).abs() <= f && (q3 - q0).abs() <= f;
+            flat8in &= ((p3 - p0).abs() <= f) & ((q3 - q0).abs() <= f);
         }
         if wd >= 16 && flat8out && flat8in {
             let v = |x: i32| x;
@@ -227,30 +229,25 @@ pub(crate) fn loop_filter<const BPC: u32>(
                 (p0 + q0 * 2 + q1 * 2 + q2 * 3 + 4) >> 3,
             );
         } else {
-            let hev = (p1 - p0).abs() > h || (q1 - q0).abs() > h;
+            // `hev` dalı dalsız: `hev` iken `p1 − q1` katkısı eklenir ve `p1`/`q1` değişmez
+            // (düzeltme 0, `put` aynı değeri yazar), değilse katkı 0 ve `p1`/`q1` düzeltilir.
+            // İki dalın çıktısı birebir aynıdır (dav1d `loopfilter_tmpl.c:139-155`).
+            let hev = ((p1 - p0).abs() > h) | ((q1 - q0).abs() > h);
+            let hev_m = -i32::from(hev);
             let iclip_diff = |v: i32| {
                 v.clamp(
                     -128 * (1 << bitdepth_min_8),
                     128 * (1 << bitdepth_min_8) - 1,
                 )
             };
-            if hev {
-                let mut fv = iclip_diff(p1 - q1);
-                fv = iclip_diff(3 * (q0 - p0) + fv);
-                let f1 = (fv + 4).min((128 << bitdepth_min_8) - 1) >> 3;
-                let f2 = (fv + 3).min((128 << bitdepth_min_8) - 1) >> 3;
-                put(data, off - stride_b, p0 + f2);
-                put(data, off, q0 - f1);
-            } else {
-                let fv = iclip_diff(3 * (q0 - p0));
-                let f1 = (fv + 4).min((128 << bitdepth_min_8) - 1) >> 3;
-                let f2 = (fv + 3).min((128 << bitdepth_min_8) - 1) >> 3;
-                put(data, off - stride_b, p0 + f2);
-                put(data, off, q0 - f1);
-                let fv = (f1 + 1) >> 1;
-                put(data, off - 2 * stride_b, p1 + fv);
-                put(data, off + stride_b, q1 - fv);
-            }
+            let fv = iclip_diff(3 * (q0 - p0) + (iclip_diff(p1 - q1) & hev_m));
+            let f1 = (fv + 4).min((128 << bitdepth_min_8) - 1) >> 3;
+            let f2 = (fv + 3).min((128 << bitdepth_min_8) - 1) >> 3;
+            put(data, off - stride_b, p0 + f2);
+            put(data, off, q0 - f1);
+            let fv = ((f1 + 1) >> 1) & !hev_m;
+            put(data, off - 2 * stride_b, p1 + fv);
+            put(data, off + stride_b, q1 - fv);
         }
         off += stride_a;
     }
