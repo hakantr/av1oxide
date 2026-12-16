@@ -218,8 +218,8 @@ fn add_bpc<const BPC: u32>(
     let second_1d = tx1d_fn(info.lh as usize, vertical).expect("boyutun dikey 1B çekirdeği yok");
     let first_s32 = s32::TX1D_FNS[info.lw as usize][horizontal as usize]
         .expect("boyutun yatay 1B çekirdeği yok");
-    let second_s32 = s32::TX1D_FNS[info.lh as usize][vertical as usize]
-        .expect("boyutun dikey 1B çekirdeği yok");
+    let second_s32 =
+        s32::TX1D_FNS[info.lh as usize][vertical as usize].expect("boyutun dikey 1B çekirdeği yok");
 
     // --- eob hızlı yolları: dav1d src/itx_tmpl.c:87-95 --------------------
     let last_nonzero_col = if vertical == Tx1dType::Identity && horizontal != Tx1dType::Identity {
@@ -332,7 +332,11 @@ fn gecisler<const BPC: u32, const N: usize>(p: &Gecis, dst: &mut [u8], coeff: &m
     let mut tmp = [S32(0); N];
     // Okunan katsayıların `+ 2^19` kaydırılmış biçimlerinin VEYA'sı: `>> 20 ≠ 0` ⇔ aralık dışı.
     let mut tasma = 0u32;
-    for (y, satir) in tmp.chunks_exact_mut(w).take(last_nonzero_col + 1).enumerate() {
+    for (y, satir) in tmp
+        .chunks_exact_mut(w)
+        .take(last_nonzero_col + 1)
+        .enumerate()
+    {
         if is_rect2 {
             for (x, v) in satir[..sw].iter_mut().enumerate() {
                 let c = coeff[y + x * sh];
