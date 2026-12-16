@@ -165,8 +165,8 @@ use crate::cpu::{
 use crate::dsp::cdef::CdefDsp;
 
 /// CDEF süper blok döngüsü belirteci (`decode::cdef`): `x86_64`'te AVX512ICL
-/// (`x86::cdef_avx512`) ya da AVX2 (`x86::cdef::sb8`; dağıtım `x86::cdef_sb`),
-/// `aarch64`'te NEON (`arm::cdef_sb`).
+/// (`x86::cdef_avx512`), AVX2 (`x86::cdef::sb8`) ya da SSSE3 (`x86::cdef_sse::sb8`;
+/// dağıtım `x86::cdef_sb`), `aarch64`'te NEON (`arm::cdef_sb`).
 #[cfg(not(target_arch = "aarch64"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CdefSbToken {
@@ -175,17 +175,22 @@ pub(crate) enum CdefSbToken {
     /// AVX2 tam kenarlı 8 bpc çekirdeği (yalnız 8 bpc süper blok döngüsü; kenar
     /// blokları ve 10/12 bpc genel yoldan).
     Avx2(Avx2Token),
+    /// SSSE3 tam kenarlı 8 bpc çekirdeği (`x86::cdef_sse::sb8`; AVX2'deki gibi yalnız
+    /// 8 bpc süper blok döngüsü).
+    Ssse3(Ssse3Token),
 }
 
 #[cfg(not(target_arch = "aarch64"))]
 impl CdefSbToken {
-    /// Tespit edilen en yüksek düzeyin belirteci (AVX512ICL, yoksa AVX2).
-    #[cfg(test)]
+    /// Tespit edilen en yüksek düzeyin belirteci (AVX512ICL, yoksa AVX2, yoksa SSSE3). Tek
+    /// kullanıcısı `std` testidir (`decode::cdef` bölge testi); `no_std` test derlemesinde yoktur.
+    #[cfg(all(test, feature = "std", target_arch = "x86_64"))]
     #[must_use]
     pub(crate) fn new(flags: CpuFlags) -> Option<Self> {
         Avx512IclToken::new(flags)
             .map(Self::Icl)
             .or_else(|| Avx2Token::new(flags).map(Self::Avx2))
+            .or_else(|| Ssse3Token::new(flags).map(Self::Ssse3))
     }
 
     /// Tespit edilen bütün düzeylerin belirteçleri (testler her döngüyü ayrı sınar).
@@ -195,6 +200,7 @@ impl CdefSbToken {
         [
             Avx512IclToken::new(flags).map(Self::Icl),
             Avx2Token::new(flags).map(Self::Avx2),
+            Ssse3Token::new(flags).map(Self::Ssse3),
         ]
         .into_iter()
         .flatten()
@@ -717,6 +723,12 @@ impl DspDispatch {
                             #[cfg(not(target_arch = "aarch64"))]
                             if candidate.bit_depth == 8 && candidate.implementation == "avx2" {
                                 t.cdef_paketli8 = self.avx2.map(CdefSbToken::Avx2);
+                            }
+                            // SSSE3: yalnız 8 bpc süper blok döngüsü (`x86::cdef_sse::sb8`);
+                            // üst düzey yuvaları kurduysa aday atlanır (yukarıdaki gibi).
+                            #[cfg(not(target_arch = "aarch64"))]
+                            if candidate.bit_depth == 8 && candidate.implementation == "ssse3" {
+                                t.cdef_paketli8 = self.ssse3.map(CdefSbToken::Ssse3);
                             }
                             #[cfg(not(target_arch = "aarch64"))]
                             if candidate.bit_depth != 8 && candidate.implementation == "avx512icl" {

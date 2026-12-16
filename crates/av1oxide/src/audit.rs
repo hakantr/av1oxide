@@ -142,10 +142,11 @@ pub const UNSAFE_EXEMPTIONS: &[UnsafeExemption] = &[
     UnsafeExemption {
         module: "dsp/x86/cdef_sse.rs",
         reason: "SSSE3 ve SSE4.1 CDEF girişleri (find_dir/find_dir16/filter/filter16 \
-                 *_ssse3_entry, *_sse41_entry): güvenli #[target_feature(enable = \"ssse3\" | \
-                 \"sse4.1\")] çekirdeğini o özellik olmadan çağırmak Rust 1.99.1'de unsafe \
-                 gerektirir; tek çağrı yalnız Ssse3Token / Sse41Token ile verilen \
-                 girişlerdedir, gövdeler unsafe içermez (F4-CDEF c).",
+                 *_ssse3_entry, *_sse41_entry, SSSE3 süper blok döngüsü sb8): güvenli \
+                 #[target_feature(enable = \"ssse3\" | \"sse4.1\")] çekirdeğini o özellik \
+                 olmadan çağırmak Rust 1.99.1'de unsafe gerektirir; tek çağrı yalnız Ssse3Token / \
+                 Sse41Token ile verilen girişlerdedir, çekirdek ve döngü gövdeleri unsafe içermez \
+                 (F4-CDEF c; sb8: Aşama 2 CDEF-S3).",
         phase: "P30",
     },
     UnsafeExemption {

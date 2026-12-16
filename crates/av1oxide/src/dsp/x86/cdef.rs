@@ -747,7 +747,7 @@ fn filter_w<const W: usize, const EDGES: bool, const MINMAX: bool>(
 // ---------------------------------------------------------------------------
 
 /// 4:2:2 kroma yönü (`decode::cdef::UV_DIRS[1]`, `cdef_apply_tmpl.c:120-121`).
-const UV_DIR422: [u8; 8] = [7, 0, 2, 4, 5, 6, 6, 6];
+pub(super) const UV_DIR422: [u8; 8] = [7, 0, 2, 4, 5, 6, 6, 6];
 
 /// 8 bpc süper blok döngüsü girişi (`x86::cdef_sb` dağıtımı; `SSH`, `SSV` kroma alt
 /// örnekleme). Sözleşme `arm::cdef_sb::sb_govde` ve `cdef_avx512::sb420` ile aynıdır: kenar
@@ -783,7 +783,7 @@ pub(crate) fn sb8<const SSH: usize, const SSV: usize>(
 
 /// İki piksellik sütun yedeği (`H` satır): `src[o + r·stride ..][..2]` → `dst[2r ..][..2]`.
 #[inline(always)]
-fn yedek2<const H: usize>(dst: &mut [u8; 32], src: &[u8], o: usize, stride: usize) {
+pub(super) fn yedek2<const H: usize>(dst: &mut [u8; 32], src: &[u8], o: usize, stride: usize) {
     for r in 0..H {
         dst[2 * r..2 * r + 2].copy_from_slice(&src[o + r * stride..o + r * stride + 2]);
     }
@@ -792,7 +792,7 @@ fn yedek2<const H: usize>(dst: &mut [u8; 32], src: &[u8], o: usize, stride: usiz
 /// Bir düzlem bloğunun pencereleri yetiyor mu (`filter_entry` sözleşmesinin tam kenarlı
 /// karşılığı; `x` = blok sol sütunu, `alt` = bloğun altındaki ilk satırın ofseti).
 #[inline(always)]
-fn pencere_tamam<const W: usize>(
+pub(super) fn pencere_tamam<const W: usize>(
     duzlem: usize,
     top: usize,
     stride: usize,
