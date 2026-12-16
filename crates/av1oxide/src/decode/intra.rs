@@ -16560,10 +16560,10 @@ fn decode_tiles_parallel(
                         }
                     };
 
-                    let n_kullan =
-                        guard
-                            .total_threads()
-                            .max(if ayrik { pool.n_threads().min(4) } else { 1 });
+                    // Havuz iş parçacığı bütçesi: atılan görev sayısı rezerve edilen `guard`ı aşmaz
+                    // (bkz. `WorkerPool::scoped_run` ilerleme argümanı); `ayrik` kipi bütçe dolu olsa
+                    // da fazladan görev atmaz, çağıran iş parçacığı tek başına da tamamlar.
+                    let n_kullan = guard.total_threads();
                     let n_spawn = n_kullan.min(n_merge_tasks).saturating_sub(1);
                     let scope_failed = pool.scoped_run(n_spawn, &run_merge);
                     drop(queue);

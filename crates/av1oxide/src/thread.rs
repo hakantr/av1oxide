@@ -925,6 +925,17 @@ impl WorkerPool {
     /// `run`'u çağıran iş parçacığında bir kez ve `n_spawn` yardımcıda çalıştırır
     /// (borçlu veriyle; kalıcı havuz yoksa `std::thread::scope`'a düşer). Dönüş:
     /// bir çalıştırma panikledi mi.
+    ///
+    /// **İlerleme argümanı (kilitlenmesizlik).** `scoped_pool` (`av1oxide-s*`, `n_threads - 1` iş
+    /// parçacığı) yalnız bu işlevin, [`Self::scoped_run_each`]'in ve [`Self::boru_calistir`]'in
+    /// zorunlu görevlerini taşır (elastik yardımcılar ayrı `elastik_pool`'dadır). Her çağıran, atacağı
+    /// görev sayısını önce [`Self::acquire_scope_workers`] bekçisiyle rezerve eder; bekçi kapsam
+    /// bitene dek tutulur ve toplam `n_threads - 1` ile sınırlıdır. Dolayısıyla havuzda aynı anda
+    /// bekleyen/koşan görev sayısı iş parçacığı sayısını aşmaz: atılan her görev başka bir görevin
+    /// bitmesini beklemeden bir iş parçacığı bulur. Kapsamın sahibi (çağıran iş parçacığı) `run`'u
+    /// kendisi de koşturur; kare içi görevler yalnız daha eski karelerin (piksel, tmvs, CDF)
+    /// ilerlemesini bekler, en eski uçuştaki kare hiçbir uçuştaki kareyi beklemez, bu yüzden bekleme
+    /// zinciri döngüsüzdür ve her kare sahibi + başlayabilen görevleriyle ilerler.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub(crate) fn scoped_run(&self, n_spawn: usize, run: &(dyn Fn() + Sync)) -> bool {
         let panicked = AtomicBool::new(false);
