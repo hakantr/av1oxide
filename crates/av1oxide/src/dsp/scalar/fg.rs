@@ -50,6 +50,26 @@ fn store<const BPC: u32>(buf: &mut [u8], idx: usize, v: i32) {
     }
 }
 
+/// 8 bpc uygulama kırpma tablosu: `t[v + 128] = clamp(v, lo, hi)`, `v ∈ [−128, 383]`.
+///
+/// 8 bpc'de gürültü `(sc · g + yuv) >> shift` ile `sc ≤ 255`, `g ∈ [−128, 127]`,
+/// `shift ≥ 8` için `[−127, 127]` aralığındadır; `s + gürültü ∈ [−127, 382]` tabloya sığar.
+/// Piksel başına veri bağımlı `clamp` dala çevrilip gürültülü içerikte yanlış tahmin
+/// ediliyordu; tablo okuması dalsızdır ve dalsız min/maks'tan az komut tutar.
+fn kirp_tablosu8(lo: i32, hi: i32) -> [u8; 512] {
+    let mut t = [0u8; 512];
+    for (i, k) in t.iter_mut().enumerate() {
+        *k = (i as i32 - 128).clamp(lo, hi) as u8;
+    }
+    t
+}
+
+/// [`kirp_tablosu8`] okuması (`& 511` dizin denetimini kaldırır; aralık yukarıda kanıtlı).
+#[inline(always)]
+fn kirp8(t: &[u8; 512], v: i32) -> u8 {
+    t[(v + 128) as usize & 511]
+}
+
 /// `get_random_number` (`src/filmgrain_tmpl.c:38-44`): 16 bit LFSR.
 #[inline]
 pub fn get_random_number(bits: u32, state: &mut u32) -> i32 {
@@ -338,6 +358,12 @@ pub fn fgy_32x32xn<const BPC: u32>(
     };
     let yuv = (1i32 << shift) >> 1;
     let sc8 = scaling.first_chunk::<256>();
+    // 8 bpc tablo yolu: kırpma tablosu çağrı başına bir kez.
+    let kirp = if BPC == 8 && sc8.is_some() {
+        kirp_tablosu8(min_value, max_value)
+    } else {
+        [0u8; 512]
+    };
 
     let mut bx = 0usize;
     while bx < pw {
@@ -368,7 +394,7 @@ pub fn fgy_32x32xn<const BPC: u32>(
                     for ((d, &s), &g) in dst[a..b].iter_mut().zip(&src[a..b]).zip(&grains[xstart..])
                     {
                         let noise = (i32::from(sc[usize::from(s)]) * i32::from(g) + yuv) >> shift;
-                        *d = (i32::from(s) + noise).clamp(min_value, max_value) as u8;
+                        *d = kirp8(&kirp, i32::from(s) + noise);
                     }
                 }
                 _ => {
@@ -421,8 +447,7 @@ struct FguvSatir8<'a> {
     uv_offset: i64,
     yuv: i32,
     shift: u32,
-    min_value: i32,
-    max_value: i32,
+    kirp: &'a [u8; 512],
 }
 
 /// FS1: 8 bpc kroma satırının örtüşmesiz bölümü dilimler üzerinde (piksel başına dizin
@@ -442,7 +467,7 @@ fn fguv_satir8<const SX: usize>(o: &FguvSatir8<'_>, d: &mut [u8], s: &[u8], l: &
             ((c >> 6) + o.uv_offset).clamp(0, 255) as i32
         };
         let noise = (i32::from(o.sc[val as usize & 255]) * i32::from(g) + o.yuv) >> o.shift;
-        *d = (i32::from(s) + noise).clamp(o.min_value, o.max_value) as u8;
+        *d = kirp8(o.kirp, i32::from(s) + noise);
     }
 }
 
@@ -545,6 +570,12 @@ fn fguv_32x32xn<const BPC: u32>(
     };
     let yuv = (1i32 << shift) >> 1;
     let sc8 = scaling.first_chunk::<256>();
+    // 8 bpc tablo yolu: kırpma tablosu çağrı başına bir kez.
+    let kirp = if BPC == 8 && sc8.is_some() {
+        kirp_tablosu8(min_value, max_value)
+    } else {
+        [0u8; 512]
+    };
 
     let bstep = FG_BLOCK_SIZE >> sx;
     let mut bx = 0usize;
@@ -586,8 +617,7 @@ fn fguv_32x32xn<const BPC: u32>(
                         uv_offset,
                         yuv,
                         shift,
-                        min_value,
-                        max_value,
+                        kirp: &kirp,
                     };
                     let (d, s8, l8, g8) =
                         (&mut dst[a..b], &src[a..b], &luma[la..lb], &grains[xstart..]);
