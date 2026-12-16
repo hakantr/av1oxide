@@ -806,10 +806,33 @@ fn pencere_tamam<const W: usize>(
         && x + stride + W + 4 <= top
 }
 
-/// Tam kenarlı tek düzlem bloğu: kırpmalı (`pri` ve `sec`) ya da kırpmasız gövde.
+/// [`sel_table`]'ın 8 girişe tamamlanmış biçimi: dizin `& 7` ile sınır denetimsiz okunur
+/// (girdiler 5..7 kullanılmaz).
+const fn sekize(t: [[i16; 16]; 5]) -> [[i16; 16]; 8] {
+    let mut r = [[0i16; 16]; 8];
+    let mut i = 0;
+    while i < 5 {
+        r[i] = t[i];
+        i += 1;
+    }
+    r
+}
+const SEL8X: [[i16; 16]; 8] = sekize(SEL8);
+const SEL4X: [[i16; 16]; 8] = sekize(SEL4);
+
+/// Tam kenarlı (dört kenar mevcut) 8 bpc gövde, CDEF-V0 aile B: genişlik `W`, yükseklik `H`,
+/// birincil `PRI` ve ikincil `SEC` güç derleme zamanında bilinir.
+///
+/// [`filter_w`]'dan farkı döngü düzeni: **tap dışta, satır grubu içte**. Bir tapın seçme
+/// maskesi ve katsayısı bir kez yüklenip bloğun bütün satır gruplarına (8×8'de dört) uygulanır;
+/// tap başına skaler ek yük (tap kaydı okuma, dizin denetimi, katsayı yayımı) gruplara bölünür.
+/// Tap sayısı derleme zamanında sabittir (birincil 4, ikincil 8), döngüler açılır. Tap
+/// konumları yön başına derleme zamanı tablosundan ([`TAPS16`]) gelir; kaynak ve maske dizinleri
+/// `& 15` / `& 7` ile sınır denetimsizdir. Aritmetik ve sonuç [`filter_w`] ile bit düzeyinde
+/// aynıdır (aynı tap sırası, aynı `i16` toplamı).
 #[target_feature(enable = "avx2")]
 #[inline]
-fn suz_tam<const W: usize>(
+fn filter_tam<const W: usize, const H: usize, const PRI: bool, const SEC: bool>(
     dst: &mut [u8],
     stride: usize,
     left: &[u8],
@@ -817,10 +840,142 @@ fn suz_tam<const W: usize>(
     bottom: &[u8],
     params: CdefFilterParams,
 ) {
-    if params.pri_strength != 0 && params.sec_strength != 0 {
-        filter_w::<W, false, true>(dst, stride, left, top, bottom, params);
-    } else {
-        filter_w::<W, false, false>(dst, stride, left, top, bottom, params);
+    let minmax = PRI && SEC;
+    // ---- 1) kaynak satırları: rows[i] = mantıksal satır i − 2 ----------------------------
+    let z128 = _mm_setzero_si128();
+    let mut rows = [z128; 16];
+    rows[0] = edge_row::<W>(top, 0);
+    rows[1] = edge_row::<W>(top, stride);
+    for r in 0..H {
+        let l = i32::from(le!(u16, 2, left, 2 * r));
+        rows[(r + 2) & 15] = block_row::<W>(dst, r * stride, l);
+    }
+    rows[(H + 2) & 15] = edge_row::<W>(bottom, 0);
+    rows[(H + 3) & 15] = edge_row::<W>(bottom, stride);
+    //   W = 8 → srcs[i] = [rows[i] | rows[i+1]]
+    //   W = 4 → srcs[i] = [rows[i] ‖ rows[i+1] | rows[i+2] ‖ rows[i+3]]
+    let z = _mm256_setzero_si256();
+    let n_src = if W == 8 { H + 3 } else { H + 1 };
+    let mut srcs = [z; 16];
+    for (i, v) in srcs.iter_mut().enumerate().take(n_src) {
+        *v = if W == 8 {
+            _mm256_set_m128i(rows[(i + 1) & 15], rows[i & 15])
+        } else {
+            _mm256_set_m128i(
+                _mm_unpacklo_epi64(rows[(i + 2) & 15], rows[(i + 3) & 15]),
+                _mm_unpacklo_epi64(rows[i & 15], rows[(i + 1) & 15]),
+            )
+        };
+    }
+
+    // ---- 2) gruplar: W = 8 iki satır, W = 4 dört satır ------------------------------------
+    let step = if W == 8 { 2 } else { 4 };
+    let ng = H / step;
+    let sel = if W == 8 { &SEL8X } else { &SEL4X };
+    let center = load_i16x16(&sel[2]);
+    let mut px = [z; 4];
+    let mut sum = [z; 4];
+    let mut minv = [z; 4];
+    let mut maxv = [z; 4];
+    for g in 0..ng {
+        px[g] = _mm256_shuffle_epi8(srcs[(g * step + 2) & 15], center);
+        minv[g] = px[g];
+        maxv[g] = px[g];
+    }
+    let taps = &TAPS16[usize::from(params.dir & 7)];
+    let damping = i32::from(params.damping);
+    // Bir tapın katkısı (dav1d `src/cdef_tmpl.c:37-42`, 16-bit lane):
+    //   d = p − px; ad = |d|; t = max(0, thr − (ad >> shift)); c = sign(d) · min(ad, t).
+    let mut tap = |t: &Tap, k: i16, thr: __m256i, cnt: __m128i| {
+        let ctl = load_i16x16(&sel[t.bi & 7]);
+        let kv = _mm256_set1_epi16(k);
+        for g in 0..ng {
+            let p = _mm256_shuffle_epi8(srcs[(g * step + t.row) & 15], ctl);
+            let d = _mm256_sub_epi16(p, px[g]);
+            let ad = _mm256_abs_epi16(d);
+            let c = _mm256_min_epu16(ad, _mm256_subs_epu16(thr, _mm256_srl_epi16(ad, cnt)));
+            let cs = _mm256_sign_epi16(c, d);
+            sum[g] = _mm256_add_epi16(sum[g], _mm256_mullo_epi16(cs, kv));
+            if minmax {
+                minv[g] = _mm256_min_epi16(p, minv[g]);
+                maxv[g] = _mm256_max_epi16(p, maxv[g]);
+            }
+        }
+    };
+    if PRI {
+        // dav1d `src/cdef_tmpl.c:121-123,131,139` — 8-bit'te `bitdepth_min_8 = 0`.
+        let pri = i32::from(params.pri_strength);
+        let thr = _mm256_set1_epi16(pri as i16);
+        let cnt = _mm_cvtsi32_si128((damping - ilog2(pri)).clamp(0, 31));
+        let k0 = 4 - (pri & 1);
+        let k1 = (k0 & 3) | 2;
+        tap(&taps[0], k0 as i16, thr, cnt);
+        tap(&taps[1], k0 as i16, thr, cnt);
+        tap(&taps[2], k1 as i16, thr, cnt);
+        tap(&taps[3], k1 as i16, thr, cnt);
+    }
+    if SEC {
+        // dav1d `src/cdef_tmpl.c:125,144-155`: `k = 0` dörtlüsü katsayı 2, `k = 1` dörtlüsü 1.
+        let sec = i32::from(params.sec_strength);
+        let thr = _mm256_set1_epi16(sec as i16);
+        let cnt = _mm_cvtsi32_si128((damping - ilog2(sec)).clamp(0, 31));
+        for t in &taps[4..8] {
+            tap(t, 2, thr, cnt);
+        }
+        for t in &taps[8..12] {
+            tap(t, 1, thr, cnt);
+        }
+    }
+
+    // ---- 3) sonuç: `(sum − (sum < 0) + 8) >> 4` (dav1d `src/cdef_tmpl.c:165,184,210`) -----
+    let pick = _mm256_setr_epi8(
+        0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1, 0, 2, 4, 6, 8, 10, 12, 14, -1,
+        -1, -1, -1, -1, -1, -1, -1,
+    );
+    let eight = _mm256_set1_epi16(8);
+    for g in 0..ng {
+        let s = sum[g];
+        let neg = _mm256_cmpgt_epi16(z, s);
+        let r = _mm256_sub_epi16(s, _mm256_srli_epi16::<15>(neg));
+        let r = _mm256_srai_epi16::<4>(_mm256_add_epi16(r, eight));
+        let mut r = _mm256_add_epi16(r, px[g]);
+        if minmax {
+            // dav1d `src/cdef_tmpl.c:165` — `iclip(v, min, max)`, işaretli
+            r = _mm256_min_epi16(_mm256_max_epi16(r, minv[g]), maxv[g]);
+        }
+        let packed = _mm256_shuffle_epi8(r, pick);
+        let lo = _mm256_castsi256_si128(packed);
+        let hi = _mm256_extracti128_si256::<1>(packed);
+        let y = g * step;
+        if W == 8 {
+            store_u8x8(chunk_mut(dst, y * stride), lo);
+            store_u8x8(chunk_mut(dst, (y + 1) * stride), hi);
+        } else {
+            store_u8x4(chunk_mut(dst, y * stride), lo);
+            store_u8x4(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<4>(lo));
+            store_u8x4(chunk_mut(dst, (y + 2) * stride), hi);
+            store_u8x4(chunk_mut(dst, (y + 3) * stride), _mm_srli_si128::<4>(hi));
+        }
+    }
+}
+
+/// Tam kenarlı tek düzlem bloğu: birincil/ikincil güce göre [`filter_tam`] monomorfu (ikisi
+/// de sıfırsa süzgeç etkisizdir, `dst` değişmez).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn suz_tam<const W: usize, const H: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    params: CdefFilterParams,
+) {
+    match (params.pri_strength != 0, params.sec_strength != 0) {
+        (true, true) => filter_tam::<W, H, true, true>(dst, stride, left, top, bottom, params),
+        (true, false) => filter_tam::<W, H, true, false>(dst, stride, left, top, bottom, params),
+        (false, true) => filter_tam::<W, H, false, true>(dst, stride, left, top, bottom, params),
+        (false, false) => {}
     }
 }
 
@@ -943,7 +1098,7 @@ fn sb8_govde<const SSH: usize, const SSV: usize>(
                 damping: p.damping,
                 edges: CdefEdgeFlags::ALL,
             };
-            suz_tam::<8>(
+            suz_tam::<8, 8>(
                 &mut ust[off..],
                 ys,
                 &lb[0],
@@ -983,10 +1138,10 @@ fn sb8_govde<const SSH: usize, const SSV: usize>(
                 }
                 let (ust, alt) = d.split_at_mut(uv_alt);
                 let (dst, top, bot) = (&mut ust[off..], &tops[pl][xuv..], &alt[xuv - 2..]);
-                if SSH == 1 {
-                    suz_tam::<4>(dst, uvs, &lb[pl], top, bot, params);
-                } else {
-                    suz_tam::<8>(dst, uvs, &lb[pl], top, bot, params);
+                match (SSH, SSV) {
+                    (1, 1) => suz_tam::<4, 4>(dst, uvs, &lb[pl], top, bot, params),
+                    (1, _) => suz_tam::<4, 8>(dst, uvs, &lb[pl], top, bot, params),
+                    _ => suz_tam::<8, 8>(dst, uvs, &lb[pl], top, bot, params),
                 }
             }
         }
