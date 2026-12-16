@@ -1159,6 +1159,192 @@ fn filter_tam_u8<const PRI: bool, const SEC: bool>(
     }
 }
 
+/// Aile D (iki düzlem tek yazmaçta) pencere maskeleri, `W = 4`, sütun kayması `b ∈ [−2, 2]`
+/// (indeks `b + 2`; 5..7 kullanılmaz). Kaynak yarı = `[R(i) (8 bayt) ‖ R(i+1) (8 bayt)]`.
+/// `ALT`: bayt `x < 4` ← `b + 2 + x`, `4 ≤ x < 8` ← `8 + b + 2 + x − 4`, `x ≥ 8` sıfır;
+/// `UST`: aynı seçim `8 + x` konumlarına. İki yarıda aynı.
+const fn uv_pencere(ust: bool) -> [[u8; 32]; 8] {
+    let mut t = [[0x80u8; 32]; 8];
+    let mut bi = 0;
+    while bi < 5 {
+        let mut x = 0;
+        while x < 8 {
+            let v = (if x < 4 { bi + x } else { 8 + bi + x - 4 }) as u8;
+            let at = if ust { 8 + x } else { x };
+            t[bi][at] = v;
+            t[bi][16 + at] = v;
+            x += 1;
+        }
+        bi += 1;
+    }
+    t
+}
+const UV_ALT: [[u8; 32]; 8] = uv_pencere(false);
+const UV_UST: [[u8; 32]; 8] = uv_pencere(true);
+
+/// Tam kenarlı `4 × H` (8 bpc, `H ∈ {4, 8}`) kroma gövdesi, CDEF-V0 aile D: **U ve V tek
+/// yazmaçta** (alt yarı U, üst yarı V; yarı başına dört satır × 4 piksel, u8). İki kroma düzlemi
+/// yönü, gücü ve sönümü paylaştığı için tap maskeleri ve eşikler ortaktır; 4:2:0'da iki
+/// düzlemin bütün bloğu tek yazmaçtır. Aritmetik [`filter_tam_u8`] ile aynıdır (u8 parçaları,
+/// toplam ≤ 228, sonda `pmaddubsw`); güç sınırı çağıranda denetlenir.
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+#[inline]
+fn filter_uv_u8<const H: usize, const PRI: bool, const SEC: bool>(
+    du: &mut [u8],
+    dv: &mut [u8],
+    stride: usize,
+    lu: &[u8],
+    lv: &[u8],
+    (tu, tv): (&[u8], &[u8]),
+    (bu, bv): (&[u8], &[u8]),
+    params: CdefFilterParams,
+) {
+    let minmax = PRI && SEC;
+    // ---- 1) satırlar: R[i] = mantıksal satır i − 2, bayt 0..7 = sütun −2..5 ----------------
+    let satirlar = |d: &[u8], l: &[u8], t: &[u8], b: &[u8]| {
+        let mut r = [_mm_setzero_si128(); 16];
+        r[0] = edge_row::<4>(t, 0);
+        r[1] = edge_row::<4>(t, stride);
+        for y in 0..H {
+            r[(y + 2) & 15] = block_row::<4>(d, y * stride, i32::from(le!(u16, 2, l, 2 * y)));
+        }
+        r[(H + 2) & 15] = edge_row::<4>(b, 0);
+        r[(H + 3) & 15] = edge_row::<4>(b, stride);
+        r
+    };
+    let ru = satirlar(du, lu, tu, bu);
+    let rv = satirlar(dv, lv, tv, bv);
+    let z = _mm256_setzero_si256();
+    let mut q = [z; 16];
+    for (i, v) in q.iter_mut().enumerate().take(H + 3) {
+        let u = _mm_unpacklo_epi64(ru[i & 15], ru[(i + 1) & 15]);
+        let w = _mm_unpacklo_epi64(rv[i & 15], rv[(i + 1) & 15]);
+        *v = _mm256_set_m128i(w, u);
+    }
+    // Dört satırlık pencere: `ALT(Q[i]) | UST(Q[i+2])` = satır i .. i+3.
+    let pencere = |i: usize, bi: usize| -> __m256i {
+        _mm256_or_si256(
+            _mm256_shuffle_epi8(q[i & 15], load_u8x32(&UV_ALT[bi & 7])),
+            _mm256_shuffle_epi8(q[(i + 2) & 15], load_u8x32(&UV_UST[bi & 7])),
+        )
+    };
+    let ng = H / 4;
+    let mut px = [z; 2];
+    for (g, v) in px.iter_mut().enumerate().take(ng) {
+        *v = pencere(4 * g + 2, 2);
+    }
+    let mut minv = px;
+    let mut maxv = px;
+    let taps = &TAPS16[usize::from(params.dir & 7)];
+    let damping = i32::from(params.damping);
+    let mut tap = |t: &Tap,
+                   thr: __m256i,
+                   cnt: __m128i,
+                   mask: __m256i,
+                   ap: &mut [__m256i; 2],
+                   an: &mut [__m256i; 2]| {
+        for g in 0..ng {
+            let p = pencere(4 * g + t.row, t.bi);
+            let dp = _mm256_subs_epu8(p, px[g]);
+            let dn = _mm256_subs_epu8(px[g], p);
+            let ad = _mm256_or_si256(dp, dn);
+            let sh = _mm256_and_si256(_mm256_srl_epi16(ad, cnt), mask);
+            let t = _mm256_subs_epu8(thr, sh);
+            ap[g] = _mm256_add_epi8(ap[g], _mm256_min_epu8(dp, t));
+            an[g] = _mm256_add_epi8(an[g], _mm256_min_epu8(dn, t));
+            if minmax {
+                minv[g] = _mm256_min_epu8(p, minv[g]);
+                maxv[g] = _mm256_max_epu8(p, maxv[g]);
+            }
+        }
+    };
+    let kaydir = |s: i32| -> (__m128i, __m256i) {
+        let s = s.clamp(0, 31);
+        (
+            _mm_cvtsi32_si128(s),
+            _mm256_set1_epi8((0xFFu32 >> s.min(8)) as u8 as i8),
+        )
+    };
+    let mut sp = [z; 2];
+    let mut sn = [z; 2];
+    if PRI {
+        // dav1d `src/cdef_tmpl.c:121-123,131,139` — 8-bit'te `bitdepth_min_8 = 0`.
+        let pri = i32::from(params.pri_strength);
+        let thr = _mm256_set1_epi8(pri as i8);
+        let (cnt, mask) = kaydir(damping - ilog2(pri));
+        let (mut a0p, mut a0n, mut a1p, mut a1n) = ([z; 2], [z; 2], [z; 2], [z; 2]);
+        tap(&taps[0], thr, cnt, mask, &mut a0p, &mut a0n);
+        tap(&taps[1], thr, cnt, mask, &mut a0p, &mut a0n);
+        tap(&taps[2], thr, cnt, mask, &mut a1p, &mut a1n);
+        tap(&taps[3], thr, cnt, mask, &mut a1p, &mut a1n);
+        // (k0, k1) = (4, 2) → 2·(2·a0 + a1); (3, 3) → 3·(a0 + a1).
+        let cift = pri & 1 == 0;
+        let birlestir = |a0: __m256i, a1: __m256i| {
+            if cift {
+                let t = _mm256_add_epi8(_mm256_add_epi8(a0, a0), a1);
+                _mm256_add_epi8(t, t)
+            } else {
+                let t = _mm256_add_epi8(a0, a1);
+                _mm256_add_epi8(_mm256_add_epi8(t, t), t)
+            }
+        };
+        for g in 0..ng {
+            sp[g] = birlestir(a0p[g], a1p[g]);
+            sn[g] = birlestir(a0n[g], a1n[g]);
+        }
+    }
+    if SEC {
+        // dav1d `src/cdef_tmpl.c:125,144-155`: `k = 0` dörtlüsü katsayı 2, `k = 1` dörtlüsü 1.
+        let sec = i32::from(params.sec_strength);
+        let thr = _mm256_set1_epi8(sec as i8);
+        let (cnt, mask) = kaydir(damping - ilog2(sec));
+        let (mut a2p, mut a2n, mut a1p, mut a1n) = ([z; 2], [z; 2], [z; 2], [z; 2]);
+        for t in &taps[4..8] {
+            tap(t, thr, cnt, mask, &mut a2p, &mut a2n);
+        }
+        for t in &taps[8..12] {
+            tap(t, thr, cnt, mask, &mut a1p, &mut a1n);
+        }
+        for g in 0..ng {
+            let p = _mm256_add_epi8(_mm256_add_epi8(a2p[g], a2p[g]), a1p[g]);
+            let n = _mm256_add_epi8(_mm256_add_epi8(a2n[g], a2n[g]), a1n[g]);
+            sp[g] = _mm256_add_epi8(sp[g], p);
+            sn[g] = _mm256_add_epi8(sn[g], n);
+        }
+    }
+
+    // ---- 3) sonuç (dav1d `src/cdef_tmpl.c:165,184,210`), alt yarı U, üst yarı V ----------
+    let bir_eksi = _mm256_set1_epi16(0xFF01u16 as i16);
+    let eight = _mm256_set1_epi16(8);
+    let yuvarla = |s: __m256i| {
+        let neg = _mm256_cmpgt_epi16(z, s);
+        let r = _mm256_sub_epi16(s, _mm256_srli_epi16::<15>(neg));
+        _mm256_srai_epi16::<4>(_mm256_add_epi16(r, eight))
+    };
+    for g in 0..ng {
+        let lo = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(sp[g], sn[g]), bir_eksi);
+        let hi = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(sp[g], sn[g]), bir_eksi);
+        let lo = _mm256_add_epi16(yuvarla(lo), _mm256_unpacklo_epi8(px[g], z));
+        let hi = _mm256_add_epi16(yuvarla(hi), _mm256_unpackhi_epi8(px[g], z));
+        let mut r = _mm256_packus_epi16(lo, hi);
+        if minmax {
+            // dav1d `src/cdef_tmpl.c:165` — `iclip(v, min, max)`
+            r = _mm256_min_epu8(_mm256_max_epu8(r, minv[g]), maxv[g]);
+        }
+        let y = 4 * g;
+        for (d, v) in [
+            (&mut *du, _mm256_castsi256_si128(r)),
+            (&mut *dv, _mm256_extracti128_si256::<1>(r)),
+        ] {
+            store_u8x4(chunk_mut(d, y * stride), v);
+            store_u8x4(chunk_mut(d, (y + 1) * stride), _mm_srli_si128::<4>(v));
+            store_u8x4(chunk_mut(d, (y + 2) * stride), _mm_srli_si128::<8>(v));
+            store_u8x4(chunk_mut(d, (y + 3) * stride), _mm_srli_si128::<12>(v));
+        }
+    }
+}
+
 /// Tam kenarlı tek düzlem bloğu: birincil/ikincil güce göre [`filter_tam`] monomorfu (ikisi
 /// de sıfırsa süzgeç etkisizdir, `dst` değişmez).
 #[target_feature(enable = "avx2")]
@@ -1334,25 +1520,72 @@ fn sb8_govde<const SSH: usize, const SSV: usize>(
                 edges: CdefEdgeFlags::ALL,
             };
             let off = p.uv_row + xuv;
-            for (k, d) in [&mut *du, &mut *dv].into_iter().enumerate() {
-                let pl = k + 1;
-                if uh == 4 {
-                    if !prev[1] {
-                        yedek2::<4>(&mut lb[pl], d, off - 2, uvs);
+            // Aile D: 4:2:0 / 4:2:2'de iki kroma düzlemi tek yazmaçta (u8 toplam sınırı 8 bpc
+            // güçlerine dayanır; aşan güç düzlem başına gövdeye gider). Yedekler önce iki düzlem
+            // için alınır: bir düzlemin süzülmesi ötekinin baytlarını değiştirmez.
+            if SSH == 1 && p.uv_pri <= 15 && p.uv_sec <= 4 {
+                for (k, d) in [&mut *du, &mut *dv].into_iter().enumerate() {
+                    let pl = k + 1;
+                    if uh == 4 {
+                        if !prev[1] {
+                            yedek2::<4>(&mut lb[pl], d, off - 2, uvs);
+                        }
+                        yedek2::<4>(&mut rb[pl], d, off + uw - 2, uvs);
+                    } else {
+                        if !prev[1] {
+                            yedek2::<8>(&mut lb[pl], d, off - 2, uvs);
+                        }
+                        yedek2::<8>(&mut rb[pl], d, off + uw - 2, uvs);
                     }
-                    yedek2::<4>(&mut rb[pl], d, off + uw - 2, uvs);
-                } else {
-                    if !prev[1] {
-                        yedek2::<8>(&mut lb[pl], d, off - 2, uvs);
-                    }
-                    yedek2::<8>(&mut rb[pl], d, off + uw - 2, uvs);
                 }
-                let (ust, alt) = d.split_at_mut(uv_alt);
-                let (dst, top, bot) = (&mut ust[off..], &tops[pl][xuv..], &alt[xuv - 2..]);
-                match (SSH, SSV) {
-                    (1, 1) => suz_tam::<4, 4>(dst, uvs, &lb[pl], top, bot, params),
-                    (1, _) => suz_tam::<4, 8>(dst, uvs, &lb[pl], top, bot, params),
-                    _ => suz_tam::<8, 8>(dst, uvs, &lb[pl], top, bot, params),
+                let (uu, ua) = du.split_at_mut(uv_alt);
+                let (vu, va) = dv.split_at_mut(uv_alt);
+                let (gu, gv) = (&mut uu[off..], &mut vu[off..]);
+                let ust = (&tops[1][xuv..], &tops[2][xuv..]);
+                let alt = (&ua[xuv - 2..], &va[xuv - 2..]);
+                let (lu, lv) = (&lb[1], &lb[2]);
+                macro_rules! uv {
+                    ($h:literal) => {
+                        match (p.uv_pri != 0, p.uv_sec != 0) {
+                            (true, true) => filter_uv_u8::<$h, true, true>(
+                                gu, gv, uvs, lu, lv, ust, alt, params,
+                            ),
+                            (true, false) => filter_uv_u8::<$h, true, false>(
+                                gu, gv, uvs, lu, lv, ust, alt, params,
+                            ),
+                            (false, true) => filter_uv_u8::<$h, false, true>(
+                                gu, gv, uvs, lu, lv, ust, alt, params,
+                            ),
+                            (false, false) => {}
+                        }
+                    };
+                }
+                if SSV == 1 {
+                    uv!(4);
+                } else {
+                    uv!(8);
+                }
+            } else {
+                for (k, d) in [&mut *du, &mut *dv].into_iter().enumerate() {
+                    let pl = k + 1;
+                    if uh == 4 {
+                        if !prev[1] {
+                            yedek2::<4>(&mut lb[pl], d, off - 2, uvs);
+                        }
+                        yedek2::<4>(&mut rb[pl], d, off + uw - 2, uvs);
+                    } else {
+                        if !prev[1] {
+                            yedek2::<8>(&mut lb[pl], d, off - 2, uvs);
+                        }
+                        yedek2::<8>(&mut rb[pl], d, off + uw - 2, uvs);
+                    }
+                    let (ust, alt) = d.split_at_mut(uv_alt);
+                    let (dst, top, bot) = (&mut ust[off..], &tops[pl][xuv..], &alt[xuv - 2..]);
+                    match (SSH, SSV) {
+                        (1, 1) => suz_tam::<4, 4>(dst, uvs, &lb[pl], top, bot, params),
+                        (1, _) => suz_tam::<4, 8>(dst, uvs, &lb[pl], top, bot, params),
+                        _ => suz_tam::<8, 8>(dst, uvs, &lb[pl], top, bot, params),
+                    }
                 }
             }
         }
