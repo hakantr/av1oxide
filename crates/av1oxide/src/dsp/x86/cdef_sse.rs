@@ -1116,11 +1116,168 @@ mod ssse3 {
     dir_govdesi!("ssse3");
     filter8_govdesi!("ssse3");
     filter16_govdesi!("ssse3");
-    /// Tam kenarlı tek düzlem bloğu: birincil/ikincil güce göre [`filter_w`] monomorfu (kenar
-    /// maskesi yok; ikisi de sıfırsa süzgeç etkisizdir, `dst` değişmez).
+
+    /// [`SEL8`] / [`SEL4`]'ün 8 girişe tamamlanmış biçimi: dizin `& 7` ile sınır denetimsiz
+    /// okunur (girdiler 5..7 kullanılmaz).
+    const fn sekize(t: [[u8; 16]; 5]) -> [[u8; 16]; 8] {
+        let mut r = [[0u8; 16]; 8];
+        let mut i = 0;
+        while i < 5 {
+            r[i] = t[i];
+            i += 1;
+        }
+        r
+    }
+    const SEL8X: [[u8; 16]; 8] = sekize(SEL8);
+    const SEL4X: [[u8; 16]; 8] = sekize(SEL4);
+
+    /// Tam kenarlı (dört kenar mevcut) 8 bpc gövde, CDEF-S3 adım b: genişlik `W`, yükseklik
+    /// `H`, birincil `PRI` ve ikincil `SEC` güç derleme zamanında bilinir.
+    ///
+    /// [`filter_w`]'dan farkı: tap konumları yön tablosundan ([`TAPS16`]) blok başına bir kez
+    /// okunur; seçme maskeleri, eşik, kayma ve katsayılar blok başına bir kez kurulur; taplar
+    /// açılır (birincil 4, ikincil 8) ve aynı katsayılı tapların katkısı çarpmadan önce toplanır
+    /// (birincilde 2 çarpma, ikincilde çarpma yok; AVX2 `filter_tam` ile aynı yöntem). Satır
+    /// grubu dışta kalır: 128 bit yazmaçta `W = 8` sekiz grup demektir, tap-dışta düzenin grup
+    /// durumu yazmaçlara sığmaz. Aritmetik ve sonuç [`filter_w`] ile bit düzeyinde aynıdır
+    /// (`i16` toplamı mod 2¹⁶ sıradan bağımsız; gerçek değer `i16` içinde).
     #[target_feature(enable = "ssse3")]
     #[inline]
-    fn suz_tam<const W: usize>(
+    fn filter_tam<const W: usize, const H: usize, const PRI: bool, const SEC: bool>(
+        dst: &mut [u8],
+        stride: usize,
+        left: &[u8],
+        top: &[u8],
+        bottom: &[u8],
+        params: CdefFilterParams,
+    ) {
+        let minmax = PRI && SEC;
+        // ---- 1) kaynak satırları: rows[i] = mantıksal satır i − 2 (u8, sütun −2 ..) ------
+        let z = _mm_setzero_si128();
+        let mut rows = [z; 16];
+        rows[0] = edge_row::<W>(top, 0);
+        rows[1] = edge_row::<W>(top, stride);
+        for r in 0..H {
+            let l = i32::from(le!(u16, 2, left, 2 * r));
+            rows[(r + 2) & 15] = block_row::<W>(dst, r * stride, l);
+        }
+        rows[(H + 2) & 15] = edge_row::<W>(bottom, 0);
+        rows[(H + 3) & 15] = edge_row::<W>(bottom, stride);
+        //   W = 8 → srcs[i] = rows[i];  W = 4 → srcs[i] = [rows[i] ‖ rows[i+1]]
+        let srcs = if W == 8 {
+            rows
+        } else {
+            let mut s = [z; 16];
+            for (i, v) in s.iter_mut().enumerate().take(H + 3) {
+                *v = _mm_unpacklo_epi64(rows[i & 15], rows[(i + 1) & 15]);
+            }
+            s
+        };
+
+        // ---- 2) blok sabitleri: maskeler, eşik, kayma, katsayılar ---------------------
+        let sel = if W == 8 { &SEL8X } else { &SEL4X };
+        let center = load_u8x16(&sel[2]);
+        let taps = &TAPS16[usize::from(params.dir & 7)];
+        let damping = i32::from(params.damping);
+        // dav1d `src/cdef_tmpl.c:121-123,131,139` — 8-bit'te `bitdepth_min_8 = 0`.
+        let (pthr, pcnt, k0, k1) = if PRI {
+            let pri = i32::from(params.pri_strength);
+            let k0 = 4 - (pri & 1);
+            let k1 = (k0 & 3) | 2;
+            (
+                _mm_set1_epi16(pri as i16),
+                _mm_cvtsi32_si128((damping - ilog2(pri)).clamp(0, 31)),
+                _mm_set1_epi16(k0 as i16),
+                _mm_set1_epi16(k1 as i16),
+            )
+        } else {
+            (z, z, z, z)
+        };
+        // dav1d `src/cdef_tmpl.c:125,144-155`: `k = 0` dörtlüsü katsayı 2, `k = 1` dörtlüsü 1.
+        let (sthr, scnt) = if SEC {
+            let sec = i32::from(params.sec_strength);
+            (
+                _mm_set1_epi16(sec as i16),
+                _mm_cvtsi32_si128((damping - ilog2(sec)).clamp(0, 31)),
+            )
+        } else {
+            (z, z)
+        };
+        let pm: [__m128i; 4] = core::array::from_fn(|j| load_u8x16(&sel[taps[j].bi & 7]));
+        let pr: [usize; 4] = core::array::from_fn(|j| taps[j].row);
+        let sm: [__m128i; 8] = core::array::from_fn(|j| load_u8x16(&sel[taps[4 + j].bi & 7]));
+        let sr: [usize; 8] = core::array::from_fn(|j| taps[4 + j].row);
+
+        // ---- 3) satır grupları (W = 8: 1 satır; W = 4: 2 satır) -----------------------
+        let pick = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+        let eight = _mm_set1_epi16(8);
+        let step = if W == 8 { 1 } else { 2 };
+        let mut y = 0usize;
+        while y < H {
+            let px = _mm_shuffle_epi8(srcs[(y + 2) & 15], center);
+            let mut minv = px;
+            let mut maxv = px;
+            // Bir tapın katkısı (dav1d `src/cdef_tmpl.c:37-42`, 16-bit lane):
+            //   d = p − px; ad = |d|; t = max(0, thr − (ad >> shift)); c = sign(d) · min(ad, t).
+            let mut kat = |row: usize, m: __m128i, thr: __m128i, cnt: __m128i| {
+                let p = _mm_shuffle_epi8(srcs[(y + row) & 15], m);
+                let d = _mm_sub_epi16(p, px);
+                let ad = _mm_abs_epi16(d);
+                let c = min16(ad, _mm_subs_epu16(thr, _mm_srl_epi16(ad, cnt)));
+                if minmax {
+                    minv = _mm_min_epi16(p, minv);
+                    maxv = _mm_max_epi16(p, maxv);
+                }
+                _mm_sign_epi16(c, d)
+            };
+            let mut sum = z;
+            if PRI {
+                let a0 = _mm_add_epi16(
+                    kat(pr[0], pm[0], pthr, pcnt),
+                    kat(pr[1], pm[1], pthr, pcnt),
+                );
+                let a1 = _mm_add_epi16(
+                    kat(pr[2], pm[2], pthr, pcnt),
+                    kat(pr[3], pm[3], pthr, pcnt),
+                );
+                sum = _mm_add_epi16(_mm_mullo_epi16(a0, k0), _mm_mullo_epi16(a1, k1));
+            }
+            if SEC {
+                let mut a2 = kat(sr[0], sm[0], sthr, scnt);
+                for (&r, &m) in sr[1..4].iter().zip(&sm[1..4]) {
+                    a2 = _mm_add_epi16(a2, kat(r, m, sthr, scnt));
+                }
+                let mut a1 = kat(sr[4], sm[4], sthr, scnt);
+                for (&r, &m) in sr[5..].iter().zip(&sm[5..]) {
+                    a1 = _mm_add_epi16(a1, kat(r, m, sthr, scnt));
+                }
+                sum = _mm_add_epi16(sum, _mm_add_epi16(_mm_slli_epi16::<1>(a2), a1));
+            }
+            // `(sum − (sum < 0) + 8) >> 4` (dav1d `src/cdef_tmpl.c:165,184,210`)
+            let neg = _mm_cmpgt_epi16(z, sum);
+            let r = _mm_sub_epi16(sum, _mm_srli_epi16::<15>(neg));
+            let r = _mm_srai_epi16::<4>(_mm_add_epi16(r, eight));
+            let mut r = _mm_add_epi16(r, px);
+            if minmax {
+                // dav1d `src/cdef_tmpl.c:165` — `iclip(v, min, max)`, işaretli
+                r = _mm_min_epi16(_mm_max_epi16(r, minv), maxv);
+            }
+            // i16 → u8: alt bayt (C `pixel` dönüşümü, mod 256).
+            let packed = _mm_shuffle_epi8(r, pick);
+            if W == 8 {
+                store_u8x8(chunk_mut(dst, y * stride), packed);
+            } else {
+                store_u8x4(chunk_mut(dst, y * stride), packed);
+                store_u8x4(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<4>(packed));
+            }
+            y += step;
+        }
+    }
+    /// Tam kenarlı tek düzlem bloğu: birincil/ikincil güce göre [`filter_tam`] monomorfu
+    /// (kenar maskesi yok; ikisi de sıfırsa süzgeç etkisizdir, `dst` değişmez).
+    #[target_feature(enable = "ssse3")]
+    #[inline]
+    fn suz_tam<const W: usize, const H: usize>(
         dst: &mut [u8],
         stride: usize,
         left: &[u8],
@@ -1129,9 +1286,14 @@ mod ssse3 {
         params: CdefFilterParams,
     ) {
         match (params.pri_strength != 0, params.sec_strength != 0) {
-            (true, true) => filter_w::<W, false, true>(dst, stride, left, top, bottom, params),
+            (true, true) => filter_tam::<W, H, true, true>(dst, stride, left, top, bottom, params),
+            (true, false) => {
+                filter_tam::<W, H, true, false>(dst, stride, left, top, bottom, params);
+            }
+            (false, true) => {
+                filter_tam::<W, H, false, true>(dst, stride, left, top, bottom, params);
+            }
             (false, false) => {}
-            _ => filter_w::<W, false, false>(dst, stride, left, top, bottom, params),
         }
     }
 
@@ -1256,7 +1418,7 @@ mod ssse3 {
                     damping: p.damping,
                     edges: CdefEdgeFlags::ALL,
                 };
-                suz_tam::<8>(
+                suz_tam::<8, 8>(
                     &mut ust[off..],
                     ys,
                     &lb[0],
@@ -1296,10 +1458,10 @@ mod ssse3 {
                     }
                     let (ust, alt) = d.split_at_mut(uv_alt);
                     let (dst, top, bot) = (&mut ust[off..], &tops[pl][xuv..], &alt[xuv - 2..]);
-                    if SSH == 1 {
-                        suz_tam::<4>(dst, uvs, &lb[pl], top, bot, params);
-                    } else {
-                        suz_tam::<8>(dst, uvs, &lb[pl], top, bot, params);
+                    match (SSH, SSV) {
+                        (1, 1) => suz_tam::<4, 4>(dst, uvs, &lb[pl], top, bot, params),
+                        (1, _) => suz_tam::<4, 8>(dst, uvs, &lb[pl], top, bot, params),
+                        _ => suz_tam::<8, 8>(dst, uvs, &lb[pl], top, bot, params),
                     }
                 }
             }
