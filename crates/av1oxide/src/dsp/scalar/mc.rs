@@ -1617,7 +1617,9 @@ fn avg_bpc<const BPC: u32>(
     let shift = ib + 1;
     let rnd = (1i32 << ib) + prep_bias_of(BPC) * 2;
     let max_pixel = (1i32 << BPC) - 1;
-    let satirlar = tmp1[..w * h].chunks_exact(w).zip(tmp2[..w * h].chunks_exact(w));
+    let satirlar = tmp1[..w * h]
+        .chunks_exact(w)
+        .zip(tmp2[..w * h].chunks_exact(w));
     for (y, (t1, t2)) in satirlar.enumerate() {
         let degerler = t1.iter().zip(t2).map(|(&a, &b)| {
             let value = (i32::from(a).wrapping_add(i32::from(b)).wrapping_add(rnd)) >> shift;
@@ -1656,7 +1658,9 @@ fn w_avg_bpc<const BPC: u32>(
     let rnd = (8i32 << ib) + prep_bias_of(BPC) * 16;
     let max_pixel = (1i32 << BPC) - 1;
     let inverse_weight = 16i32.wrapping_sub(weight);
-    let satirlar = tmp1[..w * h].chunks_exact(w).zip(tmp2[..w * h].chunks_exact(w));
+    let satirlar = tmp1[..w * h]
+        .chunks_exact(w)
+        .zip(tmp2[..w * h].chunks_exact(w));
     for (y, (t1, t2)) in satirlar.enumerate() {
         let degerler = t1.iter().zip(t2).map(|(&a, &b)| {
             let value = (i32::from(a)
