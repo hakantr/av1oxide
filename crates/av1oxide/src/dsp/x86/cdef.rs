@@ -82,7 +82,8 @@
 
 use super::cdef_avx512::{Sb420Durum, Sb420Par, Sb420Say};
 use super::mem::{
-    chunk, chunk_mut, load_i16x16, load_u8x16, store_i32x8, store_u8x4, store_u8x8, store_u8x16,
+    chunk, chunk_mut, load_i16x16, load_u8x16, load_u8x32, store_i32x8, store_u8x4, store_u8x8,
+    store_u8x16,
 };
 use crate::cpu::Avx2Token;
 use crate::dsp::cdef::{
@@ -93,17 +94,19 @@ use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_cvtepu8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
     _mm_hadd_epi16, _mm_insert_epi16, _mm_insert_epi32, _mm_set1_epi16, _mm_setr_epi8,
     _mm_setzero_si128, _mm_slli_si128, _mm_srl_epi16, _mm_srli_si128, _mm_sub_epi16,
-    _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi16, _mm256_add_epi32, _mm256_blendv_epi8,
-    _mm256_bslli_epi128, _mm256_bsrli_epi128, _mm256_castsi256_ps, _mm256_castsi256_si128,
-    _mm256_cmpeq_epi32, _mm256_cmpgt_epi16, _mm256_extracti128_si256, _mm256_hadd_epi16,
-    _mm256_hadd_epi32, _mm256_madd_epi16, _mm256_max_epi16, _mm256_max_epu32, _mm256_min_epi16,
-    _mm256_min_epu16, _mm256_movemask_ps, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
-    _mm256_mullo_epi32, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32,
-    _mm256_set_m128i, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32,
+    _mm_unpackhi_epi64, _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi8, _mm256_add_epi16,
+    _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8, _mm256_bslli_epi128,
+    _mm256_bsrli_epi128, _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cmpeq_epi32,
+    _mm256_cmpgt_epi16, _mm256_extracti128_si256, _mm256_hadd_epi16, _mm256_hadd_epi32,
+    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_epi16, _mm256_max_epu8, _mm256_max_epu32,
+    _mm256_min_epi16, _mm256_min_epu8, _mm256_min_epu16, _mm256_movemask_ps, _mm256_mulhrs_epi16,
+    _mm256_mullo_epi16, _mm256_mullo_epi32, _mm256_or_si256, _mm256_packus_epi16,
+    _mm256_permute2x128_si256, _mm256_permutevar8x32_epi32, _mm256_set_m128i, _mm256_set1_epi8,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_setr_epi32,
     _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_sign_epi16,
     _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srl_epi16, _mm256_srli_epi16, _mm256_srli_epi32,
-    _mm256_sub_epi16, _mm256_sub_epi32, _mm256_subs_epu16, _mm256_unpackhi_epi16,
-    _mm256_unpacklo_epi16,
+    _mm256_sub_epi16, _mm256_sub_epi32, _mm256_subs_epu8, _mm256_subs_epu16, _mm256_unpackhi_epi8,
+    _mm256_unpackhi_epi16, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
 };
 
 /// Kaynak satır sayısı en çok `h + 4 = 12` (mantıksal −2 .. h+1).
@@ -972,6 +975,190 @@ fn filter_tam<const W: usize, const H: usize, const PRI: bool, const SEC: bool>(
     }
 }
 
+/// Aile C (u8 alanı) pencere maskeleri, sütun kayması `b ∈ [−2, 2]` (indeks `b + 2`; 5..7
+/// kullanılmaz, dizin `& 7`). İki yarıda aynı. `ALT`: bayt `x < 8` ← kaynak bayt `b + 2 + x`,
+/// `x ≥ 8` sıfır; `UST`: bayt `x < 8` sıfır, `x ≥ 8` ← kaynak bayt `b + 2 + x − 8`.
+const fn u8_pencere(ust: bool) -> [[u8; 32]; 8] {
+    let mut t = [[0x80u8; 32]; 8];
+    let mut bi = 0;
+    while bi < 5 {
+        let mut x = 0;
+        while x < 16 {
+            let v = if (x >= 8) == ust {
+                (bi + (x & 7)) as u8
+            } else {
+                0x80
+            };
+            t[bi][x] = v;
+            t[bi][16 + x] = v;
+            x += 1;
+        }
+        bi += 1;
+    }
+    t
+}
+const U8_ALT: [[u8; 32]; 8] = u8_pencere(false);
+const U8_UST: [[u8; 32]; 8] = u8_pencere(true);
+
+/// Tam kenarlı 8×8 (8 bpc) gövde, CDEF-V0 aile C: **u8 alanı**, yazmaç başına 32 piksel
+/// (dört satır: alt yarı `y`, `y+1`; üst yarı `y+2`, `y+3`).
+///
+/// Bir tapın katkısı işaretli tek değer yerine iki işaretsiz parçayla tutulur:
+/// `d⁺ = (p − px)₊`, `d⁻ = (px − p)₊` (biri sıfır), `|d| = d⁺ | d⁻`,
+/// `t = (thr − (|d| >> shift))₊`, `c⁺ = min(d⁺, t)`, `c⁻ = min(d⁻, t)`; `c⁺ − c⁻` dav1d
+/// `constrain`'ının (`src/cdef_tmpl.c:37-42`) tam değeridir. Parçalar katsayıyla u8'de toplanır:
+/// birincil `k0·(c₀ + c₁) + k1·(c₂ + c₃) ≤ 180` (8 bpc'de güç ≤ 15, `(k0, k1) ∈ {(4, 2), (3, 3)}`),
+/// ikincil `2·Σ c + Σ c ≤ 48` (güç ≤ 4); toplam ≤ 228 < 256, taşma yok. Sonda `S⁺ − S⁻`
+/// `pmaddubsw` (`[1, −1]`) ile `i16`'ya geçer; yuvarlama, `px` eklemesi ve (ikisi de
+/// varsa) min/maks kırpması [`filter_w`] ile aynıdır. Kırpma u8'e paketlendikten sonra yapılır:
+/// `min, max ∈ [0, 255]` olduğundan `clamp(sat(r)) = clamp(r)`; kırpmasız yollarda
+/// `px + adj` zaten `[0, 255]` içindedir (birincil ya da ikincil katsayı toplamı 12 < 16).
+/// Dört satırlık pencere iki `pshufb`'un `or`'udur: `Q[i] = [R(i) | R(i+2)]`, satır çifti
+/// `[R(i) ‖ R(i+1)]` için `ALT(Q[i]) | UST(Q[i+1])`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn filter_tam_u8<const PRI: bool, const SEC: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    params: CdefFilterParams,
+) {
+    let minmax = PRI && SEC;
+    // ---- 1) kaynak satırları: R[i] = mantıksal satır i − 2, bayt 0..11 = sütun −2..9 -------
+    let z128 = _mm_setzero_si128();
+    let mut rows = [z128; 16];
+    rows[0] = edge_row::<8>(top, 0);
+    rows[1] = edge_row::<8>(top, stride);
+    for r in 0..8 {
+        let l = i32::from(le!(u16, 2, left, 2 * r));
+        rows[(r + 2) & 15] = block_row::<8>(dst, r * stride, l);
+    }
+    rows[10] = edge_row::<8>(bottom, 0);
+    rows[11] = edge_row::<8>(bottom, stride);
+    let z = _mm256_setzero_si256();
+    let mut q = [z; 16];
+    for (i, v) in q.iter_mut().enumerate().take(10) {
+        *v = _mm256_set_m128i(rows[(i + 2) & 15], rows[i & 15]);
+    }
+    let pencere = |i: usize, bi: usize| -> __m256i {
+        _mm256_or_si256(
+            _mm256_shuffle_epi8(q[i & 15], load_u8x32(&U8_ALT[bi & 7])),
+            _mm256_shuffle_epi8(q[(i + 1) & 15], load_u8x32(&U8_UST[bi & 7])),
+        )
+    };
+
+    // ---- 2) iki grup (satır 0..3, 4..7) ------------------------------------------------------
+    let px = [pencere(2, 2), pencere(6, 2)];
+    let mut minv = px;
+    let mut maxv = px;
+    let taps = &TAPS16[usize::from(params.dir & 7)];
+    let damping = i32::from(params.damping);
+    let mut tap = |t: &Tap,
+                   thr: __m256i,
+                   cnt: __m128i,
+                   mask: __m256i,
+                   ap: &mut [__m256i; 2],
+                   an: &mut [__m256i; 2]| {
+        for g in 0..2 {
+            let p = pencere(4 * g + t.row, t.bi);
+            let dp = _mm256_subs_epu8(p, px[g]);
+            let dn = _mm256_subs_epu8(px[g], p);
+            let ad = _mm256_or_si256(dp, dn);
+            let sh = _mm256_and_si256(_mm256_srl_epi16(ad, cnt), mask);
+            let t = _mm256_subs_epu8(thr, sh);
+            ap[g] = _mm256_add_epi8(ap[g], _mm256_min_epu8(dp, t));
+            an[g] = _mm256_add_epi8(an[g], _mm256_min_epu8(dn, t));
+            if minmax {
+                minv[g] = _mm256_min_epu8(p, minv[g]);
+                maxv[g] = _mm256_max_epu8(p, maxv[g]);
+            }
+        }
+    };
+    let kaydir = |s: i32| -> (__m128i, __m256i) {
+        let s = s.clamp(0, 31);
+        (
+            _mm_cvtsi32_si128(s),
+            _mm256_set1_epi8((0xFFu32 >> s.min(8)) as u8 as i8),
+        )
+    };
+    let mut sp = [z; 2];
+    let mut sn = [z; 2];
+    if PRI {
+        // dav1d `src/cdef_tmpl.c:121-123,131,139` — 8-bit'te `bitdepth_min_8 = 0`.
+        let pri = i32::from(params.pri_strength);
+        let thr = _mm256_set1_epi8(pri as i8);
+        let (cnt, mask) = kaydir(damping - ilog2(pri));
+        let (mut a0p, mut a0n, mut a1p, mut a1n) = ([z; 2], [z; 2], [z; 2], [z; 2]);
+        tap(&taps[0], thr, cnt, mask, &mut a0p, &mut a0n);
+        tap(&taps[1], thr, cnt, mask, &mut a0p, &mut a0n);
+        tap(&taps[2], thr, cnt, mask, &mut a1p, &mut a1n);
+        tap(&taps[3], thr, cnt, mask, &mut a1p, &mut a1n);
+        // (k0, k1) = (4, 2) → 2·(2·a0 + a1); (3, 3) → 3·(a0 + a1).
+        let cift = pri & 1 == 0;
+        for g in 0..2 {
+            let birlestir = |a0: __m256i, a1: __m256i| {
+                if cift {
+                    let t = _mm256_add_epi8(_mm256_add_epi8(a0, a0), a1);
+                    _mm256_add_epi8(t, t)
+                } else {
+                    let t = _mm256_add_epi8(a0, a1);
+                    _mm256_add_epi8(_mm256_add_epi8(t, t), t)
+                }
+            };
+            sp[g] = birlestir(a0p[g], a1p[g]);
+            sn[g] = birlestir(a0n[g], a1n[g]);
+        }
+    }
+    if SEC {
+        // dav1d `src/cdef_tmpl.c:125,144-155`: `k = 0` dörtlüsü katsayı 2, `k = 1` dörtlüsü 1.
+        let sec = i32::from(params.sec_strength);
+        let thr = _mm256_set1_epi8(sec as i8);
+        let (cnt, mask) = kaydir(damping - ilog2(sec));
+        let (mut a2p, mut a2n, mut a1p, mut a1n) = ([z; 2], [z; 2], [z; 2], [z; 2]);
+        for t in &taps[4..8] {
+            tap(t, thr, cnt, mask, &mut a2p, &mut a2n);
+        }
+        for t in &taps[8..12] {
+            tap(t, thr, cnt, mask, &mut a1p, &mut a1n);
+        }
+        for g in 0..2 {
+            let p = _mm256_add_epi8(_mm256_add_epi8(a2p[g], a2p[g]), a1p[g]);
+            let n = _mm256_add_epi8(_mm256_add_epi8(a2n[g], a2n[g]), a1n[g]);
+            sp[g] = _mm256_add_epi8(sp[g], p);
+            sn[g] = _mm256_add_epi8(sn[g], n);
+        }
+    }
+
+    // ---- 3) sonuç: `S = S⁺ − S⁻` (i16), `(S − (S < 0) + 8) >> 4` (dav1d `src/cdef_tmpl.c:165,184,210`)
+    let bir_eksi = _mm256_set1_epi16(0xFF01u16 as i16);
+    let eight = _mm256_set1_epi16(8);
+    for g in 0..2 {
+        let yuvarla = |s: __m256i| {
+            let neg = _mm256_cmpgt_epi16(z, s);
+            let r = _mm256_sub_epi16(s, _mm256_srli_epi16::<15>(neg));
+            _mm256_srai_epi16::<4>(_mm256_add_epi16(r, eight))
+        };
+        let lo = _mm256_maddubs_epi16(_mm256_unpacklo_epi8(sp[g], sn[g]), bir_eksi);
+        let hi = _mm256_maddubs_epi16(_mm256_unpackhi_epi8(sp[g], sn[g]), bir_eksi);
+        let lo = _mm256_add_epi16(yuvarla(lo), _mm256_unpacklo_epi8(px[g], z));
+        let hi = _mm256_add_epi16(yuvarla(hi), _mm256_unpackhi_epi8(px[g], z));
+        let mut r = _mm256_packus_epi16(lo, hi);
+        if minmax {
+            // dav1d `src/cdef_tmpl.c:165` — `iclip(v, min, max)`
+            r = _mm256_min_epu8(_mm256_max_epu8(r, minv[g]), maxv[g]);
+        }
+        let a = _mm256_castsi256_si128(r);
+        let b = _mm256_extracti128_si256::<1>(r);
+        let y = 4 * g;
+        store_u8x8(chunk_mut(dst, y * stride), a);
+        store_u8x8(chunk_mut(dst, (y + 1) * stride), _mm_unpackhi_epi64(a, a));
+        store_u8x8(chunk_mut(dst, (y + 2) * stride), b);
+        store_u8x8(chunk_mut(dst, (y + 3) * stride), _mm_unpackhi_epi64(b, b));
+    }
+}
+
 /// Tam kenarlı tek düzlem bloğu: birincil/ikincil güce göre [`filter_tam`] monomorfu (ikisi
 /// de sıfırsa süzgeç etkisizdir, `dst` değişmez).
 #[target_feature(enable = "avx2")]
@@ -984,6 +1171,17 @@ fn suz_tam<const W: usize, const H: usize>(
     bottom: &[u8],
     params: CdefFilterParams,
 ) {
+    // Aile C (u8 alanı) 8×8'de; toplam sınırı 8 bpc güçlerine dayanır (birincil ≤ 15,
+    // ikincil ≤ 4; [`filter_tam_u8`]). Sınır dışı güç (sözdiziminde yok) `i16` gövdesine gider.
+    if W == 8 && H == 8 && params.pri_strength <= 15 && params.sec_strength <= 4 {
+        match (params.pri_strength != 0, params.sec_strength != 0) {
+            (true, true) => filter_tam_u8::<true, true>(dst, stride, left, top, bottom, params),
+            (true, false) => filter_tam_u8::<true, false>(dst, stride, left, top, bottom, params),
+            (false, true) => filter_tam_u8::<false, true>(dst, stride, left, top, bottom, params),
+            (false, false) => {}
+        }
+        return;
+    }
     match (params.pri_strength != 0, params.sec_strength != 0) {
         (true, true) => filter_tam::<W, H, true, true>(dst, stride, left, top, bottom, params),
         (true, false) => filter_tam::<W, H, true, false>(dst, stride, left, top, bottom, params),
