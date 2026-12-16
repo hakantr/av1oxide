@@ -13,41 +13,100 @@
 //!
 //! ## Yöntem
 //!
-//! - **Yatay** (15 satır × 8 çıktı, her çıktının filtresi ayrı): satırın 16
-//!   baytı iki lane'e yayılır, `pshufb` her çıktı `x` için
-//!   `(s[x+k], s[x+k+4])` (k = 0…3) baytlarını dizer; filtreler aynı düzende
-//!   derleme zamanında hazırlanmış tablodan ([`WARP_H`]) `u64` olarak alınır;
-//!   `pmaddubsw` (ikili toplam en çok 255·127 = 32385, doymaz — komşu tap
-//!   ikilileri 39780'e ulaşırdı), `pmaddwd(·, 1)`, `phaddd`; `(Σ + 4) >> 3`.
-//! - **Dikey** (8 satır × 8 çıktı): ara satırlar 8×8 `i16` aktarımıyla
-//!   sütunlara çevrilir; çıktı satırı `y` için sütun ikilileri `palignr` ile `y`
-//!   kadar kaydırılır, filtreler `pmovsxbw` ile `i16`, `pmaddwd`, `phaddd`
-//!   ağacı, `vpermd`; `warp8x8` `(Σ + 1024) >> 11` → bayt, `warp8x8t`
-//!   `(Σ + 64) >> 7` (8 bpc'de `PREP_BIAS` 0).
+//! Süzgeçler tek tabloda ([`WARP_2`]) çift/tek dokunuş düzenindedir:
+//! `(f0, f2, f4, f6, f1, f3, f5, f7)`; tablo 256 girişe doldurulur, dizin
+//! `(t + 512 + 2¹⁶) >> 10` bayta indirgenir (sınır denetimi yok).
+//!
+//! - **Yatay** (satır başına, 15 satır): sekiz süzgeç `movq` + `vinserti128` ile
+//!   `(x0 x1 | x4 x5)` ve `(x2 x3 | x6 x7)` yazmaçlarına dizilir; satırın 16 baytı iki
+//!   lane'e yayılır, `pshufb` her çıktı için `(s0, s2, s4, s6, s1, s3, s5, s7)` sırasını
+//!   kurar; `pmaddubsw` (ikililer doymaz), `phaddw` çift ve tek yarı toplamlarını verir
+//!   (her biri `i16`'ya sığar; ikisi de derleme zamanında bütün süzgeçler için
+//!   kanıtlanır), `pmaddwd(·, 8192) + 2¹⁵` sütun başına bir `dword`ün üst yarısına
+//!   `(Σ + 4) >> 3` koyar. Sütunlar doğal sırada.
+//! - **Dikey** (aktarım yok): ardışık iki çift satır `(r_j, r_{j+2})` `psrld` +
+//!   `pblendw` ile sütun başına bir `dword`te birleşir; çıktı satırı `y` için
+//!   `(y, y+2)`, `(y+4, y+6)`, `(y+1, y+3)`, `(y+5, y+7)` çiftleri sekiz sütunun
+//!   süzgeç katsayı çiftleriyle (`·256`, `punpck*bw` sıfırla) `pmaddwd` edilir; pencere
+//!   satır satır kayar (her yatay satır hemen tüketilir). `warp8x8`:
+//!   `((Σ·256 >> 18) + 1) >> 1` (`packusdw` + `pavgw`), `warp8x8t`:
+//!   `((Σ·256 >> 13) + 2) >> 2` (`packssdw` + `pmulhrsw`) — ikisi de
+//!   `(Σ + 2¹⁰) >> 11` / `(Σ + 2⁶) >> 7` ile aynı.
+//! - `a == 0` (yatay) ve `c == 0` (dikey) satırında sekiz sütun tek süzgeç kullanır:
+//!   tek arama, yayma.
 
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mem::{chunk, chunk_mut, load_u8x16, store_i16x8, store_u8x8};
+use super::mem::{Pencere, chunk_mut, load_u8x16, store_i16x8, store_u8x8};
 use crate::cpu::Avx2Token;
 use crate::dsp::mc::{Warp8x8Fn, Warp8x8tFn, skaler_devri_say, warp_sozlesmesi};
 use crate::dsp::mc_tables::{MC_WARP_FILTER, N_WARP_FILTERS};
 use crate::dsp::scalar::mc as scalar;
 use crate::frame::BitDepth;
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_cvtepi8_epi16, _mm_cvtsi64_si128, _mm_packs_epi32, _mm_packus_epi16,
-    _mm_set_epi64x, _mm_setzero_si128, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
+    __m128i, __m256i, _mm_cvtsi64_si128, _mm_packus_epi16, _mm_setzero_si128, _mm_shuffle_epi32,
+    _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
     _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_add_epi32,
-    _mm256_alignr_epi8, _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
-    _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_madd_epi16, _mm256_maddubs_epi16,
-    _mm256_permutevar8x32_epi32, _mm256_set_m128i, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setr_epi32, _mm256_setr_epi64x,
+    _mm256_alignr_epi8, _mm256_avg_epu16, _mm256_blend_epi16, _mm256_broadcastq_epi64,
+    _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128,
+    _mm256_extracti128_si256, _mm256_hadd_epi16, _mm256_inserti128_si256, _mm256_madd_epi16,
+    _mm256_maddubs_epi16, _mm256_mulhrs_epi16, _mm256_packs_epi32, _mm256_packus_epi32,
+    _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8,
     _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_srai_epi32,
+    _mm256_srli_epi32, _mm256_unpackhi_epi8, _mm256_unpackhi_epi32, _mm256_unpacklo_epi8,
+    _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
 };
 
-/// Yatay geçiş filtre tablosu: her satır `(f0, f4, f1, f5, f2, f6, f3, f7)`
-/// bayt düzeninde, küçük sonlu `i64`.
-static WARP_H: [i64; N_WARP_FILTERS] = tablo(true);
+/// Ortak süzgeç tablosu (yatay ve dikey): her satır `(f0, f2, f4, f6, f1, f3, f5, f7)`
+/// bayt düzeninde, küçük sonlu `i64`; 256 girişe sıfırla doldurulmuş (dizin bayttır).
+static WARP_2: [i64; 256] = tablo2();
+
+const fn tablo2() -> [i64; 256] {
+    const SIRA: [usize; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
+    let mut t = [0i64; 256];
+    let mut i = 0;
+    while i < N_WARP_FILTERS {
+        let mut v = 0u64;
+        let mut k = 0;
+        while k < 8 {
+            v |= ((MC_WARP_FILTER[i][SIRA[k]] as u8) as u64) << (8 * k);
+            k += 1;
+        }
+        t[i] = v as i64;
+        i += 1;
+    }
+    t
+}
+
+// Yatay geçişin kesinliği: 8 bit piksellerle (`0..=255`) çift dokunuşların
+// (`f0, f2, f4, f6`) ve tek dokunuşların (`f1, f3, f5, f7`) toplamı her süzgeçte `i16`'ya
+// sığar; `pmaddubsw` ikilileri bu yarıların alt kümesi olduğundan doymaz.
+const _: () = {
+    let mut i = 0;
+    while i < N_WARP_FILTERS {
+        let mut g = 0;
+        while g < 2 {
+            let (mut arti, mut eksi) = (0i32, 0i32);
+            let mut j = 0;
+            while j < 4 {
+                let c = MC_WARP_FILTER[i][2 * j + g] as i32;
+                if c > 0 {
+                    arti += c;
+                } else {
+                    eksi += c;
+                }
+                j += 1;
+            }
+            assert!(255 * arti <= i16::MAX as i32 && 255 * eksi >= i16::MIN as i32);
+            g += 1;
+        }
+        i += 1;
+    }
+};
+
+/// Önyargılı dizin: `indeks(t) = (t + ONYARGI) >> 10`.
+const ONYARGI: i32 = 512 + (64 << 10);
 /// Dikey geçiş filtre tablosu: `(f0, …, f7)` sırası, küçük sonlu `i64` (P34 16 bpc
 /// gövdesi de kullanır).
 pub(super) static WARP_V: [i64; N_WARP_FILTERS] = tablo(false);
@@ -106,59 +165,141 @@ pub(super) fn indeks(t: i32) -> usize {
     (64 + ((t + 512) >> 10)) as usize
 }
 
-/// Yatay geçiş: 15 ara satır (`i16` × 8, `xmm`).
+/// Önyargılı `t`'nin süzgeci (8 bayt, `xmm` alt yarısı; `movq`).
 #[target_feature(enable = "avx2")]
 #[inline]
-fn yatay(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32) -> [__m128i; 16] {
-    // Çıktı x için (s[x+k], s[x+k+4]) baytları; x0..x3 bir yazmaçta, x4..x7 öbüründe.
-    let m0 = _mm256_setr_epi8(
-        0, 4, 1, 5, 2, 6, 3, 7, 1, 5, 2, 6, 3, 7, 4, 8, //
-        2, 6, 3, 7, 4, 8, 5, 9, 3, 7, 4, 8, 5, 9, 6, 10,
-    );
-    let m1 = _mm256_setr_epi8(
-        4, 8, 5, 9, 6, 10, 7, 11, 5, 9, 6, 10, 7, 11, 8, 12, //
-        6, 10, 7, 11, 8, 12, 9, 13, 7, 11, 8, 12, 9, 13, 10, 14,
-    );
-    let bir = _mm256_set1_epi16(1);
-    let yuv = _mm256_set1_epi32(4);
-    let (a, b) = (i32::from(abcd[0]), i32::from(abcd[1]));
-    let mut ara = [_mm_setzero_si128(); 16];
-    let mut t0 = mx;
-    // WD: `a == 0` → satırın sekiz sütunu aynı süzgeci kullanır (tek arama, yayma);
-    // `b == 0` da ise süzgeç bütün satırlarda aynıdır.
-    let sabit = |t: i32| _mm256_set1_epi64x(WARP_H[indeks(t)]);
-    let (mut s0, mut s1) = if a == 0 {
-        let k = sabit(t0);
-        (k, k)
-    } else {
-        (_mm256_setzero_si256(), _mm256_setzero_si256())
-    };
-    for (r, satir) in ara.iter_mut().enumerate().take(15) {
-        let s = _mm256_broadcastsi128_si256(load_u8x16(chunk(src, r * ss)));
-        let (f0, f1) = if a != 0 {
-            let f = |x: i32| WARP_H[indeks(t0 + x * a)];
-            (
-                _mm256_setr_epi64x(f(0), f(1), f(2), f(3)),
-                _mm256_setr_epi64x(f(4), f(5), f(6), f(7)),
-            )
-        } else {
-            if b != 0 && r > 0 {
-                let k = sabit(t0);
-                (s0, s1) = (k, k);
-            }
-            (s0, s1)
-        };
-        let p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(s, m0), f0), bir);
-        let p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_shuffle_epi8(s, m1), f1), bir);
-        // [x0, x1, x4, x5 | x2, x3, x6, x7]
-        let t = _mm256_srai_epi32::<3>(_mm256_add_epi32(_mm256_hadd_epi32(p0, p1), yuv));
-        let lo = _mm256_castsi256_si128(t);
-        let hi = _mm256_extracti128_si256::<1>(t);
-        // packs: lo → [x0 x1 x4 x5 …], hi → [x2 x3 x6 x7 …]; dword araya alma sırayı kurar.
-        *satir = _mm_unpacklo_epi32(_mm_packs_epi32(lo, lo), _mm_packs_epi32(hi, hi));
-        t0 += b;
+fn suz(t: i32) -> __m128i {
+    _mm_cvtsi64_si128(WARP_2[usize::from((t >> 10) as u8)])
+}
+
+/// `[lo | hi]`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn ikiz(lo: __m128i, hi: __m128i) -> __m256i {
+    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(lo), hi)
+}
+
+/// Yatay süzgeçler: `(x0 x1 | x4 x5)`, `(x2 x3 | x6 x7)` (`t` önyargılı, `a` sütun adımı).
+/// `a == 0`: tek süzgeç yayılır.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yatay_suzgec(t: i32, a: i32) -> (__m256i, __m256i) {
+    if a == 0 {
+        let k = _mm256_broadcastq_epi64(suz(t));
+        return (k, k);
     }
-    ara
+    let f = |x: i32| suz(t + x * a);
+    (
+        _mm256_unpacklo_epi64(ikiz(f(0), f(4)), ikiz(f(1), f(5))),
+        _mm256_unpacklo_epi64(ikiz(f(2), f(6)), ikiz(f(3), f(7))),
+    )
+}
+
+/// Bir kaynak satırının yatay geçişi: sütun başına bir `dword`, üst 16 bitte
+/// `(Σ + 4) >> 3` (`i16`); alt 16 bit önemsizdir. Sütunlar doğal sırada.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yatay_satir(s: &[u8; 16], f01: __m256i, f23: __m256i) -> __m256i {
+    // Çıktı `x`: `(s[x], s[x+2], s[x+4], s[x+6], s[x+1], s[x+3], s[x+5], s[x+7])`.
+    let ka = _mm256_setr_epi8(
+        0, 2, 4, 6, 1, 3, 5, 7, 1, 3, 5, 7, 2, 4, 6, 8, //
+        4, 6, 8, 10, 5, 7, 9, 11, 5, 7, 9, 11, 6, 8, 10, 12,
+    );
+    let kb = _mm256_setr_epi8(
+        2, 4, 6, 8, 3, 5, 7, 9, 3, 5, 7, 9, 4, 6, 8, 10, //
+        6, 8, 10, 12, 7, 9, 11, 13, 7, 9, 11, 13, 8, 10, 12, 14,
+    );
+    let v = _mm256_broadcastsi128_si256(load_u8x16(s));
+    let p0 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, ka), f01);
+    let p1 = _mm256_maddubs_epi16(_mm256_shuffle_epi8(v, kb), f23);
+    // `[E0 O0 E1 O1 E2 O2 E3 O3 | E4 …]` → `(E + O)·2¹³ + 2¹⁵`.
+    _mm256_add_epi32(
+        _mm256_madd_epi16(_mm256_hadd_epi16(p0, p1), _mm256_set1_epi16(8192)),
+        _mm256_set1_epi32(32768),
+    )
+}
+
+/// `(r_j, r_{j+2})` satır çifti: `dword` başına alt yarı `r_j`, üst yarı `r_{j+2}`.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn cift(rj: __m256i, rj2: __m256i) -> __m256i {
+    _mm256_blend_epi16::<0xAA>(_mm256_srli_epi32::<16>(rj), rj2)
+}
+
+/// Dikey süzgeç katsayı çiftleri (`·256`), sütun başına `dword`: `(f0, f2)`, `(f4, f6)`,
+/// `(f1, f3)`, `(f5, f7)`. `c == 0`: tek süzgeç yayılır.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn dikey_suzgec(t: i32, c: i32) -> [__m256i; 4] {
+    if c == 0 {
+        let w = _mm256_broadcastsi128_si256(_mm_unpacklo_epi8(_mm_setzero_si128(), suz(t)));
+        return [
+            _mm256_shuffle_epi32::<0x00>(w),
+            _mm256_shuffle_epi32::<0x55>(w),
+            _mm256_shuffle_epi32::<0xAA>(w),
+            _mm256_shuffle_epi32::<0xFF>(w),
+        ];
+    }
+    let f = |x: i32| suz(t + x * c);
+    let t1 = _mm256_unpacklo_epi16(ikiz(f(0), f(4)), ikiz(f(1), f(5)));
+    let t2 = _mm256_unpacklo_epi16(ikiz(f(2), f(6)), ikiz(f(3), f(7)));
+    let u0 = _mm256_unpacklo_epi32(t1, t2);
+    let u1 = _mm256_unpackhi_epi32(t1, t2);
+    let z = _mm256_setzero_si256();
+    [
+        _mm256_unpacklo_epi8(z, u0),
+        _mm256_unpackhi_epi8(z, u0),
+        _mm256_unpacklo_epi8(z, u1),
+        _mm256_unpackhi_epi8(z, u1),
+    ]
+}
+
+/// `Σ·256` (sütun başına `i32`).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn dikey_toplam(
+    p02: __m256i,
+    p46: __m256i,
+    p13: __m256i,
+    p57: __m256i,
+    k: &[__m256i; 4],
+) -> __m256i {
+    _mm256_add_epi32(
+        _mm256_add_epi32(_mm256_madd_epi16(p02, k[0]), _mm256_madd_epi16(p46, k[1])),
+        _mm256_add_epi32(_mm256_madd_epi16(p13, k[2]), _mm256_madd_epi16(p57, k[3])),
+    )
+}
+
+/// İki çıktı satırı (`y`, `y + 1`) yazılır (`v0`, `v1` = `Σ·256`).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yaz2<const T: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    ds: usize,
+    y: usize,
+    v0: __m256i,
+    v1: __m256i,
+) {
+    if T {
+        // `((Σ·256 >> 13) + 2) >> 2` = `(Σ + 64) >> 7` (`pmulhrsw` 8192).
+        let p = _mm256_packs_epi32(_mm256_srai_epi32::<13>(v0), _mm256_srai_epi32::<13>(v1));
+        let p = _mm256_permute4x64_epi64::<0xD8>(_mm256_mulhrs_epi16(p, _mm256_set1_epi16(8192)));
+        store_i16x8(chunk_mut(tmp, y * ds), _mm256_castsi256_si128(p));
+        store_i16x8(
+            chunk_mut(tmp, (y + 1) * ds),
+            _mm256_extracti128_si256::<1>(p),
+        );
+    } else {
+        // `((Σ·256 >> 18) + 1) >> 1` = `(Σ + 1024) >> 11`; negatifler önce 0'a doyar.
+        let p = _mm256_packus_epi32(_mm256_srai_epi32::<18>(v0), _mm256_srai_epi32::<18>(v1));
+        let p = _mm256_avg_epu16(p, _mm256_setzero_si256());
+        let b = _mm_packus_epi16(_mm256_castsi256_si128(p), _mm256_extracti128_si256::<1>(p));
+        // `[y 0-3, y+1 0-3, y 4-7, y+1 4-7]` → `[y 0-7, y+1 0-7]`.
+        let b = _mm_shuffle_epi32::<0xD8>(b);
+        store_u8x8(chunk_mut(dst, y * ds), b);
+        store_u8x8(chunk_mut(dst, (y + 1) * ds), _mm_unpackhi_epi64(b, b));
+    }
 }
 
 /// 8×8 `i16` aktarımı: `r[0..8]` satırları → sütunlar.
@@ -221,106 +362,53 @@ fn warp_govde<const T: bool>(
     mx: i32,
     my: i32,
 ) {
-    let ara = yatay(src, ss, abcd, mx);
-    if abcd[2] == 0 {
-        dikey_c0::<T>(dst, tmp, ds, &ara, i32::from(abcd[3]), my);
-        return;
-    }
-    let ust = aktar(&ara, 0);
-    let alt = aktar(&ara, 8);
-    // Sütun ikilileri (x, x+1): üst 8 satır ve alt 8 satır (son satır 0).
-    let lo: [__m256i; 4] = core::array::from_fn(|p| _mm256_set_m128i(ust[2 * p + 1], ust[2 * p]));
-    let hi: [__m256i; 4] = core::array::from_fn(|p| _mm256_set_m128i(alt[2 * p + 1], alt[2 * p]));
-    let sira = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
-    let (c, d) = (i32::from(abcd[2]), i32::from(abcd[3]));
-    let yuv = _mm256_set1_epi32(if T { 64 } else { 1024 });
-    let mut t0 = my;
-    for y in 0..8 {
-        let f = |x: i32| WARP_V[indeks(t0 + x * c)];
-        let mut m = [_mm256_set1_epi32(0); 4];
-        for (p, mp) in m.iter_mut().enumerate() {
-            let x = 2 * p as i32;
-            let k = _mm256_cvtepi8_epi16(_mm_set_epi64x(f(x + 1), f(x)));
-            *mp = _mm256_madd_epi16(kaydir(hi[p], lo[p], y), k);
-        }
-        // [x0, x2, x4, x6 | x1, x3, x5, x7] → x sırası.
-        let s = _mm256_hadd_epi32(_mm256_hadd_epi32(m[0], m[1]), _mm256_hadd_epi32(m[2], m[3]));
-        let s = _mm256_add_epi32(_mm256_permutevar8x32_epi32(s, sira), yuv);
-        let v = if T {
-            _mm256_srai_epi32::<7>(s)
-        } else {
-            _mm256_srai_epi32::<11>(s)
-        };
-        let p16 = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        if T {
-            store_i16x8(chunk_mut(tmp, y * ds), p16);
-        } else {
-            store_u8x8(chunk_mut(dst, y * ds), _mm_packus_epi16(p16, p16));
-        }
-        t0 += d;
-    }
-}
-
-/// WD: `c == 0` dikey geçişi. Her çıktı satırı tek süzgeç kullanır; sütun aktarımı yerine ara
-/// satır ikilileri `(ara[j], ara[j + 1])` `i16` serpiştirilir ve `pmaddwd` katsayı çiftleriyle
-/// (`(f0, f1)`, …, `(f6, f7)`) çarpılır. Toplam ve yuvarlama genel yolla aynıdır. `d == 0` ise
-/// süzgeç bir kez kurulur.
-#[target_feature(enable = "avx2")]
-#[inline]
-fn dikey_c0<const T: bool>(
-    dst: &mut [u8],
-    tmp: &mut [i16],
-    ds: usize,
-    ara: &[__m128i; 16],
-    d: i32,
-    my: i32,
-) {
-    let ikili: [__m256i; 14] = core::array::from_fn(|j| {
-        _mm256_set_m128i(
-            _mm_unpackhi_epi16(ara[j], ara[j + 1]),
-            _mm_unpacklo_epi16(ara[j], ara[j + 1]),
-        )
-    });
-    let katsayi = |t: i32| {
-        let k =
-            _mm256_broadcastsi128_si256(_mm_cvtepi8_epi16(_mm_cvtsi64_si128(WARP_V[indeks(t)])));
-        [
-            _mm256_shuffle_epi32::<0x00>(k),
-            _mm256_shuffle_epi32::<0x55>(k),
-            _mm256_shuffle_epi32::<0xAA>(k),
-            _mm256_shuffle_epi32::<0xFF>(k),
-        ]
-    };
-    let yuv = _mm256_set1_epi32(if T { 64 } else { 1024 });
-    let mut kat = katsayi(my);
-    let mut t0 = my;
-    for y in 0..8 {
-        if d != 0 && y > 0 {
-            kat = katsayi(t0);
-        }
-        let s = _mm256_add_epi32(
-            _mm256_add_epi32(
-                _mm256_madd_epi16(ikili[y], kat[0]),
-                _mm256_madd_epi16(ikili[y + 2], kat[1]),
-            ),
-            _mm256_add_epi32(
-                _mm256_madd_epi16(ikili[y + 4], kat[2]),
-                _mm256_madd_epi16(ikili[y + 6], kat[3]),
-            ),
+    let [a, b, c, d] = abcd.map(i32::from);
+    // 15 kaynak satırı sırayla tüketilir; pencere bir kez doğrulanır (boyutlar sabit
+    // olduğundan satır başına denetim kalmaz). `warp_sozlesmesi` girişte
+    // `14·ss + 15 + MC_KUYRUK <= src.len()` olduğunu doğruladı.
+    let Some(pen) = Pencere::yeni(src, 0, ss, 15, 16) else {
+        debug_assert!(
+            false,
+            "warp: kaynak penceresi sözleşmeyle doğrulanmış olmalı"
         );
-        let s = _mm256_add_epi32(s, yuv);
-        let v = if T {
-            _mm256_srai_epi32::<7>(s)
-        } else {
-            _mm256_srai_epi32::<11>(s)
-        };
-        let p16 = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        if T {
-            store_i16x8(chunk_mut(tmp, y * ds), p16);
-        } else {
-            store_u8x8(chunk_mut(dst, y * ds), _mm_packus_epi16(p16, p16));
-        }
-        t0 += d;
+        return;
+    };
+    let mut im = pen.imlec::<16>(0);
+    let mut tx = mx + ONYARGI;
+    let ty = my + ONYARGI;
+    let mut h = || {
+        let [s] = im.satirlar::<1, 16>();
+        let (f01, f23) = yatay_suzgec(tx, a);
+        tx += b;
+        yatay_satir(s, f01, f23)
+    };
+    let (r0, r1, r2, r3, r4) = (h(), h(), h(), h(), h());
+    let (mut ra, mut rb) = (h(), h());
+    // Kayan çiftler: `q[k]` = `(r_{y+k}, r_{y+k+2})`, `k = 0..5`.
+    let mut q = [
+        cift(r0, r2),
+        cift(r1, r3),
+        cift(r2, r4),
+        cift(r3, ra),
+        cift(r4, rb),
+    ];
+    for s in 0..4 {
+        let y = 2 * s;
+        let r7 = h();
+        let q5 = cift(ra, r7);
+        let v0 = dikey_toplam(q[0], q[4], q[1], q5, &dikey_suzgec(ty + y as i32 * d, c));
+        let r8 = h();
+        let q6 = cift(rb, r8);
+        let v1 = dikey_toplam(
+            q[1],
+            q5,
+            q[2],
+            q6,
+            &dikey_suzgec(ty + (y as i32 + 1) * d, c),
+        );
+        yaz2::<T>(dst, tmp, ds, y, v0, v1);
+        q = [q[2], q[3], q[4], q5, q6];
+        (ra, rb) = (r7, r8);
     }
 }
 
@@ -352,7 +440,8 @@ fn warp8x8_giris(
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir
     // (`warp8x8_fn`); belirteç AVX2 tespiti + maske izninin kanıtıdır. (2) sınır:
     // `warp_sozlesmesi` kaynak bölgesini (15 satır, `MC_KUYRUK`), hedefte 8 satır
-    // × 8 baytı ve filtre indeksinin `[0, 192]` aralığını kapsar; erişimler
+    // × 8 baytı ve filtre indeksinin `[0, 192]` aralığını kapsar; kaynak satırları
+    // sözleşmenin kapsadığı `Pencere` (15 × 16 bayt) üzerinden okunur, diğer erişimler
     // denetimlidir. (3) hizalama/takma ad: `dst` tek `&mut`, `src` `&`.
     unsafe { warp_govde::<false>(dst, &mut [], ds, src, ss, abcd, mx, my) }
 }
@@ -375,7 +464,8 @@ fn warp8x8t_giris(
     // SAFETY: (1) ISA: bu işlevin adresi yalnız `Avx2Token` ile verilir
     // (`warp8x8t_fn`); belirteç AVX2 tespitinin kanıtıdır. (2) sınır:
     // `warp_sozlesmesi` kaynak bölgesini, `tmp`'de 8 satır × 8 öğeyi ve filtre
-    // indeksini kapsar; erişimler denetimlidir. (3) hizalama/takma ad: `tmp`
+    // indeksini kapsar; kaynak satırları doğrulanmış `Pencere` üzerinden okunur, diğer
+    // erişimler denetimlidir. (3) hizalama/takma ad: `tmp`
     // tek `&mut`, `src` `&`.
     unsafe { warp_govde::<true>(&mut [], tmp, ts, src, ss, abcd, mx, my) }
 }
