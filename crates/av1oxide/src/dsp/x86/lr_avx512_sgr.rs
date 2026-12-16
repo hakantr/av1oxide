@@ -90,10 +90,10 @@ impl<const N: usize> Ab<N> {
 /// sol komşu `s` içinde). `lead = 0` ise sol komşular `ext` baytlarındadır.
 #[derive(Clone, Copy)]
 pub(crate) struct Row8<'a> {
-    s: &'a [u8],
-    lead: usize,
-    ext: u32,
-    plast: u8,
+    pub(crate) s: &'a [u8],
+    pub(crate) lead: usize,
+    pub(crate) ext: u32,
+    pub(crate) plast: u8,
 }
 
 /// `row` için [`Row8`] kurar (`R` = sol/sağ erişim: 3×3 için 2, diğerleri 3).

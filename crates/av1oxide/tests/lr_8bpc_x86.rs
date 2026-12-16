@@ -1232,6 +1232,7 @@ fn test_lr_8bpc_isa_sinir_denetimi() {
                 aktif_kip = Some("avx512");
                 avx512_bulundu += 1;
             } else if satir.contains("dsp3x862lr")
+                || satir.contains("lr_avx2_sgr")
                 || satir.contains("wiener_filter7_8bpc_avx2")
                 || satir.contains("wiener_filter5_8bpc_avx2")
                 || satir.contains("sgr_filter_5x5_8bpc_avx2")
