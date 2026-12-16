@@ -151,7 +151,7 @@ impl RpTembel {
 
     /// Düzleştirilmiş `rp_proj[idx]` (istekli yüklemedeki `get(idx).copied().unwrap_or_default()`
     /// ile aynı değer; kare dışı indeks varsayılandır).
-    #[inline]
+    #[inline(never)]
     pub(crate) fn hucre(&self, idx: usize) -> TemporalBlock {
         if self.stride == 0 {
             return TemporalBlock::default();

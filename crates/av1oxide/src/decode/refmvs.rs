@@ -648,6 +648,7 @@ impl RefMvs {
     }
 
     /// `rp_proj[idx]` (kare dışı indeks varsayılan; tembel kipte pencere gerekirse yüklenir).
+    #[cfg(test)]
     #[inline(always)]
     fn rp_hucre(&self, idx: usize) -> TemporalBlock {
         match &self.rp_tembel {
@@ -1582,10 +1583,19 @@ impl RefMvs {
             // tek 64 bit karşılaştırmadır ve `ref - 1 < 31` denetimi geçersiz
             // hücreyi de eler. Koşular akışla birleştirilir (ara dizi yok).
             let tp = TemporalParams::new(self, ref_pair, tgmv[0]);
+            // Hücre okuyucusu: tembel/istekli ayrımı kare başına bir kez çözülür (iç döngüde alan yüklemesi yok).
+            let proj: &[TemporalBlock] = &self.rp_proj;
+            let tembel = self.rp_tembel.as_deref();
+            let rp_hucre = |idx: usize| -> TemporalBlock {
+                match tembel {
+                    Some(t) => t.hucre(idx),
+                    None => proj.get(idx).copied().unwrap_or_default(),
+                }
+            };
             let mut run = 0u64;
             let mut len = 0usize;
             let mut first = true;
-            let rp: &[TemporalBlock] = &self.rp_proj;
+            let rp = proj;
             // Koşu adımı: hücre önceki koşunun devamı değilse önceki koşu eklenir.
             macro_rules! kosu_adimi {
                 ($c:expr) => {{
@@ -1627,7 +1637,7 @@ impl RefMvs {
                     }
                 } else {
                     while x < w8 {
-                        kosu_adimi!(paketle_hucre(self.rp_hucre(row + x)));
+                        kosu_adimi!(paketle_hucre(rp_hucre(row + x)));
                         x += step_h;
                     }
                 }
@@ -1645,7 +1655,7 @@ impl RefMvs {
                 let row = (by8 + bh8) * stride;
                 let has_bottom = by8 + bh8 < (tile.row_end >> 1).min((by8 & !7) + 8);
                 if has_bottom && bx8 > (tile.col_start >> 1).max(bx8 & !7) {
-                    let rb = self.rp_hucre(row + bx8 - 1);
+                    let rb = rp_hucre(row + bx8 - 1);
                     hits += add_temporal_candidate(
                         &tp,
                         &mut stack,
@@ -1657,7 +1667,7 @@ impl RefMvs {
                 }
                 if bx8 + bw8 < (tile.col_end >> 1).min((bx8 & !7) + 8) {
                     if has_bottom {
-                        let rb = self.rp_hucre(row + bx8 + bw8);
+                        let rb = rp_hucre(row + bx8 + bw8);
                         hits += add_temporal_candidate(
                             &tp,
                             &mut stack,
@@ -1682,7 +1692,7 @@ impl RefMvs {
                         // **düşürüyordu** (T40: `test5883_3500` k5, kare alt
                         // satırı, ağırlık 2 ↔ 4). Doğru indeks doğrudan
                         // `(by8 + bh8 - 1) * stride + bx8 + bw8`'dir.
-                        let rb = self.rp_hucre(row + bx8 + bw8 - stride);
+                        let rb = rp_hucre(row + bx8 + bw8 - stride);
                         hits += add_temporal_candidate(
                             &tp,
                             &mut stack,
