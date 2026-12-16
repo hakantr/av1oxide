@@ -40,6 +40,29 @@ use crate::tables::decode as t;
 /// `INVALID_MV` (`src/refmvs.h:40`): `0x80008000` → `y = x = -32768`.
 pub(crate) const INVALID_MV: i16 = i16::MIN;
 
+/// `BLOCK_DIMENSIONS[bs][0..2]` (`bw4`, `bh4`), 256 girişli: aday taramasında `bs`
+/// baytıyla sınır denetimsiz arama. Izgarada `bs < 22`; tablo dışı değer `1×1`
+/// sayılır (tarama döngüleri ilerler, panik yok).
+static BOYUT_WH: [[u8; 2]; 256] = {
+    let mut tab = [[1u8; 2]; 256];
+    let mut i = 0;
+    while i < t::BLOCK_DIMENSIONS.len() {
+        tab[i] = [t::BLOCK_DIMENSIONS[i][0], t::BLOCK_DIMENSIONS[i][1]];
+        i += 1;
+    }
+    tab
+};
+
+#[inline(always)]
+fn bw4_of(bs: u8) -> usize {
+    usize::from(BOYUT_WH[usize::from(bs)][0])
+}
+
+#[inline(always)]
+fn bh4_of(bs: u8) -> usize {
+    usize::from(BOYUT_WH[usize::from(bs)][1])
+}
+
 /// `union mv` (`dav1d/headers.h`): `y` alt 16 bit, `x` üst 16 bit.
 #[derive(Clone, Copy, Debug, Default, Eq)]
 #[repr(C)]
@@ -1049,7 +1072,7 @@ impl RefMvs {
         stack: &mut [Candidate; 8],
         cnt: &mut usize,
         weight: i32,
-        b: RefBlock,
+        b: &RefBlock,
         ref_pair: [i8; 2],
         gmv: [Mv; 2],
         have_newmv: &mut i32,
@@ -1127,15 +1150,16 @@ impl RefMvs {
         have_newmv: &mut i32,
         have_refmv: &mut i32,
     ) -> usize {
-        let mut cand = self.get(b, by);
-        let first_dim = &t::BLOCK_DIMENSIONS[usize::from(cand.bs)];
-        let mut cand_bw4 = usize::from(first_dim[0]);
+        // Satır tabanı bir kez (aday başına çarpma ve kayıt kopyası yok).
+        let row = &self.grid[(by - self.y_base) * self.stride + (b - self.x_base)..];
+        let mut cand = &row[0];
+        let mut cand_bw4 = bw4_of(cand.bs);
         let mut len = step.max(bw4.min(cand_bw4));
         if bw4 <= cand_bw4 {
             let weight = if bw4 == 1 {
                 2
             } else {
-                2.max((2 * max_rows).min(usize::from(first_dim[1])))
+                2.max((2 * max_rows).min(bh4_of(cand.bs)))
             };
             Self::add_spatial_candidate(
                 stack,
@@ -1165,8 +1189,8 @@ impl RefMvs {
             if x >= w4 {
                 return 1;
             }
-            cand = self.get(b + x, by);
-            cand_bw4 = usize::from(t::BLOCK_DIMENSIONS[usize::from(cand.bs)][0]);
+            cand = &row[x];
+            cand_bw4 = bw4_of(cand.bs);
             len = step.max(cand_bw4);
         }
     }
@@ -1189,15 +1213,18 @@ impl RefMvs {
         have_newmv: &mut i32,
         have_refmv: &mut i32,
     ) -> usize {
-        let mut cand = self.get(bx, by);
-        let first_dim = &t::BLOCK_DIMENSIONS[usize::from(cand.bs)];
-        let mut cand_bh4 = usize::from(first_dim[1]);
+        // Sütun tabanı bir kez; satırlar adım (`stride`) eklenerek (aday başına çarpma ve
+        // kayıt kopyası yok).
+        let stride = self.stride;
+        let col = &self.grid[(by - self.y_base) * stride + (bx - self.x_base)..];
+        let mut cand = &col[0];
+        let mut cand_bh4 = bh4_of(cand.bs);
         let mut len = step.max(bh4.min(cand_bh4));
         if bh4 <= cand_bh4 {
             let weight = if bh4 == 1 {
                 2
             } else {
-                2.max((2 * max_cols).min(usize::from(first_dim[0])))
+                2.max((2 * max_cols).min(bw4_of(cand.bs)))
             };
             Self::add_spatial_candidate(
                 stack,
@@ -1212,6 +1239,7 @@ impl RefMvs {
             return weight >> 1;
         }
         let mut y = 0usize;
+        let mut off = 0usize;
         loop {
             Self::add_spatial_candidate(
                 stack,
@@ -1227,8 +1255,9 @@ impl RefMvs {
             if y >= h4 {
                 return 1;
             }
-            cand = self.get(bx, by + y);
-            cand_bh4 = usize::from(t::BLOCK_DIMENSIONS[usize::from(cand.bs)][1]);
+            off += len * stride;
+            cand = &col[off];
+            cand_bh4 = bh4_of(cand.bs);
             len = step.max(cand_bh4);
         }
     }
@@ -1266,7 +1295,7 @@ impl RefMvs {
                     ref_pair,
                     &self.sign_bias,
                 );
-                x += usize::from(t::BLOCK_DIMENSIONS[usize::from(b.bs)][0]);
+                x += bw4_of(b.bs);
             }
         }
         if n_cols_var {
@@ -1282,7 +1311,7 @@ impl RefMvs {
                     ref_pair,
                     &self.sign_bias,
                 );
-                y += usize::from(t::BLOCK_DIMENSIONS[usize::from(b.bs)][1]);
+                y += bh4_of(b.bs);
             }
         }
         // "same" ve "diff" adaylarını birleştir.
@@ -1429,7 +1458,7 @@ impl RefMvs {
                 &mut stack,
                 &mut cnt,
                 4,
-                b,
+                &b,
                 ref_pair,
                 gmv,
                 &mut have_newmv,
@@ -1474,12 +1503,11 @@ impl RefMvs {
             let mut run = 0u64;
             let mut len = 0usize;
             let mut first = true;
-            let mut y = 0usize;
-            while y < h8 {
-                let row = (by8 + y) * stride + bx8;
-                let mut x = 0usize;
-                while x < w8 {
-                    let c = paketle_hucre(self.rp_proj.get(row + x).copied().unwrap_or_default());
+            let rp: &[TemporalBlock] = &self.rp_proj;
+            // Koşu adımı: hücre önceki koşunun devamı değilse önceki koşu eklenir.
+            macro_rules! kosu_adimi {
+                ($c:expr) => {{
+                    let c = $c;
                     if len != 0 && c == run {
                         len += 1;
                     } else {
@@ -1502,7 +1530,24 @@ impl RefMvs {
                         run = c;
                         len = 1;
                     }
-                    x += step_h;
+                }};
+            }
+            let mut y = 0usize;
+            while y < h8 {
+                let row = (by8 + y) * stride + bx8;
+                let mut x = 0usize;
+                // Satırın hücreleri tek sınır denetimiyle (kare içinde her zaman);
+                // dışına taşan satırda eksik hücre varsayılan sayılır.
+                if let Some(hucreler) = rp.get(row..row + w8) {
+                    while x < w8 {
+                        kosu_adimi!(paketle_hucre(hucreler[x]));
+                        x += step_h;
+                    }
+                } else {
+                    while x < w8 {
+                        kosu_adimi!(paketle_hucre(rp.get(row + x).copied().unwrap_or_default()));
+                        x += step_h;
+                    }
                 }
                 y += step_v;
             }
@@ -1596,7 +1641,7 @@ impl RefMvs {
                 &mut stack,
                 &mut cnt,
                 4,
-                b,
+                &b,
                 ref_pair,
                 gmv,
                 &mut dummy_newmv,
@@ -1674,7 +1719,7 @@ impl RefMvs {
                 while x < sz4 && cnt < 2 {
                     let b = self.get(bx4 + x, top_y);
                     add_single_extended_candidate(&mut stack, &mut cnt, b, sign, &self.sign_bias);
-                    x += usize::from(t::BLOCK_DIMENSIONS[usize::from(b.bs)][0]);
+                    x += bw4_of(b.bs);
                 }
             }
             if n_cols.is_some() {
@@ -1682,7 +1727,7 @@ impl RefMvs {
                 while y < sz4 && cnt < 2 {
                     let b = self.get(bx4 - 1, by4 + y);
                     add_single_extended_candidate(&mut stack, &mut cnt, b, sign, &self.sign_bias);
-                    y += usize::from(t::BLOCK_DIMENSIONS[usize::from(b.bs)][1]);
+                    y += bh4_of(b.bs);
                 }
             }
         }
