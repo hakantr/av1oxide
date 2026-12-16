@@ -317,6 +317,10 @@ struct SharedQueue {
     /// ödünç veriyle çalışan, kalıcı iş parçacıkları.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     scoped_pool: std::sync::OnceLock<Option<rayon_core::ThreadPool>>,
+    /// Elastik yardımcı havuzu (M4-E): yardımcılar referans beklerken bloklanabilir; zorunlu işleri taşıyan
+    /// `scoped_pool` ile ayrıdır (yoksa bloklu yardımcılar eski yol karesinin görevlerini aç bırakır).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    elastik_pool: std::sync::OnceLock<Option<rayon_core::ThreadPool>>,
 }
 
 struct QueueState {
@@ -645,6 +649,7 @@ impl WorkerPool {
                 progress_cv: Condvar::new(),
                 scoped_active: CachePadded::new(AtomicUsize::new(0)),
                 scoped_pool: std::sync::OnceLock::new(),
+                elastik_pool: std::sync::OnceLock::new(),
             });
             let mut workers = Vec::with_capacity(n_threads - 1);
             for worker_id in 1..n_threads {
@@ -900,6 +905,23 @@ impl WorkerPool {
             .as_ref()
     }
 
+    /// Elastik yardımcı havuzu (`n_threads - 1` iş parçacığı); kurulamazsa `None`.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn elastik_havuz(&self) -> Option<&rayon_core::ThreadPool> {
+        let shared = self.shared.as_ref()?;
+        shared
+            .elastik_pool
+            .get_or_init(|| {
+                rayon_core::ThreadPoolBuilder::new()
+                    .num_threads(self.n_threads.saturating_sub(1).max(1))
+                    .stack_size(WORKER_STACK_SIZE)
+                    .thread_name(|i| alloc::format!("av1oxide-e{i}"))
+                    .build()
+                    .ok()
+            })
+            .as_ref()
+    }
+
     /// `run`'u çağıran iş parçacığında bir kez ve `n_spawn` yardımcıda çalıştırır
     /// (borçlu veriyle; kalıcı havuz yoksa `std::thread::scope`'a düşer). Dönüş:
     /// bir çalıştırma panikledi mi.
@@ -956,7 +978,7 @@ impl WorkerPool {
         }
         let panikledi = AtomicBool::new(false);
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            if let Some(tp) = self.scoped_pool() {
+            if let Some(tp) = self.elastik_havuz() {
                 tp.in_place_scope_fifo(|s| {
                     if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         sahip(&|| at(s, yardimci));
