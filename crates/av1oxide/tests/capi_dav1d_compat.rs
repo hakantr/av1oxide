@@ -735,7 +735,9 @@ fn capi_c_compiler_struct_layout_and_staticlib_linking() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
     let include_dir = manifest_dir.join("include");
-    let scratch_dir = workspace_root.join(".cache/capi-abi-test");
+    // Kazı dizini hedef dizinin `tmp`'sinde: her hedef dizinine (çalışma ağacına) özel, eşzamanlı
+    // koşular aynı dizini silip yeniden kurarak yarışmaz.
+    let scratch_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("capi-abi-test");
     let _ = std::fs::remove_dir_all(&scratch_dir);
     std::fs::create_dir_all(&scratch_dir).unwrap();
 
@@ -3055,7 +3057,9 @@ fn capi_custom_allocator_show_existing_reuses_buffer_and_no_leak() {
 fn capi_install_prefix_transactional_preserves_existing_on_conflict() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let scratch_dir = workspace_root.join(".cache/capi-prefix-rollback-test");
+    // Kazı dizini hedef dizinin `tmp`'sinde: her hedef dizinine (çalışma ağacına) özel, eşzamanlı
+    // koşular aynı dizini silip yeniden kurarak yarışmaz.
+    let scratch_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("capi-prefix-rollback-test");
     let _ = std::fs::remove_dir_all(&scratch_dir);
     let prefix_dir = scratch_dir.join("prefix");
     let target_dir = scratch_dir.join("target");
@@ -3101,6 +3105,12 @@ fn capi_install_prefix_transactional_preserves_existing_on_conflict() {
     assert!(
         !output.status.success(),
         "dav1d.pc dizin çakışmasında install_capi_prefix hata döndürmeli"
+    );
+    // Hata kurucunun ön denetiminden gelmeli (cargo'nun başka bir nedenle düşmesi testi geçirmez).
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("beklenmeyen dizin çakışması") && stderr.contains("dav1d.pc"),
+        "hata dav1d.pc dizin çakışmasını bildirmeli: {stderr}"
     );
     assert_eq!(
         std::fs::read(&sentinel_hdr).unwrap(),
@@ -3148,7 +3158,9 @@ fn capi_install_prefix_transactional_preserves_existing_on_conflict() {
 fn capi_install_prefix_rlimit_fsize_cleans_partial_stage_files() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir.parent().unwrap().parent().unwrap();
-    let scratch_dir = workspace_root.join(".cache/capi-prefix-rlimit-test");
+    // Kazı dizini hedef dizinin `tmp`'sinde: her hedef dizinine (çalışma ağacına) özel, eşzamanlı
+    // koşular aynı dizini silip yeniden kurarak yarışmaz.
+    let scratch_dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("capi-prefix-rlimit-test");
     let _ = std::fs::remove_dir_all(&scratch_dir);
     let prefix_dir = scratch_dir.join("prefix");
     let target_dir = scratch_dir.join("target");
