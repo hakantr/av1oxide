@@ -568,8 +568,21 @@ impl DspDispatch {
     /// `BPC` denetimi böylece derleme hatasıdır).
     const SKALER: Self = Self::scalar_only();
 
-    /// Bütün yuvaları skaler tablo (yalnız kurulumun başlangıç noktası).
+    /// Bütün yuvaları skaler tablo (kurulumun başlangıç noktası; CPU bayrağı yoksa
+    /// [`Self::select_for_decoder`] bunu doğrudan döndürür). Loop filter bit girişleri skaler
+    /// bit maskeli çekirdeklerdir (SLB): yuva skaler kaldıkça bayt maskesine açma yolu yoktur.
     const fn scalar_only() -> Self {
+        let mut t = Self::scalar_tablolar();
+        let mut bd = 0;
+        while bd < 3 {
+            t.tables[bd].lf.bits = Some(LoopFilterDsp::skaler_bit_tablosu(bd));
+            bd += 1;
+        }
+        t
+    }
+
+    /// [`Self::scalar_only`]'nin bit girişsiz gövdesi.
+    const fn scalar_tablolar() -> Self {
         Self {
             tables: [
                 BitDepthDsp::scalar::<8>(BitDepth::Eight),
@@ -685,6 +698,9 @@ impl DspDispatch {
         // (0 = yok, 1 = SSSE3, 2 = AVX2, 3 = AVX512ICL): bit maskeli girişler yuvayı kuran
         // düzeyden seçilir.
         let mut lf_kazanan = [[[0u8; 2]; 2]; 3];
+        // Bit derinliği başına SIMD ile kurulan `loop_filter_sb` yuvası sayısı (bütün mimariler):
+        // sıfırdan farklıysa başlangıçtaki skaler bit girişleri kaldırılır, mimari kodu yeniden kurar.
+        let mut lf_simd = [0u32; 3];
         // Bit derinliği başına NEON ile kurulan `loop_filter_sb` yuvası sayısı (4 = hepsi).
         #[cfg(target_arch = "aarch64")]
         let mut lf_neon = [0u32; 3];
@@ -802,6 +818,11 @@ impl DspDispatch {
                         IsaEntry::IpredPalPred(f) => t.ipred.pal_pred = f,
                         IsaEntry::LfSb(plane, dir, f) => {
                             t.lf.loop_filter_sb[plane][dir] = f;
+                            lf_simd[match candidate.bit_depth {
+                                8 => 0,
+                                10 => 1,
+                                _ => 2,
+                            }] += 1;
                             lf_kazanan[match candidate.bit_depth {
                                 8 => 0,
                                 10 => 1,
@@ -845,17 +866,18 @@ impl DspDispatch {
         } else {
             None
         };
+        // SLB: başlangıç tablosunun skaler bit girişleri yalnız bütün `loop_filter_sb` yuvaları
+        // skaler kaldıysa geçerlidir; bir yuva SIMD ile kurulduysa bit girişleri aşağıda mimari
+        // koduyla yeniden kurulur (x86: yuva başına kuran düzey; aarch64: dört yuva NEON ise
+        // NEON, kısmi NEON bayt maskeli yol; diğerleri bayt maskeli yol).
+        for (bd, &n) in lf_simd.iter().enumerate() {
+            if n != 0 {
+                self.tables[bd].lf.bits = None;
+            }
+        }
         #[cfg(target_arch = "x86_64")]
         for bd in 0..3 {
             self.tables[bd].lf.bits = self.lf_bit_tablosu(bd, &lf_kazanan[bd]);
-        }
-        // SLB: hiçbir `loop_filter_sb` yuvası NEON ile kurulmadıysa (NEON'suz kurulum)
-        // skaler bit maskeli girişler; kısmi NEON kurulumu bayt maskeli yolda kalır.
-        #[cfg(target_arch = "aarch64")]
-        for (bd, &n) in lf_neon.iter().enumerate() {
-            if n == 0 {
-                self.tables[bd].lf.bits = Some(LoopFilterDsp::skaler_bit_tablosu(bd));
-            }
         }
         // NEON: dört `loop_filter_sb` yuvası NEON ile kurulduysa bit maskeli girişler
         // (bayt maskesine açma ve geçici tampon olmadan, dav1d `vmask` düzeni).
