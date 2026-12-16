@@ -5334,15 +5334,17 @@ impl<'a> Dec<'a> {
             let stride = self.segmap_stride;
             let rel_bx = self.bx - self.segmap_x_base;
             let rel_by = self.by - self.segmap_y_base;
-            // Satır sınırı blok başına bir kez (önceden her satırda tamsayı bölmesi vardı).
-            let satir = (self.segmap.len() / stride).saturating_sub(rel_by).min(bh4);
-            for y in 0..satir {
-                let row = rel_by + y;
-                let base = row * stride + rel_bx;
-                if base + bw4 > self.segmap.len() {
+            // Harita uzunluğu satır adımının katıdır (kare ve karo haritası `adım × yükseklik`
+            // ayrılır); bu yüzden "satır haritanın içinde" koşulu "satır sonu uzunluğu aşmıyor"
+            // koşuluna denktir ve blok başına bölme gerekmez. İlk taşan satırda durulur.
+            debug_assert_eq!(self.segmap.len() % stride, 0);
+            let mut base = rel_by * stride + rel_bx;
+            for _ in 0..bh4 {
+                let Some(dst) = self.segmap.get_mut(base..base + bw4) else {
                     break;
-                }
-                fill_kisa(&mut self.segmap[base..base + bw4], b.seg_id);
+                };
+                fill_kisa(dst, b.seg_id);
+                base += stride;
             }
         }
         if dsp_trace().blk_trace {
