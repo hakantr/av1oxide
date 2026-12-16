@@ -60,6 +60,16 @@ impl SeviyeTablo {
         }
         Self { e, i }
     }
+
+    /// `E` tablosu (SSSE3 birim kurulumu için).
+    pub(super) fn e_tablo(&self) -> &[u8; 64] {
+        &self.e
+    }
+
+    /// `I` tablosu (SSSE3 birim kurulumu için).
+    pub(super) fn i_tablo(&self) -> &[u8; 64] {
+        &self.i
+    }
 }
 
 /// SIMD birim kurulumu (dav1d `lpf_*_sb` giriş yöntemi): `w` parçanın sınıf bitleri

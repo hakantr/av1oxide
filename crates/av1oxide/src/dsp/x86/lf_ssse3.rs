@@ -38,6 +38,10 @@ use crate::dsp::lf::{
     BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
     SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
 };
+use crate::dsp::x86::lf_genis::SeviyeTablo;
+use crate::dsp::x86::lf_genis_ssse3::{
+    birim_kur4, lpf_h_genis_ssse3, lpf_v_genis_ssse3, seviye4_satir, seviye4_sutun,
+};
 use crate::dsp::x86::mem;
 
 /// 8 bpc `loop_filter_sb[plane][dir]` SSSE3 kurucusu (`D02707`, `D02713`,
@@ -853,12 +857,40 @@ fn lpf_h_sb_ssse3_giris<const PLANE: usize, K: MaskeKaynagi>(
     count: usize,
 ) {
     let max_v = if PLANE == 0 { 3 } else { 2 };
+    let tab = SeviyeTablo::yeni(lut);
     let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
-    while let Some((gx, gy0, _, kd)) = gezgin.sonraki() {
+    while let Some((gx, gy0, nrow, kd)) = gezgin.sonraki() {
         let mut batch = [EdgeSlot::default(); 2];
         let mut n = 0usize;
         let mut max_wd = 0usize;
         let mut bitler = kd.hepsi();
+        // Geniş yol (16 satırlık parçalar, `gx ≥ 2`; [`super::lf_genis_ssse3`]): sütundaki en az iki
+        // birimlik parçalar tek geçişte bayt aritmetiğiyle süzülür; işlenen birimler kenar
+        // başına yoldan çıkarılır. Parçanın satırları birbirinden bağımsızdır; toplu iş
+        // sütun sonunda boşaltıldığından sütunlar arası sıra korunur.
+        if count >= 2 && gx >= 2 {
+            let mut s = 0usize;
+            while s < nrow {
+                let nu = (nrow - s).min(4);
+                let parca = (bitler >> s) & ((1u32 << nu) - 1);
+                if parca != 0 && nu >= 2 {
+                    let um = (1u32 << nu) - 1;
+                    let w = [
+                        (kd.0[0] >> s) & um,
+                        (kd.0[1] >> s) & um,
+                        (kd.0[2] >> s) & um,
+                    ];
+                    let at = (gy0 + s) * lvl_stride + gx;
+                    let lc = seviye4_sutun(level, at, lvl_stride, lvl_idx, nu);
+                    let lp = seviye4_sutun(level, at - 1, lvl_stride, lvl_idx, nu);
+                    let b = birim_kur4::<PLANE>(w, lc, lp, false, &tab);
+                    if lpf_h_genis_ssse3::<PLANE>(dst, stride, 4 * gx, 4 * (gy0 + s), &b, nu) {
+                        bitler &= !(parca << s);
+                    }
+                }
+                s += nu;
+            }
+        }
         while bitler != 0 {
             let r = bitler.trailing_zeros() as usize;
             bitler &= bitler - 1;
@@ -918,6 +950,7 @@ fn lpf_v_sb_ssse3_giris<const PLANE: usize, K: MaskeKaynagi>(
     count: usize,
 ) {
     let max_v = if PLANE == 0 { 3 } else { 2 };
+    let tab = SeviyeTablo::yeni(lut);
     for gy in y0..y0 + count {
         if gy == 0 {
             continue;
@@ -926,8 +959,31 @@ fn lpf_v_sb_ssse3_giris<const PLANE: usize, K: MaskeKaynagi>(
         let mut n = 0usize;
         let mut max_wd = 0usize;
         let mut pencere = PencereGezgini::yeni(mk.pencere_log2(), w4);
-        while let Some((gx0, _, kd)) = pencere.sonraki(&mk, gy) {
+        while let Some((gx0, ncols, kd)) = pencere.sonraki(&mk, gy) {
             let mut bitler = kd.hepsi();
+            // Geniş yol (16 piksellik parçalar; [`super::lf_genis_ssse3`]): en az iki birimlik
+            // parçalar tek geçişte süzülür; işlenen birimler kenar başına yoldan çıkarılır
+            // (sütunlar bağımsız). İlk satırdaki wd16 kenarı kenar başına yolla aynı atlanır.
+            let mut s = 0usize;
+            while s < ncols {
+                let nu = (ncols - s).min(4);
+                let parca = (bitler >> s) & ((1u32 << nu) - 1);
+                if parca != 0 && nu >= 2 {
+                    let um = (1u32 << nu) - 1;
+                    let w = [
+                        (kd.0[0] >> s) & um,
+                        (kd.0[1] >> s) & um,
+                        (kd.0[2] >> s) & um,
+                    ];
+                    let lc = seviye4_satir(level, gy * lvl_stride + gx0 + s, lvl_idx);
+                    let lp = seviye4_satir(level, (gy - 1) * lvl_stride + gx0 + s, lvl_idx);
+                    let b = birim_kur4::<PLANE>(w, lc, lp, gy == 1, &tab);
+                    if lpf_v_genis_ssse3::<PLANE>(dst, stride, 4 * gy, 4 * (gx0 + s), &b, nu) {
+                        bitler &= !(parca << s);
+                    }
+                }
+                s += nu;
+            }
             while bitler != 0 {
                 let x = bitler.trailing_zeros() as usize;
                 bitler &= bitler - 1;

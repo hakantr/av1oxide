@@ -22,7 +22,7 @@
 //!    denetimleri skaler gövdeyle birebir uyuşur.
 //! 3. **Sözleşme dışı güvenli skaler devir:** Bozuk/kısa `dst`, `mask`, `level`
 //!    girdilerinde paniklemeden [`lf_skaler_devir_sayisi`] sayacı artar.
-//! 4. **ISA sınırı (`objdump -d`):** `lf_ssse3` sembollerinde SSE4.1+/VEX/EVEX `0`,
+//! 4. **ISA sınırı (`objdump -d`):** `lf_ssse3` ve `lf_genis_ssse3` sembollerinde SSE4.1+/VEX/EVEX `0`,
 //!    `x86::lf` (AVX2) sembollerinde EVEX `0`, `lf_avx512` sembollerinde
 //!    `vpgather*`/`vpscatter*` `0`.
 
@@ -572,7 +572,7 @@ fn p46_lf_8bpc_x86_isa_siniri_objdump_denetimi() {
     for satir in metin.lines() {
         if satir.ends_with(">:") {
             aktif_sembol = satir.to_string();
-            if satir.contains("lf_ssse3") {
+            if satir.contains("lf_ssse3") || satir.contains("lf_genis_ssse3") {
                 aktif_kip = Some("ssse3");
                 ssse3_bulundu += 1;
             } else if satir.contains("lf_avx512") {

@@ -85,6 +85,7 @@ pub mod lf16_avx512;
 pub mod lf16_ssse3;
 pub mod lf_avx512;
 mod lf_genis;
+mod lf_genis_ssse3;
 pub mod lf_ssse3;
 pub mod lr;
 pub mod lr16;
