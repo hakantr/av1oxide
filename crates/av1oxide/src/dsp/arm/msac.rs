@@ -104,8 +104,8 @@ fn sembol_bul3<const N: usize>(
     Some((val, new_dif, new_rng))
 }
 
-/// `adapt4` / `hi_tok` (`MAX_SYM <= 3`): dalsız arama ([`sembol_bul3`]); lo_tok / hi_tok döngüsündeki
-/// `val`'e bağlı tahmin edilemeyen arama dalları kalkar.
+/// `adapt4` / `hi_tok` (`MAX_SYM <= 3`): dalsız arama ([`sembol_bul3`]) ve dalsız CDF güncellemesi;
+/// `val`'e bağlı koşullu dal yok (lo_tok / hi_tok döngüsündeki tahmin edilemeyen dal kalkar).
 #[inline(always)]
 fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
     s: &mut MsacContext<'_>,
@@ -121,14 +121,12 @@ fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
         let count = u32::from(cdf[nsym]);
         let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
         let mut i = 0usize;
-        while i < val {
+        while i < MAX_SYM {
             let m = i32::from(cdf[i]);
-            cdf[i] = (m + ((32768 - m) >> rate)) as u16;
-            i += 1;
-        }
-        while i < nsym {
-            let m = i32::from(cdf[i]);
-            cdf[i] = (m - (m >> rate)) as u16;
+            let yukari = (m + ((32768 - m) >> rate)) as u16;
+            let asagi = (m - (m >> rate)) as u16;
+            let y = if i < val { yukari } else { asagi };
+            cdf[i] = if i < nsym { y } else { cdf[i] };
             i += 1;
         }
         cdf[nsym] = (count + u32::from(count < 32)) as u16;
