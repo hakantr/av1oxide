@@ -68,7 +68,7 @@
 
 use crate::dsp::itx::{TxSize, TxType, is_supported, tx1d_fn};
 use crate::dsp::itx_tables::LNZC_TABLES;
-use crate::dsp::scalar::itx_1d::Tx1dType;
+use crate::dsp::scalar::itx_1d::{S32, Tx1dType, s32};
 use crate::frame::BitDepth;
 
 /// Ters dönüşüm + piksel ekleme — `BPC` (8/10/12) ile monomorfize yuva girişi.
@@ -216,6 +216,10 @@ fn add_bpc<const BPC: u32>(
     let (horizontal, vertical) = txtp.tx1d();
     let first_1d = tx1d_fn(info.lw as usize, horizontal).expect("boyutun yatay 1B çekirdeği yok");
     let second_1d = tx1d_fn(info.lh as usize, vertical).expect("boyutun dikey 1B çekirdeği yok");
+    let first_s32 = s32::TX1D_FNS[info.lw as usize][horizontal as usize]
+        .expect("boyutun yatay 1B çekirdeği yok");
+    let second_s32 = s32::TX1D_FNS[info.lh as usize][vertical as usize]
+        .expect("boyutun dikey 1B çekirdeği yok");
 
     // --- eob hızlı yolları: dav1d src/itx_tmpl.c:87-95 --------------------
     let last_nonzero_col = if vertical == Tx1dType::Identity && horizontal != Tx1dType::Identity {
@@ -240,6 +244,8 @@ fn add_bpc<const BPC: u32>(
         is_rect2,
         first_1d,
         second_1d,
+        first_s32,
+        second_s32,
         row_clip_min,
         row_clip_max,
         col_clip_min,
@@ -274,6 +280,8 @@ struct Gecis {
     is_rect2: bool,
     first_1d: crate::dsp::scalar::itx_1d::Itx1dFn,
     second_1d: crate::dsp::scalar::itx_1d::Itx1dFn,
+    first_s32: s32::Itx1dFn,
+    second_s32: s32::Itx1dFn,
     row_clip_min: i64,
     row_clip_max: i64,
     col_clip_min: i64,
@@ -283,9 +291,113 @@ struct Gecis {
     max_sample: i64,
 }
 
-/// İki 1B geçiş ve piksele ekleme (`N = w·h` öğelik ara tampon).
+/// İki 1B geçiş ve piksele ekleme, 32 bit ara değerlerle (`N = w·h` öğelik ara tampon).
+///
+/// IX1: ara değerler dav1d `inv_txfm_add_c`'deki gibi 32 bittir (`int32_t tmp[]`, `int`
+/// aritmetik), burada sarmalı [`S32`] ve 1B çekirdeklerin [`s32`] örneğiyle. Kaydır / kırp
+/// döngüsü 32 bit şeritlerde, piksel ekleme satır dilimleri üzerinde (öğe başına dizin denetimi
+/// yok) çalışır.
+///
+/// **Aralık kapısı:** ilk geçişin okuduğu her katsayı `[−2^19, 2^19)` içindeyse dav1d'nin
+/// taşmasızlık güvencesi geçerlidir (`src/itx_1d.c:37-63`: 19+işaret bit girdi, çarpan çifti
+/// büyüklükleri toplamı < 4096) ve sonuç [`gecisler64`] ile bit düzeyinde aynıdır. Aralık dışı
+/// katsayı (AV1 uyumsuz; çözücü `cf_max` ile kırpar) görülürse hiçbir şey yazılmadan
+/// [`gecisler64`]'e dönülür: skaler sonuç her girdide `i64` sözleşmesiyle aynı kalır.
 #[inline(never)]
 fn gecisler<const BPC: u32, const N: usize>(p: &Gecis, dst: &mut [u8], coeff: &mut [i32]) {
+    let Gecis {
+        w,
+        h,
+        sw,
+        sh,
+        dst_stride,
+        last_nonzero_col,
+        is_rect2,
+        first_s32,
+        second_s32,
+        row_clip_min,
+        row_clip_max,
+        col_clip_min,
+        col_clip_max,
+        rnd,
+        shift,
+        ..
+    } = *p;
+    // Kırpma sınırları ve yuvarlama 32 bite sığar (en büyük `|row_clip| = 2^19`).
+    let (row_min, row_max) = (S32(row_clip_min as i32), S32(row_clip_max as i32));
+    let (col_min, col_max) = (col_clip_min as i32, col_clip_max as i32);
+    let rnd = rnd as i32;
+    // --- ilk 1B geçiş: dav1d src/itx_tmpl.c:96-104 ------------------------
+    // `last_nonzero_col` sonrasındaki satırlar (`itx_tmpl.c:105-106` memset) ilk değerle sıfırdır.
+    let mut tmp = [S32(0); N];
+    // Okunan katsayıların `+ 2^19` kaydırılmış biçimlerinin VEYA'sı: `>> 20 ≠ 0` ⇔ aralık dışı.
+    let mut tasma = 0u32;
+    for (y, satir) in tmp.chunks_exact_mut(w).take(last_nonzero_col + 1).enumerate() {
+        if is_rect2 {
+            for (x, v) in satir[..sw].iter_mut().enumerate() {
+                let c = coeff[y + x * sh];
+                tasma |= (c as u32).wrapping_add(1 << 19);
+                // `itx_tmpl.c:97-99`: `(coeff * 181 + 128) >> 8`, `int`.
+                *v = (S32(c) * 181 + 128) >> 8;
+            }
+        } else {
+            for (x, v) in satir[..sw].iter_mut().enumerate() {
+                let c = coeff[y + x * sh];
+                tasma |= (c as u32).wrapping_add(1 << 19);
+                *v = S32(c);
+            }
+        }
+        first_s32(satir, 1, row_min, row_max);
+    }
+    if tasma >> 20 != 0 {
+        // Aralık dışı katsayı: `coeff` ve `dst` henüz değişmedi.
+        gecisler64::<BPC, N>(p, dst, coeff);
+        return;
+    }
+
+    // --- katsayı tamponunu sıfırla: dav1d src/itx_tmpl.c:108 --------------
+    coeff[..sw * sh].fill(0);
+
+    // --- kaydır + sütun kırpma: dav1d src/itx_tmpl.c:109-110 --------------
+    for v in &mut tmp[..w * sh] {
+        // `iclip((tmp + rnd) >> shift, ...)`, `int`.
+        *v = S32((v.0.wrapping_add(rnd) >> shift).clamp(col_min, col_max));
+    }
+
+    // --- ikinci 1B geçiş: dav1d src/itx_tmpl.c:112-113 --------------------
+    for x in 0..w {
+        second_s32(
+            &mut tmp[x..x + (h - 1) * w + 1],
+            w,
+            S32(col_min),
+            S32(col_max),
+        );
+    }
+
+    // --- piksele ekle + kırp: dav1d src/itx_tmpl.c:115-118 ----------------
+    let maks = (1i32 << BPC) - 1;
+    for (y, satir) in tmp.chunks_exact(w).enumerate() {
+        let d = &mut dst[y * dst_stride..];
+        if BPC == 8 {
+            for (o, t) in d[..w].iter_mut().zip(satir) {
+                // `dst[x] + ((*c + 8) >> 4)`; ikinci geçiş çıkışı kapı altında 32 bitte kesin.
+                *o = (i32::from(*o) + (t.0.wrapping_add(8) >> 4)).clamp(0, maks) as u8;
+            }
+        } else {
+            let (pikseller, _) = d[..2 * w].as_chunks_mut::<2>();
+            for (o, t) in pikseller.iter_mut().zip(satir) {
+                let v = i32::from(u16::from_le_bytes(*o)) + (t.0.wrapping_add(8) >> 4);
+                *o = (v.clamp(0, maks) as u16).to_le_bytes();
+            }
+        }
+    }
+}
+
+/// İki 1B geçiş ve piksele ekleme, `i64` ara değerlerle (`N = w·h` öğelik ara tampon): genel
+/// sözleşmenin başvurusu; [`gecisler`] aralık dışı katsayıda buraya döner.
+#[cold]
+#[inline(never)]
+fn gecisler64<const BPC: u32, const N: usize>(p: &Gecis, dst: &mut [u8], coeff: &mut [i32]) {
     let Gecis {
         w,
         h,
@@ -304,6 +416,7 @@ fn gecisler<const BPC: u32, const N: usize>(p: &Gecis, dst: &mut [u8], coeff: &m
         rnd,
         shift,
         max_sample,
+        ..
     } = *p;
     // --- ilk 1B geçiş: dav1d src/itx_tmpl.c:96-104 ------------------------
     let mut tmp = [0i64; N];
