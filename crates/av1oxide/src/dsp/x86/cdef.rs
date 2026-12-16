@@ -886,16 +886,16 @@ fn filter_tam<const W: usize, const H: usize, const PRI: bool, const SEC: bool>(
     let damping = i32::from(params.damping);
     // Bir tapın katkısı (dav1d `src/cdef_tmpl.c:37-42`, 16-bit lane):
     //   d = p − px; ad = |d|; t = max(0, thr − (ad >> shift)); c = sign(d) · min(ad, t).
-    let mut tap = |t: &Tap, k: i16, thr: __m256i, cnt: __m128i| {
+    // Aynı katsayılı taplar önce kendi aralarında toplanır, katsayıyla bir kez çarpılır
+    // (`Σ k·cᵢ = k·Σ cᵢ`; `i16` toplamı mod 2¹⁶ değişmez, gerçek değer zaten `i16` içinde).
+    let mut tap = |t: &Tap, thr: __m256i, cnt: __m128i, acc: &mut [__m256i; 4]| {
         let ctl = load_i16x16(&sel[t.bi & 7]);
-        let kv = _mm256_set1_epi16(k);
         for g in 0..ng {
             let p = _mm256_shuffle_epi8(srcs[(g * step + t.row) & 15], ctl);
             let d = _mm256_sub_epi16(p, px[g]);
             let ad = _mm256_abs_epi16(d);
             let c = _mm256_min_epu16(ad, _mm256_subs_epu16(thr, _mm256_srl_epi16(ad, cnt)));
-            let cs = _mm256_sign_epi16(c, d);
-            sum[g] = _mm256_add_epi16(sum[g], _mm256_mullo_epi16(cs, kv));
+            acc[g] = _mm256_add_epi16(acc[g], _mm256_sign_epi16(c, d));
             if minmax {
                 minv[g] = _mm256_min_epi16(p, minv[g]);
                 maxv[g] = _mm256_max_epi16(p, maxv[g]);
@@ -909,21 +909,34 @@ fn filter_tam<const W: usize, const H: usize, const PRI: bool, const SEC: bool>(
         let cnt = _mm_cvtsi32_si128((damping - ilog2(pri)).clamp(0, 31));
         let k0 = 4 - (pri & 1);
         let k1 = (k0 & 3) | 2;
-        tap(&taps[0], k0 as i16, thr, cnt);
-        tap(&taps[1], k0 as i16, thr, cnt);
-        tap(&taps[2], k1 as i16, thr, cnt);
-        tap(&taps[3], k1 as i16, thr, cnt);
+        let mut a0 = [z; 4];
+        let mut a1 = [z; 4];
+        tap(&taps[0], thr, cnt, &mut a0);
+        tap(&taps[1], thr, cnt, &mut a0);
+        tap(&taps[2], thr, cnt, &mut a1);
+        tap(&taps[3], thr, cnt, &mut a1);
+        let (k0, k1) = (_mm256_set1_epi16(k0 as i16), _mm256_set1_epi16(k1 as i16));
+        for g in 0..ng {
+            let t = _mm256_add_epi16(_mm256_mullo_epi16(a0[g], k0), _mm256_mullo_epi16(a1[g], k1));
+            sum[g] = _mm256_add_epi16(sum[g], t);
+        }
     }
     if SEC {
         // dav1d `src/cdef_tmpl.c:125,144-155`: `k = 0` dörtlüsü katsayı 2, `k = 1` dörtlüsü 1.
         let sec = i32::from(params.sec_strength);
         let thr = _mm256_set1_epi16(sec as i16);
         let cnt = _mm_cvtsi32_si128((damping - ilog2(sec)).clamp(0, 31));
+        let mut a2 = [z; 4];
+        let mut a1 = [z; 4];
         for t in &taps[4..8] {
-            tap(t, 2, thr, cnt);
+            tap(t, thr, cnt, &mut a2);
         }
         for t in &taps[8..12] {
-            tap(t, 1, thr, cnt);
+            tap(t, thr, cnt, &mut a1);
+        }
+        for g in 0..ng {
+            let t = _mm256_add_epi16(_mm256_slli_epi16::<1>(a2[g]), a1[g]);
+            sum[g] = _mm256_add_epi16(sum[g], t);
         }
     }
 
