@@ -28,7 +28,9 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::mc::{BILIN, prep_skaler, put_skaler};
-use super::mem::{chunk, chunk_mut, load_u8x16, store_i16x8, store_u8x8, store_u8x16};
+use super::mem::{
+    Pencere, PencereMut, chunk, chunk_mut, load_u8x16, store_i16x8, store_u8x8, store_u8x16,
+};
 use crate::cpu::Ssse3Token;
 use crate::dsp::mc::{Filter2d, MC_KUYRUK, McPrepFn, McPutFn, simd_sozlesmesi, skaler_devri_say};
 use crate::dsp::mc_tables::MC_SUBPEL_FILTERS;
@@ -549,8 +551,14 @@ fn yuv_son<const PREP: bool>(v: __m128i) -> __m128i {
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn h8<const N: usize>(src: &[u8], o: usize, c: &[__m128i; 4]) -> __m128i {
+    h8v::<N>(load_u8x16(chunk(src, o)), c)
+}
+
+/// [`h8`]'in yüklenmiş 16 baytlık satırla biçimi.
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn h8v<const N: usize>(v: __m128i, c: &[__m128i; 4]) -> __m128i {
     let s = (8 - N) / 2;
-    let v = load_u8x16(chunk(src, o));
     let mut acc = _mm_setzero_si128();
     for (k, ck) in c.iter().enumerate().take(N / 2) {
         let m = v128(maske8(s, k));
@@ -1014,8 +1022,10 @@ fn iki<const NH: usize, const NV: usize, const PREP: bool, const BIL: bool>(
     match w {
         4 => iki_dar::<NH, NV, PREP, BIL, 4>(hd, src, ss, h, ch, cv),
         2 => iki_dar::<NH, NV, PREP, BIL, 2>(hd, src, ss, h, ch, cv),
+        _ if iki_pencere::<NH, NV, PREP, BIL>(hd, src, ss, w, h, ch, cv) => {}
         _ => {
-            // 8 sütunluk şeritler; ara satırlar şerit başına kayan pencerede.
+            // Denetimli yol (pencere kurulamadığında): 8 sütunluk şeritler; ara satırlar şerit
+            // başına kayan pencerede.
             for x in (0..w).step_by(8) {
                 let ara = |j: usize| yuv_ara::<BIL>(h8::<NH>(src, j * ss + x, ch));
                 let mut m = [_mm_setzero_si128(); 8];
@@ -1035,6 +1045,80 @@ fn iki<const NH: usize, const NV: usize, const PREP: bool, const BIL: bool>(
             }
         }
     }
+}
+
+/// [`iki`]'nin `w ≥ 8` yolu, satır başına sınır denetimi olmadan: kaynak `h + NV − 1` satır ×
+/// `w + 8` bayt bir kez doğrulanan [`Pencere`]'den (denetimli yolun son satır ve son şerit
+/// yüklemesiyle aynı koşul), `put` hedefi [`PencereMut`]'ten, `prep` hedefi `w` uzunluklu satır
+/// dilimlerinden. Aritmetik denetimli yolla aynı. Pencere kurulamazsa `false` döner (çağıran
+/// denetimli yola düşer; davranış değişmez).
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn iki_pencere<const NH: usize, const NV: usize, const PREP: bool, const BIL: bool>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    ch: &[__m128i; 4],
+    cv: &[__m128i; 4],
+) -> bool {
+    let sv = (8 - NV) / 2;
+    let Some(pen) = Pencere::yeni(src, sv * ss, ss, h + NV - 1, w + 8) else {
+        return false;
+    };
+    let dikey = |m: &[__m128i; 8]| {
+        if BIL {
+            bilin_dikey::<PREP>(m[0], m[1], cv)
+        } else {
+            hv_sutun::<NV, PREP>(m, cv)
+        }
+    };
+    if PREP {
+        let Some(tmp) = hd.tmp.get_mut(..h * w) else {
+            return false;
+        };
+        for x in (0..w).step_by(8) {
+            let mut im = pen.imlec::<16>(x);
+            let mut ara = || {
+                let [s] = im.satirlar::<1, 16>();
+                yuv_ara::<BIL>(h8v::<NH>(load_u8x16(s), ch))
+            };
+            let mut m = [_mm_setzero_si128(); 8];
+            for mj in m.iter_mut().take(NV - 1) {
+                *mj = ara();
+            }
+            for satir in tmp.chunks_exact_mut(w) {
+                m[NV - 1] = ara();
+                store_i16x8(chunk_mut(satir, x), dikey(&m));
+                m = kaydir(m, NV, m[NV - 1]);
+            }
+        }
+    } else {
+        let Some(mut pd) = PencereMut::yeni(hd.dst, 0, hd.ds, h, w) else {
+            return false;
+        };
+        for x in (0..w).step_by(8) {
+            let mut im = pen.imlec::<16>(x);
+            let mut imd = pd.imlec::<8>(x);
+            let mut ara = || {
+                let [s] = im.satirlar::<1, 16>();
+                yuv_ara::<BIL>(h8v::<NH>(load_u8x16(s), ch))
+            };
+            let mut m = [_mm_setzero_si128(); 8];
+            for mj in m.iter_mut().take(NV - 1) {
+                *mj = ara();
+            }
+            for _ in 0..h {
+                m[NV - 1] = ara();
+                let r = dikey(&m);
+                let [d] = imd.satirlar_mut::<1, 8>();
+                store_u8x8(d, _mm_packus_epi16(r, r));
+                m = kaydir(m, NV, m[NV - 1]);
+            }
+        }
+    }
+    true
 }
 
 // Derleme zamanı denetimi: kuyruk, yatay geçişin 1 baytlık aşımını kapsar.
