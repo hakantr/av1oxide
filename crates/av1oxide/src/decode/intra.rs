@@ -8909,7 +8909,7 @@ impl<'a> Dec<'a> {
 
     /// `find_matching_ref` (`decode.c:191-262`) — OBMC/warp aday maskesi.
     #[allow(clippy::too_many_arguments)]
-    fn find_matching_ref(
+    fn find_matching_ref<const ILK: bool>(
         &self,
         edge_flags: u8,
         bw4: usize,
@@ -8935,6 +8935,9 @@ impl<'a> Dec<'a> {
             if matches(b) {
                 masks[0] |= 1;
                 count = 1;
+                if ILK {
+                    return masks;
+                }
             }
             let mut aw4 = usize::from(t::BLOCK_DIMENSIONS[usize::from(b.bs)][0]);
             if aw4 >= bw4 {
@@ -8953,7 +8956,7 @@ impl<'a> Dec<'a> {
                     if matches(b) {
                         masks[0] |= mask;
                         count += 1;
-                        if count >= 8 {
+                        if ILK || count >= 8 {
                             return masks;
                         }
                     }
@@ -8968,7 +8971,7 @@ impl<'a> Dec<'a> {
             if matches(b) {
                 masks[1] |= 1;
                 count += 1;
-                if count >= 8 {
+                if ILK || count >= 8 {
                     return masks;
                 }
             }
@@ -8985,7 +8988,7 @@ impl<'a> Dec<'a> {
                     if matches(b) {
                         masks[1] |= mask;
                         count += 1;
-                        if count >= 8 {
+                        if ILK || count >= 8 {
                             return masks;
                         }
                     }
@@ -8998,7 +9001,7 @@ impl<'a> Dec<'a> {
         if have_topleft && matches(self.refmvs.block_in_tile(self.bx - 1, self.by - 1)) {
             masks[1] |= 1u64 << 32;
             count += 1;
-            if count >= 8 {
+            if ILK || count >= 8 {
                 return masks;
             }
         }
@@ -9535,12 +9538,19 @@ impl<'a> Dec<'a> {
                             w4 >> 1,
                         )))
             {
-                let mask = self
-                    .find_matching_ref(edge_flags, bw4, bh4, w4, h4, have_left, have_top, b.ref0);
+                // Warp izni yalnız "en az bir eşleşen komşu" ister: ilk eşleşmede dönen tarama
+                // (`ILK`) yeter; tam maske yalnız `MM_WARP` seçilirse kurulur. Warp kapalı
+                // karede (ya da ölçekli referansta) tarama hiç yapılmaz. `find_matching_ref` yan
+                // etkisizdir; maske boş olmama koşulu iki taramada aynıdır.
                 let allow_warp = self.svc[usize::from(b.ref0 as u8)][0].scale == 0
                     && !self.hdr.force_integer_mv
                     && self.hdr.warp_motion
-                    && (mask[0] | mask[1]) != 0;
+                    && {
+                        let m = self.find_matching_ref::<true>(
+                            edge_flags, bw4, bh4, w4, h4, have_left, have_top, b.ref0,
+                        );
+                        (m[0] | m[1]) != 0
+                    };
                 let mode = if allow_warp {
                     msac.decode_symbol_adapt(
                         &mut cdf.cells_mut()
@@ -9563,6 +9573,9 @@ impl<'a> Dec<'a> {
                     MM_WARP => {
                         has_subpel_filter = false;
                         self.tools.warp_local += 1;
+                        let mask = self.find_matching_ref::<false>(
+                            edge_flags, bw4, bh4, w4, h4, have_left, have_top, b.ref0,
+                        );
                         let (wmp, ok) = self.derive_warpmv(bw4, bh4, &mask, b.mv[0]);
                         if ok {
                             let shear = warpv::get_shear_params(&wmp);
