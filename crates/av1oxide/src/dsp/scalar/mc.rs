@@ -110,6 +110,44 @@ fn iclip_pixel(value: i32, max: i32) -> i32 {
     value.clamp(0, max)
 }
 
+/// MCB: bir piksel satırına (`d`, `w·bpp` bayt) değer dizisini yazar ([`store`] gibi
+/// kırpmasız; 16 bpc yerel bayt sırası). Satır dilimi ve sabit boylu parçalarla öğe başına
+/// dizin denetimi yoktur; skaler profilde (`S1`) döngü vektörleşebilir.
+#[inline(always)]
+fn satir_yaz<const BPC: u32>(d: &mut [u8], degerler: impl Iterator<Item = i32>) {
+    if BPC == 8 {
+        for (o, v) in d.iter_mut().zip(degerler) {
+            *o = v as u8;
+        }
+    } else {
+        for (o, v) in d.as_chunks_mut::<2>().0.iter_mut().zip(degerler) {
+            *o = (v as u16).to_ne_bytes();
+        }
+    }
+}
+
+/// MCB: `d` satırını `t` satırıyla piksel başına [`blend_px`] ile harmanlar; `m` piksel
+/// başına maske değeri (satır başına sabit maske için `repeat`).
+#[inline(always)]
+fn satir_harmanla<const BPC: u32>(d: &mut [u8], t: &[u8], m: impl Iterator<Item = i32>) {
+    if BPC == 8 {
+        for ((o, &b), m) in d.iter_mut().zip(t).zip(m) {
+            *o = blend_px(i32::from(*o), i32::from(b), m) as u8;
+        }
+    } else {
+        for ((o, b), m) in d
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .zip(t.as_chunks::<2>().0)
+            .zip(m)
+        {
+            let a = i32::from(u16::from_ne_bytes(*o));
+            *o = (blend_px(a, i32::from(u16::from_ne_bytes(*b)), m) as u16).to_ne_bytes();
+        }
+    }
+}
+
 /// `DAV1D_FILTER_8TAP_RND(src,x,F,stride,sh) = (sum + ((1<<sh)>>1)) >> sh`.
 #[inline(always)]
 fn rnd_shift(sum: i32, shift: u32) -> i32 {
@@ -1579,14 +1617,13 @@ fn avg_bpc<const BPC: u32>(
     let shift = ib + 1;
     let rnd = (1i32 << ib) + prep_bias_of(BPC) * 2;
     let max_pixel = (1i32 << BPC) - 1;
-    for y in 0..h {
-        let drow = y * dst_stride;
-        for x in 0..w {
-            let a = i32::from(tmp1[y * w + x]);
-            let b = i32::from(tmp2[y * w + x]);
-            let value = (a.wrapping_add(b).wrapping_add(rnd)) >> shift;
-            store::<BPC>(dst, drow + x * bpp, iclip_pixel(value, max_pixel));
-        }
+    let satirlar = tmp1[..w * h].chunks_exact(w).zip(tmp2[..w * h].chunks_exact(w));
+    for (y, (t1, t2)) in satirlar.enumerate() {
+        let degerler = t1.iter().zip(t2).map(|(&a, &b)| {
+            let value = (i32::from(a).wrapping_add(i32::from(b)).wrapping_add(rnd)) >> shift;
+            iclip_pixel(value, max_pixel)
+        });
+        satir_yaz::<BPC>(&mut dst[y * dst_stride..][..w * bpp], degerler);
     }
 }
 
@@ -1619,18 +1656,17 @@ fn w_avg_bpc<const BPC: u32>(
     let rnd = (8i32 << ib) + prep_bias_of(BPC) * 16;
     let max_pixel = (1i32 << BPC) - 1;
     let inverse_weight = 16i32.wrapping_sub(weight);
-    for y in 0..h {
-        let drow = y * dst_stride;
-        for x in 0..w {
-            let a = i32::from(tmp1[y * w + x]);
-            let b = i32::from(tmp2[y * w + x]);
-            let value = (a
+    let satirlar = tmp1[..w * h].chunks_exact(w).zip(tmp2[..w * h].chunks_exact(w));
+    for (y, (t1, t2)) in satirlar.enumerate() {
+        let degerler = t1.iter().zip(t2).map(|(&a, &b)| {
+            let value = (i32::from(a)
                 .wrapping_mul(weight)
-                .wrapping_add(b.wrapping_mul(inverse_weight))
+                .wrapping_add(i32::from(b).wrapping_mul(inverse_weight))
                 .wrapping_add(rnd))
                 >> shift;
-            store::<BPC>(dst, drow + x * bpp, iclip_pixel(value, max_pixel));
-        }
+            iclip_pixel(value, max_pixel)
+        });
+        satir_yaz::<BPC>(&mut dst[y * dst_stride..][..w * bpp], degerler);
     }
 }
 
@@ -1664,19 +1700,21 @@ fn mask_bpc<const BPC: u32>(
     let shift = ib + 6;
     let rnd = (32i32 << ib) + prep_bias_of(BPC) * 64;
     let max_pixel = (1i32 << BPC) - 1;
-    for y in 0..h {
-        let drow = y * dst_stride;
-        for x in 0..w {
-            let m = i32::from(mask[y * w + x]);
-            let a = i32::from(tmp1[y * w + x]);
-            let b = i32::from(tmp2[y * w + x]);
-            let value = (a
+    let satirlar = tmp1[..w * h]
+        .chunks_exact(w)
+        .zip(tmp2[..w * h].chunks_exact(w))
+        .zip(mask[..w * h].chunks_exact(w));
+    for (y, ((t1, t2), mr)) in satirlar.enumerate() {
+        let degerler = t1.iter().zip(t2).zip(mr).map(|((&a, &b), &m)| {
+            let m = i32::from(m);
+            let value = (i32::from(a)
                 .wrapping_mul(m)
-                .wrapping_add(b.wrapping_mul(64 - m))
+                .wrapping_add(i32::from(b).wrapping_mul(64 - m))
                 .wrapping_add(rnd))
                 >> shift;
-            store::<BPC>(dst, drow + x * bpp, iclip_pixel(value, max_pixel));
-        }
+            iclip_pixel(value, max_pixel)
+        });
+        satir_yaz::<BPC>(&mut dst[y * dst_stride..][..w * bpp], degerler);
     }
 }
 
@@ -1809,14 +1847,12 @@ fn blend_bpc<const BPC: u32>(
     {
         return;
     }
-    for y in 0..h {
-        let drow = y * dst_stride;
-        for x in 0..w {
-            let a = load::<BPC>(dst, drow + x * bpp);
-            let b = load::<BPC>(tmp, (y * w + x) * bpp);
-            let m = i32::from(mask[y * w + x]);
-            store::<BPC>(dst, drow + x * bpp, blend_px(a, b, m));
-        }
+    let satirlar = tmp[..w * h * bpp]
+        .chunks_exact(w * bpp)
+        .zip(mask[..w * h].chunks_exact(w));
+    for (y, (t, mr)) in satirlar.enumerate() {
+        let m = mr.iter().map(|&m| i32::from(m));
+        satir_harmanla::<BPC>(&mut dst[y * dst_stride..][..w * bpp], t, m);
     }
 }
 
@@ -1837,13 +1873,13 @@ fn blend_v_bpc<const BPC: u32>(dst: &mut [u8], dst_stride: usize, tmp: &[u8], w:
     if tmp.len() < tmp_need || !dst_ok {
         return;
     }
+    let mask = &mask[..cols];
     for y in 0..h {
-        let drow = y * dst_stride;
-        for x in 0..cols {
-            let a = load::<BPC>(dst, drow + x * bpp);
-            let b = load::<BPC>(tmp, (y * w + x) * bpp);
-            store::<BPC>(dst, drow + x * bpp, blend_px(a, b, i32::from(mask[x])));
-        }
+        satir_harmanla::<BPC>(
+            &mut dst[y * dst_stride..][..cols * bpp],
+            &tmp[y * w * bpp..][..cols * bpp],
+            mask.iter().map(|&m| i32::from(m)),
+        );
     }
 }
 
@@ -1864,26 +1900,50 @@ fn blend_h_bpc<const BPC: u32>(dst: &mut [u8], dst_stride: usize, tmp: &[u8], w:
     if tmp.len() < tmp_need || !dst_ok {
         return;
     }
-    for y in 0..rows {
-        let m = i32::from(mask[y]);
-        let drow = y * dst_stride;
-        for x in 0..w {
-            let a = load::<BPC>(dst, drow + x * bpp);
-            let b = load::<BPC>(tmp, (y * w + x) * bpp);
-            store::<BPC>(dst, drow + x * bpp, blend_px(a, b, m));
-        }
+    for (y, t) in tmp[..rows * w * bpp].chunks_exact(w * bpp).enumerate() {
+        let m = core::iter::repeat(i32::from(mask[y]));
+        satir_harmanla::<BPC>(&mut dst[y * dst_stride..][..w * bpp], t, m);
     }
 }
 
-/// `FILTER_WARP_RND` — dav1d `src/mc_tmpl.c:785-794`.
+/// Warp yatay geçişi — dav1d `src/mc_tmpl.c:808-816` (`FILTER_WARP_RND`, `mc_tmpl.c:785-794`):
+/// `mid` 15 × 8, dolgu satırı `y` (blok satırı `y − 3`), tap'ler dolgu sütunu `x..x + 7`.
+///
+/// MCB: satır başına 15 piksellik pencere bir kez dilimlenir; her pikselin tap penceresi bu
+/// sabit boylu dilimin içindedir (tap başına dizin denetimi yok). Çağıran `src`'nin
+/// `14·src_stride + 15·bpp` bayt olduğunu doğrulamıştır.
 #[inline(always)]
-fn warp_filter_h<const BPC: u32>(src: &[u8], off: usize, f: &[i8; 8], shift: u32) -> i32 {
+fn warp_yatay<const BPC: u32>(
+    mid: &mut [i16; 15 * 8],
+    src: &[u8],
+    src_stride: usize,
+    abcd: &[i16; 4],
+    mut mx: i32,
+    shift: u32,
+) {
     let bpp = bpp_of(BPC);
-    let mut sum = 0i32;
-    for (k, &coef) in f.iter().enumerate() {
-        sum = sum.wrapping_add(i32::from(coef).wrapping_mul(load::<BPC>(src, off + k * bpp)));
+    let rnd = (1i32 << shift) >> 1;
+    for (y, m) in mid.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let satir = &src[y * src_stride..][..15 * bpp];
+        let mut tmx = mx;
+        for (x, o) in m.iter_mut().enumerate() {
+            let f = &MC_WARP_FILTER[warp_filter_index(tmx)];
+            let mut sum = 0i32;
+            if BPC == 8 {
+                for (&c, &p) in f.iter().zip(&satir[x..x + 8]) {
+                    sum = sum.wrapping_add(i32::from(c).wrapping_mul(i32::from(p)));
+                }
+            } else {
+                for (&c, p) in f.iter().zip(satir[2 * x..2 * x + 16].as_chunks::<2>().0) {
+                    let p = i32::from(u16::from_ne_bytes(*p));
+                    sum = sum.wrapping_add(i32::from(c).wrapping_mul(p));
+                }
+            }
+            *o = (sum.wrapping_add(rnd) >> shift) as i16;
+            tmx = tmx.wrapping_add(i32::from(abcd[0]));
+        }
+        mx = mx.wrapping_add(i32::from(abcd[1]));
     }
-    (sum.wrapping_add((1i32 << shift) >> 1)) >> shift
 }
 
 /// `FILTER_WARP_RND(mid_ptr, x, F, 8, sh)` — `i16` ara satırlarda dikey.
@@ -1929,28 +1989,16 @@ fn warp8x8_bpc<const BPC: u32>(
     let ib = intermediate_bits_of(BPC);
     let max_pixel = (1i32 << BPC) - 1;
     let mut mid = [0i16; 15 * 8];
-    let mut mx = mx;
+    warp_yatay::<BPC>(&mut mid, src, src_stride, abcd, mx, 7 - ib);
     let mut my = my;
-    for y in 0..15 {
-        let mut tmx = mx;
-        for x in 0..8 {
-            let f = &MC_WARP_FILTER[warp_filter_index(tmx)];
-            // 15×15 pencere: dolgu satırı `y` (blok satırı `y−3`), tap'ler
-            // dolgu sütunu `x..x+7`.
-            mid[y * 8 + x] = warp_filter_h::<BPC>(src, y * src_stride + x * bpp, f, 7 - ib) as i16;
-            tmx = tmx.wrapping_add(i32::from(abcd[0]));
-        }
-        mx = mx.wrapping_add(i32::from(abcd[1]));
-    }
     for y in 0..8 {
         let mut tmy = my;
-        let drow = y * dst_stride;
-        for x in 0..8 {
+        let degerler = (0..8).map(|x| {
             let f = &MC_WARP_FILTER[warp_filter_index(tmy)];
-            let value = warp_filter_v(&mid, y, x, f, 7 + ib);
-            store::<BPC>(dst, drow + x * bpp, iclip_pixel(value, max_pixel));
             tmy = tmy.wrapping_add(i32::from(abcd[2]));
-        }
+            iclip_pixel(warp_filter_v(&mid, y, x, f, 7 + ib), max_pixel)
+        });
+        satir_yaz::<BPC>(&mut dst[y * dst_stride..][..8 * bpp], degerler);
         my = my.wrapping_add(i32::from(abcd[3]));
     }
 }
@@ -1981,17 +2029,8 @@ fn warp8x8t_bpc<const BPC: u32>(
     let ib = intermediate_bits_of(BPC);
     let bias = prep_bias_of(BPC);
     let mut mid = [0i16; 15 * 8];
-    let mut mx = mx;
+    warp_yatay::<BPC>(&mut mid, src, src_stride, abcd, mx, 7 - ib);
     let mut my = my;
-    for y in 0..15 {
-        let mut tmx = mx;
-        for x in 0..8 {
-            let f = &MC_WARP_FILTER[warp_filter_index(tmx)];
-            mid[y * 8 + x] = warp_filter_h::<BPC>(src, y * src_stride + x * bpp, f, 7 - ib) as i16;
-            tmx = tmx.wrapping_add(i32::from(abcd[0]));
-        }
-        mx = mx.wrapping_add(i32::from(abcd[1]));
-    }
     for y in 0..8 {
         let mut tmy = my;
         for x in 0..8 {
