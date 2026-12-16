@@ -1232,14 +1232,10 @@ mod ssse3 {
             };
             let mut sum = z;
             if PRI {
-                let a0 = _mm_add_epi16(
-                    kat(pr[0], pm[0], pthr, pcnt),
-                    kat(pr[1], pm[1], pthr, pcnt),
-                );
-                let a1 = _mm_add_epi16(
-                    kat(pr[2], pm[2], pthr, pcnt),
-                    kat(pr[3], pm[3], pthr, pcnt),
-                );
+                let a0 =
+                    _mm_add_epi16(kat(pr[0], pm[0], pthr, pcnt), kat(pr[1], pm[1], pthr, pcnt));
+                let a1 =
+                    _mm_add_epi16(kat(pr[2], pm[2], pthr, pcnt), kat(pr[3], pm[3], pthr, pcnt));
                 sum = _mm_add_epi16(_mm_mullo_epi16(a0, k0), _mm_mullo_epi16(a1, k1));
             }
             if SEC {
@@ -1268,7 +1264,10 @@ mod ssse3 {
                 store_u8x8(chunk_mut(dst, y * stride), packed);
             } else {
                 store_u8x4(chunk_mut(dst, y * stride), packed);
-                store_u8x4(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<4>(packed));
+                store_u8x4(
+                    chunk_mut(dst, (y + 1) * stride),
+                    _mm_srli_si128::<4>(packed),
+                );
             }
             y += step;
         }
