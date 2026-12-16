@@ -327,7 +327,12 @@ fn hucre_ozeti(
         };
         let son_y = ((my + dy * (h as i32 - 1)) >> 10) as usize;
         let son_x = ((mx + dx * (w as i32 - 1)) >> 10) as usize;
-        let ek = if f == 9 { 4 } else { 7 };
+        // Kaynak her filtrede 8-tap okuma bölgesi kadar: SIMD ölçekli bilinear dav1d gibi 8-tap
+        // şerit gövdesinde çalışır (ab9db58) ve sözleşmesi (`olcekli_sozlesmesi`) bu bölgeyi ister;
+        // yalnız bilinear bölgesi ayrılınca SIMD yolu skalere devrederdi (oracle kapsamı yoktu).
+        // Doldurma konuma göre sıralı olduğundan sondaki ek baytlar okunan pikselleri değiştirmez;
+        // dav1d C beklenen özetleri aynıdır.
+        let ek = 7;
         let ss = son_x + 8 + 5 * (ps as usize % 3);
         let mut src = vec![0u8; (son_y + ek) * ss + son_x + ek + 1];
         piksel_uret(&mut rng, &mut src, desen, 1);
