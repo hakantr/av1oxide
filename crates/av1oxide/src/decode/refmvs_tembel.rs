@@ -116,6 +116,9 @@ impl RpTembel {
         Some(win.into_boxed_slice())
     }
 
+    /// Bu bekleme kare sahibini ya da elastik yardımcıyı (`av1oxide-e*`) bloklar; `av1oxide-s*`
+    /// (zorunlu şerit) görevleri tmvs beklemez. Sahibin ilerlemesi yardımcıya bağlı değildir
+    /// (`decode/gorev.rs`: `sahip_yardimcilar_bloklu_iken_tamamlar`).
     /// Pencere `k`: yüklenmemişse bu çağrı yükler (eşzamanlı çağrılar yükleyenin bitmesini bekler).
     fn pencere(&self, k: usize) -> Result<&[TemporalBlock], Iptal> {
         let Some(h) = self.pencere.get(k) else {

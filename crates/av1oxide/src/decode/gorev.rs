@@ -245,6 +245,12 @@ impl Zamanlayici {
     }
 
     /// [`Self::isci`] + elastik yardımcı atma (`at`): kare sahibi döngüsü.
+    ///
+    /// **İlerleme:** kare sahibi hiçbir yardımcıya bağlı değildir; hazır görevleri kendisi koşturur
+    /// (yardımcılar yalnız hızlandırır). Yardımcılar (`av1oxide-e*`) bloklu bir beklemede (daha eski
+    /// karenin tmvs/piksel/CDF ilerlemesi) kalsa da sahibin ilerlemesi bozulmaz: testler
+    /// `elastik_yardimcilar_tamamlar_ve_tavani_asmaz` (`tavan = 0`: yardımcısız tamamlanır) ve
+    /// `sahip_yardimcilar_bloklu_iken_tamamlar` (bütün yardımcılar bloklu).
     pub(crate) fn isci_at<G: Grafik>(&self, graf: &G, isci: &mut G::Isci, at: &dyn Fn()) {
         let mut k = self.kilit.lock();
         loop {
@@ -428,6 +434,62 @@ mod testler {
             }
         }
         kos_elastik(1, 1, 4);
+    }
+
+    /// Yardımcıların hepsi bloklu iken (daha eski bir karenin ilerlemesini bekleyen görevler) sahip
+    /// kendi koşturduğu görevle beklemeyi çözer ve kare biter: sahibin ilerlemesi yardımcıya bağlı değil.
+    struct Bloklu {
+        acik: core::sync::atomic::AtomicBool,
+    }
+
+    impl Grafik for Bloklu {
+        type Isci = ();
+        fn hazir(&self, _g: &Gorev) -> bool {
+            true
+        }
+        fn yurut(&self, g: Gorev, z: &Zamanlayici, _: &mut ()) -> Option<Gorev> {
+            if g.karo == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                self.acik.store(true, Ordering::Release);
+            } else {
+                let t0 = std::time::Instant::now();
+                while !self.acik.load(Ordering::Acquire) {
+                    assert!(
+                        t0.elapsed() < std::time::Duration::from_secs(30),
+                        "bloklu görev açılmadı"
+                    );
+                    std::thread::yield_now();
+                }
+            }
+            z.tamamla(1);
+            None
+        }
+    }
+
+    #[test]
+    fn sahip_yardimcilar_bloklu_iken_tamamlar() {
+        for _ in 0..50 {
+            let n = 8u32;
+            let graf = Bloklu {
+                acik: core::sync::atomic::AtomicBool::new(false),
+            };
+            let ilk: Vec<Gorev> = (0..n)
+                .map(|k| Gorev {
+                    s: 0,
+                    tur: GorevTuru::Karo,
+                    karo: k,
+                })
+                .collect();
+            let z = Zamanlayici::new(ilk, n as usize);
+            z.yardimci_tavani_ayarla(7);
+            fn at<'s, 'e>(sc: &'s std::thread::Scope<'s, 'e>, z: &'e Zamanlayici, g: &'e Bloklu) {
+                sc.spawn(move || z.yardimci(g, &mut (), &|| at(sc, z, g)));
+            }
+            std::thread::scope(|sc| {
+                z.isci_at(&graf, &mut (), &|| at(sc, &z, &graf));
+            });
+            assert!(z.bitti());
+        }
     }
 
     #[test]
