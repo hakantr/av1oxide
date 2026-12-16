@@ -80,13 +80,14 @@
 #![allow(clippy::needless_range_loop)]
 #![allow(unsafe_code)]
 
+use super::cdef_avx512::{Sb420Durum, Sb420Par, Sb420Say};
 use super::mem::{
     chunk, chunk_mut, load_i16x16, load_u8x16, store_i32x8, store_u8x4, store_u8x8, store_u8x16,
 };
 use crate::cpu::Avx2Token;
 use crate::dsp::cdef::{
-    CDEF_DIRECTIONS, CdefBitDepth, CdefDirFn, CdefDirResult, CdefDsp, CdefEdgeFlags, CdefFilterFn,
-    CdefFilterParams, DIR_CENTER_WEIGHT, DIV_TABLE,
+    CDEF_DIRECTIONS, CdefBitDepth, CdefBlockSize, CdefDirFn, CdefDirResult, CdefDsp, CdefEdgeFlags,
+    CdefFilterFn, CdefFilterParams, DIR_CENTER_WEIGHT, DIV_TABLE, adjust_strength,
 };
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_cvtepu8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
@@ -736,6 +737,281 @@ fn filter_w<const W: usize, const EDGES: bool, const MINMAX: bool>(
         }
         y += group;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Süper blok döngüsü (CDEF-V0): 8 bpc tam kenarlı bloklar, çekirdeğe doğrudan
+// ---------------------------------------------------------------------------
+
+/// 4:2:2 kroma yönü (`decode::cdef::UV_DIRS[1]`, `cdef_apply_tmpl.c:120-121`).
+const UV_DIR422: [u8; 8] = [7, 0, 2, 4, 5, 6, 6, 6];
+
+/// 8 bpc süper blok döngüsü girişi (`x86::cdef_sb` dağıtımı; `SSH`, `SSV` kroma alt
+/// örnekleme). Sözleşme `arm::cdef_sb::sb_govde` ve `cdef_avx512::sb420` ile aynıdır: kenar
+/// bayrağı eksik ya da pencereleri yetmeyen ilk blokta hiçbir şey yazmadan o bloğun `bx`'i
+/// döner.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sb8<const SSH: usize, const SSV: usize>(
+    t: Avx2Token,
+    data: &mut [&mut [u8]; 3],
+    tops: &[&[u8]; 3],
+    lr: &mut [[[u8; 32]; 3]; 2],
+    durum: &mut Sb420Durum,
+    p: &Sb420Par,
+    say: &mut Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
+    let _ = t;
+    // SAFETY: (1) ISA: `t` (`Avx2Token`) AVX2 tespiti ve maske izninin kanıtıdır. (2) sınır:
+    // gövde güvenli Rust dilimleriyle çalışır, her bloğun pencerelerini süzmeden önce denetler
+    // ve çekirdeğin bütün yüklemeleri denetimli dizi referanslarıdır. (3) hizalama/takma ad:
+    // düzlemler tek `&mut` diziden ayrık alınır, üst satır tamponları ve `lr` ayrı nesnelerdir.
+    unsafe {
+        sb8_govde::<SSH, SSV>(
+            data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        )
+    }
+}
+
+/// İki piksellik sütun yedeği (`H` satır): `src[o + r·stride ..][..2]` → `dst[2r ..][..2]`.
+#[inline(always)]
+fn yedek2<const H: usize>(dst: &mut [u8; 32], src: &[u8], o: usize, stride: usize) {
+    for r in 0..H {
+        dst[2 * r..2 * r + 2].copy_from_slice(&src[o + r * stride..o + r * stride + 2]);
+    }
+}
+
+/// Bir düzlem bloğunun pencereleri yetiyor mu (`filter_entry` sözleşmesinin tam kenarlı
+/// karşılığı; `x` = blok sol sütunu, `alt` = bloğun altındaki ilk satırın ofseti).
+#[inline(always)]
+fn pencere_tamam<const W: usize>(
+    duzlem: usize,
+    top: usize,
+    stride: usize,
+    x: usize,
+    alt: usize,
+) -> bool {
+    // Blok satırları ve sağ yedek `x + W + 2`'ye kadar okur (bir satırda kalmalı); alt iki
+    // satır `x − 2 .. x + W + 2`, üst iki satır (önekli tampon, dizin `x`'ten) `W + 4` bayt.
+    x >= 2
+        && x + W + 2 <= stride
+        && alt
+            .checked_add(stride + x + W + 2)
+            .is_some_and(|v| v <= duzlem)
+        && x + stride + W + 4 <= top
+}
+
+/// Tam kenarlı tek düzlem bloğu: kırpmalı (`pri` ve `sec`) ya da kırpmasız gövde.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn suz_tam<const W: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    params: CdefFilterParams,
+) {
+    if params.pri_strength != 0 && params.sec_strength != 0 {
+        filter_w::<W, false, true>(dst, stride, left, top, bottom, params);
+    } else {
+        filter_w::<W, false, false>(dst, stride, left, top, bottom, params);
+    }
+}
+
+/// Süper blok döngüsü gövdesi (dav1d `cdef_brow` blok döngüsü; `arm::cdef_sb::sb_govde`'nin
+/// 8 bpc AVX2 eşi). Süzülen her 8×8'de luma ve iki kroma doğrudan tam kenarlı çekirdeğe gider:
+/// düzlem kurulumu, işlev işaretçisi ve giriş sözleşmesi katmanı yoktur.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn sb8_govde<const SSH: usize, const SSV: usize>(
+    data: &mut [&mut [u8]; 3],
+    tops: &[&[u8]; 3],
+    lr: &mut [[[u8; 32]; 3]; 2],
+    durum: &mut Sb420Durum,
+    p: &Sb420Par,
+    say: &mut Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    mut bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
+    let (ys, uvs) = (p.ys, p.uvs);
+    let chroma = p.chroma;
+    let mut bit = durum.bit & 1;
+    let mut prev = durum.prev_saved;
+    let [dy, du, dv] = data;
+    let (uh, uw) = (8 >> SSV, 8 >> SSH);
+    let uv_size = match (SSH, SSV) {
+        (1, 1) => CdefBlockSize::W4H4,
+        (1, _) => CdefBlockSize::W4H8,
+        _ => CdefBlockSize::W8H8,
+    };
+    let ust_alt = p.have_top && p.have_bottom;
+    let y_alt = p.y_row + 8 * ys;
+    let uv_alt = p.uv_row + uh * uvs;
+    // SB düzeyi pencere denetimi: koşullar `bx`'te tekdüzedir (alt sınır ilk blokta, üst
+    // sınırlar son blokta en sıkı); ilk ve son blok yeterse blok başına denetim atlanır.
+    let pencere = |b: usize| {
+        let (x, xuv) = (b * 4, (b * 4) >> SSH);
+        pencere_tamam::<8>(dy.len(), tops[0].len(), ys, x, y_alt)
+            && if SSH == 1 {
+                pencere_tamam::<4>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
+                    && pencere_tamam::<4>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
+            } else {
+                pencere_tamam::<8>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
+                    && pencere_tamam::<8>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
+            }
+    };
+    let hepsi = bx < bx_end && {
+        let son = bx + ((bx_end - bx - 1) & !1);
+        ust_alt && bx > 0 && son + 2 < p.bw && pencere(bx) && pencere(son)
+    };
+    while bx < bx_end {
+        let i = ((bx - bx0) >> 1) & 7;
+        if (noskip >> i) & 1 == 0 {
+            say.skipped8 += 1;
+            prev = [false; 2];
+            bx += 2;
+            continue;
+        }
+        let (dir, var) = yonler[i];
+        let (luma, ypri) = if p.y_pri != 0 {
+            let adj = adjust_strength(i32::from(p.y_pri), var) as u8;
+            (adj != 0 || p.y_sec != 0, adj)
+        } else {
+            (p.y_sec != 0, 0)
+        };
+        if !luma && !chroma {
+            if p.dir_var {
+                say.dir_hist[usize::from(dir & 7)] += 1;
+            }
+            if p.y_pri != 0 {
+                say.adj_zero += 1;
+            }
+            prev = [false; 2];
+            bit ^= 1;
+            bx += 2;
+            continue;
+        }
+        // Kenar blokları (`edges != ALL`) ve pencereleri yetmeyen bloklar genel yola.
+        let (x, xuv) = (bx * 4, (bx * 4) >> SSH);
+        if !hepsi {
+            let tam = ust_alt && bx > 0 && bx + 2 < p.bw;
+            let y_ok = !luma || pencere_tamam::<8>(dy.len(), tops[0].len(), ys, x, y_alt);
+            let uv_ok = !chroma
+                || if SSH == 1 {
+                    pencere_tamam::<4>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
+                        && pencere_tamam::<4>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
+                } else {
+                    pencere_tamam::<8>(du.len(), tops[1].len(), uvs, xuv, uv_alt)
+                        && pencere_tamam::<8>(dv.len(), tops[2].len(), uvs, xuv, uv_alt)
+                };
+            if !(tam && y_ok && uv_ok) {
+                break;
+            }
+        }
+        let (lb, rb) = {
+            let (a, b) = lr.split_at_mut(1);
+            if bit == 0 {
+                (&mut a[0], &mut b[0])
+            } else {
+                (&mut b[0], &mut a[0])
+            }
+        };
+        if luma {
+            let ydir = if p.y_pri != 0 { dir & 7 } else { 0 };
+            let off = p.y_row + x;
+            if !prev[0] {
+                yedek2::<8>(&mut lb[0], dy, off - 2, ys);
+            }
+            yedek2::<8>(&mut rb[0], dy, off + 6, ys);
+            let (ust, alt) = dy.split_at_mut(y_alt);
+            let params = CdefFilterParams {
+                bit_depth: CdefBitDepth::B8,
+                size: CdefBlockSize::W8H8,
+                pri_strength: ypri,
+                sec_strength: p.y_sec,
+                dir: ydir,
+                damping: p.damping,
+                edges: CdefEdgeFlags::ALL,
+            };
+            suz_tam::<8>(
+                &mut ust[off..],
+                ys,
+                &lb[0],
+                &tops[0][x..],
+                &alt[x - 2..],
+                params,
+            );
+        }
+        if chroma {
+            let udir = match (p.uv_pri != 0, SSH == 1 && SSV == 0) {
+                (false, _) => 0,
+                (true, false) => dir & 7,
+                (true, true) => UV_DIR422[usize::from(dir & 7)],
+            };
+            let params = CdefFilterParams {
+                bit_depth: CdefBitDepth::B8,
+                size: uv_size,
+                pri_strength: p.uv_pri,
+                sec_strength: p.uv_sec,
+                dir: udir,
+                damping: p.damping - 1,
+                edges: CdefEdgeFlags::ALL,
+            };
+            let off = p.uv_row + xuv;
+            for (k, d) in [&mut *du, &mut *dv].into_iter().enumerate() {
+                let pl = k + 1;
+                if uh == 4 {
+                    if !prev[1] {
+                        yedek2::<4>(&mut lb[pl], d, off - 2, uvs);
+                    }
+                    yedek2::<4>(&mut rb[pl], d, off + uw - 2, uvs);
+                } else {
+                    if !prev[1] {
+                        yedek2::<8>(&mut lb[pl], d, off - 2, uvs);
+                    }
+                    yedek2::<8>(&mut rb[pl], d, off + uw - 2, uvs);
+                }
+                let (ust, alt) = d.split_at_mut(uv_alt);
+                let (dst, top, bot) = (&mut ust[off..], &tops[pl][xuv..], &alt[xuv - 2..]);
+                if SSH == 1 {
+                    suz_tam::<4>(dst, uvs, &lb[pl], top, bot, params);
+                } else {
+                    suz_tam::<8>(dst, uvs, &lb[pl], top, bot, params);
+                }
+            }
+        }
+        if p.dir_var {
+            say.dir_hist[usize::from(dir & 7)] += 1;
+        }
+        if luma {
+            say.luma += 1;
+        } else if p.y_pri != 0 {
+            say.adj_zero += 1;
+        }
+        if chroma {
+            say.chroma += 2;
+            if SSH == 1 && SSV == 0 && p.uv_pri != 0 {
+                say.uv422_pri += 1;
+            }
+        }
+        say.filtered8 += 1;
+        prev = [luma, chroma];
+        bit ^= 1;
+        bx += 2;
+    }
+    durum.bit = bit;
+    durum.prev_saved = prev;
+    bx
 }
 
 /// `[i8; 16]` → yazmaç.

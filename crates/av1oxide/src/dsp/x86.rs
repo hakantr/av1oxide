@@ -50,6 +50,7 @@ pub mod buyutme_avx512;
 pub mod buyutme_ssse3;
 pub mod cdef;
 pub mod cdef_avx512;
+pub mod cdef_sb;
 pub mod cdef_sse;
 pub mod fg;
 pub mod fg16;

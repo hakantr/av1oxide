@@ -165,9 +165,42 @@ use crate::cpu::{
 use crate::dsp::cdef::CdefDsp;
 
 /// CDEF süper blok döngüsü belirteci (`decode::cdef`): `x86_64`'te AVX512ICL
-/// (`x86::cdef_avx512`), `aarch64`'te NEON (`arm::cdef_sb`).
+/// (`x86::cdef_avx512`) ya da AVX2 (`x86::cdef::sb8`; dağıtım `x86::cdef_sb`),
+/// `aarch64`'te NEON (`arm::cdef_sb`).
 #[cfg(not(target_arch = "aarch64"))]
-pub(crate) type CdefSbToken = Avx512IclToken;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CdefSbToken {
+    /// AVX512ICL paketli çekirdekleri (8 ve 10/12 bpc süper blok döngüleri).
+    Icl(Avx512IclToken),
+    /// AVX2 tam kenarlı 8 bpc çekirdeği (yalnız 8 bpc süper blok döngüsü; kenar
+    /// blokları ve 10/12 bpc genel yoldan).
+    Avx2(Avx2Token),
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+impl CdefSbToken {
+    /// Tespit edilen en yüksek düzeyin belirteci (AVX512ICL, yoksa AVX2).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new(flags: CpuFlags) -> Option<Self> {
+        Avx512IclToken::new(flags)
+            .map(Self::Icl)
+            .or_else(|| Avx2Token::new(flags).map(Self::Avx2))
+    }
+
+    /// Tespit edilen bütün düzeylerin belirteçleri (testler her döngüyü ayrı sınar).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn hepsi(flags: CpuFlags) -> alloc::vec::Vec<Self> {
+        [
+            Avx512IclToken::new(flags).map(Self::Icl),
+            Avx2Token::new(flags).map(Self::Avx2),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
 /// CDEF süper blok döngüsü belirteci (`decode::cdef`): `x86_64`'te AVX512ICL
 /// (`x86::cdef_avx512`), `aarch64`'te NEON (`arm::cdef_sb`).
 #[cfg(target_arch = "aarch64")]
@@ -676,11 +709,18 @@ impl DspDispatch {
                             t.cdef.fb[i] = f;
                             #[cfg(not(target_arch = "aarch64"))]
                             if candidate.bit_depth == 8 && candidate.implementation == "avx512icl" {
-                                t.cdef_paketli8 = self.avx512icl;
+                                t.cdef_paketli8 = self.avx512icl.map(CdefSbToken::Icl);
+                            }
+                            // AVX2: yalnız 8 bpc süper blok döngüsü (`x86::cdef::sb8`).
+                            // Kurulum düzey azalan sırada yürür; AVX512ICL yuvaları
+                            // kurduysa AVX2 adayı atlanır, belirteç ezilmez.
+                            #[cfg(not(target_arch = "aarch64"))]
+                            if candidate.bit_depth == 8 && candidate.implementation == "avx2" {
+                                t.cdef_paketli8 = self.avx2.map(CdefSbToken::Avx2);
                             }
                             #[cfg(not(target_arch = "aarch64"))]
                             if candidate.bit_depth != 8 && candidate.implementation == "avx512icl" {
-                                t.cdef_paketli16 = self.avx512icl;
+                                t.cdef_paketli16 = self.avx512icl.map(CdefSbToken::Icl);
                             }
                             // NEON: süper blok döngüsü (`arm::cdef_sb`).
                             #[cfg(target_arch = "aarch64")]

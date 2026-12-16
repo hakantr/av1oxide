@@ -44,9 +44,10 @@ use crate::frame::{BitDepth, ChromaFormat};
 #[cfg(target_arch = "aarch64")]
 use crate::dsp::arm::cdef_sb;
 /// `uv_dirs[2][8]` (`cdef_apply_tmpl.c:120-121`): satır 1 yalnız 4:2:2.
-/// Süper blok döngüsü modülü (`x86_64` AVX512ICL, `aarch64` NEON; aynı sözleşme).
+/// Süper blok döngüsü modülü (`x86_64` AVX512ICL ya da AVX2 dağıtımı, `aarch64` NEON; aynı
+/// sözleşme).
 #[cfg(target_arch = "x86_64")]
-use crate::dsp::x86::cdef_avx512 as cdef_sb;
+use crate::dsp::x86::cdef_sb;
 
 const UV_DIRS: [[u8; 8]; 2] = [[0, 1, 2, 3, 4, 5, 6, 7], [7, 0, 2, 4, 5, 6, 6, 6]];
 
@@ -1826,14 +1827,13 @@ fn filter_block_inplace(
     let need = (h - 1) * stride + (w + 2) * bpp;
     if dst_slice.len() >= need {
         // 8 bpc AVX512ICL: paketli çekirdeğe doğrudan (işlev işaretçisi ve
-        // sözleşme katmanı yok; bkz. `cdef_avx512::suz_dogrudan`).
+        // sözleşme katmanı yok; bkz. `cdef_avx512::suz_dogrudan`); AVX2:
+        // belirteçli sözleşmeli giriş.
         #[cfg(target_arch = "x86_64")]
         if let Some(t) = paketli8 {
             crate::dsp::profil_olc!(
                 CdefFb,
-                crate::dsp::x86::cdef_avx512::suz_dogrudan(
-                    t, dst_slice, stride, left_s, top_s, bot_s, params
-                )
+                cdef_sb::suz_dogrudan(t, dst_slice, stride, left_s, top_s, bot_s, params)
             );
             return;
         }
@@ -2290,6 +2290,19 @@ mod tests {
         assert_eq!(UV_DIRS[1], [7, 0, 2, 4, 5, 6, 6, 6]);
     }
 
+    /// Süper blok döngüsü belirteçleri: `x86_64`'te tespit edilen her düzey (AVX512ICL ve AVX2)
+    /// ayrı sınanır, `aarch64`'te NEON.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    fn sb_belirtecleri() -> alloc::vec::Vec<crate::dsp::CdefSbToken> {
+        #[cfg(target_arch = "x86_64")]
+        let v = crate::dsp::CdefSbToken::hepsi(crate::cpu::CpuFlags::detect());
+        #[cfg(target_arch = "aarch64")]
+        let v = crate::dsp::CdefSbToken::new(crate::cpu::CpuFlags::detect())
+            .into_iter()
+            .collect();
+        v
+    }
+
     /// 8 bpc 4:2:0 AVX512ICL `sb420` döngüsü ([`apply_sirali`]): paketli yol
     /// (kenar blokları genel yoldan) ve skaler yol aynı kareyi bit düzeyinde aynı
     /// üretmeli; sayaçlar da aynı olmalı. Rastgele boyut, `noskip`, `cdef_idx`,
@@ -2298,101 +2311,106 @@ mod tests {
     #[test]
     fn sb420_dongusu_genel_yolla_ayni() {
         use crate::bitstream::frame_header::CdefParams;
-        use crate::cpu::CpuFlags;
-        use crate::dsp::CdefSbToken;
         use alloc::vec;
-        let Some(tok) = CdefSbToken::new(CpuFlags::detect()) else {
-            return;
-        };
-        let butce = crate::frame::butce::Butce::sinirsiz();
-        let mut rng = 0x5B42_0C0D_EF00_1234u64;
-        let mut rnd = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        };
-        let dsp = CdefDsp::scalar_for(CdefBitDepth::B8);
-        for it in 0..80usize {
-            let w = 24 + (rnd() % 180) as usize;
-            let h = 24 + (rnd() % 140) as usize;
-            let mut pic =
-                PicBuf::new(w, h, ChromaFormat::C420, BitDepth::Eight, &butce).expect("pic");
-            let mx = [255u64, 255, 31, 7][it % 4] + 1;
-            for p in 0..3 {
-                for b in pic.data[p].iter_mut() {
-                    *b = (rnd() % mx) as u8;
-                }
-            }
-            let bw = ((pic.width + 7) >> 3) << 1;
-            let bh = ((pic.height + 7) >> 3) << 1;
-            let mut state = CdefState::new(bw, bh, &butce).expect("durum");
-            for b in state.noskip.iter_mut() {
-                *b = u8::from(rnd() % 8 != 0);
-            }
-            for v in state.idx64.iter_mut() {
-                *v = if rnd() % 7 == 0 {
-                    -1
-                } else {
-                    (rnd() % 8) as i32
-                };
-            }
-            let mut cdef = CdefParams {
-                damping: (3 + rnd() % 4) as u8,
-                ..CdefParams::default()
+        for tok in sb_belirtecleri() {
+            let butce = crate::frame::butce::Butce::sinirsiz();
+            let mut rng = 0x5B42_0C0D_EF00_1234u64;
+            let mut rnd = move || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
             };
-            for i in 0..8 {
-                // Bazı girdilerde luma ya da kroma gücü sıfır, bazılarında yalnız ikincil.
-                cdef.y_strength[i] = if rnd() % 5 == 0 {
-                    0
-                } else {
-                    (rnd() % 64) as u8
-                };
-                cdef.uv_strength[i] = if rnd() % 4 == 0 {
-                    0
-                } else {
-                    (rnd() % 64) as u8
-                };
-                if rnd() % 6 == 0 {
-                    cdef.y_strength[i] &= 3;
+            let dsp = CdefDsp::scalar_for(CdefBitDepth::B8);
+            for it in 0..80usize {
+                let w = 24 + (rnd() % 180) as usize;
+                let h = 24 + (rnd() % 140) as usize;
+                let mut pic =
+                    PicBuf::new(w, h, ChromaFormat::C420, BitDepth::Eight, &butce).expect("pic");
+                let mx = [255u64, 255, 31, 7][it % 4] + 1;
+                for p in 0..3 {
+                    for b in pic.data[p].iter_mut() {
+                        *b = (rnd() % mx) as u8;
+                    }
                 }
-            }
-            let ortak = |paketli8| SiraliOrtak {
-                cdef: &cdef,
-                chroma: ChromaFormat::C420,
-                bit_depth: CdefBitDepth::B8,
-                bitdepth_min_8: 0,
-                damping: u32::from(cdef.damping),
-                has_chroma: true,
-                uv_size: CdefBlockSize::ALL[2],
-                uv_dir: &UV_DIRS[0],
-                dir_fn: dsp.dir,
-                fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
-                fb_uv: dsp.fb[CdefBlockSize::ALL[2].index()],
-                paketli8,
-                paketli16: None,
-                bw,
-                bh,
-                n_planes: 3,
-                y_stride: pic.stride[0],
-                uv_stride: pic.stride[1],
-                n_bands: (bh + 1) >> 1,
-            };
-            let mut a = pic.clone();
-            let mut b = pic.clone();
-            let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            apply_sirali::<1, 1, 1>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                .expect("skaler");
-            apply_sirali::<1, 1, 1>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
+                let bw = ((pic.width + 7) >> 3) << 1;
+                let bh = ((pic.height + 7) >> 3) << 1;
+                let mut state = CdefState::new(bw, bh, &butce).expect("durum");
+                for b in state.noskip.iter_mut() {
+                    *b = u8::from(rnd() % 8 != 0);
+                }
+                for v in state.idx64.iter_mut() {
+                    *v = if rnd() % 7 == 0 {
+                        -1
+                    } else {
+                        (rnd() % 8) as i32
+                    };
+                }
+                let mut cdef = CdefParams {
+                    damping: (3 + rnd() % 4) as u8,
+                    ..CdefParams::default()
+                };
+                for i in 0..8 {
+                    // Bazı girdilerde luma ya da kroma gücü sıfır, bazılarında yalnız ikincil.
+                    cdef.y_strength[i] = if rnd() % 5 == 0 {
+                        0
+                    } else {
+                        (rnd() % 64) as u8
+                    };
+                    cdef.uv_strength[i] = if rnd() % 4 == 0 {
+                        0
+                    } else {
+                        (rnd() % 64) as u8
+                    };
+                    if rnd() % 6 == 0 {
+                        cdef.y_strength[i] &= 3;
+                    }
+                }
+                let ortak = |paketli8| SiraliOrtak {
+                    cdef: &cdef,
+                    chroma: ChromaFormat::C420,
+                    bit_depth: CdefBitDepth::B8,
+                    bitdepth_min_8: 0,
+                    damping: u32::from(cdef.damping),
+                    has_chroma: true,
+                    uv_size: CdefBlockSize::ALL[2],
+                    uv_dir: &UV_DIRS[0],
+                    dir_fn: dsp.dir,
+                    fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
+                    fb_uv: dsp.fb[CdefBlockSize::ALL[2].index()],
+                    paketli8,
+                    paketli16: None,
+                    bw,
+                    bh,
+                    n_planes: 3,
+                    y_stride: pic.stride[0],
+                    uv_stride: pic.stride[1],
+                    n_bands: (bh + 1) >> 1,
+                };
+                let mut a = pic.clone();
+                let mut b = pic.clone();
+                let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
+                apply_sirali::<1, 1, 1>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                    .expect("skaler");
+                apply_sirali::<1, 1, 1>(
+                    &ortak(Some(tok)),
+                    &mut b,
+                    &state,
+                    &mut tb,
+                    0,
+                    &butce,
+                    None,
+                )
                 .expect("paketli");
-            for p in 0..3 {
-                assert!(
-                    a.data[p] == b.data[p],
-                    "düzlem {p} farklı (tur {it}, {w}x{h})"
-                );
+                for p in 0..3 {
+                    assert!(
+                        a.data[p] == b.data[p],
+                        "düzlem {p} farklı (tur {it}, {w}x{h})"
+                    );
+                }
+                assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
+                let _ = vec![0u8; 0];
             }
-            assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
-            let _ = vec![0u8; 0];
         }
     }
 
@@ -2404,99 +2422,104 @@ mod tests {
     #[test]
     fn sb422_dongusu_genel_yolla_ayni() {
         use crate::bitstream::frame_header::CdefParams;
-        use crate::cpu::CpuFlags;
-        use crate::dsp::CdefSbToken;
-        let Some(tok) = CdefSbToken::new(CpuFlags::detect()) else {
-            return;
-        };
-        let butce = crate::frame::butce::Butce::sinirsiz();
-        let mut rng = 0x5B42_2C0D_EF00_4321u64;
-        let mut rnd = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        };
-        let dsp = CdefDsp::scalar_for(CdefBitDepth::B8);
-        for it in 0..160usize {
-            let w = 24 + (rnd() % 180) as usize;
-            let h = 24 + (rnd() % 140) as usize;
-            let mut pic =
-                PicBuf::new(w, h, ChromaFormat::C422, BitDepth::Eight, &butce).expect("pic");
-            let mx = [255u64, 255, 31, 7][it % 4] + 1;
-            for p in 0..3 {
-                for b in pic.data[p].iter_mut() {
-                    *b = (rnd() % mx) as u8;
-                }
-            }
-            let bw = ((pic.width + 7) >> 3) << 1;
-            let bh = ((pic.height + 7) >> 3) << 1;
-            let mut state = CdefState::new(bw, bh, &butce).expect("durum");
-            for b in state.noskip.iter_mut() {
-                *b = u8::from(rnd() % 8 != 0);
-            }
-            for v in state.idx64.iter_mut() {
-                *v = if rnd() % 7 == 0 {
-                    -1
-                } else {
-                    (rnd() % 8) as i32
-                };
-            }
-            let mut cdef = CdefParams {
-                damping: (3 + rnd() % 4) as u8,
-                ..CdefParams::default()
+        for tok in sb_belirtecleri() {
+            let butce = crate::frame::butce::Butce::sinirsiz();
+            let mut rng = 0x5B42_2C0D_EF00_4321u64;
+            let mut rnd = move || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
             };
-            for i in 0..8 {
-                // Bazı girdilerde luma ya da kroma gücü sıfır, bazılarında yalnız ikincil.
-                cdef.y_strength[i] = if rnd() % 5 == 0 {
-                    0
-                } else {
-                    (rnd() % 64) as u8
-                };
-                cdef.uv_strength[i] = if rnd() % 4 == 0 {
-                    0
-                } else {
-                    (rnd() % 64) as u8
-                };
-                if rnd() % 6 == 0 {
-                    cdef.y_strength[i] &= 3;
+            let dsp = CdefDsp::scalar_for(CdefBitDepth::B8);
+            for it in 0..160usize {
+                let w = 24 + (rnd() % 180) as usize;
+                let h = 24 + (rnd() % 140) as usize;
+                let mut pic =
+                    PicBuf::new(w, h, ChromaFormat::C422, BitDepth::Eight, &butce).expect("pic");
+                let mx = [255u64, 255, 31, 7][it % 4] + 1;
+                for p in 0..3 {
+                    for b in pic.data[p].iter_mut() {
+                        *b = (rnd() % mx) as u8;
+                    }
                 }
-            }
-            let ortak = |paketli8| SiraliOrtak {
-                cdef: &cdef,
-                chroma: ChromaFormat::C422,
-                bit_depth: CdefBitDepth::B8,
-                bitdepth_min_8: 0,
-                damping: u32::from(cdef.damping),
-                has_chroma: true,
-                uv_size: CdefBlockSize::ALL[1],
-                uv_dir: &UV_DIRS[1],
-                dir_fn: dsp.dir,
-                fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
-                fb_uv: dsp.fb[CdefBlockSize::ALL[1].index()],
-                paketli8,
-                paketli16: None,
-                bw,
-                bh,
-                n_planes: 3,
-                y_stride: pic.stride[0],
-                uv_stride: pic.stride[1],
-                n_bands: (bh + 1) >> 1,
-            };
-            let mut a = pic.clone();
-            let mut b = pic.clone();
-            let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            apply_sirali::<1, 1, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                .expect("skaler");
-            apply_sirali::<1, 1, 0>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
+                let bw = ((pic.width + 7) >> 3) << 1;
+                let bh = ((pic.height + 7) >> 3) << 1;
+                let mut state = CdefState::new(bw, bh, &butce).expect("durum");
+                for b in state.noskip.iter_mut() {
+                    *b = u8::from(rnd() % 8 != 0);
+                }
+                for v in state.idx64.iter_mut() {
+                    *v = if rnd() % 7 == 0 {
+                        -1
+                    } else {
+                        (rnd() % 8) as i32
+                    };
+                }
+                let mut cdef = CdefParams {
+                    damping: (3 + rnd() % 4) as u8,
+                    ..CdefParams::default()
+                };
+                for i in 0..8 {
+                    // Bazı girdilerde luma ya da kroma gücü sıfır, bazılarında yalnız ikincil.
+                    cdef.y_strength[i] = if rnd() % 5 == 0 {
+                        0
+                    } else {
+                        (rnd() % 64) as u8
+                    };
+                    cdef.uv_strength[i] = if rnd() % 4 == 0 {
+                        0
+                    } else {
+                        (rnd() % 64) as u8
+                    };
+                    if rnd() % 6 == 0 {
+                        cdef.y_strength[i] &= 3;
+                    }
+                }
+                let ortak = |paketli8| SiraliOrtak {
+                    cdef: &cdef,
+                    chroma: ChromaFormat::C422,
+                    bit_depth: CdefBitDepth::B8,
+                    bitdepth_min_8: 0,
+                    damping: u32::from(cdef.damping),
+                    has_chroma: true,
+                    uv_size: CdefBlockSize::ALL[1],
+                    uv_dir: &UV_DIRS[1],
+                    dir_fn: dsp.dir,
+                    fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
+                    fb_uv: dsp.fb[CdefBlockSize::ALL[1].index()],
+                    paketli8,
+                    paketli16: None,
+                    bw,
+                    bh,
+                    n_planes: 3,
+                    y_stride: pic.stride[0],
+                    uv_stride: pic.stride[1],
+                    n_bands: (bh + 1) >> 1,
+                };
+                let mut a = pic.clone();
+                let mut b = pic.clone();
+                let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
+                apply_sirali::<1, 1, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                    .expect("skaler");
+                apply_sirali::<1, 1, 0>(
+                    &ortak(Some(tok)),
+                    &mut b,
+                    &state,
+                    &mut tb,
+                    0,
+                    &butce,
+                    None,
+                )
                 .expect("paketli");
-            for p in 0..3 {
-                assert!(
-                    a.data[p] == b.data[p],
-                    "düzlem {p} farklı (tur {it}, {w}x{h})"
-                );
+                for p in 0..3 {
+                    assert!(
+                        a.data[p] == b.data[p],
+                        "düzlem {p} farklı (tur {it}, {w}x{h})"
+                    );
+                }
+                assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
             }
-            assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
         }
     }
 
@@ -2507,133 +2530,130 @@ mod tests {
     #[test]
     fn sb16_dongusu_genel_yolla_ayni() {
         use crate::bitstream::frame_header::CdefParams;
-        use crate::cpu::CpuFlags;
-        use crate::dsp::CdefSbToken;
-        let Some(tok) = CdefSbToken::new(CpuFlags::detect()) else {
-            return;
-        };
-        let butce = crate::frame::butce::Butce::sinirsiz();
-        let mut rng = 0x7C16_0C0D_EF00_4321u64;
-        let mut rnd = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        };
-        for it in 0..120usize {
-            let (bd, cbd, min8) = if it % 2 == 0 {
-                (BitDepth::Ten, CdefBitDepth::B10, 2u32)
-            } else {
-                (BitDepth::Twelve, CdefBitDepth::B12, 4u32)
+        for tok in sb_belirtecleri() {
+            let butce = crate::frame::butce::Butce::sinirsiz();
+            let mut rng = 0x7C16_0C0D_EF00_4321u64;
+            let mut rnd = move || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
             };
-            let mono = it % 6 == 5;
-            let chroma = if mono {
-                ChromaFormat::Monochrome
-            } else {
-                ChromaFormat::C420
-            };
-            let dsp = CdefDsp::scalar_for(cbd);
-            let w = 24 + (rnd() % 180) as usize;
-            let h = 24 + (rnd() % 140) as usize;
-            let mut pic = PicBuf::new(w, h, chroma, bd, &butce).expect("pic");
-            let maxv = (1u64 << (8 + min8)) - 1;
-            let mx = [maxv, maxv, 255, 63][it % 4] + 1;
-            for p in 0..3 {
-                for c in pic.data[p].as_chunks_mut::<2>().0 {
-                    *c = ((rnd() % mx) as u16).to_le_bytes();
+            for it in 0..120usize {
+                let (bd, cbd, min8) = if it % 2 == 0 {
+                    (BitDepth::Ten, CdefBitDepth::B10, 2u32)
+                } else {
+                    (BitDepth::Twelve, CdefBitDepth::B12, 4u32)
+                };
+                let mono = it % 6 == 5;
+                let chroma = if mono {
+                    ChromaFormat::Monochrome
+                } else {
+                    ChromaFormat::C420
+                };
+                let dsp = CdefDsp::scalar_for(cbd);
+                let w = 24 + (rnd() % 180) as usize;
+                let h = 24 + (rnd() % 140) as usize;
+                let mut pic = PicBuf::new(w, h, chroma, bd, &butce).expect("pic");
+                let maxv = (1u64 << (8 + min8)) - 1;
+                let mx = [maxv, maxv, 255, 63][it % 4] + 1;
+                for p in 0..3 {
+                    for c in pic.data[p].as_chunks_mut::<2>().0 {
+                        *c = ((rnd() % mx) as u16).to_le_bytes();
+                    }
                 }
-            }
-            let bw = ((pic.width + 7) >> 3) << 1;
-            let bh = ((pic.height + 7) >> 3) << 1;
-            let mut state = CdefState::new(bw, bh, &butce).expect("durum");
-            for b in state.noskip.iter_mut() {
-                *b = u8::from(rnd() % 8 != 0);
-            }
-            for v in state.idx64.iter_mut() {
-                *v = if rnd() % 7 == 0 {
-                    -1
-                } else {
-                    (rnd() % 8) as i32
-                };
-            }
-            let mut cdef = CdefParams {
-                damping: (3 + rnd() % 4) as u8,
-                ..CdefParams::default()
-            };
-            for i in 0..8 {
-                cdef.y_strength[i] = if rnd() % 5 == 0 {
-                    0
-                } else {
-                    (rnd() % 64) as u8
-                };
-                cdef.uv_strength[i] = if rnd() % 4 == 0 {
-                    0
-                } else {
-                    (rnd() % 64) as u8
-                };
-                if rnd() % 6 == 0 {
-                    cdef.y_strength[i] &= 3;
+                let bw = ((pic.width + 7) >> 3) << 1;
+                let bh = ((pic.height + 7) >> 3) << 1;
+                let mut state = CdefState::new(bw, bh, &butce).expect("durum");
+                for b in state.noskip.iter_mut() {
+                    *b = u8::from(rnd() % 8 != 0);
                 }
+                for v in state.idx64.iter_mut() {
+                    *v = if rnd() % 7 == 0 {
+                        -1
+                    } else {
+                        (rnd() % 8) as i32
+                    };
+                }
+                let mut cdef = CdefParams {
+                    damping: (3 + rnd() % 4) as u8,
+                    ..CdefParams::default()
+                };
+                for i in 0..8 {
+                    cdef.y_strength[i] = if rnd() % 5 == 0 {
+                        0
+                    } else {
+                        (rnd() % 64) as u8
+                    };
+                    cdef.uv_strength[i] = if rnd() % 4 == 0 {
+                        0
+                    } else {
+                        (rnd() % 64) as u8
+                    };
+                    if rnd() % 6 == 0 {
+                        cdef.y_strength[i] &= 3;
+                    }
+                }
+                let (uv_size, uv_dir) = (CdefBlockSize::ALL[2], &UV_DIRS[0]);
+                let ortak = |paketli16| SiraliOrtak {
+                    cdef: &cdef,
+                    chroma,
+                    bit_depth: cbd,
+                    bitdepth_min_8: min8,
+                    damping: u32::from(cdef.damping) + min8,
+                    has_chroma: !mono,
+                    uv_size,
+                    uv_dir,
+                    dir_fn: dsp.dir,
+                    fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
+                    fb_uv: dsp.fb[uv_size.index()],
+                    paketli8: None,
+                    paketli16,
+                    bw,
+                    bh,
+                    n_planes: if mono { 1 } else { 3 },
+                    y_stride: pic.stride[0],
+                    uv_stride: pic.stride[1],
+                    n_bands: (bh + 1) >> 1,
+                };
+                let mut a = pic.clone();
+                let mut b = pic.clone();
+                let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
+                if mono {
+                    apply_sirali::<2, 0, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                        .expect("skaler");
+                    apply_sirali::<2, 0, 0>(
+                        &ortak(Some(tok)),
+                        &mut b,
+                        &state,
+                        &mut tb,
+                        0,
+                        &butce,
+                        None,
+                    )
+                    .expect("paketli");
+                } else {
+                    apply_sirali::<2, 1, 1>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                        .expect("skaler");
+                    apply_sirali::<2, 1, 1>(
+                        &ortak(Some(tok)),
+                        &mut b,
+                        &state,
+                        &mut tb,
+                        0,
+                        &butce,
+                        None,
+                    )
+                    .expect("paketli");
+                }
+                for p in 0..3 {
+                    assert!(
+                        a.data[p] == b.data[p],
+                        "düzlem {p} farklı (tur {it}, {w}x{h}, mono {mono})"
+                    );
+                }
+                assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
             }
-            let (uv_size, uv_dir) = (CdefBlockSize::ALL[2], &UV_DIRS[0]);
-            let ortak = |paketli16| SiraliOrtak {
-                cdef: &cdef,
-                chroma,
-                bit_depth: cbd,
-                bitdepth_min_8: min8,
-                damping: u32::from(cdef.damping) + min8,
-                has_chroma: !mono,
-                uv_size,
-                uv_dir,
-                dir_fn: dsp.dir,
-                fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
-                fb_uv: dsp.fb[uv_size.index()],
-                paketli8: None,
-                paketli16,
-                bw,
-                bh,
-                n_planes: if mono { 1 } else { 3 },
-                y_stride: pic.stride[0],
-                uv_stride: pic.stride[1],
-                n_bands: (bh + 1) >> 1,
-            };
-            let mut a = pic.clone();
-            let mut b = pic.clone();
-            let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            if mono {
-                apply_sirali::<2, 0, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                    .expect("skaler");
-                apply_sirali::<2, 0, 0>(
-                    &ortak(Some(tok)),
-                    &mut b,
-                    &state,
-                    &mut tb,
-                    0,
-                    &butce,
-                    None,
-                )
-                .expect("paketli");
-            } else {
-                apply_sirali::<2, 1, 1>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                    .expect("skaler");
-                apply_sirali::<2, 1, 1>(
-                    &ortak(Some(tok)),
-                    &mut b,
-                    &state,
-                    &mut tb,
-                    0,
-                    &butce,
-                    None,
-                )
-                .expect("paketli");
-            }
-            for p in 0..3 {
-                assert!(
-                    a.data[p] == b.data[p],
-                    "düzlem {p} farklı (tur {it}, {w}x{h}, mono {mono})"
-                );
-            }
-            assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
         }
     }
 
@@ -2642,103 +2662,108 @@ mod tests {
     #[test]
     fn sb444_dongusu_genel_yolla_ayni() {
         use crate::bitstream::frame_header::CdefParams;
-        use crate::cpu::CpuFlags;
-        use crate::dsp::CdefSbToken;
-        let Some(tok) = CdefSbToken::new(CpuFlags::detect()) else {
-            return;
-        };
-        let butce = crate::frame::butce::Butce::sinirsiz();
-        let mut rng = 0x4440_0C0D_EF00_1357u64;
-        let mut rnd = move || {
-            rng ^= rng << 13;
-            rng ^= rng >> 7;
-            rng ^= rng << 17;
-            rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
-        };
-        let dsp = CdefDsp::scalar_for(CdefBitDepth::B8);
-        for it in 0..120usize {
-            let mono = it % 5 == 4;
-            let fmt = if mono {
-                ChromaFormat::Monochrome
-            } else {
-                ChromaFormat::C444
+        for tok in sb_belirtecleri() {
+            let butce = crate::frame::butce::Butce::sinirsiz();
+            let mut rng = 0x4440_0C0D_EF00_1357u64;
+            let mut rnd = move || {
+                rng ^= rng << 13;
+                rng ^= rng >> 7;
+                rng ^= rng << 17;
+                rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
             };
-            let w = 24 + (rnd() % 180) as usize;
-            let h = 24 + (rnd() % 140) as usize;
-            let mut pic = PicBuf::new(w, h, fmt, BitDepth::Eight, &butce).expect("pic");
-            let mx = [255u64, 255, 31, 7][it % 4] + 1;
-            for p in 0..3 {
-                for b in pic.data[p].iter_mut() {
-                    *b = (rnd() % mx) as u8;
+            let dsp = CdefDsp::scalar_for(CdefBitDepth::B8);
+            for it in 0..120usize {
+                let mono = it % 5 == 4;
+                let fmt = if mono {
+                    ChromaFormat::Monochrome
+                } else {
+                    ChromaFormat::C444
+                };
+                let w = 24 + (rnd() % 180) as usize;
+                let h = 24 + (rnd() % 140) as usize;
+                let mut pic = PicBuf::new(w, h, fmt, BitDepth::Eight, &butce).expect("pic");
+                let mx = [255u64, 255, 31, 7][it % 4] + 1;
+                for p in 0..3 {
+                    for b in pic.data[p].iter_mut() {
+                        *b = (rnd() % mx) as u8;
+                    }
                 }
-            }
-            let bw = ((pic.width + 7) >> 3) << 1;
-            let bh = ((pic.height + 7) >> 3) << 1;
-            let mut state = CdefState::new(bw, bh, &butce).expect("durum");
-            for b in state.noskip.iter_mut() {
-                *b = u8::from(rnd() % 8 != 0);
-            }
-            for v in state.idx64.iter_mut() {
-                *v = if rnd() % 7 == 0 {
-                    -1
-                } else {
-                    (rnd() % 8) as i32
-                };
-            }
-            let mut cdef = CdefParams {
-                damping: (3 + rnd() % 4) as u8,
-                ..CdefParams::default()
-            };
-            for i in 0..8 {
-                cdef.y_strength[i] = if rnd() % 5 == 0 {
-                    0
-                } else {
-                    (rnd() % 64) as u8
-                };
-                cdef.uv_strength[i] = if rnd() % 4 == 0 {
-                    0
-                } else {
-                    (rnd() % 64) as u8
-                };
-                if rnd() % 6 == 0 {
-                    cdef.y_strength[i] &= 3;
+                let bw = ((pic.width + 7) >> 3) << 1;
+                let bh = ((pic.height + 7) >> 3) << 1;
+                let mut state = CdefState::new(bw, bh, &butce).expect("durum");
+                for b in state.noskip.iter_mut() {
+                    *b = u8::from(rnd() % 8 != 0);
                 }
-            }
-            let ortak = |paketli8| SiraliOrtak {
-                cdef: &cdef,
-                chroma: fmt,
-                bit_depth: CdefBitDepth::B8,
-                bitdepth_min_8: 0,
-                damping: u32::from(cdef.damping),
-                has_chroma: !mono,
-                uv_size: CdefBlockSize::ALL[0],
-                uv_dir: &UV_DIRS[0],
-                dir_fn: dsp.dir,
-                fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
-                fb_uv: dsp.fb[CdefBlockSize::ALL[0].index()],
-                paketli8,
-                paketli16: None,
-                bw,
-                bh,
-                n_planes: if mono { 1 } else { 3 },
-                y_stride: pic.stride[0],
-                uv_stride: pic.stride[1],
-                n_bands: (bh + 1) >> 1,
-            };
-            let mut a = pic.clone();
-            let mut b = pic.clone();
-            let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
-            apply_sirali::<1, 0, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
-                .expect("skaler");
-            apply_sirali::<1, 0, 0>(&ortak(Some(tok)), &mut b, &state, &mut tb, 0, &butce, None)
+                for v in state.idx64.iter_mut() {
+                    *v = if rnd() % 7 == 0 {
+                        -1
+                    } else {
+                        (rnd() % 8) as i32
+                    };
+                }
+                let mut cdef = CdefParams {
+                    damping: (3 + rnd() % 4) as u8,
+                    ..CdefParams::default()
+                };
+                for i in 0..8 {
+                    cdef.y_strength[i] = if rnd() % 5 == 0 {
+                        0
+                    } else {
+                        (rnd() % 64) as u8
+                    };
+                    cdef.uv_strength[i] = if rnd() % 4 == 0 {
+                        0
+                    } else {
+                        (rnd() % 64) as u8
+                    };
+                    if rnd() % 6 == 0 {
+                        cdef.y_strength[i] &= 3;
+                    }
+                }
+                let ortak = |paketli8| SiraliOrtak {
+                    cdef: &cdef,
+                    chroma: fmt,
+                    bit_depth: CdefBitDepth::B8,
+                    bitdepth_min_8: 0,
+                    damping: u32::from(cdef.damping),
+                    has_chroma: !mono,
+                    uv_size: CdefBlockSize::ALL[0],
+                    uv_dir: &UV_DIRS[0],
+                    dir_fn: dsp.dir,
+                    fb_y: dsp.fb[CdefBlockSize::W8H8.index()],
+                    fb_uv: dsp.fb[CdefBlockSize::ALL[0].index()],
+                    paketli8,
+                    paketli16: None,
+                    bw,
+                    bh,
+                    n_planes: if mono { 1 } else { 3 },
+                    y_stride: pic.stride[0],
+                    uv_stride: pic.stride[1],
+                    n_bands: (bh + 1) >> 1,
+                };
+                let mut a = pic.clone();
+                let mut b = pic.clone();
+                let (mut ta, mut tb) = (ToolCounts::default(), ToolCounts::default());
+                apply_sirali::<1, 0, 0>(&ortak(None), &mut a, &state, &mut ta, 0, &butce, None)
+                    .expect("skaler");
+                apply_sirali::<1, 0, 0>(
+                    &ortak(Some(tok)),
+                    &mut b,
+                    &state,
+                    &mut tb,
+                    0,
+                    &butce,
+                    None,
+                )
                 .expect("paketli");
-            for p in 0..3 {
-                assert!(
-                    a.data[p] == b.data[p],
-                    "düzlem {p} farklı (tur {it}, {w}x{h})"
-                );
+                for p in 0..3 {
+                    assert!(
+                        a.data[p] == b.data[p],
+                        "düzlem {p} farklı (tur {it}, {w}x{h})"
+                    );
+                }
+                assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
             }
-            assert_eq!(ta, tb, "sayaçlar farklı (tur {it})");
         }
     }
 

@@ -124,11 +124,11 @@ pub const UNSAFE_EXEMPTIONS: &[UnsafeExemption] = &[
     },
     UnsafeExemption {
         module: "dsp/x86/cdef.rs",
-        reason: "AVX2 CDEF girişleri (find_dir_entry, filter_entry): \
+        reason: "AVX2 CDEF girişleri (find_dir_entry, filter_entry, süper blok döngüsü sb8): \
                  güvenli #[target_feature(enable = \"avx2\")] çekirdeğini AVX2'siz bağlamdan çağırmak \
                  Rust 1.99.1'de unsafe gerektirir (target_feature 1.1); bu tek çağrı yalnız \
-                 Avx2Token ile verilen girişlerdedir, çekirdek gövdeleri unsafe içermez \
-                 (S15.4 pilotu, F3b).",
+                 Avx2Token ile verilen girişlerdedir, çekirdek ve döngü gövdeleri unsafe içermez \
+                 (S15.4 pilotu, F3b; sb8: Aşama 2 CDEF-V0).",
         phase: "S15.4/P25",
     },
     UnsafeExemption {
