@@ -27,7 +27,7 @@ use core::arch::aarch64::{
 };
 
 use crate::dsp::arm::mem;
-use crate::entropy::msac::{MsacContext, ctx_norm_fast, ctx_refill_fast};
+use crate::entropy::msac::{MsacContext, ctx_norm_fast, ctx_norm_yaprak, ctx_refill_fast};
 
 /// Şerit dizinleri `0..16`.
 const SERIT16: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -40,6 +40,20 @@ fn sembol_ara<const N: usize>(
     cdf: &[u16; N],
     nsym: usize,
 ) -> Option<usize> {
+    let (val, new_dif, new_rng) = sembol_bul(s, cdf, nsym)?;
+    ctx_norm_fast(
+        s.buf, &mut s.pos, &mut s.dif, &mut s.rng, &mut s.cnt, new_dif, new_rng,
+    );
+    Some(val)
+}
+
+/// [`sembol_ara`]'nın normalizasyonsuz biçimi: `(val, new_dif, new_rng)`; durum değişmez.
+#[inline(always)]
+fn sembol_bul<const N: usize>(
+    s: &MsacContext<'_>,
+    cdf: &[u16; N],
+    nsym: usize,
+) -> Option<(usize, u64, u32)> {
     let c = (s.dif >> 48) as u32;
     let r = s.rng >> 8;
     let mut v = s.rng;
@@ -62,10 +76,7 @@ fn sembol_ara<const N: usize>(
     }
 
     let (new_dif, new_rng) = s.symbol_interval(u, v)?;
-    ctx_norm_fast(
-        s.buf, &mut s.pos, &mut s.dif, &mut s.rng, &mut s.cnt, new_dif, new_rng,
-    );
-    Some(val)
+    Some((val, new_dif, new_rng))
 }
 
 #[inline(always)]
@@ -139,9 +150,11 @@ pub(super) fn adapt_neon_guncelle<const N: usize, const MAX_SYM: usize>(
         return 0;
     }
     let nsym = n_symbols.min(MAX_SYM);
-    let Some(val) = sembol_ara(s, cdf, nsym) else {
+    let Some((val, new_dif, new_rng)) = sembol_bul(s, cdf, nsym) else {
         return 0;
     };
+    // CDF güncellemesi msac durumuna bağlı değil: normalizasyondan önce yapılır (dav1d sırası) ve
+    // normalizasyonun dolgusu satır içidir; satır dışı bu çekirdek yaprak işlev kalır.
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
         let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
@@ -157,6 +170,9 @@ pub(super) fn adapt_neon_guncelle<const N: usize, const MAX_SYM: usize>(
             k += 8;
         }
     }
+    ctx_norm_yaprak(
+        s.buf, &mut s.pos, &mut s.dif, &mut s.rng, &mut s.cnt, new_dif, new_rng,
+    );
     val
 }
 

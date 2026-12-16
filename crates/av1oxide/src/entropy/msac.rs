@@ -99,6 +99,14 @@ pub enum MsacIsa {
 #[cfg_attr(target_arch = "x86_64", inline(always))]
 #[cfg_attr(target_arch = "aarch64", inline(never))]
 pub(crate) fn ctx_refill_fast(buf: &[u8], pos: &mut usize, dif: &mut u64, cnt: &mut i32) {
+    ctx_refill_satir_ici(buf, pos, dif, cnt);
+}
+
+/// [`ctx_refill_fast`]'in satır içi gövdesi: satır dışı çekirdeklerde (aarch64 `adapt8` / `adapt16`)
+/// dolum çağrısını kaldırıp işlevi yaprak bırakmak için (yalnız tampon sonu yolu soğuk çağrı).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+pub(crate) fn ctx_refill_satir_ici(buf: &[u8], pos: &mut usize, dif: &mut u64, cnt: &mut i32) {
     let c: i32 = EC_WIN_BITS - *cnt - 24;
     debug_assert!((0..=55).contains(&c), "ctx_refill kaydırması: {c}");
     let p = *pos;
@@ -157,6 +165,31 @@ pub(crate) fn ctx_norm_fast(
     *cnt = old_cnt - d as i32;
     if (old_cnt as u32) < d {
         ctx_refill_fast(buf, pos, dif, cnt);
+    }
+}
+
+/// [`ctx_norm_fast`], dolgu satır içi ([`ctx_refill_satir_ici`]): satır dışı çağrılan aarch64
+/// `adapt8` / `adapt16` çekirdeklerinde dolgu çağrısını kaldırır; çekirdek yaprak işlev kalır ve
+/// çağrı çevresinde yazmaç saklama olmaz.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) fn ctx_norm_yaprak(
+    buf: &[u8],
+    pos: &mut usize,
+    dif: &mut u64,
+    rng: &mut u32,
+    cnt: &mut i32,
+    new_dif: u64,
+    new_rng: u32,
+) {
+    debug_assert!(new_rng <= 65535);
+    let d = 15 ^ (31 ^ new_rng.leading_zeros());
+    let old_cnt = *cnt;
+    *dif = new_dif << d;
+    *rng = new_rng << d;
+    *cnt = old_cnt - d as i32;
+    if (old_cnt as u32) < d {
+        ctx_refill_satir_ici(buf, pos, dif, cnt);
     }
 }
 
