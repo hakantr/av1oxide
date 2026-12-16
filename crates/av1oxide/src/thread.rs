@@ -164,6 +164,21 @@ impl ScopeWorkersGuard<'_> {
 }
 
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+struct SpawnSayac<'a> {
+    sayac: Option<&'a AtomicUsize>,
+    n: usize,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl Drop for SpawnSayac<'_> {
+    fn drop(&mut self) {
+        if let Some(s) = self.sayac {
+            s.fetch_sub(self.n, Ordering::AcqRel);
+        }
+    }
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 impl Drop for ScopeWorkersGuard<'_> {
     fn drop(&mut self) {
         if let Some(counter) = self.counter
@@ -312,6 +327,12 @@ struct SharedQueue {
     /// Etkin `std::thread::scope` şerit aşamalarının tuttuğu ek iş parçacığı sayısı.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     scoped_active: CachePadded<AtomicUsize>,
+    /// `scoped_pool`a atılmış ve bitmemiş zorunlu görev sayısı ile tepesi (değişmez denetimi:
+    /// `<= n_threads - 1`, bkz. `WorkerPool::scoped_run`).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    spawn_aktif: AtomicUsize,
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    spawn_tepe: AtomicUsize,
     /// Şerit aşamaları için kalıcı (tembel kurulan) `rayon-core` havuzu: aşama başına
     /// `std::thread::scope` ile iş parçacığı açma (kare başına onlarca `clone`) yerine
     /// ödünç veriyle çalışan, kalıcı iş parçacıkları.
@@ -648,6 +669,8 @@ impl WorkerPool {
                 work_cv: Condvar::new(),
                 progress_cv: Condvar::new(),
                 scoped_active: CachePadded::new(AtomicUsize::new(0)),
+                spawn_aktif: AtomicUsize::new(0),
+                spawn_tepe: AtomicUsize::new(0),
                 scoped_pool: std::sync::OnceLock::new(),
                 elastik_pool: std::sync::OnceLock::new(),
             });
@@ -905,6 +928,26 @@ impl WorkerPool {
             .as_ref()
     }
 
+    /// `n` zorunlu görevin `scoped_pool`a atıldığını sayar (kapsam bitince düşer) ve havuz boyutunu
+    /// aşmadığını doğrular (`debug_assert`). Bütçe (`acquire_scope_workers`) doğru kullanılıyorsa aşılamaz.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn spawn_say(&self, n: usize) -> SpawnSayac<'_> {
+        let Some(shared) = &self.shared else {
+            return SpawnSayac { sayac: None, n: 0 };
+        };
+        let simdi = shared.spawn_aktif.fetch_add(n, Ordering::AcqRel) + n;
+        shared.spawn_tepe.fetch_max(simdi, Ordering::Relaxed);
+        debug_assert!(
+            simdi <= self.n_threads.saturating_sub(1).max(1),
+            "şerit havuzu bütçesi aşıldı: {simdi} görev, havuz {}",
+            self.n_threads.saturating_sub(1).max(1)
+        );
+        SpawnSayac {
+            sayac: Some(&shared.spawn_aktif),
+            n,
+        }
+    }
+
     /// Elastik yardımcı havuzu (`n_threads - 1` iş parçacığı); kurulamazsa `None`.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     fn elastik_havuz(&self) -> Option<&rayon_core::ThreadPool> {
@@ -936,8 +979,22 @@ impl WorkerPool {
     /// kendisi de koşturur; kare içi görevler yalnız daha eski karelerin (piksel, tmvs, CDF)
     /// ilerlemesini bekler, en eski uçuştaki kare hiçbir uçuştaki kareyi beklemez, bu yüzden bekleme
     /// zinciri döngüsüzdür ve her kare sahibi + başlayabilen görevleriyle ilerler.
+    ///
+    /// Kapsam sahibi hiçbir zaman `av1oxide-s*` iş parçacığı değildir: çağıranlar kare sahibi `w*`
+    /// iş parçacığı, ana iş parçacığı ya da `akis_calistir`'in özel iş parçacığıdır. `boru_calistir`'in
+    /// tüketici görevi (`s*` üzerinde koşar) `pool: None` ile kurulur ve iç içe kapsam açmaz
+    /// (decode/intra.rs, `boru_calistir` çağrısındaki `SbPipe` kurulumu); kendi yuvası `boru_isci`
+    /// bekçisiyle sayılır. Elastik grafik görevleri (`e*`, `decode/intra/gorev_karesi.rs`) `s*`a
+    /// görev atmaz (yalnız `n_isci - 1` kipi, gorev_karesi.rs, `scoped_run` çağırır).
+    /// Değişmez, `spawn_say` içindeki `debug_assert` ile denetlenir. Kanıtın kapsamadığı tek durum,
+    /// bir `s*` görevinin içinde iç içe kapsam açıp bütçe beklemesi olurdu; böyle bir çağrı yoktur.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub(crate) fn scoped_run(&self, n_spawn: usize, run: &(dyn Fn() + Sync)) -> bool {
+        let _say = self.spawn_say(if self.scoped_pool().is_some() {
+            n_spawn
+        } else {
+            0
+        });
         let panicked = AtomicBool::new(false);
         let go = || {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(run)).is_err() {
@@ -1025,6 +1082,7 @@ impl WorkerPool {
         uretici: impl FnOnce() -> R,
     ) -> Option<R> {
         let tp = self.scoped_pool()?;
+        let _say = self.spawn_say(1);
         Some(tp.in_place_scope(|s| {
             s.spawn(move |_| tuketici());
             uretici()
@@ -1064,6 +1122,11 @@ impl WorkerPool {
         rest: &mut [W],
         run: &(dyn Fn(&mut W) + Sync),
     ) -> bool {
+        let _say = self.spawn_say(if self.scoped_pool().is_some() {
+            rest.len()
+        } else {
+            0
+        });
         let panicked = AtomicBool::new(false);
         let go = |w: &mut W| {
             if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(w))).is_err() {
@@ -1562,6 +1625,57 @@ mod tests {
         drop(g4);
         let g_full = pool.acquire_scope_workers(8);
         assert_eq!(g_full.total_threads(), 4);
+    }
+
+    /// Şerit havuzu değişmezi: bekçiyle atılan görev sayısı havuz boyutunu aşmaz ve eşzamanlı çok
+    /// sayıda kare sahibi (küçük havuz, `n_fc` > 1 benzeri) zaman aşımına uğramadan tamamlanır.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn serit_havuzu_degismezi_kucuk_havuzda_kilitlenmez() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        for n_threads in [2usize, 3] {
+            let pool = WorkerPool::new(n_threads);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let pool_ref = &pool;
+            std::thread::scope(|sc| {
+                for sahip in 0..4usize {
+                    let tx = tx.clone();
+                    sc.spawn(move || {
+                        let sayac = AtomicUsize::new(0);
+                        for _ in 0..200 {
+                            let g = pool_ref.acquire_scope_workers(n_threads - 1);
+                            let run = || {
+                                // Koşan görev kısa süre bloklanır (başka kare beklemesini taklit eder).
+                                sayac.fetch_add(1, Ordering::Relaxed);
+                                std::thread::yield_now();
+                            };
+                            let panik = pool_ref.scoped_run(g.total_threads() - 1, &run);
+                            assert!(!panik);
+                            drop(g);
+                        }
+                        tx.send(sahip).unwrap();
+                    });
+                }
+                for _ in 0..4 {
+                    rx.recv_timeout(std::time::Duration::from_secs(120))
+                        .expect("şerit havuzu kilitlendi (zaman aşımı)");
+                }
+            });
+            let tepe = pool
+                .shared
+                .as_ref()
+                .map_or(0, |s| s.spawn_tepe.load(Ordering::Relaxed));
+            assert!(tepe < n_threads, "tepe {tepe} > havuz {}", n_threads - 1);
+        }
+    }
+
+    /// Bütçesiz (rezervasyonsuz) fazla görev atmak hata ayıklama derlemesinde yakalanır.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32"), debug_assertions))]
+    #[test]
+    #[should_panic(expected = "şerit havuzu bütçesi aşıldı")]
+    fn serit_havuzu_butce_asimi_yakalanir() {
+        let pool = WorkerPool::new(3);
+        let _ = pool.scoped_run(5, &|| {});
     }
 
     #[cfg(feature = "std")]
