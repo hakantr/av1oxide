@@ -9,11 +9,22 @@
 //! döngüyle aynıdır (F3c taşıması, algoritma değişmedi).
 //!
 //! Bütün girişler `BPC` (8/10/12) ile monomorfiktir.
+//!
+//! ## Bit maskeli girişler (SLB)
+//!
+//! [`loop_filter_bits_table`] aynı dört girişin bit maskeli ([`LfMask`]) karşılığıdır ve
+//! dav1d'nin `vmask` yöntemini izler (`loopfilter_tmpl.c:165-255`): yalnız kurulu kenar
+//! bitleri gezilir. Bayt maskesine açma (`LfMask::bayta_ac`), geçici tampon ve kenarsız
+//! birim taraması yoktur. Kenar başına karar (sınıf önceliği, seviye geri düşüşü, filtre
+//! boyu) ve süzme bayt maskeli girişlerle bit düzeyinde aynıdır; yalnız bağımsız kenarların
+//! sırası değişir (dikey kenarlarda satır parçaları, yatay kenarlarda bir satırın sütunları).
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use crate::dsp::lf::LimLut;
+use crate::dsp::lf::{
+    LfMask, LimLut, LoopFilterBitsFn, LoopFilterDsp, MaskeKaynagi, PencereGezgini, SutunGezgini,
+};
 
 /// `loop_filter` (`loopfilter_tmpl.c:37-163`).
 ///
@@ -539,6 +550,133 @@ pub fn lpf_v_sb_uv<const BPC: u32>(
             let off = gy * 4 * stride + gx * 4 * bpp;
             let wd = 4 + 2 * usize::from(v - 1);
             edge::<BPC>(dst, off, bpp as isize, stride as isize, wd, l, lut);
+        }
+    }
+}
+
+/// Bit maskeli skaler girişler (`[düzlem][yön]`; bkz. modül belgesi, "Bit maskeli girişler").
+#[must_use]
+pub const fn loop_filter_bits_table<const BPC: u32>() -> [[LoopFilterBitsFn; 2]; 2] {
+    [
+        [lpf_bit::<BPC, 0, 0>, lpf_bit::<BPC, 0, 1>],
+        [lpf_bit::<BPC, 1, 0>, lpf_bit::<BPC, 1, 1>],
+    ]
+}
+
+/// `i`. hücrenin kenar kodu (0 = kenar yok, `k + 1` = sınıf `k`). Birden çok sınıf biti
+/// kuruluysa en büyük sınıf seçilir: dav1d `loopfilter_tmpl.c:181-183` önce `vmask[2]`'ye,
+/// sonra `vmask[1]`'e bakar; `LfMask::bayta_ac` de sınıfları artan sırada yazar (son yazan
+/// kalır).
+#[inline(always)]
+fn sinif_kodu(k: [u32; 3], i: usize) -> u8 {
+    if (k[2] >> i) & 1 != 0 {
+        3
+    } else if (k[1] >> i) & 1 != 0 {
+        2
+    } else {
+        u8::from((k[0] >> i) & 1 != 0)
+    }
+}
+
+/// Bit maskeli giriş ([`LoopFilterBitsFn`]).
+///
+/// Sözleşme bayt maskeli girişlerinkiyle aynıdır; bayt maskesi kısıtları yerini
+/// `LfMask::kapsar` denetimine bırakır. Sözleşme dışı girdide bayt maskeli yol
+/// ([`LoopFilterDsp::run`], `bits` yok) aynen çalışır.
+fn lpf_bit<const BPC: u32, const PLANE: usize, const DIR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    mask: LfMask<'_>,
+    level: &[[u8; 4]],
+    lvl_stride: usize,
+    lvl_idx: usize,
+    lut: &LimLut,
+    w4: usize,
+    y0: usize,
+    count: usize,
+) {
+    if w4 == 0 || count == 0 {
+        return;
+    }
+    if !mask.kapsar(w4, y0 + count)
+        || !crate::dsp::lf::lpf_sb_sozlesmesi::<BPC>(
+            PLANE,
+            DIR,
+            dst.len(),
+            stride,
+            (y0 + count) * w4,
+            w4,
+            level.len(),
+            lvl_stride,
+            lvl_idx,
+            w4,
+            y0,
+            count,
+        )
+    {
+        LoopFilterDsp::scalar::<BPC>().run(
+            PLANE, DIR, dst, stride, mask, level, lvl_stride, lvl_idx, lut, w4, y0, count,
+        );
+        return;
+    }
+    let bpp = if BPC == 8 { 1 } else { 2 };
+    // Luma `4 << indeks`, kroma `4 + 2·indeks` (`lpf_*_sb_y` / `lpf_*_sb_uv`).
+    let boy = |v: u8| {
+        if PLANE == 0 {
+            4usize << (v - 1)
+        } else {
+            4 + 2 * usize::from(v - 1)
+        }
+    };
+    if DIR == 0 {
+        // Dikey kenarlar (yatay süzme): bir kenar yalnız kendi 4 satırını değiştirir, satır
+        // parçaları bağımsızdır; her parçada sütunlar soldan sağa (dav1d sütun döngüsü).
+        let mut gezgin = SutunGezgini::yeni(mask, w4, y0, count);
+        while let Some((gx, gy0, _, kd)) = gezgin.sonraki() {
+            let mut bitler = kd.hepsi();
+            while bitler != 0 {
+                let r = bitler.trailing_zeros() as usize;
+                bitler &= bitler - 1;
+                let gy = gy0 + r;
+                let l = level_or(
+                    level,
+                    gy * lvl_stride + gx,
+                    gy * lvl_stride + gx - 1,
+                    lvl_idx,
+                );
+                if l == 0 || l >= 64 {
+                    continue;
+                }
+                let off = gy * 4 * stride + gx * 4 * bpp;
+                let wd = boy(sinif_kodu(kd.0, r));
+                edge::<BPC>(dst, off, stride as isize, bpp as isize, wd, l, lut);
+            }
+        }
+    } else {
+        // Yatay kenarlar (dikey süzme): satırlar yukarıdan aşağı; bir satırın kenarları
+        // ayrık sütunları değiştirir.
+        for gy in y0.max(1)..y0 + count {
+            let mut gezgin = PencereGezgini::yeni(mask.pencere_log2(), w4);
+            while let Some((gx0, _, kd)) = gezgin.sonraki(&mask, gy) {
+                let mut bitler = kd.hepsi();
+                while bitler != 0 {
+                    let c = bitler.trailing_zeros() as usize;
+                    bitler &= bitler - 1;
+                    let gx = gx0 + c;
+                    let l = level_or(
+                        level,
+                        gy * lvl_stride + gx,
+                        (gy - 1) * lvl_stride + gx,
+                        lvl_idx,
+                    );
+                    if l == 0 || l >= 64 {
+                        continue;
+                    }
+                    let off = gy * 4 * stride + gx * 4 * bpp;
+                    let wd = boy(sinif_kodu(kd.0, c));
+                    edge::<BPC>(dst, off, bpp as isize, stride as isize, wd, l, lut);
+                }
+            }
         }
     }
 }

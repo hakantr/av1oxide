@@ -672,8 +672,9 @@ pub type LoopFilterBitsFn = fn(
 pub struct LoopFilterDsp {
     /// `loop_filter_sb[düzlem: 0 = luma, 1 = kroma][yön: 0 = h, 1 = v]`.
     pub loop_filter_sb: [[LoopFilterSbFn; 2]; 2],
-    /// Bit maskelerini doğrudan okuyan yerel çekirdekler (AVX512ICL); `None` ise
-    /// [`LoopFilterDsp::run`] bayt maskesine açıp `loop_filter_sb` çağırır.
+    /// Bit maskelerini doğrudan okuyan yerel çekirdekler (SIMD düzeyleri; kurulumda skaler
+    /// kalan yuvalar için skaler bit girişleri, [`LoopFilterDsp::skaler_bit_tablosu`]);
+    /// `None` ise [`LoopFilterDsp::run`] bayt maskesine açıp `loop_filter_sb` çağırır.
     pub bits: Option<[[LoopFilterBitsFn; 2]; 2]>,
 }
 
@@ -687,6 +688,18 @@ impl LoopFilterDsp {
                 [scalar::lpf_h_sb_uv::<BPC>, scalar::lpf_v_sb_uv::<BPC>],
             ],
             bits: None,
+        }
+    }
+
+    /// Bit derinliği dizininin (0 = 8, 1 = 10, 2 = 12 bpc) skaler bit maskeli girişleri
+    /// (SLB; [`crate::dsp::scalar::lf::loop_filter_bits_table`]). Kurulum, bir bit
+    /// derinliğinin `loop_filter_sb` yuvaları skaler kaldığında `bits` için kullanır.
+    #[must_use]
+    pub const fn skaler_bit_tablosu(bd: usize) -> [[LoopFilterBitsFn; 2]; 2] {
+        match bd {
+            0 => scalar::loop_filter_bits_table::<8>(),
+            1 => scalar::loop_filter_bits_table::<10>(),
+            _ => scalar::loop_filter_bits_table::<12>(),
         }
     }
 

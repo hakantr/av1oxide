@@ -849,6 +849,14 @@ impl DspDispatch {
         for bd in 0..3 {
             self.tables[bd].lf.bits = self.lf_bit_tablosu(bd, &lf_kazanan[bd]);
         }
+        // SLB: hiçbir `loop_filter_sb` yuvası NEON ile kurulmadıysa (NEON'suz kurulum)
+        // skaler bit maskeli girişler; kısmi NEON kurulumu bayt maskeli yolda kalır.
+        #[cfg(target_arch = "aarch64")]
+        for (bd, &n) in lf_neon.iter().enumerate() {
+            if n == 0 {
+                self.tables[bd].lf.bits = Some(LoopFilterDsp::skaler_bit_tablosu(bd));
+            }
+        }
         // NEON: dört `loop_filter_sb` yuvası NEON ile kurulduysa bit maskeli girişler
         // (bayt maskesine açma ve geçici tampon olmadan, dav1d `vmask` düzeni).
         #[cfg(target_arch = "aarch64")]
@@ -895,8 +903,8 @@ impl DspDispatch {
     }
 
     /// Bit maskeli `loop_filter` girişleri: her yuva, `loop_filter_sb` yuvasını kuran
-    /// düzeyin bit girişini alır; herhangi bir yuvanın kazananı yoksa (ya da düzey
-    /// belirteci yoksa) `None` (bayt maskesine açma yolu).
+    /// düzeyin bit girişini alır; skaler kalan yuva skaler bit girişini (SLB) alır. Düzey
+    /// belirteci yoksa `None` (bayt maskesine açma yolu).
     #[cfg(target_arch = "x86_64")]
     #[allow(clippy::needless_range_loop)]
     fn lf_bit_tablosu(
@@ -932,6 +940,8 @@ impl DspDispatch {
                             _ => x86::lf16_avx512::loop_filter_bits_table::<12>(t),
                         }
                     }
+                    // SLB: yuva skaler kaldıysa skaler bit maskeli giriş (bayta açma yok).
+                    0 => LoopFilterDsp::skaler_bit_tablosu(bd),
                     _ => return None,
                 }[plane][dir];
                 out.get_or_insert([[f; 2]; 2])[plane][dir] = f;
