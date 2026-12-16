@@ -32,22 +32,8 @@ use crate::entropy::msac::{MsacContext, ctx_norm_fast, ctx_norm_yaprak, ctx_refi
 /// Şerit dizinleri `0..16`.
 const SERIT16: [u16; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
 
-/// Skaler sıralı sembol araması, aralık doğrulaması ve normalizasyon (`msac.c:126-165`).
-/// Bozuk aralıkta durumu değiştirmeden `None` döner.
-#[inline(always)]
-fn sembol_ara<const N: usize>(
-    s: &mut MsacContext<'_>,
-    cdf: &[u16; N],
-    nsym: usize,
-) -> Option<usize> {
-    let (val, new_dif, new_rng) = sembol_bul(s, cdf, nsym)?;
-    ctx_norm_fast(
-        s.buf, &mut s.pos, &mut s.dif, &mut s.rng, &mut s.cnt, new_dif, new_rng,
-    );
-    Some(val)
-}
-
-/// [`sembol_ara`]'nın normalizasyonsuz biçimi: `(val, new_dif, new_rng)`; durum değişmez.
+/// Skaler sıralı sembol araması ve aralık doğrulaması (`msac.c:126-165`), normalizasyonsuz:
+/// `(val, new_dif, new_rng)`; durum değişmez. Bozuk aralıkta `None`.
 #[inline(always)]
 fn sembol_bul<const N: usize>(
     s: &MsacContext<'_>,
@@ -79,14 +65,56 @@ fn sembol_bul<const N: usize>(
     Some((val, new_dif, new_rng))
 }
 
+/// Dalsız arama, `nsym <= 3` (`adapt4` / `hi_tok`): üç `v_i` bağımsız hesaplanır, `val` ilk başarısız
+/// karşılaştırmaya kadarki önek uzunluğudur (sıralı aramanın ilk-başarısızlık anlamı; CDF tekdüze
+/// olmasa da aynı). `i >= nsym` için `v_i = 0` (karşılaştırma hep başarısız, `vs[nsym] = 0`).
+#[inline(always)]
+fn sembol_bul3<const N: usize>(
+    s: &MsacContext<'_>,
+    cdf: &[u16; N],
+    nsym: usize,
+) -> Option<(usize, u64, u32)> {
+    let c = (s.dif >> 48) as u32;
+    let r = s.rng >> 8;
+    let vh = |i: usize| -> u32 {
+        let ham = ((r.wrapping_mul(u32::from(cdf[i] >> 6))) >> 1)
+            .wrapping_add((nsym.wrapping_sub(i) as u32) << 2);
+        if i < nsym { ham } else { 0 }
+    };
+    let (v0, v1, v2) = (vh(0), vh(1), vh(2));
+    let b0 = c < v0;
+    let b1 = b0 & (c < v1);
+    let b2 = b1 & (c < v2);
+    let val = usize::from(b0) + usize::from(b1) + usize::from(b2);
+    let u = if b1 {
+        if b2 { v2 } else { v1 }
+    } else if b0 {
+        v0
+    } else {
+        s.rng
+    };
+    let v = if b1 {
+        if b2 { 0 } else { v2 }
+    } else if b0 {
+        v1
+    } else {
+        v0
+    };
+    let (new_dif, new_rng) = s.symbol_interval(u, v)?;
+    Some((val, new_dif, new_rng))
+}
+
+/// `adapt4` / `hi_tok` (`MAX_SYM <= 3`): dalsız arama ([`sembol_bul3`]); lo_tok / hi_tok döngüsündeki
+/// `val`'e bağlı tahmin edilemeyen arama dalları kalkar.
 #[inline(always)]
 fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
     s: &mut MsacContext<'_>,
     cdf: &mut [u16; N],
     n_symbols: usize,
 ) -> usize {
+    const { assert!(MAX_SYM <= 3 && N >= 4) };
     let nsym = n_symbols.min(MAX_SYM);
-    let Some(val) = sembol_ara(s, cdf, nsym) else {
+    let Some((val, new_dif, new_rng)) = sembol_bul3(s, cdf, nsym) else {
         return 0;
     };
     if s.allow_update_cdf {
@@ -105,6 +133,9 @@ fn adapt_symbol_fixed<const N: usize, const MAX_SYM: usize>(
         }
         cdf[nsym] = (count + u32::from(count < 32)) as u16;
     }
+    ctx_norm_fast(
+        s.buf, &mut s.pos, &mut s.dif, &mut s.rng, &mut s.cnt, new_dif, new_rng,
+    );
     val
 }
 
