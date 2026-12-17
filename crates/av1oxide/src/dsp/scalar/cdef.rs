@@ -310,8 +310,13 @@ fn filter_bpc<const BPC: u32>(
     // aynıdır (gerçek akışlarda 8 ve 10 bpc'de her zaman); o zaman dolgu `DOLGU16` olur.
     let kisa = dokunus.iter().all(|d| (16384i32 >> d.kayma) >= d.esik);
     // Dolgu: tampon önce baştan sona dolgu değeri; okunabilen bölgeler satır satır kopyalanır.
-    // Yukarıdaki denetimler her satır diliminin sınır içinde olduğunu gösterir.
-    let mut tmp = [if kisa { DOLGU16 } else { TMP_FILL }; TMP_BUF_LEN];
+    // Yukarıdaki denetimler her satır diliminin sınır içinde olduğunu gösterir. `DOLGU16`nın iki
+    // baytı eşit olduğundan ilk doldurma derleyicide bayt doldurmaya (memset) iner; vektörsüz
+    // derlemede 144 tek tek 16 bitlik yazma döngüsü kalkar.
+    let mut tmp = [DOLGU16; TMP_BUF_LEN];
+    if !kisa {
+        tmp.fill(TMP_FILL);
+    }
     let kenar = (x_start + 2) as usize * bpp;
     if has_top {
         for row in 0..2usize {
@@ -387,8 +392,9 @@ impl Dokunus {
     };
 }
 
-/// [`satirlar16`] için dolgu değeri (bkz. eşdeğerlik koşulu).
-const DOLGU16: i16 = -16384;
+/// [`satirlar16`] için dolgu değeri (bkz. eşdeğerlik koşulu): `0xBFBF` = −16449. İki baytı eşit
+/// (tampon doldurma bayt doldurmasına iner) ve `|dolgu| ≥ 16384`.
+const DOLGU16: i16 = i16::from_ne_bytes([0xBF, 0xBF]);
 
 /// [`Dokunus`]un `i16` şeritli gövde biçimi.
 #[derive(Clone, Copy)]
@@ -502,12 +508,12 @@ fn satirlar<const BPC: u32, const W: usize, const KIRP: bool>(
 /// min/maks (SSE2'de doğrudan komutlar); doygun işlem yok (skaler derlemede de ucuz).
 ///
 /// Bit düzeyinde eşdeğerlik (çağıran her dokunuşta `16384 >> kayma ≥ esik` denetler ve
-/// dolguyu `DOLGU16 = −16384` yazar):
-/// - Piksel `[0, 4095]`, dolgu −16384: her fark `[−20479, 4095]`, taşmaz. Gerçek piksel
+/// dolguyu `DOLGU16 = −16449` yazar):
+/// - Piksel `[0, 4095]`, dolgu −16449: her fark `[−20544, 4095]`, taşmaz. Gerçek piksel
 ///   farkı eski gövdeyle aynıdır.
-/// - Dolgu farkı `|fark| ≥ 16384`; `|fark| >> kayma ≥ 16384 >> kayma ≥ esik` olduğundan sınır
-///   0'a, kısıtlanmış değer 0'a iner. Eski gövdede de (dolgu `i16::MIN`, `i32` fark) aynı.
-/// - Kırpmada dolgu `u16` olarak 49152 (en küçükten), `i16` olarak −16384 (en büyükten)
+/// - Dolgu farkı `|fark| ≥ 16449 ≥ 16384`; `|fark| >> kayma ≥ 16384 >> kayma ≥ esik` olduğundan
+///   sınır 0'a, kısıtlanmış değer 0'a iner. Eski gövdede de (dolgu `i16::MIN`, `i32` fark) aynı.
+/// - Kırpmada dolgu `u16` olarak 49087 (en küçükten), `i16` olarak −16449 (en büyükten)
 ///   dışarıda kalır; eski dolgu da öyleydi.
 /// - Toplam `≤ 12 · 4 · esik` (`esik ≤ 15 << 4`) `i16`ya sığar; merkez + yuvarlanmış toplam da.
 /// - `kayma < 15` (koşuldan, `esik ≥ 1`): `i16` kaydırma tanımlı.
