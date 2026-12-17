@@ -239,11 +239,10 @@ pub(super) fn bool_adapt_neon(s: &mut MsacContext<'_>, cdf: &mut [u16; 2]) -> u3
         let count = u32::from(cdf[1]);
         let rate = (4 + (count >> 4)).min(31);
         let c0_i = c0 as i32;
-        cdf[0] = if bit != 0 {
-            (c0_i + ((32768 - c0_i) >> rate)) as u16
-        } else {
-            (c0_i - (c0_i >> rate)) as u16
-        };
+        // Dalsız: `asagi + bit · (yukari − asagi)`.
+        let yukari = c0_i + ((32768 - c0_i) >> rate);
+        let asagi = c0_i - (c0_i >> rate);
+        cdf[0] = (asagi + (bit as i32) * (yukari - asagi)) as u16;
         cdf[1] = (count + u32::from(count < 32)) as u16;
     }
 
