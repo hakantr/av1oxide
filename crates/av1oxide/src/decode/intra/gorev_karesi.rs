@@ -1300,7 +1300,12 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                                 kanca.cdf(&v);
                                 self.on_bitti.store(true, Ordering::Release);
                             }
-                            *kilit = None;
+                            // Ön geçiş durumu biter: MV ızgarası havuza döner (kare başına yeniden ayrılmaz).
+                            if let Some(bitmis) = kilit.take()
+                                && !self.sinirli
+                            {
+                                self.havuz.put_tile_mv_grid(bitmis.refmvs.grid);
+                            }
                         }
                         Ok(son)
                     }))
@@ -2219,8 +2224,16 @@ pub(super) fn kare_coz<'g>(
         yaz_tepe,
         yatan_tepe,
         karo_sonu_yapildi,
+        on_is,
         ..
     } = graf;
+    // Güncelleme karosunun ayrıştırma ön geçişi durumu (`on_is`): ızgarası kare başına yeniden
+    // ayrılmasın diye havuza döner.
+    if let Some(isi) = on_is.into_inner() {
+        if !butce.has_limit() {
+            pool.buf_pool().put_tile_mv_grid(isi.refmvs.grid);
+        }
+    }
     let Sahip { dec, suz } = sahip.into_inner();
     let (yaz_tepe, yatan_tepe) = (yaz_tepe.into_inner(), yatan_tepe.into_inner());
     let karo_sonu_yapildi = karo_sonu_yapildi.into_inner();
