@@ -357,12 +357,29 @@ impl BitDepthDsp {
     /// 8 bpc MC `put`/`prep` doğrudan çağrı belirteci (bkz. alan belgesi).
     #[must_use]
     pub(crate) const fn mc_paketli8(&self) -> Option<Avx512IclToken> {
-        self.mc_paketli8
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.mc_paketli8
+        }
+        // AVX512ICL yalnız x86_64'te: derleme zamanı sabiti, ICL kopyaları ikiliden düşer.
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = self.mc_paketli8;
+            None
+        }
     }
 
     /// 10/12 bpc `mc`/`mct` yuvaları AVX512ICL ise belirteç (`mc_paketli16` alanı).
     pub(crate) const fn mc_paketli16(&self) -> Option<Avx512IclToken> {
-        self.mc_paketli16
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.mc_paketli16
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = self.mc_paketli16;
+            None
+        }
     }
 
     /// 8 ya da 10/12 bpc doğrudan MC belirteçlerinden biri varsa `true` (AVX512ICL
@@ -370,7 +387,7 @@ impl BitDepthDsp {
     #[must_use]
     #[inline(always)]
     pub(crate) const fn mc_icl(&self) -> bool {
-        self.mc_paketli8.is_some() | self.mc_paketli16.is_some()
+        self.mc_paketli8().is_some() | self.mc_paketli16().is_some()
     }
 
     /// Loop restoration ailesi (`Dav1dLoopRestorationDSPContext`).
