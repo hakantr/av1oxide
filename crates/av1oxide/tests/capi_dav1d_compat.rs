@@ -3150,7 +3150,7 @@ fn capi_install_prefix_transactional_preserves_existing_on_conflict() {
     let _ = std::fs::remove_dir_all(&scratch_dir);
 }
 
-/// `6.F.5` (`P3`): `RLIMIT_FSIZE = 16 KiB` altında `install_capi_prefix` kopyalama ortasında
+/// `6.F.5` (`P3`): `RLIMIT_FSIZE = 1 MiB` altında `install_capi_prefix` kopyalama ortasında
 /// yazma hatasına düştüğünde kısmi `.av1oxide_stage_*` dosyalarını temizlemeli ve mevcut
 /// kurulumu bayt-birebir korumalıdır.
 #[cfg(unix)]
@@ -3206,7 +3206,10 @@ fn capi_install_prefix_rlimit_fsize_cleans_partial_stage_files() {
     std::fs::write(&sentinel_keep, b"SENTINEL_RLIMIT_KEEP").unwrap();
 
     // 2. Doğrudan derlenmiş `install_capi_prefix` ikilisini `SIGXFSZ` yoksayılı ve
-    //    `RLIMIT_FSIZE = 16 KiB` (`ulimit -f 32` * 512 B) ile çalıştır.
+    //    `RLIMIT_FSIZE = 1 MiB` (`ulimit -f 2048` * 512 B) ile çalıştır. Sınır, kurucunun
+    //    çağırdığı güncel `cargo rustc`'nin yeniden yazdığı dep-info (`.d`, kaynakların mutlak
+    //    yolları; uzun yollu çalışma ağacında > 16 KiB) sığacak, sahnelenen kütüphaneler (MB
+    //    düzeyi) sığmayacak biçimde seçilir: hata yol uzunluğundan bağımsız olarak sahnelemede doğar.
     let cargo_target_base = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
         .map(|p| {
@@ -3230,7 +3233,7 @@ fn capi_install_prefix_rlimit_fsize_cleans_partial_stage_files() {
         .current_dir(workspace_root)
         .args([
             "-c",
-            "trap '' XFSZ; ulimit -f 32; exec \"$1\" \"$2\" --target-dir \"$3\"",
+            "trap '' XFSZ; ulimit -f 2048; exec \"$1\" \"$2\" --target-dir \"$3\"",
             "sh",
         ])
         .arg(&bin_path)
@@ -3242,7 +3245,7 @@ fn capi_install_prefix_rlimit_fsize_cleans_partial_stage_files() {
     let limited_stderr = String::from_utf8_lossy(&limited.stderr);
     assert!(
         !limited.status.success(),
-        "16 KiB RLIMIT_FSIZE altında kurulum başarısız olmalı"
+        "1 MiB RLIMIT_FSIZE altında kurulum başarısız olmalı"
     );
     assert!(
         limited_stderr.contains("sahnelenemedi"),
