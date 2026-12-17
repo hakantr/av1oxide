@@ -2494,8 +2494,8 @@ impl DecodeBufPool {
             max_u8_vecs,
             max_segmap_vecs,
             max_tmvs_vecs,
-            max_tile_grids: 4 * ((n_threads + 3) / 4).clamp(1, 4) * 4,
-            max_cached_cells: ((8192 / 4) * (4352 / 4)) * ((n_threads + 3) / 4).clamp(1, 4),
+            max_tile_grids: 4 * n_threads.div_ceil(4).clamp(1, 4) * 4,
+            max_cached_cells: ((8192 / 4) * (4352 / 4)) * n_threads.div_ceil(4).clamp(1, 4),
             inner: crate::sync::Mutex::new(BufPoolInner {
                 work_bufs: Vec::new(),
                 u8_vecs: Vec::new(),

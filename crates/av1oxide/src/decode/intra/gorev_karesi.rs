@@ -2229,10 +2229,10 @@ pub(super) fn kare_coz<'g>(
     } = graf;
     // Güncelleme karosunun ayrıştırma ön geçişi durumu (`on_is`): ızgarası kare başına yeniden
     // ayrılmasın diye havuza döner.
-    if let Some(isi) = on_is.into_inner() {
-        if !butce.has_limit() {
-            pool.buf_pool().put_tile_mv_grid(isi.refmvs.grid);
-        }
+    if let Some(isi) = on_is.into_inner()
+        && !butce.has_limit()
+    {
+        pool.buf_pool().put_tile_mv_grid(isi.refmvs.grid);
     }
     let Sahip { dec, suz } = sahip.into_inner();
     let (yaz_tepe, yatan_tepe) = (yaz_tepe.into_inner(), yatan_tepe.into_inner());
