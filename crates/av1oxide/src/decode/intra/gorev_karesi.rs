@@ -196,16 +196,18 @@ pub(crate) fn d1_acik() -> bool {
 }
 
 /// D1 eşiği: sıkıştırılmış kare baytı (karo verilerinin toplamı) x bölen >= kare pikseli (genişlik x
-/// yükseklik) ise D1 (`AV1OXIDE_D1_ESIK`, `0` = hep). Bölen 256 (8K karede yaklaşık 130 KB) ölçümle
-/// seçildi: ayrıştırma ağır kareler (sepe) kazanır, hafif kareler (itec, kare başına <= 28 KB) ayrı
-/// ayrıştırma görevinden kazanmaz ve D1 her karede açıkken +3,5% yavaşlar.
+/// yükseklik) ise D1 (`AV1OXIDE_D1_ESIK`, `0` = hep). Bölen 96 (8K karede yaklaşık 345 KB) ölçümle
+/// seçildi (8K, ort. ms; D1 kapalı / 256 / 128 / 96): sepe 1523 / 1209 / 1229 / 1350, itec 715 / 724 /
+/// 722 / 712, jellyfin sdr 793 / 809 / 802 / 794, hdr 691 / 695 / 695 / 688. 96'dan büyük bölenler
+/// itec ve jellyfin'de D1 kapalıya göre anlamlı yavaşlar (hafif karelerde ayrı ayrıştırma görevi
+/// kritik yolu uzatır); 96 bu akışlarda nötr kalır ve ayrıştırma ağır karelerde (sepe) kazandırır.
 fn d1_esik() -> usize {
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *K.get_or_init(|| {
         std::env::var("AV1OXIDE_D1_ESIK")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(256)
+            .unwrap_or(96)
     })
 }
 
