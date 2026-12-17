@@ -125,6 +125,14 @@ pub(crate) struct Zamanlayici {
     yeniden_atilan: AtomicUsize,
 }
 
+/// Yardımcı hazır görev yokken (bekleyenler varken) çıkmaz, parklar (varsayılan açık;
+/// `AV1OXIDE_PARK=0` kapatır).
+fn yardimci_park() -> bool {
+    use std::sync::OnceLock;
+    static P: OnceLock<bool> = OnceLock::new();
+    *P.get_or_init(|| std::env::var("AV1OXIDE_PARK").as_deref() != Ok("0"))
+}
+
 impl Zamanlayici {
     /// `gorevler` başlangıç kuyruğu (sıralanır), `kalan` toplam görev sayısı.
     pub(crate) fn new(mut gorevler: Vec<Gorev>, kalan: usize) -> Self {
@@ -195,24 +203,31 @@ impl Zamanlayici {
         }
     }
 
-    /// Kilit altında: hazır görev kalmış ve yardımcı tavanı dolmamışsa bir yardımcı atılması gerekir.
-    fn yardimci_gerek<G: Grafik>(&self, k: &Durum, graf: &G) -> bool {
+    /// Kilit altında: kalan hazır görev sayısı kadar (tavana dek) yardımcı atılması gerekir; atılacak
+    /// sayıyı döndürür ve etkin sayısını artırır.
+    fn yardimci_gerek<G: Grafik>(&self, k: &Durum, graf: &G) -> usize {
         let a = self.yardimci_aktif.load(Ordering::Relaxed);
-        if a >= self.yardimci_tavan.load(Ordering::Relaxed) || k.bitti {
-            return false;
+        let tavan = self.yardimci_tavan.load(Ordering::Relaxed);
+        if a >= tavan || k.bitti {
+            return 0;
         }
-        if k.bekleyen.iter().any(|g| graf.hazir(g)) {
-            self.yardimci_aktif.store(a + 1, Ordering::Relaxed);
-            self.yeniden_atilan.fetch_add(1, Ordering::Relaxed);
-            true
-        } else {
-            false
+        let hazir = k.bekleyen.iter().filter(|g| graf.hazir(g)).count();
+        let n = hazir.min(tavan - a);
+        if n > 0 {
+            self.yardimci_aktif.store(a + n, Ordering::Relaxed);
+            self.yeniden_atilan.fetch_add(n, Ordering::Relaxed);
         }
+        n
     }
 
-    /// Elastik yardımcı (M4-E): hazır görev yoksa **park etmeden çıkar** (iş parçacığı başka karenin
-    /// işine serbest kalır); kare sahibinin [`Self::isci`] döngüsü yeni hazır iş çıkınca `at` ile
-    /// yeni yardımcı atar. `at` atılmış yardımcı sayısını [`Self::yardimci_gerek`] ile artırmıştır.
+    /// Elastik yardımcı (M4-E): hiç bekleyen görev kalmadıysa çıkar (iş parçacığı başka karenin işine
+    /// serbest kalır). Bekleyen ama hazır olmayan görev varsa (başka karenin tmvs/piksel/CDF
+    /// ilerlemesi ya da karedeki ayrıştırma bekleniyor) park eder: yeniden atmak ve başka kareye
+    /// geçmek parktan pahalıdır (8K MT ölçümü). Kare bitince (`tamamla` → `notify_all`) ve yeni hazır
+    /// iş çıkınca (`uyandir_gerekirse`) uyanır; kare sahibi hiçbir yardımcıya bağlı olmadığından park
+    /// ilerlemeyi kilitleyemez. `AV1OXIDE_PARK=0` eski davranışı (hazır iş yoksa çık) geri getirir.
+    /// Kare sahibinin [`Self::isci`] döngüsü yeni hazır iş çıkınca `at` ile yeni yardımcı atar. `at`
+    /// atılmış yardımcı sayısını [`Self::yardimci_gerek`] ile artırmıştır.
     pub(crate) fn yardimci<G: Grafik>(&self, graf: &G, isci: &mut G::Isci, at: &dyn Fn()) {
         let mut k = self.kilit.lock();
         loop {
@@ -220,12 +235,27 @@ impl Zamanlayici {
                 break;
             }
             let Some(i) = k.bekleyen.iter().position(|g| graf.hazir(g)) else {
+                if yardimci_park() && !k.bekleyen.is_empty() {
+                    // Bekleyen ama hazır olmayan görev var (ör. referans ilerlemesi ya da ayrıştırma):
+                    // çıkmadan park (yardımcıyı yeniden atmak ve başka kareye geçmekten ucuz; ölçüm).
+                    self.uyandiriliyor.store(false, Ordering::SeqCst);
+                    fence(Ordering::SeqCst);
+                    if k.bitti || k.bekleyen.iter().any(|g| graf.hazir(g)) {
+                        continue;
+                    }
+                    self.bosta.fetch_add(1, Ordering::Relaxed);
+                    k = self.cv.wait(k);
+                    self.bosta.fetch_sub(1, Ordering::Relaxed);
+                    self.uyandiriliyor.store(false, Ordering::SeqCst);
+                    fence(Ordering::SeqCst);
+                    continue;
+                }
                 break;
             };
             let g = k.bekleyen.remove(i);
             let daha = self.yardimci_gerek(&k, graf);
             drop(k);
-            if daha {
+            for _ in 0..daha {
                 at();
             }
             let mut sira = Some(g);
@@ -260,7 +290,7 @@ impl Zamanlayici {
             if let Some(i) = k.bekleyen.iter().position(|g| graf.hazir(g)) {
                 let g = k.bekleyen.remove(i);
                 let daha = self.yardimci_gerek(&k, graf);
-                if daha {
+                for _ in 0..daha {
                     at();
                 }
                 // dav1d `unlock_and_signal`: başka hazır görev varsa bir işçi daha uyandır.
