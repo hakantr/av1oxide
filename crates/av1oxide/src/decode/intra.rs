@@ -2459,6 +2459,11 @@ pub(crate) struct DecodeBufPool {
     max_u8_vecs: usize,
     max_segmap_vecs: usize,
     max_tmvs_vecs: usize,
+    /// Karo MV ızgarası önbelleği: en çok öğe sayısı ve toplam hücre (kareler arası hatta uçuştaki
+    /// bütün karelerin ızgaraları kare sonunda geri döner; sığmayan ızgara her karede yeniden
+    /// ayrılır ve iş parçacığı arenaları arasında dolaşır).
+    max_tile_grids: usize,
+    max_cached_cells: usize,
     inner: crate::sync::Mutex<BufPoolInner>,
 }
 
@@ -2489,6 +2494,8 @@ impl DecodeBufPool {
             max_u8_vecs,
             max_segmap_vecs,
             max_tmvs_vecs,
+            max_tile_grids: 4 * ((n_threads + 3) / 4).clamp(1, 4) * 4,
+            max_cached_cells: ((8192 / 4) * (4352 / 4)) * ((n_threads + 3) / 4).clamp(1, 4),
             inner: crate::sync::Mutex::new(BufPoolInner {
                 work_bufs: Vec::new(),
                 u8_vecs: Vec::new(),
@@ -2597,12 +2604,11 @@ impl DecodeBufPool {
             }
             grid
         };
-        // En çok dört boş karo ızgarası, toplamda bir 8K kare kadar 4×4 hücre.
-        const MAX_CACHED_CELLS: usize = (8192 / 4) * (4352 / 4);
+        // Önbellek, uçuştaki kare sayısı (iş parçacığı sayısından) kadar 8K kare 4×4 hücresine kadar.
         let mut g = self.inner.lock();
         let cached_cells = g.tile_mv_grids.iter().map(Vec::capacity).sum::<usize>();
-        if g.tile_mv_grids.len() < 4
-            && grid.capacity() <= MAX_CACHED_CELLS.saturating_sub(cached_cells)
+        if g.tile_mv_grids.len() < self.max_tile_grids
+            && grid.capacity() <= self.max_cached_cells.saturating_sub(cached_cells)
             && g.tile_mv_grids.try_reserve(1).is_ok()
         {
             g.tile_mv_grids.push(grid);
