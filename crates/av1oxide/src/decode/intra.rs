@@ -2472,22 +2472,22 @@ impl DecodeBufPool {
         let max_work_bufs = if n_threads <= 1 {
             2
         } else {
-            n_threads.clamp(2, 4)
+            (n_threads / 2).clamp(2, 8)
         };
         let max_u8_vecs = if n_threads <= 1 {
             6
         } else {
-            (n_threads * 3 / 2).clamp(6, 12)
+            (n_threads * 3 / 2).clamp(6, 24)
         };
         let max_segmap_vecs = if n_threads <= 1 {
             4
         } else {
-            n_threads.clamp(4, 8)
+            n_threads.clamp(4, 16)
         };
         let max_tmvs_vecs = if n_threads <= 1 {
             2
         } else {
-            n_threads.clamp(2, 4)
+            n_threads.clamp(2, 12)
         };
         Self {
             max_work_bufs,
