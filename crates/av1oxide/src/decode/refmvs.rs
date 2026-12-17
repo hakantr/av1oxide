@@ -648,7 +648,7 @@ impl RefMvs {
     }
 
     /// `rp_proj[idx]` (kare dışı indeks varsayılan; tembel kipte pencere gerekirse yüklenir).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "std"))]
     #[inline(always)]
     fn rp_hucre(&self, idx: usize) -> TemporalBlock {
         match &self.rp_tembel {
