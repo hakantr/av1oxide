@@ -188,9 +188,15 @@ fn neon_bit_maskeli_giris_kurulu() {
             "{b:?}: NEON bit maskeli yerel giriş kurulu olmalı"
         );
     }
-    // Skaler tabloda bit girişi yoktur (bayt maskesine açma yolu).
+    // Skaler başlangıç tablosu da bit maskeli girişleri taşır (366ac2a: CPU bayraksız seçim
+    // `install_isa`'yı atladığından skaler bit girişleri doğrudan skaler tabloya kurulur).
     let s = DspDispatch::select(CpuFlags::NONE);
-    assert!(s.for_bit_depth(BitDepth::Eight).lf().bits.is_none());
+    for b in [BitDepth::Eight, BitDepth::Ten, BitDepth::Twelve] {
+        assert!(
+            s.for_bit_depth(b).lf().bits.is_some(),
+            "{b:?}: skaler tabloda bit maskeli giriş kurulu olmalı"
+        );
+    }
 }
 
 #[cfg(target_arch = "aarch64")]
