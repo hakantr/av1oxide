@@ -126,6 +126,9 @@ pub mod cdef;
 pub mod fg;
 pub mod fg_tables;
 pub mod ipred;
+/// 8 bpc küçük blok DC/V/H hızlı yolu (x86 giriş katmanı; sözleşmeden önce).
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod ipred_kucuk;
 pub mod ipred_tables;
 pub mod itx;
 pub mod itx_tables;

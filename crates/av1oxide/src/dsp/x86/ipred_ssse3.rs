@@ -2343,6 +2343,20 @@ macro_rules! ssse3_angular_entry {
             bit_depth: BitDepth,
             bitdepth_max: u16,
         ) {
+            // Küçük blok (w ≤ 8) DC/V/H ailesi: sözleşme ve çekirdekten önce güvenli
+            // hızlı yol (`dsp::ipred_kucuk`); kapsam dışında hiçbir şey yazmaz.
+            if crate::dsp::ipred_kucuk::kucuk_8b(
+                $mode,
+                dst,
+                dst_stride,
+                edge,
+                width,
+                height,
+                bit_depth,
+                bitdepth_max,
+            ) {
+                return;
+            }
             if !angular_sozlesmesi::<8>(
                 $mode,
                 dst.len(),

@@ -2517,6 +2517,20 @@ macro_rules! avx512_angular_entry {
             bit_depth: BitDepth,
             bitdepth_max: u16,
         ) {
+            // Küçük blok (w ≤ 8) DC/V/H ailesi: sözleşme ve çekirdekten önce güvenli
+            // hızlı yol (`dsp::ipred_kucuk`); kapsam dışında hiçbir şey yazmaz.
+            if crate::dsp::ipred_kucuk::kucuk_8b(
+                $mode,
+                dst,
+                dst_stride,
+                edge,
+                width,
+                height,
+                bit_depth,
+                bitdepth_max,
+            ) {
+                return;
+            }
             if !angular_sozlesmesi::<8>(
                 $mode,
                 dst.len(),
@@ -2541,9 +2555,6 @@ macro_rules! avx512_angular_entry {
                     bit_depth,
                     bitdepth_max,
                 );
-                return;
-            }
-            if fast_pred_small_8b($mode, dst, dst_stride, edge, width, height) {
                 return;
             }
             let call_fn = $call;
@@ -2743,114 +2754,6 @@ fn call_filter(
     _mh: usize,
 ) {
     ipred_filter_avx512_giris(dst, s, e, w, h, a);
-}
-
-#[inline(always)]
-fn sum_bytes_small(src: &[u8]) -> u32 {
-    let mut s = 0u32;
-    for &b in src {
-        s += u32::from(b);
-    }
-    s
-}
-
-#[inline(always)]
-fn splat_small_gpr(dst: &mut [u8], stride: usize, width: usize, height: usize, dc: u8) {
-    let dst = &mut dst[..(height - 1) * stride + width];
-    let mut off = 0usize;
-    if width == 4 {
-        let pat = (u32::from(dc) * 0x0101_0101).to_ne_bytes();
-        for _ in 0..height {
-            dst[off..off + 4].copy_from_slice(&pat);
-            off += stride;
-        }
-    } else {
-        let pat = (u64::from(dc) * 0x0101_0101_0101_0101).to_ne_bytes();
-        for _ in 0..height {
-            dst[off..off + 8].copy_from_slice(&pat);
-            off += stride;
-        }
-    }
-}
-
-#[inline(always)]
-fn fast_pred_small_8b(
-    mode: IntraPredMode,
-    dst: &mut [u8],
-    dst_stride: usize,
-    edge: Edge<'_>,
-    width: usize,
-    height: usize,
-) -> bool {
-    match mode {
-        IntraPredMode::Dc if width <= 8 && height <= 8 => {
-            let top = &edge.bytes[edge.topleft + 1..edge.topleft + 1 + width];
-            let left = &edge.bytes[edge.topleft - height..edge.topleft];
-            let mut dc =
-                sum_bytes_small(top) + sum_bytes_small(left) + ((width + height) as u32 >> 1);
-            dc >>= (width + height).trailing_zeros();
-            if width != height {
-                dc = ((u64::from(dc) * 0x5556u64) >> 16) as u32;
-            }
-            splat_small_gpr(dst, dst_stride, width, height, dc as u8);
-            true
-        }
-        IntraPredMode::Vert if width <= 8 => {
-            let top = &edge.bytes[edge.topleft + 1..edge.topleft + 1 + width];
-            let dst = &mut dst[..(height - 1) * dst_stride + width];
-            let mut off = 0usize;
-            if width == 4 {
-                let pat: [u8; 4] = top[..4].try_into().unwrap();
-                for _ in 0..height {
-                    dst[off..off + 4].copy_from_slice(&pat);
-                    off += dst_stride;
-                }
-            } else {
-                let pat: [u8; 8] = top[..8].try_into().unwrap();
-                for _ in 0..height {
-                    dst[off..off + 8].copy_from_slice(&pat);
-                    off += dst_stride;
-                }
-            }
-            true
-        }
-        IntraPredMode::Hor if width <= 8 => {
-            let left = &edge.bytes[edge.topleft - height..edge.topleft];
-            let dst = &mut dst[..(height - 1) * dst_stride + width];
-            let mut off = 0usize;
-            if width == 4 {
-                for &b in left.iter().rev() {
-                    let pat = (u32::from(b) * 0x0101_0101).to_ne_bytes();
-                    dst[off..off + 4].copy_from_slice(&pat);
-                    off += dst_stride;
-                }
-            } else {
-                for &b in left.iter().rev() {
-                    let pat = (u64::from(b) * 0x0101_0101_0101_0101).to_ne_bytes();
-                    dst[off..off + 8].copy_from_slice(&pat);
-                    off += dst_stride;
-                }
-            }
-            true
-        }
-        IntraPredMode::LeftDc if width <= 8 && height <= 8 => {
-            let left = &edge.bytes[edge.topleft - height..edge.topleft];
-            let dc = (sum_bytes_small(left) + (height as u32 >> 1)) >> height.trailing_zeros();
-            splat_small_gpr(dst, dst_stride, width, height, dc as u8);
-            true
-        }
-        IntraPredMode::TopDc if width <= 8 => {
-            let top = &edge.bytes[edge.topleft + 1..edge.topleft + 1 + width];
-            let dc = (sum_bytes_small(top) + (width as u32 >> 1)) >> width.trailing_zeros();
-            splat_small_gpr(dst, dst_stride, width, height, dc as u8);
-            true
-        }
-        IntraPredMode::Dc128 if width <= 8 => {
-            splat_small_gpr(dst, dst_stride, width, height, 128u8);
-            true
-        }
-        _ => false,
-    }
 }
 
 avx512_angular_entry!(ipred_dc_avx512, IntraPredMode::Dc, call_dc);
