@@ -117,6 +117,10 @@ pub(super) struct TileTape {
     /// Geçiş 2 okuma imleci (`coefs`).
     pub rd: usize,
     /// Geçiş 2 kayıt imleci (`recs`; satır satır yeniden oynatmada sürer).
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
     pub ri: usize,
     /// Sabit kapasite (`Some`): tamponlar bir kez tam boyda ayrılır, büyümez; aşım hata verir.
     sabit: Option<BantKapasitesi>,
@@ -859,14 +863,11 @@ impl<'a> Dec<'a> {
         reset_context(&mut self.blocks.left, keyframe);
         self.blocks.left_pal = [[[0u16; 8]; 3]; 32];
         self.blocks.left_pal_uv_sz = [0u8; 32];
-        loop {
-            let Some(rec) = self
-                .tape
-                .as_ref()
-                .and_then(|t| (t.ri < n).then(|| t.recs[t.ri]))
-            else {
-                break;
-            };
+        while let Some(rec) = self
+            .tape
+            .as_ref()
+            .and_then(|t| (t.ri < n).then(|| t.recs[t.ri]))
+        {
             if rec.by as usize >> self.sb_shift != sby {
                 break;
             }

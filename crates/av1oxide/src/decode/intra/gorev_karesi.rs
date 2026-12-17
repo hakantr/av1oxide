@@ -209,6 +209,16 @@ fn d1_esik() -> usize {
     })
 }
 
+/// D1'e uygun ayrıştırma ağırlıklı kare mi (`bayt` sıkıştırılmış kare verisi, `px` kare pikseli; ortam
+/// anahtarı ve eşik)? Kare kabulünde (`decoder`) uçuştaki kare sınırı için de kullanılır.
+pub(crate) fn d1_agir_kare(bayt: usize, px: usize) -> bool {
+    if !d1_acik() {
+        return false;
+    }
+    let bolen = d1_esik();
+    bolen == 0 || bayt.saturating_mul(bolen) >= px
+}
+
 /// Kip `3`: CDF zinciri üreten kareler yalnız eski yolun iki geçişli bölünmesi (büyük, az karolu
 /// kareler) devredeyse eski yolda; ötekiler grafikte.
 pub(crate) fn m4e_iki_gecise_birak() -> bool {
@@ -2280,12 +2290,10 @@ pub(super) fn kare_coz<'g>(
         && !butce.has_limit()
         && m4e_tmvs_satir()
         && !tmvs.lock().is_empty()
-        && {
-            let bayt: usize = tiles.iter().map(|t| t.len()).sum();
-            let px = (hdr.width[0] as usize).saturating_mul(hdr.height as usize);
-            let bolen = d1_esik();
-            bolen == 0 || bayt.saturating_mul(bolen) >= px
-        };
+        && d1_agir_kare(
+            tiles.iter().map(|t| t.len()).sum(),
+            (hdr.width[0] as usize).saturating_mul(hdr.height as usize),
+        );
     for (t, bilgi) in bilgiler.into_iter().enumerate() {
         if d1 {
             ilk.push(Gorev {

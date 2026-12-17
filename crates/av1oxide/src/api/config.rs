@@ -220,6 +220,10 @@ impl Config {
     /// - `max_frame_delay == 0`: `n_tc = effective_threads()` için
     ///   `n_tc < 50 ? FC_LUT[n_tc - 1] : 8` (`ceil(sqrt(n_tc))`, `1..=8`).
     /// - `max_frame_delay >= 1`: `max_frame_delay.min(effective_threads()).max(1)`.
+    ///
+    /// Bu değer dav1d ile birebir kalır (C-ABI `get_frame_delay`, kapasite hesapları). Görev grafiği
+    /// D1 ayrıştırma kipindeki ağır kareler için kabuldeki uçuş sınırı ayrıdır:
+    /// [`Self::d1_ucus_siniri`].
     #[must_use]
     pub fn effective_frame_delay(&self) -> usize {
         const FC_LUT: [usize; 49] = [
@@ -238,7 +242,32 @@ impl Config {
             self.max_frame_delay.min(n_tc).max(1)
         }
     }
+
+    /// Kare kabulündeki eşzamanlı çözülen kare sınırı. Varsayılan olarak
+    /// [`Self::effective_frame_delay`]; **yalnız varsayılan yolda** (`max_frame_delay == 0`,
+    /// `allocation_limit` yok) ve kare D1 ayrıştırma kipine uygun ağırlıktaysa (`d1_agir`) ve
+    /// `n_fc >= `[`D1_UCUS_ASGARI`] ise `n_fc - 1`: D1 ayrıştırmayı öne aldığı için aynı anda
+    /// canlı kare durumu (MV ızgarası, süzgeç meta verisi, karo tamponları) artar ve tepe RSS
+    /// dav1d'yi aşardı. Ölçüm (sepe 8K, 16 iş parçacığı, D1 açık, n_fc 4): RSS 1,36 GB (dav1d
+    /// 1,33 GB), `n_fc - 1 = 3` ile 1,23 GB; süre 1,19 s'den 1,27 s'ye (dav1d 1,28 s); D1 kapalı
+    /// ana dal 1,25 GB ve 1,5 s. Kullanıcı `max_frame_delay` verirse bu kural uygulanmaz.
+    #[must_use]
+    pub fn d1_ucus_siniri(&self, d1_agir: bool) -> usize {
+        let n_fc = self.effective_frame_delay();
+        if d1_agir
+            && self.max_frame_delay == 0
+            && self.allocation_limit.is_none()
+            && n_fc >= D1_UCUS_ASGARI
+        {
+            n_fc - 1
+        } else {
+            n_fc
+        }
+    }
 }
+
+/// [`Config::d1_ucus_siniri`] kuralının en küçük `n_fc` değeri (altında sınır düşürülmez).
+pub(crate) const D1_UCUS_ASGARI: usize = 4;
 
 /// Halka içi filtre bit maskesi (`dav1d` `enum Dav1dInloopFilterType` uyumlu).
 ///
@@ -462,5 +491,48 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(single_fc.effective_frame_delay(), 1);
+    }
+
+    #[test]
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn d1_ucus_siniri_yalniz_varsayilan_yolda_ve_agir_karede_bir_eksik() {
+        use super::D1_UCUS_ASGARI;
+        // 16 iş parçacığı: n_fc = 4 (dav1d FC_LUT), sınır: ağır D1 karesinde 3.
+        let varsayilan = Config {
+            n_threads: 16,
+            max_frame_delay: 0,
+            ..Config::default()
+        };
+        assert_eq!(varsayilan.effective_frame_delay(), 4);
+        assert!(varsayilan.effective_frame_delay() >= D1_UCUS_ASGARI);
+        assert_eq!(varsayilan.d1_ucus_siniri(true), 3);
+        // Hafif kare (D1'e uygun değil): sınır n_fc.
+        assert_eq!(varsayilan.d1_ucus_siniri(false), 4);
+        // Kullanıcı max_frame_delay verirse kural uygulanmaz (ağır kare de olsa).
+        let acik = Config {
+            n_threads: 16,
+            max_frame_delay: 4,
+            ..Config::default()
+        };
+        assert_eq!(acik.effective_frame_delay(), 4);
+        assert_eq!(acik.d1_ucus_siniri(true), 4);
+        // Bellek sınırı varken kural uygulanmaz.
+        let sinirli = Config {
+            n_threads: 16,
+            max_frame_delay: 0,
+            allocation_limit: Some(1 << 30),
+            ..Config::default()
+        };
+        assert_eq!(sinirli.d1_ucus_siniri(true), 4);
+        // n_fc, asgarinin altındaysa (4 iş parçacığı: n_fc = 2) sınır düşmez.
+        let kucuk = Config {
+            n_threads: 4,
+            max_frame_delay: 0,
+            ..Config::default()
+        };
+        assert!(kucuk.effective_frame_delay() < D1_UCUS_ASGARI);
+        assert_eq!(kucuk.d1_ucus_siniri(true), kucuk.effective_frame_delay());
+        // `effective_frame_delay` dav1d ile aynı kalır (kural onu değiştirmez).
+        assert_eq!(varsayilan.effective_frame_delay(), 4);
     }
 }

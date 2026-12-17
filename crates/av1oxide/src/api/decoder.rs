@@ -2707,7 +2707,17 @@ impl Decoder {
             }
             // 2. Uçuş kuyruğundaki aktif çözme görevi sayısı `n_fc` sınırındaysa
             //    en eski uçuş karesini bekleyip emekliye ayır.
-            while self.in_flight.iter().filter(|e| e.is_decode()).count() >= n_fc {
+            //    D1 ayrıştırma kipine uygun ağır karelerde sınır `n_fc - 1` (tepe RSS; bkz.
+            //    `Config::d1_ucus_siniri`).
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+            let d1_agir = crate::decode::intra::d1_agir_kare(
+                groups.iter().map(|g| g.data.len()).sum(),
+                (header.width[0] as usize).saturating_mul(header.height as usize),
+            );
+            #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+            let d1_agir = false;
+            let ucus = self.config.d1_ucus_siniri(d1_agir);
+            while self.in_flight.iter().filter(|e| e.is_decode()).count() >= ucus {
                 self.retire_front_in_flight(true)?;
             }
         }
