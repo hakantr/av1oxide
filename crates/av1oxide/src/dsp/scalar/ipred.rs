@@ -1108,6 +1108,22 @@ macro_rules! angular_wrapper {
             bit_depth: BitDepth,
             bitdepth_max: u16,
         ) {
+            // 8 bpc küçük blok (w ≤ 8) DC/V/H ailesi: genel gövdeden önce güvenli hızlı yol
+            // (`dsp::ipred_kucuk`, saf skaler Rust); kapsam dışında hiçbir şey yazmaz.
+            if BPC == 8
+                && crate::dsp::ipred_kucuk::kucuk_8b(
+                    $mode,
+                    dst,
+                    dst_stride,
+                    edge,
+                    width,
+                    height,
+                    bit_depth,
+                    bitdepth_max,
+                )
+            {
+                return;
+            }
             intra_pred::<BPC>(
                 $mode,
                 dst,

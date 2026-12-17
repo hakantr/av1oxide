@@ -183,13 +183,12 @@ pub(crate) fn kucuk_8b(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dsp::ipred::IntraPredDsp;
+    use crate::dsp::scalar::ipred::intra_pred;
 
-    /// Hızlı yol, kapsadığı her kip/boyutta skaler başvuruyla bit düzeyinde aynıdır ve
+    /// Hızlı yol, kapsadığı her kip/boyutta skaler genel gövdeyle bit düzeyinde aynıdır ve
     /// kapsam dışında hiçbir şey yazmaz.
     #[test]
     fn skaler_baslangicla_ayni() {
-        let skaler = IntraPredDsp::scalar::<8>();
         let kipler = [
             IntraPredMode::Dc,
             IntraPredMode::Vert,
@@ -234,7 +233,10 @@ mod tests {
                     };
                     assert_eq!(yazdi, beklenen, "{kip:?} {w}x{h}");
                     if yazdi {
-                        (skaler.intra_pred[kip as usize])(
+                        // Başvuru: skaler genel gövde (skaler giriş artık bu hızlı yolu
+                        // kendisi kullandığından tablo üzerinden değil, doğrudan).
+                        intra_pred::<8>(
+                            kip,
                             &mut r,
                             stride,
                             e,
