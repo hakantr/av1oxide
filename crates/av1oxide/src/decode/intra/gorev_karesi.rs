@@ -195,6 +195,20 @@ pub(crate) fn d1_acik() -> bool {
     *K.get_or_init(|| std::env::var("AV1OXIDE_D1").as_deref() != Ok("0"))
 }
 
+/// D1 eşiği: sıkıştırılmış kare baytı (karo verilerinin toplamı) x bölen >= kare pikseli (genişlik x
+/// yükseklik) ise D1 (`AV1OXIDE_D1_ESIK`, `0` = hep). Bölen 256 (8K karede yaklaşık 130 KB) ölçümle
+/// seçildi: ayrıştırma ağır kareler (sepe) kazanır, hafif kareler (itec, kare başına <= 28 KB) ayrı
+/// ayrıştırma görevinden kazanmaz ve D1 her karede açıkken +3,5% yavaşlar.
+fn d1_esik() -> usize {
+    static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("AV1OXIDE_D1_ESIK")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(256)
+    })
+}
+
 /// Kip `3`: CDF zinciri üreten kareler yalnız eski yolun iki geçişli bölünmesi (büyük, az karolu
 /// kareler) devredeyse eski yolda; ötekiler grafikte.
 pub(crate) fn m4e_iki_gecise_birak() -> bool {
@@ -1556,7 +1570,12 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
             // n_fc = 1: karo kendi önceki satırına bağlıdır, o da zincirle sıralıdır.
             GorevTuru::Ayr | GorevTuru::OnCdf | GorevTuru::Yaz | GorevTuru::Grain => true,
             // D1: yeniden yapılandırma karonun ayrıştırması bitince başlar.
-            GorevTuru::Karo => !self.d1 || self.karolar[g.karo as usize].ayr_bitti.load(Ordering::Acquire),
+            GorevTuru::Karo => {
+                !self.d1
+                    || self.karolar[g.karo as usize]
+                        .ayr_bitti
+                        .load(Ordering::Acquire)
+            }
             GorevTuru::Suzgec => {
                 let s = g.s as usize;
                 self.hata_var.load(Ordering::Acquire)
@@ -2260,7 +2279,13 @@ pub(super) fn kare_coz<'g>(
         && kanca.is_some()
         && !butce.has_limit()
         && m4e_tmvs_satir()
-        && !tmvs.lock().is_empty();
+        && !tmvs.lock().is_empty()
+        && {
+            let bayt: usize = tiles.iter().map(|t| t.len()).sum();
+            let px = (hdr.width[0] as usize).saturating_mul(hdr.height as usize);
+            let bolen = d1_esik();
+            bolen == 0 || bayt.saturating_mul(bolen) >= px
+        };
     for (t, bilgi) in bilgiler.into_iter().enumerate() {
         if d1 {
             ilk.push(Gorev {
@@ -2290,7 +2315,12 @@ pub(super) fn kare_coz<'g>(
         });
     }
     let upd_t = usize::from(hdr.tiling.update).min(karolar.len().saturating_sub(1));
-    if !d1 && kanca.is_some() && m4e_on_gecis() && hdr.refresh_context && hdr.refresh_frame_flags != 0 {
+    if !d1
+        && kanca.is_some()
+        && m4e_on_gecis()
+        && hdr.refresh_context
+        && hdr.refresh_frame_flags != 0
+    {
         let b = &karolar[upd_t].bilgi;
         ilk.push(Gorev {
             s: b.s0 as u32,
