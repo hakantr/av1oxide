@@ -116,6 +116,8 @@ pub(super) struct TileTape {
     pub pal: Vec<u8>,
     /// Geçiş 2 okuma imleci (`coefs`).
     pub rd: usize,
+    /// Geçiş 2 kayıt imleci (`recs`; satır satır yeniden oynatmada sürer).
+    pub ri: usize,
     /// Sabit kapasite (`Some`): tamponlar bir kez tam boyda ayrılır, büyümez; aşım hata verir.
     sabit: Option<BantKapasitesi>,
 }
@@ -128,6 +130,7 @@ impl TileTape {
             coefs: Vec::new(),
             pal: Vec::new(),
             rd: 0,
+            ri: 0,
             sabit: None,
         }
     }
@@ -815,6 +818,82 @@ impl<'a> Dec<'a> {
                 }
             }
         }
+    }
+
+    /// Geçiş 2, satır satır (D1): karo sınırlarını kurar; `ilk` ise blok bağlamları karo başı
+    /// durumuna sıfırlanır.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(super) fn p2_karo_kur(&mut self, tile_row: usize, tile_col: usize, ilk: bool) {
+        let row_start_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row]);
+        let row_end_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row + 1])
+            .min((self.bh + self.sb_step - 1) >> self.sb_shift);
+        self.col_start = usize::from(self.hdr.tiling.col_start_sb[tile_col]) << self.sb_shift;
+        self.col_end =
+            (usize::from(self.hdr.tiling.col_start_sb[tile_col + 1]) << self.sb_shift).min(self.bw);
+        self.above_base = if self.blocks.above.len() <= self.sb128w {
+            0
+        } else {
+            tile_row * self.sb128w
+        };
+        self.row_start = row_start_sb << self.sb_shift;
+        self.row_end = (row_end_sb << self.sb_shift).min(self.bh);
+        if ilk {
+            let keyframe = matches!(self.hdr.frame_type, FrameType::Key | FrameType::Intra);
+            let lo = self.above_base + (self.col_start >> 5);
+            let hi = self.above_base + self.col_end.div_ceil(32);
+            self.blocks.reset_for_tile(lo, hi, keyframe);
+        }
+    }
+
+    /// Geçiş 2, satır satır (D1): bandın SB satırı `sby` kayıtlarını oynatır (tahmin + dönüşüm).
+    /// Bant imleçleri (`ri`, `rd`) satırlar arasında sürer.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(super) fn p2_satiri(&mut self, sby: usize, cdf: &mut CdfContext) -> Result<()> {
+        let keyframe = matches!(self.hdr.frame_type, FrameType::Key | FrameType::Intra);
+        let n = match self.tape.as_ref() {
+            Some(t) => t.recs.len(),
+            None => return Err(Error::InvalidData("iki geçiş: bant yok")),
+        };
+        let isa = self.dsp.msac_isa();
+        let mut msac = MsacContext::init_with_isa(&[], true, isa);
+        reset_context(&mut self.blocks.left, keyframe);
+        self.blocks.left_pal = [[[0u16; 8]; 3]; 32];
+        self.blocks.left_pal_uv_sz = [0u8; 32];
+        loop {
+            let Some(rec) = self
+                .tape
+                .as_ref()
+                .and_then(|t| (t.ri < n).then(|| t.recs[t.ri]))
+            else {
+                break;
+            };
+            if rec.by as usize >> self.sb_shift != sby {
+                break;
+            }
+            self.bx = rec.bx as usize;
+            self.by = rec.by as usize;
+            self.tl_4x4_filter = rec.tl;
+            self.p2_blok(&rec, &mut msac, cdf)?;
+            self.p2_baglam(&rec);
+            if let Some(t) = self.tape.as_mut() {
+                t.ri += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Ayrıştırma bandını al/ver (D1 görevleri Dec'ler arasında taşır).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(super) fn p1_band_ver(&mut self, tape: Option<TileTape>, pass: u8) {
+        self.tape = tape;
+        self.pass = pass;
+    }
+
+    /// Bandı geri alır ve tek geçişli kipe döner.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(super) fn p1_band_al(&mut self) -> Option<TileTape> {
+        self.pass = 0;
+        self.tape.take()
     }
 
     /// Ön geçiş (M4-E): yalnız ayrıştırma; bant satır sonunda atılır (piksele dokunulmaz).

@@ -69,6 +69,8 @@ mod loom_sarmal {
 /// süzgeç görevlerinden (`Cdef`, `Lr`) önce gelir (dav1d `insert_tasks` sırası).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum GorevTuru {
+    /// Karo `karo`'nun bütün SB satırlarının yalnız ayrıştırması (D1; ref pikseli beklemez; en önce gelir).
+    Ayr,
     /// Güncelleme karosunun yalnız ayrıştırma ön geçişi satırı `s` (M4-E; kare sonu CDF'sini erken verir;
     /// sıralama gereği aynı satırda `Karo`dan önce gelir).
     OnCdf,
@@ -353,7 +355,7 @@ mod testler {
         type Isci = ();
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
-                GorevTuru::Karo | GorevTuru::OnCdf => true,
+                GorevTuru::Ayr | GorevTuru::Karo | GorevTuru::OnCdf => true,
                 GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Grain => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
@@ -366,7 +368,7 @@ mod testler {
         fn yurut(&self, g: Gorev, z: &Zamanlayici, _: &mut ()) -> Option<Gorev> {
             self.sira.lock().push(g);
             match g.tur {
-                GorevTuru::Karo | GorevTuru::OnCdf => {
+                GorevTuru::Ayr | GorevTuru::Karo | GorevTuru::OnCdf => {
                     let p = &self.ilerleme[g.karo as usize];
                     assert_eq!(p.load(Ordering::Relaxed), g.s);
                     p.store(g.s + 1, Ordering::Release);
@@ -565,7 +567,7 @@ mod loom_modeli {
         type Isci = ();
         fn hazir(&self, g: &Gorev) -> bool {
             match g.tur {
-                GorevTuru::Karo | GorevTuru::OnCdf => true,
+                GorevTuru::Ayr | GorevTuru::Karo | GorevTuru::OnCdf => true,
                 GorevTuru::Yaz | GorevTuru::Suzgec | GorevTuru::Cdef | GorevTuru::Grain => {
                     self.suz.load(Ordering::Acquire) == g.s
                         && self
@@ -577,7 +579,7 @@ mod loom_modeli {
         }
         fn yurut(&self, g: Gorev, z: &Zamanlayici, _: &mut ()) -> Option<Gorev> {
             match g.tur {
-                GorevTuru::Karo => {
+                GorevTuru::Karo | GorevTuru::Ayr => {
                     self.ilerleme[g.karo as usize].store(g.s + 1, Ordering::Release);
                     z.tamamla(1);
                     z.uyandir_gerekirse();
