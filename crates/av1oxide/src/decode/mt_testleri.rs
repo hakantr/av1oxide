@@ -378,3 +378,56 @@ const DILIM_AKISLARI: &[&str] = &[
     "profile2_core/streams/test13964_9357_3973.obu", // 4:2:2 10 bit
     "profile2_core/streams/test16199.obu",      // 4:2:2 10 bit, 52 karo satırı
 ];
+
+/// Bellek sınırı (`allocation_limit`) varken satır parçası havuzları kapalı kalır; yokken kullanılır.
+#[test]
+fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
+    let _k = KILIT.lock().unwrap_or_else(|e| e.into_inner());
+    let akislar = buyuk_akislar();
+    let (ad, pk) = akislar
+        .iter()
+        .find(|(ad, pk)| ad.starts_with("test54") && pk.len() >= 2)
+        .or_else(|| akislar.iter().find(|(_, pk)| pk.len() >= 2))
+        .expect("test akışı yok (Argon/8K önbelleği eksik): test boşa geçmemeli");
+    let coz_sinirli = |sinir: Option<usize>| {
+        let mut dec = Decoder::new(Config {
+            n_threads: 8,
+            max_frame_delay: 0,
+            allocation_limit: sinir,
+            apply_grain: true,
+            output_invisible_frames: true,
+            ..Config::default()
+        })
+        .expect("çözücü");
+        let mut n = 0usize;
+        for p in pk {
+            while dec.send_packet(&Packet::new(p)).is_err() {
+                while let Ok(Some(_)) = dec.receive_frame() {
+                    n += 1;
+                }
+            }
+            while let Ok(Some(_)) = dec.receive_frame() {
+                n += 1;
+            }
+        }
+        dec.flush();
+        while let Ok(Some(_)) = dec.receive_frame() {
+            n += 1;
+        }
+        n
+    };
+    let once = HAVUZ_ISABET[2].load(Relaxed);
+    let n_sinirli = coz_sinirli(Some(usize::MAX / 4));
+    assert!(n_sinirli > 0, "{ad}: sınırlı çözüm kare vermedi");
+    assert_eq!(
+        HAVUZ_ISABET[2].load(Relaxed),
+        once,
+        "{ad}: bellek sınırı varken satır parçası havuzu doldu"
+    );
+    let n_serbest = coz_sinirli(None);
+    assert_eq!(n_serbest, n_sinirli);
+    assert!(
+        HAVUZ_ISABET[2].load(Relaxed) > once,
+        "{ad}: sınırsız çözümde satır parçası havuzu hiç kullanılmadı (test boşa)"
+    );
+}

@@ -342,6 +342,7 @@ impl LrState {
     }
 
     /// İşlem günlüğü tamponunu alır (birleştirme sonrası havuza iade için).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub(crate) fn tile_ops_al(&mut self) -> Vec<LrTileOp> {
         self.tile_ops.take().unwrap_or_default()
     }

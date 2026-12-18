@@ -2459,9 +2459,11 @@ fn en_uygun_al<T>(h: &mut Vec<Vec<T>>, len: usize) -> Vec<T> {
 /// desenine doldurulur (kirli yeniden kullanımın çıktıyı etkilemediğini kanıtlamak için).
 #[cfg(test)]
 pub(crate) static HAVUZ_ZEHIR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
-/// Test sayaçları: havuzdan gerçekten alınan karo piksel tamponu / refmvs ızgarası sayısı.
+/// Test sayaçları: havuzdan gerçekten alınan karo piksel tamponu / refmvs ızgarası sayısı; [2] =
+/// satır parçası havuzlarına (lf level/sbm, lr ops, bayt) eklenen tampon sayısı.
 #[cfg(test)]
-pub(crate) static HAVUZ_ISABET: [core::sync::atomic::AtomicUsize; 2] = [
+pub(crate) static HAVUZ_ISABET: [core::sync::atomic::AtomicUsize; 3] = [
+    core::sync::atomic::AtomicUsize::new(0),
     core::sync::atomic::AtomicUsize::new(0),
     core::sync::atomic::AtomicUsize::new(0),
 ];
@@ -2638,6 +2640,8 @@ impl DecodeBufPool {
         let tutulan = g.bayt_tamponlari.iter().map(Vec::capacity).sum::<usize>();
         if tutulan + v.capacity() <= MAX_BAYT_TAMPON && g.bayt_tamponlari.try_reserve(1).is_ok() {
             g.bayt_tamponlari.push(v);
+            #[cfg(test)]
+            HAVUZ_ISABET[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2653,6 +2657,8 @@ impl DecodeBufPool {
         let mut g = self.inner.lock();
         if v.capacity() != 0 && g.lf_sbm.len() < 384 && g.lf_sbm.try_reserve(1).is_ok() {
             g.lf_sbm.push(v);
+            #[cfg(test)]
+            HAVUZ_ISABET[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2668,6 +2674,8 @@ impl DecodeBufPool {
         let mut g = self.inner.lock();
         if v.capacity() != 0 && g.lr_ops.len() < 384 && g.lr_ops.try_reserve(1).is_ok() {
             g.lr_ops.push(v);
+            #[cfg(test)]
+            HAVUZ_ISABET[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -2681,6 +2689,8 @@ impl DecodeBufPool {
         let mut g = self.inner.lock();
         if g.lf_level.len() < MAX_LF_LEVEL && g.lf_level.try_reserve(1).is_ok() {
             g.lf_level.push(v);
+            #[cfg(test)]
+            HAVUZ_ISABET[2].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -3144,6 +3154,8 @@ struct Dec<'a> {
     sb128: bool,
     sb_shift: u32,
     sb_step: usize,
+    /// Bant tamponları sanal aşırı kapasiteli mi ayrılsın (yalnız bellek sınırı yokken)?
+    bant_asiri: bool,
     pic: PicBuf,
     blocks: Blocks,
     above_base: usize,
@@ -4032,6 +4044,7 @@ impl<'a> Dec<'a> {
                 sb128,
                 sb_shift,
                 sb_step,
+                bant_asiri: !has_limit,
                 sb128w,
                 frame_lflvl,
                 frame_dq: dq,

@@ -930,7 +930,10 @@ impl<'g> KareGrafigi<'g, '_> {
         }
         let tape = match isi.tape.take() {
             Some(x) => Ok(x),
-            None => super::iki_gecis::TileTape::sabit(dec.bant_kapasitesi(b.tile_row, b.tile_col)),
+            None => super::iki_gecis::TileTape::sabit(
+                dec.bant_kapasitesi(b.tile_row, b.tile_col),
+                dec.bant_asiri,
+            ),
         };
         let kd = isi
             .kd

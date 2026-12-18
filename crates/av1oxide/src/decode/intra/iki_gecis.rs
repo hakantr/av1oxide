@@ -106,12 +106,30 @@ impl BantKapasitesi {
     }
 }
 
-/// glibc'nin dinamik mmap eşiğinin üst sınırı (32 MiB) aşılırsa serbest bırakma eşiği yükseltmez.
+/// glibc'nin dinamik mmap eşiğinin üst sınırı (`DEFAULT_MMAP_THRESHOLD_MAX` = 32 MiB, 64 bit):
+/// bundan büyük bir parça serbest bırakılınca eşik yükseltilmez. Yalnız Linux/glibc/64 bitte
+/// anlamlıdır; wasm32'de kapasite gerçek bellek büyütmesi, 32 bitte adres alanı daralması,
+/// macOS ve musl'da ise böyle bir eşik yoktur (orada 0: aşırı ayırma yapılmaz).
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
 const MMAP_ASIRI_BAYT: usize = 33 << 20;
+#[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
+const MMAP_ASIRI_BAYT: usize = 0;
 
-/// `n` öğeyi (öğe başına `elt` bayt) en az [`MMAP_ASIRI_BAYT`] bayt kapasiteye yükseltir.
-fn asiri_kapasite(n: usize, elt: usize) -> usize {
-    n.max(MMAP_ASIRI_BAYT.div_ceil(elt.max(1)))
+/// `n` öğeyi (öğe başına `elt` bayt) `asiri` ise en az [`MMAP_ASIRI_BAYT`] bayt kapasiteye yükseltir.
+fn asiri_kapasite(n: usize, elt: usize, asiri: bool) -> usize {
+    if asiri {
+        n.max(MMAP_ASIRI_BAYT.div_ceil(elt.max(1)))
+    } else {
+        n
+    }
+}
+
+/// `v`yi `istenen` kapasiteyle ayırmayı dener; olmazsa `n` ile (sözleşme boyu) dener.
+fn ayir_asiri<T>(v: &mut Vec<T>, n: usize, istenen: usize) -> core::result::Result<(), ()> {
+    if istenen > n && v.try_reserve_exact(istenen).is_ok() {
+        return Ok(());
+    }
+    v.try_reserve_exact(n).map_err(|_| ())
 }
 
 /// Bir karonun geçiş 1 çıktısı.
@@ -149,24 +167,24 @@ impl TileTape {
 
     /// Sabit boyutlu bant: üç tampon `kap` kadar bir kez ayrılır (içerikten bağımsız, belirlenimli
     /// ayak izi); kapasite aşılırsa kayıt hata verir, yeniden tahsis yoktur.
-    pub(super) fn sabit(kap: BantKapasitesi) -> Result<Self> {
+    pub(super) fn sabit(kap: BantKapasitesi, asiri: bool) -> Result<Self> {
         let mut t = Self::new();
-        // Her tampon en az `MMAP_ASIRI_BAYT` sanal kapasiteyle ayrılır (yalnız yazılan sayfalar
-        // gerçek bellek tutar): glibc bu boyutta her zaman mmap eder ve serbest bırakınca
-        // dinamik mmap/kırpma eşiğini yükseltmez; aksi halde 12 MB'lık bant `recs` serbest kalınca
-        // eşik 12 MB'a çıkıp sonraki orta boy ayırmalar iş parçacığı arenalarında tutulur.
-        let kap_recs = asiri_kapasite(kap.recs, core::mem::size_of::<BlkRec>());
-        let kap_coefs = asiri_kapasite(kap.coefs, 4);
-        let kap_pal = asiri_kapasite(kap.pal, 1);
-        t.recs
-            .try_reserve_exact(kap_recs)
-            .map_err(|_| bellek_hatasi(kap.bayt()))?;
-        t.coefs
-            .try_reserve_exact(kap_coefs)
-            .map_err(|_| bellek_hatasi(kap.bayt()))?;
-        t.pal
-            .try_reserve_exact(kap_pal)
-            .map_err(|_| bellek_hatasi(kap.bayt()))?;
+        // `asiri` ise (bellek sınırı yok) her tampon, glibc/Linux/64 bitte en az `MMAP_ASIRI_BAYT`
+        // sanal kapasiteyle ayrılır (yalnız yazılan sayfalar gerçek bellek tutar): glibc bu boyutta
+        // her zaman mmap eder ve serbest bırakınca dinamik mmap/kırpma eşiğini yükseltmez; aksi
+        // halde 12 MB'lık `recs` serbest kalınca eşik 12 MB'a çıkıp sonraki orta boy ayırmalar iş
+        // parçacığı arenalarında tutulur. Büyük ayırma başarısız olursa (ulimit -v, sandbox)
+        // sözleşme boyuna düşülür; bu da başarısızsa hata döner (panik yok).
+        ayir_asiri(
+            &mut t.recs,
+            kap.recs,
+            asiri_kapasite(kap.recs, core::mem::size_of::<BlkRec>(), asiri),
+        )
+        .map_err(|()| bellek_hatasi(kap.bayt()))?;
+        ayir_asiri(&mut t.coefs, kap.coefs, asiri_kapasite(kap.coefs, 4, asiri))
+            .map_err(|()| bellek_hatasi(kap.bayt()))?;
+        ayir_asiri(&mut t.pal, kap.pal, asiri_kapasite(kap.pal, 1, asiri))
+            .map_err(|()| bellek_hatasi(kap.bayt()))?;
         t.sabit = Some(kap);
         Ok(t)
     }
@@ -957,7 +975,10 @@ impl<'a> Dec<'a> {
         p1_bitti: Option<&mut P1Kancasi<'_>>,
     ) -> Result<()> {
         IKI_GECIS_KARO.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
-        self.tape = Some(TileTape::sabit(self.bant_kapasitesi(tile_row, tile_col))?);
+        self.tape = Some(TileTape::sabit(
+            self.bant_kapasitesi(tile_row, tile_col),
+            self.bant_asiri,
+        )?);
         self.pass = 1;
         let t0 = crate::decode::zaman::simdi();
         let r1 = self.decode_tile(tile_row, tile_col, data, cdf, None);
@@ -1288,6 +1309,7 @@ mod testler {
     }
 
     #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
     fn sabit_bant_tamponlari_mmap_asiri_sanal_kapasite_ayirir() {
         // Küçük sözleşme bile >= 33 MiB sanal kapasite alır (glibc mmap eşiği yükselmesin); içerik
         // sınırı sözleşmeden gelir (aşağıdaki test) ve kullanılan bayt yalnız yazılanlardır.
@@ -1296,16 +1318,43 @@ mod testler {
             coefs: 36,
             pal: 8,
         };
-        let t = TileTape::sabit(kap).unwrap();
+        let t = TileTape::sabit(kap, true).unwrap();
         assert!(t.recs.capacity() * core::mem::size_of::<BlkRec>() >= MMAP_ASIRI_BAYT);
         assert!(t.coefs.capacity() * 4 >= MMAP_ASIRI_BAYT);
         assert!(t.pal.capacity() >= MMAP_ASIRI_BAYT);
         assert_eq!(t.kullanilan(), 0);
         assert_eq!(t.bayt(), kap.bayt());
         // Sözleşmeden büyük kapasite zaten büyükse küçültülmez.
-        assert_eq!(asiri_kapasite(usize::MAX / 8, 4), usize::MAX / 8);
-        assert_eq!(asiri_kapasite(10, 4), MMAP_ASIRI_BAYT / 4);
-        assert_eq!(asiri_kapasite(10, 0), MMAP_ASIRI_BAYT);
+        assert_eq!(asiri_kapasite(usize::MAX / 8, 4, true), usize::MAX / 8);
+        assert_eq!(asiri_kapasite(10, 4, true), MMAP_ASIRI_BAYT / 4);
+        assert_eq!(asiri_kapasite(10, 0, true), MMAP_ASIRI_BAYT);
+    }
+
+    #[test]
+    fn sabit_bant_bellek_siniri_varken_asiri_kapasite_yok() {
+        // `asiri == false` (allocation_limit): kapasite sözleşme boyunu aşmaz (bütçe sapması yok).
+        assert_eq!(asiri_kapasite(10, 4, false), 10);
+        let kap = BantKapasitesi {
+            recs: 2,
+            coefs: 36,
+            pal: 8,
+        };
+        let t = TileTape::sabit(kap, false).unwrap();
+        assert!(t.recs.capacity() * core::mem::size_of::<BlkRec>() < (1 << 20));
+        assert!(t.coefs.capacity() * 4 < (1 << 20));
+        assert!(t.pal.capacity() < (1 << 20));
+    }
+
+    #[test]
+    fn ayir_asiri_buyuk_istek_basarisizsa_sozlesme_boyuna_duser() {
+        let mut v: Vec<u8> = Vec::new();
+        // isize::MAX üstü istek (try_reserve_exact CapacityOverflow verir) -> panik yok, n kadar ayrılır.
+        ayir_asiri(&mut v, 16, usize::MAX).unwrap();
+        assert!(
+            v.capacity() >= 16 && v.capacity() < (1 << 20),
+            "kap={}",
+            v.capacity()
+        );
     }
 
     #[test]
@@ -1315,7 +1364,7 @@ mod testler {
             coefs: 36,
             pal: 8,
         };
-        let mut t = TileTape::sabit(kap).unwrap();
+        let mut t = TileTape::sabit(kap, false).unwrap();
         let (r0, c0, p0) = (
             t.recs.as_ptr() as usize,
             t.coefs.as_ptr() as usize,

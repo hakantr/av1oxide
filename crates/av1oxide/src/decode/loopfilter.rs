@@ -495,7 +495,14 @@ impl LfFrame {
         col_start: usize,
         col_end: usize,
     ) -> crate::error::Result<Self> {
-        self.fork_for_tile_seviyeli(row_start, row_end, col_start, col_end, Vec::new(), Vec::new())
+        self.fork_for_tile_seviyeli(
+            row_start,
+            row_end,
+            col_start,
+            col_end,
+            Vec::new(),
+            Vec::new(),
+        )
     }
 
     /// [`Self::fork_for_tile_seviyeli`]nin `(level, sbm)` öğe sayıları (havuz aramasında kullanılır).
