@@ -2512,6 +2512,9 @@ impl DecodeBufPool {
     }
 
     pub(crate) fn new(n_threads: usize) -> Self {
+        // Adres alanı sınırı çözücü açılışında bir kez okunur (kare başına değil).
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let _ = iki_gecis::adres_siniri_var();
         let max_work_bufs = if n_threads <= 1 {
             2
         } else {

@@ -116,19 +116,27 @@ const MMAP_ASIRI_BAYT: usize = 33 << 20;
 const MMAP_ASIRI_BAYT: usize = 0;
 
 /// `/proc/self/limits` metninde "Max address space" yumuşak sınırı: `Some(true)` sınırsız,
-/// `Some(false)` sınırlı, `None` satır yok.
+/// `Some(false)` sınırlı (sayı), `None` satır yok ya da değer anlaşılamadı.
 #[cfg(all(feature = "std", target_os = "linux"))]
 fn adres_alani_sinirsiz(metin: &str) -> Option<bool> {
     metin
         .lines()
         .find(|l| l.starts_with("Max address space"))
         .and_then(|l| l["Max address space".len()..].split_whitespace().next())
-        .map(|y| y == "unlimited")
+        .and_then(|y| {
+            if y == "unlimited" {
+                Some(true)
+            } else {
+                y.parse::<u64>().ok().map(|_| false)
+            }
+        })
 }
 
 /// Süreçte adres alanı sınırı (`ulimit -v`, RLIMIT_AS) var mı? Sınır `/proc/self/limits`
-/// dosyasından (yalnız güvenli std) bir kez okunur: `Some(true)` sınırlı, `Some(false)` sınırsız,
-/// `None` okunamadı (Linux dışı dâhil).
+/// dosyasından (yalnız güvenli std) süreçte bir kez okunur (çözücü açılışında, `DecodeBufPool::new`):
+/// `Some(true)` sınırlı, `Some(false)` sınırsız, `None` okunamadı ya da ayrıştırılamadı (procfs
+/// yok, kapsayıcı, Linux dışı). `None` "sınırsız" sayılır; bant ayırmasındaki `try_reserve_exact`
+/// geri düşüşü güvencedir.
 pub(crate) fn adres_siniri_var() -> Option<bool> {
     #[cfg(all(feature = "std", target_os = "linux"))]
     {
@@ -146,8 +154,7 @@ pub(crate) fn adres_siniri_var() -> Option<bool> {
     }
 }
 
-/// Sanal kapasite hilesi bu süreçte uygulanabilir mi? Adres alanı sınırı varsa (ya da okunamadıysa)
-/// hayır: aşırı ayırma yalnız bantın kendi ayırmasında başarısız olur, ama o noktada adres alanı
+/// Sanal kapasite hilesi bu süreçte uygulanabilir mi? Adres alanı sınırı varsa hayır: aşırı ayırma yalnız bantın kendi ayırmasında başarısız olur, ama o noktada adres alanı
 /// çoktan bantlarca tüketilmiş olur ve kare tamponları gibi başka ayırmalar düşer.
 pub(super) fn asiri_izinli() -> bool {
     cfg!(all(
@@ -1383,6 +1390,18 @@ mod testler {
         assert_eq!(adres_alani_sinirsiz(sinirsiz), Some(true));
         assert_eq!(adres_alani_sinirsiz(&sinirli), Some(false));
         assert_eq!(adres_alani_sinirsiz(""), None);
+        // Bozuk / eksik metin: sınırlı sanılmaz (None -> sınırsız sayılır, D1 açık kalır).
+        assert_eq!(adres_alani_sinirsiz("Max address space"), None);
+        assert_eq!(adres_alani_sinirsiz("Max address space   garip   x"), None);
+        assert_eq!(
+            adres_alani_sinirsiz("Max cpu time unlimited unlimited"),
+            None
+        );
+        assert_eq!(adres_alani_sinirsiz("Max address space -5 unlimited"), None);
+        assert_eq!(
+            adres_alani_sinirsiz("Max address space         4096         4096"),
+            Some(false)
+        );
     }
 
     #[test]
