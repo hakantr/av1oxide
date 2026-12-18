@@ -125,13 +125,24 @@ pub(crate) struct Zamanlayici {
     yeniden_atilan: AtomicUsize,
 }
 
-/// Yardımcı hazır görev yokken (bekleyenler varken) çıkmaz, parklar (varsayılan açık;
-/// `AV1OXIDE_PARK=0` kapatır).
+/// Yardımcı hazır görev yokken (bekleyenler varken) çıkmaz, parklar. `AV1OXIDE_PARK=0` kapatır,
+/// `=1` açar; ayarlanmamışsa varsayılan [`PARK_VARSAYILAN`].
 fn yardimci_park() -> bool {
     use std::sync::OnceLock;
     static P: OnceLock<bool> = OnceLock::new();
-    *P.get_or_init(|| std::env::var("AV1OXIDE_PARK").as_deref() != Ok("0"))
+    *P.get_or_init(|| match std::env::var("AV1OXIDE_PARK").as_deref() {
+        Ok("0") => false,
+        Ok("1") => true,
+        _ => PARK_VARSAYILAN,
+    })
 }
+
+/// Park varsayılanı ölçüme göre platforma bağlı. Linux'ta (x86-64, 8K MT, 32 tohum) park kazandırır:
+/// sepe_t16 −%9,8, itec_t16 −%8,6, jellyfin_t8 −%2,4. macOS'ta (Apple ARM, t8) aynı park duvar
+/// süresini artırır: jellyfin 8K +%22, sepe 8K +%8; CPU zamanı eşit, gönülsüz bağlam geçişi ~4 kat.
+/// Parklı yardımcı başka karenin hazır işine geçemez, eşzamanlılık düşer. Ölçülmemiş platformlarda
+/// eski davranış (hazır iş yoksa çık) korunur.
+const PARK_VARSAYILAN: bool = cfg!(target_os = "linux");
 
 impl Zamanlayici {
     /// `gorevler` başlangıç kuyruğu (sıralanır), `kalan` toplam görev sayısı.
@@ -223,9 +234,10 @@ impl Zamanlayici {
     /// Elastik yardımcı (M4-E): hiç bekleyen görev kalmadıysa çıkar (iş parçacığı başka karenin işine
     /// serbest kalır). Bekleyen ama hazır olmayan görev varsa (başka karenin tmvs/piksel/CDF
     /// ilerlemesi ya da karedeki ayrıştırma bekleniyor) park eder: yeniden atmak ve başka kareye
-    /// geçmek parktan pahalıdır (8K MT ölçümü). Kare bitince (`tamamla` → `notify_all`) ve yeni hazır
-    /// iş çıkınca (`uyandir_gerekirse`) uyanır; kare sahibi hiçbir yardımcıya bağlı olmadığından park
-    /// ilerlemeyi kilitleyemez. `AV1OXIDE_PARK=0` eski davranışı (hazır iş yoksa çık) geri getirir.
+    /// geçmek parktan pahalıdır (Linux 8K MT ölçümü; [`PARK_VARSAYILAN`]). Kare bitince (`tamamla`
+    /// → `notify_all`) ve yeni hazır iş çıkınca (`uyandir_gerekirse`) uyanır; kare sahibi hiçbir
+    /// yardımcıya bağlı olmadığından park ilerlemeyi kilitleyemez. Park kapalıyken
+    /// ([`yardimci_park`]) eski davranış: hazır iş yoksa çık.
     /// Kare sahibinin [`Self::isci`] döngüsü yeni hazır iş çıkınca `at` ile yeni yardımcı atar. `at`
     /// atılmış yardımcı sayısını [`Self::yardimci_gerek`] ile artırmıştır.
     pub(crate) fn yardimci<G: Grafik>(&self, graf: &G, isci: &mut G::Isci, at: &dyn Fn()) {
