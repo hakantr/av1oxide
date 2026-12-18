@@ -9,8 +9,9 @@
 //!   (`222`/`343`, `565`) tek geçişte yapılır, ara tampon ve ikinci geçiş yoktur.
 //! - Kaynak satır dolgu tamponuna kopyalanmaz: iç parçalar doğrudan satırdan okunur, kenar
 //!   parçaları `palignr`/`pshufb` ile kurulur (yazma→yükleme iletim hatası yok).
-//! - `x = X_BY_X[min(z, 255)]` AVX2'de 256 girişli bayt permütasyonu olmadığı için önceki AVX2
-//!   gövdesinin kanıtlı `f32` bölümüyle hesaplanır.
+//! - `x = X_BY_X[min(z, 255)]` AVX2'de 256 girişli bayt permütasyonu olmadığı için tablosuz
+//!   hesaplanır: `256 / (z + 1)` yaklaşık tersle (`rcpps`) ve en yakına yuvarlamayla, kanıtla
+//!   kesin (dav1d `SGR_CALC_X` yöntemi; kanıt [`super::lr_ssse3_sgr`]'de).
 //!
 //! Satır tamponları, `a|b` halkaları, komşu durumları ve iş parçacığı yerel çalışma alanı
 //! [`super::lr_avx512_sgr`] ile ortaktır (aynı düzen; 16'lık yığınlar 32'lik tamponlara sığar).
@@ -26,12 +27,12 @@ use core::arch::x86_64::{
     _mm_packus_epi16, _mm_set1_epi8, _mm_setr_epi8, _mm_shuffle_epi8, _mm_slli_si128,
     _mm_srli_si128, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256,
     _mm256_castsi256_si128, _mm256_cmpeq_epi32, _mm256_cvtepi32_ps, _mm256_cvtepu8_epi16,
-    _mm256_cvtepu8_epi32, _mm256_cvttps_epi32, _mm256_div_ps, _mm256_extracti128_si256,
-    _mm256_madd_epi16, _mm256_max_epi32, _mm256_min_epi32, _mm256_min_epu32, _mm256_mulhrs_epi16,
+    _mm256_cvtepu8_epi32, _mm256_cvtps_epi32, _mm256_extracti128_si256, _mm256_madd_epi16,
+    _mm256_max_epi32, _mm256_min_epi32, _mm256_min_epu32, _mm256_mul_ps, _mm256_mulhrs_epi16,
     _mm256_mullo_epi16, _mm256_mullo_epi32, _mm256_or_si256, _mm256_packs_epi32,
-    _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_setzero_si256, _mm256_slli_epi32, _mm256_srai_epi32, _mm256_srli_epi32,
-    _mm256_sub_epi32, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
+    _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_rcp_ps, _mm256_set1_epi16,
+    _mm256_set1_epi32, _mm256_set1_ps, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_srai_epi32,
+    _mm256_srli_epi32, _mm256_sub_epi32, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
 };
 
 use crate::dsp::lr::LrEdgeFlags;
@@ -236,9 +237,7 @@ fn h35_satir(s3: &mut Sums<3>, r3: usize, s5: &mut Sums<5>, r5: usize, row: &Row
 // ---------------------------------------------------------------------------
 
 /// `x = X_BY_X[min(z, 255)]`, `z = (max(N·q − b², 0)·s + 2¹⁹) >> 20` (`u32` sarmalı) sekiz
-/// şeritte. Bölüm `f32` ile kesindir: `X_BY_X[z] = (256 + (z + 1) / 2) / (z + 1)`
-/// (`1 ≤ z ≤ 254`; `z = 0` → 255 `min` ile, `z ≥ 255` → 0); pay/payda küçük tamsayılardır,
-/// tam bölümde sonuç tamdır, değilse en yakın tamsayıya uzaklık `f32` göreli hatasından çok büyüktür.
+/// şeritte; tablo bölmesiz, [`x_tablo8`] ile.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn x_by_x8<const N: i32>(q: __m256i, bb: __m256i, sv: __m256i) -> __m256i {
@@ -250,16 +249,20 @@ fn x_by_x8<const N: i32>(q: __m256i, bb: __m256i, sv: __m256i) -> __m256i {
         _mm256_mullo_epi32(p, sv),
         _mm256_set1_epi32(1 << 19),
     ));
-    let zc = _mm256_min_epu32(z, _mm256_set1_epi32(255));
-    let z1 = _mm256_add_epi32(zc, _mm256_set1_epi32(1));
-    let pay = _mm256_add_epi32(_mm256_set1_epi32(256), _mm256_srli_epi32::<1>(z1));
-    let bol = _mm256_cvttps_epi32(_mm256_div_ps(
-        _mm256_cvtepi32_ps(pay),
-        _mm256_cvtepi32_ps(z1),
-    ));
+    x_tablo8(_mm256_min_epu32(z, _mm256_set1_epi32(255)))
+}
+
+/// `X_BY_X[zc]` (`zc ≤ 255`) sekiz şeritte, bölmesiz (yaklaşık ters + en yakına yuvarlama;
+/// kesinlik kanıtı [`super::lr_ssse3_sgr`]'deki `x_tablo4`'te). Hata payının sayısal
+/// denetimi `lr_ssse3_sgr::testler::x_tablo_rcp_hata_payi`'de.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn x_tablo8(zc: __m256i) -> __m256i {
+    let n = _mm256_cvtepi32_ps(_mm256_add_epi32(zc, _mm256_set1_epi32(1)));
+    let x = _mm256_cvtps_epi32(_mm256_mul_ps(_mm256_rcp_ps(n), _mm256_set1_ps(256.0)));
     _mm256_andnot_si256(
         _mm256_cmpeq_epi32(zc, _mm256_set1_epi32(255)),
-        _mm256_min_epi32(bol, _mm256_set1_epi32(255)),
+        _mm256_min_epi32(x, _mm256_set1_epi32(255)),
     )
 }
 

@@ -29,12 +29,12 @@
 
 use core::arch::x86_64::{
     __m128i, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_alignr_epi8, _mm_and_si128,
-    _mm_andnot_si128, _mm_cmpeq_epi32, _mm_cvtepi32_ps, _mm_cvtsi32_si128, _mm_cvttps_epi32,
-    _mm_div_ps, _mm_madd_epi16, _mm_min_epi16, _mm_min_epu8, _mm_mulhi_epu16, _mm_mulhrs_epi16,
-    _mm_mullo_epi16, _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi8,
-    _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8,
-    _mm_slli_epi32, _mm_slli_si128, _mm_srai_epi32, _mm_srli_epi32, _mm_srli_si128, _mm_sub_epi32,
-    _mm_unpackhi_epi16, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
+    _mm_andnot_si128, _mm_cmpeq_epi32, _mm_cvtepi32_ps, _mm_cvtps_epi32, _mm_cvtsi32_si128,
+    _mm_madd_epi16, _mm_min_epi16, _mm_min_epu8, _mm_mul_ps, _mm_mulhi_epu16, _mm_mulhrs_epi16,
+    _mm_mullo_epi16, _mm_or_si128, _mm_packs_epi32, _mm_packus_epi16, _mm_rcp_ps, _mm_set1_epi8,
+    _mm_set1_epi16, _mm_set1_epi32, _mm_set1_ps, _mm_setr_epi8, _mm_setzero_si128,
+    _mm_shuffle_epi8, _mm_slli_epi32, _mm_slli_si128, _mm_srai_epi32, _mm_srli_epi32,
+    _mm_srli_si128, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
 };
 
 use crate::dsp::lr::LrEdgeFlags;
@@ -231,8 +231,7 @@ fn min255(v: __m128i) -> __m128i {
 }
 
 /// `x = X_BY_X[min(z, 255)]`, `z = (max(N·q − b², 0)·s + 2¹⁹) >> 20` (`u32` sarmalı) dört
-/// şeritte. Bölüm `f32` ile kesindir (bkz. [`super::lr_avx2_sgr`]): `X_BY_X[z] =
-/// (256 + (z + 1) / 2) / (z + 1)` (`1 ≤ z ≤ 254`; `z = 0` → 255 `min` ile, `z ≥ 255` → 0).
+/// şeritte. Tablo bölmesiz, [`x_tablo4`] ile.
 /// `z ≤ 2¹²` (32 bitlik değerin 20 bit sağa kaydırılmışı) olduğundan `min` sözcük
 /// karşılaştırmasıyla yapılır; `s16` = `s` her iki sözcükte (`s ≤ 3236`).
 #[target_feature(enable = "ssse3")]
@@ -248,12 +247,26 @@ fn x_by_x4<const N: i32>(q: __m128i, bb: __m128i, s16: __m128i) -> __m128i {
     let d = _mm_sub_epi32(nq, bb);
     let p = _mm_andnot_si128(_mm_srai_epi32::<31>(d), d);
     let z = _mm_srli_epi32::<20>(_mm_add_epi32(mulld16(p, s16), _mm_set1_epi32(1 << 19)));
-    let zc = min255(z);
-    let z1 = _mm_add_epi32(zc, _mm_set1_epi32(1));
-    let pay = _mm_add_epi32(_mm_set1_epi32(256), _mm_srli_epi32::<1>(z1));
-    let bol = _mm_cvttps_epi32(_mm_div_ps(_mm_cvtepi32_ps(pay), _mm_cvtepi32_ps(z1)));
-    // `1 ≤ bol ≤ 256`.
-    _mm_andnot_si128(_mm_cmpeq_epi32(zc, _mm_set1_epi32(255)), min255(bol))
+    x_tablo4(min255(z))
+}
+
+/// `X_BY_X[zc]` (`zc ≤ 255`) dört şeritte, bölmesiz: `n = zc + 1` için `256 / n`'in yaklaşık
+/// tersle (`rcpps`) hesaplanıp en yakın tamsayıya yuvarlanması (dav1d `SGR_CALC_X` yöntemi).
+///
+/// Kesinlik: `1 ≤ n ≤ 256`'da `256 / n` hiçbir zaman yarım tamsayı değildir (`512 / n` tek
+/// tamsayı olsaydı `n`, 512'nin tek bölenli bir katı, yani 512 olurdu); en yakın yarım tamsayıya
+/// uzaklığı `≥ 1 / (2n)`'dir. `rcpps` göreli hatası `≤ 1,5·2⁻¹²`'dir (Intel ve AMD aynı sınır),
+/// 256 ile çarpım kesindir, mutlak hata `≤ 0,094 / n < 1 / (2n)`. `cvtps2dq` (varsayılan
+/// MXCSR, en yakına yuvarlama) bu yüzden `256 / n`'e en yakın tamsayıyı verir; `256 / n` yarım
+/// tamsayı olmadığından bu tablo değeri `⌊(256 + ⌊n / 2⌋) / n⌋`'dir. `n = 1` → 256 → `min` 255;
+/// `zc = 255` → 0. Hata payının sayısal denetimi `testler::x_tablo_rcp_hata_payi`'de.
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn x_tablo4(zc: __m128i) -> __m128i {
+    let n = _mm_cvtepi32_ps(_mm_add_epi32(zc, _mm_set1_epi32(1)));
+    let x = _mm_cvtps_epi32(_mm_mul_ps(_mm_rcp_ps(n), _mm_set1_ps(256.0)));
+    // `1 ≤ x ≤ 256`.
+    _mm_andnot_si128(_mm_cmpeq_epi32(zc, _mm_set1_epi32(255)), min255(x))
 }
 
 /// `b` = kutu toplamı (8 sözcük, doğal sıra), `q_lo`/`q_hi` = kareler toplamı (doğal sıra).
@@ -1361,5 +1374,36 @@ mod tests {
             }
         }
         SGR_ARA_ZEHIR.store(0, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod testler {
+    use crate::dsp::lr_tables::SGR_X_BY_X;
+
+    /// [`super::x_tablo4`] (ve AVX2 `x_tablo8`) kesinlik kanıtının sayısal denetimi: `rcpps`
+    /// göreli hata sınırının (`1,5·2⁻¹²`) iki ucunda `256·r` en yakın tamsayıya yuvarlandığında
+    /// bütün `n = zc + 1` için tablo değeri çıkar. Yuvarlama tekdüze olduğundan iki uç aralığın
+    /// tamamını kapsar; sonuç işlemciden bağımsızdır. SIMD yolunun kendisi skaler kehanetle
+    /// (`lr_8bpc_x86`, `lr_scalar_oracle`) ve akış md5'leriyle sınanır.
+    #[test]
+    fn x_tablo_rcp_hata_payi() {
+        let eps = 1.5 / 4096.0;
+        for zc in 0..255usize {
+            let n = (zc + 1) as f64;
+            let bek = i64::from(SGR_X_BY_X[zc]);
+            for r in [(1.0 - eps) / n, (1.0 + eps) / n] {
+                let v = 256.0 * r;
+                // Pozitif `v` için `(v + 0,5)` kesmesi en yakına yuvarlamadır; `v` hiçbir zaman
+                // yarım tamsayıya `0,1 / n`'den yakın değildir (kanıt `x_tablo4`'te).
+                let x = (v + 0.5) as i64;
+                // `no_std`: `floor` / `abs` yok; pozitif `v`de kesme `floor`dur.
+                let d = v - (v as i64) as f64 - 0.5;
+                assert!(d > 0.1 / n || d < -0.1 / n, "zc={zc} yarıma yakın");
+                assert_eq!(x.min(255), bek, "zc={zc}");
+            }
+        }
+        // `zc = 255` maskeyle 0.
+        assert_eq!(SGR_X_BY_X[255], 0);
     }
 }
