@@ -531,8 +531,8 @@ mod sekiz {
 
     /// `mid` halkası üzerinde `N` çıktılık dikey toplam (`i32`).
     #[inline(always)]
-    fn ara_dikey<const N: usize>(
-        mid: &[[i16; MC_MAX_W]; MID_RING],
+    fn ara_dikey<const N: usize, const MW: usize>(
+        mid: &[[i16; MW]; MID_RING],
         y: usize,
         x0: usize,
         f: &[i16; MC_TAPS],
@@ -549,8 +549,8 @@ mod sekiz {
 
     /// `mid` halkasının `row` satırı: `(toplam + 2) >> 2`.
     #[inline(always)]
-    fn ara_satir<const N: usize>(
-        mid: &mut [[i16; MC_MAX_W]; MID_RING],
+    fn ara_satir<const N: usize, const MW: usize>(
+        mid: &mut [[i16; MW]; MID_RING],
         row: usize,
         src: &[u8],
         stride: usize,
@@ -596,10 +596,14 @@ mod sekiz {
         fv: Option<&[i8; MC_TAPS]>,
     ) -> bool {
         match parca(w) {
-            Some(2) => put_n::<2>(dst, dst_stride, src, src_stride, w, h, fh, fv),
-            Some(4) => put_n::<4>(dst, dst_stride, src, src_stride, w, h, fh, fv),
-            Some(8) => put_n::<8>(dst, dst_stride, src, src_stride, w, h, fh, fv),
-            Some(_) => put_n::<16>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+            Some(2) => put_n::<2, 2>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+            Some(4) => put_n::<4, 4>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+            Some(8) => put_n::<8, 8>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+            Some(_) => match w {
+                16 => put_n::<16, 16>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+                32 => put_n::<16, 32>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+                _ => put_n::<16, MC_MAX_W>(dst, dst_stride, src, src_stride, w, h, fh, fv),
+            },
             None => return false,
         }
         true
@@ -607,7 +611,7 @@ mod sekiz {
 
     #[allow(clippy::too_many_arguments)]
     #[inline(always)]
-    fn put_n<const N: usize>(
+    fn put_n<const N: usize, const MW: usize>(
         dst: &mut [u8],
         dst_stride: usize,
         src: &[u8],
@@ -620,21 +624,21 @@ mod sekiz {
         match (fh, fv) {
             (Some(fh), Some(fv)) => {
                 let (fh, fv) = (genislet(fh), genislet(fv));
-                let mut mid = [[0i16; MC_MAX_W]; MID_RING];
+                let mut mid = [[0i16; MW]; MID_RING];
                 for row in 0..MID_RING {
-                    ara_satir::<N>(&mut mid, row, src, src_stride, w, &fh);
+                    ara_satir::<N, MW>(&mut mid, row, src, src_stride, w, &fh);
                 }
                 for y in 0..h {
                     let d = &mut dst[y * dst_stride..];
                     for x0 in (0..w).step_by(N) {
-                        let a = ara_dikey::<N>(&mid, y, x0, &fv);
+                        let a = ara_dikey::<N, MW>(&mid, y, x0, &fv);
                         let o = &mut d[x0..x0 + N];
                         for x in 0..N {
                             o[x] = (a[x].wrapping_add(512) >> 10).clamp(0, 255) as u8;
                         }
                     }
                     if y + MID_RING < h + 7 {
-                        ara_satir::<N>(&mut mid, y + MID_RING, src, src_stride, w, &fh);
+                        ara_satir::<N, MW>(&mut mid, y + MID_RING, src, src_stride, w, &fh);
                     }
                 }
             }
@@ -687,17 +691,21 @@ mod sekiz {
         fv: Option<&[i8; MC_TAPS]>,
     ) -> bool {
         match parca(w) {
-            Some(2) => prep_n::<2>(tmp, src, src_stride, w, h, fh, fv),
-            Some(4) => prep_n::<4>(tmp, src, src_stride, w, h, fh, fv),
-            Some(8) => prep_n::<8>(tmp, src, src_stride, w, h, fh, fv),
-            Some(_) => prep_n::<16>(tmp, src, src_stride, w, h, fh, fv),
+            Some(2) => prep_n::<2, 2>(tmp, src, src_stride, w, h, fh, fv),
+            Some(4) => prep_n::<4, 4>(tmp, src, src_stride, w, h, fh, fv),
+            Some(8) => prep_n::<8, 8>(tmp, src, src_stride, w, h, fh, fv),
+            Some(_) => match w {
+                16 => prep_n::<16, 16>(tmp, src, src_stride, w, h, fh, fv),
+                32 => prep_n::<16, 32>(tmp, src, src_stride, w, h, fh, fv),
+                _ => prep_n::<16, MC_MAX_W>(tmp, src, src_stride, w, h, fh, fv),
+            },
             None => return false,
         }
         true
     }
 
     #[inline(always)]
-    fn prep_n<const N: usize>(
+    fn prep_n<const N: usize, const MW: usize>(
         tmp: &mut [i16],
         src: &[u8],
         src_stride: usize,
@@ -710,20 +718,20 @@ mod sekiz {
         match (fh, fv) {
             (Some(fh), Some(fv)) => {
                 let (fh, fv) = (genislet(fh), genislet(fv));
-                let mut mid = [[0i16; MC_MAX_W]; MID_RING];
+                let mut mid = [[0i16; MW]; MID_RING];
                 for row in 0..MID_RING {
-                    ara_satir::<N>(&mut mid, row, src, src_stride, w, &fh);
+                    ara_satir::<N, MW>(&mut mid, row, src, src_stride, w, &fh);
                 }
                 for (y, t) in tmp.chunks_exact_mut(w).enumerate() {
                     for x0 in (0..w).step_by(N) {
-                        let a = ara_dikey::<N>(&mid, y, x0, &fv);
+                        let a = ara_dikey::<N, MW>(&mid, y, x0, &fv);
                         let o = &mut t[x0..x0 + N];
                         for x in 0..N {
                             o[x] = (a[x].wrapping_add(32) >> 6) as i16;
                         }
                     }
                     if y + MID_RING < h + 7 {
-                        ara_satir::<N>(&mut mid, y + MID_RING, src, src_stride, w, &fh);
+                        ara_satir::<N, MW>(&mut mid, y + MID_RING, src, src_stride, w, &fh);
                     }
                 }
             }
