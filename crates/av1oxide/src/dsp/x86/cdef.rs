@@ -809,6 +809,20 @@ pub(super) fn pencere_tamam<const W: usize>(
         && x + stride + W + 4 <= top
 }
 
+/// `s[b..b + N]` satır penceresi: tap satırı `b` (`≤ 7`) blok başına bir kez seçilir, grup
+/// ve satır dizinleri pencere içinde sabit kalır. Eski `s[(i + satır) & 15]` biçimi her
+/// (tap, grup) çiftinde `lea` + `and` + `shl` dizin hesabı üretiyordu (suz_tam'da statik
+/// komutların ~%15'i). `b ≤ 7`, `N ≤ 9` olduğundan dilim her zaman içerdedir; çağıranın
+/// `b & 7` maskesi denetimi derleyicide kaldırır.
+#[inline(always)]
+pub(super) fn satir_penceresi<T, const N: usize>(s: &[T; 16], b: usize) -> &[T; N] {
+    match s[b..b + N].try_into() {
+        Ok(p) => p,
+        // Uzunluk her zaman `N`; dal derleyicide kaybolur.
+        Err(_) => unreachable!(),
+    }
+}
+
 /// [`sel_table`]'ın 8 girişe tamamlanmış biçimi: dizin `& 7` ile sınır denetimsiz okunur
 /// (girdiler 5..7 kullanılmaz).
 const fn sekize(t: [[i16; 16]; 5]) -> [[i16; 16]; 8] {
@@ -893,8 +907,9 @@ fn filter_tam<const W: usize, const H: usize, const PRI: bool, const SEC: bool>(
     // (`Σ k·cᵢ = k·Σ cᵢ`; `i16` toplamı mod 2¹⁶ değişmez, gerçek değer zaten `i16` içinde).
     let mut tap = |t: &Tap, thr: __m256i, cnt: __m128i, acc: &mut [__m256i; 4]| {
         let ctl = load_i16x16(&sel[t.bi & 7]);
+        let w: &[__m256i; 8] = satir_penceresi(&srcs, t.row & 7);
         for g in 0..ng {
-            let p = _mm256_shuffle_epi8(srcs[(g * step + t.row) & 15], ctl);
+            let p = _mm256_shuffle_epi8(w[g * step], ctl);
             let d = _mm256_sub_epi16(p, px[g]);
             let ad = _mm256_abs_epi16(d);
             let c = _mm256_min_epu16(ad, _mm256_subs_epu16(thr, _mm256_srl_epi16(ad, cnt)));
@@ -1042,15 +1057,17 @@ fn filter_tam_u8<const PRI: bool, const SEC: bool>(
     for (i, v) in q.iter_mut().enumerate().take(10) {
         *v = _mm256_set_m128i(rows[(i + 2) & 15], rows[i & 15]);
     }
-    let pencere = |i: usize, bi: usize| -> __m256i {
+    // `w` = tap satırından başlayan pencere ([`satir_penceresi`]); `i` grup içi sabit.
+    let pencere = |w: &[__m256i; 8], i: usize, bi: usize| -> __m256i {
         _mm256_or_si256(
-            _mm256_shuffle_epi8(q[i & 15], load_u8x32(&U8_ALT[bi & 7])),
-            _mm256_shuffle_epi8(q[(i + 1) & 15], load_u8x32(&U8_UST[bi & 7])),
+            _mm256_shuffle_epi8(w[i], load_u8x32(&U8_ALT[bi & 7])),
+            _mm256_shuffle_epi8(w[i + 1], load_u8x32(&U8_UST[bi & 7])),
         )
     };
 
     // ---- 2) iki grup (satır 0..3, 4..7) ------------------------------------------------------
-    let px = [pencere(2, 2), pencere(6, 2)];
+    let w2: &[__m256i; 8] = satir_penceresi(&q, 2);
+    let px = [pencere(w2, 0, 2), pencere(w2, 4, 2)];
     let mut minv = px;
     let mut maxv = px;
     let taps = &TAPS16[usize::from(params.dir & 7)];
@@ -1061,8 +1078,9 @@ fn filter_tam_u8<const PRI: bool, const SEC: bool>(
                    mask: __m256i,
                    ap: &mut [__m256i; 2],
                    an: &mut [__m256i; 2]| {
+        let w: &[__m256i; 8] = satir_penceresi(&q, t.row & 7);
         for g in 0..2 {
-            let p = pencere(4 * g + t.row, t.bi);
+            let p = pencere(w, 4 * g, t.bi);
             let dp = _mm256_subs_epu8(p, px[g]);
             let dn = _mm256_subs_epu8(px[g], p);
             let ad = _mm256_or_si256(dp, dn);
@@ -1223,16 +1241,18 @@ fn filter_uv_u8<const H: usize, const PRI: bool, const SEC: bool>(
         *v = _mm256_set_m128i(w, u);
     }
     // Dört satırlık pencere: `ALT(Q[i]) | UST(Q[i+2])` = satır i .. i+3.
-    let pencere = |i: usize, bi: usize| -> __m256i {
+    // `w` = tap satırından başlayan pencere ([`satir_penceresi`]); `i` grup içi sabit.
+    let pencere = |w: &[__m256i; 8], i: usize, bi: usize| -> __m256i {
         _mm256_or_si256(
-            _mm256_shuffle_epi8(q[i & 15], load_u8x32(&UV_ALT[bi & 7])),
-            _mm256_shuffle_epi8(q[(i + 2) & 15], load_u8x32(&UV_UST[bi & 7])),
+            _mm256_shuffle_epi8(w[i], load_u8x32(&UV_ALT[bi & 7])),
+            _mm256_shuffle_epi8(w[i + 2], load_u8x32(&UV_UST[bi & 7])),
         )
     };
     let ng = H / 4;
     let mut px = [z; 2];
+    let w2: &[__m256i; 8] = satir_penceresi(&q, 2);
     for (g, v) in px.iter_mut().enumerate().take(ng) {
-        *v = pencere(4 * g + 2, 2);
+        *v = pencere(w2, 4 * g, 2);
     }
     let mut minv = px;
     let mut maxv = px;
@@ -1244,8 +1264,9 @@ fn filter_uv_u8<const H: usize, const PRI: bool, const SEC: bool>(
                    mask: __m256i,
                    ap: &mut [__m256i; 2],
                    an: &mut [__m256i; 2]| {
+        let w: &[__m256i; 8] = satir_penceresi(&q, t.row & 7);
         for g in 0..ng {
-            let p = pencere(4 * g + t.row, t.bi);
+            let p = pencere(w, 4 * g, t.bi);
             let dp = _mm256_subs_epu8(p, px[g]);
             let dn = _mm256_subs_epu8(px[g], p);
             let ad = _mm256_or_si256(dp, dn);

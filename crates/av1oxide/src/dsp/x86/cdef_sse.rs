@@ -54,8 +54,8 @@
 #![allow(unsafe_code)]
 
 use super::cdef::{
-    DIR_AB, MAX_ROWS, N16, TAPS16, Tap, UV_DIR422, ilog2, pencere_tamam, sel_table, sel16_table,
-    yedek2,
+    DIR_AB, MAX_ROWS, N16, TAPS16, Tap, UV_DIR422, ilog2, pencere_tamam, satir_penceresi,
+    sel_table, sel16_table, yedek2,
 };
 use super::cdef_avx512::{Sb420Durum, Sb420Par, Sb420Say};
 use super::mem::{chunk, chunk_mut, load_u8x16, store_u8x4, store_u8x8, store_u8x16};
@@ -1204,9 +1204,10 @@ mod ssse3 {
             (z, z)
         };
         let pm: [__m128i; 4] = core::array::from_fn(|j| load_u8x16(&sel[taps[j].bi & 7]));
-        let pr: [usize; 4] = core::array::from_fn(|j| taps[j].row);
+        // Tap satırları `& 7`: satır penceresi (`srcs[y..y + 8]`) içinde denetimsiz dizin.
+        let pr: [usize; 4] = core::array::from_fn(|j| taps[j].row & 7);
         let sm: [__m128i; 8] = core::array::from_fn(|j| load_u8x16(&sel[taps[4 + j].bi & 7]));
-        let sr: [usize; 8] = core::array::from_fn(|j| taps[4 + j].row);
+        let sr: [usize; 8] = core::array::from_fn(|j| taps[4 + j].row & 7);
 
         // ---- 3) satır grupları (W = 8: 1 satır; W = 4: 2 satır) -----------------------
         let pick = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
@@ -1214,13 +1215,16 @@ mod ssse3 {
         let step = if W == 8 { 1 } else { 2 };
         let mut y = 0usize;
         while y < H {
-            let px = _mm_shuffle_epi8(srcs[(y + 2) & 15], center);
+            // `w[i]` = `srcs[y + i]`: satır başına bir pencere; tap başına dizin hesabı yok
+            // (eski `srcs[(y + satır) & 15]` tap başına `lea` + `and` + `shl` üretiyordu).
+            let w: &[__m128i; 8] = satir_penceresi(&srcs, y);
+            let px = _mm_shuffle_epi8(w[2], center);
             let mut minv = px;
             let mut maxv = px;
             // Bir tapın katkısı (dav1d `src/cdef_tmpl.c:37-42`, 16-bit lane):
             //   d = p − px; ad = |d|; t = max(0, thr − (ad >> shift)); c = sign(d) · min(ad, t).
             let mut kat = |row: usize, m: __m128i, thr: __m128i, cnt: __m128i| {
-                let p = _mm_shuffle_epi8(srcs[(y + row) & 15], m);
+                let p = _mm_shuffle_epi8(w[row & 7], m);
                 let d = _mm_sub_epi16(p, px);
                 let ad = _mm_abs_epi16(d);
                 let c = min16(ad, _mm_subs_epu16(thr, _mm_srl_epi16(ad, cnt)));
