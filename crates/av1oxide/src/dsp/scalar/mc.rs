@@ -1085,6 +1085,17 @@ fn store_tmp(tmp: &mut [i16], index: usize, value: i32) {
 
 const SCALED_STEP_MAX: i32 = 1 << 16;
 
+/// Ölçekli MC `mid` halkasının mantıksal `0..8` satırları (`start` en eski), her biri ilk `w`
+/// sütunu: dikey geçişte satır başına bir kez seçilir.
+#[inline(always)]
+fn halka_satirlari(
+    mid: &[[i16; MC_MAX_W]; MID_RING],
+    start: usize,
+    w: usize,
+) -> [&[i16]; MID_RING] {
+    core::array::from_fn(|k| &mid[(start + k) % MID_RING][..w])
+}
+
 /// `put_8tap_scaled_c` — dav1d `src/mc_tmpl.c:189-244`.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::needless_range_loop)] // x = piksel sütunu (dav1d döngüsü birebir)
@@ -1176,23 +1187,30 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
             start = (start + 1) % MID_RING;
             in_y += 1;
         }
-        let drow = y * dst_stride;
-        for x in 0..w {
-            let value = match fv {
-                Some(f) => {
+        // Halka satırları (mantıksal 0..7) satır başına bir kez seçilir; çıkış satırı tek
+        // dilimle yazılır (piksel başına dizin denetimi yok; S1'de döngü vektörleşebilir).
+        let r = halka_satirlari(&mid, start, w);
+        let d = &mut dst[y * dst_stride..][..w * bpp];
+        match fv {
+            Some(f) => {
+                let degerler = (0..w).map(|x| {
                     let mut sum = 0i32;
-                    for (k, &coef) in f.iter().enumerate() {
-                        let m = i32::from(mid[(start + k) % MID_RING][x]);
-                        sum = sum.wrapping_add(i32::from(coef).wrapping_mul(m));
+                    for (&coef, satir) in f.iter().zip(&r) {
+                        sum = sum.wrapping_add(i32::from(coef).wrapping_mul(i32::from(satir[x])));
                     }
-                    rnd2_shift(sum, rnd_vert, shift_vert)
-                }
-                None => {
-                    let m = i32::from(mid[(start + 3) % MID_RING][x]);
-                    (m.wrapping_add(intermediate_rnd)) >> ib
-                }
-            };
-            store::<BPC>(dst, drow + x * bpp, iclip_pixel(value, max_pixel));
+                    iclip_pixel(rnd2_shift(sum, rnd_vert, shift_vert), max_pixel)
+                });
+                satir_yaz::<BPC>(d, degerler);
+            }
+            None => {
+                let degerler = r[3].iter().map(|&m| {
+                    iclip_pixel(
+                        (i32::from(m).wrapping_add(intermediate_rnd)) >> ib,
+                        max_pixel,
+                    )
+                });
+                satir_yaz::<BPC>(d, degerler);
+            }
         }
         my += dy;
     }
@@ -1276,20 +1294,24 @@ fn prep_8tap_scaled_bpc<const BPC: u32>(
             start = (start + 1) % MID_RING;
             in_y += 1;
         }
-        for x in 0..w {
-            let value = match fv {
-                Some(f) => {
+        // Halka satırları satır başına bir kez seçilir; `tmp` satırı tek dilimle yazılır.
+        let r = halka_satirlari(&mid, start, w);
+        let t = &mut tmp[y * w..][..w];
+        match fv {
+            Some(f) => {
+                for (x, o) in t.iter_mut().enumerate() {
                     let mut sum = 0i32;
-                    for (k, &coef) in f.iter().enumerate() {
-                        let m = i32::from(mid[(start + k) % MID_RING][x]);
-                        sum = sum.wrapping_add(i32::from(coef).wrapping_mul(m));
+                    for (&coef, satir) in f.iter().zip(&r) {
+                        sum = sum.wrapping_add(i32::from(coef).wrapping_mul(i32::from(satir[x])));
                     }
-                    rnd2_shift(sum, 32, 6)
+                    *o = rnd2_shift(sum, 32, 6).wrapping_sub(bias) as i16;
                 }
-                None => i32::from(mid[(start + 3) % MID_RING][x]),
             }
-            .wrapping_sub(bias);
-            store_tmp(tmp, y * w + x, value);
+            None => {
+                for (o, &m) in t.iter_mut().zip(r[3]) {
+                    *o = i32::from(m).wrapping_sub(bias) as i16;
+                }
+            }
         }
         my += dy;
     }
