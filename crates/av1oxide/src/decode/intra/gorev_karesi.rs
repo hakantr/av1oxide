@@ -190,9 +190,15 @@ pub(crate) fn m4e_on_gecis() -> bool {
 }
 
 /// D1: ayrıştırma (geçiş 1) ile yeniden yapılandırma (geçiş 2) ayrı görevler (`AV1OXIDE_D1=0` kapatır).
+/// Adres alanı sınırı (`ulimit -v`) varsa D1 kapalıdır: karo başına en kötü durum bant kapasitesi
+/// (sanal) yüzlerce MB adres alanı ister; ölçüm: sepe t16'da D1 açıkken VmPeak 5,7 GB, kapalıyken
+/// 4,3 GB, ve sınırlı adres alanında D1'li çözüm 5,4 GB'ta `AllocationFailed` veriyordu.
 pub(crate) fn d1_acik() -> bool {
     static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| std::env::var("AV1OXIDE_D1").as_deref() != Ok("0"))
+    *K.get_or_init(|| {
+        std::env::var("AV1OXIDE_D1").as_deref() != Ok("0")
+            && super::iki_gecis::adres_siniri_var() != Some(true)
+    })
 }
 
 /// D1 eşiği: sıkıştırılmış kare baytı (karo verilerinin toplamı) x bölen >= kare pikseli (genişlik x

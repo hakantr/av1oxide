@@ -115,33 +115,46 @@ const MMAP_ASIRI_BAYT: usize = 33 << 20;
 #[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
 const MMAP_ASIRI_BAYT: usize = 0;
 
-/// Sanal kapasite hilesi bu süreçte uygulanabilir mi? Adres alanı sınırı (`ulimit -v`, RLIMIT_AS)
-/// varsa hayır: aşırı ayırma yalnız bantın kendi ayırmasında başarısız olur, ama o noktada adres
-/// alanı çoktan bantlarca tüketilmiş olur ve kare tamponları gibi başka ayırmalar düşer. Sınır
-/// `/proc/self/limits` dosyasından (yalnız güvenli std) bir kez okunur; okunamazsa hile kapalıdır.
-#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
-pub(super) fn asiri_izinli() -> bool {
-    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *K.get_or_init(|| {
-        std::fs::read_to_string("/proc/self/limits")
-            .map(|t| adres_alani_sinirsiz(&t))
-            .unwrap_or(false)
-    })
-}
-
-#[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
-pub(super) fn asiri_izinli() -> bool {
-    false
-}
-
-/// `/proc/self/limits` metninde "Max address space" yumuşak sınırı `unlimited` mı?
-#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
-fn adres_alani_sinirsiz(metin: &str) -> bool {
+/// `/proc/self/limits` metninde "Max address space" yumuşak sınırı: `Some(true)` sınırsız,
+/// `Some(false)` sınırlı, `None` satır yok.
+#[cfg(all(feature = "std", target_os = "linux"))]
+fn adres_alani_sinirsiz(metin: &str) -> Option<bool> {
     metin
         .lines()
         .find(|l| l.starts_with("Max address space"))
         .and_then(|l| l["Max address space".len()..].split_whitespace().next())
-        .is_some_and(|y| y == "unlimited")
+        .map(|y| y == "unlimited")
+}
+
+/// Süreçte adres alanı sınırı (`ulimit -v`, RLIMIT_AS) var mı? Sınır `/proc/self/limits`
+/// dosyasından (yalnız güvenli std) bir kez okunur: `Some(true)` sınırlı, `Some(false)` sınırsız,
+/// `None` okunamadı (Linux dışı dâhil).
+pub(crate) fn adres_siniri_var() -> Option<bool> {
+    #[cfg(all(feature = "std", target_os = "linux"))]
+    {
+        static K: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+        *K.get_or_init(|| {
+            std::fs::read_to_string("/proc/self/limits")
+                .ok()
+                .and_then(|t| adres_alani_sinirsiz(&t))
+                .map(|sinirsiz| !sinirsiz)
+        })
+    }
+    #[cfg(not(all(feature = "std", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+/// Sanal kapasite hilesi bu süreçte uygulanabilir mi? Adres alanı sınırı varsa (ya da okunamadıysa)
+/// hayır: aşırı ayırma yalnız bantın kendi ayırmasında başarısız olur, ama o noktada adres alanı
+/// çoktan bantlarca tüketilmiş olur ve kare tamponları gibi başka ayırmalar düşer.
+pub(super) fn asiri_izinli() -> bool {
+    cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "64"
+    )) && adres_siniri_var() == Some(false)
 }
 
 /// `n` öğeyi (öğe başına `elt` bayt) `asiri` ise en az [`MMAP_ASIRI_BAYT`] bayt kapasiteye yükseltir.
@@ -1360,16 +1373,16 @@ mod testler {
     }
 
     #[test]
-    #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+    #[cfg(all(feature = "std", target_os = "linux"))]
     fn adres_alani_siniri_varsa_asiri_kapasite_izni_yok() {
         let sinirsiz = "Limit                     Soft Limit           Hard Limit           Units     \nMax cpu time              unlimited            unlimited            seconds   \nMax address space         unlimited            unlimited            bytes     \n";
         let sinirli = sinirsiz.replace(
             "Max address space         unlimited            unlimited",
             "Max address space         5530624000           unlimited",
         );
-        assert!(adres_alani_sinirsiz(sinirsiz));
-        assert!(!adres_alani_sinirsiz(&sinirli));
-        assert!(!adres_alani_sinirsiz("")); // satır yok: güvenli yanlış
+        assert_eq!(adres_alani_sinirsiz(sinirsiz), Some(true));
+        assert_eq!(adres_alani_sinirsiz(&sinirli), Some(false));
+        assert_eq!(adres_alani_sinirsiz(""), None);
     }
 
     #[test]
