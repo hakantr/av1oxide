@@ -2494,6 +2494,7 @@ pub(crate) struct DecodeBufPool {
     /// Bu çözücüde bir D1 (ağır) kare görüldü mü? Görüldüyse satır parçası havuzları sonraki bütün
     /// karelerde açıktır (ağır akışlarda hafif kareler de aynı arenaları paylaşır); hiç D1 karesi
     /// olmayan akışlar (itec, jellyfin) havuz maliyetini ödemez.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     d1_goruldu: core::sync::atomic::AtomicBool,
     inner: crate::sync::Mutex<BufPoolInner>,
 }
@@ -2542,6 +2543,7 @@ impl DecodeBufPool {
             max_tmvs_vecs,
             max_tile_grids: 4 * n_threads.div_ceil(4).clamp(1, 4) * 4,
             max_cached_cells: ((8192 / 4) * (4352 / 4)) * n_threads.div_ceil(4).clamp(1, 4),
+            #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             d1_goruldu: core::sync::atomic::AtomicBool::new(false),
             inner: crate::sync::Mutex::new(BufPoolInner {
                 work_bufs: Vec::new(),
