@@ -4044,7 +4044,7 @@ impl<'a> Dec<'a> {
                 sb128,
                 sb_shift,
                 sb_step,
-                bant_asiri: !has_limit,
+                bant_asiri: !has_limit && iki_gecis::asiri_izinli(),
                 sb128w,
                 frame_lflvl,
                 frame_dq: dq,

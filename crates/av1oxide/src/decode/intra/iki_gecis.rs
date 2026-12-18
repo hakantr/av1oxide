@@ -115,6 +115,35 @@ const MMAP_ASIRI_BAYT: usize = 33 << 20;
 #[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
 const MMAP_ASIRI_BAYT: usize = 0;
 
+/// Sanal kapasite hilesi bu süreçte uygulanabilir mi? Adres alanı sınırı (`ulimit -v`, RLIMIT_AS)
+/// varsa hayır: aşırı ayırma yalnız bantın kendi ayırmasında başarısız olur, ama o noktada adres
+/// alanı çoktan bantlarca tüketilmiş olur ve kare tamponları gibi başka ayırmalar düşer. Sınır
+/// `/proc/self/limits` dosyasından (yalnız güvenli std) bir kez okunur; okunamazsa hile kapalıdır.
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+pub(super) fn asiri_izinli() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| {
+        std::fs::read_to_string("/proc/self/limits")
+            .map(|t| adres_alani_sinirsiz(&t))
+            .unwrap_or(false)
+    })
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64")))]
+pub(super) fn asiri_izinli() -> bool {
+    false
+}
+
+/// `/proc/self/limits` metninde "Max address space" yumuşak sınırı `unlimited` mı?
+#[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+fn adres_alani_sinirsiz(metin: &str) -> bool {
+    metin
+        .lines()
+        .find(|l| l.starts_with("Max address space"))
+        .and_then(|l| l["Max address space".len()..].split_whitespace().next())
+        .is_some_and(|y| y == "unlimited")
+}
+
 /// `n` öğeyi (öğe başına `elt` bayt) `asiri` ise en az [`MMAP_ASIRI_BAYT`] bayt kapasiteye yükseltir.
 fn asiri_kapasite(n: usize, elt: usize, asiri: bool) -> usize {
     if asiri {
@@ -1328,6 +1357,19 @@ mod testler {
         assert_eq!(asiri_kapasite(usize::MAX / 8, 4, true), usize::MAX / 8);
         assert_eq!(asiri_kapasite(10, 4, true), MMAP_ASIRI_BAYT / 4);
         assert_eq!(asiri_kapasite(10, 0, true), MMAP_ASIRI_BAYT);
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_pointer_width = "64"))]
+    fn adres_alani_siniri_varsa_asiri_kapasite_izni_yok() {
+        let sinirsiz = "Limit                     Soft Limit           Hard Limit           Units     \nMax cpu time              unlimited            unlimited            seconds   \nMax address space         unlimited            unlimited            bytes     \n";
+        let sinirli = sinirsiz.replace(
+            "Max address space         unlimited            unlimited",
+            "Max address space         5530624000           unlimited",
+        );
+        assert!(adres_alani_sinirsiz(sinirsiz));
+        assert!(!adres_alani_sinirsiz(&sinirli));
+        assert!(!adres_alani_sinirsiz("")); // satır yok: güvenli yanlış
     }
 
     #[test]
