@@ -26,6 +26,17 @@ fn store(buf: &mut [u8], idx: usize, bpp: usize, v: i32) {
     }
 }
 
+/// `buf[off .. off + N]` sabit boylu pencere: tek sınır denetimi (taşarsa dilim dizinlemesi
+/// gibi panik).
+#[inline(always)]
+fn pencere<const N: usize>(buf: &[u8], off: usize) -> &[u8; N] {
+    match buf[off..off + N].try_into() {
+        Ok(p) => p,
+        // Uzunluk her zaman `N`; dal derleyicide kaybolur.
+        Err(_) => unreachable!(),
+    }
+}
+
 /// `resize_c` (`src/mc_tmpl.c:918-944`).
 ///
 /// Her satırda `mx = mx0`, `src_x = −1` ile başlar; çıkış pikseli `x` için
@@ -88,9 +99,27 @@ pub fn resize<const BPC: u32>(
         for x in 0..dst_w {
             let f = &RESIZE_FILTER[(mx >> 8) as usize];
             let mut sum = 0i32;
-            for (k, &tap) in f.iter().enumerate() {
-                let sx = (src_x + k as i64 - 3).clamp(0, last) as usize;
-                sum += i32::from(tap) * load(s, sx, bpp);
+            let ilk = src_x - 3;
+            if ilk >= 0 && ilk + 7 <= last {
+                // İç bölge: sekiz tap'in hepsi `[0, last]` içinde, kırpma etkisiz. Tek sınır
+                // denetimli sabit pencere (okunan baytlar tap başına okumayla aynı).
+                let o = ilk as usize * bpp;
+                if BPC == 8 {
+                    let p: &[u8; 8] = pencere(s, o);
+                    for (&t, &v) in f.iter().zip(p) {
+                        sum += i32::from(t) * i32::from(v);
+                    }
+                } else {
+                    let p: &[u8; 16] = pencere(s, o);
+                    for (&t, &v) in f.iter().zip(p.as_chunks::<2>().0) {
+                        sum += i32::from(t) * i32::from(u16::from_le_bytes(v));
+                    }
+                }
+            } else {
+                for (k, &tap) in f.iter().enumerate() {
+                    let sx = (src_x + k as i64 - 3).clamp(0, last) as usize;
+                    sum += i32::from(tap) * load(s, sx, bpp);
+                }
             }
             store(d, x, bpp, ((-sum + 64) >> 7).clamp(0, max));
             mx += dx;

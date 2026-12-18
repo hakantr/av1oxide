@@ -171,6 +171,13 @@ fn h_filter(filter: Filter2d, w: usize, mx: u8) -> Option<&'static [i8; MC_TAPS]
     Some(&MC_SUBPEL_FILTERS[table][usize::from(mx) - 1])
 }
 
+/// [`h_filter`]in tablo seçimi (`w`ye bağlı; çağrı başına bir kez hesaplanır).
+#[inline]
+fn h_tablo(filter: Filter2d, w: usize) -> usize {
+    let k = filter.horizontal_table();
+    if w > 4 { k } else { 3 + (k & 1) }
+}
+
 /// dav1d `GET_V_FILTER(my)` (`src/mc_tmpl.c:120-123`).
 #[inline]
 fn v_filter(filter: Filter2d, h: usize, my: u8) -> Option<&'static [i8; MC_TAPS]> {
@@ -183,14 +190,35 @@ fn v_filter(filter: Filter2d, h: usize, my: u8) -> Option<&'static [i8; MC_TAPS]
 }
 
 /// `FILTER_8TAP(src, x, F, 1)` — `off` tap 0'ın (blok sütunu `x−3`) ofsetidir.
+///
+/// Tap'ler tek bir sabit boylu bayt penceresinden okunur ([`bayt_penceresi`]): sınır bir kez
+/// denetlenir, okunan baytlar tap başına okumayla aynıdır (`off .. off + 8·bpp`).
 #[inline(always)]
 fn filter_h<const BPC: u32>(src: &[u8], off: usize, f: &[i8; MC_TAPS]) -> i32 {
-    let bpp = bpp_of(BPC);
     let mut sum = 0i32;
-    for (k, &coef) in f.iter().enumerate() {
-        sum = sum.wrapping_add(i32::from(coef).wrapping_mul(load::<BPC>(src, off + k * bpp)));
+    if BPC == 8 {
+        let p = bayt_penceresi::<MC_TAPS>(src, off);
+        for (&c, &v) in f.iter().zip(p) {
+            sum = sum.wrapping_add(i32::from(c).wrapping_mul(i32::from(v)));
+        }
+    } else {
+        let p = bayt_penceresi::<{ 2 * MC_TAPS }>(src, off);
+        for (&c, &v) in f.iter().zip(p.as_chunks::<2>().0) {
+            sum = sum.wrapping_add(i32::from(c).wrapping_mul(i32::from(u16::from_ne_bytes(v))));
+        }
     }
     sum
+}
+
+/// `src[off .. off + N]` sabit boylu pencere olarak: tek sınır denetimi (taşarsa dilim
+/// dizinlemesi gibi panik); pencere içi erişimler denetimsizdir.
+#[inline(always)]
+fn bayt_penceresi<const N: usize>(src: &[u8], off: usize) -> &[u8; N] {
+    match src[off..off + N].try_into() {
+        Ok(p) => p,
+        // Uzunluk her zaman `N`; dal derleyicide kaybolur.
+        Err(_) => unreachable!(),
+    }
 }
 
 /// `FILTER_8TAP(src, x, F, stride)` — tap 0 `off`, satır adımı `stride`.
@@ -1110,6 +1138,7 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
     let mut mid = [[0i16; MC_MAX_W]; MID_RING];
     let mut start = 0usize;
     let mut in_y = -8i64;
+    let ht = h_tablo(filter, w);
 
     for y in 0..h {
         let src_y = my >> 10;
@@ -1124,7 +1153,9 @@ fn put_8tap_scaled_bpc<const BPC: u32>(
             // `src -= 3*src_stride` sonrası blok satırı `in_y + 5`).
             let base = (in_y + 8) as usize * src_stride;
             for x in 0..w {
-                let fh = h_filter(filter, w, (gen_x >> 6) as u8);
+                // `h_filter(filter, w, gen_x >> 6)`; tablo döngü dışında seçildi.
+                let alt = (gen_x >> 6) as usize;
+                let fh = alt.checked_sub(1).map(|i| &MC_SUBPEL_FILTERS[ht][i]);
                 let value = match fh {
                     // `FILTER_8TAP(src, ioff, fh, 1)`: tap'ler dolgu sütunu
                     // `ioff .. ioff+7` (blok sütunu `ioff−3 .. ioff+4`).
@@ -1213,6 +1244,7 @@ fn prep_8tap_scaled_bpc<const BPC: u32>(
     let mut mid = [[0i16; MC_MAX_W]; MID_RING];
     let mut start = 0usize;
     let mut in_y = -8i64;
+    let ht = h_tablo(filter, w);
 
     for y in 0..h {
         let src_y = my >> 10;
@@ -1223,7 +1255,9 @@ fn prep_8tap_scaled_bpc<const BPC: u32>(
             let slot = start;
             let base = (in_y + 8) as usize * src_stride;
             for x in 0..w {
-                let fh = h_filter(filter, w, (gen_x >> 6) as u8);
+                // `h_filter(filter, w, gen_x >> 6)`; tablo döngü dışında seçildi.
+                let alt = (gen_x >> 6) as usize;
+                let fh = alt.checked_sub(1).map(|i| &MC_SUBPEL_FILTERS[ht][i]);
                 let value = match fh {
                     Some(f) => rnd2_shift(
                         filter_h::<BPC>(src, base + ioff as usize * bpp, f),
