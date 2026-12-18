@@ -693,12 +693,17 @@ impl<'g> KareGrafigi<'g, '_> {
                     d[..k.len()].copy_from_slice(k);
                 }
             }
+            if !self.sinirli {
+                for k in u {
+                    self.havuz.bayt_ver(k);
+                }
+            }
         }
         self.olc_dus(core::mem::take(&mut isi.ust_bayt));
         let lf = self
             .lf_meta
             .as_ref()
-            .map(|lf| lf.fork_for_tile(y0, y1_sb, b.col_start, b.col_end_sb4))
+            .map(|lf| self.lf_satiri(lf, y0, y1_sb, b.col_start, b.col_end_sb4))
             .transpose()?;
         let cdef = self
             .cdef_meta
@@ -707,7 +712,13 @@ impl<'g> KareGrafigi<'g, '_> {
             Some(lr) => {
                 let sx = ((b.col_end_sb4 + 15) >> 4).saturating_sub(b.col_start >> 4) + 1;
                 let sy = (y1_sb.saturating_sub(y0) >> 4) + 1;
-                Some(lr.fork_for_tile_with_cap(sx * self.sr_mul * sy * 3 + 6)?)
+                let cap = sx * self.sr_mul * sy * 3 + 6;
+                let ops = if self.sinirli {
+                    Vec::new()
+                } else {
+                    self.havuz.take_lr_ops(cap)
+                };
+                Some(lr.fork_for_tile_with_cap_ops(cap, ops)?)
             }
             None => None,
         };
@@ -810,7 +821,11 @@ impl<'g> KareGrafigi<'g, '_> {
                 let r0 = ((py1 - UST_SATIR) >> sv) - pic.y_base[p];
                 let r1 = (py1 >> sv) - pic.y_base[p];
                 let st = pic.stride[p];
-                *k = crate::frame::butce::kopya_vec(&pic.data[p][r0 * st..r1 * st])?;
+                let kaynak = &pic.data[p][r0 * st..r1 * st];
+                *k = match (!self.sinirli).then_some(self.havuz) {
+                    Some(h) => h.bayt_kopya(kaynak)?,
+                    None => crate::frame::butce::kopya_vec(kaynak)?,
+                };
             }
             isi.ust_bayt = u.iter().map(Vec::capacity).sum();
             self.olc(isi.ust_bayt);
@@ -866,7 +881,7 @@ impl<'g> KareGrafigi<'g, '_> {
         let lf = self
             .lf_meta
             .as_ref()
-            .map(|lf| lf.fork_for_tile(y0, y1_sb, b.col_start, b.col_end_sb4))
+            .map(|lf| self.lf_satiri(lf, y0, y1_sb, b.col_start, b.col_end_sb4))
             .transpose()?;
         let cdef = self
             .cdef_meta
@@ -875,7 +890,13 @@ impl<'g> KareGrafigi<'g, '_> {
             Some(lr) => {
                 let sx = ((b.col_end_sb4 + 15) >> 4).saturating_sub(b.col_start >> 4) + 1;
                 let sy = (y1_sb.saturating_sub(y0) >> 4) + 1;
-                Some(lr.fork_for_tile_with_cap(sx * self.sr_mul * sy * 3 + 6)?)
+                let cap = sx * self.sr_mul * sy * 3 + 6;
+                let ops = if self.sinirli {
+                    Vec::new()
+                } else {
+                    self.havuz.take_lr_ops(cap)
+                };
+                Some(lr.fork_for_tile_with_cap_ops(cap, ops)?)
             }
             None => None,
         };
@@ -1046,6 +1067,11 @@ impl<'g> KareGrafigi<'g, '_> {
                     d[..k.len()].copy_from_slice(k);
                 }
             }
+            if !self.sinirli {
+                for k in u {
+                    self.havuz.bayt_ver(k);
+                }
+            }
         }
         self.olc_dus(core::mem::take(&mut rek.ust_bayt));
         let kare = self.kare.clone();
@@ -1123,7 +1149,11 @@ impl<'g> KareGrafigi<'g, '_> {
                 let r0 = ((py1 - UST_SATIR) >> sv) - pic.y_base[p];
                 let r1 = (py1 >> sv) - pic.y_base[p];
                 let st = pic.stride[p];
-                *k = crate::frame::butce::kopya_vec(&pic.data[p][r0 * st..r1 * st])?;
+                let kaynak = &pic.data[p][r0 * st..r1 * st];
+                *k = match (!self.sinirli).then_some(self.havuz) {
+                    Some(h) => h.bayt_kopya(kaynak)?,
+                    None => crate::frame::butce::kopya_vec(kaynak)?,
+                };
             }
             rek.ust_bayt = u.iter().map(Vec::capacity).sum();
             self.olc(rek.ust_bayt);
@@ -1202,6 +1232,29 @@ impl<'g> KareGrafigi<'g, '_> {
         }
     }
 
+    /// Satır parçasının LF çatalı: seviye ve maske tamponları havuzdan alınır (bellek sınırı yokken).
+    fn lf_satiri(
+        &self,
+        lf: &crate::decode::loopfilter::LfFrame,
+        y0: usize,
+        y1_sb: usize,
+        col_start: usize,
+        col_end_sb4: usize,
+    ) -> Result<crate::decode::loopfilter::LfFrame> {
+        if self.sinirli {
+            return lf.fork_for_tile(y0, y1_sb, col_start, col_end_sb4);
+        }
+        let (n_seviye, n_maske) = lf.fork_uzunluklari(y0, y1_sb, col_start, col_end_sb4);
+        lf.fork_for_tile_seviyeli(
+            y0,
+            y1_sb,
+            col_start,
+            col_end_sb4,
+            self.havuz.take_lf_level(n_seviye),
+            self.havuz.take_lf_sbm(n_maske),
+        )
+    }
+
     /// Satır parçasının metaverisini kareye birleştirir (sahip kilidi altında).
     fn birlestir(&self, dec: &mut Dec<'_>, t: usize, p: SatirParcasi) {
         let b = self.karolar[t].bilgi;
@@ -1226,6 +1279,18 @@ impl<'g> KareGrafigi<'g, '_> {
             dst.merge_tile_from(src);
         }
         let bayt = p.bayt;
+        let mut p = p;
+        if !self.sinirli
+            && let Some(lf) = p.lf.as_mut()
+        {
+            self.havuz.put_lf_level(core::mem::take(&mut lf.level));
+            self.havuz.put_lf_sbm(core::mem::take(&mut lf.sbm));
+        }
+        if !self.sinirli
+            && let Some(lr) = p.lr.as_mut()
+        {
+            self.havuz.put_lr_ops(lr.tile_ops_al());
+        }
         drop(p);
         self.olc_dus(bayt);
     }
@@ -1340,6 +1405,7 @@ impl<'g> KareGrafigi<'g, '_> {
                 f.restore_planes,
                 s * sb,
                 (s + 1) * sb,
+                (!self.sinirli).then_some(self.havuz),
             )?)
         } else {
             None
@@ -1352,7 +1418,11 @@ impl<'g> KareGrafigi<'g, '_> {
                 let b = ((s + 1) * sb - 8) >> ss;
                 let st = win.stride[p];
                 let a = (b - 2 - win.row0[p]) * st;
-                *d = crate::frame::butce::kopya_vec(&win.data[p][a..a + 4 * st])?;
+                let kaynak = &win.data[p][a..a + 4 * st];
+                *d = match (!self.sinirli).then_some(self.havuz) {
+                    Some(h) => h.bayt_kopya(kaynak)?,
+                    None => crate::frame::butce::kopya_vec(kaynak)?,
+                };
             }
         }
         self.olc(
@@ -2695,6 +2765,7 @@ pub(super) fn kare_coz<'g>(
         yatan_tepe,
         karo_sonu_yapildi,
         on_is,
+        yedekler,
         ..
     } = graf;
     // Güncelleme karosunun ayrıştırma ön geçişi durumu (`on_is`): ızgarası kare başına yeniden
@@ -2703,6 +2774,21 @@ pub(super) fn kare_coz<'g>(
         && !butce.has_limit()
     {
         pool.buf_pool().put_tile_mv_grid(isi.refmvs.grid);
+    }
+    if !butce.has_limit() {
+        // Satır sınır yedeklerinin bayt tamponları sahip iş parçacığında toplu serbest kalmasın.
+        for y in yedekler {
+            if let Some(y) = y.into_inner() {
+                if let Some(lr) = y.lr {
+                    for v in lr.data {
+                        pool.buf_pool().bayt_ver(v);
+                    }
+                }
+                for v in y.cdef {
+                    pool.buf_pool().bayt_ver(v);
+                }
+            }
+        }
     }
     let Sahip { dec, suz } = sahip.into_inner();
     let (yaz_tepe, yatan_tepe) = (yaz_tepe.into_inner(), yatan_tepe.into_inner());

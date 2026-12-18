@@ -2430,6 +2430,29 @@ struct BufPoolInner {
     tile_mv_grids: Vec<Vec<RefBlock>>,
     /// Paralel karo çözümünün karo piksel tamponları (sıfırlanmadan yeniden kullanılır).
     tile_px: Vec<Vec<u8>>,
+    /// D1/karo satır parçalarının LF seviye tamponları (satır başı malloc/free çalkalanmasını önler).
+    lf_level: Vec<Vec<[u8; 4]>>,
+    /// Satır sınır yedeklerinin bayt tamponları (suzgec'te ayrılır; kare sonunda toplu bırakılırdı;
+    /// çapraz iş parçacığı malloc/free arena tutmasını önler).
+    bayt_tamponlari: Vec<Vec<u8>>,
+    lf_sbm: Vec<Vec<crate::decode::loopfilter::Av1Filter>>,
+    lr_ops: Vec<Vec<crate::decode::lr::LrTileOp>>,
+}
+
+/// `h` içinden `len` öğeyi karşılayan en küçük (en çok 2x) kapasiteli tamponu çıkarır, yoksa boş.
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+fn en_uygun_al<T>(h: &mut Vec<Vec<T>>, len: usize) -> Vec<T> {
+    let mut en: Option<(usize, usize)> = None;
+    for (i, v) in h.iter().enumerate() {
+        let c = v.capacity();
+        if c >= len && c <= len.saturating_mul(2) && en.is_none_or(|(_, ec)| c < ec) {
+            en = Some((i, c));
+        }
+    }
+    match en {
+        Some((i, _)) => h.swap_remove(i),
+        None => Vec::new(),
+    }
 }
 
 /// Test kancası: sıfırdan farklıysa havuza iade edilen karo tamponları bu bayt
@@ -2503,6 +2526,10 @@ impl DecodeBufPool {
                 tmvs_vecs: Vec::new(),
                 tile_mv_grids: Vec::new(),
                 tile_px: Vec::new(),
+                lf_level: Vec::new(),
+                bayt_tamponlari: Vec::new(),
+                lf_sbm: Vec::new(),
+                lr_ops: Vec::new(),
             }),
         }
     }
@@ -2515,6 +2542,10 @@ impl DecodeBufPool {
         g.tmvs_vecs.clear();
         g.tile_mv_grids.clear();
         g.tile_px.clear();
+        g.lf_level.clear();
+        g.bayt_tamponlari.clear();
+        g.lf_sbm.clear();
+        g.lr_ops.clear();
     }
 
     /// `len` uzunluklu karo piksel tamponu: havuzda aynı uzunlukta bir tampon varsa
@@ -2530,6 +2561,127 @@ impl DecodeBufPool {
             return g.tile_px.swap_remove(pos);
         }
         Vec::new()
+    }
+
+    /// En az `len` öğelik LF seviye tamponu (içeriği kirli; çağıran sıfırlar), yoksa boş.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn take_lf_level(&self, len: usize) -> Vec<[u8; 4]> {
+        let mut g = self.inner.lock();
+        let mut en: Option<(usize, usize)> = None;
+        for (i, v) in g.lf_level.iter().enumerate() {
+            let c = v.capacity();
+            if c >= len && c <= len.saturating_mul(2) && en.is_none_or(|(_, ec)| c < ec) {
+                en = Some((i, c));
+            }
+        }
+        match en {
+            Some((i, _)) => g.lf_level.swap_remove(i),
+            None => Vec::new(),
+        }
+    }
+
+    /// En küçük yeterli (en çok 2x) kapasiteli bayt tamponu (boş döner), yoksa boş `Vec`.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    fn bayt_al(&self, len: usize) -> Vec<u8> {
+        let mut g = self.inner.lock();
+        let mut en: Option<(usize, usize)> = None;
+        for (i, v) in g.bayt_tamponlari.iter().enumerate() {
+            let c = v.capacity();
+            if c >= len && c <= len.saturating_mul(2) && en.is_none_or(|(_, ec)| c < ec) {
+                en = Some((i, c));
+            }
+        }
+        match en {
+            Some((i, _)) => {
+                let mut v = g.bayt_tamponlari.swap_remove(i);
+                v.clear();
+                v
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// `len` bayt sıfır dolu tampon (havuzdan ya da yeni).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn bayt_sifir(&self, len: usize) -> crate::error::Result<Vec<u8>> {
+        let mut v = self.bayt_al(len);
+        if v.capacity() >= len && len != 0 {
+            v.resize(len, 0);
+            Ok(v)
+        } else {
+            drop(v);
+            crate::frame::butce::dolu_vec(len, 0u8)
+        }
+    }
+
+    /// `kaynak` kopyası (havuzdan ya da yeni).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn bayt_kopya(&self, kaynak: &[u8]) -> crate::error::Result<Vec<u8>> {
+        let mut v = self.bayt_al(kaynak.len());
+        if v.capacity() >= kaynak.len() && !kaynak.is_empty() {
+            v.extend_from_slice(kaynak);
+            Ok(v)
+        } else {
+            drop(v);
+            crate::frame::butce::kopya_vec(kaynak)
+        }
+    }
+
+    /// Bayt tamponunu havuza iade eder (toplam en çok `MAX_BAYT_TAMPON` bayt tutulur).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn bayt_ver(&self, v: Vec<u8>) {
+        const MAX_BAYT_TAMPON: usize = 96 << 20;
+        if v.capacity() == 0 {
+            return;
+        }
+        let mut g = self.inner.lock();
+        let tutulan = g.bayt_tamponlari.iter().map(Vec::capacity).sum::<usize>();
+        if tutulan + v.capacity() <= MAX_BAYT_TAMPON && g.bayt_tamponlari.try_reserve(1).is_ok() {
+            g.bayt_tamponlari.push(v);
+        }
+    }
+
+    /// LF maske ızgarası tamponu (en çok 2x kapasite), yoksa boş.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn take_lf_sbm(&self, len: usize) -> Vec<crate::decode::loopfilter::Av1Filter> {
+        let mut g = self.inner.lock();
+        en_uygun_al(&mut g.lf_sbm, len)
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn put_lf_sbm(&self, v: Vec<crate::decode::loopfilter::Av1Filter>) {
+        let mut g = self.inner.lock();
+        if v.capacity() != 0 && g.lf_sbm.len() < 384 && g.lf_sbm.try_reserve(1).is_ok() {
+            g.lf_sbm.push(v);
+        }
+    }
+
+    /// LR işlem günlüğü tamponu (en çok 2x kapasite), yoksa boş.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn take_lr_ops(&self, len: usize) -> Vec<crate::decode::lr::LrTileOp> {
+        let mut g = self.inner.lock();
+        en_uygun_al(&mut g.lr_ops, len)
+    }
+
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn put_lr_ops(&self, v: Vec<crate::decode::lr::LrTileOp>) {
+        let mut g = self.inner.lock();
+        if v.capacity() != 0 && g.lr_ops.len() < 384 && g.lr_ops.try_reserve(1).is_ok() {
+            g.lr_ops.push(v);
+        }
+    }
+
+    /// LF seviye tamponunu havuza iade eder (en çok `MAX_LF_LEVEL` adet).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn put_lf_level(&self, v: Vec<[u8; 4]>) {
+        const MAX_LF_LEVEL: usize = 384;
+        if v.capacity() == 0 {
+            return;
+        }
+        let mut g = self.inner.lock();
+        if g.lf_level.len() < MAX_LF_LEVEL && g.lf_level.try_reserve(1).is_ok() {
+            g.lf_level.push(v);
+        }
     }
 
     /// Karo piksel tamponunu havuza iade eder (en çok `MAX_TILE_PX_BYTES` bayt tutulur).
@@ -16920,6 +17072,60 @@ fn decode_tiles_parallel(
 impl Dec<'_> {
     fn frame_plane_count(&self) -> usize {
         if self.has_chroma { 3 } else { 1 }
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+mod arena_havuz_testleri {
+    use super::*;
+
+    #[test]
+    fn en_uygun_al_en_kucuk_yeterli_kapasiteyi_secer_ve_iki_katini_asmaz() {
+        let mut h: Vec<Vec<u8>> = vec![
+            Vec::with_capacity(1000),
+            Vec::with_capacity(200),
+            Vec::with_capacity(150),
+        ];
+        let v = en_uygun_al(&mut h, 120);
+        assert!(v.capacity() >= 150 && v.capacity() < 200 + 1);
+        assert_eq!(h.len(), 2);
+        // 2x sınırı: 90 öğe için 200 uygun değil (>180), 1000 hiç değil.
+        let v = en_uygun_al(&mut h, 90);
+        assert_eq!(v.capacity(), 0);
+        assert_eq!(h.len(), 2);
+    }
+
+    #[test]
+    fn bayt_havuzu_kirli_tamponu_sifirlar_ve_kopyayi_dogru_doldurur() {
+        let havuz = DecodeBufPool::new(4);
+        let mut kirli = vec![0xAAu8; 4096];
+        kirli.truncate(64);
+        havuz.bayt_ver(kirli);
+        let z = havuz.bayt_sifir(100).expect("sifir");
+        assert_eq!(z.len(), 100);
+        assert!(z.iter().all(|&b| b == 0));
+        havuz.bayt_ver(z);
+        let kaynak: Vec<u8> = (0..90u8).collect();
+        let k = havuz.bayt_kopya(&kaynak).expect("kopya");
+        assert_eq!(k, kaynak);
+        // Havuz boşken yeni ayırır.
+        let bos = DecodeBufPool::new(4);
+        assert_eq!(bos.bayt_kopya(&kaynak).expect("kopya"), kaynak);
+        assert!(bos.bayt_sifir(0).expect("sifir").is_empty());
+    }
+
+    #[test]
+    fn lf_ve_lr_havuzlari_kapasiteyi_geri_verir() {
+        let havuz = DecodeBufPool::new(4);
+        havuz.put_lf_level(vec![[0u8; 4]; 500]);
+        assert!(havuz.take_lf_level(10_000).capacity() == 0);
+        assert!(havuz.take_lf_level(400).capacity() >= 500);
+        assert!(havuz.take_lf_level(400).capacity() == 0);
+        havuz.put_lf_sbm(Vec::with_capacity(8));
+        assert!(havuz.take_lf_sbm(6).capacity() >= 8);
+        havuz.put_lr_ops(Vec::with_capacity(16));
+        assert!(havuz.take_lr_ops(16).capacity() >= 16);
     }
 }
 

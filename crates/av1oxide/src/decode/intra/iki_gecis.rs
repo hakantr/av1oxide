@@ -106,6 +106,14 @@ impl BantKapasitesi {
     }
 }
 
+/// glibc'nin dinamik mmap eşiğinin üst sınırı (32 MiB) aşılırsa serbest bırakma eşiği yükseltmez.
+const MMAP_ASIRI_BAYT: usize = 33 << 20;
+
+/// `n` öğeyi (öğe başına `elt` bayt) en az [`MMAP_ASIRI_BAYT`] bayt kapasiteye yükseltir.
+fn asiri_kapasite(n: usize, elt: usize) -> usize {
+    n.max(MMAP_ASIRI_BAYT.div_ceil(elt.max(1)))
+}
+
 /// Bir karonun geçiş 1 çıktısı.
 pub(super) struct TileTape {
     pub recs: Vec<BlkRec>,
@@ -143,14 +151,21 @@ impl TileTape {
     /// ayak izi); kapasite aşılırsa kayıt hata verir, yeniden tahsis yoktur.
     pub(super) fn sabit(kap: BantKapasitesi) -> Result<Self> {
         let mut t = Self::new();
+        // Her tampon en az `MMAP_ASIRI_BAYT` sanal kapasiteyle ayrılır (yalnız yazılan sayfalar
+        // gerçek bellek tutar): glibc bu boyutta her zaman mmap eder ve serbest bırakınca
+        // dinamik mmap/kırpma eşiğini yükseltmez; aksi halde 12 MB'lık bant `recs` serbest kalınca
+        // eşik 12 MB'a çıkıp sonraki orta boy ayırmalar iş parçacığı arenalarında tutulur.
+        let kap_recs = asiri_kapasite(kap.recs, core::mem::size_of::<BlkRec>());
+        let kap_coefs = asiri_kapasite(kap.coefs, 4);
+        let kap_pal = asiri_kapasite(kap.pal, 1);
         t.recs
-            .try_reserve_exact(kap.recs)
+            .try_reserve_exact(kap_recs)
             .map_err(|_| bellek_hatasi(kap.bayt()))?;
         t.coefs
-            .try_reserve_exact(kap.coefs)
+            .try_reserve_exact(kap_coefs)
             .map_err(|_| bellek_hatasi(kap.bayt()))?;
         t.pal
-            .try_reserve_exact(kap.pal)
+            .try_reserve_exact(kap_pal)
             .map_err(|_| bellek_hatasi(kap.bayt()))?;
         t.sabit = Some(kap);
         Ok(t)
@@ -1270,6 +1285,27 @@ mod testler {
         assert!(kap.bayt() > 0);
         let mono = BantKapasitesi::karo(512, 0);
         assert!(mono.coefs < kap.coefs && mono.pal < kap.pal);
+    }
+
+    #[test]
+    fn sabit_bant_tamponlari_mmap_asiri_sanal_kapasite_ayirir() {
+        // Küçük sözleşme bile >= 33 MiB sanal kapasite alır (glibc mmap eşiği yükselmesin); içerik
+        // sınırı sözleşmeden gelir (aşağıdaki test) ve kullanılan bayt yalnız yazılanlardır.
+        let kap = BantKapasitesi {
+            recs: 2,
+            coefs: 36,
+            pal: 8,
+        };
+        let t = TileTape::sabit(kap).unwrap();
+        assert!(t.recs.capacity() * core::mem::size_of::<BlkRec>() >= MMAP_ASIRI_BAYT);
+        assert!(t.coefs.capacity() * 4 >= MMAP_ASIRI_BAYT);
+        assert!(t.pal.capacity() >= MMAP_ASIRI_BAYT);
+        assert_eq!(t.kullanilan(), 0);
+        assert_eq!(t.bayt(), kap.bayt());
+        // Sözleşmeden büyük kapasite zaten büyükse küçültülmez.
+        assert_eq!(asiri_kapasite(usize::MAX / 8, 4), usize::MAX / 8);
+        assert_eq!(asiri_kapasite(10, 4), MMAP_ASIRI_BAYT / 4);
+        assert_eq!(asiri_kapasite(10, 0), MMAP_ASIRI_BAYT);
     }
 
     #[test]

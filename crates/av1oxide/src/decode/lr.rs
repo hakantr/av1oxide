@@ -308,7 +308,17 @@ impl LrState {
 
     /// Paralel tile çözümü için `tile_ops` kapasitesi önceden ayrılmış hafif `LrState` kopyası oluşturur.
     pub(crate) fn fork_for_tile_with_cap(&self, cap: usize) -> crate::error::Result<Self> {
-        let mut ops = Vec::new();
+        self.fork_for_tile_with_cap_ops(cap, Vec::new())
+    }
+
+    /// [`Self::fork_for_tile_with_cap`]; `ops` yeterli kapasitedeyse (havuzdan) yeniden kullanılır.
+    pub(crate) fn fork_for_tile_with_cap_ops(
+        &self,
+        cap: usize,
+        old: Vec<LrTileOp>,
+    ) -> crate::error::Result<Self> {
+        let mut ops = old;
+        ops.clear();
         ops.try_reserve_exact(cap)
             .map_err(|_| crate::error::Error::AllocationFailed {
                 requested: cap * core::mem::size_of::<LrTileOp>(),
@@ -329,6 +339,11 @@ impl LrState {
             ss_hor: self.ss_hor,
             ss_ver: self.ss_ver,
         })
+    }
+
+    /// İşlem günlüğü tamponunu alır (birleştirme sonrası havuza iade için).
+    pub(crate) fn tile_ops_al(&mut self) -> Vec<LrTileOp> {
+        self.tile_ops.take().unwrap_or_default()
     }
 
     /// Paralel tile çözümünde kaydedilen `other.tile_ops` işlemlerini kare
@@ -843,6 +858,7 @@ impl LrCdefBackup {
         restore_planes: u8,
         y0: usize,
         y1: usize,
+        havuz: Option<&crate::decode::intra::DecodeBufPool>,
     ) -> crate::error::Result<Self> {
         let ka = if y0 > 56 { (y0 - 56).div_ceil(64) } else { 0 };
         let kb = if y1 > 56 { (y1 - 56).div_ceil(64) } else { 0 };
@@ -864,7 +880,10 @@ impl LrCdefBackup {
             };
             let n_b = kb.min(toplam).saturating_sub(ka);
             let s = pic.stride[p];
-            data[p] = crate::frame::butce::dolu_vec(4 * n_b * s, 0u8)?;
+            data[p] = match havuz {
+                Some(h) => h.bayt_sifir(4 * n_b * s)?,
+                None => crate::frame::butce::dolu_vec(4 * n_b * s, 0u8)?,
+            };
             stride[p] = s;
             n_boundaries[p] = n_b;
         }

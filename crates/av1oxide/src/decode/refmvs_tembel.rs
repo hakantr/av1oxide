@@ -26,6 +26,16 @@ use crate::sync::OnceLock;
 /// Pencere yüksekliği (8×8 satır): `load_tmvs` sözleşmesi 16 satırlık pencere ister.
 pub(crate) const PENCERE_SATIR: usize = 16;
 
+/// Biten karelerin pencere tamponları (arena tutmasını önlemek için kare arası yeniden kullanım:
+/// pencereleri farklı iş parçacıkları üretir, kare sonunda tek iş parçacığı bırakırdı).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+static PENCERE_HAVUZU: crate::sync::Mutex<Vec<Box<[TemporalBlock]>>> =
+    crate::sync::Mutex::new(Vec::new());
+
+/// Havuzun tutacağı en çok pencere sayısı (≈ 98 KB x 256 = 25 MB tavan).
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+const PENCERE_HAVUZ_TAVANI: usize = 256;
+
 /// Tembel `rp_proj`: kare boyunca paylaşılır (`Arc`); karo çözümleri okur, ilk gereken yükler.
 pub(crate) struct RpTembel {
     stride: usize,
@@ -40,6 +50,21 @@ pub(crate) struct RpTembel {
     /// `None` değeri: yükleme başarısız (iptal / referans hatası); okuma `Err(Iptal)` döner.
     pencere: Vec<OnceLock<Option<Box<[TemporalBlock]>>>>,
     basarisiz: AtomicBool,
+}
+
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+impl Drop for RpTembel {
+    fn drop(&mut self) {
+        let mut g = PENCERE_HAVUZU.lock();
+        for p in &mut self.pencere {
+            if let Some(Some(w)) = p.take()
+                && g.len() < PENCERE_HAVUZ_TAVANI
+                && g.try_reserve(1).is_ok()
+            {
+                g.push(w);
+            }
+        }
+    }
 }
 
 impl RpTembel {
@@ -94,9 +119,24 @@ impl RpTembel {
                 win_refs[r] = Some(t.prefix());
             }
         }
-        let mut win =
-            crate::frame::butce::dolu_vec((end - row0) * self.stride, TemporalBlock::default())
-                .ok()?;
+        let n_hucre = (end - row0) * self.stride;
+        #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+        let havuzdan = {
+            let mut g = PENCERE_HAVUZU.lock();
+            g.iter()
+                .rposition(|w| w.len() == n_hucre)
+                .map(|i| g.swap_remove(i))
+        };
+        #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
+        let havuzdan: Option<Box<[TemporalBlock]>> = None;
+        let mut win = match havuzdan {
+            Some(w) => {
+                let mut v = w.into_vec();
+                v.fill(TemporalBlock::default());
+                v
+            }
+            None => crate::frame::butce::dolu_vec(n_hucre, TemporalBlock::default()).ok()?,
+        };
         crate::dsp::profil_olc!(
             RefmvsLoadTmvs,
             (self.yukle_fn)(

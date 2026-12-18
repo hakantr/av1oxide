@@ -495,6 +495,38 @@ impl LfFrame {
         col_start: usize,
         col_end: usize,
     ) -> crate::error::Result<Self> {
+        self.fork_for_tile_seviyeli(row_start, row_end, col_start, col_end, Vec::new(), Vec::new())
+    }
+
+    /// [`Self::fork_for_tile_seviyeli`]nin `(level, sbm)` öğe sayıları (havuz aramasında kullanılır).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub fn fork_uzunluklari(
+        &self,
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+    ) -> (usize, usize) {
+        let x_base = col_start.min(self.bw) & !1;
+        let y_base = row_start.min(self.bh) & !1;
+        let stride_y = col_end.min(self.bw).saturating_sub(x_base).max(32);
+        let rows_y = ((row_end.min(self.bh).saturating_sub(y_base).max(32) + 31) & !31).max(32);
+        let sbm_w = ((x_base + stride_y + 31) >> 5) - (x_base >> 5);
+        let sbm_h = ((y_base + rows_y + 31) >> 5) - (y_base >> 5);
+        (stride_y * rows_y + stride_y, sbm_w * sbm_h)
+    }
+
+    /// [`Self::fork_for_tile`]; `level` yeterli kapasitedeyse (havuzdan dönen satır tamponu) yeniden
+    /// kullanılır (sıfırlanır), değilse yeni ayrılır.
+    pub fn fork_for_tile_seviyeli(
+        &self,
+        row_start: usize,
+        row_end: usize,
+        col_start: usize,
+        col_end: usize,
+        level: Vec<[u8; 4]>,
+        sbm: Vec<Av1Filter>,
+    ) -> crate::error::Result<Self> {
         use crate::error::{Error, SizeStage};
         use crate::frame::butce::dolu_vec;
         let x_base = col_start.min(self.bw) & !1;
@@ -529,8 +561,24 @@ impl LfFrame {
             n_cols: self.n_cols,
             n_rows: self.n_rows,
             tile_local: true,
-            level: dolu_vec(len_y + stride_y, [0u8; 4])?,
-            sbm: dolu_vec(sbm_w * sbm_h, Av1Filter::SIFIR)?,
+            level: if level.capacity() >= len_y + stride_y {
+                let mut v = level;
+                v.clear();
+                v.resize(len_y + stride_y, [0u8; 4]);
+                v
+            } else {
+                drop(level);
+                dolu_vec(len_y + stride_y, [0u8; 4])?
+            },
+            sbm: if sbm.capacity() >= sbm_w * sbm_h {
+                let mut v = sbm;
+                v.clear();
+                v.resize(sbm_w * sbm_h, Av1Filter::SIFIR);
+                v
+            } else {
+                drop(sbm);
+                dolu_vec(sbm_w * sbm_h, Av1Filter::SIFIR)?
+            },
             sbm_x0,
             sbm_y0,
             sbm_w,
@@ -2404,6 +2452,38 @@ mod loopfilter_oracle_tests {
         std::fs::write(dir.join("loopfilter-rust.bin"), &out).expect("çıktı");
         println!("[loopfilter] {calls} çağrı");
         assert!(calls >= 1);
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+mod fork_yeniden_kullanim_testleri {
+    use super::*;
+    use alloc::vec;
+
+    /// Havuzdan dönen kirli `level`/`sbm` tamponları sıfırlanır: çatal, taze ayrılandan ayırt edilemez.
+    #[test]
+    fn kirli_tamponlu_cati_taze_catalla_ayni() {
+        let butce = crate::frame::butce::Butce::sinirsiz();
+        let h = FrameHeader::default();
+        let lf = LfFrame::new(&h, 256, 128, 1, 1, false, &butce).expect("lf");
+        let (n_seviye, n_maske) = lf.fork_uzunluklari(0, 32, 0, 64);
+        let taze = lf.fork_for_tile(0, 32, 0, 64).expect("taze");
+        assert_eq!(taze.level.len(), n_seviye);
+        assert_eq!(taze.sbm.len(), n_maske);
+        // Daha büyük kapasiteli, kirli tamponlar.
+        let kirli_seviye = vec![[9u8; 4]; n_seviye + 50];
+        let kirli_maske = vec![Av1Filter::SIFIR; n_maske + 3];
+        let yeniden = lf
+            .fork_for_tile_seviyeli(0, 32, 0, 64, kirli_seviye, kirli_maske)
+            .expect("yeniden");
+        assert_eq!(yeniden.level, taze.level);
+        assert_eq!(yeniden.sbm.len(), taze.sbm.len());
+        // Yetersiz kapasiteli tampon yeni ayırmaya düşer.
+        let kucuk = lf
+            .fork_for_tile_seviyeli(0, 32, 0, 64, vec![[1u8; 4]; 1], Vec::new())
+            .expect("kucuk");
+        assert_eq!(kucuk.level, taze.level);
     }
 }
 
