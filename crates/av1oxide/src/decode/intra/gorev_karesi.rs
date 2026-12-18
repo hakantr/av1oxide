@@ -2382,6 +2382,10 @@ pub(super) fn kare_coz<'g>(
             tiles.iter().map(|t| t.len()).sum(),
             (hdr.width[0] as usize).saturating_mul(hdr.height as usize),
         );
+    #[cfg(test)]
+    if d1 {
+        D1_KARE_TEST.fetch_add(1, Ordering::Relaxed);
+    }
     for (t, bilgi) in bilgiler.into_iter().enumerate() {
         if d1 {
             ilk.push(Gorev {
@@ -2686,7 +2690,7 @@ pub(super) fn kare_coz<'g>(
         grain_sonuc: Mutex::new(None),
         ic: &ic,
         sinirli: butce.has_limit(),
-        satir_havuzu: !butce.has_limit() && d1,
+        satir_havuzu: !butce.has_limit() && pool.buf_pool().satir_havuzu_acik(d1),
         yaz_askida: AtomicUsize::new(0),
         yaz_tavan: yaz_tavani(n_isci, zincir),
         yaz_tepe: AtomicUsize::new(0),
@@ -2783,7 +2787,7 @@ pub(super) fn kare_coz<'g>(
         karo_sonu_yapildi,
         on_is,
         yedekler,
-        d1,
+        satir_havuzu,
         ..
     } = graf;
     // Güncelleme karosunun ayrıştırma ön geçişi durumu (`on_is`): ızgarası kare başına yeniden
@@ -2793,11 +2797,7 @@ pub(super) fn kare_coz<'g>(
     {
         pool.buf_pool().put_tile_mv_grid(isi.refmvs.grid);
     }
-    #[cfg(test)]
-    if d1 {
-        D1_KARE_TEST.fetch_add(1, Ordering::Relaxed);
-    }
-    if !butce.has_limit() && d1 {
+    if satir_havuzu {
         // Satır sınır yedeklerinin bayt tamponları sahip iş parçacığında toplu serbest kalmasın.
         for y in yedekler {
             if let Some(y) = y.into_inner() {

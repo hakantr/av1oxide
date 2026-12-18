@@ -2491,10 +2491,26 @@ pub(crate) struct DecodeBufPool {
     /// ayrılır ve iş parçacığı arenaları arasında dolaşır).
     max_tile_grids: usize,
     max_cached_cells: usize,
+    /// Bu çözücüde bir D1 (ağır) kare görüldü mü? Görüldüyse satır parçası havuzları sonraki bütün
+    /// karelerde açıktır (ağır akışlarda hafif kareler de aynı arenaları paylaşır); hiç D1 karesi
+    /// olmayan akışlar (itec, jellyfin) havuz maliyetini ödemez.
+    d1_goruldu: core::sync::atomic::AtomicBool,
     inner: crate::sync::Mutex<BufPoolInner>,
 }
 
 impl DecodeBufPool {
+    /// `d1` ise bayrağı kurar; satır parçası havuzları bu karede açık mı (bayrak sonrası sonsuza dek)?
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn satir_havuzu_acik(&self, d1: bool) -> bool {
+        use core::sync::atomic::Ordering::Relaxed;
+        if d1 {
+            self.d1_goruldu.store(true, Relaxed);
+            true
+        } else {
+            self.d1_goruldu.load(Relaxed)
+        }
+    }
+
     pub(crate) fn new(n_threads: usize) -> Self {
         let max_work_bufs = if n_threads <= 1 {
             2
@@ -2523,6 +2539,7 @@ impl DecodeBufPool {
             max_tmvs_vecs,
             max_tile_grids: 4 * n_threads.div_ceil(4).clamp(1, 4) * 4,
             max_cached_cells: ((8192 / 4) * (4352 / 4)) * n_threads.div_ceil(4).clamp(1, 4),
+            d1_goruldu: core::sync::atomic::AtomicBool::new(false),
             inner: crate::sync::Mutex::new(BufPoolInner {
                 work_bufs: Vec::new(),
                 u8_vecs: Vec::new(),
