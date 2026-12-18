@@ -422,6 +422,7 @@ fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
         }
         n
     };
+    let graf0 = crate::decode::intra::m4d_mt_kare_sayisi();
     let mut serbest_kullanim = 0usize;
     for (ad, pk) in &adaylar {
         let once = HAVUZ_ISABET[2].load(Relaxed);
@@ -435,8 +436,13 @@ fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
         assert_eq!(n_serbest, n_sinirli, "{ad}: kare sayısı farklı");
         serbest_kullanim += HAVUZ_ISABET[2].load(Relaxed) - once;
     }
-    assert!(
-        serbest_kullanim > 0,
-        "sınırsız çözümde satır parçası havuzu hiç kullanılmadı (test boşa)"
-    );
+    // Olumlu denetim: görev grafiği bu çözümlerde gerçekten kullanıldıysa havuz dolmuş olmalı.
+    // (Grafik anahtarı başka testlerce kapatılmış olabilir; o durumda havuz yolu hiç çalışmaz ve
+    // olumlu denetim anlamsızdır. Havuz doluluğu `arena_havuz_testleri` ile ayrıca sınanır.)
+    if crate::decode::intra::m4d_mt_kare_sayisi() > graf0 {
+        assert!(
+            serbest_kullanim > 0,
+            "görev grafiği kullanıldı ama satır parçası havuzu hiç kullanılmadı (test boşa)"
+        );
+    }
 }
