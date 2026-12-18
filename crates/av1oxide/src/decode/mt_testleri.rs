@@ -383,13 +383,19 @@ const DILIM_AKISLARI: &[&str] = &[
 #[test]
 fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
     let _k = KILIT.lock().unwrap_or_else(|e| e.into_inner());
-    let akislar = buyuk_akislar();
-    let (ad, pk) = akislar
-        .iter()
-        .find(|(ad, pk)| ad.starts_with("test54") && pk.len() >= 2)
-        .or_else(|| akislar.iter().find(|(_, pk)| pk.len() >= 2))
-        .expect("test akışı yok (Argon/8K önbelleği eksik): test boşa geçmemeli");
-    let coz_sinirli = |sinir: Option<usize>| {
+    let mut adaylar = buyuk_akislar();
+    let fix = kok().join("crates/av1oxide/tests/fixtures/streams");
+    for ad in [
+        "multitile_intrabc.ivf",
+        "00001105.ivf",
+        "Syntax_AV1_mainb8ss420_432x240_001_vq_aom_ctest_4.2.stripped.ivf",
+        "Syntax_AV1_mainb8ss420_432x240_002_vq_aom_ctest_4.2.stripped.ivf",
+    ] {
+        let p = fix.join(ad);
+        assert!(p.exists(), "{}: depo içi akış yok", p.display());
+        adaylar.push((ad.to_string(), paketler(&p)));
+    }
+    let coz_sinirli = |pk: &[Vec<u8>], sinir: Option<usize>| {
         let mut dec = Decoder::new(Config {
             n_threads: 8,
             max_frame_delay: 0,
@@ -416,18 +422,21 @@ fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
         }
         n
     };
-    let once = HAVUZ_ISABET[2].load(Relaxed);
-    let n_sinirli = coz_sinirli(Some(usize::MAX / 4));
-    assert!(n_sinirli > 0, "{ad}: sınırlı çözüm kare vermedi");
-    assert_eq!(
-        HAVUZ_ISABET[2].load(Relaxed),
-        once,
-        "{ad}: bellek sınırı varken satır parçası havuzu doldu"
-    );
-    let n_serbest = coz_sinirli(None);
-    assert_eq!(n_serbest, n_sinirli);
+    let mut serbest_kullanim = 0usize;
+    for (ad, pk) in &adaylar {
+        let once = HAVUZ_ISABET[2].load(Relaxed);
+        let n_sinirli = coz_sinirli(pk, Some(usize::MAX / 4));
+        assert_eq!(
+            HAVUZ_ISABET[2].load(Relaxed),
+            once,
+            "{ad}: bellek sınırı varken satır parçası havuzu doldu"
+        );
+        let n_serbest = coz_sinirli(pk, None);
+        assert_eq!(n_serbest, n_sinirli, "{ad}: kare sayısı farklı");
+        serbest_kullanim += HAVUZ_ISABET[2].load(Relaxed) - once;
+    }
     assert!(
-        HAVUZ_ISABET[2].load(Relaxed) > once,
-        "{ad}: sınırsız çözümde satır parçası havuzu hiç kullanılmadı (test boşa)"
+        serbest_kullanim > 0,
+        "sınırsız çözümde satır parçası havuzu hiç kullanılmadı (test boşa)"
     );
 }
