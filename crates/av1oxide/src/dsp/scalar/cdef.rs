@@ -543,14 +543,17 @@ fn satirlar16<const BPC: u32, const W: usize, const KIRP: bool>(
             for x in 0..W {
                 let fark = p[x].wrapping_sub(merkez[x]);
                 let ad = fark.wrapping_abs();
-                // `max(0, s0) = (s0 + |s0|) / 2` (çift toplam, taşma yok: |s0| ≤ 20479). `.max(0)`
-                // ve `[−sınır, sınır]` kırpması skaler kodda x86 cmov dönüştürücüsünce dala
-                // çevriliyor, gürültülü içerikte yanlış tahmin ediliyordu (S0 t17 +79 ms);
-                // `abs` neg/cmovs olarak kalır, `min` cmov kalır: gövde dalsızdır.
+                // `min(ad, max(0, s0)) = max(min(ad, s0), 0)` (`ad ≥ 0`) ve `0 = ad >> 15`
+                // (`ad ≤ 20544 < 2^15`; derleyici bunu kanıtlayamaz). İki seçimin de işlenenleri
+                // bağımlılık zincirinde birbirine yakın derinlikte kalır; x86 cmov dönüştürücüsü
+                // (LLVM X86CmovConversion, değer derinliklerini 3:1 ağırlıkla ortalar) skaler
+                // kodda dala çevirmez. Sabit 0 işlenenli `max(0, s0)`, ona kanonikleşen işaret
+                // maskesi, doygun çıkarma ve derin `sınır` ile `min(ad, sınır)` dala çevrilip
+                // gürültülü içerikte yanlış tahmin ediliyordu (S0 t17 +79 ms … +1,3 s).
                 let s0 = d.esik - ad.wrapping_shr(d.kayma);
-                let sinir = s0.wrapping_add(s0.wrapping_abs()) >> 1;
+                let kisit = ad.min(s0).max(ad >> 15);
                 let isaret = fark >> 15;
-                let c = (ad.min(sinir) ^ isaret) - isaret;
+                let c = (kisit ^ isaret) - isaret;
                 toplam[x] = toplam[x].wrapping_add(d.agirlik.wrapping_mul(c));
                 if KIRP {
                     alt[x] = alt[x].min(p[x] as u16);
