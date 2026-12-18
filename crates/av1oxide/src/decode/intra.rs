@@ -76,6 +76,8 @@ mod gorev_karesi;
 mod iki_gecis;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod sb_dongusu;
+#[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+pub(crate) use gorev_karesi::D1_KARE_TEST;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) use gorev_karesi::{
     d1_agir_kare, m4d_kisma_olcumu, m4d_mt_ayarla, m4d_mt_kare_sayisi, m4d_rezervasyon_olcumu,

@@ -95,6 +95,9 @@ use std::sync::OnceLock;
 static M4D_MT_ZORLA: AtomicU8 = AtomicU8::new(255);
 /// Görev grafiğiyle çözülen kare sayısı (tanılama; testler yolun kullanıldığını doğrular).
 static M4D_MT_KARE: AtomicU64 = AtomicU64::new(0);
+/// Test sayacı: D1 ile çözülen kare sayısı.
+#[cfg(test)]
+pub(crate) static D1_KARE_TEST: AtomicU64 = AtomicU64::new(0);
 /// Rezervasyon ölçümü (tanılama): kareler boyunca `U` toplamı, ölçülen görev tepesi toplamı ve
 /// tepenin `U`yu aştığı kare sayısı.
 static M4D_U_TOPLAM: AtomicU64 = AtomicU64::new(0);
@@ -540,6 +543,10 @@ struct KareGrafigi<'g, 'd> {
     ic: &'g Butce,
     /// Bellek sınırı verildi: şerit ve MV ızgarası havuzları kullanılmaz.
     sinirli: bool,
+    /// Satır parçası havuzları (lf/lr/bayt) kullanılsın mı: bellek sınırı yok ve kare D1 (ağır kare).
+    /// Hafif karelerde havuz maliyeti (itec +%2,4) RSS kazancından ağır basar; RSS sorunu yalnız D1
+    /// karelerinde (karo bandı + çok sayıda uçuştaki satır parçası) ortaya çıkar.
+    satir_havuzu: bool,
     /// Ertelenmiş (kuyrukta ya da yazılmakta) şerit sayısı ve tavanı.
     yaz_askida: AtomicUsize,
     yaz_tavan: usize,
@@ -699,7 +706,7 @@ impl<'g> KareGrafigi<'g, '_> {
                     d[..k.len()].copy_from_slice(k);
                 }
             }
-            if !self.sinirli {
+            if self.satir_havuzu {
                 for k in u {
                     self.havuz.bayt_ver(k);
                 }
@@ -719,7 +726,7 @@ impl<'g> KareGrafigi<'g, '_> {
                 let sx = ((b.col_end_sb4 + 15) >> 4).saturating_sub(b.col_start >> 4) + 1;
                 let sy = (y1_sb.saturating_sub(y0) >> 4) + 1;
                 let cap = sx * self.sr_mul * sy * 3 + 6;
-                let ops = if self.sinirli {
+                let ops = if !self.satir_havuzu {
                     Vec::new()
                 } else {
                     self.havuz.take_lr_ops(cap)
@@ -828,7 +835,7 @@ impl<'g> KareGrafigi<'g, '_> {
                 let r1 = (py1 >> sv) - pic.y_base[p];
                 let st = pic.stride[p];
                 let kaynak = &pic.data[p][r0 * st..r1 * st];
-                *k = match (!self.sinirli).then_some(self.havuz) {
+                *k = match self.satir_havuzu.then_some(self.havuz) {
                     Some(h) => h.bayt_kopya(kaynak)?,
                     None => crate::frame::butce::kopya_vec(kaynak)?,
                 };
@@ -897,7 +904,7 @@ impl<'g> KareGrafigi<'g, '_> {
                 let sx = ((b.col_end_sb4 + 15) >> 4).saturating_sub(b.col_start >> 4) + 1;
                 let sy = (y1_sb.saturating_sub(y0) >> 4) + 1;
                 let cap = sx * self.sr_mul * sy * 3 + 6;
-                let ops = if self.sinirli {
+                let ops = if !self.satir_havuzu {
                     Vec::new()
                 } else {
                     self.havuz.take_lr_ops(cap)
@@ -1076,7 +1083,7 @@ impl<'g> KareGrafigi<'g, '_> {
                     d[..k.len()].copy_from_slice(k);
                 }
             }
-            if !self.sinirli {
+            if self.satir_havuzu {
                 for k in u {
                     self.havuz.bayt_ver(k);
                 }
@@ -1159,7 +1166,7 @@ impl<'g> KareGrafigi<'g, '_> {
                 let r1 = (py1 >> sv) - pic.y_base[p];
                 let st = pic.stride[p];
                 let kaynak = &pic.data[p][r0 * st..r1 * st];
-                *k = match (!self.sinirli).then_some(self.havuz) {
+                *k = match self.satir_havuzu.then_some(self.havuz) {
                     Some(h) => h.bayt_kopya(kaynak)?,
                     None => crate::frame::butce::kopya_vec(kaynak)?,
                 };
@@ -1250,7 +1257,7 @@ impl<'g> KareGrafigi<'g, '_> {
         col_start: usize,
         col_end_sb4: usize,
     ) -> Result<crate::decode::loopfilter::LfFrame> {
-        if self.sinirli {
+        if !self.satir_havuzu {
             return lf.fork_for_tile(y0, y1_sb, col_start, col_end_sb4);
         }
         let (n_seviye, n_maske) = lf.fork_uzunluklari(y0, y1_sb, col_start, col_end_sb4);
@@ -1289,13 +1296,13 @@ impl<'g> KareGrafigi<'g, '_> {
         }
         let bayt = p.bayt;
         let mut p = p;
-        if !self.sinirli
+        if self.satir_havuzu
             && let Some(lf) = p.lf.as_mut()
         {
             self.havuz.put_lf_level(core::mem::take(&mut lf.level));
             self.havuz.put_lf_sbm(core::mem::take(&mut lf.sbm));
         }
-        if !self.sinirli
+        if self.satir_havuzu
             && let Some(lr) = p.lr.as_mut()
         {
             self.havuz.put_lr_ops(lr.tile_ops_al());
@@ -1414,7 +1421,7 @@ impl<'g> KareGrafigi<'g, '_> {
                 f.restore_planes,
                 s * sb,
                 (s + 1) * sb,
-                (!self.sinirli).then_some(self.havuz),
+                self.satir_havuzu.then_some(self.havuz),
             )?)
         } else {
             None
@@ -1428,7 +1435,7 @@ impl<'g> KareGrafigi<'g, '_> {
                 let st = win.stride[p];
                 let a = (b - 2 - win.row0[p]) * st;
                 let kaynak = &win.data[p][a..a + 4 * st];
-                *d = match (!self.sinirli).then_some(self.havuz) {
+                *d = match self.satir_havuzu.then_some(self.havuz) {
                     Some(h) => h.bayt_kopya(kaynak)?,
                     None => crate::frame::butce::kopya_vec(kaynak)?,
                 };
@@ -2679,6 +2686,7 @@ pub(super) fn kare_coz<'g>(
         grain_sonuc: Mutex::new(None),
         ic: &ic,
         sinirli: butce.has_limit(),
+        satir_havuzu: !butce.has_limit() && d1,
         yaz_askida: AtomicUsize::new(0),
         yaz_tavan: yaz_tavani(n_isci, zincir),
         yaz_tepe: AtomicUsize::new(0),
@@ -2775,6 +2783,7 @@ pub(super) fn kare_coz<'g>(
         karo_sonu_yapildi,
         on_is,
         yedekler,
+        d1,
         ..
     } = graf;
     // Güncelleme karosunun ayrıştırma ön geçişi durumu (`on_is`): ızgarası kare başına yeniden
@@ -2784,7 +2793,11 @@ pub(super) fn kare_coz<'g>(
     {
         pool.buf_pool().put_tile_mv_grid(isi.refmvs.grid);
     }
-    if !butce.has_limit() {
+    #[cfg(test)]
+    if d1 {
+        D1_KARE_TEST.fetch_add(1, Ordering::Relaxed);
+    }
+    if !butce.has_limit() && d1 {
         // Satır sınır yedeklerinin bayt tamponları sahip iş parçacığında toplu serbest kalmasın.
         for y in yedekler {
             if let Some(y) = y.into_inner() {
