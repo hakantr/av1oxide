@@ -81,22 +81,13 @@ fn yukle16_kenar(s: &[u8], off: usize, dolgu: u8) -> __m128i {
 #[inline]
 fn taps8<const R: usize>(row: &Row8<'_>, k: usize) -> [__m128i; 5] {
     let s = row.s;
-    let v = if row.lead == R || k > 0 {
-        let off = 8 * k + row.lead - R;
-        if off + 16 <= s.len() {
-            mem::load_u8x16(mem::chunk::<u8, 16>(s, off))
-        } else {
-            yukle16_kenar(s, off, row.plast)
-        }
+    // İç yığın tek 16 baytlık yüklemedir; kenar yığınları (sol `ext`, sağ satır sonu) soğuk
+    // [`taps8_kenar`]'da. Gövde küçük kaldığından çağıran döngüye satır içi alınır (önceden
+    // `taps8::<3>` ayrı işlevdi: yığın başına çağrı + beş yazmacın bellekten dönüşü).
+    let v = if (row.lead == R || k > 0) && 8 * k + row.lead - R + 16 <= s.len() {
+        mem::load_u8x16(mem::chunk::<u8, 16>(s, 8 * k + row.lead - R))
     } else {
-        // `k = 0`, sol komşular `ext`te: pencere = `ext[0..R]` + satırın ilk baytları.
-        let v0 = yukle16_kenar(s, 0, row.plast);
-        let e = _mm_cvtsi32_si128(row.ext as i32);
-        if R == 3 {
-            _mm_alignr_epi8::<13>(v0, _mm_slli_si128::<13>(e))
-        } else {
-            _mm_alignr_epi8::<14>(v0, _mm_slli_si128::<14>(e))
-        }
+        taps8_kenar::<R>(row, k)
     };
     let z = _mm_setzero_si128();
     let mut t = [z; 5];
@@ -108,6 +99,27 @@ fn taps8<const R: usize>(row: &Row8<'_>, k: usize) -> [__m128i; 5] {
         t[4] = _mm_unpacklo_epi8(_mm_srli_si128::<4>(v), z);
     }
     t
+}
+
+/// [`taps8`]'in kenar yığını penceresi: sol komşular `ext`te (`k = 0`, satırda sol komşu yok) ya
+/// da pencere dilim sonunu aşıyor (sağdaki pikseller `plast`). Satır başına en çok birkaç kez.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "ssse3")]
+fn taps8_kenar<const R: usize>(row: &Row8<'_>, k: usize) -> __m128i {
+    let s = row.s;
+    if row.lead == R || k > 0 {
+        yukle16_kenar(s, 8 * k + row.lead - R, row.plast)
+    } else {
+        // `k = 0`, sol komşular `ext`te: pencere = `ext[0..R]` + satırın ilk baytları.
+        let v0 = yukle16_kenar(s, 0, row.plast);
+        let e = _mm_cvtsi32_si128(row.ext as i32);
+        if R == 3 {
+            _mm_alignr_epi8::<13>(v0, _mm_slli_si128::<13>(e))
+        } else {
+            _mm_alignr_epi8::<14>(v0, _mm_slli_si128::<14>(e))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -95,7 +95,8 @@ fn pencereden<const J: usize>(lo: __m128i, hi: __m128i) -> [__m256i; 5] {
 #[inline]
 fn taps16<const R: usize>(row: &Row8<'_>, k: usize) -> [__m256i; 5] {
     let s = row.s;
-    let plast = row.plast;
+    // İç yığın satır içi (beş `vpmovzxbw` yüklemesi); kenar yığınları soğuk [`taps16_kenar`]'da
+    // (önceden `taps16::<3>` ayrı işlevdi: yığın başına çağrı + beş yazmacın bellekten dönüşü).
     if row.lead == R || k > 0 {
         let off = 16 * k + row.lead - R;
         if off + 16 + 2 * R - 2 <= s.len() {
@@ -109,6 +110,20 @@ fn taps16<const R: usize>(row: &Row8<'_>, k: usize) -> [__m256i; 5] {
                 [ld(0), ld(1), ld(2), z, z]
             };
         }
+    }
+    taps16_kenar::<R>(row, k)
+}
+
+/// [`taps16`]'nın kenar yığını: sol komşular `ext`te (`k = 0`, satırda sol komşu yok) ya da
+/// pencere dilim sonunu aşıyor (sağdaki pikseller `plast`). Satır başına en çok birkaç kez.
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx2")]
+fn taps16_kenar<const R: usize>(row: &Row8<'_>, k: usize) -> [__m256i; 5] {
+    let s = row.s;
+    let plast = row.plast;
+    if row.lead == R || k > 0 {
+        let off = 16 * k + row.lead - R;
         let lo = yukle16_kenar(s, off, plast);
         let hi = yukle16_kenar(s, off + 16, plast);
         return if R == 3 {
