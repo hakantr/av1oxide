@@ -677,22 +677,17 @@ fn kenar<const BPC: u32, const WD: usize, const DIR: usize>(
             }
         }
     } else {
-        let mut x = [[0i32; 14]; 4];
-        for j in 0..n {
-            let r = &dst[bas + j * stride..][..4 * bpp];
-            for (c, xc) in x.iter_mut().enumerate() {
-                xc[ilk + j] = lf_oku::<BPC>(r, c);
-            }
-        }
-        let mut degisti = false;
-        for xc in &mut x {
-            degisti |= cizgi::<BPC, WD>(xc, e, i, h);
-        }
-        if degisti {
+        // Sütun sütun (eski `loop_filter` sırası): her sütunun kararı kendi yazımını yönetir;
+        // dört sütunun birleşik `degisti` dalı yok.
+        let w = &mut dst[bas..][..(n - 1) * stride + 4 * bpp];
+        for c in 0..4 {
+            let mut x = [0i32; 14];
             for j in 0..n {
-                let r = &mut dst[bas + j * stride..][..4 * bpp];
-                for (c, xc) in x.iter().enumerate() {
-                    lf_yaz::<BPC>(r, c, xc[ilk + j]);
+                x[ilk + j] = lf_oku::<BPC>(&w[j * stride..], c);
+            }
+            if cizgi::<BPC, WD>(&mut x, e, i, h) {
+                for j in 0..n {
+                    lf_yaz::<BPC>(&mut w[j * stride..], c, x[ilk + j]);
                 }
             }
         }
