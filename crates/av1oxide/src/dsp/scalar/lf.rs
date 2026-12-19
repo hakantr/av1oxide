@@ -704,44 +704,53 @@ fn cizgi<const BPC: u32, const WD: usize>(x: &mut [i32; 14], e: i32, i: i32, h: 
     let (p1, p0, q0, q1) = (x[5], x[6], x[7], x[8]);
     let (p2, q2) = if WD > 4 { (x[4], x[9]) } else { (0, 0) };
     let (p3, q3) = if WD > 6 { (x[3], x[10]) } else { (0, 0) };
-    // Kısa devresiz (`&`) karar maskeleri ([`loop_filter`] ile aynı gerekçe).
-    let mut fm = ((p1 - p0).abs() <= i)
-        & ((q1 - q0).abs() <= i)
-        & ((p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1) <= e);
+    // Kararlar seçimsiz: `a ≤ L` ⇔ `L − a ≥ 0`; koşulların hepsi ⇔ farkların VEYA'sının
+    // işaret biti 0. Yalnız çıkarma ve VEYA kullanılır, x86 cmov dönüştürücüsünün dala
+    // çevirebileceği bir seçim yoktur. `&` ile birleştirilmiş karşılaştırmalar kısa devreli
+    // `jg` zincirine, `max` zincirleri `ja` zincirine dönüyordu: çizgi başına 6–8 veri bağımlı
+    // dal, her biri WD × yön × düzlem kopyasında ayrı site; gürültülü içerikte %25–60 yanlış
+    // tahmin. İşlenenler `|·| ≤ 2^14`, `i32`de taşma yok.
+    let mut fm = (i - (p1 - p0).abs())
+        | (i - (q1 - q0).abs())
+        | (e - ((p0 - q0).abs() * 2 + ((p1 - q1).abs() >> 1)));
     if WD > 4 {
-        fm &= ((p2 - p1).abs() <= i) & ((q2 - q1).abs() <= i);
+        fm |= (i - (p2 - p1).abs()) | (i - (q2 - q1).abs());
     }
     if WD > 6 {
-        fm &= ((p3 - p2).abs() <= i) & ((q3 - q2).abs() <= i);
+        fm |= (i - (p3 - p2).abs()) | (i - (q3 - q2).abs());
     }
-    if !fm {
+    if fm < 0 {
         return false;
     }
-    let mut flat8in = true;
-    let mut flat8out = true;
     let (p4, p5, p6, q4, q5, q6) = if WD >= 16 {
         (x[2], x[1], x[0], x[11], x[12], x[13])
     } else {
         (0, 0, 0, 0, 0, 0)
     };
-    if WD >= 16 {
-        flat8out = ((p6 - p0).abs() <= f)
-            & ((p5 - p0).abs() <= f)
-            & ((p4 - p0).abs() <= f)
-            & ((q4 - q0).abs() <= f)
-            & ((q5 - q0).abs() <= f)
-            & ((q6 - q0).abs() <= f);
-    }
+    // `flat8in`: iç komşuların `p0` / `q0`'a uzaklığı `≤ f` (WD 4'te kullanılmaz).
+    let mut ic = 0;
     if WD >= 6 {
-        flat8in = ((p2 - p0).abs() <= f)
-            & ((p1 - p0).abs() <= f)
-            & ((q1 - q0).abs() <= f)
-            & ((q2 - q0).abs() <= f);
+        ic = (f - (p2 - p0).abs())
+            | (f - (p1 - p0).abs())
+            | (f - (q1 - q0).abs())
+            | (f - (q2 - q0).abs());
     }
     if WD >= 8 {
-        flat8in &= ((p3 - p0).abs() <= f) & ((q3 - q0).abs() <= f);
+        ic |= (f - (p3 - p0).abs()) | (f - (q3 - q0).abs());
     }
-    if WD >= 16 && flat8out && flat8in {
+    let flat8in = ic >= 0;
+    // `flat8out && flat8in` tek sınama: dış ve iç farkların VEYA'sı.
+    let mut genis = false;
+    if WD >= 16 {
+        let dis = (f - (p6 - p0).abs())
+            | (f - (p5 - p0).abs())
+            | (f - (p4 - p0).abs())
+            | (f - (q4 - q0).abs())
+            | (f - (q5 - q0).abs())
+            | (f - (q6 - q0).abs());
+        genis = (dis | ic) >= 0;
+    }
+    if WD >= 16 && genis {
         x[1] = (p6 * 7 + p5 * 2 + p4 * 2 + p3 + p2 + p1 + p0 + q0 + 8) >> 4;
         x[2] = (p6 * 5 + p5 * 2 + p4 * 2 + p3 * 2 + p2 + p1 + p0 + q0 + q1 + 8) >> 4;
         x[3] = (p6 * 4 + p5 + p4 * 2 + p3 * 2 + p2 * 2 + p1 + p0 + q0 + q1 + q2 + 8) >> 4;
