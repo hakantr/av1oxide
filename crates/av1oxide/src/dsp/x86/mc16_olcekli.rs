@@ -48,8 +48,8 @@
 
 use super::mc_olcekli::{filtre, kat_ikili, prep_skaler, put_skaler, tablolar};
 use super::mem::{
-    chunk, chunk_mut, load_i16x16, load_u8x16, store_i16x8, store_i16x16, store_u8x8, store_u8x16,
-    store_u8x32,
+    chunk, chunk_mut, load_i16x8, load_i16x16, load_u8x16, store_i16x8, store_i16x16, store_u8x8,
+    store_u8x16, store_u8x32,
 };
 use crate::cpu::Avx2Token;
 use crate::dsp::mc::{
@@ -65,7 +65,7 @@ use core::arch::x86_64::{
     _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_madd_epi16,
     _mm256_min_epu16, _mm256_packs_epi32, _mm256_packus_epi32, _mm256_set_m128i, _mm256_set1_epi16,
     _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_sra_epi32, _mm256_sub_epi32,
-    _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
+    _mm256_unpackhi_epi16, _mm256_unpacklo_epi16, _mm256_zextsi128_si256,
 };
 
 /// Bilinear yuva indeksi.
@@ -218,16 +218,31 @@ macro_rules! yatay16_satir {
 
 /// 8-tap dikey çıktı satırı `y`: halkanın `bas`'tan başlayan 8 satırı (en eski
 /// önce), katsayı ikilileri `k`; 16 sütunluk parçalar. **Makro**.
+///
+/// `dar` (`w ≤ 8`, halka satırı tek 16 baytlık yatay saklama): satır 16 bayt okunur, üst şerit
+/// sıfırdır (`sakla16` yalnız 8 sütun yazar). 32 baytlık okuma saklamanın ötesine taşınca en yeni
+/// satırda saklamadan okumaya iletim başarısız oluyordu (her çıktı satırında; PRF21 s10625).
 macro_rules! dikey16_satir {
-    ($prep:expr, $hd:expr, $y:expr, $w:expr, $halka:expr, $bas:expr, $k:expr, $s:expr) => {{
+    ($prep:expr, $dar:expr, $hd:expr, $y:expr, $w:expr, $halka:expr, $bas:expr, $k:expr, $s:expr) => {{
         let (hd, y, w, halka, bas, k, s) = (&mut *$hd, $y, $w, $halka, $bas, $k, $s);
+        // Kapanış değil makro: target_feature gövdesinde birden çok çağrılan kapanış satır dışı
+        // kalabiliyor (OLC 833a720 dersi).
+        macro_rules! satir {
+            ($i:expr, $x:expr) => {
+                if $dar {
+                    _mm256_zextsi128_si256(load_i16x8(chunk(&halka[$i & 7], $x)))
+                } else {
+                    load_i16x16(chunk(&halka[$i & 7], $x))
+                }
+            };
+        }
         let mut x = 0;
         while x < w {
             let mut lo = s.yuv_v;
             let mut hi = s.yuv_v;
             for j in 0..4 {
-                let a = load_i16x16(chunk(&halka[(bas + 2 * j) & 7], x));
-                let b = load_i16x16(chunk(&halka[(bas + 2 * j + 1) & 7], x));
+                let a = satir!(bas + 2 * j, x);
+                let b = satir!(bas + 2 * j + 1, x);
                 lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), k[j]));
                 hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), k[j]));
             }
@@ -313,7 +328,7 @@ fn olcekli16_8<const PREP: bool, const G: usize, const R: usize>(
             bas = (bas + 1) & 7;
             in_y += 1;
         }
-        dikey16_satir!(PREP, hd, y, w, &halka, bas, &k, &s);
+        dikey16_satir!(PREP, G == 8, hd, y, w, &halka, bas, &k, &s);
         my += dy;
     }
 }
