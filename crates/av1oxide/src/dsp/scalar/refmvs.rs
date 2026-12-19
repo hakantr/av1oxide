@@ -9,7 +9,9 @@
 #![forbid(unsafe_code)]
 
 use crate::decode::refmvs::{Mv, RefBlock};
-use crate::decode::refmvs_tmvs::{INVALID_REF2CUR, MfmvPlan, TemporalBlock, mv_projection};
+use crate::decode::refmvs_tmvs::{
+    INVALID_REF2CUR, MfmvPlan, TemporalBlock, mv_projection, mv_projection_aralikta,
+};
 use crate::tables::decode as t;
 
 /// `save_tmvs_c` (`refmvs.c:792-830`).
@@ -105,6 +107,33 @@ pub fn load_tmvs(
     row_start8: usize,
     row_end8: usize,
 ) {
+    if crate::dsp::refmvs::load_tmvs_sozlesmesi(
+        rp_proj.len(),
+        stride,
+        iw8,
+        ih8,
+        plan,
+        refs,
+        tile_row_idx,
+        col_start8,
+        col_end8,
+        row_start8,
+        row_end8,
+    ) {
+        return load_tmvs_sozlesmeli(
+            rp_proj,
+            stride,
+            iw8,
+            ih8,
+            plan,
+            refs,
+            tile_row_idx,
+            col_start8,
+            col_end8,
+            row_start8,
+            row_end8,
+        );
+    }
     debug_assert!(row_start8 <= row_end8);
     debug_assert!(row_end8 - row_start8 <= 16);
     let row_end8 = row_end8.min(ih8);
@@ -194,6 +223,163 @@ pub fn load_tmvs(
                 x += run;
             }
         }
+    }
+}
+
+/// [`load_tmvs`], [`crate::dsp::refmvs::load_tmvs_sozlesmesi`] sağlandığında (SSE4.1
+/// gövdesinin yöntemi, skaler izdüşümle): sözleşme `rp_proj` / `refs` sınırlarını, `ref2cur`
+/// (−31..=31) ve `ref2ref` (≤ 31) aralıklarını doğruladığından hücre başına sınır ve aralık
+/// denetimi yoktur. Çıktı genel gövdeyle aynıdır.
+#[allow(clippy::too_many_arguments)]
+fn load_tmvs_sozlesmeli(
+    rp_proj: &mut [TemporalBlock],
+    stride: usize,
+    iw8: usize,
+    ih8: usize,
+    plan: &MfmvPlan,
+    refs: &[Option<&[TemporalBlock]>; 7],
+    tile_row_idx: usize,
+    col_start8: usize,
+    col_end8: usize,
+    row_start8: usize,
+    row_end8: usize,
+) {
+    let row_end8 = row_end8.min(ih8);
+    if row_end8 <= row_start8 {
+        return;
+    }
+    let col_start8i = col_start8.saturating_sub(8);
+    let col_end8i = (col_end8 + 8).min(iw8);
+    let base = 16 * stride * tile_row_idx;
+    let row_off = (row_start8 & 15) * stride;
+
+    // `refmvs.c:735-741`: bölgeyi geçersiz kıl (`ref_` korunur).
+    for y in row_start8..row_end8 {
+        let off = base + row_off + (y - row_start8) * stride;
+        for slot in &mut rp_proj[off + col_start8..off + col_end8] {
+            slot.mv = Mv::INVALID;
+        }
+    }
+    if col_start8i >= col_end8i {
+        return;
+    }
+
+    for n in 0..plan.n_mfmvs.min(3) {
+        let ref2cur = plan.mfmv_ref2cur[n];
+        if ref2cur == INVALID_REF2CUR {
+            continue;
+        }
+        let ref_idx = usize::from(plan.mfmv_ref[n]);
+        let Some(r) = refs[ref_idx] else {
+            continue;
+        };
+        // `mfmv_ref2ref[n][b_ref - 1]` bayt tablosunda (dizin `b_ref`, 0 = yok; 8+ hep 0).
+        let mut r2r_tablo = [0u8; 256];
+        for (i, &v) in plan.mfmv_ref2ref[n].iter().enumerate() {
+            r2r_tablo[i + 1] = v;
+        }
+        let bag = SatirBaglam {
+            r2r_tablo: &r2r_tablo,
+            ref2cur: i32::from(ref2cur),
+            ref_sign: (ref_idx as i16) - 4,
+            base,
+            stride,
+            col_start8,
+            col_end8,
+        };
+        for y in row_start8..row_end8 {
+            let y_sb_align = y & !7;
+            let y_proj_start = y_sb_align.max(row_start8) as i32;
+            let y_proj_end = (y_sb_align + 8).min(row_end8) as i32;
+            let r_row = &r[y * stride + col_start8i..y * stride + col_end8i];
+            proje_satir(
+                &bag,
+                rp_proj,
+                r_row,
+                col_start8i,
+                y as i32,
+                y_proj_start,
+                y_proj_end,
+            );
+        }
+    }
+}
+
+/// Bir `n` (mfmv referansı) için satır dışı değişmezler.
+struct SatirBaglam<'a> {
+    r2r_tablo: &'a [u8; 256],
+    ref2cur: i32,
+    ref_sign: i16,
+    base: usize,
+    stride: usize,
+    col_start8: usize,
+    col_end8: usize,
+}
+
+/// Bir kaynak satırındaki (`src`, mutlak sütun `x0`'dan başlayan) hücreleri projekte eder
+/// (`refmvs.c:750-786`): kullanılabilir (`ref` 1..=7 ve `ref2ref != 0`) ilk hücreye dilim
+/// yineleyicisiyle atlanır; aynı `(mv, ref)` koşusu tek izdüşümle yazılır.
+fn proje_satir(
+    c: &SatirBaglam<'_>,
+    rp_proj: &mut [TemporalBlock],
+    src: &[TemporalBlock],
+    x0: usize,
+    y: i32,
+    y_proj_start: i32,
+    y_proj_end: i32,
+) {
+    let r2r_tablo = c.r2r_tablo;
+    let mut i = 0usize;
+    loop {
+        let Some(p) = src[i..]
+            .iter()
+            .position(|t| r2r_tablo[usize::from(t.ref_)] != 0)
+        else {
+            return;
+        };
+        i += p;
+        let rb = src[i];
+        let r2r = r2r_tablo[usize::from(rb.ref_)];
+        let b_mv = rb.mv;
+        // Sözleşme: `ref2cur` −31..=31, `r2r` 1..=31 (`mv_projection` ile aynı sonuç).
+        let off = mv_projection_aralikta(b_mv, c.ref2cur, usize::from(r2r));
+        let pos_y = y + apply_sign(i32::from(off.y).abs() >> 6, off.y ^ c.ref_sign);
+        let off_x = apply_sign(i32::from(off.x).abs() >> 6, off.x ^ c.ref_sign);
+
+        let run = 1 + src[i + 1..]
+            .iter()
+            .take_while(|t| t.mv == b_mv && t.ref_ == rb.ref_)
+            .count();
+
+        if pos_y >= y_proj_start && pos_y < y_proj_end {
+            let pos = c.base + ((pos_y as usize) & 15) * c.stride;
+            let xx = x0 + i;
+            let pos_x0 = (xx as i32).wrapping_add(off_x);
+            let tmpl = TemporalBlock {
+                mv: b_mv,
+                ref_: r2r,
+            };
+            // Sık yol: koşunun bütün hedef sütunları pencere içinde. Pencere hücrenin 8 sütunluk
+            // bloğuyla tek yönlü artar; ilk hücrenin `hi`'si ve son hücrenin `lo`'su ikisini de
+            // sağlıyorsa aradaki bütün hücreler de sağlar.
+            let hi_ilk = ((xx & !7) + 16).min(c.col_end8) as i32;
+            let lo_son = ((xx + run - 1) & !7).saturating_sub(8).max(c.col_start8) as i32;
+            if pos_x0 >= lo_son && pos_x0 + run as i32 <= hi_ilk {
+                let bas = pos + pos_x0 as usize;
+                rp_proj[bas..bas + run].fill(tmpl);
+            } else {
+                for k in 0..run {
+                    let sb = (xx + k) & !7;
+                    let px = pos_x0 + k as i32;
+                    let lo = sb.saturating_sub(8).max(c.col_start8) as i32;
+                    let hi = (sb + 16).min(c.col_end8) as i32;
+                    if px >= lo && px < hi {
+                        rp_proj[pos + px as usize] = tmpl;
+                    }
+                }
+            }
+        }
+        i += run;
     }
 }
 
