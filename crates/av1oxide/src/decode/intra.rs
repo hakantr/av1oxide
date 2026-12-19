@@ -10189,14 +10189,16 @@ impl<'a> Dec<'a> {
             return true;
         }
         if !((dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h)) {
-            // Sınır bloğu: 8 bpc AVX512ICL'de `mc_block_genel`'in yeniden türetmesi yerine
-            // satır dışı kenar yolu (dav1d penceresi + `emu_edge`).
-            return ICL
-                && if g.bpp == 2 {
-                    self.mc_kenar_icl::<true>(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
-                } else {
-                    self.mc_kenar_icl::<false>(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
-                };
+            // Sınır bloğu: `mc_block_genel`'in yeniden türetmesi yerine satır dışı kenar yolu
+            // (dav1d penceresi + `emu_edge`): AVX512ICL'de doğrudan çekirdeklerle, diğer
+            // profillerde denetimli yuvalarla.
+            return if !ICL {
+                self.mc_kenar_genel(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
+            } else if g.bpp == 2 {
+                self.mc_kenar_icl::<true>(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
+            } else {
+                self.mc_kenar_icl::<false>(plane, ref_idx, bx, by, bw4, bh4, mv, filter2d, out)
+            };
         }
         let bpp = usize::from(g.bpp);
         let dolgu_ofs = (dy as usize - 3) * ss + (dx as usize - 3) * bpp;
@@ -10482,6 +10484,90 @@ impl<'a> Dec<'a> {
             }
         }
         false
+    }
+
+    /// [`Self::mc_sik`] sınır bloğu yolu, AVX512ICL dışı profiller (AVX2 / SSSE3 / NEON / skaler;
+    /// her bit derinliği): süzgeç penceresi referans düzleminin dışına taşıyorsa dav1d `mc()`
+    /// koşuluyla (`recon_tmpl.c:966-990`; kesri sıfır eksende pay gerekmez) ya referansı doğrudan
+    /// okur ya da `emu_edge` yuvasıyla dolgu tamponu kurar; çekirdek çağrısı
+    /// [`Self::mc_sik_yedek`] (denetimli yuvalar). Çağıran `g.ok`'u (ölçeksiz, iz kapalı,
+    /// tamamlanmış referans) ve pencerenin içeride olmadığını sağlamıştır; çıktı
+    /// [`Self::mc_block_genel`]'in aynı dalıyla birebir aynıdır (blok başına iz değişkenleri ve
+    /// referans / geometri yeniden türetmesi yok). Blok dolgu tamponuna sığmıyorsa yan etkisiz
+    /// `false`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn mc_kenar_genel(
+        &mut self,
+        plane: usize,
+        ref_idx: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        bh4: usize,
+        mv: Mv,
+        filter2d: u8,
+        out: &mut McOut<'_>,
+    ) -> bool {
+        let g = self.mc_geo[ref_idx][plane];
+        let (pw, ph) = (bw4 * g.hm, bh4 * g.vm);
+        // Dolgu tamponu satır adımı 192 örnek: `pw + 7 <= 192`; `mc_block_genel` ile aynı tampon.
+        if (pw > 128) | (ph > 128) {
+            return false;
+        }
+        let bpp = usize::from(g.bpp);
+        let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
+        let mx_put = ((mvx & g.mmx) << g.shx) as u8;
+        let my_put = ((mvy & g.mmy) << g.shy) as u8;
+        let dx = (bx * g.hm) as i32 + (mvx >> g.sx3);
+        let dy = (by * g.vm) as i32 + (mvy >> g.sy3);
+        let (pwi, phi) = (pw as i32, ph as i32);
+        let (mxn, myn) = (i32::from(mx_put != 0), i32::from(my_put != 0));
+        let ss = g.stride;
+        let dolgu_ofs = (i64::from(dy) - 3) * ss as i64 + (i64::from(dx) - 3) * bpp as i64;
+        let dogrudan = !((dx < 3 * mxn)
+            | (dy < 3 * myn)
+            | (dx + pwi + 4 * mxn > g.w)
+            | (dy + phi + 4 * myn > g.h))
+            && dolgu_ofs >= 0
+            && ss >= (pw + 7) * bpp
+            && (ph + 6)
+                .checked_mul(ss)
+                .and_then(|v| v.checked_add((pw + 7) * bpp + crate::dsp::mc::MC_KUYRUK))
+                .and_then(|v| v.checked_add(dolgu_ofs as usize))
+                .is_some_and(|son| son <= g.data.len());
+        let f = usize::from(filter2d);
+        if dogrudan {
+            self.mc_sik_yedek(
+                f,
+                out,
+                &g.data[dolgu_ofs as usize..],
+                ss,
+                pw,
+                ph,
+                mx_put,
+                my_put,
+            );
+            return true;
+        }
+        let mut buf = core::mem::take(&mut self.scratch.emu_edge);
+        (self.bdsp.mc().emu_edge)(
+            pw + 7,
+            ph + 7,
+            g.w as usize,
+            g.h as usize,
+            dx - 3,
+            dy - 3,
+            &mut buf,
+            192 * bpp,
+            g.data,
+            ss,
+            self.bd,
+            self.bd.max_sample() as u16,
+        );
+        self.mc_sik_yedek(f, out, &buf, 192 * bpp, pw, ph, mx_put, my_put);
+        self.scratch.emu_edge = buf;
+        true
     }
 
     /// Tek referanslı, OBMC'siz kroma çifti (U ve V) için [`Self::mc_sik`]:
