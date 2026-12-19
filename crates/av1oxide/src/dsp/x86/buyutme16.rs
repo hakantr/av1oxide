@@ -18,7 +18,9 @@
 //! Sütun önce (8 bpc gövdesi gibi): 8 çıktı sütunluk grubun kaynak konumları
 //! ve filtreleri bir kez hesaplanır, ardından bütün satırlar işlenir. Pencere
 //! (sütun başına 8 piksel = 16 bayt) bütünüyle `[0, src_w − 1]` içindeyse
-//! doğrudan okunur, değilse kırpılmış piksellerle kurulur. Filtre `i16`
+//! doğrudan okunur, değilse satırdan bağımsız kırpma düzeniyle
+//! ([`super::buyutme16_ssse3::kenar_duzeni16`]: kırpılmış başlangıçtan tek yükleme +
+//! şerit içi `pshufb`) kurulur. Filtre `i16`
 //! (derleme zamanı tablosu [`FILTRE16`]); sütun `x` ve `x + 4` bir ymm'in iki
 //! şeridinde `pmaddwd`, `phaddd` ağacı, `(64 − Σ) >> 7`, `packusdw` +
 //! `pminuw(bitdepth_max)` kırpması.
@@ -30,6 +32,7 @@
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
+use super::buyutme16_ssse3::kenar_duzeni16;
 use super::mem::{chunk, chunk_mut, load_u8x16, store_u8x16};
 use crate::cpu::Avx2Token;
 use crate::dsp::mc::skaler_devri_say;
@@ -38,7 +41,8 @@ use crate::dsp::resize_tables::RESIZE_FILTER;
 use core::arch::x86_64::{
     _mm_min_epu16, _mm_set1_epi16, _mm_unpacklo_epi64, _mm256_castsi256_si128,
     _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_madd_epi16, _mm256_packus_epi32,
-    _mm256_set_m128i, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_srai_epi32, _mm256_sub_epi32,
+    _mm256_set_m128i, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_srai_epi32, _mm256_sub_epi32,
 };
 
 /// Filtre tablosu: 8 tap `i16` küçük sonlu (16 bayt).
@@ -96,9 +100,61 @@ fn buyut16_govde(
                 load_u8x16(&FILTRE16[fil[j]]),
             )
         });
-        for y in 0..h {
-            let satir = y * ss;
-            let pencere = |k: usize| -> [u8; 16] {
+        // Satır döngüsü pencere yüklemesine göre üç kez açılır (değişmez dal döngü dışında).
+        // Şerit 0: sütun `j`, şerit 1: sütun `j + 4`.
+        macro_rules! satirlar {
+            ($satir:ident, $j:ident => $yukle:expr) => {
+                for y in 0..h {
+                    let $satir = y * ss;
+                    let mut m = [_mm256_setzero_si256(); 4];
+                    for ($j, mj) in m.iter_mut().enumerate() {
+                        *mj = _mm256_madd_epi16($yukle, f[$j]);
+                    }
+                    // [x0, x1, x2, x3 | x4, x5, x6, x7]
+                    let s = _mm256_hadd_epi32(
+                        _mm256_hadd_epi32(m[0], m[1]),
+                        _mm256_hadd_epi32(m[2], m[3]),
+                    );
+                    let t = _mm256_srai_epi32::<7>(_mm256_sub_epi32(k64, s));
+                    let p = _mm256_packus_epi32(t, t);
+                    let v = _mm_min_epu16(
+                        _mm_unpacklo_epi64(
+                            _mm256_castsi256_si128(p),
+                            _mm256_extracti128_si256::<1>(p),
+                        ),
+                        max,
+                    );
+                    let o = y * ds + 2 * x0;
+                    if n == 8 {
+                        store_u8x16(chunk_mut(dst, o), v);
+                    } else {
+                        let mut b = [0u8; 16];
+                        store_u8x16(&mut b, v);
+                        dst[o..o + 2 * n].copy_from_slice(&b[..2 * n]);
+                    }
+                }
+            };
+        }
+        if ic {
+            satirlar!(satir, j => _mm256_set_m128i(
+                load_u8x16(chunk(src, satir + 2 * bas[j + 4] as usize)),
+                load_u8x16(chunk(src, satir + 2 * bas[j] as usize)),
+            ));
+        } else if son >= 7 {
+            let (yk, kar) = kenar_duzeni16(&bas, son);
+            let km: [_; 4] = core::array::from_fn(|j| {
+                _mm256_set_m128i(load_u8x16(&kar[j + 4]), load_u8x16(&kar[j]))
+            });
+            satirlar!(satir, j => _mm256_shuffle_epi8(
+                _mm256_set_m128i(
+                    load_u8x16(chunk(src, satir + 2 * yk[j + 4])),
+                    load_u8x16(chunk(src, satir + 2 * yk[j])),
+                ),
+                km[j],
+            ));
+        } else {
+            // `src_w < 8`: pencere satırdan uzun; kırpılmış pikseller tek tek kopyalanır.
+            let pencere = |satir: usize, k: usize| -> [u8; 16] {
                 let mut b = [0u8; 16];
                 for t in 0..8 {
                     let sx = (bas[k] + t as i64).clamp(0, son) as usize;
@@ -106,35 +162,10 @@ fn buyut16_govde(
                 }
                 b
             };
-            let mut m = [_mm256_setzero_si256(); 4];
-            for (j, mj) in m.iter_mut().enumerate() {
-                // Şerit 0: sütun `j`, şerit 1: sütun `j + 4`.
-                let p = if ic {
-                    _mm256_set_m128i(
-                        load_u8x16(chunk(src, satir + 2 * bas[j + 4] as usize)),
-                        load_u8x16(chunk(src, satir + 2 * bas[j] as usize)),
-                    )
-                } else {
-                    _mm256_set_m128i(load_u8x16(&pencere(j + 4)), load_u8x16(&pencere(j)))
-                };
-                *mj = _mm256_madd_epi16(p, f[j]);
-            }
-            // [x0, x1, x2, x3 | x4, x5, x6, x7]
-            let s = _mm256_hadd_epi32(_mm256_hadd_epi32(m[0], m[1]), _mm256_hadd_epi32(m[2], m[3]));
-            let t = _mm256_srai_epi32::<7>(_mm256_sub_epi32(k64, s));
-            let p = _mm256_packus_epi32(t, t);
-            let v = _mm_min_epu16(
-                _mm_unpacklo_epi64(_mm256_castsi256_si128(p), _mm256_extracti128_si256::<1>(p)),
-                max,
-            );
-            let o = y * ds + 2 * x0;
-            if n == 8 {
-                store_u8x16(chunk_mut(dst, o), v);
-            } else {
-                let mut b = [0u8; 16];
-                store_u8x16(&mut b, v);
-                dst[o..o + 2 * n].copy_from_slice(&b[..2 * n]);
-            }
+            satirlar!(satir, j => _mm256_set_m128i(
+                load_u8x16(&pencere(satir, j + 4)),
+                load_u8x16(&pencere(satir, j)),
+            ));
         }
         x0 += 8;
     }
