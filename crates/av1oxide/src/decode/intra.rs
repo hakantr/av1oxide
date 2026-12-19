@@ -1890,6 +1890,36 @@ fn mc_put_cagir(
     (mc.mc[f])(dst, dst_stride, src, src_stride, w, h, mx, my, bd, bmax);
 }
 
+/// Sınır bloğu dolgu penceresi (dav1d `mc()`, `recon_tmpl.c:966-990`): süzgeç payı yalnız
+/// kesri sıfır olmayan eksende alınır (`bw + 7·!!mx`, `x − 3·!!mx`; dikeyde aynı). Pencere
+/// `emu_edge` tamponuna dolgu hücresine göre `(3 − 3·!!my, 3 − 3·!!mx)` kaydırılmış yerden
+/// yazılır; böylece çekirdeğin "kaynak (−3, −3) dolgu hücresinden başlar" sözleşmesi ve
+/// tampon düzeni değişmez. Kesri sıfır eksendeki pay hücreleri bu çağrıda yazılmaz; o eksende
+/// süzgeç uygulanmadığından (ya da katsayısı sıfır olduğundan) çıktıya katkıları yoktur.
+#[derive(Clone, Copy)]
+struct EmuPencere {
+    bw: usize,
+    bh: usize,
+    x: i32,
+    y: i32,
+    /// Pencerenin tampondaki başlangıcı (bayt; adım `192 · bpp`).
+    kayma: usize,
+}
+
+impl EmuPencere {
+    #[inline(always)]
+    fn yeni(pw: usize, ph: usize, dx: i32, dy: i32, mxn: i32, myn: i32, bpp: usize) -> Self {
+        let (mxu, myu) = (mxn as usize, myn as usize);
+        Self {
+            bw: pw + 7 * mxu,
+            bh: ph + 7 * myu,
+            x: dx - 3 * mxn,
+            y: dy - 3 * myn,
+            kayma: (3 - 3 * myu) * 192 * bpp + (3 - 3 * mxu) * bpp,
+        }
+    }
+}
+
 /// `mc.mct[f]` çağrısı ([`mc_put_cagir`]'in `prep` karşılığı).
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -10395,31 +10425,33 @@ impl<'a> Dec<'a> {
         let (src, sstride): (&[u8], usize) = if dogrudan {
             (&g.data[dolgu_ofs as usize..], ss)
         } else {
+            let p = EmuPencere::yeni(pw, ph, dx, dy, mxn, myn, bpp);
+            let buf = self.scratch.emu_edge.get_mut(p.kayma..).unwrap_or_default();
             // 8 bpc: işlev işaretçisi ve genel giriş denetimleri atlanır (aynı çıktı).
             #[cfg(target_arch = "x86_64")]
             if !B16 {
                 crate::dsp::x86::mc_kenar::emu_edge_icl_dogrudan(
                     t,
-                    pw + 7,
-                    ph + 7,
+                    p.bw,
+                    p.bh,
                     g.w as usize,
                     g.h as usize,
-                    dx - 3,
-                    dy - 3,
-                    &mut self.scratch.emu_edge,
+                    p.x,
+                    p.y,
+                    buf,
                     192,
                     g.data,
                     ss,
                 );
             } else {
                 emu(
-                    pw + 7,
-                    ph + 7,
+                    p.bw,
+                    p.bh,
                     g.w as usize,
                     g.h as usize,
-                    dx - 3,
-                    dy - 3,
-                    &mut self.scratch.emu_edge,
+                    p.x,
+                    p.y,
+                    buf,
                     192 * bpp,
                     g.data,
                     ss,
@@ -10429,13 +10461,13 @@ impl<'a> Dec<'a> {
             }
             #[cfg(not(target_arch = "x86_64"))]
             emu(
-                pw + 7,
-                ph + 7,
+                p.bw,
+                p.bh,
                 g.w as usize,
                 g.h as usize,
-                dx - 3,
-                dy - 3,
-                &mut self.scratch.emu_edge,
+                p.x,
+                p.y,
+                buf,
                 192 * bpp,
                 g.data,
                 ss,
@@ -10551,14 +10583,15 @@ impl<'a> Dec<'a> {
             return true;
         }
         let mut buf = core::mem::take(&mut self.scratch.emu_edge);
+        let p = EmuPencere::yeni(pw, ph, dx, dy, mxn, myn, bpp);
         (self.bdsp.mc().emu_edge)(
-            pw + 7,
-            ph + 7,
+            p.bw,
+            p.bh,
             g.w as usize,
             g.h as usize,
-            dx - 3,
-            dy - 3,
-            &mut buf,
+            p.x,
+            p.y,
+            buf.get_mut(p.kayma..).unwrap_or_default(),
             192 * bpp,
             g.data,
             ss,
