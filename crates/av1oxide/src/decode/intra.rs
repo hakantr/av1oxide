@@ -973,15 +973,40 @@ fn tmvs_satir_yayinla(
 }
 
 /// Birincil referansın kare sonu CDF'si (ya da öntanımlı). Öteki yollar değeri `hazir_yap` ile kare
-/// başında bekler ve yığında tutar (ek tahsis yok); görev grafiği kurulumdan sonra ilk `al` çağrısında
-/// bekler: bekleme kurulum işini CDF zincirine sokmaz.
+/// başında bekler ve tutar (ek tahsis yok: öntanımlı bağlam yığında, referansınki paylaşılan `Arc`
+/// olarak, kopyasız); görev grafiği kurulumdan sonra ilk `al` çağrısında bekler: bekleme kurulum
+/// işini CDF zincirine sokmaz.
 pub(crate) struct CdfGirdisi<'a> {
     hdr: &'a FrameHeader,
     refs: &'a [Option<Arc<RefFrame>>; 8],
     qcat: u8,
     iptal: &'a core::sync::atomic::AtomicBool,
-    hazir: Option<Arc<CdfContext>>,
+    hazir: Option<HazirCdf>,
     paylasilan: crate::sync::Mutex<Option<Arc<CdfContext>>>,
+}
+
+/// [`CdfGirdisi::hazir_yap`] değeri: öntanımlı bağlam yığında (yeni yığın tahsisi yok), birincil
+/// referansınki paylaşılan `Arc` (kopyasız, tahsissiz).
+enum HazirCdf {
+    Ic(CdfContext),
+    Pay(Arc<CdfContext>),
+}
+
+impl HazirCdf {
+    fn deger(&self) -> &CdfContext {
+        match self {
+            Self::Ic(c) => c,
+            Self::Pay(a) => a,
+        }
+    }
+}
+
+/// Kare sonu CDF'si ([`DecodedFrame::cdf`]): değer, [`RefFrame::from_decoded`]da `Arc`'a taşınır
+/// (tahsis zamanı ve sayısı paylaşımsız yolla aynı); paylaşılan değer girişle aynı bağlamdır
+/// (`refresh_context` kapalı), kopyasız ve tahsissiz taşınır.
+pub(crate) enum KareCdf {
+    Deger(CdfContext),
+    Pay(Arc<CdfContext>),
 }
 
 /// [`CdfGirdisi::al`] sonucu: yığındaki değere ya da paylaşılan (`Arc`) değere referans.
@@ -1036,23 +1061,23 @@ impl<'a> CdfGirdisi<'a> {
         Ok(cdf)
     }
 
-    /// Değeri şimdi alıp saklar (öteki yollar; öntanımlı CDF de burada kurulur). Referansın
-    /// CDF'si kopyalanmaz, paylaşılan `Arc` tutulur (dav1d `in_cdf` referansı gibi).
+    /// Değeri şimdi alıp saklar (öteki yollar; öntanımlı CDF de burada, yığında kurulur).
+    /// Referansın CDF'si kopyalanmaz, paylaşılan `Arc` tutulur (dav1d `in_cdf` referansı gibi).
     fn hazir_yap(&mut self) -> Result<()> {
         if self.hazir.is_some() {
             return Ok(());
         }
         self.hazir = Some(if self.hdr.primary_ref_frame == 7 {
-            Arc::new(CdfContext::from_default(self.qcat))
+            HazirCdf::Ic(CdfContext::from_default(self.qcat))
         } else {
-            self.bekle()?
+            HazirCdf::Pay(self.bekle()?)
         });
         Ok(())
     }
 
     pub(crate) fn al(&self) -> Result<CdfRef<'_>> {
         if let Some(h) = &self.hazir {
-            return Ok(CdfRef::Ham(h));
+            return Ok(CdfRef::Ham(h.deger()));
         }
         if let Some(v) = self.paylasilan.lock().as_ref() {
             return Ok(CdfRef::Paylasilan(Arc::clone(v)));
@@ -1062,39 +1087,42 @@ impl<'a> CdfGirdisi<'a> {
         Ok(CdfRef::Paylasilan(v))
     }
 
-    /// [`Self::al`] gibi, ama paylaşılan `Arc` döner (kare sonu bağlamı girişle aynıysa kopyasız).
-    fn al_arc(&self) -> Result<Arc<CdfContext>> {
-        if let Some(h) = &self.hazir {
-            return Ok(Arc::clone(h));
+    /// Giriş bağlamını kare sonu bağlamı olarak devreder (`refresh_context` kapalı): yığındaki
+    /// öntanımlı değer kopyasız taşınır, referansınki paylaşılan `Arc` olarak. Girdi bundan sonra
+    /// kullanılmaz.
+    fn devret(&mut self) -> Result<KareCdf> {
+        match self.hazir.take() {
+            Some(HazirCdf::Ic(c)) => Ok(KareCdf::Deger(c)),
+            Some(HazirCdf::Pay(a)) => Ok(KareCdf::Pay(a)),
+            None => {
+                if let Some(v) = self.paylasilan.lock().as_ref() {
+                    return Ok(KareCdf::Pay(Arc::clone(v)));
+                }
+                Ok(KareCdf::Pay(self.bekle()?))
+            }
         }
-        if let Some(v) = self.paylasilan.lock().as_ref() {
-            return Ok(Arc::clone(v));
-        }
-        let v = self.bekle()?;
-        *self.paylasilan.lock() = Some(Arc::clone(&v));
-        Ok(v)
     }
 }
 
 /// [`kare_sonu_cdf`]in sıralı kare sonu karşılığı: güncelleme karosunun bağlamı `tile_cdfs`ten
 /// alınır ve yerinde tamamlanır ([`CdfContext::tamamla`]: girişin kopyası + `update` ile aynı);
-/// `refresh_context` kapalıysa giriş bağlamı kopyalanmadan paylaşılır.
+/// `refresh_context` kapalıysa giriş bağlamı kopyalanmadan devredilir ([`CdfGirdisi::devret`]).
 fn kare_sonu_cdf_tasi(
     hdr: &FrameHeader,
-    cdf_in: &Arc<CdfContext>,
+    cdf_gir: &mut CdfGirdisi<'_>,
     tile_cdfs: &mut Vec<CdfContext>,
-) -> Result<Arc<CdfContext>> {
+) -> Result<KareCdf> {
     if hdr.refresh_context {
         let Some(mut out) = tile_cdfs.pop() else {
             return Err(Error::InvalidData("karo bağlamı eksik"));
         };
         out.tamamla(
-            cdf_in,
+            &*cdf_gir.al()?,
             crate::entropy::cdf::FrameKind::from_frame_type(hdr.frame_type.raw()),
         );
-        Ok(Arc::new(out))
+        Ok(KareCdf::Deger(out))
     } else {
-        Ok(Arc::clone(cdf_in))
+        cdf_gir.devret()
     }
 }
 
@@ -1135,9 +1163,12 @@ impl RefFrame {
         Self {
             pic: Arc::new(crate::decode::progress::PixShared::new(decoded.pic, true)),
             hdr,
-            cdf: crate::decode::progress::Late::set_new_arc(decoded.cdf.expect(
+            cdf: match decoded.cdf.expect(
                 "tamamlanmış karede CDF bulunur (erken yayın karesi from_decoded kullanmaz)",
-            )),
+            ) {
+                KareCdf::Deger(v) => crate::decode::progress::Late::set_new(v),
+                KareCdf::Pay(a) => crate::decode::progress::Late::set_new_arc(a),
+            },
             segmap_bayt: decoded.segmap.len(),
             segmap: crate::decode::progress::Late::set_new(decoded.segmap),
             tmvs: Arc::new(crate::decode::progress::TmvsShared::new_done(
@@ -1199,8 +1230,8 @@ pub(crate) struct DecodedFrame {
     pub chroma: ChromaFormat,
     /// Bit derinliği.
     pub bd: BitDepth,
-    /// Kare sonu CDF'si (paylaşılan: yuvaya kopyasız taşınır; `refresh_context` kapalıysa girişinkiyle aynı).
-    pub cdf: Option<Arc<CdfContext>>,
+    /// Kare sonu CDF'si (değer ya da girişle aynı paylaşılan bağlam; bkz. [`KareCdf`]).
+    pub cdf: Option<KareCdf>,
     /// Segment haritası.
     pub segmap: Vec<u8>,
     /// Temporal MV ızgarası (yalnız inter/switch karelerde dolu).
@@ -14199,7 +14230,7 @@ pub(crate) fn decode_frame(
     let cdf_out = if erken_bekci.is_some() {
         None
     } else {
-        Some(kare_sonu_cdf_tasi(hdr, &cdf_gir.al_arc()?, &mut tile_cdfs)?)
+        Some(kare_sonu_cdf_tasi(hdr, &mut cdf_gir, &mut tile_cdfs)?)
     };
     // --- temporal MV ızgarası (dav1d `decode.c:2766, 3230-3236, 3720-3742`) --
     if save_tmvs && !parallel_tiles && !gorevli && erken_bekci.is_none() && !tmvs_satirli {
