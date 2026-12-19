@@ -637,9 +637,25 @@ pub(super) fn lpf_v_genis_avx2<const PLANE: usize>(
     let first = 7 - back;
     let last = 8 + fwd;
     let mut r = [z; 14];
+    // Tam parça (32 piksel): satır kümesi `en`'e göre sabittir; `k` satırları (`row + k − 7`)
+    // tek denetimli pencereden açık sırayla okunur / yazılır (döngü ve satır başına denetim yok).
+    // `$ilk`: pencerenin ilk `k`'sı, `$n`: satır sayısı.
+    macro_rules! tam_oku {
+        ($ilk:literal, $n:literal; $($k:literal)*) => {{
+            let Some(w) =
+                mem::Satirlar::<$n, 32>::yeni(dst, (row + $ilk - 7) * stride + x0, stride)
+            else {
+                return false;
+            };
+            $(r[$k] = mem::load_u8x32(w.satir::<32>($k - $ilk));)*
+        }};
+    }
     if n_px == 32 {
-        for k in first..last {
-            r[k] = mem::load_u8x32(mem::chunk::<u8, 32>(dst, (row + k - 7) * stride + x0));
+        match (PLANE, en) {
+            (0, 3) => tam_oku!(0, 14; 0 1 2 3 4 5 6 7 8 9 10 11 12 13),
+            (0, 2) => tam_oku!(3, 8; 3 4 5 6 7 8 9 10),
+            (_, 2) => tam_oku!(4, 6; 4 5 6 7 8 9),
+            _ => tam_oku!(5, 4; 5 6 7 8),
         }
     } else {
         for k in first..last {
@@ -650,7 +666,33 @@ pub(super) fn lpf_v_genis_avx2<const PLANE: usize>(
         }
     }
     let (w0, w1) = g_suz!(PLANE, &mut r, e, iv, h, act, wide, w16);
+    macro_rules! tam_yaz {
+        ($ilk:literal, $n:literal; $($k:literal)*) => {{
+            let Some(mut w) =
+                mem::SatirlarMut::<$n, 32>::yeni(dst, (row + $ilk - 7) * stride + x0, stride)
+            else {
+                return false;
+            };
+            $(mem::store_u8x32(w.satir_mut::<32>($k - $ilk), r[$k]);)*
+        }};
+    }
     if n_px == 32 {
+        // `g_suz` aralıkları: (1, 13) wd16, (4, 10) luma düz 8, (5, 9) dar / kroma düz 6.
+        match (w0, w1) {
+            (1, 13) => {
+                tam_yaz!(1, 12; 1 2 3 4 5 6 7 8 9 10 11 12);
+                return true;
+            }
+            (4, 10) => {
+                tam_yaz!(4, 6; 4 5 6 7 8 9);
+                return true;
+            }
+            (5, 9) => {
+                tam_yaz!(5, 4; 5 6 7 8);
+                return true;
+            }
+            _ => {}
+        }
         for k in w0..w1 {
             mem::store_u8x32(
                 mem::chunk_mut::<u8, 32>(dst, (row + k - 7) * stride + x0),
