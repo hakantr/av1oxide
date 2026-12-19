@@ -49,8 +49,8 @@
 //! `src/x86/cdef16_avx2.asm` düzeni; kod kopyalanmadı). `i16` yeterlidir:
 //! `|sum| ≤ 12·240 + 12·64 = 3 648` (12 bit, en büyük güç). `dir` satırları
 //! `(px >> bitdepth_min_8) − 128` ile 8 bit'e indirgenir ve 8 bpc maliyet gövdesi
-//! (`dir_maliyet!`) aynen kullanılır (dav1d AVX2 de 16 bpc'de 8 bpc gövdesini
-//! çağırır); 8 bpc gövdesinin makine kodu bu paylaşımla değişmedi.
+//! (`dir_maliyet`, satır çifti girdisi `[r_k | r_{7−k}]`) aynen kullanılır (dav1d AVX2
+//! de 16 bpc'de 8 bpc gövdesini çağırır).
 //!
 //! ## Yetki ve `unsafe` (F3b / P25, ADR-0003 §2.3-2.4)
 //!
@@ -82,8 +82,8 @@
 
 use super::cdef_avx512::{Sb420Durum, Sb420Par, Sb420Say};
 use super::mem::{
-    chunk, chunk_mut, load_i16x16, load_u8x16, load_u8x32, store_i32x8, store_u8x4, store_u8x8,
-    store_u8x16,
+    Satirlar, chunk, chunk_mut, load_i16x16, load_u8x16, load_u8x32, store_i32x8, store_u8x4,
+    store_u8x8, store_u8x16,
 };
 use crate::cpu::Avx2Token;
 use crate::dsp::cdef::{
@@ -91,13 +91,13 @@ use crate::dsp::cdef::{
     CdefFilterFn, CdefFilterParams, DIR_CENTER_WEIGHT, DIV_TABLE, adjust_strength,
 };
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_add_epi16, _mm_cvtepu8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
-    _mm_hadd_epi16, _mm_insert_epi16, _mm_insert_epi32, _mm_set1_epi16, _mm_setr_epi8,
-    _mm_setzero_si128, _mm_slli_si128, _mm_srl_epi16, _mm_srli_si128, _mm_sub_epi16,
-    _mm_unpackhi_epi64, _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi8, _mm256_add_epi16,
-    _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8, _mm256_bslli_epi128,
-    _mm256_bsrli_epi128, _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cmpeq_epi32,
-    _mm256_cmpgt_epi16, _mm256_extracti128_si256, _mm256_hadd_epi16, _mm256_hadd_epi32,
+    __m128i, __m256i, _mm_add_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_insert_epi16,
+    _mm_insert_epi32, _mm_set_epi64x, _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128,
+    _mm_slli_si128, _mm_srl_epi16, _mm_srli_si128, _mm_sub_epi16, _mm_unpackhi_epi64,
+    _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi8, _mm256_add_epi16, _mm256_add_epi32,
+    _mm256_and_si256, _mm256_blendv_epi8, _mm256_bslli_epi128, _mm256_bsrli_epi128,
+    _mm256_castsi256_ps, _mm256_castsi256_si128, _mm256_cmpeq_epi32, _mm256_cmpgt_epi16,
+    _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_hadd_epi16, _mm256_hadd_epi32,
     _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_max_epi16, _mm256_max_epu8, _mm256_max_epu32,
     _mm256_min_epi16, _mm256_min_epu8, _mm256_min_epu16, _mm256_movemask_ps, _mm256_mulhrs_epi16,
     _mm256_mullo_epi16, _mm256_mullo_epi32, _mm256_or_si256, _mm256_packus_epi16,
@@ -269,12 +269,18 @@ fn filter_entry(
 // dir
 // ---------------------------------------------------------------------------
 
-/// Bir satırın 8 pikseli, `i16` lane'lerde `px − 128` (dav1d `cdef_tmpl.c:249`).
+/// Satır çiftleri `p[k] = [r_k | r_{7−k}]` (`k < 4`; alt 128 bit satır `k`, üst satır `7 − k`),
+/// `i16` lane'lerde `px − 128` (dav1d `cdef_tmpl.c:249`). İki satırın 8'er baytı tek 16 baytlık
+/// vektörde birleşir ve tek genişletmeyle `i16`'ya açılır; sınır denetimi [`Satirlar`] kurulurken
+/// bir kez yapılır.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn dir_row(img: &[u8], off: usize) -> __m128i {
-    let raw = _mm_cvtsi64_si128(i64::from_le_bytes(*chunk::<u8, 8>(img, off)));
-    _mm_sub_epi16(_mm_cvtepu8_epi16(raw), _mm_set1_epi16(128))
+fn dir_ciftleri(s: Satirlar<'_, 8, 8>) -> [__m256i; 4] {
+    let q = |y: usize| i64::from_le_bytes(*s.satir::<8>(y));
+    core::array::from_fn(|k| {
+        let v = _mm256_cvtepu8_epi16(_mm_set_epi64x(q(7 - k), q(k)));
+        _mm256_sub_epi16(v, _mm256_set1_epi16(128))
+    })
 }
 
 /// `(lo, hi) += v`'nin `N` lane (bayt `B = 2N`) kaydırılmış katkısı, iki 128
@@ -300,127 +306,124 @@ fn cost_terms(lo: __m256i, hi: __m256i, w_lo: __m256i, w_hi: __m256i) -> __m256i
     )
 }
 
-/// 8x8 blok üzerinde yön taraması (AVX2) — dav1d `cdef_find_dir_c` ile bit-exact.
+/// 8x8 blok üzerinde yön taraması (AVX2) — dav1d `cdef_find_dir_c` ile bit-exact; 8 ve 16 bpc'nin
+/// ortak maliyet gövdesi (dav1d `src/cdef_tmpl.c:247-303`; dav1d AVX2 de 16 bpc'de 8 bpc maliyet
+/// gövdesini çağırır).
 ///
-/// Yazmaç düzeni (iki yön tek 256 bit yazmaçta):
-/// - `x_y = [r_y | ters(r_y)]`: alt yarı `diag[0][y + x]`, üst yarı
-///   `diag[1][7 + y − x]` — ikisi de `y` lane kaydırmasıyla birikir;
-/// - `hadd(x_y, 0) = [r_y ikilileri | ters ikililer]`: `alt[0][y + (x>>1)]` ve
-///   `alt[1][3 + y − (x>>1)]` — yine `y` kaydırması;
-/// - `s_m = r_{2m} + r_{2m+1}`, `[s_m | s_{3−m}]` `3 − m` kaydırmasıyla:
-///   alt yarı `alt[2][3 − m + x]`, üst yarı `alt[3][m' + x]` (`m' = 3 − m`).
+/// Yazmaç düzeni (dav1d `cdef_avx2.asm` `cdef_dir` yöntemi): girdi satır çiftleri
+/// `p[k] = [r_k | r_{7−k}]` (`k < 4`); `m_k = [r_k | r_{7−k}]` (`k < 8`), `m_{7−k}` = `p[k]`'nin
+/// yarıları takaslı. Her yön çifti tek 256 bit yazmaçta birikir; üst yarıda satır sırası terstir:
+/// - köşegen: `Σ_k m_k`, `k` lane kaydırmayla — alt yarı lane `n` = `diag[0][n]`, üst yarı lane
+///   `n` = `diag[1][14 − n]`;
+/// - alt 0/1: `hadd(m_k, m_{k+4})` (`k < 4`; alt yarı `[r_k ikilileri | r_{k+4} ikilileri]`), `k`
+///   lane kaydırmayla — alt yarı `alt[0][n]`, üst yarı lane `n` = `alt[1][10 − n]`;
+/// - alt 2/3: `m_{2j} + m_{2j+1}` = `[s_j | s_{3−j}]` (`s_m = r_{2m} + r_{2m+1}`), `3 − j` lane
+///   kaydırmayla — alt yarı `alt[2][3 − m + x]`, üst yarı `alt[3][m + x]`;
+/// - satır toplamları alt 0/1 ara sonuçlarının `hadd` ağacının alt yarısı (sıra maliyeti
+///   değiştirmez), sütun toplamları `s_0 + s_1 + s_2 + s_3`.
 ///
-/// Güvenli `#[target_feature]` işlevidir; `img` okumaları dizi referanslarıyla
-/// denetlenir (`y*stride + 8 <= img.len()`).
-/// 8 satırdan (`i16` lane'lerde `px − 128`) yön sonucu: 8 ve 16 bpc'nin ortak
-/// maliyet gövdesi (dav1d `src/cdef_tmpl.c:247-303`; dav1d AVX2 de 16 bpc'de 8
-/// bpc maliyet gövdesini çağırır). Makro, 8 bpc gövdesinin token dizisini
-/// değiştirmeden paylaşmak içindir (P29: 8 bpc makine kodu aynı kalır).
-macro_rules! dir_maliyet {
-    ($r0:ident, $r1:ident, $r2:ident, $r3:ident, $r4:ident, $r5:ident, $r6:ident, $r7:ident) => {{
-        let (r0, r1, r2, r3, r4, r5, r6, r7) = ($r0, $r1, $r2, $r3, $r4, $r5, $r6, $r7);
+/// Köşegen maliyeti `n ↔ 14 − n`, alt maliyeti `n ↔ 10 − n` altında simetrik olduğundan ters
+/// sıralı üst yarılar maliyeti değiştirmez.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn dir_maliyet(p: [__m256i; 4]) -> CdefDirResult {
+    let z = _mm256_setzero_si256();
+    let takas = |v: __m256i| _mm256_permute2x128_si256::<0x01>(v, v);
+    let [m0, m1, m2, m3] = p;
+    let (m4, m5, m6, m7) = (takas(m3), takas(m2), takas(m1), takas(m0));
 
-        let z = _mm256_setzero_si256();
-        // 8 i16 lane'i ters çeviren maske (x → 7 − x), alt yarıda kimlik.
-        let rev = _mm256_setr_epi8(
-            0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 14, 15, 12, 13, 10, 11, 8, 9, 6,
-            7, 4, 5, 2, 3, 0, 1,
-        );
+    // ---- kısmi toplamlar (dav1d `src/cdef_tmpl.c:247-260`) -------------------
+    let (mut dl, mut dh) = (z, z);
+    acc_shift::<0, 16>(&mut dl, &mut dh, m0);
+    acc_shift::<2, 14>(&mut dl, &mut dh, m1);
+    acc_shift::<4, 12>(&mut dl, &mut dh, m2);
+    acc_shift::<6, 10>(&mut dl, &mut dh, m3);
+    acc_shift::<8, 8>(&mut dl, &mut dh, m4);
+    acc_shift::<10, 6>(&mut dl, &mut dh, m5);
+    acc_shift::<12, 4>(&mut dl, &mut dh, m6);
+    acc_shift::<14, 2>(&mut dl, &mut dh, m7);
+    let a0 = _mm256_hadd_epi16(m0, m4);
+    let a1 = _mm256_hadd_epi16(m1, m5);
+    let a2 = _mm256_hadd_epi16(m2, m6);
+    let a3 = _mm256_hadd_epi16(m3, m7);
+    let (mut al, mut ah) = (z, z);
+    acc_shift::<0, 16>(&mut al, &mut ah, a0);
+    acc_shift::<2, 14>(&mut al, &mut ah, a1);
+    acc_shift::<4, 12>(&mut al, &mut ah, a2);
+    acc_shift::<6, 10>(&mut al, &mut ah, a3);
+    let s03 = _mm256_add_epi16(m0, m1);
+    let s12 = _mm256_add_epi16(m2, m3);
+    let s21 = _mm256_add_epi16(m4, m5);
+    let s30 = _mm256_add_epi16(m6, m7);
+    let (mut bl, mut bh) = (z, z);
+    acc_shift::<6, 10>(&mut bl, &mut bh, s03);
+    acc_shift::<4, 12>(&mut bl, &mut bh, s12);
+    acc_shift::<2, 14>(&mut bl, &mut bh, s21);
+    acc_shift::<0, 16>(&mut bl, &mut bh, s30);
+    // hv: sütun toplamları (|Σ| ≤ 1024 i16'ya sığar) ve satır toplamları.
+    let t = _mm256_add_epi16(s03, s12);
+    let hv1 = _mm_add_epi16(_mm256_castsi256_si128(t), _mm256_extracti128_si256::<1>(t));
+    let hv0 = _mm256_castsi256_si128(_mm256_hadd_epi16(
+        _mm256_hadd_epi16(a0, a1),
+        _mm256_hadd_epi16(a2, a3),
+    ));
 
-        // ---- kısmi toplamlar (dav1d `src/cdef_tmpl.c:247-260`) ---------------
-        let (mut dl, mut dh, mut al, mut ah) = (z, z, z, z);
-        macro_rules! satir {
-            ($r:expr, $b:literal, $rr:literal) => {{
-                let x = _mm256_shuffle_epi8(_mm256_set_m128i($r, $r), rev);
-                acc_shift::<$b, $rr>(&mut dl, &mut dh, x);
-                acc_shift::<$b, $rr>(&mut al, &mut ah, _mm256_hadd_epi16(x, z));
-            }};
-        }
-        satir!(r0, 0, 16);
-        satir!(r1, 2, 14);
-        satir!(r2, 4, 12);
-        satir!(r3, 6, 10);
-        satir!(r4, 8, 8);
-        satir!(r5, 10, 6);
-        satir!(r6, 12, 4);
-        satir!(r7, 14, 2);
-        let s0 = _mm_add_epi16(r0, r1);
-        let s1 = _mm_add_epi16(r2, r3);
-        let s2 = _mm_add_epi16(r4, r5);
-        let s3 = _mm_add_epi16(r6, r7);
-        let (mut bl, mut bh) = (z, z);
-        acc_shift::<6, 10>(&mut bl, &mut bh, _mm256_set_m128i(s3, s0));
-        acc_shift::<4, 12>(&mut bl, &mut bh, _mm256_set_m128i(s2, s1));
-        acc_shift::<2, 14>(&mut bl, &mut bh, _mm256_set_m128i(s1, s2));
-        acc_shift::<0, 16>(&mut bl, &mut bh, _mm256_set_m128i(s0, s3));
-        // hv: satır toplamları (hadd ağacı; |Σ| ≤ 1024 i16'ya sığar) ve sütunlar.
-        let hv1 = _mm_add_epi16(_mm_add_epi16(s0, s1), _mm_add_epi16(s2, s3));
-        let hv0 = _mm_hadd_epi16(
-            _mm_hadd_epi16(_mm_hadd_epi16(r0, r1), _mm_hadd_epi16(r2, r3)),
-            _mm_hadd_epi16(_mm_hadd_epi16(r4, r5), _mm_hadd_epi16(r6, r7)),
-        );
+    // ---- maliyetler (dav1d `src/cdef_tmpl.c:263-292`) ---------------------
+    // diag: (d[n]² + d[14−n]²)·div[n] (n < 7), d[7]²·105 — `hi` lane n ←
+    // hi[6 − n], son lane 0. alt: (a[n]² + a[10−n]²)·div[2n+1] (n < 3),
+    // a[n]²·105 — `hi` lane n ← hi[2 − n], kalanı 0.
+    let rev7 = _mm256_setr_epi8(
+        12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, -128, -128, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5,
+        2, 3, 0, 1, -128, -128,
+    );
+    let rev3 = _mm256_setr_epi8(
+        4, 5, 2, 3, 0, 1, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, 4, 5, 2, 3,
+        0, 1, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128,
+    );
+    let d = |i: usize| DIV_TABLE[i] as i32;
+    let c = DIR_CENTER_WEIGHT as i32;
+    let w_d_lo = _mm256_setr_epi32(d(0), d(1), d(2), d(3), d(0), d(1), d(2), d(3));
+    let w_d_hi = _mm256_setr_epi32(d(4), d(5), d(6), c, d(4), d(5), d(6), c);
+    let w_a_lo = _mm256_setr_epi32(d(1), d(3), d(5), c, d(1), d(3), d(5), c);
+    let w_c = _mm256_set1_epi32(c);
+    let c04 = cost_terms(dl, _mm256_shuffle_epi8(dh, rev7), w_d_lo, w_d_hi); // [c0 | c4]
+    let c13 = cost_terms(al, _mm256_shuffle_epi8(ah, rev3), w_a_lo, w_c); // [c1 | c3]
+    let c57 = cost_terms(bl, _mm256_shuffle_epi8(bh, rev3), w_a_lo, w_c); // [c5 | c7]
+    let hv = _mm256_set_m128i(hv1, hv0);
+    let c26 = _mm256_mullo_epi32(_mm256_madd_epi16(hv, hv), w_c); // [c2 | c6]
+    // Yarı başına yatay toplam: alt [c0, c1, c2, c5], üst [c4, c3, c6, c7].
+    let t = _mm256_hadd_epi32(_mm256_hadd_epi32(c04, c13), _mm256_hadd_epi32(c26, c57));
+    // Doğal sıraya diz: lane n = cost[n].
+    let cost = _mm256_permutevar8x32_epi32(t, _mm256_setr_epi32(0, 1, 2, 5, 4, 3, 6, 7));
 
-        // ---- maliyetler (dav1d `src/cdef_tmpl.c:263-292`) ---------------------
-        // diag: (d[n]² + d[14−n]²)·div[n] (n < 7), d[7]²·105 — `hi` lane n ←
-        // hi[6 − n], son lane 0. alt: (a[n]² + a[10−n]²)·div[2n+1] (n < 3),
-        // a[n]²·105 — `hi` lane n ← hi[2 − n], kalanı 0.
-        let rev7 = _mm256_setr_epi8(
-            12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1, -128, -128, 12, 13, 10, 11, 8, 9, 6, 7,
-            4, 5, 2, 3, 0, 1, -128, -128,
-        );
-        let rev3 = _mm256_setr_epi8(
-            4, 5, 2, 3, 0, 1, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128, 4, 5, 2,
-            3, 0, 1, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128,
-        );
-        let d = |i: usize| DIV_TABLE[i] as i32;
-        let c = DIR_CENTER_WEIGHT as i32;
-        let w_d_lo = _mm256_setr_epi32(d(0), d(1), d(2), d(3), d(0), d(1), d(2), d(3));
-        let w_d_hi = _mm256_setr_epi32(d(4), d(5), d(6), c, d(4), d(5), d(6), c);
-        let w_a_lo = _mm256_setr_epi32(d(1), d(3), d(5), c, d(1), d(3), d(5), c);
-        let w_c = _mm256_set1_epi32(c);
-        let c04 = cost_terms(dl, _mm256_shuffle_epi8(dh, rev7), w_d_lo, w_d_hi); // [c0 | c4]
-        let c13 = cost_terms(al, _mm256_shuffle_epi8(ah, rev3), w_a_lo, w_c); // [c1 | c3]
-        let c57 = cost_terms(bl, _mm256_shuffle_epi8(bh, rev3), w_a_lo, w_c); // [c5 | c7]
-        let hv = _mm256_set_m128i(hv1, hv0);
-        let c26 = _mm256_mullo_epi32(_mm256_madd_epi16(hv, hv), w_c); // [c2 | c6]
-        // Yarı başına yatay toplam: alt [c0, c1, c2, c5], üst [c4, c3, c6, c7].
-        let t = _mm256_hadd_epi32(_mm256_hadd_epi32(c04, c13), _mm256_hadd_epi32(c26, c57));
-        // Doğal sıraya diz: lane n = cost[n].
-        let cost = _mm256_permutevar8x32_epi32(t, _mm256_setr_epi32(0, 1, 2, 5, 4, 3, 6, 7));
-
-        // En iyi yön dalsız (dav1d `src/cdef_tmpl.c:294-301`, katı `>`): en büyük
-        // (işaretsiz) maliyet, ona eşit **ilk** lane. `cost[dir ^ 4]` = yarıları
-        // takas edilmiş vektörün aynı lane'i.
-        let m = _mm256_max_epu32(cost, _mm256_permute2x128_si256::<0x01>(cost, cost));
-        let m = _mm256_max_epu32(m, _mm256_shuffle_epi32::<0x4e>(m));
-        let m = _mm256_max_epu32(m, _mm256_shuffle_epi32::<0xb1>(m));
-        let eq = _mm256_cmpeq_epi32(cost, m);
-        let best_dir =
-            (_mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32).trailing_zeros() as usize;
-        let swapped = _mm256_permute2x128_si256::<0x01>(cost, cost);
-        let mut var = [0i32; 8];
-        store_i32x8(
-            &mut var,
-            _mm256_srli_epi32::<10>(_mm256_sub_epi32(cost, swapped)),
-        );
-        CdefDirResult {
-            dir: best_dir as u8,
-            var: var[best_dir & 7] as u32,
-        }
-    }};
+    // En iyi yön dalsız (dav1d `src/cdef_tmpl.c:294-301`, katı `>`): en büyük
+    // (işaretsiz) maliyet, ona eşit **ilk** lane. `cost[dir ^ 4]` = yarıları
+    // takas edilmiş vektörün aynı lane'i.
+    let m = _mm256_max_epu32(cost, _mm256_permute2x128_si256::<0x01>(cost, cost));
+    let m = _mm256_max_epu32(m, _mm256_shuffle_epi32::<0x4e>(m));
+    let m = _mm256_max_epu32(m, _mm256_shuffle_epi32::<0xb1>(m));
+    let eq = _mm256_cmpeq_epi32(cost, m);
+    let best_dir = (_mm256_movemask_ps(_mm256_castsi256_ps(eq)) as u32).trailing_zeros() as usize;
+    let swapped = _mm256_permute2x128_si256::<0x01>(cost, cost);
+    let mut var = [0i32; 8];
+    store_i32x8(
+        &mut var,
+        _mm256_srli_epi32::<10>(_mm256_sub_epi32(cost, swapped)),
+    );
+    CdefDirResult {
+        dir: best_dir as u8,
+        var: var[best_dir & 7] as u32,
+    }
 }
 
+/// 8 bpc yön taraması (AVX2): satır çiftleri + [`dir_maliyet`]. Giriş `7·stride + 8 ≤ img.len()`
+/// olduğunu denetler; pencere kurulamazsa (sözleşme dışı) skaler gövdeye düşer.
 #[target_feature(enable = "avx2")]
 fn find_dir_avx2(img: &[u8], stride: usize) -> CdefDirResult {
-    let r0 = dir_row(img, 0);
-    let r1 = dir_row(img, stride);
-    let r2 = dir_row(img, 2 * stride);
-    let r3 = dir_row(img, 3 * stride);
-    let r4 = dir_row(img, 4 * stride);
-    let r5 = dir_row(img, 5 * stride);
-    let r6 = dir_row(img, 6 * stride);
-    let r7 = dir_row(img, 7 * stride);
-    dir_maliyet!(r0, r1, r2, r3, r4, r5, r6, r7)
+    match Satirlar::<8, 8>::yeni(img, 0, stride) {
+        Some(s) => dir_maliyet(dir_ciftleri(s)),
+        None => (CdefDsp::scalar_for(CdefBitDepth::B8).dir)(img, stride, CdefBitDepth::B8),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1736,7 +1739,7 @@ fn dir_row16(img: &[u8], off: usize, sh: __m128i) -> __m128i {
 }
 
 /// 16 bpc yön taraması (AVX2): satırlar 8 bit'e indirgendikten sonra 8 bpc
-/// gövdesiyle aynı maliyet hesabı ([`dir_maliyet!`]).
+/// gövdesiyle aynı maliyet hesabı ([`dir_maliyet`]; satır çiftleri `[r_k | r_{7−k}]`).
 #[target_feature(enable = "avx2")]
 fn find_dir16_avx2(img: &[u8], stride: usize, shift: i32) -> CdefDirResult {
     let sh = _mm_cvtsi32_si128(shift);
@@ -1748,7 +1751,12 @@ fn find_dir16_avx2(img: &[u8], stride: usize, shift: i32) -> CdefDirResult {
     let r5 = dir_row16(img, 5 * stride, sh);
     let r6 = dir_row16(img, 6 * stride, sh);
     let r7 = dir_row16(img, 7 * stride, sh);
-    dir_maliyet!(r0, r1, r2, r3, r4, r5, r6, r7)
+    dir_maliyet([
+        _mm256_set_m128i(r7, r0),
+        _mm256_set_m128i(r6, r1),
+        _mm256_set_m128i(r5, r2),
+        _mm256_set_m128i(r4, r3),
+    ])
 }
 
 /// 16 bpc kenar satırı (`top`/`bottom`, indeks 0 = sütun −2): `(lo, hi)`,
