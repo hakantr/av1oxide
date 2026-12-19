@@ -291,14 +291,6 @@ impl<T> Late<T> {
         }
     }
 
-    /// [`Self::set_new`] gibi, ama değer zaten paylaşılan (`Arc`) bellekte: yeniden kopyalanmaz.
-    pub(crate) fn set_new_arc(v: Arc<T>) -> Self {
-        Self {
-            st: Mutex::new(LateSt::Set(v)),
-            cv: Condvar::new(),
-        }
-    }
-
     /// Değeri yazar ve bekleyenleri uyandırır (ikinci yazım ve `fail` sonrası yazım etkisizdir).
     pub(crate) fn set(&self, v: T) {
         let mut g = self.st.lock();
