@@ -4,7 +4,8 @@
 //!   [0, 192]'de tutan `mx`/`my` (alt uç, üst uç, iç nokta) × kaynak satır
 //!   adımı {15, 20, 47} × piksel deseni (rastgele, 0, 255, 0/255 dama) için
 //!   AVX2 çıktısı skaler gövdeyle bit-exact. Denemelerin yarısında `a, b, c, d`'nin bir alt
-//!   kümesi sıfırdır (sabit katsayı yolları: `a == 0` yatay, `c == 0` dikey).
+//!   kümesi sıfırdır (`a == 0`: yatay tek süzgeç gövdesi; `c == 0`: dikeyde bütün
+//!   sütunlar aynı dizin).
 //! - **Sentinel:** kaynak dilimi okuma bölgesi (`15 × 15`) + `MC_KUYRUK`'ta
 //!   biter; hedefte satır aralarına ve sona nöbetçi konur (`8` ötesine yazma 0).
 //! - **Devir sayacı:** sözleşmedeki çağrılarda skaler devir 0; indeksi
