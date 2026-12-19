@@ -348,21 +348,27 @@ fn filter_bpc<const BPC: u32>(
     // kırpılır (dav1d `src/cdef_tmpl.c:165`); tek güçlü kiplerde kırpma yoktur.
     let kirp = pri_strength != 0 && sec_strength != 0;
     if kisa {
-        let mut d16 = [Dokunus16::BOS; 12];
-        for (o, d) in d16.iter_mut().zip(dokunus) {
-            *o = Dokunus16 {
-                konum: d.konum,
-                agirlik: d.agirlik as i16,
-                esik: d.esik as i16,
-                kayma: d.kayma,
-            };
-        }
-        let d16 = &d16[..n];
-        match (w, kirp) {
-            (8, true) => satirlar16::<BPC, 8, true>(dst, stride, &tmp, h, d16),
-            (8, false) => satirlar16::<BPC, 8, false>(dst, stride, &tmp, h, d16),
-            (_, true) => satirlar16::<BPC, 4, true>(dst, stride, &tmp, h, d16),
-            (_, false) => satirlar16::<BPC, 4, false>(dst, stride, &tmp, h, d16),
+        // Dokunuş kümeleri yukarıdaki sırayla: öncelikli 4 (`±o0`, `±o1`), ardından ikincil 8.
+        // Küme içinde eşik ve kayma ortaktır.
+        let (oncelik, ikincil) = (pri_strength != 0, sec_strength != 0);
+        let pk = Kume16::<4>::yeni(if oncelik { &dokunus[..4] } else { &[] });
+        let sk = Kume16::<8>::yeni(if oncelik { &dokunus[4..] } else { dokunus });
+        match (w == 8, oncelik, ikincil) {
+            (_, false, false) => {}
+            (true, true, true) => satirlar16::<BPC, 8, true, true>(dst, stride, &tmp, h, &pk, &sk),
+            (true, true, false) => {
+                satirlar16::<BPC, 8, true, false>(dst, stride, &tmp, h, &pk, &sk)
+            }
+            (true, false, true) => {
+                satirlar16::<BPC, 8, false, true>(dst, stride, &tmp, h, &pk, &sk)
+            }
+            (false, true, true) => satirlar16::<BPC, 4, true, true>(dst, stride, &tmp, h, &pk, &sk),
+            (false, true, false) => {
+                satirlar16::<BPC, 4, true, false>(dst, stride, &tmp, h, &pk, &sk);
+            }
+            (false, false, true) => {
+                satirlar16::<BPC, 4, false, true>(dst, stride, &tmp, h, &pk, &sk);
+            }
         }
         return;
     }
@@ -396,22 +402,32 @@ impl Dokunus {
 /// (tampon doldurma bayt doldurmasına iner) ve `|dolgu| ≥ 16384`.
 const DOLGU16: i16 = i16::from_ne_bytes([0xBF, 0xBF]);
 
-/// [`Dokunus`]un `i16` şeritli gövde biçimi.
-#[derive(Clone, Copy)]
-struct Dokunus16 {
-    konum: isize,
-    agirlik: i16,
+/// [`satirlar16`] için sabit boylu dokunuş kümesi (öncelikli 4 ya da ikincil 8): konumlar,
+/// ağırlıklar ve kümenin ortak eşiği ile kayması (`i16` biçiminde).
+struct Kume16<const N: usize> {
+    konum: [isize; N],
+    agirlik: [i16; N],
     esik: i16,
     kayma: u32,
 }
 
-impl Dokunus16 {
-    const BOS: Self = Self {
-        konum: 0,
-        agirlik: 0,
-        esik: 0,
-        kayma: 0,
-    };
+impl<const N: usize> Kume16<N> {
+    /// `d` boşsa küme kullanılmaz (konumlar 0, ağırlıklar 0); değilse `N` öğelidir.
+    fn yeni(d: &[Dokunus]) -> Self {
+        let mut k = Self {
+            konum: [0; N],
+            agirlik: [0; N],
+            esik: 0,
+            kayma: 0,
+        };
+        for (j, d) in d.iter().take(N).enumerate() {
+            k.konum[j] = d.konum;
+            k.agirlik[j] = d.agirlik as i16;
+            k.esik = d.esik as i16;
+            k.kayma = d.kayma;
+        }
+        k
+    }
 }
 
 /// `src` piksellerini `tmp`in `y` satırına, `[x0, x1)` sütunlarına yazar (16 bitte yerel
@@ -504,8 +520,12 @@ fn satirlar<const BPC: u32, const W: usize, const KIRP: bool>(
     }
 }
 
-/// [`satirlar`]ın `i16` şeritli biçimi: yazmaç başına iki kat şerit, `i16` çarpma ve `i16`
-/// min/maks (SSE2'de doğrudan komutlar); doygun işlem yok (skaler derlemede de ucuz).
+/// [`satirlar`]ın `i16` biçimi, **piksel öncelikli** (dav1d `cdef_filter_block_c` sırası):
+/// her pikselde bütün dokunuşlar biriktirilir; birikeç, alt ve üst sınır yazmaçta kalır.
+/// Dokunuş kümeleri derleme zamanında sabittir (`PRI`: 4, `SEC`: 8), iç döngüler açılır ve
+/// `x` döngüsü en içte kalır. Vektörsüz derlemede (S0) dokunuş öncelikli eski düzenin
+/// `W × 3` birikeci yığına taşıyordu; vektörlü derlemede `x` döngüsü şerit boyunca
+/// vektörleşir. `i16` çarpma ve min/maks (SSE2'de doğrudan komutlar); doygun işlem yok.
 ///
 /// Bit düzeyinde eşdeğerlik (çağıran her dokunuşta `16384 >> kayma ≥ esik` denetler ve
 /// dolguyu `DOLGU16 = −16449` yazar):
@@ -516,62 +536,68 @@ fn satirlar<const BPC: u32, const W: usize, const KIRP: bool>(
 /// - Kırpmada dolgu `u16` olarak 49087 (en küçükten), `i16` olarak −16449 (en büyükten)
 ///   dışarıda kalır; eski dolgu da öyleydi.
 /// - Toplam `≤ 12 · 4 · esik` (`esik ≤ 15 << 4`) `i16`ya sığar; merkez + yuvarlanmış toplam da.
+///   Sarmalı toplama sıradan bağımsızdır; dokunuş sırası sonucu değiştirmez.
 /// - `kayma < 15` (koşuldan, `esik ≥ 1`): `i16` kaydırma tanımlı.
 #[inline(always)]
-fn satirlar16<const BPC: u32, const W: usize, const KIRP: bool>(
+fn satirlar16<const BPC: u32, const W: usize, const PRI: bool, const SEC: bool>(
     dst: &mut [u8],
     stride: usize,
     tmp: &[i16; TMP_BUF_LEN],
     h: usize,
-    dokunus: &[Dokunus16],
+    pk: &Kume16<4>,
+    sk: &Kume16<8>,
 ) {
     let bpp = if BPC == 8 { 1usize } else { 2 };
     for y in 0..h {
         let taban = TMP_BASE + y * TMP_STRIDE;
         let merkez: &[i16; W] = pencere(tmp, taban, 0);
-        let mut toplam = [0i16; W];
-        let mut alt = [0u16; W];
-        let mut ust = [0i16; W];
-        if KIRP {
-            for x in 0..W {
-                alt[x] = merkez[x] as u16;
-                ust[x] = merkez[x];
-            }
-        }
-        for d in dokunus {
-            let p: &[i16; W] = pencere(tmp, taban, d.konum);
-            for x in 0..W {
-                let fark = p[x].wrapping_sub(merkez[x]);
-                let ad = fark.wrapping_abs();
-                // `min(ad, max(0, s0)) = max(min(ad, s0), 0)` (`ad ≥ 0`) ve `0 = ad >> 15`
-                // (`ad ≤ 20544 < 2^15`; derleyici bunu kanıtlayamaz). İki seçimin de işlenenleri
-                // bağımlılık zincirinde birbirine yakın derinlikte kalır; x86 cmov dönüştürücüsü
-                // (LLVM X86CmovConversion, değer derinliklerini 3:1 ağırlıkla ortalar) skaler
-                // kodda dala çevirmez. Sabit 0 işlenenli `max(0, s0)`, ona kanonikleşen işaret
-                // maskesi, doygun çıkarma ve derin `sınır` ile `min(ad, sınır)` dala çevrilip
-                // gürültülü içerikte yanlış tahmin ediliyordu (S0 t17 +79 ms … +1,3 s).
-                let s0 = d.esik - ad.wrapping_shr(d.kayma);
-                let kisit = ad.min(s0).max(ad >> 15);
-                let isaret = fark >> 15;
-                let c = (kisit ^ isaret) - isaret;
-                toplam[x] = toplam[x].wrapping_add(d.agirlik.wrapping_mul(c));
-                if KIRP {
-                    alt[x] = alt[x].min(p[x] as u16);
-                    ust[x] = ust[x].max(p[x]);
-                }
-            }
-        }
-        let satir = &mut dst[y * stride..][..W * bpp];
+        let pp: [&[i16; W]; 4] = if PRI {
+            core::array::from_fn(|j| pencere(tmp, taban, pk.konum[j]))
+        } else {
+            [merkez; 4]
+        };
+        let ss: [&[i16; W]; 8] = if SEC {
+            core::array::from_fn(|j| pencere(tmp, taban, sk.konum[j]))
+        } else {
+            [merkez; 8]
+        };
         let mut deger = [0i16; W];
         for x in 0..W {
-            let t = toplam[x];
-            let v = merkez[x] + ((t - i16::from(t < 0) + 8) >> 4);
-            deger[x] = if KIRP {
-                v.max(alt[x] as i16).min(ust[x])
+            let c = merkez[x];
+            let mut t = 0i16;
+            let mut alt = c as u16;
+            let mut ust = c;
+            if PRI {
+                for j in 0..4 {
+                    let p = pp[j][x];
+                    t = t
+                        .wrapping_add(pk.agirlik[j].wrapping_mul(kisit16(p, c, pk.esik, pk.kayma)));
+                    if SEC {
+                        alt = alt.min(p as u16);
+                        ust = ust.max(p);
+                    }
+                }
+            }
+            if SEC {
+                for j in 0..8 {
+                    let p = ss[j][x];
+                    t = t
+                        .wrapping_add(sk.agirlik[j].wrapping_mul(kisit16(p, c, sk.esik, sk.kayma)));
+                    if PRI {
+                        alt = alt.min(p as u16);
+                        ust = ust.max(p);
+                    }
+                }
+            }
+            let v = c + ((t - i16::from(t < 0) + 8) >> 4);
+            // Yalnız iki güç birlikte sıfırdan farklıyken komşuların [min, max] aralığına kırpılır.
+            deger[x] = if PRI && SEC {
+                v.max(alt as i16).min(ust)
             } else {
                 v
             };
         }
+        let satir = &mut dst[y * stride..][..W * bpp];
         if BPC == 8 {
             for (o, &v) in satir.iter_mut().zip(&deger) {
                 *o = v as u8;
@@ -582,6 +608,24 @@ fn satirlar16<const BPC: u32, const W: usize, const KIRP: bool>(
             }
         }
     }
+}
+
+/// Bir dokunuşun kısıtlanmış farkı (`i16`, dav1d `constrain`).
+#[inline(always)]
+fn kisit16(p: i16, c: i16, esik: i16, kayma: u32) -> i16 {
+    let fark = p.wrapping_sub(c);
+    let ad = fark.wrapping_abs();
+    // `min(ad, max(0, s0)) = max(min(ad, s0), 0)` (`ad ≥ 0`) ve `0 = ad >> 15`
+    // (`ad ≤ 20544 < 2^15`; derleyici bunu kanıtlayamaz). İki seçimin de işlenenleri
+    // bağımlılık zincirinde birbirine yakın derinlikte kalır; x86 cmov dönüştürücüsü
+    // (LLVM X86CmovConversion, değer derinliklerini 3:1 ağırlıkla ortalar) skaler
+    // kodda dala çevirmez. Sabit 0 işlenenli `max(0, s0)`, ona kanonikleşen işaret
+    // maskesi, doygun çıkarma ve derin `sınır` ile `min(ad, sınır)` dala çevrilip
+    // gürültülü içerikte yanlış tahmin ediliyordu (S0 t17 +79 ms … +1,3 s).
+    let s0 = esik - ad.wrapping_shr(kayma);
+    let kisit = ad.min(s0).max(ad >> 15);
+    let isaret = fark >> 15;
+    (kisit ^ isaret) - isaret
 }
 
 /// Eski (piksel başına, her dokunuşta dilim denetimli) gövde — dav1d `src/cdef_tmpl.c:104-216`
