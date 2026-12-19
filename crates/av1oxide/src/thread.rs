@@ -504,7 +504,9 @@ impl FrameSlot {
         !matches!(*st, SlotState::Pending | SlotState::Early(_))
     }
 
-    /// Bloklamadan yuvadaki hazır `Arc<RefFrame>` referansını (varsa) döndürür.
+    /// Bloklamadan yuvadaki hazır `Arc<RefFrame>` referansını (varsa) döndürür. Yalnız hata
+    /// ayıklama derlemesindeki gölge bütçe denetiminde kullanılır.
+    #[cfg(debug_assertions)]
     pub(crate) fn peek_ready(&self) -> Option<Arc<RefFrame>> {
         let st = self.state.lock();
         match &*st {
@@ -513,7 +515,7 @@ impl FrameSlot {
         }
     }
 
-    /// [`Self::peek_ready`] gibi bloklamaz, ama `Arc` kopyalamaz: hazır referansı kilit altında
+    /// `peek_ready` gibi bloklamaz, ama `Arc` kopyalamaz: hazır referansı kilit altında
     /// `f`ye verir. Bayt sayımı gibi yalnız okuyan yollar içindir (`Arc` sayacına iki atomik
     /// dokunuş daha az; `f` kilit tutulurken çalışır, başka kilit almamalıdır).
     pub(crate) fn ready_ile<R>(&self, f: impl FnOnce(&Arc<RefFrame>) -> R) -> Option<R> {
