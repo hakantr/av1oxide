@@ -986,7 +986,9 @@ pub(crate) struct CdfGirdisi<'a> {
 }
 
 /// [`CdfGirdisi::hazir_yap`] değeri: öntanımlı bağlam yığında (yeni yığın tahsisi yok), birincil
-/// referansınki paylaşılan `Arc` (kopyasız, tahsissiz).
+/// referansınki paylaşılan `Arc` (kopyasız, tahsissiz). Büyük değişken bilinçli: `Box` yığın
+/// tahsisi getirir ve ayırma bütçesi sınamasını aşar.
+#[allow(clippy::large_enum_variant)]
 enum HazirCdf {
     Ic(CdfContext),
     Pay(Arc<CdfContext>),
@@ -1003,7 +1005,9 @@ impl HazirCdf {
 
 /// Kare sonu CDF'si ([`DecodedFrame::cdf`]): değer, [`RefFrame::from_decoded`]da `Arc`'a taşınır
 /// (tahsis zamanı ve sayısı paylaşımsız yolla aynı); paylaşılan değer girişle aynı bağlamdır
-/// (`refresh_context` kapalı), kopyasız ve tahsissiz taşınır.
+/// (`refresh_context` kapalı), kopyasız ve tahsissiz taşınır. Büyük değişken bilinçli (bkz.
+/// `HazirCdf`).
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum KareCdf {
     Deger(CdfContext),
     Pay(Arc<CdfContext>),
