@@ -1056,20 +1056,25 @@ fn filter_tam_u8<const PRI: bool, const SEC: bool>(
     rows[10] = edge_row::<8>(bottom, 0);
     rows[11] = edge_row::<8>(bottom, stride);
     let z = _mm256_setzero_si256();
-    let mut q = [z; 16];
-    for (i, v) in q.iter_mut().enumerate().take(10) {
-        *v = _mm256_set_m128i(rows[(i + 2) & 15], rows[i & 15]);
-    }
-    // `w` = tap satırından başlayan pencere ([`satir_penceresi`]); `i` grup içi sabit.
-    let pencere = |w: &[__m256i; 8], i: usize, bi: usize| -> __m256i {
+    // `w` = tap satırından başlayan satır penceresi ([`satir_penceresi`]); `i` grup içi sabit.
+    // Dört satırlık yazmaç alt yarıda `w[i]`, `w[i+1]`, üst yarıda `w[i+2]`, `w[i+3]` satırlarını
+    // taşır. Kaynak yazmaç çiftleri (`[w[i] ‖ w[i+2]]`, `[w[i+1] ‖ w[i+3]]`) tap anında 128 bit
+    // satır okumalarından kurulur; önceden kurulup saklanan 256 bit çift dizisi yoktur. O dizinin
+    // bazı öğelerini derleyici iki 128 bit saklamaya bölüyor, tap'in dinamik dizinli 256 bit
+    // okuması iki saklamayı birden kapsadığı için saklamadan okumaya iletim başarısız oluyordu
+    // (13491c1 V0a ccvb: `suz_tam` örneklerinin ~%25'i bu okumalarda). Okunan iki satır bitişik
+    // değildir (`i`, `i+2`), okumalar tek 256 bit okumada birleşmez.
+    let pencere = |w: &[__m128i; 8], i: usize, bi: usize| -> __m256i {
+        let a = _mm256_set_m128i(w[i + 2], w[i]);
+        let b = _mm256_set_m128i(w[i + 3], w[i + 1]);
         _mm256_or_si256(
-            _mm256_shuffle_epi8(w[i], load_u8x32(&U8_ALT[bi & 7])),
-            _mm256_shuffle_epi8(w[i + 1], load_u8x32(&U8_UST[bi & 7])),
+            _mm256_shuffle_epi8(a, load_u8x32(&U8_ALT[bi & 7])),
+            _mm256_shuffle_epi8(b, load_u8x32(&U8_UST[bi & 7])),
         )
     };
 
     // ---- 2) iki grup (satır 0..3, 4..7) ------------------------------------------------------
-    let w2: &[__m256i; 8] = satir_penceresi(&q, 2);
+    let w2: &[__m128i; 8] = satir_penceresi(&rows, 2);
     let px = [pencere(w2, 0, 2), pencere(w2, 4, 2)];
     let mut minv = px;
     let mut maxv = px;
@@ -1081,7 +1086,7 @@ fn filter_tam_u8<const PRI: bool, const SEC: bool>(
                    mask: __m256i,
                    ap: &mut [__m256i; 2],
                    an: &mut [__m256i; 2]| {
-        let w: &[__m256i; 8] = satir_penceresi(&q, t.row & 7);
+        let w: &[__m128i; 8] = satir_penceresi(&rows, t.row & 7);
         for g in 0..2 {
             let p = pencere(w, 4 * g, t.bi);
             let dp = _mm256_subs_epu8(p, px[g]);
@@ -1203,6 +1208,32 @@ const fn uv_pencere(ust: bool) -> [[u8; 32]; 8] {
 const UV_ALT: [[u8; 32]; 8] = uv_pencere(false);
 const UV_UST: [[u8; 32]; 8] = uv_pencere(true);
 
+/// `W = 4` kroma düzleminin satırları `R(i)` (`i = 0 .. H+3`, mantıksal satır `i − 2`), 8 bayt
+/// küçük sonlu: sütun −2..5. Kenar satırları `t` / `b`'den (indeks 0 = sütun −2); blok
+/// satırlarında sütun −2, −1 sol yedekten (`l`), 0..3 ve 4, 5 `d`'den — [`block_row`]`::<4>` ile
+/// aynı baytlar ve aynı dilim sınırı (`o + 6`). Skaler okunur; yazmaçlara çağıran taşır.
+#[inline(always)]
+fn uv_satirlari<const H: usize>(
+    d: &[u8],
+    l: &[u8],
+    (t, b): (&[u8], &[u8]),
+    stride: usize,
+) -> [i64; 12] {
+    let mut r = [0i64; 12];
+    r[0] = le!(i64, 8, t, 0);
+    r[1] = le!(i64, 8, t, stride);
+    for y in 0..H {
+        let o = y * stride;
+        let v = u64::from(le!(u16, 2, l, 2 * y))
+            | (u64::from(le!(u32, 4, d, o)) << 16)
+            | (u64::from(le!(u16, 2, d, o + 4)) << 48);
+        r[y + 2] = v as i64;
+    }
+    r[H + 2] = le!(i64, 8, b, 0);
+    r[H + 3] = le!(i64, 8, b, stride);
+    r
+}
+
 /// Tam kenarlı `4 × H` (8 bpc, `H ∈ {4, 8}`) kroma gövdesi, CDEF-V0 aile D: **U ve V tek
 /// yazmaçta** (alt yarı U, üst yarı V; yarı başına dört satır × 4 piksel, u8). İki kroma düzlemi
 /// yönü, gücü ve sönümü paylaştığı için tap maskeleri ve eşikler ortaktır; 4:2:0'da iki
@@ -1222,40 +1253,38 @@ fn filter_uv_u8<const H: usize, const PRI: bool, const SEC: bool>(
     params: CdefFilterParams,
 ) {
     let minmax = PRI && SEC;
-    // ---- 1) satırlar: R[i] = mantıksal satır i − 2, bayt 0..7 = sütun −2..5 ----------------
-    let satirlar = |d: &[u8], l: &[u8], t: &[u8], b: &[u8]| {
-        let mut r = [_mm_setzero_si128(); 16];
-        r[0] = edge_row::<4>(t, 0);
-        r[1] = edge_row::<4>(t, stride);
-        for y in 0..H {
-            r[(y + 2) & 15] = block_row::<4>(d, y * stride, i32::from(le!(u16, 2, l, 2 * y)));
-        }
-        r[(H + 2) & 15] = edge_row::<4>(b, 0);
-        r[(H + 3) & 15] = edge_row::<4>(b, stride);
-        r
-    };
-    let ru = satirlar(du, lu, tu, bu);
-    let rv = satirlar(dv, lv, tv, bv);
-    let z = _mm256_setzero_si256();
-    let mut q = [z; 16];
-    for (i, v) in q.iter_mut().enumerate().take(H + 3) {
-        let u = _mm_unpacklo_epi64(ru[i & 15], ru[(i + 1) & 15]);
-        let w = _mm_unpacklo_epi64(rv[i & 15], rv[(i + 1) & 15]);
-        *v = _mm256_set_m128i(w, u);
+    // ---- 1) satırlar: R[i] = mantıksal satır i − 2, 8 bayt = sütun −2..5 (skaler) -----------
+    // Çift dizisi `X(i) = [R(i) ‖ R(i+1)]` (16 bayt) düzlem başına ayrı 128 bit dizidedir; pencere
+    // yazmacı (alt yarı U, üst yarı V) tap anında iki 128 bit okumadan kurulur. Önceki biçimde
+    // satırlar satır içine alınmayan bir kapanışta 128 bit diziye yazılıyor, U/V yazmaç dizisi
+    // 256 bit okumalarla kuruluyor ve bu okumalar iki saklamayı birden kapsıyordu (saklamadan
+    // okumaya iletim hatası; 13491c1 V0a ccvb: `sb8_govde<1,1>` örneklerinin ~%65'i).
+    let ru = uv_satirlari::<H>(du, lu, (tu, bu), stride);
+    let rv = uv_satirlari::<H>(dv, lv, (tv, bv), stride);
+    let z128 = _mm_setzero_si128();
+    let (mut xu, mut xv) = ([z128; 16], [z128; 16]);
+    for i in 0..H + 3 {
+        xu[i] = _mm_set_epi64x(ru[i + 1], ru[i]);
+        xv[i] = _mm_set_epi64x(rv[i + 1], rv[i]);
     }
-    // Dört satırlık pencere: `ALT(Q[i]) | UST(Q[i+2])` = satır i .. i+3.
-    // `w` = tap satırından başlayan pencere ([`satir_penceresi`]); `i` grup içi sabit.
-    let pencere = |w: &[__m256i; 8], i: usize, bi: usize| -> __m256i {
+    let z = _mm256_setzero_si256();
+    // Dört satırlık pencere: `ALT([Xu(i) ‖ Xv(i)]) | UST([Xu(i+2) ‖ Xv(i+2)])` = satır i .. i+3.
+    // `wu`, `wv` = tap satırından başlayan pencereler ([`satir_penceresi`]); `i` grup içi sabit.
+    let pencere = |wu: &[__m128i; 8], wv: &[__m128i; 8], i: usize, bi: usize| -> __m256i {
         _mm256_or_si256(
-            _mm256_shuffle_epi8(w[i], load_u8x32(&UV_ALT[bi & 7])),
-            _mm256_shuffle_epi8(w[i + 2], load_u8x32(&UV_UST[bi & 7])),
+            _mm256_shuffle_epi8(_mm256_set_m128i(wv[i], wu[i]), load_u8x32(&UV_ALT[bi & 7])),
+            _mm256_shuffle_epi8(
+                _mm256_set_m128i(wv[i + 2], wu[i + 2]),
+                load_u8x32(&UV_UST[bi & 7]),
+            ),
         )
     };
     let ng = H / 4;
     let mut px = [z; 2];
-    let w2: &[__m256i; 8] = satir_penceresi(&q, 2);
+    let (w2u, w2v): (&[__m128i; 8], &[__m128i; 8]) =
+        (satir_penceresi(&xu, 2), satir_penceresi(&xv, 2));
     for (g, v) in px.iter_mut().enumerate().take(ng) {
-        *v = pencere(w2, 4 * g, 2);
+        *v = pencere(w2u, w2v, 4 * g, 2);
     }
     let mut minv = px;
     let mut maxv = px;
@@ -1267,9 +1296,11 @@ fn filter_uv_u8<const H: usize, const PRI: bool, const SEC: bool>(
                    mask: __m256i,
                    ap: &mut [__m256i; 2],
                    an: &mut [__m256i; 2]| {
-        let w: &[__m256i; 8] = satir_penceresi(&q, t.row & 7);
+        let r = t.row & 7;
+        let (wu, wv): (&[__m128i; 8], &[__m128i; 8]) =
+            (satir_penceresi(&xu, r), satir_penceresi(&xv, r));
         for g in 0..ng {
-            let p = pencere(w, 4 * g, t.bi);
+            let p = pencere(wu, wv, 4 * g, t.bi);
             let dp = _mm256_subs_epu8(p, px[g]);
             let dn = _mm256_subs_epu8(px[g], p);
             let ad = _mm256_or_si256(dp, dn);
@@ -1979,7 +2010,12 @@ fn filter16_w<const W: usize, const EDGES: bool, const MINMAX: bool>(
     }
 
     // Grup kaynakları (W = 8: srcs_a = lo çiftleri, srcs_b = hi çiftleri;
-    // W = 4: srcs_a = [r(i) | r(i+2)], srcs_b = [r(i+1) | r(i+3)]).
+    // W = 4: a = [r(i) | r(i+2)], b = [r(i+1) | r(i+3)]). W = 8'de kaynaklar bir kez kurulup
+    // diziden okunur. W = 4'te tap anında 128 bit satır okumalarından kurulur: önceden kurulup
+    // saklanan 256 bit dizinin öğelerini derleyici iki 128 bit saklamaya bölebiliyor, tap'in
+    // dinamik dizinli 256 bit okuması iki saklamayı kapsayınca saklamadan okumaya iletim
+    // başarısız oluyor (bkz. [`filter_tam_u8`]). Ölçüm (b9b314e / c793a02): W = 4'te tap anında
+    // kurmak kazandırdı (fg10), W = 8'de geriletti (t10755); W = 8 bu yüzden eski düzende.
     let z = _mm256_setzero_si256();
     let n_src = if W == 8 { n_rows - 1 } else { n_rows - 3 };
     let pack = |l: &[__m128i; N16], hh: &[__m128i; N16], i: usize| -> (__m256i, __m256i) {
@@ -1998,9 +2034,18 @@ fn filter16_w<const W: usize, const EDGES: bool, const MINMAX: bool>(
     };
     let mut srcs_a = [z; N16];
     let mut srcs_b = [z; N16];
-    for i in 0..n_src {
-        (srcs_a[i & (N16 - 1)], srcs_b[i & (N16 - 1)]) = pack(&lo, &hi, i);
+    if W == 8 {
+        for i in 0..n_src {
+            (srcs_a[i & (N16 - 1)], srcs_b[i & (N16 - 1)]) = pack(&lo, &hi, i);
+        }
     }
+    let kaynak = |i: usize| -> (__m256i, __m256i) {
+        if W == 8 {
+            (srcs_a[i & (N16 - 1)], srcs_b[i & (N16 - 1)])
+        } else {
+            pack(&lo, &hi, i)
+        }
+    };
     // Geçerlilik (yalnız kenar yolunda): piksel 0xFFFF = komşu yok.
     let mut vsrcs_a = [z; N16];
     let mut vsrcs_b = [z; N16];
@@ -2073,9 +2118,10 @@ fn filter16_w<const W: usize, const EDGES: bool, const MINMAX: bool>(
     let group = if W == 8 { 2 } else { 4 };
     let mut y = 0usize;
     while y < h {
+        let (ca, cb) = kaynak(y + 2);
         let px = _mm256_or_si256(
-            _mm256_shuffle_epi8(srcs_a[(y + 2) & (N16 - 1)], center_a),
-            _mm256_shuffle_epi8(srcs_b[(y + 2) & (N16 - 1)], center_b),
+            _mm256_shuffle_epi8(ca, center_a),
+            _mm256_shuffle_epi8(cb, center_b),
         );
         let mut minv = px;
         let mut maxv = px;
@@ -2084,10 +2130,8 @@ fn filter16_w<const W: usize, const EDGES: bool, const MINMAX: bool>(
             let i = (y + t.row) & (N16 - 1);
             let bi = t.bi & 7;
             let (ma, mb) = (sel_av[bi], sel_bv[bi]);
-            let mut p = _mm256_or_si256(
-                _mm256_shuffle_epi8(srcs_a[i], ma),
-                _mm256_shuffle_epi8(srcs_b[i], mb),
-            );
+            let (sa, sb) = kaynak(i);
+            let mut p = _mm256_or_si256(_mm256_shuffle_epi8(sa, ma), _mm256_shuffle_epi8(sb, mb));
             if EDGES {
                 // Komşu yoksa merkez piksel: katkı 0, min/max değişmez.
                 let inv = _mm256_or_si256(
