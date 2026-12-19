@@ -564,34 +564,38 @@ fn satirlar16<const BPC: u32, const W: usize, const PRI: bool, const SEC: bool>(
         let mut deger = [0i16; W];
         for x in 0..W {
             let c = merkez[x];
+            // Dokunuşlar döngüsüz yazılır; toplam ağırlık gruplarıyla, kırpma sınırları ağaç
+            // biçiminde indirgenir. Ardışık 12 öğelik min/maks zinciri vektörsüz x86 derlemesinde
+            // cmov dönüştürücüsünce dallara çevriliyordu (gürültülü içerikte ~%35 yanlış tahmin).
+            // Sarmalı `i16` toplamada gruplama sonucu değiştirmez.
             let mut t = 0i16;
-            let mut alt = c as u16;
-            let mut ust = c;
+            let mut vp = [c; 4];
             if PRI {
-                for j in 0..4 {
-                    let p = pp[j][x];
-                    t = t
-                        .wrapping_add(pk.agirlik[j].wrapping_mul(kisit16(p, c, pk.esik, pk.kayma)));
-                    if SEC {
-                        alt = alt.min(p as u16);
-                        ust = ust.max(p);
-                    }
-                }
+                vp = [pp[0][x], pp[1][x], pp[2][x], pp[3][x]];
+                let k = |j: usize| kisit16(vp[j], c, pk.esik, pk.kayma);
+                t = pk.agirlik[0]
+                    .wrapping_mul(k(0).wrapping_add(k(1)))
+                    .wrapping_add(pk.agirlik[2].wrapping_mul(k(2).wrapping_add(k(3))));
             }
+            let mut vs = [c; 8];
             if SEC {
-                for j in 0..8 {
-                    let p = ss[j][x];
-                    t = t
-                        .wrapping_add(sk.agirlik[j].wrapping_mul(kisit16(p, c, sk.esik, sk.kayma)));
-                    if PRI {
-                        alt = alt.min(p as u16);
-                        ust = ust.max(p);
-                    }
-                }
+                vs = [
+                    ss[0][x], ss[1][x], ss[2][x], ss[3][x], ss[4][x], ss[5][x], ss[6][x], ss[7][x],
+                ];
+                let k = |j: usize| kisit16(vs[j], c, sk.esik, sk.kayma);
+                // İkincil ağırlıklar sabit: ilk halka 2, ikinci halka 1.
+                let ilk = k(0)
+                    .wrapping_add(k(1))
+                    .wrapping_add(k(2).wrapping_add(k(3)));
+                let ikinci = k(4)
+                    .wrapping_add(k(5))
+                    .wrapping_add(k(6).wrapping_add(k(7)));
+                t = t.wrapping_add(ilk.wrapping_mul(2)).wrapping_add(ikinci);
             }
             let v = c + ((t - i16::from(t < 0) + 8) >> 4);
             // Yalnız iki güç birlikte sıfırdan farklıyken komşuların [min, max] aralığına kırpılır.
             deger[x] = if PRI && SEC {
+                let (alt, ust) = kirpma_siniri(c, &vp, &vs);
                 v.max(alt as i16).min(ust)
             } else {
                 v
@@ -608,6 +612,39 @@ fn satirlar16<const BPC: u32, const W: usize, const PRI: bool, const SEC: bool>(
             }
         }
     }
+}
+
+/// Kırpma sınırları: merkez + 4 birincil + 8 ikincil öğenin en küçüğü (`u16` olarak: dolgu
+/// büyük kalır) ve en büyüğü (`i16`: dolgu küçük kalır). 13 öğe tek dengeli ağaçla indirgenir; her
+/// düğümün iki işleneni aynı (en çok bir düzey farklı) derinliktedir. Sığ merkezin derin bir
+/// alt ağaçla birleştiği seri biçim vektörsüz x86 derlemesinde cmov dönüştürücüsünce dala
+/// çevriliyordu (S0 t17'de iki sitede ~%95 yanlış tahmin).
+#[inline(always)]
+fn kirpma_siniri(c: i16, vp: &[i16; 4], vs: &[i16; 8]) -> (u16, i16) {
+    let u = |a: i16| a as u16;
+    let a = [
+        u(c).min(u(vp[0])),
+        u(vp[1]).min(u(vp[2])),
+        u(vp[3]).min(u(vs[0])),
+        u(vs[1]).min(u(vs[2])),
+        u(vs[3]).min(u(vs[4])),
+        u(vs[5]).min(u(vs[6])),
+    ];
+    let alt = (a[0].min(a[1]))
+        .min(a[2].min(a[3]))
+        .min(a[4].min(a[5].min(u(vs[7]))));
+    let b = [
+        c.max(vp[0]),
+        vp[1].max(vp[2]),
+        vp[3].max(vs[0]),
+        vs[1].max(vs[2]),
+        vs[3].max(vs[4]),
+        vs[5].max(vs[6]),
+    ];
+    let ust = (b[0].max(b[1]))
+        .max(b[2].max(b[3]))
+        .max(b[4].max(b[5].max(vs[7])));
+    (alt, ust)
 }
 
 /// Bir dokunuşun kısıtlanmış farkı (`i16`, dav1d `constrain`).
