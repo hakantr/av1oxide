@@ -902,39 +902,28 @@ impl Decoder {
         {
             count_ref(r, true);
         }
-        for r in self
-            .slot_promises
-            .iter()
-            .flatten()
-            .filter_map(|p| p.peek_ready())
-        {
-            if !pipeline_modu {
-                count_ref(&r, true);
+        // Vaatlerdeki hazır referanslar yalnız kare hattı dışında sayılır; kilit altında, `Arc`
+        // kopyalanmadan okunur (bu sayım kare başına birkaç kez yapılır).
+        if !pipeline_modu {
+            for p in self.slot_promises.iter().flatten() {
+                p.ready_ile(|r| count_ref(r, true));
             }
         }
         for entry in self.in_flight.iter().filter(|_| !pipeline_modu) {
             match entry {
                 InFlightEntry::Decode(task) => {
                     let input_refs = task.input_refs.lock();
-                    if !pipeline_modu {
-                        for r in input_refs.active.iter().flatten() {
-                            count_ref(r, true);
-                        }
+                    for r in input_refs.active.iter().flatten() {
+                        count_ref(r, true);
                     }
                     for p in input_refs.slots.iter().flatten() {
-                        if let Some(r) = p.peek_ready() {
-                            count_ref(&r, true);
-                        }
+                        p.ready_ile(|r| count_ref(r, true));
                     }
                     drop(input_refs);
-                    if let Some(r) = task.out_slot.peek_ready() {
-                        count_ref(&r, true);
-                    }
+                    task.out_slot.ready_ile(|r| count_ref(r, true));
                 }
                 InFlightEntry::ShowExisting { promise, .. } => {
-                    if let Some(r) = promise.peek_ready() {
-                        count_ref(&r, true);
-                    }
+                    promise.ready_ile(|r| count_ref(r, true));
                 }
             }
         }
@@ -2157,8 +2146,9 @@ impl Decoder {
         if expected == 0 || self.parse.header_state.n_tiles() != expected {
             return Ok(());
         }
-        let prev_slots = self.parse.header_state.slots();
-        let Some(header) = self.parse.header_state.complete_frame() else {
+        // Geri alma görüntüsü yalnız yenilenen yuvaların eski başlıklarıdır (taşınır, kopyalanmaz);
+        // `restore_slots` her yerde `refresh_frame_flags` maskesiyle çağrılır.
+        let Some((header, prev_slots)) = self.parse.header_state.complete_frame_geri_al() else {
             return Ok(());
         };
         let frame_pkt = FramePacketInfo {

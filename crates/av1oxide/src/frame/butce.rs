@@ -244,6 +244,10 @@ impl Butce {
         }
         if let Some(ref ust) = self.ust {
             ust.ekle_taban(fark);
+            // ORDERING: Taban artışını canlı toplama atomik ekler. Alt defterin tepesi tutulmaz
+            // ([`Butce::tepe`] köke devreder).
+            self.canli.fetch_add(fark, Ordering::AcqRel);
+            return;
         }
         // ORDERING: Taban artışını canlı toplama atomik ekler.
         let yeni_canli = self
@@ -412,6 +416,21 @@ impl Butce {
         }
         if let Some(ref ust) = self.ust {
             ust.ayir(bayt)?;
+            // Alt defter: sınır ve tepe kökte denetlenir/tutulur ([`Butce::tepe`] köke devreder);
+            // burada yalnız `Drop`ta köke iade edilecek kare içi canlı toplam güncellenir. Alt
+            // defterin canlısı kökünkünü aşamaz (kök her ayırmayı içerir), taşma denetimi savunmadır.
+            // ORDERING: CAS yolundaki başarılı `compare_exchange_weak` ile aynı (`AcqRel`).
+            let onceki = self.canli.fetch_add(bayt, Ordering::AcqRel);
+            if onceki.checked_add(bayt).is_none() {
+                self.canli.fetch_sub(bayt, Ordering::AcqRel);
+                ust.birak(bayt);
+                return Err(Error::SizeOverflow {
+                    stage: SizeStage::TotalAllocation,
+                    lhs: onceki,
+                    rhs: bayt,
+                });
+            }
+            return Ok(());
         }
         // ORDERING: CAS döngüsünün başlangıç okuması; doğrulama CAS adımında
         // atomik olarak yapılır.
@@ -507,9 +526,7 @@ impl Butce {
                 "kare rezervasyonu (U) aşıldı: canlı {istenen} > U {rez}"
             );
         }
-        if istenen > self.tepe.load(Ordering::Relaxed) {
-            self.tepe.fetch_max(istenen, Ordering::Relaxed);
-        }
+        // Rezervasyonlu defter her zaman alt defterdir: tepesi tutulmaz ([`Butce::tepe`] köke devreder).
         Ok(())
     }
 

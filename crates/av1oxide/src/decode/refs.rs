@@ -178,6 +178,32 @@ impl HeaderReferenceState {
         Some(header)
     }
 
+    /// [`Self::complete_frame`] + geri alma görüntüsü: yenilenen yuvaların **eski** başlıkları
+    /// klonlanmadan yuvadan taşınarak döner (yenilenmeyen yuvalar `None`, `showable` tam).
+    /// [`Self::restore_slots`] bu görüntüyle yalnız `refresh_frame_flags` maskesiyle çağrılırsa
+    /// [`Self::slots`] görüntüsüyle aynı sonucu verir; `slots` sekiz başlığın tamamını kopyalar.
+    pub(crate) fn complete_frame_geri_al(&mut self) -> Option<(FrameHeader, RefSlots)> {
+        let header = self.current.as_ref()?;
+        let expected = usize::from(header.tiling.cols) * usize::from(header.tiling.rows);
+        if expected == 0 || self.n_tiles != expected {
+            return None;
+        }
+        let header = self.current.take()?;
+        self.n_tiles = 0;
+        let mut eski = RefSlots {
+            refs: Default::default(),
+            showable: self.showable,
+        };
+        for slot in 0..NUM_REF_FRAMES {
+            if header.refresh_frame_flags & (1 << slot) != 0 {
+                eski.refs[slot] = self.refs[slot].replace(header.clone());
+                // dav1d `src/picture.c:205`: `p->showable = frame_hdr->showable_frame`.
+                self.showable[slot] = header.showable_frame;
+            }
+        }
+        Some((header, eski))
+    }
+
     /// Yuvanın gösterilebilirlik durumu (dav1d `c->refs[i].p.showable`).
     #[must_use]
     pub fn showable(&self, slot: usize) -> bool {
@@ -362,5 +388,46 @@ mod tests {
         state.reset_tiles();
         assert_eq!(state.n_tiles(), 0);
         assert!(state.current().is_some());
+    }
+
+    /// `complete_frame_geri_al`: `complete_frame` ile aynı yuvaları yazar; görüntüsü
+    /// `refresh_frame_flags` maskesiyle geri yüklenince `slots()` görüntüsüyle aynı durumu verir.
+    #[test]
+    fn geri_al_goruntusu_slots_ile_ayni() {
+        let mut kok = HeaderReferenceState::default();
+        let mut ilk = header(FrameType::Key, 0xFF, 1, 1);
+        ilk.showable_frame = true;
+        kok.set_current(ilk);
+        kok.add_tiles(1);
+        assert!(kok.complete_frame().is_some());
+        for (tur, yenile) in [
+            (FrameType::Inter, 0b0000_0110u8),
+            (FrameType::Key, 0xFF),
+            (FrameType::Intra, 0b1000_0001),
+            (FrameType::Switch, 0),
+        ] {
+            let mut h = header(tur, yenile, 2, 1);
+            h.showable_frame = yenile & 1 == 0;
+            let mut a = kok.clone();
+            let mut b = kok.clone();
+            a.set_current(h.clone());
+            a.add_tiles(2);
+            b.set_current(h);
+            b.add_tiles(2);
+            let onceki = a.slots();
+            let ha = a.complete_frame().expect("a");
+            let (hb, geri) = b.complete_frame_geri_al().expect("b");
+            assert_eq!(ha, hb);
+            assert_eq!(a, b, "{tur:?} yazımı farklı");
+            a.restore_slots(&onceki, yenile);
+            b.restore_slots(&geri, yenile);
+            assert_eq!(a, b, "{tur:?} geri yükleme farklı");
+            assert_eq!(a, kok, "{tur:?} başlangıç durumu dönmedi");
+        }
+        let mut eksik = kok.clone();
+        eksik.set_current(header(FrameType::Inter, 1, 2, 1));
+        eksik.add_tiles(1);
+        assert!(eksik.complete_frame_geri_al().is_none());
+        assert_eq!(eksik.n_tiles(), 1);
     }
 }

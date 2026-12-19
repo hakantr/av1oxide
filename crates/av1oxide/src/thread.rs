@@ -513,6 +513,17 @@ impl FrameSlot {
         }
     }
 
+    /// [`Self::peek_ready`] gibi bloklamaz, ama `Arc` kopyalamaz: hazır referansı kilit altında
+    /// `f`ye verir. Bayt sayımı gibi yalnız okuyan yollar içindir (`Arc` sayacına iki atomik
+    /// dokunuş daha az; `f` kilit tutulurken çalışır, başka kilit almamalıdır).
+    pub(crate) fn ready_ile<R>(&self, f: impl FnOnce(&Arc<RefFrame>) -> R) -> Option<R> {
+        let st = self.state.lock();
+        match &*st {
+            SlotState::Ready(rf) => Some(f(rf)),
+            _ => None,
+        }
+    }
+
     /// Yuvadaki `RefFrame` tamamlanana (veya hata/iptal olana) kadar `Condvar`
     /// üzerinde bekler (`spin-wait = 0`).
     pub(crate) fn wait(&self, cancelled: &AtomicBool) -> Option<Arc<RefFrame>> {

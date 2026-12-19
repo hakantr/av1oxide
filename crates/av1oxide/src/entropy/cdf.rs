@@ -266,6 +266,30 @@ impl CdfContext {
             }
         }
     }
+
+    /// [`Self::update`] ile aynı sonucu ters yönden kurar: `self` güncelleme karosunun uyarlanmış
+    /// bağlamıdır ve yerinde kare sonu bağlamına dönüşür. `update`in kopyalamadığı bölgeler
+    /// `onceki`den (karenin giriş bağlamı) alınır, sayaçlar sıfırlanır; yani `x.tamamla(a, k)`
+    /// sonrası `x`, `a`nın kopyasına `update(&x, k)` uygulanmış hâline eşittir. Tam kopya yerine
+    /// yalnız tümleyen bölge (anahtar karede `CDF_CELLS - COPY_KEY_CELLS`, inter karede daha da
+    /// azı) kopyalanır.
+    pub(crate) fn tamamla(&mut self, onceki: &CdfContext, kind: FrameKind) {
+        if kind == FrameKind::InterOrSwitch {
+            self.cells[COPY_KEY_CELLS..COPY_INTER_START]
+                .copy_from_slice(&onceki.cells[COPY_KEY_CELLS..COPY_INTER_START]);
+            self.cells[COPY_INTER_END..].copy_from_slice(&onceki.cells[COPY_INTER_END..]);
+        } else {
+            self.cells[COPY_KEY_CELLS..].copy_from_slice(&onceki.cells[COPY_KEY_CELLS..]);
+        }
+        for &i in &RESET_KEY {
+            self.cells[i as usize] = 0;
+        }
+        if kind == FrameKind::InterOrSwitch {
+            for &i in &RESET_INTER {
+                self.cells[i as usize] = 0;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -326,6 +350,35 @@ mod tests {
         }
         assert_eq!(MODE_OFF, COEF_CELLS);
         assert_eq!(KFYM_OFF, MV_OFF + 144);
+    }
+
+    /// `tamamla` her iki kare türünde ve rastgele içerikte `update` ile birebir aynıdır.
+    #[test]
+    fn tamamla_update_ile_ayni() {
+        let mut durum = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rastgele = |c: &mut CdfContext| {
+            for cell in c.cells_mut().iter_mut() {
+                durum ^= durum << 13;
+                durum ^= durum >> 7;
+                durum ^= durum << 17;
+                *cell = (durum >> 32) as u16;
+            }
+        };
+        for tur in 0..8 {
+            let kind = if tur % 2 == 0 {
+                FrameKind::KeyOrIntra
+            } else {
+                FrameKind::InterOrSwitch
+            };
+            let mut giris = CdfContext::default();
+            let mut karo = CdfContext::default();
+            rastgele(&mut giris);
+            rastgele(&mut karo);
+            let mut beklenen = giris.clone();
+            beklenen.update(&karo, kind);
+            karo.tamamla(&giris, kind);
+            assert_eq!(karo, beklenen, "tur {tur} ({kind:?})");
+        }
     }
 
     /// `update` sayaç hücrelerini sıfırlar, kopyalanmayan bölgeleri korur.

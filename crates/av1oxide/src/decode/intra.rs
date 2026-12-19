@@ -980,7 +980,7 @@ pub(crate) struct CdfGirdisi<'a> {
     refs: &'a [Option<Arc<RefFrame>>; 8],
     qcat: u8,
     iptal: &'a core::sync::atomic::AtomicBool,
-    hazir: Option<CdfContext>,
+    hazir: Option<Arc<CdfContext>>,
     paylasilan: crate::sync::Mutex<Option<Arc<CdfContext>>>,
 }
 
@@ -1036,15 +1036,16 @@ impl<'a> CdfGirdisi<'a> {
         Ok(cdf)
     }
 
-    /// Değeri şimdi alıp yığında saklar (öteki yollar; öntanımlı CDF de burada kurulur).
+    /// Değeri şimdi alıp saklar (öteki yollar; öntanımlı CDF de burada kurulur). Referansın
+    /// CDF'si kopyalanmaz, paylaşılan `Arc` tutulur (dav1d `in_cdf` referansı gibi).
     fn hazir_yap(&mut self) -> Result<()> {
         if self.hazir.is_some() {
             return Ok(());
         }
         self.hazir = Some(if self.hdr.primary_ref_frame == 7 {
-            CdfContext::from_default(self.qcat)
+            Arc::new(CdfContext::from_default(self.qcat))
         } else {
-            (*self.bekle()?).clone()
+            self.bekle()?
         });
         Ok(())
     }
@@ -1059,6 +1060,41 @@ impl<'a> CdfGirdisi<'a> {
         let v = self.bekle()?;
         *self.paylasilan.lock() = Some(Arc::clone(&v));
         Ok(CdfRef::Paylasilan(v))
+    }
+
+    /// [`Self::al`] gibi, ama paylaşılan `Arc` döner (kare sonu bağlamı girişle aynıysa kopyasız).
+    fn al_arc(&self) -> Result<Arc<CdfContext>> {
+        if let Some(h) = &self.hazir {
+            return Ok(Arc::clone(h));
+        }
+        if let Some(v) = self.paylasilan.lock().as_ref() {
+            return Ok(Arc::clone(v));
+        }
+        let v = self.bekle()?;
+        *self.paylasilan.lock() = Some(Arc::clone(&v));
+        Ok(v)
+    }
+}
+
+/// [`kare_sonu_cdf`]in sıralı kare sonu karşılığı: güncelleme karosunun bağlamı `tile_cdfs`ten
+/// alınır ve yerinde tamamlanır ([`CdfContext::tamamla`]: girişin kopyası + `update` ile aynı);
+/// `refresh_context` kapalıysa giriş bağlamı kopyalanmadan paylaşılır.
+fn kare_sonu_cdf_tasi(
+    hdr: &FrameHeader,
+    cdf_in: &Arc<CdfContext>,
+    tile_cdfs: &mut Vec<CdfContext>,
+) -> Result<Arc<CdfContext>> {
+    if hdr.refresh_context {
+        let Some(mut out) = tile_cdfs.pop() else {
+            return Err(Error::InvalidData("karo bağlamı eksik"));
+        };
+        out.tamamla(
+            cdf_in,
+            crate::entropy::cdf::FrameKind::from_frame_type(hdr.frame_type.raw()),
+        );
+        Ok(Arc::new(out))
+    } else {
+        Ok(Arc::clone(cdf_in))
     }
 }
 
@@ -1099,7 +1135,7 @@ impl RefFrame {
         Self {
             pic: Arc::new(crate::decode::progress::PixShared::new(decoded.pic, true)),
             hdr,
-            cdf: crate::decode::progress::Late::set_new(decoded.cdf.expect(
+            cdf: crate::decode::progress::Late::set_new_arc(decoded.cdf.expect(
                 "tamamlanmış karede CDF bulunur (erken yayın karesi from_decoded kullanmaz)",
             )),
             segmap_bayt: decoded.segmap.len(),
@@ -1163,8 +1199,8 @@ pub(crate) struct DecodedFrame {
     pub chroma: ChromaFormat,
     /// Bit derinliği.
     pub bd: BitDepth,
-    /// Kare sonu CDF'si.
-    pub cdf: Option<CdfContext>,
+    /// Kare sonu CDF'si (paylaşılan: yuvaya kopyasız taşınır; `refresh_context` kapalıysa girişinkiyle aynı).
+    pub cdf: Option<Arc<CdfContext>>,
     /// Segment haritası.
     pub segmap: Vec<u8>,
     /// Temporal MV ızgarası (yalnız inter/switch karelerde dolu).
@@ -4414,29 +4450,36 @@ impl<'a> Dec<'a> {
         let n_cols = usize::from(hdr.tiling.cols);
         let n_rows = usize::from(hdr.tiling.rows);
         let upd = usize::from(hdr.tiling.update).min((n_rows * n_cols).saturating_sub(1));
-        // Tek çalışma bağlamı karo başına bir kez giriş bağlamından tazelenir.
-        let mut cdf = cdf_in.clone();
+        // Güncelleme karosu (`upd`) doğrudan `tile_cdfs` yuvasında çözülür: kare sonu bağlamı için
+        // ayrı kopya yok. Öteki karolar (çok karolu kare) tek bir çalışma bağlamını paylaşır; her
+        // karo giriş bağlamından başlar.
+        let mut calisma: Option<CdfContext> = None;
         for tile_row in 0..n_rows {
             for tile_col in 0..n_cols {
                 let idx = tile_row * n_cols + tile_col;
-                if idx > 0 {
-                    cdf.copy_from(cdf_in);
-                }
+                let cdf = if idx == upd {
+                    tile_cdfs.extend_from_slice(core::slice::from_ref(cdf_in));
+                    tile_cdfs
+                        .last_mut()
+                        .ok_or(Error::InvalidState("karo bağlamı yuvası yok"))?
+                } else if let Some(c) = calisma.as_mut() {
+                    c.copy_from(cdf_in);
+                    c
+                } else {
+                    calisma.insert(cdf_in.clone())
+                };
                 if iki_gecis && satir_bitti.is_none() {
-                    self.decode_tile_iki_gecis(tile_row, tile_col, tiles[idx], &mut cdf, None)?;
+                    self.decode_tile_iki_gecis(tile_row, tile_col, tiles[idx], cdf, None)?;
                 } else {
                     self.decode_tile(
                         tile_row,
                         tile_col,
                         tiles[idx],
-                        &mut cdf,
+                        cdf,
                         satir_bitti
                             .as_mut()
                             .map(|f| &mut **f as &mut dyn FnMut(&Self, usize)),
                     )?;
-                }
-                if idx == upd {
-                    tile_cdfs.push(cdf.clone());
                 }
             }
         }
@@ -14156,7 +14199,7 @@ pub(crate) fn decode_frame(
     let cdf_out = if erken_bekci.is_some() {
         None
     } else {
-        Some(kare_sonu_cdf(hdr, &*cdf_gir.al()?, &tile_cdfs)?)
+        Some(kare_sonu_cdf_tasi(hdr, &cdf_gir.al_arc()?, &mut tile_cdfs)?)
     };
     // --- temporal MV ızgarası (dav1d `decode.c:2766, 3230-3236, 3720-3742`) --
     if save_tmvs && !parallel_tiles && !gorevli && erken_bekci.is_none() && !tmvs_satirli {
