@@ -612,8 +612,10 @@ fn kenar16(edge: Edge<'_>, base: isize, k: isize) -> u32 {
 }
 
 /// 16 bpc yönlü tahmin kenar süzgeci (dav1d `filter_edge`); bkz.
-/// [`filter_edge_u8`]. Kesmenin gerekmediği orta bölge yerel diziye alınıp
-/// kaydırılmış dilimlerle süzülür.
+/// [`filter_edge_u8`]. Kesmenin gerekmediği orta bölge kenar baytlarından
+/// kaydırılmış dilimlerle doğrudan süzülür (yerel kopya yok: 2 baytlık tek tek
+/// saklamalardan geniş okuma saklamadan okumaya iletimi bozuyordu) ve `u16`
+/// aritmetiğiyle: değerler en çok 12 bit, ağırlık toplamı 16, `toplam + 8 ≤ 65 528`.
 #[allow(clippy::too_many_arguments)]
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
@@ -655,16 +657,10 @@ pub(crate) fn filter_edge_u16(
     for (i, o) in out.iter_mut().enumerate().take(fs).skip(copy_end) {
         *o = filt(i as isize);
     }
-    let m = fe - fs;
-    if m > 0 && m + 4 <= 256 {
+    if fe > fs {
+        let m = fe - fs;
         let s0 = (edge.topleft as isize + 2 * (in_base + fs as isize - 2)) as usize;
-        let mut src = [0u16; 256];
-        for (d, c) in src[..m + 4]
-            .iter_mut()
-            .zip(edge.bytes[s0..s0 + 2 * (m + 4)].as_chunks::<2>().0)
-        {
-            *d = u16::from_le_bytes(*c);
-        }
+        let src = edge.bytes[s0..s0 + 2 * (m + 4)].as_chunks::<2>().0;
         let (a, b, c, d, e) = (
             &src[..m],
             &src[1..m + 1],
@@ -672,20 +668,19 @@ pub(crate) fn filter_edge_u16(
             &src[3..m + 3],
             &src[4..m + 4],
         );
+        let k16 = k.map(|v| v as u16);
+        let px = |v: &[u8; 2]| u16::from_le_bytes(*v);
         for (o, ((((a, b), c), d), e)) in out[fs..fe]
             .iter_mut()
             .zip(a.iter().zip(b).zip(c).zip(d).zip(e))
         {
-            let s = u32::from(*a) * k[0]
-                + u32::from(*b) * k[1]
-                + u32::from(*c) * k[2]
-                + u32::from(*d) * k[3]
-                + u32::from(*e) * k[4];
-            *o = ((s + 8) >> 4) as i16;
-        }
-    } else {
-        for (i, o) in out.iter_mut().enumerate().take(fe).skip(fs) {
-            *o = filt(i as isize);
+            let s = px(a)
+                .wrapping_mul(k16[0])
+                .wrapping_add(px(b).wrapping_mul(k16[1]))
+                .wrapping_add(px(c).wrapping_mul(k16[2]))
+                .wrapping_add(px(d).wrapping_mul(k16[3]))
+                .wrapping_add(px(e).wrapping_mul(k16[4]));
+            *o = (s.wrapping_add(8) >> 4) as i16;
         }
     }
     for (i, o) in out.iter_mut().enumerate().take(filter_end).skip(fe) {

@@ -1178,76 +1178,85 @@ fn ipred16_z_genel_boyut_yazmac_yollari_skaler_ile_ayni() {
         x ^= x << 17;
         x
     };
-    for (bit_depth, bd_max) in [(BitDepth::Ten, 1023u16), (BitDepth::Twelve, 4095u16)] {
-        let simd = t.avx512.for_bit_depth(bit_depth).ipred();
-        let refd = scalar_dsp.for_bit_depth(bit_depth).ipred();
-        for mode in [IntraPredMode::Z1, IntraPredMode::Z2, IntraPredMode::Z3] {
-            let m90 = match mode {
-                IntraPredMode::Z1 => 0,
-                IntraPredMode::Z2 => 90,
-                _ => 180,
-            };
-            for &w in &BOYUTLAR {
-                for &h in &BOYUTLAR {
-                    if (w == 4 && h == 4) || w > 4 * h || h > 4 * w {
-                        continue;
-                    }
-                    for &a in &ACILAR {
-                        for bayrak in [0usize, 512, 1024, 1536] {
-                            let angle = (m90 + a) | bayrak;
-                            let maxlar: [(usize, usize); 5] = if mode == IntraPredMode::Z2 {
-                                [
-                                    (65536, 65536),
-                                    (1, h),
-                                    (w / 2, h / 2),
-                                    (w, 1),
-                                    (w + 4, h + 4),
-                                ]
-                            } else {
-                                [(0, 0); 5]
-                            };
-                            for &(mw, mh) in
-                                maxlar
-                                    .iter()
-                                    .take(if mode == IntraPredMode::Z2 { 5 } else { 1 })
-                            {
-                                let (back, front) = kenar_okuma_araligi(mode, w, h, angle).unwrap();
-                                let len = (back + 1 + front) * 2;
-                                let mut edge = vec![0u8; len];
-                                for c in edge.as_chunks_mut::<2>().0 {
-                                    *c = ((rnd() >> 20) as u16 & bd_max).to_le_bytes();
+    // SSSE3 ve AVX2 gövdeleri skaler kenar hazırlığını (`Skaler16`), AVX512ICL vektör
+    // hazırlığını kullanır: üç düzey de sınanır.
+    for (isa, d) in [
+        ("ssse3", &t.ssse3),
+        ("avx2", &t.avx2),
+        ("avx512", &t.avx512),
+    ] {
+        for (bit_depth, bd_max) in [(BitDepth::Ten, 1023u16), (BitDepth::Twelve, 4095u16)] {
+            let simd = d.for_bit_depth(bit_depth).ipred();
+            let refd = scalar_dsp.for_bit_depth(bit_depth).ipred();
+            for mode in [IntraPredMode::Z1, IntraPredMode::Z2, IntraPredMode::Z3] {
+                let m90 = match mode {
+                    IntraPredMode::Z1 => 0,
+                    IntraPredMode::Z2 => 90,
+                    _ => 180,
+                };
+                for &w in &BOYUTLAR {
+                    for &h in &BOYUTLAR {
+                        if (w == 4 && h == 4) || w > 4 * h || h > 4 * w {
+                            continue;
+                        }
+                        for &a in &ACILAR {
+                            for bayrak in [0usize, 512, 1024, 1536] {
+                                let angle = (m90 + a) | bayrak;
+                                let maxlar: [(usize, usize); 5] = if mode == IntraPredMode::Z2 {
+                                    [
+                                        (65536, 65536),
+                                        (1, h),
+                                        (w / 2, h / 2),
+                                        (w, 1),
+                                        (w + 4, h + 4),
+                                    ]
+                                } else {
+                                    [(0, 0); 5]
+                                };
+                                for &(mw, mh) in maxlar.iter().take(if mode == IntraPredMode::Z2 {
+                                    5
+                                } else {
+                                    1
+                                }) {
+                                    let (back, front) =
+                                        kenar_okuma_araligi(mode, w, h, angle).unwrap();
+                                    let len = (back + 1 + front) * 2;
+                                    let mut edge = vec![0u8; len];
+                                    for c in edge.as_chunks_mut::<2>().0 {
+                                        *c = ((rnd() >> 20) as u16 & bd_max).to_le_bytes();
+                                    }
+                                    let stride = 2 * w + 32;
+                                    let mut out_a = vec![0x55u8; h * stride];
+                                    let mut out_b = vec![0x55u8; h * stride];
+                                    simd.intra_pred[mode.index()](
+                                        &mut out_a,
+                                        stride,
+                                        Edge::new(&edge, back * 2),
+                                        w,
+                                        h,
+                                        angle,
+                                        mw,
+                                        mh,
+                                        bit_depth,
+                                        bd_max,
+                                    );
+                                    refd.intra_pred[mode.index()](
+                                        &mut out_b,
+                                        stride,
+                                        Edge::new(&edge, back * 2),
+                                        w,
+                                        h,
+                                        angle,
+                                        mw,
+                                        mh,
+                                        bit_depth,
+                                        bd_max,
+                                    );
+                                    assert_eq!(
+                                        out_a, out_b,
+                                        "{isa} {mode:?} {w}x{h} {bit_depth:?} angle={angle} mw={mw} mh={mh}"
+                                    );
                                 }
-                                let stride = 2 * w + 32;
-                                let mut out_a = vec![0x55u8; h * stride];
-                                let mut out_b = vec![0x55u8; h * stride];
-                                simd.intra_pred[mode.index()](
-                                    &mut out_a,
-                                    stride,
-                                    Edge::new(&edge, back * 2),
-                                    w,
-                                    h,
-                                    angle,
-                                    mw,
-                                    mh,
-                                    bit_depth,
-                                    bd_max,
-                                );
-                                refd.intra_pred[mode.index()](
-                                    &mut out_b,
-                                    stride,
-                                    Edge::new(&edge, back * 2),
-                                    w,
-                                    h,
-                                    angle,
-                                    mw,
-                                    mh,
-                                    bit_depth,
-                                    bd_max,
-                                );
-                                assert_eq!(
-                                    out_a, out_b,
-                                    "{mode:?} {w}x{h} {bit_depth:?} angle={angle} mw={mw} mh={mh}"
-                                );
                             }
                         }
                     }
