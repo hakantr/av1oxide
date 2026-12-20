@@ -5050,3 +5050,88 @@ mod chunk_sinir {
         assert!(std::panic::catch_unwind(move || *chunk_mut::<u8, 4>(&mut w, 3) = [0; 4]).is_err());
     }
 }
+
+/// `emu_edge` NEON girişinin sözleşme dışı girdide skalere devri: hedef dilimi son satırın sonuna
+/// bir bayt eksik (8 ve 16 bpc) ve `bdmax` bit derinliğiyle tutarsız (16 bpc: 10 bit + 4095;
+/// 8 bpc: 1023). NEON gövdesine girilmez, nöbetçi baytlar değişmez (skaler gövde de bu girdilerde
+/// yazmadan döner), devir sayılır. Sayaç süreç geneli ve testler paralel koştuğu için artış
+/// `≥ 1` olarak denetlenir. 16 bpc tutarsız `bdmax`'ı `kenar16_sozlesmesi` de reddeder; 8 bpc
+/// durumunu yalnız `bd_uyumlu` yakalar.
+#[cfg(test)]
+mod emu_edge_devir {
+    use super::emu_edge_fn;
+    use crate::cpu::{CpuFlags, NeonToken};
+    use crate::dsp::mc::{EmuEdgeFn, skaler_devir_sayisi};
+    use crate::frame::BitDepth;
+    use alloc::{vec, vec::Vec};
+
+    const NOBETCI: u8 = 0x5A;
+    const BW: usize = 8;
+    const BH: usize = 8;
+    const IW: usize = 32;
+    const IH: usize = 32;
+
+    fn yuva<const BPC: u32>() -> Option<EmuEdgeFn> {
+        NeonToken::new(CpuFlags::NEON).map(emu_edge_fn::<BPC>)
+    }
+
+    /// Kaynak görüntü (piksel başına `pb` bayt) ve hedef satır adımı (bayt).
+    fn girdi(pb: usize) -> (Vec<u8>, usize, usize) {
+        let ss = IW * pb;
+        let goruntu = (0..ss * IH).map(|i| (i * 7 + 1) as u8).collect();
+        (goruntu, ss, BW * pb)
+    }
+
+    /// Önce tam boy hedefle NEON'un yazdığı doğrulanır (test anlamlı), sonra kısa hedefle
+    /// yazılmadığı ve devrin sayıldığı.
+    fn kisa_hedef<const BPC: u32>(bd: BitDepth, bdmax: u16, pb: usize) {
+        let Some(f) = yuva::<BPC>() else {
+            return;
+        };
+        let (goruntu, ss, ds) = girdi(pb);
+        let tam_boy = (BH - 1) * ds + BW * pb;
+        let mut tam = vec![NOBETCI; tam_boy];
+        f(BW, BH, IW, IH, 3, 3, &mut tam, ds, &goruntu, ss, bd, bdmax);
+        assert!(
+            tam.iter().any(|&v| v != NOBETCI),
+            "tam boy hedefe yazılmalı"
+        );
+        let mut a = vec![NOBETCI; tam_boy - 1];
+        let d0 = skaler_devir_sayisi();
+        f(BW, BH, IW, IH, 3, 3, &mut a, ds, &goruntu, ss, bd, bdmax);
+        assert!(a.iter().all(|&v| v == NOBETCI), "kısa hedefe yazılmamalı");
+        assert!(skaler_devir_sayisi() > d0, "kısa hedef skalere devretmeli");
+    }
+
+    fn tutarsiz_bdmax<const BPC: u32>(bd: BitDepth, bdmax: u16, pb: usize) {
+        let Some(f) = yuva::<BPC>() else {
+            return;
+        };
+        let (goruntu, ss, ds) = girdi(pb);
+        let mut a = vec![NOBETCI; (BH - 1) * ds + BW * pb];
+        let d0 = skaler_devir_sayisi();
+        f(BW, BH, IW, IH, 3, 3, &mut a, ds, &goruntu, ss, bd, bdmax);
+        assert!(
+            a.iter().all(|&v| v == NOBETCI),
+            "tutarsız bit derinliğinde yazılmamalı"
+        );
+        assert!(
+            skaler_devir_sayisi() > d0,
+            "tutarsız bit derinliği skalere devretmeli"
+        );
+    }
+
+    #[test]
+    fn kisa_hedef_skalere_devreder() {
+        kisa_hedef::<8>(BitDepth::Eight, 255, 1);
+        kisa_hedef::<10>(BitDepth::Ten, 1023, 2);
+        kisa_hedef::<12>(BitDepth::Twelve, 4095, 2);
+    }
+
+    #[test]
+    fn tutarsiz_bdmax_skalere_devreder() {
+        tutarsiz_bdmax::<10>(BitDepth::Ten, 4095, 2);
+        tutarsiz_bdmax::<12>(BitDepth::Twelve, 1023, 2);
+        tutarsiz_bdmax::<8>(BitDepth::Eight, 1023, 1);
+    }
+}
