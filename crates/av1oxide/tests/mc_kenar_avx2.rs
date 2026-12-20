@@ -156,6 +156,18 @@ fn p33_emu_edge_sozlesme_disi_skalere_devreder() {
         d0 + 1,
         "sözleşme dışı çağrı sayılmalı"
     );
+    // Hedef dilimi son satırın sonuna bir bayt eksik: sözleşme dışı, skalere devreder; skaler
+    // gövde hiçbir şey yazmadan döner (vektör gövdeye girilseydi yazıp paniklerdi).
+    let ds = bw;
+    let mut a = vec![0x5Au8; (bh - 1) * ds + bw - 1];
+    let d1 = skaler_devir_sayisi();
+    f(bw, bh, iw, ih, 3, 3, &mut a, ds, &goruntu, 32, bd, 255);
+    assert!(a.iter().all(|&v| v == 0x5A), "kısa hedefe yazılmamalı");
+    assert_eq!(
+        skaler_devir_sayisi(),
+        d1 + 1,
+        "kısa hedef skalere devretmeli"
+    );
 }
 
 /// Satır kurucu yolu (`4 ≤ bw ≤ 32`): kaynak dilimi kırpılmış pencerenin son baytından

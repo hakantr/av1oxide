@@ -166,6 +166,32 @@ fn p34_emu_edge16_sozlesme_disi_skalere_devreder() {
         d0 + 1,
         "sözleşme dışı çağrı sayılmalı"
     );
+    // Hedef dilimi son satırın sonuna bir bayt eksik: sözleşme dışı, skalere devreder; skaler
+    // gövde hiçbir şey yazmadan döner (vektör gövdeye girilseydi yazıp paniklerdi).
+    let ds = 2 * bw;
+    let mut a = vec![0x5Au8; (bh - 1) * ds + 2 * bw - 1];
+    let d1 = skaler_devir_sayisi();
+    f(bw, bh, iw, ih, 3, 3, &mut a, ds, &goruntu, 64, bd, max);
+    assert!(a.iter().all(|&v| v == 0x5A), "kısa hedefe yazılmamalı");
+    assert_eq!(
+        skaler_devir_sayisi(),
+        d1 + 1,
+        "kısa hedef skalere devretmeli"
+    );
+    // Bit derinliği ile `bdmax` tutarsız (10 bit, 4095): sözleşme dışı, skalere devreder;
+    // skaler gövde hiçbir şey yazmadan döner.
+    let mut a = vec![0x5Au8; (bh - 1) * ds + 2 * bw];
+    let d2 = skaler_devir_sayisi();
+    f(bw, bh, iw, ih, 3, 3, &mut a, ds, &goruntu, 64, bd, 4095);
+    assert!(
+        a.iter().all(|&v| v == 0x5A),
+        "tutarsız bit derinliğinde yazılmamalı"
+    );
+    assert_eq!(
+        skaler_devir_sayisi(),
+        d2 + 1,
+        "tutarsız bit derinliği skalere devretmeli"
+    );
 }
 
 /// Satır kurucu yolu (`2 ≤ bw ≤ 16`, satır `2·bw` bayt): kaynak dilimi kırpılmış pencerenin son
