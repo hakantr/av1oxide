@@ -1409,7 +1409,7 @@ fn z1_govde<const N: usize>(
 ) {
     let mut top_buf = [0i16; N];
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16::<Avx512Kenar16, N>(&mut top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16::<Avx512Kenar16>(&mut top_buf, edge, width, height, angle, bitdepth_max);
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
 

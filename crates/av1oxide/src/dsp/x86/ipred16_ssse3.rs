@@ -1491,8 +1491,8 @@ fn ipred_smooth_16bpc_ssse3_giris(
 // Z1 / Z2 / Z3
 // ---------------------------------------------------------------------------
 
-pub(super) fn z1_hazirla_16<K: Kenar16, const N: usize>(
-    top_buf: &mut [i16; N],
+pub(super) fn z1_hazirla_16<K: Kenar16>(
+    top_buf: &mut [i16],
     edge: Edge<'_>,
     width: usize,
     height: usize,
@@ -1595,9 +1595,19 @@ fn ipred_z1_16bpc_ssse3_giris(
     angle: usize,
     bitdepth_max: u16,
 ) {
-    let mut top_buf = [0i16; 320];
+    // Küçük bloklarda (w + h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
+    // tampon yalnız büyük bloklarda sıfırlanır (her çağrıda 640 baytlık memset yerine).
+    let mut kucuk = [0i16; 64];
+    let mut buyuk: [i16; 320];
+    let top_buf: &mut [i16] = if width + height <= 16 {
+        &mut kucuk
+    } else {
+        buyuk = [0i16; 320];
+        &mut buyuk
+    };
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16::<Ssse3Kenar16, 320>(&mut top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16::<Ssse3Kenar16>(top_buf, edge, width, height, angle, bitdepth_max);
+    let top_buf: &[i16] = top_buf;
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
 
@@ -1616,14 +1626,14 @@ fn ipred_z1_16bpc_ssse3_giris(
             }
             let vf = _mm_set1_epi16(((xpos & 0x3E) as i16) << 9);
             if width == 4 {
-                let v0 = mem::load_i16x8(mem::chunk(&top_buf, base));
-                let v1 = mem::load_i16x8(mem::chunk(&top_buf, base + 1));
+                let v0 = mem::load_i16x8(mem::chunk(top_buf, base));
+                let v1 = mem::load_i16x8(mem::chunk(top_buf, base + 1));
                 let out = _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf));
                 mem::store_u8x8(mem::chunk_mut(dst, y * dst_stride), out);
             } else {
                 for x in (0..width).step_by(8) {
-                    let v0 = mem::load_i16x8(mem::chunk(&top_buf, base + x));
-                    let v1 = mem::load_i16x8(mem::chunk(&top_buf, base + x + 1));
+                    let v0 = mem::load_i16x8(mem::chunk(top_buf, base + x));
+                    let v1 = mem::load_i16x8(mem::chunk(top_buf, base + x + 1));
                     let out = _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf));
                     mem::store_u8x16(mem::chunk_mut(dst, y * dst_stride + x * 2), out);
                 }
@@ -1646,14 +1656,14 @@ fn ipred_z1_16bpc_ssse3_giris(
             }
             let vf = _mm_set1_epi16(((xpos & 0x3E) as i16) << 9);
             if width == 4 {
-                let raw = _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(&top_buf, base)), shuf);
+                let raw = _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(top_buf, base)), shuf);
                 let v0 = raw;
                 let v1 = _mm_bsrli_si128::<8>(raw);
                 let out = _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf));
                 mem::store_u8x8(mem::chunk_mut(dst, y * dst_stride), out);
             } else {
-                let raw0 = _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(&top_buf, base)), shuf);
-                let raw1 = _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(&top_buf, base + 8)), shuf);
+                let raw0 = _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(top_buf, base)), shuf);
+                let raw1 = _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(top_buf, base + 8)), shuf);
                 let v0 = _mm_unpacklo_epi64(raw0, raw1);
                 let v1 = _mm_unpackhi_epi64(raw0, raw1);
                 let out = _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf));
@@ -1965,7 +1975,7 @@ fn ipred_z2_16bpc_ssse3_giris(
 }
 
 pub(super) fn z3_hazirla_16<K: Kenar16>(
-    col_buf: &mut [i16; 320],
+    col_buf: &mut [i16],
     edge: Edge<'_>,
     width: usize,
     height: usize,
@@ -1983,10 +1993,11 @@ pub(super) fn z3_hazirla_16<K: Kenar16>(
     } else {
         0
     };
-    let mut left_out = [0i16; TMP_LEN];
+    // Süzgeç / yukarı örnekleme çıktısı (sol kenar aşağıdan yukarı) doğrudan `col_buf`'a yazılır
+    // ve yerinde ters çevrilir (ayrı 514 baytlık ara tampon ve skaler kopya yok).
     let (base_inc, max_base_y) = if upsample {
         K::ust(
-            &mut left_out,
+            col_buf,
             width + height,
             edge,
             -((width + height) as isize),
@@ -1995,14 +2006,12 @@ pub(super) fn z3_hazirla_16<K: Kenar16>(
             i32::from(bitdepth_max),
         );
         let max_by = 2 * (width + height) - 2;
-        for b in 0..=max_by {
-            col_buf[b] = left_out[max_by - b];
-        }
+        col_buf[..=max_by].reverse();
         dy <<= 1;
         (2usize, max_by)
     } else if strength > 0 {
         K::suz(
-            &mut left_out,
+            col_buf,
             width + height,
             0,
             (width + height) as isize,
@@ -2013,9 +2022,7 @@ pub(super) fn z3_hazirla_16<K: Kenar16>(
             strength,
         );
         let max_by = width + height - 1;
-        for b in 0..=max_by {
-            col_buf[b] = left_out[max_by - b];
-        }
+        col_buf[..=max_by].reverse();
         (1usize, max_by)
     } else {
         let max_by = height + width.min(height) - 1;
@@ -2025,9 +2032,9 @@ pub(super) fn z3_hazirla_16<K: Kenar16>(
         (1usize, max_by)
     };
     let fill = col_buf[max_base_y];
-    for slot in &mut col_buf[max_base_y + 1..max_base_y + 1 + 132] {
-        *slot = fill;
-    }
+    // Okuma en çok `max_base_y + 17`'ye uzanır; 64 kelimelik küçük tamponda dolgu sona kadar.
+    let fill_end = (max_base_y + 1 + 132).min(col_buf.len());
+    col_buf[max_base_y + 1..fill_end].fill(fill);
     (dy, base_inc, max_base_y)
 }
 
@@ -2066,7 +2073,7 @@ fn ipred_z3_16bpc_ssse3(
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn z3_col4_ssse3(col_buf: &[i16; 320], base: usize, base_inc: usize, vf: __m128i) -> __m128i {
+fn z3_col4_ssse3(col_buf: &[i16], base: usize, base_inc: usize, vf: __m128i) -> __m128i {
     if base_inc == 1 {
         let v0 = mem::load_i16x8(mem::chunk(col_buf, base));
         let v1 = mem::load_i16x8(mem::chunk(col_buf, base + 1));
@@ -2090,9 +2097,19 @@ fn ipred_z3_16bpc_ssse3_giris(
     angle: usize,
     bitdepth_max: u16,
 ) {
-    let mut col_buf = [0i16; 320];
+    // Küçük bloklarda (w + h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
+    // tampon yalnız büyük bloklarda sıfırlanır (her çağrıda 640 baytlık memset yerine).
+    let mut kucuk = [0i16; 64];
+    let mut buyuk: [i16; 320];
+    let col_buf: &mut [i16] = if width + height <= 16 {
+        &mut kucuk
+    } else {
+        buyuk = [0i16; 320];
+        &mut buyuk
+    };
     let (dy, base_inc, max_base_y) =
-        z3_hazirla_16::<Ssse3Kenar16>(&mut col_buf, edge, width, height, angle, bitdepth_max);
+        z3_hazirla_16::<Ssse3Kenar16>(col_buf, edge, width, height, angle, bitdepth_max);
+    let col_buf: &[i16] = col_buf;
 
     for x in (0..width).step_by(4) {
         let yp0 = (x as i32 + 1) * dy;
@@ -2110,10 +2127,10 @@ fn ipred_z3_16bpc_ssse3_giris(
 
         if base_inc == 1 && height >= 8 {
             for y in (0..height).step_by(8) {
-                let c0 = z3_col4_ssse3(&col_buf, (b0 + y).min(max_base_y), 1, vf0);
-                let c1 = z3_col4_ssse3(&col_buf, (b1 + y).min(max_base_y), 1, vf1);
-                let c2 = z3_col4_ssse3(&col_buf, (b2 + y).min(max_base_y), 1, vf2);
-                let c3 = z3_col4_ssse3(&col_buf, (b3 + y).min(max_base_y), 1, vf3);
+                let c0 = z3_col4_ssse3(col_buf, (b0 + y).min(max_base_y), 1, vf0);
+                let c1 = z3_col4_ssse3(col_buf, (b1 + y).min(max_base_y), 1, vf1);
+                let c2 = z3_col4_ssse3(col_buf, (b2 + y).min(max_base_y), 1, vf2);
+                let c3 = z3_col4_ssse3(col_buf, (b3 + y).min(max_base_y), 1, vf3);
 
                 let t0_lo = _mm_unpacklo_epi16(c0, c1);
                 let t1_lo = _mm_unpacklo_epi16(c2, c3);
@@ -2149,10 +2166,10 @@ fn ipred_z3_16bpc_ssse3_giris(
         } else {
             for y in (0..height).step_by(4) {
                 let step = y * base_inc;
-                let c0 = z3_col4_ssse3(&col_buf, (b0 + step).min(max_base_y), base_inc, vf0);
-                let c1 = z3_col4_ssse3(&col_buf, (b1 + step).min(max_base_y), base_inc, vf1);
-                let c2 = z3_col4_ssse3(&col_buf, (b2 + step).min(max_base_y), base_inc, vf2);
-                let c3 = z3_col4_ssse3(&col_buf, (b3 + step).min(max_base_y), base_inc, vf3);
+                let c0 = z3_col4_ssse3(col_buf, (b0 + step).min(max_base_y), base_inc, vf0);
+                let c1 = z3_col4_ssse3(col_buf, (b1 + step).min(max_base_y), base_inc, vf1);
+                let c2 = z3_col4_ssse3(col_buf, (b2 + step).min(max_base_y), base_inc, vf2);
+                let c3 = z3_col4_ssse3(col_buf, (b3 + step).min(max_base_y), base_inc, vf3);
 
                 let t0 = _mm_unpacklo_epi16(c0, c1);
                 let t1 = _mm_unpacklo_epi16(c2, c3);

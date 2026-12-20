@@ -1206,9 +1206,19 @@ fn ipred_z1_16bpc_avx2_giris(
     angle: usize,
     bitdepth_max: u16,
 ) {
-    let mut top_buf = [0i16; 320];
+    // Küçük bloklarda (w + h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
+    // tampon yalnız büyük bloklarda sıfırlanır (her çağrıda 640 baytlık memset yerine).
+    let mut kucuk = [0i16; 64];
+    let mut buyuk: [i16; 320];
+    let top_buf: &mut [i16] = if width + height <= 16 {
+        &mut kucuk
+    } else {
+        buyuk = [0i16; 320];
+        &mut buyuk
+    };
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16::<Ssse3Kenar16, 320>(&mut top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16::<Ssse3Kenar16>(top_buf, edge, width, height, angle, bitdepth_max);
+    let top_buf: &[i16] = top_buf;
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
 
@@ -1227,21 +1237,21 @@ fn ipred_z1_16bpc_avx2_giris(
             }
             if width == 4 {
                 let vf = _mm_set1_epi16(((xpos & 0x3E) as i16) << 9);
-                let v0 = mem::load_i16x8(mem::chunk(&top_buf, base));
-                let v1 = mem::load_i16x8(mem::chunk(&top_buf, base + 1));
+                let v0 = mem::load_i16x8(mem::chunk(top_buf, base));
+                let v1 = mem::load_i16x8(mem::chunk(top_buf, base + 1));
                 let out = _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf));
                 mem::store_u8x8(mem::chunk_mut(dst, y * dst_stride), out);
             } else if width == 8 {
                 let vf = _mm_set1_epi16(((xpos & 0x3E) as i16) << 9);
-                let v0 = mem::load_i16x8(mem::chunk(&top_buf, base));
-                let v1 = mem::load_i16x8(mem::chunk(&top_buf, base + 1));
+                let v0 = mem::load_i16x8(mem::chunk(top_buf, base));
+                let v1 = mem::load_i16x8(mem::chunk(top_buf, base + 1));
                 let out = _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf));
                 mem::store_u8x16(mem::chunk_mut(dst, y * dst_stride), out);
             } else {
                 let vf = _mm256_set1_epi16(((xpos & 0x3E) as i16) << 9);
                 for x in (0..width).step_by(16) {
-                    let v0 = mem::load_i16x16(mem::chunk(&top_buf, base + x));
-                    let v1 = mem::load_i16x16(mem::chunk(&top_buf, base + x + 1));
+                    let v0 = mem::load_i16x16(mem::chunk(top_buf, base + x));
+                    let v1 = mem::load_i16x16(mem::chunk(top_buf, base + x + 1));
                     let out =
                         _mm256_add_epi16(v0, _mm256_mulhrs_epi16(_mm256_sub_epi16(v1, v0), vf));
                     mem::store_u8x32(mem::chunk_mut(dst, y * dst_stride + x * 2), out);
@@ -1265,7 +1275,7 @@ fn ipred_z1_16bpc_avx2_giris(
             }
             let vf = _mm_set1_epi16(((xpos & 0x3E) as i16) << 9);
             if width == 4 {
-                let raw = _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(&top_buf, base)), shuf);
+                let raw = _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(top_buf, base)), shuf);
                 let v0 = raw;
                 let v1 = _mm_bsrli_si128::<8>(raw);
                 let out = _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf));
@@ -1273,9 +1283,9 @@ fn ipred_z1_16bpc_avx2_giris(
             } else {
                 for x in (0..width).step_by(8) {
                     let raw0 =
-                        _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(&top_buf, base + x * 2)), shuf);
+                        _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(top_buf, base + x * 2)), shuf);
                     let raw1 = _mm_shuffle_epi8(
-                        mem::load_i16x8(mem::chunk(&top_buf, base + x * 2 + 8)),
+                        mem::load_i16x8(mem::chunk(top_buf, base + x * 2 + 8)),
                         shuf,
                     );
                     let v0 = _mm_unpacklo_epi64(raw0, raw1);
@@ -1505,7 +1515,7 @@ fn ipred_z3_16bpc_avx2(
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn z3_col4_avx2(col_buf: &[i16; 320], base: usize, base_inc: usize, vf: __m128i) -> __m128i {
+fn z3_col4_avx2(col_buf: &[i16], base: usize, base_inc: usize, vf: __m128i) -> __m128i {
     if base_inc == 1 {
         let v0 = mem::load_i16x8(mem::chunk(col_buf, base));
         let v1 = mem::load_i16x8(mem::chunk(col_buf, base + 1));
@@ -1521,7 +1531,7 @@ fn z3_col4_avx2(col_buf: &[i16; 320], base: usize, base_inc: usize, vf: __m128i)
 
 #[target_feature(enable = "avx2")]
 #[inline]
-fn z3_col16_avx2(col_buf: &[i16; 320], base: usize, vf: __m256i) -> __m256i {
+fn z3_col16_avx2(col_buf: &[i16], base: usize, vf: __m256i) -> __m256i {
     let v0 = mem::load_i16x16(mem::chunk(col_buf, base));
     let v1 = mem::load_i16x16(mem::chunk(col_buf, base + 1));
     _mm256_add_epi16(v0, _mm256_mulhrs_epi16(_mm256_sub_epi16(v1, v0), vf))
@@ -1581,9 +1591,19 @@ fn ipred_z3_16bpc_avx2_giris(
     angle: usize,
     bitdepth_max: u16,
 ) {
-    let mut col_buf = [0i16; 320];
+    // Küçük bloklarda (w + h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
+    // tampon yalnız büyük bloklarda sıfırlanır (her çağrıda 640 baytlık memset yerine).
+    let mut kucuk = [0i16; 64];
+    let mut buyuk: [i16; 320];
+    let col_buf: &mut [i16] = if width + height <= 16 {
+        &mut kucuk
+    } else {
+        buyuk = [0i16; 320];
+        &mut buyuk
+    };
     let (dy, base_inc, max_base_y) =
-        z3_hazirla_16::<Ssse3Kenar16>(&mut col_buf, edge, width, height, angle, bitdepth_max);
+        z3_hazirla_16::<Ssse3Kenar16>(col_buf, edge, width, height, angle, bitdepth_max);
+    let col_buf: &[i16] = col_buf;
 
     for x in (0..width).step_by(4) {
         let yp0 = (x as i32 + 1) * dy;
@@ -1605,10 +1625,10 @@ fn ipred_z3_16bpc_avx2_giris(
             let vf2 = _mm256_set1_epi16(f2);
             let vf3 = _mm256_set1_epi16(f3);
             for y in (0..height).step_by(16) {
-                let c0 = z3_col16_avx2(&col_buf, (b0 + y).min(max_base_y), vf0);
-                let c1 = z3_col16_avx2(&col_buf, (b1 + y).min(max_base_y), vf1);
-                let c2 = z3_col16_avx2(&col_buf, (b2 + y).min(max_base_y), vf2);
-                let c3 = z3_col16_avx2(&col_buf, (b3 + y).min(max_base_y), vf3);
+                let c0 = z3_col16_avx2(col_buf, (b0 + y).min(max_base_y), vf0);
+                let c1 = z3_col16_avx2(col_buf, (b1 + y).min(max_base_y), vf1);
+                let c2 = z3_col16_avx2(col_buf, (b2 + y).min(max_base_y), vf2);
+                let c3 = z3_col16_avx2(col_buf, (b3 + y).min(max_base_y), vf3);
                 transpose_store_8x4_i16(
                     _mm256_castsi256_si128(c0),
                     _mm256_castsi256_si128(c1),
@@ -1635,10 +1655,10 @@ fn ipred_z3_16bpc_avx2_giris(
             let vf1 = _mm_set1_epi16(f1);
             let vf2 = _mm_set1_epi16(f2);
             let vf3 = _mm_set1_epi16(f3);
-            let c0 = z3_col4_avx2(&col_buf, b0, 1, vf0);
-            let c1 = z3_col4_avx2(&col_buf, b1, 1, vf1);
-            let c2 = z3_col4_avx2(&col_buf, b2, 1, vf2);
-            let c3 = z3_col4_avx2(&col_buf, b3, 1, vf3);
+            let c0 = z3_col4_avx2(col_buf, b0, 1, vf0);
+            let c1 = z3_col4_avx2(col_buf, b1, 1, vf1);
+            let c2 = z3_col4_avx2(col_buf, b2, 1, vf2);
+            let c3 = z3_col4_avx2(col_buf, b3, 1, vf3);
             transpose_store_8x4_i16(c0, c1, c2, c3, dst, dst_stride, 0, x * 2);
         } else {
             let vf0 = _mm_set1_epi16(f0);
@@ -1647,10 +1667,10 @@ fn ipred_z3_16bpc_avx2_giris(
             let vf3 = _mm_set1_epi16(f3);
             for y in (0..height).step_by(4) {
                 let step = y * base_inc;
-                let c0 = z3_col4_avx2(&col_buf, (b0 + step).min(max_base_y), base_inc, vf0);
-                let c1 = z3_col4_avx2(&col_buf, (b1 + step).min(max_base_y), base_inc, vf1);
-                let c2 = z3_col4_avx2(&col_buf, (b2 + step).min(max_base_y), base_inc, vf2);
-                let c3 = z3_col4_avx2(&col_buf, (b3 + step).min(max_base_y), base_inc, vf3);
+                let c0 = z3_col4_avx2(col_buf, (b0 + step).min(max_base_y), base_inc, vf0);
+                let c1 = z3_col4_avx2(col_buf, (b1 + step).min(max_base_y), base_inc, vf1);
+                let c2 = z3_col4_avx2(col_buf, (b2 + step).min(max_base_y), base_inc, vf2);
+                let c3 = z3_col4_avx2(col_buf, (b3 + step).min(max_base_y), base_inc, vf3);
 
                 let t0 = _mm_unpacklo_epi16(c0, c1);
                 let t1 = _mm_unpacklo_epi16(c2, c3);
