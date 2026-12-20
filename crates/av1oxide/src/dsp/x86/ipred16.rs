@@ -57,8 +57,8 @@ use crate::dsp::ipred::{
 };
 use crate::dsp::ipred_tables::{FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
-    Ssse3Kenar16, angular_kontrol_16, cfl_ac_kontrol_16, cfl_pred_kontrol_16, hizli_4x4_16,
-    pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
+    Ssse3Kenar16, Z2Hazirlik, angular_kontrol_16, cfl_ac_kontrol_16, cfl_pred_kontrol_16,
+    hizli_4x4_16, pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
 };
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -1346,7 +1346,9 @@ fn ipred_z2_16bpc_avx2_giris(
     max_height: usize,
     bitdepth_max: u16,
 ) {
-    let z = z2_hazirla_16::<Ssse3Kenar16>(
+    let mut z = Z2Hazirlik::yeni();
+    z2_hazirla_16::<Ssse3Kenar16>(
+        &mut z,
         edge,
         width,
         height,

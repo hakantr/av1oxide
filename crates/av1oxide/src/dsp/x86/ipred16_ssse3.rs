@@ -1672,7 +1672,27 @@ pub(super) struct Z2Hazirlik {
     pub upsample_left: bool,
 }
 
+impl Z2Hazirlik {
+    /// Sıfır tamponlu hazırlık; arayanın çerçevesinde kurulur ve [`z2_hazirla_16`] doğrudan
+    /// buraya yazar.
+    #[inline(always)]
+    pub(super) fn yeni() -> Self {
+        Self {
+            buffer: [0i16; TMP_LEN],
+            dx: 0,
+            dy: 0,
+            upsample_above: false,
+            upsample_left: false,
+        }
+    }
+}
+
+/// z2 kenar tamponunu ve adımlarını arayanın [`Z2Hazirlik`] yapısına (`z`, [`Z2Hazirlik::yeni`]
+/// ile kurulmuş) yazar. Yapı değerle döndürülseydi derleyici yerel kopyayı 536 baytlık memcpy ile
+/// arayana taşıyordu; arayanın hemen ardından gelen okumaları da bu kopyanın geniş saklamalarından
+/// iletilemiyordu.
 pub(super) fn z2_hazirla_16<K: Kenar16>(
+    z: &mut Z2Hazirlik,
     edge: Edge<'_>,
     width: usize,
     height: usize,
@@ -1680,7 +1700,7 @@ pub(super) fn z2_hazirla_16<K: Kenar16>(
     max_width: usize,
     max_height: usize,
     bitdepth_max: u16,
-) -> Z2Hazirlik {
+) {
     let base_angle = angle & 511;
     let is_sm = ((angle >> 9) & 1) != 0;
     let enable = (angle >> 10) != 0;
@@ -1688,15 +1708,8 @@ pub(super) fn z2_hazirla_16<K: Kenar16>(
     let mut dx = DR_INTRA_DERIVATIVE[(180 - base_angle) >> 1] as isize;
     let upsample_left = enable && get_upsample(width + height, 180 - base_angle, is_sm);
     let upsample_above = enable && get_upsample(width + height, base_angle - 90, is_sm);
-    // Dönüş değeri yerinde kurulur (tampon ayrı kurulup yapıya taşınınca 514 baytlık kopya
-    // oluşuyordu).
-    let mut z = Z2Hazirlik {
-        buffer: [0i16; TMP_LEN],
-        dx: 0,
-        dy: 0,
-        upsample_above,
-        upsample_left,
-    };
+    z.upsample_above = upsample_above;
+    z.upsample_left = upsample_left;
     let buffer = &mut z.buffer;
     let base = TMP_BASE;
     let bdmax = i32::from(bitdepth_max);
@@ -1777,7 +1790,6 @@ pub(super) fn z2_hazirla_16<K: Kenar16>(
     buffer[base as usize] = read_edge_16(edge, 0) as i16;
     z.dx = dx;
     z.dy = dy;
-    z
 }
 
 fn ipred_z2_16bpc_ssse3(
@@ -1837,7 +1849,9 @@ fn ipred_z2_16bpc_ssse3_giris(
     max_height: usize,
     bitdepth_max: u16,
 ) {
-    let z = z2_hazirla_16::<Ssse3Kenar16>(
+    let mut z = Z2Hazirlik::yeni();
+    z2_hazirla_16::<Ssse3Kenar16>(
+        &mut z,
         edge,
         width,
         height,

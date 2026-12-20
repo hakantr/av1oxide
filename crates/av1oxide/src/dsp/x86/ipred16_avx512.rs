@@ -61,7 +61,7 @@ use crate::dsp::ipred::{AngularPredFn, Edge, IntraPredMode, PalPredFn};
 use crate::dsp::ipred::{filter_edge_u16, upsample_edge_u16};
 use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
-    Kenar16, angular_kontrol_16, get_filter_strength, get_upsample, hizli_4x4_16,
+    Kenar16, Z2Hazirlik, angular_kontrol_16, get_filter_strength, get_upsample, hizli_4x4_16,
     pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
 };
 use crate::dsp::x86::mem;
@@ -1837,7 +1837,7 @@ static Z2P_Y: [[i16; 32]; 4] = {
 fn z2_pencere_avx512(
     dst: &mut [u8],
     dst_stride: usize,
-    z: &crate::dsp::x86::ipred16_ssse3::Z2Hazirlik,
+    z: &Z2Hazirlik,
     width: usize,
     height: usize,
 ) {
@@ -2151,7 +2151,7 @@ fn z2_yazmac_avx512(
 fn z2_buyuk_avx512(
     dst: &mut [u8],
     dst_stride: usize,
-    z: &crate::dsp::x86::ipred16_ssse3::Z2Hazirlik,
+    z: &Z2Hazirlik,
     width: usize,
     height: usize,
 ) -> bool {
@@ -2262,7 +2262,9 @@ fn ipred_z2_16bpc_avx512_giris(
     {
         return;
     }
-    let z = z2_hazirla_16::<Avx512Kenar16>(
+    let mut z = Z2Hazirlik::yeni();
+    z2_hazirla_16::<Avx512Kenar16>(
+        &mut z,
         edge,
         width,
         height,
