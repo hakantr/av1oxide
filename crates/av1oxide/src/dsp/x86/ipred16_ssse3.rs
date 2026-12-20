@@ -35,12 +35,13 @@
 #![allow(clippy::needless_range_loop)]
 
 use core::arch::x86_64::{
-    __m128i, _mm_abs_epi16, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128,
-    _mm_bsrli_si128, _mm_cmpeq_epi16, _mm_cmpgt_epi8, _mm_cmpgt_epi16, _mm_cvtsi64_si128,
-    _mm_cvtsi128_si32, _mm_hadd_epi32, _mm_madd_epi16, _mm_max_epi16, _mm_min_epi16,
-    _mm_mulhrs_epi16, _mm_or_si128, _mm_packs_epi32, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32,
-    _mm_setr_epi8, _mm_setr_epi16, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32,
-    _mm_sign_epi16, _mm_slli_epi16, _mm_srai_epi32, _mm_srli_epi16, _mm_sub_epi16,
+    __m128i, _mm_abs_epi16, _mm_add_epi16, _mm_add_epi32, _mm_alignr_epi8, _mm_and_si128,
+    _mm_andnot_si128, _mm_bsrli_si128, _mm_cmpeq_epi16, _mm_cmpgt_epi8, _mm_cmpgt_epi16,
+    _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_extract_epi16, _mm_hadd_epi32, _mm_madd_epi16,
+    _mm_max_epi16, _mm_min_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128, _mm_packs_epi32,
+    _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi8, _mm_setr_epi16,
+    _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16,
+    _mm_slli_epi32, _mm_srai_epi32, _mm_srli_epi16, _mm_sub_epi16, _mm_sub_epi32,
     _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
     _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
 };
@@ -435,8 +436,8 @@ pub(super) use crate::dsp::ipred::{
 };
 
 /// Yönlü tahmin hazırlığının kenar süzgeci ve yukarı örneklemesi (dav1d
-/// `filter_edge` / `upsample_edge`). SSSE3 ve AVX2 gövdeleri ortak skaler
-/// yolu, AVX512ICL gövdeleri vektör yolunu kullanır; hazırlık işlevleri
+/// `filter_edge` / `upsample_edge`). SSSE3 ve AVX2 gövdeleri SSSE3 vektör yolunu
+/// ([`Ssse3Kenar16`]), AVX512ICL gövdeleri kendi vektör yolunu kullanır; hazırlık işlevleri
 /// (`z*_hazirla_16`) bu trait üzerinden geneldir.
 pub(super) trait Kenar16 {
     /// [`filter_edge_16`] ile aynı sözleşme.
@@ -464,10 +465,12 @@ pub(super) trait Kenar16 {
     );
 }
 
-/// Ortak skaler kenar işlemleri.
-pub(super) struct Skaler16;
+/// SSSE3 vektör kenar işlemleri ([`filter_edge16_ssse3`], [`upsample_edge16_ssse3`]): SSSE3 ve
+/// AVX2 16 bpc gövdelerinin hazırlığı. Tür yalnız bu iki düzeyin gövdelerinde (adresleri
+/// `Ssse3Token` / `Avx2Token` ile verilir; AVX2 SSSE3'ü kapsar) kullanılır.
+pub(super) struct Ssse3Kenar16;
 
-impl Kenar16 for Skaler16 {
+impl Kenar16 for Ssse3Kenar16 {
     #[inline(always)]
     fn suz(
         out: &mut [i16],
@@ -480,7 +483,14 @@ impl Kenar16 for Skaler16 {
         to: isize,
         strength: usize,
     ) {
-        filter_edge_16(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+        // SAFETY: (1) ISA: `Ssse3Kenar16` yalnız SSSE3 ve AVX2 16 bpc gövdelerinin hazırlığında
+        // kullanılır (adresleri `Ssse3Token` / `Avx2Token` ile verilir; SSSE3 tespit edilmiştir).
+        // (2) sınır: gövde her erişimi dilim denetimli yardımcılarla yapar, sözleşme dışında ya da
+        // pencere sığmazsa skaler yola düşer. (3) hizalama/takma ad: `out` tek `&mut`, `edge`
+        // salt okunur.
+        unsafe {
+            filter_edge16_ssse3(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+        }
     }
     #[inline(always)]
     fn ust(
@@ -492,7 +502,230 @@ impl Kenar16 for Skaler16 {
         to: isize,
         bitdepth_max: i32,
     ) {
-        upsample_edge_16(out, hsz, edge, in_base, from, to, bitdepth_max);
+        // SAFETY: (1) ISA: `suz` gibi yalnız SSSE3 ve AVX2 gövdelerinden ulaşılır. (2) sınır:
+        // gövde erişimlerini dilim denetimli yardımcılarla yapar, sözleşme dışında ya da pencere
+        // sığmazsa skaler yola düşer. (3) hizalama/takma ad: `out` tek `&mut`, `edge` salt okunur.
+        unsafe { upsample_edge16_ssse3(out, hsz, edge, in_base, from, to, bitdepth_max) }
+    }
+}
+
+/// 16 kelimelik kenar penceresi yazmaçlarda: `E[m] = in[clip(k0 + m, from, to − 1)]`,
+/// `m ∈ [0, 16)`; `in[k]` bayt ofseti `base + 2k`'deki `u16`. Kaynak `clip(k0)`'dan iki
+/// 16 baytlık yüklemeyle okunur; uçlardaki tekrar `pshufb` dizinleriyle kurulur (kelime dizini
+/// `r` → bayt çifti `2r, 2r + 1`). Pencere dilimin sonunu aşarsa `None`.
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn pencere16(
+    bytes: &[u8],
+    base: isize,
+    k0: isize,
+    from: isize,
+    to: isize,
+) -> Option<(__m128i, __m128i)> {
+    let w = k0.max(from).min(to - 1);
+    let s = usize::try_from(base + 2 * w).ok()?;
+    if s.checked_add(32)? > bytes.len() {
+        return None;
+    }
+    let v0 = mem::load_u8x16(mem::chunk::<u8, 16>(bytes, s));
+    let v1 = mem::load_u8x16(mem::chunk::<u8, 16>(bytes, s + 16));
+    if k0 >= from && k0 + 15 < to {
+        return Some((v0, v1));
+    }
+    // Kelime dizini `clip(k0 + m) − w ∈ [0, 15]` (kırpma tekdüze, `w = clip(k0)`).
+    let rampa = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+    let alt = _mm_set1_epi16((from - w) as i16);
+    let ust = _mm_set1_epi16((to - 1 - w) as i16);
+    let on5 = _mm_set1_epi8(15);
+    macro_rules! sec {
+        ($ek:expr) => {{
+            let r = _mm_add_epi16(rampa, _mm_set1_epi16((k0 - w + $ek) as i16));
+            let r = _mm_min_epi16(_mm_max_epi16(r, alt), ust);
+            // Bayt çifti `(2r, 2r + 1)`: `r · 514 + 256`; `[0, 32)`, alt yarı `v0`, üst yarı `v1`.
+            let b = _mm_add_epi16(_mm_mullo_epi16(r, _mm_set1_epi16(514)), _mm_set1_epi16(256));
+            let ust_yari = _mm_cmpgt_epi8(b, on5);
+            _mm_or_si128(
+                _mm_shuffle_epi8(v0, _mm_or_si128(b, ust_yari)),
+                _mm_shuffle_epi8(v1, _mm_or_si128(b, _mm_andnot_si128(ust_yari, _mm_set1_epi8(-128)))),
+            )
+        }};
+    }
+    Some((sec!(0), sec!(8)))
+}
+
+/// `v`'nin ilk `n` kelimesini `out[at..at + n]`'e yazar (`n ≥ 8` ise tam 8); daha fazlası yazılmaz.
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn yaz16_kismi(out: &mut [i16], at: usize, v: __m128i, n: usize) {
+    if n >= 8 {
+        mem::store_i16x8(mem::chunk_mut(out, at), v);
+        return;
+    }
+    let d = &mut out[at..at + n];
+    macro_rules! k {
+        ($i:literal) => {
+            if n > $i {
+                d[$i] = _mm_extract_epi16::<$i>(v) as i16;
+            }
+        };
+    }
+    k!(0);
+    k!(1);
+    k!(2);
+    k!(3);
+    k!(4);
+    k!(5);
+    k!(6);
+}
+
+/// 16 bpc kenar süzgeci (dav1d `filter_edge`), SSSE3: her 8 çıktılık parça için `[c − 2, c + 14)`
+/// penceresi yazmaçta kurulur ([`pencere16`]), beş dokunuş `palignr` kaydırmalarıdır, kopya
+/// bölgeleri (`i < lim_from`, `i ≥ lim_to`) maskeyle harmanlanır. `u16` aritmetiği (değerler en
+/// çok 12 bit, ağırlık toplamı 16). Son parça `sz − 8`'den örtüşerek yazılır; `sz < 8` kısmi.
+/// Pencere sığmazsa ya da girdi olağan dışıysa skaler yol (o, `out[..sz]`'nin tamamını yazar).
+#[target_feature(enable = "ssse3")]
+#[allow(clippy::too_many_arguments)]
+fn filter_edge16_ssse3(
+    out: &mut [i16],
+    sz: usize,
+    lim_from: isize,
+    lim_to: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    strength: usize,
+) {
+    if sz == 0
+        || sz > 256
+        || sz > out.len()
+        || !(1..=3).contains(&strength)
+        || !(-256..=0).contains(&from)
+        || !(1..=256).contains(&to)
+    {
+        return filter_edge_16(out, sz, lim_from, lim_to, edge, in_base, from, to, strength);
+    }
+    const KERNEL: [[i16; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+    let k = KERNEL[strength - 1];
+    let copy_end = usize::try_from(lim_from).map_or(0, |v| v.min(sz));
+    let filter_end = usize::try_from(lim_to)
+        .map_or(0, |v| v.min(sz))
+        .max(copy_end);
+    let base = edge.topleft as isize + 2 * in_base;
+    let (w0, w1, w2) = (
+        _mm_set1_epi16(k[0]),
+        _mm_set1_epi16(k[1]),
+        _mm_set1_epi16(k[2]),
+    );
+    let r8 = _mm_set1_epi16(8);
+    let rampa = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+    let alt = _mm_set1_epi16(copy_end as i16 - 1);
+    let ust = _mm_set1_epi16(filter_end as i16);
+    macro_rules! parca {
+        ($c:expr) => {{
+            let c: usize = $c;
+            let Some((e0, e1)) = pencere16(edge.bytes, base, c as isize - 2, from, to) else {
+                return filter_edge_16(
+                    out, sz, lim_from, lim_to, edge, in_base, from, to, strength,
+                );
+            };
+            let (p1, p2, p3, p4) = (
+                _mm_alignr_epi8::<2>(e1, e0),
+                _mm_alignr_epi8::<4>(e1, e0),
+                _mm_alignr_epi8::<6>(e1, e0),
+                _mm_alignr_epi8::<8>(e1, e0),
+            );
+            let mut t = _mm_add_epi16(
+                _mm_mullo_epi16(p2, w2),
+                _mm_mullo_epi16(_mm_add_epi16(p1, p3), w1),
+            );
+            if k[0] != 0 {
+                t = _mm_add_epi16(t, _mm_mullo_epi16(_mm_add_epi16(e0, p4), w0));
+            }
+            let filt = _mm_srli_epi16::<4>(_mm_add_epi16(t, r8));
+            let i = _mm_add_epi16(rampa, _mm_set1_epi16(c as i16));
+            let m = _mm_and_si128(_mm_cmpgt_epi16(i, alt), _mm_cmpgt_epi16(ust, i));
+            _mm_or_si128(_mm_and_si128(m, filt), _mm_andnot_si128(m, p2))
+        }};
+    }
+    if sz < 8 {
+        let v = parca!(0);
+        yaz16_kismi(out, 0, v, sz);
+        return;
+    }
+    let mut c = 0;
+    while c + 8 < sz {
+        let v = parca!(c);
+        mem::store_i16x8(mem::chunk_mut(out, c), v);
+        c += 8;
+    }
+    let v = parca!(sz - 8);
+    mem::store_i16x8(mem::chunk_mut(out, sz - 8), v);
+}
+
+/// 16 bpc kenar yukarı örneklemesi (dav1d `upsample_edge`), SSSE3 (`hsz ≤ 16`): 8 çıktı çiftlik
+/// her yarı için `[k0, k0 + 16)` penceresi ([`pencere16`]); dört dokunuş `palignr`, ara değer
+/// `(9 (b + c) − a − d + 8) >> 4` 32 bitte (her `u16` girdi için tam), `packs` + kırpma, özgün
+/// örneklerle serpiştirme. Yalnız `2·hsz − 1` kelime yazılır.
+#[target_feature(enable = "ssse3")]
+fn upsample_edge16_ssse3(
+    out: &mut [i16],
+    hsz: usize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+    bitdepth_max: i32,
+) {
+    if hsz == 0
+        || hsz > 16
+        || 2 * hsz - 1 > out.len()
+        || !(-256..=0).contains(&from)
+        || !(1..=256).contains(&to)
+        || !(0..=32767).contains(&bitdepth_max)
+    {
+        return upsample_edge_16(out, hsz, edge, in_base, from, to, bitdepth_max);
+    }
+    let n = 2 * hsz - 1;
+    let base = edge.topleft as isize + 2 * in_base;
+    let z = _mm_setzero_si128();
+    let r8 = _mm_set1_epi32(8);
+    let mx = _mm_set1_epi16(bitdepth_max as i16);
+    macro_rules! yarim {
+        ($k0:expr) => {{
+            let Some((e0, e1)) = pencere16(edge.bytes, base, $k0, from, to) else {
+                return upsample_edge_16(out, hsz, edge, in_base, from, to, bitdepth_max);
+            };
+            let (a, b, c, d) = (
+                e0,
+                _mm_alignr_epi8::<2>(e1, e0),
+                _mm_alignr_epi8::<4>(e1, e0),
+                _mm_alignr_epi8::<6>(e1, e0),
+            );
+            macro_rules! f32 {
+                ($ac:ident) => {{
+                    let bc = _mm_add_epi32($ac(b, z), $ac(c, z));
+                    let ad = _mm_add_epi32($ac(a, z), $ac(d, z));
+                    let f = _mm_sub_epi32(_mm_add_epi32(_mm_slli_epi32::<3>(bc), bc), ad);
+                    _mm_srai_epi32::<4>(_mm_add_epi32(f, r8))
+                }};
+            }
+            let f = _mm_packs_epi32(f32!(_mm_unpacklo_epi16), f32!(_mm_unpackhi_epi16));
+            let f = _mm_min_epi16(_mm_max_epi16(f, z), mx);
+            (_mm_unpacklo_epi16(b, f), _mm_unpackhi_epi16(b, f))
+        }};
+    }
+    let (o0, o1) = yarim!(-1);
+    yaz16_kismi(out, 0, o0, n);
+    if n > 8 {
+        yaz16_kismi(out, 8, o1, n - 8);
+    }
+    if n > 16 {
+        let (o2, o3) = yarim!(7);
+        yaz16_kismi(out, 16, o2, n - 16);
+        if n > 24 {
+            yaz16_kismi(out, 24, o3, n - 24);
+        }
     }
 }
 
@@ -1364,7 +1597,7 @@ fn ipred_z1_16bpc_ssse3_giris(
 ) {
     let mut top_buf = [0i16; 320];
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16::<Skaler16, 320>(&mut top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16::<Ssse3Kenar16, 320>(&mut top_buf, edge, width, height, angle, bitdepth_max);
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
 
@@ -1455,7 +1688,16 @@ pub(super) fn z2_hazirla_16<K: Kenar16>(
     let mut dx = DR_INTRA_DERIVATIVE[(180 - base_angle) >> 1] as isize;
     let upsample_left = enable && get_upsample(width + height, 180 - base_angle, is_sm);
     let upsample_above = enable && get_upsample(width + height, base_angle - 90, is_sm);
-    let mut buffer = [0i16; TMP_LEN];
+    // Dönüş değeri yerinde kurulur (tampon ayrı kurulup yapıya taşınınca 514 baytlık kopya
+    // oluşuyordu).
+    let mut z = Z2Hazirlik {
+        buffer: [0i16; TMP_LEN],
+        dx: 0,
+        dy: 0,
+        upsample_above,
+        upsample_left,
+    };
+    let buffer = &mut z.buffer;
     let base = TMP_BASE;
     let bdmax = i32::from(bitdepth_max);
 
@@ -1533,14 +1775,9 @@ pub(super) fn z2_hazirla_16<K: Kenar16>(
         }
     }
     buffer[base as usize] = read_edge_16(edge, 0) as i16;
-
-    Z2Hazirlik {
-        buffer,
-        dx,
-        dy,
-        upsample_above,
-        upsample_left,
-    }
+    z.dx = dx;
+    z.dy = dy;
+    z
 }
 
 fn ipred_z2_16bpc_ssse3(
@@ -1600,7 +1837,7 @@ fn ipred_z2_16bpc_ssse3_giris(
     max_height: usize,
     bitdepth_max: u16,
 ) {
-    let z = z2_hazirla_16::<Skaler16>(
+    let z = z2_hazirla_16::<Ssse3Kenar16>(
         edge,
         width,
         height,
@@ -1841,7 +2078,7 @@ fn ipred_z3_16bpc_ssse3_giris(
 ) {
     let mut col_buf = [0i16; 320];
     let (dy, base_inc, max_base_y) =
-        z3_hazirla_16::<Skaler16>(&mut col_buf, edge, width, height, angle, bitdepth_max);
+        z3_hazirla_16::<Ssse3Kenar16>(&mut col_buf, edge, width, height, angle, bitdepth_max);
 
     for x in (0..width).step_by(4) {
         let yp0 = (x as i32 + 1) * dy;

@@ -1178,12 +1178,16 @@ fn ipred16_z_genel_boyut_yazmac_yollari_skaler_ile_ayni() {
         x ^= x << 17;
         x
     };
-    // SSSE3 ve AVX2 gövdeleri skaler kenar hazırlığını (`Skaler16`), AVX512ICL vektör
-    // hazırlığını kullanır: üç düzey de sınanır.
-    for (isa, d) in [
-        ("ssse3", &t.ssse3),
-        ("avx2", &t.avx2),
-        ("avx512", &t.avx512),
+    // SSSE3 ve AVX2 gövdeleri SSSE3 vektör kenar hazırlığını (`Ssse3Kenar16`; kenar dilimi
+    // pencereye yetmezse skaler yol), AVX512ICL kendi vektör hazırlığını kullanır: üç düzey de
+    // sınanır. `dolgu`: kenar dilimi okuma aralığında biter (pencere sığmaz, skaler yol) ya da
+    // 64 bayt rastgele dolguyla uzar (vektör pencere yolu).
+    for (isa, d, dolgu) in [
+        ("ssse3", &t.ssse3, 0usize),
+        ("avx2", &t.avx2, 0),
+        ("avx512", &t.avx512, 0),
+        ("ssse3", &t.ssse3, 64),
+        ("avx2", &t.avx2, 64),
     ] {
         for (bit_depth, bd_max) in [(BitDepth::Ten, 1023u16), (BitDepth::Twelve, 4095u16)] {
             let simd = d.for_bit_depth(bit_depth).ipred();
@@ -1220,7 +1224,7 @@ fn ipred16_z_genel_boyut_yazmac_yollari_skaler_ile_ayni() {
                                 }) {
                                     let (back, front) =
                                         kenar_okuma_araligi(mode, w, h, angle).unwrap();
-                                    let len = (back + 1 + front) * 2;
+                                    let len = (back + 1 + front) * 2 + dolgu;
                                     let mut edge = vec![0u8; len];
                                     for c in edge.as_chunks_mut::<2>().0 {
                                         *c = ((rnd() >> 20) as u16 & bd_max).to_le_bytes();
@@ -1254,7 +1258,7 @@ fn ipred16_z_genel_boyut_yazmac_yollari_skaler_ile_ayni() {
                                     );
                                     assert_eq!(
                                         out_a, out_b,
-                                        "{isa} {mode:?} {w}x{h} {bit_depth:?} angle={angle} mw={mw} mh={mh}"
+                                        "{isa} dolgu={dolgu} {mode:?} {w}x{h} {bit_depth:?} angle={angle} mw={mw} mh={mh}"
                                     );
                                 }
                             }
