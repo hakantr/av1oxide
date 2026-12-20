@@ -1724,6 +1724,160 @@ fn ipred_z1_16bpc_ssse3_giris(
     }
 }
 
+/// z2 4×4 karosunun sol sütunu: sütun `c` (`x0 + c`) için satır `y0`'ın sol dizini
+/// `li0 = sol − ((−(x0 + c + 1)·dy) >> 6) − y0·ys`; `[li0 − 7, li0]` tek 16 baytlık yüklemeyle
+/// okunur, `pshufb` (`maske`) dört satırın `(v0, v1)` çiftlerini `[v0 r0..r3 | v1 r0..r3]`
+/// düzenine koyar. Sütunda soldan okuyan şerit yoksa dizin tampon içine kırpılır (değer kullanılmaz).
+macro_rules! z2_sol_sutun {
+    ($buf:expr, $son:expr, $sol:expr, $dy:expr, $xc:expr, $yoff:expr, $maske:expr) => {{
+        let li0: isize = $sol - ((-(($xc) as isize + 1) * $dy) >> 6) - $yoff;
+        let s = (li0 - 7).clamp(0, $son) as usize;
+        core::arch::x86_64::_mm_shuffle_epi8(
+            $crate::dsp::x86::mem::load_i16x8($crate::dsp::x86::mem::chunk($buf, s)),
+            $maske,
+        )
+    }};
+}
+
+/// z2 4×4 karosunun üst satırı: `taban + bx` konumundan tek 16 baytlık yükleme, `pshufb`
+/// (`maske`) `[v0 c0..c3 | v1 c0..c3]` düzenini kurar (`inc = 2`'de çift/tek ayrımı). Satırda
+/// üstten okuyan şerit yoksa dizin tampon içine kırpılır (değer kullanılmaz).
+macro_rules! z2_ust_satir {
+    ($buf:expr, $son:expr, $taban:expr, $bx:expr, $maske:expr) => {{
+        let s = ($taban + $bx).clamp(0, $son) as usize;
+        core::arch::x86_64::_mm_shuffle_epi8(
+            $crate::dsp::x86::mem::load_i16x8($crate::dsp::x86::mem::chunk($buf, s)),
+            $maske,
+        )
+    }};
+}
+
+/// 16 bpc z2'nin 4×4 karosu (dav1d `ipred_z2` w4/w8 yöntemi): `y0..y0 + 4` satırları ×
+/// `x0..x0 + 4` sütunları birlikte, yalnız SSSE3 komutlarıyla (SSSE3 ve AVX2 gövdeleri ortak).
+/// Üst katkı satır başına bir yükleme + `pshufb`; sol katkı sütun başına bir yükleme + `pshufb`
+/// ve 4×4 kelime devriği. Sütun kesirleri yazmaçta, sol dizinleri skaler hesaplanır (yığın dizisi
+/// ve öğe öğe toplama yok). Şerit `(r, c)` `taban_x(r) + c·inc ≥ 0` ise üstten, değilse soldan
+/// (skaler gövdeyle aynı kural); karonun tamamı üstten ya da soldan ise öbür yol atlanır.
+/// Kullanılan şeritlerin yüklemeleri her zaman tamponun içindedir (üst: `taban_x ≥ −3·inc`;
+/// sol: `li0 ∈ [taban − 2h − 2, taban + 6]`), kullanılmayanların dizinleri kırpılır.
+/// Argümanlar: `xpos` satır `y0`'ın `xpos`'u, `inc` 1/2 (üst yukarı örnekleme), `ys` 1/2 (sol
+/// yukarı örnekleme), `sol` = `taban − 1 − ul`.
+macro_rules! z2_karo4 {
+    ($dst:expr, $ds:expr, $buf:expr, $taban:expr, $y0:expr, $x0:expr, $xpos:expr, $dx:expr,
+     $dy:expr, $inc:expr, $ys:expr, $sol:expr) => {{
+        use core::arch::x86_64 as x;
+        use $crate::dsp::x86::mem;
+        let dst: &mut [u8] = &mut *$dst;
+        let (ds, buf, taban): (usize, &[i16], isize) = ($ds, $buf, $taban);
+        let (y0, x0, xpos, dx, dy): (usize, usize, isize, isize, isize) = ($y0, $x0, $xpos, $dx, $dy);
+        let (inc, ys, sol): (isize, isize, isize) = ($inc, $ys, $sol);
+        let son = buf.len() as isize - 8;
+        let xc = x0 as isize * inc;
+        let xp = [xpos, xpos - dx, xpos - 2 * dx, xpos - 3 * dx];
+        let bx = [
+            (xp[0] >> 6) + xc,
+            (xp[1] >> 6) + xc,
+            (xp[2] >> 6) + xc,
+            (xp[3] >> 6) + xc,
+        ];
+        // `xpos` satırdan satıra azalır: en küçük taban son satırda, en büyüğü ilk satırda.
+        let tum_ust = bx[3] >= 0;
+        let tum_sol = bx[0] + 3 * inc < 0;
+        let sifir = x::_mm_setzero_si128();
+        let (u01, u23) = if tum_sol {
+            (sifir, sifir)
+        } else {
+            let m = if inc == 1 {
+                x::_mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 2, 3, 4, 5, 6, 7, 8, 9)
+            } else {
+                x::_mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15)
+            };
+            let s0 = $crate::dsp::x86::ipred16_ssse3::z2_ust_satir!(buf, son, taban, bx[0], m);
+            let s1 = $crate::dsp::x86::ipred16_ssse3::z2_ust_satir!(buf, son, taban, bx[1], m);
+            let s2 = $crate::dsp::x86::ipred16_ssse3::z2_ust_satir!(buf, son, taban, bx[2], m);
+            let s3 = $crate::dsp::x86::ipred16_ssse3::z2_ust_satir!(buf, son, taban, bx[3], m);
+            let f = [
+                ((xp[0] & 0x3E) as i16) << 9,
+                ((xp[1] & 0x3E) as i16) << 9,
+                ((xp[2] & 0x3E) as i16) << 9,
+                ((xp[3] & 0x3E) as i16) << 9,
+            ];
+            let f01 = x::_mm_setr_epi16(f[0], f[0], f[0], f[0], f[1], f[1], f[1], f[1]);
+            let f23 = x::_mm_setr_epi16(f[2], f[2], f[2], f[2], f[3], f[3], f[3], f[3]);
+            let (a01, b01) = (x::_mm_unpacklo_epi64(s0, s1), x::_mm_unpackhi_epi64(s0, s1));
+            let (a23, b23) = (x::_mm_unpacklo_epi64(s2, s3), x::_mm_unpackhi_epi64(s2, s3));
+            (
+                x::_mm_add_epi16(a01, x::_mm_mulhrs_epi16(x::_mm_sub_epi16(b01, a01), f01)),
+                x::_mm_add_epi16(a23, x::_mm_mulhrs_epi16(x::_mm_sub_epi16(b23, a23), f23)),
+            )
+        };
+        let (l01, l23) = if tum_ust {
+            (sifir, sifir)
+        } else {
+            let m = if ys == 1 {
+                x::_mm_setr_epi8(14, 15, 12, 13, 10, 11, 8, 9, 12, 13, 10, 11, 8, 9, 6, 7)
+            } else {
+                x::_mm_setr_epi8(14, 15, 10, 11, 6, 7, 2, 3, 12, 13, 8, 9, 4, 5, 0, 1)
+            };
+            let yoff = y0 as isize * ys;
+            let p0 = $crate::dsp::x86::ipred16_ssse3::z2_sol_sutun!(buf, son, sol, dy, x0, yoff, m);
+            let p1 = $crate::dsp::x86::ipred16_ssse3::z2_sol_sutun!(buf, son, sol, dy, x0 + 1, yoff, m);
+            let p2 = $crate::dsp::x86::ipred16_ssse3::z2_sol_sutun!(buf, son, sol, dy, x0 + 2, yoff, m);
+            let p3 = $crate::dsp::x86::ipred16_ssse3::z2_sol_sutun!(buf, son, sol, dy, x0 + 3, yoff, m);
+            // Sütun düzeni → satır düzeni (4×4 kelime devriği, `v0` ve `v1` yarıları birlikte).
+            let t0 = x::_mm_unpacklo_epi16(p0, p1);
+            let t1 = x::_mm_unpacklo_epi16(p2, p3);
+            let t2 = x::_mm_unpackhi_epi16(p0, p1);
+            let t3 = x::_mm_unpackhi_epi16(p2, p3);
+            let (a01, a23) = (x::_mm_unpacklo_epi32(t0, t1), x::_mm_unpackhi_epi32(t0, t1));
+            let (b01, b23) = (x::_mm_unpacklo_epi32(t2, t3), x::_mm_unpackhi_epi32(t2, t3));
+            // Sütun kesri `((−(x + 1)·dy) & 0x3E) << 9` (satırdan bağımsız); alt 6 bit için
+            // 16 bitlik çarpım yeter.
+            let xs = x::_mm_add_epi16(
+                x::_mm_setr_epi16(1, 2, 3, 4, 1, 2, 3, 4),
+                x::_mm_set1_epi16(x0 as i16),
+            );
+            let af = x::_mm_slli_epi16::<9>(x::_mm_and_si128(
+                x::_mm_mullo_epi16(xs, x::_mm_set1_epi16(-(dy as i16))),
+                x::_mm_set1_epi16(0x3E),
+            ));
+            (
+                x::_mm_add_epi16(a01, x::_mm_mulhrs_epi16(x::_mm_sub_epi16(b01, a01), af)),
+                x::_mm_add_epi16(a23, x::_mm_mulhrs_epi16(x::_mm_sub_epi16(b23, a23), af)),
+            )
+        };
+        let (o01, o23) = if tum_ust {
+            (u01, u23)
+        } else if tum_sol {
+            (l01, l23)
+        } else {
+            let ci = x::_mm_mullo_epi16(
+                x::_mm_setr_epi16(0, 1, 2, 3, 0, 1, 2, 3),
+                x::_mm_set1_epi16(inc as i16),
+            );
+            let b = bx.map(|v| v as i16);
+            let m01 = x::_mm_cmpgt_epi16(
+                sifir,
+                x::_mm_add_epi16(ci, x::_mm_setr_epi16(b[0], b[0], b[0], b[0], b[1], b[1], b[1], b[1])),
+            );
+            let m23 = x::_mm_cmpgt_epi16(
+                sifir,
+                x::_mm_add_epi16(ci, x::_mm_setr_epi16(b[2], b[2], b[2], b[2], b[3], b[3], b[3], b[3])),
+            );
+            (
+                x::_mm_or_si128(x::_mm_and_si128(m01, l01), x::_mm_andnot_si128(m01, u01)),
+                x::_mm_or_si128(x::_mm_and_si128(m23, l23), x::_mm_andnot_si128(m23, u23)),
+            )
+        };
+        let r0 = y0 * ds + 2 * x0;
+        mem::store_u8x8(mem::chunk_mut(dst, r0), o01);
+        mem::store_u8x8(mem::chunk_mut(dst, r0 + ds), x::_mm_bsrli_si128::<8>(o01));
+        mem::store_u8x8(mem::chunk_mut(dst, r0 + 2 * ds), o23);
+        mem::store_u8x8(mem::chunk_mut(dst, r0 + 3 * ds), x::_mm_bsrli_si128::<8>(o23));
+    }};
+}
+pub(super) use {z2_karo4, z2_sol_sutun, z2_ust_satir};
+
 pub(super) struct Z2Hazirlik {
     pub buffer: [i16; TMP_LEN],
     pub dx: isize,
@@ -1925,6 +2079,32 @@ fn ipred_z2_16bpc_ssse3_giris(
     let y_step = 1usize << u32::from(z.upsample_left);
     let left = base - (1 + isize::from(z.upsample_left));
     let mut xpos = ((1 + isize::from(z.upsample_above)) << 6) - z.dx;
+    if width <= 8 {
+        // w ∈ {4, 8}: 4×4 karolar, dört satır birlikte ([`z2_karo4`]).
+        let mut xp = xpos;
+        for y0 in (0..height).step_by(4) {
+            let mut x0 = 0;
+            while x0 < width {
+                z2_karo4!(
+                    dst,
+                    dst_stride,
+                    &z.buffer,
+                    base,
+                    y0,
+                    x0,
+                    xp,
+                    z.dx,
+                    z.dy,
+                    base_inc_x,
+                    y_step as isize,
+                    left
+                );
+                x0 += 4;
+            }
+            xp -= 4 * z.dx;
+        }
+        return;
+    }
     let shuf = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
 
     let mut left_idx0 = [0usize; 64];

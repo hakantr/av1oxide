@@ -58,7 +58,8 @@ use crate::dsp::ipred::{
 use crate::dsp::ipred_tables::{FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
     Ssse3Kenar16, Z2Hazirlik, angular_kontrol_16, cfl_ac_kontrol_16, cfl_pred_kontrol_16,
-    hizli_4x4_16, pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16, z3_hazirla_16,
+    hizli_4x4_16, pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16, z2_karo4,
+    z3_hazirla_16,
 };
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -1372,6 +1373,32 @@ fn ipred_z2_16bpc_avx2_giris(
     let y_step = 1usize << u32::from(z.upsample_left);
     let left = base - (1 + isize::from(z.upsample_left));
     let mut xpos = ((1 + isize::from(z.upsample_above)) << 6) - z.dx;
+    if width <= 8 {
+        // w ∈ {4, 8}: 4×4 karolar, dört satır birlikte ([`z2_karo4`]).
+        let mut xp = xpos;
+        for y0 in (0..height).step_by(4) {
+            let mut x0 = 0;
+            while x0 < width {
+                z2_karo4!(
+                    dst,
+                    dst_stride,
+                    &z.buffer,
+                    base,
+                    y0,
+                    x0,
+                    xp,
+                    z.dx,
+                    z.dy,
+                    base_inc_x,
+                    y_step as isize,
+                    left
+                );
+                x0 += 4;
+            }
+            xp -= 4 * z.dx;
+        }
+        return;
+    }
     let shuf = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
 
     let mut left_idx0 = [0usize; 64];
