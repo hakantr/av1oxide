@@ -30,10 +30,12 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_madd_epi16,
-    _mm_max_epi16, _mm_min_epi16, _mm_or_si128, _mm_packs_epi32, _mm_set1_epi16, _mm_set1_epi32,
-    _mm_setzero_si128, _mm_slli_epi32, _mm_srai_epi32, _mm_sub_epi32, _mm_unpackhi_epi16,
-    _mm_unpacklo_epi16,
+    __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_cvtsi64_si128,
+    _mm_extract_epi16, _mm_madd_epi16, _mm_max_epi16, _mm_min_epi16, _mm_mul_epu32,
+    _mm_mulhi_epu16, _mm_mullo_epi16, _mm_or_si128, _mm_packs_epi32, _mm_set1_epi16,
+    _mm_set1_epi32, _mm_setr_epi16, _mm_setzero_si128, _mm_shuffle_epi32, _mm_slli_epi32,
+    _mm_srai_epi32, _mm_srli_epi32, _mm_srli_epi64, _mm_sub_epi32, _mm_unpackhi_epi16,
+    _mm_unpacklo_epi16, _mm_unpacklo_epi32,
 };
 
 use crate::cpu::Ssse3Token;
@@ -404,6 +406,23 @@ struct Ctx<'a> {
     edges: LrEdgeFlags,
 }
 
+/// `pad[3 + x] = src[off + 2x ..][..2]` (`x < n`, küçük sonlu u16): 8'li gruplar 16 baytlık
+/// yükleme/saklamayla (u16 LE baytları i16 sözcükleriyle aynı bit düzenindedir), kalan skaler.
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn kopya_u16(pad: &mut [i16; PAD_CAP], src: &[u8], off: usize, n: usize) {
+    let mut x = 0usize;
+    while x + 8 <= n {
+        let v = mem::load_u8x16(mem::chunk::<u8, 16>(src, off + x * 2));
+        mem::store_i16x8(mem::chunk_mut::<i16, 8>(pad, 3 + x), v);
+        x += 8;
+    }
+    while x < n {
+        pad[3 + x] = read_u16_le(src, off + x * 2);
+        x += 1;
+    }
+}
+
 #[inline(always)]
 fn read_u16_le(buf: &[u8], off: usize) -> i16 {
     u16::from_le_bytes([buf[off], buf[off + 1]]) as i16
@@ -418,7 +437,8 @@ impl Ctx<'_> {
     /// Kaynak satırı yığın üzerindeki `pad[0..w + 6]` tamponuna sınır-güvenli olarak
     /// kopyalar (`pad[3 + x] = src[x]`, sol kenar `pad[3 - reach .. 3]`, sağ kenar `pad[3 + w .. 3 + w + reach]`).
     /// Sözleşmenin izin verdiği baytların dışına **hiçbir zaman** dokunmaz (`0` over-read).
-    #[inline(always)]
+    #[target_feature(enable = "ssse3")]
+    #[inline]
     fn stage_row(&self, dst: &[u8], row: RowRef, reach: usize, pad: &mut [i16; PAD_CAP]) {
         let w = self.w;
         let have_left = self.edges.contains(LrEdgeFlags::HAVE_LEFT);
@@ -428,9 +448,7 @@ impl Ctx<'_> {
         match row {
             RowRef::Main(r) => {
                 let base = r * self.stride;
-                for x in 0..w + rreach {
-                    pad[3 + x] = read_u16_le(dst, base + x * 2);
-                }
+                kopya_u16(pad, dst, base, w + rreach);
                 if have_left {
                     let lbase = r * 8;
                     for k in (4 - reach)..4 {
@@ -450,9 +468,7 @@ impl Ctx<'_> {
                     let off = base - (lreach - x) * 2;
                     pad[3 - lreach + x] = read_u16_le(self.lpf, off);
                 }
-                for x in 0..w + rreach {
-                    pad[3 + x] = read_u16_le(self.lpf, base + x * 2);
-                }
+                kopya_u16(pad, self.lpf, base, w + rreach);
                 if !have_left {
                     let p0 = pad[3];
                     for k in 0..reach {
@@ -1006,8 +1022,32 @@ fn calc_row_ab_ssse3<const IS_5X5: bool, const BPC: u32>(
     // `a = (Σx² + (1 << 2(BPC−8)) / 2) >> 2(BPC−8)`, `b = (Σx + (1 << (BPC−8)) / 2) >> (BPC−8)`.
     let ya = _mm_set1_epi32(if BPC == 12 { 128 } else { 8 });
     let yb = _mm_set1_epi32(if BPC == 12 { 8 } else { 2 });
-    let one_by_x: u32 = if IS_5X5 { 164 } else { 455 };
+    let one_by_x: i16 = if IS_5X5 { 164 } else { 455 };
     let cols = w + 2;
+    let vs = _mm_set1_epi32(s as i32);
+    let vob = _mm_set1_epi16(one_by_x);
+    let c19 = _mm_set1_epi32(1 << 19);
+    let c11 = _mm_set1_epi32(1 << 11);
+    let c255 = _mm_set1_epi16(255);
+    let zero = _mm_setzero_si128();
+    // `a·b`'nin dört u32 şeritte düşük 32 biti (SSE2 `pmuludq` çifti; SSE4.1 `pmulld` yok).
+    macro_rules! mul_lo32 {
+        ($a:expr, $b:expr) => {{
+            let (a, b) = ($a, $b);
+            let cift = _mm_mul_epu32(a, b);
+            let tek = _mm_mul_epu32(_mm_srli_epi64::<32>(a), _mm_srli_epi64::<32>(b));
+            _mm_unpacklo_epi32(
+                _mm_shuffle_epi32::<0b1000>(cift),
+                _mm_shuffle_epi32::<0b1000>(tek),
+            )
+        }};
+    }
+    // `SGR_X_BY_X[z]` (z ≤ 255, `pextrw`).
+    macro_rules! xx {
+        ($v:expr, $k:literal) => {
+            i16::from(SGR_X_BY_X[(_mm_extract_epi16::<$k>($v) & 255) as usize])
+        };
+    }
 
     let mut i = 0usize;
     while i < cols {
@@ -1060,22 +1100,39 @@ fn calc_row_ab_ssse3<const IS_5X5: bool, const BPC: u32>(
         let p0 = _mm_andnot_si128(_mm_srai_epi32::<31>(d0), d0);
         let p1 = _mm_andnot_si128(_mm_srai_epi32::<31>(d1), d1);
 
-        let mut p_arr = [0i32; 8];
-        store_i32x4(mem::chunk_mut::<i32, 4>(&mut p_arr, 0), p0);
-        store_i32x4(mem::chunk_mut::<i32, 4>(&mut p_arr, 4), p1);
-
-        for k in 0..8 {
-            let p = p_arr[k] as u32;
-            let z = p.wrapping_mul(s).wrapping_add(1 << 19) >> 20;
-            let x = u32::from(SGR_X_BY_X[z.min(255) as usize]);
-            let bb_val = bb[i + k] as u32;
-            aa[i + k] = (x
-                .wrapping_mul(bb_val)
-                .wrapping_mul(one_by_x)
-                .wrapping_add(1 << 11)
-                >> 12) as i32;
-            bb[i + k] = x as i32;
-        }
+        // z = (p·s + 2¹⁹) >> 20 (u32 sarmalı, skalerle aynı): düşük 32 bit `_mm_mul_epu32` çiftiyle.
+        let z0 = _mm_srli_epi32::<20>(_mm_add_epi32(mul_lo32!(p0, vs), c19));
+        let z1 = _mm_srli_epi32::<20>(_mm_add_epi32(mul_lo32!(p1, vs), c19));
+        // z ≤ 2³² >> 20 = 4095: i16'ya doymadan paketlenir, `min(z, 255)` sözcükte.
+        let z16 = _mm_min_epi16(_mm_packs_epi32(z0, z1), c255);
+        let x16 = _mm_setr_epi16(
+            xx!(z16, 0),
+            xx!(z16, 1),
+            xx!(z16, 2),
+            xx!(z16, 3),
+            xx!(z16, 4),
+            xx!(z16, 5),
+            xx!(z16, 6),
+            xx!(z16, 7),
+        );
+        // x·one_by_x ≤ 255·455 < 2¹⁷: 16 bit çarpımın alt/üst yarısından 32 bit.
+        let xo_l = _mm_mullo_epi16(x16, vob);
+        let xo_h = _mm_mulhi_epu16(x16, vob);
+        let xo0 = _mm_unpacklo_epi16(xo_l, xo_h);
+        let xo1 = _mm_unpackhi_epi16(xo_l, xo_h);
+        // aa = (x·one_by_x·b + 2¹¹) >> 12 (u32 sarmalı, mantıksal kaydırma).
+        let a_out0 = _mm_srli_epi32::<12>(_mm_add_epi32(mul_lo32!(xo0, b_raw0), c11));
+        let a_out1 = _mm_srli_epi32::<12>(_mm_add_epi32(mul_lo32!(xo1, b_raw1), c11));
+        store_i32x4(mem::chunk_mut::<i32, 4>(aa, i), a_out0);
+        store_i32x4(mem::chunk_mut::<i32, 4>(aa, i + 4), a_out1);
+        store_i32x4(
+            mem::chunk_mut::<i32, 4>(bb, i),
+            _mm_unpacklo_epi16(x16, zero),
+        );
+        store_i32x4(
+            mem::chunk_mut::<i32, 4>(bb, i + 4),
+            _mm_unpackhi_epi16(x16, zero),
+        );
         i += 8;
     }
 }
@@ -1250,13 +1307,14 @@ fn finish_filter_row1_ssse3<const K: usize>(
             _mm_add_epi32(_mm_slli_epi32::<1>(a_diag), a_diag),
         );
 
-        let src_arr = [
-            i32::from(read_u16_le(dst, row_off + i * 2)),
-            i32::from(read_u16_le(dst, row_off + (i + 1) * 2)),
-            i32::from(read_u16_le(dst, row_off + (i + 2) * 2)),
-            i32::from(read_u16_le(dst, row_off + (i + 3) * 2)),
-        ];
-        let v_src = load_i32x4(&src_arr);
+        // 4 piksel tek 8 baytlık yüklemeyle (yığın dizisi + 4 skaler okuma yerine).
+        let v_src = _mm_unpacklo_epi16(
+            _mm_cvtsi64_si128(i64::from_le_bytes(*mem::chunk::<u8, 8>(
+                dst,
+                row_off + i * 2,
+            ))),
+            _mm_setzero_si128(),
+        );
         // a_coef ≤ 255·32 = 8160 ve v_src ≤ 4095 (12 bpc) i16'ya sığar: _mm_madd_epi16 tam çarpım verir.
         // b_acc ≤ 32·((255·25·4095·164 + 2¹¹) >> 12) < 2³¹; sonuç |t| < 2¹⁷.
         let prod = _mm_madd_epi16(a_coef, v_src);
@@ -1336,13 +1394,14 @@ fn finish_filter2_ssse3(
             _mm_add_epi32(_mm_slli_epi32::<2>(a_side), a_side),
         );
 
-        let src_arr = [
-            i32::from(read_u16_le(dst, row0_off + i * 2)),
-            i32::from(read_u16_le(dst, row0_off + (i + 1) * 2)),
-            i32::from(read_u16_le(dst, row0_off + (i + 2) * 2)),
-            i32::from(read_u16_le(dst, row0_off + (i + 3) * 2)),
-        ];
-        let v_src = load_i32x4(&src_arr);
+        // 4 piksel tek 8 baytlık yüklemeyle (yığın dizisi + 4 skaler okuma yerine).
+        let v_src = _mm_unpacklo_epi16(
+            _mm_cvtsi64_si128(i64::from_le_bytes(*mem::chunk::<u8, 8>(
+                dst,
+                row0_off + i * 2,
+            ))),
+            _mm_setzero_si128(),
+        );
         let prod = _mm_madd_epi16(a_coef, v_src);
         let res = _mm_srai_epi32::<9>(_mm_add_epi32(_mm_sub_epi32(b_acc, prod), c256));
         store_i32x4(mem::chunk_mut::<i32, 4>(tmp0, i), res);
@@ -1384,13 +1443,14 @@ fn finish_filter2_ssse3(
             _mm_add_epi32(_mm_slli_epi32::<2>(a_side), a_side),
         );
 
-        let src_arr = [
-            i32::from(read_u16_le(dst, row1_off + i * 2)),
-            i32::from(read_u16_le(dst, row1_off + (i + 1) * 2)),
-            i32::from(read_u16_le(dst, row1_off + (i + 2) * 2)),
-            i32::from(read_u16_le(dst, row1_off + (i + 3) * 2)),
-        ];
-        let v_src = load_i32x4(&src_arr);
+        // 4 piksel tek 8 baytlık yüklemeyle (yığın dizisi + 4 skaler okuma yerine).
+        let v_src = _mm_unpacklo_epi16(
+            _mm_cvtsi64_si128(i64::from_le_bytes(*mem::chunk::<u8, 8>(
+                dst,
+                row1_off + i * 2,
+            ))),
+            _mm_setzero_si128(),
+        );
         let prod = _mm_madd_epi16(a_coef, v_src);
         let res = _mm_srai_epi32::<8>(_mm_add_epi32(_mm_sub_epi32(b_acc, prod), c128));
         store_i32x4(mem::chunk_mut::<i32, 4>(tmp1, i), res);
