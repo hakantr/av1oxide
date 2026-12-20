@@ -1791,50 +1791,6 @@ fn find_dir16_avx2(img: &[u8], stride: usize, shift: i32) -> CdefDirResult {
     ])
 }
 
-/// 16 bpc tap seçme maskeleri, sütun kayması `s = b + 2 ∈ [0, 4]`; her 128 bit
-/// yarıda aynı. Pencere = sanal satırın (`W = 8`: `lo ‖ hi`, 12 piksel;
-/// `W = 4`: tek yazmaç, 8 piksel) `s .. s+7` (`W = 8`) ya da `s .. s+3`
-/// (`W = 4`) pikselleri. `parca`: `W = 8` → 0 = `lo`'dan, 1 = `hi`'dan; `W = 4`
-/// → 0 = çıktının alt yarısı (lane 0..3), 1 = üst yarısı (lane 4..7). Seçilmeyen
-/// lane `0x8080` (→ 0); iki parçanın `or`'u pencereyi verir.
-pub(super) const fn sel16_table(w: usize, parca: usize) -> [[i16; 16]; 8] {
-    let mut t = [[0i16; 16]; 8];
-    let mut s = 0;
-    while s < 5 {
-        let mut half = 0;
-        while half < 2 {
-            let mut x = 0;
-            while x < 8 {
-                let src: i32 = if w == 8 {
-                    let p = (s + x) as i32;
-                    if parca == 0 {
-                        if p < 8 { p } else { -1 }
-                    } else if p >= 8 {
-                        p - 8
-                    } else {
-                        -1
-                    }
-                } else if parca == 0 {
-                    if x < 4 { (s + x) as i32 } else { -1 }
-                } else if x >= 4 {
-                    (s + x - 4) as i32
-                } else {
-                    -1
-                };
-                t[s][half * 8 + x] = if src < 0 {
-                    0x8080u16 as i16
-                } else {
-                    ((2 * src) | ((2 * src + 1) << 8)) as u16 as i16
-                };
-                x += 1;
-            }
-            half += 1;
-        }
-        s += 1;
-    }
-    t
-}
-
 /// 16 bpc CDEF filtresi (AVX2) — dav1d `cdef_filter_block_c` ile bit-exact.
 ///
 /// Güvenli `#[target_feature]` işlevidir; çağıranın sözleşmesi
@@ -1926,10 +1882,6 @@ pub(super) const TAPS16: [[Tap; 12]; 8] = {
     }
     t
 };
-
-/// 16 bpc kaynak dizilerinin boyutu: 2'nin kuvveti, dizin `& (N16 − 1)` ile
-/// sınır denetimsiz (`MAX_ROWS = 12 ≤ 16`).
-pub(super) const N16: usize = 16;
 
 /// 16 bpc dolgu pikseli (komşu yok): `0x8000`. Geçerli piksel `0 ..= 4095`
 /// iken `p − px` sarmalı `|d| ≥ 28 673` verir; `damping ≤ 10` ve

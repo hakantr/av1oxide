@@ -54,8 +54,8 @@
 #![allow(unsafe_code)]
 
 use super::cdef::{
-    DIR_AB, MAX_ROWS, N16, TAPS16, Tap, UV_DIR422, ilog2, pencere_tamam, satir_penceresi,
-    sel_table, sel16_table, yedek2,
+    DIR_AB, MAX_ROWS, TAPS16, Tap, UV_DIR422, ilog2, pencere_tamam, satir_penceresi, sel_table,
+    yedek2,
 };
 use super::cdef_avx512::{Sb420Durum, Sb420Par, Sb420Say};
 use super::mem::{chunk, chunk_mut, load_u8x16, store_u8x4, store_u8x8, store_u8x16};
@@ -65,16 +65,17 @@ use crate::dsp::cdef::{
     CdefFilterParams, DIR_CENTER_WEIGHT, DIV_TABLE, adjust_strength,
 };
 use core::arch::x86_64::{
-    __m128i, _mm_abs_epi16, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128,
-    _mm_bslli_si128, _mm_bsrli_si128, _mm_castsi128_ps, _mm_cmpeq_epi32, _mm_cmpgt_epi16,
-    _mm_cmpgt_epi32, _mm_cvtepu8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_hadd_epi16,
-    _mm_hadd_epi32, _mm_insert_epi16, _mm_insert_epi32, _mm_madd_epi16, _mm_max_epi16,
-    _mm_max_epu32, _mm_min_epi16, _mm_min_epu16, _mm_movemask_ps, _mm_mul_epu32, _mm_mulhrs_epi16,
-    _mm_mullo_epi16, _mm_mullo_epi32, _mm_or_si128, _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi8,
-    _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16,
-    _mm_slli_epi16, _mm_slli_si128, _mm_srai_epi16, _mm_srl_epi16, _mm_srli_epi16, _mm_srli_epi64,
-    _mm_srli_si128, _mm_sub_epi16, _mm_subs_epu16, _mm_unpackhi_epi16, _mm_unpacklo_epi8,
-    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+    __m128i, _mm_abs_epi16, _mm_add_epi16, _mm_add_epi32, _mm_alignr_epi8, _mm_and_si128,
+    _mm_andnot_si128, _mm_bslli_si128, _mm_bsrli_si128, _mm_castsi128_ps, _mm_cmpeq_epi32,
+    _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cvtepu8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
+    _mm_hadd_epi16, _mm_hadd_epi32, _mm_insert_epi16, _mm_insert_epi32, _mm_madd_epi16,
+    _mm_max_epi16, _mm_max_epu32, _mm_min_epi16, _mm_min_epu16, _mm_movemask_ps, _mm_mul_epu32,
+    _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_mullo_epi32, _mm_or_si128, _mm_set1_epi16,
+    _mm_set1_epi32, _mm_setr_epi8, _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8,
+    _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16, _mm_slli_si128, _mm_srai_epi16,
+    _mm_srl_epi16, _mm_srli_epi16, _mm_srli_epi64, _mm_srli_si128, _mm_sub_epi16, _mm_subs_epu16,
+    _mm_unpackhi_epi16, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
+    _mm_unpacklo_epi64,
 };
 
 /// `s[off..off+N]` küçük sonlu tamsayısı (denetimli dizi referansıyla).
@@ -106,11 +107,6 @@ pub(super) const SEL8: [[u8; 16]; 5] = alt_yari(sel_table(8, false));
 pub(super) const VSEL8: [[u8; 16]; 5] = alt_yari(sel_table(8, true));
 pub(super) const SEL4: [[u8; 16]; 5] = alt_yari(sel_table(4, false));
 pub(super) const VSEL4: [[u8; 16]; 5] = alt_yari(sel_table(4, true));
-/// 16 bpc seçme maskeleri ([`sel16_table`]): `A` = birinci yazmaç, `B` = ikinci.
-pub(super) const SEL16_8A: [[u8; 16]; 8] = alt_yari(sel16_table(8, 0));
-pub(super) const SEL16_8B: [[u8; 16]; 8] = alt_yari(sel16_table(8, 1));
-pub(super) const SEL16_4A: [[u8; 16]; 8] = alt_yari(sel16_table(4, 0));
-pub(super) const SEL16_4B: [[u8; 16]; 8] = alt_yari(sel16_table(4, 1));
 
 // ---------------------------------------------------------------------------
 // Belirteçli yuva işaretçileri
@@ -783,36 +779,194 @@ macro_rules! filter8_govdesi {
     };
 }
 
-/// 16 bpc `fb`: `W = 8` yazmaç çifti = bir satır (`lo` sütun −2..5, `hi`
-/// 6..9); `W = 4` = iki satır (birinci yazmaç satır `y`, ikinci `y+1`).
-macro_rules! filter16_govdesi {
-    ($tf:literal) => {
-        /// 16 bpc kenar satırı: `(lo, hi)`; `W = 4` iken `hi` = 0.
-        #[target_feature(enable = $tf)]
-        #[inline]
-        fn edge_row16<const W: usize>(s: &[u8], o: usize) -> (__m128i, __m128i) {
-            let lo = load_u8x16(chunk(s, o));
-            if W == 8 {
-                (lo, _mm_cvtsi64_si128(le!(i64, 8, s, o + 16)))
-            } else {
-                (lo, _mm_setzero_si128())
+/// 16 bpc kenar dolgusu (`0xC000`, işaretli −16 384). Eksik kenar pikseli
+/// bununla doldurulur; tap katkısı 0 olur ve kırpma aralığını değiştirmez:
+///
+/// - `d = p − px ∈ [−20 479, −16 384]` (`px ≤ 4095`; taşma yok, `|d|` hiç
+///   `0x8000` olmaz, `pminsw` güvenli). `damping ≤ 10` ve `u = ilog2(eşik)` için
+///   `|d| >> max(damping − u, 0) ≥ 2^(4+u) > eşik`: `constrain` = 0.
+/// - İşaretli en büyükte (`pmaxsw`) en küçük, işaretsiz en küçükte en büyük
+///   değerdir. SSSE3'te `pminuw` yoktur; MINMAX en küçüğü `a − psubusw(a, b)`.
+///
+/// AVX2 gövdesinin `0x8000` dolgusu burada kullanılamaz: `px = 0` iken
+/// `|d| = 0x8000` olur ve işaretli `pminsw` onu seçer.
+const DOLGU16S: i16 = -16384;
+/// İki dolgu pikseli (`left` sütunu yerine, 32 bit).
+const DOLGU16S_2: u32 = 0xC000_C000;
+
+/// Bir tapın `constrain` katkısı (dav1d `src/cdef_tmpl.c:37-42`); `$mm`
+/// (MINMAX) iken `$minv` (işaretsiz) / `$maxv` (işaretli) güncellenir.
+macro_rules! katki16 {
+    ($p:expr, $px:expr, $thr:expr, $cnt:expr, $mm:expr, $minv:ident, $maxv:ident) => {{
+        let p: __m128i = $p;
+        let d = _mm_sub_epi16(p, $px);
+        let ad = _mm_abs_epi16(d);
+        let c = _mm_min_epi16(ad, _mm_subs_epu16($thr, _mm_srl_epi16(ad, $cnt)));
+        if $mm {
+            $minv = _mm_sub_epi16($minv, _mm_subs_epu16($minv, p));
+            $maxv = _mm_max_epi16(p, $maxv);
+        }
+        _mm_sign_epi16(c, d)
+    }};
+}
+
+/// Bir satır grubunun süzgeç sonucu. `$pen!(o)` tampon konumu `o`'daki tap
+/// penceresini okur; `$taban` grubun tap satırı 0'ının konumu, `$merkez`
+/// merkez pikselin kayması, `$ofs[i]` tap `i`'nin kayması.
+///
+/// `i16` aritmetiği yeterlidir: `|constrain| ≤ eşik` (12 bit'te birincil
+/// ≤ 240, ikincil ≤ 64), `|sum| ≤ 12·240 + 12·64 = 3 648`.
+macro_rules! grup16 {
+    ($pen:ident, $taban:expr, $merkez:expr, $ofs:expr, $k:expr, $mm:expr) => {{
+        let (taban, ofs, k) = ($taban, $ofs, $k);
+        let px = $pen!(taban + $merkez);
+        let mut minv = px;
+        let mut maxv = px;
+        let mut sum = _mm_setzero_si128();
+        if $mm || k.pri {
+            for j in 0..2usize {
+                let c = _mm_add_epi16(
+                    katki16!(
+                        $pen!(taban + ofs[2 * j]),
+                        px,
+                        k.pri_thr,
+                        k.pri_cnt,
+                        $mm,
+                        minv,
+                        maxv
+                    ),
+                    katki16!(
+                        $pen!(taban + ofs[2 * j + 1]),
+                        px,
+                        k.pri_thr,
+                        k.pri_cnt,
+                        $mm,
+                        minv,
+                        maxv
+                    ),
+                );
+                sum = _mm_add_epi16(sum, _mm_mullo_epi16(c, k.pk[j]));
             }
         }
+        if $mm || k.sec {
+            for j in 0..2usize {
+                let b = 4 + 4 * j;
+                let c = _mm_add_epi16(
+                    _mm_add_epi16(
+                        katki16!(
+                            $pen!(taban + ofs[b]),
+                            px,
+                            k.sec_thr,
+                            k.sec_cnt,
+                            $mm,
+                            minv,
+                            maxv
+                        ),
+                        katki16!(
+                            $pen!(taban + ofs[b + 1]),
+                            px,
+                            k.sec_thr,
+                            k.sec_cnt,
+                            $mm,
+                            minv,
+                            maxv
+                        ),
+                    ),
+                    _mm_add_epi16(
+                        katki16!(
+                            $pen!(taban + ofs[b + 2]),
+                            px,
+                            k.sec_thr,
+                            k.sec_cnt,
+                            $mm,
+                            minv,
+                            maxv
+                        ),
+                        katki16!(
+                            $pen!(taban + ofs[b + 3]),
+                            px,
+                            k.sec_thr,
+                            k.sec_cnt,
+                            $mm,
+                            minv,
+                            maxv
+                        ),
+                    ),
+                );
+                // sec_tap: k = 0 → 2, k = 1 → 1
+                let c = if j == 0 { _mm_slli_epi16::<1>(c) } else { c };
+                sum = _mm_add_epi16(sum, c);
+            }
+        }
+        // `(sum - (sum < 0) + 8) >> 4` (dav1d `src/cdef_tmpl.c:165,184,210`):
+        // `sum + (sum >> 15)` sonra `pmulhrsw(·, 2048)` = `(· + 8) >> 4`.
+        let r = _mm_add_epi16(sum, _mm_srai_epi16::<15>(sum));
+        let r = _mm_add_epi16(_mm_mulhrs_epi16(r, _mm_set1_epi16(2048)), px);
+        if $mm {
+            // dav1d `src/cdef_tmpl.c:165` — `iclip(v, min, max)`
+            _mm_min_epi16(_mm_max_epi16(r, minv), maxv)
+        } else {
+            r
+        }
+    }};
+}
 
-        /// 16 bpc blok satırı: sütun −2, −1 `left`'ten (`l`), `0 .. w+2` `dst`'den.
+/// 16 bpc `fb` (dav1d `cdef_filter_{4x4,4x8,8x8}_16bpc` yöntemi; kod alınmadı):
+/// kaynak satırları dolgulu yığın tamponuna yazılır, tap penceresi tampondan
+/// hizasız okunur, eksik kenar [`DOLGU16S`]. Kenar bayrakları yalnız tampon
+/// kurulumunu etkiler (süzgeç döngüsü tek biçim).
+///
+/// - `W = 8`: satır 12 piksel (24 bayt) tek 16 baytlık saklamaya sığmaz; satır
+///   başına beş sütun penceresi (`palignr`) ayrı 16 baytlık saklamalarla yazılır,
+///   tap okuması bir saklamayla birebir örtüşür (saklamadan okumaya iletim).
+/// - `W = 4`: satır 8 piksel tek 16 baytlık saklama; tap penceresi iki 8 baytlık
+///   okuma (`satır | satır + 1`), her biri saklamanın içinde.
+macro_rules! filter16_govdesi {
+    ($tf:literal) => {
+        /// 16 bpc çağrı sabitleri: eşikler, kaydırma sayıları, birincil katsayılar.
+        #[derive(Clone, Copy)]
+        struct Kat16 {
+            pri: bool,
+            sec: bool,
+            pri_thr: __m128i,
+            sec_thr: __m128i,
+            pri_cnt: __m128i,
+            sec_cnt: __m128i,
+            pk: [__m128i; 2],
+        }
+
+        /// [`Kat16`] kurulumu (dav1d `src/cdef_tmpl.c:121-155`).
         #[target_feature(enable = $tf)]
         #[inline]
-        fn block_row16<const W: usize>(dst: &[u8], o: usize, l: i32) -> (__m128i, __m128i) {
-            if W == 8 {
-                let v = _mm_slli_si128::<4>(load_u8x16(chunk(dst, o)));
-                (
-                    _mm_or_si128(v, _mm_cvtsi32_si128(l)),
-                    _mm_cvtsi64_si128(le!(i64, 8, dst, o + 12)),
-                )
+        fn kat16_kur(params: CdefFilterParams) -> Kat16 {
+            let bd_min8 = params.bit_depth.min_8() as i32;
+            let pri = i32::from(params.pri_strength);
+            let sec = i32::from(params.sec_strength);
+            let damping = i32::from(params.damping);
+            // `pri_tap = 4 − ((pri_strength >> bitdepth_min_8) & 1)` (dav1d `:122`);
+            // k = 1'de `(pri_tap & 3) | 2` (dav1d `:139`).
+            let k0 = 4 - ((pri >> bd_min8) & 1);
+            let pri_sh = if pri != 0 {
+                (damping - ilog2(pri)).clamp(0, 31)
             } else {
-                let v = _mm_slli_si128::<4>(_mm_cvtsi64_si128(le!(i64, 8, dst, o)));
-                let v = _mm_or_si128(v, _mm_cvtsi32_si128(l));
-                (ek32_3(v, le!(i32, 4, dst, o + 8)), _mm_setzero_si128())
+                0
+            };
+            let sec_sh = if sec != 0 {
+                (damping - ilog2(sec)).clamp(0, 31)
+            } else {
+                0
+            };
+            Kat16 {
+                pri: pri != 0,
+                sec: sec != 0,
+                pri_thr: _mm_set1_epi16(pri as i16),
+                sec_thr: _mm_set1_epi16(sec as i16),
+                pri_cnt: _mm_cvtsi32_si128(pri_sh),
+                sec_cnt: _mm_cvtsi32_si128(sec_sh),
+                pk: [
+                    _mm_set1_epi16(k0 as i16),
+                    _mm_set1_epi16(((k0 & 3) | 2) as i16),
+                ],
             }
         }
 
@@ -831,37 +985,32 @@ macro_rules! filter16_govdesi {
             if pri == 0 && sec == 0 {
                 return;
             }
-            let all = params.edges.bits() == 0b1111;
-            match (params.size.w(), all, pri != 0 && sec != 0) {
-                (8, true, true) => {
-                    filter16_w::<8, false, true>(dst, stride, left, top, bottom, params)
+            match (params.size, pri != 0 && sec != 0) {
+                (CdefBlockSize::W8H8, true) => {
+                    filter16_w8::<true>(dst, stride, left, top, bottom, params)
                 }
-                (8, true, false) => {
-                    filter16_w::<8, false, false>(dst, stride, left, top, bottom, params)
+                (CdefBlockSize::W8H8, false) => {
+                    filter16_w8::<false>(dst, stride, left, top, bottom, params)
                 }
-                (8, false, true) => {
-                    filter16_w::<8, true, true>(dst, stride, left, top, bottom, params)
+                (CdefBlockSize::W4H8, true) => {
+                    filter16_w4::<8, true>(dst, stride, left, top, bottom, params)
                 }
-                (8, false, false) => {
-                    filter16_w::<8, true, false>(dst, stride, left, top, bottom, params)
+                (CdefBlockSize::W4H8, false) => {
+                    filter16_w4::<8, false>(dst, stride, left, top, bottom, params)
                 }
-                (_, true, true) => {
-                    filter16_w::<4, false, true>(dst, stride, left, top, bottom, params)
+                (CdefBlockSize::W4H4, true) => {
+                    filter16_w4::<4, true>(dst, stride, left, top, bottom, params)
                 }
-                (_, true, false) => {
-                    filter16_w::<4, false, false>(dst, stride, left, top, bottom, params)
-                }
-                (_, false, true) => {
-                    filter16_w::<4, true, true>(dst, stride, left, top, bottom, params)
-                }
-                (_, false, false) => {
-                    filter16_w::<4, true, false>(dst, stride, left, top, bottom, params)
+                (CdefBlockSize::W4H4, false) => {
+                    filter16_w4::<4, false>(dst, stride, left, top, bottom, params)
                 }
             }
         }
 
+        /// 16 bpc 8×8 gövde. Tampon: 12 satır × 5 pencere × 16 bayt; satır `r` =
+        /// kaynak satırı `r − 2`, pencere `k` = sütun `k − 2 ..= k + 5`.
         #[target_feature(enable = $tf)]
-        fn filter16_w<const W: usize, const EDGES: bool, const MINMAX: bool>(
+        fn filter16_w8<const MINMAX: bool>(
             dst: &mut [u8],
             stride: usize,
             left: &[u8],
@@ -869,183 +1018,179 @@ macro_rules! filter16_govdesi {
             bottom: &[u8],
             params: CdefFilterParams,
         ) {
-            let h = params.size.h();
-            let n_rows = h + 4;
+            const SATIR: usize = 5 * 16;
+            const N: usize = 12 * SATIR;
             let e = params.edges;
-            let has_top = !EDGES || e.contains(CdefEdgeFlags::HAVE_TOP);
-            let has_bottom = !EDGES || e.contains(CdefEdgeFlags::HAVE_BOTTOM);
-            let has_left = !EDGES || e.contains(CdefEdgeFlags::HAVE_LEFT);
-            let m = N16 - 1;
-
-            // ---- 1) kaynak satırları ----------------------------------------
-            let z = _mm_setzero_si128();
-            let mut lo = [z; N16];
-            let mut hi = [z; N16];
-            if has_top {
-                (lo[0], hi[0]) = edge_row16::<W>(top, 0);
-                (lo[1], hi[1]) = edge_row16::<W>(top, stride);
+            let has_top = e.contains(CdefEdgeFlags::HAVE_TOP);
+            let has_bottom = e.contains(CdefEdgeFlags::HAVE_BOTTOM);
+            let has_left = e.contains(CdefEdgeFlags::HAVE_LEFT);
+            let has_right = e.contains(CdefEdgeFlags::HAVE_RIGHT);
+            let dolgu = _mm_set1_epi16(DOLGU16S);
+            // Sol: `lo` bayt 0..4 (sütun −2, −1); sağ: `hi` bayt 4..8 (sütun 8, 9).
+            let sol_tut = _mm_setr_epi32(0, -1, -1, -1);
+            let sag_tut = _mm_setr_epi32(-1, 0, -1, -1);
+            let sol_dolgu = _mm_andnot_si128(sol_tut, dolgu);
+            let sag_dolgu = _mm_andnot_si128(sag_tut, dolgu);
+            let mut tmp = [0u8; N];
+            // Satır `r`'nin beş penceresi (`lo` sütun −2..5, `hi` alt yarı sütun 6..9).
+            macro_rules! yaz {
+                ($r:expr, $lo:expr, $hi:expr) => {{
+                    let (lo, hi): (__m128i, __m128i) = ($lo, $hi);
+                    let o = $r * SATIR;
+                    store_u8x16(chunk_mut(&mut tmp, o), lo);
+                    store_u8x16(chunk_mut(&mut tmp, o + 16), _mm_alignr_epi8::<2>(hi, lo));
+                    store_u8x16(chunk_mut(&mut tmp, o + 32), _mm_alignr_epi8::<4>(hi, lo));
+                    store_u8x16(chunk_mut(&mut tmp, o + 48), _mm_alignr_epi8::<6>(hi, lo));
+                    store_u8x16(chunk_mut(&mut tmp, o + 64), _mm_alignr_epi8::<8>(hi, lo));
+                }};
             }
-            for r in 0..h {
-                let l = if has_left {
-                    le!(i32, 4, left, 4 * r)
-                } else {
-                    0
-                };
-                (lo[(r + 2) & m], hi[(r + 2) & m]) = block_row16::<W>(dst, r * stride, l);
-            }
-            if has_bottom {
-                (lo[(h + 2) & m], hi[(h + 2) & m]) = edge_row16::<W>(bottom, 0);
-                (lo[(h + 3) & m], hi[(h + 3) & m]) = edge_row16::<W>(bottom, stride);
-            }
-            // W = 8: (a, b) = (lo[i], hi[i]); W = 4: (a, b) = (r(i), r(i+1)).
-            let n_src = if W == 8 { n_rows } else { n_rows - 1 };
-            let pack = |l: &[__m128i; N16], hh: &[__m128i; N16], i: usize| -> (__m128i, __m128i) {
-                if W == 8 {
-                    (l[i & m], hh[i & m])
-                } else {
-                    (l[i & m], l[(i + 1) & m])
-                }
-            };
-            let mut srcs_a = [z; N16];
-            let mut srcs_b = [z; N16];
-            for i in 0..n_src {
-                (srcs_a[i & m], srcs_b[i & m]) = pack(&lo, &hi, i);
-            }
-            // Geçerlilik (yalnız kenar yolunda): piksel 0xFFFF = komşu yok.
-            let mut vsrcs_a = [z; N16];
-            let mut vsrcs_b = [z; N16];
-            if EDGES {
-                let mut col_lo = [0u8; 16];
-                let mut col_hi = [0u8; 16];
-                if !e.contains(CdefEdgeFlags::HAVE_LEFT) {
-                    col_lo[..4].fill(0xff);
-                }
-                if !e.contains(CdefEdgeFlags::HAVE_RIGHT) {
-                    // sütun w, w+1: W = 8 → hi piksel 2, 3; W = 4 → lo piksel 6, 7.
-                    if W == 8 {
-                        col_hi[4..8].fill(0xff);
+            // Kenar satırı (`top`/`bottom`, indeks 0 = sütun −2): sütun −2..9 (24 bayt).
+            macro_rules! kenar {
+                ($r:expr, $var:expr, $s:expr, $o:expr) => {{
+                    if $var {
+                        let mut lo = load_u8x16(chunk($s, $o));
+                        let mut hi = _mm_cvtsi64_si128(le!(i64, 8, $s, $o + 16));
+                        if !has_left {
+                            lo = _mm_or_si128(_mm_and_si128(lo, sol_tut), sol_dolgu);
+                        }
+                        if !has_right {
+                            hi = _mm_or_si128(_mm_and_si128(hi, sag_tut), sag_dolgu);
+                        }
+                        yaz!($r, lo, hi);
                     } else {
-                        col_lo[12..16].fill(0xff);
+                        yaz!($r, dolgu, dolgu);
                     }
-                }
-                let (cl, ch) = (load_u8x16(&col_lo), load_u8x16(&col_hi));
-                let allv = load_u8x16(&[0xff; 16]);
-                let mut vlo = [z; N16];
-                let mut vhi = [z; N16];
-                for i in 0..n_rows {
-                    let missing = (i < 2 && !has_top) || (i >= h + 2 && !has_bottom);
-                    (vlo[i & m], vhi[i & m]) = if missing { (allv, allv) } else { (cl, ch) };
-                }
-                for i in 0..n_src {
-                    (vsrcs_a[i & m], vsrcs_b[i & m]) = pack(&vlo, &vhi, i);
-                }
+                }};
             }
-
-            // ---- 2) tap listesi (dav1d `src/cdef_tmpl.c:121-155`) -----------
-            let (sel_a, sel_b) = if W == 8 {
-                (&SEL16_8A, &SEL16_8B)
-            } else {
-                (&SEL16_4A, &SEL16_4B)
-            };
-            let bd_min8 = params.bit_depth.min_8() as i32;
-            let pri = i32::from(params.pri_strength);
-            let sec = i32::from(params.sec_strength);
-            let (pt, st) = TAPS16[usize::from(params.dir) & 7].split_at(4);
-            let k0 = 4 - ((pri >> bd_min8) & 1);
-            let pk = [
-                _mm_set1_epi16(k0 as i16),
-                _mm_set1_epi16(((k0 & 3) | 2) as i16),
-            ];
-            let pri_thr = _mm_set1_epi16(pri as i16);
-            let sec_thr = _mm_set1_epi16(sec as i16);
-            let pri_cnt = _mm_cvtsi32_si128(if pri != 0 {
-                (i32::from(params.damping) - ilog2(pri)).clamp(0, 31)
-            } else {
-                0
-            });
-            let sec_cnt = _mm_cvtsi32_si128(if sec != 0 {
-                (i32::from(params.damping) - ilog2(sec)).clamp(0, 31)
-            } else {
-                0
-            });
-            let (center_a, center_b) = (load_u8x16(&sel_a[2]), load_u8x16(&sel_b[2]));
-            // `(x + 8) >> 4` = `pmulhrsw(x, 2048)`
-            let r2048 = _mm_set1_epi16(2048);
-
-            // ---- 3) satır grupları (W = 8: 1 satır; W = 4: 2 satır) ---------
-            let group = if W == 8 { 1 } else { 2 };
-            let mut y = 0usize;
-            while y < h {
-                let px = _mm_or_si128(
-                    _mm_shuffle_epi8(srcs_a[(y + 2) & m], center_a),
-                    _mm_shuffle_epi8(srcs_b[(y + 2) & m], center_b),
-                );
-                let mut minv = px;
-                let mut maxv = px;
-                let mut cons = |t: &Tap, thr: __m128i, cnt: __m128i| -> __m128i {
-                    let i = (y + t.row) & m;
-                    let bi = t.bi & 7;
-                    let (ma, mb) = (load_u8x16(&sel_a[bi]), load_u8x16(&sel_b[bi]));
-                    let mut p = _mm_or_si128(
-                        _mm_shuffle_epi8(srcs_a[i], ma),
-                        _mm_shuffle_epi8(srcs_b[i], mb),
-                    );
-                    if EDGES {
-                        let inv = _mm_or_si128(
-                            _mm_shuffle_epi8(vsrcs_a[i], ma),
-                            _mm_shuffle_epi8(vsrcs_b[i], mb),
-                        );
-                        p = blend(p, px, inv);
-                    }
-                    let d = _mm_sub_epi16(p, px);
-                    let ad = _mm_abs_epi16(d);
-                    let c = min16(ad, _mm_subs_epu16(thr, _mm_srl_epi16(ad, cnt)));
-                    if MINMAX {
-                        minv = _mm_min_epi16(p, minv);
-                        maxv = _mm_max_epi16(p, maxv);
-                    }
-                    _mm_sign_epi16(c, d)
-                };
-                let mut sum = z;
-                if pri != 0 {
-                    for j in 0..2usize {
-                        let c = _mm_add_epi16(
-                            cons(&pt[2 * j], pri_thr, pri_cnt),
-                            cons(&pt[2 * j + 1], pri_thr, pri_cnt),
-                        );
-                        sum = _mm_add_epi16(sum, _mm_mullo_epi16(c, pk[j]));
-                    }
-                }
-                if sec != 0 {
-                    for j in 0..2usize {
-                        let c = _mm_add_epi16(
-                            _mm_add_epi16(
-                                cons(&st[4 * j], sec_thr, sec_cnt),
-                                cons(&st[4 * j + 1], sec_thr, sec_cnt),
-                            ),
-                            _mm_add_epi16(
-                                cons(&st[4 * j + 2], sec_thr, sec_cnt),
-                                cons(&st[4 * j + 3], sec_thr, sec_cnt),
-                            ),
-                        );
-                        // sec_tap: k = 0 → 2, k = 1 → 1
-                        let c = if j == 0 { _mm_slli_epi16::<1>(c) } else { c };
-                        sum = _mm_add_epi16(sum, c);
-                    }
-                }
-                // `sum + (sum >> 15)` sonra `pmulhrsw(·, 2048)` = `(· + 8) >> 4`.
-                let r = _mm_add_epi16(sum, _mm_srai_epi16::<15>(sum));
-                let mut r = _mm_add_epi16(_mm_mulhrs_epi16(r, r2048), px);
-                if MINMAX {
-                    r = _mm_min_epi16(_mm_max_epi16(r, minv), maxv);
-                }
-                if W == 8 {
-                    store_u8x16(chunk_mut(dst, y * stride), r);
+            kenar!(0, has_top, top, 0);
+            kenar!(1, has_top, top, stride);
+            for r in 0..8 {
+                // Blok satırı: sütun −2, −1 `left`'ten, 0..9 `dst`'den.
+                let o = r * stride;
+                let l = if has_left {
+                    le!(u32, 4, left, 4 * r)
                 } else {
-                    store_u8x8(chunk_mut(dst, y * stride), r);
-                    store_u8x8(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<8>(r));
+                    DOLGU16S_2
+                };
+                let lo = _mm_or_si128(
+                    _mm_slli_si128::<4>(load_u8x16(chunk(dst, o))),
+                    _mm_cvtsi32_si128(l as i32),
+                );
+                let mut hi = _mm_cvtsi64_si128(le!(i64, 8, dst, o + 12));
+                if !has_right {
+                    hi = _mm_or_si128(_mm_and_si128(hi, sag_tut), sag_dolgu);
                 }
-                y += group;
+                yaz!(r + 2, lo, hi);
+            }
+            kenar!(10, has_bottom, bottom, 0);
+            kenar!(11, has_bottom, bottom, stride);
+
+            let k = kat16_kur(params);
+            let t = &TAPS16[usize::from(params.dir) & 7];
+            // Tap kayması (bayt): satır `row·80`, pencere `bi·16`; `≤ 4·80 + 64`.
+            let mut ofs = [0usize; 12];
+            for i in 0..12 {
+                ofs[i] = (t[i].row * SATIR + 16 * t[i].bi).min(4 * SATIR + 64);
+            }
+            macro_rules! pen8 {
+                ($o:expr) => {
+                    load_u8x16(chunk(&tmp, $o))
+                };
+            }
+            for y in 0..8 {
+                let r = grup16!(pen8, y * SATIR, 2 * SATIR + 32, &ofs, &k, MINMAX);
+                store_u8x16(chunk_mut(dst, y * stride), r);
+            }
+        }
+
+        /// 16 bpc 4×`H` gövde (`H` 4 ya da 8). Tampon: `H + 4` satır × 16 bayt
+        /// (en çok 12); satır `r` = kaynak satırı `r − 2`, sütun `−2 ..= 5`; her satır
+        /// tek 16 baytlık saklama.
+        #[target_feature(enable = $tf)]
+        fn filter16_w4<const H: usize, const MINMAX: bool>(
+            dst: &mut [u8],
+            stride: usize,
+            left: &[u8],
+            top: &[u8],
+            bottom: &[u8],
+            params: CdefFilterParams,
+        ) {
+            const N: usize = 12 * 16;
+            let e = params.edges;
+            let has_top = e.contains(CdefEdgeFlags::HAVE_TOP);
+            let has_bottom = e.contains(CdefEdgeFlags::HAVE_BOTTOM);
+            let has_left = e.contains(CdefEdgeFlags::HAVE_LEFT);
+            let has_right = e.contains(CdefEdgeFlags::HAVE_RIGHT);
+            let dolgu = _mm_set1_epi16(DOLGU16S);
+            // Sol: bayt 0..4 (sütun −2, −1); sağ: bayt 12..16 (sütun 4, 5).
+            let sol_tut = _mm_setr_epi32(0, -1, -1, -1);
+            let sag_tut = _mm_setr_epi32(-1, -1, -1, 0);
+            let sol_dolgu = _mm_andnot_si128(sol_tut, dolgu);
+            let sag_dolgu = _mm_andnot_si128(sag_tut, dolgu);
+            let mut tmp = [0u8; N];
+            // Kenar satırı: sütun −2..5 (16 bayt).
+            macro_rules! kenar {
+                ($r:expr, $var:expr, $s:expr, $o:expr) => {{
+                    let v = if $var {
+                        let mut v = load_u8x16(chunk($s, $o));
+                        if !has_left {
+                            v = _mm_or_si128(_mm_and_si128(v, sol_tut), sol_dolgu);
+                        }
+                        if !has_right {
+                            v = _mm_or_si128(_mm_and_si128(v, sag_tut), sag_dolgu);
+                        }
+                        v
+                    } else {
+                        dolgu
+                    };
+                    store_u8x16(chunk_mut(&mut tmp, $r * 16), v);
+                }};
+            }
+            kenar!(0, has_top, top, 0);
+            kenar!(1, has_top, top, stride);
+            for r in 0..H {
+                // Blok satırı: sütun −2, −1 `left`'ten, 0..5 `dst`'den.
+                let o = r * stride;
+                let l = if has_left {
+                    le!(u32, 4, left, 4 * r)
+                } else {
+                    DOLGU16S_2
+                };
+                let q0 = (u64::from(le!(u32, 4, dst, o)) << 32) | u64::from(l);
+                let q1 = le!(u64, 8, dst, o + 4);
+                let mut v =
+                    _mm_unpacklo_epi64(_mm_cvtsi64_si128(q0 as i64), _mm_cvtsi64_si128(q1 as i64));
+                if !has_right {
+                    v = _mm_or_si128(_mm_and_si128(v, sag_tut), sag_dolgu);
+                }
+                store_u8x16(chunk_mut(&mut tmp, (r + 2) * 16), v);
+            }
+            kenar!(H + 2, has_bottom, bottom, 0);
+            kenar!(H + 3, has_bottom, bottom, stride);
+
+            let k = kat16_kur(params);
+            let t = &TAPS16[usize::from(params.dir) & 7];
+            // Tap kayması (bayt): satır `row·16`, sütun `2·bi`; `≤ 4·16 + 8`.
+            let mut ofs = [0usize; 12];
+            for i in 0..12 {
+                ofs[i] = (t[i].row * 16 + 2 * t[i].bi).min(4 * 16 + 8);
+            }
+            // `[satır | satır + 1]`: iki 8 baytlık okuma (her biri bir satır saklamasının içinde).
+            macro_rules! pen4 {
+                ($o:expr) => {{
+                    let w: &[u8; 24] = chunk(&tmp, $o);
+                    _mm_unpacklo_epi64(
+                        _mm_cvtsi64_si128(le!(i64, 8, w, 0)),
+                        _mm_cvtsi64_si128(le!(i64, 8, w, 16)),
+                    )
+                }};
+            }
+            let mut y = 0usize;
+            while y < H {
+                let r = grup16!(pen4, y * 16, 2 * 16 + 4, &ofs, &k, MINMAX);
+                store_u8x8(chunk_mut(dst, y * stride), r);
+                store_u8x8(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<8>(r));
+                y += 2;
             }
         }
     };
@@ -1085,13 +1230,6 @@ mod ssse3 {
     #[inline]
     fn ek32_2(v: __m128i, x: i32) -> __m128i {
         _mm_or_si128(v, _mm_slli_si128::<8>(_mm_cvtsi32_si128(x)))
-    }
-
-    /// 32 bit lane 3'e ekleme (lane 3 sıfırken).
-    #[target_feature(enable = "ssse3")]
-    #[inline]
-    fn ek32_3(v: __m128i, x: i32) -> __m128i {
-        _mm_or_si128(v, _mm_slli_si128::<12>(_mm_cvtsi32_si128(x)))
     }
 
     /// 32 bit çarpımın alt yarısı (`pmuludq` çift + tek lane).
