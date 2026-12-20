@@ -501,8 +501,37 @@ pub(super) fn lpf_h_genis16_avx2<const BPC: u32, const PLANE: usize>(
         return false;
     }
     let z = _mm256_setzero_si256();
-    if u.en <= 2 {
-        let base = row0 * stride + 2 * (x - 4);
+    // Yükleme ve saklama `en`'e göre dallanır, süzgeç tek kez açılır (iki açılım kod boyunu
+    // ve küçük karelerde I-önbellek kaçırmasını artırıyordu). Dar kenarda `o[3..11]` dolu,
+    // kenar sütunları sıfır; wd16 maskesi boş olduğundan süzgeç onlara dokunmaz.
+    let genis = u.en > 2;
+    let base = row0 * stride + 2 * (x - if genis { 8 } else { 4 });
+    let mut o = [z; 14];
+    let (mut p7, mut q7) = (z, z);
+    if genis {
+        let Some(w) = mem::Satirlar::<16, 32>::yeni(dst, base, stride) else {
+            return false;
+        };
+        let mut sol = [z; 8];
+        let mut sag = [z; 8];
+        for r in 0..8 {
+            let (s0, s1) = (w.satir::<32>(r), w.satir::<32>(8 + r));
+            sol[r] = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(mem::load_u8x16(mem::chunk::<u8, 16>(s0, 0))),
+                mem::load_u8x16(mem::chunk::<u8, 16>(s1, 0)),
+            );
+            sag[r] = _mm256_inserti128_si256::<1>(
+                _mm256_castsi128_si256(mem::load_u8x16(mem::chunk::<u8, 16>(s0, 16))),
+                mem::load_u8x16(mem::chunk::<u8, 16>(s1, 16)),
+            );
+        }
+        // sol sütunları: p7, p6..p0; sağ sütunları: q0..q6, q7.
+        let cl = d8x8!(sol);
+        let cr = d8x8!(sag);
+        o[..7].copy_from_slice(&cl[1..]);
+        o[7..].copy_from_slice(&cr[..7]);
+        (p7, q7) = (cl[0], cr[7]);
+    } else {
         let Some(w) = mem::Satirlar::<16, 16>::yeni(dst, base, stride) else {
             return false;
         };
@@ -514,12 +543,45 @@ pub(super) fn lpf_h_genis16_avx2<const BPC: u32, const PLANE: usize>(
             );
         }
         let c = d8x8!(a);
-        let mut o = [z; 14];
         o[3..11].copy_from_slice(&c);
-        let (w0, w1) = g16_suz!(BPC, PLANE, &mut o, u);
-        if w0 >= w1 {
-            return true;
+    }
+    let (w0, w1) = g16_suz!(BPC, PLANE, &mut o, u);
+    if w0 >= w1 {
+        return true;
+    }
+    if genis {
+        let mut ol = [p7; 8];
+        ol[1..].copy_from_slice(&o[..7]);
+        let mut or = [q7; 8];
+        or[..7].copy_from_slice(&o[7..]);
+        let yl = d8x8!(ol);
+        let yr = d8x8!(or);
+        let Some(mut w) = mem::SatirlarMut::<16, 32>::yeni(dst, base, stride) else {
+            return false;
+        };
+        for r in 0..8 {
+            {
+                let s0 = w.satir_mut::<32>(r);
+                mem::store_u8x16(
+                    mem::chunk_mut::<u8, 16>(s0, 0),
+                    _mm256_castsi256_si128(yl[r]),
+                );
+                mem::store_u8x16(
+                    mem::chunk_mut::<u8, 16>(s0, 16),
+                    _mm256_castsi256_si128(yr[r]),
+                );
+            }
+            let s1 = w.satir_mut::<32>(8 + r);
+            mem::store_u8x16(
+                mem::chunk_mut::<u8, 16>(s1, 0),
+                _mm256_extracti128_si256::<1>(yl[r]),
+            );
+            mem::store_u8x16(
+                mem::chunk_mut::<u8, 16>(s1, 16),
+                _mm256_extracti128_si256::<1>(yr[r]),
+            );
         }
+    } else {
         let mut c2 = [z; 8];
         c2.copy_from_slice(&o[3..11]);
         let y = d8x8!(c2);
@@ -530,65 +592,6 @@ pub(super) fn lpf_h_genis16_avx2<const BPC: u32, const PLANE: usize>(
             mem::store_u8x16(w.satir_mut::<16>(r), _mm256_castsi256_si128(*v));
             mem::store_u8x16(w.satir_mut::<16>(8 + r), _mm256_extracti128_si256::<1>(*v));
         }
-        return true;
-    }
-    let base = row0 * stride + 2 * (x - 8);
-    let Some(w) = mem::Satirlar::<16, 32>::yeni(dst, base, stride) else {
-        return false;
-    };
-    let mut sol = [z; 8];
-    let mut sag = [z; 8];
-    for r in 0..8 {
-        let (s0, s1) = (w.satir::<32>(r), w.satir::<32>(8 + r));
-        sol[r] = _mm256_inserti128_si256::<1>(
-            _mm256_castsi128_si256(mem::load_u8x16(mem::chunk::<u8, 16>(s0, 0))),
-            mem::load_u8x16(mem::chunk::<u8, 16>(s1, 0)),
-        );
-        sag[r] = _mm256_inserti128_si256::<1>(
-            _mm256_castsi128_si256(mem::load_u8x16(mem::chunk::<u8, 16>(s0, 16))),
-            mem::load_u8x16(mem::chunk::<u8, 16>(s1, 16)),
-        );
-    }
-    // sol sütunları: p7, p6..p0; sağ sütunları: q0..q6, q7.
-    let cl = d8x8!(sol);
-    let cr = d8x8!(sag);
-    let mut o = [z; 14];
-    o[..7].copy_from_slice(&cl[1..]);
-    o[7..].copy_from_slice(&cr[..7]);
-    let (w0, w1) = g16_suz!(BPC, PLANE, &mut o, u);
-    if w0 >= w1 {
-        return true;
-    }
-    let mut ol = [cl[0]; 8];
-    ol[1..].copy_from_slice(&o[..7]);
-    let mut or = [cr[7]; 8];
-    or[..7].copy_from_slice(&o[7..]);
-    let yl = d8x8!(ol);
-    let yr = d8x8!(or);
-    let Some(mut w) = mem::SatirlarMut::<16, 32>::yeni(dst, base, stride) else {
-        return false;
-    };
-    for r in 0..8 {
-        {
-            let s0 = w.satir_mut::<32>(r);
-            mem::store_u8x16(
-                mem::chunk_mut::<u8, 16>(s0, 0),
-                _mm256_castsi256_si128(yl[r]),
-            );
-            mem::store_u8x16(
-                mem::chunk_mut::<u8, 16>(s0, 16),
-                _mm256_castsi256_si128(yr[r]),
-            );
-        }
-        let s1 = w.satir_mut::<32>(8 + r);
-        mem::store_u8x16(
-            mem::chunk_mut::<u8, 16>(s1, 0),
-            _mm256_extracti128_si256::<1>(yl[r]),
-        );
-        mem::store_u8x16(
-            mem::chunk_mut::<u8, 16>(s1, 16),
-            _mm256_extracti128_si256::<1>(yr[r]),
-        );
     }
     true
 }
