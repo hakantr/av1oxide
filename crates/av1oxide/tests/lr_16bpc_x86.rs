@@ -1556,6 +1556,115 @@ fn test_lr_16bpc_sgr_avx512_genislik_ve_ucdeger_taramasi() {
     }
 }
 
+/// SSSE3, AVX2 ve AVX512ICL 10/12-bpc SGR çekirdekleri (5×5 / 3×3 / karma): düşük varyanslı
+/// girdiler (sabit taban ± `0..=192` gürültü). Böylece `z = (p·s + 2¹⁹) >> 20` küçük değerlerde
+/// kalır; `SGR_X_BY_X` tablosunun dik bölgesi (`x ≥ 145` iken `x·455 ≥ 2¹⁶`) ve `z` yuvarlaması
+/// rastgele/uç desenlerin (hep `z ≥ 255` ya da `p = 0`) ulaşmadığı yerde skaler gövdeye bit
+/// düzeyinde eşitlenir.
+#[test]
+fn test_lr_16bpc_sgr_dusuk_varyans_tum_isa() {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let Some(isas) = isa_kernels("lr_16bpc_x86::test_lr_16bpc_sgr_dusuk_varyans_tum_isa")
+        else {
+            return;
+        };
+        let _kilit = SAYAC
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rng = Rng(0x2026_1220_5612_0001);
+        for (bd, bdt, maxv) in [
+            (10u32, LrBitDepth::B10, 1023i32),
+            (12, LrBitDepth::B12, 4095),
+        ] {
+            let skaler = if bd == 10 {
+                LrDsp::scalar::<10>()
+            } else {
+                LrDsp::scalar::<12>()
+            };
+            for func in 0..3usize {
+                let reach = if func == 1 { 2 } else { 3 };
+                let f_ref = skaler.sgr[func];
+                for w in (1usize..=17).chain([24, 31, 32, 33, 63, 64, 65, 100, 129, 384]) {
+                    for &h in &[1usize, 2, 3, 6, 9] {
+                        for genlik in [0i32, 1, 2, 3, 5, 8, 13, 24, 48, 96, 192] {
+                            let e_bits = (rng.u64() & 15) as u8;
+                            let edges = LrEdgeFlags::from_bits(e_bits);
+                            let have_left = edges.contains(LrEdgeFlags::HAVE_LEFT);
+                            let have_right = edges.contains(LrEdgeFlags::HAVE_RIGHT);
+                            let have_top = edges.contains(LrEdgeFlags::HAVE_TOP);
+                            let have_bottom = edges.contains(LrEdgeFlags::HAVE_BOTTOM);
+                            let rreach = if have_right { reach } else { 0 };
+                            let lreach = if have_left { reach } else { 0 };
+                            let stride = (w + rreach + 1) * 2;
+                            let dst_len = (h - 1) * stride + (w + rreach) * 2;
+                            let taban = rng.aralik(genlik, maxv - genlik);
+                            let mut piksel =
+                                |_: usize| -> u16 { (taban + rng.aralik(-genlik, genlik)) as u16 };
+                            let bytes = |n: usize, f: &mut dyn FnMut(usize) -> u16| -> Vec<u8> {
+                                (0..n).flat_map(|i| f(i).to_le_bytes()).collect()
+                            };
+                            let orig = bytes(dst_len / 2 + 1, &mut piksel)[..dst_len].to_vec();
+                            let left = bytes(if have_left { h * 4 } else { 0 }, &mut piksel);
+                            let lpf_x = lreach;
+                            let lpf_stride = (lpf_x + w + rreach + 2) * 2;
+                            let lpf_len = if have_bottom {
+                                7 * lpf_stride + (lpf_x + w + rreach) * 2
+                            } else if have_top {
+                                lpf_stride + (lpf_x + w + rreach) * 2
+                            } else {
+                                0
+                            };
+                            let lpf = bytes(lpf_len / 2 + 1, &mut piksel)[..lpf_len].to_vec();
+                            let idx = match func {
+                                0 => 14 + (rng.u64() & 1) as usize,
+                                1 => 10 + (rng.u64() & 3) as usize,
+                                _ => (rng.u64() % 10) as usize,
+                            };
+                            let s0 = u32::from(SGR_PARAMS[idx][0]);
+                            let s1 = u32::from(SGR_PARAMS[idx][1]);
+                            let w0 = if s0 != 0 { rng.aralik(-96, 31) } else { 0 };
+                            let w1r = if s1 != 0 { rng.aralik(-32, 95) } else { 95 };
+                            let params = LrParams::Sgr {
+                                s0,
+                                s1,
+                                w0,
+                                w1: 128 - (w0 + w1r),
+                            };
+                            let mut ref_dst = orig.clone();
+                            f_ref(
+                                &mut ref_dst,
+                                stride,
+                                &left,
+                                &lpf,
+                                lpf_stride,
+                                lpf_x,
+                                w,
+                                h,
+                                &params,
+                                edges,
+                                bdt,
+                            );
+                            for isa in &isas {
+                                let mut out = orig.clone();
+                                (isa.sgr10[func])(
+                                    &mut out, stride, &left, &lpf, lpf_stride, lpf_x, w, h,
+                                    &params, edges, bdt,
+                                );
+                                assert_eq!(
+                                    out, ref_dst,
+                                    "{} {bd}-bpc düşük varyanslı SGR skaler farkı (func={func} w={w} h={h} edges={e_bits:04b} genlik={genlik} idx={idx})",
+                                    isa.ad
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// AVX512ICL 10/12-bpc Wiener (7 ve 5 dokunuş): `1..=100` her genişlik, rastgele kenar
 /// bayrakları, sınır dokunuş birleşimleri (`f3 ∈ [-128, 90]`) ve uç piksel örüntüleri
 /// ile skaler gövdeye bit düzeyinde eşitlik (`i16` doyurma, ara değer sınırları).
