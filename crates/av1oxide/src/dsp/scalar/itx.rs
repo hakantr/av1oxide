@@ -188,24 +188,33 @@ fn add_bpc<const BPC: u32>(
         dc = (dc * 181 + 128) >> 8;
         dc = (dc + rnd) >> shift;
         dc = (dc * 181 + 128 + 2048) >> 12;
-        // `itx_tmpl.c:68-70`: `dst[x] = iclip_pixel(dst[x] + dc)`. Piksel `[0, 2^16)` içinde
-        // olduğundan `dc`'yi `±2^16`'ya kırpmak `clip(px + dc, 0, max)` sonucunu değiştirmez
-        // (alt sınırda toplam ≤ 0, üst sınırda ≥ max); kırpılmış toplam `i32`'ye sığar. Satır
-        // dilimi üzerinde öğe başına dizin denetimi yok: derleyici döngüyü vektörleştirir.
-        let dc = dc.clamp(-(1 << 16), 1 << 16) as i32;
-        let max = max_sample as i32;
-        for y in 0..h {
-            let satir = &mut dst[y * dst_stride..][..w * bpp];
-            if BPC == 8 {
-                for p in satir.iter_mut() {
+        // `itx_tmpl.c:68-70`: `dst[x] = iclip_pixel(dst[x] + dc)`.
+        if BPC == 8 {
+            // Piksel `[0, 256)` içinde olduğundan `dc`'yi `±2^16`'ya kırpmak `clip(px + dc, 0, max)`
+            // sonucunu değiştirmez; kırpılmış toplam `i32`'ye sığar. Satır dilimi üzerinde öğe
+            // başına dizin denetimi yok: derleyici döngüyü vektörleştirir.
+            let dc = dc.clamp(-(1 << 16), 1 << 16) as i32;
+            let max = max_sample as i32;
+            for y in 0..h {
+                for p in dst[y * dst_stride..][..w].iter_mut() {
                     *p = (i32::from(*p) + dc).clamp(0, max) as u8;
                 }
-            } else {
-                for p in satir.as_chunks_mut::<2>().0 {
-                    let v = i32::from(u16::from_le_bytes(*p));
-                    *p = ((v + dc).clamp(0, max) as u16).to_le_bytes();
-                }
             }
+            return;
+        }
+        // 16 bpc: `dc` blok boyunca sabit; işarete göre iki gövde. `dc ≥ 0`: `d = min(dc, 65535)`,
+        // `min(px +doyma d, max)`; `dc < 0`: `d = min(−dc, 65535)`, `min(px −doyma d, max)`. Her
+        // `px`'te `clip(px + dc, 0, max)` ile aynıdır: taşan toplam `65535 ≥ max`'a, eksiye düşen
+        // fark `0`'a doyar; `|dc| > 65535` da aynı uca düşer. Piksel başına tek doymalı işlem:
+        // vektörleşen derlemede 8 piksele `paddusw`/`psubusw` + min, vektörleştirmesiz derlemede
+        // (S0) piksel başına ~6 komut (iki doymalı işlemli biçim S0'da bir komut fazlaydı).
+        // Satır 8 / 4 piksellik gruplarla: dar bloklarda (w = 4) de grup içi işlemler vektörleşir
+        // (döngü vektörleştiricisi bu boyda skaler artık döngüde kalıyordu).
+        let max = max_sample as u16;
+        if dc >= 0 {
+            dc_blok16::<true>(dst, dst_stride, w * bpp, h, dc.min(65535) as u16, max);
+        } else {
+            dc_blok16::<false>(dst, dst_stride, w * bpp, h, (-dc).min(65535) as u16, max);
         }
         return;
     }
@@ -274,6 +283,43 @@ fn add_bpc<const BPC: u32>(
         1024 => gecisler::<BPC, 1024>(&p, dst, coeff),
         2048 => gecisler::<BPC, 2048>(&p, dst, coeff),
         _ => gecisler::<BPC, 4096>(&p, dst, coeff),
+    }
+}
+
+/// Yalnız DC, 16 bpc: `h` satırın (`satir_bayt` bayt) her pikseline `EKLE` ise `+d`, değilse
+/// `−d` (doymalı), üstten `max`'a kırpma; satır 16 / 8 baytlık gruplarla.
+#[inline(always)]
+fn dc_blok16<const EKLE: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    satir_bayt: usize,
+    h: usize,
+    d: u16,
+    max: u16,
+) {
+    for y in 0..h {
+        let satir = &mut dst[y * stride..][..satir_bayt];
+        let (g8, kalan) = satir.as_chunks_mut::<16>();
+        for g in g8 {
+            dc_grup16::<EKLE, 16>(g, d, max);
+        }
+        for g in kalan.as_chunks_mut::<8>().0 {
+            dc_grup16::<EKLE, 8>(g, d, max);
+        }
+    }
+}
+
+/// [`dc_blok16`] grubu: `N / 2` piksel.
+#[inline(always)]
+fn dc_grup16<const EKLE: bool, const N: usize>(g: &mut [u8; N], d: u16, max: u16) {
+    for p in g.as_chunks_mut::<2>().0 {
+        let v = u16::from_le_bytes(*p);
+        let v = if EKLE {
+            v.saturating_add(d)
+        } else {
+            v.saturating_sub(d)
+        };
+        *p = v.min(max).to_le_bytes();
     }
 }
 
@@ -559,6 +605,95 @@ mod tests {
         );
         assert_eq!(coeff[0], 0);
         assert_eq!(&coeff[1..16], &[7i32; 15]);
+    }
+
+    /// DC-only: her piksel `clip(px + dc, 0, max)` (dav1d `itx_tmpl.c:68-70`); `dc` iki
+    /// yönde piksel aralığını aşar, pikseller `[0, max]`'ı ve 16 bpc'de `u16` aralığının
+    /// tamamını tarar (doymalı `+ekle −cikar` tavanlarının sınaması).
+    #[test]
+    fn dc_yolu_her_pikselde_clip_ile_ayni() {
+        let boylar = [
+            TxSize::Tx4x4,
+            TxSize::Tx8x8,
+            TxSize::Tx16x16,
+            TxSize::Tx32x32,
+            TxSize::Tx64x64,
+            TxSize::Rtx4x8,
+            TxSize::Rtx16x8,
+            TxSize::Rtx4x16,
+            TxSize::Rtx16x4,
+        ];
+        for bd in [BitDepth::Eight, BitDepth::Ten, BitDepth::Twelve] {
+            let bpc = bd.bits();
+            let max = (1i64 << bpc) - 1;
+            let bpp = if bpc == 8 { 1 } else { 2 };
+            let pmax: i64 = if bpc == 8 { 255 } else { 65535 };
+            for tx in boylar {
+                let (w, h) = (tx.width(), tx.height());
+                let stride = w * bpp + 8;
+                let is_rect2 = w * 2 == h || h * 2 == w;
+                let shift = tx.shift();
+                let rnd = (1i64 << shift) >> 1;
+                for c0 in [
+                    -(1i32 << 20),
+                    -(16 << bpc),
+                    -(9 << bpc),
+                    -(4 << bpc),
+                    -700,
+                    -1,
+                    0,
+                    1,
+                    700,
+                    4 << bpc,
+                    9 << bpc,
+                    16 << bpc,
+                    1 << 20,
+                ] {
+                    let mut dc = i64::from(c0);
+                    if is_rect2 {
+                        dc = (dc * 181 + 128) >> 8;
+                    }
+                    dc = (dc * 181 + 128) >> 8;
+                    dc = (dc + rnd) >> shift;
+                    dc = (dc * 181 + 128 + 2048) >> 12;
+                    for faz in 0..3u32 {
+                        let mut dst = alloc::vec![0xA5u8; h * stride];
+                        let mut bek = dst.clone();
+                        for y in 0..h {
+                            for x in 0..w {
+                                let i = (y * w + x) as i64 * 37 + i64::from(faz) * 1013;
+                                let px = if faz == 2 {
+                                    i % (pmax + 1)
+                                } else {
+                                    i % (max + 1)
+                                };
+                                let o = y * stride + x * bpp;
+                                let v = (px + dc).clamp(0, max);
+                                if bpp == 1 {
+                                    dst[o] = px as u8;
+                                    bek[o] = v as u8;
+                                } else {
+                                    dst[o..o + 2].copy_from_slice(&(px as u16).to_le_bytes());
+                                    bek[o..o + 2].copy_from_slice(&(v as u16).to_le_bytes());
+                                }
+                            }
+                        }
+                        let mut coeff = [0i32; 1024];
+                        coeff[0] = c0;
+                        inverse_transform_add(
+                            &mut dst,
+                            stride,
+                            &mut coeff,
+                            0,
+                            tx,
+                            TxType::DctDct,
+                            bd,
+                        );
+                        assert_eq!(dst, bek, "{bpc} bit {tx:?} c0={c0} dc={dc} faz={faz}");
+                    }
+                }
+            }
+        }
     }
 
     /// Genel yol: `sw·sh` bölgesi sıfırlanır, dışına dokunulmaz.
