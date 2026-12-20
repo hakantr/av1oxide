@@ -188,13 +188,23 @@ fn add_bpc<const BPC: u32>(
         dc = (dc * 181 + 128) >> 8;
         dc = (dc + rnd) >> shift;
         dc = (dc * 181 + 128 + 2048) >> 12;
+        // `itx_tmpl.c:68-70`: `dst[x] = iclip_pixel(dst[x] + dc)`. Piksel `[0, 2^16)` içinde
+        // olduğundan `dc`'yi `±2^16`'ya kırpmak `clip(px + dc, 0, max)` sonucunu değiştirmez
+        // (alt sınırda toplam ≤ 0, üst sınırda ≥ max); kırpılmış toplam `i32`'ye sığar. Satır
+        // dilimi üzerinde öğe başına dizin denetimi yok: derleyici döngüyü vektörleştirir.
+        let dc = dc.clamp(-(1 << 16), 1 << 16) as i32;
+        let max = max_sample as i32;
         for y in 0..h {
-            for x in 0..w {
-                let offset = y * dst_stride + x * bpp;
-                // `itx_tmpl.c:68-70`: `dst[x] + dc`, `int`; `|dc| ≤ 2^19`,
-                // piksel ≤ 4 095 ⇒ taşma yok.
-                let value = px_at::<BPC>(dst, offset) + dc;
-                px_put::<BPC>(dst, offset, clip(value, 0, max_sample));
+            let satir = &mut dst[y * dst_stride..][..w * bpp];
+            if BPC == 8 {
+                for p in satir.iter_mut() {
+                    *p = (i32::from(*p) + dc).clamp(0, max) as u8;
+                }
+            } else {
+                for p in satir.as_chunks_mut::<2>().0 {
+                    let v = i32::from(u16::from_le_bytes(*p));
+                    *p = ((v + dc).clamp(0, max) as u16).to_le_bytes();
+                }
             }
         }
         return;
