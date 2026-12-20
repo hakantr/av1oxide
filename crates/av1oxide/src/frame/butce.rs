@@ -604,14 +604,21 @@ impl Butce {
     /// `old` vektörünün kapasitesi `[n, 2*n]` aralığındaysa (ve `allocation_limit`
     /// kapalıysa) belleği işletim sistemine geri vermeden `deger` ile sıfırlayıp
     /// yeniden kullanır; aksi hâlde `old` düşürülüp yeni `Vec<T>` ayrılır.
-    pub(crate) fn reuse_vec<T: Clone>(
+    pub(crate) fn reuse_vec<T: Clone>(&self, old: Vec<T>, n: usize, deger: T) -> Result<Vec<T>> {
+        let bayt = dizi_bayti::<T>(n)?;
+        self.ayir(bayt)?;
+        self.reuse_vec_kayitsiz(old, n, deger)
+            .inspect_err(|_| self.birak(bayt))
+    }
+
+    /// [`Self::reuse_vec`]in defter kaydı yapmayan gövdesi: yalnız [`Self::toplu`] içinde,
+    /// baytları önceden kaydedilmiş tamponlar için.
+    pub(crate) fn reuse_vec_kayitsiz<T: Clone>(
         &self,
         mut old: Vec<T>,
         n: usize,
         deger: T,
     ) -> Result<Vec<T>> {
-        let bayt = dizi_bayti::<T>(n)?;
-        self.ayir(bayt)?;
         if n == 0 {
             drop(old);
             return Ok(Vec::new());
@@ -626,8 +633,60 @@ impl Butce {
             Ok(old)
         } else {
             drop(old);
-            dolu_vec(n, deger).inspect_err(|_| self.birak(bayt))
+            dolu_vec(n, deger)
         }
+    }
+
+    /// Bir kurucunun bütün tamponlarının defter kaydı tek işlemde: `parcalar` tamponların
+    /// kurulum sırasındaki [`dizi_bayti`] sonuçlarıdır; toplamları önce kaydedilir, `f`
+    /// başarısızsa tamamı geri bırakılır. `f` tamponları `*_kayitsiz` biçimleriyle kurar. Tampon
+    /// başına kayıt (bir ya da iki kilitli atomik işlem) kurucu başına bire iner.
+    ///
+    /// Başarıda defterin son durumu ve tepesi tampon başına kayıtla aynıdır. Toplu kayıt
+    /// başarısızsa (sınır, taşma ya da bir parçanın boyut hatası) kayıt [`Self::sirayla_kaydet`]
+    /// ile tampon tampon yinelenir: dönen hata (`BudgetExceeded::requested` dahil), hatadan önceki
+    /// tepe ve hata sırası tampon başına kayıtla birebir aynıdır.
+    pub(crate) fn toplu<R>(
+        &self,
+        parcalar: &[Result<usize>],
+        f: impl FnOnce() -> Result<R>,
+    ) -> Result<R> {
+        let mut toplam = Some(0usize);
+        for p in parcalar {
+            toplam = match (toplam, p) {
+                (Some(t), Ok(b)) => t.checked_add(*b),
+                _ => None,
+            };
+        }
+        let kayitli = match toplam {
+            Some(t) if self.ayir(t).is_ok() => t,
+            _ => self.sirayla_kaydet(parcalar)?,
+        };
+        f().inspect_err(|_| self.birak(kayitli))
+    }
+
+    /// [`Self::toplu`]in hata yolu: parçalar tampon başına kayıttaki sırayla tek tek kaydedilir;
+    /// ilk hatada o ana kadarki kayıt bırakılıp hata döner. Hepsi kaydedilirse (eşzamanlı bir
+    /// `birak` arada yer açtıysa) kaydedilen toplam döner ve kurulum sürer.
+    #[cold]
+    #[inline(never)]
+    fn sirayla_kaydet(&self, parcalar: &[Result<usize>]) -> Result<usize> {
+        let mut kayitli = 0usize;
+        for p in parcalar {
+            let sonuc = match p {
+                Ok(b) => self.ayir(*b).map(|()| *b),
+                Err(e) => Err(e.clone()),
+            };
+            match sonuc {
+                // Her parça defterde kayıtlıdır; toplamları canlı sayacı aşamaz.
+                Ok(b) => kayitli = kayitli.saturating_add(b),
+                Err(e) => {
+                    self.birak(kayitli);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(kayitli)
     }
 
     /// [`Self::reuse_vec`] gibi, ama kapasite uygunsa eski içerik **korunur**:
@@ -635,12 +694,23 @@ impl Butce {
     /// `deger`'dir). Çağıran, okuduğu her öğeyi bu kullanımda önce yazmalıdır.
     pub(crate) fn reuse_vec_kirli<T: Clone>(
         &self,
-        mut old: Vec<T>,
+        old: Vec<T>,
         n: usize,
         deger: T,
     ) -> Result<Vec<T>> {
         let bayt = dizi_bayti::<T>(n)?;
         self.ayir(bayt)?;
+        self.reuse_vec_kirli_kayitsiz(old, n, deger)
+            .inspect_err(|_| self.birak(bayt))
+    }
+
+    /// [`Self::reuse_vec_kirli`]nin defter kaydı yapmayan gövdesi ([`Self::toplu`] içinde).
+    pub(crate) fn reuse_vec_kirli_kayitsiz<T: Clone>(
+        &self,
+        mut old: Vec<T>,
+        n: usize,
+        deger: T,
+    ) -> Result<Vec<T>> {
         if n == 0 {
             drop(old);
             return Ok(Vec::new());
@@ -654,7 +724,7 @@ impl Butce {
             Ok(old)
         } else {
             drop(old);
-            dolu_vec(n, deger).inspect_err(|_| self.birak(bayt))
+            dolu_vec(n, deger)
         }
     }
 
@@ -665,13 +735,13 @@ impl Butce {
     ///
     /// Yalnızca çağıranın etkin alanın tamamını üzerine yazacağı ve hizalama/kuyruk
     /// dolgusunu ayrıca temizleyeceği durumlar içindir (`5.C.1`).
-    pub(crate) fn reuse_vec_dirty<T: bytemuck::Zeroable + Clone>(
+    ///
+    /// Defter kaydı yapmaz: yalnız [`Self::toplu`] içinde, baytları önceden kaydedilmiş tampon için.
+    pub(crate) fn reuse_vec_dirty_kayitsiz<T: bytemuck::Zeroable + Clone>(
         &self,
         mut old: Vec<T>,
         n: usize,
     ) -> Result<(Vec<T>, bool)> {
-        let bayt = dizi_bayti::<T>(n)?;
-        self.ayir(bayt)?;
         if n == 0 {
             drop(old);
             return Ok((Vec::new(), false));
@@ -687,8 +757,7 @@ impl Butce {
             Ok((old, true))
         } else {
             drop(old);
-            let v = zeroed_vec(n).inspect_err(|_| self.birak(bayt))?;
-            Ok((v, false))
+            Ok((zeroed_vec(n)?, false))
         }
     }
 
@@ -892,6 +961,107 @@ mod tests {
         drop(g);
         assert_eq!(b.canli(), 90);
         assert_eq!(b.tepe(), 100);
+    }
+
+    /// `toplu` + `*_kayitsiz`: tampon başına kayıtla aynı canlı toplam, tepe ve içerik; her
+    /// sınırda (hiçbir tamponun sığmadığı, ortadaki tamponun aşan, tepenin bir altı) aynı hata ve
+    /// aynı tepe; hatada defter tabana döner; boyut hatası sırası korunur; `f` başarısızsa kayıt
+    /// tamamen geri alınır.
+    #[test]
+    fn toplu_kayit_tampon_basina_kayitla_ayni() {
+        use super::dizi_bayti;
+        use crate::error::{Result, SizeStage};
+        use alloc::vec::Vec;
+        type Uclu = (Vec<u8>, Vec<i32>, (Vec<u16>, bool));
+        // Eski kurucu düzeni: tampon başına kayıt, kurulum sırasıyla.
+        let parca = |b: &Butce| -> Result<Uclu> {
+            let x = b.reuse_vec_kirli(vec![9u8; 3], 40, 0u8)?;
+            let y = b.reuse_vec(vec![5i32; 8], 8, -1)?;
+            b.ayir(12)?;
+            let z = b.reuse_vec_dirty_kayitsiz(Vec::new(), 6)?;
+            Ok((x, y, z))
+        };
+        let toplu = |b: &Butce| -> Result<Uclu> {
+            b.toplu(
+                &[
+                    dizi_bayti::<u8>(40),
+                    dizi_bayti::<i32>(8),
+                    dizi_bayti::<u16>(6),
+                ],
+                || {
+                    Ok((
+                        b.reuse_vec_kirli_kayitsiz(vec![9u8; 3], 40, 0u8)?,
+                        b.reuse_vec_kayitsiz(vec![5i32; 8], 8, -1)?,
+                        b.reuse_vec_dirty_kayitsiz(Vec::new(), 6)?,
+                    ))
+                },
+            )
+        };
+        // Tepe P = 10 + 40 + 32 + 12 = 94. Sınırlar: hiçbiri sığmaz (49), ikinci tampon aşar
+        // (81), son tampon aşar (93), tam sığar (94), sınırsız.
+        for sinir in [Some(49), Some(81), Some(93), Some(94), Some(1000), None] {
+            let a = Butce::yeni(sinir, 10);
+            let b = Butce::yeni(sinir, 10);
+            let ra = parca(&a);
+            let rb = toplu(&b);
+            match (&ra, &rb) {
+                (Ok(va), Ok(vb)) => {
+                    assert_eq!(va, vb, "{sinir:?}");
+                    assert_eq!(b.canli(), 94, "{sinir:?}");
+                }
+                (Err(ea), Err(eb)) => {
+                    assert_eq!(ea, eb, "{sinir:?}");
+                    // Toplu yol hatada defteri tabana döndürür. (Tampon başına yolda hatadan önce
+                    // kurulan düz `Vec`'lerin kaydı düşüşte geri verilmez; o baytlar ancak defter
+                    // bütünüyle bırakılınca dönerdi.)
+                    assert_eq!(b.canli(), 10, "{sinir:?}");
+                    assert!(a.canli() >= b.canli(), "{sinir:?}");
+                }
+                _ => panic!("{sinir:?}: {ra:?} / {rb:?}"),
+            }
+            if ra.is_ok() {
+                assert_eq!(a.canli(), b.canli(), "{sinir:?}");
+            }
+            assert_eq!(a.tepe(), b.tepe(), "{sinir:?}");
+        }
+        let b = Butce::yeni(Some(81), 10);
+        assert_eq!(
+            toplu(&b).expect_err("81"),
+            Error::BudgetExceeded {
+                requested: 82,
+                limit: 81
+            }
+        );
+        // Boyut hatası sırası: önceki parça sınırı aşıyorsa bütçe hatası, aşmıyorsa boyut hatası.
+        let tasma = dizi_bayti::<u64>(usize::MAX);
+        assert!(matches!(tasma, Err(Error::SizeOverflow { .. })));
+        let b = Butce::yeni(Some(30), 10);
+        let r: Result<()> = b.toplu(&[Ok(25), tasma.clone()], || Ok(()));
+        assert_eq!(
+            r,
+            Err(Error::BudgetExceeded {
+                requested: 35,
+                limit: 30
+            })
+        );
+        let r: Result<()> = b.toplu(&[Ok(5), tasma.clone()], || Ok(()));
+        assert_eq!(r, tasma.map(|_| ()));
+        assert_eq!(b.canli(), 10);
+        // Parçaların toplamı taşarsa tampon başına kaydın defter taşma hatası döner.
+        let c = Butce::yeni(None, 10);
+        let r: Result<()> = c.toplu(&[Ok(usize::MAX - 20), Ok(30)], || Ok(()));
+        assert!(matches!(
+            r,
+            Err(Error::SizeOverflow {
+                stage: SizeStage::TotalAllocation,
+                ..
+            })
+        ));
+        assert_eq!(c.canli(), 10);
+        // Gövde hatası: kayıt geri bırakılır.
+        let r: Result<()> = c.toplu(&[Ok(50)], || Err(Error::InvalidData("deneme")));
+        assert!(r.is_err());
+        assert_eq!(c.canli(), 10);
     }
 
     #[test]

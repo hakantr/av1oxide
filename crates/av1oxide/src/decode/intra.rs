@@ -60,7 +60,7 @@ use crate::entropy::CdfContext;
 use crate::entropy::cdf_layout as layout;
 use crate::entropy::msac::{MsacContext, ulog2};
 use crate::error::{Error, Result, SizeStage};
-use crate::frame::butce::Butce;
+use crate::frame::butce::{Butce, dizi_bayti};
 use crate::frame::{BitDepth, ChromaFormat};
 use crate::kisa::fill_kisa;
 use crate::sync::OnceLock;
@@ -322,7 +322,20 @@ impl PicBuf {
         };
         let uv_len = if has_chroma { uv_len } else { 0 };
         let [old_y, old_u, old_v] = old_data;
-        let (mut y_buf, y_dirty) = butce.reuse_vec_dirty(old_y, y_len)?;
+        // Üç düzlemin defter kaydı tek işlemde ([`Butce::toplu`]).
+        let parcalar = [
+            dizi_bayti::<u8>(y_len),
+            dizi_bayti::<u8>(uv_len),
+            dizi_bayti::<u8>(uv_len),
+        ];
+        let ((mut y_buf, y_dirty), (mut u_buf, u_dirty), (mut v_buf, v_dirty)) =
+            butce.toplu(&parcalar, || {
+                Ok((
+                    butce.reuse_vec_dirty_kayitsiz(old_y, y_len)?,
+                    butce.reuse_vec_dirty_kayitsiz(old_u, uv_len)?,
+                    butce.reuse_vec_dirty_kayitsiz(old_v, uv_len)?,
+                ))
+            })?;
         if y_dirty {
             let active_row_bytes = width * bpp;
             if active_row_bytes < y_stride {
@@ -336,8 +349,6 @@ impl PicBuf {
                 y_buf[tail_off..y_len].fill(0);
             }
         }
-        let (mut u_buf, u_dirty) = butce.reuse_vec_dirty(old_u, uv_len)?;
-        let (mut v_buf, v_dirty) = butce.reuse_vec_dirty(old_v, uv_len)?;
         if has_chroma {
             let active_uv_bytes = cw * bpp;
             let uv_tail_off = ch * uv_stride;
@@ -1696,10 +1707,23 @@ impl Blocks {
             Some(o) => (o.above, o.above_pal, o.above_pal_uv_sz),
             None => (Vec::new(), Vec::new(), Vec::new()),
         };
+        // Üç tamponun defter kaydı tek işlemde ([`Butce::toplu`]).
+        let parcalar = [
+            dizi_bayti::<BlockContext>(columns),
+            dizi_bayti::<[[[u16; 8]; 3]; 32]>(columns),
+            dizi_bayti::<[u8; 32]>(columns),
+        ];
+        let (above, above_pal, above_pal_uv_sz) = butce.toplu(&parcalar, || {
+            Ok((
+                butce.reuse_vec_kayitsiz(old_above, columns, BlockContext::default())?,
+                butce.reuse_vec_kayitsiz(old_pal, columns, [[[0u16; 8]; 3]; 32])?,
+                butce.reuse_vec_kayitsiz(old_uv, columns, [0u8; 32])?,
+            ))
+        })?;
         Ok(Self {
-            above: butce.reuse_vec(old_above, columns, BlockContext::default())?,
-            above_pal: butce.reuse_vec(old_pal, columns, [[[0u16; 8]; 3]; 32])?,
-            above_pal_uv_sz: butce.reuse_vec(old_uv, columns, [0u8; 32])?,
+            above,
+            above_pal,
+            above_pal_uv_sz,
             left: BlockContext::default(),
             left_pal: [[[0u16; 8]; 3]; 32],
             left_pal_uv_sz: [0u8; 32],
@@ -2528,27 +2552,52 @@ impl Scratch {
         // kullanılmadan önce blok içinde yazılır, bu yüzden önceki karenin içeriği
         // korunur (dav1d tamponları da kare başında sıfırlanmaz). Yeni ayırma
         // tümüyle sıfırdır (`reuse_vec_kirli`).
-        let sc = Self {
-            edge: butce.reuse_vec_kirli(old_edge, 257 * bpp, 0u8)?,
-            levels: butce.reuse_vec_kirli(old_levels, 32 * 34 + 64, 0u8)?,
-            cf: butce.reuse_vec(old_cf, 1024, 0i32)?,
-            ac: butce.reuse_vec_kirli(old_ac, 32 * 32, 0i16)?,
-            pal_tmp: butce.reuse_vec_kirli(old_pal_tmp, 64 * 64, 0u8)?,
-            pal_idx_y: butce.reuse_vec_kirli(old_pal_idx_y, 64 * 64, 0u8)?,
-            pal_idx_uv: butce.reuse_vec_kirli(old_pal_idx_uv, 64 * 64, 0u8)?,
-            // dav1d `src/internal.h:417-418`: 320 × (256 + 7) örnek; P32
-            // kopyasız MC sözleşmesi için kuyruk (`MC_KUYRUK`).
-            emu_edge: butce.reuse_vec_kirli(
-                old_emu_edge,
-                320 * (256 + 7) * bpp + crate::dsp::mc::MC_KUYRUK,
-                0u8,
-            )?,
-            txtp_map: butce.reuse_vec_kirli(old_txtp_map, 32 * 32, 0u8)?,
-            compinter: butce.reuse_vec_kirli(old_compinter, 2 * 128 * 128, 0i16)?,
-            seg_mask: butce.reuse_vec_kirli(old_seg_mask, 128 * 128, 0u8)?,
-            interintra: butce.reuse_vec_kirli(old_interintra, 64 * 64 * bpp, 0u8)?,
-            lap: butce.reuse_vec_kirli(old_lap, 128 * 32 * bpp, 0u8)?,
-        };
+        let n_edge = 257 * bpp;
+        let n_levels = 32 * 34 + 64;
+        let n_cf = 1024;
+        let n_ac = 32 * 32;
+        let n_pal = 64 * 64;
+        // dav1d `src/internal.h:417-418`: 320 × (256 + 7) örnek; P32
+        // kopyasız MC sözleşmesi için kuyruk (`MC_KUYRUK`).
+        let n_emu = 320 * (256 + 7) * bpp + crate::dsp::mc::MC_KUYRUK;
+        let n_txtp = 32 * 32;
+        let n_compinter = 2 * 128 * 128;
+        let n_seg = 128 * 128;
+        let n_interintra = 64 * 64 * bpp;
+        let n_lap = 128 * 32 * bpp;
+        // Bütün tamponların defter kaydı tek işlemde ([`Butce::toplu`]).
+        let parcalar = [
+            dizi_bayti::<u8>(n_edge),
+            dizi_bayti::<u8>(n_levels),
+            dizi_bayti::<i32>(n_cf),
+            dizi_bayti::<i16>(n_ac),
+            dizi_bayti::<u8>(n_pal),
+            dizi_bayti::<u8>(n_pal),
+            dizi_bayti::<u8>(n_pal),
+            dizi_bayti::<u8>(n_emu),
+            dizi_bayti::<u8>(n_txtp),
+            dizi_bayti::<i16>(n_compinter),
+            dizi_bayti::<u8>(n_seg),
+            dizi_bayti::<u8>(n_interintra),
+            dizi_bayti::<u8>(n_lap),
+        ];
+        let sc = butce.toplu(&parcalar, || {
+            Ok(Self {
+                edge: butce.reuse_vec_kirli_kayitsiz(old_edge, n_edge, 0u8)?,
+                levels: butce.reuse_vec_kirli_kayitsiz(old_levels, n_levels, 0u8)?,
+                cf: butce.reuse_vec_kayitsiz(old_cf, n_cf, 0i32)?,
+                ac: butce.reuse_vec_kirli_kayitsiz(old_ac, n_ac, 0i16)?,
+                pal_tmp: butce.reuse_vec_kirli_kayitsiz(old_pal_tmp, n_pal, 0u8)?,
+                pal_idx_y: butce.reuse_vec_kirli_kayitsiz(old_pal_idx_y, n_pal, 0u8)?,
+                pal_idx_uv: butce.reuse_vec_kirli_kayitsiz(old_pal_idx_uv, n_pal, 0u8)?,
+                emu_edge: butce.reuse_vec_kirli_kayitsiz(old_emu_edge, n_emu, 0u8)?,
+                txtp_map: butce.reuse_vec_kirli_kayitsiz(old_txtp_map, n_txtp, 0u8)?,
+                compinter: butce.reuse_vec_kirli_kayitsiz(old_compinter, n_compinter, 0i16)?,
+                seg_mask: butce.reuse_vec_kirli_kayitsiz(old_seg_mask, n_seg, 0u8)?,
+                interintra: butce.reuse_vec_kirli_kayitsiz(old_interintra, n_interintra, 0u8)?,
+                lap: butce.reuse_vec_kirli_kayitsiz(old_lap, n_lap, 0u8)?,
+            })
+        })?;
         #[cfg(test)]
         {
             let zehir = tests::SCRATCH_ZEHIR.load(core::sync::atomic::Ordering::Relaxed);
@@ -18082,6 +18131,74 @@ mod tests {
                 "{w}×{h}"
             );
         }
+    }
+
+    /// Toplu defter kaydı (`Butce::toplu`) kurulan tamponların gerçek baytlarına eşittir: parça
+    /// listeleri tamponlarla aynı uzunluk ve öğe türündedir (Scratch, düzlemler, LF, blok
+    /// bağlamı, CDEF durumu; taze kurulumda ve yeniden kullanımda).
+    #[test]
+    fn toplu_kayit_gercek_tampon_baytlarina_esit() {
+        use crate::decode::cdef::CdefState;
+        use crate::decode::loopfilter::LfFrame;
+        use core::mem::size_of_val as bayt;
+        for bd in [BitDepth::Eight, BitDepth::Ten] {
+            let mut eski = None;
+            for _ in 0..2 {
+                let b = Butce::yeni(None, 0);
+                let sc = Scratch::new_with_reuse(bd, eski.take(), &b).expect("Scratch");
+                let gercek = bayt(&sc.edge[..])
+                    + bayt(&sc.levels[..])
+                    + bayt(&sc.cf[..])
+                    + bayt(&sc.ac[..])
+                    + bayt(&sc.pal_tmp[..])
+                    + bayt(&sc.pal_idx_y[..])
+                    + bayt(&sc.pal_idx_uv[..])
+                    + bayt(&sc.emu_edge[..])
+                    + bayt(&sc.txtp_map[..])
+                    + bayt(&sc.compinter[..])
+                    + bayt(&sc.seg_mask[..])
+                    + bayt(&sc.interintra[..])
+                    + bayt(&sc.lap[..]);
+                assert_eq!(b.canli(), gercek, "Scratch {bd:?}");
+                eski = Some(sc);
+            }
+            for chroma in [
+                ChromaFormat::C420,
+                ChromaFormat::Monochrome,
+                ChromaFormat::C444,
+            ] {
+                let b = Butce::yeni(None, 0);
+                let p = PicBuf::new(200, 72, chroma, bd, &b).expect("PicBuf");
+                let gercek: usize = p.data.iter().map(|d| bayt(&d[..])).sum();
+                assert_eq!(b.canli(), gercek, "PicBuf {bd:?} {chroma:?}");
+            }
+        }
+        let mut h = FrameHeader::default();
+        h.tiling.cols = 2;
+        h.tiling.rows = 3;
+        for skip_grid_fill in [false, true] {
+            let b = Butce::yeni(None, 0);
+            let lf = LfFrame::new_with_reuse(&h, 50, 18, 1, 1, false, None, &b, skip_grid_fill)
+                .expect("LfFrame");
+            let gercek = bayt(&lf.level[..])
+                + bayt(&lf.sbm[..])
+                + bayt(&lf.tx_right_y[..])
+                + bayt(&lf.tx_right_uv[..])
+                + bayt(&lf.row_lpf_y[..])
+                + bayt(&lf.row_lpf_uv[..]);
+            assert_eq!(b.canli(), gercek, "LfFrame {skip_grid_fill}");
+        }
+        let b = Butce::yeni(None, 0);
+        let bl = Blocks::new(7, 3, &b).expect("Blocks");
+        let gercek = bayt(&bl.above[..]) + bayt(&bl.above_pal[..]) + bayt(&bl.above_pal_uv_sz[..]);
+        assert_eq!(b.canli(), gercek, "Blocks");
+        let b = Butce::yeni(None, 0);
+        let cd = CdefState::new(37, 21, &b).expect("CdefState");
+        assert_eq!(
+            b.canli(),
+            bayt(&cd.noskip[..]) + bayt(&cd.idx64[..]),
+            "CdefState"
+        );
     }
 
     /// Çalışma tamponunun (`PicBuf`) satır adımı 1024 baytın katı olmamalı

@@ -33,6 +33,7 @@
 )]
 
 use crate::bitstream::frame_header::{FrameHeader, MAX_SEGMENTS};
+use crate::frame::butce::dizi_bayti;
 use crate::tables::decode as t;
 use alloc::format;
 use alloc::vec::Vec;
@@ -368,6 +369,36 @@ impl LfFrame {
                 Vec::new(),
             ),
         };
+        let n_level = bw * (bh + 1);
+        let n_sbm = sb128w * ((bh + 31) >> 5);
+        let n_try = n_cols * align_h;
+        let n_truv = n_cols * (align_h >> ss_ver);
+        let n_row = n_rows * sb128w;
+        // Altı tamponun defter kaydı tek işlemde ([`Butce::toplu`]).
+        let parcalar = [
+            dizi_bayti::<[u8; 4]>(n_level),
+            dizi_bayti::<Av1Filter>(n_sbm),
+            dizi_bayti::<u8>(n_try),
+            dizi_bayti::<u8>(n_truv),
+            dizi_bayti::<[u8; 32]>(n_row),
+            dizi_bayti::<[u8; 32]>(n_row),
+        ];
+        let (level, sbm, tx_right_y, tx_right_uv, row_lpf_y, row_lpf_uv) =
+            butce.toplu(&parcalar, || {
+                Ok((
+                    if skip_grid_fill {
+                        butce.reuse_vec_dirty_kayitsiz(old_level, n_level)?.0
+                    } else {
+                        // Bir tampon satır: `fill_level` tam satır adımlı parçalara bölünür.
+                        butce.reuse_vec_kayitsiz(old_level, n_level, [0u8; 4])?
+                    },
+                    butce.reuse_vec_kayitsiz(old_sbm, n_sbm, Av1Filter::SIFIR)?,
+                    butce.reuse_vec_kayitsiz(old_try, n_try, 0u8)?,
+                    butce.reuse_vec_kayitsiz(old_truv, n_truv, 0u8)?,
+                    butce.reuse_vec_kayitsiz(old_rly, n_row, [2u8; 32])?,
+                    butce.reuse_vec_kayitsiz(old_rluv, n_row, [1u8; 32])?,
+                ))
+            })?;
         Ok(Self {
             bw,
             bh,
@@ -385,20 +416,15 @@ impl LfFrame {
             n_cols,
             n_rows,
             tile_local: false,
-            level: if skip_grid_fill {
-                butce.reuse_vec_dirty(old_level, bw * (bh + 1))?.0
-            } else {
-                // Bir tampon satır: `fill_level` tam satır adımlı parçalara bölünür.
-                butce.reuse_vec(old_level, bw * (bh + 1), [0u8; 4])?
-            },
-            sbm: butce.reuse_vec(old_sbm, sb128w * ((bh + 31) >> 5), Av1Filter::SIFIR)?,
+            level,
+            sbm,
             sbm_x0: 0,
             sbm_y0: 0,
             sbm_w: sb128w,
-            tx_right_y: butce.reuse_vec(old_try, n_cols * align_h, 0u8)?,
-            tx_right_uv: butce.reuse_vec(old_truv, n_cols * (align_h >> ss_ver), 0u8)?,
-            row_lpf_y: butce.reuse_vec(old_rly, n_rows * sb128w, [2u8; 32])?,
-            row_lpf_uv: butce.reuse_vec(old_rluv, n_rows * sb128w, [1u8; 32])?,
+            tx_right_y,
+            tx_right_uv,
+            row_lpf_y,
+            row_lpf_uv,
             lim: calc_eih(hdr.loopfilter.sharpness),
             trace_off: u32::from(hdr.frame_offset),
             trace_lv: [

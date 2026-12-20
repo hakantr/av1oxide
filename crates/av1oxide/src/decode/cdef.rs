@@ -207,13 +207,24 @@ impl CdefState {
             Some(o) => (o.noskip, o.idx64),
             None => (Vec::new(), Vec::new()),
         };
+        // İki tamponun defter kaydı tek işlemde (`Butce::toplu`).
+        let parcalar = [
+            crate::frame::butce::dizi_bayti::<u8>(noskip_len),
+            crate::frame::butce::dizi_bayti::<i32>(idx64_len),
+        ];
+        let (noskip, idx64) = butce.toplu(&parcalar, || {
+            Ok((
+                butce.reuse_vec_kayitsiz(old_noskip, noskip_len, 0)?,
+                butce.reuse_vec_kayitsiz(old_idx64, idx64_len, -1)?,
+            ))
+        })?;
         Ok(Self {
-            noskip: butce.reuse_vec(old_noskip, noskip_len, 0)?,
+            noskip,
             noskip_stride,
             noskip_h,
             noskip_x_base: 0,
             noskip_y_base: 0,
-            idx64: butce.reuse_vec(old_idx64, idx64_len, -1)?,
+            idx64,
             sb64w,
             sb64_x_base: 0,
             sb64_y_base: 0,
