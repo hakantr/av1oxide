@@ -6345,11 +6345,17 @@ impl<'a> Dec<'a> {
                 let sub_w4 = w4.min(init_x + 16);
                 if b.pal_sz[0] == 0 || !b.skip || probe_on {
                     let mut y = init_y;
-                    self.by = by0 + init_y;
+                    // `tbx`/`tby` = `self.bx`/`self.by` (yazmaçta): hızlı katsayı yoluna
+                    // bunlar geçirilir. Alanlar hemen önce 8 baytlık saklamalarla
+                    // güncellendiği için çağrının iki alanı tek 16 baytlık yüklemeyle
+                    // kopyalaması saklamalardan iletilemiyor, yazılmalarını bekliyordu.
+                    let mut tby = by0 + init_y;
+                    self.by = tby;
                     let step_x_y = txw * 4 * bpp;
                     while y < sub_h4 {
                         let mut x = init_x;
-                        self.bx = bx0 + init_x;
+                        let mut tbx = bx0 + init_x;
+                        self.bx = tbx;
                         let mut dst_off = self.pic.off(0, 4 * self.bx, 4 * self.by);
                         while x < sub_w4 {
                             if b.pal_sz[0] == 0 {
@@ -6445,9 +6451,7 @@ impl<'a> Dec<'a> {
                                 }
                             }
                             if fast_tx {
-                                self.decode_tx_coefs_fast(
-                                    msac, cdf, &tx_ctx_y, dst_off, self.bx, self.by,
-                                )?;
+                                self.decode_tx_coefs_fast(msac, cdf, &tx_ctx_y, dst_off, tbx, tby)?;
                             } else if !b.skip || probe_on {
                                 self.decode_tx_coefs(
                                     msac,
@@ -6464,12 +6468,14 @@ impl<'a> Dec<'a> {
                                 )?;
                             }
                             x += txw;
-                            self.bx += txw;
+                            tbx += txw;
+                            self.bx = tbx;
                             dst_off += step_x_y;
                         }
                         self.bx = bx0 + init_x;
                         y += txh;
-                        self.by += txh;
+                        tby += txh;
+                        self.by = tby;
                     }
                     self.bx = bx0;
                     self.by = by0;
@@ -6555,11 +6561,14 @@ impl<'a> Dec<'a> {
                             txh: uv_txh,
                         };
                         let mut y = init_y >> ss_ver;
-                        self.by = by0 + init_y;
+                        // `tbx`/`tby` = `self.bx`/`self.by` (bkz. luma döngüsü).
+                        let mut tby = by0 + init_y;
+                        self.by = tby;
                         self.bx = bx0;
                         while y < sub_ch4 {
                             let mut x = init_x >> ss_hor;
-                            self.bx = bx0 + init_x;
+                            let mut tbx = bx0 + init_x;
+                            self.bx = tbx;
                             let mut dst_off = self.pic.off(
                                 1 + pl,
                                 4 * (self.bx >> ss_hor),
@@ -6667,7 +6676,7 @@ impl<'a> Dec<'a> {
                                 }
                                 if fast_tx {
                                     self.decode_tx_coefs_fast(
-                                        msac, cdf, &tx_ctx_uv, dst_off, self.bx, self.by,
+                                        msac, cdf, &tx_ctx_uv, dst_off, tbx, tby,
                                     )?;
                                 } else if !b.skip || probe_on {
                                     self.decode_tx_coefs(
@@ -6685,12 +6694,14 @@ impl<'a> Dec<'a> {
                                     )?;
                                 }
                                 x += uv_txw;
-                                self.bx += uv_txw << ss_hor;
+                                tbx += uv_txw << ss_hor;
+                                self.bx = tbx;
                                 dst_off += step_x_uv;
                             }
                             self.bx = bx0 + init_x;
                             y += uv_txh;
-                            self.by += uv_txh << ss_ver;
+                            tby += uv_txh << ss_ver;
+                            self.by = tby;
                         }
                         self.by = by0;
                     }
