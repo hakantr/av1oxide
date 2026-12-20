@@ -291,6 +291,15 @@ impl<T> Late<T> {
         }
     }
 
+    /// [`Self::set_new`], değer önceden `Arc`'a konmuş (büyük değerin `Arc::new`e ikinci kez
+    /// taşınması yok; kare sonu CDF'si).
+    pub(crate) fn set_new_arc(v: Arc<T>) -> Self {
+        Self {
+            st: Mutex::new(LateSt::Set(v)),
+            cv: Condvar::new(),
+        }
+    }
+
     /// Değeri yazar ve bekleyenleri uyandırır (ikinci yazım ve `fail` sonrası yazım etkisizdir).
     pub(crate) fn set(&self, v: T) {
         let mut g = self.st.lock();
@@ -345,6 +354,14 @@ impl<T> Late<T> {
     /// Değer yazıldı mı?
     pub(crate) fn is_set(&self) -> bool {
         matches!(*self.st.lock(), LateSt::Set(_))
+    }
+
+    /// Hücreyi tüketip yazılmış değerin `Arc`'ını verir (paylaşım sayısı değişmez; geri dönüşüm).
+    pub(crate) fn into_arc(self) -> Option<Arc<T>> {
+        match self.st.into_inner() {
+            LateSt::Set(a) => Some(a),
+            _ => None,
+        }
     }
 
     /// Hücreyi tüketip benzersiz sahiplikte değeri verir (geri dönüşüm).

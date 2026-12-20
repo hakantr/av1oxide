@@ -137,8 +137,44 @@ impl CdfThreadContext {
     /// `dav1d_cdf_thread_copy` (`cdf.c:4028`), statik dal: dört kategoriden
     /// birinin varsayılan tablolarını `dst`'ye kopyalar.
     pub fn copy_into(&self, dst: &mut CdfContext) {
-        *dst = CdfContext::from_default(self.qcat);
+        dst.copy_from(CdfContext::varsayilan(self.qcat));
     }
+}
+
+/// `qcat` başına öntanımlı bağlam: `coef` kategorisi + ortak `mode`/`mv`/`kfym` hücreleri
+/// (`dav1d_cdf_thread_copy` statik dalının sonucu, derleme zamanında).
+static DEFAULT_CDF: [CdfContext; 4] = varsayilan_tablosu();
+
+const fn varsayilan_tablosu() -> [CdfContext; 4] {
+    let mut o = [
+        CdfContext {
+            cells: [0; CDF_CELLS],
+        },
+        CdfContext {
+            cells: [0; CDF_CELLS],
+        },
+        CdfContext {
+            cells: [0; CDF_CELLS],
+        },
+        CdfContext {
+            cells: [0; CDF_CELLS],
+        },
+    ];
+    let mut q = 0;
+    while q < 4 {
+        let mut i = 0;
+        while i < COEF_CELLS {
+            o[q].cells[i] = DEFAULT_COEF[q][i];
+            i += 1;
+        }
+        let mut j = COEF_CELLS;
+        while j < CDF_CELLS {
+            o[q].cells[j] = DEFAULT_MODE_MV_KFYM[j - COEF_CELLS];
+            j += 1;
+        }
+        q += 1;
+    }
+    o
 }
 
 /// dav1d `CdfContext`: `coef` + `mode` + `mv` + `kfym` hücreleri.
@@ -156,6 +192,19 @@ impl Default for CdfContext {
     }
 }
 
+#[cfg(test)]
+impl CdfContext {
+    /// Test: bütün hücreleri `tohum`dan türeyen ve öntanımlı bağlamlardan farklı bir desenle
+    /// kurar (bölge kopyalama ve sayaç sıfırlama farklarını her bölgede görünür kılar).
+    pub(crate) fn test_deseni(tohum: u16) -> Self {
+        let mut c = Self::from_default(0);
+        for (i, h) in c.cells.iter_mut().enumerate() {
+            *h = (i as u16).wrapping_mul(31).wrapping_add(tohum) | 1;
+        }
+        c
+    }
+}
+
 impl CdfContext {
     /// Bağlamı `src`'den yerinde kopyalar (tek `memcpy`, ara değer yok).
     #[inline]
@@ -169,11 +218,18 @@ impl CdfContext {
     /// # Panics
     /// `qcat > 3` ise (dav1d'de dizi taşması; burada açık hata).
     pub fn from_default(qcat: u8) -> Self {
+        Self::varsayilan(qcat).clone()
+    }
+
+    /// [`Self::from_default`]'un derleme zamanında birleştirilmiş statik örneği: öntanımlı
+    /// bağlamı yalnız okuyan yol (kare girişi, karo bağlamı kurulumu) yığında 13 KB'lık ara
+    /// değer kurmaz.
+    ///
+    /// # Panics
+    /// `qcat > 3` ise.
+    pub(crate) fn varsayilan(qcat: u8) -> &'static Self {
         assert!(qcat <= 3, "qcat 0..=3 olmalı: {qcat}");
-        let mut cells = [0u16; CDF_CELLS];
-        cells[..COEF_CELLS].copy_from_slice(&DEFAULT_COEF[qcat as usize]);
-        cells[COEF_CELLS..].copy_from_slice(&DEFAULT_MODE_MV_KFYM);
-        Self { cells }
+        &DEFAULT_CDF[qcat as usize]
     }
 
     /// `coef` bölgesi (`CdfCoefContext`).
