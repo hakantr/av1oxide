@@ -31,23 +31,23 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_abs_epi16, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128,
-    _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_maddubs_epi16,
-    _mm_mulhrs_epi16, _mm_or_si128, _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16,
-    _mm_set1_epi32, _mm_set1_epi64x, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8,
-    _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16, _mm_srai_epi16, _mm_srli_epi16,
-    _mm_srli_si128, _mm_sub_epi16, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
-    _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
-    _mm256_abs_epi16, _mm256_add_epi16, _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256,
-    _mm256_avg_epu16, _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_castsi256_si128,
-    _mm256_cmpgt_epi8, _mm256_cmpgt_epi16, _mm256_cvtepu8_epi16, _mm256_extracti128_si256,
-    _mm256_madd_epi16, _mm256_maddubs_epi16, _mm256_min_epi16, _mm256_mulhrs_epi16,
-    _mm256_mullo_epi16, _mm256_or_si256, _mm256_packus_epi16, _mm256_permute4x64_epi64,
-    _mm256_sad_epu8, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x,
-    _mm256_setr_epi8, _mm256_setr_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8,
-    _mm256_sign_epi16, _mm256_sll_epi16, _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srli_epi16,
-    _mm256_sub_epi8, _mm256_sub_epi16, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
-    _mm256_xor_si256,
+    __m128i, __m256i, _mm_abs_epi16, _mm_add_epi8, _mm_add_epi16, _mm_add_epi32, _mm_alignr_epi8,
+    _mm_and_si128, _mm_andnot_si128, _mm_cmpgt_epi8, _mm_cmpgt_epi16, _mm_cvtsi32_si128,
+    _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_maddubs_epi16, _mm_mulhrs_epi16, _mm_or_si128,
+    _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_set1_epi64x,
+    _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16,
+    _mm_slli_epi16, _mm_slli_si128, _mm_srai_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_sub_epi16,
+    _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
+    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm256_abs_epi16, _mm256_add_epi16,
+    _mm256_add_epi32, _mm256_and_si256, _mm256_andnot_si256, _mm256_avg_epu16, _mm256_blendv_epi8,
+    _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpgt_epi8, _mm256_cmpgt_epi16,
+    _mm256_cvtepu8_epi16, _mm256_extracti128_si256, _mm256_madd_epi16, _mm256_maddubs_epi16,
+    _mm256_min_epi16, _mm256_mulhrs_epi16, _mm256_mullo_epi16, _mm256_or_si256,
+    _mm256_packus_epi16, _mm256_permute4x64_epi64, _mm256_sad_epu8, _mm256_set1_epi8,
+    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_set1_epi64x, _mm256_setr_epi8, _mm256_setr_epi16,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_sign_epi16, _mm256_sll_epi16,
+    _mm256_slli_epi16, _mm256_srai_epi16, _mm256_srli_epi16, _mm256_sub_epi8, _mm256_sub_epi16,
+    _mm256_unpackhi_epi8, _mm256_unpacklo_epi8, _mm256_xor_si256,
 };
 
 use crate::cpu::Avx2Token;
@@ -1546,6 +1546,89 @@ pub(super) fn ipred_z1_avx2_giris(
     }
 }
 
+/// [`z2_pencere_yz`] girdisi: blok boyu, yukarı örnekleme / süzgeç kararları ve
+/// süzgeç sınırları ([`ipred_z2_avx2_giris`] ile aynı).
+#[derive(Clone, Copy)]
+struct Z2Kenar {
+    width: usize,
+    height: usize,
+    ua: bool,
+    ul: bool,
+    s_ust: usize,
+    s_sol: usize,
+    max_width: usize,
+    max_height: usize,
+}
+
+/// `v`'nin ilk `n ≤ 16` baytı, kalanı sıfır.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn ilk_n(v: __m128i, n: usize) -> __m128i {
+    let rampa = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    _mm_and_si128(v, _mm_cmpgt_epi8(_mm_set1_epi8(n as i8), rampa))
+}
+
+/// `v`'nin ilk `n ≤ 16` baytı son `n` şeride kaydırılır (şerit `j ≥ 16 − n` ← `v[j − 16 + n]`),
+/// öncesi sıfır (`pshufb` dizininin işaret biti).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn sona_hizala(v: __m128i, n: usize) -> __m128i {
+    let rampa = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    _mm_shuffle_epi8(v, _mm_add_epi8(rampa, _mm_set1_epi8((n as i8) - 16)))
+}
+
+/// z2 `w = 4` / `w = 8, h ≤ 16` penceresi yazmaçlarda: bellek yolundaki
+/// `buf[TMP_BASE − 16 + ua ..][..32]` ile bayt bayt aynı (sol kenar `buf[TMP_BASE − n ..
+/// TMP_BASE)`, köşe `buf[TMP_BASE]`, üst kenar `buf[TMP_BASE + 1 ..]`, kalanı sıfır).
+/// Süzgeç / yukarı örnekleme [`filter_edge8_yz`] / [`upsample_edge8_yz`] yazmaç çıktılarından;
+/// yığın tamponu, sıfırlaması ve parça saklamaları yok (bunlardan hemen sonra yapılan 16
+/// baytlık yüklemeler saklamadan yüklemeye iletilemiyor, yükleme saklamaların yazılmasını
+/// bekliyordu). Bir yazmaç yolu uygun değilse `None` (çağıran bellek yoluna düşer).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn z2_pencere_yz(edge: Edge<'_>, k: Z2Kenar) -> Option<(__m128i, __m128i)> {
+    let (w, h) = (k.width, k.height);
+    let tl = edge.topleft;
+    // Üst: `buf[TMP_BASE + 1 ..][..16]`.
+    let ust = if k.ua {
+        // Çıktı `out[0]` köşedir (`buf[TMP_BASE]`), `out[1 .. 2w + 1)` üst kenar.
+        let (o0, o1) = upsample_edge8_yz(w + 1, edge, 0, 0, (w + 1) as isize)?;
+        ilk_n(_mm_alignr_epi8::<1>(o1, o0), 2 * w)
+    } else if k.s_ust > 0 {
+        let lim = w.min(k.max_width) as isize;
+        let (o0, _) = filter_edge8_yz(w, 0, lim, edge, 1, -1, w as isize, k.s_ust)?;
+        ilk_n(o0, w)
+    } else {
+        let s = edge.bytes.get(tl + 1..tl + 17)?;
+        ilk_n(mem::load_u8x16(mem::chunk::<u8, 16>(s, 0)), w)
+    };
+    // Sol: `buf[TMP_BASE − 16 .. TMP_BASE)`.
+    let ih = -(h as isize);
+    let sol = if k.ul {
+        // `out[0 .. 2h]` → `buf[TMP_BASE − 2h ..= TMP_BASE]`; `out[2h]` köşe (ayrıca yazılır).
+        let (o0, _) = upsample_edge8_yz(h + 1, edge, ih, 0, (h + 1) as isize)?;
+        sona_hizala(o0, 2 * h)
+    } else if k.s_sol > 0 {
+        let lf = h.saturating_sub(k.max_height) as isize;
+        let (o0, _) = filter_edge8_yz(h, lf, h as isize, edge, ih, 0, (h + 1) as isize, k.s_sol)?;
+        sona_hizala(o0, h)
+    } else {
+        // Kopya: `edge[tl − 16 .. tl)` zaten sona hizalı; son `h` bayt geçerli, öncesi sıfır.
+        let s = edge.bytes.get(tl.checked_sub(16)?..tl)?;
+        let rampa = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        let v = mem::load_u8x16(mem::chunk::<u8, 16>(s, 0));
+        _mm_and_si128(v, _mm_cmpgt_epi8(rampa, _mm_set1_epi8(15 - h as i8)))
+    };
+    let kose = _mm_cvtsi32_si128(i32::from(edge.bytes[tl]));
+    Some(if k.ua {
+        // `buf[TMP_BASE − 15 ..= TMP_BASE]`, `buf[TMP_BASE + 1 ..][..16]`.
+        (_mm_alignr_epi8::<1>(kose, sol), ust)
+    } else {
+        // `buf[TMP_BASE − 16 .. TMP_BASE)`, `buf[TMP_BASE ..][..16]`.
+        (sol, _mm_or_si128(_mm_slli_si128::<1>(ust), kose))
+    })
+}
+
 /// z2, `W ∈ {4, 8}`: `16 / W` satır (16 piksel) bir ymm'de. Her pikselin kaynak çifti ve
 /// ağırlıkları 16 bitlik şeritlerde hesaplanır: `base_x = (xpos >> 6) + k·inc_x ≥ 0` ise
 /// üst kenar (`buf[base + base_x]`, `+1`; ağırlık `xpos & 0x3E`), yoksa sol kenar
@@ -1568,7 +1651,7 @@ pub(super) fn ipred_z1_avx2_giris(
 fn z2_pencere_avx2<const W: usize>(
     dst: &mut [u8],
     stride: usize,
-    buf: &[u8; TMP_LEN + 64],
+    pen: (__m128i, __m128i),
     height: usize,
     xpos0: isize,
     dx: i32,
@@ -1582,9 +1665,8 @@ fn z2_pencere_avx2<const W: usize>(
     let inc_x = 1 + i16::from(upsample_above);
     let ua = i16::from(upsample_above);
     debug_assert!(!(upsample_above && upsample_left));
-    let w0 = (TMP_BASE - 16) as usize + usize::from(upsample_above);
-    let pen_alt = _mm256_broadcastsi128_si256(mem::load_u8x16(mem::chunk::<u8, 16>(buf, w0)));
-    let pen_ust = _mm256_broadcastsi128_si256(mem::load_u8x16(mem::chunk::<u8, 16>(buf, w0 + 16)));
+    let pen_alt = _mm256_broadcastsi128_si256(pen.0);
+    let pen_ust = _mm256_broadcastsi128_si256(pen.1);
     // Şerit `j`: satır `j / W`, sütun `k = j % W`.
     let (satir_v, k_v) = if W == 4 {
         (
@@ -1678,6 +1760,63 @@ pub(super) fn ipred_z2_avx2_giris(
     let mut dx = i32::from(DR_INTRA_DERIVATIVE[(180 - base_angle) >> 1]);
     let upsample_left = enable && get_upsample(width + height, 180 - base_angle, is_sm);
     let upsample_above = enable && get_upsample(width + height, base_angle - 90, is_sm);
+    if width == 4 || (width == 8 && height <= 16) {
+        let s_ust = if enable && !upsample_above {
+            get_filter_strength(width + height, base_angle - 90, is_sm)
+        } else {
+            0
+        };
+        let s_sol = if enable && !upsample_left {
+            get_filter_strength(width + height, 180 - base_angle, is_sm)
+        } else {
+            0
+        };
+        let ks = Z2Kenar {
+            width,
+            height,
+            ua: upsample_above,
+            ul: upsample_left,
+            s_ust,
+            s_sol,
+            max_width,
+            max_height,
+        };
+        if let Some(pen) = z2_pencere_yz(edge, ks) {
+            if upsample_above {
+                dx <<= 1;
+            }
+            if upsample_left {
+                dy <<= 1;
+            }
+            let xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
+            if width == 4 {
+                z2_pencere_avx2::<4>(
+                    dst,
+                    stride,
+                    pen,
+                    height,
+                    xpos,
+                    dx,
+                    dy,
+                    upsample_above,
+                    upsample_left,
+                );
+            } else {
+                z2_pencere_avx2::<8>(
+                    dst,
+                    stride,
+                    pen,
+                    height,
+                    xpos,
+                    dx,
+                    dy,
+                    upsample_above,
+                    upsample_left,
+                );
+            }
+            return;
+        }
+    }
     let mut buf = [0u8; TMP_LEN + 64];
     let base = TMP_BASE;
 
@@ -1758,11 +1897,16 @@ pub(super) fn ipred_z2_avx2_giris(
 
     // `w = 4` ve `h <= 16` olan `w = 8`: tüm kaynak çiftleri 32 baytlık pencerede (bkz.
     // [`z2_pencere_avx2`]); bayt bayt yığın tamponu ve iletim duraksaması yok.
+    let w0 = (TMP_BASE - 16) as usize + usize::from(upsample_above);
+    let pen = (
+        mem::load_u8x16(mem::chunk::<u8, 16>(&buf, w0)),
+        mem::load_u8x16(mem::chunk::<u8, 16>(&buf, w0 + 16)),
+    );
     if width == 4 {
         z2_pencere_avx2::<4>(
             dst,
             stride,
-            &buf,
+            pen,
             height,
             xpos,
             dx,
@@ -1776,7 +1920,7 @@ pub(super) fn ipred_z2_avx2_giris(
         z2_pencere_avx2::<8>(
             dst,
             stride,
-            &buf,
+            pen,
             height,
             xpos,
             dx,
