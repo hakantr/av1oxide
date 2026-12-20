@@ -1036,16 +1036,21 @@ fn lpf_h_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi
     count: usize,
 ) {
     let shift = BPC - 8;
-    let tab = (count >= 4).then(|| SeviyeTablo::yeni(lut));
+    let tab = SeviyeTablo::yeni(lut);
     let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
     while let Some((gx, gy0, nrows, kd)) = gezgin.sonraki() {
         let mut bitler = kd.hepsi();
-        // Geniş yol (`gx ≥ 2`): sütundaki dört birimlik (16 satır) gruplar tek geçişte
+        // Geniş yol (`gx ≥ 1`): sütundaki dört birimlik (16 satır) gruplar tek geçişte
         // süzülür; işlenen birimler kenar başına yoldan çıkarılır. Satırlar birbirinden
-        // bağımsızdır; sütunlar soldan sağa sırayla işlenir.
-        if let Some(tab) = tab.as_ref().filter(|_| gx >= 2) {
+        // bağımsızdır; sütunlar soldan sağa sırayla işlenir. Kuyruktaki eksik grup da
+        // geniş yoldan geçer: olmayan birimlerin kodu 0'dır (şeritleri okunduğu gibi geri
+        // yazılır) ve satırlar düzlemin 128'e hizalı yüksekliği içindedir (dışındaysa
+        // geniş işlev `false` döner, kenar başına yol devralır). `gx = 1`'de wd16 kenar
+        // başına yolda olduğu gibi atlanır.
+        if gx >= 1 {
+            let tab = &tab;
             let mut s = 0usize;
-            while s + 4 <= nrows {
+            while s < nrows {
                 let nu = (nrows - s).min(8);
                 let um = (1u32 << nu) - 1;
                 let parca = (bitler >> s) & um;
@@ -1058,8 +1063,8 @@ fn lpf_h_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi
                     let at = (gy0 + s) * lvl_stride + gx;
                     let lc = seviye8_sutun(level, at, lvl_stride, lvl_idx, nu);
                     let lp = seviye8_sutun(level, at - 1, lvl_stride, lvl_idx, nu);
-                    let b = birim_kur::<PLANE>(w, lc, lp, false, tab);
-                    for yari in 0..nu / 4 {
+                    let b = birim_kur::<PLANE>(w, lc, lp, gx == 1, tab);
+                    for yari in 0..nu.div_ceil(4) {
                         let pm = (parca >> (4 * yari)) & 0xF;
                         if pm != 0
                             && lpf_h_genis16_avx2::<BPC, PLANE>(
@@ -1161,9 +1166,11 @@ fn lpf_v_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi
             let mut bitler = kd.hepsi();
             // Geniş yol: dört birimlik (16 piksel) gruplar tek geçişte süzülür; işlenen
             // birimler kenar başına yoldan çıkarılır (sütunlar bağımsız). Kenar başına
-            // yolla aynı: ilk satırdaki wd16 kenarı atlanır.
+            // yolla aynı: ilk satırdaki wd16 kenarı atlanır. Kuyruktaki eksik grup da
+            // geniş yoldan geçer (olmayan birimlerin kodu 0; sütunlar düzlemin 128'e
+            // hizalı genişliği içinde, değilse kenar başına yol devralır).
             let mut s = 0usize;
-            while s + 4 <= ncols {
+            while s < ncols {
                 let nu = (ncols - s).min(8);
                 let um = (1u32 << nu) - 1;
                 let parca = (bitler >> s) & um;
@@ -1176,7 +1183,7 @@ fn lpf_v_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi
                     let lc = seviye8_satir(level, gy * lvl_stride + gx0 + s, lvl_idx);
                     let lp = seviye8_satir(level, (gy - 1) * lvl_stride + gx0 + s, lvl_idx);
                     let b = birim_kur::<PLANE>(w, lc, lp, gy == 1, &tab);
-                    for yari in 0..nu / 4 {
+                    for yari in 0..nu.div_ceil(4) {
                         let pm = (parca >> (4 * yari)) & 0xF;
                         if pm != 0
                             && lpf_v_genis16_avx2::<BPC, PLANE>(

@@ -496,7 +496,8 @@ pub(super) fn lpf_h_genis16_avx2<const BPC: u32, const PLANE: usize>(
     let Some(u) = birim16::<BPC, PLANE>(b, yari) else {
         return true;
     };
-    if x < 8 || stride > (1 << 40) || x > (1 << 40) || row0 > (1 << 40) {
+    // Dar kenar (`en ≤ 2`) x − 4'ten, wd16 x − 8'den okur.
+    if x < 4 || (u.en > 2 && x < 8) || stride > (1 << 40) || x > (1 << 40) || row0 > (1 << 40) {
         return false;
     }
     let z = _mm256_setzero_si256();
