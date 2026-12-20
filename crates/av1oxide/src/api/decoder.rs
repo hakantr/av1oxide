@@ -2703,6 +2703,8 @@ impl Decoder {
             let d1_agir = crate::decode::intra::d1_agir_kare(
                 groups.iter().map(|g| g.data.len()).sum(),
                 (header.width[0] as usize).saturating_mul(header.height as usize),
+                usize::from(header.tiling.cols) * usize::from(header.tiling.rows),
+                self.config.effective_threads(),
             );
             #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
             let d1_agir = false;

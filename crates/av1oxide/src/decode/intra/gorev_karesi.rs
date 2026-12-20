@@ -220,14 +220,30 @@ fn d1_esik() -> usize {
     })
 }
 
-/// D1'e uygun ayrıştırma ağırlıklı kare mi (`bayt` sıkıştırılmış kare verisi, `px` kare pikseli; ortam
-/// anahtarı ve eşik)? Kare kabulünde (`decoder`) uçuştaki kare sınırı için de kullanılır.
-pub(crate) fn d1_agir_kare(bayt: usize, px: usize) -> bool {
-    if !d1_acik() {
-        return false;
-    }
-    let bolen = d1_esik();
-    bolen == 0 || bayt.saturating_mul(bolen) >= px
+/// D1'in açıldığı en küçük kare (piksel; 3840 x 2160).
+const D1_ASGARI_PX: usize = 3840 * 2160;
+
+/// D1 kuralı (ortam anahtarından bağımsız): `bolen == 0` her karede D1 (tanı ve test zorlaması);
+/// aksi hâlde ayrıştırma ağırlıklı (`bayt x bolen >= px`), büyük (`px >= 3840 x 2160`) ve az karolu
+/// (`2 x karo <= n_threads`) kare. D1'in kazancı tek karonun uzun ayrıştırma zincirini satır
+/// yeniden yapılandırmasıyla örtüştürmekten gelir; bedeli ayrıştırma şeridinin yazılıp
+/// okunmasıdır. Ölçüm (898544d, D1 açık / kapalı, duvar ms; görev süresi toplamı):
+/// - sepe 8K t16 (kare başına 1-2 karo): 1351 / 1515; görev 29,5 / 31,8 s.
+/// - test25 8K 4:4:4 (11-39 karo; karolar iş parçacıklarını zaten doldurur): t4 253 / 234, t8 164 /
+///   145, 12 bit t16 173 / 154; görev +%9..+%22.
+/// - test10103 6144 x 384 (1-3 karo, 6 SB satırı): t16 147 / 141; görev 154 / 108 ms.
+fn d1_kurali(bayt: usize, px: usize, karo: usize, n_threads: usize, bolen: usize) -> bool {
+    bolen == 0
+        || (bayt.saturating_mul(bolen) >= px
+            && px >= D1_ASGARI_PX
+            && karo.saturating_mul(2) <= n_threads)
+}
+
+/// D1'e uygun kare mi (`bayt` sıkıştırılmış kare verisi, `px` kare pikseli, `karo` karo sayısı,
+/// `n_threads` havuz iş parçacığı sayısı; ortam anahtarı ve eşik, [`d1_kurali`])? Kare kabulünde
+/// (`decoder`) uçuştaki kare sınırı için de kullanılır.
+pub(crate) fn d1_agir_kare(bayt: usize, px: usize, karo: usize, n_threads: usize) -> bool {
+    d1_acik() && d1_kurali(bayt, px, karo, n_threads, d1_esik())
 }
 
 /// Kip `3`: CDF zinciri üreten kareler yalnız eski yolun iki geçişli bölünmesi (büyük, az karolu
@@ -2381,6 +2397,8 @@ pub(super) fn kare_coz<'g>(
         && d1_agir_kare(
             tiles.iter().map(|t| t.len()).sum(),
             (hdr.width[0] as usize).saturating_mul(hdr.height as usize),
+            tiles.len(),
+            pool.n_threads(),
         );
     #[cfg(test)]
     if d1 {
@@ -2949,5 +2967,32 @@ fn kare_sonu(
         if let Some(h) = havuz {
             h.put_tile_mv_grid(isi.refmvs.grid);
         }
+    }
+}
+
+#[cfg(test)]
+mod d1_kural_testleri {
+    use super::d1_kurali;
+
+    const PX_8K: usize = 7680 * 4320;
+
+    #[test]
+    fn d1_yalniz_buyuk_az_karolu_agir_karede() {
+        // sepe benzeri: 8K, tek karo, ağır (bayt x 96 >= px), 16 iş parçacığı.
+        assert!(d1_kurali(400_000, PX_8K, 1, 16, 96));
+        // Sınırlar: 2 x karo == n_threads açık, bir fazlası kapalı.
+        assert!(d1_kurali(400_000, PX_8K, 4, 8, 96));
+        assert!(!d1_kurali(400_000, PX_8K, 5, 8, 96));
+        // test25 benzeri: 8K, 19 karo, 8 iş parçacığı -> kapalı.
+        assert!(!d1_kurali(527_000, PX_8K, 19, 8, 96));
+        // test10103 benzeri: 6144 x 384 (4K altı), tek karo -> kapalı.
+        assert!(!d1_kurali(80_000, 6144 * 384, 1, 16, 96));
+        // Piksel sınırı: tam 3840 x 2160 açık, bir satır eksiği kapalı.
+        assert!(d1_kurali(1 << 20, 3840 * 2160, 1, 16, 96));
+        assert!(!d1_kurali(1 << 20, 3840 * 2159, 1, 16, 96));
+        // Hafif kare (bayt x 96 < px) -> kapalı.
+        assert!(!d1_kurali(100_000, PX_8K, 1, 16, 96));
+        // Bölen 0 (`AV1OXIDE_D1_ESIK=0`): her karede D1 (tanı / test zorlaması).
+        assert!(d1_kurali(0, 64 * 64, 64, 1, 0));
     }
 }
