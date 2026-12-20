@@ -16,12 +16,13 @@
 
 use core::arch::x86_64::{
     __m128i, _mm_add_epi8, _mm_add_epi16, _mm_adds_epi8, _mm_adds_epu8, _mm_and_si128,
-    _mm_andnot_si128, _mm_cmpeq_epi8, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_maddubs_epi16,
-    _mm_min_epu8, _mm_movemask_epi8, _mm_mulhrs_epi16, _mm_or_si128, _mm_packus_epi16,
-    _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8,
-    _mm_slli_epi16, _mm_srai_epi16, _mm_srli_epi16, _mm_sub_epi16, _mm_subs_epi8, _mm_subs_epu8,
-    _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
-    _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
+    _mm_andnot_si128, _mm_avg_epu8, _mm_cmpeq_epi8, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
+    _mm_maddubs_epi16, _mm_max_epu8, _mm_min_epu8, _mm_movemask_epi8, _mm_mulhrs_epi16,
+    _mm_or_si128, _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8,
+    _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_epi16, _mm_sub_epi8,
+    _mm_sub_epi16, _mm_subs_epi8, _mm_subs_epu8, _mm_unpackhi_epi8, _mm_unpackhi_epi16,
+    _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
+    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
 };
 
 use crate::dsp::x86::lf_genis::SeviyeTablo;
@@ -195,13 +196,19 @@ fn sec(m: __m128i, a: __m128i, b: __m128i) -> __m128i {
     _mm_or_si128(_mm_and_si128(m, b), _mm_andnot_si128(m, a))
 }
 
-/// İşaretli bayt aritmetik sağa kaydırma (`N` bit).
+/// İşaretli bayt `>> 3` (dav1d yöntemi): üst beş bit `(x & 0xF8) >> 3` (16 bitlik kaydırma
+/// alt üç biti temizlenmiş komşu bayttan sıfır taşır), beş bitten işaret uzatma `^ 16 − 16`.
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn sra_i8<const N: i32>(x: __m128i) -> __m128i {
-    let hi = _mm_and_si128(_mm_srai_epi16::<N>(x), _mm_set1_epi16(0xFF00u16 as i16));
-    let lo = _mm_srli_epi16::<8>(_mm_srai_epi16::<N>(_mm_slli_epi16::<8>(x)));
-    _mm_or_si128(hi, lo)
+fn sra3_i8(x: __m128i) -> __m128i {
+    let s = _mm_set1_epi8(16);
+    _mm_sub_epi8(
+        _mm_xor_si128(
+            _mm_srli_epi16::<3>(_mm_and_si128(x, _mm_set1_epi8(0xF8u8 as i8))),
+            s,
+        ),
+        s,
+    )
 }
 
 #[target_feature(enable = "ssse3")]
@@ -226,34 +233,39 @@ fn kaydir16(s: __m128i, a: __m128i, b: __m128i, c: __m128i, d: __m128i) -> __m12
 // Süzgeç parçaları makrodur (AVX512 yolundaki gerekçeyle): `fn` olarak ayrı
 // kalınca 14 ymm'lik dizi çağrı sınırında yığına iniyordu.
 
-/// Dar süzgeç (dav1d `loop_filter` wd4 dalı): `use4` şeritlerinde `p1..q1`.
+/// Dar süzgeç (dav1d `loop_filter` wd4 dalı; dav1d `FILTER 4` yöntemi): `f` `use4` ile
+/// maskelenir, `use4` dışındaki şeritlerde `f = f1 = f2 = f3 = 0` olduğundan çıktılar
+/// girdiye eşittir (seçim yok). `$a10`/`$aq` = `|p1 − p0|`, `|q1 − q0|` ([`g_suz`]'dan).
 macro_rules! g_dar {
-    ($o:expr, $h:expr, $use4:expr) => {{
+    ($o:expr, $h:expr, $use4:expr, $a10:expr, $aq:expr) => {{
         let o: &mut [__m128i; 14] = $o;
         let (h, use4) = ($h, $use4);
         let (p1, p0, q0, q1) = (o[5], o[6], o[7], o[8]);
-        let dusuk = _mm_and_si128(le(fark_u8(p1, p0), h), le(fark_u8(q1, q0), h));
-        let hev = _mm_xor_si128(dusuk, _mm_cmpeq_epi8(dusuk, dusuk));
+        // !hev: `max(|p1 − p0|, |q1 − q0|) ≤ H`.
+        let dusuk = le(_mm_max_epu8($a10, $aq), h);
         let sb = _mm_set1_epi8(-128);
         let (ps1, ps0) = (_mm_xor_si128(p1, sb), _mm_xor_si128(p0, sb));
         let (qs0, qs1) = (_mm_xor_si128(q0, sb), _mm_xor_si128(q1, sb));
-        let mut f = _mm_and_si128(hev, _mm_subs_epi8(ps1, qs1));
+        let mut f = _mm_andnot_si128(dusuk, _mm_subs_epi8(ps1, qs1));
         let t = _mm_subs_epi8(qs0, ps0);
         f = _mm_adds_epi8(f, t);
         f = _mm_adds_epi8(f, t);
         f = _mm_adds_epi8(f, t);
-        let f1 = sra_i8::<3>(_mm_adds_epi8(f, _mm_set1_epi8(4)));
-        let f2 = sra_i8::<3>(_mm_adds_epi8(f, _mm_set1_epi8(3)));
-        let np0 = _mm_xor_si128(_mm_adds_epi8(ps0, f2), sb);
-        let nq0 = _mm_xor_si128(_mm_subs_epi8(qs0, f1), sb);
-        let f3 = sra_i8::<1>(_mm_adds_epi8(f1, _mm_set1_epi8(1)));
-        let np1 = _mm_xor_si128(_mm_adds_epi8(ps1, f3), sb);
-        let nq1 = _mm_xor_si128(_mm_subs_epi8(qs1, f3), sb);
-        o[6] = sec(use4, o[6], np0);
-        o[7] = sec(use4, o[7], nq0);
-        let nh = _mm_andnot_si128(hev, use4);
-        o[5] = sec(nh, o[5], np1);
-        o[8] = sec(nh, o[8], nq1);
+        let f = _mm_and_si128(f, use4);
+        let f1 = sra3_i8(_mm_adds_epi8(f, _mm_set1_epi8(4)));
+        let f2 = sra3_i8(_mm_adds_epi8(f, _mm_set1_epi8(3)));
+        o[6] = _mm_xor_si128(_mm_adds_epi8(ps0, f2), sb);
+        o[7] = _mm_xor_si128(_mm_subs_epi8(qs0, f1), sb);
+        // `(f1 + 1) >> 1` (işaretli, f1 ∈ [−16, 15]): `pavgb(f1 + 128, 0) − 64`; hev'de 0.
+        let f3 = _mm_and_si128(
+            dusuk,
+            _mm_sub_epi8(
+                _mm_avg_epu8(_mm_xor_si128(f1, sb), _mm_setzero_si128()),
+                _mm_set1_epi8(64),
+            ),
+        );
+        o[5] = _mm_xor_si128(_mm_adds_epi8(ps1, f3), sb);
+        o[8] = _mm_xor_si128(_mm_subs_epi8(qs1, f3), sb);
     }};
 }
 
@@ -449,50 +461,44 @@ macro_rules! g_suz {
             let ap0q0 = fark_u8(p0, q0);
             let ap1q1 = fark_u8(p1, q1);
             let half = _mm_and_si128(_mm_srli_epi16::<1>(ap1q1), _mm_set1_epi8(0x7F));
+            // Aynı eşikle karşılaştırılan farklar önce `max` ile birleşir (dav1d yöntemi):
+            // `a ≤ t ∧ b ≤ t ⇔ max(a, b) ≤ t`.
             let mut fm = _mm_and_si128(
-                _mm_and_si128(le(ap1p0, iv), le(aq1q0, iv)),
-                _mm_and_si128(
-                    le(_mm_adds_epu8(_mm_adds_epu8(ap0q0, ap0q0), half), e),
-                    act,
-                ),
+                _mm_and_si128(le(_mm_max_epu8(ap1p0, aq1q0), iv), act),
+                le(_mm_adds_epu8(_mm_adds_epu8(ap0q0, ap0q0), half), e),
             );
             let mut flat8in = _mm_setzero_si128();
             if !hic(wide) {
-                let c6 = _mm_and_si128(le(fark_u8(p2, p1), iv), le(fark_u8(q2, q1), iv));
-                let mut f_in = _mm_and_si128(
-                    _mm_and_si128(le(fark_u8(p2, p0), one), le(ap1p0, one)),
-                    _mm_and_si128(le(aq1q0, one), le(fark_u8(q2, q0), one)),
+                let mut mi = _mm_max_epu8(fark_u8(p2, p1), fark_u8(q2, q1));
+                let mut m1 = _mm_max_epu8(
+                    _mm_max_epu8(fark_u8(p2, p0), fark_u8(q2, q0)),
+                    _mm_max_epu8(ap1p0, aq1q0),
                 );
-                let c = if $plane == 0 {
-                    f_in = _mm_and_si128(
-                        f_in,
-                        _mm_and_si128(le(fark_u8(p3, p0), one), le(fark_u8(q3, q0), one)),
-                    );
-                    _mm_and_si128(
-                        c6,
-                        _mm_and_si128(le(fark_u8(p3, p2), iv), le(fark_u8(q3, q2), iv)),
-                    )
-                } else {
-                    c6
-                };
+                if $plane == 0 {
+                    m1 = _mm_max_epu8(m1, _mm_max_epu8(fark_u8(p3, p0), fark_u8(q3, q0)));
+                    mi = _mm_max_epu8(mi, _mm_max_epu8(fark_u8(p3, p2), fark_u8(q3, q2)));
+                }
                 // fm &= !wide | c
-                fm = _mm_andnot_si128(_mm_andnot_si128(c, wide), fm);
-                flat8in = _mm_and_si128(f_in, wide);
+                fm = _mm_andnot_si128(_mm_andnot_si128(le(mi, iv), wide), fm);
+                flat8in = _mm_and_si128(le(m1, one), wide);
             }
             if hic(fm) {
                 break 'suz (0usize, 0usize);
             }
             let mut use16 = _mm_setzero_si128();
             if !hic(w16) {
-                let f_out = _mm_and_si128(
-                    _mm_and_si128(
-                        _mm_and_si128(le(fark_u8(p6, p0), one), le(fark_u8(p5, p0), one)),
-                        le(fark_u8(p4, p0), one),
+                let f_out = le(
+                    _mm_max_epu8(
+                        _mm_max_epu8(
+                            _mm_max_epu8(fark_u8(p6, p0), fark_u8(p5, p0)),
+                            fark_u8(p4, p0),
+                        ),
+                        _mm_max_epu8(
+                            _mm_max_epu8(fark_u8(q4, q0), fark_u8(q5, q0)),
+                            fark_u8(q6, q0),
+                        ),
                     ),
-                    _mm_and_si128(
-                        _mm_and_si128(le(fark_u8(q4, q0), one), le(fark_u8(q5, q0), one)),
-                        le(fark_u8(q6, q0), one),
-                    ),
+                    one,
                 );
                 use16 = _mm_and_si128(
                     _mm_and_si128(fm, w16),
@@ -505,7 +511,7 @@ macro_rules! g_suz {
             );
             let use4 = _mm_andnot_si128(use_flat, _mm_andnot_si128(use16, fm));
             if !hic(use4) {
-                g_dar!(o, h, use4);
+                g_dar!(o, h, use4, ap1p0, aq1q0);
             }
             let flat_var = !hic(use_flat);
             if flat_var {

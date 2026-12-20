@@ -19,15 +19,15 @@ use core::arch::x86_64::{
     _mm_cvtsi64_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setr_epi8,
     _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi32,
     _mm_xor_si128, _mm256_add_epi16, _mm256_adds_epi8, _mm256_adds_epu8, _mm256_and_si256,
-    _mm256_andnot_si256, _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_castsi128_si256,
-    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_extracti128_si256, _mm256_inserti128_si256,
-    _mm256_maddubs_epi16, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_or_si256,
-    _mm256_packus_epi16, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setr_epi8,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srai_epi16,
-    _mm256_srli_epi16, _mm256_sub_epi16, _mm256_subs_epi8, _mm256_subs_epu8, _mm256_testz_si256,
-    _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64,
-    _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
-    _mm256_xor_si256,
+    _mm256_andnot_si256, _mm256_avg_epu8, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
+    _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_extracti128_si256,
+    _mm256_inserti128_si256, _mm256_maddubs_epi16, _mm256_max_epu8, _mm256_min_epu8,
+    _mm256_mulhrs_epi16, _mm256_or_si256, _mm256_packus_epi16, _mm256_set1_epi8, _mm256_set1_epi16,
+    _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16,
+    _mm256_srli_epi16, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_subs_epi8, _mm256_subs_epu8,
+    _mm256_testz_si256, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32,
+    _mm256_unpackhi_epi64, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
+    _mm256_unpacklo_epi64, _mm256_xor_si256,
 };
 
 use crate::dsp::lf::LimLut;
@@ -234,16 +234,19 @@ fn sec(m: __m256i, a: __m256i, b: __m256i) -> __m256i {
     _mm256_blendv_epi8(a, b, m)
 }
 
-/// İşaretli bayt aritmetik sağa kaydırma (`N` bit).
+/// İşaretli bayt `>> 3` (dav1d yöntemi): üst beş bit `(x & 0xF8) >> 3` (16 bitlik kaydırma
+/// alt üç biti temizlenmiş komşu bayttan sıfır taşır), beş bitten işaret uzatma `^ 16 − 16`.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn sra_i8<const N: i32>(x: __m256i) -> __m256i {
-    let hi = _mm256_and_si256(
-        _mm256_srai_epi16::<N>(x),
-        _mm256_set1_epi16(0xFF00u16 as i16),
-    );
-    let lo = _mm256_srli_epi16::<8>(_mm256_srai_epi16::<N>(_mm256_slli_epi16::<8>(x)));
-    _mm256_or_si256(hi, lo)
+fn sra3_i8(x: __m256i) -> __m256i {
+    let s = _mm256_set1_epi8(16);
+    _mm256_sub_epi8(
+        _mm256_xor_si256(
+            _mm256_srli_epi16::<3>(_mm256_and_si256(x, _mm256_set1_epi8(0xF8u8 as i8))),
+            s,
+        ),
+        s,
+    )
 }
 
 #[target_feature(enable = "avx2")]
@@ -271,34 +274,39 @@ fn kaydir16(s: __m256i, a: __m256i, b: __m256i, c: __m256i, d: __m256i) -> __m25
 // Süzgeç parçaları makrodur (AVX512 yolundaki gerekçeyle): `fn` olarak ayrı
 // kalınca 14 ymm'lik dizi çağrı sınırında yığına iniyordu.
 
-/// Dar süzgeç (dav1d `loop_filter` wd4 dalı): `use4` şeritlerinde `p1..q1`.
+/// Dar süzgeç (dav1d `loop_filter` wd4 dalı; dav1d `FILTER 4` yöntemi): `f` `use4` ile
+/// maskelenir, `use4` dışındaki şeritlerde `f = f1 = f2 = f3 = 0` olduğundan çıktılar
+/// girdiye eşittir (seçim yok). `$a10`/`$aq` = `|p1 − p0|`, `|q1 − q0|` ([`g_suz`]'dan).
 macro_rules! g_dar {
-    ($o:expr, $h:expr, $use4:expr) => {{
+    ($o:expr, $h:expr, $use4:expr, $a10:expr, $aq:expr) => {{
         let o: &mut [__m256i; 14] = $o;
         let (h, use4) = ($h, $use4);
         let (p1, p0, q0, q1) = (o[5], o[6], o[7], o[8]);
-        let dusuk = _mm256_and_si256(le(fark_u8(p1, p0), h), le(fark_u8(q1, q0), h));
-        let hev = _mm256_xor_si256(dusuk, _mm256_cmpeq_epi8(dusuk, dusuk));
+        // !hev: `max(|p1 − p0|, |q1 − q0|) ≤ H`.
+        let dusuk = le(_mm256_max_epu8($a10, $aq), h);
         let sb = _mm256_set1_epi8(-128);
         let (ps1, ps0) = (_mm256_xor_si256(p1, sb), _mm256_xor_si256(p0, sb));
         let (qs0, qs1) = (_mm256_xor_si256(q0, sb), _mm256_xor_si256(q1, sb));
-        let mut f = _mm256_and_si256(hev, _mm256_subs_epi8(ps1, qs1));
+        let mut f = _mm256_andnot_si256(dusuk, _mm256_subs_epi8(ps1, qs1));
         let t = _mm256_subs_epi8(qs0, ps0);
         f = _mm256_adds_epi8(f, t);
         f = _mm256_adds_epi8(f, t);
         f = _mm256_adds_epi8(f, t);
-        let f1 = sra_i8::<3>(_mm256_adds_epi8(f, _mm256_set1_epi8(4)));
-        let f2 = sra_i8::<3>(_mm256_adds_epi8(f, _mm256_set1_epi8(3)));
-        let np0 = _mm256_xor_si256(_mm256_adds_epi8(ps0, f2), sb);
-        let nq0 = _mm256_xor_si256(_mm256_subs_epi8(qs0, f1), sb);
-        let f3 = sra_i8::<1>(_mm256_adds_epi8(f1, _mm256_set1_epi8(1)));
-        let np1 = _mm256_xor_si256(_mm256_adds_epi8(ps1, f3), sb);
-        let nq1 = _mm256_xor_si256(_mm256_subs_epi8(qs1, f3), sb);
-        o[6] = sec(use4, o[6], np0);
-        o[7] = sec(use4, o[7], nq0);
-        let nh = _mm256_andnot_si256(hev, use4);
-        o[5] = sec(nh, o[5], np1);
-        o[8] = sec(nh, o[8], nq1);
+        let f = _mm256_and_si256(f, use4);
+        let f1 = sra3_i8(_mm256_adds_epi8(f, _mm256_set1_epi8(4)));
+        let f2 = sra3_i8(_mm256_adds_epi8(f, _mm256_set1_epi8(3)));
+        o[6] = _mm256_xor_si256(_mm256_adds_epi8(ps0, f2), sb);
+        o[7] = _mm256_xor_si256(_mm256_subs_epi8(qs0, f1), sb);
+        // `(f1 + 1) >> 1` (işaretli, f1 ∈ [−16, 15]): `pavgb(f1 + 128, 0) − 64`; hev'de 0.
+        let f3 = _mm256_and_si256(
+            dusuk,
+            _mm256_sub_epi8(
+                _mm256_avg_epu8(_mm256_xor_si256(f1, sb), _mm256_setzero_si256()),
+                _mm256_set1_epi8(64),
+            ),
+        );
+        o[5] = _mm256_xor_si256(_mm256_adds_epi8(ps1, f3), sb);
+        o[8] = _mm256_xor_si256(_mm256_subs_epi8(qs1, f3), sb);
     }};
 }
 
@@ -500,50 +508,44 @@ macro_rules! g_suz {
             let ap0q0 = fark_u8(p0, q0);
             let ap1q1 = fark_u8(p1, q1);
             let half = _mm256_and_si256(_mm256_srli_epi16::<1>(ap1q1), _mm256_set1_epi8(0x7F));
+            // Aynı eşikle karşılaştırılan farklar önce `max` ile birleşir (dav1d yöntemi):
+            // `a ≤ t ∧ b ≤ t ⇔ max(a, b) ≤ t`.
             let mut fm = _mm256_and_si256(
-                _mm256_and_si256(le(ap1p0, iv), le(aq1q0, iv)),
-                _mm256_and_si256(
-                    le(_mm256_adds_epu8(_mm256_adds_epu8(ap0q0, ap0q0), half), e),
-                    act,
-                ),
+                _mm256_and_si256(le(_mm256_max_epu8(ap1p0, aq1q0), iv), act),
+                le(_mm256_adds_epu8(_mm256_adds_epu8(ap0q0, ap0q0), half), e),
             );
             let mut flat8in = _mm256_setzero_si256();
             if !hic(wide) {
-                let c6 = _mm256_and_si256(le(fark_u8(p2, p1), iv), le(fark_u8(q2, q1), iv));
-                let mut f_in = _mm256_and_si256(
-                    _mm256_and_si256(le(fark_u8(p2, p0), one), le(ap1p0, one)),
-                    _mm256_and_si256(le(aq1q0, one), le(fark_u8(q2, q0), one)),
+                let mut mi = _mm256_max_epu8(fark_u8(p2, p1), fark_u8(q2, q1));
+                let mut m1 = _mm256_max_epu8(
+                    _mm256_max_epu8(fark_u8(p2, p0), fark_u8(q2, q0)),
+                    _mm256_max_epu8(ap1p0, aq1q0),
                 );
-                let c = if $plane == 0 {
-                    f_in = _mm256_and_si256(
-                        f_in,
-                        _mm256_and_si256(le(fark_u8(p3, p0), one), le(fark_u8(q3, q0), one)),
-                    );
-                    _mm256_and_si256(
-                        c6,
-                        _mm256_and_si256(le(fark_u8(p3, p2), iv), le(fark_u8(q3, q2), iv)),
-                    )
-                } else {
-                    c6
-                };
+                if $plane == 0 {
+                    m1 = _mm256_max_epu8(m1, _mm256_max_epu8(fark_u8(p3, p0), fark_u8(q3, q0)));
+                    mi = _mm256_max_epu8(mi, _mm256_max_epu8(fark_u8(p3, p2), fark_u8(q3, q2)));
+                }
                 // fm &= !wide | c
-                fm = _mm256_andnot_si256(_mm256_andnot_si256(c, wide), fm);
-                flat8in = _mm256_and_si256(f_in, wide);
+                fm = _mm256_andnot_si256(_mm256_andnot_si256(le(mi, iv), wide), fm);
+                flat8in = _mm256_and_si256(le(m1, one), wide);
             }
             if hic(fm) {
                 break 'suz (0usize, 0usize);
             }
             let mut use16 = _mm256_setzero_si256();
             if !hic(w16) {
-                let f_out = _mm256_and_si256(
-                    _mm256_and_si256(
-                        _mm256_and_si256(le(fark_u8(p6, p0), one), le(fark_u8(p5, p0), one)),
-                        le(fark_u8(p4, p0), one),
+                let f_out = le(
+                    _mm256_max_epu8(
+                        _mm256_max_epu8(
+                            _mm256_max_epu8(fark_u8(p6, p0), fark_u8(p5, p0)),
+                            fark_u8(p4, p0),
+                        ),
+                        _mm256_max_epu8(
+                            _mm256_max_epu8(fark_u8(q4, q0), fark_u8(q5, q0)),
+                            fark_u8(q6, q0),
+                        ),
                     ),
-                    _mm256_and_si256(
-                        _mm256_and_si256(le(fark_u8(q4, q0), one), le(fark_u8(q5, q0), one)),
-                        le(fark_u8(q6, q0), one),
-                    ),
+                    one,
                 );
                 use16 = _mm256_and_si256(
                     _mm256_and_si256(fm, w16),
@@ -556,7 +558,7 @@ macro_rules! g_suz {
             );
             let use4 = _mm256_andnot_si256(use_flat, _mm256_andnot_si256(use16, fm));
             if !hic(use4) {
-                g_dar!(o, h, use4);
+                g_dar!(o, h, use4, ap1p0, aq1q0);
             }
             let flat_var = !hic(use_flat);
             if flat_var {
