@@ -35,6 +35,10 @@
 //!   `(Σ + r) >> (6+ib)` (bilinear `>> (4+ib)`), `packusdw` +
 //!   `pminuw(bitdepth_max)`; `prep` `(Σ + 32) >> 6` (bilinear `(Σ + 8) >> 4`)
 //!   `− 8192`, `packssdw`.
+//! - **8-tap dar yol** (`w` 2 / 4): yalnız `w` sütun; yatay sütun başına 16 bayt ×
+//!   filtre `pmaddwd` (xmm) + `phaddd`, ara satır `w` `i16`'lık xmm, 8 satırlık
+//!   halka xmm dizisinde; dikey `punpcklwd` + `pmaddwd` (xmm). Geniş yol bu
+//!   bloklarda 8 sütun yatay, 16 şerit dikey işliyordu.
 //! - **`dy = 1024` ve `dy = 2048`** sabit daldır (8 bpc gövdesi gibi): satır
 //!   filtresi bir kez seçilir, her çıktı satırı tam 1 / 2 yeni ara satır üretir.
 //!   Yatay ve dikey adım makroyla döngüye açılır (satır başına çağrı yok).
@@ -59,9 +63,9 @@ use crate::dsp::mc_tables::MC_SUBPEL_FILTERS;
 use crate::frame::BitDepth;
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi32, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_cvtsi128_si64,
-    _mm_madd_epi16, _mm_min_epu16, _mm_packs_epi32, _mm_packus_epi32, _mm_set1_epi16,
-    _mm_set1_epi32, _mm_setr_epi32, _mm_setzero_si128, _mm_sra_epi32, _mm_sub_epi32,
-    _mm_unpackhi_epi16, _mm_unpacklo_epi16, _mm_unpacklo_epi64, _mm256_add_epi32,
+    _mm_hadd_epi32, _mm_madd_epi16, _mm_min_epu16, _mm_packs_epi32, _mm_packus_epi32,
+    _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi32, _mm_setzero_si128, _mm_sra_epi32,
+    _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpacklo_epi16, _mm_unpacklo_epi64, _mm256_add_epi32,
     _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_madd_epi16,
     _mm256_min_epu16, _mm256_packs_epi32, _mm256_packus_epi32, _mm256_set_m128i, _mm256_set1_epi16,
     _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_sra_epi32, _mm256_sub_epi32,
@@ -333,6 +337,119 @@ fn olcekli16_8<const PREP: bool, const G: usize, const R: usize>(
     }
 }
 
+/// 8-tap dar gövde (`w = N` ∈ {2, 4}): yalnız `N` sütun. Yatay: sütun başına 16 bayt ×
+/// filtre `pmaddwd`, `phaddd` ağacı → `N` sıralı toplam (`N = 2`'de üst yarı ilk ikinin
+/// kopyası, kullanılmaz). Ara satır xmm (ilk `N` `i16` geçerli), 8 satırlık halka xmm
+/// dizisinde; dikey satır ikilileri `punpcklwd` + `pmaddwd`. Satır sırası, yuvarlama ve
+/// doyma geniş gövdeyle ([`olcekli16_8`]) aynı.
+#[target_feature(enable = "avx2")]
+fn olcekli16_8_dar<const PREP: bool, const N: usize>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    mx: i32,
+    my: i32,
+    dx: i32,
+    dy: i32,
+    f: Filter2d,
+    bitdepth_max: u16,
+) {
+    const { assert!(N == 2 || N == 4) };
+    let ib = if bitdepth_max == 4095 { 2 } else { 4 };
+    let (sh_h, sh_v) = (6 - ib, if PREP { 6 } else { 6 + ib });
+    let (yuv_h, shh) = (_mm_set1_epi32((1 << sh_h) >> 1), _mm_cvtsi32_si128(sh_h));
+    let (yuv_v, shv) = (_mm_set1_epi32((1 << sh_v) >> 1), _mm_cvtsi32_si128(sh_v));
+    let (th, tv) = tablolar(f, N, h);
+    let mut ofs = [0usize; 4];
+    let mut fil = [_mm_setzero_si128(); 4];
+    for x in 0..N {
+        let t = mx + x as i32 * dx;
+        ofs[x] = (t >> 10) as usize;
+        fil[x] = load_u8x16(&FILTRE16[th][((t & 1023) >> 6) as usize]);
+    }
+    // Kapanış değil makro: target_feature gövdesinde satır dışı kalabiliyor (OLC 833a720 dersi).
+    macro_rules! yatay {
+        ($taban:expr) => {{
+            let taban: usize = $taban;
+            let m0 = _mm_madd_epi16(load_u8x16(chunk(src, taban + 2 * ofs[0])), fil[0]);
+            let m1 = _mm_madd_epi16(load_u8x16(chunk(src, taban + 2 * ofs[1])), fil[1]);
+            let t = if N == 4 {
+                let m2 = _mm_madd_epi16(load_u8x16(chunk(src, taban + 2 * ofs[2])), fil[2]);
+                let m3 = _mm_madd_epi16(load_u8x16(chunk(src, taban + 2 * ofs[3])), fil[3]);
+                _mm_hadd_epi32(_mm_hadd_epi32(m0, m1), _mm_hadd_epi32(m2, m3))
+            } else {
+                let t = _mm_hadd_epi32(m0, m1);
+                _mm_hadd_epi32(t, t)
+            };
+            let t = _mm_sra_epi32(_mm_add_epi32(t, yuv_h), shh);
+            _mm_packs_epi32(t, t)
+        }};
+    }
+    let kat = |fv: i64| {
+        [
+            _mm_set1_epi32(kat_ikili(fv, 0)),
+            _mm_set1_epi32(kat_ikili(fv, 1)),
+            _mm_set1_epi32(kat_ikili(fv, 2)),
+            _mm_set1_epi32(kat_ikili(fv, 3)),
+        ]
+    };
+    let bias = _mm_set1_epi32(PREP_BIAS);
+    let max = _mm_set1_epi16(bitdepth_max as i16);
+    let mut halka = [_mm_setzero_si128(); 8];
+    let mut bas = 0usize;
+    let mut in_y: i32 = -8;
+    let mut my = my;
+    let sabit = dy == 1024 || dy == 2048;
+    let adim = dy >> 10;
+    let mut k = kat(filtre(tv, ((my & 1023) >> 6) as usize));
+    for y in 0..h {
+        let hedef_y = if sabit && y > 0 {
+            in_y + adim
+        } else {
+            if !sabit {
+                k = kat(filtre(tv, ((my & 1023) >> 6) as usize));
+            }
+            my >> 10
+        };
+        while in_y < hedef_y {
+            halka[bas] = yatay!((in_y + 8) as usize * ss);
+            bas = (bas + 1) & 7;
+            in_y += 1;
+        }
+        let mut acc = yuv_v;
+        for (j, kj) in k.iter().enumerate() {
+            let a = halka[(bas + 2 * j) & 7];
+            let b = halka[(bas + 2 * j + 1) & 7];
+            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), *kj));
+        }
+        let v = _mm_sra_epi32(acc, shv);
+        if PREP {
+            let p = _mm_packs_epi32(_mm_sub_epi32(v, bias), v);
+            let o = y * N;
+            if N == 4 {
+                let b = _mm_cvtsi128_si64(p).to_le_bytes();
+                for (k, t) in hd.tmp[o..o + 4].iter_mut().enumerate() {
+                    *t = i16::from_le_bytes([b[2 * k], b[2 * k + 1]]);
+                }
+            } else {
+                let b = _mm_cvtsi128_si32(p).to_le_bytes();
+                hd.tmp[o] = i16::from_le_bytes([b[0], b[1]]);
+                hd.tmp[o + 1] = i16::from_le_bytes([b[2], b[3]]);
+            }
+        } else {
+            let p = _mm_min_epu16(_mm_packus_epi32(v, v), max);
+            let o = y * hd.ds;
+            if N == 4 {
+                store_u8x8(chunk_mut(hd.dst, o), p);
+            } else {
+                *chunk_mut::<u8, 4>(hd.dst, o) = _mm_cvtsi128_si32(p).to_le_bytes();
+            }
+        }
+        my += dy;
+    }
+}
+
 /// Bilinear ölçekli gövde. `G` sütun kapasitesi (`w.max(8)`), `R = G + 16`.
 #[target_feature(enable = "avx2")]
 fn olcekli16_2<const PREP: bool, const G: usize, const R: usize>(
@@ -547,7 +664,9 @@ fn olcekli16_w<const PREP: bool>(
         }
     } else {
         match w {
-            ..=8 => olcekli16_8::<PREP, 8, 24>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
+            ..=2 => olcekli16_8_dar::<PREP, 2>(hd, src, ss, h, mx, my, dx, dy, f, bm),
+            4 => olcekli16_8_dar::<PREP, 4>(hd, src, ss, h, mx, my, dx, dy, f, bm),
+            8 => olcekli16_8::<PREP, 8, 24>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
             16 => olcekli16_8::<PREP, 16, 32>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
             32 => olcekli16_8::<PREP, 32, 48>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
             64 => olcekli16_8::<PREP, 64, 80>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
