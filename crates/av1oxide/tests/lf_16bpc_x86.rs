@@ -754,7 +754,9 @@ fn p46_lf_16bpc_x86_isa_siniri_objdump_denetimi() {
     for satir in metin.lines() {
         if satir.ends_with(">:") {
             aktif_sembol = satir.to_string();
-            if satir.contains("dsp::x86::lf16_ssse3::") {
+            if satir.contains("dsp::x86::lf16_ssse3::")
+                || satir.contains("dsp::x86::lf16_genis_ssse3::")
+            {
                 aktif_kip = Some("ssse3");
                 ssse3_bulundu += 1;
             } else if satir.contains("dsp::x86::lf16::") {

@@ -31,10 +31,10 @@ use crate::dsp::x86::mem;
 /// Birim değerleri yazmaçta (alt 4 bayt, birim başına bir bayt) ve en büyük kod.
 #[derive(Clone, Copy)]
 pub(super) struct BirimVek4 {
-    kod: __m128i,
-    e: __m128i,
-    i: __m128i,
-    h: __m128i,
+    pub(super) kod: __m128i,
+    pub(super) e: __m128i,
+    pub(super) i: __m128i,
+    pub(super) h: __m128i,
     en: u8,
 }
 
