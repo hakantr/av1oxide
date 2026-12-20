@@ -36,11 +36,11 @@ use crate::dsp::x86::mem;
 /// Birim değerleri yazmaçta (alt 8 bayt, birim başına bir bayt) ve en büyük kod.
 #[derive(Clone, Copy)]
 pub(super) struct BirimVek {
-    kod: __m128i,
-    e: __m128i,
-    i: __m128i,
-    h: __m128i,
-    en: u8,
+    pub(super) kod: __m128i,
+    pub(super) e: __m128i,
+    pub(super) i: __m128i,
+    pub(super) h: __m128i,
+    pub(super) en: u8,
 }
 
 /// Seviye → `E`/`I` bayt tabloları (seviye `< 64`); `pshufb` aramaları için.

@@ -39,6 +39,8 @@ use crate::dsp::lf::{
     BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
     SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
 };
+use crate::dsp::x86::lf_genis::{SeviyeTablo, birim_kur, seviye8_satir, seviye8_sutun};
+use crate::dsp::x86::lf16_genis::{lpf_h_genis16_avx2, lpf_v_genis16_avx2};
 use crate::dsp::x86::mem;
 
 /// `loop_filter_sb[plane][dir]` 16-bpc (`BPC ∈ {10, 12}`) AVX2 yuva kurucusu.
@@ -1034,9 +1036,48 @@ fn lpf_h_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi
     count: usize,
 ) {
     let shift = BPC - 8;
+    let tab = (count >= 4).then(|| SeviyeTablo::yeni(lut));
     let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
     while let Some((gx, gy0, nrows, kd)) = gezgin.sonraki() {
         let mut bitler = kd.hepsi();
+        // Geniş yol (`gx ≥ 2`): sütundaki dört birimlik (16 satır) gruplar tek geçişte
+        // süzülür; işlenen birimler kenar başına yoldan çıkarılır. Satırlar birbirinden
+        // bağımsızdır; sütunlar soldan sağa sırayla işlenir.
+        if let Some(tab) = tab.as_ref().filter(|_| gx >= 2) {
+            let mut s = 0usize;
+            while s + 4 <= nrows {
+                let nu = (nrows - s).min(8);
+                let um = (1u32 << nu) - 1;
+                let parca = (bitler >> s) & um;
+                if parca != 0 {
+                    let w = [
+                        (kd.0[0] >> s) & um,
+                        (kd.0[1] >> s) & um,
+                        (kd.0[2] >> s) & um,
+                    ];
+                    let at = (gy0 + s) * lvl_stride + gx;
+                    let lc = seviye8_sutun(level, at, lvl_stride, lvl_idx, nu);
+                    let lp = seviye8_sutun(level, at - 1, lvl_stride, lvl_idx, nu);
+                    let b = birim_kur::<PLANE>(w, lc, lp, false, tab);
+                    for yari in 0..nu / 4 {
+                        let pm = (parca >> (4 * yari)) & 0xF;
+                        if pm != 0
+                            && lpf_h_genis16_avx2::<BPC, PLANE>(
+                                dst,
+                                stride,
+                                4 * gx,
+                                4 * (gy0 + s + 4 * yari),
+                                &b,
+                                yari,
+                            )
+                        {
+                            bitler &= !(pm << (s + 4 * yari));
+                        }
+                    }
+                }
+                s += nu;
+            }
+        }
         while bitler != 0 {
             let r = bitler.trailing_zeros() as usize;
             bitler &= bitler - 1;
@@ -1110,6 +1151,7 @@ fn lpf_v_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi
     count: usize,
 ) {
     let shift = BPC - 8;
+    let tab = SeviyeTablo::yeni(lut);
     for gy in y0..y0 + count {
         if gy == 0 {
             continue;
@@ -1117,6 +1159,41 @@ fn lpf_v_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi
         let mut pencere = PencereGezgini::yeni(mk.pencere_log2(), w4);
         while let Some((gx0, ncols, kd)) = pencere.sonraki(&mk, gy) {
             let mut bitler = kd.hepsi();
+            // Geniş yol: dört birimlik (16 piksel) gruplar tek geçişte süzülür; işlenen
+            // birimler kenar başına yoldan çıkarılır (sütunlar bağımsız). Kenar başına
+            // yolla aynı: ilk satırdaki wd16 kenarı atlanır.
+            let mut s = 0usize;
+            while s + 4 <= ncols {
+                let nu = (ncols - s).min(8);
+                let um = (1u32 << nu) - 1;
+                let parca = (bitler >> s) & um;
+                if parca != 0 {
+                    let w = [
+                        (kd.0[0] >> s) & um,
+                        (kd.0[1] >> s) & um,
+                        (kd.0[2] >> s) & um,
+                    ];
+                    let lc = seviye8_satir(level, gy * lvl_stride + gx0 + s, lvl_idx);
+                    let lp = seviye8_satir(level, (gy - 1) * lvl_stride + gx0 + s, lvl_idx);
+                    let b = birim_kur::<PLANE>(w, lc, lp, gy == 1, &tab);
+                    for yari in 0..nu / 4 {
+                        let pm = (parca >> (4 * yari)) & 0xF;
+                        if pm != 0
+                            && lpf_v_genis16_avx2::<BPC, PLANE>(
+                                dst,
+                                stride,
+                                4 * gy,
+                                4 * (gx0 + s + 4 * yari),
+                                &b,
+                                yari,
+                            )
+                        {
+                            bitler &= !(pm << (s + 4 * yari));
+                        }
+                    }
+                }
+                s += nu;
+            }
             while bitler != 0 {
                 let x = bitler.trailing_zeros() as usize;
                 bitler &= bitler - 1;

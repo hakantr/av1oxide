@@ -1,12 +1,12 @@
-//! LF AVX512ICL giriş işlevleri ile skaler yolun rastgele (düz bölgeli) girdilerde
-//! bit düzeyinde eşitliği: 8/10/12 bpc, luma/kroma, h/v. Dikey kenar saklama
+//! LF AVX512ICL, AVX2 ve SSSE3 giriş işlevleri ile skaler yolun rastgele (düz bölgeli)
+//! girdilerde bit düzeyinde eşitliği: 8/10/12 bpc, luma/kroma, h/v. Dikey kenar saklama
 //! aralığı, geniş süzgeç satırları ve maske kodu dağılımı oracle dosyalarına
 //! bağlı kalmadan her zaman denenir.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use av1oxide::cpu::CpuFlags;
+use av1oxide::cpu::{CpuFlags, CpuLevel};
 use av1oxide::dsp::DspDispatch;
 use av1oxide::dsp::lf::{LimLut, LoopFilterDsp};
 use av1oxide::frame::BitDepth;
@@ -40,10 +40,31 @@ fn lut(sharp: i32) -> LimLut {
     l
 }
 
+/// Sınanan yuva düzeyi.
+#[derive(Clone, Copy)]
+enum Duzey {
+    Avx512,
+    Avx2,
+    Ssse3,
+}
+
 fn calistir(bd: BitDepth, bpc: u32) {
+    calistir_duzey(bd, bpc, Duzey::Avx512);
+}
+
+fn calistir_duzey(bd: BitDepth, bpc: u32, duzey: Duzey) {
     let detected = CpuFlags::detect();
-    let d = DspDispatch::select(detected);
-    if d.avx512icl_token().is_none() {
+    let d = match duzey {
+        Duzey::Avx512 => DspDispatch::select(detected),
+        Duzey::Avx2 => DspDispatch::select(detected.intersection(CpuLevel::Avx2.allowed())),
+        Duzey::Ssse3 => DspDispatch::select(detected.intersection(CpuLevel::Ssse3.allowed())),
+    };
+    let var = match duzey {
+        Duzey::Avx512 => d.avx512icl_token().is_some(),
+        Duzey::Avx2 => d.avx2_token().is_some(),
+        Duzey::Ssse3 => d.ssse3_token().is_some(),
+    };
+    if !var {
         return;
     }
     let simd = *d.for_bit_depth(bd).lf();
@@ -161,4 +182,34 @@ fn lf_avx512_rastgele_skaler_10bpc() {
 #[test]
 fn lf_avx512_rastgele_skaler_12bpc() {
     calistir(BitDepth::Twelve, 12);
+}
+
+#[test]
+fn lf_avx2_rastgele_skaler_8bpc() {
+    calistir_duzey(BitDepth::Eight, 8, Duzey::Avx2);
+}
+
+#[test]
+fn lf_avx2_rastgele_skaler_10bpc() {
+    calistir_duzey(BitDepth::Ten, 10, Duzey::Avx2);
+}
+
+#[test]
+fn lf_avx2_rastgele_skaler_12bpc() {
+    calistir_duzey(BitDepth::Twelve, 12, Duzey::Avx2);
+}
+
+#[test]
+fn lf_ssse3_rastgele_skaler_8bpc() {
+    calistir_duzey(BitDepth::Eight, 8, Duzey::Ssse3);
+}
+
+#[test]
+fn lf_ssse3_rastgele_skaler_10bpc() {
+    calistir_duzey(BitDepth::Ten, 10, Duzey::Ssse3);
+}
+
+#[test]
+fn lf_ssse3_rastgele_skaler_12bpc() {
+    calistir_duzey(BitDepth::Twelve, 12, Duzey::Ssse3);
 }
