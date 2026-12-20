@@ -69,13 +69,12 @@ use core::arch::x86_64::{
     _mm_andnot_si128, _mm_bslli_si128, _mm_bsrli_si128, _mm_castsi128_ps, _mm_cmpeq_epi32,
     _mm_cmpgt_epi16, _mm_cmpgt_epi32, _mm_cvtepu8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
     _mm_hadd_epi16, _mm_hadd_epi32, _mm_insert_epi16, _mm_insert_epi32, _mm_madd_epi16,
-    _mm_max_epi16, _mm_max_epu32, _mm_min_epi16, _mm_min_epu16, _mm_movemask_ps, _mm_mul_epu32,
+    _mm_max_epi16, _mm_max_epu32, _mm_min_epi16, _mm_min_epu16, _mm_movemask_ps, _mm_mulhi_epu16,
     _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_mullo_epi32, _mm_or_si128, _mm_set1_epi16,
     _mm_set1_epi32, _mm_setr_epi8, _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8,
-    _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16, _mm_slli_si128, _mm_srai_epi16,
-    _mm_srl_epi16, _mm_srli_epi16, _mm_srli_epi64, _mm_srli_si128, _mm_sub_epi16, _mm_subs_epu16,
-    _mm_unpackhi_epi16, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
-    _mm_unpacklo_epi64,
+    _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16, _mm_slli_epi32, _mm_slli_si128,
+    _mm_srai_epi16, _mm_srl_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_sub_epi16, _mm_subs_epu16,
+    _mm_unpackhi_epi16, _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi64,
 };
 
 /// `s[off..off+N]` küçük sonlu tamsayısı (denetimli dizi referansıyla).
@@ -391,13 +390,9 @@ macro_rules! dir_govdesi {
             macro_rules! satir {
                 ($y:literal, $b:literal, $rr:literal) => {{
                     let x = r[$y];
-                    let xr = _mm_shuffle_epi8(x, rev);
                     // diag[0][y + x], diag[1][7 + y − x] (ters satır)
                     ekle!(d0l, d0h, x, $b, $rr);
-                    ekle!(d1l, d1h, xr, $b, $rr);
-                    // alt[0][y + (x >> 1)], alt[1][3 + y − (x >> 1)]
-                    ekle!(a0l, a0h, _mm_hadd_epi16(x, z), $b, $rr);
-                    ekle!(a1l, a1h, _mm_hadd_epi16(xr, z), $b, $rr);
+                    ekle!(d1l, d1h, _mm_shuffle_epi8(x, rev), $b, $rr);
                 }};
             }
             satir!(0, 0, 16);
@@ -408,6 +403,28 @@ macro_rules! dir_govdesi {
             satir!(5, 10, 6);
             satir!(6, 12, 4);
             satir!(7, 14, 2);
+            // alt[0][y + (x >> 1)], alt[1][3 + y − (x >> 1)]: `q_y = phaddw(r_y, r_y+4)` alt yarıda
+            // satır `y`'nin, üst yarıda satır `y + 4`'ün ikili toplamları (`x >> 1` = 0..3). Üst
+            // yarının hedefi alt yarınınkinden tam 4 lane yukarıda olduğundan iki satır tek
+            // kaydırmayla eklenir; alt[1] için yarılar kendi içinde ters çevrilir (dav1d
+            // `cdef_dir` yöntemi: satır başına iki `phaddw` yerine iki satıra bir).
+            let rev4 = _mm_setr_epi8(6, 7, 4, 5, 2, 3, 0, 1, 14, 15, 12, 13, 10, 11, 8, 9);
+            let q = [
+                _mm_hadd_epi16(r[0], r[4]),
+                _mm_hadd_epi16(r[1], r[5]),
+                _mm_hadd_epi16(r[2], r[6]),
+                _mm_hadd_epi16(r[3], r[7]),
+            ];
+            macro_rules! ikili {
+                ($y:literal, $b:literal, $rr:literal) => {{
+                    ekle!(a0l, a0h, q[$y], $b, $rr);
+                    ekle!(a1l, a1h, _mm_shuffle_epi8(q[$y], rev4), $b, $rr);
+                }};
+            }
+            ikili!(0, 0, 16);
+            ikili!(1, 2, 14);
+            ikili!(2, 4, 12);
+            ikili!(3, 6, 10);
             // alt[2][3 − (y >> 1) + x], alt[3][(y >> 1) + x]: s_m = r_2m + r_2m+1
             let s0 = _mm_add_epi16(r[0], r[1]);
             let s1 = _mm_add_epi16(r[2], r[3]);
@@ -422,11 +439,10 @@ macro_rules! dir_govdesi {
             ekle!(a3l, a3h, s1, 2, 14);
             ekle!(a3l, a3h, s2, 4, 12);
             ekle!(a3l, a3h, s3, 6, 10);
-            // hv: satır toplamları (hadd ağacı) ve sütun toplamları
-            let hv0 = _mm_hadd_epi16(
-                _mm_hadd_epi16(_mm_hadd_epi16(r[0], r[1]), _mm_hadd_epi16(r[2], r[3])),
-                _mm_hadd_epi16(_mm_hadd_epi16(r[4], r[5]), _mm_hadd_epi16(r[6], r[7])),
-            );
+            // hv: satır toplamları ve sütun toplamları. Satır toplamları `q`'dan iki `phaddw`
+            // katıyla lane sırası (0, 4, 1, 5, 2, 6, 3, 7) olarak çıkar; maliyet[2] bütün
+            // lane'lerin aynı ağırlıklı (105) kare toplamı olduğundan sıra sonucu değiştirmez.
+            let hv0 = _mm_hadd_epi16(_mm_hadd_epi16(q[0], q[1]), _mm_hadd_epi16(q[2], q[3]));
             let hv1 = _mm_add_epi16(_mm_add_epi16(s0, s1), _mm_add_epi16(s2, s3));
 
             // ---- maliyetler (dav1d `src/cdef_tmpl.c:263-292`) ---------------
@@ -1232,15 +1248,18 @@ mod ssse3 {
         _mm_or_si128(v, _mm_slli_si128::<8>(_mm_cvtsi32_si128(x)))
     }
 
-    /// 32 bit çarpımın alt yarısı (`pmuludq` çift + tek lane).
+    /// 32 bit çarpımın alt yarısı; `b` lane'leri `< 2^16` (maliyet ağırlıkları ≤ 840).
+    /// `b` her iki sözcüğe çoğaltılır (`b·(1 + 2^16)`; sabit ağırlıkta derleme zamanında):
+    /// `pmullw` alt sözcükte `lo16(a_lo·b)`, üstte `lo16(a_hi·b)`; `pmulhuw` alt sözcüğün
+    /// `hi16(a_lo·b)`'si 16 sola kaydırılıp eklenir: `a_lo·b + (a_hi·b << 16) = a·b (mod 2^32)`
+    /// (dav1d `MULLD` SSSE3 yöntemi; `pmuludq` çifti + karıştırmalar yerine 4 komut).
     #[target_feature(enable = "ssse3")]
     #[inline]
     fn mul32(a: __m128i, b: __m128i) -> __m128i {
-        let cift = _mm_mul_epu32(a, b);
-        let tek = _mm_mul_epu32(_mm_srli_epi64::<32>(a), _mm_srli_epi64::<32>(b));
-        _mm_unpacklo_epi32(
-            _mm_shuffle_epi32::<0b00_00_10_00>(cift),
-            _mm_shuffle_epi32::<0b00_00_10_00>(tek),
+        let b2 = _mm_or_si128(b, _mm_slli_epi32::<16>(b));
+        _mm_add_epi32(
+            _mm_mullo_epi16(a, b2),
+            _mm_slli_epi32::<16>(_mm_mulhi_epu16(a, b2)),
         )
     }
 
