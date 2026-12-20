@@ -167,3 +167,75 @@ fn p34_emu_edge16_sozlesme_disi_skalere_devreder() {
         "sözleşme dışı çağrı sayılmalı"
     );
 }
+
+/// Satır kurucu yolu (`2 ≤ bw ≤ 16`, satır `2·bw` bayt): kaynak dilimi kırpılmış pencerenin son
+/// baytından tam 14 bayt sonra biter (yolun okuyabildiği en uzak yer; bir bayt eksik okuma
+/// payı panik olurdu) ya da 13 bayt sonra (kurucu kullanılamaz, parça yolu). Diğer genişlikler
+/// parça yolunu sınar. Sabit sınıf konumlarına ek olarak rastgele konumlar.
+#[test]
+fn emu_edge16_avx2_satir_kurucu_skalerle_bit_exact() {
+    let Some(f) = avx2_yuvasi("mc16_kenar_avx2::emu_edge16_avx2_satir_kurucu_skalerle_bit_exact")
+    else {
+        return;
+    };
+    let _kilit = SAYAC
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let devir0 = skaler_devir_sayisi();
+    let mut rng = Rng(0x5a71_4b0c_0e3d_8e16);
+    let genislikler = [
+        1usize, 2, 3, 4, 5, 7, 8, 9, 12, 15, 16, 17, 23, 24, 31, 32, 33, 39, 47, 64, 71, 100, 128,
+        135, 160, 191, 192, 193,
+    ];
+    let yukseklikler = [1usize, 2, 4, 7, 8, 15, 16, 23, 39, 71];
+    let mut cagri = 0usize;
+    for (bd, max) in [(BitDepth::Ten, 1023u16), (BitDepth::Twelve, 4095)] {
+        let sk = McDsp::scalar_for(bd);
+        for (bi, &bw) in genislikler.iter().enumerate() {
+            let bh = yukseklikler[bi % yukseklikler.len()];
+            for &(iw, ih) in &[(200usize, 160usize), (40, 160), (200, 40), (24, 24), (3, 3)] {
+                let ss = 2 * (iw + 1 + bi % 7);
+                let goruntu: Vec<u8> = (0..ss / 2 * ih + 8)
+                    .flat_map(|_| ((rng.u64() >> 40) as u16 % (max + 1)).to_ne_bytes())
+                    .collect();
+                let mut konumlar: Vec<(i32, i32)> = (0..25)
+                    .map(|k| (konum(k % 5, bw, iw), konum(k / 5, bh, ih)))
+                    .collect();
+                for _ in 0..8 {
+                    let (xa, ya) = (iw + 2 * bw + 6, ih + 2 * bh + 6);
+                    konumlar.push((
+                        (rng.u64() % xa as u64) as i32 - bw as i32 - 3,
+                        (rng.u64() % ya as u64) as i32 - bh as i32 - 3,
+                    ));
+                }
+                for ((x, y), pay) in konumlar.into_iter().flat_map(|k| [(k, 13), (k, 14)]) {
+                    let src = &goruntu[..pencere_sonu(bw, bh, iw, ih, x, y, ss) + pay];
+                    for &ds in &[2 * bw, 2 * bw + 18] {
+                        let n = (bh - 1) * ds + 2 * bw + 32;
+                        let (mut a, mut b) = (vec![NOBETCI; n], vec![NOBETCI; n]);
+                        f(bw, bh, iw, ih, x, y, &mut a, ds, src, ss, bd, max);
+                        (sk.emu_edge)(bw, bh, iw, ih, x, y, &mut b, ds, src, ss, bd, max);
+                        let ctx = format!(
+                            "{bd:?} emu_edge {bw}x{bh} görüntü {iw}x{ih} konum ({x},{y}) ds={ds} pay={pay}"
+                        );
+                        assert_eq!(a, b, "{ctx}");
+                        for r in 0..bh {
+                            let son = if r + 1 < bh { (r + 1) * ds } else { n };
+                            assert!(
+                                a[r * ds + 2 * bw..son].iter().all(|&v| v == NOBETCI),
+                                "nöbetçi {ctx}"
+                            );
+                        }
+                        cagri += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        skaler_devir_sayisi(),
+        devir0,
+        "sözleşmedeki çağrılar skalere devretmemeli"
+    );
+    println!("16 bpc AVX2 emu_edge satır kurucu: {cagri} çağrı skalerle bit-exact (10/12 bit)");
+}
