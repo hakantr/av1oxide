@@ -31,7 +31,7 @@
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mc_olcekli::{filtre, kat_ikili, prep_skaler, put_skaler, tablolar};
+use super::mc_olcekli::{KAT_TAB, prep_skaler, put_skaler, tablolar};
 use super::mem::{chunk, chunk_mut, load_i16x8, load_u8x16, store_i16x8, store_u8x8, store_u8x16};
 use crate::cpu::Ssse3Token;
 use crate::dsp::mc::{
@@ -262,22 +262,28 @@ fn olcekli16_8<const PREP: bool, const G: usize>(
     let mut my = my;
     let sabit = dy == 1024 || dy == 2048;
     let adim = dy >> 10;
-    let kat = |fv: i64| {
-        [
-            _mm_set1_epi32(kat_ikili(fv, 0)),
-            _mm_set1_epi32(kat_ikili(fv, 1)),
-            _mm_set1_epi32(kat_ikili(fv, 2)),
-            _mm_set1_epi32(kat_ikili(fv, 3)),
-        ]
-    };
-    let mut k = kat(filtre(tv, ((my & 1023) >> 6) as usize));
+    // Katsayı ikilileri derleme zamanı tablosundan: satır başına dört bellek işlenenli yayın
+    // (`kat_ikili` kaydırma / işaret genişletmesi her satırda yeniden hesaplanmaz).
+    let kt = &KAT_TAB[tv];
+    macro_rules! kat {
+        () => {{
+            let p = &kt[((my & 1023) >> 6) as usize];
+            [
+                _mm_set1_epi32(p[0]),
+                _mm_set1_epi32(p[1]),
+                _mm_set1_epi32(p[2]),
+                _mm_set1_epi32(p[3]),
+            ]
+        }};
+    }
+    let mut k = kat!();
     for y in 0..h {
         let hedef_y = if sabit && y > 0 {
             // `dy` 1024/2048: satır filtresi sabit (`my & 1023` değişmez).
             in_y + adim
         } else {
             if !sabit {
-                k = kat(filtre(tv, ((my & 1023) >> 6) as usize));
+                k = kat!();
             }
             my >> 10
         };

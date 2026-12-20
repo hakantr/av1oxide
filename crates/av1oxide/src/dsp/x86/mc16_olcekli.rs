@@ -50,7 +50,7 @@
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mc_olcekli::{filtre, kat_ikili, prep_skaler, put_skaler, tablolar};
+use super::mc_olcekli::{KAT_TAB, prep_skaler, put_skaler, tablolar};
 use super::mem::{
     chunk, chunk_mut, load_i16x8, load_i16x16, load_u8x16, store_i16x8, store_i16x16, store_u8x8,
     store_u8x16, store_u8x32,
@@ -300,22 +300,28 @@ fn olcekli16_8<const PREP: bool, const G: usize, const R: usize>(
     let mut my = my;
     let sabit = dy == 1024 || dy == 2048;
     let adim = dy >> 10;
-    let kat = |fv: i64| {
-        [
-            _mm256_set1_epi32(kat_ikili(fv, 0)),
-            _mm256_set1_epi32(kat_ikili(fv, 1)),
-            _mm256_set1_epi32(kat_ikili(fv, 2)),
-            _mm256_set1_epi32(kat_ikili(fv, 3)),
-        ]
-    };
-    let mut k = kat(filtre(tv, ((my & 1023) >> 6) as usize));
+    // Katsayı ikilileri derleme zamanı tablosundan: satır başına dört bellek işlenenli yayın
+    // (`kat_ikili` kaydırma / işaret genişletmesi her satırda yeniden hesaplanmaz).
+    let kt = &KAT_TAB[tv];
+    macro_rules! kat {
+        () => {{
+            let p = &kt[((my & 1023) >> 6) as usize];
+            [
+                _mm256_set1_epi32(p[0]),
+                _mm256_set1_epi32(p[1]),
+                _mm256_set1_epi32(p[2]),
+                _mm256_set1_epi32(p[3]),
+            ]
+        }};
+    }
+    let mut k = kat!();
     for y in 0..h {
         let hedef_y = if sabit && y > 0 {
             // `dy` 1024/2048: satır filtresi sabit (`my & 1023` değişmez).
             in_y + adim
         } else {
             if !sabit {
-                k = kat(filtre(tv, ((my & 1023) >> 6) as usize));
+                k = kat!();
             }
             my >> 10
         };
@@ -386,14 +392,6 @@ fn olcekli16_8_dar<const PREP: bool, const N: usize>(
             _mm_packs_epi32(t, t)
         }};
     }
-    let kat = |fv: i64| {
-        [
-            _mm_set1_epi32(kat_ikili(fv, 0)),
-            _mm_set1_epi32(kat_ikili(fv, 1)),
-            _mm_set1_epi32(kat_ikili(fv, 2)),
-            _mm_set1_epi32(kat_ikili(fv, 3)),
-        ]
-    };
     let bias = _mm_set1_epi32(PREP_BIAS);
     let max = _mm_set1_epi16(bitdepth_max as i16);
     let mut halka = [_mm_setzero_si128(); 8];
@@ -402,13 +400,27 @@ fn olcekli16_8_dar<const PREP: bool, const N: usize>(
     let mut my = my;
     let sabit = dy == 1024 || dy == 2048;
     let adim = dy >> 10;
-    let mut k = kat(filtre(tv, ((my & 1023) >> 6) as usize));
+    // Katsayı ikilileri derleme zamanı tablosundan (satır başına dört bellek işlenenli yayın; makro
+    // `my` gölgelemesinden sonra tanımlanır: yerel adlar tanım noktasında çözülür).
+    let kt = &KAT_TAB[tv];
+    macro_rules! kat {
+        () => {{
+            let p = &kt[((my & 1023) >> 6) as usize];
+            [
+                _mm_set1_epi32(p[0]),
+                _mm_set1_epi32(p[1]),
+                _mm_set1_epi32(p[2]),
+                _mm_set1_epi32(p[3]),
+            ]
+        }};
+    }
+    let mut k = kat!();
     for y in 0..h {
         let hedef_y = if sabit && y > 0 {
             in_y + adim
         } else {
             if !sabit {
-                k = kat(filtre(tv, ((my & 1023) >> 6) as usize));
+                k = kat!();
             }
             my >> 10
         };

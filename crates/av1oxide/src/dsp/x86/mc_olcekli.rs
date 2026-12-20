@@ -136,7 +136,7 @@ pub(super) const fn kat_ikili(fv: i64, j: usize) -> i32 {
 
 /// Dikey filtre katsayı ikilileri: `[tablo][alt piksel][j]` = `(f[2j], f[2j+1])`
 /// `pmaddwd` dword'ü (derleme zamanında; satır başına tek bellek işlenenli yayın).
-static KAT_TAB: [[[i32; 4]; 16]; 6] = kat_tablosu();
+pub(super) static KAT_TAB: [[[i32; 4]; 16]; 6] = kat_tablosu();
 
 const fn kat_tablosu() -> [[[i32; 4]; 16]; 6] {
     let t = filtre_tablosu();
