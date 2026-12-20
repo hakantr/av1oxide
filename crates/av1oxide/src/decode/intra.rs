@@ -8599,7 +8599,11 @@ impl<'a> Dec<'a> {
             }),
             ..env_y
         };
-        let envler = [
+        // Yaprak, düzlemin çevresini yerinde yamalar (`qm.tx`, `txtp_hint`); kopya
+        // alınmaz. Kopya, çevreyi alan alan kuran saklamaların hemen ardından onları
+        // kapsayan 16 baytlık yüklemelerle okunuyor ve saklamalar yazılana dek
+        // bekliyordu.
+        let mut envler = [
             env_y,
             env_kroma(self.hdr.quant.qm_u),
             env_kroma(self.hdr.quant.qm_v),
@@ -8626,7 +8630,7 @@ impl<'a> Dec<'a> {
                         self.read_coef_tree(
                             msac,
                             cdf,
-                            &envler[0],
+                            &mut envler[0],
                             bs,
                             b,
                             b.max_ytx,
@@ -8666,7 +8670,7 @@ impl<'a> Dec<'a> {
                                 self.decode_inter_leaf(
                                     msac,
                                     cdf,
-                                    &envler[plane],
+                                    &mut envler[plane],
                                     bs,
                                     b,
                                     plane,
@@ -8695,7 +8699,7 @@ impl<'a> Dec<'a> {
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
-        env: &CoefEnv<'_>,
+        env: &mut CoefEnv<'_>,
         bs: u8,
         b: &Av1Block,
         ytx: u8,
@@ -8919,7 +8923,7 @@ impl<'a> Dec<'a> {
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
-        env_pl: &CoefEnv<'_>,
+        env: &mut CoefEnv<'_>,
         bs: u8,
         b: &Av1Block,
         plane: usize,
@@ -8941,7 +8945,6 @@ impl<'a> Dec<'a> {
         let t_dim = &t::TXFM_DIMENSIONS[usize::from(tx)];
         let txw = usize::from(t_dim[0]);
         let txh = usize::from(t_dim[1]);
-        let mut env = *env_pl;
         env.txtp_hint = txtp_hint;
         if let Some(q) = env.qm.as_mut() {
             q.tx = tx;
@@ -8963,7 +8966,7 @@ impl<'a> Dec<'a> {
             decode_coefs(
                 msac,
                 cdf,
-                &env,
+                env,
                 tx,
                 bs,
                 b.y_mode,
