@@ -1,4 +1,4 @@
-//! SSSE3 16-bpc (`10/12` bit) Loop Restoration (Wiener 7/5 dokunuş ve 10-bpc SGRPROJ 5×5 / 3×3 / karma)
+//! SSSE3 16-bpc (`10/12` bit) Loop Restoration (Wiener 7/5 dokunuş ve 10/12-bpc SGRPROJ 5×5 / 3×3 / karma)
 //! çekirdekleri (`5` matris kaydı / `7` yuva adayı; P46 Adım 3 / Paket B).
 //!
 //! ## Kaynak eşlemesi (`dav1d` @ `99f3354`, salt-okunur)
@@ -7,9 +7,12 @@
 //! |---|---|---|---|---|
 //! | `D02751` | `wiener[0]` | `10` + `12` | `dav1d_wiener_filter7_16bpc_ssse3` | `src/x86/looprestoration16_sse.asm:65-350`, `src/x86/looprestoration.h:35` |
 //! | `D02757` | `wiener[1]` | `10` + `12` | `dav1d_wiener_filter5_16bpc_ssse3` | `src/x86/looprestoration16_sse.asm:65-350`, `src/x86/looprestoration.h:36` |
-//! | `D02732` | `sgr[0]` | yalnız `10` | `dav1d_sgr_filter_5x5_16bpc_ssse3` | `src/x86/looprestoration16_sse.asm:355-980`, `src/x86/looprestoration.h:38` |
-//! | `D02738` | `sgr[1]` | yalnız `10` | `dav1d_sgr_filter_3x3_16bpc_ssse3` | `src/x86/looprestoration16_sse.asm:355-980`, `src/x86/looprestoration.h:39` |
-//! | `D02744` | `sgr[2]` | yalnız `10` | `dav1d_sgr_filter_mix_16bpc_ssse3` | `src/x86/looprestoration16_sse.asm:355-980`, `src/x86/looprestoration.h:40` |
+//! | `D02732` | `sgr[0]` | `10` + `12`¹ | `dav1d_sgr_filter_5x5_16bpc_ssse3` | `src/x86/looprestoration16_sse.asm:355-980`, `src/x86/looprestoration.h:38` |
+//! | `D02738` | `sgr[1]` | `10` + `12`¹ | `dav1d_sgr_filter_3x3_16bpc_ssse3` | `src/x86/looprestoration16_sse.asm:355-980`, `src/x86/looprestoration.h:39` |
+//! | `D02744` | `sgr[2]` | `10` + `12`¹ | `dav1d_sgr_filter_mix_16bpc_ssse3` | `src/x86/looprestoration16_sse.asm:355-980`, `src/x86/looprestoration.h:40` |
+//!
+//! ¹ 12 bpc SGR'nin dav1d'de SSSE3 karşılığı yoktur (C'de kalır); aynı gövde BPC genel çalışır
+//! (`calc_row_ab_ssse3`, `weighted_row1_ssse3`, `weighted2_row_ssse3`).
 //!
 //! ## Yalıtım ve güvenlik (P34 / GUV-02 / GUV-04)
 //!
@@ -27,9 +30,10 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m128i, _mm_add_epi16, _mm_add_epi32, _mm_andnot_si128, _mm_madd_epi16, _mm_max_epi16,
-    _mm_min_epi16, _mm_packs_epi32, _mm_set1_epi16, _mm_set1_epi32, _mm_setzero_si128,
-    _mm_slli_epi32, _mm_srai_epi32, _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpacklo_epi16,
+    __m128i, _mm_add_epi16, _mm_add_epi32, _mm_and_si128, _mm_andnot_si128, _mm_madd_epi16,
+    _mm_max_epi16, _mm_min_epi16, _mm_or_si128, _mm_packs_epi32, _mm_set1_epi16, _mm_set1_epi32,
+    _mm_setzero_si128, _mm_slli_epi32, _mm_srai_epi32, _mm_sub_epi32, _mm_unpackhi_epi16,
+    _mm_unpacklo_epi16,
 };
 
 use crate::cpu::Ssse3Token;
@@ -61,19 +65,19 @@ pub const fn wiener_filter5_16bpc_ssse3_fn(_token: Ssse3Token) -> LrFilterFn {
     wiener_filter5_16bpc_ssse3
 }
 
-/// `sgr[0]` (5×5, yalnız 10-bpc) SSSE3 yuva kurucusu (`D02732`).
+/// `sgr[0]` (5×5, 10/12-bpc) SSSE3 yuva kurucusu (`D02732`; 12 bpc dav1d'de C).
 #[must_use]
 pub const fn sgr_filter_5x5_16bpc_ssse3_fn(_token: Ssse3Token) -> LrFilterFn {
     sgr_filter_5x5_16bpc_ssse3
 }
 
-/// `sgr[1]` (3×3, yalnız 10-bpc) SSSE3 yuva kurucusu (`D02738`).
+/// `sgr[1]` (3×3, 10/12-bpc) SSSE3 yuva kurucusu (`D02738`; 12 bpc dav1d'de C).
 #[must_use]
 pub const fn sgr_filter_3x3_16bpc_ssse3_fn(_token: Ssse3Token) -> LrFilterFn {
     sgr_filter_3x3_16bpc_ssse3
 }
 
-/// `sgr[2]` (mix, yalnız 10-bpc) SSSE3 yuva kurucusu (`D02744`).
+/// `sgr[2]` (mix, 10/12-bpc) SSSE3 yuva kurucusu (`D02744`; 12 bpc dav1d'de C).
 #[must_use]
 pub const fn sgr_filter_mix_16bpc_ssse3_fn(_token: Ssse3Token) -> LrFilterFn {
     sgr_filter_mix_16bpc_ssse3
@@ -89,9 +93,9 @@ pub const fn wiener_16bpc_ssse3_fn(_token: Ssse3Token, tap_idx: usize) -> Option
     }
 }
 
-/// `sgr[sgr_idx]` (yalnız 10-bpc) SSSE3 yuva kurucusu (`D02732`, `D02738`, `D02744`).
+/// `sgr[sgr_idx]` (10/12-bpc) SSSE3 yuva kurucusu (`D02732`, `D02738`, `D02744`; 12 bpc dav1d'de C).
 #[must_use]
-pub const fn sgr_10bpc_ssse3_fn(_token: Ssse3Token, sgr_idx: usize) -> Option<LrFilterFn> {
+pub const fn sgr_16bpc_ssse3_fn(_token: Ssse3Token, sgr_idx: usize) -> Option<LrFilterFn> {
     match sgr_idx {
         0 => Some(sgr_filter_5x5_16bpc_ssse3),
         1 => Some(sgr_filter_3x3_16bpc_ssse3),
@@ -235,7 +239,8 @@ fn wiener_dispatch_ssse3<const TAP_IDX: usize>(
     }
 }
 
-/// `dav1d_sgr_filter_5x5_16bpc_ssse3` (`D02732`, yalnız 10-bpc).
+/// `sgr[0]` 5×5 (10 / 12 bpc). 10 bpc: `dav1d_sgr_filter_5x5_16bpc_ssse3` (`D02732`) yöntemi;
+/// 12 bpc'nin dav1d'de SSSE3 karşılığı yoktur (C'de kalır), aynı gövde BPC genel çalışır.
 fn sgr_filter_5x5_16bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
@@ -249,50 +254,18 @@ fn sgr_filter_5x5_16bpc_ssse3(
     edges: LrEdgeFlags,
     bd: LrBitDepth,
 ) {
-    if !sgr_sozlesmesi::<10>(
-        0,
-        dst.len(),
-        stride,
-        left.len(),
-        lpf.len(),
-        lpf_stride,
-        lpf_x,
-        w,
-        h,
-        params,
-        edges,
-        bd,
-    ) {
-        if bd == LrBitDepth::B12 {
-            sgr_skaler_devret::<12>(
-                0, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
-            );
-        } else {
-            sgr_skaler_devret::<10>(
-                0, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
-            );
-        }
-        return;
+    if bd == LrBitDepth::B12 {
+        sgr_ssse3_bpc::<12, 0>(
+            dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
+        );
+    } else {
+        sgr_ssse3_bpc::<10, 0>(
+            dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
+        );
     }
-    let LrParams::Sgr { s0, w0, .. } = *params else {
-        return;
-    };
-    let c = Ctx {
-        left,
-        lpf,
-        stride,
-        lpf_stride,
-        lpf_x,
-        w,
-        edges,
-    };
-    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
-    // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
-    // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
-    unsafe { sgr_5x5_10bpc_ssse3_giris(dst, &c, h, s0, w0) }
 }
 
-/// `dav1d_sgr_filter_3x3_16bpc_ssse3` (`D02738`, yalnız 10-bpc).
+/// `sgr[1]` 3×3 (10 / 12 bpc). 10 bpc: `dav1d_sgr_filter_3x3_16bpc_ssse3` (`D02738`) yöntemi.
 fn sgr_filter_3x3_16bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
@@ -306,50 +279,18 @@ fn sgr_filter_3x3_16bpc_ssse3(
     edges: LrEdgeFlags,
     bd: LrBitDepth,
 ) {
-    if !sgr_sozlesmesi::<10>(
-        1,
-        dst.len(),
-        stride,
-        left.len(),
-        lpf.len(),
-        lpf_stride,
-        lpf_x,
-        w,
-        h,
-        params,
-        edges,
-        bd,
-    ) {
-        if bd == LrBitDepth::B12 {
-            sgr_skaler_devret::<12>(
-                1, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
-            );
-        } else {
-            sgr_skaler_devret::<10>(
-                1, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
-            );
-        }
-        return;
+    if bd == LrBitDepth::B12 {
+        sgr_ssse3_bpc::<12, 1>(
+            dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
+        );
+    } else {
+        sgr_ssse3_bpc::<10, 1>(
+            dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
+        );
     }
-    let LrParams::Sgr { s1, w1, .. } = *params else {
-        return;
-    };
-    let c = Ctx {
-        left,
-        lpf,
-        stride,
-        lpf_stride,
-        lpf_x,
-        w,
-        edges,
-    };
-    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
-    // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
-    // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
-    unsafe { sgr_3x3_10bpc_ssse3_giris(dst, &c, h, s1, w1) }
 }
 
-/// `dav1d_sgr_filter_mix_16bpc_ssse3` (`D02744`, yalnız 10-bpc).
+/// `sgr[2]` karma (10 / 12 bpc). 10 bpc: `dav1d_sgr_filter_mix_16bpc_ssse3` (`D02744`) yöntemi.
 fn sgr_filter_mix_16bpc_ssse3(
     dst: &mut [u8],
     stride: usize,
@@ -363,8 +304,35 @@ fn sgr_filter_mix_16bpc_ssse3(
     edges: LrEdgeFlags,
     bd: LrBitDepth,
 ) {
-    if !sgr_sozlesmesi::<10>(
-        2,
+    if bd == LrBitDepth::B12 {
+        sgr_ssse3_bpc::<12, 2>(
+            dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
+        );
+    } else {
+        sgr_ssse3_bpc::<10, 2>(
+            dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
+        );
+    }
+}
+
+/// `BPC` (10 / 12) ve `SGR` (0 = 5×5, 1 = 3×3, 2 = karma) için sözleşme + gövde seçimi;
+/// sözleşme dışı girdi (`bd` `BPC` ile uyuşmuyorsa da) skaler `BPC` gövdesine devredilir.
+#[inline(always)]
+fn sgr_ssse3_bpc<const BPC: u32, const SGR: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    lpf: &[u8],
+    lpf_stride: usize,
+    lpf_x: usize,
+    w: usize,
+    h: usize,
+    params: &LrParams,
+    edges: LrEdgeFlags,
+    bd: LrBitDepth,
+) {
+    if !sgr_sozlesmesi::<BPC>(
+        SGR,
         dst.len(),
         stride,
         left.len(),
@@ -377,15 +345,9 @@ fn sgr_filter_mix_16bpc_ssse3(
         edges,
         bd,
     ) {
-        if bd == LrBitDepth::B12 {
-            sgr_skaler_devret::<12>(
-                2, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
-            );
-        } else {
-            sgr_skaler_devret::<10>(
-                2, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
-            );
-        }
+        sgr_skaler_devret::<BPC>(
+            SGR, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
+        );
         return;
     }
     let LrParams::Sgr { s0, s1, w0, w1 } = *params else {
@@ -400,10 +362,26 @@ fn sgr_filter_mix_16bpc_ssse3(
         w,
         edges,
     };
-    // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
-    // (2) sınır: `sgr_sozlesmesi::<10>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
-    // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
-    unsafe { sgr_mix_10bpc_ssse3_giris(dst, &c, h, s0, s1, w0, w1) }
+    match SGR {
+        0 => {
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
+            // (2) sınır: `sgr_sozlesmesi::<BPC>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
+            // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
+            unsafe { sgr_5x5_ssse3_giris::<BPC>(dst, &c, h, s0, w0) }
+        }
+        1 => {
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
+            // (2) sınır: `sgr_sozlesmesi::<BPC>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
+            // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
+            unsafe { sgr_3x3_ssse3_giris::<BPC>(dst, &c, h, s1, w1) }
+        }
+        _ => {
+            // SAFETY: (1) ISA: bu işlevin adresi yalnız `Ssse3Token` ile verilir (`sgr_*_fn`); belirteç SSSE3 tespitinin kanıtıdır.
+            // (2) sınır: `sgr_sozlesmesi::<BPC>` `dst`, `left` ve `lpf` dilim sınırlarını O(1) doğruladı.
+            // (3) hizalama/takma ad: tüm SIMD yükleme/saklamalar yığın üzerindeki sabit boyutlu dizilerde `mem` yardımcılarıyla hizasız yapılır; `dst` tek `&mut` referanstır.
+            unsafe { sgr_mix_ssse3_giris::<BPC>(dst, &c, h, s0, s1, w0, w1) }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -944,7 +922,7 @@ fn box3_row_h_ssse3(
         let b = mem::load_i16x8(mem::chunk::<i16, 8>(pad, 2 + j));
         let c = mem::load_i16x8(mem::chunk::<i16, 8>(pad, 3 + j));
 
-        // 10-bpc: a, b, c ∈ [0, 1023], a + b + c <= 3069 (i16'da taşmaz).
+        // ≤ 12 bpc: a, b, c ∈ [0, 4095], a + b + c ≤ 12285 (i16'da taşmaz); kareler `pmaddwd`'de i32.
         let s16 = _mm_add_epi16(_mm_add_epi16(a, b), c);
         let s_lo = _mm_unpacklo_epi16(s16, zero);
         let s_hi = _mm_unpackhi_epi16(s16, zero);
@@ -985,7 +963,7 @@ fn box5_row_h_ssse3(
         let d = mem::load_i16x8(mem::chunk::<i16, 8>(pad, 3 + j));
         let e = mem::load_i16x8(mem::chunk::<i16, 8>(pad, 4 + j));
 
-        // 10-bpc: a + b + c + d + e <= 5115 (i16'da taşmaz).
+        // ≤ 12 bpc: a + b + c + d + e ≤ 20475 (i16'da taşmaz).
         let s16 = _mm_add_epi16(_mm_add_epi16(a, b), _mm_add_epi16(_mm_add_epi16(c, d), e));
         let s_lo = _mm_unpacklo_epi16(s16, zero);
         let s_hi = _mm_unpackhi_epi16(s16, zero);
@@ -1014,19 +992,20 @@ fn box5_row_h_ssse3(
     }
 }
 
-/// `sgr_calc_row_ab` (10-bpc) — SSE2/SSSE3 yardımıyla (`0` SSE4.1).
+/// `sgr_calc_row_ab` (10 / 12 bpc) — SSE2/SSSE3 yardımıyla (`0` SSE4.1).
 /// `a` ve `b` yuvarlamaları + `p = max(a * n - b * b, 0)` vektörle hesaplanır (`b * b` için `_mm_madd_epi16`,
 /// `a * 9` / `a * 25` için kaydırma+toplama, `.max(0)` için `_mm_srai_epi32::<31>` + `_mm_andnot_si128`).
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn calc_row_ab_10bpc_ssse3<const IS_5X5: bool>(
+fn calc_row_ab_ssse3<const IS_5X5: bool, const BPC: u32>(
     aa: &mut [i32; BUF_STRIDE],
     bb: &mut [i32; BUF_STRIDE],
     w: usize,
     s: u32,
 ) {
-    let c8 = _mm_set1_epi32(8);
-    let c2 = _mm_set1_epi32(2);
+    // `a = (Σx² + (1 << 2(BPC−8)) / 2) >> 2(BPC−8)`, `b = (Σx + (1 << (BPC−8)) / 2) >> (BPC−8)`.
+    let ya = _mm_set1_epi32(if BPC == 12 { 128 } else { 8 });
+    let yb = _mm_set1_epi32(if BPC == 12 { 8 } else { 2 });
     let one_by_x: u32 = if IS_5X5 { 164 } else { 455 };
     let cols = w + 2;
 
@@ -1037,12 +1016,24 @@ fn calc_row_ab_10bpc_ssse3<const IS_5X5: bool>(
         let b_raw0 = load_i32x4(mem::chunk::<i32, 4>(bb, i));
         let b_raw1 = load_i32x4(mem::chunk::<i32, 4>(bb, i + 4));
 
-        let a0 = _mm_srai_epi32::<4>(_mm_add_epi32(a_raw0, c8));
-        let a1 = _mm_srai_epi32::<4>(_mm_add_epi32(a_raw1, c8));
-        let b0 = _mm_srai_epi32::<2>(_mm_add_epi32(b_raw0, c2));
-        let b1 = _mm_srai_epi32::<2>(_mm_add_epi32(b_raw1, c2));
+        let (a0, a1, b0, b1) = if BPC == 12 {
+            (
+                _mm_srai_epi32::<8>(_mm_add_epi32(a_raw0, ya)),
+                _mm_srai_epi32::<8>(_mm_add_epi32(a_raw1, ya)),
+                _mm_srai_epi32::<4>(_mm_add_epi32(b_raw0, yb)),
+                _mm_srai_epi32::<4>(_mm_add_epi32(b_raw1, yb)),
+            )
+        } else {
+            (
+                _mm_srai_epi32::<4>(_mm_add_epi32(a_raw0, ya)),
+                _mm_srai_epi32::<4>(_mm_add_epi32(a_raw1, ya)),
+                _mm_srai_epi32::<2>(_mm_add_epi32(b_raw0, yb)),
+                _mm_srai_epi32::<2>(_mm_add_epi32(b_raw1, yb)),
+            )
+        };
 
-        // b <= 6394 olduğu için üst 16 bit 0'dır: _mm_madd_epi16(b, b) = b^2 + 0^2 = b^2!
+        // b ≤ 6398 (10 bpc: 25·1023/4; 12 bpc: 25·4095/16): üst 16 bit 0, _mm_madd_epi16(b, b) = b².
+        // a·25 ≤ 25·(25·4095² + 128)/256 < 2³¹ (12 bpc), 10 bpc'de daha küçük.
         let b2_0 = _mm_madd_epi16(b0, b0);
         let b2_1 = _mm_madd_epi16(b1, b1);
 
@@ -1091,7 +1082,7 @@ fn calc_row_ab_10bpc_ssse3<const IS_5X5: bool>(
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn box3_vert_ssse3<const K: usize>(
+fn box3_vert_ssse3<const K: usize, const BPC: u32>(
     sums: &Rows<3>,
     sp: &mut [usize; 3],
     ab: &mut Rows<K>,
@@ -1123,13 +1114,13 @@ fn box3_vert_ssse3<const K: usize>(
         store_i32x4(mem::chunk_mut::<i32, 4>(ob, x), vs);
         x += 4;
     }
-    calc_row_ab_10bpc_ssse3::<false>(oa, ob, w, s);
+    calc_row_ab_ssse3::<false, BPC>(oa, ob, w, s);
     sp.rotate_left(1);
 }
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn box5_vert_ssse3(
+fn box5_vert_ssse3<const BPC: u32>(
     sums: &Rows<5>,
     sp: &mut [usize; 5],
     ab: &mut Rows<2>,
@@ -1181,7 +1172,7 @@ fn box5_vert_ssse3(
         store_i32x4(mem::chunk_mut::<i32, 4>(ob, x), vs);
         x += 4;
     }
-    calc_row_ab_10bpc_ssse3::<true>(oa, ob, w, s);
+    calc_row_ab_ssse3::<true, BPC>(oa, ob, w, s);
     sp.rotate_left(2);
 }
 
@@ -1266,7 +1257,8 @@ fn finish_filter_row1_ssse3<const K: usize>(
             i32::from(read_u16_le(dst, row_off + (i + 3) * 2)),
         ];
         let v_src = load_i32x4(&src_arr);
-        // a_coef <= 255 * 32 = 8160 (i16'ya sığar), v_src <= 1023 (i16'ya sığar): _mm_madd_epi16 tam çarpım verir!
+        // a_coef ≤ 255·32 = 8160 ve v_src ≤ 4095 (12 bpc) i16'ya sığar: _mm_madd_epi16 tam çarpım verir.
+        // b_acc ≤ 32·((255·25·4095·164 + 2¹¹) >> 12) < 2³¹; sonuç |t| < 2¹⁷.
         let prod = _mm_madd_epi16(a_coef, v_src);
         let res = _mm_srai_epi32::<9>(_mm_add_epi32(_mm_sub_epi32(b_acc, prod), c256));
         store_i32x4(mem::chunk_mut::<i32, 4>(tmp, i), res);
@@ -1414,53 +1406,82 @@ fn finish_filter2_ssse3(
     }
 }
 
-/// `sgr_weighted_row1` (10-bpc): `t1[i]` `[-16384, 32767]` (`i16`) aralığındadır,
-/// `w1` `[-96, 128]` (`i16`) aralığındadır; `_mm_madd_epi16` ile 8 piksel/adım!
+/// `w·t` (`t` i32, `|t| < 2¹⁷`; `w` `[-96, 256]`) için `_mm_madd_epi16` çifti: `t = H·64 + L`
+/// (`L = t & 63`, `H = t >> 6`, ikisi de i16'ya sığar) ve `w·t = madd([L, H], [w, w·64])`.
+/// 10 bpc'de `t` i16'ya sığdığından tek sözcük (`[t, 0]·[w, 0]`) yeterlidir.
+macro_rules! lh16 {
+    ($t:expr) => {{
+        let t = $t;
+        (_mm_and_si128(t, _mm_set1_epi32(63)), _mm_srai_epi32::<6>(t))
+    }};
+}
+
+/// `sgr_weighted_row1`: `dst + ((w1·t1 + 2¹⁰) >> 11)`, `[0, 2^BPC − 1]`'e kırpılır; 8 piksel/adım.
+/// 10 bpc: `t1` `[-16384, 32767]` (i16), tek `_mm_madd_epi16`. 12 bpc: `|t1| < 2¹⁷`,
+/// [`lh16`] bölmesiyle iki sözcüklü `_mm_madd_epi16`.
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn weighted_row1_10bpc_ssse3(
+fn weighted_row1_ssse3<const BPC: u32>(
     dst: &mut [u8],
     row_off: usize,
     t1: &[i32; FILTER_OUT_STRIDE],
     w: usize,
     w1: i32,
 ) {
-    let vw1 = _mm_set1_epi32(w1 & 0xffff);
     let c1024 = _mm_set1_epi32(1 << 10);
     let zero = _mm_setzero_si128();
-    let max_px = _mm_set1_epi16(1023);
+    let max_px = _mm_set1_epi16(((1i32 << BPC) - 1) as i16);
     let mut out_row = [0i16; FILTER_OUT_STRIDE];
 
     let mut i = 0usize;
     while i + 8 <= w {
         let t_lo = load_i32x4(mem::chunk::<i32, 4>(t1, i));
         let t_hi = load_i32x4(mem::chunk::<i32, 4>(t1, i + 4));
-        let t_16 = _mm_packs_epi32(t_lo, t_hi);
-        let t_unp_lo = _mm_unpacklo_epi16(t_16, zero);
-        let t_unp_hi = _mm_unpackhi_epi16(t_16, zero);
-
-        let v_lo = _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(t_unp_lo, vw1), c1024));
-        let v_hi = _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(t_unp_hi, vw1), c1024));
+        let (v_lo, v_hi) = if BPC == 12 {
+            let vw = _mm_set1_epi32((w1 & 0xffff) | ((w1 << 6) << 16));
+            let (l0, h0) = lh16!(t_lo);
+            let (l1, h1) = lh16!(t_hi);
+            // L ∈ [0, 63] ve H i16'da: çift sözcükler `[L, H]` olarak dizilir.
+            let p0 = _mm_or_si128(l0, _mm_slli_epi32::<16>(h0));
+            let p1 = _mm_or_si128(l1, _mm_slli_epi32::<16>(h1));
+            (
+                _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(p0, vw), c1024)),
+                _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(p1, vw), c1024)),
+            )
+        } else {
+            let vw1 = _mm_set1_epi32(w1 & 0xffff);
+            let t_16 = _mm_packs_epi32(t_lo, t_hi);
+            let t_unp_lo = _mm_unpacklo_epi16(t_16, zero);
+            let t_unp_hi = _mm_unpackhi_epi16(t_16, zero);
+            (
+                _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(t_unp_lo, vw1), c1024)),
+                _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(t_unp_hi, vw1), c1024)),
+            )
+        };
         let delta = _mm_packs_epi32(v_lo, v_hi);
 
+        // 12 bpc: |delta| ≤ (256·2¹⁷ + 2¹⁰) >> 11 < 2¹⁵; d ≤ 4095 → d + delta i16'da taşmaz
+        // (gerçekte |w1·t1| çok daha küçüktür).
         let d = mem::load_u8x16(mem::chunk::<u8, 16>(dst, row_off + i * 2));
         let res = _mm_min_epi16(_mm_max_epi16(_mm_add_epi16(d, delta), zero), max_px);
         mem::store_i16x8(mem::chunk_mut::<i16, 8>(&mut out_row, i), res);
         i += 8;
     }
+    let maxv = (1i32 << BPC) - 1;
     while i < w {
         let d = i32::from(read_u16_le(dst, row_off + i * 2));
         let v = d + ((w1 * t1[i] + (1 << 10)) >> 11);
-        out_row[i] = v.clamp(0, 1023) as i16;
+        out_row[i] = v.clamp(0, maxv) as i16;
         i += 1;
     }
     store_row_u16(dst, row_off, w, &out_row);
 }
 
-/// `sgr_weighted2` (10-bpc): `_mm_madd_epi16([t1, t2], [w0, w1])` ile `w0*t1 + w1*t2` tek komutta!
+/// `sgr_weighted2`: `dst + ((w0·t1 + w1·t2 + 2¹⁰) >> 11)`. 10 bpc: `_mm_madd_epi16([t1, t2], [w0, w1])`
+/// tek komutta; 12 bpc: [`lh16`] bölmesiyle `[L1, L2]·[w0, w1] + [H1, H2]·[64·w0, 64·w1]`.
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn weighted2_row_10bpc_ssse3(
+fn weighted2_row_ssse3<const BPC: u32>(
     dst: &mut [u8],
     row_off: usize,
     t1: &[i32; FILTER_OUT_STRIDE],
@@ -1472,7 +1493,7 @@ fn weighted2_row_10bpc_ssse3(
     let vw01 = _mm_set1_epi32((w0 & 0xffff) | ((w1 & 0xffff) << 16));
     let c1024 = _mm_set1_epi32(1 << 10);
     let zero = _mm_setzero_si128();
-    let max_px = _mm_set1_epi16(1023);
+    let max_px = _mm_set1_epi16(((1i32 << BPC) - 1) as i16);
     let mut out_row = [0i16; FILTER_OUT_STRIDE];
 
     let mut i = 0usize;
@@ -1481,14 +1502,42 @@ fn weighted2_row_10bpc_ssse3(
         let t1_hi = load_i32x4(mem::chunk::<i32, 4>(t1, i + 4));
         let t2_lo = load_i32x4(mem::chunk::<i32, 4>(t2, i));
         let t2_hi = load_i32x4(mem::chunk::<i32, 4>(t2, i + 4));
-        let t1_16 = _mm_packs_epi32(t1_lo, t1_hi);
-        let t2_16 = _mm_packs_epi32(t2_lo, t2_hi);
-
-        let pair_lo = _mm_unpacklo_epi16(t1_16, t2_16);
-        let pair_hi = _mm_unpackhi_epi16(t1_16, t2_16);
-
-        let v_lo = _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(pair_lo, vw01), c1024));
-        let v_hi = _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(pair_hi, vw01), c1024));
+        let (v_lo, v_hi) = if BPC == 12 {
+            let vh01 = _mm_set1_epi32(((w0 << 6) & 0xffff) | (((w1 << 6) & 0xffff) << 16));
+            let (l1a, h1a) = lh16!(t1_lo);
+            let (l1b, h1b) = lh16!(t1_hi);
+            let (l2a, h2a) = lh16!(t2_lo);
+            let (l2b, h2b) = lh16!(t2_hi);
+            let la = _mm_or_si128(l1a, _mm_slli_epi32::<16>(l2a));
+            let lb = _mm_or_si128(l1b, _mm_slli_epi32::<16>(l2b));
+            let ha = _mm_or_si128(
+                _mm_and_si128(h1a, _mm_set1_epi32(0xffff)),
+                _mm_slli_epi32::<16>(h2a),
+            );
+            let hb = _mm_or_si128(
+                _mm_and_si128(h1b, _mm_set1_epi32(0xffff)),
+                _mm_slli_epi32::<16>(h2b),
+            );
+            (
+                _mm_srai_epi32::<11>(_mm_add_epi32(
+                    _mm_add_epi32(_mm_madd_epi16(la, vw01), _mm_madd_epi16(ha, vh01)),
+                    c1024,
+                )),
+                _mm_srai_epi32::<11>(_mm_add_epi32(
+                    _mm_add_epi32(_mm_madd_epi16(lb, vw01), _mm_madd_epi16(hb, vh01)),
+                    c1024,
+                )),
+            )
+        } else {
+            let t1_16 = _mm_packs_epi32(t1_lo, t1_hi);
+            let t2_16 = _mm_packs_epi32(t2_lo, t2_hi);
+            let pair_lo = _mm_unpacklo_epi16(t1_16, t2_16);
+            let pair_hi = _mm_unpackhi_epi16(t1_16, t2_16);
+            (
+                _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(pair_lo, vw01), c1024)),
+                _mm_srai_epi32::<11>(_mm_add_epi32(_mm_madd_epi16(pair_hi, vw01), c1024)),
+            )
+        };
         let delta = _mm_packs_epi32(v_lo, v_hi);
 
         let d = mem::load_u8x16(mem::chunk::<u8, 16>(dst, row_off + i * 2));
@@ -1496,10 +1545,11 @@ fn weighted2_row_10bpc_ssse3(
         mem::store_i16x8(mem::chunk_mut::<i16, 8>(&mut out_row, i), res);
         i += 8;
     }
+    let maxv = (1i32 << BPC) - 1;
     while i < w {
         let d = i32::from(read_u16_le(dst, row_off + i * 2));
         let v = d + ((w0 * t1[i] + w1 * t2[i] + (1 << 10)) >> 11);
-        out_row[i] = v.clamp(0, 1023) as i16;
+        out_row[i] = v.clamp(0, maxv) as i16;
         i += 1;
     }
     store_row_u16(dst, row_off, w, &out_row);
@@ -1507,7 +1557,7 @@ fn weighted2_row_10bpc_ssse3(
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn finish1_ssse3(
+fn finish1_ssse3<const BPC: u32>(
     dst: &mut [u8],
     c: &Ctx<'_>,
     dst_row: &mut usize,
@@ -1518,14 +1568,14 @@ fn finish1_ssse3(
 ) {
     let r = *dst_row;
     finish_filter_row1_ssse3::<3>(tmp, dst, r * c.stride, ab, *ap, c.w);
-    weighted_row1_10bpc_ssse3(dst, r * c.stride, tmp, c.w, w1);
+    weighted_row1_ssse3::<BPC>(dst, r * c.stride, tmp, c.w, w1);
     *dst_row += 1;
     ap.rotate_left(1);
 }
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn finish2_ssse3(
+fn finish2_ssse3<const BPC: u32>(
     dst: &mut [u8],
     c: &Ctx<'_>,
     dst_row: &mut usize,
@@ -1549,10 +1599,10 @@ fn finish2_ssse3(
         c.w,
         h,
     );
-    weighted_row1_10bpc_ssse3(dst, r * c.stride, tmp0, c.w, w0);
+    weighted_row1_ssse3::<BPC>(dst, r * c.stride, tmp0, c.w, w0);
     *dst_row += 1;
     if h > 1 {
-        weighted_row1_10bpc_ssse3(dst, (r + 1) * c.stride, tmp1, c.w, w0);
+        weighted_row1_ssse3::<BPC>(dst, (r + 1) * c.stride, tmp1, c.w, w0);
         *dst_row += 1;
     }
     ap.rotate_left(1);
@@ -1560,7 +1610,7 @@ fn finish2_ssse3(
 
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn finish_mix_ssse3(
+fn finish_mix_ssse3<const BPC: u32>(
     dst: &mut [u8],
     c: &Ctx<'_>,
     dst_row: &mut usize,
@@ -1597,7 +1647,7 @@ fn finish_mix_ssse3(
         [ap3[0], ap3[1], ap3[2]],
         c.w,
     );
-    weighted2_row_10bpc_ssse3(dst, r * c.stride, tmp5_0, tmp3_0, c.w, w0, w1);
+    weighted2_row_ssse3::<BPC>(dst, r * c.stride, tmp5_0, tmp3_0, c.w, w0, w1);
     if h > 1 {
         finish_filter_row1_ssse3::<4>(
             tmp3_1,
@@ -1607,7 +1657,7 @@ fn finish_mix_ssse3(
             [ap3[1], ap3[2], ap3[3]],
             c.w,
         );
-        weighted2_row_10bpc_ssse3(dst, (r + 1) * c.stride, tmp5_1, tmp3_1, c.w, w0, w1);
+        weighted2_row_ssse3::<BPC>(dst, (r + 1) * c.stride, tmp5_1, tmp3_1, c.w, w0, w1);
     }
     *dst_row += h;
     ap5.rotate_left(1);
@@ -1615,7 +1665,7 @@ fn finish_mix_ssse3(
 }
 
 #[target_feature(enable = "ssse3")]
-fn sgr_3x3_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, w1: i32) {
+fn sgr_3x3_ssse3_giris<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, w1: i32) {
     enum Kuyruk {
         Bitti,
         Vert2,
@@ -1643,7 +1693,7 @@ fn sgr_3x3_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, w1:
             row_h(&mut sums, dst, RowRef::Lpf(0), 0);
             row_h(&mut sums, dst, RowRef::Lpf(1), 1);
             row_h(&mut sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1651,7 +1701,7 @@ fn sgr_3x3_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, w1:
                 break 'akis Kuyruk::Vert1;
             }
             row_h(&mut sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1662,7 +1712,7 @@ fn sgr_3x3_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, w1:
             sp = [0, 0, 0];
             row_h(&mut sums, dst, RowRef::Main(sr), 0);
             sr += 1;
-            box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1670,7 +1720,7 @@ fn sgr_3x3_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, w1:
             }
             sp[2] = 1;
             row_h(&mut sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1682,9 +1732,9 @@ fn sgr_3x3_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, w1:
 
         loop {
             row_h(&mut sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             sr += 1;
-            finish1_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+            finish1_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
             h -= 1;
             if h == 0 {
                 break;
@@ -1695,11 +1745,11 @@ fn sgr_3x3_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, w1:
             break 'akis Kuyruk::Vert2;
         }
         row_h(&mut sums, dst, RowRef::Lpf(6), sp[2]);
-        box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+        box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+        finish1_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
         row_h(&mut sums, dst, RowRef::Lpf(7), sp[2]);
-        box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+        box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+        finish1_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
         Kuyruk::Bitti
     };
 
@@ -1707,22 +1757,22 @@ fn sgr_3x3_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s1: u32, w1:
         Kuyruk::Bitti => return,
         Kuyruk::Vert2 => {
             sp[2] = sp[1];
-            box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-            finish1_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+            box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            finish1_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
         }
         Kuyruk::Vert1 => {
             sp[2] = sp[1];
-            box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
             ap.rotate_left(1);
         }
     }
     sp[2] = sp[1];
-    box3_vert_ssse3::<3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-    finish1_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+    box3_vert_ssse3::<3, BPC>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+    finish1_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
 }
 
 #[target_feature(enable = "ssse3")]
-fn sgr_5x5_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s0: u32, w0: i32) {
+fn sgr_5x5_ssse3_giris<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, s0: u32, w0: i32) {
     enum Kuyruk {
         Output2,
         Vert2,
@@ -1759,7 +1809,7 @@ fn sgr_5x5_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s0: u32, w0:
             }
             row_h(&mut sums, dst, RowRef::Main(sr), 3);
             sr += 1;
-            box5_vert_ssse3(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            box5_vert_ssse3::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1777,7 +1827,7 @@ fn sgr_5x5_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s0: u32, w0:
             sp[4] = 1;
             row_h(&mut sums, dst, RowRef::Main(sr), 1);
             sr += 1;
-            box5_vert_ssse3(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            box5_vert_ssse3::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1793,8 +1843,8 @@ fn sgr_5x5_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s0: u32, w0:
             }
             row_h(&mut sums, dst, RowRef::Main(sr), 3);
             sr += 1;
-            box5_vert_ssse3(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+            box5_vert_ssse3::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            finish2_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1811,8 +1861,8 @@ fn sgr_5x5_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s0: u32, w0:
             }
             row_h(&mut sums, dst, RowRef::Main(sr), sp[4]);
             sr += 1;
-            box5_vert_ssse3(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+            box5_vert_ssse3::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            finish2_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
             h -= 1;
             if h == 0 {
                 break;
@@ -1836,13 +1886,13 @@ fn sgr_5x5_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s0: u32, w0:
         }
         Kuyruk::Odd => {
             sp[4] = sp[3];
-            box5_vert_ssse3(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+            box5_vert_ssse3::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            finish2_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
             true
         }
         Kuyruk::Vert1 => {
             sp[4] = sp[3];
-            box5_vert_ssse3(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            box5_vert_ssse3::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
             ap.rotate_left(1);
             true
         }
@@ -1850,16 +1900,16 @@ fn sgr_5x5_10bpc_ssse3_giris(dst: &mut [u8], c: &Ctx<'_>, h: usize, s0: u32, w0:
     if output_1 {
         sp[3] = sp[2];
         sp[4] = sp[2];
-        box5_vert_ssse3(&sums, &mut sp, &mut ab, ap[1], w, s0);
-        finish2_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 1, w0);
+        box5_vert_ssse3::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
+        finish2_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 1, w0);
     } else {
-        box5_vert_ssse3(&sums, &mut sp, &mut ab, ap[1], w, s0);
-        finish2_ssse3(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+        box5_vert_ssse3::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
+        finish2_ssse3::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
     }
 }
 
 #[target_feature(enable = "ssse3")]
-fn sgr_mix_10bpc_ssse3_giris(
+fn sgr_mix_ssse3_giris<const BPC: u32>(
     dst: &mut [u8],
     c: &Ctx<'_>,
     h: usize,
@@ -1907,7 +1957,7 @@ fn sgr_mix_10bpc_ssse3_giris(
             row_h35(&mut sums3, &mut sums5, dst, RowRef::Lpf(1), 1, 1);
             row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), 2, 2);
             sr += 1;
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1915,9 +1965,9 @@ fn sgr_mix_10bpc_ssse3_giris(
             }
             row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), sp3[2], 3);
             sr += 1;
-            box5_vert_ssse3(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            box5_vert_ssse3::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1929,7 +1979,7 @@ fn sgr_mix_10bpc_ssse3_giris(
             sp3 = [0; 3];
             row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), 0, 0);
             sr += 1;
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1939,9 +1989,9 @@ fn sgr_mix_10bpc_ssse3_giris(
             sp3[2] = 1;
             row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), 1, 1);
             sr += 1;
-            box5_vert_ssse3(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            box5_vert_ssse3::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1952,7 +2002,7 @@ fn sgr_mix_10bpc_ssse3_giris(
             sp3[2] = 2;
             row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), 2, 2);
             sr += 1;
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1960,9 +2010,9 @@ fn sgr_mix_10bpc_ssse3_giris(
             }
             row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), sp3[2], 3);
             sr += 1;
-            box5_vert_ssse3(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            finish_mix_ssse3(
+            box5_vert_ssse3::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            finish_mix_ssse3::<BPC>(
                 dst,
                 c,
                 &mut dr,
@@ -1995,7 +2045,7 @@ fn sgr_mix_10bpc_ssse3_giris(
                 sp5[3],
             );
             sr += 1;
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2010,9 +2060,9 @@ fn sgr_mix_10bpc_ssse3_giris(
                 sp5[4],
             );
             sr += 1;
-            box5_vert_ssse3(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            finish_mix_ssse3(
+            box5_vert_ssse3::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            finish_mix_ssse3::<BPC>(
                 dst,
                 c,
                 &mut dr,
@@ -2038,7 +2088,7 @@ fn sgr_mix_10bpc_ssse3_giris(
             break 'akis Kuyruk::Vert2;
         }
         row_h35(&mut sums3, &mut sums5, dst, RowRef::Lpf(6), sp3[2], sp5[3]);
-        box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+        box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
         ap3.rotate_left(1);
         row_h35(&mut sums3, &mut sums5, dst, RowRef::Lpf(7), sp3[2], sp5[4]);
         Kuyruk::Output2
@@ -2050,7 +2100,7 @@ fn sgr_mix_10bpc_ssse3_giris(
             sp5[3] = sp5[2];
             sp5[4] = sp5[2];
             sp3[2] = sp3[1];
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             sp3[2] = sp3[1];
             false
@@ -2058,9 +2108,9 @@ fn sgr_mix_10bpc_ssse3_giris(
         Kuyruk::Odd => {
             sp5[4] = sp5[3];
             sp3[2] = sp3[1];
-            box5_vert_ssse3(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-            finish_mix_ssse3(
+            box5_vert_ssse3::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            finish_mix_ssse3::<BPC>(
                 dst,
                 c,
                 &mut dr,
@@ -2081,9 +2131,9 @@ fn sgr_mix_10bpc_ssse3_giris(
         Kuyruk::Vert1 => {
             sp5[4] = sp5[3];
             sp3[2] = sp3[1];
-            box5_vert_ssse3(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            box5_vert_ssse3::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             true
         }
@@ -2092,10 +2142,10 @@ fn sgr_mix_10bpc_ssse3_giris(
         sp5[3] = sp5[2];
         sp5[4] = sp5[2];
         sp3[2] = sp3[1];
-        box5_vert_ssse3(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-        box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+        box5_vert_ssse3::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+        box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
         ap3.rotate_left(1);
-        finish_mix_ssse3(
+        finish_mix_ssse3::<BPC>(
             dst,
             c,
             &mut dr,
@@ -2112,9 +2162,9 @@ fn sgr_mix_10bpc_ssse3_giris(
             w1,
         );
     } else {
-        box5_vert_ssse3(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-        box3_vert_ssse3::<4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
-        finish_mix_ssse3(
+        box5_vert_ssse3::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+        box3_vert_ssse3::<4, BPC>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+        finish_mix_ssse3::<BPC>(
             dst,
             c,
             &mut dr,

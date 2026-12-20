@@ -1,17 +1,16 @@
 //! P46 Adım 3 (Paket B) — 16-bpc (`10/12` bit) Loop Restoration (Wiener 7/5 dokunuş ve
-//! 10-bpc SGRPROJ 5×5 / 3×3 / karma) SSSE3 (`D02751`, `D02757`, `D02732`, `D02738`, `D02744`),
+//! 10/12-bpc SGRPROJ 5×5 / 3×3 / karma) SSSE3 (`D02751`, `D02757`, `D02732`, `D02738`, `D02744`),
 //! AVX2 (`D02746`, `D02753`, `D02728`, `D02734`, `D02740`) ve AVX512ICL (`D02748`, `D02754`,
-//! `D02730`, `D02736`, `D02742`) çekirdek testleri (`15` matris kaydı / `21` aday:
-//! `12` Wiener `@10+@12` + `9` SGR `@10`).
+//! `D02730`, `D02736`, `D02742`) çekirdek testleri (`15` matris kaydı / `24` aday:
+//! `12` Wiener `@10+@12` + `9` SGR `@10` + `3` SGR `@12` (SSSE3 12 bpc SGR'nin dav1d'de karşılığı yok)).
 //!
 //! Doğrulanan sözleşme:
 //! 1. [`test_lr_16bpc_yuva_kurulumu`]: `CpuLevel::None`/`Sse2` vs `Ssse3` vs `Avx2` vs `Avx512Icl`
 //!    (`SLOW_GATHER` açık ve kapalı):
 //!    - `10-bpc` (`BitDepth::Ten`): `5/5` yuva (`wiener[0..2]` + `sgr[0..3]`) SSSE3, AVX2 ve
 //!      AVX512ICL düzeylerinde SIMD'dir.
-//!    - `12-bpc` (`BitDepth::Twelve`): `2/5` yuva (`wiener[0..2]`) SSSE3, AVX2 ve AVX512ICL
-//!      düzeylerinde SIMD'dir; `3/5` yuva (`sgr[0..3]`) dav1d `src/x86/looprestoration.h:62,73,88`
-//!      paritesiyle skalerde kalır.
+//!    - `12-bpc` (`BitDepth::Twelve`): `5/5` yuva SSSE3, AVX2 ve AVX512ICL düzeylerinde SIMD'dir
+//!      (`sgr[0..3]` SSSE3'te dav1d'de C'de kalır, `src/x86/looprestoration.h:62`; burada SIMD).
 //! 2. [`test_lr_16bpc_skaler_ve_oracle_esitligi`]:
 //!    - Varsa `.cache/lr-oracle/lr-quick-cases.bin` ve `lr-quick-expect.bin` içindeki tüm
 //!      10-bpc ve 12-bpc C oracle kayıtlarında sözleşme-sıkı zehirli tamponlarla SHA-256
@@ -21,10 +20,10 @@
 //!      küçük yükseklikler (`h = 1..=9, 64`), `SentinelBuffer` (`0xA5` / `0x5A`) ve
 //!      `OverReadProbe` ile SSSE3, AVX2 ve AVX512ICL yolları sınanır.
 //! 3. [`test_lr_16bpc_sozlesme_disi_skalere_devreder`]: sözleşme dışı çağrılar (`w = 0`,
-//!    `w = 385`, `h = 0`, yanlış `LrParams` türü, `LrBitDepth::B8`, 10-bpc SGR SIMD işlevine
-//!    doğrudan `LrBitDepth::B12` geçilmesi, kısa `dst`/`left`/`lpf`, `lpf_x < reach`, tek bayt
-//!    `stride`/`lpf_stride`) [`lr_skaler_devir_sayisi`]'nı artırır, paniklemez, geçersiz
-//!    girdide `dst`'yi değiştirmez ve geçerli `B12` SGR girdisinde tam 12-bpc skaler çıktı üretir.
+//!    `w = 385`, `h = 0`, yanlış `LrParams` türü, `LrBitDepth::B8`, kısa `dst`/`left`/`lpf`,
+//!    `lpf_x < reach`, tek bayt `stride`/`lpf_stride`) [`lr_skaler_devir_sayisi`]'nı artırır,
+//!    paniklemez, geçersiz girdide `dst`'yi değiştirmez; geçerli `B12` SGR girdisinde bütün
+//!    ISA'lar skaler devirsiz 12-bpc SIMD yolunu çalıştırır ve 12-bpc skaler çıktıyla birebir eşleşir.
 //! 4. [`test_lr_16bpc_isa_sinir_denetimi`]: test ikilisini `objdump -d` ile sökerek
 //!    `lr16_ssse3` sembollerinde `0` SSE4.1+/VEX/EVEX, `lr16::` (AVX2) sembollerinde `0` EVEX
 //!    ve `lr16_avx512` sembollerinde `0` `vpgather*`/`vpscatter*` yönergesi bulunduğunu denetler.
@@ -586,8 +585,8 @@ fn test_lr_16bpc_yuva_kurulumu() {
         for (bits, beklenen_w10, beklenen_s10, beklenen_w12, beklenen_s12) in [
             (0x00u32, "skaler", "skaler", "skaler", "skaler"),
             (0x01u32, "skaler", "skaler", "skaler", "skaler"),
-            (0x03u32, "ssse3", "ssse3", "ssse3", "skaler"),
-            (0x07u32, "ssse3", "ssse3", "ssse3", "skaler"),
+            (0x03u32, "ssse3", "ssse3", "ssse3", "ssse3"),
+            (0x07u32, "ssse3", "ssse3", "ssse3", "ssse3"),
             (0x0fu32, "avx2", "avx2", "avx2", "avx2"),
             (0x2fu32, "avx2", "avx2", "avx2", "avx2"),
             (0x1fu32, "avx512icl", "avx512icl", "avx512icl", "avx512icl"),
@@ -699,9 +698,6 @@ fn test_lr_16bpc_skaler_ve_oracle_esitligi() {
                 let mut ref_out: Option<Vec<u8>> = None;
 
                 for isa in &isas {
-                    if c.bd == 12 && c.func >= 2 && isa.ad == "ssse3" {
-                        continue;
-                    }
                     let kernel = if c.func < 2 {
                         isa.wiener[c.func]
                     } else {
@@ -841,9 +837,6 @@ fn test_lr_16bpc_skaler_ve_oracle_esitligi() {
                         );
 
                         for isa in &isas {
-                            if bpc == 12 && func >= 2 && isa.ad == "ssse3" {
-                                continue;
-                            }
                             let simd_fn = if func < 2 {
                                 isa.wiener[func]
                             } else {
@@ -936,9 +929,6 @@ fn test_lr_16bpc_skaler_ve_oracle_esitligi() {
                     let expected =
                         run_kernel_on_case(skaler_fn, &c, &cb).expect("skaler sözleşme içi");
                     for isa in &isas {
-                        if bpc == 12 && func >= 2 && isa.ad == "ssse3" {
-                            continue;
-                        }
                         let simd_fn = if func < 2 {
                             isa.wiener[func]
                         } else {
@@ -1252,8 +1242,7 @@ fn test_lr_16bpc_sozlesme_disi_skalere_devreder() {
             }
 
             // 8) SGR SIMD işlevine geçerli LrBitDepth::B12 verildiğinde:
-            // AVX2 ve AVX512ICL doğrudan 12-bpc SIMD yolunu çalıştırır (skaler devir 0),
-            // SSSE3 10-bpc çekirdekleri ise 12-bpc skaler devre düşer;
+            // SSSE3, AVX2 ve AVX512ICL doğrudan 12-bpc SIMD yolunu çalıştırır (skaler devir 0);
             // tümü 12-bpc skaler SGR ile birebir aynı çıktıyı üretir.
             let scalar12 = LrDsp::scalar::<12>();
             for sgr_idx in 0..3usize {
@@ -1292,12 +1281,12 @@ fn test_lr_16bpc_sozlesme_disi_skalere_devreder() {
                     LrEdgeFlags::NONE,
                     LrBitDepth::B12,
                 );
-                let beklenen_devir = if isa.ad != "ssse3" {
-                    d_before
-                } else {
-                    d_before + 1
-                };
-                assert_eq!(lr_skaler_devir_sayisi(), beklenen_devir);
+                assert_eq!(
+                    lr_skaler_devir_sayisi(),
+                    d_before,
+                    "SGR ({}) B12 çağrısı skalere devretmemeli",
+                    isa.ad
+                );
                 assert_eq!(
                     simd_dst, ref_dst,
                     "SGR ({}) B12 çağrısında 12-bpc skaler çıktıyla eşleşmeli",
