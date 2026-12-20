@@ -198,7 +198,7 @@ pub(super) fn yatay(src: &[u8], ss: usize, abcd: &[i16; 4], mx: i32) -> [__m128i
 /// `pmaddwd(·, 8192) + 2¹⁵`. Kaynak satırları doğrulanmış [`Pencere`] üzerinden.
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn yatay_eo(r: &mut [[__m128i; 2]; 15], pen: &Pencere<'_>, a: i32, b: i32, mx: i32) {
+fn yatay_eo(pen: &Pencere<'_>, a: i32, b: i32, mx: i32) -> [[__m128i; 2]; 15] {
     let q = [
         _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 1, 3, 5, 7, 2, 4, 6, 8),
         _mm_setr_epi8(2, 4, 6, 8, 3, 5, 7, 9, 3, 5, 7, 9, 4, 6, 8, 10),
@@ -208,19 +208,22 @@ fn yatay_eo(r: &mut [[__m128i; 2]; 15], pen: &Pencere<'_>, a: i32, b: i32, mx: i
     let k8192 = _mm_set1_epi16(8192);
     let yuv = _mm_set1_epi32(1 << 15);
     let mut im = pen.imlec::<16>(0);
-    let mut t0 = mx;
-    for rj in r.iter_mut() {
+    // `from_fn` diziyi sıfır ilklendirmeden yerinde kurar (önceki `[[0; 2]; 15]` + üzerine yazma
+    // her blokta 480 baytlık memset'e dönüşüyordu); satırlar imleçten sırayla okunur.
+    core::array::from_fn(|j| {
         let [s] = im.satirlar::<1, 16>();
         let s = load_u8x16(s);
+        let t0 = mx + j as i32 * b;
         let f = |x: i32| WARP_EO[dizin8(t0 + x * a)];
         let p: [__m128i; 4] = core::array::from_fn(|j| {
             let x = 2 * j as i32;
             _mm_maddubs_epi16(_mm_shuffle_epi8(s, q[j]), _mm_set_epi64x(f(x + 1), f(x)))
         });
-        rj[0] = _mm_add_epi32(_mm_madd_epi16(_mm_hadd_epi16(p[0], p[1]), k8192), yuv);
-        rj[1] = _mm_add_epi32(_mm_madd_epi16(_mm_hadd_epi16(p[2], p[3]), k8192), yuv);
-        t0 += b;
-    }
+        [
+            _mm_add_epi32(_mm_madd_epi16(_mm_hadd_epi16(p[0], p[1]), k8192), yuv),
+            _mm_add_epi32(_mm_madd_epi16(_mm_hadd_epi16(p[2], p[3]), k8192), yuv),
+        ]
+    })
 }
 
 /// Dört sütunun dikey süzgeçleri (`c[i]` alt 8 baytı çift/tek düzende) → dokunuş çiftleri
@@ -350,8 +353,7 @@ fn warp_govde<const T: bool>(
         return;
     };
     let [a, b, c, d] = abcd.map(i32::from);
-    let mut r = [[_mm_setzero_si128(); 2]; 15];
-    yatay_eo(&mut r, &pen, a, b, mx);
+    let r = yatay_eo(&pen, a, b, mx);
     // Aktarım yok: `q[j]` sütun başına `(r_j, r_{j+2})` `i16` çifti (`r_j` alt yarıya
     // `psrld`, `r_{j+2}` üst yarıda maskelenir).
     let maske = _mm_set1_epi32(-65536);
