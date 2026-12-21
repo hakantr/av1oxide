@@ -143,6 +143,76 @@ struct FramePacketInfo {
     timestamp: Option<i64>,
 }
 
+/// Çözücünün kendi kurduğu hazır yuva vaadinin (`FrameSlot::ready`) referans özeti: bütçe tabanı
+/// sayımı (`kalici_bayt`) bu vaatleri kilit almadan sayar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HazirOzet {
+    /// `Arc::as_ptr` adresi (tekilleştirme kimliği).
+    adres: usize,
+    /// [`RefFrame::bayt`] (değişmez: `RefFrame` paylaşıldıktan sonra değiştirilmez).
+    bayt: usize,
+    /// [`RefFrame::origin_task_id`].
+    kaynak: u64,
+}
+
+impl HazirOzet {
+    fn of(rf: &Arc<RefFrame>) -> Self {
+        Self {
+            adres: Arc::as_ptr(rf).addr(),
+            bayt: rf.bayt(),
+            kaynak: rf.origin_task_id,
+        }
+    }
+}
+
+/// Referans yuvası vaatleri. Okuma dizi üzerinden ([`Deref`]); her yazım [`Vaatler::yaz`] ya da
+/// [`Vaatler::yaz_hazir`] ile yapılır ve özet dizisini birlikte günceller.
+///
+/// `yaz_hazir` vaadi bu yapı içinde kurar ve yalnız burada tutar: durumu `Ready`'dir ve öyle kalır
+/// (`publish_ready` / `mark_failed` yalnız `Pending` / `Early` durumunu değiştirir; `clear_ready`
+/// yalnız uçuştaki görevin kendi `out_slot`'una uygulanır). Bu yüzden özet, yuva aynı vaadi tuttuğu
+/// sürece kilitli okumayla aynıdır (hata ayıklama derlemesinde her sayımda denetlenir). Kare hattı
+/// dışında (`n_fc = 1`) gösterilen anahtar kare için kurulan yedi vaat, her bütçe sayımında yedi kilit
+/// alıp bırakıyordu.
+struct Vaatler {
+    yuva: [Option<Arc<FrameSlot>>; 8],
+    ozet: [Option<HazirOzet>; 8],
+}
+
+impl core::ops::Deref for Vaatler {
+    type Target = [Option<Arc<FrameSlot>>; 8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.yuva
+    }
+}
+
+impl Vaatler {
+    const fn bos() -> Self {
+        Self {
+            yuva: [None, None, None, None, None, None, None, None],
+            ozet: [None; 8],
+        }
+    }
+
+    /// `i` yuvasına dışarıdan gelen (durumu değişebilen) vaadi yazar; özet silinir.
+    fn yaz(&mut self, i: usize, vaat: Option<Arc<FrameSlot>>) {
+        self.yuva[i] = vaat;
+        self.ozet[i] = None;
+    }
+
+    /// `i` yuvasına `rf` için yeni hazır vaat kurar ve özetini kaydeder.
+    fn yaz_hazir(&mut self, i: usize, rf: Arc<RefFrame>) {
+        self.ozet[i] = Some(HazirOzet::of(&rf));
+        self.yuva[i] = Some(FrameSlot::ready(rf));
+    }
+
+    /// `i` yuvasının kilitsiz özeti (yalnız [`Vaatler::yaz_hazir`] ile kurulan vaatler için).
+    fn ozet(&self, i: usize) -> Option<HazirOzet> {
+        self.ozet[i]
+    }
+}
+
 /// C-ABI katmanından enjekte edilen özel resim ön-tahsis geri çağrısı.
 #[cfg_attr(not(feature = "std"), allow(dead_code))]
 pub(crate) type PreallocCb<'a> = dyn FnMut(&PreallocRequest<'_>) -> Result<u64> + 'a;
@@ -403,8 +473,9 @@ pub struct Decoder {
     last_error_packet_tag: Option<u64>,
     /// Piksel düzeyi referans yuvaları (piksel + CDF + segment + tmvs).
     pixel_refs: [Option<Arc<RefFrame>>; 8],
-    /// Kareler arası boru hattı (`n_fc >= 2`) için referans yuvası vaatleri.
-    slot_promises: [Option<Arc<FrameSlot>>; 8],
+    /// Kareler arası boru hattı (`n_fc >= 2`) için referans yuvası vaatleri ve çözücünün kendi
+    /// kurduğu hazır vaatlerin kilitsiz özeti ([`Vaatler`]).
+    slot_promises: Vaatler,
     /// Uçuşta (`in_flight`) bekleyen kareler ve `show_existing` çıktıları (FIFO).
     in_flight: VecDeque<InFlightEntry>,
     /// Kareler arası boru hattında paylaşılan atomik bütçe defteri.
@@ -487,7 +558,7 @@ impl Clone for Decoder {
             output_capi_meta: self.output_capi_meta.clone(),
             last_error_packet_tag: self.last_error_packet_tag,
             pixel_refs: self.pixel_refs.clone(),
-            slot_promises: [None, None, None, None, None, None, None, None],
+            slot_promises: Vaatler::bos(),
             in_flight: VecDeque::new(),
             pipeline_butce: Arc::new(Butce::yeni(self.config.allocation_limit, 0)),
             shared_butce: None,
@@ -742,22 +813,22 @@ impl Clone for Decoder {
                         }
                         if let Some(rf) = promise.wait(&self.cancel_flag) {
                             cloned.pixel_refs[i] = Some(Arc::clone(&rf));
-                            cloned.slot_promises[i] = Some(FrameSlot::ready(rf));
+                            cloned.slot_promises.yaz_hazir(i, rf);
                         } else {
                             cloned.pixel_refs[i] = None;
-                            cloned.slot_promises[i] = Some(Arc::clone(promise));
+                            cloned.slot_promises.yaz(i, Some(Arc::clone(promise)));
                         }
                     }
                     None => {
                         cloned.pixel_refs[i] = None;
-                        cloned.slot_promises[i] = None;
+                        cloned.slot_promises.yaz(i, None);
                     }
                 }
             }
         } else {
             for (i, r) in cloned.pixel_refs.iter().enumerate() {
                 if let Some(rf) = r {
-                    cloned.slot_promises[i] = Some(FrameSlot::ready(Arc::clone(rf)));
+                    cloned.slot_promises.yaz_hazir(i, Arc::clone(rf));
                 }
             }
         }
@@ -829,7 +900,7 @@ impl Decoder {
             output_capi_meta: VecDeque::new(),
             last_error_packet_tag: None,
             pixel_refs: [None, None, None, None, None, None, None, None],
-            slot_promises: [None, None, None, None, None, None, None, None],
+            slot_promises: Vaatler::bos(),
             in_flight: VecDeque::new(),
             pipeline_butce,
             shared_butce,
@@ -851,14 +922,14 @@ impl Decoder {
         })
     }
 
-    /// Verilen `RefFrame`'in onu üreten uçuş görevinden emekliye ayrılıp ayrılmadığını
-    /// (`kalici_bayt()` sorumluluğunda olup olmadığını) döndürür.
-    fn is_ref_retired(&self, r: &RefFrame) -> bool {
-        r.origin_task_id == 0
+    /// `origin_task_id`'si `kaynak` olan referansın onu üreten uçuş görevinden emekliye ayrılıp
+    /// ayrılmadığını (`kalici_bayt()` sorumluluğunda olup olmadığını) döndürür.
+    fn is_task_retired(&self, kaynak: u64) -> bool {
+        kaynak == 0
             || !self
                 .in_flight
                 .iter()
-                .any(|e| matches!(e, InFlightEntry::Decode(t) if t.task_id == r.origin_task_id))
+                .any(|e| matches!(e, InFlightEntry::Decode(t) if t.task_id == kaynak))
     }
 
     /// Bütçe defterinin tabanı (P38, `Config::allocation_limit`): kare dışında
@@ -873,44 +944,54 @@ impl Decoder {
     /// sayımda tekilleştirilir. İşçi, sayım sırasında kendi kopyasını bırakabilir.
     fn kalici_bayt_with_ref(&self, held_ref: Option<&Arc<RefFrame>>) -> usize {
         let mut toplam = 0usize;
-        let mut seen_refs: [*const RefFrame; 64] = [core::ptr::null(); 64];
+        let mut seen_refs: [usize; 64] = [0; 64];
         let mut seen_len = 0usize;
         let pipeline_modu = self.config.effective_frame_delay() > 1;
         let devir_siniri = self.devir_siniri;
-        let mut count_ref = |r: &Arc<RefFrame>, require_retired: bool| {
+        let mut say = |oz: HazirOzet, require_retired: bool| {
             if pipeline_modu {
                 // Devir sınırının ötesindeki kareler (erken emekli olsalar da) kare
                 // rezervasyonunun (U) içindedir; tabana girmez.
-                if r.origin_task_id != 0 && r.origin_task_id > devir_siniri {
+                if oz.kaynak != 0 && oz.kaynak > devir_siniri {
                     return;
                 }
-            } else if require_retired && !self.is_ref_retired(r) {
+            } else if require_retired && !self.is_task_retired(oz.kaynak) {
                 return;
             }
-            let ptr = Arc::as_ptr(r);
-            if !seen_refs[..seen_len].contains(&ptr) {
+            if !seen_refs[..seen_len].contains(&oz.adres) {
                 if seen_len < seen_refs.len() {
-                    seen_refs[seen_len] = ptr;
+                    seen_refs[seen_len] = oz.adres;
                     seen_len += 1;
                 }
-                toplam = toplam.saturating_add(r.bayt());
+                toplam = toplam.saturating_add(oz.bayt);
             }
         };
         for r in self.pixel_refs.iter().flatten() {
             if !pipeline_modu {
-                count_ref(r, false);
+                say(HazirOzet::of(r), false);
             }
         }
         if let Some(r) = held_ref
             && !pipeline_modu
         {
-            count_ref(r, true);
+            say(HazirOzet::of(r), true);
         }
-        // Vaatlerdeki hazır referanslar yalnız kare hattı dışında sayılır; kilit altında, `Arc`
-        // kopyalanmadan okunur (bu sayım kare başına birkaç kez yapılır).
+        // Vaatlerdeki hazır referanslar yalnız kare hattı dışında sayılır (bu sayım kare başına
+        // birkaç kez yapılır). Çözücünün kurduğu hazır vaatler özetten, diğerleri kilit altında
+        // `Arc` kopyalanmadan okunur.
         if !pipeline_modu {
-            for p in self.slot_promises.iter().flatten() {
-                p.ready_ile(|r| count_ref(r, true));
+            for (i, p) in self.slot_promises.iter().enumerate() {
+                let Some(p) = p else { continue };
+                if let Some(oz) = self.slot_promises.ozet(i) {
+                    debug_assert_eq!(
+                        p.ready_ile(HazirOzet::of),
+                        Some(oz),
+                        "yuva {i}: hazır vaat özeti kilitli okumayla uyuşmuyor"
+                    );
+                    say(oz, true);
+                } else {
+                    p.ready_ile(|r| say(HazirOzet::of(r), true));
+                }
             }
         }
         for entry in self.in_flight.iter().filter(|_| !pipeline_modu) {
@@ -918,16 +999,16 @@ impl Decoder {
                 InFlightEntry::Decode(task) => {
                     let input_refs = task.input_refs.lock();
                     for r in input_refs.active.iter().flatten() {
-                        count_ref(r, true);
+                        say(HazirOzet::of(r), true);
                     }
                     for p in input_refs.slots.iter().flatten() {
-                        p.ready_ile(|r| count_ref(r, true));
+                        p.ready_ile(|r| say(HazirOzet::of(r), true));
                     }
                     drop(input_refs);
-                    task.out_slot.ready_ile(|r| count_ref(r, true));
+                    task.out_slot.ready_ile(|r| say(HazirOzet::of(r), true));
                 }
                 InFlightEntry::ShowExisting { promise, .. } => {
-                    promise.ready_ile(|r| count_ref(r, true));
+                    promise.ready_ile(|r| say(HazirOzet::of(r), true));
                 }
             }
         }
@@ -1872,7 +1953,7 @@ impl Decoder {
                         self.parse.mastering_display = None;
                         self.parse.pending_event_flags |= 1;
                         self.pixel_refs = [None, None, None, None, None, None, None, None];
-                        self.slot_promises = [None, None, None, None, None, None, None, None];
+                        self.slot_promises = Vaatler::bos();
                         self.golge_g = [0; 8];
                         self.golge_d = [0; 8];
                         self.pool.clear_buf_pool();
@@ -2176,7 +2257,7 @@ impl Decoder {
             for slot in 0..8 {
                 if header.refresh_frame_flags & (1 << slot) != 0 {
                     self.pixel_refs[slot] = None;
-                    self.slot_promises[slot] = None;
+                    self.slot_promises.yaz(slot, None);
                     self.golge_g[slot] = 0;
                 }
             }
@@ -2235,9 +2316,9 @@ impl Decoder {
                     *reference = None;
                 }
             }
-            for (slot, promise) in self.slot_promises.iter_mut().enumerate() {
+            for slot in 0..8 {
                 if header.refresh_frame_flags & (1 << slot) != 0 {
-                    *promise = None;
+                    self.slot_promises.yaz(slot, None);
                 }
             }
             self.outputs
@@ -2890,10 +2971,10 @@ impl Decoder {
                 girdi_kimlikleri.push(self.golge_g[slot]);
             }
         }
-        for (slot, promise) in self.slot_promises.iter_mut().enumerate() {
+        for slot in 0..8 {
             if header.refresh_frame_flags & (1 << slot) != 0 {
                 self.golge_g[slot] = task_id;
-                *promise = Some(Arc::clone(&out_slot));
+                self.slot_promises.yaz(slot, Some(Arc::clone(&out_slot)));
                 if let Some(old_rf) = self.pixel_refs[slot].take()
                     && let Ok(rf) = Arc::try_unwrap(old_rf)
                 {
@@ -3333,7 +3414,7 @@ impl Decoder {
         for slot in 0..8 {
             if refresh_frame_flags & (1 << slot) != 0 {
                 self.pixel_refs[slot] = None;
-                self.slot_promises[slot] = None;
+                self.slot_promises.yaz(slot, None);
                 self.golge_g[slot] = 0;
             }
         }
@@ -3732,7 +3813,7 @@ impl Decoder {
             for (i, reference) in self.pixel_refs.iter_mut().enumerate() {
                 if i != slot {
                     *reference = Some(Arc::clone(&entry));
-                    self.slot_promises[i] = Some(FrameSlot::ready(Arc::clone(&entry)));
+                    self.slot_promises.yaz_hazir(i, Arc::clone(&entry));
                 }
             }
         }
@@ -3872,10 +3953,10 @@ impl Decoder {
         if refresh_all_key {
             let has_limit = self.config.allocation_limit.is_some();
             let kaynak_kimlik = self.golge_g[slot];
-            for (i, slot_promise) in self.slot_promises.iter_mut().enumerate() {
+            for i in 0..8 {
                 if i != slot {
                     self.golge_g[i] = kaynak_kimlik;
-                    *slot_promise = Some(Arc::clone(&promise));
+                    self.slot_promises.yaz(i, Some(Arc::clone(&promise)));
                     if let Some(old_rf) = self.pixel_refs[i].take()
                         && let Ok(rf) = Arc::try_unwrap(old_rf)
                     {
@@ -4257,7 +4338,7 @@ impl Decoder {
         self.in_flight = VecDeque::new();
         self.last_error_packet_tag = None;
         self.last_output_tools = None;
-        self.slot_promises = [None, None, None, None, None, None, None, None];
+        self.slot_promises = Vaatler::bos();
         // dav1d `dav1d_flush` gibi tampon havuzu korunur: referans karelerin
         // düzlemleri havuza döner, sonraki akış (aynı boyutta) yeniden
         // sıfırlanmış tahsis yapmaz. Dizi başlığı değişince havuz boşaltılır.
@@ -6060,6 +6141,55 @@ mod tests {
         );
     }
 
+    /// Kare hattı dışında (`n_fc = 1`) anahtar kareyi gösteren `show_existing_frame` yedi yuvaya hazır
+    /// vaat kurar; bütçe tabanı sayımı bunları kilitsiz özetten okur. Özet her paketten sonra kilitli
+    /// okumayla aynı olmalı, kopya da özeti korumalı. Akış (Argon `test15240`) yoksa test sessizce geçer.
+    #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
+    #[test]
+    fn hazir_vaat_ozeti_kilitli_okumayla_ayni() {
+        use super::HazirOzet;
+        let yol = crate::decode::mt_testleri::argon().join("profile2_core/streams/test15240.obu");
+        if !yol.exists() {
+            return;
+        }
+        let denetle = |dec: &Decoder| -> usize {
+            let mut ozetli = 0usize;
+            for i in 0..8 {
+                if let Some(oz) = dec.slot_promises.ozet(i) {
+                    ozetli += 1;
+                    let vaat = dec.slot_promises[i].as_ref().expect("özetli yuva boş");
+                    assert_eq!(vaat.ready_ile(HazirOzet::of), Some(oz), "yuva {i}");
+                }
+            }
+            ozetli
+        };
+        let paketler = crate::decode::mt_testleri::paketler(&yol);
+        let mut dec = Decoder::new(Config {
+            n_threads: 1,
+            max_frame_delay: 1,
+            ..Config::default()
+        })
+        .unwrap();
+        let mut en_cok = 0usize;
+        for p in &paketler {
+            dec.send_packet(&Packet::new(p)).unwrap();
+            while dec.receive_frame().unwrap().is_some() {}
+            en_cok = en_cok.max(denetle(&dec));
+            // Özetli sayım, aynı vaatlerin kilitli okunmasıyla yapılan sayıma eşit olmalı.
+            let ozetli = dec.kalici_bayt();
+            let ozet = dec.slot_promises.ozet;
+            dec.slot_promises.ozet = [None; 8];
+            let kilitli = dec.kalici_bayt();
+            dec.slot_promises.ozet = ozet;
+            assert_eq!(ozetli, kilitli, "özetli ve kilitli taban sayımı farklı");
+        }
+        assert!(
+            en_cok > 0,
+            "akışta hazır vaat kurulmadı (anahtar kare gösterilmedi)"
+        );
+        denetle(&dec.clone());
+    }
+
     #[test]
     fn elde_tutulan_referans_tek_butce_sayimina_katilir() {
         let mut dec = Decoder::new(Config::default()).unwrap();
@@ -6069,7 +6199,7 @@ mod tests {
         assert_eq!(dec.kalici_bayt_with_ref(Some(&rf)), taban);
 
         dec.pixel_refs.fill(None);
-        dec.slot_promises.fill(None);
+        dec.slot_promises = super::Vaatler::bos();
         assert_eq!(dec.kalici_bayt() + rf.bayt(), taban);
         assert_eq!(dec.kalici_bayt_with_ref(Some(&rf)), taban);
     }
@@ -6133,7 +6263,7 @@ mod tests {
 
         let mut dec = Decoder::new(Config::default()).unwrap();
         let slot = FrameSlot::pending(1, 1, ChromaFormat::Monochrome, BitDepth::Eight, 7);
-        dec.slot_promises[0] = Some(slot.clone());
+        dec.slot_promises.yaz(0, Some(slot.clone()));
         assert!(dec.has_ref_slot_prealloc_id(7));
         slot.mark_failed();
         assert!(!dec.has_ref_slot_prealloc_id(7));

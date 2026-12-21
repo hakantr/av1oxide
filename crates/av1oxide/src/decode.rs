@@ -34,7 +34,7 @@ pub mod ipred_prepare;
 pub mod loopfilter;
 pub mod lr;
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
-mod mt_testleri;
+pub(crate) mod mt_testleri;
 pub mod probe;
 pub(crate) mod progress;
 pub mod refmvs;

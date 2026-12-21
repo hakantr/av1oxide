@@ -31,11 +31,11 @@ fn kok() -> PathBuf {
         .to_path_buf()
 }
 
-fn argon() -> PathBuf {
+pub(crate) fn argon() -> PathBuf {
     kok().join(".cache/argon/extracted/argon_coveragetool_av1_base_and_extended_profiles_v2.1")
 }
 
-fn paketler(path: &Path) -> Vec<Vec<u8>> {
+pub(crate) fn paketler(path: &Path) -> Vec<Vec<u8>> {
     let data = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     paketler_bayt(&data)
 }
