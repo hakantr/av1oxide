@@ -1156,11 +1156,16 @@ std::thread_local! {
 /// karosunun bağlamı kopyalanıp girişle tamamlanır ([`CdfContext::tamamla`]), değilse giriş
 /// bağlamı kopyalanır. Böylece kare başına 13 KB'lık bağlamın yığın ayırması ve ara taşıması
 /// kalkar; havuz boşsa (ya da `allocation_limit` açıkken) yeni `Arc` kurulur.
+///
+/// Yeni `Arc` ayrılmadan **önce** kare defterine (`butce`) yazılır: bu ayırma karo bağlamları ve
+/// çalışma tamponları hâlâ canlıyken yapılır, sayılmazsa `allocation_limit` gerçek tepeyle aşılır
+/// (bağlamın yaşam boyu sayımı [`RefFrame::bayt`]). Havuzdaki bağlam yeni ayırma değildir.
 fn kare_sonu_cdf_arc(
     hdr: &FrameHeader,
     cdf_gir: &mut CdfGirdisi<'_>,
     tile_cdfs: &mut Vec<CdfContext>,
     havuz: Option<Arc<CdfContext>>,
+    butce: &Butce,
 ) -> Result<Arc<CdfContext>> {
     if let Some(mut a) = havuz
         && let Some(dst) = Arc::get_mut(&mut a)
@@ -1181,6 +1186,7 @@ fn kare_sonu_cdf_arc(
         CDF_HAVUZ_ISABET.with(|c| c.set(c.get() + 1));
         return Ok(a);
     }
+    butce.ayir(crate::frame::butce::arc_alloc_bytes::<CdfContext>())?;
     Ok(Arc::new(kare_sonu_cdf_tasi(hdr, cdf_gir, tile_cdfs)?))
 }
 
@@ -1190,7 +1196,63 @@ mod cdf_havuz_testleri {
         CdfContext, CdfGirdisi, FrameHeader, RefFrame, kare_sonu_cdf_arc, kare_sonu_cdf_tasi,
     };
     use crate::bitstream::frame_header::FrameType;
+    use crate::frame::butce::{Butce, arc_alloc_bytes};
     use alloc::sync::Arc;
+
+    /// Yeni kurulan kare sonu bağlamı ayrılmadan önce kare defterine yazılır (sınır aşılırsa
+    /// `BudgetExceeded`, ayırma yapılmaz); havuzdan gelen bağlam deftere yazılmaz.
+    #[test]
+    fn yeni_kare_sonu_baglami_deftere_yazilir() {
+        let refs: [Option<Arc<RefFrame>>; 8] = Default::default();
+        let iptal = core::sync::atomic::AtomicBool::new(false);
+        let hdr = FrameHeader {
+            frame_type: FrameType::Key,
+            primary_ref_frame: 7,
+            refresh_context: true,
+            ..FrameHeader::default()
+        };
+        let karo = CdfContext::test_deseni(7);
+        let arc_bayt = arc_alloc_bytes::<CdfContext>();
+        let kur = || {
+            let mut g = CdfGirdisi::yeni(&hdr, &refs, 0, &iptal);
+            g.hazir_yap().expect("hazır");
+            g
+        };
+
+        let butce = Butce::yeni(Some(10 * arc_bayt), 0);
+        let yeni = kare_sonu_cdf_arc(
+            &hdr,
+            &mut kur(),
+            &mut alloc::vec![karo.clone()],
+            None,
+            &butce,
+        )
+        .expect("yeni");
+        assert_eq!(butce.canli(), arc_bayt, "yeni bağlam deftere yazılmalı");
+
+        let havuzlu = kare_sonu_cdf_arc(
+            &hdr,
+            &mut kur(),
+            &mut alloc::vec![karo.clone()],
+            Some(yeni),
+            &butce,
+        )
+        .expect("havuzlu");
+        assert_eq!(
+            butce.canli(),
+            arc_bayt,
+            "havuzdaki bağlam yeniden sayılmamalı"
+        );
+        drop(havuzlu);
+
+        let dar = Butce::yeni(Some(arc_bayt - 1), 0);
+        let sonuc = kare_sonu_cdf_arc(&hdr, &mut kur(), &mut alloc::vec![karo], None, &dar);
+        assert!(
+            matches!(sonuc, Err(crate::Error::BudgetExceeded { .. })),
+            "sınır bağlama yetmiyorsa ayırmadan önce reddedilmeli"
+        );
+        assert_eq!(dar.canli(), 0);
+    }
 
     /// Havuzdan gelen (kirli) bağlamın içine yazılan kare sonu CDF'si, yeni ayrılanla aynıdır;
     /// paylaşılan bağlam havuzdan alınmaz (yeni `Arc` kurulur, paylaşılan değişmez).
@@ -1227,6 +1289,7 @@ mod cdf_havuz_testleri {
                 &mut gir_b,
                 &mut alloc::vec![karo.clone()],
                 Some(kirli),
+                &Butce::sinirsiz(),
             )
             .expect("b");
             assert_eq!(*havuzlu, beklenen, "{tur:?} yenile={yenile}");
@@ -1246,9 +1309,14 @@ mod cdf_havuz_testleri {
             gir_c.hazir_yap().expect("c");
             let paylasilan = Arc::new(CdfContext::from_default(2));
             let tutucu = Arc::clone(&paylasilan);
-            let yeni =
-                kare_sonu_cdf_arc(&hdr, &mut gir_c, &mut alloc::vec![karo], Some(paylasilan))
-                    .expect("c");
+            let yeni = kare_sonu_cdf_arc(
+                &hdr,
+                &mut gir_c,
+                &mut alloc::vec![karo],
+                Some(paylasilan),
+                &Butce::sinirsiz(),
+            )
+            .expect("c");
             assert_eq!(*yeni, beklenen);
             assert_ne!(Arc::as_ptr(&yeni), Arc::as_ptr(&tutucu));
             #[cfg(feature = "std")]
@@ -1339,10 +1407,15 @@ impl RefFrame {
         self.segmap.fail();
     }
 
-    /// Bütçe defterinde sayılan bayt: yapının kendisi (CDF ve başlık dâhil,
-    /// `Arc` ayırması) + piksel, segment ve temporal MV depoları.
+    /// Bütçe defterinde sayılan bayt: yapının kendisi (başlık dâhil, `Arc` ayırması), kare
+    /// sonu CDF'sinin `Arc` ayırması ([`Late`](crate::decode::progress::Late) içinde, yapının
+    /// boyutuna girmez) + piksel, segment ve temporal MV depoları.
     pub(crate) fn bayt(&self) -> usize {
-        core::mem::size_of::<Self>() + self.pic.bayt() + self.segmap_bayt + self.tmvs.bayt()
+        core::mem::size_of::<Self>()
+            + crate::frame::butce::arc_alloc_bytes::<CdfContext>()
+            + self.pic.bayt()
+            + self.segmap_bayt
+            + self.tmvs.bayt()
     }
 }
 
@@ -1353,6 +1426,7 @@ impl DecodedFrame {
             return rf.bayt();
         }
         core::mem::size_of::<RefFrame>()
+            + crate::frame::butce::arc_alloc_bytes::<CdfContext>()
             + self.pic.bayt()
             + self.segmap.len()
             + core::mem::size_of_val(self.tmvs.as_slice())
@@ -14568,6 +14642,7 @@ pub(crate) fn decode_frame(
             &mut cdf_gir,
             &mut tile_cdfs,
             buf_pool.take_cdf(has_limit),
+            butce,
         )?)
     };
     // --- temporal MV ızgarası (dav1d `decode.c:2766, 3230-3236, 3720-3742`) --
