@@ -287,7 +287,13 @@ fn add_bpc<const BPC: u32>(
 }
 
 /// Yalnız DC, 16 bpc: `h` satırın (`satir_bayt` bayt) her pikseline `EKLE` ise `+d`, değilse
-/// `−d` (doymalı), üstten `max`'a kırpma; satır 16 / 8 baytlık gruplarla.
+/// `−d` (doymalı), üstten `max`'a kırpma. Satır genişliği blok başına bir kez seçilir; her satır
+/// sabit boyutlu tek grup olarak işlenir (grup içi işlemler tam açılıp vektörleşir).
+///
+/// Satır içinde gruplar üzerinden dönülmez: aarch64'te döngü vektörleştiricisi 16 baytlık grup
+/// döngüsünü gruplar arasında (8 grup = 64 piksel) vektörleştirip her pikseli ayrı şerit
+/// yüklemesiyle (`ld1.h`) okuyor, ardından `tbl`/`zip` ile yeniden diziyordu (w = 64'te 64
+/// piksele ~231 komut).
 #[inline(always)]
 fn dc_blok16<const EKLE: bool>(
     dst: &mut [u8],
@@ -297,30 +303,49 @@ fn dc_blok16<const EKLE: bool>(
     d: u16,
     max: u16,
 ) {
-    for y in 0..h {
-        let satir = &mut dst[y * stride..][..satir_bayt];
-        let (g8, kalan) = satir.as_chunks_mut::<16>();
-        for g in g8 {
-            dc_grup16::<EKLE, 16>(g, d, max);
-        }
-        for g in kalan.as_chunks_mut::<8>().0 {
-            dc_grup16::<EKLE, 8>(g, d, max);
+    match satir_bayt {
+        8 => dc_satirlar16::<EKLE, 8>(dst, stride, h, d, max),
+        16 => dc_satirlar16::<EKLE, 16>(dst, stride, h, d, max),
+        32 => dc_satirlar16::<EKLE, 32>(dst, stride, h, d, max),
+        64 => dc_satirlar16::<EKLE, 64>(dst, stride, h, d, max),
+        128 => dc_satirlar16::<EKLE, 128>(dst, stride, h, d, max),
+        _ => {
+            for y in 0..h {
+                for p in dst[y * stride..][..satir_bayt].as_chunks_mut::<2>().0 {
+                    dc_piksel16::<EKLE>(p, d, max);
+                }
+            }
         }
     }
 }
 
-/// [`dc_blok16`] grubu: `N / 2` piksel.
+/// [`dc_blok16`] satırları: her satır `N` baytlık (`N / 2` piksel) tek grup.
 #[inline(always)]
-fn dc_grup16<const EKLE: bool, const N: usize>(g: &mut [u8; N], d: u16, max: u16) {
-    for p in g.as_chunks_mut::<2>().0 {
-        let v = u16::from_le_bytes(*p);
-        let v = if EKLE {
-            v.saturating_add(d)
-        } else {
-            v.saturating_sub(d)
-        };
-        *p = v.min(max).to_le_bytes();
+fn dc_satirlar16<const EKLE: bool, const N: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    h: usize,
+    d: u16,
+    max: u16,
+) {
+    for y in 0..h {
+        let g = &mut dst[y * stride..][..N].as_chunks_mut::<N>().0[0];
+        for p in g.as_chunks_mut::<2>().0 {
+            dc_piksel16::<EKLE>(p, d, max);
+        }
     }
+}
+
+/// [`dc_blok16`] pikseli: `min(px ±doyma d, max)`.
+#[inline(always)]
+fn dc_piksel16<const EKLE: bool>(p: &mut [u8; 2], d: u16, max: u16) {
+    let v = u16::from_le_bytes(*p);
+    let v = if EKLE {
+        v.saturating_add(d)
+    } else {
+        v.saturating_sub(d)
+    };
+    *p = v.min(max).to_le_bytes();
 }
 
 /// [`gecisler`] parametreleri.
