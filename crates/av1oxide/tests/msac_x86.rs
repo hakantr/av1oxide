@@ -172,8 +172,11 @@ fn p47_msac_x86_kurulum_ve_767_yuva() {
     }
 
     assert_eq!(d_sse2.assigned_count(), 13);
-    assert_eq!(d_ssse3.assigned_count(), 453);
-    assert_eq!(d_sse41.assigned_count(), 609);
+    // a9daa62: 12 bpc SSSE3 SGR yuvaları (sgr[0..3]) eklendi. 12 bpc SGR'nin SSE4.1 gövdesi
+    // olmadığından bu yuvalar SSE4.1 seviyesinde de SSSE3'ten gelir (+3); AVX2 ve üstünde AVX2
+    // gövdesi aynı yuvaları kurar (767 değişmez).
+    assert_eq!(d_ssse3.assigned_count(), 456);
+    assert_eq!(d_sse41.assigned_count(), 612);
     assert_eq!(d_avx2.assigned_count(), 767);
     if d_avx512.avx512icl_token().is_some() {
         assert_eq!(d_avx512.assigned_count(), 767);
