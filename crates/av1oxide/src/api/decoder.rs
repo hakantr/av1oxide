@@ -181,6 +181,10 @@ struct ParseState {
     layer_obus_skipped: u64,
     /// Başlık düzeyi referans durumu (8 yuva + bekleyen kare).
     header_state: HeaderReferenceState,
+    /// Tamamlanan karenin geri alma görüntüsü (yenilenen yuvaların eski başlıkları,
+    /// [`HeaderReferenceState::complete_frame_geri_al`]); erken hatada `refresh_frame_flags`
+    /// maskesiyle geri yüklenir. Kalıcıdır: kare başına sıfırlanıp taşınmaz.
+    geri_al: RefSlots,
     /// Ayrıştırılan frame header sayısı (redundant dâhil).
     frame_header_parses: u64,
     /// Tamamlanan (bütün tile'ları gelen) kare sayısı.
@@ -2148,7 +2152,11 @@ impl Decoder {
         }
         // Geri alma görüntüsü yalnız yenilenen yuvaların eski başlıklarıdır (taşınır, kopyalanmaz);
         // `restore_slots` her yerde `refresh_frame_flags` maskesiyle çağrılır.
-        let Some((header, prev_slots)) = self.parse.header_state.complete_frame_geri_al() else {
+        let Some(header) = self
+            .parse
+            .header_state
+            .complete_frame_geri_al(&mut self.parse.geri_al)
+        else {
             return Ok(());
         };
         let frame_pkt = FramePacketInfo {
@@ -2183,21 +2191,14 @@ impl Decoder {
         self.parse.frames_completed += 1;
         let groups = core::mem::take(&mut self.parse.pending_groups);
         let seq = self.parse.sequence_header.clone();
-        self.decode_completed(
-            header,
-            groups,
-            seq.as_ref(),
-            &prev_slots,
-            frame_pkt,
-            prealloc,
-        )
+        self.decode_completed(header, groups, seq.as_ref(), frame_pkt, prealloc)
     }
 
     /// Tamamlanan kareyi çözer (`n_fc == 1` senkron hızlı yol veya `n_fc >= 2`
     /// kareler arası asenkron boru hattı; dav1d `dav1d_submit_frame` + `dav1d_decode_frame`).
     ///
     /// - Erken hata (eksik/uyumsuz referans, `src/decode.c:3452-3478`): yuvalar
-    ///   **değişmez** — başlık yuvaları anlık görüntüden geri yüklenir.
+    ///   **değişmez** — başlık yuvaları `ParseState::geri_al` görüntüsünden geri yüklenir.
     /// - Geç hata (tile boyutu `src/decode.c:3163-3174`, tile çözme
     ///   `src/decode.c:2749-2750`): yenilenen yuvalar boşaltılır
     ///   (`src/decode.c:3704-3716`).
@@ -2206,7 +2207,6 @@ impl Decoder {
         header: FrameHeader,
         groups: Vec<TileGroupRaw>,
         seq: Option<&SequenceHeader>,
-        prev_slots: &RefSlots,
         frame_pkt: FramePacketInfo,
         prealloc: Option<&mut PreallocCb<'_>>,
     ) -> Result<()> {
@@ -2249,8 +2249,7 @@ impl Decoder {
             return Err(Error::Unsupported("sequence header yok"));
         };
         if self.config.effective_frame_delay() > 1 {
-            return self
-                .decode_completed_pipeline(header, groups, seq, prev_slots, frame_pkt, prealloc);
+            return self.decode_completed_pipeline(header, groups, seq, frame_pkt, prealloc);
         }
         let early = frame_format(seq).and_then(|(chroma, bd)| {
             validate_frame_refs(&header, chroma, bd, &self.pixel_refs)?;
@@ -2261,7 +2260,7 @@ impl Decoder {
             Err(err) => {
                 self.parse
                     .header_state
-                    .restore_slots(prev_slots, header.refresh_frame_flags);
+                    .restore_slots(&self.parse.geri_al, header.refresh_frame_flags);
                 self.unsupported_frames += 1;
                 self.last_decode_error = Some(format!("{err}"));
                 self.last_error_packet_tag = Some(self.parse.current_packet_tag);
@@ -2303,7 +2302,7 @@ impl Decoder {
                 Err(err) => {
                     self.parse
                         .header_state
-                        .restore_slots(prev_slots, header.refresh_frame_flags);
+                        .restore_slots(&self.parse.geri_al, header.refresh_frame_flags);
                     self.unsupported_frames += 1;
                     self.last_decode_error = Some(format!("{err}"));
                     self.last_error_packet_tag = Some(self.parse.current_packet_tag);
@@ -2673,7 +2672,6 @@ impl Decoder {
         header: FrameHeader,
         groups: Vec<TileGroupRaw>,
         seq: &SequenceHeader,
-        prev_slots: &RefSlots,
         frame_pkt: FramePacketInfo,
         prealloc: Option<&mut PreallocCb<'_>>,
     ) -> Result<()> {
@@ -2726,7 +2724,7 @@ impl Decoder {
             Err(err) => {
                 self.parse
                     .header_state
-                    .restore_slots(prev_slots, header.refresh_frame_flags);
+                    .restore_slots(&self.parse.geri_al, header.refresh_frame_flags);
                 self.unsupported_frames += 1;
                 self.last_decode_error = Some(format!("{err}"));
                 self.last_error_packet_tag = Some(self.parse.current_packet_tag);
@@ -2769,7 +2767,7 @@ impl Decoder {
                 Err(err) => {
                     self.parse
                         .header_state
-                        .restore_slots(prev_slots, header.refresh_frame_flags);
+                        .restore_slots(&self.parse.geri_al, header.refresh_frame_flags);
                     self.unsupported_frames += 1;
                     self.last_decode_error = Some(format!("{err}"));
                     self.last_error_packet_tag = Some(self.parse.current_packet_tag);
@@ -6052,6 +6050,58 @@ mod tests {
         dec.slot_promises.fill(None);
         assert_eq!(dec.kalici_bayt() + rf.bayt(), taban);
         assert_eq!(dec.kalici_bayt_with_ref(Some(&rf)), taban);
+    }
+
+    /// Erken hata (eksik referans) başlık yuvalarını değiştirmez: kalıcı geri alma görüntüsü
+    /// (önceki karelerden kalma içerikle) yenilenen yuvaları kare öncesi başlıklarına döndürür.
+    /// Her ara kare için çözücü baştan kurulur, önceki paketler çözülür, piksel referansları
+    /// boşaltılır ve kare gönderilir.
+    #[cfg(feature = "std")]
+    #[test]
+    fn erken_hatada_baslik_yuvalari_geri_yuklenir() {
+        use crate::container::ivf::IvfReader;
+        let yol = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/streams/Syntax_AV1_mainb8ss420_432x240_001_vq_aom_ctest_4.2.stripped.ivf");
+        let baytlar = std::fs::read(&yol).expect("akış okunmalı");
+        let mut okuyucu = IvfReader::new(baytlar.as_slice()).expect("IVF başlığı");
+        let mut paketler = Vec::new();
+        let mut tampon = Vec::new();
+        while let Some(pts) = okuyucu.read_packet_into(&mut tampon).expect("paket") {
+            paketler.push((tampon.clone(), pts));
+        }
+        let mut hatali = 0usize;
+        for k in 1..paketler.len().min(8) {
+            let mut dec = Decoder::new(Config {
+                n_threads: 1,
+                max_frame_delay: 1,
+                ..Config::default()
+            })
+            .unwrap();
+            for (p, pts) in &paketler[..k] {
+                dec.send_packet(&Packet::with_timestamp(p, *pts)).unwrap();
+                while dec.receive_frame().unwrap().is_some() {}
+            }
+            let refs_once = dec.parse.header_state.refs().clone();
+            let showable_once: Vec<bool> =
+                (0..8).map(|i| dec.parse.header_state.showable(i)).collect();
+            dec.pixel_refs.fill(None);
+            let (p, pts) = &paketler[k];
+            if dec.send_packet(&Packet::with_timestamp(p, *pts)).is_err() {
+                hatali += 1;
+                assert_eq!(
+                    dec.parse.header_state.refs(),
+                    &refs_once,
+                    "paket {k}: yuvalar değişti"
+                );
+                let showable: Vec<bool> =
+                    (0..8).map(|i| dec.parse.header_state.showable(i)).collect();
+                assert_eq!(showable, showable_once, "paket {k}: showable değişti");
+            }
+        }
+        assert!(
+            hatali > 0,
+            "hiçbir kare eksik referansla erken hata vermedi"
+        );
     }
 
     #[test]

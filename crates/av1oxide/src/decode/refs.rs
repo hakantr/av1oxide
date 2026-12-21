@@ -178,11 +178,13 @@ impl HeaderReferenceState {
         Some(header)
     }
 
-    /// [`Self::complete_frame`] + geri alma görüntüsü: yenilenen yuvaların **eski** başlıkları
-    /// klonlanmadan yuvadan taşınarak döner (yenilenmeyen yuvalar `None`, `showable` tam).
-    /// [`Self::restore_slots`] bu görüntüyle yalnız `refresh_frame_flags` maskesiyle çağrılırsa
-    /// [`Self::slots`] görüntüsüyle aynı sonucu verir; `slots` sekiz başlığın tamamını kopyalar.
-    pub(crate) fn complete_frame_geri_al(&mut self) -> Option<(FrameHeader, RefSlots)> {
+    /// [`Self::complete_frame`] + geri alma görüntüsü `geri`ye: yenilenen yuvaların **eski**
+    /// başlıkları klonlanmadan yuvadan `geri`ye taşınır, `showable` tam yazılır. Yenilenmeyen
+    /// yuvalar `geri`de önceki karelerden kalmış olabilir; [`Self::restore_slots`] bu görüntüyle
+    /// yalnız `refresh_frame_flags` maskesiyle çağrılmalıdır, o zaman [`Self::slots`]
+    /// görüntüsüyle aynı sonucu verir (`slots` sekiz başlığın tamamını kopyalar). `geri`
+    /// çağıranda kalıcıdır: sekiz başlıklık görüntü kare başına sıfırlanıp değerle taşınmaz.
+    pub(crate) fn complete_frame_geri_al(&mut self, geri: &mut RefSlots) -> Option<FrameHeader> {
         let header = self.current.as_ref()?;
         let expected = usize::from(header.tiling.cols) * usize::from(header.tiling.rows);
         if expected == 0 || self.n_tiles != expected {
@@ -190,18 +192,15 @@ impl HeaderReferenceState {
         }
         let header = self.current.take()?;
         self.n_tiles = 0;
-        let mut eski = RefSlots {
-            refs: Default::default(),
-            showable: self.showable,
-        };
+        geri.showable = self.showable;
         for slot in 0..NUM_REF_FRAMES {
             if header.refresh_frame_flags & (1 << slot) != 0 {
-                eski.refs[slot] = self.refs[slot].replace(header.clone());
+                geri.refs[slot] = self.refs[slot].replace(header.clone());
                 // dav1d `src/picture.c:205`: `p->showable = frame_hdr->showable_frame`.
                 self.showable[slot] = header.showable_frame;
             }
         }
-        Some((header, eski))
+        Some(header)
     }
 
     /// Yuvanın gösterilebilirlik durumu (dav1d `c->refs[i].p.showable`).
@@ -390,10 +389,17 @@ mod tests {
         assert!(state.current().is_some());
     }
 
-    /// `complete_frame_geri_al`: `complete_frame` ile aynı yuvaları yazar; görüntüsü
-    /// `refresh_frame_flags` maskesiyle geri yüklenince `slots()` görüntüsüyle aynı durumu verir.
+    /// `complete_frame_geri_al`: `complete_frame` ile aynı yuvaları yazar; kalıcı görüntüsü
+    /// (önceki karelerden ve başka bir durumdan kalma içerikle) `refresh_frame_flags` maskesiyle
+    /// geri yüklenince `slots()` görüntüsüyle aynı durumu verir.
     #[test]
     fn geri_al_goruntusu_slots_ile_ayni() {
+        // Kalıcı görüntü başka bir durumun yuvalarıyla (gösterilemez, farklı tür) kirli başlar.
+        let mut yabanci = HeaderReferenceState::default();
+        yabanci.set_current(header(FrameType::Switch, 0xFF, 3, 3));
+        yabanci.add_tiles(9);
+        assert!(yabanci.complete_frame().is_some());
+        let mut geri = yabanci.slots();
         let mut kok = HeaderReferenceState::default();
         let mut ilk = header(FrameType::Key, 0xFF, 1, 1);
         ilk.showable_frame = true;
@@ -416,7 +422,7 @@ mod tests {
             b.add_tiles(2);
             let onceki = a.slots();
             let ha = a.complete_frame().expect("a");
-            let (hb, geri) = b.complete_frame_geri_al().expect("b");
+            let hb = b.complete_frame_geri_al(&mut geri).expect("b");
             assert_eq!(ha, hb);
             assert_eq!(a, b, "{tur:?} yazımı farklı");
             a.restore_slots(&onceki, yenile);
@@ -427,7 +433,12 @@ mod tests {
         let mut eksik = kok.clone();
         eksik.set_current(header(FrameType::Inter, 1, 2, 1));
         eksik.add_tiles(1);
-        assert!(eksik.complete_frame_geri_al().is_none());
+        let onceki_geri = geri.clone();
+        assert!(eksik.complete_frame_geri_al(&mut geri).is_none());
+        assert_eq!(
+            geri, onceki_geri,
+            "tamamlanmayan kare görüntüye dokunmamalı"
+        );
         assert_eq!(eksik.n_tiles(), 1);
     }
 }
