@@ -336,6 +336,20 @@ impl PicBuf {
                     butce.reuse_vec_dirty_kayitsiz(old_v, uv_len)?,
                 ))
             })?;
+        // P65: kirli yeniden kullanılan düzlemlerin kuyruk satırları (128'e hizalı yükseklik + bir
+        // satır + MC payı) sıfırlanmaz (dav1d `picture.c` havuz tamponları gibi). Kare altındaki
+        // baytları hiçbir okuyucu kullanmaz: inter MC kare dışını `emu_edge` ile, intrabc 8'e hizalı
+        // kare içini okur, CDEF/LR kenar bayraklarıyla sınırlıdır, SIMD fazla okumaları
+        // (`MC_KUYRUK`) atılır. Kanıt: test kancası [`PICBUF_ZEHIR`] kirli düzlemi tümüyle zehirler
+        // (`mt_testleri::picbuf_zehiri_cikti_degistirmez`); dolgu sütunları zehirden sonra yine
+        // sıfırlanır, kuyruk zehirli kalır.
+        #[cfg(test)]
+        picbuf_zehirle([
+            (&mut y_buf, y_dirty),
+            (&mut u_buf, u_dirty),
+            (&mut v_buf, v_dirty),
+        ]);
+        // Etkin genişliğin sağındaki dolgu sütunları satır satır sıfırlanır.
         if y_dirty {
             let active_row_bytes = width * bpp;
             if active_row_bytes < y_stride {
@@ -344,24 +358,14 @@ impl PicBuf {
                     y_buf[base + active_row_bytes..base + y_stride].fill(0);
                 }
             }
-            let tail_off = height * y_stride;
-            if tail_off < y_len {
-                y_buf[tail_off..y_len].fill(0);
-            }
         }
         if has_chroma {
             let active_uv_bytes = cw * bpp;
-            let uv_tail_off = ch * uv_stride;
             for (buf, dirty) in [(&mut u_buf, u_dirty), (&mut v_buf, v_dirty)] {
-                if dirty {
-                    if active_uv_bytes < uv_stride {
-                        for row in 0..ch {
-                            let base = row * uv_stride;
-                            buf[base + active_uv_bytes..base + uv_stride].fill(0);
-                        }
-                    }
-                    if uv_tail_off < uv_len {
-                        buf[uv_tail_off..uv_len].fill(0);
+                if dirty && active_uv_bytes < uv_stride {
+                    for row in 0..ch {
+                        let base = row * uv_stride;
+                        buf[base + active_uv_bytes..base + uv_stride].fill(0);
                     }
                 }
             }
@@ -2805,6 +2809,31 @@ fn en_uygun_al<T>(h: &mut Vec<Vec<T>>, len: usize) -> Vec<T> {
     match en {
         Some((i, _)) => h.swap_remove(i),
         None => Vec::new(),
+    }
+}
+
+/// Test kancası: sıfırdan farklıysa kirli yeniden kullanılan kare düzlemleri
+/// ([`PicBuf::new_with_reuse`]) tümüyle bu bayt desenine doldurulur (dolgu ve kuyruk
+/// sıfırlanmadığından çıktının önceki içeriğe bağlı olmadığını kanıtlamak için).
+#[cfg(test)]
+pub(crate) static PICBUF_ZEHIR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+/// Test sayacı: kirli yeniden kullanılan kare düzlemi sayısı (zehir testinin boşa gitmediğini gösterir).
+#[cfg(test)]
+pub(crate) static PICBUF_KIRLI_ISABET: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Kirli düzlemleri sayar ve [`PICBUF_ZEHIR`] ayarlıysa tümüyle zehirler.
+#[cfg(test)]
+fn picbuf_zehirle(duzlemler: [(&mut Vec<u8>, bool); 3]) {
+    use core::sync::atomic::Ordering::Relaxed;
+    for (v, kirli) in duzlemler {
+        if kirli {
+            PICBUF_KIRLI_ISABET.fetch_add(1, Relaxed);
+            let z = PICBUF_ZEHIR.load(Relaxed);
+            if z != 0 {
+                v.fill(z);
+            }
+        }
     }
 }
 

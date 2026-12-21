@@ -15,7 +15,9 @@ use core::sync::atomic::Ordering::Relaxed;
 use std::path::{Path, PathBuf};
 
 use crate::api::{Config, Decoder, Packet};
-use crate::decode::intra::{HAVUZ_ISABET, HAVUZ_ZEHIR, TEST_DILIM};
+use crate::decode::intra::{
+    HAVUZ_ISABET, HAVUZ_ZEHIR, PICBUF_KIRLI_ISABET, PICBUF_ZEHIR, TEST_DILIM,
+};
 use crate::frame::{Frame, PlaneType};
 
 /// Küresel test kancalarını kullanan testler birbirini beklemeli.
@@ -278,6 +280,58 @@ fn akis_tara() {
             }
         }
     }
+}
+
+/// Kirli yeniden kullanılan kare düzlemleri (P65: dolgu sütunları ve kuyruk satırları
+/// sıfırlanmaz) tümüyle zehirlenince çıktı değişmemeli: tek iş parçacıklı, karo/satır
+/// iş parçacıklı ve kare hatlı çözümde; süper çözünürlük + film grain (test15240), 12 bit
+/// (test10625), 8 bit 4:2:0 (test1497), 4:4:4 (test1563), intrabc ve çok karolu akışlar.
+#[test]
+fn picbuf_zehiri_cikti_degistirmez() {
+    let _k = KILIT.lock().unwrap_or_else(|e| e.into_inner());
+    let mut akislar: Vec<(String, Vec<Vec<u8>>)> = Vec::new();
+    for ad in [
+        "profile2_core/streams/test15240.obu",
+        "profile2_core/streams/test10625_9039.obu",
+        "profile0_core/streams/test1497.obu",
+        "profile1_core/streams/test1563.obu",
+    ] {
+        let yol = argon().join(ad);
+        if yol.exists() {
+            akislar.push((ad.to_string(), paketler(&yol)));
+        }
+    }
+    let fix = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/streams");
+    for ad in ["multitile_intrabc.ivf", "00001105.ivf"] {
+        let yol = fix.join(ad);
+        if yol.exists() {
+            akislar.push((ad.to_string(), paketler(&yol)));
+        }
+    }
+    let mut isabet = 0usize;
+    for (ad, pk) in &akislar {
+        for &(thr, mfd) in &[(1usize, 1usize), (4, 1), (4, 0)] {
+            PICBUF_ZEHIR.store(0, Relaxed);
+            let temiz = coz(pk, thr, mfd);
+            assert!(!temiz.is_empty(), "{ad}: çıktı yok");
+            for z in [0xA5u8, 0x55, 0xFF] {
+                PICBUF_ZEHIR.store(z, Relaxed);
+                let isabet0 = PICBUF_KIRLI_ISABET.load(Relaxed);
+                let out = coz(pk, thr, mfd);
+                isabet += PICBUF_KIRLI_ISABET.load(Relaxed) - isabet0;
+                PICBUF_ZEHIR.store(0, Relaxed);
+                assert_eq!(
+                    out, temiz,
+                    "{ad} t={thr} mfd={mfd} zehir={z:#x}: çıktı değişti"
+                );
+            }
+        }
+    }
+    // Kısa ya da referanssız akışlarda (ör. `multitile_intrabc`) kirli düzlem olmayabilir.
+    assert!(
+        isabet > 0,
+        "hiçbir akışta kirli kare düzlemi yok (test boşa)"
+    );
 }
 
 /// Havuzdan dönen karo piksel tamponları ve karo refmvs ızgaraları zehirlenince çıktı değişmemeli.
