@@ -328,7 +328,7 @@ impl PicBuf {
             dizi_bayti::<u8>(uv_len),
             dizi_bayti::<u8>(uv_len),
         ];
-        let ((mut y_buf, y_dirty), (mut u_buf, u_dirty), (mut v_buf, v_dirty)) =
+        let ((y_buf, y_dirty), (u_buf, u_dirty), (v_buf, v_dirty)) =
             butce.toplu(&parcalar, || {
                 Ok((
                     butce.reuse_vec_dirty_kayitsiz(old_y, y_len)?,
@@ -336,40 +336,22 @@ impl PicBuf {
                     butce.reuse_vec_dirty_kayitsiz(old_v, uv_len)?,
                 ))
             })?;
-        // P65: kirli yeniden kullanılan düzlemlerin kuyruk satırları (128'e hizalı yükseklik + bir
-        // satır + MC payı) sıfırlanmaz (dav1d `picture.c` havuz tamponları gibi). Kare altındaki
-        // baytları hiçbir okuyucu kullanmaz: inter MC kare dışını `emu_edge` ile, intrabc 8'e hizalı
-        // kare içini okur, CDEF/LR kenar bayraklarıyla sınırlıdır, SIMD fazla okumaları
-        // (`MC_KUYRUK`) atılır. Kanıt: test kancası [`PICBUF_ZEHIR`] kirli düzlemi tümüyle zehirler
-        // (`mt_testleri::picbuf_zehiri_cikti_degistirmez`); dolgu sütunları zehirden sonra yine
-        // sıfırlanır, kuyruk zehirli kalır.
+        // P65: kirli yeniden kullanılan düzlemlerin dolgu sütunları ve kuyruk satırları
+        // sıfırlanmaz (dav1d `picture.c` havuz tamponları gibi). Etkin bölge kodçözmeyle yazılır;
+        // kare dışı baytları hiçbir okuyucu kullanmaz: inter MC kare dışını `emu_edge` ile,
+        // intrabc 8'e hizalı kare içini okur, CDEF/LR kenar bayraklarıyla sınırlıdır, SIMD fazla
+        // okumaları (`MC_KUYRUK`) atılır. Kanıt: test kancası [`PICBUF_ZEHIR`] kirli düzlemi
+        // tümüyle zehirler (`mt_testleri::picbuf_zehiri_cikti_degistirmez`).
+        #[cfg(test)]
+        let (mut y_buf, mut u_buf, mut v_buf) = (y_buf, u_buf, v_buf);
         #[cfg(test)]
         picbuf_zehirle([
             (&mut y_buf, y_dirty),
             (&mut u_buf, u_dirty),
             (&mut v_buf, v_dirty),
         ]);
-        // Etkin genişliğin sağındaki dolgu sütunları satır satır sıfırlanır.
-        if y_dirty {
-            let active_row_bytes = width * bpp;
-            if active_row_bytes < y_stride {
-                for row in 0..height {
-                    let base = row * y_stride;
-                    y_buf[base + active_row_bytes..base + y_stride].fill(0);
-                }
-            }
-        }
-        if has_chroma {
-            let active_uv_bytes = cw * bpp;
-            for (buf, dirty) in [(&mut u_buf, u_dirty), (&mut v_buf, v_dirty)] {
-                if dirty && active_uv_bytes < uv_stride {
-                    for row in 0..ch {
-                        let base = row * uv_stride;
-                        buf[base + active_uv_bytes..base + uv_stride].fill(0);
-                    }
-                }
-            }
-        }
+        #[cfg(not(test))]
+        let _ = (y_dirty, u_dirty, v_dirty);
         Ok(Self {
             data: [y_buf, u_buf, v_buf],
             stride: [y_stride, uv_stride, uv_stride],
