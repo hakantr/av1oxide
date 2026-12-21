@@ -5,6 +5,7 @@
 #[cfg(target_arch = "x86_64")]
 use super::ISA_CANDIDATES;
 use super::{DspDispatch, Selection, slot_keys};
+use super::{KURULUM_SIRASI, kurulum_sirasi, kurulum_sirasi_bayt};
 use crate::cpu::CpuFlags;
 use crate::frame::BitDepth;
 use std::collections::BTreeSet;
@@ -303,6 +304,27 @@ fn isa_adaylarinin_yuvasi_var() {
             c.field
         );
         assert!(!c.decision.is_empty());
+    }
+}
+
+/// Kurulum sırası tablosunun defter baytı tablonun yığın ayırmasına eşittir (kapasite × öğe
+/// boyutu; `no_std` kutusunun `Vec` başlığı dahil).
+#[test]
+fn kurulum_sirasi_bayti_yigin_ayirmasina_esit() {
+    let tablo = kurulum_sirasi();
+    let bayt = kurulum_sirasi_bayt();
+    let oge = core::mem::size_of::<(u8, u16, u16)>();
+    assert!(bayt >= core::mem::size_of_val(tablo));
+    let v = KURULUM_SIRASI.get().expect("tablo kuruldu");
+    let beklenen = v.capacity() * oge
+        + if cfg!(feature = "std") {
+            0
+        } else {
+            core::mem::size_of::<alloc::vec::Vec<(u8, u16, u16)>>()
+        };
+    assert_eq!(bayt, beklenen);
+    if super::ISA_CANDIDATES.iter().any(|c| c.default) {
+        assert!(bayt > 0);
     }
 }
 

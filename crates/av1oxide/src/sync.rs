@@ -303,6 +303,17 @@ mod imp {
             }
         }
 
+        /// Hücre başlatılmışsa `'static` referansını, değilse `None` döndürür
+        /// (`std::sync::OnceLock::get` ile aynı anlam).
+        #[inline]
+        pub(crate) fn get(&self) -> Option<&'static T> {
+            if self.ready.load(Ordering::Acquire) {
+                self.cell.load().0
+            } else {
+                None
+            }
+        }
+
         /// Hücre boşsa `f` ile tek seferlik başlatır ve `'static` referansını döndürür.
         pub(crate) fn get_or_init<F: FnOnce() -> T>(&self, f: F) -> &'static T {
             if self.ready.load(Ordering::Acquire)
@@ -420,10 +431,12 @@ mod tests {
             });
             assert!(panic_res.is_err());
         }
+        assert!(CELL.get().is_none());
         let v1 = CELL.get_or_init(|| 0xDEAD_BEEF);
         let v2 = CELL.get_or_init(|| 0x1234_5678);
         assert_eq!(*v1, 0xDEAD_BEEF);
         assert_eq!(*v2, 0xDEAD_BEEF);
         assert!(core::ptr::eq(v1, v2));
+        assert!(CELL.get().is_some_and(|v| core::ptr::eq(v, v1)));
     }
 }

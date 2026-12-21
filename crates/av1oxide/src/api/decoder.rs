@@ -1022,6 +1022,9 @@ impl Decoder {
             toplam = toplam.saturating_add(group.data.capacity());
         }
         toplam = toplam.saturating_add(itut_t35_vec_bytes(&self.parse.itut_t35));
+        // Süreç genelindeki DSP kurulum sırası tablosu (ilk SIMD çözücüde ayrılır, süreç boyunca
+        // canlı; bütçe sınırı gerçek yığını kapsasın diye kalıcı tabanda sayılır).
+        toplam = toplam.saturating_add(crate::dsp::kurulum_sirasi_bayt());
         // `OutputCapiMeta::sira` (kare hattı devir sırası) yalnız `n_fc > 1` içindir; `n_fc = 1`
         // sayımı ve tepesi bu alandan etkilenmemelidir (aynı bayt boyutu sayılır).
         let meta_boyut = if pipeline {
@@ -5247,6 +5250,25 @@ mod tests {
             Decoder::new(bad_budget),
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    /// Süreç genelindeki DSP kurulum sırası tablosu çözücünün kalıcı tabanında sayılır: boş bir
+    /// `n_fc = 1` çözücünün kalıcı tabanı yalnız bu tablodan oluşur (diğer bütün terimler
+    /// kapasitesi sıfır kaplardır).
+    #[test]
+    fn kalici_taban_dsp_kurulum_tablosunu_sayar() {
+        let decoder = Decoder::new(Config {
+            n_threads: 1,
+            max_frame_delay: 1,
+            ..Config::default()
+        })
+        .unwrap();
+        let tablo = crate::dsp::kurulum_sirasi_bayt();
+        if !CpuFlags::detect().is_empty() {
+            // SIMD çözücü kurulumu tabloyu ayırmıştır.
+            assert!(tablo > 0);
+        }
+        assert_eq!(decoder.kalici_bayt(), tablo);
     }
 
     #[test]

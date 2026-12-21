@@ -477,9 +477,7 @@ pub const fn isa_rank(implementation: &str) -> u8 {
 /// makine koduyla koştu; `.text` karşılaştırması tur belgesinde).
 #[allow(clippy::unnecessary_sort_by)]
 fn kurulum_sirasi() -> &'static [(u8, u16, u16)] {
-    static SIRA: crate::sync::OnceLock<alloc::vec::Vec<(u8, u16, u16)>> =
-        crate::sync::OnceLock::new();
-    SIRA.get_or_init(|| {
+    KURULUM_SIRASI.get_or_init(|| {
         let mut temsilci = indexmap::IndexMap::with_hasher(rustc_hash::FxBuildHasher);
         let mut sira = alloc::vec::Vec::new();
         for (i, c) in ISA_CANDIDATES.iter().enumerate() {
@@ -493,6 +491,32 @@ fn kurulum_sirasi() -> &'static [(u8, u16, u16)] {
         }
         sira.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
         sira
+    })
+}
+
+/// [`kurulum_sirasi`] tablosu: ilk ISA kurulumunda (ilk SIMD çözücü) bir kez ayrılır ve süreç
+/// boyunca yaşar.
+static KURULUM_SIRASI: crate::sync::OnceLock<alloc::vec::Vec<(u8, u16, u16)>> =
+    crate::sync::OnceLock::new();
+
+/// Süreç genelindeki [`kurulum_sirasi`] tablosunun yığın baytı (henüz kurulmadıysa 0).
+///
+/// Tablo ilk SIMD çözücünün kurulumunda ayrılır ve süreç boyunca canlı kalır. Çözücü bütçe
+/// defteri onu kalıcı tabana yazar (`Decoder::kalici_bayt`). Yazılmadığında ilk çözümün
+/// gerçek tepesi bütçe sınırını bu kadar aşabiliyordu (av1oxide-image katı eşik taraması).
+/// Tablo yığında tutulur: kaldırılması yığın yerleşimini değiştirir ve ölçüm koşucusunda
+/// her çözücü kapanışında glibc yığın kırpmasını tetikler (çözüm başına +50 sayfa hatası).
+/// `no_std` [`crate::sync::OnceLock`] değeri ayrıca kutuladığından `Vec` başlığı da sayılır.
+pub(crate) fn kurulum_sirasi_bayt() -> usize {
+    KURULUM_SIRASI.get().map_or(0, |v| {
+        let veri = v
+            .capacity()
+            .saturating_mul(core::mem::size_of::<(u8, u16, u16)>());
+        if cfg!(feature = "std") {
+            veri
+        } else {
+            veri.saturating_add(core::mem::size_of::<alloc::vec::Vec<(u8, u16, u16)>>())
+        }
     })
 }
 
