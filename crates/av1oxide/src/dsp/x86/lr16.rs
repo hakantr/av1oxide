@@ -1018,12 +1018,81 @@ struct Rows<const N: usize> {
 }
 
 impl<const N: usize> Rows<N> {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             sq: [[0; BUF_STRIDE]; N],
             s: [[0; BUF_STRIDE]; N],
         }
     }
+}
+
+/// SGR satır tamponlarının çalışma alanı (3×3, 5×5 ve karma süzgeç aynı alanı paylaşır).
+///
+/// dav1d bu tamponları yığında ilklenmemiş tutar: her çağrı okuduğu hücreyi önce yazar. `std`'de
+/// alan iş parçacığı yereldir ve kirli yeniden kullanılır (çağrı başına 19–45 KB sıfırlama
+/// kalkar); `no_std`'de satırlar eskisi gibi yığında sıfırla kurulur. Testler her çağrıda alanı
+/// zehirleyerek sonucun önceki içeriğe bağlı olmadığını doğrular.
+#[cfg(feature = "std")]
+struct SgrAra {
+    r5: Rows<5>,
+    r3a: Rows<3>,
+    r3b: Rows<3>,
+    r2: Rows<2>,
+    r4: Rows<4>,
+}
+
+#[cfg(feature = "std")]
+impl SgrAra {
+    const fn new() -> Self {
+        Self {
+            r5: Rows::new(),
+            r3a: Rows::new(),
+            r3b: Rows::new(),
+            r2: Rows::new(),
+            r4: Rows::new(),
+        }
+    }
+}
+
+/// Test: sıfırdan farklıysa her çağrıda çalışma alanı bu bayt desenine zehirlenir.
+#[cfg(all(test, feature = "std"))]
+pub(crate) static SGR_ARA_ZEHIR: core::sync::atomic::AtomicU8 =
+    core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(all(test, feature = "std"))]
+impl<const N: usize> Rows<N> {
+    fn zehirle(&mut self, b: u8) {
+        let w = i32::from_ne_bytes([b; 4]);
+        for r in self.sq.iter_mut().chain(self.s.iter_mut()) {
+            r.fill(w);
+        }
+    }
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static SGR_ARA: core::cell::RefCell<SgrAra> =
+        const { core::cell::RefCell::new(SgrAra::new()) };
+}
+
+/// Çalışma alanını ödünç verir (`std`: iş parçacığı yerel, kirli).
+#[cfg(feature = "std")]
+#[inline]
+fn sgr_ara_ile(f: impl FnOnce(&mut SgrAra)) {
+    SGR_ARA.with_borrow_mut(|a| {
+        #[cfg(test)]
+        {
+            let z = SGR_ARA_ZEHIR.load(core::sync::atomic::Ordering::Relaxed);
+            if z != 0 {
+                a.r5.zehirle(z);
+                a.r3a.zehirle(z);
+                a.r3b.zehirle(z);
+                a.r2.zehirle(z);
+                a.r4.zehirle(z);
+            }
+        }
+        f(a);
+    });
 }
 
 /// `sgr_box3_row_h` — AVX2 ile yatay 3'lü kutu toplamı ve kare toplamı.
@@ -1689,14 +1758,31 @@ fn sgr_3x3_16bpc_avx2_giris<const BPC: u32>(
     s1: u32,
     w1: i32,
 ) {
+    #[cfg(feature = "std")]
+    sgr_ara_ile(|ara| {
+        sgr_3x3_16bpc_avx2_govde::<BPC>(dst, c, h, s1, w1, &mut ara.r3a, &mut ara.r3b)
+    });
+    #[cfg(not(feature = "std"))]
+    sgr_3x3_16bpc_avx2_govde::<BPC>(dst, c, h, s1, w1, &mut Rows::new(), &mut Rows::new());
+}
+
+/// [`sgr_3x3_16bpc_avx2_giris`] gövdesi; satır tamponları dışarıdan gelir (`SgrAra`).
+#[target_feature(enable = "avx2")]
+fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
+    dst: &mut [u8],
+    c: &Ctx<'_>,
+    h: usize,
+    s1: u32,
+    w1: i32,
+    sums: &mut Rows<3>,
+    ab: &mut Rows<3>,
+) {
     enum Kuyruk {
         Bitti,
         Vert2,
         Vert1,
     }
     let w = c.w;
-    let mut sums = Rows::<3>::new();
-    let mut ab = Rows::<3>::new();
     let mut pad = [0i16; PAD_CAP];
     let mut sp: [usize; 3];
     let mut ap = [0usize, 1, 2];
@@ -1713,18 +1799,18 @@ fn sgr_3x3_16bpc_avx2_giris<const BPC: u32>(
     let kuyruk = 'akis: {
         if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
             sp = [0, 1, 2];
-            row_h(&mut sums, dst, RowRef::Lpf(0), 0);
-            row_h(&mut sums, dst, RowRef::Lpf(1), 1);
-            row_h(&mut sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            row_h(sums, dst, RowRef::Lpf(0), 0);
+            row_h(sums, dst, RowRef::Lpf(1), 1);
+            row_h(sums, dst, RowRef::Main(sr), sp[2]);
+            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert1;
             }
-            row_h(&mut sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            row_h(sums, dst, RowRef::Main(sr), sp[2]);
+            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1733,17 +1819,17 @@ fn sgr_3x3_16bpc_avx2_giris<const BPC: u32>(
             }
         } else {
             sp = [0, 0, 0];
-            row_h(&mut sums, dst, RowRef::Main(sr), 0);
+            row_h(sums, dst, RowRef::Main(sr), 0);
             sr += 1;
-            box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert1;
             }
             sp[2] = 1;
-            row_h(&mut sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            row_h(sums, dst, RowRef::Main(sr), sp[2]);
+            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1754,10 +1840,10 @@ fn sgr_3x3_16bpc_avx2_giris<const BPC: u32>(
         }
 
         loop {
-            row_h(&mut sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            row_h(sums, dst, RowRef::Main(sr), sp[2]);
+            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
             sr += 1;
-            finish1_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+            finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
             h -= 1;
             if h == 0 {
                 break;
@@ -1767,12 +1853,12 @@ fn sgr_3x3_16bpc_avx2_giris<const BPC: u32>(
         if !c.edges.contains(LrEdgeFlags::HAVE_BOTTOM) {
             break 'akis Kuyruk::Vert2;
         }
-        row_h(&mut sums, dst, RowRef::Lpf(6), sp[2]);
-        box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
-        row_h(&mut sums, dst, RowRef::Lpf(7), sp[2]);
-        box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-        finish1_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+        row_h(sums, dst, RowRef::Lpf(6), sp[2]);
+        box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+        finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
+        row_h(sums, dst, RowRef::Lpf(7), sp[2]);
+        box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+        finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
         Kuyruk::Bitti
     };
 
@@ -1780,18 +1866,18 @@ fn sgr_3x3_16bpc_avx2_giris<const BPC: u32>(
         Kuyruk::Bitti => return,
         Kuyruk::Vert2 => {
             sp[2] = sp[1];
-            box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-            finish1_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+            finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
         }
         Kuyruk::Vert1 => {
             sp[2] = sp[1];
-            box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
+            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
             ap.rotate_left(1);
         }
     }
     sp[2] = sp[1];
-    box3_vert_avx2::<BPC, 3>(&sums, &mut sp, &mut ab, ap[2], w, s1);
-    finish1_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp, w1);
+    box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+    finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
 }
 
 #[target_feature(enable = "avx2")]
@@ -1802,6 +1888,23 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
     s0: u32,
     w0: i32,
 ) {
+    #[cfg(feature = "std")]
+    sgr_ara_ile(|ara| sgr_5x5_16bpc_avx2_govde::<BPC>(dst, c, h, s0, w0, &mut ara.r5, &mut ara.r2));
+    #[cfg(not(feature = "std"))]
+    sgr_5x5_16bpc_avx2_govde::<BPC>(dst, c, h, s0, w0, &mut Rows::new(), &mut Rows::new());
+}
+
+/// [`sgr_5x5_16bpc_avx2_giris`] gövdesi; satır tamponları dışarıdan gelir (`SgrAra`).
+#[target_feature(enable = "avx2")]
+fn sgr_5x5_16bpc_avx2_govde<const BPC: u32>(
+    dst: &mut [u8],
+    c: &Ctx<'_>,
+    h: usize,
+    s0: u32,
+    w0: i32,
+    sums: &mut Rows<5>,
+    ab: &mut Rows<2>,
+) {
     enum Kuyruk {
         Output2,
         Vert2,
@@ -1809,8 +1912,6 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
         Vert1,
     }
     let w = c.w;
-    let mut sums = Rows::<5>::new();
-    let mut ab = Rows::<2>::new();
     let mut pad = [0i16; PAD_CAP];
     let mut sp: [usize; 5];
     let mut ap = [0usize, 1];
@@ -1828,17 +1929,17 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
     let kuyruk = 'akis: {
         if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
             sp = [0, 0, 1, 2, 3];
-            row_h(&mut sums, dst, RowRef::Lpf(0), 0);
-            row_h(&mut sums, dst, RowRef::Lpf(1), 1);
-            row_h(&mut sums, dst, RowRef::Main(sr), 2);
+            row_h(sums, dst, RowRef::Lpf(0), 0);
+            row_h(sums, dst, RowRef::Lpf(1), 1);
+            row_h(sums, dst, RowRef::Main(sr), 2);
             sr += 1;
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert1;
             }
-            row_h(&mut sums, dst, RowRef::Main(sr), 3);
+            row_h(sums, dst, RowRef::Main(sr), 3);
             sr += 1;
-            box5_vert_avx2::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1847,16 +1948,16 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
             sp[3] = 4;
         } else {
             sp = [0; 5];
-            row_h(&mut sums, dst, RowRef::Main(sr), 0);
+            row_h(sums, dst, RowRef::Main(sr), 0);
             sr += 1;
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert1;
             }
             sp[4] = 1;
-            row_h(&mut sums, dst, RowRef::Main(sr), 1);
+            row_h(sums, dst, RowRef::Main(sr), 1);
             sr += 1;
-            box5_vert_avx2::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1864,16 +1965,16 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
             }
             sp[3] = 2;
             sp[4] = 3;
-            row_h(&mut sums, dst, RowRef::Main(sr), 2);
+            row_h(sums, dst, RowRef::Main(sr), 2);
             sr += 1;
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Odd;
             }
-            row_h(&mut sums, dst, RowRef::Main(sr), 3);
+            row_h(sums, dst, RowRef::Main(sr), 3);
             sr += 1;
-            box5_vert_avx2::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+            box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
+            finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -1882,16 +1983,16 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
         }
 
         loop {
-            row_h(&mut sums, dst, RowRef::Main(sr), sp[3]);
+            row_h(sums, dst, RowRef::Main(sr), sp[3]);
             sr += 1;
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Odd;
             }
-            row_h(&mut sums, dst, RowRef::Main(sr), sp[4]);
+            row_h(sums, dst, RowRef::Main(sr), sp[4]);
             sr += 1;
-            box5_vert_avx2::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+            box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
+            finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
             h -= 1;
             if h == 0 {
                 break;
@@ -1901,8 +2002,8 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
         if !c.edges.contains(LrEdgeFlags::HAVE_BOTTOM) {
             break 'akis Kuyruk::Vert2;
         }
-        row_h(&mut sums, dst, RowRef::Lpf(6), sp[3]);
-        row_h(&mut sums, dst, RowRef::Lpf(7), sp[4]);
+        row_h(sums, dst, RowRef::Lpf(6), sp[3]);
+        row_h(sums, dst, RowRef::Lpf(7), sp[4]);
         Kuyruk::Output2
     };
 
@@ -1915,13 +2016,13 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
         }
         Kuyruk::Odd => {
             sp[4] = sp[3];
-            box5_vert_avx2::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
-            finish2_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+            box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
+            finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
             true
         }
         Kuyruk::Vert1 => {
             sp[4] = sp[3];
-            box5_vert_avx2::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
+            box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
             ap.rotate_left(1);
             true
         }
@@ -1929,11 +2030,11 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
     if output_1 {
         sp[3] = sp[2];
         sp[4] = sp[2];
-        box5_vert_avx2::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
-        finish2_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 1, w0);
+        box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
+        finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 1, w0);
     } else {
-        box5_vert_avx2::<BPC>(&sums, &mut sp, &mut ab, ap[1], w, s0);
-        finish2_avx2::<BPC>(dst, c, &mut dr, &ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+        box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
+        finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
     }
 }
 
@@ -1947,6 +2048,54 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
     w0: i32,
     w1: i32,
 ) {
+    #[cfg(feature = "std")]
+    sgr_ara_ile(|ara| {
+        sgr_mix_16bpc_avx2_govde::<BPC>(
+            dst,
+            c,
+            h,
+            s0,
+            s1,
+            w0,
+            w1,
+            &mut ara.r5,
+            &mut ara.r3a,
+            &mut ara.r2,
+            &mut ara.r4,
+        )
+    });
+    #[cfg(not(feature = "std"))]
+    sgr_mix_16bpc_avx2_govde::<BPC>(
+        dst,
+        c,
+        h,
+        s0,
+        s1,
+        w0,
+        w1,
+        &mut Rows::new(),
+        &mut Rows::new(),
+        &mut Rows::new(),
+        &mut Rows::new(),
+    );
+}
+
+/// [`sgr_mix_16bpc_avx2_giris`] gövdesi; satır tamponları dışarıdan gelir (`SgrAra`).
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
+    dst: &mut [u8],
+    c: &Ctx<'_>,
+    h: usize,
+    s0: u32,
+    s1: u32,
+    w0: i32,
+    w1: i32,
+    sums5: &mut Rows<5>,
+    sums3: &mut Rows<3>,
+    ab5: &mut Rows<2>,
+    ab3: &mut Rows<4>,
+) {
     enum Kuyruk {
         Output2,
         Vert2,
@@ -1954,10 +2103,6 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
         Vert1,
     }
     let w = c.w;
-    let mut sums5 = Rows::<5>::new();
-    let mut sums3 = Rows::<3>::new();
-    let mut ab5 = Rows::<2>::new();
-    let mut ab3 = Rows::<4>::new();
     let mut pad = [0i16; PAD_CAP];
     let mut sp5: [usize; 5];
     let mut sp3: [usize; 3];
@@ -1982,21 +2127,21 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
         if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
             sp5 = [0, 0, 1, 2, 3];
             sp3 = [0, 1, 2];
-            row_h35(&mut sums3, &mut sums5, dst, RowRef::Lpf(0), 0, 0);
-            row_h35(&mut sums3, &mut sums5, dst, RowRef::Lpf(1), 1, 1);
-            row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), 2, 2);
+            row_h35(sums3, sums5, dst, RowRef::Lpf(0), 0, 0);
+            row_h35(sums3, sums5, dst, RowRef::Lpf(1), 1, 1);
+            row_h35(sums3, sums5, dst, RowRef::Main(sr), 2, 2);
             sr += 1;
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert1;
             }
-            row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), sp3[2], 3);
+            row_h35(sums3, sums5, dst, RowRef::Main(sr), sp3[2], 3);
             sr += 1;
-            box5_vert_avx2::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2006,9 +2151,9 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
         } else {
             sp5 = [0; 5];
             sp3 = [0; 3];
-            row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), 0, 0);
+            row_h35(sums3, sums5, dst, RowRef::Main(sr), 0, 0);
             sr += 1;
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2016,11 +2161,11 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
             }
             sp5[4] = 1;
             sp3[2] = 1;
-            row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), 1, 1);
+            row_h35(sums3, sums5, dst, RowRef::Main(sr), 1, 1);
             sr += 1;
-            box5_vert_avx2::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2029,25 +2174,25 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
             sp5[3] = 2;
             sp5[4] = 3;
             sp3[2] = 2;
-            row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), 2, 2);
+            row_h35(sums3, sums5, dst, RowRef::Main(sr), 2, 2);
             sr += 1;
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Odd;
             }
-            row_h35(&mut sums3, &mut sums5, dst, RowRef::Main(sr), sp3[2], 3);
+            row_h35(sums3, sums5, dst, RowRef::Main(sr), sp3[2], 3);
             sr += 1;
-            box5_vert_avx2::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             finish_mix_avx2::<BPC>(
                 dst,
                 c,
                 &mut dr,
-                &ab5,
+                ab5,
                 &mut ap5,
-                &ab3,
+                ab3,
                 &mut ap3,
                 &mut tmp5_0,
                 &mut tmp5_1,
@@ -2065,39 +2210,25 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
         }
 
         loop {
-            row_h35(
-                &mut sums3,
-                &mut sums5,
-                dst,
-                RowRef::Main(sr),
-                sp3[2],
-                sp5[3],
-            );
+            row_h35(sums3, sums5, dst, RowRef::Main(sr), sp3[2], sp5[3]);
             sr += 1;
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Odd;
             }
-            row_h35(
-                &mut sums3,
-                &mut sums5,
-                dst,
-                RowRef::Main(sr),
-                sp3[2],
-                sp5[4],
-            );
+            row_h35(sums3, sums5, dst, RowRef::Main(sr), sp3[2], sp5[4]);
             sr += 1;
-            box5_vert_avx2::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             finish_mix_avx2::<BPC>(
                 dst,
                 c,
                 &mut dr,
-                &ab5,
+                ab5,
                 &mut ap5,
-                &ab3,
+                ab3,
                 &mut ap3,
                 &mut tmp5_0,
                 &mut tmp5_1,
@@ -2116,10 +2247,10 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
         if !c.edges.contains(LrEdgeFlags::HAVE_BOTTOM) {
             break 'akis Kuyruk::Vert2;
         }
-        row_h35(&mut sums3, &mut sums5, dst, RowRef::Lpf(6), sp3[2], sp5[3]);
-        box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+        row_h35(sums3, sums5, dst, RowRef::Lpf(6), sp3[2], sp5[3]);
+        box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
         ap3.rotate_left(1);
-        row_h35(&mut sums3, &mut sums5, dst, RowRef::Lpf(7), sp3[2], sp5[4]);
+        row_h35(sums3, sums5, dst, RowRef::Lpf(7), sp3[2], sp5[4]);
         Kuyruk::Output2
     };
 
@@ -2129,7 +2260,7 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
             sp5[3] = sp5[2];
             sp5[4] = sp5[2];
             sp3[2] = sp3[1];
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             sp3[2] = sp3[1];
             false
@@ -2137,15 +2268,15 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
         Kuyruk::Odd => {
             sp5[4] = sp5[3];
             sp3[2] = sp3[1];
-            box5_vert_avx2::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             finish_mix_avx2::<BPC>(
                 dst,
                 c,
                 &mut dr,
-                &ab5,
+                ab5,
                 &mut ap5,
-                &ab3,
+                ab3,
                 &mut ap3,
                 &mut tmp5_0,
                 &mut tmp5_1,
@@ -2160,9 +2291,9 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
         Kuyruk::Vert1 => {
             sp5[4] = sp5[3];
             sp3[2] = sp3[1];
-            box5_vert_avx2::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
+            box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             true
         }
@@ -2171,16 +2302,16 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
         sp5[3] = sp5[2];
         sp5[4] = sp5[2];
         sp3[2] = sp3[1];
-        box5_vert_avx2::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-        box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+        box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
+        box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
         ap3.rotate_left(1);
         finish_mix_avx2::<BPC>(
             dst,
             c,
             &mut dr,
-            &ab5,
+            ab5,
             &mut ap5,
-            &ab3,
+            ab3,
             &mut ap3,
             &mut tmp5_0,
             &mut tmp5_1,
@@ -2191,15 +2322,15 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
             w1,
         );
     } else {
-        box5_vert_avx2::<BPC>(&sums5, &mut sp5, &mut ab5, ap5[1], w, s0);
-        box3_vert_avx2::<BPC, 4>(&sums3, &mut sp3, &mut ab3, ap3[3], w, s1);
+        box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
+        box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
         finish_mix_avx2::<BPC>(
             dst,
             c,
             &mut dr,
-            &ab5,
+            ab5,
             &mut ap5,
-            &ab3,
+            ab3,
             &mut ap3,
             &mut tmp5_0,
             &mut tmp5_1,
@@ -2209,5 +2340,137 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
             w0,
             w1,
         );
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use crate::cpu::CpuFlags;
+    use crate::dsp::DspDispatch;
+    use crate::dsp::lr::{LrBitDepth, LrDsp, LrEdgeFlags, LrFilterFn, LrParams};
+    use crate::dsp::lr_tables::SGR_PARAMS;
+    use crate::dsp::x86::lr16_ssse3;
+    use core::sync::atomic::Ordering;
+
+    fn zehirle(z: u8) {
+        super::SGR_ARA_ZEHIR.store(z, Ordering::Relaxed);
+        lr16_ssse3::SGR_ARA_ZEHIR.store(z, Ordering::Relaxed);
+        crate::dsp::scalar::lr::SGR_ARA_ZEHIR.store(z, Ordering::Relaxed);
+    }
+
+    /// 16 bit SGR çalışma alanları (AVX2, SSSE3, skaler) kirli yeniden kullanılır: her çağrıda
+    /// alan farklı bayt desenlerine zehirlendiğinde 5×5 / 3×3 / karma süzgeçler 10 ve 12 bitte
+    /// skalerle bit düzeyinde aynı kalır.
+    #[test]
+    fn sgr16_ara_kirli_tampon_zehirleme_ile_cikti_degistirmez() {
+        let d = DspDispatch::select(CpuFlags::detect());
+        let (Some(t2), Some(t1)) = (d.avx2_token(), d.ssse3_token()) else {
+            return;
+        };
+        let isa: [(&str, [LrFilterFn; 3]); 2] = [
+            (
+                "avx2",
+                [
+                    super::sgr_filter_5x5_16bpc_avx2_fn(t2),
+                    super::sgr_filter_3x3_16bpc_avx2_fn(t2),
+                    super::sgr_filter_mix_16bpc_avx2_fn(t2),
+                ],
+            ),
+            (
+                "ssse3",
+                [
+                    lr16_ssse3::sgr_filter_5x5_16bpc_ssse3_fn(t1),
+                    lr16_ssse3::sgr_filter_3x3_16bpc_ssse3_fn(t1),
+                    lr16_ssse3::sgr_filter_mix_16bpc_ssse3_fn(t1),
+                ],
+            ),
+        ];
+        let mut x: u64 = 0x2026_1221_16b5_eed1;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for bd in [LrBitDepth::B10, LrBitDepth::B12] {
+            let skaler = LrDsp::scalar_for(bd);
+            let max = u64::from(bd.bitdepth_max()) + 1;
+            for k in 0..3usize {
+                for &w in &[1usize, 2, 31, 33, 97, 129, 384] {
+                    for &h in &[1usize, 2, 3, 6, 17, 64] {
+                        let edges = LrEdgeFlags::from_bits((rnd() & 15) as u8);
+                        let reach = if k == 1 { 2 } else { 3 };
+                        let rr = if edges.contains(LrEdgeFlags::HAVE_RIGHT) {
+                            reach
+                        } else {
+                            0
+                        };
+                        let lr = if edges.contains(LrEdgeFlags::HAVE_LEFT) {
+                            reach
+                        } else {
+                            0
+                        };
+                        let px = |n: usize, rnd: &mut dyn FnMut() -> u64| -> Vec<u8> {
+                            (0..n)
+                                .flat_map(|_| ((rnd() % max) as u16).to_le_bytes())
+                                .collect()
+                        };
+                        let stride_px = w + rr + 1;
+                        let orig = px((h - 1) * stride_px + w + rr, &mut rnd);
+                        let left = px(h * 4, &mut rnd);
+                        let lpf_stride_px = lr + 1 + w + rr + 3;
+                        let lpf = px(8 * lpf_stride_px, &mut rnd);
+                        let idx = match k {
+                            0 => 14 + (rnd() & 1) as usize,
+                            1 => 10 + (rnd() & 3) as usize,
+                            _ => (rnd() % 10) as usize,
+                        };
+                        let (s0, s1) =
+                            (u32::from(SGR_PARAMS[idx][0]), u32::from(SGR_PARAMS[idx][1]));
+                        let params = LrParams::Sgr {
+                            s0,
+                            s1,
+                            w0: if s0 != 0 { -20 } else { 0 },
+                            w1: if s1 != 0 { 60 } else { 128 },
+                        };
+                        let kos = |f: LrFilterFn, z: u8| {
+                            zehirle(z);
+                            let mut a = orig.clone();
+                            f(
+                                &mut a,
+                                stride_px * 2,
+                                &left,
+                                &lpf,
+                                lpf_stride_px * 2,
+                                lr + 1,
+                                w,
+                                h,
+                                &params,
+                                edges,
+                                bd,
+                            );
+                            a
+                        };
+                        let beklenen = kos(skaler.sgr[k], 0xa5);
+                        let e = edges.bits();
+                        assert_eq!(
+                            kos(skaler.sgr[k], 0x55),
+                            beklenen,
+                            "skaler sgr[{k}] {bd:?} edges={e:04b} {w}x{h}"
+                        );
+                        for (ad, f) in &isa {
+                            for z in [0xffu8, 0x5a] {
+                                assert_eq!(
+                                    kos(f[k], z),
+                                    beklenen,
+                                    "{ad} sgr[{k}] zehir={z:#x} {bd:?} edges={e:04b} {w}x{h}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        zehirle(0);
     }
 }
