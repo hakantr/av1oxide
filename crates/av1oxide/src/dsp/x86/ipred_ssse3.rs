@@ -35,7 +35,7 @@ use core::arch::x86_64::{
     _mm_and_si128, _mm_andnot_si128, _mm_avg_epu16, _mm_cmpeq_epi8, _mm_cmpgt_epi8,
     _mm_cmpgt_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_madd_epi16,
     _mm_maddubs_epi16, _mm_max_epu8, _mm_min_epu8, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128,
-    _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8,
+    _mm_packus_epi16, _mm_sad_epu8, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8, _mm_setr_epi16,
     _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16,
     _mm_srai_epi16, _mm_srli_epi16, _mm_srli_si128, _mm_sub_epi8, _mm_sub_epi16, _mm_unpackhi_epi8,
     _mm_unpackhi_epi64, _mm_unpacklo_epi8,
@@ -1759,6 +1759,174 @@ macro_rules! z2_karo4_8 {
     }};
 }
 
+/// [`z2_genis`]te bir sütun grubunun en çok kayan pencere sayısı: dizin aralığı `h ≤ 64`, pencere
+/// başına 15 çift.
+const Z2_PENCERE: usize = 5;
+
+/// [`z2_genis`]: sekiz sütunluk grubun sol kenar okuma düzeni. Satırdan bağımsızdır; satır
+/// ilerledikçe yalnız pencerenin adresi bir bayt aşağı kayar.
+#[derive(Clone, Copy)]
+struct Z2SolGrup {
+    /// Sütun başına `(64 − f, f)` ağırlık çiftleri.
+    agirlik: __m128i,
+    /// Pencere başına çift dizinleri (`(i, i − 1)`; pencere dışı sütun `0x80`).
+    maske: [__m128i; Z2_PENCERE],
+    /// Kullanılan pencere sayısı (0: grup hiçbir satırda sol kenardan okumaz).
+    n: usize,
+    /// İlk pencerenin `TMP_BASE − y`ye göre başlangıcı.
+    bas: isize,
+}
+
+impl Z2SolGrup {
+    /// `x0 .. x0 + 8` sütunları. `x` sütununun satır konumu `64·y − dy·(x + 1)`dir: kesri satırdan
+    /// bağımsız, tam kısmı `y − c(x)` (`c = ⌈dy·(x + 1) / 64⌉`). Sol kenar örneği
+    /// `buf[TMP_BASE − 1 − y + c]` ve bir altıdır; `c > h` olan sütun hiçbir satırda sol kenardan
+    /// okumaz (`dx·dy ≤ 64²`).
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn yeni(x0: usize, dy: usize, height: usize) -> Self {
+        let c0 = (dy * (x0 + 1)).div_ceil(64);
+        let mut g = Self {
+            agirlik: _mm_setzero_si128(),
+            maske: [_mm_setzero_si128(); Z2_PENCERE],
+            n: 0,
+            bas: c0 as isize - 2,
+        };
+        if c0 > height {
+            return g;
+        }
+        let son = (dy * (x0 + 8)).div_ceil(64).min(height);
+        g.n = (son - c0) / 15 + 1;
+        // `dy·(x + 1) ≤ 1023 · 64`: işaretsiz 16 bite sığar, `+ 63` de taşmaz.
+        let t = _mm_add_epi16(
+            _mm_set1_epi16((dy * x0) as u16 as i16),
+            _mm_mullo_epi16(
+                _mm_set1_epi16(dy as i16),
+                _mm_setr_epi16(1, 2, 3, 4, 5, 6, 7, 8),
+            ),
+        );
+        let f = _mm_and_si128(_mm_sub_epi16(_mm_setzero_si128(), t), _mm_set1_epi16(0x3e));
+        g.agirlik = _mm_or_si128(_mm_sub_epi16(_mm_set1_epi16(64), f), _mm_slli_epi16::<8>(f));
+        let c = _mm_srli_epi16::<6>(_mm_add_epi16(t, _mm_set1_epi16(63)));
+        let gecerli = _mm_cmpgt_epi16(_mm_set1_epi16(height as i16 + 1), c);
+        let mut k = _mm_sub_epi16(c, _mm_set1_epi16(c0 as i16 - 1));
+        for m in g.maske.iter_mut().take(g.n) {
+            let ic = _mm_and_si128(
+                gecerli,
+                _mm_and_si128(
+                    _mm_cmpgt_epi16(k, _mm_setzero_si128()),
+                    _mm_cmpgt_epi16(_mm_set1_epi16(16), k),
+                ),
+            );
+            let cift = _mm_or_si128(k, _mm_slli_epi16::<8>(_mm_sub_epi16(k, _mm_set1_epi16(1))));
+            *m = _mm_or_si128(
+                _mm_and_si128(ic, cift),
+                _mm_andnot_si128(ic, _mm_set1_epi8(-128)),
+            );
+            k = _mm_sub_epi16(k, _mm_set1_epi16(15));
+        }
+        g
+    }
+
+    /// `y` satırının sekiz sol kenar tahmini (16 bit şeritlerde).
+    #[inline]
+    #[target_feature(enable = "ssse3")]
+    fn satir(&self, buf: &[u8; TMP_LEN + 64], y: usize) -> __m128i {
+        let p = (TMP_BASE + self.bas) as usize - y;
+        let mut cift =
+            _mm_shuffle_epi8(mem::load_u8x16(mem::chunk::<u8, 16>(buf, p)), self.maske[0]);
+        for k in 1..self.n {
+            cift = _mm_or_si128(
+                cift,
+                _mm_shuffle_epi8(
+                    mem::load_u8x16(mem::chunk::<u8, 16>(buf, p + 15 * k)),
+                    self.maske[k],
+                ),
+            );
+        }
+        _mm_mulhrs_epi16(_mm_maddubs_epi16(cift, self.agirlik), _mm_set1_epi16(512))
+    }
+}
+
+/// z2'nin geniş blok gövdesi (`w ≥ 16`; `W = 8` ile `8×32`). Bu boylarda kenar yukarı örneklenmez
+/// (`w + h > 16`). `buf`: köşe `TMP_BASE`de, üst kenar yukarısında, sol kenar aşağısında.
+///
+/// Sol kenar çiftlerinin dizini satırla yalnız öteleme kadar değişir: çift dizinleri ve ağırlıklar
+/// sütun grubu başına bir kez kurulur, satır başına bir (dik açıda birkaç) yükleme ve bayt
+/// karıştırma yeter. `W` sütunluk şeritte satırlar üç aralığa ayrılır: tümü üst kenardan, karışık,
+/// tümü sol kenardan.
+#[inline]
+#[target_feature(enable = "ssse3")]
+pub(super) fn z2_genis<const W: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    buf: &[u8; TMP_LEN + 64],
+    width: usize,
+    height: usize,
+    dx: usize,
+    dy: usize,
+) {
+    let mul512 = _mm_set1_epi16(512);
+    let rampa = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let sakla = |dst: &mut [u8], at: usize, v: __m128i| {
+        if W == 8 {
+            mem::store_u8x8(mem::chunk_mut::<u8, 8>(dst, at), v);
+        } else {
+            mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, at), v);
+        }
+    };
+    let ust = |xpos: isize, x0: usize| -> __m128i {
+        let f = (xpos & 0x3e) as u8;
+        let ag = _mm_set1_epi16(i16::from_le_bytes([64 - f, f]));
+        let at = (TMP_BASE + (xpos >> 6)) as usize + x0;
+        let a = mem::load_u8x16(mem::chunk::<u8, 16>(buf, at));
+        let b = mem::load_u8x16(mem::chunk::<u8, 16>(buf, at + 1));
+        let lo = _mm_mulhrs_epi16(_mm_maddubs_epi16(_mm_unpacklo_epi8(a, b), ag), mul512);
+        let hi = if W == 8 {
+            lo
+        } else {
+            _mm_mulhrs_epi16(_mm_maddubs_epi16(_mm_unpackhi_epi8(a, b), ag), mul512)
+        };
+        _mm_packus_epi16(lo, hi)
+    };
+    // İlk `n` sütunun tümünü sol kenardan okuyan ilk satır: `x` sütunu ancak
+    // `dx·(y + 1) > 64·(x + 1)` iken soldan okur.
+    let ilk = |n: usize| ((64 * n) / dx).min(height);
+    for x0 in (0..width).step_by(W) {
+        let (karisik, sol) = (ilk(x0 + 1), ilk(x0 + W));
+        for y in 0..karisik {
+            let v = ust(64 - (dx * (y + 1)) as isize, x0);
+            sakla(dst, y * stride + x0, v);
+        }
+        if karisik == height {
+            continue;
+        }
+        let g0 = Z2SolGrup::yeni(x0, dy, height);
+        let g1 = if W == 8 {
+            g0
+        } else {
+            Z2SolGrup::yeni(x0 + 8, dy, height)
+        };
+        let sol_satir = |y: usize| -> __m128i {
+            let lo = g0.satir(buf, y);
+            _mm_packus_epi16(lo, if W == 8 { lo } else { g1.satir(buf, y) })
+        };
+        for y in karisik..sol {
+            let xpos = 64 - (dx * (y + 1)) as isize;
+            let n = -((xpos >> 6) + x0 as isize);
+            let m = _mm_cmpgt_epi8(_mm_set1_epi8(n as i8), rampa);
+            let v = _mm_or_si128(
+                _mm_and_si128(m, sol_satir(y)),
+                _mm_andnot_si128(m, ust(xpos, x0)),
+            );
+            sakla(dst, y * stride + x0, v);
+        }
+        for y in sol..height {
+            sakla(dst, y * stride + x0, sol_satir(y));
+        }
+    }
+}
+
 #[target_feature(enable = "ssse3")]
 fn ipred_z2_ssse3_giris(
     dst: &mut [u8],
@@ -1851,7 +2019,7 @@ fn ipred_z2_ssse3_giris(
 
     let base_inc_x = 1 + isize::from(upsample_above);
     let left = base - (1 + isize::from(upsample_left));
-    let mut xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
+    let xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
     if width <= 8 {
         // w ∈ {4, 8} (h 4'ün katı): 4×4 karolar, dört satır birlikte ([`z2_karo4_8`]).
         let ys = 1 + isize::from(upsample_left);
@@ -1879,93 +2047,7 @@ fn ipred_z2_ssse3_giris(
         }
         return;
     }
-    let shuf_inc1 = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
-    let mul512 = _mm_set1_epi16(512);
-
-    for y in 0..height {
-        let mut base_x = xpos >> 6;
-        let frac_x = (xpos & 0x3E) as i32;
-        let wpair_x =
-            _mm_set1_epi16(u16::from_le_bytes([(64 - frac_x) as u8, frac_x as u8]) as i16);
-        let mut ypos = ((y as isize) << (6 + u32::from(upsample_left))) - dy as isize;
-        let row = y * stride;
-
-        let mut x = 0;
-        while x + 8 <= width {
-            if base_x >= 0 {
-                // Bu 8 pikselin tamamı üst kenardan (`base_x >= 0`) gelir: SIMD hızlı yolu
-                let idx = (base + base_x) as usize;
-                let pairs = if base_inc_x == 1 {
-                    _mm_shuffle_epi8(mem::load_u8x16(mem::chunk::<u8, 16>(&buf, idx)), shuf_inc1)
-                } else {
-                    mem::load_u8x16(mem::chunk::<u8, 16>(&buf, idx))
-                };
-                let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pairs, wpair_x), mul512);
-                mem::store_u8x8(
-                    mem::chunk_mut::<u8, 8>(dst, row + x),
-                    _mm_packus_epi16(prod, prod),
-                );
-                base_x += 8 * base_inc_x;
-                ypos -= 8 * dy as isize;
-                x += 8;
-            } else if base_x + 7 * base_inc_x < 0 {
-                // 8 pikselin tamamı sol kenardan gelir: 8 çift ve 8 ağırlığı paketleyip `pmaddubsw`
-                let mut p_bytes = [0u8; 16];
-                let mut w_bytes = [0u8; 16];
-                for k in 0..8 {
-                    let by = ypos >> 6;
-                    let fy = (ypos & 0x3E) as u8;
-                    let l_idx = (left - by) as usize;
-                    p_bytes[2 * k] = buf[l_idx];
-                    p_bytes[2 * k + 1] = buf[l_idx - 1];
-                    w_bytes[2 * k] = 64 - fy;
-                    w_bytes[2 * k + 1] = fy;
-                    base_x += base_inc_x;
-                    ypos -= dy as isize;
-                }
-                let pv = mem::load_u8x16(&p_bytes);
-                let wv = mem::load_u8x16(&w_bytes);
-                let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pv, wv), mul512);
-                mem::store_u8x8(
-                    mem::chunk_mut::<u8, 8>(dst, row + x),
-                    _mm_packus_epi16(prod, prod),
-                );
-                x += 8;
-            } else {
-                // Geçiş bloğu (sol -> üst sınırı): 8 çifti birleştirip tek `pmaddubsw` ile hesapla
-                let mut p_bytes = [0u8; 16];
-                let mut w_bytes = [0u8; 16];
-                for k in 0..8 {
-                    if base_x >= 0 {
-                        let t_idx = (base + base_x) as usize;
-                        p_bytes[2 * k] = buf[t_idx];
-                        p_bytes[2 * k + 1] = buf[t_idx + 1];
-                        w_bytes[2 * k] = (64 - frac_x) as u8;
-                        w_bytes[2 * k + 1] = frac_x as u8;
-                    } else {
-                        let by = ypos >> 6;
-                        let fy = (ypos & 0x3E) as u8;
-                        let l_idx = (left - by) as usize;
-                        p_bytes[2 * k] = buf[l_idx];
-                        p_bytes[2 * k + 1] = buf[l_idx - 1];
-                        w_bytes[2 * k] = 64 - fy;
-                        w_bytes[2 * k + 1] = fy;
-                    }
-                    base_x += base_inc_x;
-                    ypos -= dy as isize;
-                }
-                let pv = mem::load_u8x16(&p_bytes);
-                let wv = mem::load_u8x16(&w_bytes);
-                let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pv, wv), mul512);
-                mem::store_u8x8(
-                    mem::chunk_mut::<u8, 8>(dst, row + x),
-                    _mm_packus_epi16(prod, prod),
-                );
-                x += 8;
-            }
-        }
-        xpos -= dx as isize;
-    }
+    z2_genis::<16>(dst, stride, &buf, width, height, dx as usize, dy as usize);
 }
 
 /// Z3: Sol kenar ters sırada (`rev_buf[k] = left_edge[-(1 + k)]`) düzleştirilip

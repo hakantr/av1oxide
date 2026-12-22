@@ -59,7 +59,7 @@ use crate::dsp::ipred::{
 // Kenar süzgeci / yukarı örnekleme: desteklenmeyen boylarda SSSE3 ve AVX512 yollarıyla ortak,
 // kesmesiz orta bölgesi vektörlenen biçime düşülür.
 use super::ipred_ssse3::{
-    filter_edge8, filter_edge8_yz, pencere32, upsample_edge8, upsample_edge8_yz,
+    filter_edge8, filter_edge8_yz, pencere32, upsample_edge8, upsample_edge8_yz, z2_genis,
 };
 use crate::dsp::ipred_tables::{DR_INTRA_DERIVATIVE, FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::mem;
@@ -1889,11 +1889,7 @@ pub(super) fn ipred_z2_avx2_giris(
     }
     buf[base as usize] = edge.bytes[edge.topleft];
 
-    let shuf_inc1 = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8);
-    let mul512 = _mm_set1_epi16(512);
-    let base_inc_x = 1 + isize::from(upsample_above);
-    let left = base - (1 + isize::from(upsample_left));
-    let mut xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
+    let xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
 
     // `w = 4` ve `h <= 16` olan `w = 8`: tüm kaynak çiftleri 32 baytlık pencerede (bkz.
     // [`z2_pencere_avx2`]); bayt bayt yığın tamponu ve iletim duraksaması yok.
@@ -1931,115 +1927,10 @@ pub(super) fn ipred_z2_avx2_giris(
         return;
     }
 
-    let shuf256 = _mm256_setr_epi8(
-        0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7,
-        7, 8,
-    );
-    let mul512_256 = _mm256_set1_epi16(512);
-    let base_inc_y = 1usize << u32::from(upsample_left);
-
-    let mut left_idx0 = [0u8; 64];
-    let mut left_w_bytes = [0u8; 128];
-    for col in 0..width {
-        let yp0 = -((col as isize + 1) * dy as isize);
-        let by0 = yp0 >> 6;
-        let fy = (yp0 & 0x3E) as u8;
-        left_idx0[col] = (left - by0) as u8;
-        left_w_bytes[2 * col] = 64 - fy;
-        left_w_bytes[2 * col + 1] = fy;
-    }
-
-    for y in 0..height {
-        let mut base_x = xpos >> 6;
-        let frac_x = (xpos & 0x3E) as u8;
-        let w16_x = u16::from_le_bytes([64 - frac_x, frac_x]) as i16;
-        let wpair_x = _mm_set1_epi16(w16_x);
-        let wpair_x256 = _mm256_set1_epi16(w16_x);
-        let y_off = y * base_inc_y;
-        let row = y * stride;
-
-        let mut x = 0;
-        while x + 8 <= width {
-            if base_x >= 0 {
-                if base_inc_x == 1 && x + 16 <= width {
-                    let idx = (base + base_x) as usize;
-                    let s0 = _mm256_permute4x64_epi64::<0x94>(mem::load_u8x32(
-                        mem::chunk::<u8, 32>(&buf, idx),
-                    ));
-                    let pairs = _mm256_shuffle_epi8(s0, shuf256);
-                    let prod =
-                        _mm256_mulhrs_epi16(_mm256_maddubs_epi16(pairs, wpair_x256), mul512_256);
-                    let packed = _mm256_permute4x64_epi64::<0xD8>(_mm256_packus_epi16(prod, prod));
-                    mem::store_u8x16(
-                        mem::chunk_mut::<u8, 16>(dst, row + x),
-                        _mm256_castsi256_si128(packed),
-                    );
-                    base_x += 16;
-                    x += 16;
-                } else {
-                    let idx = (base + base_x) as usize;
-                    let pairs = if base_inc_x == 1 {
-                        _mm_shuffle_epi8(
-                            mem::load_u8x16(mem::chunk::<u8, 16>(&buf, idx)),
-                            shuf_inc1,
-                        )
-                    } else {
-                        mem::load_u8x16(mem::chunk::<u8, 16>(&buf, idx))
-                    };
-                    let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pairs, wpair_x), mul512);
-                    mem::store_u8x8(
-                        mem::chunk_mut::<u8, 8>(dst, row + x),
-                        _mm_packus_epi16(prod, prod),
-                    );
-                    base_x += 8 * base_inc_x;
-                    x += 8;
-                }
-            } else if base_x + 7 * base_inc_x < 0 {
-                let mut p_bytes = [0u8; 16];
-                for k in 0..8 {
-                    let l_idx = usize::from(left_idx0[x + k]) - y_off;
-                    p_bytes[2 * k] = buf[l_idx];
-                    p_bytes[2 * k + 1] = buf[l_idx - 1];
-                }
-                let pv = mem::load_u8x16(&p_bytes);
-                let wv = mem::load_u8x16(mem::chunk::<u8, 16>(&left_w_bytes, 2 * x));
-                let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pv, wv), mul512);
-                mem::store_u8x8(
-                    mem::chunk_mut::<u8, 8>(dst, row + x),
-                    _mm_packus_epi16(prod, prod),
-                );
-                base_x += 8 * base_inc_x;
-                x += 8;
-            } else {
-                let mut p_bytes = [0u8; 16];
-                let mut w_bytes = [0u8; 16];
-                for k in 0..8 {
-                    if base_x >= 0 {
-                        let t_idx = (base + base_x) as usize;
-                        p_bytes[2 * k] = buf[t_idx];
-                        p_bytes[2 * k + 1] = buf[t_idx + 1];
-                        w_bytes[2 * k] = 64 - frac_x;
-                        w_bytes[2 * k + 1] = frac_x;
-                    } else {
-                        let l_idx = usize::from(left_idx0[x + k]) - y_off;
-                        p_bytes[2 * k] = buf[l_idx];
-                        p_bytes[2 * k + 1] = buf[l_idx - 1];
-                        w_bytes[2 * k] = left_w_bytes[2 * (x + k)];
-                        w_bytes[2 * k + 1] = left_w_bytes[2 * (x + k) + 1];
-                    }
-                    base_x += base_inc_x;
-                }
-                let pv = mem::load_u8x16(&p_bytes);
-                let wv = mem::load_u8x16(&w_bytes);
-                let prod = _mm_mulhrs_epi16(_mm_maddubs_epi16(pv, wv), mul512);
-                mem::store_u8x8(
-                    mem::chunk_mut::<u8, 8>(dst, row + x),
-                    _mm_packus_epi16(prod, prod),
-                );
-                x += 8;
-            }
-        }
-        xpos -= dx as isize;
+    if width == 8 {
+        z2_genis::<8>(dst, stride, &buf, width, height, dx as usize, dy as usize);
+    } else {
+        z2_genis::<16>(dst, stride, &buf, width, height, dx as usize, dy as usize);
     }
 }
 
