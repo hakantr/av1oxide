@@ -2259,6 +2259,184 @@ pub(super) fn z2_hazirla_16<K: Kenar16>(
     z.dy = dy;
 }
 
+/// Küçük z2 hazırlığının (`w, h ∈ {4, 8}`) kenar penceresi: köşeden 8 örnek geri, 9 örnek ileri.
+const KUCUK_KENAR: usize = 34;
+
+/// [`z2_hazirla_16`]'nın SSSE3 / AVX2 girişi: `w, h ∈ {4, 8}` ve pencere kenar diliminin içindeyse
+/// [`z2_hazirla_kucuk16`], değilse genel yol.
+#[target_feature(enable = "ssse3")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn z2_hazirla_16_ssse3(
+    z: &mut Z2Hazirlik,
+    edge: Edge<'_>,
+    width: usize,
+    height: usize,
+    angle: usize,
+    max_width: usize,
+    max_height: usize,
+    bitdepth_max: u16,
+) {
+    if width <= 8
+        && height <= 8
+        && let Some(p) = edge
+            .topleft
+            .checked_sub(16)
+            .and_then(|o| edge.bytes.get(o..))
+            .and_then(|b| b.first_chunk::<KUCUK_KENAR>())
+    {
+        let sekiz = (width == 8, height == 8);
+        return z2_hazirla_kucuk16(z, p, sekiz, angle, max_width, max_height, bitdepth_max);
+    }
+    z2_hazirla_16::<Ssse3Kenar16>(
+        z,
+        edge,
+        width,
+        height,
+        angle,
+        max_width,
+        max_height,
+        bitdepth_max,
+    );
+}
+
+/// `w, h ∈ {4, 8}` (`sekiz`: 8 mi) için [`z2_hazirla_16`] ile aynı tampon ve adımlar. Kenar tek
+/// pencereden (`p[16]` köşe) okunur, sınır bir kez denetlenir. Yazma sırası sol, üst, köşedir:
+/// sekiz kelimelik saklamaların fazlası sonraki yazımın altında kalır ya da okunmayan bölgededir
+/// (üst okuma dizini en çok `w`, yukarı örneklemede `2w`).
+#[target_feature(enable = "ssse3")]
+fn z2_hazirla_kucuk16(
+    z: &mut Z2Hazirlik,
+    p: &[u8; KUCUK_KENAR],
+    sekiz: (bool, bool),
+    angle: usize,
+    max_width: usize,
+    max_height: usize,
+    bitdepth_max: u16,
+) {
+    const TB: usize = TMP_BASE as usize;
+    let boy = |s: bool| if s { 8usize } else { 4 };
+    let (width, height) = (boy(sekiz.0), boy(sekiz.1));
+    let base_angle = angle & 511;
+    let is_sm = ((angle >> 9) & 1) != 0;
+    let enable = (angle >> 10) != 0;
+    let (ust_aci, sol_aci) = (base_angle - 90, 180 - base_angle);
+    let mut dy = DR_INTRA_DERIVATIVE[ust_aci >> 1] as isize;
+    let mut dx = DR_INTRA_DERIVATIVE[sol_aci >> 1] as isize;
+    let wh = width + height;
+    z.upsample_left = enable && get_upsample(wh, sol_aci, is_sm);
+    z.upsample_above = enable && get_upsample(wh, ust_aci, is_sm);
+    let guc = |aci: usize| {
+        if enable {
+            get_filter_strength(wh, aci, is_sm)
+        } else {
+            0
+        }
+    };
+    let buffer = &mut z.buffer;
+    let yuk = |at: usize| mem::load_u8x16(mem::chunk::<u8, 16>(p, at));
+    let sec = |v: __m128i, m: &[u8; 16]| _mm_shuffle_epi8(v, mem::load_u8x16(m));
+
+    let sol_at = 16 - 2 * height;
+    let (s0, s1) = (yuk(sol_at), yuk(sol_at + 2));
+    let sag = &UST_KAYDIR[usize::from(sekiz.1)][0];
+    if z.upsample_left {
+        let f = ara_ornek16(sec(s0, &ALT_KAYDIR[0]), s0, s1, sec(s1, sag), bitdepth_max);
+        mem::store_i16x8(
+            mem::chunk_mut(buffer, TB - 2 * height),
+            _mm_unpacklo_epi16(s0, f),
+        );
+        if sekiz.1 {
+            mem::store_i16x8(mem::chunk_mut(buffer, TB - 8), _mm_unpackhi_epi16(s0, f));
+        }
+        dy <<= 1;
+    } else {
+        let g = guc(sol_aci);
+        let v = if g > 0 {
+            suz_kucuk16(
+                sec(s0, &ALT_KAYDIR[0]),
+                s0,
+                s1,
+                g,
+                height.saturating_sub(max_height),
+                height,
+            )
+        } else {
+            s0
+        };
+        mem::store_i16x8(mem::chunk_mut(buffer, TB - height), v);
+    }
+
+    let (u0, u1) = (yuk(16), yuk(18));
+    let sag = &UST_KAYDIR[usize::from(sekiz.0)][0];
+    if z.upsample_above {
+        let f = ara_ornek16(sec(u0, &ALT_KAYDIR[0]), u0, u1, sec(u1, sag), bitdepth_max);
+        mem::store_i16x8(mem::chunk_mut(buffer, TB), _mm_unpacklo_epi16(u0, f));
+        if sekiz.0 {
+            mem::store_i16x8(mem::chunk_mut(buffer, TB + 8), _mm_unpackhi_epi16(u0, f));
+        }
+        buffer[TB + 2 * width] = read_px_16(p, 16 + 2 * width);
+        dx <<= 1;
+    } else {
+        let g = guc(ust_aci);
+        let v = if g > 0 {
+            suz_kucuk16(u0, u1, sec(u1, sag), g, 0, width.min(max_width))
+        } else {
+            u1
+        };
+        mem::store_i16x8(mem::chunk_mut(buffer, TB + 1), v);
+    }
+    buffer[TB] = read_px_16(p, 16);
+    z.dx = dx;
+    z.dy = dy;
+}
+
+/// Yukarı örneklemenin ara değeri `(9 (b + c) − a − d + 8) >> 4`, `[0, bitdepth_max]`'a kırpılmış
+/// (türetim: [`upsample_edge16_ssse3`]).
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn ara_ornek16(a: __m128i, b: __m128i, c: __m128i, d: __m128i, bitdepth_max: u16) -> __m128i {
+    let bc = _mm_add_epi16(b, c);
+    let x = _mm_sub_epi16(bc, _mm_add_epi16(a, d));
+    let f = _mm_add_epi16(_mm_add_epi16(bc, _mm_srai_epi16::<3>(x)), _mm_set1_epi16(1));
+    _mm_min_epi16(
+        _mm_max_epi16(_mm_srai_epi16::<1>(f), _mm_setzero_si128()),
+        _mm_set1_epi16(bitdepth_max as i16),
+    )
+}
+
+/// Küçük kenarın süzgeci: `w + h ≤ 16` iken [`get_filter_strength`] en çok 2 verir, yani iki dış
+/// dokunuş (güç 3) yoktur. `[alt, ust)` dışındaki örnekler merkezden kopyalanır.
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn suz_kucuk16(
+    a1: __m128i,
+    orta: __m128i,
+    b1: __m128i,
+    guc: usize,
+    alt: usize,
+    ust: usize,
+) -> __m128i {
+    debug_assert!(guc == 1 || guc == 2);
+    let yan = _mm_add_epi16(a1, b1);
+    // Ağırlıklar /16: [4 8 4], [5 6 5].
+    let toplam = if guc == 1 {
+        _mm_slli_epi16::<2>(_mm_add_epi16(yan, _mm_add_epi16(orta, orta)))
+    } else {
+        _mm_add_epi16(
+            _mm_mullo_epi16(yan, _mm_set1_epi16(5)),
+            _mm_mullo_epi16(orta, _mm_set1_epi16(6)),
+        )
+    };
+    let v = _mm_srli_epi16::<4>(_mm_add_epi16(toplam, _mm_set1_epi16(8)));
+    let i = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+    let m = _mm_and_si128(
+        _mm_cmpgt_epi16(i, _mm_set1_epi16(alt as i16 - 1)),
+        _mm_cmpgt_epi16(_mm_set1_epi16(ust as i16), i),
+    );
+    blend_ssse3(orta, v, m)
+}
+
 fn ipred_z2_16bpc_ssse3(
     dst: &mut [u8],
     dst_stride: usize,
@@ -2317,7 +2495,7 @@ fn ipred_z2_16bpc_ssse3_giris(
     bitdepth_max: u16,
 ) {
     let mut z = Z2Hazirlik::yeni();
-    z2_hazirla_16::<Ssse3Kenar16>(
+    z2_hazirla_16_ssse3(
         &mut z,
         edge,
         width,
