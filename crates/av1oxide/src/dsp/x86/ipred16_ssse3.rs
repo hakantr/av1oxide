@@ -37,9 +37,9 @@
 use core::arch::x86_64::{
     __m128i, _mm_abs_epi16, _mm_add_epi16, _mm_add_epi32, _mm_alignr_epi8, _mm_and_si128,
     _mm_andnot_si128, _mm_bsrli_si128, _mm_cmpeq_epi16, _mm_cmpgt_epi8, _mm_cmpgt_epi16,
-    _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_extract_epi16, _mm_hadd_epi32, _mm_madd_epi16,
-    _mm_max_epi16, _mm_min_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128, _mm_packs_epi32,
-    _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi8, _mm_setr_epi16,
+    _mm_cvtsi64_si128, _mm_cvtsi128_si32, _mm_cvtsi128_si64, _mm_extract_epi16, _mm_hadd_epi32,
+    _mm_madd_epi16, _mm_max_epi16, _mm_min_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128,
+    _mm_packs_epi32, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi8, _mm_setr_epi16,
     _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16,
     _mm_srai_epi16, _mm_srai_epi32, _mm_srli_epi16, _mm_sub_epi16, _mm_unpackhi_epi8,
     _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
@@ -562,6 +562,47 @@ macro_rules! pencere16_sec {
     }};
 }
 
+/// `i → clamp(i + ek, 0, son)` (`i < 8`) kelime dizinlerinin `pshufb` maskesi.
+const fn kelime_kaydir(ek: isize, son: isize) -> [u8; 16] {
+    let mut m = [0u8; 16];
+    let mut i = 0;
+    while i < 8 {
+        let mut k = i as isize + ek;
+        if k < 0 {
+            k = 0;
+        }
+        if k > son {
+            k = son;
+        }
+        m[2 * i] = 2 * k as u8;
+        m[2 * i + 1] = 2 * k as u8 + 1;
+        i += 1;
+    }
+    m
+}
+
+/// Alt uçta tekrar: `max(i − 1, 0)`, `max(i − 2, 0)`.
+static ALT_KAYDIR: [[u8; 16]; 2] = [kelime_kaydir(-1, 7), kelime_kaydir(-2, 7)];
+/// Üst uçta tekrar, `[n = 4 | n = 8]`: `min(i + 1, n − 1)`, `min(i + 2, n − 1)`.
+static UST_KAYDIR: [[[u8; 16]; 2]; 2] = [
+    [kelime_kaydir(1, 3), kelime_kaydir(2, 3)],
+    [kelime_kaydir(1, 7), kelime_kaydir(2, 7)],
+];
+
+/// `v`'nin ilk dört kelimesini `out[at..at + 4]`'e tek 8 baytlık saklamayla yazar.
+macro_rules! yaz16_dort {
+    ($out:expr, $at:expr, $v:expr) => {{
+        let b = _mm_cvtsi128_si64($v).to_le_bytes();
+        let d = mem::chunk_mut::<i16, 4>($out, $at);
+        *d = [
+            i16::from_le_bytes([b[0], b[1]]),
+            i16::from_le_bytes([b[2], b[3]]),
+            i16::from_le_bytes([b[4], b[5]]),
+            i16::from_le_bytes([b[6], b[7]]),
+        ];
+    }};
+}
+
 /// `v`'nin ilk `n` kelimesini `out[at..at + n]`'e yazar (`n ≥ 8` ise tam 8); daha fazlası yazılmaz.
 /// Makro: SSSE3 gövdelerine satır içi açılır.
 macro_rules! yaz16_kismi {
@@ -664,6 +705,56 @@ fn filter_edge16_ssse3(
         .map_or(0, |v| v.min(sz))
         .max(copy_end);
     let base = edge.topleft as isize + 2 * in_base;
+    // Küçük kenar (4 / 8 örnek; z2'nin üst ve sol kenarı): bütün dokunuşlar iki komşu 16 baytlık
+    // yüklemeden sabit karıştırmayla kurulur. `from` 0 ya da −1 (köşe girdide), `to` `sz` ya da
+    // `sz + 1` (köşe girdinin sonunda).
+    if (sz == 4 || sz == 8)
+        && (from == 0 || from == -1)
+        && (to == sz as isize || to == sz as isize + 1)
+    {
+        let bas = base as usize;
+        if base >= 2 && bas + 18 <= edge.bytes.len() {
+            let yuk = |at: usize| mem::load_u8x16(mem::chunk::<u8, 16>(edge.bytes, at));
+            let sec = |v: __m128i, m: &[u8; 16]| _mm_shuffle_epi8(v, mem::load_u8x16(m));
+            let ust = &UST_KAYDIR[usize::from(sz == 8)];
+            let orta = yuk(bas);
+            let (a2, a1) = if from == -1 {
+                let m = yuk(bas - 2);
+                (sec(m, &ALT_KAYDIR[0]), m)
+            } else {
+                (sec(orta, &ALT_KAYDIR[1]), sec(orta, &ALT_KAYDIR[0]))
+            };
+            let (b1, b2) = if to == sz as isize {
+                (sec(orta, &ust[0]), sec(orta, &ust[1]))
+            } else {
+                let p = yuk(bas + 2);
+                (p, sec(p, &ust[0]))
+            };
+            let mut t = _mm_add_epi16(
+                _mm_mullo_epi16(orta, _mm_set1_epi16(k[2])),
+                _mm_mullo_epi16(_mm_add_epi16(a1, b1), _mm_set1_epi16(k[1])),
+            );
+            if k[0] != 0 {
+                let u = _mm_mullo_epi16(_mm_add_epi16(a2, b2), _mm_set1_epi16(k[0]));
+                t = _mm_add_epi16(t, u);
+            }
+            let mut v = _mm_srli_epi16::<4>(_mm_add_epi16(t, _mm_set1_epi16(8)));
+            if copy_end != 0 || filter_end != sz {
+                let i = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+                let m = _mm_and_si128(
+                    _mm_cmpgt_epi16(i, _mm_set1_epi16(copy_end as i16 - 1)),
+                    _mm_cmpgt_epi16(_mm_set1_epi16(filter_end as i16), i),
+                );
+                v = blend_ssse3(orta, v, m);
+            }
+            if sz == 8 {
+                mem::store_i16x8(mem::chunk_mut(out, 0), v);
+            } else {
+                yaz16_dort!(out, 0, v);
+            }
+            return;
+        }
+    }
     let (w0, w1, w2) = (
         _mm_set1_epi16(k[0]),
         _mm_set1_epi16(k[1]),
@@ -742,6 +833,28 @@ fn upsample_edge16_ssse3(
     let z = _mm_setzero_si128();
     let bir = _mm_set1_epi16(1);
     let mx = _mm_set1_epi16(bitdepth_max as i16);
+    // Küçük kenar (z2: 4 / 8 örnek + köşe): dört dokunuş iki komşu yüklemeden sabit
+    // karıştırmayla, `2·sz` kelime tam saklamalarla, son özgün örnek ayrı yazılır.
+    let sz = hsz - 1;
+    if (sz == 4 || sz == 8) && from == 0 && to == hsz as isize {
+        let bas = base as usize;
+        if base >= 0 && bas + 18 <= edge.bytes.len() {
+            let b = mem::load_u8x16(mem::chunk::<u8, 16>(edge.bytes, bas));
+            let c = mem::load_u8x16(mem::chunk::<u8, 16>(edge.bytes, bas + 2));
+            let a = _mm_shuffle_epi8(b, mem::load_u8x16(&ALT_KAYDIR[0]));
+            let d = _mm_shuffle_epi8(c, mem::load_u8x16(&UST_KAYDIR[usize::from(sz == 8)][0]));
+            let bc = _mm_add_epi16(b, c);
+            let x = _mm_sub_epi16(bc, _mm_add_epi16(a, d));
+            let f = _mm_add_epi16(_mm_add_epi16(bc, _mm_srai_epi16::<3>(x)), bir);
+            let f = _mm_min_epi16(_mm_max_epi16(_mm_srai_epi16::<1>(f), z), mx);
+            mem::store_i16x8(mem::chunk_mut(out, 0), _mm_unpacklo_epi16(b, f));
+            if sz == 8 {
+                mem::store_i16x8(mem::chunk_mut(out, 8), _mm_unpackhi_epi16(b, f));
+            }
+            out[2 * sz] = read_edge_16(edge, in_base + sz as isize) as i16;
+            return;
+        }
+    }
     macro_rules! yarim {
         ($k0:expr) => {{
             let Some((e0, e1)) = pencere16!(edge.bytes, base, $k0, from, to) else {
