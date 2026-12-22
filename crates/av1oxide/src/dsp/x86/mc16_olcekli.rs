@@ -202,9 +202,9 @@ fn sirala8(t: __m256i) -> __m128i {
 }
 
 /// Bir sütun dörtlüsünün satırdan okuduğu bayt: 4 ikili × 4 bayt adım + 16 baytlık son pencere.
-const PENCERE: usize = 28;
+pub(super) const PENCERE: usize = 28;
 /// [`dolgulu_satir`] tamponu: en geniş satır (`2 · 127 + 8` piksel) + pencere payı.
-const DOLGULU: usize = 2 * (2 * 128 + 8) + PENCERE;
+pub(super) const DOLGULU: usize = 2 * (2 * 128 + 8) + PENCERE;
 
 /// Yatay 8-tap için bir sütun dörtlüsünün satırdan bağımsız okuma düzeni.
 #[derive(Clone, Copy)]
@@ -271,7 +271,7 @@ impl Sekizli {
 /// kopyası; dolgu pikselleri maskeyle sonuca girmez.
 #[cold]
 #[inline(never)]
-fn dolgulu_satir(src: &[u8], taban: usize) -> [u8; DOLGULU] {
+pub(super) fn dolgulu_satir(src: &[u8], taban: usize) -> [u8; DOLGULU] {
     let mut t = [0u8; DOLGULU];
     let kalan = &src[taban..];
     let n = kalan.len().min(DOLGULU);
