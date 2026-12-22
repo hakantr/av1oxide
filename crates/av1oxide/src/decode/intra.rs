@@ -1737,6 +1737,16 @@ fn reset_context(ctx: &mut BlockContext, keyframe: bool) {
     }
 }
 
+/// [`Blocks`]un kareler arası yeniden kullanılan yığın tamponları. Sol bağlam dizileri her karo
+/// satırında sıfırlandığından havuzda tutulmaz: kare başına ~2 KB'lık taşımalar yalnız üç `Vec`
+/// başlığına iner.
+#[derive(Default)]
+struct BlokTamponlari {
+    above: Vec<BlockContext>,
+    above_pal: Vec<[Palette; 32]>,
+    above_pal_uv_sz: Vec<[u8; 32]>,
+}
+
 /// Blok bağlamları + renk önbellekleri (dav1d `f->a`, `t->l`, `t->al_pal`).
 struct Blocks {
     above: Vec<BlockContext>,
@@ -1750,23 +1760,24 @@ struct Blocks {
 impl Blocks {
     #[cfg(test)]
     fn new(columns: usize, tile_rows: usize, butce: &Butce) -> Result<Self> {
-        Self::new_with_reuse(columns, tile_rows, None, butce)
+        Self::new_with_reuse(columns, tile_rows, BlokTamponlari::default(), butce)
     }
 
     fn new_with_reuse(
         columns: usize,
         tile_rows: usize,
-        old: Option<Self>,
+        old: BlokTamponlari,
         butce: &Butce,
     ) -> Result<Self> {
         // dav1d `decode.c:2794`: above bağlamı `sb128w * tiling.rows` kadardır —
         // **her tile satırı** ayrı above bağlamı bölgesi kullanır
         // (`decode.c:2651` `t->a = f->a + col_sb128_start + tile_row * f->sb128w`).
         let columns = columns.max(1) * tile_rows.max(1);
-        let (old_above, old_pal, old_uv) = match old {
-            Some(o) => (o.above, o.above_pal, o.above_pal_uv_sz),
-            None => (Vec::new(), Vec::new(), Vec::new()),
-        };
+        let BlokTamponlari {
+            above: old_above,
+            above_pal: old_pal,
+            above_pal_uv_sz: old_uv,
+        } = old;
         // Üç tamponun defter kaydı tek işlemde ([`Butce::toplu`]).
         let parcalar = [
             dizi_bayti::<BlockContext>(columns),
@@ -1788,6 +1799,15 @@ impl Blocks {
             left_pal: [[[0u16; 8]; 3]; 32],
             left_pal_uv_sz: [0u8; 32],
         })
+    }
+
+    /// Kareler arası yeniden kullanılacak tamponları çıkarır (geride boş `Vec`ler kalır).
+    fn tamponlari_al(&mut self) -> BlokTamponlari {
+        BlokTamponlari {
+            above: core::mem::take(&mut self.above),
+            above_pal: core::mem::take(&mut self.above_pal),
+            above_pal_uv_sz: core::mem::take(&mut self.above_pal_uv_sz),
+        }
     }
 
     fn new_empty() -> Self {
@@ -1901,6 +1921,33 @@ struct McGeo<'a> {
     /// Referans düzlemi tamamlandı (`data` tüm düzlem). Tamamlanmamış (ilerlemeli) referansta sık
     /// yol kapalıdır (`ok == false`): bloklar `mc_block_genel`e düşer ve orada satır beklenir.
     tam: bool,
+}
+
+impl McGeo<'_> {
+    /// Referans yok ([`Default`] ile aynı değer; sabit olduğundan kare kurulumunda ara kopya yok).
+    const BOS: Self = Self {
+        data: &[],
+        w: 0,
+        h: 0,
+        stride: 0,
+        mmx: 0,
+        mmy: 0,
+        shx: 0,
+        shy: 0,
+        hm: 0,
+        vm: 0,
+        sx3: 0,
+        sy3: 0,
+        bpp: 0,
+        ok: false,
+        kaynak8: false,
+        hizli8: false,
+        hizli16: false,
+        kaynak16: false,
+        uv_ayni: false,
+        hizli: false,
+        tam: false,
+    };
 }
 
 /// Referanslardan biri tamamlanmamışsa (`mc_avail != i32::MAX`) `true`.
@@ -2758,11 +2805,12 @@ impl Scratch {
     }
 }
 
-/// Kareler arası geçici çalışma tamponları paketi (`F8b-1` / `4.A.1`).
+/// Kareler arası geçici çalışma tamponları paketi (`F8b-1` / `4.A.1`). Yalnız yığın tamponlarının
+/// başlıklarını tutar; karede yeniden kurulan satır içi diziler buraya taşınmaz.
 #[derive(Default)]
 struct WorkFrameBufs {
-    lf: Option<crate::decode::loopfilter::LfFrame>,
-    blocks: Option<Blocks>,
+    lf: crate::decode::loopfilter::LfTamponlari,
+    blocks: BlokTamponlari,
     cdef_state: Option<crate::decode::cdef::CdefState>,
     lr_mask: Vec<[[crate::decode::lr::LrUnit; 4]; 3]>,
     scratch: Option<Scratch>,
@@ -4383,7 +4431,7 @@ impl<'a> Dec<'a> {
             && usize::from(hdr.tiling.row_start_sb[usize::from(hdr.tiling.rows)]) * sb_step >= bh;
         let need_refmvs =
             !matches!(hdr.frame_type, FrameType::Key | FrameType::Intra) || hdr.allow_intrabc;
-        let old_lf = work_bufs.lf.take();
+        let old_lf = core::mem::take(&mut work_bufs.lf);
         let lf = if hdr.loopfilter.level_y[0] != 0 || hdr.loopfilter.level_y[1] != 0 {
             Some(crate::decode::loopfilter::LfFrame::new_with_reuse(
                 hdr,
@@ -4409,7 +4457,7 @@ impl<'a> Dec<'a> {
             Blocks::new_with_reuse(
                 sb128w,
                 usize::from(hdr.tiling.rows),
-                work_bufs.blocks.take(),
+                core::mem::take(&mut work_bufs.blocks),
                 butce,
             )?
         };
@@ -4505,7 +4553,7 @@ impl<'a> Dec<'a> {
                 refmvs,
                 tools: ToolCounts::default(),
             },
-            baglam::McDurum::bos(),
+            baglam::McDurum::BOS,
         ));
         // Above bağlamları kare başında sıfırlanır (`reset_context`).
         let keyframe = matches!(hdr.frame_type, FrameType::Key | FrameType::Intra);
@@ -14731,16 +14779,22 @@ pub(crate) fn decode_frame(
     {
         buf_pool.put_segmap_vec(v, has_limit);
     }
-    work_bufs.lf = dec.lf.take();
+    work_bufs.lf = dec
+        .lf
+        .as_mut()
+        .map(crate::decode::loopfilter::LfFrame::tamponlari_al)
+        .unwrap_or_default();
+    if !dec.blocks.above.is_empty() {
+        work_bufs.blocks = dec.blocks.tamponlari_al();
+    }
     if let Some(lr) = dec.lr.take() {
         work_bufs.lr_mask = lr.mask;
     }
     // Çözücü sökülür: tamponlar yuvadan alan alan taşınır (bütün yapı kopyalanmaz).
     let Some(Dec {
-        blocks,
         cdef_state,
         scratch,
-        refmvs,
+        refmvs: RefMvs { grid, rp_proj, .. },
         segmap,
         refpoc,
         bh,
@@ -14752,17 +14806,14 @@ pub(crate) fn decode_frame(
     else {
         return Err(Error::InvalidState("kare çözücü yuvası boş"));
     };
-    if !blocks.above.is_empty() {
-        work_bufs.blocks = Some(blocks);
-    }
     work_bufs.cdef_state = Some(cdef_state);
     if !scratch.emu_edge.is_empty() {
         work_bufs.scratch = Some(scratch);
     }
-    if !refmvs.grid.is_empty() {
-        work_bufs.refmvs_grid = refmvs.grid;
+    if !grid.is_empty() {
+        work_bufs.refmvs_grid = grid;
     }
-    if let Ok(rp) = Arc::try_unwrap(refmvs.rp_proj) {
+    if let Ok(rp) = Arc::try_unwrap(rp_proj) {
         work_bufs.refmvs_rp_proj = rp;
     }
     buf_pool.put_work_bufs(work_bufs, has_limit);
@@ -15026,7 +15077,7 @@ fn boru_hatti_coz(
             ss_hor,
             ss_ver,
             dec.sb128,
-            golge_bufs.lf.take(),
+            core::mem::take(&mut golge_bufs.lf),
             butce,
             true,
         )?)
@@ -15199,7 +15250,10 @@ fn boru_hatti_coz(
     for v in g.pic.data {
         buf_pool.put_u8_vec(v, has_limit);
     }
-    golge_bufs.lf = g.lf;
+    golge_bufs.lf =
+        g.lf.as_mut()
+            .map(LfFrame::tamponlari_al)
+            .unwrap_or_default();
     golge_bufs.cdef_state = Some(g.cdef);
     if let Some(l) = g.lr {
         golge_bufs.lr_mask = l.mask;
@@ -18308,7 +18362,8 @@ mod tests {
         h.tiling.rows = 3;
         for skip_grid_fill in [false, true] {
             let b = Butce::yeni(None, 0);
-            let lf = LfFrame::new_with_reuse(&h, 50, 18, 1, 1, false, None, &b, skip_grid_fill)
+            let eski = crate::decode::loopfilter::LfTamponlari::default();
+            let lf = LfFrame::new_with_reuse(&h, 50, 18, 1, 1, false, eski, &b, skip_grid_fill)
                 .expect("LfFrame");
             let gercek = bayt(&lf.level[..])
                 + bayt(&lf.sbm[..])

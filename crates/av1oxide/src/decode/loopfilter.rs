@@ -268,6 +268,18 @@ pub(crate) struct LfSatir {
     pub(crate) sbm: Vec<Av1Filter>,
 }
 
+/// [`LfFrame`]in kareler arası yeniden kullanılan yığın tamponları (geometri ve eşik tablosu her
+/// karede yeniden kurulur, havuzda tutulmaz).
+#[derive(Default)]
+pub(crate) struct LfTamponlari {
+    level: Vec<[u8; 4]>,
+    sbm: Vec<Av1Filter>,
+    tx_right_y: Vec<u8>,
+    tx_right_uv: Vec<u8>,
+    row_lpf_y: Vec<[u8; 32]>,
+    row_lpf_uv: Vec<[u8; 32]>,
+}
+
 /// Deblocking kare durumu: seviye önbelleği, kenar maskeleri, tile bağlamları.
 pub(crate) struct LfFrame {
     pub bw: usize,
@@ -323,7 +335,8 @@ impl LfFrame {
         sb128: bool,
         butce: &crate::frame::butce::Butce,
     ) -> crate::error::Result<Self> {
-        Self::new_with_reuse(hdr, bw, bh, ss_hor, ss_ver, sb128, None, butce, false)
+        let bos = LfTamponlari::default();
+        Self::new_with_reuse(hdr, bw, bh, ss_hor, ss_ver, sb128, bos, butce, false)
     }
 
     /// Havuzdan geri dönüştürülmüş `old` varsa kapasiteleri eşleştiğinde yeniden
@@ -341,7 +354,7 @@ impl LfFrame {
         ss_hor: usize,
         ss_ver: usize,
         sb128: bool,
-        old: Option<Self>,
+        old: LfTamponlari,
         butce: &crate::frame::butce::Butce,
         skip_grid_fill: bool,
     ) -> crate::error::Result<Self> {
@@ -351,24 +364,14 @@ impl LfFrame {
         let n_cols = usize::from(hdr.tiling.cols);
         let n_rows = usize::from(hdr.tiling.rows);
         let sb128w = (bw + 31) >> 5;
-        let (old_level, old_try, old_truv, old_rly, old_rluv, old_sbm) = match old {
-            Some(o) => (
-                o.level,
-                o.tx_right_y,
-                o.tx_right_uv,
-                o.row_lpf_y,
-                o.row_lpf_uv,
-                o.sbm,
-            ),
-            None => (
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-                Vec::new(),
-            ),
-        };
+        let LfTamponlari {
+            level: old_level,
+            sbm: old_sbm,
+            tx_right_y: old_try,
+            tx_right_uv: old_truv,
+            row_lpf_y: old_rly,
+            row_lpf_uv: old_rluv,
+        } = old;
         let n_level = bw * (bh + 1);
         let n_sbm = sb128w * ((bh + 31) >> 5);
         let n_try = n_cols * align_h;
@@ -434,6 +437,18 @@ impl LfFrame {
                 hdr.loopfilter.level_v,
             ],
         })
+    }
+
+    /// Kareler arası yeniden kullanılacak tamponları çıkarır (geride boş `Vec`ler kalır).
+    pub(crate) fn tamponlari_al(&mut self) -> LfTamponlari {
+        LfTamponlari {
+            level: core::mem::take(&mut self.level),
+            sbm: core::mem::take(&mut self.sbm),
+            tx_right_y: core::mem::take(&mut self.tx_right_y),
+            tx_right_uv: core::mem::take(&mut self.tx_right_uv),
+            row_lpf_y: core::mem::take(&mut self.row_lpf_y),
+            row_lpf_uv: core::mem::take(&mut self.row_lpf_uv),
+        }
     }
 
     /// Paralel işçi başlatması için tahsissiz (0 bayt) üst-veri şablonu.

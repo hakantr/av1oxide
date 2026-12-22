@@ -132,13 +132,11 @@ pub(super) struct McDurum<'a> {
 
 impl<'a> McDurum<'a> {
     /// Referans yok (intra kare).
-    pub(super) fn bos() -> Self {
-        Self {
-            geo: [[McGeo::default(); 3]; 7],
-            avail: [[i32::MAX; 3]; 7],
-            ilerlemeli: false,
-        }
-    }
+    pub(super) const BOS: Self = Self {
+        geo: [[McGeo::BOS; 3]; 7],
+        avail: [[i32::MAX; 3]; 7],
+        ilerlemeli: false,
+    };
 
     /// Kare bağlamının referanslarından (şu anki yayın anlık görüntüsüyle).
     pub(super) fn kur(kare: &KareBaglami<'a>) -> Self {

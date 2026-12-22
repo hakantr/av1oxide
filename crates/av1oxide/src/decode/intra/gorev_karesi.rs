@@ -951,7 +951,7 @@ impl<'g> KareGrafigi<'g, '_> {
                 ),
                 tools: isi.tools,
             },
-            McDurum::bos(),
+            McDurum::BOS,
         );
         if isi.kd.is_none() {
             let cdf = Box::new((*self.cdf_in.al()?).clone());
