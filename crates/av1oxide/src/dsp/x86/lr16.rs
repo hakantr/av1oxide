@@ -26,11 +26,13 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m256i, _mm_adds_epi16, _mm_max_epi16, _mm_min_epi16, _mm_packs_epi32, _mm_setzero_si128,
-    _mm256_add_epi32, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_madd_epi16,
-    _mm256_max_epi16, _mm256_min_epi16, _mm256_mullo_epi32, _mm256_packs_epi32, _mm256_set1_epi16,
-    _mm256_set1_epi32, _mm256_setzero_si256, _mm256_srai_epi32, _mm256_srli_epi32,
-    _mm256_sub_epi32, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
+    __m256i, _mm256_add_epi16, _mm256_add_epi32, _mm256_adds_epi16, _mm256_blend_epi16,
+    _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_madd_epi16, _mm256_max_epi16,
+    _mm256_min_epi16, _mm256_mulhi_epu16, _mm256_mulhrs_epi16, _mm256_mullo_epi16,
+    _mm256_mullo_epi32, _mm256_packs_epi32, _mm256_permute2x128_si256, _mm256_set1_epi16,
+    _mm256_set1_epi32, _mm256_setzero_si256, _mm256_slli_epi16, _mm256_slli_epi32,
+    _mm256_srai_epi32, _mm256_srli_epi16, _mm256_srli_epi32, _mm256_sub_epi16, _mm256_sub_epi32,
+    _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
 };
 
 use crate::cpu::Avx2Token;
@@ -47,8 +49,6 @@ const REST_UNIT_STRIDE: usize = 400;
 const PAD_CAP: usize = 408;
 /// dav1d `BUF_STRIDE` (`384 + 16 = 400`, 16'nın katı).
 const BUF_STRIDE: usize = 400;
-/// dav1d `FILTER_OUT_STRIDE` (`384`, 16'nın katı).
-const FILTER_OUT_STRIDE: usize = 384;
 
 /// `wiener[0]` (7-tap, 10/12-bpc) AVX2 yuva kurucusu (`D02746`).
 #[must_use]
@@ -510,9 +510,13 @@ fn read_u16_le(buf: &[u8], off: usize) -> i16 {
     u16::from_le_bytes([buf[off], buf[off + 1]]) as i16
 }
 
+/// `pad[3 + x] = src[off + 2x ..][..2]` (`x < n`, küçük sonlu `u16`), tek dilim denetimiyle.
 #[inline(always)]
-fn write_u16_le(buf: &mut [u8], off: usize, v: i16) {
-    buf[off..off + 2].copy_from_slice(&(v as u16).to_le_bytes());
+fn kopya_u16(pad: &mut [i16; PAD_CAP], src: &[u8], off: usize, n: usize) {
+    let kay = src[off..off + 2 * n].as_chunks::<2>().0;
+    for (p, b) in pad[3..3 + n].iter_mut().zip(kay) {
+        *p = i16::from_le_bytes(*b);
+    }
 }
 
 impl Ctx<'_> {
@@ -526,9 +530,7 @@ impl Ctx<'_> {
         match row {
             RowRef::Main(r) => {
                 let base = r * self.stride;
-                for x in 0..w + rreach {
-                    pad[3 + x] = read_u16_le(dst, base + x * 2);
-                }
+                kopya_u16(pad, dst, base, w + rreach);
                 if have_left {
                     let lbase = r * 8;
                     for k in (4 - reach)..4 {
@@ -548,9 +550,7 @@ impl Ctx<'_> {
                     let off = base - (lreach - x) * 2;
                     pad[3 - lreach + x] = read_u16_le(self.lpf, off);
                 }
-                for x in 0..w + rreach {
-                    pad[3 + x] = read_u16_le(self.lpf, base + x * 2);
-                }
+                kopya_u16(pad, self.lpf, base, w + rreach);
                 if !have_left {
                     let p0 = pad[3];
                     for k in 0..reach {
@@ -1007,16 +1007,83 @@ fn wiener_16bpc_avx2_giris<const BPC: u32, const TAP_IDX: usize>(
 // SGR 10-bpc AVX2 çekirdekleri (0 EVEX yönergesi!)
 // ---------------------------------------------------------------------------
 
-struct Rows<const N: usize> {
-    sq: [[i32; BUF_STRIDE]; N],
-    s: [[i32; BUF_STRIDE]; N],
+/// Yatay kutu toplamı satırları. `s` (≤ 5 · 4095) doğal sütun sırasında; `q` (kareler) 16
+/// sütunluk parça içinde `punpck` sırasındadır: `[0..4 | 8..12]`, `[4..8 | 12..16]`.
+struct Toplam<const N: usize> {
+    s: [[i16; BUF_STRIDE]; N],
+    q: [[i32; BUF_STRIDE]; N],
 }
 
-impl<const N: usize> Rows<N> {
+impl<const N: usize> Toplam<N> {
     const fn new() -> Self {
         Self {
-            sq: [[0; BUF_STRIDE]; N],
             s: [[0; BUF_STRIDE]; N],
+            q: [[0; BUF_STRIDE]; N],
+        }
+    }
+}
+
+/// Dikey toplamdan çıkan tek a/b satırı (doğal sıra): `x` piksel katsayısı (≤ 255), `b`
+/// ölçekli kutu toplamı + yuvarlama payı ([`dikey`]).
+struct Ham {
+    x: [i16; BUF_STRIDE],
+    b: [i32; BUF_STRIDE],
+}
+
+/// Bir a/b satırının ağırlıklı yatay komşu toplamları (dav1d yöntemi: satır başına bir kez
+/// hesaplanır, onu kullanan çıktı satırlarında yalnız toplanır). `x` doğal, `b` `punpck` sırasında.
+struct Komsu<const N: usize> {
+    x: [[i16; BUF_STRIDE]; N],
+    b: [[i32; BUF_STRIDE]; N],
+}
+
+impl<const N: usize> Komsu<N> {
+    const fn new() -> Self {
+        Self {
+            x: [[0; BUF_STRIDE]; N],
+            b: [[0; BUF_STRIDE]; N],
+        }
+    }
+}
+
+impl Ham {
+    const fn new() -> Self {
+        Self {
+            x: [0; BUF_STRIDE],
+            b: [0; BUF_STRIDE],
+        }
+    }
+}
+
+/// 5×5 süzgecin a/b halkası: 5-6-5 komşu toplamları.
+struct Ab5 {
+    k: Komsu<2>,
+    ham: Ham,
+}
+
+impl Ab5 {
+    const fn new() -> Self {
+        Self {
+            k: Komsu::new(),
+            ham: Ham::new(),
+        }
+    }
+}
+
+/// 3×3 süzgecin a/b halkası: üst / alt satır için 3-4-3, orta satır için 4-4-4 toplamları
+/// (3×3 tek başına üç, karma dört yuva kullanır).
+struct Ab3 {
+    yan: Komsu<4>,
+    orta: Komsu<4>,
+    ham: Ham,
+}
+
+impl Ab3 {
+    const fn new() -> Self {
+        Self {
+            yan: Komsu::new(),
+            orta: Komsu::new(),
+            ham: Ham::new(),
         }
     }
 }
@@ -1029,22 +1096,20 @@ impl<const N: usize> Rows<N> {
 /// zehirleyerek sonucun önceki içeriğe bağlı olmadığını doğrular.
 #[cfg(feature = "std")]
 struct SgrAra {
-    r5: Rows<5>,
-    r3a: Rows<3>,
-    r3b: Rows<3>,
-    r2: Rows<2>,
-    r4: Rows<4>,
+    t5: Toplam<5>,
+    t3: Toplam<3>,
+    ab5: Ab5,
+    ab3: Ab3,
 }
 
 #[cfg(feature = "std")]
 impl SgrAra {
     const fn new() -> Self {
         Self {
-            r5: Rows::new(),
-            r3a: Rows::new(),
-            r3b: Rows::new(),
-            r2: Rows::new(),
-            r4: Rows::new(),
+            t5: Toplam::new(),
+            t3: Toplam::new(),
+            ab5: Ab5::new(),
+            ab3: Ab3::new(),
         }
     }
 }
@@ -1055,12 +1120,30 @@ pub(crate) static SGR_ARA_ZEHIR: core::sync::atomic::AtomicU8 =
     core::sync::atomic::AtomicU8::new(0);
 
 #[cfg(all(test, feature = "std"))]
-impl<const N: usize> Rows<N> {
-    fn zehirle(&mut self, b: u8) {
-        let w = i32::from_ne_bytes([b; 4]);
-        for r in self.sq.iter_mut().chain(self.s.iter_mut()) {
-            r.fill(w);
-        }
+impl SgrAra {
+    fn zehirle(&mut self, z: u8) {
+        let (z16, z32) = (i16::from_ne_bytes([z; 2]), i32::from_ne_bytes([z; 4]));
+        let (a, b) = (&mut self.ab5, &mut self.ab3);
+        let s16 = (self.t5.s.iter_mut().chain(&mut self.t3.s))
+            .chain(a.k.x.iter_mut().chain([&mut a.ham.x]))
+            .chain(
+                b.yan
+                    .x
+                    .iter_mut()
+                    .chain(&mut b.orta.x)
+                    .chain([&mut b.ham.x]),
+            );
+        let s32 = (self.t5.q.iter_mut().chain(&mut self.t3.q))
+            .chain(a.k.b.iter_mut().chain([&mut a.ham.b]))
+            .chain(
+                b.yan
+                    .b
+                    .iter_mut()
+                    .chain(&mut b.orta.b)
+                    .chain([&mut b.ham.b]),
+            );
+        s16.for_each(|r| r.fill(z16));
+        s32.for_each(|r| r.fill(z32));
     }
 }
 
@@ -1079,684 +1162,473 @@ fn sgr_ara_ile(f: impl FnOnce(&mut SgrAra)) {
         {
             let z = SGR_ARA_ZEHIR.load(core::sync::atomic::Ordering::Relaxed);
             if z != 0 {
-                a.r5.zehirle(z);
-                a.r3a.zehirle(z);
-                a.r3b.zehirle(z);
-                a.r2.zehirle(z);
-                a.r4.zehirle(z);
+                a.zehirle(z);
             }
         }
         f(a);
     });
 }
 
-/// `sgr_box3_row_h` — AVX2 ile yatay 3'lü kutu toplamı ve kare toplamı.
+/// Kare toplamı terimi: `a² + b²`, `punpck` sırasında iki yarı.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn box3_row_h_avx2(
-    sumsq: &mut [i32; BUF_STRIDE],
-    sum: &mut [i32; BUF_STRIDE],
-    pad: &[i16; PAD_CAP],
-    w: usize,
-) {
-    let one = _mm256_set1_epi16(1);
-    let zero = _mm256_setzero_si256();
-    let cols = w + 2;
-    let mut j = 0usize;
-    while j < cols {
-        let a128 = mem::load_i16x8(mem::chunk::<i16, 8>(pad, 1 + j));
-        let b128 = mem::load_i16x8(mem::chunk::<i16, 8>(pad, 2 + j));
-        let c128 = mem::load_i16x8(mem::chunk::<i16, 8>(pad, 3 + j));
+fn kare2(a: __m256i, b: __m256i) -> (__m256i, __m256i) {
+    let (lo, hi) = (_mm256_unpacklo_epi16(a, b), _mm256_unpackhi_epi16(a, b));
+    (_mm256_madd_epi16(lo, lo), _mm256_madd_epi16(hi, hi))
+}
 
-        // 8 piksel -> 256-bit (8 × i32):
-        let a = core::arch::x86_64::_mm256_cvtepi16_epi32(a128);
-        let b = core::arch::x86_64::_mm256_cvtepi16_epi32(b128);
-        let c = core::arch::x86_64::_mm256_cvtepi16_epi32(c128);
+/// Yatay toplamın çıktı satırları (`s`, `q`; bkz. [`Toplam`]).
+type YatayCikti<'a> = Option<(&'a mut [i16; BUF_STRIDE], &'a mut [i32; BUF_STRIDE])>;
 
-        let s = _mm256_add_epi32(_mm256_add_epi32(a, b), c);
-        let sq = _mm256_add_epi32(
-            _mm256_add_epi32(_mm256_madd_epi16(a, a), _mm256_madd_epi16(b, b)),
-            _mm256_madd_epi16(c, c),
-        );
-        let _ = (one, zero);
-
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(sum, j), s);
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(sumsq, j), sq);
-        j += 8;
+/// Bir satırın yatay 3'lü ve / ya da 5'li kutu toplamları ve kare toplamları; `w + 2` sütun,
+/// 16'şar. Sütun `j`'nin 5'li penceresi `pad[j .. j + 5]`, 3'lüsü ortadaki üçtür. Çağıranlar
+/// istenmeyen çıktıyı sabit `None` verir (satır içinde o yol kalkar).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yatay(mut uc: YatayCikti<'_>, mut bes: YatayCikti<'_>, pad: &[i16; PAD_CAP], w: usize) {
+    let z = _mm256_setzero_si256();
+    for j in (0..w + 2).step_by(16) {
+        let t = |k: usize| mem::load_i16x16(mem::chunk::<i16, 16>(pad, j + k));
+        let (t1, t2, t3) = (t(1), t(2), t(3));
+        let s = _mm256_add_epi16(_mm256_add_epi16(t1, t2), t3);
+        let (a, b) = (kare2(t1, t3), kare2(t2, z));
+        let q = (_mm256_add_epi32(a.0, b.0), _mm256_add_epi32(a.1, b.1));
+        if let Some((s3, q3)) = uc.as_mut().map(|(s, q)| (&mut s[..], &mut q[..])) {
+            mem::store_i16x16(mem::chunk_mut::<i16, 16>(s3, j), s);
+            mem::store_i32x8(mem::chunk_mut::<i32, 8>(q3, j), q.0);
+            mem::store_i32x8(mem::chunk_mut::<i32, 8>(q3, j + 8), q.1);
+        }
+        if let Some((s5, q5)) = bes.as_mut().map(|(s, q)| (&mut s[..], &mut q[..])) {
+            let (t0, t4) = (t(0), t(4));
+            let s = _mm256_add_epi16(_mm256_add_epi16(s, t0), t4);
+            let a = kare2(t0, t4);
+            mem::store_i16x16(mem::chunk_mut::<i16, 16>(s5, j), s);
+            mem::store_i32x8(mem::chunk_mut::<i32, 8>(q5, j), _mm256_add_epi32(q.0, a.0));
+            mem::store_i32x8(
+                mem::chunk_mut::<i32, 8>(q5, j + 8),
+                _mm256_add_epi32(q.1, a.1),
+            );
+        }
     }
 }
 
-/// `sgr_box5_row_h` — AVX2 ile yatay 5'li kutu toplamı ve kare toplamı.
+/// `N` satırlık dikey toplam ve a/b satırı (dav1d `sgr_calc_row_ab`; `ALAN = N²`):
+/// `x = X_BY_X[…]` ([`x_by_x8`]), `b = (x · Σ · one_by_x + 2¹¹ + 2¹⁵) >> 12`. `2¹⁵` terimi her
+/// `b`'ye 8 ekler; ağırlık toplamı 32 (iki / üç satır) ya da 16 (tek satır) olan komşu
+/// toplamında bitiş kaydırmasının yuvarlama sabitini (2⁸ / 2⁷) verir.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn box5_row_h_avx2(
-    sumsq: &mut [i32; BUF_STRIDE],
-    sum: &mut [i32; BUF_STRIDE],
-    pad: &[i16; PAD_CAP],
-    w: usize,
-) {
-    let cols = w + 2;
-    let mut j = 0usize;
-    while j < cols {
-        let a = core::arch::x86_64::_mm256_cvtepi16_epi32(mem::load_i16x8(mem::chunk::<i16, 8>(
-            pad, j,
-        )));
-        let b = core::arch::x86_64::_mm256_cvtepi16_epi32(mem::load_i16x8(mem::chunk::<i16, 8>(
-            pad,
-            1 + j,
-        )));
-        let c = core::arch::x86_64::_mm256_cvtepi16_epi32(mem::load_i16x8(mem::chunk::<i16, 8>(
-            pad,
-            2 + j,
-        )));
-        let d = core::arch::x86_64::_mm256_cvtepi16_epi32(mem::load_i16x8(mem::chunk::<i16, 8>(
-            pad,
-            3 + j,
-        )));
-        let e = core::arch::x86_64::_mm256_cvtepi16_epi32(mem::load_i16x8(mem::chunk::<i16, 8>(
-            pad,
-            4 + j,
-        )));
-
-        let s = _mm256_add_epi32(
-            _mm256_add_epi32(a, b),
-            _mm256_add_epi32(_mm256_add_epi32(c, d), e),
-        );
-        let sq = _mm256_add_epi32(
-            _mm256_add_epi32(_mm256_madd_epi16(a, a), _mm256_madd_epi16(b, b)),
-            _mm256_add_epi32(
-                _mm256_add_epi32(_mm256_madd_epi16(c, c), _mm256_madd_epi16(d, d)),
-                _mm256_madd_epi16(e, e),
-            ),
-        );
-
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(sum, j), s);
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(sumsq, j), sq);
-        j += 8;
-    }
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-fn calc_row_ab_16bpc_avx2<const BPC: u32, const IS_5X5: bool>(
-    aa: &mut [i32; BUF_STRIDE],
-    bb: &mut [i32; BUF_STRIDE],
+fn dikey<const BPC: u32, const N: usize, const ALAN: i32>(
+    t: &Toplam<N>,
+    sp: &[usize; N],
+    ham: &mut Ham,
     w: usize,
     s: u32,
 ) {
-    let ca = _mm256_set1_epi32(if BPC == 12 { 128 } else { 8 });
-    let cb = _mm256_set1_epi32(if BPC == 12 { 8 } else { 2 });
+    const { assert!(N == 3 || N == 5) };
+    let z = _mm256_setzero_si256();
+    let bir = _mm256_set1_epi16(1);
     let vs = _mm256_set1_epi32(s as i32);
-    let vob = _mm256_set1_epi32(if IS_5X5 { 164 } else { 455 });
-    let c11 = _mm256_set1_epi32(1 << 11);
-    let cols = w + 2;
-
-    let mut i = 0usize;
-    while i < cols {
-        let a_raw = load_i32x8(mem::chunk::<i32, 8>(aa, i));
-        let b_raw = load_i32x8(mem::chunk::<i32, 8>(bb, i));
-
-        // `a`, `b` 8 bit ölçeğine yuvarlanır: `x` hesabı 8 bpc ile aynıdır ([`x_by_x8`]).
-        let (a, b) = if BPC == 12 {
+    let vob = _mm256_set1_epi32(if N == 5 { 164 } else { 455 });
+    let yuv = _mm256_set1_epi32((1 << 11) + (1 << 15));
+    for j in (0..w + 2).step_by(16) {
+        let ss = |k: usize| mem::load_i16x16(mem::chunk::<i16, 16>(&t.s[sp[k]], j));
+        let qq = |k: usize, o: usize| load_i32x8(mem::chunk::<i32, 8>(&t.q[sp[k]], j + o));
+        let (mut q0, mut q1) = (qq(0, 0), qq(0, 8));
+        for k in 1..N {
+            q0 = _mm256_add_epi32(q0, qq(k, 0));
+            q1 = _mm256_add_epi32(q1, qq(k, 8));
+        }
+        // Σ (`punpck` sırasında 32 bit) ve 8 bit ölçeğine yuvarlanmış `b`, `a`.
+        let (r0, r1, b0, b1, a0, a1) = if BPC == 12 {
+            // Σ ≤ 25 · 4095 16 bite sığmaz: satır çiftleri `pmaddwd(·, 1)` ile toplanır.
+            let cift = |a: __m256i, b: __m256i| {
+                (
+                    _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), bir),
+                    _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), bir),
+                )
+            };
+            let (mut r0, mut r1) = cift(ss(0), ss(1));
+            let (c0, c1) = cift(ss(2), if N == 5 { ss(3) } else { z });
+            (r0, r1) = (_mm256_add_epi32(r0, c0), _mm256_add_epi32(r1, c1));
+            if N == 5 {
+                let (c0, c1) = cift(ss(4), z);
+                (r0, r1) = (_mm256_add_epi32(r0, c0), _mm256_add_epi32(r1, c1));
+            }
+            let (yb, ya) = (_mm256_set1_epi32(8), _mm256_set1_epi32(128));
             (
-                _mm256_srai_epi32::<8>(_mm256_add_epi32(a_raw, ca)),
-                _mm256_srai_epi32::<4>(_mm256_add_epi32(b_raw, cb)),
+                r0,
+                r1,
+                _mm256_srli_epi32::<4>(_mm256_add_epi32(r0, yb)),
+                _mm256_srli_epi32::<4>(_mm256_add_epi32(r1, yb)),
+                _mm256_srli_epi32::<8>(_mm256_add_epi32(q0, ya)),
+                _mm256_srli_epi32::<8>(_mm256_add_epi32(q1, ya)),
             )
         } else {
+            // Σ ≤ 25 · 1023.
+            let mut r = ss(0);
+            for k in 1..N {
+                r = _mm256_add_epi16(r, ss(k));
+            }
+            let b = _mm256_srli_epi16::<2>(_mm256_add_epi16(r, _mm256_set1_epi16(2)));
+            let ya = _mm256_set1_epi32(8);
             (
-                _mm256_srai_epi32::<4>(_mm256_add_epi32(a_raw, ca)),
-                _mm256_srai_epi32::<2>(_mm256_add_epi32(b_raw, cb)),
+                _mm256_unpacklo_epi16(r, z),
+                _mm256_unpackhi_epi16(r, z),
+                _mm256_unpacklo_epi16(b, z),
+                _mm256_unpackhi_epi16(b, z),
+                _mm256_srli_epi32::<4>(_mm256_add_epi32(q0, ya)),
+                _mm256_srli_epi32::<4>(_mm256_add_epi32(q1, ya)),
             )
         };
-        // `b ≤ 25 · 4095 / 16`: dword'ün üst yarısı sıfır, `pmaddwd(b, b) = b²`.
-        let b2 = _mm256_madd_epi16(b, b);
-        let x = if IS_5X5 {
-            x_by_x8::<25>(a, b2, vs)
-        } else {
-            x_by_x8::<9>(a, b2, vs)
+        // `b ≤ 6399`: dword'ün üst yarısı sıfır, `pmaddwd(b, b) = b²`.
+        let x0 = x_by_x8::<ALAN>(a0, _mm256_madd_epi16(b0, b0), vs);
+        let x1 = x_by_x8::<ALAN>(a1, _mm256_madd_epi16(b1, b1), vs);
+        // `x · Σ · one_by_x + 2¹¹ + 2¹⁵ < 2³²` (işaretsiz): kaydırma mantıksaldır.
+        let olcek = |x: __m256i, r: __m256i| {
+            let t = _mm256_mullo_epi32(_mm256_mullo_epi32(x, r), vob);
+            _mm256_srli_epi32::<12>(_mm256_add_epi32(t, yuv))
         };
-        // `x · Σ · one_by_x + 2¹¹ < 2³²` (işaretsiz): kaydırma mantıksaldır.
-        let t = _mm256_mullo_epi32(_mm256_mullo_epi32(x, b_raw), vob);
-        let t = _mm256_srli_epi32::<12>(_mm256_add_epi32(t, c11));
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(aa, i), t);
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(bb, i), x);
-        i += 8;
+        let (t0, t1) = (olcek(x0, r0), olcek(x1, r1));
+        // `packssdw` doğal sütun sırasını verir; `b` şerit değişimiyle.
+        mem::store_i16x16(
+            mem::chunk_mut::<i16, 16>(&mut ham.x, j),
+            _mm256_packs_epi32(x0, x1),
+        );
+        mem::store_i32x8(
+            mem::chunk_mut::<i32, 8>(&mut ham.b, j),
+            _mm256_permute2x128_si256::<0x20>(t0, t1),
+        );
+        mem::store_i32x8(
+            mem::chunk_mut::<i32, 8>(&mut ham.b, j + 8),
+            _mm256_permute2x128_si256::<0x31>(t0, t1),
+        );
     }
 }
 
+/// `5·sol + 6·orta + 5·sağ` (16 ya da 32 bit komutlarıyla).
+macro_rules! k565 {
+    ($add:ident, $sll:ident, $l:expr, $m:expr, $r:expr) => {{
+        let m = $m;
+        let c = $add($add($l, m), $r);
+        $add($add($sll::<2>(c), c), m)
+    }};
+}
+
+/// `(4·(sol + orta + sağ), 3·sol + 4·orta + 3·sağ)`.
+macro_rules! k444_343 {
+    ($add:ident, $sub:ident, $sll:ident, $l:expr, $m:expr, $r:expr) => {{
+        let m = $m;
+        let c = $add($add($l, m), $r);
+        let dort = $sll::<2>(c);
+        (dort, $add($sub(dort, c), m))
+    }};
+}
+
+/// 16 sütunluk komşu toplamını halka satırına yazar; `b` (doğal sıra) `punpck` sırasına çevrilir.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn box3_vert_avx2<const BPC: u32, const K: usize>(
-    sums: &Rows<3>,
+fn komsu_yaz<const N: usize>(
+    k: &mut Komsu<N>,
+    yuva: usize,
+    i: usize,
+    x: __m256i,
+    b: (__m256i, __m256i),
+) {
+    mem::store_i16x16(mem::chunk_mut::<i16, 16>(&mut k.x[yuva], i), x);
+    mem::store_i32x8(
+        mem::chunk_mut::<i32, 8>(&mut k.b[yuva], i),
+        _mm256_permute2x128_si256::<0x20>(b.0, b.1),
+    );
+    mem::store_i32x8(
+        mem::chunk_mut::<i32, 8>(&mut k.b[yuva], i + 8),
+        _mm256_permute2x128_si256::<0x31>(b.0, b.1),
+    );
+}
+
+/// Ham satırdan 5×5 komşu toplamları (`w` sütun).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn komsu5(ham: &Ham, k: &mut Komsu<2>, yuva: usize, w: usize) {
+    for i in (0..w).step_by(16) {
+        let x = |o: usize| mem::load_i16x16(mem::chunk::<i16, 16>(&ham.x, i + o));
+        let b = |o: usize| load_i32x8(mem::chunk::<i32, 8>(&ham.b, i + o));
+        let kx = k565!(_mm256_add_epi16, _mm256_slli_epi16, x(0), x(1), x(2));
+        let b0 = k565!(_mm256_add_epi32, _mm256_slli_epi32, b(0), b(1), b(2));
+        let b1 = k565!(_mm256_add_epi32, _mm256_slli_epi32, b(8), b(9), b(10));
+        komsu_yaz(k, yuva, i, kx, (b0, b1));
+    }
+}
+
+/// Ham satırdan 3×3 komşu toplamları (`w` sütun): orta satır ve üst / alt satır ağırlıkları.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn komsu3(ab: &mut Ab3, yuva: usize, w: usize) {
+    let ham = &ab.ham;
+    for i in (0..w).step_by(16) {
+        let x = |o: usize| mem::load_i16x16(mem::chunk::<i16, 16>(&ham.x, i + o));
+        let b = |o: usize| load_i32x8(mem::chunk::<i32, 8>(&ham.b, i + o));
+        macro_rules! k32 {
+            ($o:expr) => {
+                k444_343!(
+                    _mm256_add_epi32,
+                    _mm256_sub_epi32,
+                    _mm256_slli_epi32,
+                    b($o),
+                    b($o + 1),
+                    b($o + 2)
+                )
+            };
+        }
+        let (xo, xy) = k444_343!(
+            _mm256_add_epi16,
+            _mm256_sub_epi16,
+            _mm256_slli_epi16,
+            x(0),
+            x(1),
+            x(2)
+        );
+        let ((bo0, by0), (bo1, by1)) = (k32!(0), k32!(8));
+        komsu_yaz(&mut ab.orta, yuva, i, xo, (bo0, bo1));
+        komsu_yaz(&mut ab.yan, yuva, i, xy, (by0, by1));
+    }
+}
+
+/// 3×3 halkasına yeni a/b satırı (`out` yuvası); toplam halkası bir satır ilerler.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn box3_vert_avx2<const BPC: u32>(
+    sums: &Toplam<3>,
     sp: &mut [usize; 3],
-    ab: &mut Rows<K>,
+    ab: &mut Ab3,
     out: usize,
     w: usize,
     s: u32,
 ) {
-    let (oa, ob) = (&mut ab.sq[out], &mut ab.s[out]);
-    let (q0, q1, q2) = (&sums.sq[sp[0]], &sums.sq[sp[1]], &sums.sq[sp[2]]);
-    let (s0, s1, s2) = (&sums.s[sp[0]], &sums.s[sp[1]], &sums.s[sp[2]]);
-    let cols = w + 2;
-    let mut x = 0usize;
-    while x < cols {
-        let vq = _mm256_add_epi32(
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(q0, x)),
-                load_i32x8(mem::chunk::<i32, 8>(q1, x)),
-            ),
-            load_i32x8(mem::chunk::<i32, 8>(q2, x)),
-        );
-        let vs = _mm256_add_epi32(
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(s0, x)),
-                load_i32x8(mem::chunk::<i32, 8>(s1, x)),
-            ),
-            load_i32x8(mem::chunk::<i32, 8>(s2, x)),
-        );
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(oa, x), vq);
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(ob, x), vs);
-        x += 8;
-    }
-    calc_row_ab_16bpc_avx2::<BPC, false>(oa, ob, w, s);
+    dikey::<BPC, 3, 9>(sums, sp, &mut ab.ham, w, s);
+    komsu3(ab, out, w);
     sp.rotate_left(1);
 }
 
+/// 5×5 halkasına yeni a/b satırı (`out` yuvası); toplam halkası iki satır ilerler.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn box5_vert_avx2<const BPC: u32>(
-    sums: &Rows<5>,
+    sums: &Toplam<5>,
     sp: &mut [usize; 5],
-    ab: &mut Rows<2>,
+    ab: &mut Ab5,
     out: usize,
     w: usize,
     s: u32,
 ) {
-    let (oa, ob) = (&mut ab.sq[out], &mut ab.s[out]);
-    let q0 = &sums.sq[sp[0]];
-    let q1 = &sums.sq[sp[1]];
-    let q2 = &sums.sq[sp[2]];
-    let q3 = &sums.sq[sp[3]];
-    let q4 = &sums.sq[sp[4]];
-    let s0 = &sums.s[sp[0]];
-    let s1 = &sums.s[sp[1]];
-    let s2 = &sums.s[sp[2]];
-    let s3 = &sums.s[sp[3]];
-    let s4 = &sums.s[sp[4]];
-    let cols = w + 2;
-    let mut x = 0usize;
-    while x < cols {
-        let vq = _mm256_add_epi32(
-            _mm256_add_epi32(
-                _mm256_add_epi32(
-                    load_i32x8(mem::chunk::<i32, 8>(q0, x)),
-                    load_i32x8(mem::chunk::<i32, 8>(q1, x)),
-                ),
-                _mm256_add_epi32(
-                    load_i32x8(mem::chunk::<i32, 8>(q2, x)),
-                    load_i32x8(mem::chunk::<i32, 8>(q3, x)),
-                ),
-            ),
-            load_i32x8(mem::chunk::<i32, 8>(q4, x)),
-        );
-        let vs = _mm256_add_epi32(
-            _mm256_add_epi32(
-                _mm256_add_epi32(
-                    load_i32x8(mem::chunk::<i32, 8>(s0, x)),
-                    load_i32x8(mem::chunk::<i32, 8>(s1, x)),
-                ),
-                _mm256_add_epi32(
-                    load_i32x8(mem::chunk::<i32, 8>(s2, x)),
-                    load_i32x8(mem::chunk::<i32, 8>(s3, x)),
-                ),
-            ),
-            load_i32x8(mem::chunk::<i32, 8>(s4, x)),
-        );
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(oa, x), vq);
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(ob, x), vs);
-        x += 8;
-    }
-    calc_row_ab_16bpc_avx2::<BPC, true>(oa, ob, w, s);
+    dikey::<BPC, 5, 25>(sums, sp, &mut ab.ham, w, s);
+    komsu5(&ab.ham, &mut ab.k, out, w);
     sp.rotate_left(2);
 }
 
+/// `src[at..]`'ten ilk `min(n, 16)` piksel; `n < 16` ise kalanı sıfırdır ve okunmaz.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn finish_filter_row1_avx2<const K: usize>(
-    tmp: &mut [i32; FILTER_OUT_STRIDE],
-    dst: &[u8],
-    row_off: usize,
-    ab: &Rows<K>,
-    ap: [usize; 3],
-    w: usize,
-) {
-    let (b0, b1, b2) = (&ab.s[ap[0]], &ab.s[ap[1]], &ab.s[ap[2]]);
-    let (a0, a1, a2) = (&ab.sq[ap[0]], &ab.sq[ap[1]], &ab.sq[ap[2]]);
-    let c4 = _mm256_set1_epi32(4);
-    let c3 = _mm256_set1_epi32(3);
-    let c256 = _mm256_set1_epi32(1 << 8);
-
-    let mut i = 0usize;
-    while i + 8 <= w {
-        let j = i + 1;
-        let b_cross = _mm256_add_epi32(
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(b1, j)),
-                _mm256_add_epi32(
-                    load_i32x8(mem::chunk::<i32, 8>(b1, j - 1)),
-                    load_i32x8(mem::chunk::<i32, 8>(b1, j + 1)),
-                ),
-            ),
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(b0, j)),
-                load_i32x8(mem::chunk::<i32, 8>(b2, j)),
-            ),
-        );
-        let b_diag = _mm256_add_epi32(
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(b0, j - 1)),
-                load_i32x8(mem::chunk::<i32, 8>(b2, j - 1)),
-            ),
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(b0, j + 1)),
-                load_i32x8(mem::chunk::<i32, 8>(b2, j + 1)),
-            ),
-        );
-        let a_coef = _mm256_add_epi32(
-            _mm256_mullo_epi32(b_cross, c4),
-            _mm256_mullo_epi32(b_diag, c3),
-        );
-
-        let a_cross = _mm256_add_epi32(
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(a1, j)),
-                _mm256_add_epi32(
-                    load_i32x8(mem::chunk::<i32, 8>(a1, j - 1)),
-                    load_i32x8(mem::chunk::<i32, 8>(a1, j + 1)),
-                ),
-            ),
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(a0, j)),
-                load_i32x8(mem::chunk::<i32, 8>(a2, j)),
-            ),
-        );
-        let a_diag = _mm256_add_epi32(
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(a0, j - 1)),
-                load_i32x8(mem::chunk::<i32, 8>(a2, j - 1)),
-            ),
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(a0, j + 1)),
-                load_i32x8(mem::chunk::<i32, 8>(a2, j + 1)),
-            ),
-        );
-        let b_acc = _mm256_add_epi32(
-            _mm256_mullo_epi32(a_cross, c4),
-            _mm256_mullo_epi32(a_diag, c3),
-        );
-
-        let src128 = mem::load_u8x16(mem::chunk::<u8, 16>(dst, row_off + i * 2));
-        let v_src = core::arch::x86_64::_mm256_cvtepu16_epi32(src128);
-        let prod = _mm256_mullo_epi32(a_coef, v_src);
-        let res = _mm256_srai_epi32::<9>(_mm256_add_epi32(_mm256_sub_epi32(b_acc, prod), c256));
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(tmp, i), res);
-        i += 8;
+fn yukle_px(src: &[u8], at: usize, n: usize) -> __m256i {
+    if n >= 16 {
+        return mem::load_u8x32(mem::chunk::<u8, 32>(src, at));
     }
-    while i < w {
-        let j = i + 1;
-        let a = (b1[j] + b1[j - 1] + b1[j + 1] + b0[j] + b2[j]) * 4
-            + (b0[j - 1] + b2[j - 1] + b0[j + 1] + b2[j + 1]) * 3;
-        let b = (a1[j] + a1[j - 1] + a1[j + 1] + a0[j] + a2[j]) * 4
-            + (a0[j - 1] + a2[j - 1] + a0[j + 1] + a2[j + 1]) * 3;
-        let s = i32::from(read_u16_le(dst, row_off + i * 2));
-        tmp[i] = (b - a * s + (1 << 8)) >> 9;
-        i += 1;
-    }
+    let mut t = [0u8; 32];
+    t[..2 * n].copy_from_slice(&src[at..at + 2 * n]);
+    mem::load_u8x32(&t)
 }
 
+/// `(b − x · px) >> SH`, `punpck` sırasında iki yarı (`x ≤ 32 · 255`, `px ≤ 4095`).
 #[target_feature(enable = "avx2")]
 #[inline]
-fn finish_filter2_avx2(
-    tmp0: &mut [i32; FILTER_OUT_STRIDE],
-    tmp1: &mut [i32; FILTER_OUT_STRIDE],
-    dst: &[u8],
-    row0_off: usize,
-    row1_off: usize,
-    ab: &Rows<2>,
-    ap: [usize; 2],
-    w: usize,
-    h: usize,
-) {
-    let (b0, b1) = (&ab.s[ap[0]], &ab.s[ap[1]]);
-    let (a0, a1) = (&ab.sq[ap[0]], &ab.sq[ap[1]]);
-    let c6 = _mm256_set1_epi32(6);
-    let c5 = _mm256_set1_epi32(5);
-    let c256 = _mm256_set1_epi32(1 << 8);
-    let c128 = _mm256_set1_epi32(1 << 7);
-
-    let mut i = 0usize;
-    while i + 8 <= w {
-        let j = i + 1;
-        let b_mid = _mm256_add_epi32(
-            load_i32x8(mem::chunk::<i32, 8>(b0, j)),
-            load_i32x8(mem::chunk::<i32, 8>(b1, j)),
-        );
-        let b_side = _mm256_add_epi32(
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(b0, j - 1)),
-                load_i32x8(mem::chunk::<i32, 8>(b1, j - 1)),
-            ),
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(b0, j + 1)),
-                load_i32x8(mem::chunk::<i32, 8>(b1, j + 1)),
-            ),
-        );
-        let a_coef = _mm256_add_epi32(
-            _mm256_mullo_epi32(b_mid, c6),
-            _mm256_mullo_epi32(b_side, c5),
-        );
-
-        let a_mid = _mm256_add_epi32(
-            load_i32x8(mem::chunk::<i32, 8>(a0, j)),
-            load_i32x8(mem::chunk::<i32, 8>(a1, j)),
-        );
-        let a_side = _mm256_add_epi32(
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(a0, j - 1)),
-                load_i32x8(mem::chunk::<i32, 8>(a1, j - 1)),
-            ),
-            _mm256_add_epi32(
-                load_i32x8(mem::chunk::<i32, 8>(a0, j + 1)),
-                load_i32x8(mem::chunk::<i32, 8>(a1, j + 1)),
-            ),
-        );
-        let b_acc = _mm256_add_epi32(
-            _mm256_mullo_epi32(a_mid, c6),
-            _mm256_mullo_epi32(a_side, c5),
-        );
-
-        let src128 = mem::load_u8x16(mem::chunk::<u8, 16>(dst, row0_off + i * 2));
-        let v_src = core::arch::x86_64::_mm256_cvtepu16_epi32(src128);
-        let prod = _mm256_mullo_epi32(a_coef, v_src);
-        let res = _mm256_srai_epi32::<9>(_mm256_add_epi32(_mm256_sub_epi32(b_acc, prod), c256));
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(tmp0, i), res);
-        i += 8;
-    }
-    while i < w {
-        let j = i + 1;
-        let a = (b0[j] + b1[j]) * 6 + (b0[j - 1] + b1[j - 1] + b0[j + 1] + b1[j + 1]) * 5;
-        let b = (a0[j] + a1[j]) * 6 + (a0[j - 1] + a1[j - 1] + a0[j + 1] + a1[j + 1]) * 5;
-        let s = i32::from(read_u16_le(dst, row0_off + i * 2));
-        tmp0[i] = (b - a * s + (1 << 8)) >> 9;
-        i += 1;
-    }
-
-    if h <= 1 {
-        return;
-    }
-
-    let mut i = 0usize;
-    while i + 8 <= w {
-        let j = i + 1;
-        let b_mid = load_i32x8(mem::chunk::<i32, 8>(b1, j));
-        let b_side = _mm256_add_epi32(
-            load_i32x8(mem::chunk::<i32, 8>(b1, j - 1)),
-            load_i32x8(mem::chunk::<i32, 8>(b1, j + 1)),
-        );
-        let a_coef = _mm256_add_epi32(
-            _mm256_mullo_epi32(b_mid, c6),
-            _mm256_mullo_epi32(b_side, c5),
-        );
-
-        let a_mid = load_i32x8(mem::chunk::<i32, 8>(a1, j));
-        let a_side = _mm256_add_epi32(
-            load_i32x8(mem::chunk::<i32, 8>(a1, j - 1)),
-            load_i32x8(mem::chunk::<i32, 8>(a1, j + 1)),
-        );
-        let b_acc = _mm256_add_epi32(
-            _mm256_mullo_epi32(a_mid, c6),
-            _mm256_mullo_epi32(a_side, c5),
-        );
-
-        let src128 = mem::load_u8x16(mem::chunk::<u8, 16>(dst, row1_off + i * 2));
-        let v_src = core::arch::x86_64::_mm256_cvtepu16_epi32(src128);
-        let prod = _mm256_mullo_epi32(a_coef, v_src);
-        let res = _mm256_srai_epi32::<8>(_mm256_add_epi32(_mm256_sub_epi32(b_acc, prod), c128));
-        mem::store_i32x8(mem::chunk_mut::<i32, 8>(tmp1, i), res);
-        i += 8;
-    }
-    while i < w {
-        let j = i + 1;
-        let a = b1[j] * 6 + (b1[j - 1] + b1[j + 1]) * 5;
-        let b = a1[j] * 6 + (a1[j - 1] + a1[j + 1]) * 5;
-        let s = i32::from(read_u16_le(dst, row1_off + i * 2));
-        tmp1[i] = (b - a * s + (1 << 7)) >> 8;
-        i += 1;
-    }
+fn sapma<const SH: i32>(px: __m256i, x: __m256i, b: (__m256i, __m256i)) -> (__m256i, __m256i) {
+    let (dus, yuk) = (_mm256_mullo_epi16(x, px), _mm256_mulhi_epu16(x, px));
+    (
+        _mm256_srai_epi32::<SH>(_mm256_sub_epi32(b.0, _mm256_unpacklo_epi16(dus, yuk))),
+        _mm256_srai_epi32::<SH>(_mm256_sub_epi32(b.1, _mm256_unpackhi_epi16(dus, yuk))),
+    )
 }
 
-#[target_feature(enable = "avx2")]
-#[inline]
-fn weighted_row1_16bpc_avx2<const BPC: u32>(
-    dst: &mut [u8],
-    row_off: usize,
-    t1: &[i32; FILTER_OUT_STRIDE],
-    w: usize,
-    w1: i32,
-) {
-    let max_s: i32 = (1 << BPC) - 1;
-    let vw1 = _mm256_set1_epi32(w1);
-    let c1024 = _mm256_set1_epi32(1 << 10);
-    let zero = _mm256_setzero_si256();
-    let max_px = _mm256_set1_epi16(max_s as i16);
-
-    let mut i = 0usize;
-    while i + 16 <= w {
-        let t_0 = load_i32x8(mem::chunk::<i32, 8>(t1, i));
-        let t_1 = load_i32x8(mem::chunk::<i32, 8>(t1, i + 8));
-        let v_0 = _mm256_srai_epi32::<11>(_mm256_add_epi32(_mm256_mullo_epi32(t_0, vw1), c1024));
-        let v_1 = _mm256_srai_epi32::<11>(_mm256_add_epi32(_mm256_mullo_epi32(t_1, vw1), c1024));
-        let delta =
-            core::arch::x86_64::_mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(v_0, v_1));
-        let d = mem::load_u8x32(mem::chunk::<u8, 32>(dst, row_off + i * 2));
-        let res = _mm256_min_epi16(
-            _mm256_max_epi16(core::arch::x86_64::_mm256_adds_epi16(d, delta), zero),
-            max_px,
-        );
-        mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row_off + i * 2), res);
-        i += 16;
-    }
-    if i + 8 <= w {
-        let v = _mm256_mullo_epi32(load_i32x8(mem::chunk::<i32, 8>(t1, i)), vw1);
-        let v = _mm256_srai_epi32::<11>(_mm256_add_epi32(v, c1024));
-        let delta = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        let at = row_off + i * 2;
-        let d = mem::load_u8x16(mem::chunk::<u8, 16>(dst, at));
-        let res = _mm_min_epi16(
-            _mm_max_epi16(_mm_adds_epi16(d, delta), _mm_setzero_si128()),
-            _mm256_castsi256_si128(max_px),
-        );
-        mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, at), res);
-        i += 8;
-    }
-    while i < w {
-        let d = i32::from(read_u16_le(dst, row_off + i * 2));
-        let v = d + ((w1 * t1[i] + (1 << 10)) >> 11);
-        write_u16_le(dst, row_off + i * 2, v.clamp(0, max_s) as i16);
-        i += 1;
-    }
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-fn weighted2_row_16bpc_avx2<const BPC: u32>(
-    dst: &mut [u8],
-    row_off: usize,
-    t1: &[i32; FILTER_OUT_STRIDE],
-    t2: &[i32; FILTER_OUT_STRIDE],
-    w: usize,
+/// Çıktı ağırlıkları. `dar`: 10 bitte sapmalar (`|t| ≤ 16 320`) ve ağırlıklar 16 bit yola sığar;
+/// 12 bitte sapma 16 bite sığmaz.
+#[derive(Clone, Copy)]
+struct Agirlik {
+    dar: bool,
     w0: i32,
     w1: i32,
-) {
-    let max_s: i32 = (1 << BPC) - 1;
-    let vw0 = _mm256_set1_epi32(w0);
-    let vw1 = _mm256_set1_epi32(w1);
-    let c1024 = _mm256_set1_epi32(1 << 10);
-    let zero = _mm256_setzero_si256();
-    let max_px = _mm256_set1_epi16(max_s as i16);
+}
 
-    let mut i = 0usize;
-    while i + 16 <= w {
-        let t1_0 = load_i32x8(mem::chunk::<i32, 8>(t1, i));
-        let t1_1 = load_i32x8(mem::chunk::<i32, 8>(t1, i + 8));
-        let t2_0 = load_i32x8(mem::chunk::<i32, 8>(t2, i));
-        let t2_1 = load_i32x8(mem::chunk::<i32, 8>(t2, i + 8));
-
-        let v_0 = _mm256_srai_epi32::<11>(_mm256_add_epi32(
-            _mm256_add_epi32(_mm256_mullo_epi32(t1_0, vw0), _mm256_mullo_epi32(t2_0, vw1)),
-            c1024,
-        ));
-        let v_1 = _mm256_srai_epi32::<11>(_mm256_add_epi32(
-            _mm256_add_epi32(_mm256_mullo_epi32(t1_1, vw0), _mm256_mullo_epi32(t2_1, vw1)),
-            c1024,
-        ));
-        let delta =
-            core::arch::x86_64::_mm256_permute4x64_epi64::<0xD8>(_mm256_packs_epi32(v_0, v_1));
-        let d = mem::load_u8x32(mem::chunk::<u8, 32>(dst, row_off + i * 2));
-        let res = _mm256_min_epi16(
-            _mm256_max_epi16(core::arch::x86_64::_mm256_adds_epi16(d, delta), zero),
-            max_px,
-        );
-        mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row_off + i * 2), res);
-        i += 16;
-    }
-    if i + 8 <= w {
-        let v = _mm256_add_epi32(
-            _mm256_mullo_epi32(load_i32x8(mem::chunk::<i32, 8>(t1, i)), vw0),
-            _mm256_mullo_epi32(load_i32x8(mem::chunk::<i32, 8>(t2, i)), vw1),
-        );
-        let v = _mm256_srai_epi32::<11>(_mm256_add_epi32(v, c1024));
-        let delta = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
-        let at = row_off + i * 2;
-        let d = mem::load_u8x16(mem::chunk::<u8, 16>(dst, at));
-        let res = _mm_min_epi16(
-            _mm_max_epi16(_mm_adds_epi16(d, delta), _mm_setzero_si128()),
-            _mm256_castsi256_si128(max_px),
-        );
-        mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, at), res);
-        i += 8;
-    }
-    while i < w {
-        let d = i32::from(read_u16_le(dst, row_off + i * 2));
-        let v = d + ((w0 * t1[i] + w1 * t2[i] + (1 << 10)) >> 11);
-        write_u16_le(dst, row_off + i * 2, v.clamp(0, max_s) as i16);
-        i += 1;
+impl Agirlik {
+    fn yeni<const BPC: u32>(w0: i32, w1: i32) -> Self {
+        Self {
+            dar: BPC == 10 && w0.unsigned_abs() < 2048 && w1.unsigned_abs() < 2048,
+            w0,
+            w1,
+        }
     }
 }
 
+/// `px + ((t · w + 2¹⁰) >> 11)`, `[0, 2^BPC)`'ye kırpılır.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn ekle1<const BPC: u32>(px: __m256i, t: (__m256i, __m256i), a: Agirlik) -> __m256i {
+    let d = if a.dar {
+        // `pmulhrsw(t, 16w) = (t · 16w + 2¹⁴) >> 15`.
+        _mm256_mulhrs_epi16(
+            _mm256_packs_epi32(t.0, t.1),
+            _mm256_set1_epi16((a.w0 << 4) as i16),
+        )
+    } else {
+        let (vw, yuv) = (_mm256_set1_epi32(a.w0), _mm256_set1_epi32(1 << 10));
+        let f = |t| _mm256_srai_epi32::<11>(_mm256_add_epi32(_mm256_mullo_epi32(t, vw), yuv));
+        _mm256_packs_epi32(f(t.0), f(t.1))
+    };
+    kirp::<BPC>(_mm256_adds_epi16(px, d))
+}
+
+/// `px + ((t5 · w0 + t3 · w1 + 2¹⁰) >> 11)`, `[0, 2^BPC)`'ye kırpılır.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn ekle2<const BPC: u32>(
+    px: __m256i,
+    t5: (__m256i, __m256i),
+    t3: (__m256i, __m256i),
+    a: Agirlik,
+) -> __m256i {
+    let yuv = _mm256_set1_epi32(1 << 10);
+    let son = |v| _mm256_srai_epi32::<11>(_mm256_add_epi32(v, yuv));
+    let (d0, d1) = if a.dar {
+        // Sapmalar 16 bite sığar: dword'ün iki yarısı `(t5, t3)`, tek `pmaddwd`.
+        let vw = _mm256_set1_epi32((a.w1 << 16) | (a.w0 & 0xffff));
+        let f = |x, y| {
+            let c = _mm256_blend_epi16::<0xaa>(x, _mm256_slli_epi32::<16>(y));
+            _mm256_madd_epi16(c, vw)
+        };
+        (f(t5.0, t3.0), f(t5.1, t3.1))
+    } else {
+        let (vw0, vw1) = (_mm256_set1_epi32(a.w0), _mm256_set1_epi32(a.w1));
+        let f = |x, y| _mm256_add_epi32(_mm256_mullo_epi32(x, vw0), _mm256_mullo_epi32(y, vw1));
+        (f(t5.0, t3.0), f(t5.1, t3.1))
+    };
+    let d = _mm256_packs_epi32(son(d0), son(d1));
+    kirp::<BPC>(_mm256_adds_epi16(px, d))
+}
+
+#[target_feature(enable = "avx2")]
+#[inline]
+fn kirp<const BPC: u32>(v: __m256i) -> __m256i {
+    _mm256_min_epi16(
+        _mm256_max_epi16(v, _mm256_setzero_si256()),
+        _mm256_set1_epi16((1 << BPC) - 1),
+    )
+}
+
+/// Halka satırlarından toplam: `x` ve `b` yarıları (`i` = 16 sütunluk parça).
+macro_rules! halka {
+    ($i:expr, $k0:expr, $y0:expr $(, $k:expr, $y:expr)*) => {{
+        let i: usize = $i;
+        #[allow(unused_mut)]
+        let mut x = mem::load_i16x16(mem::chunk::<i16, 16>(&$k0.x[$y0], i));
+        #[allow(unused_mut)]
+        let mut b0 = load_i32x8(mem::chunk::<i32, 8>(&$k0.b[$y0], i));
+        #[allow(unused_mut)]
+        let mut b1 = load_i32x8(mem::chunk::<i32, 8>(&$k0.b[$y0], i + 8));
+        $(
+            x = _mm256_add_epi16(x, mem::load_i16x16(mem::chunk::<i16, 16>(&$k.x[$y], i)));
+            b0 = _mm256_add_epi32(b0, load_i32x8(mem::chunk::<i32, 8>(&$k.b[$y], i)));
+            b1 = _mm256_add_epi32(b1, load_i32x8(mem::chunk::<i32, 8>(&$k.b[$y], i + 8)));
+        )*
+        (x, (b0, b1))
+    }};
+}
+
+/// 3×3 çıktı satırı.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn finish1_avx2<const BPC: u32>(
     dst: &mut [u8],
     c: &Ctx<'_>,
     dst_row: &mut usize,
-    ab: &Rows<3>,
+    ab: &Ab3,
     ap: &mut [usize; 3],
-    tmp: &mut [i32; FILTER_OUT_STRIDE],
     w1: i32,
 ) {
-    let r = *dst_row;
-    finish_filter_row1_avx2::<3>(tmp, dst, r * c.stride, ab, *ap, c.w);
-    weighted_row1_16bpc_avx2::<BPC>(dst, r * c.stride, tmp, c.w, w1);
+    let a = Agirlik::yeni::<BPC>(w1, 0);
+    let satir = *dst_row * c.stride;
+    for i in (0..c.w).step_by(16) {
+        let (at, n) = (satir + 2 * i, c.w - i);
+        let px = yukle_px(dst, at, n);
+        let (x, b) = halka!(i, ab.yan, ap[0], ab.orta, ap[1], ab.yan, ap[2]);
+        sakla_px(dst, at, ekle1::<BPC>(px, sapma::<9>(px, x, b), a), n);
+    }
     *dst_row += 1;
     ap.rotate_left(1);
 }
 
+/// 5×5 çıktı satırları: çift satır iki halka satırından, tek satır (`h > 1`) yenisinden.
 #[target_feature(enable = "avx2")]
 #[inline]
 fn finish2_avx2<const BPC: u32>(
     dst: &mut [u8],
     c: &Ctx<'_>,
     dst_row: &mut usize,
-    ab: &Rows<2>,
+    ab: &Ab5,
     ap: &mut [usize; 2],
-    tmp0: &mut [i32; FILTER_OUT_STRIDE],
-    tmp1: &mut [i32; FILTER_OUT_STRIDE],
     h: usize,
     w0: i32,
 ) {
-    let r = *dst_row;
-    let r1 = if h > 1 { r + 1 } else { r };
-    finish_filter2_avx2(
-        tmp0,
-        tmp1,
-        dst,
-        r * c.stride,
-        r1 * c.stride,
-        ab,
-        *ap,
-        c.w,
-        h,
-    );
-    weighted_row1_16bpc_avx2::<BPC>(dst, r * c.stride, tmp0, c.w, w0);
-    *dst_row += 1;
-    if h > 1 {
-        weighted_row1_16bpc_avx2::<BPC>(dst, (r + 1) * c.stride, tmp1, c.w, w0);
-        *dst_row += 1;
+    let a = Agirlik::yeni::<BPC>(w0, 0);
+    let satir = *dst_row * c.stride;
+    for i in (0..c.w).step_by(16) {
+        let (at, n) = (satir + 2 * i, c.w - i);
+        let px = yukle_px(dst, at, n);
+        let (x, b) = halka!(i, ab.k, ap[0], ab.k, ap[1]);
+        sakla_px(dst, at, ekle1::<BPC>(px, sapma::<9>(px, x, b), a), n);
+        if h > 1 {
+            let at = at + c.stride;
+            let px = yukle_px(dst, at, n);
+            let (x, b) = halka!(i, ab.k, ap[1]);
+            sakla_px(dst, at, ekle1::<BPC>(px, sapma::<8>(px, x, b), a), n);
+        }
     }
+    *dst_row += h;
     ap.rotate_left(1);
 }
 
+/// Karma süzgecin çıktı satırları (5×5 ve 3×3 sapmalarının ağırlıklı toplamı).
 #[target_feature(enable = "avx2")]
 #[inline]
 fn finish_mix_avx2<const BPC: u32>(
     dst: &mut [u8],
     c: &Ctx<'_>,
     dst_row: &mut usize,
-    ab5: &Rows<2>,
+    ab5: &Ab5,
     ap5: &mut [usize; 2],
-    ab3: &Rows<4>,
+    ab3: &Ab3,
     ap3: &mut [usize; 4],
-    tmp5_0: &mut [i32; FILTER_OUT_STRIDE],
-    tmp5_1: &mut [i32; FILTER_OUT_STRIDE],
-    tmp3_0: &mut [i32; FILTER_OUT_STRIDE],
-    tmp3_1: &mut [i32; FILTER_OUT_STRIDE],
     h: usize,
     w0: i32,
     w1: i32,
 ) {
-    let r = *dst_row;
-    let r1 = if h > 1 { r + 1 } else { r };
-    finish_filter2_avx2(
-        tmp5_0,
-        tmp5_1,
-        dst,
-        r * c.stride,
-        r1 * c.stride,
-        ab5,
-        *ap5,
-        c.w,
-        h,
-    );
-    finish_filter_row1_avx2::<4>(
-        tmp3_0,
-        dst,
-        r * c.stride,
-        ab3,
-        [ap3[0], ap3[1], ap3[2]],
-        c.w,
-    );
-    weighted2_row_16bpc_avx2::<BPC>(dst, r * c.stride, tmp5_0, tmp3_0, c.w, w0, w1);
-    if h > 1 {
-        finish_filter_row1_avx2::<4>(
-            tmp3_1,
-            dst,
-            (r + 1) * c.stride,
-            ab3,
-            [ap3[1], ap3[2], ap3[3]],
-            c.w,
-        );
-        weighted2_row_16bpc_avx2::<BPC>(dst, (r + 1) * c.stride, tmp5_1, tmp3_1, c.w, w0, w1);
+    let a = Agirlik::yeni::<BPC>(w0, w1);
+    let satir = *dst_row * c.stride;
+    for i in (0..c.w).step_by(16) {
+        let (at, n) = (satir + 2 * i, c.w - i);
+        let px = yukle_px(dst, at, n);
+        let (x, b) = halka!(i, ab5.k, ap5[0], ab5.k, ap5[1]);
+        let t5 = sapma::<9>(px, x, b);
+        let (x, b) = halka!(i, ab3.yan, ap3[0], ab3.orta, ap3[1], ab3.yan, ap3[2]);
+        let t3 = sapma::<9>(px, x, b);
+        sakla_px(dst, at, ekle2::<BPC>(px, t5, t3, a), n);
+        if h > 1 {
+            let at = at + c.stride;
+            let px = yukle_px(dst, at, n);
+            let (x, b) = halka!(i, ab5.k, ap5[1]);
+            let t5 = sapma::<8>(px, x, b);
+            let (x, b) = halka!(i, ab3.yan, ap3[1], ab3.orta, ap3[2], ab3.yan, ap3[3]);
+            let t3 = sapma::<9>(px, x, b);
+            sakla_px(dst, at, ekle2::<BPC>(px, t5, t3, a), n);
+        }
     }
     *dst_row += h;
     ap5.rotate_left(1);
@@ -1773,10 +1645,10 @@ fn sgr_3x3_16bpc_avx2_giris<const BPC: u32>(
 ) {
     #[cfg(feature = "std")]
     sgr_ara_ile(|ara| {
-        sgr_3x3_16bpc_avx2_govde::<BPC>(dst, c, h, s1, w1, &mut ara.r3a, &mut ara.r3b)
+        sgr_3x3_16bpc_avx2_govde::<BPC>(dst, c, h, s1, w1, &mut ara.t3, &mut ara.ab3)
     });
     #[cfg(not(feature = "std"))]
-    sgr_3x3_16bpc_avx2_govde::<BPC>(dst, c, h, s1, w1, &mut Rows::new(), &mut Rows::new());
+    sgr_3x3_16bpc_avx2_govde::<BPC>(dst, c, h, s1, w1, &mut Toplam::new(), &mut Ab3::new());
 }
 
 /// [`sgr_3x3_16bpc_avx2_giris`] gövdesi; satır tamponları dışarıdan gelir (`SgrAra`).
@@ -1787,8 +1659,8 @@ fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
     h: usize,
     s1: u32,
     w1: i32,
-    sums: &mut Rows<3>,
-    ab: &mut Rows<3>,
+    sums: &mut Toplam<3>,
+    ab: &mut Ab3,
 ) {
     enum Kuyruk {
         Bitti,
@@ -1799,14 +1671,13 @@ fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
     let mut pad = [0i16; PAD_CAP];
     let mut sp: [usize; 3];
     let mut ap = [0usize, 1, 2];
-    let mut tmp = [0i32; FILTER_OUT_STRIDE];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
 
-    let mut row_h = |sums: &mut Rows<3>, dst: &[u8], row: RowRef, r: usize| {
+    let mut row_h = |sums: &mut Toplam<3>, dst: &[u8], row: RowRef, r: usize| {
         c.stage_row(dst, row, 2, &mut pad);
-        box3_row_h_avx2(&mut sums.sq[r], &mut sums.s[r], &pad, w);
+        yatay(Some((&mut sums.s[r], &mut sums.q[r])), None, &pad, w);
     };
 
     let kuyruk = 'akis: {
@@ -1815,7 +1686,7 @@ fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
             row_h(sums, dst, RowRef::Lpf(0), 0);
             row_h(sums, dst, RowRef::Lpf(1), 1);
             row_h(sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+            box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1823,7 +1694,7 @@ fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
                 break 'akis Kuyruk::Vert1;
             }
             row_h(sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+            box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1834,7 +1705,7 @@ fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
             sp = [0, 0, 0];
             row_h(sums, dst, RowRef::Main(sr), 0);
             sr += 1;
-            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+            box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
             ap.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -1842,7 +1713,7 @@ fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
             }
             sp[2] = 1;
             row_h(sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+            box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
             sr += 1;
             ap.rotate_left(1);
             h -= 1;
@@ -1854,9 +1725,9 @@ fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
 
         loop {
             row_h(sums, dst, RowRef::Main(sr), sp[2]);
-            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+            box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
             sr += 1;
-            finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
+            finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, w1);
             h -= 1;
             if h == 0 {
                 break;
@@ -1867,11 +1738,11 @@ fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
             break 'akis Kuyruk::Vert2;
         }
         row_h(sums, dst, RowRef::Lpf(6), sp[2]);
-        box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
-        finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
+        box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
+        finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, w1);
         row_h(sums, dst, RowRef::Lpf(7), sp[2]);
-        box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
-        finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
+        box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
+        finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, w1);
         Kuyruk::Bitti
     };
 
@@ -1879,18 +1750,18 @@ fn sgr_3x3_16bpc_avx2_govde<const BPC: u32>(
         Kuyruk::Bitti => return,
         Kuyruk::Vert2 => {
             sp[2] = sp[1];
-            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
-            finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
+            box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
+            finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, w1);
         }
         Kuyruk::Vert1 => {
             sp[2] = sp[1];
-            box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
+            box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
             ap.rotate_left(1);
         }
     }
     sp[2] = sp[1];
-    box3_vert_avx2::<BPC, 3>(sums, &mut sp, ab, ap[2], w, s1);
-    finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp, w1);
+    box3_vert_avx2::<BPC>(sums, &mut sp, ab, ap[2], w, s1);
+    finish1_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, w1);
 }
 
 #[target_feature(enable = "avx2")]
@@ -1902,9 +1773,11 @@ fn sgr_5x5_16bpc_avx2_giris<const BPC: u32>(
     w0: i32,
 ) {
     #[cfg(feature = "std")]
-    sgr_ara_ile(|ara| sgr_5x5_16bpc_avx2_govde::<BPC>(dst, c, h, s0, w0, &mut ara.r5, &mut ara.r2));
+    sgr_ara_ile(|ara| {
+        sgr_5x5_16bpc_avx2_govde::<BPC>(dst, c, h, s0, w0, &mut ara.t5, &mut ara.ab5)
+    });
     #[cfg(not(feature = "std"))]
-    sgr_5x5_16bpc_avx2_govde::<BPC>(dst, c, h, s0, w0, &mut Rows::new(), &mut Rows::new());
+    sgr_5x5_16bpc_avx2_govde::<BPC>(dst, c, h, s0, w0, &mut Toplam::new(), &mut Ab5::new());
 }
 
 /// [`sgr_5x5_16bpc_avx2_giris`] gövdesi; satır tamponları dışarıdan gelir (`SgrAra`).
@@ -1915,8 +1788,8 @@ fn sgr_5x5_16bpc_avx2_govde<const BPC: u32>(
     h: usize,
     s0: u32,
     w0: i32,
-    sums: &mut Rows<5>,
-    ab: &mut Rows<2>,
+    sums: &mut Toplam<5>,
+    ab: &mut Ab5,
 ) {
     enum Kuyruk {
         Output2,
@@ -1928,15 +1801,13 @@ fn sgr_5x5_16bpc_avx2_govde<const BPC: u32>(
     let mut pad = [0i16; PAD_CAP];
     let mut sp: [usize; 5];
     let mut ap = [0usize, 1];
-    let mut tmp0 = [0i32; FILTER_OUT_STRIDE];
-    let mut tmp1 = [0i32; FILTER_OUT_STRIDE];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
 
-    let mut row_h = |sums: &mut Rows<5>, dst: &[u8], row: RowRef, r: usize| {
+    let mut row_h = |sums: &mut Toplam<5>, dst: &[u8], row: RowRef, r: usize| {
         c.stage_row(dst, row, 3, &mut pad);
-        box5_row_h_avx2(&mut sums.sq[r], &mut sums.s[r], &pad, w);
+        yatay(None, Some((&mut sums.s[r], &mut sums.q[r])), &pad, w);
     };
 
     let kuyruk = 'akis: {
@@ -1987,7 +1858,7 @@ fn sgr_5x5_16bpc_avx2_govde<const BPC: u32>(
             row_h(sums, dst, RowRef::Main(sr), 3);
             sr += 1;
             box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
-            finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+            finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, 2, w0);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -2005,7 +1876,7 @@ fn sgr_5x5_16bpc_avx2_govde<const BPC: u32>(
             row_h(sums, dst, RowRef::Main(sr), sp[4]);
             sr += 1;
             box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
-            finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+            finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, 2, w0);
             h -= 1;
             if h == 0 {
                 break;
@@ -2030,7 +1901,7 @@ fn sgr_5x5_16bpc_avx2_govde<const BPC: u32>(
         Kuyruk::Odd => {
             sp[4] = sp[3];
             box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
-            finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+            finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, 2, w0);
             true
         }
         Kuyruk::Vert1 => {
@@ -2044,10 +1915,10 @@ fn sgr_5x5_16bpc_avx2_govde<const BPC: u32>(
         sp[3] = sp[2];
         sp[4] = sp[2];
         box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
-        finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 1, w0);
+        finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, 1, w0);
     } else {
         box5_vert_avx2::<BPC>(sums, &mut sp, ab, ap[1], w, s0);
-        finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, &mut tmp0, &mut tmp1, 2, w0);
+        finish2_avx2::<BPC>(dst, c, &mut dr, ab, &mut ap, 2, w0);
     }
 }
 
@@ -2071,10 +1942,10 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
             s1,
             w0,
             w1,
-            &mut ara.r5,
-            &mut ara.r3a,
-            &mut ara.r2,
-            &mut ara.r4,
+            &mut ara.t5,
+            &mut ara.t3,
+            &mut ara.ab5,
+            &mut ara.ab3,
         )
     });
     #[cfg(not(feature = "std"))]
@@ -2086,10 +1957,10 @@ fn sgr_mix_16bpc_avx2_giris<const BPC: u32>(
         s1,
         w0,
         w1,
-        &mut Rows::new(),
-        &mut Rows::new(),
-        &mut Rows::new(),
-        &mut Rows::new(),
+        &mut Toplam::new(),
+        &mut Toplam::new(),
+        &mut Ab5::new(),
+        &mut Ab3::new(),
     );
 }
 
@@ -2104,10 +1975,10 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
     s1: u32,
     w0: i32,
     w1: i32,
-    sums5: &mut Rows<5>,
-    sums3: &mut Rows<3>,
-    ab5: &mut Rows<2>,
-    ab3: &mut Rows<4>,
+    sums5: &mut Toplam<5>,
+    sums3: &mut Toplam<3>,
+    ab5: &mut Ab5,
+    ab3: &mut Ab3,
 ) {
     enum Kuyruk {
         Output2,
@@ -2121,19 +1992,15 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
     let mut sp3: [usize; 3];
     let mut ap5 = [0usize, 1];
     let mut ap3 = [0usize, 1, 2, 3];
-    let mut tmp5_0 = [0i32; FILTER_OUT_STRIDE];
-    let mut tmp5_1 = [0i32; FILTER_OUT_STRIDE];
-    let mut tmp3_0 = [0i32; FILTER_OUT_STRIDE];
-    let mut tmp3_1 = [0i32; FILTER_OUT_STRIDE];
     let mut h = h;
     let mut sr = 0usize;
     let mut dr = 0usize;
 
     let mut row_h35 =
-        |s3: &mut Rows<3>, s5: &mut Rows<5>, dst: &[u8], row: RowRef, r3: usize, r5: usize| {
+        |s3: &mut Toplam<3>, s5: &mut Toplam<5>, dst: &[u8], row: RowRef, r3: usize, r5: usize| {
             c.stage_row(dst, row, 3, &mut pad);
-            box3_row_h_avx2(&mut s3.sq[r3], &mut s3.s[r3], &pad, w);
-            box5_row_h_avx2(&mut s5.sq[r5], &mut s5.s[r5], &pad, w);
+            let uc = (&mut s3.s[r3], &mut s3.q[r3]);
+            yatay(Some(uc), Some((&mut s5.s[r5], &mut s5.q[r5])), &pad, w);
         };
 
     let kuyruk = 'akis: {
@@ -2144,7 +2011,7 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             row_h35(sums3, sums5, dst, RowRef::Lpf(1), 1, 1);
             row_h35(sums3, sums5, dst, RowRef::Main(sr), 2, 2);
             sr += 1;
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2154,7 +2021,7 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             sr += 1;
             box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2166,7 +2033,7 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             sp3 = [0; 3];
             row_h35(sums3, sums5, dst, RowRef::Main(sr), 0, 0);
             sr += 1;
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2178,7 +2045,7 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             sr += 1;
             box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2189,7 +2056,7 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             sp3[2] = 2;
             row_h35(sums3, sums5, dst, RowRef::Main(sr), 2, 2);
             sr += 1;
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2198,23 +2065,8 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             row_h35(sums3, sums5, dst, RowRef::Main(sr), sp3[2], 3);
             sr += 1;
             box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
-            finish_mix_avx2::<BPC>(
-                dst,
-                c,
-                &mut dr,
-                ab5,
-                &mut ap5,
-                ab3,
-                &mut ap3,
-                &mut tmp5_0,
-                &mut tmp5_1,
-                &mut tmp3_0,
-                &mut tmp3_1,
-                2,
-                w0,
-                w1,
-            );
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            finish_mix_avx2::<BPC>(dst, c, &mut dr, ab5, &mut ap5, ab3, &mut ap3, 2, w0, w1);
             h -= 1;
             if h == 0 {
                 break 'akis Kuyruk::Vert2;
@@ -2225,7 +2077,7 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
         loop {
             row_h35(sums3, sums5, dst, RowRef::Main(sr), sp3[2], sp5[3]);
             sr += 1;
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             h -= 1;
             if h == 0 {
@@ -2234,23 +2086,8 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             row_h35(sums3, sums5, dst, RowRef::Main(sr), sp3[2], sp5[4]);
             sr += 1;
             box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
-            finish_mix_avx2::<BPC>(
-                dst,
-                c,
-                &mut dr,
-                ab5,
-                &mut ap5,
-                ab3,
-                &mut ap3,
-                &mut tmp5_0,
-                &mut tmp5_1,
-                &mut tmp3_0,
-                &mut tmp3_1,
-                2,
-                w0,
-                w1,
-            );
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            finish_mix_avx2::<BPC>(dst, c, &mut dr, ab5, &mut ap5, ab3, &mut ap3, 2, w0, w1);
             h -= 1;
             if h == 0 {
                 break;
@@ -2261,7 +2098,7 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             break 'akis Kuyruk::Vert2;
         }
         row_h35(sums3, sums5, dst, RowRef::Lpf(6), sp3[2], sp5[3]);
-        box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+        box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
         ap3.rotate_left(1);
         row_h35(sums3, sums5, dst, RowRef::Lpf(7), sp3[2], sp5[4]);
         Kuyruk::Output2
@@ -2273,7 +2110,7 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             sp5[3] = sp5[2];
             sp5[4] = sp5[2];
             sp3[2] = sp3[1];
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             sp3[2] = sp3[1];
             false
@@ -2282,23 +2119,8 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             sp5[4] = sp5[3];
             sp3[2] = sp3[1];
             box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
-            finish_mix_avx2::<BPC>(
-                dst,
-                c,
-                &mut dr,
-                ab5,
-                &mut ap5,
-                ab3,
-                &mut ap3,
-                &mut tmp5_0,
-                &mut tmp5_1,
-                &mut tmp3_0,
-                &mut tmp3_1,
-                2,
-                w0,
-                w1,
-            );
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            finish_mix_avx2::<BPC>(dst, c, &mut dr, ab5, &mut ap5, ab3, &mut ap3, 2, w0, w1);
             true
         }
         Kuyruk::Vert1 => {
@@ -2306,7 +2128,7 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
             sp3[2] = sp3[1];
             box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
             ap5.rotate_left(1);
-            box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+            box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
             ap3.rotate_left(1);
             true
         }
@@ -2316,43 +2138,13 @@ fn sgr_mix_16bpc_avx2_govde<const BPC: u32>(
         sp5[4] = sp5[2];
         sp3[2] = sp3[1];
         box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
-        box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+        box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
         ap3.rotate_left(1);
-        finish_mix_avx2::<BPC>(
-            dst,
-            c,
-            &mut dr,
-            ab5,
-            &mut ap5,
-            ab3,
-            &mut ap3,
-            &mut tmp5_0,
-            &mut tmp5_1,
-            &mut tmp3_0,
-            &mut tmp3_1,
-            1,
-            w0,
-            w1,
-        );
+        finish_mix_avx2::<BPC>(dst, c, &mut dr, ab5, &mut ap5, ab3, &mut ap3, 1, w0, w1);
     } else {
         box5_vert_avx2::<BPC>(sums5, &mut sp5, ab5, ap5[1], w, s0);
-        box3_vert_avx2::<BPC, 4>(sums3, &mut sp3, ab3, ap3[3], w, s1);
-        finish_mix_avx2::<BPC>(
-            dst,
-            c,
-            &mut dr,
-            ab5,
-            &mut ap5,
-            ab3,
-            &mut ap3,
-            &mut tmp5_0,
-            &mut tmp5_1,
-            &mut tmp3_0,
-            &mut tmp3_1,
-            2,
-            w0,
-            w1,
-        );
+        box3_vert_avx2::<BPC>(sums3, &mut sp3, ab3, ap3[3], w, s1);
+        finish_mix_avx2::<BPC>(dst, c, &mut dr, ab5, &mut ap5, ab3, &mut ap3, 2, w0, w1);
     }
 }
 
