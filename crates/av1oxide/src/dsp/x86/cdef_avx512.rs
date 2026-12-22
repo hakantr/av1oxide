@@ -33,7 +33,7 @@
 #![allow(clippy::needless_range_loop)]
 #![allow(unsafe_code)]
 
-use super::cdef::{DIR_AB, MAX_ROWS, TAPS16, Tap, ilog2};
+use super::cdef::{DIR_AB, MAX_ROWS, TAPS16, Tap, ilog2, pencere_tamam16, sb16_govdesi, yedek4};
 use super::cdef_sse::{SEL4, SEL8, VSEL4, VSEL8, dir_ok, filter_ok, filter_skaler};
 use super::mem::{
     Satirlar, SatirlarMut, chunk, chunk_mut, load_i32x16, load_u8x16, load_u8x64, store_u8_k,
@@ -82,7 +82,7 @@ use core::arch::x86_64::{
 use core::arch::x86_64::{
     __m256i, _mm_or_si128, _mm_set1_epi16, _mm256_unpackhi_epi64, _mm256_unpacklo_epi64,
     _mm512_cmpgt_epi16_mask, _mm512_cvtepi32_epi16, _mm512_dpwssd_epi32, _mm512_mask_mov_epi32,
-    _mm512_permutex2var_epi16,
+    _mm512_permutex2var_epi16, _mm512_permutex2var_epi32,
 };
 
 /// `s[off..off+N]` küçük sonlu tamsayısı (denetimli dizi referansıyla).
@@ -1537,6 +1537,14 @@ fn sb16_tam(
     bx_end: usize,
     bx0: usize,
 ) -> usize {
+    // Tam kenarlı blokların hızlı döngüsü; kaldığı bloktan (kare kenarı, bandın üst / alt
+    // komşusu yok, pencere yetmiyor) aşağıdaki genel döngü sürdürür.
+    bx = sb16_govde(
+        data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+    );
+    if bx >= bx_end {
+        return bx;
+    }
     let (ys, uvs) = (p.ys, p.uvs);
     if ys.max(uvs) > STRIDE_SINIR {
         return bx;
@@ -2835,6 +2843,30 @@ fn paket16_sabit(params: CdefFilterParams) -> Paket16Sabit {
     }
 }
 
+/// Dörtlük sonucu: `px + ((8 + sum - (sum < 0)) >> 4)`; ikisi de güçlüyken (`MINMAX`) komşu
+/// aralığına kırpılır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn paket16_bitir<const MINMAX: bool>(
+    px: __m512i,
+    sum: __m512i,
+    mn: __m512i,
+    mx: __m512i,
+    k: &Paket16Sabit,
+) -> __m256i {
+    let yuvarla = _mm512_add_epi32(_mm512_srai_epi32::<31>(sum), _mm512_set1_epi32(8));
+    let mut r = _mm512_add_epi32(
+        _mm512_srai_epi32::<4>(_mm512_add_epi32(sum, yuvarla)),
+        _mm512_and_si512(px, k.kelime),
+    );
+    if MINMAX {
+        let mn = _mm512_min_epu16(mn, _mm512_srli_epi32::<16>(mn));
+        let mx = _mm512_and_si512(_mm512_max_epi16(mx, _mm512_srli_epi32::<16>(mx)), k.kelime);
+        r = _mm512_min_epi32(_mm512_max_epi32(r, _mm512_and_si512(mn, k.kelime)), mx);
+    }
+    _mm512_cvtepi32_epi16(r)
+}
+
 /// Bir 4×4 dörtlüğün 16 pikseli (`lo`, `hi` komşuluk tablosu): satır `y`
 /// kelimeleri `4y .. 4y + 4`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
@@ -2876,20 +2908,204 @@ fn paket16_dortluk<const MINMAX: bool>(lo: __m512i, hi: __m512i, k: &Paket16Sabi
             );
         }
     }
-    // `px + ((8 + sum - (sum < 0)) >> 4)`; ikisi de güçlüyken komşu aralığına
-    // kırpılır.
-    let yuvarla = _mm512_add_epi32(_mm512_srai_epi32::<31>(sum), _mm512_set1_epi32(8));
-    let mut r = _mm512_add_epi32(
-        _mm512_srai_epi32::<4>(_mm512_add_epi32(sum, yuvarla)),
-        _mm512_and_si512(px, k.kelime),
-    );
-    if MINMAX {
-        let mn = _mm512_min_epu16(mn, _mm512_srli_epi32::<16>(mn));
-        let mx = _mm512_and_si512(_mm512_max_epi16(mx, _mm512_srli_epi32::<16>(mx)), k.kelime);
-        r = _mm512_min_epi32(_mm512_max_epi32(r, _mm512_and_si512(mn, k.kelime)), mx);
-    }
-    _mm512_cvtepi32_epi16(r)
+    paket16_bitir::<MINMAX>(px, sum, mn, mx, k)
 }
+
+// ---------------------------------------------------------------------------
+// 16 bpc süper blok döngüsünün tam kenarlı çekirdeği (`cdef::sb16_govdesi`)
+// ---------------------------------------------------------------------------
+
+/// Döngünün blok sabitleri; yön çağrıda ayrıca verilir (`Paket16Sabit::dir` kullanılmaz).
+type Kat16 = Paket16Sabit;
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn kat16_kur(params: CdefFilterParams) -> Kat16 {
+    paket16_sabit(params)
+}
+
+/// Dört gövde satırının sol iki sütununa (`dword` 0) `left`'in dört `dword`'ünü koyan indeks;
+/// satır sırası `[2, 3, 0, 1]` ([`suz16_tam`]).
+static SOL_YERLES: [i32; 16] = [18, 1, 2, 3, 19, 5, 6, 7, 16, 9, 10, 11, 17, 13, 14, 15];
+
+/// Tam kenarlı 4×4 dörtlük: [`paket16_dortluk`]'un güçleri derleme zamanında belli biçimi.
+/// `idx`: üç yön çiftinin (birincil, iki ikincil) `+off` / `−off` komşu indeksleri; 8×8'in dört
+/// dörtlüğünde ortaktır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+fn dortluk_tam<const PRI: bool, const SEC: bool>(
+    lo: __m512i,
+    hi: __m512i,
+    idx: &[__m512i; 6],
+    k: &Kat16,
+) -> __m256i {
+    let px = _mm512_permutex2var_epi16(lo, k.merkez, hi);
+    let (mut mn, mut mx) = (px, px);
+    let mut sum = _mm512_setzero_si512();
+    // Taplar makroyla açılır: altı adımlık döngüyü derleyici açmıyor, indeksleri belleğe
+    // yazıp geri okuyordu.
+    macro_rules! tap {
+        ($i:literal, $esik:ident, $kayma:ident, $taps:ident) => {{
+            let p = _mm512_permutex2var_epi16(lo, idx[$i], hi);
+            let ad = _mm512_abs_epi16(_mm512_sub_epi16(p, px));
+            let t = _mm512_subs_epu16(k.$esik, _mm512_srl_epi16(ad, k.$kayma));
+            let c = _mm512_min_epi16(ad, t);
+            let eksi = _mm512_cmpgt_epi16_mask(px, p);
+            let c = _mm512_mask_sub_epi16(c, eksi, _mm512_setzero_si512(), c);
+            sum = _mm512_dpwssd_epi32(sum, c, k.$taps);
+            if PRI && SEC {
+                mn = _mm512_min_epu16(mn, p);
+                mx = _mm512_max_epi16(mx, p);
+            }
+        }};
+    }
+    if PRI {
+        tap!(0, pri_esik, pri_kayma, pri_taps);
+        tap!(1, pri_esik, pri_kayma, pri_taps);
+    }
+    if SEC {
+        tap!(2, sec_esik, sec_kayma, sec_taps);
+        tap!(3, sec_esik, sec_kayma, sec_taps);
+        tap!(4, sec_esik, sec_kayma, sec_taps);
+        tap!(5, sec_esik, sec_kayma, sec_taps);
+    }
+    if PRI && SEC {
+        paket16_bitir::<true>(px, sum, mn, mx, k)
+    } else {
+        paket16_bitir::<false>(px, sum, mn, mx, k)
+    }
+}
+
+/// Tam kenarlı 16 bpc blok (`W = 8`: 8×8, `W = 4`: 4×4). `dst`, `top` ve `bottom` sütun −2'den
+/// başlar; `left` bloğun solundaki iki sütunun süzme öncesi yedeğidir. Komşuluk tabloları
+/// [`paket16_govde_suz`] ile aynıdır (`A = [üst, 0-1]`, `B = [2-5]`, `C = [6-7, alt]`; 4×4'te
+/// `B = [2-3, alt]`). Gövde satırları `[2, 3, 0, 1]` sırasında yüklenir: üst ve alt satırlar
+/// yerlerine tek `vinserti32x4` ile girer.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+fn suz16_tam<const W: usize, const PRI: bool, const SEC: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8; 32],
+    top: &[u8],
+    bottom: &[u8],
+    dir: usize,
+    k: &Kat16,
+) {
+    const { assert!(W == 8 || W == 4) };
+    let dir = dir & 7;
+    let cift = |d: usize| {
+        let off = _mm512_set1_epi32(PAKET16_YON[d]);
+        (
+            _mm512_add_epi16(k.merkez, off),
+            _mm512_sub_epi16(k.merkez, off),
+        )
+    };
+    let ((p0, p1), (s0, s1), (s2, s3)) = (cift(dir + 2), cift(dir + 4), cift(dir));
+    let idx = [p0, p1, s0, s1, s2, s3];
+    let yerles = load_i32x16(&SOL_YERLES);
+    macro_rules! satir {
+        ($s:expr, $o:expr) => {
+            load_u8x16(chunk::<u8, 16>($s, $o))
+        };
+    }
+    // `y .. y + 4` satırlarının `sut` baytından başlayan 16 baytı, `[2, 3, 0, 1]` sırasında.
+    macro_rules! dort {
+        ($y:expr, $sut:expr) => {{
+            let o = |r: usize| ($y + r) * stride + $sut;
+            z4(
+                satir!(dst, o(2)),
+                satir!(dst, o(3)),
+                satir!(dst, o(0)),
+                satir!(dst, o(1)),
+            )
+        }};
+    }
+    macro_rules! sol {
+        ($v:expr, $o:expr) => {
+            _mm512_permutex2var_epi32($v, yerles, _mm512_castsi128_si512(satir!(left, $o)))
+        };
+    }
+    macro_rules! ustle {
+        ($v:expr, $sut:expr) => {
+            _mm512_inserti32x4::<1>(
+                _mm512_inserti32x4::<0>($v, satir!(top, $sut)),
+                satir!(top, stride + $sut),
+            )
+        };
+    }
+    macro_rules! altla {
+        ($v:expr, $sut:expr) => {
+            _mm512_inserti32x4::<3>(
+                _mm512_inserti32x4::<2>($v, satir!(bottom, $sut)),
+                satir!(bottom, stride + $sut),
+            )
+        };
+    }
+    if W == 4 {
+        let g = sol!(dort!(0, 0), 0);
+        let r = dortluk_tam::<PRI, SEC>(ustle!(g, 0), altla!(g, 0), &idx, k);
+        let (a, b) = (_mm256_castsi256_si128(r), _mm256_extracti128_si256::<1>(r));
+        for (y, v) in [a, _mm_srli_si128::<8>(a), b, _mm_srli_si128::<8>(b)]
+            .into_iter()
+            .enumerate()
+        {
+            *chunk_mut::<u8, 8>(dst, y * stride + 4) = _mm_cvtsi128_si64(v).to_le_bytes();
+        }
+    } else {
+        let (l0, l1) = (sol!(dort!(0, 0), 0), sol!(dort!(4, 0), 16));
+        let (r0, r1) = (dort!(0, 8), dort!(4, 8));
+        // `[2, 3 | 4, 5]`.
+        let (lb, rb) = (
+            _mm512_shuffle_i32x4::<0b11_10_01_00>(l0, l1),
+            _mm512_shuffle_i32x4::<0b11_10_01_00>(r0, r1),
+        );
+        let (la, ra) = (ustle!(l0, 0), ustle!(r0, 8));
+        let (lc, rc) = (altla!(l1, 0), altla!(r1, 8));
+        let ust = (
+            dortluk_tam::<PRI, SEC>(la, lb, &idx, k),
+            dortluk_tam::<PRI, SEC>(ra, rb, &idx, k),
+        );
+        let alt = (
+            dortluk_tam::<PRI, SEC>(lb, lc, &idx, k),
+            dortluk_tam::<PRI, SEC>(rb, rc, &idx, k),
+        );
+        for (y0, (sl, sg)) in [(0usize, ust), (4, alt)] {
+            let (c, t) = (_mm256_unpacklo_epi64(sl, sg), _mm256_unpackhi_epi64(sl, sg));
+            let v = [
+                _mm256_castsi256_si128(c),
+                _mm256_castsi256_si128(t),
+                _mm256_extracti128_si256::<1>(c),
+                _mm256_extracti128_si256::<1>(t),
+            ];
+            for (j, v) in v.into_iter().enumerate() {
+                store_u8x16(chunk_mut::<u8, 16>(dst, (y0 + j) * stride + 4), v);
+            }
+        }
+    }
+}
+
+/// [`suz16_tam`]'ın güce göre seçimi (ikisi de sıfırsa süzgeç etkisizdir).
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+#[inline]
+fn suz16<const W: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8; 32],
+    top: &[u8],
+    bottom: &[u8],
+    dir: usize,
+    k: &Kat16,
+) {
+    match (k.pri, k.sec) {
+        (true, true) => suz16_tam::<W, true, true>(dst, stride, left, top, bottom, dir, k),
+        (true, false) => suz16_tam::<W, true, false>(dst, stride, left, top, bottom, dir, k),
+        (false, true) => suz16_tam::<W, false, true>(dst, stride, left, top, bottom, dir, k),
+        (false, false) => {}
+    }
+}
+
+sb16_govdesi!("avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni");
 
 /// 16 bpc kenar satırının sütun `−2 + 2s .. 6 + 2s` kelimeleri (`s` = 0 sol,
 /// 4 bayt kaydırmalı sağ yarı için `o + 8`); kenar yoksa −16384.
