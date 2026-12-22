@@ -1079,23 +1079,27 @@ impl<'a> CdfGirdisi<'a> {
         Ok(CdfRef::Paylasilan(v))
     }
 
-    /// Giriş bağlamını kare sonu bağlamı olarak devreder (`refresh_context` kapalı): öntanımlı
-    /// (statik) ve referans değeri kopyalanır. Girdi bundan sonra kullanılmaz.
+    /// Giriş bağlamını kare sonu bağlamı olarak yeni bir `Arc`a kopyalar (`refresh_context`
+    /// kapalı). Referansın `Arc`'ı doğrudan yeni ayırmaya kopyalanır (`make_mut`; ara değer yok).
+    /// Girdi bundan sonra kullanılmaz.
     ///
     /// Referansın bağlamı kare sonunda bilerek kopyalanır (`Arc` paylaşılmaz): paylaşım kare
     /// başına bir yığın ayırmasını kaldırır, bu da çözücü bırakılırken glibc yığın tepesini kırpma
     /// eşiğinin üstüne taşıyıp sonraki çözücüye taze sayfa hatası olarak döndü (s11915:
     /// `brk` 12 → 308, sayfa hatası 1036 → 8274 / 100 çözüm). Kopya, paylaşımsız yolla aynı ayırma
     /// düzenini korur.
-    fn devret(&mut self) -> Result<CdfContext> {
-        match self.hazir.take() {
-            Some(HazirCdf::Varsayilan(c)) => Ok(c.clone()),
-            Some(HazirCdf::Pay(a)) => Ok((*a).clone()),
-            None => Ok((*self.al()?).clone()),
-        }
+    fn devret_arc(&mut self) -> Result<Arc<CdfContext>> {
+        let mut a = match self.hazir.take() {
+            Some(HazirCdf::Varsayilan(c)) => return Ok(Arc::new(c.clone())),
+            Some(HazirCdf::Pay(a)) => a,
+            None => return Ok(Arc::new((*self.al()?).clone())),
+        };
+        // Referans karesi bağlamı elinde tuttuğundan paylaşımlıdır: yeni `Arc` ayrılır.
+        Arc::make_mut(&mut a);
+        Ok(a)
     }
 
-    /// [`Self::devret`]in yerinde biçimi: giriş bağlamı `dst`'ye kopyalanır (havuzdan gelen
+    /// [`Self::devret_arc`]ın yerinde biçimi: giriş bağlamı `dst`'ye kopyalanır (havuzdan gelen
     /// kare sonu `Arc`'ı; ara değer yok). Girdi bundan sonra kullanılmaz.
     fn devret_icine(&mut self, dst: &mut CdfContext) -> Result<()> {
         match self.hazir.take() {
@@ -1107,28 +1111,6 @@ impl<'a> CdfGirdisi<'a> {
     }
 }
 
-/// [`kare_sonu_cdf`]in sıralı kare sonu karşılığı: güncelleme karosunun bağlamı `tile_cdfs`ten
-/// alınır ve yerinde tamamlanır ([`CdfContext::tamamla`]: girişin kopyası + `update` ile aynı);
-/// `refresh_context` kapalıysa giriş bağlamı devredilir ([`CdfGirdisi::devret`]).
-fn kare_sonu_cdf_tasi(
-    hdr: &FrameHeader,
-    cdf_gir: &mut CdfGirdisi<'_>,
-    tile_cdfs: &mut Vec<CdfContext>,
-) -> Result<CdfContext> {
-    if hdr.refresh_context {
-        let Some(mut out) = tile_cdfs.pop() else {
-            return Err(Error::InvalidData("karo bağlamı eksik"));
-        };
-        out.tamamla(
-            &*cdf_gir.al()?,
-            crate::entropy::cdf::FrameKind::from_frame_type(hdr.frame_type.raw()),
-        );
-        Ok(out)
-    } else {
-        cdf_gir.devret()
-    }
-}
-
 #[cfg(all(test, feature = "std"))]
 std::thread_local! {
     /// Test sayacı: [`kare_sonu_cdf_arc`]ın havuzdaki bağlamı kullandığı çağrı sayısı (iş
@@ -1137,11 +1119,12 @@ std::thread_local! {
     static CDF_HAVUZ_ISABET: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// [`kare_sonu_cdf_tasi`]in `Arc` biçimi. Havuzdan benzersiz bir bağlam geldiyse (dav1d
-/// `cdf_pool`) kare sonu CDF'si doğrudan onun içine yazılır: refresh_context'te güncelleme
-/// karosunun bağlamı kopyalanıp girişle tamamlanır ([`CdfContext::tamamla`]), değilse giriş
-/// bağlamı kopyalanır. Böylece kare başına 13 KB'lık bağlamın yığın ayırması ve ara taşıması
-/// kalkar; havuz boşsa (ya da `allocation_limit` açıkken) yeni `Arc` kurulur.
+/// [`kare_sonu_cdf`]in sıralı kare sonu karşılığı, `Arc` biçiminde. Havuzdan benzersiz bir bağlam
+/// geldiyse (dav1d `cdf_pool`) kare sonu CDF'si doğrudan onun içine yazılır: refresh_context'te
+/// güncelleme karosunun bağlamı kopyalanıp girişle tamamlanır ([`CdfContext::tamamla`]: girişin
+/// kopyası + `update` ile aynı), değilse giriş bağlamı kopyalanır. Böylece kare başına 13 KB'lık
+/// bağlamın yığın ayırması kalkar; havuz boşsa (ya da `allocation_limit` açıkken) aynı değer yeni
+/// `Arc`ta kurulur.
 ///
 /// Yeni `Arc` ayrılmadan **önce** kare defterine (`butce`) yazılır: bu ayırma karo bağlamları ve
 /// çalışma tamponları hâlâ canlıyken yapılır, sayılmazsa `allocation_limit` gerçek tepeyle aşılır
@@ -1149,7 +1132,7 @@ std::thread_local! {
 fn kare_sonu_cdf_arc(
     hdr: &FrameHeader,
     cdf_gir: &mut CdfGirdisi<'_>,
-    tile_cdfs: &mut Vec<CdfContext>,
+    tile_cdfs: &[CdfContext],
     havuz: Option<Arc<CdfContext>>,
     butce: &Butce,
 ) -> Result<Arc<CdfContext>> {
@@ -1173,14 +1156,25 @@ fn kare_sonu_cdf_arc(
         return Ok(a);
     }
     butce.ayir(crate::frame::butce::arc_alloc_bytes::<CdfContext>())?;
-    Ok(Arc::new(kare_sonu_cdf_tasi(hdr, cdf_gir, tile_cdfs)?))
+    if !hdr.refresh_context {
+        return cdf_gir.devret_arc();
+    }
+    let Some(son) = tile_cdfs.last() else {
+        return Err(Error::InvalidData("karo bağlamı eksik"));
+    };
+    // Karonun bağlamı doğrudan yeni ayırmaya kopyalanır ve yerinde tamamlanır.
+    let mut a = Arc::new(son.clone());
+    Arc::make_mut(&mut a).tamamla(
+        &*cdf_gir.al()?,
+        crate::entropy::cdf::FrameKind::from_frame_type(hdr.frame_type.raw()),
+    );
+    Ok(a)
 }
 
 #[cfg(test)]
 mod cdf_havuz_testleri {
-    use super::{
-        CdfContext, CdfGirdisi, FrameHeader, RefFrame, kare_sonu_cdf_arc, kare_sonu_cdf_tasi,
-    };
+    use super::{CdfContext, CdfGirdisi, FrameHeader, HazirCdf, RefFrame};
+    use super::{kare_sonu_cdf, kare_sonu_cdf_arc};
     use crate::bitstream::frame_header::FrameType;
     use crate::frame::butce::{Butce, arc_alloc_bytes};
     use alloc::sync::Arc;
@@ -1206,20 +1200,14 @@ mod cdf_havuz_testleri {
         };
 
         let butce = Butce::yeni(Some(10 * arc_bayt), 0);
-        let yeni = kare_sonu_cdf_arc(
-            &hdr,
-            &mut kur(),
-            &mut alloc::vec![karo.clone()],
-            None,
-            &butce,
-        )
-        .expect("yeni");
+        let yeni = kare_sonu_cdf_arc(&hdr, &mut kur(), core::slice::from_ref(&karo), None, &butce)
+            .expect("yeni");
         assert_eq!(butce.canli(), arc_bayt, "yeni bağlam deftere yazılmalı");
 
         let havuzlu = kare_sonu_cdf_arc(
             &hdr,
             &mut kur(),
-            &mut alloc::vec![karo.clone()],
+            core::slice::from_ref(&karo),
             Some(yeni),
             &butce,
         )
@@ -1232,7 +1220,7 @@ mod cdf_havuz_testleri {
         drop(havuzlu);
 
         let dar = Butce::yeni(Some(arc_bayt - 1), 0);
-        let sonuc = kare_sonu_cdf_arc(&hdr, &mut kur(), &mut alloc::vec![karo], None, &dar);
+        let sonuc = kare_sonu_cdf_arc(&hdr, &mut kur(), core::slice::from_ref(&karo), None, &dar);
         assert!(
             matches!(sonuc, Err(crate::Error::BudgetExceeded { .. })),
             "sınır bağlama yetmiyorsa ayırmadan önce reddedilmeli"
@@ -1265,7 +1253,8 @@ mod cdf_havuz_testleri {
             gir_a.hazir_yap().expect("a");
             gir_b.hazir_yap().expect("b");
             let beklenen =
-                kare_sonu_cdf_tasi(&hdr, &mut gir_a, &mut alloc::vec![karo.clone()]).expect("a");
+                kare_sonu_cdf(&hdr, &gir_a.al().expect("a"), core::slice::from_ref(&karo))
+                    .expect("a");
             let kirli = Arc::new(CdfContext::test_deseni(99));
             let kirli_adres = Arc::as_ptr(&kirli);
             #[cfg(feature = "std")]
@@ -1273,7 +1262,7 @@ mod cdf_havuz_testleri {
             let havuzlu = kare_sonu_cdf_arc(
                 &hdr,
                 &mut gir_b,
-                &mut alloc::vec![karo.clone()],
+                core::slice::from_ref(&karo),
                 Some(kirli),
                 &Butce::sinirsiz(),
             )
@@ -1298,7 +1287,7 @@ mod cdf_havuz_testleri {
             let yeni = kare_sonu_cdf_arc(
                 &hdr,
                 &mut gir_c,
-                &mut alloc::vec![karo],
+                core::slice::from_ref(&karo),
                 Some(paylasilan),
                 &Butce::sinirsiz(),
             )
@@ -1316,6 +1305,38 @@ mod cdf_havuz_testleri {
                 CdfContext::from_default(2),
                 "paylaşılan bağlam değişmemeli"
             );
+        }
+    }
+
+    /// Havuz boşken referanstan alınan giriş bağlamı: kare sonu CDF'si iki yolda da
+    /// [`kare_sonu_cdf`] ile aynıdır, yeni bir `Arc`tadır ve referansın bağlamı değişmez.
+    #[test]
+    fn referans_girisli_kare_sonu_yeni_arc() {
+        let refs: [Option<Arc<RefFrame>>; 8] = Default::default();
+        let iptal = core::sync::atomic::AtomicBool::new(false);
+        let karo = CdfContext::test_deseni(7);
+        for (tur, yenile) in [
+            (FrameType::Key, true),
+            (FrameType::Inter, true),
+            (FrameType::Inter, false),
+        ] {
+            let hdr = FrameHeader {
+                frame_type: tur,
+                primary_ref_frame: 0,
+                refresh_context: yenile,
+                ..FrameHeader::default()
+            };
+            let referans = Arc::new(CdfContext::test_deseni(41));
+            let mut gir = CdfGirdisi::yeni(&hdr, &refs, 0, &iptal);
+            gir.hazir = Some(HazirCdf::Pay(Arc::clone(&referans)));
+            let butce = Butce::yeni(None, 0);
+            let karolar = core::slice::from_ref(&karo);
+            let yeni = kare_sonu_cdf_arc(&hdr, &mut gir, karolar, None, &butce).expect("yeni");
+            let beklenen = kare_sonu_cdf(&hdr, &referans, karolar).expect("beklenen");
+            assert_eq!(*yeni, beklenen, "{tur:?} yenile={yenile}");
+            assert_ne!(Arc::as_ptr(&yeni), Arc::as_ptr(&referans));
+            assert_eq!(*referans, CdfContext::test_deseni(41));
+            assert_eq!(butce.canli(), arc_alloc_bytes::<CdfContext>());
         }
     }
 }
@@ -14728,7 +14749,7 @@ pub(crate) fn decode_frame(
         Some(kare_sonu_cdf_arc(
             hdr,
             &mut cdf_gir,
-            &mut tile_cdfs,
+            &tile_cdfs,
             buf_pool.take_cdf(has_limit),
             butce,
         )?)
