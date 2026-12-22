@@ -175,7 +175,8 @@ pub(crate) fn calc_lf_values(hdr: &FrameHeader, lf_delta: [i8; 4]) -> LfLvlAll {
     all
 }
 
-/// `decomp_tx` için 4×4 tx haritası (`txsz, step` iki yön).
+/// `decomp_tx` için 4×4 tx haritası (`txsz, step` iki yön); bayt modelinin başvurusu.
+#[cfg(test)]
 #[derive(Clone, Copy, Default)]
 struct TxMap {
     tx0: [[u8; 32]; 32],
@@ -185,6 +186,7 @@ struct TxMap {
 }
 
 /// `decomp_tx` (`lf_mask.c:39-77`).
+#[cfg(test)]
 fn decomp_tx(
     map: &mut TxMap,
     from: usize,
@@ -947,19 +949,6 @@ impl LpfCtx {
             *o = ((self.uv1 >> (off + i)) & 1) as u8;
         }
     }
-
-    #[inline(always)]
-    fn y_deger(&self, i: usize) -> usize {
-        (((self.y1 >> i) & 1) + ((self.y2 >> i) & 1)) as usize
-    }
-
-    /// `i` konumuna luma değeri `v` (0..=2) yazar.
-    #[inline(always)]
-    fn y_yaz(&mut self, i: usize, v: usize) {
-        let b = 1u32 << i;
-        self.y1 = (self.y1 & !b) | (b * u32::from(v >= 1));
-        self.y2 = (self.y2 & !b) | (b * u32::from(v >= 2));
-    }
 }
 
 /// `n` bitlik düşük küme (`n` 0..=32).
@@ -975,7 +964,8 @@ impl LfFrame {
         ((gy >> 5) - self.sbm_y0) * self.sbm_w + ((gx >> 5) - self.sbm_x0)
     }
 
-    /// Bölünmüş dönüşümlü inter blok (`decomp_tx` haritası): dav1d döngüleriyle bit yazımı.
+    /// Bölünmüş dönüşümlü inter blok: dönüşüm yaprakları [`TxKenar`] bit düzlemlerine yazılır,
+    /// kenarlar 4×4 gezinmeden sütun ve satır başına mantıksal işlemlerle çıkar.
     #[inline(never)]
     fn bit_kenar_bolunmus(
         &mut self,
@@ -992,61 +982,152 @@ impl LfFrame {
         let (bx4, by4) = (gx & 31, gy & 31);
         let ri = self.sbm_dizin(gx, gy);
         let td = &t::TXFM_DIMENSIONS[max_tx];
-        let mut map = TxMap::default();
-        let mut y_off = 0;
-        let mut y = 0;
-        while y < h4 {
-            let mut x_off = 0;
-            let mut x = 0;
-            while x < w4 {
-                decomp_tx(&mut map, max_tx, 0, y, x, y_off, x_off, tx_masks);
-                x += usize::from(td[0]);
-                x_off += 1;
+        let mut d = TxDuzlem {
+            w4,
+            h4,
+            dikey: TxKenar::BOS,
+            yatay: TxKenar::BOS,
+        };
+        for (y_off, y) in (0..h4).step_by(usize::from(td[1])).enumerate() {
+            for (x_off, x) in (0..w4).step_by(usize::from(td[0])).enumerate() {
+                d.yaprak(max_tx, 0, y, x, y_off, x_off, tx_masks);
             }
-            y += usize::from(td[1]);
-            y_off += 1;
         }
         let r = &mut self.sbm[ri];
-        for y in 0..h4 {
-            let idx = usize::from(map.tx0[y][0]).min(l.y_deger(by4 + y));
-            r.y[0][idx][bx4] |= 1 << (by4 + y);
+        d.dikey.yaz(&mut r.y[0], bx4, by4, w4, h4, skip, l);
+        d.yatay.yaz(&mut r.y[1], by4, bx4, h4, w4, skip, a);
+    }
+}
+
+/// Bölünmüş bir bloğun tek yöndeki dönüşüm kenarları. Dizin kenarın dikine konumdur (dikey
+/// kenarda sütun), bit kenar boyunca konumdur (satır); ikisi de blok köşesine göredir.
+struct TxKenar {
+    /// Bu konumda dönüşüm başlar.
+    bas: [u32; 32],
+    /// Bu konumdaki dönüşümün sınıfı `min(log2, 2)` ≥ 1 / ≥ 2; yalnız dönüşümün ilk ve (bloğa
+    /// kırpılmış) son konumunda yazılır: kenar yalnız bu ikisini okur.
+    s1: [u32; 32],
+    s2: [u32; 32],
+}
+
+impl TxKenar {
+    const BOS: Self = Self {
+        bas: [0; 32],
+        s1: [0; 32],
+        s2: [0; 32],
+    };
+
+    /// `ilk..=son` konumlarını kaplayan, kenar boyunca `m` bitlerindeki dönüşüm.
+    #[inline(always)]
+    fn ekle(&mut self, ilk: usize, son: usize, m: u32, sinif: u8) {
+        self.bas[ilk] |= m;
+        if sinif >= 1 {
+            self.s1[ilk] |= m;
+            self.s1[son] |= m;
         }
-        for x in 0..w4 {
-            let idx = usize::from(map.tx1[0][x]).min(a.y_deger(bx4 + x));
-            r.y[1][idx][by4] |= 1 << (bx4 + x);
+        if sinif >= 2 {
+            self.s2[ilk] |= m;
+            self.s2[son] |= m;
         }
+    }
+
+    /// Kenarları `r[sınıf][taban + konum]` kümelerine (`kay` kaydırmasıyla) ekler ve komşu
+    /// bağlamını günceller. Sınıf, kenarın iki yanındaki dönüşümlerin küçüğüdür.
+    #[inline(always)]
+    fn yaz(
+        &self,
+        r: &mut [[u32; 32]; 3],
+        taban: usize,
+        kay: usize,
+        n: usize,
+        boy: usize,
+        skip: bool,
+        ctx: &mut LpfCtx,
+    ) {
+        let m = alt_bitler(boy);
+        let mut koy = |i: usize, e: u32, c1: u32, c2: u32| {
+            r[0][taban + i] |= (e & !c1) << kay;
+            r[1][taban + i] |= (e & c1 & !c2) << kay;
+            r[2][taban + i] |= (e & c2) << kay;
+        };
+        koy(
+            0,
+            m,
+            self.s1[0] & (ctx.y1 >> kay),
+            self.s2[0] & (ctx.y2 >> kay),
+        );
         if !skip {
-            for y in 0..h4 {
-                let mut ltx = usize::from(map.tx0[y][0]);
-                let mut step = usize::from(map.step0[y][0]);
-                let mut x = step;
-                while x < w4 && step > 0 {
-                    let rtx = usize::from(map.tx0[y][x]);
-                    r.y[0][rtx.min(ltx)][bx4 + x] |= 1 << (by4 + y);
-                    ltx = rtx;
-                    step = usize::from(map.step0[y][x]);
-                    x += step;
-                }
-            }
-            for x in 0..w4 {
-                let mut ttx = usize::from(map.tx1[0][x]);
-                let mut step = usize::from(map.step1[0][x]);
-                let mut y = step;
-                while y < h4 && step > 0 {
-                    let btx = usize::from(map.tx1[y][x]);
-                    r.y[1][ttx.min(btx)][by4 + y] |= 1 << (bx4 + x);
-                    ttx = btx;
-                    step = usize::from(map.step1[y][x]);
-                    y += step;
+            for i in 1..n {
+                let e = self.bas[i];
+                if e != 0 {
+                    koy(
+                        i,
+                        e,
+                        self.s1[i] & self.s1[i - 1],
+                        self.s2[i] & self.s2[i - 1],
+                    );
                 }
             }
         }
-        for y in 0..h4 {
-            l.y_yaz(by4 + y, usize::from(map.tx0[y][w4 - 1]));
+        ctx.y1 = (ctx.y1 & !(m << kay)) | (self.s1[n - 1] << kay);
+        ctx.y2 = (ctx.y2 & !(m << kay)) | (self.s2[n - 1] << kay);
+    }
+}
+
+/// Bölünmüş bloğun iki yöndeki kenarları ve kare sınırına kırpılmış boyu (4×4).
+struct TxDuzlem {
+    w4: usize,
+    h4: usize,
+    dikey: TxKenar,
+    yatay: TxKenar,
+}
+
+impl TxDuzlem {
+    /// `decomp_tx` özyinelemesi (`lf_mask.c:39-77`): yaprak dönüşümleri iki düzleme ekler.
+    fn yaprak(
+        &mut self,
+        from: usize,
+        depth: usize,
+        y0: usize,
+        x0: usize,
+        y_off: usize,
+        x_off: usize,
+        tx_masks: &[u16; 2],
+    ) {
+        // Kırpılmış alanın dışındaki dönüşümün kenarı ve bağlamı yoktur.
+        if y0 >= self.h4 || x0 >= self.w4 {
+            return;
         }
-        for x in 0..w4 {
-            a.y_yaz(bx4 + x, usize::from(map.tx1[h4 - 1][x]));
+        let td = &t::TXFM_DIMENSIONS[from];
+        let (tw, th) = (usize::from(td[0]), usize::from(td[1]));
+        if from != 0 && depth <= 1 && (tx_masks[depth] >> (y_off * 4 + x_off)) & 1 != 0 {
+            let sub = usize::from(td[6]);
+            let (yarim_w, yarim_h) = (tw >> 1, th >> 1);
+            let (yo, xo, dd) = (y_off * 2, x_off * 2, depth + 1);
+            self.yaprak(sub, dd, y0, x0, yo, xo, tx_masks);
+            if tw >= th {
+                self.yaprak(sub, dd, y0, x0 + yarim_w, yo, xo + 1, tx_masks);
+            }
+            if th >= tw {
+                self.yaprak(sub, dd, y0 + yarim_h, x0, yo + 1, xo, tx_masks);
+                if tw >= th {
+                    self.yaprak(
+                        sub,
+                        dd,
+                        y0 + yarim_h,
+                        x0 + yarim_w,
+                        yo + 1,
+                        xo + 1,
+                        tx_masks,
+                    );
+                }
+            }
+            return;
         }
+        let (x1, y1) = ((x0 + tw).min(self.w4), (y0 + th).min(self.h4));
+        let (satirlar, sutunlar) = (alt_bitler(y1 - y0) << y0, alt_bitler(x1 - x0) << x0);
+        self.dikey.ekle(x0, x1 - 1, satirlar, td[2].min(2));
+        self.yatay.ekle(y0, y1 - 1, sutunlar, td[3].min(2));
     }
 }
 
