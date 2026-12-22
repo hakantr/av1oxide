@@ -255,7 +255,7 @@ fn h35_satir(s3: &mut Sums<3>, r3: usize, s5: &mut Sums<5>, r5: usize, row: &Row
 /// şeritte; tablo bölmesiz, [`x_tablo8`] ile.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn x_by_x8<const N: i32>(q: __m256i, bb: __m256i, sv: __m256i) -> __m256i {
+pub(super) fn x_by_x8<const N: i32>(q: __m256i, bb: __m256i, sv: __m256i) -> __m256i {
     let p = _mm256_max_epi32(
         _mm256_sub_epi32(_mm256_mullo_epi32(q, _mm256_set1_epi32(N)), bb),
         _mm256_setzero_si256(),

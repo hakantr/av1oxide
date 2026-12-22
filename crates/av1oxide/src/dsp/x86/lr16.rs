@@ -26,10 +26,11 @@
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
 use core::arch::x86_64::{
-    __m256i, _mm256_add_epi32, _mm256_madd_epi16, _mm256_max_epi16, _mm256_max_epi32,
-    _mm256_min_epi16, _mm256_mullo_epi32, _mm256_packs_epi32, _mm256_set1_epi16, _mm256_set1_epi32,
-    _mm256_setzero_si256, _mm256_srai_epi32, _mm256_sub_epi32, _mm256_unpackhi_epi16,
-    _mm256_unpacklo_epi16,
+    __m256i, _mm_adds_epi16, _mm_max_epi16, _mm_min_epi16, _mm_packs_epi32, _mm_setzero_si128,
+    _mm256_add_epi32, _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_madd_epi16,
+    _mm256_max_epi16, _mm256_min_epi16, _mm256_mullo_epi32, _mm256_packs_epi32, _mm256_set1_epi16,
+    _mm256_set1_epi32, _mm256_setzero_si256, _mm256_srai_epi32, _mm256_srli_epi32,
+    _mm256_sub_epi32, _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
 };
 
 use crate::cpu::Avx2Token;
@@ -37,7 +38,7 @@ use crate::dsp::lr::{
     LrBitDepth, LrEdgeFlags, LrFilterFn, LrParams, sgr_skaler_devret, sgr_sozlesmesi,
     wiener_skaler_devret, wiener_sozlesmesi,
 };
-use crate::dsp::lr_tables::SGR_X_BY_X;
+use crate::dsp::x86::lr_avx2_sgr::x_by_x8;
 use crate::dsp::x86::mem;
 
 /// dav1d `REST_UNIT_STRIDE` (`390`) + 16'lı AVX2 adımı hizalama payı (`400`, 16'nın katı).
@@ -577,28 +578,25 @@ fn load_i32x8(src: &[i32; 8]) -> __m256i {
     mem::load_u8x32(&b)
 }
 
+/// `v`'nin ilk `min(n, 16)` pikselini `dst[at..]`'e yazar; fazlası yazılmaz.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn store_row_u16_avx2(
-    dst: &mut [u8],
-    row_off: usize,
-    w: usize,
-    out_row: &[i16; FILTER_OUT_STRIDE],
-) {
-    let mut x = 0usize;
-    while x + 16 <= w {
-        let v = mem::load_i16x16(mem::chunk::<i16, 16>(out_row, x));
-        mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row_off + x * 2), v);
-        x += 16;
+fn sakla_px(dst: &mut [u8], at: usize, v: __m256i, n: usize) {
+    if n >= 16 {
+        mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, at), v);
+        return;
     }
-    while x + 8 <= w {
-        let v = mem::load_i16x8(mem::chunk::<i16, 8>(out_row, x));
-        mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, row_off + x * 2), v);
-        x += 8;
+    let (mut at, mut n, mut q) = (at, n, _mm256_castsi256_si128(v));
+    if n >= 8 {
+        mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, at), q);
+        q = _mm256_extracti128_si256::<1>(v);
+        at += 16;
+        n -= 8;
     }
-    while x < w {
-        write_u16_le(dst, row_off + x * 2, out_row[x]);
-        x += 1;
+    if n > 0 {
+        let mut t = [0u8; 16];
+        mem::store_u8x16(&mut t, q);
+        dst[at..at + 2 * n].copy_from_slice(&t[..2 * n]);
     }
 }
 
@@ -739,7 +737,6 @@ fn wiener_filter_v_rows_avx2<const BPC: u32, const TAP_IDX: usize>(
     let zero = _mm256_setzero_si256();
     let max_px = _mm256_set1_epi16(((1i32 << BPC) - 1) as i16);
 
-    let mut out_row = [0i16; FILTER_OUT_STRIDE];
     let mut x = 0usize;
     while x < w {
         let h1 = mem::load_i16x16(mem::chunk::<i16, 16>(r1, x));
@@ -811,11 +808,9 @@ fn wiener_filter_v_rows_avx2<const BPC: u32, const TAP_IDX: usize>(
             _mm256_max_epi16(_mm256_packs_epi32(s_lo, s_hi), zero),
             max_px,
         );
-        mem::store_i16x16(mem::chunk_mut::<i16, 16>(&mut out_row, x), p);
+        sakla_px(dst, row_off + 2 * x, p, w - x);
         x += 16;
     }
-
-    store_row_u16_avx2(dst, row_off, w, &out_row);
 }
 
 struct WienerStateAvx2 {
@@ -1191,9 +1186,9 @@ fn calc_row_ab_16bpc_avx2<const BPC: u32, const IS_5X5: bool>(
 ) {
     let ca = _mm256_set1_epi32(if BPC == 12 { 128 } else { 8 });
     let cb = _mm256_set1_epi32(if BPC == 12 { 8 } else { 2 });
-    let vn = _mm256_set1_epi32(if IS_5X5 { 25 } else { 9 });
-    let zero = _mm256_setzero_si256();
-    let one_by_x: u32 = if IS_5X5 { 164 } else { 455 };
+    let vs = _mm256_set1_epi32(s as i32);
+    let vob = _mm256_set1_epi32(if IS_5X5 { 164 } else { 455 });
+    let c11 = _mm256_set1_epi32(1 << 11);
     let cols = w + 2;
 
     let mut i = 0usize;
@@ -1201,6 +1196,7 @@ fn calc_row_ab_16bpc_avx2<const BPC: u32, const IS_5X5: bool>(
         let a_raw = load_i32x8(mem::chunk::<i32, 8>(aa, i));
         let b_raw = load_i32x8(mem::chunk::<i32, 8>(bb, i));
 
+        // `a`, `b` 8 bit ölçeğine yuvarlanır: `x` hesabı 8 bpc ile aynıdır ([`x_by_x8`]).
         let (a, b) = if BPC == 12 {
             (
                 _mm256_srai_epi32::<8>(_mm256_add_epi32(a_raw, ca)),
@@ -1212,26 +1208,18 @@ fn calc_row_ab_16bpc_avx2<const BPC: u32, const IS_5X5: bool>(
                 _mm256_srai_epi32::<2>(_mm256_add_epi32(b_raw, cb)),
             )
         };
-        let p_vec = _mm256_max_epi32(
-            _mm256_sub_epi32(_mm256_mullo_epi32(a, vn), _mm256_mullo_epi32(b, b)),
-            zero,
-        );
-
-        let mut p_arr = [0i32; 8];
-        mem::store_i32x8(&mut p_arr, p_vec);
-
-        for k in 0..8 {
-            let p = p_arr[k] as u32;
-            let z = p.wrapping_mul(s).wrapping_add(1 << 19) >> 20;
-            let x = u32::from(SGR_X_BY_X[z.min(255) as usize]);
-            let bb_val = bb[i + k] as u32;
-            aa[i + k] = (x
-                .wrapping_mul(bb_val)
-                .wrapping_mul(one_by_x)
-                .wrapping_add(1 << 11)
-                >> 12) as i32;
-            bb[i + k] = x as i32;
-        }
+        // `b ≤ 25 · 4095 / 16`: dword'ün üst yarısı sıfır, `pmaddwd(b, b) = b²`.
+        let b2 = _mm256_madd_epi16(b, b);
+        let x = if IS_5X5 {
+            x_by_x8::<25>(a, b2, vs)
+        } else {
+            x_by_x8::<9>(a, b2, vs)
+        };
+        // `x · Σ · one_by_x + 2¹¹ < 2³²` (işaretsiz): kaydırma mantıksaldır.
+        let t = _mm256_mullo_epi32(_mm256_mullo_epi32(x, b_raw), vob);
+        let t = _mm256_srli_epi32::<12>(_mm256_add_epi32(t, c11));
+        mem::store_i32x8(mem::chunk_mut::<i32, 8>(aa, i), t);
+        mem::store_i32x8(mem::chunk_mut::<i32, 8>(bb, i), x);
         i += 8;
     }
 }
@@ -1561,7 +1549,6 @@ fn weighted_row1_16bpc_avx2<const BPC: u32>(
     let c1024 = _mm256_set1_epi32(1 << 10);
     let zero = _mm256_setzero_si256();
     let max_px = _mm256_set1_epi16(max_s as i16);
-    let mut out_row = [0i16; FILTER_OUT_STRIDE];
 
     let mut i = 0usize;
     while i + 16 <= w {
@@ -1576,16 +1563,28 @@ fn weighted_row1_16bpc_avx2<const BPC: u32>(
             _mm256_max_epi16(core::arch::x86_64::_mm256_adds_epi16(d, delta), zero),
             max_px,
         );
-        mem::store_i16x16(mem::chunk_mut::<i16, 16>(&mut out_row, i), res);
+        mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row_off + i * 2), res);
         i += 16;
+    }
+    if i + 8 <= w {
+        let v = _mm256_mullo_epi32(load_i32x8(mem::chunk::<i32, 8>(t1, i)), vw1);
+        let v = _mm256_srai_epi32::<11>(_mm256_add_epi32(v, c1024));
+        let delta = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let at = row_off + i * 2;
+        let d = mem::load_u8x16(mem::chunk::<u8, 16>(dst, at));
+        let res = _mm_min_epi16(
+            _mm_max_epi16(_mm_adds_epi16(d, delta), _mm_setzero_si128()),
+            _mm256_castsi256_si128(max_px),
+        );
+        mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, at), res);
+        i += 8;
     }
     while i < w {
         let d = i32::from(read_u16_le(dst, row_off + i * 2));
         let v = d + ((w1 * t1[i] + (1 << 10)) >> 11);
-        out_row[i] = v.clamp(0, max_s) as i16;
+        write_u16_le(dst, row_off + i * 2, v.clamp(0, max_s) as i16);
         i += 1;
     }
-    store_row_u16_avx2(dst, row_off, w, &out_row);
 }
 
 #[target_feature(enable = "avx2")]
@@ -1605,7 +1604,6 @@ fn weighted2_row_16bpc_avx2<const BPC: u32>(
     let c1024 = _mm256_set1_epi32(1 << 10);
     let zero = _mm256_setzero_si256();
     let max_px = _mm256_set1_epi16(max_s as i16);
-    let mut out_row = [0i16; FILTER_OUT_STRIDE];
 
     let mut i = 0usize;
     while i + 16 <= w {
@@ -1629,16 +1627,31 @@ fn weighted2_row_16bpc_avx2<const BPC: u32>(
             _mm256_max_epi16(core::arch::x86_64::_mm256_adds_epi16(d, delta), zero),
             max_px,
         );
-        mem::store_i16x16(mem::chunk_mut::<i16, 16>(&mut out_row, i), res);
+        mem::store_u8x32(mem::chunk_mut::<u8, 32>(dst, row_off + i * 2), res);
         i += 16;
+    }
+    if i + 8 <= w {
+        let v = _mm256_add_epi32(
+            _mm256_mullo_epi32(load_i32x8(mem::chunk::<i32, 8>(t1, i)), vw0),
+            _mm256_mullo_epi32(load_i32x8(mem::chunk::<i32, 8>(t2, i)), vw1),
+        );
+        let v = _mm256_srai_epi32::<11>(_mm256_add_epi32(v, c1024));
+        let delta = _mm_packs_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let at = row_off + i * 2;
+        let d = mem::load_u8x16(mem::chunk::<u8, 16>(dst, at));
+        let res = _mm_min_epi16(
+            _mm_max_epi16(_mm_adds_epi16(d, delta), _mm_setzero_si128()),
+            _mm256_castsi256_si128(max_px),
+        );
+        mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, at), res);
+        i += 8;
     }
     while i < w {
         let d = i32::from(read_u16_le(dst, row_off + i * 2));
         let v = d + ((w0 * t1[i] + w1 * t2[i] + (1 << 10)) >> 11);
-        out_row[i] = v.clamp(0, max_s) as i16;
+        write_u16_le(dst, row_off + i * 2, v.clamp(0, max_s) as i16);
         i += 1;
     }
-    store_row_u16_avx2(dst, row_off, w, &out_row);
 }
 
 #[target_feature(enable = "avx2")]
