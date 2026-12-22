@@ -2374,25 +2374,33 @@ fn suz16_tam<const W: usize, const PRI: bool, const SEC: bool>(
                 )
             };
         }
-        let mut tmp = [0u8; 12 * 32];
-        for r in 0..2 {
-            store_u8x32(chunk_mut(&mut tmp, r * 32), satir!(top, r * stride));
-            store_u8x32(
-                chunk_mut(&mut tmp, (r + 10) * 32),
-                satir!(bottom, r * stride),
-            );
+        macro_rules! blok {
+            ($r:expr) => {
+                _mm256_blend_epi32::<0b0000_0001>(
+                    satir!(dst, $r * stride),
+                    _mm256_castsi128_si256(_mm_cvtsi32_si128(le!(i32, 4, left, 4 * $r))),
+                )
+            };
         }
-        for r in 0..8 {
-            let v = satir!(dst, r * stride);
-            let l = _mm256_castsi128_si256(_mm_cvtsi32_si128(le!(i32, 4, left, 4 * r)));
-            store_u8x32(
-                chunk_mut(&mut tmp, (r + 2) * 32),
-                _mm256_blend_epi32::<0b0000_0001>(v, l),
-            );
-        }
+        // Satırlar doğrudan yerinde kurulur (tampon önceden sıfırlanmaz).
+        let tmp: [__m256i; 12] = [
+            satir!(top, 0),
+            satir!(top, stride),
+            blok!(0),
+            blok!(1),
+            blok!(2),
+            blok!(3),
+            blok!(4),
+            blok!(5),
+            blok!(6),
+            blok!(7),
+            satir!(bottom, 0),
+            satir!(bottom, stride),
+        ];
+        let tmp: &[u8] = bytemuck::bytes_of(&tmp);
         let ofs = &OFS16_W8[dir & 7];
         for y in (0..8).step_by(2) {
-            let r = grup16!(8, 32, &tmp, y * 32, ofs, k, PRI, SEC, PRI && SEC);
+            let r = grup16!(8, 32, tmp, y * 32, ofs, k, PRI, SEC, PRI && SEC);
             store_u8x16(chunk_mut(dst, y * stride + 4), _mm256_castsi256_si128(r));
             store_u8x16(
                 chunk_mut(dst, (y + 1) * stride + 4),
@@ -2401,26 +2409,27 @@ fn suz16_tam<const W: usize, const PRI: bool, const SEC: bool>(
         }
     } else {
         // Satır: sütun −2 ..= 5 (16 bayt).
-        let mut tmp = [0u8; 8 * 16];
-        for r in 0..2 {
-            store_u8x16(
-                chunk_mut(&mut tmp, r * 16),
-                load_u8x16(chunk(top, r * stride)),
-            );
-            store_u8x16(
-                chunk_mut(&mut tmp, (r + 6) * 16),
-                load_u8x16(chunk(bottom, r * stride)),
-            );
+        macro_rules! blok {
+            ($r:expr) => {
+                _mm_insert_epi32::<0>(
+                    load_u8x16(chunk(dst, $r * stride)),
+                    le!(i32, 4, left, 4 * $r),
+                )
+            };
         }
-        for r in 0..4 {
-            let v = load_u8x16(chunk(dst, r * stride));
-            store_u8x16(
-                chunk_mut(&mut tmp, (r + 2) * 16),
-                _mm_insert_epi32::<0>(v, le!(i32, 4, left, 4 * r)),
-            );
-        }
+        let tmp: [__m128i; 8] = [
+            load_u8x16(chunk(top, 0)),
+            load_u8x16(chunk(top, stride)),
+            blok!(0),
+            blok!(1),
+            blok!(2),
+            blok!(3),
+            load_u8x16(chunk(bottom, 0)),
+            load_u8x16(chunk(bottom, stride)),
+        ];
+        let tmp: &[u8] = bytemuck::bytes_of(&tmp);
         let ofs = &OFS16_W4[dir & 7];
-        let r = grup16!(4, 16, &tmp, 0, ofs, k, PRI, SEC, PRI && SEC);
+        let r = grup16!(4, 16, tmp, 0, ofs, k, PRI, SEC, PRI && SEC);
         let (lo, hi) = (_mm256_castsi256_si128(r), _mm256_extracti128_si256::<1>(r));
         store_u8x8(chunk_mut(dst, 4), lo);
         store_u8x8(chunk_mut(dst, stride + 4), _mm_unpackhi_epi64(lo, lo));
@@ -2486,6 +2495,11 @@ macro_rules! sb16_govdesi {
             let mut prev = durum.prev_saved;
             let [dy, du, dv] = data;
             let ust_alt = p.have_top && p.have_bottom;
+            // Üst ya da alt komşusu olmayan bantta hiçbir blok, karenin sol ve sağ kenarında bu
+            // blok tam kenarlı değildir: sabitler kurulmadan genel yola bırakılır.
+            if !ust_alt || bx == 0 || bx + 2 >= p.bw {
+                return bx;
+            }
             let y_alt = p.y_row + 8 * ys;
             let uv_alt = p.uv_row + 4 * uvs;
             // Pencereler bayt cinsinden denetlenir (piksel 2 bayt): `pencere_tamam`'ın `W` piksellik

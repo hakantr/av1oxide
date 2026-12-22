@@ -1538,36 +1538,51 @@ mod ssse3 {
             )
         };
         if W == 8 {
-            let mut tmp = [0u8; 12 * SATIR];
-            // Satır `r`'nin beş penceresi: sütun `k − 2 ..= k + 5`.
-            macro_rules! yaz {
-                ($r:expr, $lo:expr, $hi:expr) => {{
-                    let (lo, hi): (__m128i, __m128i) = ($lo, $hi);
-                    let o = $r * SATIR;
-                    store_u8x16(chunk_mut(&mut tmp, o), lo);
-                    store_u8x16(chunk_mut(&mut tmp, o + 16), _mm_alignr_epi8::<2>(hi, lo));
-                    store_u8x16(chunk_mut(&mut tmp, o + 32), _mm_alignr_epi8::<4>(hi, lo));
-                    store_u8x16(chunk_mut(&mut tmp, o + 48), _mm_alignr_epi8::<6>(hi, lo));
-                    store_u8x16(chunk_mut(&mut tmp, o + 64), _mm_alignr_epi8::<8>(hi, lo));
-                }};
-            }
-            macro_rules! hi {
+            // Satırın beş penceresi (`palignr`): sütun `k − 2 ..= k + 5`. Satırlar doğrudan
+            // yerinde kurulur (tampon önceden sıfırlanmaz).
+            let pen = |lo: __m128i, hi: __m128i| {
+                [
+                    lo,
+                    _mm_alignr_epi8::<2>(hi, lo),
+                    _mm_alignr_epi8::<4>(hi, lo),
+                    _mm_alignr_epi8::<6>(hi, lo),
+                    _mm_alignr_epi8::<8>(hi, lo),
+                ]
+            };
+            macro_rules! kenar {
                 ($s:expr, $o:expr) => {
-                    _mm_cvtsi64_si128(le!(i64, 8, $s, $o + 16))
+                    pen(
+                        load_u8x16(chunk($s, $o)),
+                        _mm_cvtsi64_si128(le!(i64, 8, $s, $o + 16)),
+                    )
                 };
             }
-            for r in 0..2 {
-                let o = r * stride;
-                yaz!(r, load_u8x16(chunk(top, o)), hi!(top, o));
-                yaz!(r + 10, load_u8x16(chunk(bottom, o)), hi!(bottom, o));
+            macro_rules! blok {
+                ($r:expr) => {
+                    pen(
+                        sol(load_u8x16(chunk(dst, $r * stride)), $r),
+                        _mm_cvtsi64_si128(le!(i64, 8, dst, $r * stride + 16)),
+                    )
+                };
             }
-            for r in 0..8 {
-                let o = r * stride;
-                yaz!(r + 2, sol(load_u8x16(chunk(dst, o)), r), hi!(dst, o));
-            }
+            let tmp: [[__m128i; 5]; 12] = [
+                kenar!(top, 0),
+                kenar!(top, stride),
+                blok!(0),
+                blok!(1),
+                blok!(2),
+                blok!(3),
+                blok!(4),
+                blok!(5),
+                blok!(6),
+                blok!(7),
+                kenar!(bottom, 0),
+                kenar!(bottom, stride),
+            ];
+            let tmp: &[u8] = bytemuck::bytes_of(&tmp);
             macro_rules! pen8 {
                 ($o:expr) => {
-                    load_u8x16(chunk(&tmp, $o))
+                    load_u8x16(chunk(tmp, $o))
                 };
             }
             let ofs = &OFS16S_W8[dir & 7];
@@ -1585,22 +1600,25 @@ mod ssse3 {
                 store_u8x16(chunk_mut(dst, y * stride + 4), r);
             }
         } else {
-            let mut tmp = [0u8; 8 * 16];
-            for r in 0..2 {
-                let o = r * stride;
-                store_u8x16(chunk_mut(&mut tmp, r * 16), load_u8x16(chunk(top, o)));
-                store_u8x16(
-                    chunk_mut(&mut tmp, (r + 6) * 16),
-                    load_u8x16(chunk(bottom, o)),
-                );
+            macro_rules! blok {
+                ($r:expr) => {
+                    sol(load_u8x16(chunk(dst, $r * stride)), $r)
+                };
             }
-            for r in 0..4 {
-                let v = sol(load_u8x16(chunk(dst, r * stride)), r);
-                store_u8x16(chunk_mut(&mut tmp, (r + 2) * 16), v);
-            }
+            let tmp: [__m128i; 8] = [
+                load_u8x16(chunk(top, 0)),
+                load_u8x16(chunk(top, stride)),
+                blok!(0),
+                blok!(1),
+                blok!(2),
+                blok!(3),
+                load_u8x16(chunk(bottom, 0)),
+                load_u8x16(chunk(bottom, stride)),
+            ];
+            let tmp: &[u8] = bytemuck::bytes_of(&tmp);
             macro_rules! pen4 {
                 ($o:expr) => {{
-                    let w: &[u8; 24] = chunk(&tmp, $o);
+                    let w: &[u8; 24] = chunk(tmp, $o);
                     _mm_unpacklo_epi64(
                         _mm_cvtsi64_si128(le!(i64, 8, w, 0)),
                         _mm_cvtsi64_si128(le!(i64, 8, w, 16)),
