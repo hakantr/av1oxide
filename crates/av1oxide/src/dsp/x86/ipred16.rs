@@ -45,9 +45,9 @@ use core::arch::x86_64::{
     _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi16,
     _mm256_cmpgt_epi16, _mm256_cvtepi8_epi16, _mm256_extracti128_si256, _mm256_madd_epi16,
     _mm256_max_epi16, _mm256_min_epi16, _mm256_mulhrs_epi16, _mm256_packs_epi32,
-    _mm256_permute4x64_epi64, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi16,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_sign_epi16,
-    _mm256_slli_epi16, _mm256_srai_epi32, _mm256_srli_epi16, _mm256_sub_epi16,
+    _mm256_permute4x64_epi64, _mm256_set_m128i, _mm256_set1_epi16, _mm256_set1_epi32,
+    _mm256_setr_epi16, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32,
+    _mm256_sign_epi16, _mm256_slli_epi16, _mm256_srai_epi32, _mm256_srli_epi16, _mm256_sub_epi16,
     _mm256_unpackhi_epi16, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16,
 };
 
@@ -57,9 +57,9 @@ use crate::dsp::ipred::{
 };
 use crate::dsp::ipred_tables::{FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
-    Ssse3Kenar16, Z2Hazirlik, angular_kontrol_16, cfl_ac_kontrol_16, cfl_pred_kontrol_16,
-    hizli_4x4_16, pal_pred_kontrol_16, read_px_16, z1_hazirla_16, z2_hazirla_16, z2_karo4,
-    z3_hazirla_16,
+    Ssse3Kenar16, TMP_LEN, Z2Hazirlik, Z2SolGrup16, angular_kontrol_16, cfl_ac_kontrol_16,
+    cfl_pred_kontrol_16, hizli_4x4_16, pal_pred_kontrol_16, read_px_16, z1_hazirla_16,
+    z2_hazirla_16, z2_ilk_sol_satir, z2_karo4, z3_hazirla_16,
 };
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -1345,6 +1345,53 @@ fn ipred_z2_16bpc_avx2(
     }
 }
 
+/// z2'nin geniş blok gövdesi (`w ≥ 16`), on altı sütunluk şeritler: SSSE3 gövdesinin
+/// ([`Z2SolGrup16`]) iki sütun grubu bir ymm'de; satır aralıkları aynı.
+#[target_feature(enable = "avx2")]
+fn z2_genis16_avx2(
+    dst: &mut [u8],
+    dst_stride: usize,
+    buf: &[i16; TMP_LEN],
+    width: usize,
+    height: usize,
+    dx: usize,
+    dy: usize,
+) {
+    let rampa = _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+    let ust = |xpos: isize, x0: usize| -> __m256i {
+        let f = _mm256_set1_epi16(((xpos & 0x3e) as i16) << 9);
+        let at = (TMP_BASE + (xpos >> 6)) as usize + x0;
+        let v0 = mem::load_i16x16(mem::chunk(buf, at));
+        let v1 = mem::load_i16x16(mem::chunk(buf, at + 1));
+        _mm256_add_epi16(v0, _mm256_mulhrs_epi16(_mm256_sub_epi16(v1, v0), f))
+    };
+    for x0 in (0..width).step_by(16) {
+        let karisik = z2_ilk_sol_satir(x0 + 1, dx, height);
+        let sol = z2_ilk_sol_satir(x0 + 16, dx, height);
+        for y in 0..karisik {
+            let v = ust(64 - (dx * (y + 1)) as isize, x0);
+            mem::store_u8x32(mem::chunk_mut(dst, y * dst_stride + 2 * x0), v);
+        }
+        if karisik == height {
+            continue;
+        }
+        let g0 = Z2SolGrup16::yeni(x0, dy, height);
+        let g1 = Z2SolGrup16::yeni(x0 + 8, dy, height);
+        let sol_satir = |y: usize| _mm256_set_m128i(g1.satir(buf, y), g0.satir(buf, y));
+        for y in karisik..sol {
+            let xpos = 64 - (dx * (y + 1)) as isize;
+            let n = -((xpos >> 6) + x0 as isize);
+            let m = _mm256_cmpgt_epi16(_mm256_set1_epi16(n as i16), rampa);
+            let v = _mm256_blendv_epi8(ust(xpos, x0), sol_satir(y), m);
+            mem::store_u8x32(mem::chunk_mut(dst, y * dst_stride + 2 * x0), v);
+        }
+        for y in sol..height {
+            let v = sol_satir(y);
+            mem::store_u8x32(mem::chunk_mut(dst, y * dst_stride + 2 * x0), v);
+        }
+    }
+}
+
 #[target_feature(enable = "avx2")]
 fn ipred_z2_16bpc_avx2_giris(
     dst: &mut [u8],
@@ -1372,7 +1419,7 @@ fn ipred_z2_16bpc_avx2_giris(
     let base_inc_x = 1 + isize::from(z.upsample_above);
     let y_step = 1usize << u32::from(z.upsample_left);
     let left = base - (1 + isize::from(z.upsample_left));
-    let mut xpos = ((1 + isize::from(z.upsample_above)) << 6) - z.dx;
+    let xpos = ((1 + isize::from(z.upsample_above)) << 6) - z.dx;
     if width <= 8 {
         // w ∈ {4, 8}: 4×4 karolar, dört satır birlikte ([`z2_karo4`]).
         let mut xp = xpos;
@@ -1399,112 +1446,8 @@ fn ipred_z2_16bpc_avx2_giris(
         }
         return;
     }
-    let shuf = _mm_setr_epi8(0, 1, 4, 5, 8, 9, 12, 13, 2, 3, 6, 7, 10, 11, 14, 15);
-
-    let mut left_idx0 = [0usize; 64];
-    let mut left_af = [0i16; 72];
-    let mut yp0 = -z.dy;
-    for col in 0..width {
-        left_idx0[col] = (left - (yp0 >> 6)) as usize;
-        left_af[col] = ((yp0 & 0x3E) as i16) << 9;
-        yp0 -= z.dy;
-    }
-
-    for y in 0..height {
-        let base_x0 = xpos >> 6;
-        let fx = ((xpos & 0x3E) as i16) << 9;
-        let vf_x = _mm_set1_epi16(fx);
-        let vf_x256 = _mm256_set1_epi16(fx);
-        let y_off = y * y_step;
-        let row = y * dst_stride;
-
-        let mut x = 0;
-        while x + 16 <= width && base_x0 + (x as isize) * base_inc_x >= 0 && base_inc_x == 1 {
-            let idx = (base + base_x0 + x as isize) as usize;
-            let v0 = mem::load_i16x16(mem::chunk(&z.buffer, idx));
-            let v1 = mem::load_i16x16(mem::chunk(&z.buffer, idx + 1));
-            let out = _mm256_add_epi16(v0, _mm256_mulhrs_epi16(_mm256_sub_epi16(v1, v0), vf_x256));
-            mem::store_u8x32(mem::chunk_mut(dst, row + x * 2), out);
-            x += 16;
-        }
-        while x + 8 <= width && base_x0 + (x as isize) * base_inc_x >= 0 && base_inc_x == 1 {
-            let idx = (base + base_x0 + x as isize) as usize;
-            let v0 = mem::load_i16x8(mem::chunk(&z.buffer, idx));
-            let v1 = mem::load_i16x8(mem::chunk(&z.buffer, idx + 1));
-            let out = _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf_x));
-            mem::store_u8x16(mem::chunk_mut(dst, row + x * 2), out);
-            x += 8;
-        }
-        while x < width {
-            let bx0 = base_x0 + (x as isize) * base_inc_x;
-            let bx3 = bx0 + 3 * base_inc_x;
-            let out = if bx0 >= 0 {
-                let idx = (base + bx0) as usize;
-                let (v0, v1) = if base_inc_x == 1 {
-                    (
-                        mem::load_i16x8(mem::chunk(&z.buffer, idx)),
-                        mem::load_i16x8(mem::chunk(&z.buffer, idx + 1)),
-                    )
-                } else {
-                    let raw = _mm_shuffle_epi8(mem::load_i16x8(mem::chunk(&z.buffer, idx)), shuf);
-                    (raw, _mm_bsrli_si128::<8>(raw))
-                };
-                _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf_x))
-            } else if bx3 < 0 {
-                let l0 = left_idx0[x] - y_off;
-                let l1 = left_idx0[x + 1] - y_off;
-                let l2 = left_idx0[x + 2] - y_off;
-                let l3 = left_idx0[x + 3] - y_off;
-                let v0 = _mm_setr_epi16(
-                    z.buffer[l0],
-                    z.buffer[l1],
-                    z.buffer[l2],
-                    z.buffer[l3],
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-                let v1 = _mm_setr_epi16(
-                    z.buffer[l0 - 1],
-                    z.buffer[l1 - 1],
-                    z.buffer[l2 - 1],
-                    z.buffer[l3 - 1],
-                    0,
-                    0,
-                    0,
-                    0,
-                );
-                let vf = mem::load_i16x8(mem::chunk(&left_af, x));
-                _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf))
-            } else {
-                let mut a0 = [0i16; 8];
-                let mut a1 = [0i16; 8];
-                let mut af = [0i16; 8];
-                for k in 0..4 {
-                    let bx = bx0 + (k as isize) * base_inc_x;
-                    if bx >= 0 {
-                        let ti = (base + bx) as usize;
-                        a0[k] = z.buffer[ti];
-                        a1[k] = z.buffer[ti + 1];
-                        af[k] = fx;
-                    } else {
-                        let li = left_idx0[x + k] - y_off;
-                        a0[k] = z.buffer[li];
-                        a1[k] = z.buffer[li - 1];
-                        af[k] = left_af[x + k];
-                    }
-                }
-                let v0 = mem::load_i16x8(&a0);
-                let v1 = mem::load_i16x8(&a1);
-                let vf = mem::load_i16x8(&af);
-                _mm_add_epi16(v0, _mm_mulhrs_epi16(_mm_sub_epi16(v1, v0), vf))
-            };
-            mem::store_u8x8(mem::chunk_mut(dst, row + x * 2), out);
-            x += 4;
-        }
-        xpos -= z.dx;
-    }
+    let (dx, dy) = (z.dx as usize, z.dy as usize);
+    z2_genis16_avx2(dst, dst_stride, &z.buffer, width, height, dx, dy);
 }
 
 fn ipred_z3_16bpc_avx2(
