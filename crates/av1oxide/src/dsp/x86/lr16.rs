@@ -48,7 +48,7 @@ const REST_UNIT_STRIDE: usize = 400;
 /// Dolgulu kaynak satır kapasitesi (`3 + 384 + 16 = 403`, 8'in katına yuvarlanmış `408`).
 const PAD_CAP: usize = 408;
 /// dav1d `BUF_STRIDE` (`384 + 16 = 400`, 16'nın katı).
-const BUF_STRIDE: usize = 400;
+pub(super) const BUF_STRIDE: usize = 400;
 
 /// `wiener[0]` (7-tap, 10/12-bpc) AVX2 yuva kurucusu (`D02746`).
 #[must_use]
@@ -1008,14 +1008,15 @@ fn wiener_16bpc_avx2_giris<const BPC: u32, const TAP_IDX: usize>(
 // ---------------------------------------------------------------------------
 
 /// Yatay kutu toplamı satırları. `s` (≤ 5 · 4095) doğal sütun sırasında; `q` (kareler) 16
-/// sütunluk parça içinde `punpck` sırasındadır: `[0..4 | 8..12]`, `[4..8 | 12..16]`.
-struct Toplam<const N: usize> {
-    s: [[i16; BUF_STRIDE]; N],
-    q: [[i32; BUF_STRIDE]; N],
+/// sütunluk parça içinde `punpck` sırasındadır: `[0..4 | 8..12]`, `[4..8 | 12..16]` (SSSE3
+/// gövdesinde 8 sütunluk parça, sıra doğal).
+pub(super) struct Toplam<const N: usize> {
+    pub(super) s: [[i16; BUF_STRIDE]; N],
+    pub(super) q: [[i32; BUF_STRIDE]; N],
 }
 
 impl<const N: usize> Toplam<N> {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             s: [[0; BUF_STRIDE]; N],
             q: [[0; BUF_STRIDE]; N],
@@ -1025,16 +1026,16 @@ impl<const N: usize> Toplam<N> {
 
 /// Dikey toplamdan çıkan tek a/b satırı (doğal sıra): `x` piksel katsayısı (≤ 255), `b`
 /// ölçekli kutu toplamı + yuvarlama payı ([`dikey`]).
-struct Ham {
-    x: [i16; BUF_STRIDE],
-    b: [i32; BUF_STRIDE],
+pub(super) struct Ham {
+    pub(super) x: [i16; BUF_STRIDE],
+    pub(super) b: [i32; BUF_STRIDE],
 }
 
 /// Bir a/b satırının ağırlıklı yatay komşu toplamları (dav1d yöntemi: satır başına bir kez
 /// hesaplanır, onu kullanan çıktı satırlarında yalnız toplanır). `x` doğal, `b` `punpck` sırasında.
-struct Komsu<const N: usize> {
-    x: [[i16; BUF_STRIDE]; N],
-    b: [[i32; BUF_STRIDE]; N],
+pub(super) struct Komsu<const N: usize> {
+    pub(super) x: [[i16; BUF_STRIDE]; N],
+    pub(super) b: [[i32; BUF_STRIDE]; N],
 }
 
 impl<const N: usize> Komsu<N> {
@@ -1056,13 +1057,13 @@ impl Ham {
 }
 
 /// 5×5 süzgecin a/b halkası: 5-6-5 komşu toplamları.
-struct Ab5 {
-    k: Komsu<2>,
-    ham: Ham,
+pub(super) struct Ab5 {
+    pub(super) k: Komsu<2>,
+    pub(super) ham: Ham,
 }
 
 impl Ab5 {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             k: Komsu::new(),
             ham: Ham::new(),
@@ -1072,14 +1073,14 @@ impl Ab5 {
 
 /// 3×3 süzgecin a/b halkası: üst / alt satır için 3-4-3, orta satır için 4-4-4 toplamları
 /// (3×3 tek başına üç, karma dört yuva kullanır).
-struct Ab3 {
-    yan: Komsu<4>,
-    orta: Komsu<4>,
-    ham: Ham,
+pub(super) struct Ab3 {
+    pub(super) yan: Komsu<4>,
+    pub(super) orta: Komsu<4>,
+    pub(super) ham: Ham,
 }
 
 impl Ab3 {
-    const fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             yan: Komsu::new(),
             orta: Komsu::new(),
@@ -1095,11 +1096,11 @@ impl Ab3 {
 /// kalkar); `no_std`'de satırlar eskisi gibi yığında sıfırla kurulur. Testler her çağrıda alanı
 /// zehirleyerek sonucun önceki içeriğe bağlı olmadığını doğrular.
 #[cfg(feature = "std")]
-struct SgrAra {
-    t5: Toplam<5>,
-    t3: Toplam<3>,
-    ab5: Ab5,
-    ab3: Ab3,
+pub(super) struct SgrAra {
+    pub(super) t5: Toplam<5>,
+    pub(super) t3: Toplam<3>,
+    pub(super) ab5: Ab5,
+    pub(super) ab3: Ab3,
 }
 
 #[cfg(feature = "std")]
@@ -1153,10 +1154,11 @@ std::thread_local! {
         const { core::cell::RefCell::new(SgrAra::new()) };
 }
 
-/// Çalışma alanını ödünç verir (`std`: iş parçacığı yerel, kirli).
+/// Çalışma alanını ödünç verir (`std`: iş parçacığı yerel, kirli); 16 bpc SSSE3 gövdesi de bu
+/// alanı kullanır.
 #[cfg(feature = "std")]
 #[inline]
-fn sgr_ara_ile(f: impl FnOnce(&mut SgrAra)) {
+pub(super) fn sgr_ara_ile(f: impl FnOnce(&mut SgrAra)) {
     SGR_ARA.with_borrow_mut(|a| {
         #[cfg(test)]
         {
@@ -2159,7 +2161,6 @@ mod tests {
 
     fn zehirle(z: u8) {
         super::SGR_ARA_ZEHIR.store(z, Ordering::Relaxed);
-        lr16_ssse3::SGR_ARA_ZEHIR.store(z, Ordering::Relaxed);
         crate::dsp::scalar::lr::SGR_ARA_ZEHIR.store(z, Ordering::Relaxed);
     }
 

@@ -228,7 +228,7 @@ fn h35_satir(s3: &mut Sums<3>, r3: usize, s5: &mut Sums<5>, r5: usize, row: &Row
 /// (taşma `2³²` modunda zaten atılır).
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn mulld16(a: __m128i, m16: __m128i) -> __m128i {
+pub(super) fn mulld16(a: __m128i, m16: __m128i) -> __m128i {
     let lo = _mm_mullo_epi16(a, m16);
     let hi = _mm_mulhi_epu16(a, m16);
     _mm_add_epi16(lo, _mm_slli_epi32::<16>(hi))
@@ -248,7 +248,7 @@ fn min255(v: __m128i) -> __m128i {
 /// karşılaştırmasıyla yapılır; `s16` = `s` her iki sözcükte (`s ≤ 3236`).
 #[target_feature(enable = "ssse3")]
 #[inline]
-fn x_by_x4<const N: i32>(q: __m128i, bb: __m128i, s16: __m128i) -> __m128i {
+pub(super) fn x_by_x4<const N: i32>(q: __m128i, bb: __m128i, s16: __m128i) -> __m128i {
     // `N·q` (`N` = 9 ya da 25) kaydır-topla ile; `q ≤ 25·255²` → `N·q < 2³¹`.
     let q8 = _mm_slli_epi32::<3>(q);
     let nq = if N == 9 {
