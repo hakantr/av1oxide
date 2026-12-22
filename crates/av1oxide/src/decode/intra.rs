@@ -1953,12 +1953,29 @@ fn mc_geo_kur<'a>(
 ) -> ([[McGeo<'a>; 3]; 7], [[i32; 3]; 7]) {
     let mut geo = [[McGeo::default(); 3]; 7];
     let mut avail = [[i32::MAX; 3]; 7];
+    mc_geo_yaz(&mut geo, &mut avail, refs, refidx, svc, ss_hor, ss_ver);
+    (geo, avail)
+}
+
+/// [`mc_geo_kur`]ın yerinde biçimi: tabloyu `geo` / `avail` üzerine yazar (referansı olmayan
+/// satırlar varsayılana döner). `Dec` içindeki tabloyu (~1,9 KB) geçici kopyasız kurar.
+fn mc_geo_yaz<'a>(
+    geo: &mut [[McGeo<'a>; 3]; 7],
+    avail: &mut [[i32; 3]; 7],
+    refs: &'a [Option<Arc<RefFrame>>; 8],
+    refidx: &[i8],
+    svc: &[[ScalableMotionParams; 2]; 7],
+    ss_hor: usize,
+    ss_ver: usize,
+) {
     let iz_kapali = !dsp_trace().on;
     for (i, satir) in geo.iter_mut().enumerate() {
         let Some(r) = refs
             .get(usize::from(refidx[i] as u8))
             .and_then(|r| r.as_deref())
         else {
+            *satir = [McGeo::default(); 3];
+            avail[i] = [i32::MAX; 3];
             continue;
         };
         let hizli = iz_kapali && svc[i][0].scale == 0 && svc[i][1].scale == 0;
@@ -1992,7 +2009,6 @@ fn mc_geo_kur<'a>(
         }
         McGeo::satir_bayraklari(satir);
     }
-    (geo, avail)
 }
 
 /// İptal bayrağı verilmeyen çağrılar için hiç kurulmayan bayrak.
@@ -4295,9 +4311,12 @@ fn ref_tmvs_uygun(r: &RefFrame, bw: usize, bh: usize) -> bool {
 }
 
 impl<'a> Dec<'a> {
-    /// Kare çözücüyü kurar (kare düzeyi tablolar + tamponlar).
+    /// Kare çözücüyü çağıranın `yer` yuvasında kurar (kare düzeyi tablolar + tamponlar) ve ona
+    /// başvuru döndürür. `Dec` büyüktür (~8,7 KB): değerle döndürmek (`Result<Self>` + `?`) kare
+    /// başına iki tam kopya demekti; yuvaya doğrudan kurulur, kurulumun geri kalanı yerinde yapılır.
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    fn new<'y>(
+        yer: &'y mut Option<Self>,
         seq: &'a SequenceHeader,
         hdr: &'a FrameHeader,
         dsp: &'a DspDispatch,
@@ -4312,7 +4331,7 @@ impl<'a> Dec<'a> {
         cancel: Option<&'a core::sync::atomic::AtomicBool>,
         tmvs_satirli: bool,
         tmvs_tembel: Option<Arc<core::sync::atomic::AtomicBool>>,
-    ) -> Result<Self> {
+    ) -> Result<&'y mut Self> {
         let bd = match seq.hbd {
             0 => BitDepth::Eight,
             1 => BitDepth::Ten,
@@ -4469,7 +4488,7 @@ impl<'a> Dec<'a> {
                 strict_std_compliance,
             },
         };
-        let mut dec = Self::kur(
+        let dec = yer.insert(Self::kur(
             kare,
             baglam::GorevBaglami { scratch },
             baglam::KareHedefleri {
@@ -4487,7 +4506,7 @@ impl<'a> Dec<'a> {
                 tools: ToolCounts::default(),
             },
             baglam::McDurum::bos(),
-        );
+        ));
         // Above bağlamları kare başında sıfırlanır (`reset_context`).
         let keyframe = matches!(hdr.frame_type, FrameType::Key | FrameType::Intra);
         for ctx in &mut dec.blocks.above {
@@ -4564,7 +4583,15 @@ impl<'a> Dec<'a> {
                     && shear.is_some()
                     && dec.svc[i][0].scale == 0;
             }
-            (dec.mc_geo, dec.mc_avail) = mc_geo_kur(refs, &hdr.refidx, &dec.svc, ss_hor, ss_ver);
+            mc_geo_yaz(
+                &mut dec.mc_geo,
+                &mut dec.mc_avail,
+                refs,
+                &hdr.refidx,
+                &dec.svc,
+                ss_hor,
+                ss_ver,
+            );
             dec.ilerlemeli_ref = mc_avail_ilerlemeli(&dec.mc_avail);
             // Mesafe ağırlıklı compound ağırlıkları (`decode.c:3098-3131`).
             if hdr.switchable_comp_refs {
@@ -14063,7 +14090,9 @@ pub(crate) fn decode_frame(
     if !(gorevli && m4e_graf) || hdr.primary_ref_frame == 7 {
         cdf_gir.hazir_yap()?;
     }
-    let mut dec = Dec::new(
+    let mut dec_yeri = None;
+    let dec = Dec::new(
+        &mut dec_yeri,
         seq,
         hdr,
         dsp,
@@ -14123,7 +14152,7 @@ pub(crate) fn decode_frame(
     let boru = if parallel_tiles || gorevli || n_tiles != 1 || trace_active || iki_gecis {
         None
     } else {
-        boru_uygun(&dec, hdr, pool, run_deblock, run_cdef, run_lr)
+        boru_uygun(dec, hdr, pool, run_deblock, run_cdef, run_lr)
     };
     let (mut boru_lf, mut boru_cdef, mut boru_lr) = boru
         .as_ref()
@@ -14333,7 +14362,7 @@ pub(crate) fn decode_frame(
                 _z: core::marker::PhantomData,
             };
             let sonuc = gorev_karesi::kare_coz(
-                &mut dec,
+                dec,
                 hdr,
                 tiles,
                 &cdf_gir,
@@ -14401,7 +14430,7 @@ pub(crate) fn decode_frame(
                     Ok(())
                 };
             decode_tiles_parallel(
-                &mut dec,
+                dec,
                 hdr,
                 tiles,
                 &*cdf_gir.al()?,
@@ -14448,7 +14477,7 @@ pub(crate) fn decode_frame(
     } else if let Some(boru) = boru {
         (boru_pre, grain_prep) = boru_hatti_coz(
             boru,
-            &mut dec,
+            dec,
             hdr,
             tiles,
             &*cdf_gir.al()?,
@@ -14467,7 +14496,7 @@ pub(crate) fn decode_frame(
                 tmvs = allocate_tmvs()?;
             }
             let sonuc = sb_dongusu::st_kare_coz(
-                &mut dec,
+                dec,
                 hdr,
                 tiles,
                 &*cdf_gir.al()?,
@@ -14602,7 +14631,7 @@ pub(crate) fn decode_frame(
         );
         // Kodlanan boyuttaki düzlemler burada serbest kalır (defterden düşülür).
         butce.birak(dec.pic.bayt());
-        for v in dec.pic.data {
+        for v in core::mem::take(&mut dec.pic.data) {
             buf_pool.put_u8_vec(v, has_limit);
         }
         if let Some(pre) = pre_cdef.take() {
@@ -14703,25 +14732,40 @@ pub(crate) fn decode_frame(
         buf_pool.put_segmap_vec(v, has_limit);
     }
     work_bufs.lf = dec.lf.take();
-    if !dec.blocks.above.is_empty() {
-        work_bufs.blocks = Some(dec.blocks);
-    }
-    work_bufs.cdef_state = Some(dec.cdef_state);
     if let Some(lr) = dec.lr.take() {
         work_bufs.lr_mask = lr.mask;
     }
-    if !dec.scratch.emu_edge.is_empty() {
-        work_bufs.scratch = Some(dec.scratch);
+    // Çözücü sökülür: tamponlar yuvadan alan alan taşınır (bütün yapı kopyalanmaz).
+    let Some(Dec {
+        blocks,
+        cdef_state,
+        scratch,
+        refmvs,
+        segmap,
+        refpoc,
+        bh,
+        mut pic,
+        chroma,
+        bd,
+        ..
+    }) = dec_yeri
+    else {
+        return Err(Error::InvalidState("kare çözücü yuvası boş"));
+    };
+    if !blocks.above.is_empty() {
+        work_bufs.blocks = Some(blocks);
     }
-    if !dec.refmvs.grid.is_empty() {
-        work_bufs.refmvs_grid = dec.refmvs.grid;
+    work_bufs.cdef_state = Some(cdef_state);
+    if !scratch.emu_edge.is_empty() {
+        work_bufs.scratch = Some(scratch);
     }
-    if let Ok(rp) = Arc::try_unwrap(dec.refmvs.rp_proj) {
+    if !refmvs.grid.is_empty() {
+        work_bufs.refmvs_grid = refmvs.grid;
+    }
+    if let Ok(rp) = Arc::try_unwrap(refmvs.rp_proj) {
         work_bufs.refmvs_rp_proj = rp;
     }
     buf_pool.put_work_bufs(work_bufs, has_limit);
-    let segmap = dec.segmap;
-    let (refpoc, bh, mut pic, chroma, bd) = (dec.refpoc, dec.bh, dec.pic, dec.chroma, dec.bd);
     // Çok karolu ilerlemeli kare: süzgeçler bitti; kesin düzlemler sıfır kopyayla benimsenir ve
     // `DONE` yayınlanır (eski, yayınlanmamış tahsisler `pic`te kalır ve aşağıda geri verilir).
     if let Some(ey) = erken_yayin.as_mut()
@@ -18508,7 +18552,9 @@ mod tests {
         let mut work_bufs = WorkFrameBufs::default();
         let buf_pool = DecodeBufPool::new(1);
 
-        let mut dec = Dec::new(
+        let mut dec_yeri = None;
+        let dec = Dec::new(
+            &mut dec_yeri,
             &seq,
             &hdr,
             &dsp,

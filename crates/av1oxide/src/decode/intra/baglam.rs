@@ -159,6 +159,7 @@ impl<'a> McDurum<'a> {
 
 impl<'a> Dec<'a> {
     /// Görev görünümünü parçalarından kurar; görev durumu kare varsayılanlarıyla başlar.
+    #[inline(always)]
     pub(super) fn kur(
         kare: KareBaglami<'a>,
         gorev: GorevBaglami,
