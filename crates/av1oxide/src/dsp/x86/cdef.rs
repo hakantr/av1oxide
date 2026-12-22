@@ -80,7 +80,7 @@
 #![allow(clippy::needless_range_loop)]
 #![allow(unsafe_code)]
 
-use super::cdef_avx512::{Sb420Durum, Sb420Par, Sb420Say};
+use super::cdef_avx512::{Sb16Par, Sb420Durum, Sb420Par, Sb420Say};
 use super::mem::{
     Satirlar, chunk, chunk_mut, load_i16x16, load_u8x16, load_u8x32, store_i32x8, store_u8x4,
     store_u8x8, store_u8x16, store_u8x32,
@@ -753,19 +753,18 @@ fn filter_w<const W: usize, const EDGES: bool, const MINMAX: bool>(
 /// 4:2:2 kroma yönü (`decode::cdef::UV_DIRS[1]`, `cdef_apply_tmpl.c:120-121`).
 pub(super) const UV_DIR422: [u8; 8] = [7, 0, 2, 4, 5, 6, 6, 6];
 
-/// 8 bpc süper blok döngüsü girişi (`x86::cdef_sb` dağıtımı; `SSH`, `SSV` kroma alt
-/// örnekleme). Sözleşme `arm::cdef_sb::sb_govde` ve `cdef_avx512::sb420` ile aynıdır: kenar
-/// bayrağı eksik ya da pencereleri yetmeyen ilk blokta hiçbir şey yazmadan o bloğun `bx`'i
-/// döner.
+/// Süper blok döngüsü girişi (`x86::cdef_sb` dağıtımı); düzen ve bit derinliği [`SbPar`]'dadır.
+/// Sözleşme `arm::cdef_sb::sb_govde` ve `cdef_avx512::sb420` / `sb16` ile aynıdır: kenar bayrağı
+/// eksik ya da pencereleri yetmeyen ilk blokta hiçbir şey yazmadan o bloğun `bx`'i döner.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn sb8<const SSH: usize, const SSV: usize>(
+pub(crate) fn sb(
     t: Avx2Token,
     data: &mut [&mut [u8]; 3],
     tops: &[&[u8]; 3],
     lr: &mut [[[u8; 32]; 3]; 2],
     durum: &mut Sb420Durum,
-    p: &Sb420Par,
+    p: SbPar<'_>,
     say: &mut Sb420Say,
     noskip: u8,
     yonler: &[(u8, u32); 8],
@@ -775,13 +774,55 @@ pub(crate) fn sb8<const SSH: usize, const SSV: usize>(
 ) -> usize {
     let _ = t;
     // SAFETY: (1) ISA: `t` (`Avx2Token`) AVX2 tespiti ve maske izninin kanıtıdır. (2) sınır:
-    // gövde güvenli Rust dilimleriyle çalışır, her bloğun pencerelerini süzmeden önce denetler
+    // gövdeler güvenli Rust dilimleriyle çalışır, her bloğun pencerelerini süzmeden önce denetler
     // ve çekirdeğin bütün yüklemeleri denetimli dizi referanslarıdır. (3) hizalama/takma ad:
     // düzlemler tek `&mut` diziden ayrık alınır, üst satır tamponları ve `lr` ayrı nesnelerdir.
     unsafe {
-        sb8_govde::<SSH, SSV>(
+        sb_dagit(
             data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
         )
+    }
+}
+
+/// Süper blok döngüsünün düzeni ve sabitleri ([`sb`] ve SSSE3 eşi).
+pub(crate) enum SbPar<'a> {
+    /// 8 bpc 4:2:0, 4:2:2 ve 4:4:4 (ya da tek renk).
+    B8Y420(&'a Sb420Par),
+    B8Y422(&'a Sb420Par),
+    B8Y444(&'a Sb420Par),
+    /// 10 / 12 bpc 4:2:0 ya da tek renk.
+    B16(&'a Sb16Par),
+}
+
+/// [`sb`]'nin düzene göre gövde seçimi (`p` çağıranda sabittir; seçim derleme zamanında kalkar).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+#[target_feature(enable = "avx2")]
+fn sb_dagit(
+    data: &mut [&mut [u8]; 3],
+    tops: &[&[u8]; 3],
+    lr: &mut [[[u8; 32]; 3]; 2],
+    durum: &mut Sb420Durum,
+    p: SbPar<'_>,
+    say: &mut Sb420Say,
+    noskip: u8,
+    yonler: &[(u8, u32); 8],
+    bx: usize,
+    bx_end: usize,
+    bx0: usize,
+) -> usize {
+    macro_rules! govde {
+        ($f:expr, $p:expr) => {
+            $f(
+                data, tops, lr, durum, $p, say, noskip, yonler, bx, bx_end, bx0,
+            )
+        };
+    }
+    match p {
+        SbPar::B8Y420(p) => govde!(sb8_govde::<1, 1>, p),
+        SbPar::B8Y422(p) => govde!(sb8_govde::<1, 0>, p),
+        SbPar::B8Y444(p) => govde!(sb8_govde::<0, 0>, p),
+        SbPar::B16(p) => govde!(sb16_govde, p),
     }
 }
 
@@ -1883,6 +1924,25 @@ pub(super) const TAPS16: [[Tap; 12]; 8] = {
     t
 };
 
+/// [`TAPS16`] taplarının tampon kayması (bayt), yön başına: satır `row · adim`, sütun `2 · bi`.
+pub(super) const fn ofs16(adim: usize) -> [[usize; 12]; 8] {
+    let mut o = [[0usize; 12]; 8];
+    let mut d = 0;
+    while d < 8 {
+        let mut i = 0;
+        while i < 12 {
+            o[d][i] = TAPS16[d][i].row * adim + 2 * TAPS16[d][i].bi;
+            i += 1;
+        }
+        d += 1;
+    }
+    o
+}
+
+/// 8 sütunluk (satır adımı 32 bayt) ve 4 sütunluk (16 bayt) tamponların tap kaymaları.
+static OFS16_W8: [[usize; 12]; 8] = ofs16(32);
+pub(super) static OFS16_W4: [[usize; 12]; 8] = ofs16(16);
+
 /// 16 bpc dolgu pikseli (komşu yok): `0x8000`. Geçerli piksel `0 ..= 4095`
 /// iken `p − px` sarmalı `|d| ≥ 28 673` verir; `damping ≤ 10` ve
 /// `u = ilog2(eşik)` için `|d| >> max(damping − u, 0) ≥ 28·2^u > eşik`
@@ -1987,18 +2047,19 @@ macro_rules! katki16 {
 
 /// Bir satır grubunun süzgeç sonucu (`8`: 2 satır, `4`: 4 satır; `$adim`
 /// satır adımı bayt). `$taban` = grubun tap satırı 0'ının (çıktı satırı − 2)
-/// tampon konumu; `$ofs[i]` = tap `i`'nin satır ve sütun kayması (bayt).
+/// tampon konumu; `$ofs[i]` = tap `i`'nin satır ve sütun kayması (bayt); `$pri` / `$sec`:
+/// birincil / ikincil taplar süzülür mü.
 ///
 /// Piksel 16 bittir; `i16` aritmetiği yeterlidir: `|constrain| ≤ eşik`
 /// (12 bit'te birincil ≤ 240, ikincil ≤ 64), `|sum| ≤ 12·240 + 12·64 = 3 648`.
 macro_rules! grup16 {
-    ($w:tt, $adim:expr, $tmp:expr, $taban:expr, $ofs:expr, $k:expr, $mm:expr) => {{
+    ($w:tt, $adim:expr, $tmp:expr, $taban:expr, $ofs:expr, $k:expr, $pri:expr, $sec:expr, $mm:expr) => {{
         let (tmp, taban, ofs, k) = ($tmp, $taban, $ofs, $k);
         let px = pencere16!($w, tmp, taban + 2 * $adim + 4);
         let mut minv = px;
         let mut maxv = px;
         let mut sum = _mm256_setzero_si256();
-        if $mm || k.pri {
+        if $pri {
             for j in 0..2usize {
                 let c = _mm256_add_epi16(
                     katki16!(
@@ -2027,7 +2088,7 @@ macro_rules! grup16 {
                 sum = _mm256_add_epi16(sum, _mm256_mullo_epi16(c, k.pk[j]));
             }
         }
-        if $mm || k.sec {
+        if $sec {
             for j in 0..2usize {
                 let b = 4 + 4 * j;
                 let c = _mm256_add_epi16(
@@ -2174,15 +2235,20 @@ fn filter16_w8<const MINMAX: bool>(
     }
 
     let k = kat16_kur(params);
-    let t = &TAPS16[usize::from(params.dir) & 7];
-    // Tap kayması (bayt): satır `row·32`, sütun `2·bi`; `≤ 4·32 + 8`.
-    let mut ofs = [0usize; 12];
-    for i in 0..12 {
-        ofs[i] = (t[i].row * 32 + 2 * t[i].bi).min(4 * 32 + 8);
-    }
+    let ofs = &OFS16_W8[usize::from(params.dir) & 7];
     let mut y = 0usize;
     while y < 8 {
-        let r = grup16!(8, 32, &tmp, y * 32, &ofs, &k, MINMAX);
+        let r = grup16!(
+            8,
+            32,
+            &tmp,
+            y * 32,
+            ofs,
+            &k,
+            MINMAX || k.pri,
+            MINMAX || k.sec,
+            MINMAX
+        );
         store_u8x16(chunk_mut(dst, y * stride), _mm256_castsi256_si128(r));
         store_u8x16(
             chunk_mut(dst, (y + 1) * stride),
@@ -2260,15 +2326,20 @@ fn filter16_w4<const H: usize, const MINMAX: bool>(
     }
 
     let k = kat16_kur(params);
-    let t = &TAPS16[usize::from(params.dir) & 7];
-    // Tap kayması (bayt): satır `row·16`, sütun `2·bi`; `≤ 4·16 + 8`.
-    let mut ofs = [0usize; 12];
-    for i in 0..12 {
-        ofs[i] = (t[i].row * 16 + 2 * t[i].bi).min(4 * 16 + 8);
-    }
+    let ofs = &OFS16_W4[usize::from(params.dir) & 7];
     let mut y = 0usize;
     while y < H {
-        let r = grup16!(4, 16, &tmp, y * 16, &ofs, &k, MINMAX);
+        let r = grup16!(
+            4,
+            16,
+            &tmp,
+            y * 16,
+            ofs,
+            &k,
+            MINMAX || k.pri,
+            MINMAX || k.sec,
+            MINMAX
+        );
         let (lo, hi) = (_mm256_castsi256_si128(r), _mm256_extracti128_si256::<1>(r));
         store_u8x8(chunk_mut(dst, y * stride), lo);
         store_u8x8(chunk_mut(dst, (y + 1) * stride), _mm_unpackhi_epi64(lo, lo));
@@ -2276,4 +2347,306 @@ fn filter16_w4<const H: usize, const MINMAX: bool>(
         store_u8x8(chunk_mut(dst, (y + 3) * stride), _mm_unpackhi_epi64(hi, hi));
         y += 4;
     }
+}
+
+/// Tam kenarlı 16 bpc blok (`W = 8`: 8×8, `W = 4`: 4×4). `dst`, `top` ve `bottom` sütun −2'den
+/// başlar; `left` bloğun solundaki iki sütunun süzme öncesi yedeğidir. [`filter16_w8`] /
+/// [`filter16_w4`] ile aynı tampon ve çekirdek; kenar dolgusu ve çalışma anı güç dalları yoktur.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn suz16_tam<const W: usize, const PRI: bool, const SEC: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8; 32],
+    top: &[u8],
+    bottom: &[u8],
+    dir: usize,
+    k: &Kat16,
+) {
+    const { assert!(W == 8 || W == 4) };
+    if W == 8 {
+        // Satır: sütun −2 ..= 9 (24 bayt).
+        macro_rules! satir {
+            ($s:expr, $o:expr) => {
+                _mm256_inserti128_si256::<1>(
+                    _mm256_castsi128_si256(load_u8x16(chunk($s, $o))),
+                    _mm_cvtsi64_si128(le!(i64, 8, $s, $o + 16)),
+                )
+            };
+        }
+        let mut tmp = [0u8; 12 * 32];
+        for r in 0..2 {
+            store_u8x32(chunk_mut(&mut tmp, r * 32), satir!(top, r * stride));
+            store_u8x32(
+                chunk_mut(&mut tmp, (r + 10) * 32),
+                satir!(bottom, r * stride),
+            );
+        }
+        for r in 0..8 {
+            let v = satir!(dst, r * stride);
+            let l = _mm256_castsi128_si256(_mm_cvtsi32_si128(le!(i32, 4, left, 4 * r)));
+            store_u8x32(
+                chunk_mut(&mut tmp, (r + 2) * 32),
+                _mm256_blend_epi32::<0b0000_0001>(v, l),
+            );
+        }
+        let ofs = &OFS16_W8[dir & 7];
+        for y in (0..8).step_by(2) {
+            let r = grup16!(8, 32, &tmp, y * 32, ofs, k, PRI, SEC, PRI && SEC);
+            store_u8x16(chunk_mut(dst, y * stride + 4), _mm256_castsi256_si128(r));
+            store_u8x16(
+                chunk_mut(dst, (y + 1) * stride + 4),
+                _mm256_extracti128_si256::<1>(r),
+            );
+        }
+    } else {
+        // Satır: sütun −2 ..= 5 (16 bayt).
+        let mut tmp = [0u8; 8 * 16];
+        for r in 0..2 {
+            store_u8x16(
+                chunk_mut(&mut tmp, r * 16),
+                load_u8x16(chunk(top, r * stride)),
+            );
+            store_u8x16(
+                chunk_mut(&mut tmp, (r + 6) * 16),
+                load_u8x16(chunk(bottom, r * stride)),
+            );
+        }
+        for r in 0..4 {
+            let v = load_u8x16(chunk(dst, r * stride));
+            store_u8x16(
+                chunk_mut(&mut tmp, (r + 2) * 16),
+                _mm_insert_epi32::<0>(v, le!(i32, 4, left, 4 * r)),
+            );
+        }
+        let ofs = &OFS16_W4[dir & 7];
+        let r = grup16!(4, 16, &tmp, 0, ofs, k, PRI, SEC, PRI && SEC);
+        let (lo, hi) = (_mm256_castsi256_si128(r), _mm256_extracti128_si256::<1>(r));
+        store_u8x8(chunk_mut(dst, 4), lo);
+        store_u8x8(chunk_mut(dst, stride + 4), _mm_unpackhi_epi64(lo, lo));
+        store_u8x8(chunk_mut(dst, 2 * stride + 4), hi);
+        store_u8x8(chunk_mut(dst, 3 * stride + 4), _mm_unpackhi_epi64(hi, hi));
+    }
+}
+
+/// [`suz16_tam`]'ın güce göre seçimi (ikisi de sıfırsa süzgeç etkisizdir).
+#[inline]
+#[target_feature(enable = "avx2")]
+fn suz16<const W: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8; 32],
+    top: &[u8],
+    bottom: &[u8],
+    dir: usize,
+    k: &Kat16,
+) {
+    match (k.pri, k.sec) {
+        (true, true) => suz16_tam::<W, true, true>(dst, stride, left, top, bottom, dir, k),
+        (true, false) => suz16_tam::<W, true, false>(dst, stride, left, top, bottom, dir, k),
+        (false, true) => suz16_tam::<W, false, true>(dst, stride, left, top, bottom, dir, k),
+        (false, false) => {}
+    }
+}
+
+/// İki piksellik (4 bayt) sütun yedeği, `H` satır: `src[o + r·stride ..][..4]` → `dst[4r ..][..4]`.
+#[inline(always)]
+pub(super) fn yedek4<const H: usize>(dst: &mut [u8; 32], src: &[u8], o: usize, stride: usize) {
+    for r in 0..H {
+        *chunk_mut::<u8, 4>(dst, 4 * r) = *chunk::<u8, 4>(src, o + r * stride);
+    }
+}
+
+/// 16 bpc süper blok döngüsü gövdesi; AVX2 ve SSSE3 modüllerinde açılır. Modülün `kat16_kur` ve
+/// `suz16::<W>` işlevlerini kullanır (akış iki düzeyde aynıdır, çekirdek düzeye özeldir).
+macro_rules! sb16_govdesi {
+    ($tf:literal) => {
+        /// [`sb`]'nin 10 / 12 bpc gövdesi: [`sb8_govde`]'nin 16 bpc eşi. Süzülen her 8×8'de luma ve iki kroma 4×4
+        /// doğrudan tam kenarlı çekirdeğe gider. Kroma sabitleri SB başına, luma sabitleri birincil güç
+        /// değiştikçe kurulur.
+        #[allow(clippy::too_many_arguments)]
+        #[inline(never)]
+        #[target_feature(enable = $tf)]
+        pub(super) fn sb16_govde(
+            data: &mut [&mut [u8]; 3],
+            tops: &[&[u8]; 3],
+            lr: &mut [[[u8; 32]; 3]; 2],
+            durum: &mut Sb420Durum,
+            p: &Sb16Par,
+            say: &mut Sb420Say,
+            noskip: u8,
+            yonler: &[(u8, u32); 8],
+            mut bx: usize,
+            bx_end: usize,
+            bx0: usize,
+        ) -> usize {
+            let (ys, uvs) = (p.ys, p.uvs);
+            let chroma = p.chroma;
+            let mut bit = durum.bit & 1;
+            let mut prev = durum.prev_saved;
+            let [dy, du, dv] = data;
+            let ust_alt = p.have_top && p.have_bottom;
+            let y_alt = p.y_row + 8 * ys;
+            let uv_alt = p.uv_row + 4 * uvs;
+            // Pencereler bayt cinsinden denetlenir (piksel 2 bayt): `pencere_tamam`'ın `W` piksellik
+            // sınırları `2W` baytlık blok ve 2 baytlık piksel için.
+            let (yn, un, vn) = (dy.len(), du.len(), dv.len());
+            let y_pencere = |x: usize| pencere_tamam16::<8>(yn, tops[0].len(), ys, x, y_alt);
+            let uv_pencere = |x: usize| {
+                pencere_tamam16::<4>(un, tops[1].len(), uvs, x, uv_alt)
+                    && pencere_tamam16::<4>(vn, tops[2].len(), uvs, x, uv_alt)
+            };
+            // SB düzeyi denetim: koşullar `bx`'te tekdüzedir; ilk ve son blok yeterse blok başına
+            // denetim atlanır.
+            let hepsi = bx < bx_end && {
+                let son = bx + ((bx_end - bx - 1) & !1);
+                ust_alt
+                    && bx > 0
+                    && son + 2 < p.bw
+                    && y_pencere(bx * 8)
+                    && y_pencere(son * 8)
+                    && (!chroma || (uv_pencere(bx * 4) && uv_pencere(son * 4)))
+            };
+            let par = |size, pri_strength, sec_strength, damping| CdefFilterParams {
+                bit_depth: p.bit_depth,
+                size,
+                pri_strength,
+                sec_strength,
+                dir: 0,
+                damping,
+                edges: CdefEdgeFlags::ALL,
+            };
+            let mut y_pri = 0u8;
+            let mut ky = kat16_kur(par(CdefBlockSize::W8H8, y_pri, p.y_sec, p.damping));
+            let kuv = if chroma {
+                kat16_kur(par(CdefBlockSize::W4H4, p.uv_pri, p.uv_sec, p.damping - 1))
+            } else {
+                ky
+            };
+            while bx < bx_end {
+                let i = ((bx - bx0) >> 1) & 7;
+                if (noskip >> i) & 1 == 0 {
+                    say.skipped8 += 1;
+                    prev = [false; 2];
+                    bx += 2;
+                    continue;
+                }
+                let (dir, var) = yonler[i];
+                let (luma, ypri) = if p.y_pri != 0 {
+                    let adj = adjust_strength(i32::from(p.y_pri), var) as u8;
+                    (adj != 0 || p.y_sec != 0, adj)
+                } else {
+                    (p.y_sec != 0, 0)
+                };
+                if !luma && !chroma {
+                    if p.dir_var {
+                        say.dir_hist[usize::from(dir & 7)] += 1;
+                    }
+                    if p.y_pri != 0 {
+                        say.adj_zero += 1;
+                    }
+                    prev = [false; 2];
+                    bit ^= 1;
+                    bx += 2;
+                    continue;
+                }
+                // Kenar blokları (`edges != ALL`) ve pencereleri yetmeyen bloklar genel yola.
+                let (x, xuv) = (bx * 8, bx * 4);
+                if !hepsi {
+                    let tam = ust_alt && bx > 0 && bx + 2 < p.bw;
+                    if !(tam && (!luma || y_pencere(x)) && (!chroma || uv_pencere(xuv))) {
+                        break;
+                    }
+                }
+                let (lb, rb) = {
+                    let (a, b) = lr.split_at_mut(1);
+                    if bit == 0 {
+                        (&mut a[0], &mut b[0])
+                    } else {
+                        (&mut b[0], &mut a[0])
+                    }
+                };
+                if luma {
+                    let off = p.y_row + x;
+                    if !prev[0] {
+                        yedek4::<8>(&mut lb[0], dy, off - 4, ys);
+                    }
+                    yedek4::<8>(&mut rb[0], dy, off + 12, ys);
+                    if ypri != y_pri {
+                        y_pri = ypri;
+                        ky = kat16_kur(par(CdefBlockSize::W8H8, y_pri, p.y_sec, p.damping));
+                    }
+                    let ydir = if p.y_pri != 0 { dir & 7 } else { 0 };
+                    let (ust, alt) = dy.split_at_mut(y_alt);
+                    suz16::<8>(
+                        &mut ust[off - 4..],
+                        ys,
+                        &lb[0],
+                        &tops[0][x..],
+                        &alt[x - 4..],
+                        usize::from(ydir),
+                        &ky,
+                    );
+                }
+                if chroma {
+                    let udir = if p.uv_pri != 0 { dir & 7 } else { 0 };
+                    let off = p.uv_row + xuv;
+                    for (k, d) in [&mut *du, &mut *dv].into_iter().enumerate() {
+                        let pl = k + 1;
+                        if !prev[1] {
+                            yedek4::<4>(&mut lb[pl], d, off - 4, uvs);
+                        }
+                        yedek4::<4>(&mut rb[pl], d, off + 4, uvs);
+                        let (ust, alt) = d.split_at_mut(uv_alt);
+                        suz16::<4>(
+                            &mut ust[off - 4..],
+                            uvs,
+                            &lb[pl],
+                            &tops[pl][xuv..],
+                            &alt[xuv - 4..],
+                            usize::from(udir),
+                            &kuv,
+                        );
+                    }
+                }
+                if p.dir_var {
+                    say.dir_hist[usize::from(dir & 7)] += 1;
+                }
+                if luma {
+                    say.luma += 1;
+                } else if p.y_pri != 0 {
+                    say.adj_zero += 1;
+                }
+                if chroma {
+                    say.chroma += 2;
+                }
+                say.filtered8 += 1;
+                prev = [luma, chroma];
+                bit ^= 1;
+                bx += 2;
+            }
+            durum.bit = bit;
+            durum.prev_saved = prev;
+            bx
+        }
+    };
+}
+pub(super) use sb16_govdesi;
+
+sb16_govdesi!("avx2");
+
+/// [`pencere_tamam`]'ın 16 bpc karşılığı: `x`, `stride` ve `alt` bayt; blok `W` piksel.
+#[inline(always)]
+pub(super) fn pencere_tamam16<const W: usize>(
+    duzlem: usize,
+    top: usize,
+    stride: usize,
+    x: usize,
+    alt: usize,
+) -> bool {
+    let sag = x + 2 * (W + 2);
+    x >= 4
+        && sag <= stride
+        && alt.checked_add(stride + sag).is_some_and(|v| v <= duzlem)
+        && x + stride + 2 * (W + 4) <= top
 }

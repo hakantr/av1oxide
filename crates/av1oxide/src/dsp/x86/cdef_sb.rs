@@ -1,14 +1,14 @@
 //! x86 CDEF süper blok döngüsü dağıtımı (`decode::cdef`): belirtece göre AVX512ICL paketli
 //! döngüleri (`cdef_avx512::sb420` / `sb422` / `sb444` / `sb16`), AVX2 tam kenarlı 8 bpc
-//! döngüsü (`cdef::sb8`) ya da SSSE3 karşılığı (`cdef_sse::sb8`). Sözleşme `arm::cdef_sb` ile aynıdır: pencereleri yetmeyen ya da kenar
+//! döngüsü ya da SSSE3 karşılığı (`cdef::sb`, `cdef_sse::sb`). Sözleşme `arm::cdef_sb` ile aynıdır: pencereleri yetmeyen ya da kenar
 //! bayrağı eksik ilk blokta hiçbir şey yazmadan o bloğun `bx`'i döner, çağıran o bloğu genel
 //! yolla işler.
 //!
-//! AVX2 ve SSSE3'ün 10/12 bpc süper blok döngüsü yoktur (`sb16` bu belirteçlerle hemen döner);
-//! bu belirteçler yalnız 8 bpc tablosuna kurulur.
+//! 10/12 bpc süper blok döngüsü (`sb16`) üç düzeyde de vardır, yalnız 4:2:0 ve tek renk içindir.
 
 #![forbid(unsafe_code)]
 
+use super::cdef::SbPar;
 pub(crate) use super::cdef_avx512::{Sb16Par, Sb420Durum, Sb420Par, Sb420Say};
 use crate::dsp::CdefSbToken;
 use crate::dsp::cdef::CdefFilterParams;
@@ -34,11 +34,33 @@ pub(crate) fn sb420(
         CdefSbToken::Icl(i) => super::cdef_avx512::sb420(
             i, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
         ),
-        CdefSbToken::Avx2(a) => super::cdef::sb8::<1, 1>(
-            a, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        CdefSbToken::Avx2(a) => super::cdef::sb(
+            a,
+            data,
+            tops,
+            lr,
+            durum,
+            SbPar::B8Y420(p),
+            say,
+            noskip,
+            yonler,
+            bx,
+            bx_end,
+            bx0,
         ),
-        CdefSbToken::Ssse3(s) => super::cdef_sse::sb8::<1, 1>(
-            s, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        CdefSbToken::Ssse3(s) => super::cdef_sse::sb(
+            s,
+            data,
+            tops,
+            lr,
+            durum,
+            SbPar::B8Y420(p),
+            say,
+            noskip,
+            yonler,
+            bx,
+            bx_end,
+            bx0,
         ),
     }
 }
@@ -64,11 +86,33 @@ pub(crate) fn sb422(
         CdefSbToken::Icl(i) => super::cdef_avx512::sb422(
             i, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
         ),
-        CdefSbToken::Avx2(a) => super::cdef::sb8::<1, 0>(
-            a, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        CdefSbToken::Avx2(a) => super::cdef::sb(
+            a,
+            data,
+            tops,
+            lr,
+            durum,
+            SbPar::B8Y422(p),
+            say,
+            noskip,
+            yonler,
+            bx,
+            bx_end,
+            bx0,
         ),
-        CdefSbToken::Ssse3(s) => super::cdef_sse::sb8::<1, 0>(
-            s, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        CdefSbToken::Ssse3(s) => super::cdef_sse::sb(
+            s,
+            data,
+            tops,
+            lr,
+            durum,
+            SbPar::B8Y422(p),
+            say,
+            noskip,
+            yonler,
+            bx,
+            bx_end,
+            bx0,
         ),
     }
 }
@@ -94,17 +138,38 @@ pub(crate) fn sb444(
         CdefSbToken::Icl(i) => super::cdef_avx512::sb444(
             i, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
         ),
-        CdefSbToken::Avx2(a) => super::cdef::sb8::<0, 0>(
-            a, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        CdefSbToken::Avx2(a) => super::cdef::sb(
+            a,
+            data,
+            tops,
+            lr,
+            durum,
+            SbPar::B8Y444(p),
+            say,
+            noskip,
+            yonler,
+            bx,
+            bx_end,
+            bx0,
         ),
-        CdefSbToken::Ssse3(s) => super::cdef_sse::sb8::<0, 0>(
-            s, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
+        CdefSbToken::Ssse3(s) => super::cdef_sse::sb(
+            s,
+            data,
+            tops,
+            lr,
+            durum,
+            SbPar::B8Y444(p),
+            say,
+            noskip,
+            yonler,
+            bx,
+            bx_end,
+            bx0,
         ),
     }
 }
 
-/// 10 / 12 bpc 4:2:0 ya da tek renk süper blok döngüsü (yalnız AVX512ICL; AVX2 ve SSSE3
-/// belirteçleriyle hiçbir şey yapmadan `bx` döner).
+/// 10 / 12 bpc 4:2:0 ya da tek renk süper blok döngüsü.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn sb16(
@@ -125,7 +190,34 @@ pub(crate) fn sb16(
         CdefSbToken::Icl(i) => super::cdef_avx512::sb16(
             i, data, tops, lr, durum, p, say, noskip, yonler, bx, bx_end, bx0,
         ),
-        CdefSbToken::Avx2(_) | CdefSbToken::Ssse3(_) => bx,
+        CdefSbToken::Avx2(a) => super::cdef::sb(
+            a,
+            data,
+            tops,
+            lr,
+            durum,
+            SbPar::B16(p),
+            say,
+            noskip,
+            yonler,
+            bx,
+            bx_end,
+            bx0,
+        ),
+        CdefSbToken::Ssse3(s) => super::cdef_sse::sb(
+            s,
+            data,
+            tops,
+            lr,
+            durum,
+            SbPar::B16(p),
+            say,
+            noskip,
+            yonler,
+            bx,
+            bx_end,
+            bx0,
+        ),
     }
 }
 
