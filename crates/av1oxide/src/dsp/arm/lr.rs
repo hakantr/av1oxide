@@ -11,19 +11,18 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::aarch64::{
-    int16x8_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x4_t, vadd_u8,
-    vaddl_high_u16, vaddl_u16, vaddq_s16, vaddq_s32, vaddq_u8, vaddq_u16, vaddq_u32, vand_u8,
-    vcnt_u8, vdup_n_u8, vdupq_laneq_u8, vdupq_laneq_u16, vdupq_n_s16, vdupq_n_s32, vdupq_n_u8,
-    vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, vextq_s16, vextq_u8, vextq_u16, vget_low_s16,
-    vget_low_u8, vget_low_u16, vmaxq_s16, vminq_u8, vminq_u16, vmlal_high_laneq_s16,
-    vmlal_high_n_s16, vmlal_high_u16, vmlal_laneq_s16, vmlal_n_s16, vmlal_u16, vmlaq_laneq_s16,
-    vmlaq_n_s32, vmlaq_n_u16, vmlsl_high_u16, vmlsl_u16, vmovl_high_u8, vmovl_high_u16, vmovl_u8,
-    vmovl_u16, vmovn_high_u32, vmovn_u16, vmovn_u32, vmull_high_laneq_s16, vmull_high_n_s16,
-    vmull_high_u16, vmull_laneq_s16, vmull_n_s16, vmull_u16, vmulq_laneq_s16, vmulq_n_s32,
-    vmulq_n_u32, vmulq_u32, vqaddq_s16, vqrdmulhq_n_s16, vqrdmulhq_n_s32, vqrshrn_n_u16,
-    vqrshrun_high_n_s32, vqrshrun_n_s32, vqshrn_high_n_s32, vqshrn_high_n_u32, vqshrn_n_s32,
-    vqshrn_n_u32, vqshrun_high_n_s32, vqshrun_n_s32, vqsubq_u32, vqtbl1_u8, vqtbl1q_u8, vqtbl2_u8,
-    vqtbl2q_u8, vreinterpret_s8_u8, vreinterpretq_s16_s32, vreinterpretq_s16_u8,
+    int16x8_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x4_t, vaddl_high_u16,
+    vaddl_u8, vaddl_u16, vaddq_s16, vaddq_s32, vaddq_u8, vaddq_u16, vaddq_u32, vand_u8, vcnt_u8,
+    vdup_n_u8, vdupq_laneq_u8, vdupq_laneq_u16, vdupq_n_s16, vdupq_n_s32, vdupq_n_u8, vdupq_n_u16,
+    vdupq_n_u32, vdupq_n_u64, vextq_s16, vextq_u8, vextq_u16, vget_low_s16, vget_low_u8,
+    vget_low_u16, vmaxq_s16, vminq_u8, vminq_u16, vmlal_high_laneq_s16, vmlal_high_n_s16,
+    vmlal_high_u16, vmlal_laneq_s16, vmlal_n_s16, vmlal_u16, vmlaq_laneq_s16, vmlaq_n_s32,
+    vmlaq_n_u16, vmlsl_high_u16, vmlsl_u16, vmovl_high_u8, vmovl_high_u16, vmovl_u8, vmovl_u16,
+    vmovn_high_u32, vmovn_u16, vmovn_u32, vmull_high_laneq_s16, vmull_high_n_s16, vmull_high_u16,
+    vmull_laneq_s16, vmull_n_s16, vmull_u16, vmulq_laneq_s16, vmulq_n_s32, vmulq_n_u32, vmulq_u32,
+    vqaddq_s16, vqmovun_s16, vqrdmulhq_n_s16, vqrdmulhq_n_s32, vqrshrun_high_n_s32, vqrshrun_n_s32,
+    vqshrn_high_n_s32, vqshrn_n_s32, vqshrun_high_n_s32, vqshrun_n_s32, vqtbl1q_u8, vqtbl2_u8,
+    vqtbl2q_u8, vqtbx1_u8, vreinterpret_s8_u8, vreinterpretq_s16_s32, vreinterpretq_s16_u8,
     vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
     vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u64, vreinterpretq_u32_s32,
     vrshrn_high_n_s32, vrshrn_n_s32, vrshrq_n_s32, vrshrq_n_u16, vrshrq_n_u32, vshl_u8,
@@ -1337,19 +1336,20 @@ fn calc_ab8<const BPC: u32, const N: u32>(
     } else {
         b16
     };
-    let p0 = vqsubq_u32(
-        vmulq_n_u32(a(q.0), N),
-        vmull_u16(vget_low_u16(bs), vget_low_u16(bs)),
-    );
-    let p1 = vqsubq_u32(vmulq_n_u32(a(q.1), N), vmull_high_u16(bs, bs));
-    let z16 = vqshrn_high_n_u32::<16>(vqshrn_n_u32::<16>(vmulq_n_u32(p0, s)), vmulq_n_u32(p1, s));
-    let z8 = vqrshrn_n_u16::<4>(z16);
+    let one_by_x = one_by_x as i32;
+    // `p = a·N - b²` (işaretli), `z = (p·s + 2^19) >> 20 = sqrdmulh(p, s << 11)`: eksi `p` (10 / 12
+    // bpc yuvarlaması) `z <= 0` verir, `sqxtun` 0'a kırpar. `|z| < 2^12`: alt 16 bit kayıpsız.
+    let z = |p: uint32x4_t| {
+        vreinterpretq_s16_s32(vqrdmulhq_n_s32(vreinterpretq_s32_u32(p), (s << 11) as i32))
+    };
+    let p0 = vmlsl_u16(vmulq_n_u32(a(q.0), N), vget_low_u16(bs), vget_low_u16(bs));
+    let p1 = vmlsl_high_u16(vmulq_n_u32(a(q.1), N), bs, bs);
+    let z8 = vqmovun_s16(vuzp1q_s16(z(p0), z(p1)));
     let hi = vshr_n_u8::<3>(z8);
     let dif = vqtbl2_u8(tbl.fark, hi);
-    let min = vqtbl2_u8(tbl.min, hi);
-    let lo = vqtbl1_u8(tbl.alt, z8);
+    let taban = vqtbx1_u8(vqtbl2_u8(tbl.min, hi), tbl.alt, z8);
     let say = vcnt_u8(vshl_u8(dif, vreinterpret_s8_u8(vand_u8(z8, vdup_n_u8(7)))));
-    let x = vmovl_u8(vadd_u8(vadd_u8(lo, min), say));
+    let x = vaddl_u8(taban, say);
     let (xb0, xb1) = if genis {
         (
             vmulq_u32(vmovl_u16(vget_low_u16(x)), t.0),
@@ -1361,7 +1361,8 @@ fn calc_ab8<const BPC: u32, const N: u32>(
             vmull_high_u16(x, b16),
         )
     };
-    let ab = |xb: uint32x4_t| vreinterpretq_s32_u32(vrshrq_n_u32::<12>(vmulq_n_u32(xb, one_by_x)));
+    // `(xb·one_by_x + 2^11) >> 12 = sqrdmulh(xb, one_by_x << 19)` (`xb < 2^25`).
+    let ab = |xb: uint32x4_t| vqrdmulhq_n_s32(vreinterpretq_s32_u32(xb), one_by_x << 19);
     (ab(xb0), ab(xb1), x)
 }
 
