@@ -397,6 +397,23 @@ impl CdefState {
     /// `3 << (bx & 30)` kullanır, yani iki 4×4 sütununun **herhangi biri**
     /// işaretliyse 8×8 filtrelenir.
     pub(crate) fn mark_noskip(&mut self, bx4: usize, by4: usize, bw4: usize, bh4: usize) {
+        // En çok 8×8 olan hizalı blok tek hücredir. `x` ayrıca sınanır: taşan
+        // sütunun düz dizini sonraki satıra düşer. Karo dışı konum genel yolda
+        // kırpılır.
+        if bw4.wrapping_sub(1) < 2
+            && bh4.wrapping_sub(1) < 2
+            && ((bx4 & (bw4 - 1)) | (by4 & (bh4 - 1))) == 0
+        {
+            let x = (bx4 >> 1).wrapping_sub(self.noskip_x_base);
+            let y = (by4 >> 1).wrapping_sub(self.noskip_y_base);
+            if x < self.noskip_stride {
+                let i = y.wrapping_mul(self.noskip_stride).wrapping_add(x);
+                if let Some(c) = self.noskip.get_mut(i) {
+                    *c = 1;
+                    return;
+                }
+            }
+        }
         if bw4 == 0 || bh4 == 0 {
             return;
         }
@@ -2232,6 +2249,68 @@ mod tests {
             CdefState::new(4, 4, &crate::frame::butce::Butce::sinirsiz()).expect("cdef durumu");
         s.mark_noskip(0, 0, 4, 4);
         assert!(s.noskip.iter().all(|&v| v == 1));
+    }
+
+    /// Tek hücre yolu öncesindeki `mark_noskip` gövdesi (karşılaştırma ölçütü).
+    fn mark_noskip_genel(s: &mut CdefState, bx4: usize, by4: usize, bw4: usize, bh4: usize) {
+        if bw4 == 0 || bh4 == 0 {
+            return;
+        }
+        let x0 = (bx4 >> 1).saturating_sub(s.noskip_x_base);
+        let x1 = ((bx4 + bw4 - 1) >> 1)
+            .saturating_sub(s.noskip_x_base)
+            .min(s.noskip_stride - 1);
+        let y0 = (by4 >> 1).saturating_sub(s.noskip_y_base);
+        let y1 = ((by4 + bh4 - 1) >> 1)
+            .saturating_sub(s.noskip_y_base)
+            .min(s.noskip_h - 1);
+        if x0 == x1 {
+            for y in y0..=y1 {
+                s.noskip[y * s.noskip_stride + x0] = 1;
+            }
+            return;
+        }
+        for y in y0..=y1 {
+            let base = y * s.noskip_stride;
+            s.noskip[base + x0..=base + x1].fill(1);
+        }
+    }
+
+    /// Her boy ve konumda (tek/çift, kare kenarı, kare dışı, karo tabanının
+    /// altı) ızgara baytları genel gövdeyle aynıdır.
+    #[test]
+    fn noskip_tek_hucre_yolu_genel_govdeyle_ayni() {
+        let butce = crate::frame::butce::Butce::sinirsiz();
+        // (bw, bh, x tabanı, y tabanı): tam kare, tek boylu kare, karo yerel.
+        for (bw, bh, xb, yb) in [(12, 10, 0, 0), (7, 5, 0, 0), (6, 4, 2, 1)] {
+            let mut yeni = CdefState::new(bw, bh, &butce).expect("cdef durumu");
+            yeni.noskip_x_base = xb;
+            yeni.noskip_y_base = yb;
+            let mut eski = CdefState::new(bw, bh, &butce).expect("cdef durumu");
+            eski.noskip_x_base = xb;
+            eski.noskip_y_base = yb;
+            for by4 in 0..16usize {
+                for bx4 in 0..20usize {
+                    // Sağ kenarın bir hücreden fazla ötesini genel gövde de
+                    // desteklemez (dilim sınırı).
+                    if (bx4 >> 1).saturating_sub(xb) > eski.noskip_stride {
+                        continue;
+                    }
+                    for bh4 in 0..=32usize {
+                        for bw4 in 0..=32usize {
+                            yeni.noskip.fill(0);
+                            eski.noskip.fill(0);
+                            yeni.mark_noskip(bx4, by4, bw4, bh4);
+                            mark_noskip_genel(&mut eski, bx4, by4, bw4, bh4);
+                            assert_eq!(
+                                yeni.noskip, eski.noskip,
+                                "kare {bw}x{bh} taban ({xb},{yb}) konum ({bx4},{by4}) boy {bw4}x{bh4}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// `cdef_idx` kare ızgarası: 64×64 SB'si kendi hücresine, 128×128 SB'si
