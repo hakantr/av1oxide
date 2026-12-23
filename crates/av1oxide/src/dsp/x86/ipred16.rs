@@ -57,9 +57,10 @@ use crate::dsp::ipred::{
 };
 use crate::dsp::ipred_tables::{FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
-    Ssse3Kenar16, TMP_LEN, Z2Hazirlik, Z2SolGrup16, angular_kontrol_16, cfl_ac_kontrol_16,
-    cfl_pred_kontrol_16, hizli_4x4_16, pal_pred_kontrol_16, read_px_16, z1_hazirla_16,
-    z2_hazirla_16_ssse3, z2_ilk_sol_satir, z2_karo4, z3_hazirla_16,
+    KUCUK_TABAN, KUCUK_TMP, Ssse3Kenar16, TMP_LEN, Z2Hazirlik, Z2SolGrup16, angular_kontrol_16,
+    cfl_ac_kontrol_16, cfl_pred_kontrol_16, hizli_4x4_16, pal_pred_kontrol_16, read_px_16,
+    z1_hazirla_16, z2_hazirla_16, z2_hazirla_kucuk16, z2_ilk_sol_satir, z2_karolar16,
+    z2_kucuk_kenar16, z3_hazirla_16,
 };
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -1404,8 +1405,15 @@ fn ipred_z2_16bpc_avx2_giris(
     max_height: usize,
     bitdepth_max: u16,
 ) {
+    if let Some(p) = z2_kucuk_kenar16(edge, width, height) {
+        let mut z = Z2Hazirlik::<KUCUK_TMP>::yeni();
+        let sekiz = (width == 8, height == 8);
+        z2_hazirla_kucuk16(&mut z, p, sekiz, angle, max_width, max_height, bitdepth_max);
+        z2_karolar16!(dst, dst_stride, z, KUCUK_TABAN, width, height);
+        return;
+    }
     let mut z = Z2Hazirlik::yeni();
-    z2_hazirla_16_ssse3(
+    z2_hazirla_16::<Ssse3Kenar16>(
         &mut z,
         edge,
         width,
@@ -1415,35 +1423,8 @@ fn ipred_z2_16bpc_avx2_giris(
         max_height,
         bitdepth_max,
     );
-    let base = TMP_BASE;
-    let base_inc_x = 1 + isize::from(z.upsample_above);
-    let y_step = 1usize << u32::from(z.upsample_left);
-    let left = base - (1 + isize::from(z.upsample_left));
-    let xpos = ((1 + isize::from(z.upsample_above)) << 6) - z.dx;
     if width <= 8 {
-        // w ∈ {4, 8}: 4×4 karolar, dört satır birlikte ([`z2_karo4`]).
-        let mut xp = xpos;
-        for y0 in (0..height).step_by(4) {
-            let mut x0 = 0;
-            while x0 < width {
-                z2_karo4!(
-                    dst,
-                    dst_stride,
-                    &z.buffer,
-                    base,
-                    y0,
-                    x0,
-                    xp,
-                    z.dx,
-                    z.dy,
-                    base_inc_x,
-                    y_step as isize,
-                    left
-                );
-                x0 += 4;
-            }
-            xp -= 4 * z.dx;
-        }
+        z2_karolar16!(dst, dst_stride, z, TMP_BASE, width, height);
         return;
     }
     let (dx, dy) = (z.dx as usize, z.dy as usize);

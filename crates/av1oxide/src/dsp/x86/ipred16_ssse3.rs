@@ -1985,7 +1985,36 @@ macro_rules! z2_karo4 {
         mem::store_u8x8(mem::chunk_mut(dst, r0 + 3 * ds), x::_mm_bsrli_si128::<8>(o23));
     }};
 }
-pub(super) use {z2_karo4, z2_sol_sutun, z2_ust_satir};
+
+/// `w ∈ {4, 8}` z2 bloğunun tamamı 4×4 karolarla ([`z2_karo4`], dört satır birlikte). `z`:
+/// hazırlanmış [`Z2Hazirlik`], `taban`: köşenin tampondaki konumu.
+macro_rules! z2_karolar16 {
+    ($dst:expr, $ds:expr, $z:expr, $taban:expr, $w:expr, $h:expr) => {{
+        let ust = 1 + isize::from($z.upsample_above);
+        let sol = 1 + isize::from($z.upsample_left);
+        let mut xp = (ust << 6) - $z.dx;
+        for y0 in (0..$h).step_by(4) {
+            for x0 in (0..$w).step_by(4) {
+                $crate::dsp::x86::ipred16_ssse3::z2_karo4!(
+                    $dst,
+                    $ds,
+                    &$z.buffer,
+                    $taban,
+                    y0,
+                    x0,
+                    xp,
+                    $z.dx,
+                    $z.dy,
+                    ust,
+                    sol,
+                    $taban - sol
+                );
+            }
+            xp -= 4 * $z.dx;
+        }
+    }};
+}
+pub(super) use {z2_karo4, z2_karolar16, z2_sol_sutun, z2_ust_satir};
 
 /// z2'nin geniş blok yolunda (`w ≥ 16`; `w + h > 16` olduğundan kenar yukarı örneklenmez) bir
 /// sütun grubunun en çok kayan pencere sayısı: dizin aralığı `h ≤ 64`, pencere başına 8 örnek.
@@ -2131,21 +2160,24 @@ fn z2_genis16_ssse3(
     }
 }
 
-pub(super) struct Z2Hazirlik {
-    pub buffer: [i16; TMP_LEN],
+/// z2 kenar tamponu ve adımları. `N`: genel yolda [`TMP_LEN`] (köşe [`TMP_BASE`]'te), küçük
+/// bloklarda [`KUCUK_TMP`] (köşe [`KUCUK_TABAN`]'da); küçük blok başına 514 bayt yerine 96 bayt
+/// sıfırlanır.
+pub(super) struct Z2Hazirlik<const N: usize = TMP_LEN> {
+    pub buffer: [i16; N],
     pub dx: isize,
     pub dy: isize,
     pub upsample_above: bool,
     pub upsample_left: bool,
 }
 
-impl Z2Hazirlik {
+impl<const N: usize> Z2Hazirlik<N> {
     /// Sıfır tamponlu hazırlık; arayanın çerçevesinde kurulur ve [`z2_hazirla_16`] doğrudan
     /// buraya yazar.
     #[inline(always)]
     pub(super) fn yeni() -> Self {
         Self {
-            buffer: [0i16; TMP_LEN],
+            buffer: [0i16; N],
             dx: 0,
             dy: 0,
             upsample_above: false,
@@ -2262,51 +2294,37 @@ pub(super) fn z2_hazirla_16<K: Kenar16>(
 /// Küçük z2 hazırlığının (`w, h ∈ {4, 8}`) kenar penceresi: köşeden 8 örnek geri, 9 örnek ileri.
 const KUCUK_KENAR: usize = 34;
 
-/// [`z2_hazirla_16`]'nın SSSE3 / AVX2 girişi: `w, h ∈ {4, 8}` ve pencere kenar diliminin içindeyse
-/// [`z2_hazirla_kucuk16`], değilse genel yol.
-#[target_feature(enable = "ssse3")]
-#[inline]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn z2_hazirla_16_ssse3(
-    z: &mut Z2Hazirlik,
+/// Küçük z2 tamponunun boyu ve köşenin konumu. Kullanılan şeritlerin sekiz kelimelik yüklemeleri
+/// `[köşe − 16, köşe + 17)` içindedir (yukarı örneklemede: solda son karonun ilk satırı
+/// `köşe − 9`'da biter, üstte son karonun ilk satırı en çok `köşe + 9`'da başlar).
+pub(super) const KUCUK_TMP: usize = 48;
+pub(super) const KUCUK_TABAN: isize = 24;
+const _: () = assert!(KUCUK_TABAN >= 16 && KUCUK_TMP as isize >= KUCUK_TABAN + 17);
+
+/// `w, h ∈ {4, 8}` ise ve pencere kenar diliminin içindeyse [`z2_hazirla_kucuk16`]'nın kenar
+/// penceresi.
+#[inline(always)]
+pub(super) fn z2_kucuk_kenar16(
     edge: Edge<'_>,
     width: usize,
     height: usize,
-    angle: usize,
-    max_width: usize,
-    max_height: usize,
-    bitdepth_max: u16,
-) {
-    if width <= 8
-        && height <= 8
-        && let Some(p) = edge
-            .topleft
-            .checked_sub(16)
-            .and_then(|o| edge.bytes.get(o..))
-            .and_then(|b| b.first_chunk::<KUCUK_KENAR>())
-    {
-        let sekiz = (width == 8, height == 8);
-        return z2_hazirla_kucuk16(z, p, sekiz, angle, max_width, max_height, bitdepth_max);
+) -> Option<&[u8; KUCUK_KENAR]> {
+    if width > 8 || height > 8 {
+        return None;
     }
-    z2_hazirla_16::<Ssse3Kenar16>(
-        z,
-        edge,
-        width,
-        height,
-        angle,
-        max_width,
-        max_height,
-        bitdepth_max,
-    );
+    edge.bytes
+        .get(edge.topleft.checked_sub(16)?..)?
+        .first_chunk()
 }
 
-/// `w, h ∈ {4, 8}` (`sekiz`: 8 mi) için [`z2_hazirla_16`] ile aynı tampon ve adımlar. Kenar tek
-/// pencereden (`p[16]` köşe) okunur, sınır bir kez denetlenir. Yazma sırası sol, üst, köşedir:
-/// sekiz kelimelik saklamaların fazlası sonraki yazımın altında kalır ya da okunmayan bölgededir
-/// (üst okuma dizini en çok `w`, yukarı örneklemede `2w`).
+/// `w, h ∈ {4, 8}` (`sekiz`: 8 mi) için [`z2_hazirla_16`] ile aynı kenar (köşe
+/// [`KUCUK_TABAN`]'da) ve adımlar. Kenar tek pencereden (`p[16]` köşe) okunur, sınır bir kez
+/// denetlenir. Yazma sırası sol, üst, köşedir: sekiz kelimelik saklamaların fazlası sonraki
+/// yazımın altında kalır ya da okunmayan bölgededir (üst okuma dizini en çok `w`, yukarı
+/// örneklemede `2w`).
 #[target_feature(enable = "ssse3")]
-fn z2_hazirla_kucuk16(
-    z: &mut Z2Hazirlik,
+pub(super) fn z2_hazirla_kucuk16(
+    z: &mut Z2Hazirlik<KUCUK_TMP>,
     p: &[u8; KUCUK_KENAR],
     sekiz: (bool, bool),
     angle: usize,
@@ -2314,7 +2332,7 @@ fn z2_hazirla_kucuk16(
     max_height: usize,
     bitdepth_max: u16,
 ) {
-    const TB: usize = TMP_BASE as usize;
+    const TB: usize = KUCUK_TABAN as usize;
     let boy = |s: bool| if s { 8usize } else { 4 };
     let (width, height) = (boy(sekiz.0), boy(sekiz.1));
     let base_angle = angle & 511;
@@ -2494,8 +2512,15 @@ fn ipred_z2_16bpc_ssse3_giris(
     max_height: usize,
     bitdepth_max: u16,
 ) {
+    if let Some(p) = z2_kucuk_kenar16(edge, width, height) {
+        let mut z = Z2Hazirlik::<KUCUK_TMP>::yeni();
+        let sekiz = (width == 8, height == 8);
+        z2_hazirla_kucuk16(&mut z, p, sekiz, angle, max_width, max_height, bitdepth_max);
+        z2_karolar16!(dst, dst_stride, z, KUCUK_TABAN, width, height);
+        return;
+    }
     let mut z = Z2Hazirlik::yeni();
-    z2_hazirla_16_ssse3(
+    z2_hazirla_16::<Ssse3Kenar16>(
         &mut z,
         edge,
         width,
@@ -2505,35 +2530,8 @@ fn ipred_z2_16bpc_ssse3_giris(
         max_height,
         bitdepth_max,
     );
-    let base = TMP_BASE;
-    let base_inc_x = 1 + isize::from(z.upsample_above);
-    let y_step = 1usize << u32::from(z.upsample_left);
-    let left = base - (1 + isize::from(z.upsample_left));
-    let xpos = ((1 + isize::from(z.upsample_above)) << 6) - z.dx;
     if width <= 8 {
-        // w ∈ {4, 8}: 4×4 karolar, dört satır birlikte ([`z2_karo4`]).
-        let mut xp = xpos;
-        for y0 in (0..height).step_by(4) {
-            let mut x0 = 0;
-            while x0 < width {
-                z2_karo4!(
-                    dst,
-                    dst_stride,
-                    &z.buffer,
-                    base,
-                    y0,
-                    x0,
-                    xp,
-                    z.dx,
-                    z.dy,
-                    base_inc_x,
-                    y_step as isize,
-                    left
-                );
-                x0 += 4;
-            }
-            xp -= 4 * z.dx;
-        }
+        z2_karolar16!(dst, dst_stride, z, TMP_BASE, width, height);
         return;
     }
     let (dx, dy) = (z.dx as usize, z.dy as usize);
