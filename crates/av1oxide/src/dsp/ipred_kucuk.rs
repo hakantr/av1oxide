@@ -73,10 +73,15 @@ fn dc_4x4(dst: &mut [u8], stride: usize, edge: Edge<'_>) -> bool {
         .checked_sub(4)
         .and_then(|bas| edge.bytes.get(bas..))
         .and_then(|b| b.first_chunk::<9>());
-    let Some(&[l3, l2, l1, l0, _, t0, t1, t2, t3]) = pencere else {
+    // İki dörtlü dizi olarak okunur: bayt bayt açılınca LLVM sekiz ayrı yükleme üretiyor.
+    let Some((sol, [_, ust @ ..])) = pencere.and_then(|p| p.split_first_chunk::<4>()) else {
         return false;
     };
-    let toplam = topla8(u64::from_le_bytes([l3, l2, l1, l0, t0, t1, t2, t3]));
+    let Some(ust) = ust.first_chunk::<4>() else {
+        return false;
+    };
+    let (sol, ust) = (u32::from_le_bytes(*sol), u32::from_le_bytes(*ust));
+    let toplam = topla8(u64::from(sol) | (u64::from(ust) << 32));
     let desen = [((toplam + 4) >> 3) as u8; 4];
     let Some((s0, kalan)) = dst.split_at_mut_checked(stride) else {
         return false;
