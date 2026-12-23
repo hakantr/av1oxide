@@ -750,6 +750,56 @@ impl PicBuf {
     }
 }
 
+/// Aynı düzlemde `h` satırlık, `genislik` baytlık bloğu `src`den `dst`ye kopyalar. Aralıklardan
+/// biri tampona sığmıyorsa hiçbir şey yazmadan `false` döner. Bloklar çakışmamalıdır.
+#[inline]
+fn duzlem_ici_kopya(
+    data: &mut [u8],
+    src: usize,
+    dst: usize,
+    stride: usize,
+    genislik: usize,
+    h: usize,
+) -> bool {
+    let Some(son) = h.checked_sub(1).map(|n| n * stride + genislik) else {
+        return false;
+    };
+    if src.max(dst) + son > data.len() {
+        return false;
+    }
+    // Sabit boylar `memmove` çağrısı yerine yazmaç taşımasına derlenir.
+    match genislik {
+        4 => sabit_kopya::<4>(data, src, dst, stride, h),
+        8 => sabit_kopya::<8>(data, src, dst, stride, h),
+        16 => sabit_kopya::<16>(data, src, dst, stride, h),
+        32 => sabit_kopya::<32>(data, src, dst, stride, h),
+        _ => {
+            for r in 0..h {
+                let o = r * stride;
+                data.copy_within(src + o..src + o + genislik, dst + o);
+            }
+        }
+    }
+    true
+}
+
+#[inline(always)]
+fn sabit_kopya<const N: usize>(data: &mut [u8], src: usize, dst: usize, stride: usize, h: usize) {
+    for i in 0..h {
+        let o = i * stride;
+        let Some(&satir) = data.get(src + o..).and_then(|s| s.first_chunk::<N>()) else {
+            return;
+        };
+        let Some(hedef) = data
+            .get_mut(dst + o..)
+            .and_then(|d| d.first_chunk_mut::<N>())
+        else {
+            return;
+        };
+        *hedef = satir;
+    }
+}
+
 /// Bir kare düzleminin **satır penceresi**: süzgeç ilkellerinin (LF/CDEF/LR satır akışı) çalıştığı
 /// görünüm. `data[p]`, düzlemin `row0[p]` satırından başlar; süzgeç kodu **düzlem satırı** (mutlak)
 /// ile adreslenir ve bayt ofsetinden `row0 * stride` düşer ([`Self::ofs`]). [`PicBuf::as_win`] tüm
@@ -8723,9 +8773,8 @@ impl<'a> Dec<'a> {
         Ok(())
     }
 
-    /// `mc()` intrabc dalı (`recon_tmpl.c:938-1048`) — **her zaman**
-    /// `emu_edge` üzerinden kopyalanır; iç bölgelerde piksel değerleri
-    /// birebir aynıdır, böylece Rust dilim ödünç kuralları da korunur.
+    /// `mc()` intrabc dalı (`recon_tmpl.c:938-1048`). Tam piksel ve pencere
+    /// içindeyse düzlem içinde doğrudan, değilse `emu_edge` üzerinden kopyalanır.
     #[allow(clippy::too_many_arguments)]
     fn intrabc_mc_plane(
         &mut self,
@@ -8759,8 +8808,8 @@ impl<'a> Dec<'a> {
         let dst_off = self.pic.off(plane, bx * h_mul, by * v_mul);
         let trace_on = dsp_trace().frame_ok(self.frame_no);
         // dav1d `mc()` intrabc dalı (`recon_tmpl.c:974-990`): `emu_edge` yalnız
-        // kaynak pencere kare dışına taşarken çağrılır. Rust her zaman emu
-        // kullanır (ödünç kuralları); iz bu yüzden **dav1d koşulunu** izler.
+        // kaynak pencere kare dışına taşarken çağrılır. Tamponlu yol her
+        // zaman emu kullanır; iz bu yüzden **dav1d koşulunu** izler.
         let mxn = i32::from(mx != 0);
         let myn = i32::from(my != 0);
         let emu_c = dx < 3 * mxn
@@ -8770,6 +8819,21 @@ impl<'a> Dec<'a> {
         let (emu_bw, emu_bh) = (pw + 7 * mxn as usize, ph + 7 * myn as usize);
         let (emu_x, emu_y) = (dx - 3 * mxn, dy - 3 * myn);
         let (emu_hoff, emu_voff) = ((3 - 3 * mxn) as usize, (3 - 3 * myn) as usize);
+        // İz açıkken tamponlu yol kalır: iz satırı emu tamponunu özetler.
+        if mx == 0 && my == 0 && !emu_c && !trace_on {
+            // `emu_c` yanlışken `dx`, `dy` eksi olamaz.
+            let (sx, sy) = (dx as usize, dy as usize);
+            let (x0, y0) = (bx * h_mul, by * v_mul);
+            // Çakışmada tamponlu yol kaynağın tümünü yazmadan önce okur; satır sırası bunu vermez.
+            let ayrik = sx + pw <= x0 || sx >= x0 + pw || sy + ph <= y0 || sy >= y0 + ph;
+            if ayrik && sx >= self.pic.x_base[plane] && sy >= self.pic.y_base[plane] {
+                let src_off = self.pic.off(plane, sx, sy);
+                let data = &mut self.pic.data[plane];
+                if duzlem_ici_kopya(data, src_off, dst_off, stride, pw * bpp, ph) {
+                    return;
+                }
+            }
+        }
         let mut buf = core::mem::take(&mut self.scratch.emu_edge);
         // Rust MC sözleşmesi (`dsp/scalar/mc.rs:150-157`, `:589`): `src`
         // **dolgu hücresini** (blok başlangıcının −3 satır/−3 sütunu)
@@ -18603,6 +18667,194 @@ mod tests {
             *p = nokta(i);
         }
         pts
+    }
+
+    /// Intrabc doğrudan kopyası `emu_edge` + bilinear `put` yoluyla aynı düzlemi üretir; pencereyi
+    /// aşan, hedefle çakışan ve kesirli konumlar tamponlu yola düşer.
+    #[test]
+    fn intrabc_dogrudan_kopya_tamponlu_yolla_ayni() {
+        for hbd in [0u8, 1] {
+            let butce = Butce::sinirsiz();
+            let seq = SequenceHeader {
+                layout: crate::bitstream::seq_header::PixelLayout::I420,
+                hbd,
+                ..SequenceHeader::default()
+            };
+            let mut hdr = FrameHeader {
+                width: [512, 512],
+                height: 512,
+                allow_intrabc: true,
+                ..FrameHeader::default()
+            };
+            hdr.tiling.cols = 2;
+            hdr.tiling.rows = 2;
+            hdr.tiling.col_start_sb[1] = 4;
+            hdr.tiling.col_start_sb[2] = 8;
+            hdr.tiling.row_start_sb[1] = 4;
+            hdr.tiling.row_start_sb[2] = 8;
+            let dsp = DspDispatch::select(crate::cpu::CpuFlags::NONE);
+            let refs: [Option<Arc<RefFrame>>; 8] = Default::default();
+            let mut work_bufs = WorkFrameBufs::default();
+            let buf_pool = DecodeBufPool::new(1);
+            let mut dec_yeri = None;
+            let dec = Dec::new(
+                &mut dec_yeri,
+                &seq,
+                &hdr,
+                &dsp,
+                &refs,
+                None,
+                &mut work_bufs,
+                &buf_pool,
+                &butce,
+                false,
+                false,
+                None,
+                None,
+                false,
+                None,
+            )
+            .expect("Dec::new");
+            // Sağ-alt karo: pencerenin sol ve üst sınırı sıfır değildir.
+            let karo = dec
+                .pic
+                .fork_for_tile(64, 128, 64, 128, true)
+                .expect("fork_for_tile");
+            dec.pic = karo;
+
+            let bd = dec.bd;
+            let bpp = bd.bytes_per_sample();
+            let bmax = bd.max_sample() as u16;
+            let mut durum = 0x1234_5678_9abc_def0u64;
+            for duzlem in &mut dec.pic.data {
+                for b in duzlem.chunks_exact_mut(bpp) {
+                    durum = durum
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let v = ((durum >> 33) as u16) & bmax;
+                    b.copy_from_slice(&v.to_le_bytes()[..bpp]);
+                }
+            }
+
+            // Luma 4×4 birimi; çift olduğundan kromada da aynı değer kullanılır.
+            let blok = 94usize;
+            for plane in 0..3 {
+                let ss = usize::from(plane != 0);
+                let mul = 4usize >> ss;
+                let (x0, y0) = (blok * mul, blok * mul);
+                let (xb, yb) = (dec.pic.x_base[plane], dec.pic.y_base[plane]);
+                let (w, h) = (512usize >> ss, 512usize >> ss);
+                for pw in [4usize, 8, 16, 32, 64] {
+                    for ph in [4usize, 8, 16, 32, 64] {
+                        let mut durumlar = vec![
+                            (xb, yb, 0, 0),
+                            (xb - 1, yb, 0, 0),
+                            (xb, yb - 1, 0, 0),
+                            (w - pw, yb, 0, 0),
+                            (w - pw + 1, yb, 0, 0),
+                            (xb, h - ph, 0, 0),
+                            (xb, h - ph + 1, 0, 0),
+                            (w - pw, h - ph, 0, 0),
+                            (x0 - pw, y0, 0, 0),
+                            (x0 - pw + 1, y0, 0, 0),
+                            (x0, y0 - ph, 0, 0),
+                            (x0, y0 - ph + 1, 0, 0),
+                            (x0 + pw, y0, 0, 0),
+                            (x0 + pw - 1, y0, 0, 0),
+                            (x0, y0 + ph, 0, 0),
+                            (x0, y0 + ph - 1, 0, 0),
+                        ];
+                        if plane != 0 {
+                            durumlar.extend([(xb, yb, 8, 0), (xb, yb, 0, 8), (xb, yb, 8, 8)]);
+                        }
+                        for (sx, sy, kx, ky) in durumlar {
+                            let ad = format!(
+                                "hbd={hbd} düzlem={plane} {pw}x{ph} kaynak=({sx},{sy}) kesir=({kx},{ky})"
+                            );
+                            let ayrik =
+                                sx + pw <= x0 || sx >= x0 + pw || sy + ph <= y0 || sy >= y0 + ph;
+                            let dogrudan = kx == 0
+                                && ky == 0
+                                && ayrik
+                                && sx >= xb
+                                && sy >= yb
+                                && sx + pw <= w
+                                && sy + ph <= h;
+
+                            let stride = dec.pic.stride[plane];
+                            let dst_off = dec.pic.off(plane, x0, y0);
+                            let mut beklenen = dec.pic.data[plane].clone();
+                            let mut tampon = vec![0u8; dec.scratch.emu_edge.len()];
+                            let mc = dec.bdsp.mc();
+                            (mc.emu_edge)(
+                                pw + 7,
+                                ph + 7,
+                                w - xb,
+                                h - yb,
+                                sx as i32 - 3 - xb as i32,
+                                sy as i32 - 3 - yb as i32,
+                                &mut tampon,
+                                192 * bpp,
+                                &dec.pic.data[plane],
+                                stride,
+                                bd,
+                                bmax,
+                            );
+                            (mc.mc[9])(
+                                &mut beklenen[dst_off..],
+                                stride,
+                                &tampon,
+                                192 * bpp,
+                                pw,
+                                ph,
+                                kx as u8,
+                                ky as u8,
+                                bd,
+                                bmax,
+                            );
+
+                            let eski = dec.pic.data[plane].clone();
+                            let mv = Mv {
+                                x: (((sx as i32 - x0 as i32) << (3 + ss)) + kx) as i16,
+                                y: (((sy as i32 - y0 as i32) << (3 + ss)) + ky) as i16,
+                            };
+                            dec.scratch.emu_edge.fill(0xEE);
+                            dec.intrabc_mc_plane(plane, pw / mul, ph / mul, blok, blok, mv);
+                            assert!(dec.pic.data[plane] == beklenen, "{ad}: çıktı farklı");
+                            // Doğrudan yol emu tamponuna dokunmaz.
+                            assert_eq!(
+                                dec.scratch.emu_edge.iter().all(|&b| b == 0xEE),
+                                dogrudan,
+                                "{ad}: yanlış yol"
+                            );
+                            dec.pic.data[plane] = eski;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Düzlem içi kopya tampona sığmayan aralıkta hiçbir şey yazmaz.
+    #[test]
+    fn duzlem_ici_kopya_sigmayan_aralikta_yazmaz() {
+        let ilk: Vec<u8> = (0..=255u8).collect();
+        for genislik in [4usize, 8, 12, 16, 32] {
+            // Stride 64, 3 satır: son baytın hemen ardı tamponun sonu.
+            let sinir = ilk.len() - (2 * 64 + genislik);
+            for (src, dst) in [(sinir + 1, 0), (0, sinir + 1)] {
+                let mut d = ilk.clone();
+                assert!(!duzlem_ici_kopya(&mut d, src, dst, 64, genislik, 3));
+                assert_eq!(d, ilk, "genişlik {genislik}");
+            }
+            let mut d = ilk.clone();
+            assert!(duzlem_ici_kopya(&mut d, 0, sinir, 64, genislik, 3));
+            let mut beklenen = ilk.clone();
+            for r in 0..3 {
+                beklenen.copy_within(r * 64..r * 64 + genislik, sinir + r * 64);
+            }
+            assert_eq!(d, beklenen, "genişlik {genislik}");
+        }
     }
 
     #[test]
