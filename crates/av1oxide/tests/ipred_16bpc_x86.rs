@@ -1348,3 +1348,82 @@ fn ipred16_z2_kucuk_bloklar_iki_yandan_dolgulu_kenarla_skaler_ile_ayni() {
         }
     }
 }
+
+/// 16 bpc z1 / z3'ün küçük blokları (`w, h ∈ {4, 8, 16}`): SSSE3 / AVX2 kenar hazırlığı tek
+/// pencereden yapılır. Kenar dilimi ya okuma aralığı kadardır ya da iki ucu rastgele dolguludur;
+/// süzgeç ve örnekleme bayraklarının hepsi, uç değerli ve rastgele kenarlar skaler ile aynı olmalı.
+#[test]
+fn ipred16_z1_z3_kucuk_kenar_hazirligi_skaler_ile_ayni() {
+    let Some(t) =
+        ipred16_tablolari("ipred_16bpc_x86::ipred16_z1_z3_kucuk_kenar_hazirligi_skaler_ile_ayni")
+    else {
+        return;
+    };
+    let scalar_dsp = DspDispatch::select(CpuFlags::from_dav1d_x86_bits(0));
+    let mut x: u64 = 0xD1B5_4A32_D192_ED03;
+    let mut rnd = move || {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        x
+    };
+    const BOYUTLAR: [usize; 3] = [4, 8, 16];
+    for (isa, d) in [
+        ("ssse3", &t.ssse3),
+        ("avx2", &t.avx2),
+        ("avx512", &t.avx512),
+    ] {
+        for (bit_depth, bd_max) in [(BitDepth::Ten, 1023u16), (BitDepth::Twelve, 4095u16)] {
+            let simd = d.for_bit_depth(bit_depth).ipred();
+            let refd = scalar_dsp.for_bit_depth(bit_depth).ipred();
+            for (mode, m90) in [(IntraPredMode::Z1, 0), (IntraPredMode::Z3, 180)] {
+                for (w, h) in BOYUTLAR
+                    .iter()
+                    .flat_map(|&w| BOYUTLAR.iter().map(move |&h| (w, h)))
+                {
+                    for a in [
+                        3, 6, 9, 14, 17, 20, 23, 26, 29, 32, 36, 39, 42, 45, 48, 51, 54, 58, 61,
+                        64, 67, 70, 73, 76, 81, 84, 87,
+                    ] {
+                        for bayrak in [0usize, 512, 1024, 1536] {
+                            let angle = (m90 + a) | bayrak;
+                            let Some((back, front)) = kenar_okuma_araligi(mode, w, h, angle) else {
+                                continue;
+                            };
+                            for (dolgu, uc) in [(0, false), (64, false), (0, true), (64, true)] {
+                                let koseye = dolgu + 2 * back;
+                                let mut edge = vec![0u8; koseye + 2 * (front + 1) + dolgu];
+                                for c in edge.as_chunks_mut::<2>().0 {
+                                    let r = (rnd() >> 20) as u16;
+                                    let v = if uc { (r & 1) * bd_max } else { r & bd_max };
+                                    *c = v.to_le_bytes();
+                                }
+                                let stride = 2 * w + 32;
+                                let mut cikti =
+                                    [vec![0x55u8; h * stride], vec![0x55u8; h * stride]];
+                                for (tablo, out) in [&simd, &refd].into_iter().zip(&mut cikti) {
+                                    tablo.intra_pred[mode.index()](
+                                        out,
+                                        stride,
+                                        Edge::new(&edge, koseye),
+                                        w,
+                                        h,
+                                        angle,
+                                        0,
+                                        0,
+                                        bit_depth,
+                                        bd_max,
+                                    );
+                                }
+                                assert_eq!(
+                                    cikti[0], cikti[1],
+                                    "{isa} {mode:?} {w}x{h} {bit_depth:?} angle={angle} dolgu={dolgu} uc={uc}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

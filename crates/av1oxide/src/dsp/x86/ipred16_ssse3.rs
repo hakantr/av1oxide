@@ -41,9 +41,9 @@ use core::arch::x86_64::{
     _mm_madd_epi16, _mm_max_epi16, _mm_min_epi16, _mm_mulhrs_epi16, _mm_mullo_epi16, _mm_or_si128,
     _mm_packs_epi32, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi8, _mm_setr_epi16,
     _mm_setzero_si128, _mm_shuffle_epi8, _mm_shuffle_epi32, _mm_sign_epi16, _mm_slli_epi16,
-    _mm_srai_epi16, _mm_srai_epi32, _mm_srli_epi16, _mm_sub_epi16, _mm_unpackhi_epi8,
-    _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8,
-    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
+    _mm_slli_si128, _mm_srai_epi16, _mm_srai_epi32, _mm_srli_epi16, _mm_sub_epi16,
+    _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
+    _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64,
 };
 
 use crate::cpu::Ssse3Token;
@@ -1705,10 +1705,163 @@ pub(super) fn z1_hazirla_16<K: Kenar16>(
     let fill = top_buf[max_base_x];
     // Okuma en çok `max_base_x + 2·width + 8`'e uzanır (yatay 64 genişlikte 132).
     let fill_len = (2 * width + 16).min(132);
-    for slot in &mut top_buf[max_base_x + 1..max_base_x + 1 + fill_len] {
-        *slot = fill;
-    }
+    // 64 kelimelik küçük tamponda dolgu sona kadar.
+    let fill_end = (max_base_x + 1 + fill_len).min(top_buf.len());
+    top_buf[max_base_x + 1..fill_end].fill(fill);
     (dx, base_inc, max_base_x)
+}
+
+/// Küçük z1 / z3 kenar hazırlığı (`w, h ∈ {4, 8, 16}`), tek pencereden. `m[r]`, köşeden `r`
+/// örnek uzaktaki kenar örneğidir (z1'de sağa, `TERS` = z3'te aşağıya) ve `r ≥ n`'de `m[n]`
+/// tekrarlanır. Süzgeç, örnekleme ve kopya bu dizide iki yönde aynıdır (çekirdekler simetrik).
+/// `p` tam `n + 1` örnektir (`n ≥ 8`); `a` kenar boyunca, `b` öteki blok boyudur.
+/// `buf`'ta [`z1_hazirla_16`] / [`z3_hazirla_16`] ile aynı değerler, `max_base`'ten sonra
+/// okunabilen 16 kelime dolguyla yazılır. Dönüş: `(base_inc, max_base)`.
+#[target_feature(enable = "ssse3")]
+fn z13_kucuk_kenar16<const TERS: bool>(
+    buf: &mut [i16; 64],
+    p: &[u8],
+    a: usize,
+    b: usize,
+    aci: usize,
+    angle: usize,
+    bitdepth_max: u16,
+) -> (usize, usize) {
+    let is_sm = ((angle >> 9) & 1) != 0;
+    let enable = (angle >> 10) != 0;
+    let (wh, n) = (a + b, a + a.min(b));
+    let upsample = enable && get_upsample(wh, aci, is_sm);
+    let strength = if enable && !upsample {
+        get_filter_strength(wh, aci, is_sm)
+    } else {
+        0
+    };
+    let rampa = _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7);
+    // `m[k..k + 8]`: yükleme pencerenin içinde kalır, taşan şeritler `pshufb` ile `m[n]` olur.
+    let yukle = |k: usize| {
+        let bas = k.min(n - 7);
+        let v = if TERS {
+            let v = mem::load_u8x16(mem::chunk::<u8, 16>(p, 2 * (n - 7 - bas)));
+            let ters = _mm_setr_epi8(14, 15, 12, 13, 10, 11, 8, 9, 6, 7, 4, 5, 2, 3, 0, 1);
+            _mm_shuffle_epi8(v, ters)
+        } else {
+            mem::load_u8x16(mem::chunk::<u8, 16>(p, 2 * bas))
+        };
+        let r = _mm_add_epi16(rampa, _mm_set1_epi16((k - bas) as i16));
+        let r = _mm_min_epi16(r, _mm_set1_epi16(7));
+        let m = _mm_add_epi16(_mm_mullo_epi16(r, _mm_set1_epi16(514)), _mm_set1_epi16(256));
+        _mm_shuffle_epi8(v, m)
+    };
+    let (base_inc, max_base) = if upsample {
+        let mut simdi = yukle(0);
+        for j in 0..wh.div_ceil(8) {
+            let sonraki = yukle(8 * j + 8);
+            let orta = _mm_alignr_epi8::<2>(sonraki, simdi);
+            let f = ara_ornek16(
+                simdi,
+                orta,
+                _mm_alignr_epi8::<4>(sonraki, simdi),
+                _mm_alignr_epi8::<6>(sonraki, simdi),
+                bitdepth_max,
+            );
+            mem::store_i16x8(mem::chunk_mut(buf, 16 * j), _mm_unpacklo_epi16(orta, f));
+            mem::store_i16x8(mem::chunk_mut(buf, 16 * j + 8), _mm_unpackhi_epi16(orta, f));
+            simdi = sonraki;
+        }
+        (2, 2 * wh - 2)
+    } else if strength > 0 {
+        const KERNEL: [[i16; 3]; 3] = [[0, 4, 8], [0, 5, 6], [2, 4, 4]];
+        let k = KERNEL[strength - 1];
+        let mut simdi = yukle(0);
+        // İlk parçanın solundaki örnek `m[0]`'dır.
+        let mut onceki = _mm_slli_si128::<14>(simdi);
+        for j in 0..wh.div_ceil(8) {
+            let sonraki = yukle(8 * j + 8);
+            let sol = _mm_alignr_epi8::<14>(simdi, onceki);
+            let merkez = _mm_alignr_epi8::<2>(sonraki, simdi);
+            let sag = _mm_alignr_epi8::<4>(sonraki, simdi);
+            let dis = _mm_add_epi16(sol, _mm_alignr_epi8::<6>(sonraki, simdi));
+            let t = _mm_add_epi16(
+                _mm_mullo_epi16(merkez, _mm_set1_epi16(k[2])),
+                _mm_mullo_epi16(_mm_add_epi16(simdi, sag), _mm_set1_epi16(k[1])),
+            );
+            let t = _mm_add_epi16(t, _mm_mullo_epi16(dis, _mm_set1_epi16(k[0])));
+            let v = _mm_srli_epi16::<4>(_mm_add_epi16(t, _mm_set1_epi16(8)));
+            mem::store_i16x8(mem::chunk_mut(buf, 8 * j), v);
+            onceki = simdi;
+            simdi = sonraki;
+        }
+        (1, wh - 1)
+    } else {
+        for at in (0..n).step_by(8) {
+            mem::store_i16x8(mem::chunk_mut(buf, at), yukle(at + 1));
+        }
+        (1, n - 1)
+    };
+    let dolgu = _mm_set1_epi16(buf[max_base]);
+    mem::store_i16x8(mem::chunk_mut(buf, max_base + 1), dolgu);
+    mem::store_i16x8(mem::chunk_mut(buf, max_base + 9), dolgu);
+    (base_inc, max_base)
+}
+
+/// [`z1_hazirla_16`]'nın SSSE3 / AVX2 girişi: `w, h ≤ 16` ise [`z13_kucuk_kenar16`].
+#[target_feature(enable = "ssse3")]
+#[inline]
+pub(super) fn z1_hazirla_16_ssse3(
+    top_buf: &mut [i16],
+    edge: Edge<'_>,
+    width: usize,
+    height: usize,
+    angle: usize,
+    bitdepth_max: u16,
+) -> (i32, usize, usize) {
+    if width <= 16
+        && height <= 16
+        && let Some(buf) = top_buf.first_chunk_mut::<64>()
+        && let Some(p) = edge
+            .bytes
+            .get(edge.topleft..)
+            .and_then(|s| s.get(..2 * (width + width.min(height) + 1)))
+    {
+        let base_angle = angle & 511;
+        let aci = 90 - base_angle;
+        let (base_inc, max_base_x) =
+            z13_kucuk_kenar16::<false>(buf, p, width, height, aci, angle, bitdepth_max);
+        let dx = i32::from(DR_INTRA_DERIVATIVE[base_angle >> 1]) << (base_inc - 1);
+        return (dx, base_inc, max_base_x);
+    }
+    z1_hazirla_16::<Ssse3Kenar16>(top_buf, edge, width, height, angle, bitdepth_max)
+}
+
+/// [`z3_hazirla_16`]'nın SSSE3 / AVX2 girişi: `w, h ≤ 16` ise [`z13_kucuk_kenar16`].
+#[target_feature(enable = "ssse3")]
+#[inline]
+pub(super) fn z3_hazirla_16_ssse3(
+    col_buf: &mut [i16],
+    edge: Edge<'_>,
+    width: usize,
+    height: usize,
+    angle: usize,
+    bitdepth_max: u16,
+) -> (i32, usize, usize) {
+    let n = height + width.min(height);
+    if width <= 16
+        && height <= 16
+        && let Some(buf) = col_buf.first_chunk_mut::<64>()
+        && let Some(p) = edge
+            .topleft
+            .checked_sub(2 * n)
+            .and_then(|o| edge.bytes.get(o..))
+            .and_then(|s| s.get(..2 * (n + 1)))
+    {
+        let base_angle = angle & 511;
+        let aci = base_angle - 180;
+        let (base_inc, max_base_y) =
+            z13_kucuk_kenar16::<true>(buf, p, height, width, aci, angle, bitdepth_max);
+        let dy = i32::from(DR_INTRA_DERIVATIVE[(270 - base_angle) >> 1]) << (base_inc - 1);
+        return (dy, base_inc, max_base_y);
+    }
+    z3_hazirla_16::<Ssse3Kenar16>(col_buf, edge, width, height, angle, bitdepth_max)
 }
 
 fn ipred_z1_16bpc_ssse3(
@@ -1754,18 +1907,18 @@ fn ipred_z1_16bpc_ssse3_giris(
     angle: usize,
     bitdepth_max: u16,
 ) {
-    // Küçük bloklarda (w + h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
+    // Küçük bloklarda (w, h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
     // tampon yalnız büyük bloklarda sıfırlanır (her çağrıda 640 baytlık memset yerine).
     let mut kucuk = [0i16; 64];
     let mut buyuk: [i16; 320];
-    let top_buf: &mut [i16] = if width + height <= 16 {
+    let top_buf: &mut [i16] = if width <= 16 && height <= 16 {
         &mut kucuk
     } else {
         buyuk = [0i16; 320];
         &mut buyuk
     };
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16::<Ssse3Kenar16>(top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16_ssse3(top_buf, edge, width, height, angle, bitdepth_max);
     let top_buf: &[i16] = top_buf;
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
@@ -2661,18 +2814,18 @@ fn ipred_z3_16bpc_ssse3_giris(
     angle: usize,
     bitdepth_max: u16,
 ) {
-    // Küçük bloklarda (w + h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
+    // Küçük bloklarda (w, h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
     // tampon yalnız büyük bloklarda sıfırlanır (her çağrıda 640 baytlık memset yerine).
     let mut kucuk = [0i16; 64];
     let mut buyuk: [i16; 320];
-    let col_buf: &mut [i16] = if width + height <= 16 {
+    let col_buf: &mut [i16] = if width <= 16 && height <= 16 {
         &mut kucuk
     } else {
         buyuk = [0i16; 320];
         &mut buyuk
     };
     let (dy, base_inc, max_base_y) =
-        z3_hazirla_16::<Ssse3Kenar16>(col_buf, edge, width, height, angle, bitdepth_max);
+        z3_hazirla_16_ssse3(col_buf, edge, width, height, angle, bitdepth_max);
     let col_buf: &[i16] = col_buf;
 
     for x in (0..width).step_by(4) {

@@ -59,8 +59,8 @@ use crate::dsp::ipred_tables::{FILTER_INTRA_TAPS, SM_WEIGHTS};
 use crate::dsp::x86::ipred16_ssse3::{
     KUCUK_TABAN, KUCUK_TMP, Ssse3Kenar16, TMP_LEN, Z2Hazirlik, Z2SolGrup16, angular_kontrol_16,
     cfl_ac_kontrol_16, cfl_pred_kontrol_16, hizli_4x4_16, pal_pred_kontrol_16, read_px_16,
-    z1_hazirla_16, z2_hazirla_16, z2_hazirla_kucuk16, z2_ilk_sol_satir, z2_karolar16,
-    z2_kucuk_kenar16, z3_hazirla_16,
+    z1_hazirla_16_ssse3, z2_hazirla_16, z2_hazirla_kucuk16, z2_ilk_sol_satir, z2_karolar16,
+    z2_kucuk_kenar16, z3_hazirla_16_ssse3,
 };
 use crate::dsp::x86::mem;
 use crate::frame::BitDepth;
@@ -1208,18 +1208,18 @@ fn ipred_z1_16bpc_avx2_giris(
     angle: usize,
     bitdepth_max: u16,
 ) {
-    // Küçük bloklarda (w + h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
+    // Küçük bloklarda (w, h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
     // tampon yalnız büyük bloklarda sıfırlanır (her çağrıda 640 baytlık memset yerine).
     let mut kucuk = [0i16; 64];
     let mut buyuk: [i16; 320];
-    let top_buf: &mut [i16] = if width + height <= 16 {
+    let top_buf: &mut [i16] = if width <= 16 && height <= 16 {
         &mut kucuk
     } else {
         buyuk = [0i16; 320];
         &mut buyuk
     };
     let (dx, base_inc, max_base_x) =
-        z1_hazirla_16::<Ssse3Kenar16>(top_buf, edge, width, height, angle, bitdepth_max);
+        z1_hazirla_16_ssse3(top_buf, edge, width, height, angle, bitdepth_max);
     let top_buf: &[i16] = top_buf;
     let fill = top_buf[max_base_x];
     let mut xpos = dx;
@@ -1542,18 +1542,18 @@ fn ipred_z3_16bpc_avx2_giris(
     angle: usize,
     bitdepth_max: u16,
 ) {
-    // Küçük bloklarda (w + h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
+    // Küçük bloklarda (w, h ≤ 16) yazılan ve okunan aralık 64 kelimeye sığar; 320 kelimelik
     // tampon yalnız büyük bloklarda sıfırlanır (her çağrıda 640 baytlık memset yerine).
     let mut kucuk = [0i16; 64];
     let mut buyuk: [i16; 320];
-    let col_buf: &mut [i16] = if width + height <= 16 {
+    let col_buf: &mut [i16] = if width <= 16 && height <= 16 {
         &mut kucuk
     } else {
         buyuk = [0i16; 320];
         &mut buyuk
     };
     let (dy, base_inc, max_base_y) =
-        z3_hazirla_16::<Ssse3Kenar16>(col_buf, edge, width, height, angle, bitdepth_max);
+        z3_hazirla_16_ssse3(col_buf, edge, width, height, angle, bitdepth_max);
     let col_buf: &[i16] = col_buf;
 
     for x in (0..width).step_by(4) {
