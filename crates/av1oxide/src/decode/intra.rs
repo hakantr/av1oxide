@@ -5967,13 +5967,16 @@ impl<'a> Dec<'a> {
                 layout::CDF_kfym + (usize::from(ymode_a) * 5 + usize::from(ymode_l)) * 16
             };
             b.y_mode = msac.decode_symbol_adapt(&mut cdf.cells_mut()[ymode_off..], 12) as u8;
+            // Yerelde tutulup bir kez yazılır: varsayılan değerin örtüşen iki 16 baytlık
+            // sıfırlaması `b.y_angle`'ı böler, yazılmadan okunursa saklama iletilemez.
+            let mut y_angle = 0i32;
 
             if b_dim[2] + b_dim[3] >= 2 && (VERT_PRED..=VERT_LEFT_PRED).contains(&b.y_mode) {
                 let row = layout::CDF_m
                     + layout::MODE_angle_delta
                     + usize::from(b.y_mode - VERT_PRED) * 8;
                 let angle = msac.decode_symbol_adapt(&mut cdf.cells_mut()[row..], 6) as i32;
-                b.y_angle = angle - 3;
+                y_angle = angle - 3;
             }
 
             if has_chroma {
@@ -6058,12 +6061,13 @@ impl<'a> Dec<'a> {
                 let row = layout::CDF_m + layout::MODE_use_filter_intra + usize::from(bs) * 2;
                 if msac.decode_bool_adapt(&mut cdf.cells_mut()[row..]) != 0 {
                     b.y_mode = FILTER_PRED;
-                    b.y_angle = msac.decode_symbol_adapt(
+                    y_angle = msac.decode_symbol_adapt(
                         &mut cdf.cells_mut()[layout::CDF_m + layout::MODE_filter_intra..],
                         4,
                     ) as i32;
                 }
             }
+            b.y_angle = y_angle;
 
             if dsp_trace().blk_trace {
                 self.iz_blok_intra(bs, &b, msac.cnt());
@@ -6330,11 +6334,14 @@ impl<'a> Dec<'a> {
 struct TxLoopCtx<'a> {
     env: CoefEnv<'a>,
     tx_size: TxSize,
-    bs: u8,
-    y_mode_nofilt: u8,
-    uv_mode: u8,
+    /// `bs`, `y_mode_nofilt`, `uv_mode`, `tx` 32 bit tutulur: 4'e hizalı `u8` alanın
+    /// yazılması 1 bayt, okunması (LLVM genişletmesi) 4 baytlıktır; saklama okumaya
+    /// iletilemez ve her dönüşüm bloğu saklamanın önbelleğe inmesini bekler.
+    bs: u32,
+    y_mode_nofilt: u32,
+    uv_mode: u32,
     plane: usize,
-    tx: u8,
+    tx: u32,
     txw: usize,
     txh: usize,
 }
@@ -6503,11 +6510,11 @@ impl<'a> Dec<'a> {
                 env: env_base,
                 tx_size: TxSize::from_index(usize::from(b.tx))
                     .ok_or(Error::InvalidData("geçersiz tx boyutu"))?,
-                bs,
-                y_mode_nofilt,
-                uv_mode: b.uv_mode,
+                bs: u32::from(bs),
+                y_mode_nofilt: u32::from(y_mode_nofilt),
+                uv_mode: u32::from(b.uv_mode),
                 plane: 0,
-                tx: b.tx,
+                tx: u32::from(b.tx),
                 txw,
                 txh,
             };
@@ -6615,11 +6622,11 @@ impl<'a> Dec<'a> {
                         },
                         tx_size: TxSize::from_index(usize::from(b.uvtx))
                             .ok_or(Error::InvalidData("geçersiz tx boyutu"))?,
-                        bs,
-                        y_mode_nofilt,
-                        uv_mode: b.uv_mode,
+                        bs: u32::from(bs),
+                        y_mode_nofilt: u32::from(y_mode_nofilt),
+                        uv_mode: u32::from(b.uv_mode),
                         plane: 1 + pl,
-                        tx: b.uvtx,
+                        tx: u32::from(b.uvtx),
                         txw: uv_txw,
                         txh: uv_txh,
                     };
@@ -6782,11 +6789,11 @@ impl<'a> Dec<'a> {
         let tx_ctx_y = TxLoopCtx {
             env: env_base,
             tx_size: tx_size_y.unwrap_or(TxSize::Tx4x4),
-            bs,
-            y_mode_nofilt,
-            uv_mode: b.uv_mode,
+            bs: u32::from(bs),
+            y_mode_nofilt: u32::from(y_mode_nofilt),
+            uv_mode: u32::from(b.uv_mode),
             plane: 0,
-            tx: b.tx,
+            tx: u32::from(b.tx),
             txw,
             txh,
         };
@@ -7057,11 +7064,11 @@ impl<'a> Dec<'a> {
                         let tx_ctx_uv = TxLoopCtx {
                             env: env_uv,
                             tx_size: tx_size_uv.unwrap_or(TxSize::Tx4x4),
-                            bs,
-                            y_mode_nofilt,
-                            uv_mode: b.uv_mode,
+                            bs: u32::from(bs),
+                            y_mode_nofilt: u32::from(y_mode_nofilt),
+                            uv_mode: u32::from(b.uv_mode),
                             plane: 1 + pl,
-                            tx: b.uvtx,
+                            tx: u32::from(b.uvtx),
                             txw: uv_txw,
                             txh: uv_txh,
                         };
@@ -7803,17 +7810,17 @@ impl<'a> Dec<'a> {
             )
         };
         #[cfg(feature = "msac-trace")]
-        crate::trace::mark("tx", plane as i32, bx as i32, by as i32, i32::from(ctx.tx));
+        crate::trace::mark("tx", plane as i32, bx as i32, by as i32, ctx.tx as i32);
         let result = crate::dsp::profil_olc!(
             KatsayiCozme,
             decode_coefs(
                 msac,
                 cdf,
                 &ctx.env,
-                ctx.tx,
-                ctx.bs,
-                ctx.y_mode_nofilt,
-                ctx.uv_mode,
+                ctx.tx as u8,
+                ctx.bs as u8,
+                ctx.y_mode_nofilt as u8,
+                ctx.uv_mode as u8,
                 plane,
                 a,
                 l,
@@ -8653,7 +8660,7 @@ impl<'a> Dec<'a> {
         };
         b.mv[0] = mv;
         self.read_vartx_tree(msac, cdf, bs, b)?;
-        self.recon_b_inter_intrabc(msac, cdf, bs, b)?;
+        self.recon_b_inter_intrabc(msac, cdf, bs, b, mv)?;
         self.refmvs
             .splat_intrabc(self.bx, self.by, bw4, bh4, bs, mv);
         Ok(())
@@ -8989,12 +8996,16 @@ impl<'a> Dec<'a> {
 
     /// `dav1d_recon_b_inter` intrabc dalı (`recon_tmpl.c:1557-1620`,
     /// `:1960-2180`).
+    ///
+    /// `mv` = `b.mv[0]`; değerle verilir: iki yarımı ayrı yazılan `b.mv[0]`'ın hemen
+    /// 4 baytla geri okunması saklama iletimini bozar.
     fn recon_b_inter_intrabc(
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
         bs: u8,
         b: &mut Av1Block,
+        mv: Mv,
     ) -> Result<()> {
         let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
         let bw4 = usize::from(b_dim[0]);
@@ -9009,7 +9020,6 @@ impl<'a> Dec<'a> {
         let has_chroma = self.has_chroma
             && (bw4 > ss_hor || self.bx & 1 != 0)
             && (bh4 > ss_ver || self.by & 1 != 0);
-        let mv = b.mv[0];
 
         if self.pass == 1 {
             self.p1_kayit(iki_gecis::KIND_INTRABC, bs, 0, b)?;

@@ -568,10 +568,10 @@ impl<'a> Dec<'a> {
             msac,
             cdf,
             &ctx.env,
-            ctx.tx,
-            ctx.bs,
-            ctx.y_mode_nofilt,
-            ctx.uv_mode,
+            ctx.tx as u8,
+            ctx.bs as u8,
+            ctx.y_mode_nofilt as u8,
+            ctx.uv_mode as u8,
             plane,
             a,
             l,
@@ -594,7 +594,7 @@ impl<'a> Dec<'a> {
             fill_small(&mut self.blocks.above[above_idx].lcoef, bx4, ctw, res_ctx);
             fill_small(&mut self.blocks.left.lcoef, by4, cth, res_ctx);
         }
-        self.tape_coef_yaz(result.eob, result.txtp, ctx.tx)
+        self.tape_coef_yaz(result.eob, result.txtp, ctx.tx as u8)
     }
 
     /// Geçiş 1: inter yaprağın katsayılarını yazar (`decode_coefs` + bağlam sonrası).
@@ -724,11 +724,11 @@ impl<'a> Dec<'a> {
         let tx_ctx_y = TxLoopCtx {
             env: env_base,
             tx_size: tx_size_y,
-            bs,
-            y_mode_nofilt,
-            uv_mode: b.uv_mode,
+            bs: u32::from(bs),
+            y_mode_nofilt: u32::from(y_mode_nofilt),
+            uv_mode: u32::from(b.uv_mode),
             plane: 0,
-            tx: b.tx,
+            tx: u32::from(b.tx),
             txw,
             txh,
         };
@@ -769,11 +769,11 @@ impl<'a> Dec<'a> {
                                 ..env_base
                             },
                             tx_size: tx_size_uv,
-                            bs,
-                            y_mode_nofilt,
-                            uv_mode: b.uv_mode,
+                            bs: u32::from(bs),
+                            y_mode_nofilt: u32::from(y_mode_nofilt),
+                            uv_mode: u32::from(b.uv_mode),
                             plane: 1 + pl,
-                            tx: b.uvtx,
+                            tx: u32::from(b.uvtx),
                             txw: uv_txw,
                             txh: uv_txh,
                         };
@@ -1140,7 +1140,10 @@ impl<'a> Dec<'a> {
                 self.recon_b_intra(msac, cdf, rec.bs, rec.edge, &b)
             }
             KIND_INTER => self.recon_b_inter_real(msac, cdf, rec.bs, &b),
-            _ => self.recon_b_inter_intrabc(msac, cdf, rec.bs, &mut b),
+            _ => {
+                let mv = b.mv[0];
+                self.recon_b_inter_intrabc(msac, cdf, rec.bs, &mut b, mv)
+            }
         }
     }
 }
