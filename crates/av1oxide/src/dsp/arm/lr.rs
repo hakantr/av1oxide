@@ -996,7 +996,7 @@ struct Rows<const N: usize, const S: usize> {
 }
 
 impl<const N: usize, const S: usize> Rows<N, S> {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             sq: [[0; S]; N],
             s: [[0; S]; N],
@@ -1053,7 +1053,7 @@ struct Toplam<const N: usize, const S: usize> {
 }
 
 impl<const N: usize, const S: usize> Toplam<N, S> {
-    fn new() -> Self {
+    const fn new() -> Self {
         Self {
             sq: [[0; S]; N],
             s: [[0; S]; N],
@@ -1725,14 +1725,20 @@ fn dikey5_neon<const BPC: u32, const S: usize>(
     }
 }
 
-/// [`dikey5_neon`]'un ilk `cift`'i: `sp` satırlarının toplamı. Kullanılmayan sütunlarda bit derinliğini
-/// aşan pikseller olabilir (sarmalı toplama).
-fn cift_ilk<const S: usize>(sums: &Toplam<5, S>, sp: [usize; 2], cift: &mut Toplam<1, S>) {
-    let [a, b] = sp.map(|k| (&sums.sq[k], &sums.s[k]));
-    for ((c, a), b) in cift.sq[0].iter_mut().zip(a.0).zip(b.0) {
+/// [`dikey5_neon`]'un ilk `cift`'i: `sp` satırlarının toplamı (`w + 2` sütun, 8'e yuvarlanmış).
+/// Kullanılmayan sütunlarda bit derinliğini aşan pikseller olabilir (sarmalı toplama).
+fn cift_ilk<const S: usize>(
+    sums: &Toplam<5, S>,
+    sp: [usize; 2],
+    cift: &mut Toplam<1, S>,
+    w: usize,
+) {
+    let n = (w + 2).next_multiple_of(8).min(S);
+    let [a, b] = sp.map(|k| (&sums.sq[k][..n], &sums.s[k][..n]));
+    for ((c, a), b) in cift.sq[0][..n].iter_mut().zip(a.0).zip(b.0) {
         *c = a.wrapping_add(*b);
     }
-    for ((c, a), b) in cift.s[0].iter_mut().zip(a.1).zip(b.1) {
+    for ((c, a), b) in cift.s[0][..n].iter_mut().zip(a.1).zip(b.1) {
         *c = a.wrapping_add(*b);
     }
 }
@@ -1792,6 +1798,64 @@ fn gecis_mix_neon<const BPC: u32, const R: usize, const S: usize>(
             }
         })
     });
+}
+
+/// SGR çalışma alanı: satır toplamları, ham `A` / `B` ve akan toplamlar. İçerik çağrılar arasında
+/// kirlidir: okunan her sütun aynı çağrıda yazılır (ilk geçiş `bir`'i okur, sonucu kullanmaz).
+struct SgrAra<const S: usize> {
+    t5: Toplam<5, S>,
+    t3: Toplam<4, S>,
+    cift: Toplam<1, S>,
+    ham5: Rows<1, S>,
+    bir5: Rows<1, S>,
+    ham3: Rows<2, S>,
+    bir3: Rows<2, S>,
+}
+
+impl<const S: usize> SgrAra<S> {
+    const fn new() -> Self {
+        Self {
+            t5: Toplam::new(),
+            t3: Toplam::new(),
+            cift: Toplam::new(),
+            ham5: Rows::new(),
+            bir5: Rows::new(),
+            ham3: Rows::new(),
+            bir3: Rows::new(),
+        }
+    }
+}
+
+/// Test: sıfırdan farklıysa her çağrıda çalışma alanı bu bayt desenine zehirlenir.
+#[cfg(all(test, feature = "std"))]
+static SGR_ARA_ZEHIR: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(all(test, feature = "std"))]
+impl<const S: usize> SgrAra<S> {
+    fn zehirle(&mut self, z: u8) {
+        let sq = (self.t5.sq.iter_mut())
+            .chain(&mut self.t3.sq)
+            .chain(&mut self.cift.sq)
+            .chain(&mut self.ham5.sq)
+            .chain(&mut self.bir5.sq)
+            .chain(&mut self.ham3.sq)
+            .chain(&mut self.bir3.sq);
+        sq.for_each(|r| r.fill(i32::from_ne_bytes([z; 4])));
+        let s = (self.t5.s.iter_mut())
+            .chain(&mut self.t3.s)
+            .chain(&mut self.cift.s)
+            .chain(&mut self.ham5.s)
+            .chain(&mut self.bir5.s)
+            .chain(&mut self.ham3.s)
+            .chain(&mut self.bir3.s);
+        s.for_each(|r| r.fill(u16::from_ne_bytes([z; 2])));
+    }
+}
+
+#[cfg(feature = "std")]
+std::thread_local! {
+    static SGR_ARA: core::cell::RefCell<SgrAra<BUF_STRIDE>> =
+        const { core::cell::RefCell::new(SgrAra::new()) };
 }
 
 /// SGR'nin gördüğü satırlar: üstte iki (`HAVE_TOP`: lpf 0, 1), `h` satır, altta iki (`alt`: lpf 6, 7).
@@ -1854,6 +1918,7 @@ fn px_iki_satir<'a, const BPC: u32>(dst: &'a mut [u8], c: &Ctx<'_>, r: isize) ->
 
 #[target_feature(enable = "neon")]
 fn sgr_3x3_impl<const BPC: u32, const S: usize>(
+    ara: &mut SgrAra<S>,
     dst: &mut [u8],
     c: &Ctx<'_>,
     h: usize,
@@ -1866,8 +1931,7 @@ fn sgr_3x3_impl<const BPC: u32, const S: usize>(
         h,
         h > 2 && c.edges.contains(LrEdgeFlags::HAVE_BOTTOM),
     );
-    let mut sums = Toplam::<4, S>::new();
-    let (mut ham, mut bir) = (Rows::<2, S>::new(), Rows::<2, S>::new());
+    let (sums, ham, bir) = (&mut ara.t3, &mut ara.ham3, &mut ara.bir3);
     let h = h as isize;
     let mut y = sat.ilk;
     // Merkezler `m`, `m + 1` (toplamlar `m - 1 .. m + 3`), çıkış satırları `m - 1`, `m`.
@@ -1879,13 +1943,13 @@ fn sgr_3x3_impl<const BPC: u32, const S: usize>(
             y += 1;
         }
         let sp = [m - 1, m, m + 1, m + 2].map(|y| sat.yuva::<4>(y));
-        dikey3_neon::<BPC, S>(&sums, sp, &mut ham, w, s1);
+        dikey3_neon::<BPC, S>(sums, sp, ham, w, s1);
         if m < 0 {
-            gecis3_neon::<BPC, 0, S>([], &ham, &mut bir, w, w1);
+            gecis3_neon::<BPC, 0, S>([], ham, bir, w, w1);
         } else if m < h {
-            gecis3_neon::<BPC, 2, S>(px_iki_satir::<BPC>(dst, c, m - 1), &ham, &mut bir, w, w1);
+            gecis3_neon::<BPC, 2, S>(px_iki_satir::<BPC>(dst, c, m - 1), ham, bir, w, w1);
         } else {
-            gecis3_neon::<BPC, 1, S>([px_satiri::<BPC>(dst, c, m - 1)], &ham, &mut bir, w, w1);
+            gecis3_neon::<BPC, 1, S>([px_satiri::<BPC>(dst, c, m - 1)], ham, bir, w, w1);
         }
     }
 }
@@ -1903,6 +1967,7 @@ fn alt_lpf5(edges: LrEdgeFlags, h: usize) -> bool {
 
 #[target_feature(enable = "neon")]
 fn sgr_5x5_impl<const BPC: u32, const S: usize>(
+    ara: &mut SgrAra<S>,
     dst: &mut [u8],
     c: &Ctx<'_>,
     h: usize,
@@ -1911,9 +1976,8 @@ fn sgr_5x5_impl<const BPC: u32, const S: usize>(
 ) {
     let w = c.w;
     let sat = Satirlar::yeni(c.edges, h, alt_lpf5(c.edges, h));
-    let mut sums = Toplam::<5, S>::new();
-    let mut cift = Toplam::<1, S>::new();
-    let (mut ham, mut bir) = (Rows::<1, S>::new(), Rows::<1, S>::new());
+    let (sums, cift) = (&mut ara.t5, &mut ara.cift);
+    let (ham, bir) = (&mut ara.ham5, &mut ara.bir5);
     let h = h as isize;
     let mut y = sat.ilk;
     // Merkez satır `m` (tek sayılar): toplamlar `m - 2 .. m + 3`, çıkış satırları `m - 1`, `m`.
@@ -1925,22 +1989,23 @@ fn sgr_5x5_impl<const BPC: u32, const S: usize>(
             y += 1;
         }
         if m < 0 {
-            cift_ilk(&sums, [m - 1, m].map(|y| sat.yuva::<5>(y)), &mut cift);
+            cift_ilk(sums, [m - 1, m].map(|y| sat.yuva::<5>(y)), cift, w);
         }
         let sp = [m - 2, m + 1, m + 2].map(|y| sat.yuva::<5>(y));
-        dikey5_neon::<BPC, S>(&sums, sp, &mut cift, &mut ham, w, s0);
+        dikey5_neon::<BPC, S>(sums, sp, cift, ham, w, s0);
         if m < 0 {
-            gecis5_neon::<BPC, 0, S>([], &ham, &mut bir, w, w0);
+            gecis5_neon::<BPC, 0, S>([], ham, bir, w, w0);
         } else if m < h {
-            gecis5_neon::<BPC, 2, S>(px_iki_satir::<BPC>(dst, c, m - 1), &ham, &mut bir, w, w0);
+            gecis5_neon::<BPC, 2, S>(px_iki_satir::<BPC>(dst, c, m - 1), ham, bir, w, w0);
         } else {
-            gecis5_neon::<BPC, 1, S>([px_satiri::<BPC>(dst, c, m - 1)], &ham, &mut bir, w, w0);
+            gecis5_neon::<BPC, 1, S>([px_satiri::<BPC>(dst, c, m - 1)], ham, bir, w, w0);
         }
     }
 }
 
 #[target_feature(enable = "neon")]
 fn sgr_mix_impl<const BPC: u32, const S: usize>(
+    ara: &mut SgrAra<S>,
     dst: &mut [u8],
     c: &Ctx<'_>,
     h: usize,
@@ -1951,11 +2016,9 @@ fn sgr_mix_impl<const BPC: u32, const S: usize>(
 ) {
     let w = c.w;
     let sat = Satirlar::yeni(c.edges, h, alt_lpf5(c.edges, h));
-    let mut sums5 = Toplam::<5, S>::new();
-    let mut cift = Toplam::<1, S>::new();
-    let mut sums3 = Toplam::<4, S>::new();
-    let (mut ham5, mut bir5) = (Rows::<1, S>::new(), Rows::<1, S>::new());
-    let (mut ham3, mut bir3) = (Rows::<2, S>::new(), Rows::<2, S>::new());
+    let (sums5, cift, sums3) = (&mut ara.t5, &mut ara.cift, &mut ara.t3);
+    let (ham5, bir5) = (&mut ara.ham5, &mut ara.bir5);
+    let (ham3, bir3) = (&mut ara.ham3, &mut ara.bir3);
     let h = h as isize;
     let mut y = sat.ilk;
     // 5×5 merkezi `m` (tek sayılar), 3×3 merkezleri `m`, `m + 1`; çıkış satırları `m - 1`, `m`.
@@ -1974,13 +2037,13 @@ fn sgr_mix_impl<const BPC: u32, const S: usize>(
             y += 1;
         }
         let sp = [m - 1, m, m + 1, m + 2].map(|y| sat.yuva::<4>(y));
-        dikey3_neon::<BPC, S>(&sums3, sp, &mut ham3, w, s1);
+        dikey3_neon::<BPC, S>(sums3, sp, ham3, w, s1);
         if m < 0 {
-            cift_ilk(&sums5, [m - 1, m].map(|y| sat.yuva::<5>(y)), &mut cift);
+            cift_ilk(sums5, [m - 1, m].map(|y| sat.yuva::<5>(y)), cift, w);
         }
         let sp = [m - 2, m + 1, m + 2].map(|y| sat.yuva::<5>(y));
-        dikey5_neon::<BPC, S>(&sums5, sp, &mut cift, &mut ham5, w, s0);
-        let (a5, a3, wt) = ((&ham5, &mut bir5), (&ham3, &mut bir3), (w0, w1));
+        dikey5_neon::<BPC, S>(sums5, sp, cift, ham5, w, s0);
+        let (a5, a3, wt) = ((&*ham5, &mut *bir5), (&*ham3, &mut *bir3), (w0, w1));
         if m < 0 {
             gecis_mix_neon::<BPC, 0, S>([], a5, a3, w, wt);
         } else if m < h {
@@ -2016,36 +2079,49 @@ pub(super) fn sgr_neon<const BPC: u32, const SGR_IDX: usize>(
         w,
         edges,
     };
-    // Ara tamponlar (`Toplam`, `Rows`, `tmp`) çağrı başına sıfırlanır; dar birimde (`w <= 64`)
-    // satır boyu `64 + 16` olan kopya sıfırlamayı ~5 kat kısaltır (`w = 64`'te çağrı süresinin
-    // ~%7-9'u). İçerik her iki kopyada aynı (`S` yalnız kapasite).
-    if w <= KUCUK_W {
-        sgr_sec::<BPC, SGR_IDX, { KUCUK_W + 16 }>(dst, &c, h, s0, s1, w0, w1);
-    } else {
-        sgr_sec::<BPC, SGR_IDX, BUF_STRIDE>(dst, &c, h, s0, s1, w0, w1);
+    let wt = [(s0, w0), (s1, w1)];
+    #[cfg(feature = "std")]
+    {
+        SGR_ARA.with_borrow_mut(|ara| {
+            #[cfg(test)]
+            {
+                let z = SGR_ARA_ZEHIR.load(core::sync::atomic::Ordering::Relaxed);
+                if z != 0 {
+                    ara.zehirle(z);
+                }
+            }
+            sgr_sec::<BPC, SGR_IDX, BUF_STRIDE>(ara, dst, &c, h, wt);
+        });
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        // `std` yoksa çalışma alanı yığında ve çağrı başına sıfırlanır; dar birimde (`w <= 64`) satır
+        // boyu `64 + 16` olan kopya sıfırlamayı ~5 kat kısaltır.
+        if w <= KUCUK_W {
+            sgr_sec::<BPC, SGR_IDX, { KUCUK_W + 16 }>(&mut SgrAra::new(), dst, &c, h, wt);
+        } else {
+            sgr_sec::<BPC, SGR_IDX, BUF_STRIDE>(&mut SgrAra::new(), dst, &c, h, wt);
+        }
     }
 }
 
-/// Dar SGR birimi sınırı (bkz. [`sgr_neon`]).
+/// Dar birim sınırı (bkz. [`wiener_neon`], [`sgr_neon`]).
 const KUCUK_W: usize = 64;
 
-/// İki kapasite kopyası ayrı işlevde (`inline(never)`): ikisi de `sgr_neon`'a satır içi alınınca
-/// geniş kopyanın `finish` / döngü kodu değişti (w256 8 bpc 3×3'te komut +%8,5, döngü +%2,6).
+/// `wt` = 5×5 ve 3×3'ün `(s, ağırlık)` çifti.
 #[target_feature(enable = "neon")]
 #[inline(never)]
 fn sgr_sec<const BPC: u32, const SGR_IDX: usize, const S: usize>(
+    ara: &mut SgrAra<S>,
     dst: &mut [u8],
     c: &Ctx<'_>,
     h: usize,
-    s0: u32,
-    s1: u32,
-    w0: i32,
-    w1: i32,
+    [(s0, w0), (s1, w1)]: [(u32, i32); 2],
 ) {
     match SGR_IDX {
-        0 => sgr_5x5_impl::<BPC, S>(dst, c, h, s0, w0),
-        1 => sgr_3x3_impl::<BPC, S>(dst, c, h, s1, w1),
-        _ => sgr_mix_impl::<BPC, S>(dst, c, h, s0, s1, w0, w1),
+        0 => sgr_5x5_impl::<BPC, S>(ara, dst, c, h, s0, w0),
+        1 => sgr_3x3_impl::<BPC, S>(ara, dst, c, h, s1, w1),
+        _ => sgr_mix_impl::<BPC, S>(ara, dst, c, h, s0, s1, w0, w1),
     }
 }
 
@@ -2062,6 +2138,105 @@ mod xbyx_testi {
             let lo = if z < 16 { XBYX_TBL[64 + z] } else { 0 };
             let say = (XBYX_TBL[32 + h] << (z & 7)).count_ones() as u8;
             assert_eq!(lo + XBYX_TBL[h] + say, SGR_X_BY_X[z], "z = {z}");
+        }
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod sgr_ara_testi {
+    use super::SGR_ARA_ZEHIR;
+    use crate::cpu::CpuFlags;
+    use crate::dsp::DspDispatch;
+    use crate::dsp::lr::{LrBitDepth, LrDsp, LrEdgeFlags, LrParams};
+    use crate::dsp::lr_tables::SGR_PARAMS;
+    use crate::frame::BitDepth;
+    use alloc::vec;
+    use alloc::vec::Vec;
+    use core::sync::atomic::Ordering;
+
+    /// Kirli çalışma alanı: her çağrıda üç farklı bayt desenine zehirlendiğinde 5×5 / 3×3 / mix
+    /// skalerle aynı kalır (okunan her sütun aynı çağrıda yazılır). Kaynak sözleşmesi dışındaki
+    /// pikseller bit derinliğini aşan `0xFFFF`'tir: sağda fazladan okunanlar da sonucu değiştirmez.
+    #[test]
+    fn sgr_kirli_alan_ve_sozlesme_disi_piksel_sonucu_degistirmez() {
+        let d = DspDispatch::select(CpuFlags::detect());
+        let mut x: u64 = 0x2026_1223_0517;
+        let mut rnd = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x >> 16
+        };
+        let derinlik = [
+            (8u32, BitDepth::Eight, LrBitDepth::B8),
+            (10, BitDepth::Ten, LrBitDepth::B10),
+            (12, BitDepth::Twelve, LrBitDepth::B12),
+        ];
+        for (bpc, bd, lbd) in derinlik {
+            let bpp = if bpc == 8 { 1 } else { 2 };
+            let (skaler, neon) = (LrDsp::scalar_for(lbd), *d.for_bit_depth(bd).lr());
+            for zehir in [0xA5u8, 0x55, 0xFF] {
+                for (func, idx) in [(0usize, 14usize), (1, 10), (2, 0)] {
+                    for w in [
+                        1usize, 2, 7, 8, 9, 13, 15, 17, 23, 33, 64, 97, 256, 383, 384,
+                    ] {
+                        for h in [1usize, 2, 3, 4, 5, 17, 64] {
+                            let edges = LrEdgeFlags::from_bits((rnd() & 15) as u8);
+                            let r = if func == 1 { 2 } else { 3 };
+                            let sag = if edges.contains(LrEdgeFlags::HAVE_RIGHT) {
+                                r
+                            } else {
+                                0
+                            };
+                            let sp = w + 24;
+                            let mut satirlar = |n: usize, x0: usize| -> Vec<u8> {
+                                let mut b = vec![0xFFu8; n * sp * bpp];
+                                for y in 0..n {
+                                    for x in 0..x0 + w + sag {
+                                        let v = (rnd() as u16) & ((1u16 << bpc) - 1);
+                                        let o = (y * sp + x) * bpp;
+                                        b[o..o + bpp].copy_from_slice(&v.to_le_bytes()[..bpp]);
+                                    }
+                                }
+                                b
+                            };
+                            let (dst, lpf) = (satirlar(h, 0), satirlar(8, 4));
+                            let left: Vec<u8> = satirlar(h, 4)
+                                .chunks_exact(sp * bpp)
+                                .flat_map(|s| s[..4 * bpp].to_vec())
+                                .collect();
+                            let [s0, s1] = SGR_PARAMS[idx].map(u32::from);
+                            let w0 = if s0 != 0 {
+                                -96 + (rnd() % 128) as i32
+                            } else {
+                                0
+                            };
+                            let w1 = 128
+                                - w0
+                                - if s1 != 0 {
+                                    -32 + (rnd() % 128) as i32
+                                } else {
+                                    95
+                                };
+                            let p = LrParams::Sgr { s0, s1, w0, w1 };
+                            let kos = |f: crate::dsp::lr::LrFilterFn| {
+                                let mut a = dst.clone();
+                                let (st, e) = (sp * bpp, edges);
+                                f(&mut a, st, &left, &lpf, st, 4, w, h, &p, e, lbd);
+                                a
+                            };
+                            let a = kos(skaler.sgr[func]);
+                            SGR_ARA_ZEHIR.store(zehir, Ordering::Relaxed);
+                            let b = kos(neon.sgr[func]);
+                            SGR_ARA_ZEHIR.store(0, Ordering::Relaxed);
+                            assert!(
+                                a == b,
+                                "bpc {bpc} func {func} w {w} h {h} kenar {edges:?} zehir {zehir:#x}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
