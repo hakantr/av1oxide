@@ -4304,6 +4304,12 @@ impl Decoder {
         self.state = DecoderState::Draining;
     }
 
+    /// Kareler arası havuzda tutulan kare düzlemi baytı.
+    #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn havuz_duzlem_bayti(&self) -> usize {
+        self.pool.buf_pool().duzlem_bayti()
+    }
+
     /// Çözücüyü yeni bir akışa hazırlar (dav1d `dav1d_flush`,
     /// `src/lib.c:526-557`).
     ///
@@ -4341,7 +4347,8 @@ impl Decoder {
         self.slot_promises = Vaatler::bos();
         // dav1d `dav1d_flush` gibi tampon havuzu korunur: referans karelerin
         // düzlemleri havuza döner, sonraki akış (aynı boyutta) yeniden
-        // sıfırlanmış tahsis yapmaz. Dizi başlığı değişince havuz boşaltılır.
+        // sıfırlanmış tahsis yapmaz. Dizi başlığı değişince havuzda yalnız
+        // kare düzlemleri (sınırlı toplam boyla) kalır.
         let has_limit = self.config.allocation_limit.is_some();
         for slot in &mut self.pixel_refs {
             if let Some(rf) = slot.take()

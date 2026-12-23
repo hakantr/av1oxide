@@ -122,7 +122,11 @@ pub(crate) fn upscale_planes(
     butce: &crate::frame::butce::Butce,
     pool: &crate::thread::WorkerPool,
 ) -> crate::error::Result<PicBuf> {
-    let mut dst = PicBuf::new(sr.sr_w, height, chroma, bd, butce)?;
+    // Büyütülmüş kare de havuzdan karşılanır: kodlanan ve büyütülen düzlemler havuza döndüğünden,
+    // burada taze ayırmak havuzu her karede bir kare büyütürdü.
+    let boylar = PicBuf::plane_byte_lens(sr.sr_w, height, chroma, bd)?;
+    let eski = pool.buf_pool().take_u8_triple(boylar, butce.has_limit());
+    let mut dst = PicBuf::new_with_reuse(sr.sr_w, height, chroma, bd, eski, butce)?;
     let n_planes = if chroma.has_chroma() { 3 } else { 1 };
     let rbd = resize_bd(bd);
     if !pool.is_parallel() {

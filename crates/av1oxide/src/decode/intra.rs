@@ -2980,6 +2980,7 @@ pub(crate) static HAVUZ_ISABET: [core::sync::atomic::AtomicUsize; 3] = [
 /// daraltmaz.
 pub(crate) struct DecodeBufPool {
     max_work_bufs: usize,
+    /// Boyuna bakılmadan tutulan kare düzlemi sayısı; fazlası için bkz. [`Self::duzlem_ekle`].
     max_u8_vecs: usize,
     max_segmap_vecs: usize,
     max_tmvs_vecs: usize,
@@ -2997,6 +2998,11 @@ pub(crate) struct DecodeBufPool {
 }
 
 impl DecodeBufPool {
+    /// Toplam boy sınırı altında tutulan en çok düzlem: (8 referans + çözülen + çıktı) × 3.
+    const EK_DUZLEM_SAYISI: usize = 30;
+    /// `max_u8_vecs`ten sonraki düzlemlerle birlikte havuzun toplam bayt sınırı.
+    const EK_DUZLEM_BAYTI: usize = 16 << 20;
+
     /// `d1` ise bayrağı kurar; satır parçası havuzları bu karede açık mı (bayrak sonrası sonsuza dek)?
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub(crate) fn satir_havuzu_acik(&self, d1: bool) -> bool {
@@ -3061,7 +3067,18 @@ impl DecodeBufPool {
     pub(crate) fn clear(&self) {
         let mut g = self.inner.lock();
         g.work_bufs.clear();
-        g.u8_vecs.clear();
+        // Kare düzlemleri dizi değişiminde de tutulur (toplam en çok `EK_DUZLEM_BAYTI`): kısa
+        // dizilerden oluşan akışlar her dizide bütün düzlemleri yeniden ayırıyordu. Yeni boya
+        // uymayanları `take_u8_triple` ilk ıskalarda bırakır.
+        let mut toplam = 0usize;
+        g.u8_vecs.retain(|v| {
+            let yeni = toplam.saturating_add(v.capacity());
+            let kalir = yeni <= Self::EK_DUZLEM_BAYTI;
+            if kalir {
+                toplam = yeni;
+            }
+            kalir
+        });
         g.segmap_vecs.clear();
         g.tmvs_vecs.clear();
         g.tile_mv_grids.clear();
@@ -3356,38 +3373,90 @@ impl DecodeBufPool {
         }
     }
 
+    /// Üç düzlem için havuzdan en küçük yeterli (en çok 2 kat; eşitlikte en son dönen) tampon.
+    ///
+    /// Karşılanamayan düzlemler taze ayrılacağından, onların toplam boyu kadar bu kareye uymayan
+    /// tampon bırakılır: boyu değişen akışta eski boylar yeni ayırmaların üstüne binmez, tutulan
+    /// ve kullanılan bellek toplamı büyümez. Havuz [`Self::EK_DUZLEM_BAYTI`]nı aşmışsa bırakılmaz:
+    /// büyük karede film grain çıktısının düzlemi çözülenden biraz küçüktür, bırakılsa hemen
+    /// ardından yeniden ayrılır (8K'da 100 MB).
     pub(crate) fn take_u8_triple(&self, lens: [usize; 3], has_limit: bool) -> [Vec<u8>; 3] {
         if has_limit {
             return [Vec::new(), Vec::new(), Vec::new()];
         }
+        let uyar = |c: usize, len: usize| c >= len && c <= len.saturating_mul(2);
         let mut g = self.inner.lock();
-        let mut take_one = |len: usize| -> Vec<u8> {
+        let mut eksik = 0usize;
+        let alinan = lens.map(|len| {
             if len == 0 {
                 return Vec::new();
             }
-            if let Some(pos) = g.u8_vecs.iter().rposition(|v| v.capacity() == len) {
-                return g.u8_vecs.swap_remove(pos);
-            }
-            if let Some(pos) = g
+            let en_kucuk = g
                 .u8_vecs
                 .iter()
-                .rposition(|v| v.capacity() >= len && v.capacity() <= len.saturating_mul(2))
-            {
+                .enumerate()
+                .rev()
+                .filter(|(_, v)| uyar(v.capacity(), len))
+                .min_by_key(|(_, v)| v.capacity())
+                .map(|(pos, _)| pos);
+            if let Some(pos) = en_kucuk {
                 return g.u8_vecs.swap_remove(pos);
             }
+            eksik = eksik.saturating_add(len);
             Vec::new()
-        };
-        [take_one(lens[0]), take_one(lens[1]), take_one(lens[2])]
+        });
+        let toplam = g
+            .u8_vecs
+            .iter()
+            .fold(0usize, |t, v| t.saturating_add(v.capacity()));
+        if eksik != 0 && toplam <= Self::EK_DUZLEM_BAYTI {
+            let mut birakilan = 0usize;
+            g.u8_vecs.retain(|v| {
+                let c = v.capacity();
+                let kalir = birakilan >= eksik || lens.iter().any(|&len| uyar(c, len));
+                if !kalir {
+                    birakilan = birakilan.saturating_add(c);
+                }
+                kalir
+            });
+        }
+        alinan
+    }
+
+    /// Havuzdaki kare düzlemlerinin toplam baytı.
+    #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
+    pub(crate) fn duzlem_bayti(&self) -> usize {
+        self.inner.lock().u8_vecs.iter().map(Vec::capacity).sum()
+    }
+
+    /// Boşalan kare düzlemini havuza koyar ya da bırakır.
+    ///
+    /// Akış başa sarılınca (`reset`) bütün referansların düzlemleri birden döner. Yalnız
+    /// `max_u8_vecs` düzlem tutulduğunda gerisi bırakılıyor, sonraki kareler taze bellek ayırıyor
+    /// ve küçük karelerde yığın tepesi her geçişte kırpılıp yeniden büyüyordu (sayfa hatası).
+    /// Bu yüzden toplamı [`Self::EK_DUZLEM_BAYTI`] aşmadıkça [`Self::EK_DUZLEM_SAYISI`] düzleme
+    /// kadar tutulur; büyük karelerin bellek tepesi değişmez.
+    fn duzlem_ekle(&self, havuz: &mut Vec<Vec<u8>>, v: Vec<u8>) {
+        if v.capacity() == 0 {
+            return;
+        }
+        let n = havuz.len();
+        let yer_var = n < self.max_u8_vecs
+            || (n < Self::EK_DUZLEM_SAYISI
+                && havuz
+                    .iter()
+                    .fold(v.capacity(), |t, d| t.saturating_add(d.capacity()))
+                    <= Self::EK_DUZLEM_BAYTI);
+        if yer_var && havuz.try_reserve(1).is_ok() {
+            havuz.push(v);
+        }
     }
 
     pub(crate) fn put_u8_vec(&self, v: Vec<u8>, has_limit: bool) {
         if has_limit || v.capacity() == 0 {
             return;
         }
-        let mut g = self.inner.lock();
-        if g.u8_vecs.len() < self.max_u8_vecs && g.u8_vecs.try_reserve(1).is_ok() {
-            g.u8_vecs.push(v);
-        }
+        self.duzlem_ekle(&mut self.inner.lock().u8_vecs, v);
     }
 
     pub(crate) fn take_tmvs_vec(&self, len: usize, has_limit: bool) -> Vec<TemporalBlock> {
@@ -3429,9 +3498,7 @@ impl DecodeBufPool {
         }
         let mut g = self.inner.lock();
         for v in pic.data {
-            if v.capacity() > 0 && g.u8_vecs.len() < self.max_u8_vecs {
-                g.u8_vecs.push(v);
-            }
+            self.duzlem_ekle(&mut g.u8_vecs, v);
         }
     }
 
@@ -3458,9 +3525,7 @@ impl DecodeBufPool {
         }
         if let Some(pic) = pic {
             for v in pic.data {
-                if v.capacity() > 0 && g.u8_vecs.len() < self.max_u8_vecs {
-                    g.u8_vecs.push(v);
-                }
+                self.duzlem_ekle(&mut g.u8_vecs, v);
             }
         }
         if let Some(segmap) = segmap
@@ -17797,6 +17862,83 @@ impl Dec<'_> {
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod arena_havuz_testleri {
     use super::*;
+
+    /// Küçük düzlemler sayı sınırına, orta boylular toplam bayt sınırına kadar tutulur; büyük
+    /// düzlemlerde yalnız koşulsuz pay (tek iş parçacığında 6) kalır.
+    #[test]
+    fn duzlem_havuzu_sayi_ve_toplam_bayt_sinirinda_durur() {
+        for (bayt, verilen, kalan) in [
+            (100 << 10, 40, 30),
+            (1 << 20, 20, 16),
+            ((1 << 20) + 1, 20, 15),
+            (4 << 20, 10, 6),
+        ] {
+            let havuz = DecodeBufPool::new(1);
+            for _ in 0..verilen {
+                havuz.put_u8_vec(Vec::with_capacity(bayt), false);
+            }
+            havuz.put_u8_vec(Vec::new(), false);
+            assert_eq!(havuz.inner.lock().u8_vecs.len(), kalan, "{bayt} bayt");
+        }
+        // Yarım sınırı aşan iki büyük düzlemden biri, ardından sığan küçükler kalır.
+        let havuz = DecodeBufPool::new(1);
+        for bayt in [9 << 20, 9 << 20, 7 << 20, 1] {
+            havuz.put_u8_vec(Vec::with_capacity(bayt), false);
+        }
+        havuz.clear();
+        let boylar: Vec<usize> = havuz
+            .inner
+            .lock()
+            .u8_vecs
+            .iter()
+            .map(Vec::capacity)
+            .collect();
+        assert_eq!(boylar, [9 << 20, 7 << 20], "dizi değişimi");
+        let sinirli = DecodeBufPool::new(1);
+        sinirli.put_u8_vec(vec![0; 64], true);
+        assert!(sinirli.inner.lock().u8_vecs.is_empty());
+    }
+
+    /// En küçük yeterli düzlem verilir; karşılanamayan boy kadar, kareye uymayan tampon bırakılır.
+    #[test]
+    fn duzlem_havuzu_en_uygunu_verir_uymayani_birakir() {
+        let kur = |boylar: &[usize]| {
+            let havuz = DecodeBufPool::new(1);
+            for &bayt in boylar {
+                havuz.put_u8_vec(Vec::with_capacity(bayt), false);
+            }
+            havuz
+        };
+        let boylar = |h: &DecodeBufPool| {
+            let mut b: Vec<usize> = h.inner.lock().u8_vecs.iter().map(Vec::capacity).collect();
+            b.sort_unstable();
+            b
+        };
+        let al =
+            |h: &DecodeBufPool, l: [usize; 3]| h.take_u8_triple(l, false).map(|v| v.capacity());
+        let havuz = kur(&[100, 190, 150, 160, 400, 90]);
+        assert_eq!(al(&havuz, [160, 140, 0]), [160, 150, 0]);
+        assert_eq!(boylar(&havuz), [90, 100, 190, 400]);
+        // 195: 190 yetmez, 400 iki kattan büyük. Bırakılanlar (100 + 190) 195'e ulaşınca durur.
+        assert_eq!(al(&havuz, [195, 0, 0]), [0, 0, 0]);
+        assert_eq!(boylar(&havuz), [90, 400]);
+        assert_eq!(al(&havuz, [200, 50, 10]), [400, 90, 0]);
+        assert!(boylar(&havuz).is_empty());
+        // Toplam sınırı aşan (büyük kareli) havuzda hiçbir tampon bırakılmaz.
+        for (boy, kalan) in [(8 << 20, 0), ((8 << 20) + 1, 2)] {
+            let havuz = kur(&[boy, boy]);
+            assert_eq!(al(&havuz, [9 << 20, 9 << 20, 0]), [0, 0, 0]);
+            assert_eq!(boylar(&havuz).len(), kalan, "{boy} bayt");
+        }
+        // Hepsi karşılanınca uymayanlar da kalır.
+        let havuz = kur(&[100, 100, 500, 600]);
+        assert_eq!(al(&havuz, [550, 60, 0]), [600, 100, 0]);
+        assert_eq!(boylar(&havuz), [100, 500]);
+        // Iskada, karenin başka düzlemine uyan tampon bırakılmaz.
+        let havuz = kur(&[100, 100, 300]);
+        assert_eq!(al(&havuz, [1000, 100, 0]), [0, 100, 0]);
+        assert_eq!(boylar(&havuz), [100]);
+    }
 
     #[test]
     fn en_uygun_al_en_kucuk_yeterli_kapasiteyi_secer_ve_iki_katini_asmaz() {

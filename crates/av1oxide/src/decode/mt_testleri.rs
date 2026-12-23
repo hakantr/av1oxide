@@ -295,6 +295,10 @@ fn picbuf_zehiri_cikti_degistirmez() {
         "profile2_core/streams/test10625_9039.obu",
         "profile0_core/streams/test1497.obu",
         "profile1_core/streams/test1563.obu",
+        "profile1_core/streams/test3616_1699_5771.obu",
+        // superres: büyütülen kare de havuzdan
+        "profile0_core_special/streams/test3.obu",
+        "profile2_core/streams/test15514.obu",
     ] {
         let yol = argon().join(ad);
         if yol.exists() {
@@ -332,6 +336,60 @@ fn picbuf_zehiri_cikti_degistirmez() {
         isabet > 0,
         "hiçbir akışta kirli kare düzlemi yok (test boşa)"
     );
+}
+
+/// Başa sarılan akışta ([`Decoder::reset`]) kare düzlemleri havuzdan karşılanır: zehirli yeniden
+/// kullanım çıktıyı değiştirmez, havuzdaki düzlemler geçişten geçişe büyümez (test3 ve test15514
+/// superres'li: büyütülen kare havuzdan alınmazsa her geçişte birikir). `en_az`, üçüncü geçişte
+/// ayrılan bütün düzlemlerin sayısıdır: hiçbiri taze ayrılmamalı.
+#[test]
+fn basa_sarilan_akis_duzlemleri_havuzdan_alir() {
+    let _k = KILIT.lock().unwrap_or_else(|e| e.into_inner());
+    for (ad, en_az) in [
+        ("profile1_core/streams/test3616_1699_5771.obu", 66),
+        ("profile0_core_special/streams/test3.obu", 12),
+        ("profile2_core/streams/test15514.obu", 30),
+    ] {
+        let yol = argon().join(ad);
+        if !yol.exists() {
+            continue;
+        }
+        let pk = paketler(&yol);
+        let mut dec = Decoder::new(Config {
+            n_threads: 1,
+            max_frame_delay: 1,
+            ..Config::default()
+        })
+        .expect("çözücü");
+        let mut gecis = |zehir: u8| {
+            PICBUF_ZEHIR.store(zehir, Relaxed);
+            let once = PICBUF_KIRLI_ISABET.load(Relaxed);
+            let mut out = Vec::new();
+            for p in &pk {
+                dec.send_packet(&Packet::new(p)).expect("paket");
+                while let Ok(Some(f)) = dec.receive_frame() {
+                    out.push(ozet(&f));
+                }
+            }
+            dec.flush();
+            while let Ok(Some(f)) = dec.receive_frame() {
+                out.push(ozet(&f));
+            }
+            dec.reset();
+            PICBUF_ZEHIR.store(0, Relaxed);
+            let isabet = PICBUF_KIRLI_ISABET.load(Relaxed) - once;
+            (out, isabet, dec.havuz_duzlem_bayti())
+        };
+        let (ilk, _, _) = gecis(0);
+        assert!(!ilk.is_empty(), "{ad}: çıktı yok");
+        let (ikinci, _, _) = gecis(0xA5);
+        let (ucuncu, isabet, bayt) = gecis(0x55);
+        assert!(ikinci == ilk && ucuncu == ilk, "{ad}: çıktı değişti");
+        assert!(isabet >= en_az, "{ad}: yalnız {isabet} düzlem havuzdan");
+        for _ in 0..4 {
+            assert_eq!(gecis(0).2, bayt, "{ad}: havuz büyüyor");
+        }
+    }
 }
 
 /// Havuzdan dönen karo piksel tamponları ve karo refmvs ızgaraları zehirlenince çıktı değişmemeli.

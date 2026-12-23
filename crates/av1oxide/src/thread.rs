@@ -767,8 +767,8 @@ impl WorkerPool {
         Arc::downgrade(&self.buf_pool)
     }
 
-    /// `Decoder::reset()` sırasında kareler arası tampon havuzunu ve işçi
-    /// geçici tamponlarını tamamen boşaltır (`F8b-1`).
+    /// Dizi başlığı değişince kareler arası tampon havuzunu (sınırlı toplam boyla tutulan kare
+    /// düzlemleri dışında) ve işçi geçici tamponlarını boşaltır (`F8b-1`).
     pub(crate) fn clear_buf_pool(&self) {
         self.buf_pool.clear();
         self.scratch.clear();
