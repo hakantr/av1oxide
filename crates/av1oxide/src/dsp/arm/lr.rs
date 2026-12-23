@@ -347,15 +347,12 @@ fn pencere<const BPC: u32, const R: usize>(
     h_pencere_vek::<BPC, R>(left, src, x, avail, edges)
 }
 
-/// [`h_pencere`]'nin sol / sağ parçası (satır başına iki kez, iç döngünün dışında; satır içi:
-/// çağrı çevresinde yazmaç kaydetme / geri yükleme olmasın).
+/// [`h_pencere_vek`]'in sol parçası (`x == 0`, `avail >= 16`).
 #[target_feature(enable = "neon")]
 #[inline]
-fn h_pencere_vek<const BPC: u32, const R: usize>(
+fn pencere_sol<const BPC: u32, const R: usize>(
     left: Option<Src<'_>>,
     src: Src<'_>,
-    x: usize,
-    avail: usize,
     edges: LrEdgeFlags,
 ) -> (int16x8_t, int16x8_t) {
     let bpp = bpp_of(BPC);
@@ -374,49 +371,65 @@ fn h_pencere_vek<const BPC: u32, const R: usize>(
             )
         }
     };
+    if have_left && left.is_none() {
+        // `lpf` satırı: solda `R` piksel satırın kendisinde.
+        return ic(src.base - R * bpp);
+    }
+    if BPC == 8 {
+        let v = load_u8x16(chunk::<u8, 16>(src.buf, src.base));
+        let l = match left {
+            Some(l) if have_left => vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(
+                *chunk::<u8, 4>(l.buf, l.base),
+            ))),
+            _ => vdupq_laneq_u8::<0>(v),
+        };
+        let p = if R == 2 {
+            vextq_u8::<14>(l, v)
+        } else {
+            vextq_u8::<13>(l, v)
+        };
+        return (
+            vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p))),
+            vreinterpretq_s16_u16(vmovl_high_u8(p)),
+        );
+    }
+    let v0 = load_px8_u16::<BPC>(src.buf, src.base);
+    let v1 = load_px8_u16::<BPC>(src.buf, src.base + 16);
+    let l =
+        match left {
+            Some(l) if have_left => vreinterpretq_u16_u64(vdupq_n_u64(u64::from_le_bytes(
+                *chunk::<u8, 8>(l.buf, l.base),
+            ))),
+            _ => vdupq_laneq_u16::<0>(v0),
+        };
+    if R == 2 {
+        (
+            vreinterpretq_s16_u16(vextq_u16::<6>(l, v0)),
+            vreinterpretq_s16_u16(vextq_u16::<6>(v0, v1)),
+        )
+    } else {
+        (
+            vreinterpretq_s16_u16(vextq_u16::<5>(l, v0)),
+            vreinterpretq_s16_u16(vextq_u16::<5>(v0, v1)),
+        )
+    }
+}
+
+/// [`h_pencere`]'nin sol / sağ parçası (satır başına iki kez, iç döngünün dışında; satır içi:
+/// çağrı çevresinde yazmaç kaydetme / geri yükleme olmasın).
+#[target_feature(enable = "neon")]
+#[inline]
+fn h_pencere_vek<const BPC: u32, const R: usize>(
+    left: Option<Src<'_>>,
+    src: Src<'_>,
+    x: usize,
+    avail: usize,
+    edges: LrEdgeFlags,
+) -> (int16x8_t, int16x8_t) {
+    let bpp = bpp_of(BPC);
     if avail >= 16 {
         if x == 0 {
-            if have_left && left.is_none() {
-                // `lpf` satırı: solda `R` piksel satırın kendisinde.
-                return ic(src.base - R * bpp);
-            }
-            if BPC == 8 {
-                let v = load_u8x16(chunk::<u8, 16>(src.buf, src.base));
-                let l = match left {
-                    Some(l) if have_left => vreinterpretq_u8_u32(vdupq_n_u32(u32::from_le_bytes(
-                        *chunk::<u8, 4>(l.buf, l.base),
-                    ))),
-                    _ => vdupq_laneq_u8::<0>(v),
-                };
-                let p = if R == 2 {
-                    vextq_u8::<14>(l, v)
-                } else {
-                    vextq_u8::<13>(l, v)
-                };
-                return (
-                    vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p))),
-                    vreinterpretq_s16_u16(vmovl_high_u8(p)),
-                );
-            }
-            let v0 = load_px8_u16::<BPC>(src.buf, src.base);
-            let v1 = load_px8_u16::<BPC>(src.buf, src.base + 16);
-            let l = match left {
-                Some(l) if have_left => vreinterpretq_u16_u64(vdupq_n_u64(u64::from_le_bytes(
-                    *chunk::<u8, 8>(l.buf, l.base),
-                ))),
-                _ => vdupq_laneq_u16::<0>(v0),
-            };
-            return if R == 2 {
-                (
-                    vreinterpretq_s16_u16(vextq_u16::<6>(l, v0)),
-                    vreinterpretq_s16_u16(vextq_u16::<6>(v0, v1)),
-                )
-            } else {
-                (
-                    vreinterpretq_s16_u16(vextq_u16::<5>(l, v0)),
-                    vreinterpretq_s16_u16(vextq_u16::<5>(v0, v1)),
-                )
-            };
+            return pencere_sol::<BPC, R>(left, src, edges);
         }
         if x >= R {
             // `d = x - R - (avail - 16) >= 1` (sağ parça: `x - R + 16 > avail`).
@@ -1072,7 +1085,7 @@ fn kutu_satir<const BPC: u32, const R: usize, const UC: bool, const BES: bool, c
     macro_rules! parca {
         ($j:expr, $q0:expr, $q1:expr) => {{
             let j: usize = $j;
-            let (s3, sq3, s5, sq5) = kutu_hesap::<R, UC, BES>($q0, $q1);
+            let (s3, sq3, s5, sq5) = kutu_hesap::<R, UC, BES>(kaydir5($q0, $q1));
             if UC && let Some((sq, sm)) = t3.as_mut() {
                 kutu_yaz(
                     chunk_mut::<u16, 8>(&mut sm[..], j),
@@ -1095,13 +1108,25 @@ fn kutu_satir<const BPC: u32, const R: usize, const UC: bool, const BES: bool, c
         let (q0, q1) = pencere_dongu::<BPC, R>(left, src, j, avail, edges);
         (vreinterpretq_u16_s16(q0), vreinterpretq_u16_s16(q1))
     };
-    let (q0, mut q1) = pen(0);
+    let (q0, mut q1) = if avail >= 16 {
+        let (q0, q1) = pencere_sol::<BPC, R>(left, src, edges);
+        (vreinterpretq_u16_s16(q0), vreinterpretq_u16_s16(q1))
+    } else {
+        pen(0)
+    };
     parca!(0, q0, q1);
     // İç parçalar `j = 8 + 8k`, `k < m`: pencere `p(j - R .. j - R + 16)` kaynak içinde (`j - R +
     // 16 <= avail`) ve `j < n`. Pencere taşınır (dav1d `mov v0, v1` + tek yükleme); giriş / çıkış
     // tam boyda dilimlenir, `chunks_exact` + `zip` tek sayaçlı döngü verir (sınır denetimi yok).
-    let m1 = if avail + R >= 24 {
-        (avail + R - 24) / 8 + 1
+    // `HAVE_RIGHT`'te sağdaki parçalar da doğrudan okunur: `j < w + 2` çıkışları yalnız `avail` içindeki
+    // pikselleri kullanır, fazladan okunanlar (dilim sınırı içinde) kullanılmayan sütunlara gider.
+    let lim = if edges.contains(LrEdgeFlags::HAVE_RIGHT) {
+        src.buf.len().saturating_sub(src.base) / bpp
+    } else {
+        avail
+    };
+    let m1 = if lim + R >= 24 {
+        (lim + R - 24) / 8 + 1
     } else {
         0
     };
@@ -1109,15 +1134,20 @@ fn kutu_satir<const BPC: u32, const R: usize, const UC: bool, const BES: bool, c
     let mut j = 8usize;
     if m > 0 {
         let g = 8 * bpp;
-        let s0 = src.base + (16 - R) * bpp;
-        let ic = src.buf[s0..s0 + m * g].chunks_exact(g);
-        let yukle = |sc: &[u8]| {
+        let mut parcalar = |sc: &[u8]| {
             if BPC == 8 {
-                vmovl_u8(load_u8x8(chunk::<u8, 8>(sc, 0)))
+                let q0 = q1;
+                q1 = load_px8_u16::<BPC>(sc, 0);
+                kaydir5(q0, q1)
             } else {
-                load_px8_u16::<BPC>(sc, 0)
+                from_fn(|k| load_px8_u16::<BPC>(sc, k * bpp))
             }
         };
+        // 16 bpc'de beş parça kaynaktan doğrudan okunur (`ext` yok); 8 bpc'de genişletilmiş pencere
+        // taşınır (parça başına tek yükleme).
+        let (bas, boy) = if BPC == 8 { (16, g) } else { (8, 2 * g) };
+        let s0 = src.base + (bas - R) * bpp;
+        let ic = src.buf[s0..s0 + (m - 1) * g + boy].windows(boy).step_by(g);
         let e = 8 + 8 * m;
         match (t3.as_mut(), t5.as_mut()) {
             (Some((sq3, sm3)), Some((sq5, sm5))) if UC && BES => {
@@ -1134,9 +1164,7 @@ fn kutu_satir<const BPC: u32, const R: usize, const UC: bool, const BES: bool, c
                             .zip(sq5[8..e].as_chunks_mut::<8>().0.iter_mut()),
                     );
                 for (sc, ((a3, b3), (a5, b5))) in ic.zip(it) {
-                    let q0 = q1;
-                    q1 = yukle(sc);
-                    let (s3, sq3, s5, sq5) = kutu_hesap::<R, UC, BES>(q0, q1);
+                    let (s3, sq3, s5, sq5) = kutu_hesap::<R, UC, BES>(parcalar(sc));
                     kutu_yaz(a3, b3, s3, sq3);
                     kutu_yaz(a5, b5, s5, sq5);
                 }
@@ -1148,9 +1176,7 @@ fn kutu_satir<const BPC: u32, const R: usize, const UC: bool, const BES: bool, c
                     .iter_mut()
                     .zip(sq[8..e].as_chunks_mut::<8>().0.iter_mut());
                 for (sc, (a, b)) in ic.zip(it) {
-                    let q0 = q1;
-                    q1 = yukle(sc);
-                    let (s3, sq3, _, _) = kutu_hesap::<R, UC, BES>(q0, q1);
+                    let (s3, sq3, _, _) = kutu_hesap::<R, UC, BES>(parcalar(sc));
                     kutu_yaz(a, b, s3, sq3);
                 }
             }
@@ -1161,9 +1187,7 @@ fn kutu_satir<const BPC: u32, const R: usize, const UC: bool, const BES: bool, c
                     .iter_mut()
                     .zip(sq[8..e].as_chunks_mut::<8>().0.iter_mut());
                 for (sc, (a, b)) in ic.zip(it) {
-                    let q0 = q1;
-                    q1 = yukle(sc);
-                    let (_, _, s5, sq5) = kutu_hesap::<R, UC, BES>(q0, q1);
+                    let (_, _, s5, sq5) = kutu_hesap::<R, UC, BES>(parcalar(sc));
                     kutu_yaz(a, b, s5, sq5);
                 }
             }
@@ -1178,13 +1202,25 @@ fn kutu_satir<const BPC: u32, const R: usize, const UC: bool, const BES: bool, c
     }
 }
 
-/// Bir pencereden (`q0, q1` = `p(j - R .. j - R + 16)`) 8 çıkışın 3×3 / 5×5 toplamları: `(s3,
-/// sq3, s5, sq5)` (kullanılmayan kip sıfır).
+/// Pencerenin (`q0, q1` = `p(j - R .. j - R + 16)`) beş kaydırılmış parçası `p(j - R + k ..)`.
+#[target_feature(enable = "neon")]
+#[inline]
+fn kaydir5(q0: uint16x8_t, q1: uint16x8_t) -> [uint16x8_t; 5] {
+    [
+        q0,
+        vextq_u16::<1>(q0, q1),
+        vextq_u16::<2>(q0, q1),
+        vextq_u16::<3>(q0, q1),
+        vextq_u16::<4>(q0, q1),
+    ]
+}
+
+/// Pencere parçalarından ([`kaydir5`]) 8 çıkışın 3×3 / 5×5 toplamları: `(s3, sq3, s5, sq5)`
+/// (kullanılmayan kip sıfır).
 #[target_feature(enable = "neon")]
 #[inline]
 fn kutu_hesap<const R: usize, const UC: bool, const BES: bool>(
-    q0: uint16x8_t,
-    q1: uint16x8_t,
+    [q0, e1, e2, e3, e4]: [uint16x8_t; 5],
 ) -> (
     uint16x8_t,
     (uint32x4_t, uint32x4_t),
@@ -1192,9 +1228,6 @@ fn kutu_hesap<const R: usize, const UC: bool, const BES: bool>(
     (uint32x4_t, uint32x4_t),
 ) {
     // `e(k)` = `p(j - R + k ..)`; 3×3 merkez `j - 1` → `p(j - 2 .. j + 1)` = `e(R - 2 ..)`.
-    let e1 = vextq_u16::<1>(q0, q1);
-    let e2 = vextq_u16::<2>(q0, q1);
-    let e3 = vextq_u16::<3>(q0, q1);
     let kare = |a: uint16x8_t, b: uint16x8_t, c: uint16x8_t| {
         let mut lo = vmull_u16(vget_low_u16(a), vget_low_u16(a));
         lo = vmlal_u16(lo, vget_low_u16(b), vget_low_u16(b));
@@ -1211,7 +1244,6 @@ fn kutu_hesap<const R: usize, const UC: bool, const BES: bool>(
         let z = vdupq_n_u32(0);
         return (s3, (sq3_lo, sq3_hi), vdupq_n_u16(0), (z, z));
     }
-    let e4 = vextq_u16::<4>(q0, q1);
     let s5 = vaddq_u16(vaddq_u16(s3, q0), e4);
     let mut lo = vmlal_u16(sq3_lo, vget_low_u16(q0), vget_low_u16(q0));
     lo = vmlal_u16(lo, vget_low_u16(e4), vget_low_u16(e4));
