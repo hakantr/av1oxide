@@ -41,26 +41,27 @@
 use core::arch::x86_64::{
     __m128i, __m256i, __m512i, _mm_add_epi16, _mm_adds_epi16, _mm_adds_epu8, _mm_avg_epu16,
     _mm_cvtepu8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_dpwssd_epi32, _mm_mulhrs_epi16,
-    _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32,
-    _mm_setr_epi32, _mm_setzero_si128, _mm_srai_epi16, _mm_srai_epi32, _mm_srli_si128,
-    _mm_subs_epi16, _mm_subs_epu8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
-    _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_add_epi16,
-    _mm256_adds_epi16, _mm256_avg_epu16, _mm256_castsi256_si128, _mm256_cvtepu8_epi16,
-    _mm256_dpwssd_epi32, _mm256_extracti128_si256, _mm256_mulhrs_epi16, _mm256_packs_epi32,
-    _mm256_packus_epi16, _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set_m128i,
-    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256,
-    _mm256_srai_epi16, _mm256_srai_epi32, _mm256_srli_si256, _mm256_subs_epi16,
-    _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi16,
-    _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm256_xor_si256, _mm512_add_epi16,
-    _mm512_adds_epi16, _mm512_avg_epu16, _mm512_bsrli_epi128, _mm512_castsi256_si512,
-    _mm512_castsi512_si256, _mm512_cvtepu8_epi16, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64,
-    _mm512_inserti64x4, _mm512_mulhrs_epi16, _mm512_packs_epi32, _mm512_permutexvar_epi64,
-    _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setr_epi32, _mm512_setr_epi64,
-    _mm512_setzero_si512, _mm512_shuffle_i32x4, _mm512_srai_epi16, _mm512_srai_epi32,
-    _mm512_subs_epi16, _mm512_unpackhi_epi16, _mm512_unpackhi_epi32, _mm512_unpacklo_epi16,
-    _mm512_unpacklo_epi32, _mm512_unpacklo_epi64, _mm512_xor_si512,
+    _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32, _mm_setr_epi32,
+    _mm_setzero_si128, _mm_srai_epi16, _mm_srai_epi32, _mm_srli_si128, _mm_subs_epi16,
+    _mm_subs_epu8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
+    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_add_epi16, _mm256_adds_epi16,
+    _mm256_avg_epu16, _mm256_castsi256_si128, _mm256_cvtepu8_epi16, _mm256_dpwssd_epi32,
+    _mm256_extracti128_si256, _mm256_mulhrs_epi16, _mm256_packs_epi32, _mm256_packus_epi16,
+    _mm256_permute2x128_si256, _mm256_permute4x64_epi64, _mm256_set_m128i, _mm256_set1_epi16,
+    _mm256_set1_epi32, _mm256_setr_epi32, _mm256_setzero_si256, _mm256_srai_epi16,
+    _mm256_srai_epi32, _mm256_srli_si256, _mm256_subs_epi16, _mm256_unpackhi_epi16,
+    _mm256_unpackhi_epi32, _mm256_unpackhi_epi64, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
+    _mm256_unpacklo_epi64, _mm256_xor_si256, _mm512_add_epi16, _mm512_adds_epi16, _mm512_avg_epu16,
+    _mm512_bsrli_epi128, _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepu8_epi16,
+    _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_mulhrs_epi16,
+    _mm512_packs_epi32, _mm512_permutexvar_epi64, _mm512_set1_epi16, _mm512_set1_epi32,
+    _mm512_setr_epi32, _mm512_setr_epi64, _mm512_setzero_si512, _mm512_shuffle_i32x4,
+    _mm512_srai_epi16, _mm512_srai_epi32, _mm512_subs_epi16, _mm512_unpackhi_epi16,
+    _mm512_unpackhi_epi32, _mm512_unpacklo_epi16, _mm512_unpacklo_epi32, _mm512_unpacklo_epi64,
+    _mm512_xor_si512,
 };
 
+use super::itx::{dc_bayt, hedef_penceresi};
 use super::mem::{
     SatirlarMut, chunk, chunk_mut, load_u8x16, store_i32x8, store_i32x16, store_u8x4, store_u8x8,
     store_u8x16,
@@ -1068,19 +1069,6 @@ fn transpose_16x8_x8_to_z16(cols: &[__m256i; 16]) -> [__m512i; 8] {
 // Sınır-güvenli piksel ekleme ve saklama yardımcıları (`0` gather/scatter)
 // ---------------------------------------------------------------------------
 
-/// `R` satır × 16 bayt hedef penceresi: sınır denetimi çağrı başına **bir kez** yapılır
-/// (satır başına dilim denetimi yoktur); `itx8_sozlesmesi` pencerenin sığdığını zaten garanti eder.
-#[inline(always)]
-fn hedef_penceresi<const R: usize, const W: usize>(
-    dst: &mut [u8],
-    stride: usize,
-) -> SatirlarMut<'_, R, W> {
-    // Sözleşme (`itx8_sozlesmesi`) `stride <= 2^30` ister; sınır derleyiciye de bildirilir
-    // (taşma denetimleri düşer).
-    assert!(stride <= 1 << 30, "itx: adım sözleşme dışı");
-    SatirlarMut::<R, W>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz")
-}
-
 /// `w = 4`: her satırda tam 4 bayt okur, `del` alt 4 `i16` şeridini ekler, `[0, 255]` kırpıp 4 bayt yazar.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
@@ -1200,8 +1188,7 @@ fn dc_only<const W: usize, const H: usize, const SHIFT: u32, const RECT2: bool>(
     let rnd = (1i64 << SHIFT) >> 1;
     dc = (dc + rnd) >> SHIFT;
     dc = (dc * 181 + 128 + 2048) >> 12;
-    let va = _mm_set1_epi8(dc.clamp(0, 255) as u8 as i8);
-    let vs = _mm_set1_epi8((-dc).clamp(0, 255) as u8 as i8);
+    let (va, vs) = dc_bayt(dc);
 
     if W == 4 {
         let mut d = hedef_penceresi::<H, 4>(dst, stride);

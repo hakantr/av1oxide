@@ -33,8 +33,8 @@
 
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi16, _mm_add_epi32, _mm_adds_epi16, _mm_adds_epu8, _mm_avg_epu16,
-    _mm_cvtepu8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_madd_epi16, _mm_mulhrs_epi16,
-    _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi16, _mm_set1_epi32,
+    _mm_broadcastw_epi16, _mm_cvtepu8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_madd_epi16,
+    _mm_mulhrs_epi16, _mm_packs_epi32, _mm_packus_epi16, _mm_set1_epi16, _mm_set1_epi32,
     _mm_setr_epi32, _mm_setzero_si128, _mm_srai_epi16, _mm_srai_epi32, _mm_srli_si128,
     _mm_subs_epi16, _mm_subs_epu8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpacklo_epi16,
     _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128, _mm256_add_epi16, _mm256_add_epi32,
@@ -47,7 +47,9 @@ use core::arch::x86_64::{
     _mm256_unpacklo_epi32, _mm256_unpacklo_epi64, _mm256_xor_si256,
 };
 
-use super::mem::{chunk, chunk_mut, load_u8x16, store_i32x8, store_u8x4, store_u8x8, store_u8x16};
+use super::mem::{
+    SatirlarMut, chunk, chunk_mut, load_u8x16, store_i32x8, store_u8x4, store_u8x8, store_u8x16,
+};
 use crate::cpu::Avx2Token;
 use crate::dsp::itx::{ItxFn, TxSize, TxType, is_supported, itx_skaler_devret, itx8_sozlesmesi};
 use crate::dsp::scalar::itx_1d::Tx1dType;
@@ -1056,6 +1058,32 @@ fn ekle_yaz_w16<const H: usize>(dst: &mut [u8], stride: usize, rows: &[__m256i; 
     }
 }
 
+/// `R` satır × `W` bayt hedef penceresi: sınır denetimi çağrı başına **bir kez** yapılır
+/// (satır başına dilim denetimi yoktur); `itx8_sozlesmesi` pencerenin sığdığını zaten garanti eder.
+#[inline(always)]
+pub(super) fn hedef_penceresi<const R: usize, const W: usize>(
+    dst: &mut [u8],
+    stride: usize,
+) -> SatirlarMut<'_, R, W> {
+    // Sözleşme (`itx8_sozlesmesi`) `stride <= 2^30` ister; sınır derleyiciye de bildirilir
+    // (taşma denetimleri düşer).
+    assert!(stride <= 1 << 30, "itx: adım sözleşme dışı");
+    SatirlarMut::<R, W>::yeni(dst, 0, stride).expect("itx: hedef penceresi yetersiz")
+}
+
+/// Ölçeklenmiş DC'nin doymalı toplanacak ve çıkarılacak kısımları (`[0, 255]`), 16 bayta yayılmış.
+///
+/// Çağıranın son adımı `>> 12` olduğundan `|dc| < 2^27`; `i16`'ya ve `u8`'e doyuran paketleme
+/// `clamp(0, 255)` ile aynı sonucu verir (`-32768` için de: `0 - v` doyarak alınır).
+#[target_feature(enable = "avx2")]
+#[inline]
+pub(super) fn dc_bayt(dc: i64) -> (__m128i, __m128i) {
+    let z = _mm_setzero_si128();
+    let v = _mm_broadcastw_epi16(_mm_packs_epi32(_mm_cvtsi32_si128(dc as i32), z));
+    let e = _mm_subs_epi16(z, v);
+    (_mm_packus_epi16(v, v), _mm_packus_epi16(e, e))
+}
+
 /// DC-only hızlı yolu (`txtp == DCT_DCT && eob == 0`, `src/itx_tmpl.c:58-70`).
 ///
 /// Yalnız `coeff[0] = 0` yapar; `coeff[1..1024]` öğelerine dokunmaz.
@@ -1075,34 +1103,36 @@ fn dc_only<const W: usize, const H: usize, const SHIFT: u32, const RECT2: bool>(
     let rnd = (1i64 << SHIFT) >> 1;
     dc = (dc + rnd) >> SHIFT;
     dc = (dc * 181 + 128 + 2048) >> 12;
-    let va = _mm_set1_epi8(dc.clamp(0, 255) as u8 as i8);
-    let vs = _mm_set1_epi8((-dc).clamp(0, 255) as u8 as i8);
+    let (va, vs) = dc_bayt(dc);
 
     if W == 4 {
+        let mut d = hedef_penceresi::<H, 4>(dst, stride);
         let mut y = 0;
         while y < H {
-            let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, y * stride)));
-            let d1 = _mm_cvtsi32_si128(i32::from_le_bytes(*chunk::<u8, 4>(dst, (y + 1) * stride)));
+            let d0 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y)));
+            let d1 = _mm_cvtsi32_si128(i32::from_le_bytes(*d.satir_mut::<4>(y + 1)));
             let p = _mm_subs_epu8(_mm_adds_epu8(_mm_unpacklo_epi32(d0, d1), va), vs);
-            store_u8x4(chunk_mut(dst, y * stride), p);
-            store_u8x4(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<4>(p));
+            store_u8x4(d.satir_mut::<4>(y), p);
+            store_u8x4(d.satir_mut::<4>(y + 1), _mm_srli_si128::<4>(p));
             y += 2;
         }
     } else if W == 8 {
+        let mut d = hedef_penceresi::<H, 8>(dst, stride);
         let mut y = 0;
         while y < H {
-            let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*chunk::<u8, 8>(dst, y * stride)));
-            let d1 = _mm_cvtsi64_si128(i64::from_le_bytes(*chunk::<u8, 8>(dst, (y + 1) * stride)));
+            let d0 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y)));
+            let d1 = _mm_cvtsi64_si128(i64::from_le_bytes(*d.satir_mut::<8>(y + 1)));
             let p = _mm_subs_epu8(_mm_adds_epu8(_mm_unpacklo_epi64(d0, d1), va), vs);
-            store_u8x8(chunk_mut(dst, y * stride), p);
-            store_u8x8(chunk_mut(dst, (y + 1) * stride), _mm_srli_si128::<8>(p));
+            store_u8x8(d.satir_mut::<8>(y), p);
+            store_u8x8(d.satir_mut::<8>(y + 1), _mm_srli_si128::<8>(p));
             y += 2;
         }
     } else {
+        let mut d = hedef_penceresi::<H, 16>(dst, stride);
         for y in 0..H {
-            let off = y * stride;
-            let d = load_u8x16(chunk(dst, off));
-            store_u8x16(chunk_mut(dst, off), _mm_subs_epu8(_mm_adds_epu8(d, va), vs));
+            let r = d.satir_mut::<16>(y);
+            let v = load_u8x16(r);
+            store_u8x16(r, _mm_subs_epu8(_mm_adds_epu8(v, va), vs));
         }
     }
 }
@@ -1815,5 +1845,103 @@ pub(crate) fn itx8_avx2_fn(_token: Avx2Token, tx: TxSize, txtp: TxType) -> Optio
         TxSize::Rtx4x16 => turler16!(13),
         TxSize::Rtx16x4 => turler16!(14),
         _ => None,
+    }
+}
+
+#[cfg(all(test, feature = "std"))]
+mod tests {
+    use super::super::itx_avx512::itx8_avx512_fn;
+    use super::*;
+    use crate::cpu::{Avx512IclToken, CpuFlags};
+    use crate::dsp::scalar::itx::inverse_transform_add;
+
+    /// Boyutun DCT_DCT yuvasını veren düzey.
+    type Secici = Box<dyn Fn(TxSize) -> ItxFn>;
+
+    /// Yalnız-DC yolu, bütün `w, h ≤ 16` boylarda, katsayının uçlarında ve iki doyma eşiğinin
+    /// çevresinde skaler gövdeyle aynı; pencere dışındaki bayta ve `coeff[1..]`'e dokunulmaz.
+    #[test]
+    fn yalniz_dc_skaler_govdeyle_ayni() {
+        let izin = CpuFlags::detect();
+        let mut duzeyler: Vec<(&str, Secici)> = Vec::new();
+        if let Some(t) = Avx2Token::new(izin) {
+            duzeyler.push((
+                "avx2",
+                Box::new(move |tx| itx8_avx2_fn(t, tx, TxType::DctDct).expect("DCT_DCT yuvası")),
+            ));
+        }
+        if let Some(t) = Avx512IclToken::new(izin) {
+            duzeyler.push((
+                "avx512icl",
+                Box::new(move |tx| itx8_avx512_fn(t, tx, TxType::DctDct).expect("DCT_DCT yuvası")),
+            ));
+        }
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        let mut degerler = vec![
+            i32::MIN,
+            i32::MIN + 1,
+            i32::MAX,
+            i32::MAX - 1,
+            -(1 << 23),
+            1 << 23,
+            i32::from(i16::MIN),
+            i32::from(i16::MAX),
+        ];
+        // `dc`'nin i16 uçları (±32767, ±32768) ve ±255 / ±256 eşikleri taranan aralıktadır.
+        for ust in [1i32 << 20, 1 << 21, 1 << 22] {
+            degerler.extend((-40..=40).flat_map(|k| [ust + k * 37, -ust - k * 37]));
+        }
+        degerler.extend((-40_000..=40_000).step_by(13));
+        degerler.extend((0..2000).map(|_| rnd() as i32));
+        for tx in [
+            TxSize::Tx4x4,
+            TxSize::Rtx4x8,
+            TxSize::Rtx8x4,
+            TxSize::Tx8x8,
+            TxSize::Rtx4x16,
+            TxSize::Rtx16x4,
+            TxSize::Rtx8x16,
+            TxSize::Rtx16x8,
+            TxSize::Tx16x16,
+        ] {
+            let (w, h) = (tx.width(), tx.height());
+            for (i, &c0) in degerler.iter().enumerate() {
+                let stride = w + [0, 1, 3, 9, 48][i % 5];
+                let n = (h - 1) * stride + w + (i % 2) * 9;
+                let taban: Vec<u8> = (0..n).map(|_| rnd() as u8).collect();
+                let mut k_taban = [7i32; 1024];
+                k_taban[0] = c0;
+                let (mut beklenen, mut k_beklenen) = (taban.clone(), k_taban);
+                inverse_transform_add::<8>(
+                    &mut beklenen,
+                    stride,
+                    &mut k_beklenen,
+                    0,
+                    tx,
+                    TxType::DctDct,
+                    BitDepth::Eight,
+                );
+                for (ad, sec) in &duzeyler {
+                    let (mut cikan, mut k_cikan) = (taban.clone(), k_taban);
+                    sec(tx)(
+                        &mut cikan,
+                        stride,
+                        &mut k_cikan,
+                        0,
+                        tx,
+                        TxType::DctDct,
+                        BitDepth::Eight,
+                    );
+                    assert_eq!(cikan, beklenen, "{ad} {tx:?} coeff={c0} stride={stride}");
+                    assert_eq!(k_cikan, k_beklenen, "{ad} {tx:?} coeff={c0}");
+                }
+            }
+        }
     }
 }
