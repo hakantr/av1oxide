@@ -60,12 +60,13 @@ pub(crate) const MASK_LT: [[u16; 16]; 16] = {
 /// 4 şeritli aralık uçları (dalsız): `val == 0` → `(rng, v[0])`, aksi hâlde
 /// `(v[val − 1], v[val])`. `w = v ‖ rng` (rng en alt 16 bitte); `val`
 /// veriye bağlı ve tahmin edilemez olduğundan dal yerine değişken kaydırma.
+/// `val <= 3` iken iki uç da alt 64 bitten çıkar; `u128` kaydırması (`shrd`) gerekmez.
 #[inline(always)]
 pub(super) fn uv4(v64: u64, rng: u32, val: usize) -> (u32, u32) {
     debug_assert!(rng <= 0xffff && val <= 3);
-    let w = (u128::from(v64) << 16) | u128::from(rng & 0xffff);
-    let pair = (w >> (val * 16)) as u32;
-    (pair & 0xffff, pair >> 16)
+    let w = (v64 << 16) | u64::from(rng & 0xffff);
+    let s = val * 16;
+    ((w >> s) as u32 & 0xffff, (v64 >> s) as u32 & 0xffff)
 }
 
 /// `v` içindeki `taban + şerit == nsym` şeridini `(count + (count < 32))` ile değiştirir
@@ -275,9 +276,7 @@ fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
         // GPR üzerinden 4×u16 şerit çekimi (store-to-load stall önlemi).
         let v_u64 = _mm_cvtsi128_si64(v) as u64;
         // Dalsız aralık uçları ([`uv4`]): `v_val = v[val]`, `u_val = val ? v[val − 1] : rng`.
-        let w = (u128::from(v_u64) << 16) | u128::from(s.rng & 0xffff);
-        let pair = (w >> (val * 16)) as u32;
-        let (u_val, v_val) = (pair & 0xffff, pair >> 16);
+        let (u_val, v_val) = uv4(v_u64, s.rng, val);
 
         let Some((new_dif, new_rng)) = s.symbol_interval(u_val, v_val) else {
             tok = 3 * (round + 1);
@@ -479,4 +478,39 @@ pub fn decode_bool_sse2(_token: Sse2Token, s: &mut MsacContext<'_>, f: u32) -> u
     // `pos + 8 <= buf.len()` kontrolüyle sınırlandırılmıştır.
     // (3) hizalama/takma ad: `&mut MsacContext` tek erişim yoludur.
     unsafe { bool_sse2(s, f) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::uv4;
+
+    fn sonraki(d: &mut u64) -> u64 {
+        *d ^= *d << 13;
+        *d ^= *d >> 7;
+        *d ^= *d << 17;
+        *d
+    }
+
+    #[test]
+    fn uv4_u128_kaydirmasiyla_birebir() {
+        let mut d = 0x5eed_0004_u64;
+        for i in 0..4096u32 {
+            // Üst bitleri dolu uçlar: `v[3]` ve `rng` bit 15 seçimde korunmalı.
+            let v64 = sonraki(&mut d) | if i & 1 == 0 { 0x8000_8000_8000_8000 } else { 0 };
+            let rng = if i & 2 == 0 {
+                0xffff
+            } else {
+                sonraki(&mut d) as u32 & 0xffff
+            };
+            let w = (u128::from(v64) << 16) | u128::from(rng);
+            for val in 0..=3usize {
+                let pair = (w >> (val * 16)) as u32;
+                assert_eq!(
+                    uv4(v64, rng, val),
+                    (pair & 0xffff, pair >> 16),
+                    "v64={v64:016x} rng={rng:04x} val={val}"
+                );
+            }
+        }
+    }
 }
