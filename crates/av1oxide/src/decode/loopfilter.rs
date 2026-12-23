@@ -2883,7 +2883,7 @@ mod seviye_paketleme_testleri {
                     usize::from(td[0]) <= bw4 && usize::from(td[1]) <= bh4
                 })
                 .collect();
-            let tx = adaylar[rnd() % adaylar.len()];
+            let mut tx = adaylar[rnd() % adaylar.len()];
             let txm: [u16; 2] = if !intra && rnd().is_multiple_of(3) {
                 [(rnd() & 0xffff) as u16, (rnd() & 0xffff) as u16]
             } else {
@@ -2902,6 +2902,11 @@ mod seviye_paketleme_testleri {
                     usize::from(d[0]) == bw4 && usize::from(d[1]) == bh4
                 })
                 .expect("blok boyutu");
+            // Bölünmüş blokta kök, bloğun en büyük dönüşümüdür; maskelerin 4×4 bitlik konumu
+            // yalnız böyle taşmaz (küçük kökte kaydırma 16'yı aşar, debug derleme durur).
+            if txm != [0, 0] {
+                tx = usize::from(t::MAX_TXFM_SIZE_FOR_BS[usize::from(bs)][0]);
+            }
             let has_chroma = (bw4 > ss_hor || gx & 1 != 0) && (bh4 > ss_ver || gy & 1 != 0);
             // Kroma dönüşümü kroma bloğuna sığmalı.
             let (cbw_tam, cbh_tam) = ((bw4 + ss_hor) >> ss_hor, (bh4 + ss_ver) >> ss_ver);
