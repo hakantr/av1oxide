@@ -11,22 +11,24 @@
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::aarch64::{
-    int16x8_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x4_t, vaddl_high_u16,
-    vaddl_u8, vaddl_u16, vaddq_s16, vaddq_s32, vaddq_u8, vaddq_u16, vaddq_u32, vand_u8, vcnt_u8,
-    vdup_n_u8, vdupq_laneq_u8, vdupq_laneq_u16, vdupq_n_s16, vdupq_n_s32, vdupq_n_u8, vdupq_n_u16,
-    vdupq_n_u32, vdupq_n_u64, vextq_s16, vextq_u8, vextq_u16, vget_low_s16, vget_low_u8,
-    vget_low_u16, vmaxq_s16, vminq_u8, vminq_u16, vmlal_high_laneq_s16, vmlal_high_n_s16,
-    vmlal_high_u16, vmlal_laneq_s16, vmlal_n_s16, vmlal_u16, vmlaq_laneq_s16, vmlaq_n_s32,
-    vmlaq_n_u16, vmlsl_high_u16, vmlsl_u16, vmovl_high_u8, vmovl_high_u16, vmovl_u8, vmovl_u16,
-    vmovn_high_u32, vmovn_u16, vmovn_u32, vmull_high_laneq_s16, vmull_high_n_s16, vmull_high_u16,
-    vmull_laneq_s16, vmull_n_s16, vmull_u16, vmulq_laneq_s16, vmulq_n_s32, vmulq_n_u32, vmulq_u32,
-    vqaddq_s16, vqmovun_s16, vqrdmulhq_n_s16, vqrdmulhq_n_s32, vqrshrun_high_n_s32, vqrshrun_n_s32,
-    vqshrn_high_n_s32, vqshrn_n_s32, vqshrun_high_n_s32, vqshrun_n_s32, vqtbl1q_u8, vqtbl2_u8,
-    vqtbl2q_u8, vqtbx1_u8, vreinterpret_s8_u8, vreinterpretq_s16_s32, vreinterpretq_s16_u8,
+    int16x8_t, int32x4_t, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x4_t, vaddl_high_u8,
+    vaddl_high_u16, vaddl_u8, vaddl_u16, vaddq_s16, vaddq_s32, vaddq_u8, vaddq_u16, vaddw_high_u16,
+    vaddw_u16, vand_u8, vandq_u8, vcnt_u8, vcntq_u8, vdup_n_u8, vdupq_laneq_u8, vdupq_laneq_u16,
+    vdupq_n_s16, vdupq_n_s32, vdupq_n_u8, vdupq_n_u16, vdupq_n_u32, vdupq_n_u64, vextq_s16,
+    vextq_u8, vextq_u16, vget_low_s16, vget_low_u8, vget_low_u16, vmaxq_s16, vminq_u8, vminq_u16,
+    vmlal_high_laneq_s16, vmlal_high_n_s16, vmlal_high_u16, vmlal_laneq_s16, vmlal_n_s16,
+    vmlal_u16, vmlaq_laneq_s16, vmlaq_n_s32, vmlaq_n_u16, vmlsl_high_u16, vmlsl_u16, vmovl_high_u8,
+    vmovl_high_u16, vmovl_u8, vmovl_u16, vmovn_u16, vmull_high_laneq_s16, vmull_high_n_s16,
+    vmull_high_u16, vmull_laneq_s16, vmull_n_s16, vmull_u16, vmulq_laneq_s16, vmulq_n_s32,
+    vmulq_n_u32, vmulq_u32, vqaddq_s16, vqmovun_high_s16, vqmovun_s16, vqrdmulhq_n_s16,
+    vqrdmulhq_n_s32, vqrshrun_high_n_s32, vqrshrun_n_s32, vqshrn_high_n_s32, vqshrn_n_s32,
+    vqshrun_high_n_s32, vqshrun_n_s32, vqtbl1q_u8, vqtbl2_u8, vqtbl2q_u8, vqtbx1_u8, vqtbx1q_u8,
+    vreinterpret_s8_u8, vreinterpretq_s8_u8, vreinterpretq_s16_s32, vreinterpretq_s16_u8,
     vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
     vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u64, vreinterpretq_u32_s32,
-    vrshrn_high_n_s32, vrshrn_n_s32, vrshrq_n_s32, vrshrq_n_u16, vrshrq_n_u32, vshl_u8,
-    vshlq_n_s16, vshr_n_u8, vshrq_n_s16, vsqaddq_u16, vsubq_s16, vuzp1q_s16, vzip1q_u8, vzip2q_u8,
+    vrshrn_high_n_s32, vrshrn_high_n_u32, vrshrn_n_s32, vrshrn_n_u32, vrshrq_n_s32, vrshrq_n_u16,
+    vshl_u8, vshlq_n_s16, vshlq_u8, vshr_n_u8, vshrq_n_s16, vshrq_n_u8, vsqaddq_u16, vsubq_s16,
+    vuzp1q_s16, vzip1q_u8, vzip2q_u8,
 };
 use core::array::from_fn;
 
@@ -1332,23 +1334,30 @@ const XBYX_TBL: [u8; 80] = {
     o
 };
 
-/// 8 sütun için `A` / `B` (dav1d `sgr_box{3,5}_vert` gövdesi): `a`, `b` `BPC - 8` (`b`) / `2 ·
-/// (BPC - 8)` (`a`) bit yuvarlanarak küçültülür (`srshr` / `urshr`), `p = max(a·N − b², 0)`
-/// (`uqsub`), `z = min((p·s + 2^19) >> 20, 255)` (`uqshrn #16` + `uqrshrn #4`; `p·s < 2^32`), `x
-/// = x_by_x[z]` (`tbl` + `ushl` + `cnt`), `A = (x·b·one_by_x + 2^11) >> 12` (`urshr`), `B = x`.
-/// `b16`: ham `b` (u16; 12 bpc 5×5 dışında), `t`: ham `b` 32 bit (yalnız 12 bpc 5×5, `25 · 4095`
-/// u16'yı aşar).
+/// 16 bit kutu toplamının ölçekli hâli (`BPC - 8` bit yuvarlanarak küçültülür).
 #[target_feature(enable = "neon")]
 #[inline]
-fn calc_ab8<const BPC: u32, const N: u32>(
+fn olcekli_b<const BPC: u32>(b: uint16x8_t) -> uint16x8_t {
+    if BPC == 12 {
+        vrshrq_n_u16::<4>(b)
+    } else if BPC == 10 {
+        vrshrq_n_u16::<2>(b)
+    } else {
+        b
+    }
+}
+
+/// 8 sütunun `z`'si (dav1d `sgr_box{3,5}_vert` gövdesinin ilk yarısı), kırpılmamış i16: `a` (`q`) `2 ·
+/// (BPC - 8)` bit yuvarlanarak küçültülür, `p = a·N - b²` (`bs`: ölçekli `b`), `z = (p·s + 2^19) >> 20 =
+/// sqrdmulh(p, s << 11)`. `p` işaretlidir: eksi değer (10 / 12 bpc yuvarlaması) `z <= 0` verir, `sqxtun`
+/// 0'a kırpar ([`xbyx8`], [`xbyx16`]). `|z| < 2^12` (`p·s < 2^32`): alt 16 bit kayıpsız.
+#[target_feature(enable = "neon")]
+#[inline]
+fn calc_z<const BPC: u32, const N: u32>(
     q: (int32x4_t, int32x4_t),
-    b16: uint16x8_t,
-    t: (uint32x4_t, uint32x4_t),
+    bs: uint16x8_t,
     s: u32,
-    tbl: &XTbl,
-) -> (int32x4_t, int32x4_t, uint16x8_t) {
-    let genis = BPC == 12 && N == 25;
-    let one_by_x = if N == 25 { 164 } else { 455 };
+) -> int16x8_t {
     let a = |v: int32x4_t| {
         vreinterpretq_u32_s32(if BPC == 12 {
             vrshrq_n_s32::<8>(v)
@@ -1358,44 +1367,45 @@ fn calc_ab8<const BPC: u32, const N: u32>(
             v
         })
     };
-    // Ölçekli `b` u16: 12 bpc 5×5'te en çok `(25 · 4095 + 8) >> 4 = 6398`.
-    let bs = if genis {
-        vmovn_high_u32(vmovn_u32(vrshrq_n_u32::<4>(t.0)), vrshrq_n_u32::<4>(t.1))
-    } else if BPC == 12 {
-        vrshrq_n_u16::<4>(b16)
-    } else if BPC == 10 {
-        vrshrq_n_u16::<2>(b16)
-    } else {
-        b16
-    };
-    let one_by_x = one_by_x as i32;
-    // `p = a·N - b²` (işaretli), `z = (p·s + 2^19) >> 20 = sqrdmulh(p, s << 11)`: eksi `p` (10 / 12
-    // bpc yuvarlaması) `z <= 0` verir, `sqxtun` 0'a kırpar. `|z| < 2^12`: alt 16 bit kayıpsız.
     let z = |p: uint32x4_t| {
         vreinterpretq_s16_s32(vqrdmulhq_n_s32(vreinterpretq_s32_u32(p), (s << 11) as i32))
     };
     let p0 = vmlsl_u16(vmulq_n_u32(a(q.0), N), vget_low_u16(bs), vget_low_u16(bs));
     let p1 = vmlsl_high_u16(vmulq_n_u32(a(q.1), N), bs, bs);
-    let z8 = vqmovun_s16(vuzp1q_s16(z(p0), z(p1)));
-    let hi = vshr_n_u8::<3>(z8);
-    let dif = vqtbl2_u8(tbl.fark, hi);
-    let taban = vqtbx1_u8(vqtbl2_u8(tbl.min, hi), tbl.alt, z8);
-    let say = vcnt_u8(vshl_u8(dif, vreinterpret_s8_u8(vand_u8(z8, vdup_n_u8(7)))));
-    let x = vaddl_u8(taban, say);
-    let (xb0, xb1) = if genis {
-        (
-            vmulq_u32(vmovl_u16(vget_low_u16(x)), t.0),
-            vmulq_u32(vmovl_high_u16(x), t.1),
-        )
-    } else {
-        (
-            vmull_u16(vget_low_u16(x), vget_low_u16(b16)),
-            vmull_high_u16(x, b16),
-        )
-    };
-    // `(xb·one_by_x + 2^11) >> 12 = sqrdmulh(xb, one_by_x << 19)` (`xb < 2^25`).
-    let ab = |xb: uint32x4_t| vqrdmulhq_n_s32(vreinterpretq_s32_u32(xb), one_by_x << 19);
-    (ab(xb0), ab(xb1), x)
+    vuzp1q_s16(z(p0), z(p1))
+}
+
+/// `x = x_by_x[min(z, 255)]` ([`XBYX_TBL`]: `tbl` + `ushl` + `cnt`; `z < 16` `tbx` ile), 8 sütun.
+#[target_feature(enable = "neon")]
+#[inline]
+fn xbyx8(z: int16x8_t, tbl: &XTbl) -> uint16x8_t {
+    let z = vqmovun_s16(z);
+    let hi = vshr_n_u8::<3>(z);
+    let taban = vqtbx1_u8(vqtbl2_u8(tbl.min, hi), tbl.alt, z);
+    let kay = vreinterpret_s8_u8(vand_u8(z, vdup_n_u8(7)));
+    vaddl_u8(taban, vcnt_u8(vshl_u8(vqtbl2_u8(tbl.fark, hi), kay)))
+}
+
+/// [`xbyx8`]'in 16 sütunluk biçimi (iki satırın `z`'si tek yazmaçta).
+#[target_feature(enable = "neon")]
+#[inline]
+fn xbyx16(z0: int16x8_t, z1: int16x8_t, tbl: &XTbl) -> (uint16x8_t, uint16x8_t) {
+    let z = vqmovun_high_s16(vqmovun_s16(z0), z1);
+    let hi = vshrq_n_u8::<3>(z);
+    let taban = vqtbx1q_u8(vqtbl2q_u8(tbl.min, hi), tbl.alt, z);
+    let kay = vreinterpretq_s8_u8(vandq_u8(z, vdupq_n_u8(7)));
+    let say = vcntq_u8(vshlq_u8(vqtbl2q_u8(tbl.fark, hi), kay));
+    (
+        vaddl_u8(vget_low_u8(taban), vget_low_u8(say)),
+        vaddl_high_u8(taban, say),
+    )
+}
+
+/// `A = (xb·one_by_x + 2^11) >> 12 = sqrdmulh(xb, one_by_x << 19)` (`xb = x·b < 2^25`).
+#[target_feature(enable = "neon")]
+#[inline]
+fn calc_a(xb: uint32x4_t, one_by_x: i32) -> int32x4_t {
+    vqrdmulhq_n_s32(vreinterpretq_s32_u32(xb), one_by_x << 19)
 }
 
 /// [`XBYX_TBL`] yazmaçta (çağrı başına bir kez yüklenir).
@@ -1418,7 +1428,7 @@ impl XTbl {
     }
 }
 
-/// 8 sütunun `A` (iki yarı) / `B` değerleri ([`calc_ab8`]).
+/// 8 sütunun `A` (iki yarı) / `B` değerleri ([`dikey3_neon`], [`dikey5_neon`]).
 type Ab8 = (int32x4_t, int32x4_t, uint16x8_t);
 
 #[target_feature(enable = "neon")]
@@ -1615,14 +1625,14 @@ fn akis5<const S: usize>(ham: &Rows<1, S>, bir: &mut Rows<1, S>, i: usize) -> [A
     [ab_topla(p, k), k]
 }
 
-/// 3×3 dikey: `sp` satırlarının toplamından merkez satırın ham `A` / `B`'si. Kutu toplamı en çok `9 ·
-/// 4095 = 36855` (u16).
+/// 3×3 dikey, iki merkez satırı (`m`, `m + 1`) tek geçişte: `sp` = satır `m - 1 .. m + 3`, `ham` 0 / 1 =
+/// merkezlerin ham `A` / `B`'si. Orta iki satırın toplamı ortaktır; kutu toplamı en çok `9 · 4095 =
+/// 36855` (u16).
 #[target_feature(enable = "neon")]
 fn dikey3_neon<const BPC: u32, const S: usize>(
-    sums: &Toplam<3, S>,
-    sp: [usize; 3],
+    sums: &Toplam<4, S>,
+    sp: [usize; 4],
     ham: &mut Rows<2, S>,
-    r: usize,
     w: usize,
     s: u32,
 ) {
@@ -1632,21 +1642,39 @@ fn dikey3_neon<const BPC: u32, const S: usize>(
     for x in (0..(w + 2).min(S - 14)).step_by(8) {
         let vq = |o: usize| {
             let l = |k: usize| load_i32x4(chunk::<i32, 4>(q[k], x + o));
-            vaddq_s32(vaddq_s32(l(0), l(1)), l(2))
+            let orta = vaddq_s32(l(1), l(2));
+            (vaddq_s32(l(0), orta), vaddq_s32(orta, l(3)))
         };
         let u = |k: usize| load_u16x8(chunk::<u16, 8>(t[k], x));
-        let b16 = vaddq_u16(vaddq_u16(u(0), u(1)), u(2));
-        let t32 = (vdupq_n_u32(0), vdupq_n_u32(0));
-        ham.yaz8(r, x, calc_ab8::<BPC, 9>((vq(0), vq(4)), b16, t32, s, &tbl));
+        let orta = vaddq_u16(u(1), u(2));
+        let b = (vaddq_u16(u(0), orta), vaddq_u16(orta, u(3)));
+        let (q0, q1) = (vq(0), vq(4));
+        let v = xbyx16(
+            calc_z::<BPC, 9>((q0.0, q1.0), olcekli_b::<BPC>(b.0), s),
+            calc_z::<BPC, 9>((q0.1, q1.1), olcekli_b::<BPC>(b.1), s),
+            &tbl,
+        );
+        let ab = |x: uint16x8_t, b: uint16x8_t| {
+            (
+                calc_a(vmull_u16(vget_low_u16(x), vget_low_u16(b)), 455),
+                calc_a(vmull_high_u16(x, b), 455),
+                x,
+            )
+        };
+        ham.yaz8(0, x, ab(v.0, b.0));
+        ham.yaz8(1, x, ab(v.1, b.1));
     }
 }
 
-/// 5×5 dikey: `sp` satırlarının toplamından merkez satırın ham `A` / `B`'si. 12 bpc'de `25 · 4095`
-/// u16'yı aşar: kutu toplamı 32 bitte.
+/// 5×5 dikey: merkez satır `m`'nin (tek sayılar) ham `A` / `B`'si. Kutu, satır `m - 2` ile (`m - 1`,
+/// `m`) ve (`m + 1`, `m + 2`) çift toplamlarından kurulur; `sp` = `[m - 2, m + 1, m + 2]`. `cift` ilk
+/// çifttir, geçiş onu sonraki merkez için ikinciyle değiştirir. Çift toplamı u16'ya sığar (`10 · 4095`); 12
+/// bpc'de kutu toplamı (`25 · 4095`) u16'yı aşar, 32 bittedir.
 #[target_feature(enable = "neon")]
 fn dikey5_neon<const BPC: u32, const S: usize>(
     sums: &Toplam<5, S>,
-    sp: [usize; 5],
+    sp: [usize; 3],
+    cift: &mut Toplam<1, S>,
     ham: &mut Rows<1, S>,
     w: usize,
     s: u32,
@@ -1655,36 +1683,57 @@ fn dikey5_neon<const BPC: u32, const S: usize>(
     let q = sp.map(|k| &sums.sq[k]);
     let t = sp.map(|k| &sums.s[k]);
     for x in (0..(w + 2).min(S - 14)).step_by(8) {
-        let vq = |o: usize| {
+        let mut vq = |o: usize| {
             let l = |k: usize| load_i32x4(chunk::<i32, 4>(q[k], x + o));
-            vaddq_s32(
-                vaddq_s32(vaddq_s32(l(0), l(1)), vaddq_s32(l(2), l(3))),
-                l(4),
-            )
+            let c = chunk_mut::<i32, 4>(&mut cift.sq[0], x + o);
+            let (once, yeni) = (load_i32x4(c), vaddq_s32(l(1), l(2)));
+            store_i32x4(c, yeni);
+            vaddq_s32(vaddq_s32(l(0), once), yeni)
         };
+        let vq = (vq(0), vq(4));
         let u = |k: usize| load_u16x8(chunk::<u16, 8>(t[k], x));
-        let (b16, vt) = if BPC == 12 {
-            let lo = vaddq_u32(
-                vaddq_u32(
-                    vaddl_u16(vget_low_u16(u(0)), vget_low_u16(u(1))),
-                    vaddl_u16(vget_low_u16(u(2)), vget_low_u16(u(3))),
+        let c = chunk_mut::<u16, 8>(&mut cift.s[0], x);
+        let (ilk, once, yeni) = (u(0), load_u16x8(c), vaddq_u16(u(1), u(2)));
+        store_u16x8(c, yeni);
+        let v = if BPC == 12 {
+            let b = (
+                vaddw_u16(
+                    vaddl_u16(vget_low_u16(ilk), vget_low_u16(once)),
+                    vget_low_u16(yeni),
                 ),
-                vmovl_u16(vget_low_u16(u(4))),
+                vaddw_high_u16(vaddl_high_u16(ilk, once), yeni),
             );
-            let hi = vaddq_u32(
-                vaddq_u32(vaddl_high_u16(u(0), u(1)), vaddl_high_u16(u(2), u(3))),
-                vmovl_high_u16(u(4)),
-            );
-            (vdupq_n_u16(0), (lo, hi))
+            // Ölçekli `b` u16: en çok `(25 · 4095 + 8) >> 4 = 6398`.
+            let bs = vrshrn_high_n_u32::<4>(vrshrn_n_u32::<4>(b.0), b.1);
+            let x = xbyx8(calc_z::<BPC, 25>(vq, bs, s), &tbl);
+            (
+                calc_a(vmulq_u32(vmovl_u16(vget_low_u16(x)), b.0), 164),
+                calc_a(vmulq_u32(vmovl_high_u16(x), b.1), 164),
+                x,
+            )
         } else {
             // 8 / 10 bpc: en çok `25 · 1023 = 25575` (u16).
-            let s16 = vaddq_u16(
-                vaddq_u16(vaddq_u16(u(0), u(1)), vaddq_u16(u(2), u(3))),
-                u(4),
-            );
-            (s16, (vdupq_n_u32(0), vdupq_n_u32(0)))
+            let b = vaddq_u16(vaddq_u16(ilk, once), yeni);
+            let x = xbyx8(calc_z::<BPC, 25>(vq, olcekli_b::<BPC>(b), s), &tbl);
+            (
+                calc_a(vmull_u16(vget_low_u16(x), vget_low_u16(b)), 164),
+                calc_a(vmull_high_u16(x, b), 164),
+                x,
+            )
         };
-        ham.yaz8(0, x, calc_ab8::<BPC, 25>((vq(0), vq(4)), b16, vt, s, &tbl));
+        ham.yaz8(0, x, v);
+    }
+}
+
+/// [`dikey5_neon`]'un ilk `cift`'i: `sp` satırlarının toplamı. Kullanılmayan sütunlarda bit derinliğini
+/// aşan pikseller olabilir (sarmalı toplama).
+fn cift_ilk<const S: usize>(sums: &Toplam<5, S>, sp: [usize; 2], cift: &mut Toplam<1, S>) {
+    let [a, b] = sp.map(|k| (&sums.sq[k], &sums.s[k]));
+    for ((c, a), b) in cift.sq[0].iter_mut().zip(a.0).zip(b.0) {
+        *c = a.wrapping_add(*b);
+    }
+    for ((c, a), b) in cift.s[0].iter_mut().zip(a.1).zip(b.1) {
+        *c = a.wrapping_add(*b);
     }
 }
 
@@ -1817,23 +1866,20 @@ fn sgr_3x3_impl<const BPC: u32, const S: usize>(
         h,
         h > 2 && c.edges.contains(LrEdgeFlags::HAVE_BOTTOM),
     );
-    let mut sums = Toplam::<3, S>::new();
+    let mut sums = Toplam::<4, S>::new();
     let (mut ham, mut bir) = (Rows::<2, S>::new(), Rows::<2, S>::new());
     let h = h as isize;
     let mut y = sat.ilk;
     // Merkezler `m`, `m + 1` (toplamlar `m - 1 .. m + 3`), çıkış satırları `m - 1`, `m`.
     for m in (-1..=h).step_by(2) {
-        for r in 0..2 {
-            let k = m + r;
-            while y <= (k + 1).min(sat.son) {
-                let o = sat.yuva::<3>(y);
-                let (l, s) = c.row::<BPC>(dst, sat.kaynak(y));
-                box3_row_h_neon::<BPC, S>(&mut sums.sq[o], &mut sums.s[o], l, s, w, c.edges);
-                y += 1;
-            }
-            let sp = [k - 1, k, k + 1].map(|y| sat.yuva::<3>(y));
-            dikey3_neon::<BPC, S>(&sums, sp, &mut ham, r as usize, w, s1);
+        while y <= (m + 2).min(sat.son) {
+            let k = sat.yuva::<4>(y);
+            let (l, s) = c.row::<BPC>(dst, sat.kaynak(y));
+            box3_row_h_neon::<BPC, S>(&mut sums.sq[k], &mut sums.s[k], l, s, w, c.edges);
+            y += 1;
         }
+        let sp = [m - 1, m, m + 1, m + 2].map(|y| sat.yuva::<4>(y));
+        dikey3_neon::<BPC, S>(&sums, sp, &mut ham, w, s1);
         if m < 0 {
             gecis3_neon::<BPC, 0, S>([], &ham, &mut bir, w, w1);
         } else if m < h {
@@ -1866,6 +1912,7 @@ fn sgr_5x5_impl<const BPC: u32, const S: usize>(
     let w = c.w;
     let sat = Satirlar::yeni(c.edges, h, alt_lpf5(c.edges, h));
     let mut sums = Toplam::<5, S>::new();
+    let mut cift = Toplam::<1, S>::new();
     let (mut ham, mut bir) = (Rows::<1, S>::new(), Rows::<1, S>::new());
     let h = h as isize;
     let mut y = sat.ilk;
@@ -1877,8 +1924,11 @@ fn sgr_5x5_impl<const BPC: u32, const S: usize>(
             box5_row_h_neon::<BPC, S>(&mut sums.sq[k], &mut sums.s[k], l, s, w, c.edges);
             y += 1;
         }
-        let sp = [m - 2, m - 1, m, m + 1, m + 2].map(|y| sat.yuva::<5>(y));
-        dikey5_neon::<BPC, S>(&sums, sp, &mut ham, w, s0);
+        if m < 0 {
+            cift_ilk(&sums, [m - 1, m].map(|y| sat.yuva::<5>(y)), &mut cift);
+        }
+        let sp = [m - 2, m + 1, m + 2].map(|y| sat.yuva::<5>(y));
+        dikey5_neon::<BPC, S>(&sums, sp, &mut cift, &mut ham, w, s0);
         if m < 0 {
             gecis5_neon::<BPC, 0, S>([], &ham, &mut bir, w, w0);
         } else if m < h {
@@ -1902,34 +1952,34 @@ fn sgr_mix_impl<const BPC: u32, const S: usize>(
     let w = c.w;
     let sat = Satirlar::yeni(c.edges, h, alt_lpf5(c.edges, h));
     let mut sums5 = Toplam::<5, S>::new();
-    let mut sums3 = Toplam::<3, S>::new();
+    let mut cift = Toplam::<1, S>::new();
+    let mut sums3 = Toplam::<4, S>::new();
     let (mut ham5, mut bir5) = (Rows::<1, S>::new(), Rows::<1, S>::new());
     let (mut ham3, mut bir3) = (Rows::<2, S>::new(), Rows::<2, S>::new());
     let h = h as isize;
     let mut y = sat.ilk;
-    // 5×5 merkezi `m` (tek sayılar), 3×3 merkezleri `m`, `m + 1`; çıkış satırları `m - 1`, `m`. 3×3
-    // toplam halkası üç satırlıktır: satır `m + 2` ancak merkez `m` hesaplandıktan sonra yazılır.
+    // 5×5 merkezi `m` (tek sayılar), 3×3 merkezleri `m`, `m + 1`; çıkış satırları `m - 1`, `m`.
     for m in (-1..=h).step_by(2) {
-        for r in 0..2 {
-            let k = m + r;
-            while y <= (k + 1).min(sat.son) {
-                let (a, b) = (sat.yuva::<3>(y), sat.yuva::<5>(y));
-                let (l, s) = c.row::<BPC>(dst, sat.kaynak(y));
-                box35_row_h_neon::<BPC, S>(
-                    (&mut sums3.sq[a], &mut sums3.s[a]),
-                    (&mut sums5.sq[b], &mut sums5.s[b]),
-                    l,
-                    s,
-                    w,
-                    c.edges,
-                );
-                y += 1;
-            }
-            let sp = [k - 1, k, k + 1].map(|y| sat.yuva::<3>(y));
-            dikey3_neon::<BPC, S>(&sums3, sp, &mut ham3, r as usize, w, s1);
+        while y <= (m + 2).min(sat.son) {
+            let (a, b) = (sat.yuva::<4>(y), sat.yuva::<5>(y));
+            let (l, s) = c.row::<BPC>(dst, sat.kaynak(y));
+            box35_row_h_neon::<BPC, S>(
+                (&mut sums3.sq[a], &mut sums3.s[a]),
+                (&mut sums5.sq[b], &mut sums5.s[b]),
+                l,
+                s,
+                w,
+                c.edges,
+            );
+            y += 1;
         }
-        let sp = [m - 2, m - 1, m, m + 1, m + 2].map(|y| sat.yuva::<5>(y));
-        dikey5_neon::<BPC, S>(&sums5, sp, &mut ham5, w, s0);
+        let sp = [m - 1, m, m + 1, m + 2].map(|y| sat.yuva::<4>(y));
+        dikey3_neon::<BPC, S>(&sums3, sp, &mut ham3, w, s1);
+        if m < 0 {
+            cift_ilk(&sums5, [m - 1, m].map(|y| sat.yuva::<5>(y)), &mut cift);
+        }
+        let sp = [m - 2, m + 1, m + 2].map(|y| sat.yuva::<5>(y));
+        dikey5_neon::<BPC, S>(&sums5, sp, &mut cift, &mut ham5, w, s0);
         let (a5, a3, wt) = ((&ham5, &mut bir5), (&ham3, &mut bir3), (w0, w1));
         if m < 0 {
             gecis_mix_neon::<BPC, 0, S>([], a5, a3, w, wt);
