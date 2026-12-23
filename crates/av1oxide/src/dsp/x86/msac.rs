@@ -15,10 +15,10 @@ use crate::cpu::Sse2Token;
 use crate::dsp::x86::mem::{chunk, chunk_mut, load_u16x4, load_u16x8, store_u16x4, store_u16x8};
 use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
 use core::arch::x86_64::{
-    __m128i, _mm_add_epi16, _mm_and_si128, _mm_andnot_si128, _mm_avg_epu16, _mm_cmpeq_epi16,
-    _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_insert_epi16, _mm_movemask_epi8, _mm_mulhi_epu16,
-    _mm_or_si128, _mm_packs_epi16, _mm_set1_epi16, _mm_setr_epi16, _mm_setzero_si128,
-    _mm_slli_epi16, _mm_sra_epi16, _mm_srli_epi16, _mm_sub_epi16, _mm_subs_epu16,
+    __m128i, _mm_add_epi16, _mm_and_si128, _mm_avg_epu16, _mm_cmpeq_epi16, _mm_cvtsi32_si128,
+    _mm_cvtsi128_si64, _mm_insert_epi16, _mm_movemask_epi8, _mm_mulhi_epu16, _mm_packs_epi16,
+    _mm_set1_epi16, _mm_setzero_si128, _mm_slli_epi16, _mm_sra_epi16, _mm_srli_epi16,
+    _mm_sub_epi16, _mm_subs_epu16,
 };
 
 /// `n_symbols` (`0..=15`) için `EC_MIN_PROB * (n_symbols - i)` (`i < n_symbols`,
@@ -57,6 +57,17 @@ pub(crate) const MASK_LT: [[u16; 16]; 16] = {
     t
 };
 
+/// `n_symbols` sayaç şeridinde 1, diğer şeritlerde 0.
+pub(crate) const ONEHOT: [[u16; 16]; 16] = {
+    let mut t = [[0u16; 16]; 16];
+    let mut n = 0usize;
+    while n <= 15 {
+        t[n][n] = 1;
+        n += 1;
+    }
+    t
+};
+
 /// 4 şeritli aralık uçları (dalsız): `val == 0` → `(rng, v[0])`, aksi hâlde
 /// `(v[val − 1], v[val])`. `w = v ‖ rng` (rng en alt 16 bitte); `val`
 /// veriye bağlı ve tahmin edilemez olduğundan dal yerine değişken kaydırma.
@@ -69,24 +80,15 @@ pub(super) fn uv4(v64: u64, rng: u32, val: usize) -> (u32, u32) {
     ((w >> s) as u32 & 0xffff, (v64 >> s) as u32 & 0xffff)
 }
 
-/// `v` içindeki `taban + şerit == nsym` şeridini `(count + (count < 32))` ile değiştirir
-/// (sayaç hücresi; SSE2: `cmpeq` + `and/andnot/or`).
+/// Sayaç hücresine `count < 32` ise 1 ekler. `birim`, [`ONEHOT`] satırının `v`'ye
+/// karşılık gelen dilimidir; o şeritte `delta` maskeli olduğundan `v` eski `count`'u taşır.
 #[target_feature(enable = "sse2")]
 #[inline]
-fn sayac_birlestir(v: __m128i, nsym: usize, taban: i16, count: u32) -> __m128i {
-    let idx = _mm_setr_epi16(
-        taban,
-        taban + 1,
-        taban + 2,
-        taban + 3,
-        taban + 4,
-        taban + 5,
-        taban + 6,
-        taban + 7,
-    );
-    let sel = _mm_cmpeq_epi16(idx, _mm_set1_epi16(nsym as i16));
-    let yeni_sayac = _mm_set1_epi16((count + u32::from(count < 32)) as i16);
-    _mm_or_si128(_mm_andnot_si128(sel, v), _mm_and_si128(sel, yeni_sayac))
+pub(super) fn sayac_ekle(v: __m128i, birim: __m128i, count: u32) -> __m128i {
+    _mm_add_epi16(
+        v,
+        _mm_and_si128(birim, _mm_set1_epi16(i16::from(count < 32))),
+    )
 }
 
 /// [`uv4`]'ün 3 sembollü (`v[3] == 0`) biçimi: `w = rng | v0 << 16 | v1 << 32 | v2 << 48`
@@ -128,7 +130,7 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
     };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
+        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target = _mm_avg_epu16(ones, eq);
@@ -138,7 +140,8 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
         // Sayaç hücresi vektörde birleştirilir: tek saklama (ayrı skaler `u16`
         // saklaması sonraki 8 baytlık yüklemede yazma→yükleme iletimini bozar).
-        let yeni = sayac_birlestir(m0_new, nsym, 0, count);
+        let birim = load_u16x4(chunk::<u16, 4>(&ONEHOT[nsym], 0));
+        let yeni = sayac_ekle(m0_new, birim, count);
         store_u16x4(cdf, yeni);
     }
 
@@ -175,7 +178,7 @@ fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
     };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
+        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target = _mm_avg_epu16(ones, eq);
@@ -183,7 +186,8 @@ fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
         let delta = _mm_sub_epi16(diff, eq);
         let mask_lt = load_u16x8(chunk::<u16, 8>(&MASK_LT[nsym], 0));
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
-        let yeni = sayac_birlestir(m0_new, nsym, 0, count);
+        let birim = load_u16x8(chunk::<u16, 8>(&ONEHOT[nsym], 0));
+        let yeni = sayac_ekle(m0_new, birim, count);
         store_u16x8(cdf, yeni);
     }
 
@@ -228,7 +232,7 @@ fn adapt16_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
     };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
+        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target0 = _mm_avg_epu16(ones, eq0);
@@ -241,8 +245,10 @@ fn adapt16_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
         let mask_lt1 = load_u16x8(chunk::<u16, 8>(&MASK_LT[nsym], 8));
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta0, mask_lt0));
         let m1_new = _mm_add_epi16(m1, _mm_and_si128(delta1, mask_lt1));
-        let y0 = sayac_birlestir(m0_new, nsym, 0, count);
-        let y1 = sayac_birlestir(m1_new, nsym, 8, count);
+        let birim0 = load_u16x8(chunk::<u16, 8>(&ONEHOT[nsym], 0));
+        let birim1 = load_u16x8(chunk::<u16, 8>(&ONEHOT[nsym], 8));
+        let y0 = sayac_ekle(m0_new, birim0, count);
+        let y1 = sayac_ekle(m1_new, birim1, count);
         store_u16x8(chunk_mut::<u16, 8>(cdf, 0), y0);
         store_u16x8(chunk_mut::<u16, 8>(cdf, 8), y1);
     }

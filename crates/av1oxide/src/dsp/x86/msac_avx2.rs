@@ -17,19 +17,18 @@ use crate::dsp::x86::mem::{
 };
 #[cfg(not(feature = "msac-trace"))]
 use crate::dsp::x86::msac::uv3;
-use crate::dsp::x86::msac::{MASK_LT, MIN_PROB, uv4};
+use crate::dsp::x86::msac::{MASK_LT, MIN_PROB, ONEHOT, sayac_ekle, uv4};
 #[cfg(not(feature = "msac-trace"))]
 use crate::entropy::msac::ctx_refill_val;
 use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
 #[cfg(not(feature = "msac-trace"))]
 use core::arch::x86_64::{__m128i, _mm256_setzero_si256};
 use core::arch::x86_64::{
-    _mm_add_epi16, _mm_and_si128, _mm_avg_epu16, _mm_blendv_epi8, _mm_cmpeq_epi16,
-    _mm_cvtsi32_si128, _mm_cvtsi128_si64, _mm_insert_epi16, _mm_max_epu16, _mm_movemask_epi8,
-    _mm_mulhi_epu16, _mm_set1_epi16, _mm_setr_epi16, _mm_slli_epi16, _mm_sra_epi16, _mm_srli_epi16,
-    _mm_sub_epi16, _mm256_add_epi16, _mm256_and_si256, _mm256_avg_epu16, _mm256_blendv_epi8,
-    _mm256_cmpeq_epi16, _mm256_max_epu16, _mm256_movemask_epi8, _mm256_mulhi_epu16,
-    _mm256_set1_epi16, _mm256_setr_epi16, _mm256_slli_epi16, _mm256_sra_epi16, _mm256_srli_epi16,
+    _mm_add_epi16, _mm_and_si128, _mm_avg_epu16, _mm_cmpeq_epi16, _mm_cvtsi32_si128,
+    _mm_cvtsi128_si64, _mm_insert_epi16, _mm_max_epu16, _mm_movemask_epi8, _mm_mulhi_epu16,
+    _mm_set1_epi16, _mm_slli_epi16, _mm_sra_epi16, _mm_srli_epi16, _mm_sub_epi16, _mm256_add_epi16,
+    _mm256_and_si256, _mm256_avg_epu16, _mm256_cmpeq_epi16, _mm256_max_epu16, _mm256_movemask_epi8,
+    _mm256_mulhi_epu16, _mm256_set1_epi16, _mm256_slli_epi16, _mm256_sra_epi16, _mm256_srli_epi16,
     _mm256_sub_epi16,
 };
 
@@ -63,7 +62,7 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
     };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
+        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target = _mm_avg_epu16(ones, eq);
@@ -71,15 +70,8 @@ fn adapt4_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
         let delta = _mm_sub_epi16(diff, eq);
         let mask_lt = load_u16x4(chunk::<u16, 4>(&MASK_LT[nsym], 0));
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
-        let sel = _mm_cmpeq_epi16(
-            _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7),
-            _mm_set1_epi16(nsym as i16),
-        );
-        let yeni = _mm_blendv_epi8(
-            m0_new,
-            _mm_set1_epi16((count + u32::from(count < 32)) as i16),
-            sel,
-        );
+        let birim = load_u16x4(chunk::<u16, 4>(&ONEHOT[nsym], 0));
+        let yeni = sayac_ekle(m0_new, birim, count);
         store_u16x4(cdf, yeni);
     }
 
@@ -116,7 +108,7 @@ fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
     };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
+        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm_set1_epi16(-1);
         let target = _mm_avg_epu16(ones, eq);
@@ -124,15 +116,8 @@ fn adapt8_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
         let delta = _mm_sub_epi16(diff, eq);
         let mask_lt = load_u16x8(chunk::<u16, 8>(&MASK_LT[nsym], 0));
         let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, mask_lt));
-        let sel = _mm_cmpeq_epi16(
-            _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7),
-            _mm_set1_epi16(nsym as i16),
-        );
-        let yeni = _mm_blendv_epi8(
-            m0_new,
-            _mm_set1_epi16((count + u32::from(count < 32)) as i16),
-            sel,
-        );
+        let birim = load_u16x8(chunk::<u16, 8>(&ONEHOT[nsym], 0));
+        let yeni = sayac_ekle(m0_new, birim, count);
         store_u16x8(cdf, yeni);
     }
 
@@ -169,7 +154,7 @@ fn adapt16_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
     };
     if s.allow_update_cdf {
         let count = u32::from(cdf[nsym]);
-        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
+        let rate = 4 + (count >> 4) + u32::from(nsym > 2);
         let rate_v = _mm_cvtsi32_si128(rate as i32);
         let ones = _mm256_set1_epi16(-1);
         let target = _mm256_avg_epu16(ones, eq);
@@ -177,15 +162,9 @@ fn adapt16_avx2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
         let delta = _mm256_sub_epi16(diff, eq);
         let mask_lt = load_u16x16(&MASK_LT[nsym]);
         let m0_new = _mm256_add_epi16(m0, _mm256_and_si256(delta, mask_lt));
-        let sel = _mm256_cmpeq_epi16(
-            _mm256_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15),
-            _mm256_set1_epi16(nsym as i16),
-        );
-        let yeni = _mm256_blendv_epi8(
-            m0_new,
-            _mm256_set1_epi16((count + u32::from(count < 32)) as i16),
-            sel,
-        );
+        let birim = load_u16x16(&ONEHOT[nsym]);
+        let artis = _mm256_and_si256(birim, _mm256_set1_epi16(i16::from(count < 32)));
+        let yeni = _mm256_add_epi16(m0_new, artis);
         store_u16x16(cdf, yeni);
     }
 
@@ -261,7 +240,7 @@ struct AdaptYazmac<'b> {
     rate_taban: u32,
     min_p: __m128i,
     mask_lt: __m128i,
-    sel: __m128i,
+    birim: __m128i,
 }
 
 #[cfg(not(feature = "msac-trace"))]
@@ -280,10 +259,7 @@ impl<'b> AdaptYazmac<'b> {
             rate_taban: 4 + u32::from(nsym > 2),
             min_p: load_u16x8(chunk::<u16, 8>(&MIN_PROB[nsym], 0)),
             mask_lt: load_u16x8(chunk::<u16, 8>(&MASK_LT[nsym], 0)),
-            sel: _mm_cmpeq_epi16(
-                _mm_setr_epi16(0, 1, 2, 3, 4, 5, 6, 7),
-                _mm_set1_epi16(nsym as i16),
-            ),
+            birim: load_u16x8(chunk::<u16, 8>(&ONEHOT[nsym], 0)),
         }
     }
 
@@ -339,17 +315,13 @@ impl<'b> AdaptYazmac<'b> {
         }
         if self.update {
             let count = u32::from(cells[at + nsym]);
-            let rate = (self.rate_taban + (count >> 4)).min(31);
+            let rate = self.rate_taban + (count >> 4);
             let rate_v = _mm_cvtsi32_si128(rate as i32);
             let target = _mm_avg_epu16(_mm_set1_epi16(-1), eq);
             let diff = _mm_sra_epi16(_mm_sub_epi16(target, m0), rate_v);
             let delta = _mm_sub_epi16(diff, eq);
             let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, self.mask_lt));
-            let yeni = _mm_blendv_epi8(
-                m0_new,
-                _mm_set1_epi16((count + u32::from(count < 32)) as i16),
-                self.sel,
-            );
+            let yeni = sayac_ekle(m0_new, self.birim, count);
             if N8 {
                 store_u16x8(chunk_mut::<u16, 8>(cells, at), yeni);
             } else {
@@ -1012,4 +984,196 @@ fn read_golomb_avx2_core(s: &mut MsacContext<'_>) -> u32 {
     let (g, p, d, r, c) = read_golomb_regs(s.buf, s.pos, s.dif, s.rng, s.cnt);
     (s.pos, s.dif, s.rng, s.cnt) = (p, d, r, c);
     g
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cpu::{CpuFlags, Sse2Token};
+    use crate::dsp::DspDispatch;
+    use crate::dsp::x86::msac::{
+        decode_symbol_adapt4_sse2, decode_symbol_adapt8_sse2, decode_symbol_adapt16_sse2,
+    };
+
+    const BUYUK_SAYACLAR: [u16; 14] = [
+        33, 47, 48, 63, 64, 176, 191, 192, 255, 256, 432, 0x7fff, 0x8000, 0xffff,
+    ];
+
+    fn belirtecler() -> Option<(Sse2Token, Avx2Token)> {
+        let dsp = DspDispatch::select(CpuFlags::detect());
+        Some((dsp.sse2_token()?, dsp.avx2_token()?))
+    }
+
+    fn sonraki(d: &mut u64) -> u64 {
+        *d ^= *d << 13;
+        *d ^= *d >> 7;
+        *d ^= *d << 17;
+        *d
+    }
+
+    fn satir(d: &mut u64, nsym: usize, count: u16) -> [u16; 16] {
+        let mut cdf = [0xDEADu16; 16];
+        for c in &mut cdf[..nsym] {
+            *c = 1 + (sonraki(d) % 32767) as u16;
+        }
+        cdf[..nsym].sort_unstable_by(|a, b| b.cmp(a));
+        cdf[nsym] = count;
+        cdf
+    }
+
+    fn uclar(cdf: &[u16; 16], rng: u32, nsym: usize, serit: usize) -> [u16; 16] {
+        let mut v = [0u16; 16];
+        let min_p = MIN_PROB[nsym];
+        for ((v, &x), &alt) in v.iter_mut().zip(cdf).zip(&min_p).take(serit) {
+            let q = u32::from((x >> 6) << 7);
+            *v = (((q * (rng & 0xff00)) >> 16) as u16).wrapping_add(alt);
+        }
+        v
+    }
+
+    /// Eski vektör güncellemesinin skaler modeli: `min(31)` ve sayaç şeridinin
+    /// ayrıca seçilmesi dahil.
+    fn model(cdf: &mut [u16; 16], rng: u32, dif: u64, nsym: usize, serit: usize) -> usize {
+        let v = uclar(cdf, rng, nsym, serit);
+        let c = (dif >> 48) as u16;
+        let val = (0..serit).find(|&i| v[i] <= c).unwrap_or(nsym).min(nsym);
+        let u = if val == 0 { rng } else { u32::from(v[val - 1]) };
+        let alt = u32::from(v[val]);
+        let yeni_dif = dif.wrapping_sub(u64::from(alt) << 48);
+        let aralik = u.wrapping_sub(alt);
+        if !(aralik <= rng && (yeni_dif >> 48) < u64::from(aralik)) {
+            return 0;
+        }
+        let count = u32::from(cdf[nsym]);
+        let rate = (4 + (count >> 4) + u32::from(nsym > 2)).min(31);
+        for (x, &sinir) in cdf.iter_mut().zip(&v).take(nsym) {
+            let (hedef, eq) = if sinir <= c {
+                (0xffffu16, 0xffffu16)
+            } else {
+                (0x8000, 0)
+            };
+            let fark = ((hedef.wrapping_sub(*x) as i16) >> rate.min(15)) as u16;
+            *x = x.wrapping_add(fark.wrapping_sub(eq));
+        }
+        cdf[nsym] = (count + u32::from(count < 32)) as u16;
+        val
+    }
+
+    #[test]
+    fn adapt_sayac_guncellemesi_eski_modelle_birebir() {
+        let Some((sse2, avx2)) = belirtecler() else {
+            return;
+        };
+        let buf = [0x5au8; 64];
+        let mut d = 0x5eed_5a7a_u64;
+        for serit in [4usize, 8, 16] {
+            for nsym in 1..serit {
+                for count in (0..=32u16).chain(BUYUK_SAYACLAR) {
+                    for hedef_val in 0..=nsym {
+                        let ilk = satir(&mut d, nsym, count);
+                        let rng = 0x8000 + (sonraki(&mut d) as u32 & 0x7fff);
+                        let c = uclar(&ilk, rng, nsym, serit)[hedef_val];
+                        let dif = (u64::from(c) << 48) | (sonraki(&mut d) >> 16);
+                        let mut beklenen = ilk;
+                        let val = model(&mut beklenen, rng, dif, nsym, serit);
+                        if count <= 32 {
+                            assert_eq!(val, hedef_val, "nsym={nsym} count={count}");
+                        }
+                        for vex in [false, true] {
+                            let mut s = MsacContext::init(&buf, false);
+                            s.rng = rng;
+                            s.dif = dif;
+                            let mut cdf = ilk;
+                            let sonuc = match serit {
+                                4 => {
+                                    let x = chunk_mut::<u16, 4>(&mut cdf, 0);
+                                    if vex {
+                                        decode_symbol_adapt4_avx2(avx2, &mut s, x, nsym)
+                                    } else {
+                                        decode_symbol_adapt4_sse2(sse2, &mut s, x, nsym)
+                                    }
+                                }
+                                8 => {
+                                    let x = chunk_mut::<u16, 8>(&mut cdf, 0);
+                                    if vex {
+                                        decode_symbol_adapt8_avx2(avx2, &mut s, x, nsym)
+                                    } else {
+                                        decode_symbol_adapt8_sse2(sse2, &mut s, x, nsym)
+                                    }
+                                }
+                                _ if vex => {
+                                    decode_symbol_adapt16_avx2(avx2, &mut s, &mut cdf, nsym)
+                                }
+                                _ => decode_symbol_adapt16_sse2(sse2, &mut s, &mut cdf, nsym),
+                            };
+                            let durum = (serit, nsym, count, hedef_val, vex);
+                            assert_eq!(sonuc, val, "{durum:?}");
+                            assert_eq!(cdf, beklenen, "{durum:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Yazmaçtaki palet yolu (`AdaptYazmac::simge`) tek tek `adapt4/8` çağrılarıyla
+    /// aynı CDF'yi ve msac durumunu üretir.
+    #[cfg(not(feature = "msac-trace"))]
+    #[test]
+    fn palet_dalgasi_sayac_guncellemesi_tekil_adapt_ile_birebir() {
+        let Some((_, avx2)) = belirtecler() else {
+            return;
+        };
+        let mut d = 0x5eed_9a1e_u64;
+        let mut buf = [0u8; 64];
+        for b in &mut buf {
+            *b = sonraki(&mut d) as u8;
+        }
+        for pal_sz in 3..=8usize {
+            let nsym = pal_sz - 1;
+            for count in (0..=32u16).chain(BUYUK_SAYACLAR) {
+                let mut ilk = [0u16; 8];
+                ilk.copy_from_slice(&satir(&mut d, nsym, count)[..8]);
+
+                let mut s = MsacContext::init(&buf, false);
+                let mut cells = ilk;
+                let mut pal = [0u8; 16];
+                pal_dalga_avx2(
+                    avx2,
+                    &mut s,
+                    &mut cells,
+                    0,
+                    &mut pal,
+                    pal_sz,
+                    1,
+                    1,
+                    4,
+                    |_, _, _, _, _| (0, ()),
+                    |(), val| val as u8,
+                );
+
+                let mut t = MsacContext::init(&buf, false);
+                let mut beklenen = ilk;
+                let mut beklenen_pal = [0u8; 16];
+                for i in 1..7usize {
+                    for j in (i.saturating_sub(3)..=i.min(3)).rev() {
+                        let val = if pal_sz <= 4 {
+                            let x = chunk_mut::<u16, 4>(&mut beklenen, 0);
+                            decode_symbol_adapt4_avx2(avx2, &mut t, x, nsym)
+                        } else {
+                            decode_symbol_adapt8_avx2(avx2, &mut t, &mut beklenen, nsym)
+                        };
+                        beklenen_pal[j + (i - j) * 4] = val as u8;
+                    }
+                }
+                assert_eq!(cells, beklenen, "pal_sz={pal_sz} count={count}");
+                assert_eq!(pal, beklenen_pal, "pal_sz={pal_sz} count={count}");
+                assert_eq!(
+                    (s.dif, s.rng, s.cnt, s.pos),
+                    (t.dif, t.rng, t.cnt, t.pos),
+                    "pal_sz={pal_sz} count={count}"
+                );
+            }
+        }
+    }
 }
