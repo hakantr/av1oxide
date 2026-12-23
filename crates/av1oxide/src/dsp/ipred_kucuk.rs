@@ -44,14 +44,62 @@ fn kenar_topla(b: &[u8], at: usize, n: usize) -> Option<u32> {
     }
 }
 
-/// `h` satıra, satır başına `W` baytlık sabit deseni yazar.
+/// `h` satıra, satır başına `W` baytlık sabit deseni yazar (`h ≥ 1`; `bolge` son satırın
+/// `W`. baytında biter).
 #[inline(always)]
 fn yay<const W: usize>(bolge: &mut [u8], stride: usize, h: usize, desen: [u8; W]) {
-    for satir in bolge.chunks_mut(stride).take(h) {
+    let mut kalan = bolge;
+    for _ in 1..h {
+        let Some((satir, alt)) = kalan.split_at_mut_checked(stride) else {
+            return;
+        };
         if let Some(d) = satir.first_chunk_mut::<W>() {
             *d = desen;
         }
+        kalan = alt;
     }
+    if let Some(d) = kalan.first_chunk_mut::<W>() {
+        *d = desen;
+    }
+}
+
+/// 4×4 DC: küçük bloklu akışlarda tahmin çağrılarının büyük çoğunluğu. Sol (4) + köşe +
+/// üst (4) tek 9 baytlık pencereden okunur, dört satır döngüsüz yazılır. Pencere ya da
+/// hedef sığmazsa hiçbir şey yazmadan `false`.
+#[inline(always)]
+fn dc_4x4(dst: &mut [u8], stride: usize, edge: Edge<'_>) -> bool {
+    let pencere = edge
+        .topleft
+        .checked_sub(4)
+        .and_then(|bas| edge.bytes.get(bas..))
+        .and_then(|b| b.first_chunk::<9>());
+    let Some(&[l3, l2, l1, l0, _, t0, t1, t2, t3]) = pencere else {
+        return false;
+    };
+    let toplam = topla8(u64::from_le_bytes([l3, l2, l1, l0, t0, t1, t2, t3]));
+    let desen = [((toplam + 4) >> 3) as u8; 4];
+    let Some((s0, kalan)) = dst.split_at_mut_checked(stride) else {
+        return false;
+    };
+    let Some((s1, kalan)) = kalan.split_at_mut_checked(stride) else {
+        return false;
+    };
+    let Some((s2, s3)) = kalan.split_at_mut_checked(stride) else {
+        return false;
+    };
+    let (Some(d0), Some(d1), Some(d2), Some(d3)) = (
+        s0.first_chunk_mut::<4>(),
+        s1.first_chunk_mut::<4>(),
+        s2.first_chunk_mut::<4>(),
+        s3.first_chunk_mut::<4>(),
+    ) else {
+        return false;
+    };
+    *d0 = desen;
+    *d1 = desen;
+    *d2 = desen;
+    *d3 = desen;
+    true
 }
 
 /// Tek bayt değeri satır boyunca yayar (`w ∈ {4, 8}`).
@@ -78,6 +126,13 @@ pub(crate) fn kucuk_8b(
     bit_depth: BitDepth,
     bitdepth_max: u16,
 ) -> bool {
+    // 4×4 DC: kabul koşulları genel küçük blok yolununkiyle aynı (`dst_stride ≥ 4`'ü ilk üç
+    // satırın 4 baytlık penceresi denetler).
+    if matches!(mode, IntraPredMode::Dc) && w == 4 && h == 4 {
+        return bit_depth == BitDepth::Eight
+            && bitdepth_max == 255
+            && dc_4x4(dst, dst_stride, edge);
+    }
     // Kapsam: `w ∈ {4, 8}`; DC ve LEFT_DC'de `h ∈ {4, 8}`, diğerlerinde `h ≤ 4·w` (geçerli
     // blok boyutu: ikinin kuvveti, `4 ≤ h ≤ 64`, en-boy oranı ≤ 4).
     let h_tamam = h.is_power_of_two() && h >= 4;
@@ -255,6 +310,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 4×4 DC yolu: tam sığan pencere / hedefte yazar, bir bayt eksikte ve kapsam dışı
+    /// parametrelerde hiçbir şey yazmadan `false` döner.
+    #[test]
+    fn dc_4x4_sinirlari() {
+        let kenar = [10u8, 20, 30, 41, 255, 50, 60, 70, 80, 99];
+        // (10 + 20 + 30 + 41 + 50 + 60 + 70 + 80 + 4) >> 3 = 365 >> 3 = 45
+        let kos = |uz: usize, tl: usize, n: usize, stride: usize, bd: BitDepth, enb: u16| {
+            let mut dst = [0u8; 40];
+            let e = Edge::new(&kenar[..uz], tl);
+            let y = kucuk_8b(IntraPredMode::Dc, &mut dst[..n], stride, e, 4, 4, bd, enb);
+            if !y {
+                assert!(dst.iter().all(|&v| v == 0), "{uz} {tl} {n} {stride}");
+            }
+            (y, dst)
+        };
+        let (y, dst) = kos(9, 4, 28, 8, BitDepth::Eight, 255);
+        assert!(y);
+        for (i, &v) in dst.iter().enumerate() {
+            let ic = i < 28 && i % 8 < 4;
+            assert_eq!(v, if ic { 45 } else { 0 }, "{i}");
+        }
+        for (uz, tl, n, stride) in [
+            (8, 4, 28, 8),
+            (9, 3, 28, 8),
+            (9, 5, 28, 8),
+            (9, 4, 27, 8),
+            (9, 4, 28, 3),
+        ] {
+            assert!(
+                !kos(uz, tl, n, stride, BitDepth::Eight, 255).0,
+                "{uz} {tl} {n} {stride}"
+            );
+        }
+        assert!(!kos(9, 4, 28, 8, BitDepth::Ten, 255).0);
+        assert!(!kos(9, 4, 28, 8, BitDepth::Eight, 1023).0);
     }
 
     /// Sınır tutmazsa (kenar ya da hedef kısa) yazmadan `false` döner.
