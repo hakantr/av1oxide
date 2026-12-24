@@ -11,6 +11,8 @@
 
 use crate::cpu::Avx2Token;
 #[cfg(not(feature = "msac-trace"))]
+use crate::decode::palet::dalga_gez;
+#[cfg(not(feature = "msac-trace"))]
 use crate::dsp::x86::mem::store_u8x32;
 use crate::dsp::x86::mem::{
     chunk, chunk_mut, load_u16x4, load_u16x8, load_u16x16, store_u16x4, store_u16x8, store_u16x16,
@@ -237,6 +239,8 @@ struct AdaptYazmac<'b> {
     cnt: i32,
     update: bool,
     nsym: usize,
+    /// `min(nsym)` yerine: `nsym`'inci şeridin `movemask` biti hep açık sayılır.
+    son: u32,
     rate_taban: u32,
     min_p: __m128i,
     mask_lt: __m128i,
@@ -256,6 +260,7 @@ impl<'b> AdaptYazmac<'b> {
             cnt: s.cnt,
             update: s.allow_update_cdf,
             nsym,
+            son: 1 << (2 * nsym),
             rate_taban: 4 + u32::from(nsym > 2),
             min_p: load_u16x8(chunk::<u16, 8>(&MIN_PROB[nsym], 0)),
             mask_lt: load_u16x8(chunk::<u16, 8>(&MASK_LT[nsym], 0)),
@@ -271,16 +276,14 @@ impl<'b> AdaptYazmac<'b> {
     }
 
     /// Tek simge: `N8 = false` [`adapt4_avx2`], `N8 = true` [`adapt8_avx2`] ile
-    /// birebir (aralık denetimi ve CDF güncellemesi dahil); CDF satırı
-    /// `cells[at..at + 8]`.
+    /// birebir (aralık denetimi ve CDF güncellemesi dahil).
     #[target_feature(enable = "avx2,bmi1,bmi2")]
     #[inline]
-    fn simge<const N8: bool>(&mut self, cells: &mut [u16], at: usize) -> usize {
-        let nsym = self.nsym;
+    fn simge<const N8: bool>(&mut self, cdf: &mut [u16; 8]) -> usize {
         let m0 = if N8 {
-            load_u16x8(chunk::<u16, 8>(cells, at))
+            load_u16x8(cdf)
         } else {
-            load_u16x4(chunk::<u16, 4>(cells, at))
+            load_u16x4(chunk::<u16, 4>(cdf, 0))
         };
         let rng = self.rng;
         let dif = self.dif;
@@ -290,7 +293,7 @@ impl<'b> AdaptYazmac<'b> {
         let v = _mm_add_epi16(_mm_mulhi_epu16(q, r_vec), self.min_p);
         let eq = _mm_cmpeq_epi16(_mm_max_epu16(v, c_vec), c_vec);
         let mask = _mm_movemask_epi8(eq) as u32;
-        let val = ((mask.trailing_zeros() >> 1) as usize).min(nsym);
+        let val = ((mask | self.son).trailing_zeros() >> 1) as usize & 7;
         let (u_val, v_val) = if N8 {
             let mut v_arr = [0u16; 9];
             store_u16x8(chunk_mut::<u16, 8>(&mut v_arr, 1), v);
@@ -314,7 +317,7 @@ impl<'b> AdaptYazmac<'b> {
             (self.pos, self.dif, self.cnt) = ctx_refill_val(self.buf, self.pos, self.dif, self.cnt);
         }
         if self.update {
-            let count = u32::from(cells[at + nsym]);
+            let count = u32::from(cdf[self.nsym & 7]);
             let rate = self.rate_taban + (count >> 4);
             let rate_v = _mm_cvtsi32_si128(rate as i32);
             let target = _mm_avg_epu16(_mm_set1_epi16(-1), eq);
@@ -323,9 +326,9 @@ impl<'b> AdaptYazmac<'b> {
             let m0_new = _mm_add_epi16(m0, _mm_and_si128(delta, self.mask_lt));
             let yeni = sayac_ekle(m0_new, self.birim, count);
             if N8 {
-                store_u16x8(chunk_mut::<u16, 8>(cells, at), yeni);
+                store_u16x8(cdf, yeni);
             } else {
-                store_u16x4(chunk_mut::<u16, 4>(cells, at), yeni);
+                store_u16x4(chunk_mut::<u16, 4>(cdf, 0), yeni);
             }
         }
         val
@@ -333,52 +336,23 @@ impl<'b> AdaptYazmac<'b> {
 }
 
 /// Palet indekslerinin tek geçişli dalga cephesi çözümü (genel palet,
-/// `3 <= pal_sz <= 8`): her konumda `konum` bağlamı ve renk çözüm verisini
-/// verir, simge yazmaçtaki msac durumuyla çözülür ve `coz` ile bulunan renk
-/// `pal_tmp`'ye yazılır (`read_pal_indices`'in genel dalı ile birebir).
+/// `3 <= pal_sz <= 8`): konumlar [`dalga_gez`] sırasıyla, simgeler yazmaçtaki
+/// msac durumuyla çözülür.
 #[cfg(not(feature = "msac-trace"))]
 #[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "avx2,bmi1,bmi2")]
-fn pal_dalga_avx2_core<const N8: bool, R, K, C>(
+fn pal_dalga_avx2_core<const N8: bool>(
     s: &mut MsacContext<'_>,
-    cells: &mut [u16],
-    cdf_taban: usize,
-    pal_tmp: &mut [u8],
+    cdf: &mut [[u16; 8]],
+    pal: &mut [u8],
     pal_sz: usize,
-    w4: usize,
-    h4: usize,
+    w: usize,
+    h: usize,
     stride: usize,
-    konum: K,
-    coz: C,
-) where
-    R: Copy,
-    K: Fn(&[u8], usize, usize, bool, bool) -> (u8, R),
-    C: Fn(R, usize) -> u8,
-{
-    let nsym = if N8 {
-        (pal_sz - 1).min(7)
-    } else {
-        (pal_sz - 1).min(3)
-    };
+) {
+    let nsym = (pal_sz - 1).min(if N8 { 7 } else { 3 });
     let mut y = AdaptYazmac::yeni(s, nsym);
-    for i in 1..4 * (w4 + h4) - 1 {
-        let first = i.min(w4 * 4 - 1);
-        let last = i.saturating_sub(h4 * 4 - 1);
-        let mut have_top = i > first;
-        let mut base = first + (i - first) * stride;
-        let mut j = first;
-        loop {
-            let (c, r) = konum(pal_tmp, base, stride, j > 0, have_top);
-            let val = y.simge::<N8>(cells, cdf_taban + usize::from(c) * 8);
-            pal_tmp[base] = coz(r, val);
-            if j == last {
-                break;
-            }
-            j -= 1;
-            have_top = true;
-            base = base + stride - 1;
-        }
-    }
+    dalga_gez(pal, w, h, stride, |c| y.simge::<N8>(&mut cdf[c]));
     y.geri_yaz(s);
 }
 
@@ -387,39 +361,28 @@ fn pal_dalga_avx2_core<const N8: bool, R, K, C>(
 #[cfg(not(feature = "msac-trace"))]
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-pub fn pal_dalga_avx2<R, K, C>(
+pub fn pal_dalga_avx2(
     _token: Avx2Token,
     s: &mut MsacContext<'_>,
-    cells: &mut [u16],
-    cdf_taban: usize,
-    pal_tmp: &mut [u8],
+    cdf: &mut [[u16; 8]],
+    pal: &mut [u8],
     pal_sz: usize,
-    w4: usize,
-    h4: usize,
+    w: usize,
+    h: usize,
     stride: usize,
-    konum: K,
-    coz: C,
-) where
-    R: Copy,
-    K: Fn(&[u8], usize, usize, bool, bool) -> (u8, R),
-    C: Fn(R, usize) -> u8,
-{
+) {
     // SAFETY: (1) ISA: `_token` (`Avx2Token`) `AVX2 + BMI1 + BMI2` yetkisinin
     // CPUID ve XCR0 üzerinden doğrulandığını kanıtlar; çekirdek yalnız
     // `avx2,bmi1,bmi2` ister.
-    // (2) sınır: CDF satırları `chunk`/`chunk_mut`, palet tamponu ve bit akışı
+    // (2) sınır: CDF satırları sabit boyutlu diziler, palet tamponu ve bit akışı
     // sınır denetimli dilim erişimiyle okunur/yazılır; dizinleme taşamaz.
     // (3) hizalama/takma ad: yükleme/saklama hizasız `load_u16x4/8` ve
     // `store_u16x4/8` yardımcılarıyla, ayrık `&mut` referanslar üzerinden yapılır.
     unsafe {
         if pal_sz <= 4 {
-            pal_dalga_avx2_core::<false, R, K, C>(
-                s, cells, cdf_taban, pal_tmp, pal_sz, w4, h4, stride, konum, coz,
-            );
+            pal_dalga_avx2_core::<false>(s, cdf, pal, pal_sz, w, h, stride);
         } else {
-            pal_dalga_avx2_core::<true, R, K, C>(
-                s, cells, cdf_taban, pal_tmp, pal_sz, w4, h4, stride, konum, coz,
-            );
+            pal_dalga_avx2_core::<true>(s, cdf, pal, pal_sz, w, h, stride);
         }
     }
 }
@@ -1132,40 +1095,29 @@ mod tests {
         for pal_sz in 3..=8usize {
             let nsym = pal_sz - 1;
             for count in (0..=32u16).chain(BUYUK_SAYACLAR) {
-                let mut ilk = [0u16; 8];
-                ilk.copy_from_slice(&satir(&mut d, nsym, count)[..8]);
+                let ilk: [[u16; 8]; 5] = core::array::from_fn(|_| {
+                    core::array::from_fn({
+                        let x = satir(&mut d, nsym, count);
+                        move |i| x[i]
+                    })
+                });
 
                 let mut s = MsacContext::init(&buf, false);
                 let mut cells = ilk;
                 let mut pal = [0u8; 16];
-                pal_dalga_avx2(
-                    avx2,
-                    &mut s,
-                    &mut cells,
-                    0,
-                    &mut pal,
-                    pal_sz,
-                    1,
-                    1,
-                    4,
-                    |_, _, _, _, _| (0, ()),
-                    |(), val| val as u8,
-                );
+                pal_dalga_avx2(avx2, &mut s, &mut cells, &mut pal, pal_sz, 4, 4, 4);
 
                 let mut t = MsacContext::init(&buf, false);
                 let mut beklenen = ilk;
                 let mut beklenen_pal = [0u8; 16];
-                for i in 1..7usize {
-                    for j in (i.saturating_sub(3)..=i.min(3)).rev() {
-                        let val = if pal_sz <= 4 {
-                            let x = chunk_mut::<u16, 4>(&mut beklenen, 0);
-                            decode_symbol_adapt4_avx2(avx2, &mut t, x, nsym)
-                        } else {
-                            decode_symbol_adapt8_avx2(avx2, &mut t, &mut beklenen, nsym)
-                        };
-                        beklenen_pal[j + (i - j) * 4] = val as u8;
+                dalga_gez(&mut beklenen_pal, 4, 4, 4, |c| {
+                    if pal_sz <= 4 {
+                        let x = chunk_mut::<u16, 4>(&mut beklenen[c], 0);
+                        decode_symbol_adapt4_avx2(avx2, &mut t, x, nsym)
+                    } else {
+                        decode_symbol_adapt8_avx2(avx2, &mut t, &mut beklenen[c], nsym)
                     }
-                }
+                });
                 assert_eq!(cells, beklenen, "pal_sz={pal_sz} count={count}");
                 assert_eq!(pal, beklenen_pal, "pal_sz={pal_sz} count={count}");
                 assert_eq!(

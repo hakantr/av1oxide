@@ -49,6 +49,7 @@ use crate::decode::ipred_prepare::{
     KenarSabit, chroma_edge_masks, prepare_intra_edges, prepare_intra_edges_ctx,
 };
 use crate::decode::loopfilter::LpfCtx;
+use crate::decode::palet;
 use crate::decode::probe;
 use crate::decode::refmvs::{Candidate, Mv, RefBlock, RefMvs, TileBounds, TmvsSatir, get_gmv_2d};
 use crate::decode::refmvs_tmvs::TemporalBlock;
@@ -7341,6 +7342,7 @@ fn sm_uv_flag(ctx: &BlockContext, idx: usize) -> i32 {
 
 /// `0..8` arasındaki bit kümesini artan sırayla bayt dizisine açan tablo
 /// (`PAL_KALAN[m]` düşük bayttan başlayarak `m`'nin set bitlerinin indisleri).
+#[cfg(test)]
 const PAL_KALAN: [u64; 256] = {
     let mut t = [0u64; 256];
     let mut m = 0usize;
@@ -7364,6 +7366,7 @@ const PAL_KALAN: [u64; 256] = {
 /// Eşitlik kümesi dizini (bit0: t==l, bit1: t==tl, bit2: l==tl) için seçici:
 /// bit 0..2 `e0` kaynağı, 3..5 `e1` kaynağı (0:t 1:l 2:tl 3:min 4:max),
 /// 6..7 baş uzunluğu `k`, 8.. bağlam. Olanaksız kümeler (3, 5, 6) `0` sayılır.
+#[cfg(test)]
 const PAL_SEC: [u32; 8] = {
     // (e0, e1, k, ctx)
     const fn p(e0: u32, e1: u32, k: u32, c: u32) -> u32 {
@@ -7387,7 +7390,7 @@ const PAL_SEC: [u32; 8] = {
 /// kalan renkler `PAL_KALAN` tablosuyla tek `u64` kaydırmasıyla yerleşir.
 /// Dönüş: (bağlam, satır): satırın `k`'ıncı baytı `k`'ıncı sıralı renktir;
 /// `pal_sz` sonrası baytlar sıfırdır (yalnız `0..pal_sz` kullanılır).
-#[inline(always)]
+#[cfg(test)]
 fn palet_konum(
     pal_idx: &[u8],
     base: usize,
@@ -7430,7 +7433,7 @@ fn palet_konum(
 /// İkili palet (`pal_sz == 2`) için tek konumun bağlamı ve öncelikli rengi
 /// (dav1d `decode.c:390-425`). Bağlam 1 olanaksızdır (üç ayrı komşu renk
 /// gerekir); sembol 0 öncelikli rengi, 1 öteki rengi seçer (`bit ^ p0`).
-#[inline(always)]
+#[cfg(test)]
 fn palet_konum_ikili(
     pal_idx: &[u8],
     base: usize,
@@ -8250,71 +8253,8 @@ impl<'a> Dec<'a> {
         let mut pal_tmp = core::mem::take(&mut self.scratch.pal_tmp);
         pal_tmp[0] = first;
         let cm_base = layout::CDF_m + layout::MODE_color_map + ((pl * 7 + pal_sz - 2) * 5) * 8;
-        let palette_mask = (1u16 << pal_sz) - 1;
-        let cells = cdf.cells_mut();
-        // İkili palet (dav1d `decode.c:390-425`): bağlam 1 olanaksızdır (üç ayrı
-        // komşu renk gerekir); öncelikli renk her zaman tek ve sembol 0/1 onu
-        // değiştirir, bu yüzden simge yerine ikili (bool) çözüm yeter.
-        if pal_sz == 2 {
-            for i in 1..4 * (w4 + h4) - 1 {
-                let first = i.min(w4 * 4 - 1);
-                let last = i.saturating_sub(h4 * 4 - 1);
-                let mut have_top = i > first;
-                let mut base = first + (i - first) * stride;
-                let mut j = first;
-                loop {
-                    let (ctx, p0) = palet_konum_ikili(&pal_tmp, base, stride, j > 0, have_top);
-                    let bit = msac.decode_bool_adapt(&mut cells[cm_base + ctx * 8..]) as u8;
-                    pal_tmp[base] = bit ^ p0;
-                    if j == last {
-                        break;
-                    }
-                    j -= 1;
-                    have_top = true;
-                    base = base + stride - 1;
-                }
-            }
-        } else {
-            // AVX2: dalga cephesinin tamamı tek çekirdekte, msac durumu yazmaçta
-            // (konum başına ISA seçimi ve çağrı yok).
-            let yapildi = msac.pal_dalga(
-                cells,
-                cm_base,
-                &mut pal_tmp,
-                pal_sz,
-                w4,
-                h4,
-                stride,
-                |p: &[u8], b, s, hl, ht| palet_konum(p, b, s, hl, ht, palette_mask),
-                |row: u64, k| (row >> (8 * (k & 7))) as u8,
-            );
-            // Köşegen (dalga cephesi) sırası: her konum bağlamı ve sıralı renk
-            // satırını hesaplar, simgeyi çözer, rengi yerleştirir (ara dizi yok).
-            for i in if yapildi { 1..1 } else { 1..4 * (w4 + h4) - 1 } {
-                let first = i.min(w4 * 4 - 1);
-                let last = i.saturating_sub(h4 * 4 - 1);
-                let mut have_top = i > first;
-                let mut base = first + (i - first) * stride;
-                let mut j = first;
-                loop {
-                    let (ctx, row) =
-                        palet_konum(&pal_tmp, base, stride, j > 0, have_top, palette_mask);
-                    let cdf_row = &mut cells[cm_base + usize::from(ctx) * 8..];
-                    let color_idx = if pal_sz <= 4 {
-                        msac.decode_symbol_adapt4(cdf_row, pal_sz - 1)
-                    } else {
-                        msac.decode_symbol_adapt8(cdf_row, pal_sz - 1)
-                    };
-                    pal_tmp[base] = (row >> (8 * (color_idx & 7))) as u8;
-                    if j == last {
-                        break;
-                    }
-                    j -= 1;
-                    have_top = true;
-                    base = base + stride - 1;
-                }
-            }
-        }
+        let cells = &mut cdf.cells_mut()[cm_base..cm_base + 5 * 8];
+        palet::indeksleri_coz(msac, cells, &mut pal_tmp, pal_sz, w4 * 4, h4 * 4, stride);
         let pal_dsp = self.dsp.pal();
         let (bw, bh, w, h) = (bw4 * 4, bh4 * 4, w4 * 4, h4 * 4);
         if pl == 0 {
@@ -18120,9 +18060,48 @@ mod tests {
         }
     }
 
-    /// `MsacContext::pal_dalga` (AVX2, msac durumu yazmaçta): palet indeksleri,
-    /// CDF güncellemeleri ve bit akışı durumu konum konum çözümle (skaler ve
-    /// algılanan ISA) birebir aynı.
+    /// [`palet::SIRA`] her komşu üçlüsünde ve kenarda `palet_konum` ile aynı bağlamı ve
+    /// aynı ilk `pal_sz` rengi verir.
+    #[test]
+    fn palet_sira_tablosu_konum_hesabiyla_ayni() {
+        let karsilastir = |dizin: usize, (c, row): (u8, u64), pal_sz: usize| {
+            let sira = palet::SIRA[dizin];
+            assert_eq!(
+                sira >> 24,
+                u32::from(c),
+                "bağlam: dizin {dizin:#x} pal_sz {pal_sz}"
+            );
+            for k in 0..pal_sz {
+                assert_eq!(
+                    u64::from(sira >> (3 * k)) & 7,
+                    (row >> (8 * k)) & 0xFF,
+                    "renk {k}: dizin {dizin:#x} pal_sz {pal_sz}"
+                );
+            }
+        };
+        for pal_sz in 2..=8usize {
+            let maske = (1u16 << pal_sz) - 1;
+            let n = pal_sz as u8;
+            for a in 0..n {
+                // Kenarlar: üst satırda yalnız sol, ilk sütunda yalnız üst komşu.
+                let ust_satir = palet_konum(&[a, 0], 1, 2, true, false, maske);
+                karsilastir(512 | usize::from(a) << 3, ust_satir, pal_sz);
+                let ilk_sutun = palet_konum(&[a, 0, 0], 2, 2, false, true, maske);
+                karsilastir(512 | 64 | usize::from(a), ilk_sutun, pal_sz);
+                for b in 0..n {
+                    for c in 0..n {
+                        let ic = palet_konum(&[a, b, c, 0], 3, 2, true, true, maske);
+                        let dizin = usize::from(b) | usize::from(c) << 3 | usize::from(a) << 6;
+                        karsilastir(dizin, ic, pal_sz);
+                    }
+                }
+            }
+        }
+    }
+
+    /// [`palet::indeksleri_coz`] (AVX2'de msac durumu yazmaçta): palet indeksleri,
+    /// CDF güncellemeleri ve bit akışı durumu, komşuları tampondan okuyan konum konum
+    /// çözümle (skaler ve algılanan ISA) birebir aynı.
     #[test]
     fn palet_dalga_cekirdegi_konum_konum_cozumle_ayni() {
         use crate::{cpu::CpuFlags, dsp::DspDispatch, entropy::msac::MsacIsa};
@@ -18147,7 +18126,9 @@ mod tests {
                     let (ctx, row) =
                         palet_konum(pal_tmp, base, stride, j > 0, have_top, palette_mask);
                     let cdf_row = &mut cells[usize::from(ctx) * 8..];
-                    let k = if pal_sz <= 4 {
+                    let k = if pal_sz == 2 {
+                        msac.decode_bool_adapt(cdf_row) as usize
+                    } else if pal_sz <= 4 {
                         msac.decode_symbol_adapt4(cdf_row, pal_sz - 1)
                     } else {
                         msac.decode_symbol_adapt8(cdf_row, pal_sz - 1)
@@ -18174,11 +18155,12 @@ mod tests {
             durum ^= durum << 17;
             durum
         };
-        let mut cekirdek = 0;
-        for tur in 0..600 {
-            let pal_sz = 3 + (sonraki() % 6) as usize;
-            let w4 = 1 + (sonraki() % 4) as usize;
-            let h4 = 1 + (sonraki() % 4) as usize;
+        for tur in 0..700 {
+            let pal_sz = 2 + (sonraki() % 7) as usize;
+            // Son turlar en büyük blokları (64 satır / sütun) da kapsar.
+            let ust = if tur < 600 { 4 } else { 16 };
+            let w4 = 1 + (sonraki() % ust) as usize;
+            let h4 = 1 + (sonraki() % ust) as usize;
             let stride = (w4 + (sonraki() % 2) as usize) * 4;
             let veri: Vec<u8> = (0..(sonraki() % 600) as usize)
                 .map(|_| sonraki() as u8)
@@ -18207,25 +18189,19 @@ mod tests {
                 h4,
                 stride,
             );
+            // AVX2'de yazmaçlı çekirdek gerçekten kullanılır (yedek yola düşülmez).
+            #[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+            if matches!(isa, MsacIsa::Avx2(..)) && pal_sz >= 3 {
+                let mut m = MsacContext::init_with_isa(&veri, guncelleme_yok, isa);
+                let (mut p, mut c) = (pal.clone(), cells);
+                let cdf = c.as_chunks_mut::<8>().0;
+                assert!(m.pal_dalga(cdf, &mut p, pal_sz, w4 * 4, h4 * 4, stride));
+                assert_eq!(p, beklenen.0, "tur {tur}: AVX2 çekirdeği");
+            }
             for deneme_isa in [MsacIsa::Scalar, isa] {
                 let mut m = MsacContext::init_with_isa(&veri, guncelleme_yok, deneme_isa);
                 let (mut p, mut c) = (pal.clone(), cells);
-                let palette_mask = (1u16 << pal_sz) - 1;
-                if m.pal_dalga(
-                    &mut c,
-                    0,
-                    &mut p,
-                    pal_sz,
-                    w4,
-                    h4,
-                    stride,
-                    |q: &[u8], b, s, hl, ht| palet_konum(q, b, s, hl, ht, palette_mask),
-                    |row: u64, k| (row >> (8 * (k & 7))) as u8,
-                ) {
-                    cekirdek += 1;
-                } else {
-                    konum_konum(&mut m, &mut c, &mut p, pal_sz, w4, h4, stride);
-                }
+                palet::indeksleri_coz(&mut m, &mut c, &mut p, pal_sz, w4 * 4, h4 * 4, stride);
                 assert_eq!(p, beklenen.0, "tur {tur} {deneme_isa:?}: palet indeksleri");
                 assert_eq!(c, beklenen.1, "tur {tur} {deneme_isa:?}: CDF");
                 assert_eq!(
@@ -18240,11 +18216,6 @@ mod tests {
                 );
             }
         }
-        #[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
-        if matches!(isa, MsacIsa::Avx2(..)) {
-            assert!(cekirdek > 0, "AVX2 çekirdeği hiç çalışmadı");
-        }
-        let _ = cekirdek;
     }
 
     #[test]
