@@ -50,6 +50,8 @@ pub enum Neden {
     IsaYok,
     /// Önbellekteki test bit akışı (`.cache/…` ya da depo dışı derlem) yok.
     AkisYok,
+    /// Testin çağırdığı dış araç (C derleyicisi, ffmpeg ya da kodlayıcısı) yok.
+    AracYok,
 }
 
 impl Neden {
@@ -84,6 +86,7 @@ impl Neden {
             Self::X86Degil => "x86-degil",
             Self::IsaYok => "isa-yok",
             Self::AkisYok => "akis-yok",
+            Self::AracYok => "arac-yok",
         }
     }
 }

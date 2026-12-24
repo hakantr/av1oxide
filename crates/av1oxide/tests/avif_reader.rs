@@ -14,6 +14,11 @@ use av1oxide::avif::{
 };
 use av1oxide::{BitDepth, ChromaFormat, Error};
 
+#[path = "common/on_kosul.rs"]
+#[allow(dead_code)]
+mod on_kosul;
+use on_kosul::Neden;
+
 /// Gömülü 1×1, 8-bit, 4:2:0 AV1 anahtar kare OBU yükü (`Y=190, U=128, V=128`).
 const SAMPLE_1X1_AV1_OBU: &[u8] = &[
     0x12, 0x00, 0x0A, 0x09, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7D, 0xFC, 0xC0, 0x20, 0x32, 0x17, 0x10,
@@ -94,15 +99,12 @@ fn first_ivf_packet(bytes: &[u8]) -> &[u8] {
     &bytes[44..44 + frame_size]
 }
 
-fn read_oddheight_keyframe_obu() -> Vec<u8> {
-    let candidates = [
-        "../dav1d-test-data/8-bit/features/422_oddheight.ivf",
-        "../../dav1d-test-data/8-bit/features/422_oddheight.ivf",
-    ];
-    for p in candidates {
-        if let Ok(bytes) = fs::read(p) {
-            return first_ivf_packet(&bytes).to_vec();
-        }
+/// 64×63 4:2:2 anahtar kare; akış yoksa atlama bildirilir ve 1×1 örnek döner.
+fn read_oddheight_keyframe_obu(test: &str) -> Vec<u8> {
+    let yol = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.cache/dav1d-test-data/8-bit/film_grain/422_oddheight.ivf");
+    if on_kosul::akis(test, &yol) {
+        return first_ivf_packet(&fs::read(&yol).expect("422_oddheight.ivf okunmalı")).to_vec();
     }
     SAMPLE_1X1_AV1_OBU.to_vec()
 }
@@ -779,7 +781,9 @@ fn avif_grid_2x2_single_and_multithread_parity_and_alpha() {
     assert_eq!(rgba, img_t4.to_rgba8().unwrap());
 
     // 64x63 gerçek AV1 anahtar karesinden 2x2 grid (128x126 -> 120x110 kırpılmış tuval)
-    let odd_obu = read_oddheight_keyframe_obu();
+    let odd_obu = read_oddheight_keyframe_obu(
+        "avif_reader::avif_grid_2x2_single_and_multithread_parity_and_alpha",
+    );
     if odd_obu.len() > SAMPLE_1X1_AV1_OBU.len() {
         let ftyp = make_ftyp(b"avif", &[*b"mif1"]);
         let hdlr = make_hdlr_pict();
@@ -884,6 +888,12 @@ fn avif_grid_2x2_single_and_multithread_parity_and_alpha() {
             g_t1, g_t4,
             "tek-thread ve çok-thread grid çıktısı bit-birebir aynı olmalı"
         );
+        // Tuvalin her pikseli kendi karosundan gelir (sağ / alt kenar kırpılır).
+        let karo = decode(&build_transformed_avif(
+            &odd_obu, 64, 63, None, None, None, false,
+        ))
+        .expect("tek karo çözülmeli");
+        luma_eslesir(&g_t1, &karo, "grid", |x, y| (x % 64, y % 63));
     }
 }
 
@@ -987,9 +997,31 @@ fn build_transformed_avif(
     file
 }
 
+/// `img`'nin her luma pikseli `(x, y)`, `kaynak`'ın `esle(x, y)` pikseline eşit olmalı.
+fn luma_eslesir(
+    img: &AvifImage,
+    kaynak: &AvifImage,
+    ad: &str,
+    esle: impl Fn(usize, usize) -> (usize, usize),
+) {
+    for y in 0..img.height() as usize {
+        let satir = img.y_row_u8(y).expect("8 bit luma satırı");
+        for (x, &p) in satir[..img.width() as usize].iter().enumerate() {
+            let (sx, sy) = esle(x, y);
+            assert_eq!(
+                p,
+                kaynak.y_row_u8(sy).expect("8 bit luma satırı")[sx],
+                "{ad}: hedef=({x}, {y}) kaynak=({sx}, {sy})"
+            );
+        }
+    }
+}
+
 #[test]
 fn avif_transforms_clap_irot_imir_and_budget_rejection() {
-    let odd_obu = read_oddheight_keyframe_obu();
+    let odd_obu = read_oddheight_keyframe_obu(
+        "avif_reader::avif_transforms_clap_irot_imir_and_budget_rejection",
+    );
     let (base_w, base_h) = if odd_obu.len() > SAMPLE_1X1_AV1_OBU.len() {
         (64u32, 63u32)
     } else {
@@ -999,6 +1031,16 @@ fn avif_transforms_clap_irot_imir_and_budget_rejection() {
     let base_avif = build_transformed_avif(&odd_obu, base_w, base_h, None, None, None, false);
     let base_img = decode(&base_avif).expect("temel AVIF çözülmeli");
     assert_eq!((base_img.width(), base_img.height()), (base_w, base_h));
+    let (son_x, son_y) = (base_w as usize - 1, base_h as usize - 1);
+    if base_w > 1 {
+        let ilk = base_img.y_row_u8(0).unwrap()[0];
+        assert!(
+            (0..=son_y).any(|y| base_img.y_row_u8(y).unwrap()[..=son_x]
+                .iter()
+                .any(|&p| p != ilk)),
+            "düz görüntüde dönüşüm denetimi boşa geçer"
+        );
+    }
 
     // 1. irot = 1 (90° CCW): boyut (base_h, base_w), dst(0, 0) == src(base_w - 1, 0)
     let rot90_avif = build_transformed_avif(&odd_obu, base_w, base_h, None, Some(1), None, false);
@@ -1006,41 +1048,28 @@ fn avif_transforms_clap_irot_imir_and_budget_rejection() {
     assert_eq!((rot90_info.width, rot90_info.height), (base_h, base_w));
     let rot90_img = decode(&rot90_avif).unwrap();
     assert_eq!((rot90_img.width(), rot90_img.height()), (base_h, base_w));
-    assert_eq!(
-        rot90_img.y_row_u8(0).unwrap()[0],
-        base_img.y_row_u8(0).unwrap()[(base_w - 1) as usize]
-    );
+    luma_eslesir(&rot90_img, &base_img, "irot=1", |x, y| (son_x - y, x));
 
     // 2. irot = 2 (180° CCW): boyut (base_w, base_h), dst(0, 0) == src(base_w - 1, base_h - 1)
     let rot180_avif = build_transformed_avif(&odd_obu, base_w, base_h, None, Some(2), None, false);
     let rot180_img = decode(&rot180_avif).unwrap();
-    assert_eq!(
-        rot180_img.y_row_u8(0).unwrap()[0],
-        base_img.y_row_u8((base_h - 1) as usize).unwrap()[(base_w - 1) as usize]
-    );
+    luma_eslesir(&rot180_img, &base_img, "irot=2", |x, y| {
+        (son_x - x, son_y - y)
+    });
 
     // 3. irot = 3 (270° CCW): boyut (base_h, base_w), dst(0, 0) == src(0, base_h - 1)
     let rot270_avif = build_transformed_avif(&odd_obu, base_w, base_h, None, Some(3), None, false);
     let rot270_img = decode(&rot270_avif).unwrap();
-    assert_eq!(
-        rot270_img.y_row_u8(0).unwrap()[0],
-        base_img.y_row_u8((base_h - 1) as usize).unwrap()[0]
-    );
+    luma_eslesir(&rot270_img, &base_img, "irot=3", |x, y| (y, son_y - x));
 
     // 4. imir axis = 0 (üst-alt) ve axis = 1 (sol-sağ)
     let imir0_avif = build_transformed_avif(&odd_obu, base_w, base_h, None, None, Some(0), false);
     let imir0_img = decode(&imir0_avif).unwrap();
-    assert_eq!(
-        imir0_img.y_row_u8(0).unwrap()[0],
-        base_img.y_row_u8((base_h - 1) as usize).unwrap()[0]
-    );
+    luma_eslesir(&imir0_img, &base_img, "imir=0", |x, y| (x, son_y - y));
 
     let imir1_avif = build_transformed_avif(&odd_obu, base_w, base_h, None, None, Some(1), false);
     let imir1_img = decode(&imir1_avif).unwrap();
-    assert_eq!(
-        imir1_img.y_row_u8(0).unwrap()[0],
-        base_img.y_row_u8(0).unwrap()[(base_w - 1) as usize]
-    );
+    luma_eslesir(&imir1_img, &base_img, "imir=1", |x, y| (son_x - x, y));
 
     // 5. clap kırpma (merkez 32x31 veya 1x1)
     let crop_w = (base_w / 2).max(1);
@@ -1060,6 +1089,11 @@ fn avif_transforms_clap_irot_imir_and_budget_rejection() {
     assert_eq!((clap_info.width, clap_info.height), (crop_w, crop_h));
     let clap_img = decode(&clap_avif).unwrap();
     assert_eq!((clap_img.width(), clap_img.height()), (crop_w, crop_h));
+    let (sol, ust) = (
+        ((base_w - crop_w) / 2) as usize,
+        ((base_h - crop_h) / 2) as usize,
+    );
+    luma_eslesir(&clap_img, &base_img, "clap", |x, y| (x + sol, y + ust));
 
     // 6. Bilinmeyen zorunlu (essential) ipco özelliği reddedilmeli
     let unk_avif = build_transformed_avif(&odd_obu, base_w, base_h, None, None, None, true);
@@ -1088,10 +1122,13 @@ fn avif_transforms_clap_irot_imir_and_budget_rejection() {
 
 #[test]
 fn avif_ffmpeg_cross_validation_if_available() {
-    let Ok(out) = Command::new("ffmpeg").arg("-version").output() else {
-        return;
-    };
-    if !out.status.success() {
+    const TEST: &str = "avif_reader::avif_ffmpeg_cross_validation_if_available";
+    let ffmpeg_var = Command::new("ffmpeg")
+        .arg("-version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !ffmpeg_var {
+        on_kosul::eksik(TEST, Neden::AracYok, "ffmpeg çalışmıyor");
         return;
     }
 
@@ -1120,10 +1157,8 @@ fn avif_ffmpeg_cross_validation_if_available() {
         .arg(&avif_path)
         .status();
 
-    if let Ok(st) = status
-        && st.success()
-        && let Ok(bytes) = fs::read(&avif_path)
-    {
+    if status.is_ok_and(|st| st.success()) {
+        let bytes = fs::read(&avif_path).expect("ffmpeg çıktısı okunmalı");
         assert!(probe(&bytes));
         let info = parse_info(&bytes).expect("ffmpeg AVIF parse_info başarılı olmalı");
         assert_eq!((info.width, info.height), (32, 32));
@@ -1132,6 +1167,8 @@ fn avif_ffmpeg_cross_validation_if_available() {
         assert_eq!(rgb.pixels.len(), 32 * 32 * 3);
         let rgba = decode_rgba8(&bytes).expect("ffmpeg AVIF decode_rgba8 başarılı olmalı");
         assert_eq!(rgba.pixels.len(), 32 * 32 * 4);
+    } else {
+        on_kosul::eksik(TEST, Neden::AracYok, "ffmpeg libaom-av1 ile kodlayamadı");
     }
 
     let _ = fs::remove_dir_all(&work_dir);
@@ -2091,7 +2128,9 @@ fn avif_shared_budget_cmin_grid_alpha_gainmap_color_and_sequence() {
     //    Tekil bir karo çözümü minimum bütçeye sığarken, 2x2 grid + tuval + alfa toplamı
     //    hem tek iş parçacıklı (`n_threads = 1`) hem paralel (`n_threads = 4`) kipte `BudgetExceeded`
     //    döndürmelidir.
-    let tile_obu = read_oddheight_keyframe_obu();
+    let tile_obu = read_oddheight_keyframe_obu(
+        "avif_reader::avif_shared_budget_cmin_grid_alpha_gainmap_color_and_sequence",
+    );
     let (tile_w, tile_h) = if tile_obu.len() > SAMPLE_1X1_AV1_OBU.len() {
         (64u32, 63u32)
     } else {

@@ -394,8 +394,10 @@ fn build_rich_avif_with_iref_grpl_tmap_and_props() -> Vec<u8> {
     ipma_b.push(5);
     ipma_b.extend_from_slice(&[1, 2, 0x80 | 3, 4, 5]);
     ipma_b.extend_from_slice(&2u16.to_be_bytes());
-    ipma_b.push(4);
-    ipma_b.extend_from_slice(&[1, 2, 0x80 | 3, 4]);
+    // Kazanç haritası taban görüntüyle aynı `pasp`'ı taşır; yoksa dosya reddedilir ve tarama boşa
+    // geçer. `tmap` öğesine ise doğrudan `pasp` bağlanamaz.
+    ipma_b.push(5);
+    ipma_b.extend_from_slice(&[1, 2, 0x80 | 3, 4, 5]);
     ipma_b.extend_from_slice(&3u16.to_be_bytes());
     ipma_b.push(3);
     ipma_b.extend_from_slice(&[1, 2, 4]);
@@ -462,7 +464,9 @@ fn build_rich_avif_with_iref_grpl_tmap_and_props() -> Vec<u8> {
     [ftyp.as_slice(), meta.as_slice()].concat()
 }
 
-fn check_threshold_sweep(label: &str, data: &[u8]) {
+/// Eşik taraması. Dosya boyu + 16 MB ile de açılmayan dosyada tarama yapılmaz, `false` döner.
+#[must_use]
+fn check_threshold_sweep(label: &str, data: &[u8]) -> bool {
     let mut lo = data.len();
     let mut hi = data.len().saturating_add(16 * 1024 * 1024);
     let probe = |budget: usize| -> (bool, usize, usize) {
@@ -483,7 +487,7 @@ fn check_threshold_sweep(label: &str, data: &[u8]) {
         "{label}: hi={hi} peak={peak_hi} largest={largest_hi}"
     );
     if !ok_hi {
-        return;
+        return false;
     }
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
@@ -530,6 +534,7 @@ fn check_threshold_sweep(label: &str, data: &[u8]) {
         );
         drop(res);
     }
+    true
 }
 
 /// `6.I.1` (`P2-2`): Sentetik (`iref`/`grpl`/`tmap`/`ipma`, `cmin` `zlib`/`deflate`/`gzip`,
@@ -539,10 +544,16 @@ fn check_threshold_sweep(label: &str, data: &[u8]) {
 #[test]
 fn with_config_strict_threshold_sweep_never_exceeds_allocation_limit() {
     let synth_simple = build_padded_avif(1_235, None);
-    check_threshold_sweep("synthetic_1235", &synth_simple);
+    assert!(
+        check_threshold_sweep("synthetic_1235", &synth_simple),
+        "synthetic_1235 açılmadı"
+    );
 
     let synth_rich = build_rich_avif_with_iref_grpl_tmap_and_props();
-    check_threshold_sweep("synthetic_rich_iref_grpl_tmap", &synth_rich);
+    assert!(
+        check_threshold_sweep("synthetic_rich_iref_grpl_tmap", &synth_rich),
+        "synthetic_rich_iref_grpl_tmap açılmadı"
+    );
 
     // 1. Sentetik `cmin` (`zlib`, `deflate`, `gzip`) AVIF üzerinde hem `limit = 4096`
     //    (`InflateState` ~43 KiB ayrılmadan önce reddedilmeli!) hem de ikili-arama `hi` eşiği taraması.
@@ -626,7 +637,7 @@ fn with_config_strict_threshold_sweep_never_exceeds_allocation_limit() {
             "{label} limit=4096: ok={} peak={peak_4k} max={max_4k}",
             res_4k.is_ok()
         );
-        check_threshold_sweep(label, &cmin_avif);
+        assert!(check_threshold_sweep(label, &cmin_avif), "{label} açılmadı");
     }
 
     // 2. `AvifDecoder::with_config` + `read_image` uçtan uca ikili-arama eşiği (`hi-16..=hi+32`).
@@ -827,6 +838,7 @@ fn with_config_strict_threshold_sweep_never_exceeds_allocation_limit() {
         .collect();
     entries.sort();
 
+    let mut taranmayan = Vec::new();
     for path in &entries {
         let name = path.file_name().unwrap().to_string_lossy();
         let data = std::fs::read(path).expect("read avif");
@@ -849,8 +861,11 @@ fn with_config_strict_threshold_sweep_never_exceeds_allocation_limit() {
             drop(res_2275);
             check_seq_sweep("colors-animated-8bpc.avif", &data);
         }
-        check_threshold_sweep(&name, &data);
+        if !check_threshold_sweep(&name, &data) {
+            taranmayan.push(name.into_owned());
+        }
     }
+    println!("eşik taraması yapılmayan (açılmayan) dosyalar: {taranmayan:?}");
     assert!(
         entries.len() >= 50,
         "izinli libavif korpusunda en az 50 .avif dosyası taranmalı, taranan: {}",
