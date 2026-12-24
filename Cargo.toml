@@ -56,8 +56,12 @@ lto = "thin"
 # üretiyordu. codegen-units = 1 ile 8 bit akışlarda komut sayısı bu tür
 # değişikliklerden bağımsız ve birebir sabittir (bkz. av1oxide_planlar kaydı, D1).
 codegen-units = 1
-strip = "none"
+# Sembol tablosu kalır (testler `nm` ve `objdump` ile okur). Standart kitaplığın hata ayıklama
+# bölümleri ve macOS bağlayıcısının yazdığı nesne dosyası yolları silinir.
+strip = "debuginfo"
 incremental = false
+# Derleme makinesinin mutlak yolları (panik iletileri, hata ayıklama bilgisi) ikiliye yazılmaz.
+trim-paths = "all"
 
 [profile.robust]
 inherits = "release"
@@ -68,3 +72,5 @@ debug-assertions = true
 inherits = "release"
 debug = 1
 strip = "none"
+# Profil araçları kaynak satırını yerel yoldan açar.
+trim-paths = "none"
