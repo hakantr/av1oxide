@@ -21,6 +21,32 @@ use super::*;
 use crate::decode::loopfilter::LfLvlAll;
 use core::sync::atomic::AtomicBool;
 
+/// `decode_coefs` sabitleri tablosu, `[seg_id][plane]`: başlık alanları ve karenin dequant
+/// değerleri. Dequant karo içinde değişirse [`Dec::dq_koy`] yeniler.
+fn katsayi_env_tablosu(hdr: &FrameHeader, s: &KareSabit) -> [[CoefEnv; 3]; 8] {
+    let seg = &hdr.segmentation;
+    let quant = &hdr.quant;
+    let qm = if quant.qm {
+        [quant.qm_y, quant.qm_u, quant.qm_v]
+    } else {
+        [QM_YOK; 3]
+    };
+    core::array::from_fn(|seg_id| {
+        core::array::from_fn(|plane| CoefEnv {
+            lossless: seg.lossless[seg_id],
+            reduced_txtp: hdr.reduced_txtp_set,
+            seg_qidx: seg.qidx[seg_id],
+            bit_depth: s.bd,
+            ss_ver: s.ss_ver != 0,
+            ss_hor: s.ss_hor != 0,
+            inter: false,
+            txtp_hint: 0,
+            dq: s.frame_dq[seg_id][plane],
+            qm_level: qm[plane],
+        })
+    })
+}
+
 /// Kare boyunca değişmeyen türetilmiş değerler (dav1d `f->` sabitleri): kopyalanır, kilitsiz
 /// paylaşılır.
 #[derive(Clone, Copy)]
@@ -226,6 +252,7 @@ impl<'a> Dec<'a> {
             lr_counts,
             dq: s.frame_dq,
             frame_dq: s.frame_dq,
+            katsayi_env: katsayi_env_tablosu(hdr, &s),
             cdef_idx: [-1; 4],
             scratch,
             segmap,

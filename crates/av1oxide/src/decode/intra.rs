@@ -40,7 +40,7 @@
 use crate::bitstream::SequenceHeader;
 use crate::bitstream::frame_header::{FrameHeader, FrameType, SegmentationData, TxfmMode};
 use crate::decode::cdef::cdef_idx_slot;
-use crate::decode::coef::{CoefEnv, decode_coefs};
+use crate::decode::coef::{CoefEnv, QM_YOK, decode_coefs};
 use crate::decode::edge_tree::{
     EDGE_ALL_LEFT_HAS_BOTTOM, EDGE_ALL_TOP_HAS_RIGHT, EDGE_ALL_TR_AND_BL,
     EDGE_I444_LEFT_HAS_BOTTOM, EDGE_I444_TOP_HAS_RIGHT, EdgeTree, NodeId,
@@ -3786,8 +3786,11 @@ struct Dec<'a> {
     lr: Option<crate::decode::lr::LrState>,
     /// LR sözdizimi sayaçları (tanılama).
     lr_counts: crate::decode::lr::LrSyntaxCounts,
+    /// Geçerli kuantalama tablosu; yalnız [`Dec::dq_koy`] ile değişir (`katsayi_env` ondan türer).
     dq: [[[u16; 2]; 3]; 8],
     frame_dq: [[[u16; 2]; 3]; 8],
+    /// `decode_coefs` sabitleri, `[seg_id][plane]`.
+    katsayi_env: [[CoefEnv; 3]; 8],
     cdef_idx: [i32; 4],
     scratch: Scratch,
     segmap: Vec<u8>,
@@ -5055,7 +5058,7 @@ impl<'a> Dec<'a> {
             MsacContext::init_with_isa(data, self.hdr.disable_cdf_update, self.dsp.msac_isa());
         self.last_qidx = i32::from(self.hdr.quant.yac);
         self.last_delta_lf = [0; 4];
-        self.dq = self.frame_dq;
+        self.dq_koy(self.frame_dq);
         let row_start_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row]);
         let row_end_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row + 1])
             .min((self.bh + self.sb_step - 1) >> self.sb_shift);
@@ -5883,18 +5886,20 @@ impl<'a> Dec<'a> {
                 }
             }
             if self.last_qidx == i32::from(self.hdr.quant.yac) {
-                self.dq = self.frame_dq;
+                self.dq_koy(self.frame_dq);
             } else if self.last_qidx != prev_qidx {
+                let mut dq = self.dq;
                 init_quant_tables(
                     self.hdr,
                     self.last_qidx,
-                    &mut self.dq,
+                    &mut dq,
                     match self.bd {
                         BitDepth::Eight => 0,
                         BitDepth::Ten => 1,
                         BitDepth::Twelve => 2,
                     },
                 );
+                self.dq_koy(dq);
             }
             let _ = prev_delta_lf;
             if self.last_qidx != prev_qidx {
@@ -6331,19 +6336,18 @@ impl<'a> Dec<'a> {
     }
 }
 
-struct TxLoopCtx<'a> {
-    env: CoefEnv<'a>,
-    tx_size: TxSize,
-    /// `bs`, `y_mode_nofilt`, `uv_mode`, `tx` 32 bit tutulur: 4'e hizalı `u8` alanın
-    /// yazılması 1 bayt, okunması (LLVM genişletmesi) 4 baytlıktır; saklama okumaya
-    /// iletilemez ve her dönüşüm bloğu saklamanın önbelleğe inmesini bekler.
+/// Bir düzlemin dönüşüm bloklarında ortak olan çağrı bağlamı.
+///
+/// Alanlar 32 bit tutulur: 4'e hizalı `u8` alanın yazılması 1 bayt, okunması (LLVM
+/// genişletmesi) 4 baytlıktır; saklama okumaya iletilemez ve her dönüşüm bloğu
+/// saklamanın önbelleğe inmesini bekler.
+struct TxLoopCtx {
+    seg_id: u32,
     bs: u32,
-    y_mode_nofilt: u32,
-    uv_mode: u32,
-    plane: usize,
+    /// Lumada `y_mode_nofilt`, kromada `uv_mode`.
+    mode: u32,
+    plane: u32,
     tx: u32,
-    txw: usize,
-    txh: usize,
 }
 
 impl<'a> Dec<'a> {
@@ -6376,6 +6380,7 @@ impl<'a> Dec<'a> {
         intra_edge_flags: u8,
         b: &Av1Block,
     ) -> Result<()> {
+        debug_assert!(b.intra, "katsayi_env intra yolu için kurulur");
         if dsp_trace().frame_ok(self.frame_no) || probe::enabled() {
             self.recon_b_intra_tani(msac, cdf, bs, intra_edge_flags, b)
         } else {
@@ -6435,34 +6440,12 @@ impl<'a> Dec<'a> {
         let bitdepth_max = bd.max_sample() as u16;
         let intra_edge_filter_flag = i32::from(self.seq.intra_edge_filter) << 10;
         let ipred = self.bdsp.ipred();
-        let seg_id = usize::from(b.seg_id);
-        let dq_seg = self.dq[seg_id];
         let y_mode_nofilt = if b.y_mode == FILTER_PRED {
             t::FILTER_MODE_TO_Y_MODE[b.y_angle.clamp(0, 4) as usize]
         } else {
             b.y_mode
         };
         let fast_tx = !b.skip;
-        let env_base = CoefEnv {
-            lossless: self.hdr.segmentation.lossless[seg_id],
-            reduced_txtp: self.hdr.reduced_txtp_set,
-            seg_qidx: self.hdr.segmentation.qidx[seg_id],
-            bit_depth: bd,
-            ss_ver: ss_ver != 0,
-            ss_hor: ss_hor != 0,
-            dq: &dq_seg,
-            qm: if self.hdr.quant.qm {
-                Some(crate::decode::coef::QmSel {
-                    level: self.hdr.quant.qm_y,
-                    class: 0,
-                    tx: b.tx,
-                })
-            } else {
-                None
-            },
-            inter: !b.intra,
-            txtp_hint: 0,
-        };
 
         // --- luma: tek dönüşüm ----------------------------------------------
         let y_stride = self.pic.stride[0];
@@ -6507,16 +6490,11 @@ impl<'a> Dec<'a> {
         );
         if fast_tx {
             let tx_ctx_y = TxLoopCtx {
-                env: env_base,
-                tx_size: TxSize::from_index(usize::from(b.tx))
-                    .ok_or(Error::InvalidData("geçersiz tx boyutu"))?,
+                seg_id: u32::from(b.seg_id),
                 bs: u32::from(bs),
-                y_mode_nofilt: u32::from(y_mode_nofilt),
-                uv_mode: u32::from(b.uv_mode),
+                mode: u32::from(y_mode_nofilt),
                 plane: 0,
                 tx: u32::from(b.tx),
-                txw,
-                txh,
             };
             self.decode_tx_coefs_fast(msac, cdf, &tx_ctx_y, dst_off, bx0, by0)?;
         }
@@ -6604,31 +6582,11 @@ impl<'a> Dec<'a> {
                 }
                 if fast_tx {
                     let tx_ctx_uv = TxLoopCtx {
-                        env: CoefEnv {
-                            qm: if self.hdr.quant.qm {
-                                Some(crate::decode::coef::QmSel {
-                                    level: if pl == 0 {
-                                        self.hdr.quant.qm_u
-                                    } else {
-                                        self.hdr.quant.qm_v
-                                    },
-                                    class: 1,
-                                    tx: b.uvtx,
-                                })
-                            } else {
-                                None
-                            },
-                            ..env_base
-                        },
-                        tx_size: TxSize::from_index(usize::from(b.uvtx))
-                            .ok_or(Error::InvalidData("geçersiz tx boyutu"))?,
+                        seg_id: u32::from(b.seg_id),
                         bs: u32::from(bs),
-                        y_mode_nofilt: u32::from(y_mode_nofilt),
-                        uv_mode: u32::from(b.uv_mode),
-                        plane: 1 + pl,
+                        mode: u32::from(b.uv_mode),
+                        plane: 1 + pl as u32,
                         tx: u32::from(b.uvtx),
-                        txw: uv_txw,
-                        txh: uv_txh,
                     };
                     self.decode_tx_coefs_fast(msac, cdf, &tx_ctx_uv, dst_off, bx0, by0)?;
                 }
@@ -6718,50 +6676,12 @@ impl<'a> Dec<'a> {
         let bw = self.bw;
         let bh = self.bh;
         let bd = self.bd;
-        let seg_id = usize::from(b.seg_id);
-        let dq_seg = self.dq[seg_id];
         let y_mode_nofilt = if b.y_mode == FILTER_PRED {
             t::FILTER_MODE_TO_Y_MODE[b.y_angle.clamp(0, 4) as usize]
         } else {
             b.y_mode
         };
         let fast_tx = !b.skip && !trace_frame_ok && !probe_on;
-        let tx_size_y = if fast_tx {
-            Some(
-                TxSize::from_index(usize::from(b.tx))
-                    .ok_or(Error::InvalidData("geçersiz tx boyutu"))?,
-            )
-        } else {
-            None
-        };
-        let tx_size_uv = if fast_tx && has_chroma {
-            Some(
-                TxSize::from_index(usize::from(b.uvtx))
-                    .ok_or(Error::InvalidData("geçersiz tx boyutu"))?,
-            )
-        } else {
-            None
-        };
-        let env_base = CoefEnv {
-            lossless: self.hdr.segmentation.lossless[seg_id],
-            reduced_txtp: self.hdr.reduced_txtp_set,
-            seg_qidx: self.hdr.segmentation.qidx[seg_id],
-            bit_depth: bd,
-            ss_ver: ss_ver != 0,
-            ss_hor: ss_hor != 0,
-            dq: &dq_seg,
-            qm: if self.hdr.quant.qm {
-                Some(crate::decode::coef::QmSel {
-                    level: self.hdr.quant.qm_y,
-                    class: 0,
-                    tx: b.tx,
-                })
-            } else {
-                None
-            },
-            inter: !b.intra,
-            txtp_hint: 0,
-        };
 
         // --- luma ----------------------------------------------------------
         // --- luma + kroma: dav1d parça (chunk) düzeni -----------------------
@@ -6787,15 +6707,11 @@ impl<'a> Dec<'a> {
             bd,
         };
         let tx_ctx_y = TxLoopCtx {
-            env: env_base,
-            tx_size: tx_size_y.unwrap_or(TxSize::Tx4x4),
+            seg_id: u32::from(b.seg_id),
             bs: u32::from(bs),
-            y_mode_nofilt: u32::from(y_mode_nofilt),
-            uv_mode: u32::from(b.uv_mode),
+            mode: u32::from(y_mode_nofilt),
             plane: 0,
             tx: u32::from(b.tx),
-            txw,
-            txh,
         };
         let sm_uv = sm_uv_flag(&self.blocks.above[self.above_base + ai], cbx4)
             | sm_uv_flag(&self.blocks.left, cby4);
@@ -7045,32 +6961,12 @@ impl<'a> Dec<'a> {
                         if !has_pred && b.skip && !probe_on {
                             continue;
                         }
-                        let env_uv = CoefEnv {
-                            qm: if self.hdr.quant.qm {
-                                Some(crate::decode::coef::QmSel {
-                                    level: if pl == 0 {
-                                        self.hdr.quant.qm_u
-                                    } else {
-                                        self.hdr.quant.qm_v
-                                    },
-                                    class: 1,
-                                    tx: b.uvtx,
-                                })
-                            } else {
-                                None
-                            },
-                            ..env_base
-                        };
                         let tx_ctx_uv = TxLoopCtx {
-                            env: env_uv,
-                            tx_size: tx_size_uv.unwrap_or(TxSize::Tx4x4),
+                            seg_id: u32::from(b.seg_id),
                             bs: u32::from(bs),
-                            y_mode_nofilt: u32::from(y_mode_nofilt),
-                            uv_mode: u32::from(b.uv_mode),
-                            plane: 1 + pl,
+                            mode: u32::from(b.uv_mode),
+                            plane: 1 + pl as u32,
                             tx: u32::from(b.uvtx),
-                            txw: uv_txw,
-                            txh: uv_txh,
                         };
                         let mut y = init_y >> ss_ver;
                         // `tbx`/`tby` = `self.bx`/`self.by` (bkz. luma döngüsü).
@@ -7769,7 +7665,7 @@ impl<'a> Dec<'a> {
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
-        ctx: &TxLoopCtx<'_>,
+        ctx: &TxLoopCtx,
         dst_off: usize,
         bx: usize,
         by: usize,
@@ -7780,22 +7676,19 @@ impl<'a> Dec<'a> {
         let bx4 = bx & 31;
         let by4 = by & 31;
         let ai = bx >> 5;
-        let plane = ctx.plane;
+        let plane = ctx.plane as usize;
         let chroma = plane != 0;
+        let t_dim = &t::TXFM_DIMENSIONS[ctx.tx as usize];
+        let (txw, txh) = (usize::from(t_dim[0]), usize::from(t_dim[1]));
         let (ctw, cth, cbx4, cby4) = if chroma {
             (
-                ctx.txw.min((self.bw - bx + self.ss_hor) >> self.ss_hor),
-                ctx.txh.min((self.bh - by + self.ss_ver) >> self.ss_ver),
+                txw.min((self.bw - bx + self.ss_hor) >> self.ss_hor),
+                txh.min((self.bh - by + self.ss_ver) >> self.ss_ver),
                 chroma_ctx4(bx4, self.ss_hor),
                 chroma_ctx4(by4, self.ss_ver),
             )
         } else {
-            (
-                ctx.txw.min(self.bw - bx),
-                ctx.txh.min(self.bh - by),
-                bx4,
-                by4,
-            )
+            (txw.min(self.bw - bx), txh.min(self.bh - by), bx4, by4)
         };
         let (a, l): (&[u8], &[u8]) = if chroma {
             let pl = plane - 1;
@@ -7811,17 +7704,20 @@ impl<'a> Dec<'a> {
         };
         #[cfg(feature = "msac-trace")]
         crate::trace::mark("tx", plane as i32, bx as i32, by as i32, ctx.tx as i32);
+        debug_assert_eq!(
+            self.katsayi_env[ctx.seg_id as usize][plane].dq, self.dq[ctx.seg_id as usize][plane],
+            "katsayi_env eskimiş"
+        );
         let result = crate::dsp::profil_olc!(
             KatsayiCozme,
             decode_coefs(
                 msac,
                 cdf,
-                &ctx.env,
+                &self.katsayi_env[ctx.seg_id as usize][plane],
                 ctx.tx as u8,
                 ctx.bs as u8,
-                ctx.y_mode_nofilt as u8,
-                ctx.uv_mode as u8,
-                plane,
+                ctx.mode as u8,
+                chroma,
                 a,
                 l,
                 &mut self.scratch.cf,
@@ -7846,10 +7742,13 @@ impl<'a> Dec<'a> {
             fill_small(&mut self.blocks.left.lcoef, by4, cth, res_ctx);
         }
         if eob >= 0 {
+            let Some(tx_size) = TxSize::from_index(ctx.tx as usize) else {
+                return Err(Error::InvalidData("geçersiz tx boyutu"));
+            };
             let Some(tx_type) = TxType::from_index(usize::from(result.txtp)) else {
                 return Err(Error::InvalidData("geçersiz tx türü"));
             };
-            let itx = self.bdsp.itx().itxfm_add[ctx.tx_size.index()][tx_type.index()];
+            let itx = self.bdsp.itx().itxfm_add[tx_size.index()][tx_type.index()];
             let stride = self.pic.stride[plane];
             let dst = &mut self.pic.data[plane];
             crate::dsp::profil_olc!(
@@ -7859,13 +7758,23 @@ impl<'a> Dec<'a> {
                     stride,
                     &mut self.scratch.cf,
                     eob as usize,
-                    ctx.tx_size,
+                    tx_size,
                     tx_type,
                     self.bd,
                 )
             );
         }
         Ok(())
+    }
+
+    /// Kuantalama tablosunu değiştirir ve `katsayi_env`'in ondan türeyen alanını yeniler.
+    fn dq_koy(&mut self, dq: [[[u16; 2]; 3]; 8]) {
+        self.dq = dq;
+        for (env, dq) in self.katsayi_env.iter_mut().zip(&dq) {
+            for (env, dq) in env.iter_mut().zip(dq) {
+                env.dq = *dq;
+            }
+        }
     }
 
     /// Tek bir tx bloğunun katsayılarını çözer, dequant eder ve itx uygular.
@@ -7971,31 +7880,7 @@ impl<'a> Dec<'a> {
             }
             return Ok(());
         }
-        let seg_id = usize::from(b.seg_id);
-        let env = CoefEnv {
-            lossless: self.hdr.segmentation.lossless[seg_id],
-            reduced_txtp: self.hdr.reduced_txtp_set,
-            seg_qidx: self.hdr.segmentation.qidx[seg_id],
-            bit_depth: self.bd,
-            ss_ver: self.ss_ver != 0,
-            ss_hor: self.ss_hor != 0,
-            dq: &self.dq[seg_id],
-            qm: if self.hdr.quant.qm {
-                Some(crate::decode::coef::QmSel {
-                    level: match plane {
-                        0 => self.hdr.quant.qm_y,
-                        1 => self.hdr.quant.qm_u,
-                        _ => self.hdr.quant.qm_v,
-                    },
-                    class: usize::from(plane != 0),
-                    tx,
-                })
-            } else {
-                None
-            },
-            inter: !b.intra,
-            txtp_hint: 0,
-        };
+        let env = self.katsayi_env[usize::from(b.seg_id)][plane];
         let y_mode_nofilt = if b.y_mode == FILTER_PRED {
             t::FILTER_MODE_TO_Y_MODE[b.y_angle.clamp(0, 4) as usize]
         } else {
@@ -8023,9 +7908,8 @@ impl<'a> Dec<'a> {
                 &env,
                 tx,
                 bs,
-                y_mode_nofilt,
-                b.uv_mode,
-                plane,
+                if chroma { b.uv_mode } else { y_mode_nofilt },
+                chroma,
                 a,
                 l,
                 &mut self.scratch.cf,
@@ -9095,48 +8979,12 @@ impl<'a> Dec<'a> {
         let tx_split = b.tx_split;
         let bx0 = self.bx;
         let by0 = self.by;
-        // Katsayı çevresi blok ve düzlem başına bir kez (yaprak başına `hdr` okumaları
-        // ve segment dizin denetimleri yerine); yaprakta yalnız `qm.tx` ve kroma
-        // `txtp_hint` yamalanır.
-        let seg_id = usize::from(b.seg_id);
-        let dq_seg = self.dq[seg_id];
-        let env_y = CoefEnv {
-            lossless: self.hdr.segmentation.lossless[seg_id],
-            reduced_txtp: self.hdr.reduced_txtp_set,
-            seg_qidx: self.hdr.segmentation.qidx[seg_id],
-            bit_depth: self.bd,
-            ss_ver: ss_ver != 0,
-            ss_hor: ss_hor != 0,
-            dq: &dq_seg,
-            qm: if self.hdr.quant.qm {
-                Some(crate::decode::coef::QmSel {
-                    level: self.hdr.quant.qm_y,
-                    class: 0,
-                    tx: 0,
-                })
-            } else {
-                None
-            },
-            inter: true,
-            txtp_hint: 0,
-        };
-        let env_kroma = |level: u8| CoefEnv {
-            qm: env_y.qm.map(|_| crate::decode::coef::QmSel {
-                level,
-                class: 1,
-                tx: 0,
-            }),
-            ..env_y
-        };
-        // Yaprak, düzlemin çevresini yerinde yamalar (`qm.tx`, `txtp_hint`); kopya
-        // alınmaz. Kopya, çevreyi alan alan kuran saklamaların hemen ardından onları
-        // kapsayan 16 baytlık yüklemelerle okunuyor ve saklamalar yazılana dek
-        // bekliyordu.
-        let mut envler = [
-            env_y,
-            env_kroma(self.hdr.quant.qm_u),
-            env_kroma(self.hdr.quant.qm_v),
-        ];
+        // Katsayı çevresi blok başına bir kez kopyalanır; yaprakta yalnız kroma `txtp_hint`
+        // yamalanır.
+        let mut envler = self.katsayi_env[usize::from(b.seg_id)];
+        for env in &mut envler {
+            env.inter = true;
+        }
 
         // `txtp_map` yalnız kroma varken okunur (`recon_tmpl.c:795-801`);
         // her `[init_y..sub_h4, init_x..sub_w4]` alt-bloğunda luma `read_coef_tree`
@@ -9228,7 +9076,7 @@ impl<'a> Dec<'a> {
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
-        env: &mut CoefEnv<'_>,
+        env: &mut CoefEnv,
         bs: u8,
         b: &Av1Block,
         ytx: u8,
@@ -9452,7 +9300,7 @@ impl<'a> Dec<'a> {
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
-        env: &mut CoefEnv<'_>,
+        env: &mut CoefEnv,
         bs: u8,
         b: &Av1Block,
         plane: usize,
@@ -9475,9 +9323,6 @@ impl<'a> Dec<'a> {
         let txw = usize::from(t_dim[0]);
         let txh = usize::from(t_dim[1]);
         env.txtp_hint = txtp_hint;
-        if let Some(q) = env.qm.as_mut() {
-            q.tx = tx;
-        }
         let (a, l): (&[u8], &[u8]) = if chroma {
             let pl = plane - 1;
             (
@@ -9498,9 +9343,8 @@ impl<'a> Dec<'a> {
                 env,
                 tx,
                 bs,
-                b.y_mode,
-                b.uv_mode,
-                plane,
+                if chroma { b.uv_mode } else { b.y_mode },
+                chroma,
                 a,
                 l,
                 &mut self.scratch.cf,
@@ -16501,7 +16345,7 @@ fn decode_tiles_parallel(
                 tdec.last_qidx = c.last_qidx;
                 tdec.last_delta_lf = c.last_delta_lf;
                 tdec.lflvl = c.lflvl;
-                tdec.dq = c.dq;
+                tdec.dq_koy(c.dq);
                 tdec.cdef_idx = c.cdef_idx;
                 tdec.pal = c.pal;
                 tdec.tape = c.tape;

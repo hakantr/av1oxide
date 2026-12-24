@@ -43,9 +43,10 @@ pub(crate) struct CoefResult {
     pub res_ctx: u8,
 }
 
-/// `decode_coefs` çevre sabitleri (kare ve blok düzeyinden).
-#[derive(Clone, Copy)]
-pub(crate) struct CoefEnv<'a> {
+/// `decode_coefs` çevre sabitleri. Segment ve düzlem başına bir kez kurulur (`Dec::katsayi_env`);
+/// blok başına değişen tek alanlar inter yaprağın yamaladığı `inter` ve `txtp_hint`'tir.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CoefEnv {
     /// `segmentation.lossless[seg_id]`.
     pub lossless: bool,
     /// `reduced_txtp_set`.
@@ -58,10 +59,6 @@ pub(crate) struct CoefEnv<'a> {
     pub ss_ver: bool,
     /// 4:2:0/4:2:2 yatay alt örnekleme.
     pub ss_hor: bool,
-    /// Blok segmenti için dequant tablosu: `[plane][{dc, ac}]`.
-    pub dq: &'a [[u16; 2]; 3],
-    /// Kuantizasyon matrisi seçimi (varsa; `txtp < IDTX` ve qm etkin).
-    pub qm: Option<QmSel>,
     /// Inter (intrabc) katsayı yolu: tx türü CDF'den okunur
     /// (`recon_tmpl.c:376-412`, `intra = 0`).
     pub inter: bool,
@@ -69,70 +66,64 @@ pub(crate) struct CoefEnv<'a> {
     ///
     /// Yalnız `inter && chroma` iken okunur; diğer yollarda 0.
     pub txtp_hint: u8,
+    /// Segment ve düzlemin dequant çifti: `{dc, ac}`.
+    pub dq: [u16; 2],
+    /// `qm_y`/`qm_u`/`qm_v` (0–14); [`QM_YOK`] ve üstü = matris yok.
+    pub qm_level: u8,
 }
 
-/// Kuantizasyon matrisi seçimi (seviye + sınıf + tx boyutu).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct QmSel {
-    /// `qm_y`/`qm_u`/`qm_v` (0–15; 15 = matris yok).
-    pub level: u8,
-    /// 0 = luma, 1 = chroma (`dav1d_qm_tbl[..][class]`).
-    pub class: usize,
-    /// Dikdörtgen tx boyutu indeksi (0–18).
-    pub tx: u8,
-}
+/// Kuantizasyon matrisi kullanılmıyor (`qm_*` düzeyi 15 ya da `using_qmatrix = 0`).
+pub(crate) const QM_YOK: u8 = 15;
 
-impl QmSel {
-    /// Matris dilimi; seviye 15 ise `None`.
-    fn slice(self) -> Option<&'static [u8]> {
-        if self.level >= 15 {
-            return None;
-        }
-        let q = usize::from(self.level);
-        let c = self.class.min(1);
-        let base = match self.tx {
-            0 => 0,
-            1 => 4,
-            2 => 9,
-            3 | 4 | 11 | 12 => 13,
-            5 => 3,
-            6 => 1,
-            7 => 8,
-            8 => 5,
-            9 => 12,
-            10 => 10,
-            13 => 7,
-            14 => 2,
-            15 => 11,
-            16 => 6,
-            // dav1d `qm.c:4699-4711`: tablo ataması **ters**tir (katsayılar
-            // transpoze saklanır) ve 64'lük boyutlar 32'lik tabloyu devralır:
-            //   RTX_16X64 = RTX_16X32 = qm_tbl_32x16,
-            //   RTX_64X16 = RTX_32X16 = qm_tbl_16x32.
-            // T30'a kadar 17/18 `10`/`12` kardeşleriyle aynı tabloya
-            // düşüyordu; QM açık karelerde 16x64/64x16 katsayıları yanlış
-            // ölçekleniyordu.
-            17 => 12,
-            18 => 10,
-            _ => 13,
-        };
-        Some(match base {
-            0 => &t::QM_4X4[q][c],
-            1 => &t::QM_4X8[q][c],
-            2 => &t::QM_4X16[q][c],
-            3 => &t::QM_8X4[q][c],
-            4 => &t::QM_8X8[q][c],
-            5 => &t::QM_8X16[q][c],
-            6 => &t::QM_8X32[q][c],
-            7 => &t::QM_16X4[q][c],
-            8 => &t::QM_16X8[q][c],
-            9 => &t::QM_16X16[q][c],
-            10 => &t::QM_16X32[q][c],
-            11 => &t::QM_32X8[q][c],
-            12 => &t::QM_32X16[q][c],
-            _ => &t::QM_32X32[q][c],
-        })
+/// Kuantizasyon matrisi dilimi (`dav1d_qm_tbl[level][chroma][tx]`); seviye 15 ise `None`.
+fn qm_dilimi(level: u8, chroma: bool, tx: u8) -> Option<&'static [u8]> {
+    if level >= QM_YOK {
+        return None;
     }
+    let q = usize::from(level);
+    let c = usize::from(chroma);
+    let base = match tx {
+        0 => 0,
+        1 => 4,
+        2 => 9,
+        3 | 4 | 11 | 12 => 13,
+        5 => 3,
+        6 => 1,
+        7 => 8,
+        8 => 5,
+        9 => 12,
+        10 => 10,
+        13 => 7,
+        14 => 2,
+        15 => 11,
+        16 => 6,
+        // dav1d `qm.c:4699-4711`: tablo ataması **ters**tir (katsayılar
+        // transpoze saklanır) ve 64'lük boyutlar 32'lik tabloyu devralır:
+        //   RTX_16X64 = RTX_16X32 = qm_tbl_32x16,
+        //   RTX_64X16 = RTX_32X16 = qm_tbl_16x32.
+        // T30'a kadar 17/18 `10`/`12` kardeşleriyle aynı tabloya
+        // düşüyordu; QM açık karelerde 16x64/64x16 katsayıları yanlış
+        // ölçekleniyordu.
+        17 => 12,
+        18 => 10,
+        _ => 13,
+    };
+    Some(match base {
+        0 => &t::QM_4X4[q][c],
+        1 => &t::QM_4X8[q][c],
+        2 => &t::QM_4X16[q][c],
+        3 => &t::QM_8X4[q][c],
+        4 => &t::QM_8X8[q][c],
+        5 => &t::QM_8X16[q][c],
+        6 => &t::QM_8X32[q][c],
+        7 => &t::QM_16X4[q][c],
+        8 => &t::QM_16X8[q][c],
+        9 => &t::QM_16X16[q][c],
+        10 => &t::QM_16X32[q][c],
+        11 => &t::QM_32X8[q][c],
+        12 => &t::QM_32X16[q][c],
+        _ => &t::QM_32X32[q][c],
+    })
 }
 
 /// `read_golomb` (`recon_tmpl.c:49-57`).
@@ -627,7 +618,8 @@ fn uv_inter_txtp(uv_dim: &[u8; 8], ytxtp: u8) -> u8 {
 /// Katsayı bloğunu çözer (dav1d `decode_coefs`, `recon_tmpl.c:321-728`).
 ///
 /// `a`/`l`, `lcoef`/`ccoef` bağlam dizilerinin blok konumundan başlayan
-/// dilimidir. `cf` 1024 hücrelidir; yalnız çözülen bölge yazılır.
+/// dilimidir. `cf` 1024 hücrelidir; yalnız çözülen bölge yazılır. `mode`, intra tx türünün
+/// bağlamıdır: lumada `y_mode_nofilt`, kromada `uv_mode` (inter blokta okunmaz).
 #[allow(
     clippy::too_many_arguments,
     clippy::needless_range_loop,
@@ -636,21 +628,19 @@ fn uv_inter_txtp(uv_dim: &[u8; 8], ytxtp: u8) -> u8 {
 pub(crate) fn decode_coefs(
     msac: &mut MsacContext<'_>,
     cdf: &mut CdfContext,
-    env: &CoefEnv<'_>,
+    env: &CoefEnv,
     tx: u8,
     bs: u8,
-    y_mode_nofilt: u8,
-    uv_mode: u8,
-    plane: usize,
+    mode: u8,
+    chroma: bool,
     a: &[u8],
     l: &[u8],
     cf: &mut [i32],
     levels: &mut [u8],
 ) -> CoefResult {
-    let chroma = plane != 0;
     let dim = &t::TXFM_DIMENSIONS[tx as usize];
     let ctx = usize::from(dim[7]);
-    let (coef, mode) = cdf.cells_mut().split_at_mut(layout::COEF_CONTEXT_CELLS);
+    let (coef, mode_cdf) = cdf.cells_mut().split_at_mut(layout::COEF_CONTEXT_CELLS);
 
     let sctx = get_skip_ctx(tx, bs, a, l, chroma, env.ss_hor, env.ss_ver);
     #[cfg(feature = "msac-trace")]
@@ -678,44 +668,47 @@ pub(crate) fn decode_coefs(
         if env.inter {
             uv_inter_txtp(dim, env.txtp_hint)
         } else {
-            t::TXTP_FROM_UVMODE[usize::from(uv_mode)]
+            t::TXTP_FROM_UVMODE[usize::from(mode)]
         }
     } else if env.seg_qidx == 0 {
         0
     } else if env.inter {
         if env.reduced_txtp || dim[5] == 3 {
-            let idx = msac
-                .decode_bool_adapt(&mut mode[layout::MODE_txtp_inter3 + usize::from(dim[4]) * 2..]);
+            let idx = msac.decode_bool_adapt(
+                &mut mode_cdf[layout::MODE_txtp_inter3 + usize::from(dim[4]) * 2..],
+            );
             if idx != 0 { 0 } else { 9 }
         } else if dim[4] == 2 {
-            let idx = msac.decode_symbol_adapt16(&mut mode[layout::MODE_txtp_inter2..], 11);
+            let idx = msac.decode_symbol_adapt16(&mut mode_cdf[layout::MODE_txtp_inter2..], 11);
             t::TX_TYPES_PER_SET[idx + 12]
         } else {
             let idx = msac.decode_symbol_adapt16(
-                &mut mode[layout::MODE_txtp_inter1 + usize::from(dim[4]) * 16..],
+                &mut mode_cdf[layout::MODE_txtp_inter1 + usize::from(dim[4]) * 16..],
                 15,
             );
             t::TX_TYPES_PER_SET[idx + 24]
         }
     } else if env.reduced_txtp || dim[4] == 2 {
         let idx = msac.decode_symbol_adapt8(
-            &mut mode[layout::MODE_txtp_intra2
-                + (usize::from(dim[4]) * 13 + usize::from(y_mode_nofilt)) * 8..],
+            &mut mode_cdf
+                [layout::MODE_txtp_intra2 + (usize::from(dim[4]) * 13 + usize::from(mode)) * 8..],
             4,
         );
         t::TX_TYPES_PER_SET[idx]
     } else {
         let idx = msac.decode_symbol_adapt8(
-            &mut mode[layout::MODE_txtp_intra1
-                + (usize::from(dim[4]) * 13 + usize::from(y_mode_nofilt)) * 8..],
+            &mut mode_cdf
+                [layout::MODE_txtp_intra1 + (usize::from(dim[4]) * 13 + usize::from(mode)) * 8..],
             6,
         );
         t::TX_TYPES_PER_SET[idx + 5]
     };
 
-    let qm = env
-        .qm
-        .and_then(|sel| if txtp < 9 { sel.slice() } else { None });
+    let qm = if txtp < 9 {
+        qm_dilimi(env.qm_level, chroma, tx)
+    } else {
+        None
+    };
     let slw = usize::from(dim[2].min(3));
     let slh = usize::from(dim[3].min(3));
     let tx2dszctx = slw + slh;
@@ -1275,7 +1268,6 @@ pub(crate) fn decode_coefs(
         return dequant_block(
             msac,
             env,
-            plane,
             cf,
             dq_shift_of(ctx),
             cf_max_of(env),
@@ -1317,7 +1309,6 @@ pub(crate) fn decode_coefs(
     dequant_block(
         msac,
         env,
-        plane,
         cf,
         dq_shift_of(ctx),
         cf_max_of(env),
@@ -1337,7 +1328,7 @@ fn dq_shift_of(ctx: usize) -> u32 {
 }
 
 #[inline(always)]
-fn cf_max_of(env: &CoefEnv<'_>) -> u32 {
+fn cf_max_of(env: &CoefEnv) -> u32 {
     let bpc = env.bit_depth.bits();
     !(!127u32 << if bpc == 8 { 8 } else { bpc })
 }
@@ -1370,8 +1361,7 @@ fn dc_sign_off(chroma: bool, tx: u8, a: &[u8], l: &[u8]) -> usize {
 #[inline(always)]
 fn dequant_block(
     msac: &mut MsacContext<'_>,
-    env: &CoefEnv<'_>,
-    plane: usize,
+    env: &CoefEnv,
     cf: &mut [i32],
     dq_shift: u32,
     cf_max: u32,
@@ -1386,7 +1376,7 @@ fn dequant_block(
     let cf: &mut [i32; 1024] = (&mut cf[..1024]).try_into().expect("cf 1024");
     let dq_shift = dq_shift & 3;
     // `recon_tmpl.c:616,645`: `dq_tbl` `uint16_t`; u32'ye genişletme kayıpsız.
-    let (dc_dq, ac_dq) = (u32::from(env.dq[plane][0]), u32::from(env.dq[plane][1]));
+    let (dc_dq, ac_dq) = (u32::from(env.dq[0]), u32::from(env.dq[1]));
     let mut cul_level: u32;
     let mut rc = rc_start & 0x3ff;
     // `recon_tmpl.c:636,664,680,710`: `cf_max + sign` — taşma yok
@@ -1991,8 +1981,8 @@ mod oracle_diff {
                 bit_depth,
                 ss_ver: ss_ver != 0,
                 ss_hor: ss_hor != 0,
-                dq: &[[dq_dc, dq_ac]; 3],
-                qm: None,
+                dq: [dq_dc, dq_ac],
+                qm_level: QM_YOK,
                 // Bu differential testi **intra** yolu üretir (C oracle
                 // `coef_oracle.c` intra tx türü CDF'lerini kullanır); inter
                 // tx türü yolu kare differential'ında doğrulanır.
@@ -2013,9 +2003,8 @@ mod oracle_diff {
                     &env,
                     tx as u8,
                     bs as u8,
-                    y_mode_nofilt,
-                    uv_mode,
-                    plane,
+                    if plane == 0 { y_mode_nofilt } else { uv_mode },
+                    plane != 0,
                     &a,
                     &l,
                     &mut cf,

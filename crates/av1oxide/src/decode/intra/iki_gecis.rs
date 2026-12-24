@@ -523,34 +523,33 @@ impl<'a> Dec<'a> {
         &mut self,
         msac: &mut MsacContext<'_>,
         cdf: &mut CdfContext,
-        ctx: &TxLoopCtx<'_>,
+        ctx: &TxLoopCtx,
         dst_off: usize,
         bx: usize,
         by: usize,
     ) -> Result<()> {
         if self.pass == 2 {
             let (eob, txtp) = self.tape_coef_oku()?;
-            return self.tx_itx_p2(ctx.plane, ctx.tx_size, eob, txtp, dst_off);
+            let tx_size = TxSize::from_index(ctx.tx as usize)
+                .ok_or(Error::InvalidData("geçersiz tx boyutu"))?;
+            return self.tx_itx_p2(ctx.plane as usize, tx_size, eob, txtp, dst_off);
         }
         let bx4 = bx & 31;
         let by4 = by & 31;
         let ai = bx >> 5;
-        let plane = ctx.plane;
+        let plane = ctx.plane as usize;
         let chroma = plane != 0;
+        let t_dim = &t::TXFM_DIMENSIONS[ctx.tx as usize];
+        let (txw, txh) = (usize::from(t_dim[0]), usize::from(t_dim[1]));
         let (ctw, cth, cbx4, cby4) = if chroma {
             (
-                ctx.txw.min((self.bw - bx + self.ss_hor) >> self.ss_hor),
-                ctx.txh.min((self.bh - by + self.ss_ver) >> self.ss_ver),
+                txw.min((self.bw - bx + self.ss_hor) >> self.ss_hor),
+                txh.min((self.bh - by + self.ss_ver) >> self.ss_ver),
                 chroma_ctx4(bx4, self.ss_hor),
                 chroma_ctx4(by4, self.ss_ver),
             )
         } else {
-            (
-                ctx.txw.min(self.bw - bx),
-                ctx.txh.min(self.bh - by),
-                bx4,
-                by4,
-            )
+            (txw.min(self.bw - bx), txh.min(self.bh - by), bx4, by4)
         };
         let (a, l): (&[u8], &[u8]) = if chroma {
             let pl = plane - 1;
@@ -567,12 +566,11 @@ impl<'a> Dec<'a> {
         let result = crate::decode::coef::decode_coefs(
             msac,
             cdf,
-            &ctx.env,
+            &self.katsayi_env[ctx.seg_id as usize][plane],
             ctx.tx as u8,
             ctx.bs as u8,
-            ctx.y_mode_nofilt as u8,
-            ctx.uv_mode as u8,
-            plane,
+            ctx.mode as u8,
+            chroma,
             a,
             l,
             &mut self.scratch.cf,
@@ -685,52 +683,17 @@ impl<'a> Dec<'a> {
         let uv_t_dim = t::TXFM_DIMENSIONS[usize::from(b.uvtx)];
         let (txw, txh) = (usize::from(t_dim[0]), usize::from(t_dim[1]));
         let (uv_txw, uv_txh) = (usize::from(uv_t_dim[0]), usize::from(uv_t_dim[1]));
-        let bd = self.bd;
-        let seg_id = usize::from(b.seg_id);
-        let dq_seg = self.dq[seg_id];
         let y_mode_nofilt = if b.y_mode == FILTER_PRED {
             t::FILTER_MODE_TO_Y_MODE[b.y_angle.clamp(0, 4) as usize]
         } else {
             b.y_mode
         };
-        let tx_size_y = TxSize::from_index(usize::from(b.tx))
-            .ok_or(Error::InvalidData("geçersiz tx boyutu"))?;
-        let tx_size_uv = if has_chroma {
-            TxSize::from_index(usize::from(b.uvtx))
-                .ok_or(Error::InvalidData("geçersiz tx boyutu"))?
-        } else {
-            TxSize::Tx4x4
-        };
-        let env_base = CoefEnv {
-            lossless: self.hdr.segmentation.lossless[seg_id],
-            reduced_txtp: self.hdr.reduced_txtp_set,
-            seg_qidx: self.hdr.segmentation.qidx[seg_id],
-            bit_depth: bd,
-            ss_ver: ss_ver != 0,
-            ss_hor: ss_hor != 0,
-            dq: &dq_seg,
-            qm: if self.hdr.quant.qm {
-                Some(crate::decode::coef::QmSel {
-                    level: self.hdr.quant.qm_y,
-                    class: 0,
-                    tx: b.tx,
-                })
-            } else {
-                None
-            },
-            inter: !b.intra,
-            txtp_hint: 0,
-        };
         let tx_ctx_y = TxLoopCtx {
-            env: env_base,
-            tx_size: tx_size_y,
+            seg_id: u32::from(b.seg_id),
             bs: u32::from(bs),
-            y_mode_nofilt: u32::from(y_mode_nofilt),
-            uv_mode: u32::from(b.uv_mode),
+            mode: u32::from(y_mode_nofilt),
             plane: 0,
             tx: u32::from(b.tx),
-            txw,
-            txh,
         };
         let mut init_y = 0usize;
         while init_y < h4 {
@@ -752,30 +715,11 @@ impl<'a> Dec<'a> {
                     let sub_cw4 = cw4.min((init_x + 16) >> ss_hor);
                     for pl in 0..2 {
                         let tx_ctx_uv = TxLoopCtx {
-                            env: CoefEnv {
-                                qm: if self.hdr.quant.qm {
-                                    Some(crate::decode::coef::QmSel {
-                                        level: if pl == 0 {
-                                            self.hdr.quant.qm_u
-                                        } else {
-                                            self.hdr.quant.qm_v
-                                        },
-                                        class: 1,
-                                        tx: b.uvtx,
-                                    })
-                                } else {
-                                    None
-                                },
-                                ..env_base
-                            },
-                            tx_size: tx_size_uv,
+                            seg_id: u32::from(b.seg_id),
                             bs: u32::from(bs),
-                            y_mode_nofilt: u32::from(y_mode_nofilt),
-                            uv_mode: u32::from(b.uv_mode),
+                            mode: u32::from(b.uv_mode),
                             plane: 1 + pl,
                             tx: u32::from(b.uvtx),
-                            txw: uv_txw,
-                            txh: uv_txh,
                         };
                         let mut y = init_y >> ss_ver;
                         while y < sub_ch4 {

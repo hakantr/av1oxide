@@ -245,7 +245,7 @@ impl<'a> Dec<'a> {
         self.above_base = kd.above_base;
         self.last_qidx = kd.last_qidx;
         self.last_delta_lf = kd.last_delta_lf;
-        self.dq = kd.dq;
+        self.dq_koy(kd.dq);
         self.lflvl = kd.lflvl;
         if let (Some(lr), Some(r)) = (self.lr.as_mut(), kd.lr_ref) {
             lr.lr_ref_koy(r);
