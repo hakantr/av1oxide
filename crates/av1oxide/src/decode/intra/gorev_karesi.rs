@@ -480,9 +480,10 @@ struct KaroYuvasi<'t> {
     /// Ertelenmiş (bekleyen ya da yazılmakta) şerit sayısı (en çok [`YAZ_BEKLEME_SINIRI`]).
     askida: AtomicUsize,
     /// D1: ayrıştırmanın ürettiği satır parçaları (yeniden yapılandırma satırı alır), yeniden
-    /// yapılandırma durumu ve ayrıştırma bitiş/hata bayrakları.
+    /// yapılandırma durumu (yalnız D1 karesinde ayrılır: her yuvada yer tutmaz) ve ayrıştırma
+    /// bitiş/hata bayrakları.
     ayr_parca: Mutex<Vec<Option<SatirParcasi>>>,
-    rek: Mutex<Option<RekIsi>>,
+    rek: Mutex<Option<Box<RekIsi>>>,
     ayr_bitti: AtomicBool,
     ayr_hata: AtomicBool,
 }
@@ -1060,7 +1061,7 @@ impl<'g> KareGrafigi<'g, '_> {
         };
         let blocks = Blocks::fork_for_tile(sabit.sb128w, self.keyframe)?;
         self.olc(Blocks::tile_byte_len(sabit.sb128w) + core::mem::size_of::<CdfContext>());
-        *yuva.rek.lock() = Some(RekIsi {
+        *yuva.rek.lock() = Some(Box::new(RekIsi {
             blocks,
             refmvs,
             tape,
@@ -1069,7 +1070,7 @@ impl<'g> KareGrafigi<'g, '_> {
             ust_bayt: 0,
             cdf,
             ilk: true,
-        });
+        }));
         Ok(())
     }
 
@@ -1753,7 +1754,12 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                         let yerinde = if son || !z.bosta_isci_var() || !self.yaz_erteleyebilir(t) {
                             Some(y)
                         } else {
-                            self.karolar[t].yazilacak.lock().push((s, y));
+                            let mut bek = self.karolar[t].yazilacak.lock();
+                            // Uzunluk `askida`yla sınırlıdır; tek ayırma rezervasyondaki boydur.
+                            if bek.capacity() == 0 {
+                                bek.reserve_exact(YAZ_BEKLEME_SINIRI);
+                            }
+                            bek.push((s, y));
                             None
                         };
                         match yerinde {
@@ -2274,7 +2280,9 @@ impl RezervasyonTabani {
             }
         }
         let kurulum_sabit = n_karo
-            * (size_of::<KaroYuvasi<'_>>() + 4 * size_of::<(usize, YazIsi)>() + size_of::<Gorev>())
+            * (size_of::<KaroYuvasi<'_>>()
+                + YAZ_BEKLEME_SINIRI * size_of::<(usize, YazIsi)>()
+                + size_of::<Gorev>())
             + sbh
                 * (size_of::<SatirYuvasi>()
                     + size_of::<OnceLock<SatirYedegi>>()
