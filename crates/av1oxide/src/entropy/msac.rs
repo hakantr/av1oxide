@@ -913,7 +913,9 @@ impl<'a> MsacContext<'a> {
             (MsacIsa::Avx2(_, t_avx2), Some(c4)) => {
                 crate::dsp::x86::msac_avx2::decode_hi_tok_avx2(t_avx2, self, c4)
             }
-            (MsacIsa::Sse2(t), Some(c4)) => crate::dsp::x86::msac::decode_hi_tok_sse2(t, self, c4),
+            (MsacIsa::Sse2(t), Some(c4)) => {
+                crate::dsp::x86::msac::decode_hi_tok_sse2_cagri(t, self, c4)
+            }
             _ => self.decode_hi_tok_scalar(cdf),
         };
         #[cfg(target_arch = "aarch64")]

@@ -257,8 +257,10 @@ fn adapt16_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 16], n_symbols: usize) 
     val
 }
 
+/// AC döngülerinde satır içi kalmalıdır: çağrı, döngünün vektör sabitlerini her üst simgede
+/// yeniden yükletir. SSE2 x86_64 tabanında açık olduğundan zorunlu satır içi her çağıranda geçerlidir.
 #[target_feature(enable = "sse2")]
-#[inline]
+#[inline(always)]
 fn hi_tok_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4]) -> usize {
     let mut m0 = load_u16x4(cdf);
     let mut count = u32::from(cdf[3]);
@@ -445,6 +447,17 @@ pub fn decode_hi_tok_sse2(_token: Sse2Token, s: &mut MsacContext<'_>, cdf: &mut 
     // (3) hizalama/takma ad: yükleme ve saklama `load_u16x4`/`store_u16x4` ile
     // hizasız ve tek `&mut` referans üzerinden yapılır.
     unsafe { hi_tok_sse2(s, cdf) }
+}
+
+/// [`decode_hi_tok_sse2`]'nin tek kopyalı biçimi: seyrek çağıranlar (blok başına en çok bir DC / EOB
+/// simgesi) gövdeyi çoğaltmasın.
+#[inline(never)]
+pub(crate) fn decode_hi_tok_sse2_cagri(
+    token: Sse2Token,
+    s: &mut MsacContext<'_>,
+    cdf: &mut [u16; 4],
+) -> usize {
+    decode_hi_tok_sse2(token, s, cdf)
 }
 
 /// `dav1d_msac_decode_bool_adapt_sse2` (`x86-msac-0001`: `cdf.len() >= 2`).
