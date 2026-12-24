@@ -34,11 +34,7 @@ use core::arch::x86_64::{
 
 use crate::cpu::{Avx2Token, CpuFlags};
 
-/// Ön koşul yardımcısı (P29): entegrasyon testleriyle aynı kaynak dosyası.
-#[allow(dead_code)]
-#[path = "../../../tests/common/on_kosul.rs"]
-mod on_kosul;
-use on_kosul::Neden;
+use crate::on_kosul::{self, Neden};
 
 /// Üretilmiş listeyi içe aktarma + ad dizisine açar.
 macro_rules! sozluk_intrinsic_listesi {

@@ -6150,13 +6150,16 @@ mod tests {
 
     /// Kare hattı dışında (`n_fc = 1`) anahtar kareyi gösteren `show_existing_frame` yedi yuvaya hazır
     /// vaat kurar; bütçe tabanı sayımı bunları kilitsiz özetten okur. Özet her paketten sonra kilitli
-    /// okumayla aynı olmalı, kopya da özeti korumalı. Akış (Argon `test15240`) yoksa test sessizce geçer.
+    /// okumayla aynı olmalı, kopya da özeti korumalı. Akış: Argon `test15240`.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     #[test]
     fn hazir_vaat_ozeti_kilitli_okumayla_ayni() {
         use super::HazirOzet;
         let yol = crate::decode::mt_testleri::argon().join("profile2_core/streams/test15240.obu");
-        if !yol.exists() {
+        if !crate::on_kosul::akis(
+            "av1oxide::api::decoder::hazir_vaat_ozeti_kilitli_okumayla_ayni",
+            &yol,
+        ) {
             return;
         }
         let denetle = |dec: &Decoder| -> usize {

@@ -77,7 +77,7 @@ mod iki_gecis;
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 mod sb_dongusu;
 #[cfg(all(test, feature = "std", not(target_arch = "wasm32")))]
-pub(crate) use gorev_karesi::D1_KARE_TEST;
+pub(crate) use gorev_karesi::{D1_KARE_TEST, D1_ZORLA_TEST};
 #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
 pub(crate) use gorev_karesi::{
     d1_agir_kare, m4d_kisma_olcumu, m4d_mt_ayarla, m4d_mt_kare_sayisi, m4d_rezervasyon_olcumu,
@@ -18138,7 +18138,10 @@ mod tests {
         };
         for a in akislar {
             let yol = kok.join(a);
-            if !yol.exists() {
+            if !crate::on_kosul::akis(
+                "av1oxide::decode::intra::scratch_kirli_tamponlar_zehirleme_ile_cikti_degistirmez",
+                &yol,
+            ) {
                 continue;
             }
             SCRATCH_ZEHIR.store(0, Ordering::Relaxed);

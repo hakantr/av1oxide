@@ -98,6 +98,10 @@ static M4D_MT_KARE: AtomicU64 = AtomicU64::new(0);
 /// Test sayacı: D1 ile çözülen kare sayısı.
 #[cfg(test)]
 pub(crate) static D1_KARE_TEST: AtomicU64 = AtomicU64::new(0);
+/// Test kancası: `true` iken D1 eşiği `0`dır (`AV1OXIDE_D1_ESIK=0` gibi; kareler arası hattın
+/// uygun her karesinde D1). Önbellekteki akışların hiçbiri eşiği varsayılan ayarda geçmez.
+#[cfg(test)]
+pub(crate) static D1_ZORLA_TEST: AtomicBool = AtomicBool::new(false);
 /// Rezervasyon ölçümü (tanılama): kareler boyunca `U` toplamı, ölçülen görev tepesi toplamı ve
 /// tepenin `U`yu aştığı kare sayısı.
 static M4D_U_TOPLAM: AtomicU64 = AtomicU64::new(0);
@@ -211,6 +215,10 @@ pub(crate) fn d1_acik() -> bool {
 /// itec ve jellyfin'de D1 kapalıya göre anlamlı yavaşlar (hafif karelerde ayrı ayrıştırma görevi
 /// kritik yolu uzatır); 96 bu akışlarda nötr kalır ve ayrıştırma ağır karelerde (sepe) kazandırır.
 fn d1_esik() -> usize {
+    #[cfg(test)]
+    if D1_ZORLA_TEST.load(Ordering::Relaxed) {
+        return 0;
+    }
     static K: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *K.get_or_init(|| {
         std::env::var("AV1OXIDE_D1_ESIK")

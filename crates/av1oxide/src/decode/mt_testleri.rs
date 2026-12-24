@@ -5,7 +5,7 @@
 //! * Dilim: birleştirme görevlerinin satır dilimi boyutları küçültülür (satır 1, 2, 8, 16...);
 //!   çıktı tek görevli (çok büyük dilim) ve tek iş parçacıklı referansla bit düzeyinde aynı olmalıdır.
 //!
-//! Akışlar `.cache/argon` altındadır; yoksa ilgili test sessizce geçer. Gerçek 8K dosyalar için
+//! Akışlar `.cache/argon` altındadır; yoksa atlama [`on_kosul::akis`] ile bildirilir. Gerçek 8K dosyalar için
 //! `AV1OXIDE_MT_IVF` (`:` ile ayrılmış yollar) kullanılır.
 
 #![forbid(unsafe_code)]
@@ -16,9 +16,11 @@ use std::path::{Path, PathBuf};
 
 use crate::api::{Config, Decoder, Packet};
 use crate::decode::intra::{
-    HAVUZ_ISABET, HAVUZ_ZEHIR, PICBUF_KIRLI_ISABET, PICBUF_ZEHIR, TEST_DILIM,
+    D1_KARE_TEST, D1_ZORLA_TEST, HAVUZ_ISABET, HAVUZ_ZEHIR, PICBUF_KIRLI_ISABET, PICBUF_ZEHIR,
+    TEST_DILIM,
 };
 use crate::frame::{Frame, PlaneType};
+use crate::on_kosul;
 
 /// Küresel test kancalarını kullanan testler birbirini beklemeli.
 static KILIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -233,17 +235,42 @@ fn gercek_8k() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-fn buyuk_akislar() -> Vec<(String, Vec<Vec<u8>>)> {
+/// Ayrıştırmanın ayrı görev olduğu yolu (D1) kareler arası hattın uygun her karesinde açar;
+/// düşünce kapanır. Karo piksel tamponu ve satır parçası havuzlarını görev grafiğinde yalnız bu
+/// yol kullanır. [`KILIT`] altında kurulur.
+struct D1Zorla;
+
+impl D1Zorla {
+    fn ac() -> Self {
+        D1_ZORLA_TEST.store(true, Relaxed);
+        Self
+    }
+}
+
+impl Drop for D1Zorla {
+    fn drop(&mut self) {
+        D1_ZORLA_TEST.store(false, Relaxed);
+    }
+}
+
+fn buyuk_akislar(test: &str) -> Vec<(String, Vec<Vec<u8>>)> {
     let mut v = Vec::new();
     let t25 = argon().join("profile2_not_annexb_special/streams/test25.obu");
-    if t25.exists() {
+    if on_kosul::akis(test, &t25) {
         v.push(("test25".to_string(), paketler(&t25)));
     }
-    let t54 = argon().join("profile0_not_annexb/streams/test54.obu");
-    if t54.exists() {
+    let t54 = argon().join("profile0_not_annexb_special/streams/test54.obu");
+    if on_kosul::akis(test, &t54) {
         let mut p = paketler(&t54);
         p.truncate(4);
         v.push(("test54".to_string(), p));
+    }
+    // Az karolu ve tmvs'li kareler: D1 zorlanınca karo pikseli ve satır parçası havuzlarını kullanır.
+    let t10103 = argon().join("profile0_core/streams/test10103.obu");
+    if on_kosul::akis(test, &t10103) {
+        let mut p = paketler(&t10103);
+        p.truncate(40);
+        v.push(("test10103".to_string(), p));
     }
     for p in gercek_8k() {
         let mut pk = paketler(&p);
@@ -301,16 +328,16 @@ fn picbuf_zehiri_cikti_degistirmez() {
         "profile2_core/streams/test15514.obu",
     ] {
         let yol = argon().join(ad);
-        if yol.exists() {
+        if on_kosul::akis(
+            "av1oxide::decode::mt_testleri::picbuf_zehiri_cikti_degistirmez",
+            &yol,
+        ) {
             akislar.push((ad.to_string(), paketler(&yol)));
         }
     }
     let fix = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/streams");
     for ad in ["multitile_intrabc.ivf", "00001105.ivf"] {
-        let yol = fix.join(ad);
-        if yol.exists() {
-            akislar.push((ad.to_string(), paketler(&yol)));
-        }
+        akislar.push((ad.to_string(), paketler(&fix.join(ad))));
     }
     let mut isabet = 0usize;
     for (ad, pk) in &akislar {
@@ -396,12 +423,22 @@ fn basa_sarilan_akis_duzlemleri_havuzdan_alir() {
 #[test]
 fn havuz_zehiri_cikti_degistirmez() {
     let _k = KILIT.lock().unwrap_or_else(|e| e.into_inner());
-    let akislar = buyuk_akislar();
+    let akislar = buyuk_akislar("av1oxide::decode::mt_testleri::havuz_zehiri_cikti_degistirmez");
     if akislar.is_empty() {
         return;
     }
+    // `msac-trace` (all-features) izleme kipidir: paralel yollar kapalıdır.
+    let paralel = !cfg!(feature = "msac-trace");
+    let d1_0 = D1_KARE_TEST.load(Relaxed);
     for (ad, pk) in &akislar {
-        for &(thr, mfd) in &[(8usize, 1usize), (8, 0), (16, 0)] {
+        for &(thr, mfd, d1) in &[
+            (8usize, 1usize, false),
+            (8, 0, false),
+            (16, 0, false),
+            (8, 0, true),
+            (16, 0, true),
+        ] {
+            let _d1 = d1.then(D1Zorla::ac);
             HAVUZ_ZEHIR.store(0, Relaxed);
             let ref_out = coz(pk, thr, mfd);
             assert!(!ref_out.is_empty(), "{ad}: çıktı yok");
@@ -412,17 +449,23 @@ fn havuz_zehiri_cikti_degistirmez() {
                 HAVUZ_ZEHIR.store(0, Relaxed);
                 assert_eq!(
                     out, ref_out,
-                    "{ad} t={thr} mfd={mfd} zehir={z:#x}: çıktı değişti"
+                    "{ad} t={thr} mfd={mfd} d1={d1} zehir={z:#x}: çıktı değişti"
                 );
-                if pk.len() >= 2 && !ad.starts_with("test25") {
+                // test10103'te şerit sayısı iş parçacığı sayısı kadardır: hepsi birden alınabilir,
+                // yeniden kullanım yalnız büyük akışlarda aranır.
+                if paralel && ad != "test10103" {
                     assert!(
                         HAVUZ_ISABET[0].load(Relaxed) > isabet0,
-                        "{ad}: karo piksel havuzu hiç kullanılmadı (test boşa)"
+                        "{ad} t={thr} mfd={mfd} d1={d1}: karo piksel havuzu hiç kullanılmadı (test boşa)"
                     );
                 }
             }
         }
     }
+    assert!(
+        !paralel || D1_KARE_TEST.load(Relaxed) > d1_0,
+        "hiç D1 karesi çözülmedi (test boşa)"
+    );
     if !gercek_8k().is_empty() {
         assert!(
             HAVUZ_ISABET[1].load(Relaxed) > 0,
@@ -435,10 +478,12 @@ fn havuz_zehiri_cikti_degistirmez() {
 #[test]
 fn birlestirme_dilimleri_tek_gorev_referansla_ayni() {
     let _k = KILIT.lock().unwrap_or_else(|e| e.into_inner());
-    let mut adaylar: Vec<(String, Vec<Vec<u8>>)> = buyuk_akislar();
+    const TEST: &str =
+        "av1oxide::decode::mt_testleri::birlestirme_dilimleri_tek_gorev_referansla_ayni";
+    let mut adaylar: Vec<(String, Vec<Vec<u8>>)> = buyuk_akislar(TEST);
     for ad in DILIM_AKISLARI {
         let p = argon().join(ad);
-        if p.exists() {
+        if on_kosul::akis(TEST, &p) {
             let mut pk = paketler(&p);
             pk.truncate(12);
             adaylar.push((ad.to_string(), pk));
@@ -495,7 +540,9 @@ const DILIM_AKISLARI: &[&str] = &[
 #[test]
 fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
     let _k = KILIT.lock().unwrap_or_else(|e| e.into_inner());
-    let mut adaylar = buyuk_akislar();
+    let mut adaylar = buyuk_akislar(
+        "av1oxide::decode::mt_testleri::satir_parcasi_havuzlari_bellek_sinirinda_kapali",
+    );
     let fix = kok().join("crates/av1oxide/tests/fixtures/streams");
     for ad in [
         "multitile_intrabc.ivf",
@@ -534,7 +581,8 @@ fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
         }
         n
     };
-    let d1_0 = crate::decode::intra::D1_KARE_TEST.load(Relaxed);
+    let _d1 = D1Zorla::ac();
+    let d1_0 = D1_KARE_TEST.load(Relaxed);
     let mut serbest_kullanim = 0usize;
     for (ad, pk) in &adaylar {
         let once = HAVUZ_ISABET[2].load(Relaxed);
@@ -548,13 +596,18 @@ fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
         assert_eq!(n_serbest, n_sinirli, "{ad}: kare sayısı farklı");
         serbest_kullanim += HAVUZ_ISABET[2].load(Relaxed) - once;
     }
-    // Olumlu denetim: D1 kareleri bu çözümlerde gerçekten çözüldüyse (havuzlar yalnız D1 karelerinde açık) havuz dolmuş olmalı.
-    // (Grafik anahtarı başka testlerce kapatılmış olabilir; o durumda havuz yolu hiç çalışmaz ve
-    // olumlu denetim anlamsızdır. Havuz doluluğu `arena_havuz_testleri` ile ayrıca sınanır.)
-    if crate::decode::intra::D1_KARE_TEST.load(Relaxed) > d1_0 {
-        assert!(
-            serbest_kullanim > 0,
-            "D1 karesi çözüldü ama satır parçası havuzu hiç kullanılmadı (test boşa)"
-        );
+    // `msac-trace` (all-features) izleme kipidir: paralel yollar kapalıdır.
+    if cfg!(feature = "msac-trace") {
+        return;
     }
+    // Olumlu denetim: havuzlar yalnız D1 karelerinde açıktır; hiç D1 karesi çözülmediyse ya da
+    // havuz dolmadıysa yukarıdaki denetim boşa geçmiştir.
+    assert!(
+        D1_KARE_TEST.load(Relaxed) > d1_0,
+        "hiç D1 karesi çözülmedi (test boşa)"
+    );
+    assert!(
+        serbest_kullanim > 0,
+        "D1 karesi çözüldü ama satır parçası havuzu hiç kullanılmadı (test boşa)"
+    );
 }

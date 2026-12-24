@@ -178,6 +178,12 @@ pub mod thread;
 #[cfg(feature = "msac-trace")]
 pub mod trace;
 
+/// Ön koşul yardımcısı (P29): entegrasyon testleriyle aynı kaynak dosyası.
+#[cfg(all(test, feature = "std"))]
+#[allow(dead_code)]
+#[path = "../tests/common/on_kosul.rs"]
+pub(crate) mod on_kosul;
+
 pub use api::{Config, DecodeFrameType, Decoder, DecoderState, InloopFilters, Packet};
 pub use error::{Error, Result, SizeStage};
 

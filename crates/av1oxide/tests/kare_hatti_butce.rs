@@ -17,6 +17,10 @@ use av1oxide::error::Error;
 use av1oxide::frame::{Frame, PlaneType};
 use std::path::{Path, PathBuf};
 
+#[path = "common/on_kosul.rs"]
+#[allow(dead_code)]
+mod on_kosul;
+
 fn kok() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -104,7 +108,7 @@ fn akislar() -> Vec<(&'static str, Vec<Vec<u8>>)> {
     }
     let mut v = Vec::new();
     for (ad, yol, n) in adaylar {
-        if yol.exists() {
+        if on_kosul::akis("kare_hatti_butce::akislar", &yol) {
             let mut p = if ad.starts_with("argon_") {
                 // Section 5 (ilk OBU geçici sınırlayıcı) ya da Annex B; ayrıştırılamazsa tek paket.
                 let veri = std::fs::read(&yol).unwrap();
@@ -118,10 +122,6 @@ fn akislar() -> Vec<(&'static str, Vec<Vec<u8>>)> {
             };
             p.truncate(n);
             v.push((ad, p));
-        } else if std::env::var_os("AV1OXIDE_TEST_AKIS_GEREKLI").is_some() {
-            panic!("akış yok: {}", yol.display());
-        } else {
-            eprintln!("ATLANDI: {}", yol.display());
         }
     }
     v

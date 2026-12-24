@@ -17,7 +17,7 @@ mod common;
 
 use av1oxide::api::{Config, Decoder, Packet};
 use av1oxide::dsp::mc::skaler_devir_sayisi;
-use common::on_kosul::{self, Neden};
+use common::on_kosul;
 use std::path::{Path, PathBuf};
 
 const ARGON: &str = ".cache/argon/extracted/argon_coveragetool_av1_base_and_extended_profiles_v2.1";
@@ -170,12 +170,10 @@ fn dar_kare_akislarinda_mc_skaler_devri_olmaz() {
     let mut kosan = 0;
     for rel in AKISLAR {
         let yol = kok.join(rel);
-        if !yol.is_file() {
-            on_kosul::eksik(
-                "mc_devir_dar_kare::dar_kare_akislarinda_mc_skaler_devri_olmaz",
-                Neden::OracleVerisiYok,
-                &format!("Argon akışı yok: {rel}"),
-            );
+        if !on_kosul::akis(
+            "mc_devir_dar_kare::dar_kare_akislarinda_mc_skaler_devri_olmaz",
+            &yol,
+        ) {
             continue;
         }
         let once = skaler_devir_sayisi();

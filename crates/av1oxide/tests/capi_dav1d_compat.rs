@@ -14,6 +14,11 @@ use std::process::Command;
 use av1oxide::capi::*;
 use av1oxide::{Config, Decoder, Packet, PlaneType};
 
+#[path = "common/on_kosul.rs"]
+#[allow(dead_code)]
+mod on_kosul;
+use on_kosul::Neden;
+
 struct TestAllocator;
 
 thread_local! {
@@ -725,10 +730,16 @@ fn capi_ivf_single_and_multithread_parity_and_custom_allocator() {
 
 #[test]
 fn capi_c_compiler_struct_layout_and_staticlib_linking() {
-    let Ok(cc_check) = Command::new("cc").arg("--version").output() else {
-        return;
-    };
-    if !cc_check.status.success() {
+    let cc_var = Command::new("cc")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !cc_var {
+        on_kosul::eksik(
+            "capi_dav1d_compat::capi_c_compiler_struct_layout_and_staticlib_linking",
+            Neden::AracYok,
+            "cc çalışmıyor",
+        );
         return;
     }
 
@@ -2234,6 +2245,11 @@ fn capi_decode_frame_type_and_svc_per_obu_parity() {
             const RTLD_NOW: c_int = 2;
             const RTLD_LOCAL: c_int = 0;
             if !so_path.is_file() {
+                on_kosul::eksik(
+                    "capi_dav1d_compat::RefDav1dLib",
+                    Neden::OracleVerisiYok,
+                    &so_path.display().to_string(),
+                );
                 return None;
             }
             let cpath = CString::new(so_path.to_str()?).ok()?;
@@ -2458,7 +2474,10 @@ fn capi_decode_frame_type_and_svc_per_obu_parity() {
         ),
     ];
     for (path, exp_all, exp_ref, exp_intra, exp_key) in ft_cases {
-        if !path.is_file() {
+        if !on_kosul::akis(
+            "capi_dav1d_compat::capi_decode_frame_type_and_svc_per_obu_parity",
+            &path,
+        ) {
             continue;
         }
         let raw = std::fs::read(&path).unwrap();
@@ -2531,7 +2550,10 @@ fn capi_decode_frame_type_and_svc_per_obu_parity() {
         let svc_path = workspace_root
             .join(".cache/dav1d-test-data/8-bit/svc")
             .join(svc_name);
-        if !svc_path.is_file() {
+        if !on_kosul::akis(
+            "capi_dav1d_compat::capi_decode_frame_type_and_svc_per_obu_parity",
+            &svc_path,
+        ) {
             continue;
         }
         let raw = std::fs::read(&svc_path).unwrap();
@@ -2649,7 +2671,10 @@ fn capi_decode_frame_type_and_svc_per_obu_parity() {
     //    değerleri kareyi tamamlayan son karo grubundan değil ilk karo grubundan (`tile[0].data.m`)
     //    alınmalıdır (`103 / 1003` vs `105 / 1005`).
     let multi_tg_path = workspace_root.join(".cache/dav1d-test-data/8-bit/data/00000019.ivf");
-    if multi_tg_path.is_file() {
+    if on_kosul::akis(
+        "capi_dav1d_compat::capi_decode_frame_type_and_svc_per_obu_parity",
+        &multi_tg_path,
+    ) {
         let raw = std::fs::read(&multi_tg_path).unwrap();
         let ivf = parse_ivf(&raw);
         let obu_pkts = split_to_single_obu_packets(&ivf);
@@ -2719,7 +2744,10 @@ fn capi_custom_allocator_show_existing_reuses_buffer_and_no_leak() {
         .unwrap()
         .to_path_buf();
     let ivf_path = workspace_root.join(".cache/dav1d-test-data/8-bit/features/ccvb_film_grain.ivf");
-    if !ivf_path.is_file() {
+    if !on_kosul::akis(
+        "capi_dav1d_compat::capi_custom_allocator_show_existing_reuses_buffer_and_no_leak",
+        &ivf_path,
+    ) {
         return;
     }
     let raw = std::fs::read(&ivf_path).unwrap();
@@ -3596,6 +3624,11 @@ fn capi_frame_size_exceeding_seq_max_and_itut_t35_parity() {
             const RTLD_NOW: c_int = 2;
             const RTLD_LOCAL: c_int = 0;
             if !so_path.is_file() {
+                on_kosul::eksik(
+                    "capi_dav1d_compat::RefDav1dLib",
+                    Neden::OracleVerisiYok,
+                    &so_path.display().to_string(),
+                );
                 return None;
             }
             let cpath = CString::new(so_path.to_str()?).ok()?;
