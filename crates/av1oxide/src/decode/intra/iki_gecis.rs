@@ -857,16 +857,20 @@ impl<'a> Dec<'a> {
         let row_start_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row]);
         let row_end_sb = usize::from(self.hdr.tiling.row_start_sb[tile_row + 1])
             .min((self.bh + self.sb_step - 1) >> self.sb_shift);
-        self.col_start = usize::from(self.hdr.tiling.col_start_sb[tile_col]) << self.sb_shift;
-        self.col_end =
+        let col_start = usize::from(self.hdr.tiling.col_start_sb[tile_col]) << self.sb_shift;
+        let col_end =
             (usize::from(self.hdr.tiling.col_start_sb[tile_col + 1]) << self.sb_shift).min(self.bw);
         self.above_base = if self.blocks.above.len() <= self.sb128w {
             0
         } else {
             tile_row * self.sb128w
         };
-        self.row_start = row_start_sb << self.sb_shift;
-        self.row_end = (row_end_sb << self.sb_shift).min(self.bh);
+        self.karo_sinir_koy(
+            col_start,
+            col_end,
+            row_start_sb << self.sb_shift,
+            (row_end_sb << self.sb_shift).min(self.bh),
+        );
         if ilk {
             let keyframe = matches!(self.hdr.frame_type, FrameType::Key | FrameType::Intra);
             let lo = self.above_base + (self.col_start >> 5);

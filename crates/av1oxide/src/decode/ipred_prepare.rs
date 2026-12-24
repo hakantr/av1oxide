@@ -338,82 +338,109 @@ pub(crate) struct Prepared {
     pub angle: i32,
 }
 
-/// Blok döngüsü boyunca sabit kalan intra kenar hazırlama bağlamı (`5.D.1`).
-#[derive(Clone, Copy)]
-pub(crate) struct EdgeCtx {
+/// Bir karonun intra kenar hazırlama sabitleri (düzlem biriminde); karo başında bir kez
+/// kurulur (`Dec::karo_sinir_koy`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct KenarSabit {
     pub col_start: usize,
     pub row_start: usize,
     pub col_end: usize,
     pub row_end: usize,
     pub stride: usize,
-    pub mode_in: u8,
-    pub angle_in: i32,
-    pub tw: usize,
-    pub th: usize,
-    pub filter_edge: bool,
     pub topleft_off: usize,
+    pub filter_edge: bool,
     pub bd: BitDepth,
 }
 
-/// Blok döngüsünde düşük çağrı maliyetli `prepare_intra_edges` girişi.
-#[inline(always)]
-pub(crate) fn prepare_intra_edges_ctx(
-    ctx: &EdgeCtx,
-    dst: &[u8],
-    x: usize,
-    y: usize,
-    edge_flags: u8,
-    dst_off: usize,
-    edge: &mut [u8],
-) -> Prepared {
-    if ctx.bd.bytes_per_sample() == 1 {
-        prepare_intra_edges_ctx_bpp::<1>(ctx, dst, x, y, edge_flags, dst_off, edge)
-    } else {
-        prepare_intra_edges_ctx_bpp::<2>(ctx, dst, x, y, edge_flags, dst_off, edge)
+impl KenarSabit {
+    /// Karo sınırları henüz kurulmamış durum.
+    pub(crate) const fn bos(bd: BitDepth) -> Self {
+        Self {
+            col_start: 0,
+            row_start: 0,
+            col_end: 0,
+            row_end: 0,
+            stride: 0,
+            topleft_off: 0,
+            filter_edge: false,
+            bd,
+        }
     }
 }
 
-#[inline(never)]
-fn prepare_intra_edges_ctx_bpp<const BPP: usize>(
-    ctx: &EdgeCtx,
+/// Blok döngüsünde düşük çağrı maliyetli `prepare_intra_edges` girişi. `t_dim`, dönüşümün
+/// `TXFM_DIMENSIONS` satırıdır.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+pub(crate) fn prepare_intra_edges_ctx(
+    ctx: &KenarSabit,
     dst: &[u8],
     x: usize,
     y: usize,
     edge_flags: u8,
     dst_off: usize,
     edge: &mut [u8],
+    mode_in: u8,
+    angle_in: i32,
+    t_dim: &[u8; 8],
+) -> Prepared {
+    if ctx.bd.bytes_per_sample() == 1 {
+        prepare_intra_edges_ctx_bpp::<1>(
+            ctx, dst, x, y, edge_flags, dst_off, edge, mode_in, angle_in, t_dim,
+        )
+    } else {
+        prepare_intra_edges_ctx_bpp::<2>(
+            ctx, dst, x, y, edge_flags, dst_off, edge, mode_in, angle_in, t_dim,
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn prepare_intra_edges_ctx_bpp<const BPP: usize>(
+    ctx: &KenarSabit,
+    dst: &[u8],
+    x: usize,
+    y: usize,
+    edge_flags: u8,
+    dst_off: usize,
+    edge: &mut [u8],
+    mode_in: u8,
+    angle_in: i32,
+    t_dim: &[u8; 8],
 ) -> Prepared {
     let (have_left, have_top) = (x > ctx.col_start, y > ctx.row_start);
+    let (tw, th) = (usize::from(t_dim[0]), usize::from(t_dim[1]));
     // Sık durum: sol ve üst komşular var, kenar tamponu üretim düzeninde
     // (`topleft_off = 128 · BPP`): mod sınıfına özel gövde (const genel
     // parametreli; kullanılmayan kenarlar için dal/yazmaç yükü yok). Komşular
     // tam kullanılabilir değilse (kırpma) `None` ve genel yol.
     if have_left && have_top && ctx.topleft_off == 128 * BPP {
-        let (mode, angle) = konv(ctx.mode_in, ctx.angle_in, true, true);
+        let (mode, angle) = konv(mode_in, angle_in, true, true);
         let ok = match mode {
             // DC, SMOOTH*: sol + üst.
             0 | 9..=11 => sinif_hizli::<BPP, true, true, false, false, false>(
-                ctx, dst, x, y, edge_flags, dst_off, edge, mode,
+                ctx, dst, x, y, edge_flags, dst_off, edge, mode, tw, th,
             ),
             // VERT, TOP_DC: üst.
             1 | 4 => sinif_hizli::<BPP, false, true, false, false, false>(
-                ctx, dst, x, y, edge_flags, dst_off, edge, mode,
+                ctx, dst, x, y, edge_flags, dst_off, edge, mode, tw, th,
             ),
             // HOR, LEFT_DC: sol.
             2 | 3 => sinif_hizli::<BPP, true, false, false, false, false>(
-                ctx, dst, x, y, edge_flags, dst_off, edge, mode,
+                ctx, dst, x, y, edge_flags, dst_off, edge, mode, tw, th,
             ),
             // Z1: üst + üst-sağ + sol-üst.
             6 => sinif_hizli::<BPP, false, true, true, true, false>(
-                ctx, dst, x, y, edge_flags, dst_off, edge, mode,
+                ctx, dst, x, y, edge_flags, dst_off, edge, mode, tw, th,
             ),
             // Z2, PAETH, FILTER: sol + üst + sol-üst.
             7 | 12 | 13 => sinif_hizli::<BPP, true, true, true, false, false>(
-                ctx, dst, x, y, edge_flags, dst_off, edge, mode,
+                ctx, dst, x, y, edge_flags, dst_off, edge, mode, tw, th,
             ),
             // Z3: sol + alt-sol + sol-üst.
             8 => sinif_hizli::<BPP, true, false, true, false, true>(
-                ctx, dst, x, y, edge_flags, dst_off, edge, mode,
+                ctx, dst, x, y, edge_flags, dst_off, edge, mode, tw, th,
             ),
             _ => false,
         };
@@ -432,10 +459,10 @@ fn prepare_intra_edges_ctx_bpp<const BPP: usize>(
         dst,
         dst_off,
         ctx.stride,
-        ctx.mode_in,
-        ctx.angle_in,
-        ctx.tw,
-        ctx.th,
+        mode_in,
+        angle_in,
+        tw,
+        th,
         ctx.filter_edge,
         edge,
         ctx.topleft_off,
@@ -459,7 +486,7 @@ fn sinif_hizli<
     const TR: bool,
     const BL: bool,
 >(
-    ctx: &EdgeCtx,
+    ctx: &KenarSabit,
     dst: &[u8],
     x: usize,
     y: usize,
@@ -467,6 +494,8 @@ fn sinif_hizli<
     dst_off: usize,
     edge: &mut [u8],
     mode: u8,
+    tw: usize,
+    th: usize,
 ) -> bool {
     const { assert!(BPP == 1 || BPP == 2) };
     let tlo = 128 * BPP;
@@ -474,7 +503,7 @@ fn sinif_hizli<
         return false;
     };
     let stride = ctx.stride;
-    let (tw, th) = (ctx.tw.min(16), ctx.th.min(16));
+    let (tw, th) = (tw.min(16), th.min(16));
     let (szl, szt) = (th << 2, tw << 2);
     let dst_top_off = dst_off.saturating_sub(stride);
 
@@ -953,23 +982,22 @@ mod oracle_diff {
             };
             let filter_edge = rng.below(2) == 1;
             let dst_off = (4 * y * 256 + 4 * x) * bpp;
-            let ctx = EdgeCtx {
+            let ctx = KenarSabit {
                 col_start,
                 row_start,
                 col_end,
                 row_end,
                 stride,
-                mode_in,
-                angle_in,
-                tw,
-                th,
-                filter_edge,
                 topleft_off: 128 * bpp,
+                filter_edge,
                 bd,
             };
+            let t_dim = [tw as u8, th as u8, 0, 0, 0, 0, 0, 0];
             let mut e1 = vec![0xA5u8; 257 * bpp];
             let mut e2 = e1.clone();
-            let p1 = prepare_intra_edges_ctx(&ctx, &dst, x, y, edge_flags, dst_off, &mut e1);
+            let p1 = prepare_intra_edges_ctx(
+                &ctx, &dst, x, y, edge_flags, dst_off, &mut e1, mode_in, angle_in, &t_dim,
+            );
             let p2 = prepare_intra_edges(
                 x,
                 x > col_start,

@@ -46,7 +46,7 @@ use crate::decode::edge_tree::{
     EDGE_I444_LEFT_HAS_BOTTOM, EDGE_I444_TOP_HAS_RIGHT, EdgeTree, NodeId,
 };
 use crate::decode::ipred_prepare::{
-    EdgeCtx, chroma_edge_masks, prepare_intra_edges, prepare_intra_edges_ctx,
+    KenarSabit, chroma_edge_masks, prepare_intra_edges, prepare_intra_edges_ctx,
 };
 use crate::decode::loopfilter::LpfCtx;
 use crate::decode::probe;
@@ -3791,6 +3791,8 @@ struct Dec<'a> {
     frame_dq: [[[u16; 2]; 3]; 8],
     /// `decode_coefs` sabitleri, `[seg_id][plane]`.
     katsayi_env: [[CoefEnv; 3]; 8],
+    /// Intra kenar hazırlama sabitleri (`[luma, kroma]`); [`Dec::karo_sinir_koy`] kurar.
+    kenar: [KenarSabit; 2],
     cdef_idx: [i32; 4],
     scratch: Scratch,
     segmap: Vec<u8>,
@@ -5065,19 +5067,18 @@ impl<'a> Dec<'a> {
         let col_start = usize::from(self.hdr.tiling.col_start_sb[tile_col]) << self.sb_shift;
         let col_end =
             (usize::from(self.hdr.tiling.col_start_sb[tile_col + 1]) << self.sb_shift).min(self.bw);
-        self.col_start = col_start;
-        self.col_end = col_end;
         self.above_base = if self.blocks.above.len() <= self.sb128w {
             0
         } else {
             tile_row * self.sb128w
         };
-        self.row_start = row_start_sb << self.sb_shift;
+        let row_start = row_start_sb << self.sb_shift;
         // dav1d `decode.c:2469`: `tiling.row_end = imin(row_sb_end << sb_shift,
         // f->bh)`. SB'ye yuvarlanmış uç, kare yüksekliğini aşarsa kırpılır;
         // aksi hâlde `prepare_intra_edges` görünür alan dışındaki dolgu
         // piksellerini "alt-sol komşu" sayar (dav1d saymaz).
-        self.row_end = (row_end_sb << self.sb_shift).min(self.bh);
+        let row_end = (row_end_sb << self.sb_shift).min(self.bh);
+        self.karo_sinir_koy(col_start, col_end, row_start, row_end);
         // Tile başında `lr_ref` varsayılanları (`decode.c:2470-2515`).
         if let Some(lr) = self.lr.as_mut() {
             lr.tile_init(self.row_start, self.col_start);
@@ -6381,6 +6382,11 @@ impl<'a> Dec<'a> {
         b: &Av1Block,
     ) -> Result<()> {
         debug_assert!(b.intra, "katsayi_env intra yolu için kurulur");
+        debug_assert_eq!(
+            self.kenar,
+            self.kenar_sabitleri(),
+            "kenar sabitleri eskimiş"
+        );
         if dsp_trace().frame_ok(self.frame_no) || probe::enabled() {
             self.recon_b_intra_tani(msac, cdf, bs, intra_edge_flags, b)
         } else {
@@ -6415,8 +6421,8 @@ impl<'a> Dec<'a> {
         let ch4 = (h4 + ss_ver) >> ss_ver;
         let has_chroma =
             self.has_chroma && (bw4 > ss_hor || bx0 & 1 != 0) && (bh4 > ss_ver || by0 & 1 != 0);
-        let t_dim = t::TXFM_DIMENSIONS[usize::from(b.tx)];
-        let uv_t_dim = t::TXFM_DIMENSIONS[usize::from(b.uvtx)];
+        let t_dim = &t::TXFM_DIMENSIONS[usize::from(b.tx)];
+        let uv_t_dim = &t::TXFM_DIMENSIONS[usize::from(b.uvtx)];
         let txw = usize::from(t_dim[0]);
         let txh = usize::from(t_dim[1]);
         let uv_txw = usize::from(uv_t_dim[0]);
@@ -6453,28 +6459,17 @@ impl<'a> Dec<'a> {
             | sm_flag(&self.blocks.left, by4)
             | intra_edge_filter_flag;
         let dst_off = self.pic.off(0, 4 * bx0, 4 * by0);
-        let edge_ctx_y = EdgeCtx {
-            col_start: self.col_start,
-            row_start: self.row_start,
-            col_end: self.col_end,
-            row_end: self.row_end,
-            stride: y_stride,
-            mode_in: b.y_mode,
-            angle_in: b.y_angle,
-            tw: txw,
-            th: txh,
-            filter_edge: self.seq.intra_edge_filter,
-            topleft_off: 128 * bpp,
-            bd,
-        };
         let prepared = prepare_intra_edges_ctx(
-            &edge_ctx_y,
+            &self.kenar[0],
             &self.pic.data[0],
             bx0,
             by0,
             intra_edge_flags & (EDGE_I444_TOP_HAS_RIGHT | EDGE_I444_LEFT_HAS_BOTTOM),
             dst_off,
             &mut self.scratch.edge,
+            b.y_mode,
+            b.y_angle,
+            t_dim,
         );
         ipred.intra_pred[usize::from(prepared.mode)](
             &mut self.pic.data[0][dst_off..],
@@ -6531,23 +6526,10 @@ impl<'a> Dec<'a> {
             });
             let px = bx0 >> ss_hor;
             let py = by0 >> ss_ver;
-            let edge_ctx_uv = EdgeCtx {
-                col_start: self.col_start >> ss_hor,
-                row_start: self.row_start >> ss_ver,
-                col_end: self.col_end >> ss_hor,
-                row_end: self.row_end >> ss_ver,
-                stride: uv_stride,
-                mode_in: if b.uv_mode == CFL_PRED {
-                    DC_PRED
-                } else {
-                    b.uv_mode
-                },
-                angle_in: b.uv_angle,
-                tw: uv_txw,
-                th: uv_txh,
-                filter_edge: self.seq.intra_edge_filter,
-                topleft_off: 128 * bpp,
-                bd,
+            let uv_mode_kenar = if b.uv_mode == CFL_PRED {
+                DC_PRED
+            } else {
+                b.uv_mode
             };
             let max_w = (4 * bw + ss_hor - 4 * (bx0 & !ss_hor)) >> ss_hor;
             let max_h = (4 * bh + ss_ver - 4 * (by0 & !ss_ver)) >> ss_ver;
@@ -6559,13 +6541,16 @@ impl<'a> Dec<'a> {
                 let dst_off = self.pic.off(1 + pl, 4 * px, 4 * py);
                 if has_pred {
                     let prepared = prepare_intra_edges_ctx(
-                        &edge_ctx_uv,
+                        &self.kenar[1],
                         &self.pic.data[1 + pl],
                         px,
                         py,
                         uv_edge_flags,
                         dst_off,
                         &mut self.scratch.edge,
+                        uv_mode_kenar,
+                        b.uv_angle,
+                        uv_t_dim,
                     );
                     ipred.intra_pred[usize::from(prepared.mode)](
                         &mut self.pic.data[1 + pl][dst_off..],
@@ -6656,8 +6641,8 @@ impl<'a> Dec<'a> {
         let has_chroma = self.has_chroma
             && (bw4 > ss_hor || self.bx & 1 != 0)
             && (bh4 > ss_ver || self.by & 1 != 0);
-        let t_dim = t::TXFM_DIMENSIONS[usize::from(b.tx)];
-        let uv_t_dim = t::TXFM_DIMENSIONS[usize::from(b.uvtx)];
+        let t_dim = &t::TXFM_DIMENSIONS[usize::from(b.tx)];
+        let uv_t_dim = &t::TXFM_DIMENSIONS[usize::from(b.uvtx)];
         let txw = usize::from(t_dim[0]);
         let txh = usize::from(t_dim[1]);
         let uv_txw = usize::from(uv_t_dim[0]);
@@ -6669,10 +6654,6 @@ impl<'a> Dec<'a> {
         let ipred = self.bdsp.ipred();
         let bx0 = self.bx;
         let by0 = self.by;
-        let col_start = self.col_start;
-        let row_start = self.row_start;
-        let col_end = self.col_end;
-        let row_end = self.row_end;
         let bw = self.bw;
         let bh = self.bh;
         let bd = self.bd;
@@ -6692,20 +6673,6 @@ impl<'a> Dec<'a> {
         // sırasını (ve CDF uyarlamasını) dav1d'den kaydırıyordu.
         let y_stride = self.pic.stride[0];
         let uv_stride = self.pic.stride[1];
-        let edge_ctx_y = EdgeCtx {
-            col_start,
-            row_start,
-            col_end,
-            row_end,
-            stride: y_stride,
-            mode_in: b.y_mode,
-            angle_in: b.y_angle,
-            tw: txw,
-            th: txh,
-            filter_edge: self.seq.intra_edge_filter,
-            topleft_off: 128 * bpp,
-            bd,
-        };
         let tx_ctx_y = TxLoopCtx {
             seg_id: u32::from(b.seg_id),
             bs: u32::from(bs),
@@ -6799,13 +6766,16 @@ impl<'a> Dec<'a> {
                                 };
                                 let edge_flags2 = tr | bl;
                                 let prepared = prepare_intra_edges_ctx(
-                                    &edge_ctx_y,
+                                    &self.kenar[0],
                                     &self.pic.data[0],
                                     self.bx,
                                     self.by,
                                     edge_flags2,
                                     dst_off,
                                     &mut self.scratch.edge,
+                                    b.y_mode,
+                                    b.y_angle,
+                                    t_dim,
                                 );
                                 let angle = prepared.angle;
                                 let dst = &mut self.pic.data[0];
@@ -6940,20 +6910,6 @@ impl<'a> Dec<'a> {
                     } else {
                         b.uv_mode
                     };
-                    let edge_ctx_uv = EdgeCtx {
-                        col_start: col_start >> ss_hor,
-                        row_start: row_start >> ss_ver,
-                        col_end: col_end >> ss_hor,
-                        row_end: row_end >> ss_ver,
-                        stride: uv_stride,
-                        mode_in: uv_mode_eff,
-                        angle_in: b.uv_angle,
-                        tw: uv_txw,
-                        th: uv_txh,
-                        filter_edge: self.seq.intra_edge_filter,
-                        topleft_off: 128 * bpp,
-                        bd,
-                    };
                     let step_x_uv = uv_txw * 4 * bpp;
                     for pl in 0..2 {
                         let has_pred =
@@ -7001,13 +6957,16 @@ impl<'a> Dec<'a> {
                                     let px = self.bx >> ss_hor;
                                     let py = self.by >> ss_ver;
                                     let prepared = prepare_intra_edges_ctx(
-                                        &edge_ctx_uv,
+                                        &self.kenar[1],
                                         &self.pic.data[1 + pl],
                                         px,
                                         py,
                                         edge_flags2,
                                         dst_off,
                                         &mut self.scratch.edge,
+                                        uv_mode_eff,
+                                        b.uv_angle,
+                                        uv_t_dim,
                                     );
                                     let angle = prepared.angle;
                                     let edge_bytes = &self.scratch.edge;
@@ -7765,6 +7724,42 @@ impl<'a> Dec<'a> {
             );
         }
         Ok(())
+    }
+
+    /// Karo sınırlarını (4 piksel birimi) ve onlardan türeyen kenar sabitlerini kurar.
+    fn karo_sinir_koy(
+        &mut self,
+        col_start: usize,
+        col_end: usize,
+        row_start: usize,
+        row_end: usize,
+    ) {
+        self.col_start = col_start;
+        self.col_end = col_end;
+        self.row_start = row_start;
+        self.row_end = row_end;
+        self.kenar = self.kenar_sabitleri();
+    }
+
+    /// Geçerli karo sınırlarının kenar hazırlama sabitleri (`[luma, kroma]`).
+    fn kenar_sabitleri(&self) -> [KenarSabit; 2] {
+        core::array::from_fn(|kroma| {
+            let (sx, sy) = if kroma == 0 {
+                (0, 0)
+            } else {
+                (self.ss_hor, self.ss_ver)
+            };
+            KenarSabit {
+                col_start: self.col_start >> sx,
+                row_start: self.row_start >> sy,
+                col_end: self.col_end >> sx,
+                row_end: self.row_end >> sy,
+                stride: self.pic.stride[kroma],
+                topleft_off: 128 * self.bd.bytes_per_sample(),
+                filter_edge: self.seq.intra_edge_filter,
+                bd: self.bd,
+            }
+        })
     }
 
     /// Kuantalama tablosunu değiştirir ve `katsayi_env`'in ondan türeyen alanını yeniler.
@@ -16338,10 +16333,7 @@ fn decode_tiles_parallel(
                     mc,
                 );
                 tdec.above_base = c.above_base;
-                tdec.col_start = c.col_start;
-                tdec.col_end = c.col_end;
-                tdec.row_start = c.row_start;
-                tdec.row_end = c.row_end;
+                tdec.karo_sinir_koy(c.col_start, c.col_end, c.row_start, c.row_end);
                 tdec.last_qidx = c.last_qidx;
                 tdec.last_delta_lf = c.last_delta_lf;
                 tdec.lflvl = c.lflvl;

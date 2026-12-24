@@ -253,6 +253,7 @@ impl<'a> Dec<'a> {
             dq: s.frame_dq,
             frame_dq: s.frame_dq,
             katsayi_env: katsayi_env_tablosu(hdr, &s),
+            kenar: [KenarSabit::bos(s.bd); 2],
             cdef_idx: [-1; 4],
             scratch,
             segmap,

@@ -238,10 +238,7 @@ impl<'a> Dec<'a> {
     /// Karo durumunu görev bağlamına yükler.
     #[inline]
     fn karo_yukle(&mut self, kd: &KaroDurumu) {
-        self.col_start = kd.col_start;
-        self.col_end = kd.col_end;
-        self.row_start = kd.row_start;
-        self.row_end = kd.row_end;
+        self.karo_sinir_koy(kd.col_start, kd.col_end, kd.row_start, kd.row_end);
         self.above_base = kd.above_base;
         self.last_qidx = kd.last_qidx;
         self.last_delta_lf = kd.last_delta_lf;
