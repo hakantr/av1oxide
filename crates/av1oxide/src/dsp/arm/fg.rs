@@ -15,7 +15,7 @@ use core::arch::aarch64::{
     vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u8, vget_high_s16, vget_high_u8, vget_high_u16,
     vget_lane_u64, vget_low_s16, vget_low_u8, vget_low_u16, vmax_s16, vmax_u8, vmaxq_s16,
     vmaxq_s32, vmaxq_u8, vmin_s16, vmin_u8, vminq_s16, vminq_s32, vminq_u8, vmlal_high_s16,
-    vmlal_s16, vmovl_high_u8, vmovl_s16, vmovl_u8, vmovl_u16, vmovn_high_u32, vmovn_u16, vmovn_u32,
+    vmlal_s16, vmovl_high_u8, vmovl_s16, vmovl_u8, vmovl_u16, vmovn_high_u32, vmovn_u32,
     vmull_high_s16, vmull_s16, vmulq_s16, vorr_u8, vorrq_u8, vqmovn_u16, vqmovun_high_s16,
     vqmovun_high_s32, vqmovun_s16, vqmovun_s32, vqrdmulhq_s16, vqtbl4_u8, vqtbl4q_u8,
     vreinterpret_u64_u16, vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16,
@@ -396,16 +396,6 @@ fn load_px8<const BPC: u32>(buf: &[u8], byte_off: usize) -> uint16x8_t {
     }
 }
 
-#[target_feature(enable = "neon")]
-#[inline]
-fn store_px8<const BPC: u32>(buf: &mut [u8], byte_off: usize, v: uint16x8_t) {
-    if BPC == 8 {
-        store_u8x8(chunk_mut::<u8, 8>(buf, byte_off), vmovn_u16(v));
-    } else {
-        store_u8x16(chunk_mut::<u8, 16>(buf, byte_off), vreinterpretq_u8_u16(v));
-    }
-}
-
 macro_rules! scale_lookup8 {
     ($idx_u16:expr, $scaling:expr, $scale_n:expr) => {{
         let idx_v = $idx_u16;
@@ -637,6 +627,24 @@ fn store_px_scalar<const BPC: u32>(buf: &mut [u8], px_idx: usize, val: i32) {
     }
 }
 
+/// 10 / 12 bit parlaklıkta 8 piksellik öbek: ölçek araması + gürültü + kırpma.
+#[target_feature(enable = "neon")]
+#[inline]
+fn fgy_obek16<const SCALE_N: usize>(
+    d: &mut [u8; 16],
+    s: &[u8; 16],
+    g_v: int16x8_t,
+    scaling: &[u8; SCALE_N],
+    neg_shift: int32x4_t,
+    min_v: int32x4_t,
+    max_v: int32x4_t,
+) {
+    let s_v = vreinterpretq_u16_u8(load_u8x16(s));
+    let sc_v = scale_lookup8!(s_v, scaling, SCALE_N);
+    let out = apply_noise8!(s_v, sc_v, g_v, neg_shift, min_v, max_v);
+    store_u8x16(d, vreinterpretq_u8_u16(out));
+}
+
 #[target_feature(enable = "neon")]
 pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
     dst: &mut [u8],
@@ -833,10 +841,14 @@ pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
                         x += 8;
                     }
                 } else {
-                    while x + 8 <= bw {
-                        let byte_off = y * stride + (bx + x) * bpp;
-                        let s_v = load_px8::<BPC>(src, byte_off);
-                        let sc_v = scale_lookup8!(s_v, scaling, SCALE_N);
+                    // Sınır denetimi ve örtüşme seçimi satır başına bir kez; döngüde yalnız piksel işi kalır.
+                    let n = bw & !7;
+                    let bas = y * stride + bx * bpp;
+                    let d8 = dst[bas..bas + n * bpp].as_chunks_mut::<16>().0;
+                    let s8 = src[bas..bas + n * bpp].as_chunks::<16>().0;
+                    let g8 = grain_lut[offy0 + y][offx0..offx0 + n].as_chunks::<8>().0;
+                    let ilk = usize::from(xstart > 0);
+                    if xstart > 0 {
                         let g_v = load_grain8_blended::<0>(
                             grain_lut,
                             offx0,
@@ -849,9 +861,9 @@ pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
                             offy_corner,
                             FG_BLOCK_SIZE,
                             FG_BLOCK_SIZE,
-                            x,
+                            0,
                             y,
-                            x == 0 && xstart > 0,
+                            true,
                             do_v,
                             w0_h4,
                             w1_h4,
@@ -862,10 +874,22 @@ pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
                             gmin_v,
                             gmax_v,
                         );
-                        let out = apply_noise8!(s_v, sc_v, g_v, neg_shift, min_v, max_v);
-                        store_px8::<BPC>(dst, byte_off, out);
-                        x += 8;
+                        fgy_obek16(&mut d8[0], &s8[0], g_v, scaling, neg_shift, min_v, max_v);
                     }
+                    let obekler = d8[ilk..].iter_mut().zip(&s8[ilk..]).zip(&g8[ilk..]);
+                    if do_v {
+                        let ust = &grain_lut[offy_top + FG_BLOCK_SIZE + y][offx_top..offx_top + n];
+                        for (((d, s), g), t) in obekler.zip(&ust.as_chunks::<8>().0[ilk..]) {
+                            let (g, t) = (load_i16x8(g), load_i16x8(t));
+                            let g_v = blend_grain8(t, g, w0_v, w1_v, gmin_v, gmax_v);
+                            fgy_obek16(d, s, g_v, scaling, neg_shift, min_v, max_v);
+                        }
+                    } else {
+                        for ((d, s), g) in obekler {
+                            fgy_obek16(d, s, load_i16x8(g), scaling, neg_shift, min_v, max_v);
+                        }
+                    }
+                    x = n;
                 }
                 while x < bw {
                     let grain = if do_v {
@@ -1160,6 +1184,18 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
         store_px_scalar::<BPC>(dst, idx, (s + noise).clamp(min_value, max_value));
     };
 
+    // 10 / 12 bit renkte 8 piksellik öbek: parlaklık ortalaması + ölçek araması + gürültü + kırpma.
+    macro_rules! fguv_obek16 {
+        ($d:expr, $s:expr, $l:expr, $g_v:expr) => {{
+            let s_v = vreinterpretq_u16_u8(load_u8x16($s));
+            let avg_v = load_luma_avg8::<BPC, SX>($l, 0);
+            let idx_v = uv_scale_vec8!(avg_v, s_v, csfl, lm_v, um_v, off_v, scale_max_v);
+            let sc_v = scale_lookup8!(idx_v, scaling, SCALE_N);
+            let out = apply_noise8!(s_v, sc_v, $g_v, neg_shift, min_v, max_v);
+            store_u8x16($d, vreinterpretq_u8_u16(out));
+        }};
+    }
+
     let bstep = FG_BLOCK_SIZE >> SX;
     let bstep_y = FG_BLOCK_SIZE >> SY;
     let mut bx = 0usize;
@@ -1311,14 +1347,15 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
                         x += 8;
                     }
                 } else {
-                    while x + 8 <= bw {
-                        let byte_off = y * stride + (bx + x) * bpp;
-                        let luma_off = (y << SY) * luma_stride + ((bx + x) << SX) * bpp;
-                        let s_v = load_px8::<BPC>(src, byte_off);
-                        let avg_v = load_luma_avg8::<BPC, SX>(luma, luma_off);
-                        let idx_v =
-                            uv_scale_vec8!(avg_v, s_v, csfl, lm_v, um_v, off_v, scale_max_v);
-                        let sc_v = scale_lookup8!(idx_v, scaling, SCALE_N);
+                    let n = bw & !7;
+                    let bas = y * stride + bx * bpp;
+                    let luma_bas = (y << SY) * luma_stride + (bx << SX) * bpp;
+                    let d8 = dst[bas..bas + n * bpp].as_chunks_mut::<16>().0;
+                    let s8 = src[bas..bas + n * bpp].as_chunks::<16>().0;
+                    let l8 = &luma[luma_bas..luma_bas + (n << SX) * bpp];
+                    let g8 = grain_lut[offy0 + y][offx0..offx0 + n].as_chunks::<8>().0;
+                    let ilk = usize::from(xstart > 0);
+                    if xstart > 0 {
                         let g_v = load_grain8_blended::<SX>(
                             grain_lut,
                             offx0,
@@ -1331,9 +1368,9 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
                             offy_corner,
                             bstep,
                             bstep_y,
-                            x,
+                            0,
                             y,
-                            x == 0 && xstart > 0,
+                            true,
                             do_v,
                             w0_h4,
                             w1_h4,
@@ -1344,10 +1381,26 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
                             gmin_v,
                             gmax_v,
                         );
-                        let out = apply_noise8!(s_v, sc_v, g_v, neg_shift, min_v, max_v);
-                        store_px8::<BPC>(dst, byte_off, out);
-                        x += 8;
+                        fguv_obek16!(&mut d8[0], &s8[0], l8, g_v);
                     }
+                    let obekler = d8[ilk..]
+                        .iter_mut()
+                        .zip(&s8[ilk..])
+                        .zip(l8.chunks_exact(16 << SX).skip(ilk))
+                        .zip(&g8[ilk..]);
+                    if do_v {
+                        let ust = &grain_lut[offy_top + bstep_y + y][offx_top..offx_top + n];
+                        for ((((d, s), l), g), t) in obekler.zip(&ust.as_chunks::<8>().0[ilk..]) {
+                            let (g, t) = (load_i16x8(g), load_i16x8(t));
+                            let g_v = blend_grain8(t, g, w0_v, w1_v, gmin_v, gmax_v);
+                            fguv_obek16!(d, s, l, g_v);
+                        }
+                    } else {
+                        for (((d, s), l), g) in obekler {
+                            fguv_obek16!(d, s, l, load_i16x8(g));
+                        }
+                    }
+                    x = n;
                 }
                 while x < bw {
                     let grain = if do_v {
