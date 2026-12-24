@@ -15,13 +15,12 @@ use core::arch::aarch64::{
     vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u8, vget_high_s16, vget_high_u8, vget_high_u16,
     vget_lane_u64, vget_low_s16, vget_low_u8, vget_low_u16, vmax_s16, vmax_u8, vmaxq_s16,
     vmaxq_s32, vmaxq_u8, vmin_s16, vmin_u8, vminq_s16, vminq_s32, vminq_u8, vmlal_high_s16,
-    vmlal_s16, vmovl_high_u8, vmovl_s16, vmovl_u8, vmovl_u16, vmovn_high_u32, vmovn_u32,
-    vmull_high_s16, vmull_s16, vmulq_s16, vorr_u8, vorrq_u8, vqmovn_u16, vqmovun_high_s16,
-    vqmovun_high_s32, vqmovun_s16, vqmovun_s32, vqrdmulhq_s16, vqtbl4_u8, vqtbl4q_u8,
-    vreinterpret_u64_u16, vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16,
-    vreinterpretq_u16_u8, vreinterpretq_u32_s32, vrhadd_u8, vrhaddq_u8, vrhaddq_u16, vrshlq_s32,
-    vrshrn_high_n_s32, vrshrn_n_s32, vshrq_n_s32, vsub_u8, vsubq_u8, vuzp1_u8, vuzp1q_u8,
-    vuzp1q_u16, vuzp2_u8, vuzp2q_u8, vuzp2q_u16,
+    vmlal_s16, vmovl_high_u8, vmovl_s16, vmovl_u8, vmovn_high_u32, vmovn_u32, vmull_high_s16,
+    vmull_s16, vmulq_s16, vorr_u8, vorrq_u8, vqmovn_u16, vqmovun_high_s16, vqmovun_high_s32,
+    vqmovun_s16, vqmovun_s32, vqrdmulhq_s16, vqtbl4_u8, vqtbl4q_u8, vreinterpret_u64_u16,
+    vreinterpretq_s16_u16, vreinterpretq_u8_s16, vreinterpretq_u16_u8, vreinterpretq_u32_s32,
+    vrhadd_u8, vrhaddq_u8, vrhaddq_u16, vrshlq_s32, vrshrn_high_n_s32, vrshrn_n_s32, vshrq_n_s32,
+    vsub_u8, vsubq_u8, vuzp1_u8, vuzp1q_u8, vuzp1q_u16, vuzp2_u8, vuzp2q_u8, vuzp2q_u16,
 };
 
 use super::giris::store_i16x8;
@@ -416,22 +415,21 @@ macro_rules! scale_lookup8 {
     }};
 }
 
-macro_rules! apply_noise8 {
-    ($s_u16:expr, $scale_i16:expr, $grain_i16:expr, $neg_shift:expr, $min_v:expr, $max_v:expr) => {{
-        let sv = $s_u16;
-        let scv = $scale_i16;
-        let grv = $grain_i16;
-        let n_lo = vrshlq_s32(vmull_s16(vget_low_s16(scv), vget_low_s16(grv)), $neg_shift);
-        let n_hi = vrshlq_s32(vmull_high_s16(scv, grv), $neg_shift);
-        let s_lo = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(sv)));
-        let s_hi = vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(sv)));
-        let o_lo = vminq_s32(vmaxq_s32(vaddq_s32(s_lo, n_lo), $min_v), $max_v);
-        let o_hi = vminq_s32(vmaxq_s32(vaddq_s32(s_hi, n_hi), $min_v), $max_v);
-        vmovn_high_u32(
-            vmovn_u32(vreinterpretq_u32_s32(o_lo)),
-            vreinterpretq_u32_s32(o_hi),
-        )
-    }};
+/// Gürültü ekleme ve kırpma, 16 bitlik 8 şerit. `ölçek << (15 - shift)` en çok `255 << 7` olduğundan
+/// `SQRDMULH` doymaz ve `round2(ölçek * gren, shift)` ile bire bir aynı sonucu verir.
+#[target_feature(enable = "neon")]
+#[inline]
+fn apply_noise_16bpc_x8(
+    s_v: uint16x8_t,
+    sc_v: int16x8_t,
+    g_v: int16x8_t,
+    mul_shift: int16x8_t,
+    min_v: int16x8_t,
+    max_v: int16x8_t,
+) -> uint8x16_t {
+    let n = vqrdmulhq_s16(vmulq_s16(sc_v, mul_shift), g_v);
+    let o = vaddq_s16(vreinterpretq_s16_u16(s_v), n);
+    vreinterpretq_u8_s16(vminq_s16(vmaxq_s16(o, min_v), max_v))
 }
 
 #[derive(Clone, Copy)]
@@ -635,14 +633,14 @@ fn fgy_obek16<const SCALE_N: usize>(
     s: &[u8; 16],
     g_v: int16x8_t,
     scaling: &[u8; SCALE_N],
-    neg_shift: int32x4_t,
-    min_v: int32x4_t,
-    max_v: int32x4_t,
+    mul_shift: int16x8_t,
+    min_v: int16x8_t,
+    max_v: int16x8_t,
 ) {
     let s_v = vreinterpretq_u16_u8(load_u8x16(s));
     let sc_v = scale_lookup8!(s_v, scaling, SCALE_N);
-    let out = apply_noise8!(s_v, sc_v, g_v, neg_shift, min_v, max_v);
-    store_u8x16(d, vreinterpretq_u8_u16(out));
+    let out = apply_noise_16bpc_x8(s_v, sc_v, g_v, mul_shift, min_v, max_v);
+    store_u8x16(d, out);
 }
 
 #[target_feature(enable = "neon")]
@@ -672,10 +670,9 @@ pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
     } else {
         (0, max)
     };
-    let min_v = vdupq_n_s32(min_value);
-    let max_v = vdupq_n_s32(max_value);
+    let min_v = vdupq_n_s16(min_value as i16);
+    let max_v = vdupq_n_s16(max_value as i16);
     let shift = data.scaling_shift as u32;
-    let neg_shift = vdupq_n_s32(-(shift as i32));
     let mut seed = scalar::row_seeds(data, row_num, rows);
     let mut offsets = [[0i32; 2]; 2];
     let stride_px = stride / bpp;
@@ -689,7 +686,7 @@ pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
     } else {
         None
     };
-    let mul_shift8 = vdupq_n_s16(1i16 << (15 - shift));
+    let mul_shift = vdupq_n_s16(1i16 << (15 - shift));
     let min_u8_16 = vdupq_n_u8(min_value as u8);
     let max_u8_16 = vdupq_n_u8(max_value as u8);
     let min_u8_8 = vdup_n_u8(min_value as u8);
@@ -801,7 +798,7 @@ pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
                             gmax_v,
                         );
                         let out = apply_noise_8bpc_x16(
-                            s_u8, sc_u8, g0, g1, mul_shift8, min_u8_16, max_u8_16,
+                            s_u8, sc_u8, g0, g1, mul_shift, min_u8_16, max_u8_16,
                         );
                         store_u8x16(chunk_mut::<u8, 16>(dst, byte_off), out);
                         x += 16;
@@ -836,7 +833,7 @@ pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
                             gmax_v,
                         );
                         let out =
-                            apply_noise_8bpc_x8(s_u8, sc_u8, g0, mul_shift8, min_u8_8, max_u8_8);
+                            apply_noise_8bpc_x8(s_u8, sc_u8, g0, mul_shift, min_u8_8, max_u8_8);
                         store_u8x8(chunk_mut::<u8, 8>(dst, byte_off), out);
                         x += 8;
                     }
@@ -874,7 +871,7 @@ pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
                             gmin_v,
                             gmax_v,
                         );
-                        fgy_obek16(&mut d8[0], &s8[0], g_v, scaling, neg_shift, min_v, max_v);
+                        fgy_obek16(&mut d8[0], &s8[0], g_v, scaling, mul_shift, min_v, max_v);
                     }
                     let obekler = d8[ilk..].iter_mut().zip(&s8[ilk..]).zip(&g8[ilk..]);
                     if do_v {
@@ -882,11 +879,11 @@ pub(super) fn fgy_neon<const BPC: u32, const SCALE_N: usize>(
                         for (((d, s), g), t) in obekler.zip(&ust.as_chunks::<8>().0[ilk..]) {
                             let (g, t) = (load_i16x8(g), load_i16x8(t));
                             let g_v = blend_grain8(t, g, w0_v, w1_v, gmin_v, gmax_v);
-                            fgy_obek16(d, s, g_v, scaling, neg_shift, min_v, max_v);
+                            fgy_obek16(d, s, g_v, scaling, mul_shift, min_v, max_v);
                         }
                     } else {
                         for ((d, s), g) in obekler {
-                            fgy_obek16(d, s, load_i16x8(g), scaling, neg_shift, min_v, max_v);
+                            fgy_obek16(d, s, load_i16x8(g), scaling, mul_shift, min_v, max_v);
                         }
                     }
                     x = n;
@@ -1121,10 +1118,9 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
     } else {
         (0, max)
     };
-    let min_v = vdupq_n_s32(min_value);
-    let max_v = vdupq_n_s32(max_value);
+    let min_v = vdupq_n_s16(min_value as i16);
+    let max_v = vdupq_n_s16(max_value as i16);
     let shift = data.scaling_shift as u32;
-    let neg_shift = vdupq_n_s32(-(shift as i32));
     let mut seed = scalar::row_seeds(data, row_num, rows);
     let mut offsets = [[0i32; 2]; 2];
     let csfl = data.chroma_scaling_from_luma;
@@ -1159,7 +1155,7 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
     } else {
         None
     };
-    let mul_shift8 = vdupq_n_s16(1i16 << (15 - shift));
+    let mul_shift = vdupq_n_s16(1i16 << (15 - shift));
     let min_u8_16 = vdupq_n_u8(min_value as u8);
     let max_u8_16 = vdupq_n_u8(max_value as u8);
     let min_u8_8 = vdup_n_u8(min_value as u8);
@@ -1191,8 +1187,8 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
             let avg_v = load_luma_avg8::<BPC, SX>($l, 0);
             let idx_v = uv_scale_vec8!(avg_v, s_v, csfl, lm_v, um_v, off_v, scale_max_v);
             let sc_v = scale_lookup8!(idx_v, scaling, SCALE_N);
-            let out = apply_noise8!(s_v, sc_v, $g_v, neg_shift, min_v, max_v);
-            store_u8x16($d, vreinterpretq_u8_u16(out));
+            let out = apply_noise_16bpc_x8(s_v, sc_v, $g_v, mul_shift, min_v, max_v);
+            store_u8x16($d, out);
         }};
     }
 
@@ -1304,7 +1300,7 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
                             gmax_v,
                         );
                         let out = apply_noise_8bpc_x16(
-                            s_u8, sc_u8, g0, g1, mul_shift8, min_u8_16, max_u8_16,
+                            s_u8, sc_u8, g0, g1, mul_shift, min_u8_16, max_u8_16,
                         );
                         store_u8x16(chunk_mut::<u8, 16>(dst, byte_off), out);
                         x += 16;
@@ -1342,7 +1338,7 @@ pub(super) fn fguv_neon<const BPC: u32, const SX: usize, const SY: usize, const 
                             gmax_v,
                         );
                         let out =
-                            apply_noise_8bpc_x8(s_u8, sc_u8, g0, mul_shift8, min_u8_8, max_u8_8);
+                            apply_noise_8bpc_x8(s_u8, sc_u8, g0, mul_shift, min_u8_8, max_u8_8);
                         store_u8x8(chunk_mut::<u8, 8>(dst, byte_off), out);
                         x += 8;
                     }
