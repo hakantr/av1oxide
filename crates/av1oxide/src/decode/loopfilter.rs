@@ -2851,11 +2851,12 @@ mod seviye_paketleme_testleri {
         struct Ortam<'a> {
             lf: &'a mut LfFrame,
             m: &'a mut BaytModel,
-            ay: LpfCtx,
+            // Üst bağlam bölge sütunu başına, sol bağlam bölge satırı başına (128×128 bölge).
+            ay: Vec<LpfCtx>,
             ly: LpfCtx,
-            ab: [u8; 32],
+            ab: Vec<[u8; 32]>,
             lb: [u8; 32],
-            au: [u8; 32],
+            au: Vec<[u8; 32]>,
             lu: [u8; 32],
             lvl_ref: Vec<[u8; 4]>,
             ss: (usize, usize),
@@ -2874,6 +2875,7 @@ mod seviye_paketleme_testleri {
                 return;
             }
             let (ss_hor, ss_ver) = o.ss;
+            let bol_x = gx >> 5;
             let intra = rnd().is_multiple_of(2);
             let skip = rnd().is_multiple_of(2);
             // Blok boyutuna sığan rastgele dönüşüm (en çok 64 piksel = 16 birim).
@@ -2920,11 +2922,32 @@ mod seviye_paketleme_testleri {
             // Gerçek yazıcı.
             if intra {
                 o.lf.create_mask_intra(
-                    gx, gy, o.iw, o.ih, bs, tx, uvtx, lv, &mut o.ay, &mut o.ly, has_chroma,
+                    gx,
+                    gy,
+                    o.iw,
+                    o.ih,
+                    bs,
+                    tx,
+                    uvtx,
+                    lv,
+                    &mut o.ay[bol_x],
+                    &mut o.ly,
+                    has_chroma,
                 );
             } else {
                 o.lf.create_mask_inter(
-                    gx, gy, o.iw, o.ih, bs, skip, tx, &txm, uvtx, lv, &mut o.ay, &mut o.ly,
+                    gx,
+                    gy,
+                    o.iw,
+                    o.ih,
+                    bs,
+                    skip,
+                    tx,
+                    &txm,
+                    uvtx,
+                    lv,
+                    &mut o.ay[bol_x],
+                    &mut o.ly,
                     has_chroma,
                 );
             }
@@ -2938,7 +2961,16 @@ mod seviye_paketleme_testleri {
             let (bx4, by4) = (gx & 31, gy & 31);
             let _ = (bx4, by4);
             o.m.luma(
-                gx, gy, bw4c, bh4c, intra, skip, tx, &txm, &mut o.ab, &mut o.lb,
+                gx,
+                gy,
+                bw4c,
+                bh4c,
+                intra,
+                skip,
+                tx,
+                &txm,
+                &mut o.ab[bol_x],
+                &mut o.lb,
             );
             if has_chroma {
                 let cbw4 = ((o.iw + ss_hor) >> ss_hor) - (gx >> ss_hor);
@@ -2960,7 +2992,7 @@ mod seviye_paketleme_testleri {
                         cbh4,
                         !intra && skip,
                         uvtx,
-                        &mut o.au,
+                        &mut o.au[bol_x],
                         &mut o.lu,
                         cbx4,
                         cby4,
@@ -2972,7 +3004,7 @@ mod seviye_paketleme_testleri {
             if gx >= o.iw || gy >= o.ih {
                 return;
             }
-            match if n == 1 { 0 } else { rnd() % 5 } {
+            match if n == 1 { 0 } else { rnd() % 7 } {
                 0 | 1 if n <= 32 => yaprak(o, rnd, gx, gy, n, n),
                 2 if n >= 2 => {
                     // yatay ikiye bölme
@@ -2983,6 +3015,18 @@ mod seviye_paketleme_testleri {
                     // dikey ikiye bölme
                     yaprak(o, rnd, gx, gy, n / 2, n);
                     yaprak(o, rnd, gx + n / 2, gy, n / 2, n);
+                }
+                4 if (4..=16).contains(&n) => {
+                    // yatay dörde bölme (4:1)
+                    for k in 0..4 {
+                        yaprak(o, rnd, gx, gy + k * n / 4, n, n / 4);
+                    }
+                }
+                5 if (4..=16).contains(&n) => {
+                    // dikey dörde bölme (1:4)
+                    for k in 0..4 {
+                        yaprak(o, rnd, gx + k * n / 4, gy, n / 4, n);
+                    }
                 }
                 _ if n >= 2 => {
                     let h = n / 2;
@@ -3005,11 +3049,13 @@ mod seviye_paketleme_testleri {
         };
         for (ss_hor, ss_ver) in [(1usize, 1usize), (1, 0), (0, 0)] {
             for deneme in 0..600usize {
-                let (iw, ih) = if deneme % 3 == 0 {
-                    (32, 32)
-                } else {
-                    (9 + rnd() % 23, 9 + rnd() % 23)
+                // Tam bölge, kısmi bölge ve çok bölgeli (128 pikselden büyük) kare.
+                let (iw, ih) = match deneme % 3 {
+                    0 => (32, 32),
+                    1 => (9 + rnd() % 23, 9 + rnd() % 23),
+                    _ => (33 + rnd() % 50, 33 + rnd() % 50),
                 };
+                let (bol_w, bol_h) = (iw.div_ceil(32), ih.div_ceil(32));
                 let mut lf = LfFrame::new(&h, iw, ih, ss_hor, ss_ver, false, &butce).expect("lf");
                 // Rastgele başlangıç seviyeleri: dokunulmayan baytlar korunmalı.
                 let mut lvl_ref = vec![[0u8; 4]; iw * (ih + 1)];
@@ -3026,18 +3072,25 @@ mod seviye_paketleme_testleri {
                 let mut o = Ortam {
                     lf: &mut lf,
                     m: &mut m,
-                    ay: LpfCtx::BASLANGIC,
+                    ay: vec![LpfCtx::BASLANGIC; bol_w],
                     ly: LpfCtx::BASLANGIC,
-                    ab: [2; 32],
+                    ab: vec![[2; 32]; bol_w],
                     lb: [2; 32],
-                    au: [1; 32],
+                    au: vec![[1; 32]; bol_w],
                     lu: [1; 32],
                     lvl_ref,
                     ss: (ss_hor, ss_ver),
                     iw,
                     ih,
                 };
-                bol(&mut o, &mut rnd, 0, 0, 32);
+                for sy in 0..bol_h {
+                    // Çözücü her bölge satırında sol bağlamı sıfırlar, üst bağlamı taşır.
+                    o.ly = LpfCtx::BASLANGIC;
+                    (o.lb, o.lu) = ([2; 32], [1; 32]);
+                    for sx in 0..bol_w {
+                        bol(&mut o, &mut rnd, sx * 32, sy * 32, 32);
+                    }
+                }
                 let Ortam {
                     lf,
                     m,
@@ -3086,15 +3139,21 @@ mod seviye_paketleme_testleri {
                     );
                 }
                 // bağlamlar
-                let (mut yb, mut lyb) = ([0u8; 32], [0u8; 32]);
-                ay.y_bayt(0, &mut yb);
-                ly.y_bayt(0, &mut lyb);
-                assert_eq!((yb, lyb), (ab, lb), "luma bağlam deneme={deneme}");
-                let (mut ub, mut lub) = ([0u8; 32], [0u8; 32]);
-                ay.uv_bayt(0, &mut ub);
-                ly.uv_bayt(0, &mut lub);
-                // Yalnız kroma bloğu olan konumlar yazılır; dokunulmayanlar başlangıç değerinde (1).
-                assert_eq!((ub, lub), (au, lu), "kroma bağlam deneme={deneme}");
+                // Kromada yalnız kroma bloğu olan konumlar yazılır; dokunulmayanlar başlangıç değerinde (1).
+                let baytlar = |c: &LpfCtx| {
+                    let (mut y, mut uv) = ([0u8; 32], [0u8; 32]);
+                    c.y_bayt(0, &mut y);
+                    c.uv_bayt(0, &mut uv);
+                    (y, uv)
+                };
+                assert_eq!(baytlar(&ly), (lb, lu), "sol bağlam deneme={deneme}");
+                for (sx, c) in ay.iter().enumerate() {
+                    assert_eq!(
+                        baytlar(c),
+                        (ab[sx], au[sx]),
+                        "üst bağlam bölge={sx} deneme={deneme}"
+                    );
+                }
                 assert!(
                     lf.level[..iw * ih] == lvl_ref[..iw * ih],
                     "seviye deneme={deneme}"
