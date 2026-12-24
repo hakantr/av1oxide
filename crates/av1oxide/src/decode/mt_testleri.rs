@@ -182,6 +182,8 @@ fn ozet(frame: &Frame) -> [u64; 3] {
 }
 
 fn coz(packets: &[Vec<u8>], n_threads: usize, mfd: usize) -> Vec<[u64; 3]> {
+    // Sonda süreç boyunca açık kalır; açıkken paralel yollar kapanır ve bu testler boşa geçer.
+    assert!(!crate::decode::probe::enabled(), "tanılama sondası açık");
     let mut dec = Decoder::new(Config {
         n_threads,
         max_frame_delay: mfd,
