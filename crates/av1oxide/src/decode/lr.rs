@@ -756,6 +756,22 @@ impl<'a> SinirYedegi<'a> {
         let a = j.saturating_mul(4 * s);
         (y.data[p].get(a..a.saturating_add(4 * s)).unwrap_or(&[]), s)
     }
+
+    /// Üst sınırı `k`, alt sınırı `k + 1` olan şeridin sekiz satırı ve satır adımı. Yedekte ardışık
+    /// iki sınır, çekirdeğin `lpf` düzeniyle aynıdır (satır 0, 1 üst; 6, 7 alt; dav1d `lpf`
+    /// göstergesi). İki sınır aynı yedekte değilse `None`.
+    fn serit(self, p: usize, k: usize) -> Option<(&'a [u8], usize)> {
+        let y = match self {
+            Self::Kare(y) => y,
+            Self::Satirlar(d) => d
+                .iter()
+                .copied()
+                .find(|y| k >= y.k0 && k + 1 - y.k0 < y.n_boundaries[p])?,
+        };
+        let s = y.stride[p];
+        let a = k.checked_sub(y.k0)? * (4 * s);
+        Some((y.data[p].get(a..a + 8 * s)?, s))
+    }
 }
 
 /// Satır `y`deki (`b_k`) şerit sınırının indeksi `k` (düzlem alt örneklemesi `ss_ver`).
@@ -1632,12 +1648,14 @@ fn apply_parallel_sbrows(
                                 lr[bit ^ 1] = unit_at(sb_idx + (next_x >> shift_hor), next_u_idx);
                                 let restore_next = lr[bit ^ 1].kind != LR_NONE;
                                 if restore_next {
-                                    let col = (x + unit_size - 4) * bpp;
-                                    for r in 0..backup_h {
-                                        let so = r * stride + col;
-                                        border[bit][r * 4 * bpp..(r + 1) * 4 * bpp]
-                                            .copy_from_slice(&job.dst[p][so..so + 4 * bpp]);
-                                    }
+                                    let src = &job.dst[p][(x + unit_size - 4) * bpp..];
+                                    dort_sutun_yedekle(
+                                        &mut border[bit],
+                                        src,
+                                        stride,
+                                        backup_h,
+                                        bpp,
+                                    );
                                 }
                                 if restore {
                                     run_unit(
@@ -2016,12 +2034,8 @@ fn apply_parallel_sbrows(
                     lr[bit ^ 1] = unit_at(sb_idx + (next_x >> shift_hor), next_u_idx);
                     let restore_next = lr[bit ^ 1].kind != LR_NONE;
                     if restore_next {
-                        let col = (x + unit_size - 4) * bpp;
-                        for r in 0..backup_h {
-                            let so = r * stride + col;
-                            border[bit][r * 4 * bpp..(r + 1) * 4 * bpp]
-                                .copy_from_slice(&job.dst[p][so..so + 4 * bpp]);
-                        }
+                        let src = &job.dst[p][(x + unit_size - 4) * bpp..];
+                        dort_sutun_yedekle(&mut border[bit], src, stride, backup_h, bpp);
                     }
                     if restore {
                         run_unit(
@@ -2090,6 +2104,29 @@ fn apply_parallel_sbrows(
     wave_res
 }
 
+/// `backup4xU` (`lr_apply_tmpl.c:100-106`): `src`nin başındaki dört piksellik sütunun `h` satırı
+/// `dst`ye paketli yazılır.
+fn dort_sutun_yedekle(dst: &mut [u8], src: &[u8], stride: usize, h: usize, bpp: usize) {
+    if bpp == 1 {
+        dort_sutun::<4>(dst, src, stride, h);
+    } else {
+        dort_sutun::<8>(dst, src, stride, h);
+    }
+}
+
+/// [`dort_sutun_yedekle`]nin sabit satır boylu (`B` bayt) gövdesi: satır başına tek yükleme ve
+/// yazma (değişken boylu kopya her satırda `memcpy` çağırır).
+fn dort_sutun<const B: usize>(dst: &mut [u8], src: &[u8], stride: usize, h: usize) {
+    if h == 0 {
+        return;
+    }
+    let mut satirlar = src[..(h - 1) * stride + B].chunks(stride);
+    for d in &mut dst.as_chunks_mut::<B>().0[..h] {
+        let satir = satirlar.next().and_then(<[u8]>::first_chunk::<B>);
+        *d = *satir.expect("satır dört piksel");
+    }
+}
+
 /// `lr_sbrow`ın birim satırı: şerit başı `y` (düzlem satırı), düzlem yüksekliği `h`; dönüş luma
 /// ölçeğinde hizalı birim konumu (`aligned_unit_pos << ss_ver`).
 fn hizali_birim_konumu(st: &LrState, p: usize, y: usize, h: usize) -> usize {
@@ -2126,7 +2163,7 @@ fn sb_satiri_maske_satirlari(st: &LrState, sb128: bool, sby: usize) -> core::ops
     if a > b { 0..0 } else { a..b }
 }
 
-impl Apply<'_> {
+impl<'b> Apply<'b> {
     /// `lr_sbrow` (`lr_apply_tmpl.c:107-167`).
     #[allow(clippy::too_many_arguments)]
     fn lr_sbrow(
@@ -2179,24 +2216,15 @@ impl Apply<'_> {
             let restore_next = lr[bit ^ 1].kind != LR_NONE;
             if restore_next {
                 // `backup4xU(pre_lr_border[bit], p + unit_size - 4, ...)`.
-                let src = &pic.data[p];
-                let col = (x + unit_size - 4) * bpp;
-                for r in 0..backup_h {
-                    let so = pic.ofs(p, y + r, col);
-                    border[bit][r * 4 * bpp..(r + 1) * 4 * bpp]
-                        .copy_from_slice(&src[so..so + 4 * bpp]);
-                }
+                let src = &pic.data[p][pic.ofs(p, y, (x + unit_size - 4) * bpp)..];
+                dort_sutun_yedekle(&mut border[bit], src, stride, backup_h, bpp);
             }
             if restore {
-                let lpf = match &mut lpf_opt {
-                    Some(b) => b,
-                    None => lpf_opt.insert(self.butce.gecici(8 * stride, 0u8)?),
-                };
                 self.lr_stripe(
                     pic,
                     tools,
                     &border[bit ^ 1],
-                    lpf,
+                    &mut lpf_opt,
                     x,
                     y,
                     p,
@@ -2214,15 +2242,11 @@ impl Apply<'_> {
         if restore {
             edges = LrEdgeFlags::from_bits(edges.bits() & !LrEdgeFlags::HAVE_RIGHT.bits());
             let unit_w = w - x;
-            let lpf = match &mut lpf_opt {
-                Some(b) => b,
-                None => lpf_opt.insert(self.butce.gecici(8 * stride, 0u8)?),
-            };
             self.lr_stripe(
                 pic,
                 tools,
                 &border[bit ^ 1],
-                lpf,
+                &mut lpf_opt,
                 x,
                 y,
                 p,
@@ -2235,14 +2259,15 @@ impl Apply<'_> {
         Ok(())
     }
 
-    /// `lr_stripe` (`lr_apply_tmpl.c:36-98`).
+    /// `lr_stripe` (`lr_apply_tmpl.c:36-98`). `lpf_ara`: iki sınırı birden yedekten okunamayan
+    /// şeritlerin (kare üstü ve altı) sekiz satırlık ara tamponu; ilk gereken şeritte ayrılır.
     #[allow(clippy::too_many_arguments)]
     fn lr_stripe(
         &self,
         pic: &mut PicWin<'_>,
         tools: &mut ToolCounts,
         left: &[u8],
-        lpf: &mut [u8],
+        lpf_ara: &mut Option<crate::frame::butce::Gecici<'b, u8>>,
         x: usize,
         y0: usize,
         p: usize,
@@ -2328,15 +2353,30 @@ impl Apply<'_> {
                         0
                     },
             );
-            if edges.contains(LrEdgeFlags::HAVE_TOP) {
-                let (pre, ps) = self.pre_cdef.sinir(p, sinir_k(y, ss_ver));
-                LrCdefBackup::copy_top_rows(pre, ps, lpf, stride, col_lo, col_hi);
-            }
-            if have_bottom {
-                let b = y + stripe_h;
-                let (pre, ps) = self.pre_cdef.sinir(p, sinir_k(b, ss_ver));
-                LrCdefBackup::copy_bottom_rows(pre, ps, lpf, stride, col_lo, col_hi);
-            }
+            let have_top = edges.contains(LrEdgeFlags::HAVE_TOP);
+            let dogrudan = if have_top && have_bottom {
+                debug_assert_eq!(sinir_k(y + stripe_h, ss_ver), sinir_k(y, ss_ver) + 1);
+                self.pre_cdef.serit(p, sinir_k(y, ss_ver))
+            } else {
+                None
+            };
+            let (lpf, lpf_stride) = if let Some(d) = dogrudan {
+                d
+            } else {
+                let ara = match lpf_ara {
+                    Some(a) => a,
+                    None => lpf_ara.insert(self.butce.gecici(8 * stride, 0u8)?),
+                };
+                if have_top {
+                    let (pre, ps) = self.pre_cdef.sinir(p, sinir_k(y, ss_ver));
+                    LrCdefBackup::copy_top_rows(pre, ps, ara, stride, col_lo, col_hi);
+                }
+                if have_bottom {
+                    let (pre, ps) = self.pre_cdef.sinir(p, sinir_k(y + stripe_h, ss_ver));
+                    LrCdefBackup::copy_bottom_rows(pre, ps, ara, stride, col_lo, col_hi);
+                }
+                (&ara[..], stride)
+            };
             let _ = plane_h;
             let off = pic.ofs(p, y, x * bpp);
             crate::dsp::profil_olc!(
@@ -2350,7 +2390,7 @@ impl Apply<'_> {
                 stride,
                 &left[left_off * 4 * bpp..],
                 lpf,
-                stride,
+                lpf_stride,
                 x,
                 unit_w,
                 stripe_h,
@@ -2412,6 +2452,69 @@ impl Apply<'_> {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    /// Sol dört sütun yedeği bayt modeliyle aynı: 8 / 16 bit, son satır adımdan kısa, `h` ötesine
+    /// yazılmaz.
+    #[test]
+    fn dort_sutun_yedegi_bayt_modeliyle_ayni() {
+        for bpp in [1usize, 2] {
+            for (h, stride) in [(0usize, 40usize), (1, 40), (7, 33), (64, 200), (136, 64)] {
+                let b = 4 * bpp;
+                let n = if h == 0 { 0 } else { (h - 1) * stride + b };
+                let src: Vec<u8> = (0..n).map(|i| (i * 37 + i / 251) as u8).collect();
+                let mut dst = vec![0xA5u8; (h + 1) * b];
+                dort_sutun_yedekle(&mut dst, &src, stride, h, bpp);
+                let mut model = vec![0xA5u8; (h + 1) * b];
+                for r in 0..h {
+                    for i in 0..b {
+                        model[r * b + i] = src[r * stride + i];
+                    }
+                }
+                assert_eq!(dst, model, "bpp {bpp} h {h} stride {stride}");
+            }
+        }
+    }
+
+    /// Yedekten doğrudan okunan şerit, ara tampona kopyalanan sınır satırlarıyla aynı; sınırları
+    /// ayrı yedeklere düşen ya da alt sınırı olmayan şerit doğrudan okunmaz.
+    #[test]
+    fn dogrudan_serit_ara_tamponla_ayni() {
+        const S: usize = 24;
+        let yedek = |k0: usize, n: usize| LrCdefBackup {
+            data: core::array::from_fn(|p| {
+                (0..4 * n * S)
+                    .map(|i| ((4 * k0 * S + i) * 29 + p * 7 + i / 256) as u8)
+                    .collect()
+            }),
+            stride: [S; 3],
+            n_boundaries: [n; 3],
+            k0,
+        };
+        let (kare, bir, iki) = (yedek(0, 5), yedek(0, 3), yedek(3, 2));
+        let satirlar = [&bir, &iki];
+        let denetle = |y: SinirYedegi<'_>, beklenen: [bool; 5]| {
+            for p in 0..3 {
+                for (k, var) in beklenen.into_iter().enumerate() {
+                    let d = y.serit(p, k);
+                    assert_eq!(d.is_some(), var, "p {p} k {k}");
+                    let Some((d, s)) = d else { continue };
+                    let mut ara = vec![0u8; 8 * S];
+                    let (ust, ps) = y.sinir(p, k);
+                    LrCdefBackup::copy_top_rows(ust, ps, &mut ara, S, 0, S);
+                    let (alt, ps) = y.sinir(p, k + 1);
+                    LrCdefBackup::copy_bottom_rows(alt, ps, &mut ara, S, 0, S);
+                    assert_eq!((s, d.len()), (S, 8 * S));
+                    assert_eq!(d[..2 * S], ara[..2 * S], "üst p {p} k {k}");
+                    assert_eq!(d[6 * S..], ara[6 * S..], "alt p {p} k {k}");
+                }
+            }
+        };
+        denetle(SinirYedegi::Kare(&kare), [true, true, true, true, false]);
+        denetle(
+            SinirYedegi::Satirlar(&satirlar),
+            [true, true, false, true, false],
+        );
+    }
 
     /// `restore_switchable` sembolü 0/1/2 → NONE/WIENER/SGRPROJ (`decode.c:2529`).
     #[test]
