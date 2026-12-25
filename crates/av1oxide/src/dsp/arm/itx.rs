@@ -291,7 +291,11 @@ pub(super) fn itx_neon<const BPC: u32>(
     macro_rules! boyut {
         ($($t:ident => ($w:literal, $h:literal)),* $(,)?) => {
             match tx {
-                $(TxSize::$t => genel::<BPC, $w, $h, { $w / 4 }>(dst, ds, coeff, eob, tx, txtp, rect2, shift, maxv),)*
+                $(TxSize::$t => if BPC == 12 {
+                    genel::<BPC, $w, $h, { $w / 4 }>(dst, ds, coeff, eob, tx, txtp, rect2, shift, maxv)
+                } else {
+                    genel_soguk::<BPC, $w, $h, { $w / 4 }>(dst, ds, coeff, eob, tx, txtp, rect2, shift, maxv)
+                },)*
             }
         };
     }
@@ -321,9 +325,45 @@ fn wht<const BPC: u32>(dst: &mut [u8], ds: usize, coeff: &mut [i32], maxv: int32
     }
 }
 
-/// Genel iki geçişli gövde (`W × H` blok).
+/// 12 bpc girişi: bu derinlikte bütün yuvalar buradan geçer.
 #[target_feature(enable = "neon")]
 fn genel<const BPC: u32, const W: usize, const H: usize, const WG: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    coeff: &mut [i32],
+    eob: usize,
+    tx: TxSize,
+    txtp: TxType,
+    rect2: bool,
+    shift: i32,
+    maxv: int32x4_t,
+) {
+    genel_govde::<BPC, W, H, WG>(dst, ds, coeff, eob, tx, txtp, rect2, shift, maxv);
+}
+
+/// 8 / 10 bpc girişi, kod boyu öncelikli: bu derinliklerin yuvaları yazmaç gövdesine
+/// ([`i16_yuvasi`]) gider, buraya yalnız yuvaya uymayan çağrı düşer.
+#[target_feature(enable = "neon")]
+#[optimize(size)]
+#[inline(never)]
+fn genel_soguk<const BPC: u32, const W: usize, const H: usize, const WG: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    coeff: &mut [i32],
+    eob: usize,
+    tx: TxSize,
+    txtp: TxType,
+    rect2: bool,
+    shift: i32,
+    maxv: int32x4_t,
+) {
+    genel_govde::<BPC, W, H, WG>(dst, ds, coeff, eob, tx, txtp, rect2, shift, maxv);
+}
+
+/// Genel iki geçişli gövde (`W × H` blok), [`genel`] ve [`genel_soguk`] ile ortak.
+#[target_feature(enable = "neon")]
+#[inline(always)]
+fn genel_govde<const BPC: u32, const W: usize, const H: usize, const WG: usize>(
     dst: &mut [u8],
     ds: usize,
     coeff: &mut [i32],
