@@ -528,10 +528,10 @@ fn yol_h<const PREP: bool, const P: usize, const S: usize>(
     }
 }
 
-/// Yalnız dikey: 8 sütunluk şeritler; şerit içinde ardışık satır ikililerinin
-/// (`punpck{l,h}wd`) kayan penceresi — çıktı satırı `y` ikilileri `(y + S + 2i,
-/// +1)`, bir sonraki çıktı bir kaydırılmışını kullanır; satır başına tek yükleme,
-/// tek sınır denetimi ve tek ikili.
+/// Yalnız dikey: 8 sütunluk şeritler. Çıktı satırı `y`, ikilileri `(y + S + 2i, +1)` kullanır; aynı
+/// çiftlikteki bir sonraki satır (`y + 2`) bunların `P − 1`'ini bir kayık yeniden kullanır. Bekleyen
+/// ikililer çiftlik başına ayrı pencerede durur: satır başına tek yükleme, tek sınır denetimi ve tek
+/// yeni ikili (`punpck{l,h}wd`).
 #[target_feature(enable = "ssse3")]
 fn yol_v<const PREP: bool, const P: usize, const S: usize>(
     hd: &mut Hedef<'_>,
@@ -550,31 +550,40 @@ fn yol_v<const PREP: bool, const P: usize, const S: usize>(
     let mut x = 0;
     loop {
         let o = S * ss + 2 * (x + 3);
-        // `ik[t]` = satır `t` ile `t + 1`'in ikilisi (alt, üst yarı).
+        // `ik[t & 1][t / 2]` = satır `t` ile `t + 1`'in ikilisi (alt, üst yarı).
         let z = _mm_setzero_si128();
-        let mut ik = [(z, z); 7];
+        let mut ik = [[(z, z); 3]; 2];
         let mut onceki = load_u8x16(chunk(src, o));
-        for (t, it) in ik.iter_mut().enumerate().take(2 * P - 2) {
+        for t in 0..2 * P - 2 {
             let r = load_u8x16(chunk(src, o + (t + 1) * ss));
-            *it = (_mm_unpacklo_epi16(onceki, r), _mm_unpackhi_epi16(onceki, r));
+            ik[t & 1][t / 2] = (_mm_unpacklo_epi16(onceki, r), _mm_unpackhi_epi16(onceki, r));
             onceki = r;
         }
-        for y in 0..h {
-            let yeni = load_u8x16(chunk(src, o + (y + 2 * P - 1) * ss));
-            ik[2 * P - 2] = (
-                _mm_unpacklo_epi16(onceki, yeni),
-                _mm_unpackhi_epi16(onceki, yeni),
-            );
-            onceki = yeni;
-            let mut lo = r;
-            let mut hi = r;
-            for (i, ki) in k.iter().enumerate().take(P) {
-                lo = _mm_add_epi32(lo, _mm_madd_epi16(ik[2 * i].0, *ki));
-                hi = _mm_add_epi32(hi, _mm_madd_epi16(ik[2 * i].1, *ki));
+        let [mut cift, mut tek] = ik;
+        let mut y = 0;
+        while y < h {
+            for (b, pencere) in [&mut cift, &mut tek].into_iter().enumerate() {
+                let y = y + b;
+                if y == h {
+                    break;
+                }
+                let yeni = load_u8x16(chunk(src, o + (y + 2 * P - 1) * ss));
+                let son = (
+                    _mm_unpacklo_epi16(onceki, yeni),
+                    _mm_unpackhi_epi16(onceki, yeni),
+                );
+                onceki = yeni;
+                let mut lo = _mm_add_epi32(r, _mm_madd_epi16(son.0, k[P - 1]));
+                let mut hi = _mm_add_epi32(r, _mm_madd_epi16(son.1, k[P - 1]));
+                for i in 0..P - 1 {
+                    lo = _mm_add_epi32(lo, _mm_madd_epi16(pencere[i].0, k[i]));
+                    hi = _mm_add_epi32(hi, _mm_madd_epi16(pencere[i].1, k[i]));
+                    pencere[i] = if i + 2 < P { pencere[i + 1] } else { son };
+                }
+                let (lo, hi) = (_mm_sra_epi32(lo, sh), _mm_sra_epi32(hi, sh));
+                yaz8::<PREP>(hd, w, y, x, lo, hi, cv);
             }
-            let (lo, hi) = (_mm_sra_epi32(lo, sh), _mm_sra_epi32(hi, sh));
-            yaz8::<PREP>(hd, w, y, x, lo, hi, cv);
-            ik.copy_within(1..2 * P - 1, 0);
+            y += 2;
         }
         x += 8;
         if x >= w {
