@@ -4523,7 +4523,7 @@ pub const fn warp_t_dot_fn(_dot: DotprodToken) -> Warp8x8tFn {
 /// Kuyruk çakışan son yüklemeyle (`len - 16` / `len - 8` / ...): dal zinciri yerine tek
 /// ek kopya; `dst` ile `src` ayrı dilimler olduğundan çakışan yazım aynı veriyi yazar.
 #[target_feature(enable = "neon")]
-#[inline]
+#[inline(always)]
 fn kopyala_bayt_neon(dst: &mut [u8], d_off: usize, src: &[u8], s_off: usize, len: usize) {
     if len >= 16 {
         let mut i = 0usize;
@@ -4627,7 +4627,7 @@ fn cogalt_satirlar_neon(
 
 /// Bir satırın `[bas, bas + n)` piksellerini `p` ile doldurur (`_memcpy` çağrısız NEON saklamaları).
 #[target_feature(enable = "neon")]
-#[inline]
+#[inline(always)]
 fn doldur<const BPC: u32>(dst: &mut [u8], bas: usize, n: usize, p: u16) {
     let bpp = if BPC == 8 { 1 } else { 2 };
     let v = if BPC == 8 {
