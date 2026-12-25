@@ -124,7 +124,7 @@ pub(crate) fn indeksleri_coz(
             msac.decode_bool_adapt(&mut cdf[c][..]) as usize
         });
     } else if msac.pal_dalga(cdf, pal, pal_sz, w, h, stride) {
-        // AVX2: dalga cephesinin tamamı tek çekirdekte, msac durumu yazmaçta.
+        // AVX2 ve SSE2: dalga cephesinin tamamı tek çekirdekte, msac durumu yazmaçta.
     } else if pal_sz <= 4 {
         dalga_gez(pal, w, h, stride, |c| {
             msac.decode_symbol_adapt4(&mut cdf[c][..], pal_sz - 1)

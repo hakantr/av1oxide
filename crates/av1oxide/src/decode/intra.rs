@@ -18148,6 +18148,15 @@ mod tests {
             return;
         }
         let isa = DspDispatch::select(CpuFlags::detect()).msac_isa();
+        // AVX2'li işlemcide SSE2 yolu da denenir.
+        #[cfg(target_arch = "x86_64")]
+        let sse2 = match isa {
+            MsacIsa::Avx2(t, _) => MsacIsa::Sse2(t),
+            _ => isa,
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let sse2 = isa;
+        let isalar = [MsacIsa::Scalar, sse2, isa];
         let mut durum = 0x9e37_79b9_7f4a_7c15u64;
         let mut sonraki = move || {
             durum ^= durum << 13;
@@ -18189,16 +18198,16 @@ mod tests {
                 h4,
                 stride,
             );
-            // AVX2'de yazmaçlı çekirdek gerçekten kullanılır (yedek yola düşülmez).
-            #[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
-            if matches!(isa, MsacIsa::Avx2(..)) && pal_sz >= 3 {
-                let mut m = MsacContext::init_with_isa(&veri, guncelleme_yok, isa);
-                let (mut p, mut c) = (pal.clone(), cells);
-                let cdf = c.as_chunks_mut::<8>().0;
-                assert!(m.pal_dalga(cdf, &mut p, pal_sz, w4 * 4, h4 * 4, stride));
-                assert_eq!(p, beklenen.0, "tur {tur}: AVX2 çekirdeği");
-            }
-            for deneme_isa in [MsacIsa::Scalar, isa] {
+            for &deneme_isa in &isalar {
+                // AVX2 ve SSE2'de yazmaçlı çekirdek gerçekten kullanılır (yedek yola düşülmez).
+                #[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+                if deneme_isa != MsacIsa::Scalar && pal_sz >= 3 {
+                    let mut m = MsacContext::init_with_isa(&veri, guncelleme_yok, deneme_isa);
+                    let (mut p, mut c) = (pal.clone(), cells);
+                    let cdf = c.as_chunks_mut::<8>().0;
+                    assert!(m.pal_dalga(cdf, &mut p, pal_sz, w4 * 4, h4 * 4, stride));
+                    assert_eq!(p, beklenen.0, "tur {tur} {deneme_isa:?}: yazmaçlı çekirdek");
+                }
                 let mut m = MsacContext::init_with_isa(&veri, guncelleme_yok, deneme_isa);
                 let (mut p, mut c) = (pal.clone(), cells);
                 palet::indeksleri_coz(&mut m, &mut c, &mut p, pal_sz, w4 * 4, h4 * 4, stride);

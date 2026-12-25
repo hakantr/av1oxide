@@ -12,7 +12,11 @@
 #![allow(unsafe_code)]
 
 use crate::cpu::Sse2Token;
+#[cfg(not(feature = "msac-trace"))]
+use crate::decode::palet::dalga_gez;
 use crate::dsp::x86::mem::{chunk, chunk_mut, load_u16x4, load_u16x8, store_u16x4, store_u16x8};
+#[cfg(not(feature = "msac-trace"))]
+use crate::entropy::msac::ctx_norm_yerel;
 use crate::entropy::msac::{MsacContext, ctx_norm_ctx};
 use core::arch::x86_64::{
     __m128i, _mm_add_epi16, _mm_and_si128, _mm_avg_epu16, _mm_cmpeq_epi16, _mm_cvtsi32_si128,
@@ -105,9 +109,24 @@ pub(super) fn uv3(v64: u64, rng: u32, val: usize) -> (u32, u32) {
     (pair & 0xffff, pair >> 16)
 }
 
+/// Simge sonu normalizasyonu. `YEREL`: `s` çağıranın yerel kopyasıdır; dolgu değer geçer, kopyanın
+/// adresi kaçmaz ve alanları döngü boyunca yazmaçta kalır ([`pal_dalga_sse2`]).
+#[inline(always)]
+fn norm<const YEREL: bool>(s: &mut MsacContext<'_>, new_dif: u64, new_rng: u32) {
+    #[cfg(not(feature = "msac-trace"))]
+    if YEREL {
+        return ctx_norm_yerel(s, new_dif, new_rng);
+    }
+    ctx_norm_ctx(s, new_dif, new_rng);
+}
+
 #[target_feature(enable = "sse2")]
 #[inline]
-fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) -> usize {
+fn adapt4_sse2<const YEREL: bool>(
+    s: &mut MsacContext<'_>,
+    cdf: &mut [u16; 4],
+    n_symbols: usize,
+) -> usize {
     if n_symbols == 0 {
         return 0;
     }
@@ -145,13 +164,17 @@ fn adapt4_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 4], n_symbols: usize) ->
         store_u16x4(cdf, yeni);
     }
 
-    ctx_norm_ctx(s, new_dif, new_rng);
+    norm::<YEREL>(s, new_dif, new_rng);
     val
 }
 
 #[target_feature(enable = "sse2")]
 #[inline]
-fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) -> usize {
+fn adapt8_sse2<const YEREL: bool>(
+    s: &mut MsacContext<'_>,
+    cdf: &mut [u16; 8],
+    n_symbols: usize,
+) -> usize {
     if n_symbols == 0 {
         return 0;
     }
@@ -191,7 +214,7 @@ fn adapt8_sse2(s: &mut MsacContext<'_>, cdf: &mut [u16; 8], n_symbols: usize) ->
         store_u16x8(cdf, yeni);
     }
 
-    ctx_norm_ctx(s, new_dif, new_rng);
+    norm::<YEREL>(s, new_dif, new_rng);
     val
 }
 
@@ -388,6 +411,17 @@ fn bool_sse2(s: &mut MsacContext<'_>, f: u32) -> u32 {
 /// `dav1d_msac_decode_symbol_adapt4_sse2` (`x86-msac-0007`: `1 <= n_symbols <= 3`, `cdf.len() >= 4`).
 #[inline(always)]
 pub fn decode_symbol_adapt4_sse2(
+    token: Sse2Token,
+    s: &mut MsacContext<'_>,
+    cdf: &mut [u16; 4],
+    n_symbols: usize,
+) -> usize {
+    adapt4_giris::<false>(token, s, cdf, n_symbols)
+}
+
+/// [`adapt4_sse2`] girişi; `YEREL` için bkz. [`norm`].
+#[inline(always)]
+fn adapt4_giris<const YEREL: bool>(
     _token: Sse2Token,
     s: &mut MsacContext<'_>,
     cdf: &mut [u16; 4],
@@ -400,12 +434,23 @@ pub fn decode_symbol_adapt4_sse2(
     // ile tüm dizinlemeler `[0..4)` aralığındadır.
     // (3) hizalama/takma ad: yükleme ve saklama `load_u16x4`/`store_u16x4` ile
     // hizasız ve tek `&mut` referans üzerinden yapılır.
-    unsafe { adapt4_sse2(s, cdf, n_symbols) }
+    unsafe { adapt4_sse2::<YEREL>(s, cdf, n_symbols) }
 }
 
 /// `dav1d_msac_decode_symbol_adapt8_sse2` (`x86-msac-0008`: `1 <= n_symbols <= 7`, `cdf.len() >= 8`).
 #[inline(always)]
 pub fn decode_symbol_adapt8_sse2(
+    token: Sse2Token,
+    s: &mut MsacContext<'_>,
+    cdf: &mut [u16; 8],
+    n_symbols: usize,
+) -> usize {
+    adapt8_giris::<false>(token, s, cdf, n_symbols)
+}
+
+/// [`adapt8_sse2`] girişi; `YEREL` için bkz. [`norm`].
+#[inline(always)]
+fn adapt8_giris<const YEREL: bool>(
     _token: Sse2Token,
     s: &mut MsacContext<'_>,
     cdf: &mut [u16; 8],
@@ -417,7 +462,35 @@ pub fn decode_symbol_adapt8_sse2(
     // ile tüm dizinlemeler `[0..8)` aralığındadır.
     // (3) hizalama/takma ad: yükleme ve saklama `load_u16x8`/`store_u16x8` ile
     // hizasız ve tek `&mut` referans üzerinden yapılır.
-    unsafe { adapt8_sse2(s, cdf, n_symbols) }
+    unsafe { adapt8_sse2::<YEREL>(s, cdf, n_symbols) }
+}
+
+/// Palet indekslerinin tek geçişli dalga cephesi çözümü (genel palet, `3 <= pal_sz <= 8`): msac
+/// durumu yerel kopyada, döngü boyunca yazmaçta kalır; sonda geri yazılır.
+#[cfg(not(feature = "msac-trace"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn pal_dalga_sse2(
+    token: Sse2Token,
+    s: &mut MsacContext<'_>,
+    cdf: &mut [[u16; 8]],
+    pal: &mut [u8],
+    pal_sz: usize,
+    w: usize,
+    h: usize,
+    stride: usize,
+) {
+    let nsym = pal_sz - 1;
+    let mut y = s.clone();
+    if pal_sz <= 4 {
+        dalga_gez(pal, w, h, stride, |c| {
+            adapt4_giris::<true>(token, &mut y, chunk_mut::<u16, 4>(&mut cdf[c], 0), nsym)
+        });
+    } else {
+        dalga_gez(pal, w, h, stride, |c| {
+            adapt8_giris::<true>(token, &mut y, &mut cdf[c], nsym)
+        });
+    }
+    *s = y;
 }
 
 /// `dav1d_msac_decode_symbol_adapt16_sse2` (`x86-msac-0006`: `1 <= n_symbols <= 15`, `cdf.len() >= 16`).

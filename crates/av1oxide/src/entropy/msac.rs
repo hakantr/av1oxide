@@ -209,6 +209,22 @@ pub(crate) fn ctx_norm_ctx(s: &mut MsacContext<'_>, new_dif: u64, new_rng: u32) 
     }
 }
 
+/// [`ctx_norm_ctx`]'in dolguyu değer geçirerek yapan eşi: `s` çağıranın yerel kopyasıysa adresi
+/// kaçmaz, alanları döngü boyunca yazmaçta kalabilir.
+#[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
+#[inline(always)]
+pub(crate) fn ctx_norm_yerel(s: &mut MsacContext<'_>, new_dif: u64, new_rng: u32) {
+    debug_assert!(new_rng <= 65535);
+    let d = 15 ^ (31 ^ new_rng.leading_zeros());
+    let old_cnt = s.cnt;
+    s.dif = new_dif << d;
+    s.rng = new_rng << d;
+    s.cnt = old_cnt - d as i32;
+    if (old_cnt as u32) < d {
+        (s.pos, s.dif, s.cnt) = ctx_refill_val(s.buf, s.pos, s.dif, s.cnt);
+    }
+}
+
 /// Dolgu yolu satır dışıdır: sıcak sembol çözücülerin yazmaç baskısını
 /// (callee-saved push/pop) dolgu gövdesinden ayırır.
 #[cfg(target_arch = "x86_64")]
@@ -623,7 +639,7 @@ impl<'a> MsacContext<'a> {
 
     /// Genel palet indekslerinin (`3 <= pal_sz <= 8`) dalga cephesi çözümü, msac
     /// durumu yazmaçta (dav1d `read_pal_indices` genel dalı); `cdf[c]` bağlam `c`'nin
-    /// satırıdır. Yalnız AVX2 yolunda yapılır ve `true` döner; aksi hâlde hiçbir şey
+    /// satırıdır. AVX2 ve SSE2 yollarında yapılır ve `true` döner; aksi hâlde hiçbir şey
     /// yapmadan `false` döner (çağıran simge simge çözer).
     #[allow(unused_variables)]
     #[inline(always)]
@@ -637,12 +653,16 @@ impl<'a> MsacContext<'a> {
         stride: usize,
     ) -> bool {
         #[cfg(all(target_arch = "x86_64", not(feature = "msac-trace")))]
-        if let MsacIsa::Avx2(_, t_avx2) = self.isa
-            && (3..=8).contains(&pal_sz)
-        {
-            crate::dsp::x86::msac_avx2::pal_dalga_avx2(
-                t_avx2, self, cdf, pal, pal_sz, w, h, stride,
-            );
+        if (3..=8).contains(&pal_sz) {
+            match self.isa {
+                MsacIsa::Avx2(_, t_avx2) => crate::dsp::x86::msac_avx2::pal_dalga_avx2(
+                    t_avx2, self, cdf, pal, pal_sz, w, h, stride,
+                ),
+                MsacIsa::Sse2(t) => {
+                    crate::dsp::x86::msac::pal_dalga_sse2(t, self, cdf, pal, pal_sz, w, h, stride)
+                }
+                MsacIsa::Scalar => return false,
+            }
             return true;
         }
         false
