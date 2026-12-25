@@ -1857,30 +1857,29 @@ const SMH: [i16; 8] = [
 ];
 
 /// 4x4 yazımı: `a` = satır 0 | 1, `b` = satır 2 | 3. Satırlar `split_at_mut`
-/// zinciriyle ayrılır (satır başı tek uzunluk denetimi). Makro: köprüde satır içi
-/// kalsın (`#[inline(always)]` + `target_feature` birlikte olmuyor).
-macro_rules! yaz_4x4 {
-    ($dst:expr, $stride:expr, $a:expr, $b:expr) => {{
-        let (r0, k) = $dst.split_at_mut($stride);
-        let (r1, k) = k.split_at_mut($stride);
-        let (r2, r3) = k.split_at_mut($stride);
-        store_u8x8(
-            chunk_mut::<u8, 8>(r0, 0),
-            vreinterpret_u8_u16(vget_low_u16($a)),
-        );
-        store_u8x8(
-            chunk_mut::<u8, 8>(r1, 0),
-            vreinterpret_u8_u16(vget_high_u16($a)),
-        );
-        store_u8x8(
-            chunk_mut::<u8, 8>(r2, 0),
-            vreinterpret_u8_u16(vget_low_u16($b)),
-        );
-        store_u8x8(
-            chunk_mut::<u8, 8>(r3, 0),
-            vreinterpret_u8_u16(vget_high_u16($b)),
-        );
-    }};
+/// zinciriyle ayrılır (satır başı tek uzunluk denetimi). Köprüde satır içi kalır.
+#[target_feature(enable = "neon")]
+#[inline(always)]
+fn yaz_4x4(dst: &mut [u8], stride: usize, a: uint16x8_t, b: uint16x8_t) {
+    let (r0, k) = dst.split_at_mut(stride);
+    let (r1, k) = k.split_at_mut(stride);
+    let (r2, r3) = k.split_at_mut(stride);
+    store_u8x8(
+        chunk_mut::<u8, 8>(r0, 0),
+        vreinterpret_u8_u16(vget_low_u16(a)),
+    );
+    store_u8x8(
+        chunk_mut::<u8, 8>(r1, 0),
+        vreinterpret_u8_u16(vget_high_u16(a)),
+    );
+    store_u8x8(
+        chunk_mut::<u8, 8>(r2, 0),
+        vreinterpret_u8_u16(vget_low_u16(b)),
+    );
+    store_u8x8(
+        chunk_mut::<u8, 8>(r3, 0),
+        vreinterpret_u8_u16(vget_high_u16(b)),
+    );
 }
 
 /// Sol kenar `[l3, l2, l1, l0]` → satır vektörleri (`l0 ×4 | l1 ×4`, `l2 ×4 | l3 ×4`).
@@ -2007,7 +2006,7 @@ pub(super) fn yonsuz_4x4<const BPC: u32, const MODE: usize>(
             (paeth8(ust, l01, sk), paeth8(ust, l23, sk))
         }
     };
-    yaz_4x4!(dst, stride, a, b);
+    yaz_4x4(dst, stride, a, b);
 }
 
 /// FILTER 4x4 (dav1d `ipred_filter_16bpc` w4): iki `4x2` adım, `8` çıktı tek
@@ -2070,11 +2069,11 @@ pub(super) fn filter_4x4<const BPC: u32>(
     let a = suz_4x2::<BPC>(&f, s(kenar4(edge, 1)), s(kenar4(edge, -2)));
     // Satır 2 | 3: üst = satır 1, `p0` = l1, `p5` = l2, `p6` = l3 (`[−4, −1]`).
     let b = suz_4x2::<BPC>(&f, vget_high_s16(a), s(kenar4(edge, -4)));
-    yaz_4x4!(
+    yaz_4x4(
         dst,
         stride,
         vreinterpretq_u16_s16(a),
-        vreinterpretq_u16_s16(b)
+        vreinterpretq_u16_s16(b),
     );
 }
 
