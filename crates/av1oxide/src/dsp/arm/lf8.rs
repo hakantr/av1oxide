@@ -283,39 +283,37 @@ macro_rules! f6_yari {
 }
 
 /// 16 dokunuşlu süzgeç (yarım şerit): `[p5', p4', …, q5']`, `(Σ + 8) >> 4`.
-/// `r` = `[p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6]`. Makro (metin olarak
-/// açılır): işlev biçimi satır kenarı döngüsünde satır içine açılmıyor, 14 + 12 yarım vektör
-/// yığından geçiyordu (Katman 6).
-macro_rules! f16_yari {
-    ($r:expr) => {{
-        let r: [uint8x8_t; 14] = $r;
-        let [p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6] = r;
-        // 7·p6 + 2·p5 + 2·p4 + p3 + p2 + p1 + p0 + q0
-        let mut s: uint16x8_t = vmull_u8(p6, vdup_n_u8(7));
-        s = vaddq_u16(s, vshll_n_u8::<1>(p5));
-        s = vaddq_u16(s, vshll_n_u8::<1>(p4));
-        s = vaddq_u16(s, vaddl_u8(p3, p2));
-        s = vaddq_u16(s, vaddl_u8(p1, p0));
-        s = vaddw_u8(s, q0);
-        let mut o = [vdup_n_u8(0); 12];
-        o[0] = vrshrn_n_u16::<4>(s);
-        let adim = |s: &mut uint16x8_t, a: uint8x8_t, b: uint8x8_t, c: uint8x8_t, d: uint8x8_t| {
-            *s = vaddq_u16(vsubq_u16(*s, vaddl_u8(a, b)), vaddl_u8(c, d));
-            vrshrn_n_u16::<4>(*s)
-        };
-        o[1] = adim(&mut s, p6, p6, p3, q1);
-        o[2] = adim(&mut s, p6, p5, p2, q2);
-        o[3] = adim(&mut s, p6, p4, p1, q3);
-        o[4] = adim(&mut s, p6, p3, p0, q4);
-        o[5] = adim(&mut s, p6, p2, q0, q5);
-        o[6] = adim(&mut s, p6, p1, q1, q6);
-        o[7] = adim(&mut s, p5, p0, q2, q6);
-        o[8] = adim(&mut s, p4, q0, q3, q6);
-        o[9] = adim(&mut s, p3, q1, q4, q6);
-        o[10] = adim(&mut s, p2, q2, q5, q6);
-        o[11] = adim(&mut s, p1, q3, q6, q6);
-        o
-    }};
+/// `r` = `[p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6]`. Zorunlu satır içi: ayrı
+/// işlev kalınca 14 + 12 yarım vektör yığından geçiyordu (Katman 6).
+#[target_feature(enable = "neon")]
+#[inline(always)]
+fn f16_yari(r: [uint8x8_t; 14]) -> [uint8x8_t; 12] {
+    let [p6, p5, p4, p3, p2, p1, p0, q0, q1, q2, q3, q4, q5, q6] = r;
+    // 7·p6 + 2·p5 + 2·p4 + p3 + p2 + p1 + p0 + q0
+    let mut s: uint16x8_t = vmull_u8(p6, vdup_n_u8(7));
+    s = vaddq_u16(s, vshll_n_u8::<1>(p5));
+    s = vaddq_u16(s, vshll_n_u8::<1>(p4));
+    s = vaddq_u16(s, vaddl_u8(p3, p2));
+    s = vaddq_u16(s, vaddl_u8(p1, p0));
+    s = vaddw_u8(s, q0);
+    let mut o = [vdup_n_u8(0); 12];
+    o[0] = vrshrn_n_u16::<4>(s);
+    let adim = |s: &mut uint16x8_t, a: uint8x8_t, b: uint8x8_t, c: uint8x8_t, d: uint8x8_t| {
+        *s = vaddq_u16(vsubq_u16(*s, vaddl_u8(a, b)), vaddl_u8(c, d));
+        vrshrn_n_u16::<4>(*s)
+    };
+    o[1] = adim(&mut s, p6, p6, p3, q1);
+    o[2] = adim(&mut s, p6, p5, p2, q2);
+    o[3] = adim(&mut s, p6, p4, p1, q3);
+    o[4] = adim(&mut s, p6, p3, p0, q4);
+    o[5] = adim(&mut s, p6, p2, q0, q5);
+    o[6] = adim(&mut s, p6, p1, q1, q6);
+    o[7] = adim(&mut s, p5, p0, q2, q6);
+    o[8] = adim(&mut s, p4, q0, q3, q6);
+    o[9] = adim(&mut s, p3, q1, q4, q6);
+    o[10] = adim(&mut s, p2, q2, q5, q6);
+    o[11] = adim(&mut s, p1, q3, q6, q6);
+    o
 }
 
 /// Luma şerit süzgeci. `r` = `[p6, …, p0, q0, …, q6]`; `UZUN` değilse yalnız `r[3..=10]`
@@ -420,8 +418,8 @@ macro_rules! suz_luma {
                     rl[k] = vget_low_u8($r[k]);
                     rh[k] = vget_high_u8($r[k]);
                 }
-                let lo = f16_yari!(rl);
-                let hi = f16_yari!(rh);
+                let lo = f16_yari(rl);
+                let hi = f16_yari(rh);
                 let s =
                     |k: usize, eski: uint8x16_t| vbslq_u8(sel16, vcombine_u8(lo[k], hi[k]), eski);
                 $r[1] = s(0, $r[1]);
@@ -462,20 +460,18 @@ fn suz_luma(r: &mut [uint8x16_t; 14], g: &Grup) -> Option<(usize, usize)> {
 }
 
 /// [`satir_oku`] yazma karşılığı: `r[k]` → `dst[bas + k·stride ..][..16]` (aralık
-/// [`satir_oku`] ile denetlenmiş olmalı). Makro: işlev biçimi satır içine açılmayınca dizi
-/// yığından geçiyordu.
-macro_rules! satir_yaz {
-    ($dst:expr, $bas:expr, $stride:expr, $r:expr) => {{
-        let r = $r;
-        let stride: usize = $stride;
-        let mut w: &mut [u8] = &mut $dst[$bas..];
-        for k in 0..r.len() - 1 {
-            let (a, b) = w.split_at_mut(stride);
-            store_u8x16(a.first_chunk_mut::<16>().expect("stride >= 16"), r[k]);
-            w = b;
-        }
-        store_u8x16(chunk_mut::<u8, 16>(w, 0), r[r.len() - 1]);
-    }};
+/// [`satir_oku`] ile denetlenmiş olmalı). Zorunlu satır içi: ayrı işlev kalınca dizi yığından
+/// geçiyordu.
+#[target_feature(enable = "neon")]
+#[inline(always)]
+fn satir_yaz<const N: usize>(dst: &mut [u8], bas: usize, stride: usize, r: [uint8x16_t; N]) {
+    let mut w: &mut [u8] = &mut dst[bas..];
+    for v in &r[..N - 1] {
+        let (a, b) = w.split_at_mut(stride);
+        store_u8x16(a.first_chunk_mut::<16>().expect("stride >= 16"), *v);
+        w = b;
+    }
+    store_u8x16(chunk_mut::<u8, 16>(w, 0), r[N - 1]);
 }
 
 /// Sütun kenarı wd16 grubu (yükleme + 16×16 devrik + süzme + saklama) satır dışı: süzgeç
@@ -510,7 +506,7 @@ fn h_uzun(dst: &mut [u8], bas: usize, stride: usize, g: &Grup) {
         15 => c[15],
         _ => r[k - 1],
     });
-    satir_yaz!(dst, bas, stride, devrik16(c));
+    satir_yaz(dst, bas, stride, devrik16(c));
 }
 
 /// Dar şerit süzgeci (LF-4 L2; dav1d `lpf_16_wd4`): grupta geniş sınıflı şerit yok
@@ -702,7 +698,7 @@ pub(super) fn grup_v<const PLANE: usize>(
             return false;
         };
         if suz_dar(&mut r, &g) {
-            satir_yaz!(dst, bas, stride, r);
+            satir_yaz(dst, bas, stride, r);
         }
         return true;
     }
@@ -727,7 +723,7 @@ pub(super) fn grup_v<const PLANE: usize>(
     macro_rules! sakla {
         ($a:literal, $b:literal) => {{
             let y: [uint8x16_t; $b - $a + 1] = core::array::from_fn(|k| r[$a + k]);
-            satir_yaz!(dst, at($a), stride, y);
+            satir_yaz(dst, at($a), stride, y);
         }};
     }
     let aralik = if PLANE == 1 {
