@@ -295,6 +295,11 @@ pub(crate) fn row_seeds(data: &FilmGrainData, row_num: usize, rows: usize) -> [u
     seed
 }
 
+/// 10 / 12 bpc luma gren satırının öbek boyu (piksel). Öbeğin bütün okumaları yazmalarından önce
+/// biter; piksel piksel giden döngüde her okuma, az önce yazılan komşu pikselle aynı 16 baytlık
+/// sayfa içi konuma düşerdi (kaynak ve hedef düzlemi aynı hizalı).
+const OBEK16: usize = 8;
+
 /// 10 / 12 bpc luma satırının örtüşmesiz bölümü dilimler üzerinde (piksel başına dizin denetimi
 /// yok): `s & max`, `max + 1` uzunluğundaki `sc` diliminin içindedir.
 #[inline(always)]
@@ -308,11 +313,21 @@ fn fgy_satir16<const BPC: u32>(
 ) {
     let max = bpc_bd::<BPC>().bitdepth_max();
     let sc = &sc[..=max as usize];
-    let (d, s) = (d.as_chunks_mut::<2>().0, s.as_chunks::<2>().0);
-    for ((d, s), &g) in d.iter_mut().zip(s).zip(g) {
+    let piksel = |s: &[u8; 2], g: i16| -> [u8; 2] {
         let s = i32::from(u16::from_le_bytes(*s));
         let noise = round2(i32::from(sc[(s & max) as usize]) * i32::from(g), shift);
-        *d = ((s + noise).clamp(lo, hi) as u16).to_le_bytes();
+        ((s + noise).clamp(lo, hi) as u16).to_le_bytes()
+    };
+    let (d, s) = (d.as_chunks_mut::<2>().0, s.as_chunks::<2>().0);
+    let n = d.len().min(s.len()).min(g.len());
+    let (d, d_son) = d[..n].as_chunks_mut::<OBEK16>();
+    let (s, s_son) = s[..n].as_chunks::<OBEK16>();
+    let (g, g_son) = g[..n].as_chunks::<OBEK16>();
+    for ((d, s), g) in d.iter_mut().zip(s).zip(g) {
+        *d = core::array::from_fn(|i| piksel(&s[i], g[i]));
+    }
+    for ((d, s), &g) in d_son.iter_mut().zip(s_son).zip(g_son) {
+        *d = piksel(s, g);
     }
 }
 
