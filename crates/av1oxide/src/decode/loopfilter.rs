@@ -11,8 +11,7 @@
 //! |---|---|
 //! | `LfFrame::calc_eih` | `lf_mask.c:382` (`dav1d_calc_eih`) |
 //! | [`calc_lf_values`] | `lf_mask.c:401-470` |
-//! | [`LfFrame::create_mask_intra`] | `lf_mask.c:274` |
-//! | [`LfFrame::create_mask_inter`] | `lf_mask.c:327` |
+//! | [`LfFrame::create_mask`] | `lf_mask.c:274` (`dav1d_create_lf_mask_intra`), `lf_mask.c:327` (`dav1d_create_lf_mask_inter`) |
 //! | [`LfFrame::apply`] | `lf_apply_tmpl.c:317-520` |
 //! | `dsp::scalar::lf::loop_filter` (F3c: yuva gövdesi, [`crate::dsp::lf`]) | `loopfilter_tmpl.c:37-163` |
 //!
@@ -264,7 +263,7 @@ pub(crate) struct LfSatir {
     /// Luma seviyeleri (`level[..][0..2]`) luma hücre satırlarında.
     pub(crate) level_y: Vec<[u8; 2]>,
     /// Kroma seviyeleri (`level[..][2..4]`): kroma hücre `(cy, cx)` düzeni luma
-    /// ızgarasının sol üst köşesinde, `bw` adımıyla tutulur (`fill_level`).
+    /// ızgarasının sol üst köşesinde, `bw` adımıyla tutulur (`seviye_doldur`).
     pub(crate) level_uv: Vec<[u8; 2]>,
     /// Bölge satırı: SB satırının kapsadığı `Av1Filter` bölgeleri.
     pub(crate) sbm: Vec<Av1Filter>,
@@ -394,7 +393,7 @@ impl LfFrame {
                     if skip_grid_fill {
                         butce.reuse_vec_dirty_kayitsiz(old_level, n_level)?.0
                     } else {
-                        // Bir tampon satır: `fill_level` tam satır adımlı parçalara bölünür.
+                        // `n_level`: son 4×4 satırının ardında bir satır pay bırakır.
                         butce.reuse_vec_kayitsiz(old_level, n_level, [0u8; 4])?
                     },
                     butce.reuse_vec_kayitsiz(old_sbm, n_sbm, Av1Filter::SIFIR)?,
@@ -775,48 +774,11 @@ impl LfFrame {
         }
     }
 
-    /// `fill_levelcache_block` (`lf_mask.c:264-279`).
-    #[inline(always)]
-    fn fill_level(&mut self, x: usize, y: usize, w: usize, h: usize, luma: bool, v0: u8, v1: u8) {
-        let (xb, yb) = if luma {
-            (self.x_base, self.y_base)
-        } else {
-            (self.x_base >> self.ss_hor, self.y_base >> self.ss_ver)
-        };
-        let lx = x - xb;
-        let ly = y - yb;
-        let stride = self.stride_y;
-        let at = ly * stride + lx;
-        // Hücre `[y_dikey, y_yatay, u, v]`: luma yarısı baytlar 0/1, kroma yarısı 2/3. Yalnız
-        // saklama (okuma yok); genişlik sabit olunca satır açılır (dav1d `fill_levelcache_block`).
-        let i0 = if luma { 0 } else { 2 };
-        let lv = &mut self.level[at..];
-        match w {
-            1 => fill_satirlar::<1>(lv, stride, h, i0, v0, v1),
-            2 => fill_satirlar::<2>(lv, stride, h, i0, v0, v1),
-            4 => fill_satirlar::<4>(lv, stride, h, i0, v0, v1),
-            8 => fill_satirlar::<8>(lv, stride, h, i0, v0, v1),
-            16 => fill_satirlar::<16>(lv, stride, h, i0, v0, v1),
-            _ => {
-                let mut o = 0;
-                for _ in 0..h {
-                    for e in &mut lv[o..o + w] {
-                        e[i0] = v0;
-                        e[i0 + 1] = v1;
-                    }
-                    o += stride;
-                }
-            }
-        }
-    }
-
-    /// `dav1d_create_lf_mask_intra` (`lf_mask.c:274-325`).
-    ///
-    /// `lv` seçili segmentin/yönün dört seviyesidir (bayt 0..3, küçük uçlu):
-    /// `[y_dikey, y_yatay, u, v]`. Yığında bayt bayt yazılıp dword okunan bir
-    /// dizi yerine tek yazmaçta taşınır (yazma->yükleme iletimi bozulması).
+    /// `dav1d_create_lf_mask_intra` (`lf_mask.c:274-325`): [`Self::create_mask`]'ın bölünmemiş ve
+    /// iç kenarlı hâli.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
-    pub fn create_mask_intra(
+    fn create_mask_intra(
         &mut self,
         bx: usize,
         by: usize,
@@ -830,42 +792,20 @@ impl LfFrame {
         ly: &mut LpfCtx,
         chroma: bool,
     ) {
-        let b_dim = &t::BLOCK_DIMENSIONS[usize::from(bs)];
-        let bw4 = usize::from(b_dim[0]).min(iw - bx);
-        let bh4 = usize::from(b_dim[1]).min(ih - by);
-        let ri = self.sbm_dizin(bx, by);
-        // C yalnız luma dalını `if (bw4 && bh4)` ile korur; kroma dalı
-        // `auv` varsa **bw4/bh4 sıfır olsa da** çalışır (`lf_mask.c:299-315`).
-        if bw4 > 0 && bh4 > 0 {
-            self.fill_level(bx, by, bw4, bh4, true, lv as u8, (lv >> 8) as u8);
-            bit_kenar(&mut self.sbm[ri], bx, by, bw4, bh4, true, ytx, ay, ly);
-        }
-        if !chroma {
-            return;
-        }
-        let cbw4 = ((iw + self.ss_hor) >> self.ss_hor) - (bx >> self.ss_hor);
-        let cbw4 = cbw4.min((usize::from(b_dim[0]) + self.ss_hor) >> self.ss_hor);
-        let cbh4 = ((ih + self.ss_ver) >> self.ss_ver) - (by >> self.ss_ver);
-        let cbh4 = cbh4.min((usize::from(b_dim[1]) + self.ss_ver) >> self.ss_ver);
-        if cbw4 == 0 || cbh4 == 0 {
-            return;
-        }
-        self.fill_level(
-            bx >> self.ss_hor,
-            by >> self.ss_ver,
-            cbw4,
-            cbh4,
-            false,
-            (lv >> 16) as u8,
-            (lv >> 24) as u8,
+        self.create_mask(
+            bx, by, iw, ih, bs, false, ytx, &[0; 2], uvtx, lv, ay, ly, chroma,
         );
-        let (cx, cy) = ((bx & 31) >> self.ss_hor, (by & 31) >> self.ss_ver);
-        bit_kenar_kroma(&mut self.sbm[ri], cx, cy, cbw4, cbh4, false, uvtx, ay, ly);
     }
 
-    /// `dav1d_create_lf_mask_inter` (`lf_mask.c:327-380`).
+    /// `dav1d_create_lf_mask_intra` ve `dav1d_create_lf_mask_inter` (`lf_mask.c:274-380`). Intra
+    /// blok, bölünmemiş (`tx_masks` sıfır) ve `skip` olmayan inter blokla aynı maskeyi yazar.
+    ///
+    /// `lv` seçili segmentin/yönün dört seviyesidir (bayt 0..3, küçük uçlu):
+    /// `[y_dikey, y_yatay, u, v]`. Yığında bayt bayt yazılıp dword okunan bir
+    /// dizi yerine tek yazmaçta taşınır (yazma->yükleme iletimi bozulması).
     #[allow(clippy::too_many_arguments)]
-    pub fn create_mask_inter(
+    #[inline]
+    pub fn create_mask(
         &mut self,
         bx: usize,
         by: usize,
@@ -885,35 +825,35 @@ impl LfFrame {
         let bw4 = usize::from(b_dim[0]).min(iw - bx);
         let bh4 = usize::from(b_dim[1]).min(ih - by);
         let ri = self.sbm_dizin(bx, by);
+        let r = &mut self.sbm[ri];
+        // C yalnız luma dalını `if (bw4 && bh4)` ile korur; kroma dalı
+        // `auv` varsa **bw4/bh4 sıfır olsa da** çalışır (`lf_mask.c:299-315`).
         if bw4 > 0 && bh4 > 0 {
-            self.fill_level(bx, by, bw4, bh4, true, lv as u8, (lv >> 8) as u8);
+            let at = (by - self.y_base) * self.stride_y + (bx - self.x_base);
+            seviye_doldur::<0>(&mut self.level[at..], self.stride_y, bw4, bh4, lv as u16);
             if (tx_masks[0] | tx_masks[1]) == 0 {
-                bit_kenar(&mut self.sbm[ri], bx, by, bw4, bh4, !skip, max_ytx, ay, ly);
+                bit_kenar(r, bx, by, bw4, bh4, !skip, max_ytx, ay, ly);
             } else {
-                self.bit_kenar_bolunmus(bx, by, bw4, bh4, skip, max_ytx, tx_masks, ay, ly);
+                bit_kenar_bolunmus(r, bx, by, bw4, bh4, skip, max_ytx, tx_masks, ay, ly);
             }
         }
         if !chroma {
             return;
         }
-        let cbw4 = ((iw + self.ss_hor) >> self.ss_hor) - (bx >> self.ss_hor);
+        let (cbx, cby) = (bx >> self.ss_hor, by >> self.ss_ver);
+        let cbw4 = ((iw + self.ss_hor) >> self.ss_hor) - cbx;
         let cbw4 = cbw4.min((usize::from(b_dim[0]) + self.ss_hor) >> self.ss_hor);
-        let cbh4 = ((ih + self.ss_ver) >> self.ss_ver) - (by >> self.ss_ver);
+        let cbh4 = ((ih + self.ss_ver) >> self.ss_ver) - cby;
         let cbh4 = cbh4.min((usize::from(b_dim[1]) + self.ss_ver) >> self.ss_ver);
         if cbw4 == 0 || cbh4 == 0 {
             return;
         }
-        self.fill_level(
-            bx >> self.ss_hor,
-            by >> self.ss_ver,
-            cbw4,
-            cbh4,
-            false,
-            (lv >> 16) as u8,
-            (lv >> 24) as u8,
-        );
+        let at = (cby - (self.y_base >> self.ss_ver)) * self.stride_y
+            + (cbx - (self.x_base >> self.ss_hor));
+        let v = (lv >> 16) as u16;
+        seviye_doldur::<2>(&mut self.level[at..], self.stride_y, cbw4, cbh4, v);
         let (cx, cy) = ((bx & 31) >> self.ss_hor, (by & 31) >> self.ss_ver);
-        bit_kenar_kroma(&mut self.sbm[ri], cx, cy, cbw4, cbh4, skip, uvtx, ay, ly);
+        bit_kenar_kroma(r, cx, cy, cbw4, cbh4, skip, uvtx, ay, ly);
     }
 }
 
@@ -963,40 +903,39 @@ impl LfFrame {
     fn sbm_dizin(&self, gx: usize, gy: usize) -> usize {
         ((gy >> 5) - self.sbm_y0) * self.sbm_w + ((gx >> 5) - self.sbm_x0)
     }
+}
 
-    /// Bölünmüş dönüşümlü inter blok: dönüşüm yaprakları [`TxKenar`] bit düzlemlerine yazılır,
-    /// kenarlar 4×4 gezinmeden sütun ve satır başına mantıksal işlemlerle çıkar.
-    #[inline(never)]
-    fn bit_kenar_bolunmus(
-        &mut self,
-        gx: usize,
-        gy: usize,
-        w4: usize,
-        h4: usize,
-        skip: bool,
-        max_tx: usize,
-        tx_masks: &[u16; 2],
-        a: &mut LpfCtx,
-        l: &mut LpfCtx,
-    ) {
-        let (bx4, by4) = (gx & 31, gy & 31);
-        let ri = self.sbm_dizin(gx, gy);
-        let td = &t::TXFM_DIMENSIONS[max_tx];
-        let mut d = TxDuzlem {
-            w4,
-            h4,
-            dikey: TxKenar::BOS,
-            yatay: TxKenar::BOS,
-        };
-        for (y_off, y) in (0..h4).step_by(usize::from(td[1])).enumerate() {
-            for (x_off, x) in (0..w4).step_by(usize::from(td[0])).enumerate() {
-                d.yaprak(max_tx, 0, y, x, y_off, x_off, tx_masks);
-            }
+/// Bölünmüş dönüşümlü inter blok: dönüşüm yaprakları [`TxKenar`] bit düzlemlerine yazılır,
+/// kenarlar 4×4 gezinmeden sütun ve satır başına mantıksal işlemlerle çıkar.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn bit_kenar_bolunmus(
+    r: &mut Av1Filter,
+    gx: usize,
+    gy: usize,
+    w4: usize,
+    h4: usize,
+    skip: bool,
+    max_tx: usize,
+    tx_masks: &[u16; 2],
+    a: &mut LpfCtx,
+    l: &mut LpfCtx,
+) {
+    let (bx4, by4) = (gx & 31, gy & 31);
+    let td = &t::TXFM_DIMENSIONS[max_tx];
+    let mut d = TxDuzlem {
+        w4,
+        h4,
+        dikey: TxKenar::BOS,
+        yatay: TxKenar::BOS,
+    };
+    for (y_off, y) in (0..h4).step_by(usize::from(td[1])).enumerate() {
+        for (x_off, x) in (0..w4).step_by(usize::from(td[0])).enumerate() {
+            d.yaprak(max_tx, 0, y, x, y_off, x_off, tx_masks);
         }
-        let r = &mut self.sbm[ri];
-        d.dikey.yaz(&mut r.y[0], bx4, by4, w4, h4, skip, l);
-        d.yatay.yaz(&mut r.y[1], by4, bx4, h4, w4, skip, a);
     }
+    d.dikey.yaz(&mut r.y[0], bx4, by4, w4, h4, skip, l);
+    d.yatay.yaz(&mut r.y[1], by4, bx4, h4, w4, skip, a);
 }
 
 /// Bölünmüş bir bloğun tek yöndeki dönüşüm kenarları. Dizin kenarın dikine konumdur (dikey
@@ -1311,21 +1250,41 @@ fn bit_kenar_kroma(
     }
 }
 
-/// `fill_level` satırları: sabit `W` hücre genişliği (tam açılır; yalnız saklama).
+/// `fill_levelcache_block` (`lf_mask.c:264-279`): `w × h` hücrenin bir yarısına `v` yazılır. Hücre
+/// `[y_dikey, y_yatay, u, v]`: `I0 = 0` luma yarısı, `I0 = 2` kroma yarısı. Yalnız saklama (okuma
+/// yok). `lv` bloğun ilk hücresinden başlar. Satırlar `chunks_mut` ile gezilir: son parça `w`
+/// hücredir ve `chunks_exact_mut`'un kuruluş bölmesi (blok başına iki `div`) yoktur.
 #[inline(always)]
-fn fill_satirlar<const W: usize>(
-    lv: &mut [[u8; 4]],
+fn seviye_doldur<const I0: usize>(lv: &mut [[u8; 4]], stride: usize, w: usize, h: usize, v: u16) {
+    let alan = &mut lv[..(h - 1) * stride + w];
+    let v = v.to_le_bytes();
+    match w {
+        1 => seviye_satirlari::<I0, 1>(alan, stride, v),
+        2 => seviye_satirlari::<I0, 2>(alan, stride, v),
+        4 => seviye_satirlari::<I0, 4>(alan, stride, v),
+        8 => seviye_satirlari::<I0, 8>(alan, stride, v),
+        16 => seviye_satirlari::<I0, 16>(alan, stride, v),
+        _ => {
+            for satir in alan.chunks_mut(stride) {
+                for e in &mut satir[..w] {
+                    [e[I0], e[I0 + 1]] = v;
+                }
+            }
+        }
+    }
+}
+
+/// [`seviye_doldur`] satırları: sabit `W` hücre genişliği (tam açılır).
+#[inline(always)]
+fn seviye_satirlari<const I0: usize, const W: usize>(
+    alan: &mut [[u8; 4]],
     stride: usize,
-    h: usize,
-    i0: usize,
-    v0: u8,
-    v1: u8,
+    v: [u8; 2],
 ) {
-    for row in lv[..h * stride].chunks_exact_mut(stride) {
-        let satir: &mut [[u8; 4]; W] = (&mut row[..W]).try_into().unwrap();
-        for e in satir.iter_mut() {
-            e[i0] = v0;
-            e[i0 + 1] = v1;
+    for satir in alan.chunks_mut(stride) {
+        let satir: &mut [[u8; 4]; W] = satir.first_chunk_mut().expect("satır W hücre");
+        for e in satir {
+            [e[I0], e[I0 + 1]] = v;
         }
     }
 }
@@ -2640,7 +2599,7 @@ mod seviye_paketleme_testleri {
             let (w4, h4) = (usize::from(b_dim[0]), usize::from(b_dim[1]));
             assert_eq!((w4, h4), (2, 2));
             if inter {
-                lf.create_mask_inter(
+                lf.create_mask(
                     0,
                     0,
                     16,
@@ -2935,7 +2894,7 @@ mod seviye_paketleme_testleri {
                     has_chroma,
                 );
             } else {
-                o.lf.create_mask_inter(
+                o.lf.create_mask(
                     gx,
                     gy,
                     o.iw,

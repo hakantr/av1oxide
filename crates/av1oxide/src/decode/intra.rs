@@ -4928,75 +4928,30 @@ impl<'a> Dec<'a> {
         }
         let ai = self.bx >> 5;
         let above_idx = self.above_base + ai;
-        let (ytx, uvtx) = self.lf_tx(seg, b);
+        // Intra blok: bölünmemiş dönüşüm, iç kenarlar her zaman var.
+        let ((ytx, uvtx), skip, tx_split) = if intra {
+            ((usize::from(b.tx), usize::from(b.uvtx)), false, [0; 2])
+        } else {
+            (self.lf_tx(seg, b), b.skip, b.tx_split)
+        };
         let lf = self.lf.as_mut().expect("lf");
         let above = &mut self.blocks.above[above_idx];
         let left = &mut self.blocks.left;
-        let ay = &mut above.lpf;
-        let ly = &mut left.lpf;
-        if has_chroma {
-            if intra {
-                lf.create_mask_intra(
-                    self.bx,
-                    self.by,
-                    self.w4,
-                    self.h4,
-                    bs,
-                    usize::from(b.tx),
-                    usize::from(b.uvtx),
-                    lv,
-                    ay,
-                    ly,
-                    true,
-                );
-            } else {
-                lf.create_mask_inter(
-                    self.bx,
-                    self.by,
-                    self.w4,
-                    self.h4,
-                    bs,
-                    b.skip,
-                    ytx,
-                    &b.tx_split,
-                    uvtx,
-                    lv,
-                    ay,
-                    ly,
-                    true,
-                );
-            }
-        } else if intra {
-            lf.create_mask_intra(
-                self.bx,
-                self.by,
-                self.w4,
-                self.h4,
-                bs,
-                usize::from(b.tx),
-                usize::from(b.uvtx),
-                lv,
-                ay,
-                ly,
-                false,
-            );
-        } else {
-            lf.create_mask_inter(
-                self.bx,
-                self.by,
-                self.w4,
-                self.h4,
-                bs,
-                b.skip,
-                ytx,
-                &b.tx_split,
-                uvtx,
-                lv,
-                ay,
-                ly,
-                false,
-            );
-        }
+        lf.create_mask(
+            self.bx,
+            self.by,
+            self.w4,
+            self.h4,
+            bs,
+            skip,
+            ytx,
+            &tx_split,
+            uvtx,
+            lv,
+            &mut above.lpf,
+            &mut left.lpf,
+            has_chroma,
+        );
     }
 
     /// Bir karonun bütün süper blok satırlarını çözer.
