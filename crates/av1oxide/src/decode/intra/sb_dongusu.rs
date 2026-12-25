@@ -44,15 +44,15 @@
 //!
 //! ### Süzgeç yerleşimi kipleri (`AV1OXIDE_M4D`)
 //!
+//! Varsayılan otomatiktir: kare [`IC_ICE_ESIK_BAYT`] ya da daha büyükse kip `1`, değilse kapalı
+//! (`0`: karo karo çözüm, kare sonu süzgeçleri).
+//!
 //! * `1` gecikmeli (yukarıdaki düzen).
 //! * `2` hemen: adım(`s`) satır `s`nin hemen ardından; `s`nin süzülmemiş son piksel satırı
 //!   yedeklenir ve `s + 1` çözülürken düzlemde o durur, sonra süzülmüş hâli geri konur
 //!   (dav1d `backup_ipred_edge` karşılığı, satır başına iki takas).
 //! * `3` kare sonu: yalnız çözüm düzeni (karo × SB satırı, satır başına tmvs); süzgeçler eski
-//!   kare sonu yolunda koşar. Ölçümde (M4-D, 9950X3D, cycles:u) süzgeç iç içeliği 7680 genişlikli
-//!   8K'da %2,2 kazandırdı (tam kare süzgeç geçişlerinin bellek trafiği kalkar), küçük karelerde ve
-//!   8192 genişlikli 8K'da %0,5–0,7 kaybettirdi (çözüm ve süzgeç her satırda aynı L2'yi paylaşır:
-//!   L2 ıskası %5–15 artar); kip 3 her yerde nötr ya da kazançlı.
+//!   kare sonu yolunda koşar. Ölçümler [`IC_ICE_ESIK_BAYT`]'ta.
 //!
 //! Kapsam (bu adım): havuz paralel değil (`n_threads == 1`), superres yok, bütçe sınırı yok,
 //! tanılama izleri kapalı, iki geçiş kapalı. MT yolu değişmez.
@@ -68,36 +68,67 @@ use crate::frame::butce::Gecici;
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
-/// `AV1OXIDE_M4D` bayrağının test/tanılama zorlaması (`255` = ortam değişkeni).
-static M4D_ZORLA: AtomicU8 = AtomicU8::new(255);
+/// Süzgeçlerin SB satırı başına koşması için en küçük kare boyutu (üç düzlem, bayt).
+///
+/// Kare son düzey önbelleğe sığmadığında kare sonu süzgeç geçişlerinin her biri düzlemi yeniden
+/// bellekten okur; iç içe düzen satırı çözümden sıcakken süzer. Sığan karede ise çözüm ve süzgeç
+/// aynı L2'yi paylaştığından iç içelik biraz kaybettirir. Ölçüm (9950X3D, tek iş parçacığı,
+/// 41 akış, 96 MB / 32 MB L3'lü çekirdek): 8 bit 8K −%1,3..2,2 / −%2,6..8,2, 12 bit 8K −%21 /
+/// −%22, 10 bit 4K −%1,1 / −%2,5; 8 bit 4K nötr ya da +%0,2, daha küçükte +%0,2..1,5.
+/// Eşik 8 bit 4:2:0 4K (12,4–13,4 MB) ile 10 bit 4:2:0 3840 × 2160 (24,9 MB) arasındadır.
+const IC_ICE_ESIK_BAYT: usize = 20_000_000;
+/// Bundan az pikselli kare eşiğe hiçbir biçimde ulaşamaz: piksel başına en çok altı bayt vardır
+/// (iki baytlık üç düzlem, 4:4:4).
+const ON_ELEME_PIKSEL: usize = IC_ICE_ESIK_BAYT / 6;
+
+/// Süzgeç yerleşimi ayarı: `0..=3` zorlanan kip, [`M4D_OTOMATIK`] kare boyutuna göre,
+/// [`M4D_OKUNMADI`] ortam değişkeni henüz okunmadı.
+static M4D_AYAR: AtomicU8 = AtomicU8::new(M4D_OKUNMADI);
+const M4D_OTOMATIK: u8 = 254;
+const M4D_OKUNMADI: u8 = 255;
 /// ST kare düzeniyle çözülen kare sayısı (tanılama; testler yolun kullanıldığını doğrular).
 static M4D_KARE: AtomicU64 = AtomicU64::new(0);
 
-/// ST kare düzeninin kipi (süzgeç yerleşimi): `0` kapalı, `1` süzgeç bir SB satırı gecikmeli,
-/// `2` hemen (intra kenar satırı takasıyla), `3` kare sonunda (yalnız çözüm düzeni).
-/// Ortam: `AV1OXIDE_M4D=1..3`.
-pub(crate) fn m4d_kip() -> u8 {
-    match M4D_ZORLA.load(Ordering::Relaxed) {
-        255 => {}
-        k => return k,
-    }
-    static K: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *K.get_or_init(|| match std::env::var("AV1OXIDE_M4D").as_deref() {
+/// `AV1OXIDE_M4D=0..3` ortam değişkenini okuyup [`M4D_AYAR`]'a yazar: `0` kapalı, `1` süzgeç bir
+/// SB satırı gecikmeli, `2` hemen (intra kenar satırı takasıyla), `3` kare sonunda (yalnız çözüm
+/// düzeni); yoksa ya da tanınmıyorsa otomatik.
+#[cold]
+fn ortamdan_oku() -> u8 {
+    let ayar = match std::env::var("AV1OXIDE_M4D").as_deref() {
+        Ok("0") => 0,
         Ok("1") => 1,
         Ok("2") => 2,
         Ok("3") => 3,
-        _ => 0,
-    })
+        _ => M4D_OTOMATIK,
+    };
+    // Bu arada `m4d_kipi_ayarla` çağrıldıysa onun değeri kalır.
+    match M4D_AYAR.compare_exchange(M4D_OKUNMADI, ayar, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => ayar,
+        Err(zorlanan) => zorlanan,
+    }
 }
 
-/// ST kare düzeni etkin mi?
-pub(crate) fn m4d_acik() -> bool {
-    m4d_kip() != 0
+/// `w × h` karenin üç düzleminin bayt boyutu (dolgu hariç).
+fn kare_bayti(w: usize, h: usize, chroma: ChromaFormat, bd: BitDepth) -> usize {
+    let luma = w.saturating_mul(h);
+    let kroma = if matches!(chroma, ChromaFormat::Monochrome) {
+        0
+    } else {
+        let (ss_hor, ss_ver) = chroma.chroma_shift();
+        (luma >> (ss_hor + ss_ver)).saturating_mul(2)
+    };
+    luma.saturating_add(kroma)
+        .saturating_mul(bd.bytes_per_sample())
 }
 
-/// Bayrağı ortam değişkeninden bağımsız ayarlar: `0` kapalı, `1`/`2` kip, `255` ortama dön.
+/// Kip zorlanmamışsa kare boyutuna göre seçilen kip.
+fn otomatik_kip(w: usize, h: usize, chroma: ChromaFormat, bd: BitDepth) -> u8 {
+    u8::from(kare_bayti(w, h, chroma, bd) >= IC_ICE_ESIK_BAYT)
+}
+
+/// Bayrağı ortam değişkeninden bağımsız ayarlar: `0` kapalı, `1..=3` kip, `255` ortama dön.
 pub(crate) fn m4d_kipi_ayarla(kip: u8) {
-    M4D_ZORLA.store(kip, Ordering::Relaxed);
+    M4D_AYAR.store(kip, Ordering::Relaxed);
 }
 
 /// Süreç boyunca ST kare düzeniyle çözülen kare sayısı.
@@ -105,14 +136,40 @@ pub(crate) fn m4d_kare_sayisi() -> u64 {
     M4D_KARE.load(Ordering::Relaxed)
 }
 
-/// Kare ST kare düzenine uygun mu? (Çağıran: havuz paralel değil, karo paralelliği yok, iz
-/// kapalı, iki geçiş kapalı, bütçe sınırı yok, erken yayın yok.)
-pub(super) fn uygun(hdr: &FrameHeader) -> bool {
-    m4d_acik()
+/// Karenin ST düzeni kipi; `0` eski düzen. (Çağıran: havuz paralel değil, karo paralelliği yok,
+/// iz kapalı, iki geçiş kapalı, bütçe sınırı yok, erken yayın yok.)
+///
+/// Küçük karede yalnız bir atomik okuma ve bir karşılaştırmadır; gerisi satır dışında kalır.
+#[inline(always)]
+pub(super) fn kip_sec(hdr: &FrameHeader, chroma: ChromaFormat, bd: BitDepth) -> u8 {
+    let ayar = M4D_AYAR.load(Ordering::Relaxed);
+    let (w, h) = (hdr.width[0] as usize, hdr.height as usize);
+    if ayar == M4D_OTOMATIK && w.saturating_mul(h) < ON_ELEME_PIKSEL {
+        return 0;
+    }
+    kip_sec_buyuk(hdr, chroma, bd, ayar)
+}
+
+/// [`kip_sec`]'in büyük kare, zorlanan kip ve ilk okuma yolu.
+#[cold]
+#[inline(never)]
+fn kip_sec_buyuk(hdr: &FrameHeader, chroma: ChromaFormat, bd: BitDepth, ayar: u8) -> u8 {
+    let ayar = if ayar == M4D_OKUNMADI {
+        ortamdan_oku()
+    } else {
+        ayar
+    };
+    let kip = if ayar == M4D_OTOMATIK {
+        otomatik_kip(hdr.width[0] as usize, hdr.height as usize, chroma, bd)
+    } else {
+        ayar
+    };
+    let uygun = kip != 0
         && hdr.width[0] == hdr.width[1]
         && !crate::decode::loopfilter::trace_on()
         && crate::decode::cdef::iz_kapali()
-        && crate::decode::lr::iz_kapali()
+        && crate::decode::lr::iz_kapali();
+    if uygun { kip } else { 0 }
 }
 
 /// Bir karonun SB satırları arasında süren çözüm durumu (dav1d `Dav1dTileState`).
@@ -612,7 +669,8 @@ fn ref_tmvs_tamam<'r>(
 }
 
 /// Kareyi ST kare düzeniyle çözer (bkz. modül belgesi). `tmvs`, kaydedilecekse kare temporal
-/// ızgarası ve satır adımıdır (varsayılanla dolu). Deblocking, CDEF ve LR burada biter.
+/// ızgarası ve satır adımıdır (varsayılanla dolu). `kip`, [`kip_sec`] sonucudur (`1..=3`);
+/// deblocking, CDEF ve LR kip 3 dışında burada biter.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn st_kare_coz<'s>(
     dec: &mut Dec<'_>,
@@ -624,8 +682,9 @@ pub(super) fn st_kare_coz<'s>(
     work_bufs: &mut WorkFrameBufs,
     filtreler: (bool, bool, bool),
     tmvs: Option<(&mut [TemporalBlock], usize)>,
+    kip: u8,
 ) -> Result<StSonuc> {
-    let yer = match m4d_kip() {
+    let yer = match kip {
         2 => Yerlesim::Hemen,
         3 => Yerlesim::KareSonu,
         _ => Yerlesim::Gecikmeli,
@@ -720,4 +779,51 @@ pub(super) fn st_kare_coz<'s>(
         pre: suz.pre,
         suzuldu: yer != Yerlesim::KareSonu,
     })
+}
+
+#[cfg(test)]
+mod testler {
+    use super::*;
+
+    #[test]
+    fn kare_bayti_duzlem_ve_derinlige_gore() {
+        use BitDepth::{Eight, Ten, Twelve};
+        use ChromaFormat::{C420, C422, C444, Monochrome};
+        let l = 7680 * 4320;
+        for (c, bd, beklenen) in [
+            (Monochrome, Eight, l),
+            (C420, Eight, l * 3 / 2),
+            (C422, Eight, l * 2),
+            (C444, Eight, l * 3),
+            (C420, Ten, l * 3),
+            (C444, Twelve, l * 6),
+        ] {
+            assert_eq!(kare_bayti(7680, 4320, c, bd), beklenen, "{c:?} {bd:?}");
+        }
+        // Taşma eşiğin üstünde kalır (sarmaz).
+        assert_eq!(kare_bayti(usize::MAX, 2, C420, Ten), usize::MAX);
+    }
+
+    #[test]
+    fn otomatik_kip_esigi() {
+        // 4:2:0'da 8 bit 8K ile 10 bit 4K ve üstü iç içe düzende, 8 bit 4K ve altı eski düzendedir.
+        use BitDepth::{Eight, Ten};
+        for (w, h, bd, kip) in [
+            (7680, 4320, Eight, 1),
+            (3840, 2160, Ten, 1),
+            (4096, 2176, Eight, 0),
+            (2560, 1440, Ten, 0),
+        ] {
+            assert_eq!(
+                otomatik_kip(w, h, ChromaFormat::C420, bd),
+                kip,
+                "{w}x{h} {bd:?}"
+            );
+        }
+        // Ön elemenin attığı hiçbir kare eşiği geçemez: en ağır biçim 12 bit 4:4:4.
+        for (piksel, kip) in [(ON_ELEME_PIKSEL - 1, 0), (ON_ELEME_PIKSEL + 1, 1)] {
+            let secilen = otomatik_kip(piksel, 1, ChromaFormat::C444, BitDepth::Twelve);
+            assert_eq!(secilen, kip, "{piksel} piksel");
+        }
+    }
 }

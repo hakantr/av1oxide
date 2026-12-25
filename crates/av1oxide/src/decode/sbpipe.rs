@@ -103,8 +103,8 @@ pub fn iki_gecis_karo_sayisi() -> usize {
 }
 
 /// M4-D tek iş parçacıklı kare düzenini (karo × SB satırı birimi, SB satırı başına süzgeç)
-/// ortam değişkeninden (`AV1OXIDE_M4D`) bağımsız ayarlar (test/tanılama): `0` kapalı, `1` açık,
-/// `255` ortam değişkenine dön.
+/// ortam değişkeninden (`AV1OXIDE_M4D`) bağımsız ayarlar (test/tanılama): `0` kapalı, `1..=3` kip,
+/// `255` ortam değişkenine dön (o da yoksa kare boyutuna göre otomatik).
 #[doc(hidden)]
 pub fn m4d_kipi_ayarla(kip: u8) {
     crate::decode::intra::m4d_kipi_ayarla(kip);

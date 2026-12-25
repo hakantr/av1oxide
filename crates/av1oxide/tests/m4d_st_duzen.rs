@@ -198,6 +198,27 @@ fn st_duzeni_eski_duzenle_bit_ayni() {
     }
 }
 
+/// Otomatik kip (varsayılan) küçük karelerde eski düzeni seçer; çıktı aynıdır.
+#[test]
+fn otomatik_kip_kucuk_karede_kapali() {
+    if std::env::var_os("AV1OXIDE_M4D").is_some() {
+        return;
+    }
+    let _k = SIRA.lock().unwrap_or_else(|e| e.into_inner());
+    for (ad, p) in akislar().into_iter().take(3) {
+        m4d_kipi_ayarla(0);
+        let eski = coz(&p, 1, false);
+        m4d_kipi_ayarla(255);
+        let once = m4d_kare_sayisi();
+        assert_eq!(coz(&p, 1, false), eski, "{ad}: otomatik kip çıktısı farklı");
+        assert_eq!(
+            m4d_kare_sayisi(),
+            once,
+            "{ad}: küçük karede ST düzeni kullanıldı"
+        );
+    }
+}
+
 /// Bozuk akış: iki düzenin kare çıktısı ve hata görünürlüğü aynı olmalı.
 #[test]
 fn bozuk_akista_st_duzeni_eski_duzenle_ayni() {

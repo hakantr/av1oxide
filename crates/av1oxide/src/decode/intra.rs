@@ -14007,19 +14007,23 @@ pub(crate) fn decode_frame(
         None
     };
 
-    // M4-D ST kare düzeni (`AV1OXIDE_M4D=1`): SB satırı dış, karo sütunu iç döngü; tmvs ve
+    // M4-D ST kare düzeni (büyük karede varsayılan): SB satırı dış, karo sütunu iç döngü; tmvs ve
     // süzgeçler SB satırı başına (bkz. `sb_dongusu`). Yalnız tek iş parçacıklı havuzda.
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
-    let st_duzen = !pool.is_parallel()
+    let st_kip = if !pool.is_parallel()
         && !parallel_tiles
         && !trace_active
         && !iki_gecis
         && !has_limit
         && !probe::enabled()
         && erken.is_none()
-        && sb_dongusu::uygun(hdr);
+    {
+        sb_dongusu::kip_sec(hdr, chroma, bd)
+    } else {
+        0
+    };
     #[cfg(not(all(feature = "std", not(target_arch = "wasm32"))))]
-    let st_duzen = false;
+    let st_kip = 0u8;
     // M4-D K4 adım 2 görev grafiği (varsayılan; `AV1OXIDE_M4D_MT=0` eski yol): paralel havuzda
     // karo × SB satırı görevleri (bkz. `gorev_karesi`). Yalnız `n_fc = 1` karelerinde (kareler arası
     // boru hattında değil: hatta erken yayın yalnız sınırsız koşuda olduğundan sınırlı koşu başka
@@ -14060,7 +14064,7 @@ pub(crate) fn decode_frame(
         strict_std_compliance,
         Some(pool),
         cancel.map(|c| &**c),
-        st_duzen,
+        st_kip != 0,
         // Kareler arası hatta görev grafiğinde temporal MV pencereleri tembel yüklenir (kurulum ve
         // iskelet yayını referansın tmvs satırlarını beklemez).
         (gorevli && m4e_graf).then(|| {
@@ -14099,7 +14103,7 @@ pub(crate) fn decode_frame(
     };
     let mut tmvs = Vec::new();
     // Tmvs SB satırı başına kaydedildi mi (`TmvsSatir`: ST kare düzeni ya da karo sıralı yol)?
-    let mut tmvs_satirli = st_duzen;
+    let mut tmvs_satirli = st_kip != 0;
     let run_deblock = inloop_filters.contains(crate::api::InloopFilters::DEBLOCK) && !dt.lf_off;
     let run_cdef = inloop_filters.contains(crate::api::InloopFilters::CDEF) && !dt.cdef_off;
     let run_lr = inloop_filters.contains(crate::api::InloopFilters::RESTORATION) && !dt.lr_off;
@@ -14444,7 +14448,7 @@ pub(crate) fn decode_frame(
             grain_hazirla,
             erken_yayin.take(),
         )?;
-    } else if st_duzen {
+    } else if st_kip != 0 {
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         {
             if save_tmvs {
@@ -14460,6 +14464,7 @@ pub(crate) fn decode_frame(
                 &mut work_bufs,
                 (run_deblock, run_cdef, run_lr),
                 save_tmvs.then_some((&mut tmvs[..], tmvs_stride)),
+                st_kip,
             )?;
             boru_pre = sonuc.pre;
             // Süzgeçler SB satırı başına yapıldıysa kare sonu süzgeçleri atlanır.
