@@ -295,6 +295,27 @@ pub(crate) fn row_seeds(data: &FilmGrainData, row_num: usize, rows: usize) -> [u
     seed
 }
 
+/// 10 / 12 bpc luma satırının örtüşmesiz bölümü dilimler üzerinde (piksel başına dizin denetimi
+/// yok): `s & max`, `max + 1` uzunluğundaki `sc` diliminin içindedir.
+#[inline(always)]
+fn fgy_satir16<const BPC: u32>(
+    sc: &[u8],
+    shift: u32,
+    (lo, hi): (i32, i32),
+    d: &mut [u8],
+    s: &[u8],
+    g: &[i16],
+) {
+    let max = bpc_bd::<BPC>().bitdepth_max();
+    let sc = &sc[..=max as usize];
+    let (d, s) = (d.as_chunks_mut::<2>().0, s.as_chunks::<2>().0);
+    for ((d, s), &g) in d.iter_mut().zip(s).zip(g) {
+        let s = i32::from(u16::from_le_bytes(*s));
+        let noise = round2(i32::from(sc[(s & max) as usize]) * i32::from(g), shift);
+        *d = ((s + noise).clamp(lo, hi) as u16).to_le_bytes();
+    }
+}
+
 /// `fgy_32x32xn_c` (`src/filmgrain_tmpl.c:169-276`).
 ///
 /// Bir 32 satırlık grain satırını (`row_num`) `FG_BLOCK_SIZE` genişlikli
@@ -397,11 +418,19 @@ pub fn fgy_32x32xn<const BPC: u32>(
                         *d = kirp8(&kirp, i32::from(s) + noise);
                     }
                 }
-                _ => {
+                (8, None) => {
                     for (x, &grain) in grains.iter().enumerate().skip(xstart) {
                         add_noise(dst, row + x, i32::from(grain));
                     }
                 }
+                _ => fgy_satir16::<BPC>(
+                    scaling,
+                    shift,
+                    (min_value, max_value),
+                    &mut dst[2 * a..2 * b],
+                    &src[2 * a..2 * b],
+                    &grains[xstart..],
+                ),
             }
             // Örtüşen sütun.
             for x in 0..xstart {
@@ -468,6 +497,49 @@ fn fguv_satir8<const SX: usize>(o: &FguvSatir8<'_>, d: &mut [u8], s: &[u8], l: &
         };
         let noise = (i32::from(o.sc[val as usize & 255]) * i32::from(g) + o.yuv) >> o.shift;
         *d = kirp8(o.kirp, i32::from(s) + noise);
+    }
+}
+
+/// 10 / 12 bpc kroma satırı için sabitler.
+struct FguvSatir16<'a> {
+    sc: &'a [u8],
+    csfl: bool,
+    uv_luma_mult: i64,
+    uv_mult: i64,
+    uv_offset: i64,
+    shift: u32,
+    lo: i32,
+    hi: i32,
+}
+
+/// [`fguv_satir8`]in 10 / 12 bpc karşılığı. `SX = 1`'de luma iki pikselin yuvarlanmış
+/// ortalamasıdır.
+#[inline(always)]
+fn fguv_satir16<const BPC: u32, const SX: usize>(
+    o: &FguvSatir16<'_>,
+    d: &mut [u8],
+    s: &[u8],
+    l: &[u8],
+    g: &[i16],
+) {
+    let max = bpc_bd::<BPC>().bitdepth_max();
+    let sc = &o.sc[..=max as usize];
+    let (d, s) = (d.as_chunks_mut::<2>().0, s.as_chunks::<2>().0);
+    let l = l.as_chunks::<2>().0.chunks_exact(1 << SX);
+    for (((d, s), l), &g) in d.iter_mut().zip(s).zip(l).zip(g) {
+        let s = i32::from(u16::from_le_bytes(*s));
+        let mut avg = i32::from(u16::from_le_bytes(l[0]));
+        if SX != 0 {
+            avg = (avg + i32::from(u16::from_le_bytes(l[1])) + 1) >> 1;
+        }
+        let val = if o.csfl {
+            avg
+        } else {
+            let c = i64::from(avg) * o.uv_luma_mult + i64::from(s) * o.uv_mult;
+            ((c >> 6) + o.uv_offset).clamp(0, i64::from(max)) as i32
+        };
+        let noise = round2(i32::from(sc[(val & max) as usize]) * i32::from(g), o.shift);
+        *d = ((s + noise).clamp(o.lo, o.hi) as u16).to_le_bytes();
     }
 }
 
@@ -627,9 +699,28 @@ fn fguv_32x32xn<const BPC: u32>(
                         fguv_satir8::<0>(&ortak, d, s8, l8, g8);
                     }
                 }
-                _ => {
+                (8, None) => {
                     for (x, &grain) in grains.iter().enumerate().skip(xstart) {
                         add_noise(dst, row + x, luma_row + (x << sx), i32::from(grain));
+                    }
+                }
+                _ => {
+                    let ortak = FguvSatir16 {
+                        sc: scaling,
+                        csfl,
+                        uv_luma_mult,
+                        uv_mult,
+                        uv_offset,
+                        shift,
+                        lo: min_value,
+                        hi: max_value,
+                    };
+                    let (d, s16) = (&mut dst[2 * a..2 * b], &src[2 * a..2 * b]);
+                    let (l16, g16) = (&luma[2 * la..2 * lb], &grains[xstart..]);
+                    if sx != 0 {
+                        fguv_satir16::<BPC, 1>(&ortak, d, s16, l16, g16);
+                    } else {
+                        fguv_satir16::<BPC, 0>(&ortak, d, s16, l16, g16);
                     }
                 }
             }
