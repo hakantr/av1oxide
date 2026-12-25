@@ -545,6 +545,7 @@ fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
     let mut adaylar = buyuk_akislar(
         "av1oxide::decode::mt_testleri::satir_parcasi_havuzlari_bellek_sinirinda_kapali",
     );
+    let buyuk_akis_var = !adaylar.is_empty();
     let fix = kok().join("crates/av1oxide/tests/fixtures/streams");
     for ad in [
         "multitile_intrabc.ivf",
@@ -599,7 +600,9 @@ fn satir_parcasi_havuzlari_bellek_sinirinda_kapali() {
         serbest_kullanim += HAVUZ_ISABET[2].load(Relaxed) - once;
     }
     // `msac-trace` (all-features) izleme kipidir: paralel yollar kapalıdır.
-    if cfg!(feature = "msac-trace") {
+    // Depo içi akışlar D1'e girmez (tek karolu ya da `allow_intrabc`): önbellek akışı yoksa olumlu
+    // denetim yapılamaz; eksikliği `buyuk_akislar` bildirdi.
+    if cfg!(feature = "msac-trace") || !buyuk_akis_var {
         return;
     }
     // Olumlu denetim: havuzlar yalnız D1 karelerinde açıktır; hiç D1 karesi çözülmediyse ya da

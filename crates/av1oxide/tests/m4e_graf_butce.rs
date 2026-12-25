@@ -211,15 +211,16 @@ fn m4e_graf_sinirli_kosu_belirlenimli() {
     let mut sorunlar: Vec<String> = Vec::new();
     let mut graf_kare = 0u64;
     let asim0 = av1oxide::kare_butce_asimlari();
-    for (ad, p) in akislar() {
-        let (ref_cikti, h, _) = coz(&p, 1, 1, None, 0);
+    let akislar = akislar();
+    for (ad, p) in &akislar {
+        let (ref_cikti, h, _) = coz(p, 1, 1, None, 0);
         assert!(h.is_none(), "{ad}: referans hata {h:?}");
         for (nt, mfd) in [(4usize, 2usize), (8, 4), (8, 8)] {
             let et = format!("{ad} t{nt} fd{mfd}");
             // Sınırsız koşu: çıktı n_fc = 1 ile aynı, kare rezervasyonu aşılmaz.
             let a0 = av1oxide::kare_butce_asimlari();
             let k0 = av1oxide::decode::sbpipe::m4d_mt_kare_sayisi();
-            let (c, h, _) = coz(&p, nt, mfd, None, 0);
+            let (c, h, _) = coz(p, nt, mfd, None, 0);
             graf_kare += av1oxide::decode::sbpipe::m4d_mt_kare_sayisi() - k0;
             if h.is_some() || c != ref_cikti {
                 sorunlar.push(format!("{et}: sınırsız çıktı/hata farklı ({h:?})"));
@@ -230,7 +231,7 @@ fn m4e_graf_sinirli_kosu_belirlenimli() {
             }
             // Sınırlı koşu: tepe tekrarlarda ve tüketim desenlerinde aynı; grafik açık.
             let k1 = av1oxide::decode::sbpipe::m4d_mt_kare_sayisi();
-            let (c, h, tepe) = coz(&p, nt, mfd, Some(1 << 40), 0);
+            let (c, h, tepe) = coz(p, nt, mfd, Some(1 << 40), 0);
             if h.is_some() || c != ref_cikti {
                 sorunlar.push(format!("{et}: sınırlı çıktı/hata farklı ({h:?})"));
                 continue;
@@ -240,7 +241,7 @@ fn m4e_graf_sinirli_kosu_belirlenimli() {
             eprintln!("GRAFBUTCE {et} P={tepe} graf_kare(sinirli)={sinirli_graf}");
             let mut bozuk = false;
             for desen in [0u8, 1, 0] {
-                let (c, h, t1) = coz(&p, nt, mfd, Some(1 << 40), desen);
+                let (c, h, t1) = coz(p, nt, mfd, Some(1 << 40), desen);
                 if h.is_some() || c != ref_cikti || t1 != tepe {
                     sorunlar.push(format!(
                         "{et}: desen {desen}: tepe {t1} != {tepe} ya da çıktı/hata farklı ({h:?})"
@@ -251,11 +252,11 @@ fn m4e_graf_sinirli_kosu_belirlenimli() {
             if bozuk {
                 continue;
             }
-            let (c, h, _) = coz(&p, nt, mfd, Some(tepe), 0);
+            let (c, h, _) = coz(p, nt, mfd, Some(tepe), 0);
             if h.is_some() || c != ref_cikti {
                 sorunlar.push(format!("{et}: P bütçe başarısız ({h:?})"));
             }
-            let (_, h, _) = coz(&p, nt, mfd, Some(tepe - 1), 0);
+            let (_, h, _) = coz(p, nt, mfd, Some(tepe - 1), 0);
             if h != Some(Error::BudgetExceeded {
                 requested: tepe,
                 limit: tepe - 1,
@@ -268,10 +269,11 @@ fn m4e_graf_sinirli_kosu_belirlenimli() {
         sorunlar.push("kare rezervasyonu (U) aşıldı".to_string());
     }
     // `msac-trace` özelliği açıkken izleme etkindir ve grafik hiç kullanılmaz (`trace_active`).
+    // Hiç akış yoksa (taze klon) olumlu denetim yapılamaz; eksikliği `akislar` bildirdi.
     if graf_beklenir {
         assert!(
-            cfg!(feature = "msac-trace") || graf_kare > 0,
-            "görev grafiği hiç kullanılmadı (akış bulunamadı?)"
+            cfg!(feature = "msac-trace") || akislar.is_empty() || graf_kare > 0,
+            "görev grafiği hiç kullanılmadı"
         );
     } else {
         assert_eq!(graf_kare, 0, "AV1OXIDE_M4E=0: grafik kullanılmamalı");
