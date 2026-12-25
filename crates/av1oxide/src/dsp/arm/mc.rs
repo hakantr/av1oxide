@@ -4159,13 +4159,17 @@ const fn warp_filtre_u8() -> [[u8; 8]; N_WARP_FILTERS] {
 
 /// 8 sütunun warp filtre satırları (`f_x`, `x = 0..8`; `t + x·a` ile seçilir) işaretli bayt olarak.
 #[target_feature(enable = "neon")]
-#[inline]
+#[inline(always)]
 fn warp_filtre8_i8(t: i32, a: i32) -> [int8x8_t; 8] {
-    core::array::from_fn(|x| {
-        vreinterpret_s8_u8(load_u8x8(
-            &WARP_FILTRE_U8[(64 + ((t + x as i32 * a + 512) >> 10)) as usize],
-        ))
-    })
+    // Açık dizi: `from_fn` kapanışı ayrı simge kalıp her satırda çağrılıyordu.
+    macro_rules! r {
+        ($x:literal) => {
+            vreinterpret_s8_u8(load_u8x8(
+                &WARP_FILTRE_U8[(64 + ((t + $x * a + 512) >> 10)) as usize],
+            ))
+        };
+    }
+    [r!(0), r!(1), r!(2), r!(3), r!(4), r!(5), r!(6), r!(7)]
 }
 
 /// 8 bpc warp yatay satırı: `(Σ p·f + 4) >> 3`, 8 çıktı, sütun başına ayrı filtre (`f[x]`).
@@ -4203,7 +4207,7 @@ struct WarpDot {
 }
 
 #[target_feature(enable = "neon")]
-#[inline]
+#[inline(always)]
 fn warp_dot_filtre(t: i32, a: i32) -> WarpDot {
     macro_rules! r {
         ($x:literal) => {
