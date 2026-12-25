@@ -118,7 +118,7 @@ fn yukle_8_kaynak<const BPC: u32>(src: &[u8], taban: usize, ofs_px: usize) -> in
 }
 
 #[target_feature(enable = "neon")]
-#[inline]
+#[inline(always)]
 fn yatay8_satir<const BPC: u32, const N: usize>(
     ara: &mut [i16; N],
     src: &[u8],
@@ -167,7 +167,7 @@ fn yatay8_satir<const BPC: u32, const N: usize>(
 }
 
 #[target_feature(enable = "neon")]
-#[inline]
+#[inline(always)]
 fn sakla_put<const BPC: u32>(
     dst: &mut [u8],
     ds: usize,
