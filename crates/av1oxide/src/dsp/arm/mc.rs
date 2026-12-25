@@ -1023,53 +1023,67 @@ fn sekiz_tap8_dikey_kopya<const PREP: bool>(
     }
 }
 
-/// 8 bpc yalnız-dikey dağıtımı (`mx == 0`, `my != 0`), giriş gövdelerinde açılır: yatay /
-/// hv gövdesinin yığın çerçevesi bu yolda kurulmaz. İşlev değil makro: prep'te ayrı işlev
-/// kalınca w = 8 gövdesini içine alıp w = 4 / w >= 16 yollarına 12 yazmaç kaydı ve büyük
-/// çerçeve taşıyordu (`#[inline(always)]` `target_feature` ile kullanılamıyor).
-macro_rules! dikey8 {
-    (put, $dst:expr, $ds:expr, $tmp:expr, $src:expr, $ss:expr, $w:expr, $h:expr, $my:expr, $filt:expr) => {
-        if $w == 4 {
-            let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
-            if $filt.vertical_table() != 2 {
-                dikey8_w4::<u8, true>($dst, $ds, $src, $ss, $h, fv)
-            } else {
-                dikey8_w4::<u8, false>($dst, $ds, $src, $ss, $h, fv)
-            }
-        } else if $w >= 16 {
-            dikey8_16px::<u8>($dst, $ds, $src, $ss, $w, $h, $my, $filt)
-        } else if $w == 8 {
-            let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
-            if $filt.vertical_table() != 2 {
-                dikey8_w8::<u8, true>($dst, $ds, $src, $ss, $h, fv)
-            } else {
-                dikey8_w8::<u8, false>($dst, $ds, $src, $ss, $h, fv)
-            }
+/// 8 bpc yalnız-dikey `put` dağıtımı (`mx == 0`, `my != 0`), giriş gövdelerinde açılır: yatay /
+/// hv gövdesinin yığın çerçevesi bu yolda kurulmaz. Zorunlu satır içi: ayrı işlev kalınca w = 8
+/// gövdesini içine alıp w = 4 / w >= 16 yollarına 12 yazmaç kaydı ve büyük çerçeve taşıyordu.
+#[target_feature(enable = "neon")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dikey8_put(
+    dst: &mut [u8],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    my: u8,
+    filt: Filter2d,
+) {
+    if w == 4 {
+        let fv = suzgec_satiri(filt.vertical_table(), h, my);
+        if filt.vertical_table() != 2 {
+            dikey8_w4::<u8, true>(dst, ds, src, ss, h, fv)
         } else {
-            sekiz_tap8_dikey_kopya::<false>($dst, $ds, $tmp, $src, $ss, $w, $h, $my, $filt)
+            dikey8_w4::<u8, false>(dst, ds, src, ss, h, fv)
         }
-    };
-    (prep, $dst:expr, $tmp:expr, $src:expr, $ss:expr, $w:expr, $h:expr, $my:expr, $filt:expr) => {
-        if $w == 4 {
-            let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
-            if $filt.vertical_table() != 2 {
-                dikey8_w4::<i16, true>($tmp, (), $src, $ss, $h, fv)
-            } else {
-                dikey8_w4::<i16, false>($tmp, (), $src, $ss, $h, fv)
-            }
-        } else if $w >= 16 {
-            dikey8_16px::<i16>($tmp, (), $src, $ss, $w, $h, $my, $filt)
-        } else if $w == 8 {
-            let fv = suzgec_satiri($filt.vertical_table(), $h, $my);
-            if $filt.vertical_table() != 2 {
-                dikey8_w8::<i16, true>($tmp, (), $src, $ss, $h, fv)
-            } else {
-                dikey8_w8::<i16, false>($tmp, (), $src, $ss, $h, fv)
-            }
+    } else if w >= 16 {
+        dikey8_16px::<u8>(dst, ds, src, ss, w, h, my, filt)
+    } else if w == 8 {
+        let fv = suzgec_satiri(filt.vertical_table(), h, my);
+        if filt.vertical_table() != 2 {
+            dikey8_w8::<u8, true>(dst, ds, src, ss, h, fv)
         } else {
-            sekiz_tap8_dikey_kopya::<true>($dst, 0, $tmp, $src, $ss, $w, $h, $my, $filt)
+            dikey8_w8::<u8, false>(dst, ds, src, ss, h, fv)
         }
-    };
+    } else {
+        sekiz_tap8_dikey_kopya::<false>(dst, ds, &mut [], src, ss, w, h, my, filt)
+    }
+}
+
+/// [`dikey8_put`]'un `prep` karşılığı.
+#[target_feature(enable = "neon")]
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn dikey8_prep(tmp: &mut [i16], src: &[u8], ss: usize, w: usize, h: usize, my: u8, filt: Filter2d) {
+    if w == 4 {
+        let fv = suzgec_satiri(filt.vertical_table(), h, my);
+        if filt.vertical_table() != 2 {
+            dikey8_w4::<i16, true>(tmp, (), src, ss, h, fv)
+        } else {
+            dikey8_w4::<i16, false>(tmp, (), src, ss, h, fv)
+        }
+    } else if w >= 16 {
+        dikey8_16px::<i16>(tmp, (), src, ss, w, h, my, filt)
+    } else if w == 8 {
+        let fv = suzgec_satiri(filt.vertical_table(), h, my);
+        if filt.vertical_table() != 2 {
+            dikey8_w8::<i16, true>(tmp, (), src, ss, h, fv)
+        } else {
+            dikey8_w8::<i16, false>(tmp, (), src, ss, h, fv)
+        }
+    } else {
+        sekiz_tap8_dikey_kopya::<true>(&mut [], 0, tmp, src, ss, w, h, my, filt)
+    }
 }
 
 /// 16 piksel 8 bpc okur, iki `i16` yarıya genişletir.
@@ -3120,7 +3134,7 @@ pub(super) fn put_neon<const BPC: u32, const FI: usize>(
             bilin8::<false>(dst, ds, &mut bos, src, ss, w, h, mx, my);
         } else {
             if mx == 0 {
-                return dikey8!(put, dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
+                return dikey8_put(dst, ds, src, ss, w, h, my, filtre(FI));
             }
             if my == 0 && w >= 8 {
                 return yatay8_yalniz::<u8>(dst, ds, src, ss, w, h, mx, filtre(FI));
@@ -3172,7 +3186,7 @@ pub(super) fn prep_neon<const BPC: u32, const FI: usize>(
             bilin8::<true>(&mut bos, 0, tmp, src, ss, w, h, mx, my);
         } else {
             if mx == 0 {
-                return dikey8!(prep, &mut bos, tmp, src, ss, w, h, my, filtre(FI));
+                return dikey8_prep(tmp, src, ss, w, h, my, filtre(FI));
             }
             if my == 0 && w >= 8 {
                 return yatay8_yalniz::<i16>(tmp, (), src, ss, w, h, mx, filtre(FI));
@@ -3221,7 +3235,7 @@ pub(super) fn put_dot<const FI: usize>(
     }
     let mut bos: [i16; 0] = [];
     if mx == 0 {
-        return dikey8!(put, dst, ds, &mut bos, src, ss, w, h, my, filtre(FI));
+        return dikey8_put(dst, ds, src, ss, w, h, my, filtre(FI));
     }
     if my == 0 && w >= 8 {
         return yatay8_yalniz_dot::<u8>(dst, ds, src, ss, w, h, mx, filtre(FI));
@@ -3261,7 +3275,7 @@ pub(super) fn prep_dot<const FI: usize>(
     }
     let mut bos: [u8; 0] = [];
     if mx == 0 {
-        return dikey8!(prep, &mut bos, tmp, src, ss, w, h, my, filtre(FI));
+        return dikey8_prep(tmp, src, ss, w, h, my, filtre(FI));
     }
     if my == 0 && w >= 8 {
         return yatay8_yalniz_dot::<i16>(tmp, (), src, ss, w, h, mx, filtre(FI));
