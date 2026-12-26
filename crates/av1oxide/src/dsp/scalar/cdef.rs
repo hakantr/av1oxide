@@ -27,6 +27,8 @@
 #![allow(clippy::needless_range_loop)]
 #![forbid(unsafe_code)]
 
+use core::hint::select_unpredictable;
+
 #[cfg(test)]
 use crate::dsp::cdef::px_put;
 use crate::dsp::cdef::{
@@ -574,7 +576,7 @@ fn satirlar16<const BPC: u32, const W: usize, const PRI: bool, const SEC: bool>(
             let mut vp = [c; 4];
             if PRI {
                 vp = [pp[0][x], pp[1][x], pp[2][x], pp[3][x]];
-                let k = |j: usize| kisit16(vp[j], c, pk.esik, pk.kayma);
+                let k = |j: usize| kisit16::<W>(vp[j], c, pk.esik, pk.kayma);
                 t = pk.agirlik[0]
                     .wrapping_mul(k(0).wrapping_add(k(1)))
                     .wrapping_add(pk.agirlik[2].wrapping_mul(k(2).wrapping_add(k(3))));
@@ -584,7 +586,7 @@ fn satirlar16<const BPC: u32, const W: usize, const PRI: bool, const SEC: bool>(
                 vs = [
                     ss[0][x], ss[1][x], ss[2][x], ss[3][x], ss[4][x], ss[5][x], ss[6][x], ss[7][x],
                 ];
-                let k = |j: usize| kisit16(vs[j], c, sk.esik, sk.kayma);
+                let k = |j: usize| kisit16::<W>(vs[j], c, sk.esik, sk.kayma);
                 // İkincil ağırlıklar sabit: ilk halka 2, ikinci halka 1.
                 let ilk = k(0)
                     .wrapping_add(k(1))
@@ -658,21 +660,30 @@ fn kirpma_siniri(c: i16, vp: &[i16; 4], vs: &[i16; 8]) -> (u16, i16) {
 }
 
 /// Bir dokunuşun kısıtlanmış farkı (`i16`, dav1d `constrain`).
+///
+/// `min(ad, max(0, s0)) = s0 > 0 ? min(ad, s0) : 0` (`ad ≥ 0`), sonra farkın işareti geri konur.
+/// Vektörsüz x86 derlemesinde cmov dönüştürücüsü (LLVM X86CmovConversion, değer derinliklerini
+/// 3:1 ağırlıkla ortalar) sabit 0 işlenenli seçimi dala çeviriyor, gürültülü içerikte yanlış
+/// tahmin ediliyordu (S0 t17 +79 ms … +1,3 s). İki yazım da bunu önler, sonuçları aynıdır:
+///
+/// - `W = 8`: iki seçim [`select_unpredictable`] ile yazılır; dönüştürücü işaretli seçime
+///   dokunmaz. Dokunuş başına en az komut budur; vektörlü derlemede maske ve koşullu eksiye iner.
+/// - `W = 4`: 4 şeritli vektörde koşullu eksi kalıbı tanınmıyor (üç mantık işlemine iniyor); işaret
+///   maskeyle uygulanır, 0 yerine `ad >> 15` konur (`ad ≤ 20544 < 2^15`; derleyici bunu
+///   kanıtlayamaz). İki işlenenin derinliği böylece yakın kalır.
 #[inline(always)]
-fn kisit16(p: i16, c: i16, esik: i16, kayma: u32) -> i16 {
+fn kisit16<const W: usize>(p: i16, c: i16, esik: i16, kayma: u32) -> i16 {
     let fark = p.wrapping_sub(c);
     let ad = fark.wrapping_abs();
-    // `min(ad, max(0, s0)) = max(min(ad, s0), 0)` (`ad ≥ 0`) ve `0 = ad >> 15`
-    // (`ad ≤ 20544 < 2^15`; derleyici bunu kanıtlayamaz). İki seçimin de işlenenleri
-    // bağımlılık zincirinde birbirine yakın derinlikte kalır; x86 cmov dönüştürücüsü
-    // (LLVM X86CmovConversion, değer derinliklerini 3:1 ağırlıkla ortalar) skaler
-    // kodda dala çevirmez. Sabit 0 işlenenli `max(0, s0)`, ona kanonikleşen işaret
-    // maskesi, doygun çıkarma ve derin `sınır` ile `min(ad, sınır)` dala çevrilip
-    // gürültülü içerikte yanlış tahmin ediliyordu (S0 t17 +79 ms … +1,3 s).
     let s0 = esik - ad.wrapping_shr(kayma);
-    let kisit = ad.min(s0).max(ad >> 15);
-    let isaret = fark >> 15;
-    (kisit ^ isaret) - isaret
+    if W == 8 {
+        let kisit = select_unpredictable(s0 > 0, ad.min(s0), 0);
+        select_unpredictable(fark < 0, -kisit, kisit)
+    } else {
+        let kisit = ad.min(s0).max(ad >> 15);
+        let isaret = fark >> 15;
+        (kisit ^ isaret) - isaret
+    }
 }
 
 /// Eski (piksel başına, her dokunuşta dilim denetimli) gövde — dav1d `src/cdef_tmpl.c:104-216`
