@@ -27,8 +27,9 @@
 //!   zmm'de; ara satır ikilisi `(r, r+1)` sütun başına bir dword (`vpermw`,
 //!   pencere çıkış çiftleri arasında paylaşılır), filtre ikilisi `(f[2j],
 //!   f[2j+1])` `vpermt2b` (sıfırlayan maske) ile `i16`'nın **üst baytına**
-//!   alınır (`f << 8`, işaret genişletme yok; toplamlar 256 kat); `vpdpwssd`
-//!   (doymasız `i32` birikim). `warp8x8` `(Σ + 1024·256) >> 19` → `[0, 255]`,
+//!   alınır (`f << 8`, işaret genişletme yok; toplamlar 256 kat); `vpdpwssds`
+//!   (bölünmeyen biçim, bkz. [`super::lr_avx512_wiener`]; süzgeç mutlak toplamı en çok
+//!   222 olduğundan her `i16` girdide `|Σ| ≤ 2¹⁵ · 222 · 256 < 2³¹`, doygunluğa ulaşılmaz). `warp8x8` `(Σ + 1024·256) >> 19` → `[0, 255]`,
 //!   `warp8x8t` `(Σ + 64·256) >> 15` (8 bpc'de `PREP_BIAS` 0).
 //!
 //! Filtre indeksi `64 + ((t + 512) >> 10) = (t + 66048) >> 10` (aritmetik
@@ -52,7 +53,7 @@ use core::arch::x86_64::{
     _mm256_set1_epi32, _mm256_setr_epi32, _mm256_srai_epi32, _mm256_sub_epi32, _mm512_add_epi32,
     _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepi32_epi16, _mm512_cvtepi64_epi16,
     _mm512_cvtepu32_epi64, _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi8, _mm512_dpbusd_epi32,
-    _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_mask_blend_epi32,
+    _mm512_dpwssds_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_mask_blend_epi32,
     _mm512_mask_blend_epi64, _mm512_maskz_permutex2var_epi8, _mm512_max_epi32, _mm512_mullo_epi32,
     _mm512_permutex2var_epi32, _mm512_permutex2var_epi64, _mm512_permutexvar_epi8,
     _mm512_permutexvar_epi16, _mm512_permutexvar_epi32, _mm512_permutexvar_epi64,
@@ -271,22 +272,22 @@ macro_rules! warp_dikey_q {
                 gather_i64x8_256(&WARP_V256, _mm512_extracti64x4_epi64::<1>(ix)),
             )
         };
-        let acc = _mm512_dpwssd_epi32(
+        let acc = _mm512_dpwssds_epi32(
             $yuv,
             $za,
             filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[0]), f1),
         );
-        let acc = _mm512_dpwssd_epi32(
+        let acc = _mm512_dpwssds_epi32(
             acc,
             $zb,
             filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[1]), f1),
         );
-        let acc = _mm512_dpwssd_epi32(
+        let acc = _mm512_dpwssds_epi32(
             acc,
             $zc,
             filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[2]), f1),
         );
-        _mm512_dpwssd_epi32(
+        _mm512_dpwssds_epi32(
             acc,
             $zd,
             filtre_ikilisi256(f0, load_u8x64(&DIKEY_FILTRE[3]), f1),

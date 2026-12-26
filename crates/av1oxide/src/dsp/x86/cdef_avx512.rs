@@ -11,7 +11,7 @@
 //!
 //! 16 bpc bloklar (dav1d `cdef_filter_4x4_16bpc` düzeni): bir 4×4 dörtlüğün
 //! 8 × 8 kelimelik komşuluğu iki yazmaçtadır; her `i32` şeridi bir pikselin
-//! `k = 0` ve `k = 1` komşusunu tek `vpermi2w` ile toplar, `vpdpwssd` iki tap
+//! `k = 0` ve `k = 1` komşusunu tek `vpermi2w` ile toplar, `vpdpwssds` iki tap
 //! katsayısını birlikte uygular. Eksik kenar pikselleri −16384'tür (katkısı
 //! 0, en küçük/en büyükte seçilmez); bütün kenar durumları aynı gövdededir.
 //! 4×8 ve 8×8 dörtlükleri ortak satır gruplarını paylaşır.
@@ -81,7 +81,7 @@ use core::arch::x86_64::{
 
 use core::arch::x86_64::{
     __m256i, _mm_or_si128, _mm_set1_epi16, _mm256_unpackhi_epi64, _mm256_unpacklo_epi64,
-    _mm512_cmpgt_epi16_mask, _mm512_cvtepi32_epi16, _mm512_dpwssd_epi32, _mm512_mask_mov_epi32,
+    _mm512_cmpgt_epi16_mask, _mm512_cvtepi32_epi16, _mm512_dpwssds_epi32, _mm512_mask_mov_epi32,
     _mm512_permutex2var_epi16, _mm512_permutex2var_epi32,
 };
 
@@ -2729,7 +2729,7 @@ fn packed_filter8_yaz<const PRI: bool, const SEC: bool, const K: bool, const W: 
 // 8 satır × 8 sütun kelime (sütun −2..5): satır 0-1 üst, 2-5 gövde (sol iki
 // sütun `left`ten), 6-7 alt. Piksel `(y, x)` kelime `(y + 2) * 8 + x + 2`'dir.
 // Her `i32` şeridi bir pikselin `k = 0` ve `k = 1` komşusunu taşır; tek
-// `vpermi2w` ikisini toplar, `vpdpwssd` iki tap katsayısını birlikte uygular.
+// `vpermi2w` ikisini toplar, `vpdpwssds` iki tap katsayısını birlikte uygular.
 // Eksik kenar pikselleri −16384'tür: farkı büyük olduğundan katkısı 0 olur,
 // işaretsiz en küçükte ve işaretli en büyükte de seçilmez (dav1d düzeni).
 
@@ -2790,7 +2790,7 @@ fn paket16_cift<const MINMAX: bool>(
         let t = _mm512_subs_epu16(esik, _mm512_srl_epi16(ad, kayma));
         let c = _mm512_min_epi16(ad, t);
         let c = _mm512_mask_sub_epi16(c, _mm512_cmpgt_epi16_mask(px, p), _mm512_setzero_si512(), c);
-        sum = _mm512_dpwssd_epi32(sum, c, taps);
+        sum = _mm512_dpwssds_epi32(sum, c, taps);
         if MINMAX {
             *mn = _mm512_min_epu16(*mn, p);
             *mx = _mm512_max_epi16(*mx, p);
@@ -2952,7 +2952,7 @@ fn dortluk_tam<const PRI: bool, const SEC: bool>(
             let c = _mm512_min_epi16(ad, t);
             let eksi = _mm512_cmpgt_epi16_mask(px, p);
             let c = _mm512_mask_sub_epi16(c, eksi, _mm512_setzero_si512(), c);
-            sum = _mm512_dpwssd_epi32(sum, c, k.$taps);
+            sum = _mm512_dpwssds_epi32(sum, c, k.$taps);
             if PRI && SEC {
                 mn = _mm512_min_epu16(mn, p);
                 mx = _mm512_max_epi16(mx, p);

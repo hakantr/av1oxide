@@ -20,7 +20,7 @@
 //!   lane `(h, p)` (`h` satır, `p` çıktı paritesi) dword `i` = çıktı `x = 2i+p`
 //!   için `(s[x+2j], s[x+2j+1])` ikilisi (`vpermw`), süzgeç ikilisi
 //!   `(f_x[2j], f_x[2j+1])` ([`super::mc_warp_avx512::filtre_ikilisi256`], ×256),
-//!   `vpdpwssd` (doymasız); `vpermd` sütun sırasını kurar;
+//!   `vpdpwssds` (doygunluğa ulaşılmaz); `vpermd` sütun sırasını kurar;
 //!   `(Σ + r·256) >> (7−ib+8)`, `vpmovsdw` (ara değer `[−6015, 22395]`, AVX2
 //!   gövdesindeki gerekçe; ×256'da `|Σ| < 2^31`).
 //! - **Dikey:** 8 bpc gövdesiyle ortak ([`super::mc_warp_avx512::warp_dikey_q`]);
@@ -47,7 +47,7 @@ use core::arch::x86_64::{
     _mm_cvtsi32_si128, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_extracti128_si256,
     _mm256_min_epu16, _mm256_mullo_epi32, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi32,
     _mm256_srai_epi32, _mm512_add_epi32, _mm512_castsi256_si512, _mm512_castsi512_si256,
-    _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi16, _mm512_dpwssd_epi32,
+    _mm512_cvtsepi32_epi16, _mm512_cvtusepi32_epi16, _mm512_dpwssds_epi32,
     _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_max_epi32, _mm512_mullo_epi32,
     _mm512_permutexvar_epi16, _mm512_permutexvar_epi32, _mm512_set1_epi32, _mm512_setr_epi32,
     _mm512_setzero_si512, _mm512_sra_epi32, _mm512_srai_epi32, _mm512_sub_epi32,
@@ -223,22 +223,22 @@ fn govde16<const KH: usize, const KV: usize>(
                 load_u8_kz::<30>(chunk(src, r0 * ss)),
                 _mm512_castsi512_si256(load_u8_kz::<30>(chunk(src, r1 * ss))),
             );
-            let acc = _mm512_dpwssd_epi32(
+            let acc = _mm512_dpwssds_epi32(
                 yuv_h,
                 _mm512_permutexvar_epi16(zs0, v),
                 filtre_ikilisi256(f0, g0, f1),
             );
-            let acc = _mm512_dpwssd_epi32(
+            let acc = _mm512_dpwssds_epi32(
                 acc,
                 _mm512_permutexvar_epi16(zs1, v),
                 filtre_ikilisi256(f0, g1, f1),
             );
-            let acc = _mm512_dpwssd_epi32(
+            let acc = _mm512_dpwssds_epi32(
                 acc,
                 _mm512_permutexvar_epi16(zs2, v),
                 filtre_ikilisi256(f0, g2, f1),
             );
-            let acc = _mm512_dpwssd_epi32(
+            let acc = _mm512_dpwssds_epi32(
                 acc,
                 _mm512_permutexvar_epi16(zs3, v),
                 filtre_ikilisi256(f0, g3, f1),

@@ -64,7 +64,7 @@ use core::arch::x86_64::{
     _mm_cvtsi128_si32, _mm_extract_epi32, _mm_extract_epi64, _mm256_alignr_epi64,
     _mm256_extracti128_si256, _mm256_setzero_si256, _mm256_srai_epi16, _mm512_broadcast_i32x4,
     _mm512_cvtepi32_epi16, _mm512_cvtsepi32_epi16, _mm512_cvtusepi16_epi8, _mm512_cvtusepi32_epi8,
-    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_mask_broadcast_i32x4, _mm512_max_epi16,
+    _mm512_dpbusd_epi32, _mm512_dpwssds_epi32, _mm512_mask_broadcast_i32x4, _mm512_max_epi16,
     _mm512_max_epi32, _mm512_permutex2var_epi16, _mm512_shrdi_epi32, _mm512_shuffle_epi8,
 };
 
@@ -436,7 +436,7 @@ fn hv4_vnni<const NP: usize, const PREP: bool>(
                 idx,
                 _mm512_castsi256_si512(b),
             );
-            acc = _mm512_dpwssd_epi32(acc, p, *ck);
+            acc = _mm512_dpwssds_epi32(acc, p, *ck);
         }
         if PREP {
             let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(acc));
@@ -598,8 +598,8 @@ fn hv16_vnni<const NP: usize, const PREP: bool>(
     loop {
         let (mut ua, mut ub) = (baslangic, baslangic);
         for k in 0..NP {
-            ua = _mm512_dpwssd_epi32(ua, s[k], cv[k]);
-            ub = _mm512_dpwssd_epi32(ub, z[k + 1], cv[k]);
+            ua = _mm512_dpwssds_epi32(ua, s[k], cv[k]);
+            ub = _mm512_dpwssds_epi32(ub, z[k + 1], cv[k]);
         }
         if PREP {
             if let Some(ti) = ti.as_mut() {
@@ -915,7 +915,7 @@ fn hv8_vnni<const NP: usize, const PREP: bool>(
     loop {
         let mut acc = baslangic;
         for k in 0..NP {
-            acc = _mm512_dpwssd_epi32(acc, p[k], cv[k]);
+            acc = _mm512_dpwssds_epi32(acc, p[k], cv[k]);
         }
         if PREP {
             let r = _mm512_cvtepi32_epi16(_mm512_srai_epi32::<6>(acc));
