@@ -17,9 +17,10 @@
 //!
 //! ## Tanımlı aritmetik
 //!
-//! C'deki `int` taşması/kaydırması tanımsız davranıştır. Burada ara değerler
-//! `i32` (konumlar `isize`) tutulur; geçerli AV1 piksel/açı aralığında sonuç C
-//! ile bit-aynıdır. Piksel yazımı C'deki `pixel = (pixel) x` dönüşümü gibi
+//! C'deki `int` taşması/kaydırması tanımsız davranıştır. Burada pikseller ve
+//! kenar tamponları `i16` (geçerli piksel en çok 4095), çarpım toplamları `i32`
+//! tutulur; 16 bitte kalan her toplamın sınırı yerinde yazılıdır. Geçerli AV1
+//! piksel/açı aralığında sonuç C ile bit-aynıdır. Piksel yazımı C'deki `pixel = (pixel) x` dönüşümü gibi
 //! **kırparak** yazar (`x as u8` / `(x as u16)`); `iclip_pixel` açıkça
 //! `[0, bitdepth_max]` aralığına kırpar.
 //!
@@ -55,7 +56,7 @@ const MAX_DIM: usize = 64;
 const TMP_LEN: usize = 257;
 
 /// Yerel kenar tamponunda sol-üst pikselin konumu (dav1d `edge + 128`).
-const TMP_BASE: isize = 128;
+const TMP_BASE: usize = 128;
 
 /// `dav1d_filter_intra_taps` x86 yerleşiminde çıktı başına katsayı adımı
 /// (`src/ipred_tmpl.c:586-601`: `FLT_INCR 2`).
@@ -97,21 +98,90 @@ fn read_edge<const HIGHBD: bool>(edge: Edge<'_>, relative: isize) -> i32 {
     }
 }
 
+/// Bir pikselin baytları (`i16`: geçerli piksel en çok 4095'tir).
 #[inline(always)]
-fn write_pixel<const HIGHBD: bool>(dst: &mut [u8], offset: usize, value: i32) {
+fn piksel<const HIGHBD: bool>(p: &[u8]) -> i16 {
     if HIGHBD {
-        dst[offset..offset + 2].copy_from_slice(&(value as u16).to_le_bytes());
+        i16::from_le_bytes([p[0], p[1]])
     } else {
-        dst[offset] = value as u8;
+        i16::from(p[0])
     }
 }
 
+/// `edge` üzerinde `relative` konumundan başlayan `n` pikselin baytları.
 #[inline(always)]
-fn read_pixel<const HIGHBD: bool>(buf: &[u8], offset: usize) -> i32 {
+fn kenar<'a, const HIGHBD: bool>(edge: Edge<'a>, relative: isize, n: usize) -> &'a [u8] {
+    let bytes = pixel_bytes::<HIGHBD>();
+    let ilk = edge.topleft as isize + relative * bytes as isize;
+    debug_assert!(ilk >= 0);
+    &edge.bytes[ilk as usize..][..n * bytes]
+}
+
+/// `edge` üzerinde `relative` konumundan başlayan `out.len()` pikseli `out`a açar.
+#[inline(always)]
+fn kenar_ac<const HIGHBD: bool>(out: &mut [i16], edge: Edge<'_>, relative: isize) {
+    let k = kenar::<HIGHBD>(edge, relative, out.len());
     if HIGHBD {
-        i32::from(u16::from_le_bytes([buf[offset], buf[offset + 1]]))
+        for (o, p) in out.iter_mut().zip(k.as_chunks::<2>().0) {
+            *o = i16::from_le_bytes(*p);
+        }
     } else {
-        i32::from(buf[offset])
+        for (o, &p) in out.iter_mut().zip(k) {
+            *o = i16::from(p);
+        }
+    }
+}
+
+/// Hedefin `y` satırında `x`ten başlayan `n` pikselin baytları.
+#[inline(always)]
+fn satir<const HIGHBD: bool>(
+    dst: &mut [u8],
+    stride: usize,
+    y: usize,
+    x: usize,
+    n: usize,
+) -> &mut [u8] {
+    let bytes = pixel_bytes::<HIGHBD>();
+    &mut dst[y * stride + x * bytes..][..n * bytes]
+}
+
+/// `it`in değerlerini `satir`a sırayla yazar (`pixel = (pixel) x`: kırparak).
+#[inline(always)]
+fn yaz<const HIGHBD: bool>(satir: &mut [u8], it: impl Iterator<Item = i32>) {
+    if HIGHBD {
+        for (o, v) in satir.as_chunks_mut::<2>().0.iter_mut().zip(it) {
+            *o = (v as u16).to_le_bytes();
+        }
+    } else {
+        for (o, v) in satir.iter_mut().zip(it) {
+            *o = v as u8;
+        }
+    }
+}
+
+/// `satir`ı tek değerle doldurur.
+#[inline(always)]
+fn doldur<const HIGHBD: bool>(satir: &mut [u8], v: i32) {
+    if HIGHBD {
+        satir.as_chunks_mut::<2>().0.fill((v as u16).to_le_bytes());
+    } else {
+        satir.fill(v as u8);
+    }
+}
+
+/// `(a · (64 − frac) + b · frac + 32) >> 6`. 8 bitte toplam `255 · 64 + 32 < 2^15`tir.
+#[inline(always)]
+fn karistir<const HIGHBD: bool>(a: i16, b: i16, frac: i16) -> i32 {
+    let ters = 64 - frac;
+    if HIGHBD {
+        (i32::from(a) * i32::from(ters) + i32::from(b) * i32::from(frac) + 32) >> 6
+    } else {
+        i32::from(
+            a.wrapping_mul(ters)
+                .wrapping_add(b.wrapping_mul(frac))
+                .wrapping_add(32)
+                >> 6,
+        )
     }
 }
 
@@ -195,53 +265,70 @@ fn parse_angle(angle: usize) -> AngleFlags {
     }
 }
 
+/// Bir açısal kenarın en uzun hâli (`w + h`) ile süzgecin iki yandaki ikişer komşusu.
+const PENCERE_LEN: usize = 2 * MAX_DIM + 4;
+
+/// `g[k] = edge[in_base + clip(k − geri, from, to − 1)]`: süzgeç penceresi, uçları yinelenmiş.
+#[inline(always)]
+fn pencere_ac<const HIGHBD: bool>(
+    g: &mut [i16],
+    geri: isize,
+    edge: Edge<'_>,
+    in_base: isize,
+    from: isize,
+    to: isize,
+) {
+    let n = g.len();
+    let bas = clip_isize(from + geri, 0, n as isize) as usize;
+    let son = clip_isize(to + geri, bas as isize, n as isize) as usize;
+    kenar_ac::<HIGHBD>(&mut g[bas..son], edge, in_base + bas as isize - geri);
+    if bas > 0 {
+        g[..bas].fill(read_edge::<HIGHBD>(edge, in_base + from) as i16);
+    }
+    if son < n {
+        g[son..].fill(read_edge::<HIGHBD>(edge, in_base + to - 1) as i16);
+    }
+}
+
 /// `filter_edge` (`src/ipred_tmpl.c:370-394`).
 ///
 /// `out[i]`, `edge` üzerinde `in_base + i` konumuna karşılık gelir; ilk
 /// `min(sz, lim_from)` örnek kopyalanır, `min(lim_to, sz)`'e kadar 5'li
 /// çekirdekle süzülür, kalanı kopyalanır.
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn filter_edge<const HIGHBD: bool>(
-    out: &mut [i32],
+    out: &mut [i16],
     sz: usize,
-    lim_from: isize,
-    lim_to: isize,
+    lim_from: usize,
+    lim_to: usize,
     edge: Edge<'_>,
     in_base: isize,
     from: isize,
     to: isize,
     strength: usize,
 ) {
-    const KERNEL: [[i32; 5]; 3] = [[0, 4, 8, 4, 0], [0, 5, 6, 5, 0], [2, 4, 4, 4, 2]];
+    // Simetrik çekirdeğin dış, ara ve orta ağırlığı.
+    const KERNEL: [[u16; 3]; 3] = [[0, 4, 8], [0, 5, 6], [2, 4, 4]];
     assert!((1..=3).contains(&strength), "filtre gücü 1..3 olmalı");
-    assert!(out.len() >= sz, "filtre çıktısı kısa");
-    let copy_end = if lim_from < 0 {
-        0
-    } else {
-        sz.min(lim_from as usize)
-    };
-    let mut i = 0;
-    while i < copy_end {
-        out[i] = read_edge::<HIGHBD>(edge, in_base + clip_isize(i as isize, from, to - 1));
-        i += 1;
-    }
-    let filter_end = if lim_to < 0 {
-        0
-    } else {
-        sz.min(lim_to as usize)
-    };
-    while i < filter_end {
-        let mut sum = 0;
-        for (j, weight) in KERNEL[strength - 1].iter().enumerate() {
-            let position = clip_isize(i as isize - 2 + j as isize, from, to - 1);
-            sum += read_edge::<HIGHBD>(edge, in_base + position) * weight;
-        }
-        out[i] = (sum + 8) >> 4;
-        i += 1;
-    }
-    while i < sz {
-        out[i] = read_edge::<HIGHBD>(edge, in_base + clip_isize(i as isize, from, to - 1));
-        i += 1;
+    let mut g = [0i16; PENCERE_LEN];
+    let g = &mut g[..sz + 4];
+    pencere_ac::<HIGHBD>(g, 2, edge, in_base, from, to);
+    let out = &mut out[..sz];
+    out.copy_from_slice(&g[2..sz + 2]);
+    let bas = lim_from.min(sz);
+    let son = lim_to.min(sz).max(bas);
+    let [dis, ara, orta] = KERNEL[strength - 1];
+    // Ağırlıklar toplamı 16: `16 · 4095 + 8 < 2^16`, işaretsiz 16 bit yeter.
+    for (o, p) in out[bas..son]
+        .iter_mut()
+        .zip(g[bas..son + 4].array_windows::<5>())
+    {
+        let p = p.map(|v| v as u16);
+        let sum = (p[0].wrapping_add(p[4]).wrapping_mul(dis))
+            .wrapping_add(p[1].wrapping_add(p[3]).wrapping_mul(ara))
+            .wrapping_add(p[2].wrapping_mul(orta));
+        *o = (sum.wrapping_add(8) >> 4) as i16;
     }
 }
 
@@ -249,8 +336,9 @@ fn filter_edge<const HIGHBD: bool>(
 ///
 /// `out[2i]` kaynak örneği, `out[2i+1]` `{-1,9,9,-1}` çekirdeğiyle üretilen
 /// ara örnektir; son örnek `out[2(hsz-1)]`'dir.
+#[inline(never)]
 fn upsample_edge<const HIGHBD: bool>(
-    out: &mut [i32],
+    out: &mut [i16],
     hsz: usize,
     edge: Edge<'_>,
     in_base: isize,
@@ -258,21 +346,22 @@ fn upsample_edge<const HIGHBD: bool>(
     to: isize,
     bitdepth_max: i32,
 ) {
-    const KERNEL: [i32; 4] = [-1, 9, 9, -1];
-    assert!(out.len() >= 2 * hsz - 1, "upsample çıktısı kısa");
-    let mut i = 0;
-    while i < hsz - 1 {
-        out[i * 2] = read_edge::<HIGHBD>(edge, in_base + clip_isize(i as isize, from, to - 1));
-        let mut sum = 0;
-        for (j, weight) in KERNEL.iter().enumerate() {
-            let position = clip_isize(i as isize + j as isize - 1, from, to - 1);
-            sum += read_edge::<HIGHBD>(edge, in_base + position) * weight;
-        }
-        out[i * 2 + 1] = clip_pixel((sum + 8) >> 4, bitdepth_max);
-        i += 1;
+    // Koşul ([`get_upsample`]) `w + h ≤ 16`: en çok 17 örnek ve üç komşu.
+    let mut g = [0i16; 20];
+    let g = &mut g[..hsz + 2];
+    pencere_ac::<HIGHBD>(g, 1, edge, in_base, from, to);
+    let out = &mut out[..2 * hsz - 1];
+    for (o, p) in out
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(g.array_windows::<4>())
+    {
+        let p = p.map(i32::from);
+        let ara = (9 * (p[1] + p[2]) - (p[0] + p[3]) + 8) >> 4;
+        *o = [p[1] as i16, clip_pixel(ara, bitdepth_max) as i16];
     }
-    out[(hsz - 1) * 2] =
-        read_edge::<HIGHBD>(edge, in_base + clip_isize(hsz as isize - 1, from, to - 1));
+    out[2 * (hsz - 1)] = g[hsz];
 }
 
 // ---------------------------------------------------------------------------
@@ -394,38 +483,40 @@ fn splat_dc<const HIGHBD: bool>(
     height: usize,
     dc: i32,
 ) {
-    let bytes = pixel_bytes::<HIGHBD>();
     for y in 0..height {
-        for x in 0..width {
-            write_pixel::<HIGHBD>(dst, y * stride + x * bytes, dc);
-        }
+        doldur::<HIGHBD>(satir::<HIGHBD>(dst, stride, y, 0, width), dc);
+    }
+}
+
+/// `edge` üzerinde `relative` konumundan başlayan `n` pikselin toplamı.
+#[inline(always)]
+fn kenar_toplami<const HIGHBD: bool>(edge: Edge<'_>, relative: isize, n: usize) -> u32 {
+    let k = kenar::<HIGHBD>(edge, relative, n);
+    if HIGHBD {
+        k.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|p| u32::from(u16::from_le_bytes(*p)))
+            .sum()
+    } else {
+        k.iter().map(|&p| u32::from(p)).sum()
     }
 }
 
 fn dc_gen_top<const HIGHBD: bool>(edge: Edge<'_>, width: usize) -> u32 {
-    let mut dc = (width >> 1) as u32;
-    for i in 0..width {
-        dc += read_edge::<HIGHBD>(edge, 1 + i as isize) as u32;
-    }
+    let dc = (width >> 1) as u32 + kenar_toplami::<HIGHBD>(edge, 1, width);
     dc >> width.trailing_zeros()
 }
 
 fn dc_gen_left<const HIGHBD: bool>(edge: Edge<'_>, height: usize) -> u32 {
-    let mut dc = (height >> 1) as u32;
-    for i in 0..height {
-        dc += read_edge::<HIGHBD>(edge, -(1 + i as isize)) as u32;
-    }
+    let dc = (height >> 1) as u32 + kenar_toplami::<HIGHBD>(edge, -(height as isize), height);
     dc >> height.trailing_zeros()
 }
 
 fn dc_gen<const HIGHBD: bool>(edge: Edge<'_>, width: usize, height: usize) -> u32 {
-    let mut dc = ((width + height) >> 1) as u32;
-    for i in 0..width {
-        dc += read_edge::<HIGHBD>(edge, 1 + i as isize) as u32;
-    }
-    for i in 0..height {
-        dc += read_edge::<HIGHBD>(edge, -(1 + i as isize)) as u32;
-    }
+    let mut dc = ((width + height) >> 1) as u32
+        + kenar_toplami::<HIGHBD>(edge, 1, width)
+        + kenar_toplami::<HIGHBD>(edge, -(height as isize), height);
     dc >>= (width + height).trailing_zeros();
     if width != height {
         let (multiplier, shift) = if HIGHBD {
@@ -444,6 +535,7 @@ fn dc_gen<const HIGHBD: bool>(edge: Edge<'_>, width: usize, height: usize) -> u3
     dc
 }
 
+#[inline(never)]
 fn paeth<const HIGHBD: bool>(
     dst: &mut [u8],
     stride: usize,
@@ -451,28 +543,35 @@ fn paeth<const HIGHBD: bool>(
     width: usize,
     height: usize,
 ) {
-    let bytes = pixel_bytes::<HIGHBD>();
-    let top_left = read_edge::<HIGHBD>(edge, 0);
+    let top_left = read_edge::<HIGHBD>(edge, 0) as i16;
+    let mut ust = [0i16; MAX_DIM];
+    let ust = &mut ust[..width];
+    kenar_ac::<HIGHBD>(ust, edge, 1);
     for y in 0..height {
-        let left = read_edge::<HIGHBD>(edge, -(y as isize + 1));
-        for x in 0..width {
-            let top = read_edge::<HIGHBD>(edge, 1 + x as isize);
-            let base = left + top - top_left;
-            let ldiff = (left - base).abs();
-            let tdiff = (top - base).abs();
-            let tldiff = (top_left - base).abs();
-            let value = if ldiff <= tdiff && ldiff <= tldiff {
-                left
-            } else if tdiff <= tldiff {
-                top
-            } else {
-                top_left
-            };
-            write_pixel::<HIGHBD>(dst, y * stride + x * bytes, value);
-        }
+        let left = read_edge::<HIGHBD>(edge, -(y as isize + 1)) as i16;
+        // `|top − base| = |left − top_left|` satır boyunca sabittir; farklar `[−8190, 8190]`.
+        let tdiff = left.wrapping_sub(top_left).wrapping_abs();
+        let hedef = satir::<HIGHBD>(dst, stride, y, 0, width);
+        yaz::<HIGHBD>(
+            hedef,
+            ust.iter().map(|&top| {
+                let ust_fark = top.wrapping_sub(top_left);
+                let ldiff = ust_fark.wrapping_abs();
+                let tldiff = ust_fark
+                    .wrapping_add(left.wrapping_sub(top_left))
+                    .wrapping_abs();
+                let ikinci = if tdiff <= tldiff { top } else { top_left };
+                i32::from(if ldiff <= tdiff && ldiff <= tldiff {
+                    left
+                } else {
+                    ikinci
+                })
+            }),
+        );
     }
 }
 
+#[inline(never)]
 fn smooth<const HIGHBD: bool>(
     dst: &mut [u8],
     stride: usize,
@@ -480,22 +579,35 @@ fn smooth<const HIGHBD: bool>(
     width: usize,
     height: usize,
 ) {
-    let bytes = pixel_bytes::<HIGHBD>();
     let weights_hor = &SM_WEIGHTS[width..width + width];
     let weights_ver = &SM_WEIGHTS[height..height + height];
     let right = read_edge::<HIGHBD>(edge, width as isize);
     let bottom = read_edge::<HIGHBD>(edge, -(height as isize));
-    for y in 0..height {
-        for x in 0..width {
-            let prediction = i32::from(weights_ver[y]) * read_edge::<HIGHBD>(edge, 1 + x as isize)
-                + (256 - i32::from(weights_ver[y])) * bottom
-                + i32::from(weights_hor[x]) * read_edge::<HIGHBD>(edge, -(y as isize + 1))
-                + (256 - i32::from(weights_hor[x])) * right;
-            write_pixel::<HIGHBD>(dst, y * stride + x * bytes, (prediction + 256) >> 9);
-        }
+    // `w · a + (256 − w) · b = w · (a − b) + 256 · b`: farklar ve ağırlıklar `i16`ya sığar.
+    let mut ust = [0i16; MAX_DIM];
+    let ust = &mut ust[..width];
+    kenar_ac::<HIGHBD>(ust, edge, 1);
+    for u in ust.iter_mut() {
+        *u = u.wrapping_sub(bottom as i16);
+    }
+    for (y, &agirlik) in weights_ver.iter().enumerate() {
+        let agirlik = i16::from(agirlik);
+        let sol = (read_edge::<HIGHBD>(edge, -(y as isize + 1)) - right) as i16;
+        let sabit = 256 * (bottom + right) + 256;
+        let hedef = satir::<HIGHBD>(dst, stride, y, 0, width);
+        yaz::<HIGHBD>(
+            hedef,
+            ust.iter().zip(weights_hor).map(|(&u, &w)| {
+                let v = i32::from(u) * i32::from(agirlik)
+                    + i32::from(i16::from(w)) * i32::from(sol)
+                    + sabit;
+                v >> 9
+            }),
+        );
     }
 }
 
+#[inline(never)]
 fn smooth_v<const HIGHBD: bool>(
     dst: &mut [u8],
     stride: usize,
@@ -503,18 +615,26 @@ fn smooth_v<const HIGHBD: bool>(
     width: usize,
     height: usize,
 ) {
-    let bytes = pixel_bytes::<HIGHBD>();
     let weights_ver = &SM_WEIGHTS[height..height + height];
     let bottom = read_edge::<HIGHBD>(edge, -(height as isize));
-    for y in 0..height {
-        for x in 0..width {
-            let prediction = i32::from(weights_ver[y]) * read_edge::<HIGHBD>(edge, 1 + x as isize)
-                + (256 - i32::from(weights_ver[y])) * bottom;
-            write_pixel::<HIGHBD>(dst, y * stride + x * bytes, (prediction + 128) >> 8);
-        }
+    let mut ust = [0i16; MAX_DIM];
+    let ust = &mut ust[..width];
+    kenar_ac::<HIGHBD>(ust, edge, 1);
+    for u in ust.iter_mut() {
+        *u = u.wrapping_sub(bottom as i16);
+    }
+    for (y, &agirlik) in weights_ver.iter().enumerate() {
+        let agirlik = i16::from(agirlik);
+        let hedef = satir::<HIGHBD>(dst, stride, y, 0, width);
+        yaz::<HIGHBD>(
+            hedef,
+            ust.iter()
+                .map(|&u| (i32::from(u) * i32::from(agirlik) + 256 * bottom + 128) >> 8),
+        );
     }
 }
 
+#[inline(never)]
 fn smooth_h<const HIGHBD: bool>(
     dst: &mut [u8],
     stride: usize,
@@ -522,19 +642,56 @@ fn smooth_h<const HIGHBD: bool>(
     width: usize,
     height: usize,
 ) {
-    let bytes = pixel_bytes::<HIGHBD>();
     let weights_hor = &SM_WEIGHTS[width..width + width];
     let right = read_edge::<HIGHBD>(edge, width as isize);
     for y in 0..height {
-        let left = read_edge::<HIGHBD>(edge, -(y as isize + 1));
-        for x in 0..width {
-            let prediction =
-                i32::from(weights_hor[x]) * left + (256 - i32::from(weights_hor[x])) * right;
-            write_pixel::<HIGHBD>(dst, y * stride + x * bytes, (prediction + 128) >> 8);
-        }
+        let sol = (read_edge::<HIGHBD>(edge, -(y as isize + 1)) - right) as i16;
+        let hedef = satir::<HIGHBD>(dst, stride, y, 0, width);
+        yaz::<HIGHBD>(
+            hedef,
+            weights_hor
+                .iter()
+                .map(|&w| (i32::from(i16::from(w)) * i32::from(sol) + 256 * right + 128) >> 8),
+        );
     }
 }
 
+/// `base`ten `adim`la ilerlerken `son`dan küçük kalan ilk konumların sayısı, en çok `n`.
+#[inline(always)]
+fn gecerli_sayi(base: usize, adim: usize, son: usize, n: usize) -> usize {
+    let kalan = son.saturating_sub(base);
+    n.min(if adim == 2 { kalan.div_ceil(2) } else { kalan })
+}
+
+/// `buffer[base ..]` üzerinde `adim`la ilerleyen aradeğerleme satırı.
+#[inline(always)]
+fn acisal_satir<const HIGHBD: bool>(
+    hedef: &mut [u8],
+    buffer: &[i16],
+    base: usize,
+    adim: usize,
+    n: usize,
+    frac: i16,
+) {
+    if adim == 2 {
+        let cift = buffer[base..base + 2 * n].as_chunks::<2>().0;
+        yaz::<HIGHBD>(
+            hedef,
+            cift.iter().map(|&[a, b]| karistir::<HIGHBD>(a, b, frac)),
+        );
+    } else {
+        let a = &buffer[base..base + n];
+        let b = &buffer[base + 1..base + 1 + n];
+        yaz::<HIGHBD>(
+            hedef,
+            a.iter()
+                .zip(b)
+                .map(|(&a, &b)| karistir::<HIGHBD>(a, b, frac)),
+        );
+    }
+}
+
+#[inline(never)]
 fn z1<const HIGHBD: bool>(
     dst: &mut [u8],
     stride: usize,
@@ -544,16 +701,15 @@ fn z1<const HIGHBD: bool>(
     angle: usize,
     bitdepth_max: i32,
 ) {
-    let bytes = pixel_bytes::<HIGHBD>();
     let flags = parse_angle(angle);
     let angle = flags.angle;
     assert!(angle < 90, "Z1 açısı 90'dan küçük olmalı: {angle}");
-    let mut dx = i32::from(
+    let mut dx = usize::from(
         *DR_INTRA_DERIVATIVE
             .get(angle >> 1)
             .unwrap_or_else(|| panic!("Z1 açısı tablo dışı: {angle}")),
     );
-    let mut buffer = [0i32; TMP_LEN];
+    let mut buffer = [0i16; TMP_LEN];
     let upsample = flags.enable && get_upsample(width + height, 90 - angle, flags.is_sm);
     let (base_inc, max_base_x) = if upsample {
         upsample_edge::<HIGHBD>(
@@ -566,7 +722,7 @@ fn z1<const HIGHBD: bool>(
             bitdepth_max,
         );
         dx <<= 1;
-        (2isize, 2 * (width + height) - 2)
+        (2, 2 * (width + height) - 2)
     } else {
         let strength = if flags.enable {
             get_filter_strength(width + height, 90 - angle, flags.is_sm)
@@ -578,46 +734,36 @@ fn z1<const HIGHBD: bool>(
                 &mut buffer,
                 width + height,
                 0,
-                (width + height) as isize,
+                width + height,
                 edge,
                 1,
                 -1,
                 (width + width.min(height)) as isize,
                 strength,
             );
-            (1isize, width + height - 1)
+            (1, width + height - 1)
         } else {
-            for i in 0..width + width.min(height) {
-                buffer[i] = read_edge::<HIGHBD>(edge, 1 + i as isize);
-            }
-            (1isize, width + width.min(height) - 1)
+            kenar_ac::<HIGHBD>(&mut buffer[..width + width.min(height)], edge, 1);
+            (1, width + width.min(height) - 1)
         }
     };
+    let fill = i32::from(buffer[max_base_x]);
     let mut xpos = dx;
     for y in 0..height {
-        let frac = xpos & 0x3E;
-        let mut base = xpos >> 6;
-        let mut x = 0;
-        while x < width {
-            if base < max_base_x as i32 {
-                let value = buffer[base as usize] * (64 - frac) + buffer[base as usize + 1] * frac;
-                write_pixel::<HIGHBD>(dst, y * stride + x * bytes, (value + 32) >> 6);
-            } else {
-                let fill = buffer[max_base_x];
-                while x < width {
-                    write_pixel::<HIGHBD>(dst, y * stride + x * bytes, fill);
-                    x += 1;
-                }
-                break;
-            }
-            x += 1;
-            base += base_inc as i32;
+        let base = xpos >> 6;
+        let n = gecerli_sayi(base, base_inc, max_base_x, width);
+        let hedef = satir::<HIGHBD>(dst, stride, y, 0, width);
+        let (sol, sag) = hedef.split_at_mut(n * pixel_bytes::<HIGHBD>());
+        if n > 0 {
+            acisal_satir::<HIGHBD>(sol, &buffer, base, base_inc, n, (xpos & 0x3E) as i16);
         }
+        doldur::<HIGHBD>(sag, fill);
         xpos += dx;
     }
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(never)]
 fn z2<const HIGHBD: bool>(
     dst: &mut [u8],
     stride: usize,
@@ -629,7 +775,6 @@ fn z2<const HIGHBD: bool>(
     max_height: usize,
     bitdepth_max: i32,
 ) {
-    let bytes = pixel_bytes::<HIGHBD>();
     let flags = parse_angle(angle);
     let angle = flags.angle;
     assert!(
@@ -648,12 +793,11 @@ fn z2<const HIGHBD: bool>(
     );
     let upsample_left = flags.enable && get_upsample(width + height, 180 - angle, flags.is_sm);
     let upsample_above = flags.enable && get_upsample(width + height, angle - 90, flags.is_sm);
-    let mut buffer = [0i32; TMP_LEN];
-    let base = TMP_BASE;
+    let mut buffer = [0i16; TMP_LEN];
 
     if upsample_above {
         upsample_edge::<HIGHBD>(
-            &mut buffer[TMP_BASE as usize..],
+            &mut buffer[TMP_BASE..],
             width + 1,
             edge,
             0,
@@ -670,10 +814,10 @@ fn z2<const HIGHBD: bool>(
         };
         if strength > 0 {
             filter_edge::<HIGHBD>(
-                &mut buffer[(TMP_BASE + 1) as usize..],
+                &mut buffer[TMP_BASE + 1..],
                 width,
                 0,
-                width.min(max_width) as isize,
+                max_width,
                 edge,
                 1,
                 -1,
@@ -681,15 +825,12 @@ fn z2<const HIGHBD: bool>(
                 strength,
             );
         } else {
-            for i in 0..width {
-                buffer[(base + 1 + i as isize) as usize] =
-                    read_edge::<HIGHBD>(edge, 1 + i as isize);
-            }
+            kenar_ac::<HIGHBD>(&mut buffer[TMP_BASE + 1..][..width], edge, 1);
         }
     }
     if upsample_left {
         upsample_edge::<HIGHBD>(
-            &mut buffer[(TMP_BASE - 2 * height as isize) as usize..],
+            &mut buffer[TMP_BASE - 2 * height..],
             height + 1,
             edge,
             -(height as isize),
@@ -706,10 +847,10 @@ fn z2<const HIGHBD: bool>(
         };
         if strength > 0 {
             filter_edge::<HIGHBD>(
-                &mut buffer[(TMP_BASE - height as isize) as usize..],
+                &mut buffer[TMP_BASE - height..],
                 height,
-                height.saturating_sub(max_height) as isize,
-                height as isize,
+                height.saturating_sub(max_height),
+                height,
                 edge,
                 -(height as isize),
                 0,
@@ -717,39 +858,56 @@ fn z2<const HIGHBD: bool>(
                 strength,
             );
         } else {
-            for i in 0..height {
-                buffer[(base - height as isize + i as isize) as usize] =
-                    read_edge::<HIGHBD>(edge, -(height as isize) + i as isize);
-            }
+            kenar_ac::<HIGHBD>(
+                &mut buffer[TMP_BASE - height..][..height],
+                edge,
+                -(height as isize),
+            );
         }
     }
-    buffer[base as usize] = read_edge::<HIGHBD>(edge, 0);
+    buffer[TMP_BASE] = read_edge::<HIGHBD>(edge, 0) as i16;
 
-    let base_inc_x = 1 + isize::from(upsample_above);
-    let left = base - (1 + isize::from(upsample_left));
-    let mut xpos = ((1 + isize::from(upsample_above)) << 6) - dx as isize;
+    let base_inc_x = 1 + usize::from(upsample_above);
+    // Sol kenar tamponda geriye doğru uzanır: `base_y` arttıkça konum azalır.
+    let left = TMP_BASE as i32 - (1 + i32::from(upsample_left));
+    let mut xpos = ((1 + i32::from(upsample_above)) << 6) - dx;
     for y in 0..height {
-        let mut base_x = xpos >> 6;
-        let frac_x = (xpos & 0x3E) as i32;
-        let mut ypos = ((y as isize) << (6 + u32::from(upsample_left))) - dy as isize;
-        for x in 0..width {
-            let value = if base_x >= 0 {
-                buffer[(base + base_x) as usize] * (64 - frac_x)
-                    + buffer[(base + base_x + 1) as usize] * frac_x
-            } else {
-                let base_y = ypos >> 6;
-                let frac_y = (ypos & 0x3E) as i32;
-                buffer[(left - base_y) as usize] * (64 - frac_y)
-                    + buffer[(left - base_y - 1) as usize] * frac_y
-            };
-            write_pixel::<HIGHBD>(dst, y * stride + x * bytes, (value + 32) >> 6);
-            base_x += base_inc_x;
-            ypos -= dy as isize;
+        let base_x = xpos >> 6;
+        // Üst kenara düşen ilk sütun.
+        let sol_n = if base_x >= 0 {
+            0
+        } else {
+            width.min((base_x.unsigned_abs() as usize).div_ceil(base_inc_x))
+        };
+        let hedef = satir::<HIGHBD>(dst, stride, y, 0, width);
+        let (sol, sag) = hedef.split_at_mut(sol_n * pixel_bytes::<HIGHBD>());
+        let mut ypos = ((y as i32) << (6 + u32::from(upsample_left))) - dy;
+        yaz::<HIGHBD>(
+            sol,
+            core::iter::repeat_with(|| {
+                let k = (left - (ypos >> 6)) as usize;
+                let frac = (ypos & 0x3E) as i16;
+                ypos -= dy;
+                let cift = &buffer[k - 1..=k];
+                karistir::<HIGHBD>(cift[1], cift[0], frac)
+            }),
+        );
+        if sol_n < width {
+            let ilk = TMP_BASE as i32 + base_x + (sol_n * base_inc_x) as i32;
+            acisal_satir::<HIGHBD>(
+                sag,
+                &buffer,
+                ilk as usize,
+                base_inc_x,
+                width - sol_n,
+                (xpos & 0x3E) as i16,
+            );
         }
-        xpos -= dx as isize;
+        xpos -= dx;
     }
 }
 
+#[inline(never)]
 fn z3<const HIGHBD: bool>(
     dst: &mut [u8],
     stride: usize,
@@ -763,25 +921,17 @@ fn z3<const HIGHBD: bool>(
     let flags = parse_angle(angle);
     let angle = flags.angle;
     assert!(angle > 180, "Z3 açısı 180'den büyük olmalı: {angle}");
-    let mut dy = i32::from(
+    let mut dy = usize::from(
         *DR_INTRA_DERIVATIVE
             .get((270 - angle) >> 1)
             .unwrap_or_else(|| panic!("Z3 açısı tablo dışı: {angle}")),
     );
-    let mut left_out = [0i32; TMP_LEN];
+    // `sol[max_base_y − k]`, kenarın `k`. örneğidir: aşağı indikçe konum azalır.
+    let mut sol = [0i16; TMP_LEN];
     let upsample = flags.enable && get_upsample(width + height, angle - 180, flags.is_sm);
-    let strength = if flags.enable && !upsample {
-        get_filter_strength(width + height, angle - 180, flags.is_sm)
-    } else {
-        0
-    };
-    let direct = !upsample && strength == 0;
-    let mut left_base = 0isize;
-    let mut max_base_y;
-    let base_inc;
-    if upsample {
+    let (base_inc, max_base_y) = if upsample {
         upsample_edge::<HIGHBD>(
-            &mut left_out,
+            &mut sol,
             width + height,
             edge,
             -((width + height) as isize),
@@ -789,65 +939,65 @@ fn z3<const HIGHBD: bool>(
             (width + height + 1) as isize,
             bitdepth_max,
         );
-        left_base = (2 * (width + height) - 2) as isize;
-        max_base_y = 2 * (width + height) - 2;
         dy <<= 1;
-        base_inc = 2isize;
+        (2, 2 * (width + height) - 2)
     } else {
+        let strength = if flags.enable {
+            get_filter_strength(width + height, angle - 180, flags.is_sm)
+        } else {
+            0
+        };
         if strength > 0 {
             filter_edge::<HIGHBD>(
-                &mut left_out,
+                &mut sol,
                 width + height,
                 0,
-                (width + height) as isize,
+                width + height,
                 edge,
                 -((width + height) as isize),
                 width.saturating_sub(height) as isize,
                 (width + height + 1) as isize,
                 strength,
             );
-            left_base = (width + height - 1) as isize;
+            (1, width + height - 1)
+        } else {
+            let n = height + width.min(height);
+            kenar_ac::<HIGHBD>(&mut sol[..n], edge, -(n as isize));
+            (1, n - 1)
         }
-        max_base_y = width + height - 1;
-        base_inc = 1;
-        if direct {
-            max_base_y = height + width.min(height) - 1;
-        }
-    }
-    let mut ypos = dy as isize;
+    };
+    let fill = i32::from(sol[0]);
+    let mut ypos = dy;
     for x in 0..width {
-        let frac = (ypos & 0x3E) as i32;
-        let mut base = ypos >> 6;
-        let mut y = 0;
-        while y < height {
-            if base < max_base_y as isize {
-                let value = if direct {
-                    read_edge::<HIGHBD>(edge, -(1 + base)) * (64 - frac)
-                        + read_edge::<HIGHBD>(edge, -(2 + base)) * frac
-                } else {
-                    left_out[(left_base - base) as usize] * (64 - frac)
-                        + left_out[(left_base - base - 1) as usize] * frac
-                };
-                write_pixel::<HIGHBD>(dst, y * stride + x * bytes, (value + 32) >> 6);
-            } else {
-                let fill = if direct {
-                    read_edge::<HIGHBD>(edge, -(1 + max_base_y as isize))
-                } else {
-                    left_out[(left_base - max_base_y as isize) as usize]
-                };
-                while y < height {
-                    write_pixel::<HIGHBD>(dst, y * stride + x * bytes, fill);
-                    y += 1;
-                }
-                break;
+        let frac = (ypos & 0x3E) as i16;
+        let base = ypos >> 6;
+        let n = gecerli_sayi(base, base_inc, max_base_y, height);
+        let mut hedef = dst[x * bytes..].chunks_mut(stride).take(height);
+        let mut sutuna = |v: i32| {
+            if let Some(o) = hedef.next() {
+                doldur::<HIGHBD>(&mut o[..bytes], v);
             }
-            y += 1;
-            base += base_inc;
+        };
+        if n > 0 {
+            let ust = max_base_y - base;
+            if base_inc == 2 {
+                for &[b, a] in sol[ust + 1 - 2 * n..=ust].as_chunks::<2>().0.iter().rev() {
+                    sutuna(karistir::<HIGHBD>(a, b, frac));
+                }
+            } else {
+                for &[b, a] in sol[ust - n..=ust].array_windows::<2>().rev() {
+                    sutuna(karistir::<HIGHBD>(a, b, frac));
+                }
+            }
         }
-        ypos += dy as isize;
+        for _ in n..height {
+            sutuna(fill);
+        }
+        ypos += dy;
     }
 }
 
+#[inline(never)]
 fn filter<const HIGHBD: bool>(
     dst: &mut [u8],
     stride: usize,
@@ -857,7 +1007,6 @@ fn filter<const HIGHBD: bool>(
     angle: usize,
     bitdepth_max: i32,
 ) {
-    let bytes = pixel_bytes::<HIGHBD>();
     let filter_index = angle & 511;
     assert!(
         filter_index < 5,
@@ -872,83 +1021,48 @@ fn filter<const HIGHBD: bool>(
         "FILTER_PRED blok boyutu 4/2'nin katı olmalı"
     );
     let taps = &FILTER_INTRA_TAPS[filter_index];
-    let mut y = 0;
-    while y < height {
-        let mut x = 0;
-        while x < width {
-            let group = x / 4;
-            // dav1d `ipred_filter_c` (`src/ipred_tmpl.c:618-670`): ilk satır
-            // çiftinde `top` üst kenardır; sonraki çiftlerde bir önceki
-            // çiftin **ikinci** satırıdır (`top = &dst[stride]`). İlk grubun
-            // p0'ı her zaman sol kenardır; sonraki gruplarda p0 = top[-1].
-            let top_from_edge = y == 0;
-            let edge_topleft = -(y as isize);
-            let (p0, p1, p2, p3, p4) = if top_from_edge {
-                if group == 0 {
-                    (
-                        read_edge::<HIGHBD>(edge, edge_topleft),
-                        read_edge::<HIGHBD>(edge, 1),
-                        read_edge::<HIGHBD>(edge, 2),
-                        read_edge::<HIGHBD>(edge, 3),
-                        read_edge::<HIGHBD>(edge, 4),
-                    )
-                } else {
-                    let column = 4 * group as isize;
-                    (
-                        read_edge::<HIGHBD>(edge, column),
-                        read_edge::<HIGHBD>(edge, column + 1),
-                        read_edge::<HIGHBD>(edge, column + 2),
-                        read_edge::<HIGHBD>(edge, column + 3),
-                        read_edge::<HIGHBD>(edge, column + 4),
-                    )
-                }
-            } else {
-                let top_row = (y - 1) * stride;
-                let column = 4 * group;
-                let p0 = if group == 0 {
-                    read_edge::<HIGHBD>(edge, edge_topleft)
-                } else {
-                    read_pixel::<HIGHBD>(dst, top_row + (column - 1) * bytes)
-                };
-                (
-                    p0,
-                    read_pixel::<HIGHBD>(dst, top_row + column * bytes),
-                    read_pixel::<HIGHBD>(dst, top_row + (column + 1) * bytes),
-                    read_pixel::<HIGHBD>(dst, top_row + (column + 2) * bytes),
-                    read_pixel::<HIGHBD>(dst, top_row + (column + 3) * bytes),
-                )
-            };
-            let (p5, p6) = if group == 0 {
-                (
-                    read_edge::<HIGHBD>(edge, edge_topleft - 1),
-                    read_edge::<HIGHBD>(edge, edge_topleft - 2),
-                )
-            } else {
-                (
-                    read_pixel::<HIGHBD>(dst, y * stride + (x - 1) * bytes),
-                    read_pixel::<HIGHBD>(dst, (y + 1) * stride + (x - 1) * bytes),
-                )
-            };
-            for yy in 0..2 {
-                for xx in 0..4 {
+    // dav1d `ipred_filter_c` (`src/ipred_tmpl.c:618-670`). Satırların ilk öğesi sol komşudur:
+    // `ust` çiftin üstündeki satır (ilk çiftte üst kenar, sonra önceki çiftin ikinci satırı),
+    // `cift` üretilen iki satır.
+    let mut ust = [0i16; 33];
+    kenar_ac::<HIGHBD>(&mut ust[..width + 1], edge, 0);
+    for y in (0..height).step_by(2) {
+        let mut cift = [[0i16; 33]; 2];
+        for (k, c) in cift.iter_mut().enumerate() {
+            c[0] = read_edge::<HIGHBD>(edge, -((y + k) as isize + 1)) as i16;
+        }
+        for x in (0..width).step_by(4) {
+            let p = [
+                ust[x],
+                ust[x + 1],
+                ust[x + 2],
+                ust[x + 3],
+                ust[x + 4],
+                cift[0][x],
+                cift[1][x],
+            ]
+            .map(i32::from);
+            for (yy, c) in cift.iter_mut().enumerate() {
+                for (xx, o) in c[x + 1..x + 5].iter_mut().enumerate() {
                     let slot = (yy * 4 + xx) * FLT_INCR;
-                    let accum = i32::from(taps[slot]) * p0
-                        + i32::from(taps[slot + 1]) * p1
-                        + i32::from(taps[slot + 16]) * p2
-                        + i32::from(taps[slot + 17]) * p3
-                        + i32::from(taps[slot + 32]) * p4
-                        + i32::from(taps[slot + 33]) * p5
-                        + i32::from(taps[slot + 48]) * p6;
-                    write_pixel::<HIGHBD>(
-                        dst,
-                        (y + yy) * stride + (x + xx) * bytes,
-                        clip_pixel((accum + 8) >> 4, bitdepth_max),
-                    );
+                    let accum = i32::from(taps[slot]) * p[0]
+                        + i32::from(taps[slot + 1]) * p[1]
+                        + i32::from(taps[slot + 16]) * p[2]
+                        + i32::from(taps[slot + 17]) * p[3]
+                        + i32::from(taps[slot + 32]) * p[4]
+                        + i32::from(taps[slot + 33]) * p[5]
+                        + i32::from(taps[slot + 48]) * p[6];
+                    *o = clip_pixel((accum + 8) >> 4, bitdepth_max) as i16;
                 }
             }
-            x += 4;
         }
-        y += 2;
+        for (k, c) in cift.iter().enumerate() {
+            yaz::<HIGHBD>(
+                satir::<HIGHBD>(dst, stride, y + k, 0, width),
+                c[1..].iter().map(|&v| i32::from(v)),
+            );
+        }
+        ust = cift[1];
     }
 }
 
@@ -957,6 +1071,7 @@ fn filter<const HIGHBD: bool>(
 // ---------------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn dispatch<const HIGHBD: bool>(
     mode: IntraPredMode,
     dst: &mut [u8],
@@ -989,19 +1104,15 @@ fn dispatch<const HIGHBD: bool>(
             dc_gen::<HIGHBD>(edge, width, height) as i32,
         ),
         IntraPredMode::Vert => {
+            let ust = kenar::<HIGHBD>(edge, 1, width);
             for y in 0..height {
-                for x in 0..width {
-                    let value = read_edge::<HIGHBD>(edge, 1 + x as isize);
-                    write_pixel::<HIGHBD>(dst, y * dst_stride + x * pixel_bytes::<HIGHBD>(), value);
-                }
+                satir::<HIGHBD>(dst, dst_stride, y, 0, width).copy_from_slice(ust);
             }
         }
         IntraPredMode::Hor => {
             for y in 0..height {
                 let value = read_edge::<HIGHBD>(edge, -(y as isize + 1));
-                for x in 0..width {
-                    write_pixel::<HIGHBD>(dst, y * dst_stride + x * pixel_bytes::<HIGHBD>(), value);
-                }
+                doldur::<HIGHBD>(satir::<HIGHBD>(dst, dst_stride, y, 0, width), value);
             }
         }
         IntraPredMode::LeftDc => splat_dc::<HIGHBD>(
@@ -1200,6 +1311,41 @@ angular_wrapper!(
 // CfL
 // ---------------------------------------------------------------------------
 
+/// `cfl_ac` satırı: her çıktı `ust` ve (`ss_ver`) `alt` satırlarının `N` baytlık birer öbeğinden
+/// (`ss_hor` ise iki, değilse bir piksel) toplanır.
+///
+/// `ipred_tmpl.c:672`: `ac[x] = ac_sum << (1 + !ss_ver + !ss_hor)`. C'de `ac_sum` `int`'tir ve
+/// sonuç `int16_t`'ye daralır. Kaydırma kroma biçimine **bağlıdır**, bu yüzden en büyük değer her
+/// zaman aynıdır: 4:4:4 `4095<<3`, 4:2:2 `8190<<2`, 4:2:0 `16380<<1` → hepsi **32 760 < 32768**:
+/// bütün hesap `i16`ya sığar.
+#[inline(always)]
+fn cfl_ac_satiri<const HIGHBD: bool, const N: usize>(
+    out: &mut [i16],
+    ust: &[u8],
+    alt: &[u8],
+    ss_hor: bool,
+    ss_ver: bool,
+) {
+    let kayma = 1 + u32::from(!ss_ver) + u32::from(!ss_hor);
+    let obek = |p: &[u8; N]| {
+        let ilk = piksel::<HIGHBD>(p);
+        if ss_hor {
+            ilk.wrapping_add(piksel::<HIGHBD>(&p[N / 2..]))
+        } else {
+            ilk
+        }
+    };
+    let ust = ust.as_chunks::<N>().0;
+    let alt = alt.as_chunks::<N>().0;
+    for ((o, u), a) in out.iter_mut().zip(ust).zip(alt) {
+        let mut sum = obek(u);
+        if ss_ver {
+            sum = sum.wrapping_add(obek(a));
+        }
+        *o = sum << kayma;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cfl_ac_impl<const HIGHBD: bool>(
     format: ChromaFormat,
@@ -1254,52 +1400,40 @@ fn cfl_ac_impl<const HIGHBD: bool>(
 
     let visible_w = cw - 4 * w_pad;
     let visible_h = ch - 4 * h_pad;
-    for row in 0..visible_h {
-        let luma_row = row << usize::from(ss_ver);
-        let mut x = 0;
-        while x < visible_w {
-            let column = (x << usize::from(ss_hor)) * bytes;
-            let mut sum = read_pixel::<HIGHBD>(y, luma_row * y_stride + column);
-            if ss_hor {
-                sum += read_pixel::<HIGHBD>(y, luma_row * y_stride + column + bytes);
-            }
-            if ss_ver {
-                let below = (luma_row + 1) * y_stride;
-                sum += read_pixel::<HIGHBD>(y, below + column);
-                if ss_hor {
-                    sum += read_pixel::<HIGHBD>(y, below + column + bytes);
-                }
-            }
-            // `ipred_tmpl.c:672`: `ac[x] = ac_sum << (1 + !ss_ver + !ss_hor)`.
-            // C'de `ac_sum` `int`'tir ve sonuç `int16_t`'ye daralır. Kaydırma
-            // kroma biçimine **bağlıdır**, bu yüzden en büyük değer her zaman
-            // aynıdır: 4:4:4 `4095<<3`, 4:2:2 `8190<<2`, 4:2:0 `16380<<1`
-            // → hepsi **32 760 < 32768**. Yani `u16` ara değer de taşmaz ve
-            // C'deki daraltma kayıpsızdır; `wrapping`/`checked` gerekmez.
-            ac[row * cw + x] = (sum << (1 + usize::from(!ss_ver) + usize::from(!ss_hor))) as i16;
-            x += 1;
+    let ac = &mut ac[..cw * ch];
+    for (row, ac) in ac.chunks_exact_mut(cw).take(visible_h).enumerate() {
+        let ilk = (row << usize::from(ss_ver)) * y_stride;
+        let n = (visible_w << usize::from(ss_hor)) * bytes;
+        let ust = &y[ilk..][..n];
+        let alt = if ss_ver {
+            &y[ilk + y_stride..][..n]
+        } else {
+            ust
+        };
+        let ac = &mut ac[..cw];
+        let (gorunen, dolgu) = ac.split_at_mut(visible_w);
+        match (HIGHBD, ss_hor) {
+            (false, false) => cfl_ac_satiri::<HIGHBD, 1>(gorunen, ust, alt, ss_hor, ss_ver),
+            (true, true) => cfl_ac_satiri::<HIGHBD, 4>(gorunen, ust, alt, ss_hor, ss_ver),
+            _ => cfl_ac_satiri::<HIGHBD, 2>(gorunen, ust, alt, ss_hor, ss_ver),
         }
-        while x < cw {
-            ac[row * cw + x] = ac[row * cw + x - 1];
-            x += 1;
-        }
+        dolgu.fill(gorunen[visible_w - 1]);
     }
     for row in visible_h..ch {
-        for x in 0..cw {
-            ac[row * cw + x] = ac[(row - 1) * cw + x];
-        }
+        ac.copy_within((row - 1) * cw..row * cw, row * cw);
     }
 
     // `ipred_tmpl.c:684-691`: `int sum`; `log2sz ≤ 6+6 = 12` için en büyük
     // `2^11 + 1024·32767 ≈ 3,36e7 < 2^31−1` ⇒ taşma yok.
     let log2sz = cw.trailing_zeros() + ch.trailing_zeros();
     let mut sum = (1i32 << log2sz) >> 1;
-    for value in ac.iter().take(cw * ch) {
+    for value in ac.iter() {
         sum += i32::from(*value);
     }
-    sum >>= log2sz;
-    for value in ac.iter_mut().take(cw * ch) {
-        *value = (i32::from(*value) - sum) as i16;
+    // Ortalama `[0, 32760]` içindedir.
+    let ortalama = (sum >> log2sz) as i16;
+    for value in ac.iter_mut() {
+        *value = value.wrapping_sub(ortalama);
     }
 }
 
@@ -1395,17 +1529,18 @@ fn cfl_pred_impl<const HIGHBD: bool>(
             }
         }
     };
-    let bytes = pixel_bytes::<HIGHBD>();
-    for y in 0..height {
-        for x in 0..width {
-            // `ipred_tmpl.c:145-148` (`cfl_pred`): `alpha` `int` (`|α| ≤ 16`),
-            // `ac` `int16_t` ⇒ `|diff| ≤ 524 288`; `+ 32` taşmaz.
-            let diff = alpha * i32::from(ac[y * width + x]);
-            let absolute = (diff.abs() + 32) >> 6;
-            let signed = if diff < 0 { -absolute } else { absolute };
-            let value = clip_pixel(dc as i32 + signed, max);
-            write_pixel::<HIGHBD>(dst, y * dst_stride + x * bytes, value);
-        }
+    for (y, ac) in ac.chunks_exact(width).take(height).enumerate() {
+        // `ipred_tmpl.c:145-148` (`cfl_pred`): `alpha` `int` (`|α| ≤ 16`),
+        // `ac` `int16_t` ⇒ `|diff| ≤ 524 288`; `+ 32` taşmaz.
+        yaz::<HIGHBD>(
+            satir::<HIGHBD>(dst, dst_stride, y, 0, width),
+            ac.iter().map(|&ac| {
+                let diff = i32::from(alpha as i16) * i32::from(ac);
+                let absolute = (diff.abs() + 32) >> 6;
+                let signed = if diff < 0 { -absolute } else { absolute };
+                clip_pixel(dc as i32 + signed, max)
+            }),
+        );
     }
 }
 
@@ -1532,21 +1667,26 @@ pub fn pal_pred<const BPC: u32>(
         pal_get(6),
         pal_get(7),
     ];
-    for y in 0..h {
-        for x in (0..w).step_by(2) {
-            let packed = idx[y * (w / 2) + x / 2];
+    for (y, idx) in idx.chunks_exact(w / 2).take(h).enumerate() {
+        let hedef = &mut dst[y * dst_stride..][..w * bytes];
+        let coz = |packed: u8| {
             assert!(
                 packed & 0x88 == 0,
                 "pal_pred indeks nibble'ı 0..7 dışında: {packed:#04x}"
             );
-            let left = palette[usize::from(packed & 7)];
-            let right = palette[usize::from(packed >> 4)];
-            if highbd {
-                write_pixel::<true>(dst, y * dst_stride + x * 2, left);
-                write_pixel::<true>(dst, y * dst_stride + (x + 1) * 2, right);
-            } else {
-                write_pixel::<false>(dst, y * dst_stride + x, left);
-                write_pixel::<false>(dst, y * dst_stride + x + 1, right);
+            [
+                palette[usize::from(packed & 7)],
+                palette[usize::from(packed >> 4) & 7],
+            ]
+        };
+        if highbd {
+            for (o, &packed) in hedef.as_chunks_mut::<4>().0.iter_mut().zip(idx) {
+                let [[a, b], [c, d]] = coz(packed).map(|v| (v as u16).to_le_bytes());
+                *o = [a, b, c, d];
+            }
+        } else {
+            for (o, &packed) in hedef.as_chunks_mut::<2>().0.iter_mut().zip(idx) {
+                *o = coz(packed).map(|v| v as u8);
             }
         }
     }
@@ -1554,7 +1694,7 @@ pub fn pal_pred<const BPC: u32>(
 
 #[cfg(test)]
 mod tests {
-    use super::{get_filter_strength, get_upsample, required_range};
+    use super::{gecerli_sayi, get_filter_strength, get_upsample, required_range};
     #[cfg(feature = "std")]
     use crate::dsp::ipred::Edge;
     use crate::dsp::ipred::IntraPredMode;
@@ -1580,6 +1720,20 @@ mod tests {
         assert_eq!(get_filter_strength(16, 20, true), 1);
         assert_eq!(get_filter_strength(24, 4, true), 3);
         assert_eq!(get_filter_strength(25, 0, true), 3);
+    }
+
+    /// Tek tek sayımla aynı. Akışlarda iki kat örneklenen kenarda sınır satıra hiç girmez
+    /// (en dik açı 51°), bu yüzden `adim == 2` kolunu yalnız bu test sınar.
+    #[test]
+    fn gecerli_sayi_sayimla_ayni() {
+        for adim in [1, 2] {
+            for base in 0..40usize {
+                for n in 0..12 {
+                    let say = (0..n).take_while(|x| base + x * adim < 30).count();
+                    assert_eq!(gecerli_sayi(base, adim, 30, n), say, "{base} {adim} {n}");
+                }
+            }
+        }
     }
 
     #[test]
