@@ -449,126 +449,173 @@ pub fn sgr_mix<const BPC: u32>(
 // ---------------------------------------------------------------------------
 
 /// `wiener_filter_h` — `looprestoration_tmpl.c:44-161`.
+///
+/// Satır en çok üç parçada süzülür: sol kenar (3 sütun), gövde ve sağ kenar (3 sütun). Kenar
+/// parçalarının girdisi dolgulu küçük bir diziye kurulur; üçü de aynı koşulsuz çekirdekten
+/// ([`wiener_h_cekirdek`]) geçer.
 fn wiener_filter_h<const BPC: u32>(
-    out: &mut [u16],
+    out: &mut [i16],
     left: Option<Src<'_>>,
     src: Src<'_>,
     fh: &[i16; 8],
+    hizli: bool,
     w: usize,
     edges: LrEdgeFlags,
 ) {
-    let bitdepth = BPC as i32;
-    let round_bits_h = 3 + if BPC == 12 { 2 } else { 0 };
-    let rounding_off_h = 1 << (round_bits_h - 1);
-    let clip_limit = 1 << (bitdepth + 1 + 7 - round_bits_h);
+    let cekirdek = if hizli {
+        wiener_h_cekirdek::<BPC, true>
+    } else {
+        wiener_h_cekirdek::<BPC, false>
+    };
+    let bpp = bpp_of(BPC);
     let have_left = edges.contains(LrEdgeFlags::HAVE_LEFT);
     let have_right = edges.contains(LrEdgeFlags::HAVE_RIGHT);
-    let f: [i32; 7] = [
-        i32::from(fh[0]),
-        i32::from(fh[1]),
-        i32::from(fh[2]),
-        i32::from(fh[3]),
-        i32::from(fh[4]),
-        i32::from(fh[5]),
-        i32::from(fh[6]),
-    ];
-    let wi = w as isize;
-    // `int sum = (1 << (bitdepth + 6)); #if BITDEPTH == 8 sum += src[x] * 128;`
-    let start_sum = |x: isize| -> i32 {
-        let mut sum = 1 << (bitdepth + 6);
-        if BPC == 8 {
-            sum += src.at::<BPC>(x) * 128;
+    // `lpf` satırında sol komşular aynı tampondadır (looprestoration_tmpl.c:120-124).
+    let sol_bitisik = have_left && left.is_none();
+    let satir = &src.buf[src.base - if sol_bitisik { 3 * bpp } else { 0 }..];
+    let sutun = |x: usize| (x + if sol_bitisik { 3 } else { 0 }) * bpp;
+
+    // Bir kenar parçası en çok 5 çıktı sütunu + 6 komşu pikseldir.
+    let mut dolgu = [0u8; 11 * 2];
+    let sol_uc = |d: &mut [u8]| match left {
+        // `left[r]` dört pikseldir; son üçü okunur.
+        Some(l) if have_left => {
+            d[..3 * bpp].copy_from_slice(&l.buf[l.base + bpp..l.base + 4 * bpp]);
         }
-        sum
+        _ if sol_bitisik => d[..3 * bpp].copy_from_slice(&satir[..3 * bpp]),
+        _ => piksel_yinele(&mut d[..3 * bpp], &satir[..bpp]),
     };
-    let finish = |sum: i32| -> u16 {
-        iclip((sum + rounding_off_h) >> round_bits_h, 0, clip_limit - 1) as u16
+    let sag_uc = |d: &mut [u8]| {
+        if have_right {
+            d[..3 * bpp].copy_from_slice(&satir[sutun(w)..sutun(w + 3)]);
+        } else {
+            piksel_yinele(&mut d[..3 * bpp], &satir[sutun(w - 1)..sutun(w)]);
+        }
     };
 
     if w < 6 {
-        // Küçük genişlik: her erişimde koşul (looprestoration_tmpl.c:55-81).
-        for x in 0..wi {
-            let mut sum = start_sum(x);
-            for (i, &fi) in f.iter().enumerate() {
-                let idx = x + i as isize - 3;
-                let v = if idx < 0 {
-                    if !have_left {
-                        src.at::<BPC>(0)
-                    } else if let Some(l) = left {
-                        l.at::<BPC>(4 + idx)
-                    } else {
-                        src.at::<BPC>(idx)
-                    }
-                } else if idx >= wi && !have_right {
-                    src.at::<BPC>(wi - 1)
-                } else {
-                    src.at::<BPC>(idx)
-                };
-                sum += v * fi;
-            }
-            out[x as usize] = finish(sum);
-        }
+        sol_uc(&mut dolgu);
+        dolgu[3 * bpp..(3 + w) * bpp].copy_from_slice(&satir[sutun(0)..sutun(w)]);
+        sag_uc(&mut dolgu[(3 + w) * bpp..]);
+        cekirdek(&mut out[..w], &dolgu[..(w + 6) * bpp], fh);
         return;
     }
+    let start = if sol_bitisik { 0 } else { 3 };
+    if !sol_bitisik {
+        sol_uc(&mut dolgu);
+        dolgu[3 * bpp..9 * bpp].copy_from_slice(&satir[..6 * bpp]);
+        cekirdek(&mut out[..3], &dolgu[..9 * bpp], fh);
+    }
+    let end = if have_right { w } else { w - 3 };
+    let ilk = sutun(start) - 3 * bpp;
+    cekirdek(
+        &mut out[start..end],
+        &satir[ilk..ilk + (end - start + 6) * bpp],
+        fh,
+    );
+    if !have_right {
+        dolgu[..6 * bpp].copy_from_slice(&satir[sutun(w - 6)..sutun(w)]);
+        sag_uc(&mut dolgu[6 * bpp..]);
+        cekirdek(&mut out[w - 3..w], &dolgu[..9 * bpp], fh);
+    }
+}
 
-    // Satır başı (looprestoration_tmpl.c:83-125).
-    let mut start = 3isize;
-    if !have_left {
-        for x in 0..3isize {
-            let mut sum = start_sum(x);
-            for (i, &fi) in f.iter().enumerate() {
-                let idx = x + i as isize - 3;
-                let v = if idx < 0 {
-                    src.at::<BPC>(0)
-                } else {
-                    src.at::<BPC>(idx)
-                };
-                sum += v * fi;
-            }
-            out[x as usize] = finish(sum);
-        }
-    } else if let Some(l) = left {
-        for x in 0..3isize {
-            let mut sum = start_sum(x);
-            for (i, &fi) in f.iter().enumerate() {
-                let idx = x + i as isize - 3;
-                let v = if idx < 0 {
-                    l.at::<BPC>(4 + idx)
-                } else {
-                    src.at::<BPC>(idx)
-                };
-                sum += v * fi;
-            }
-            out[x as usize] = finish(sum);
+/// `d`yi `p` pikseliyle doldurur.
+#[inline(always)]
+fn piksel_yinele(d: &mut [u8], p: &[u8]) {
+    for o in d.chunks_exact_mut(p.len()) {
+        o.copy_from_slice(p);
+    }
+}
+
+/// 10 ve 12 bitte ara satırlar bu değer çıkarılarak saklanır: `[0, 2^15)` → `[−2^14, 2^14)`; iki
+/// satırın toplamı da `i16`ya sığar. 8 bitte ara değer `2^13`ten küçüktür, ortalama gerekmez.
+const fn ara_merkez(bpc: u32) -> i32 {
+    if bpc == 8 { 0 } else { 1 << 14 }
+}
+
+/// Süzgeç hızlı çekirdeklere uygun mu: iki geçiş de simetrik ve katsayılar sınırlı. Bit akışından
+/// gelen her süzgeç uygundur (`f0 ∈ [−5, 10]`, `f1 ∈ [−23, 8]`, `f2 ∈ [−17, 46]`, merkez
+/// `−2Σ` ya da `128 − 2Σ`); değilse genel çekirdek kullanılır.
+///
+/// Sınırlar: dış katsayıların pozitiflerinin ve negatiflerinin toplamı mutlak değerce en çok 64
+/// (8 bitte `510 · 64 < 2^15`), merkez `[−128, 256]` (8 bitte `+ 128` ile, `255 · 256 < 2^16`).
+fn wiener_hizli<const BPC: u32>(filter: &[[i16; 8]; 2]) -> bool {
+    let sinirli = |f: &[i16; 8], merkez: core::ops::RangeInclusive<i16>| {
+        let arti: i32 = f[..3].iter().map(|&c| i32::from(c.max(0))).sum();
+        let eksi: i32 = f[..3].iter().map(|&c| i32::from(c.min(0))).sum();
+        f[0] == f[6]
+            && f[1] == f[5]
+            && f[2] == f[4]
+            && arti <= 64
+            && eksi >= -64
+            && merkez.contains(&f[3])
+    };
+    sinirli(&filter[0], if BPC == 8 { -128..=128 } else { -128..=256 })
+        && sinirli(&filter[1], -128..=256)
+}
+
+/// Wiener yatay çekirdeği (`looprestoration_tmpl.c:130-142`): `s`, `out`un ilk sütunundan üç
+/// piksel geride başlar ve `out.len() + 6` pikseldir. `out`a [`ara_merkez`] çıkarılmış değer yazılır.
+///
+/// `HIZLI` ([`wiener_hizli`]): simetrik sütunlar önce toplanır. 8 bitte üç çift çarpımının toplamı
+/// `i16`ya, merkez çarpımı `u16`ya sığar; ikisi `i32`de birleşir. Böylece vektörlü derlemede bütün
+/// çarpmalar 16 bittir (SSE2'de `i32` çarpma öykünmesi yok), skalerde yedi çarpma dörde iner.
+#[inline(never)]
+fn wiener_h_cekirdek<const BPC: u32, const HIZLI: bool>(out: &mut [i16], s: &[u8], fh: &[i16; 8]) {
+    let kayma = 3 + if BPC == 12 { 2 } else { 0 };
+    // `(1 << (bitdepth + 6)) + rounding_off_h`.
+    let taban = (1i32 << (BPC + 6)) + (1 << (kayma - 1));
+    let ust = (1i32 << (BPC + 8 - kayma)) - 1;
+    let n = out.len();
+    // `int sum = (1 << (bitdepth + 6)); #if BITDEPTH == 8 sum += src[x] * 128;`
+    let f3 = if BPC == 8 {
+        fh[3].wrapping_add(128)
+    } else {
+        fh[3]
+    };
+    if BPC == 8 {
+        let s: [&[u8]; 7] = core::array::from_fn(|k| &s[k..k + n]);
+        for x in 0..n {
+            let p = |k: usize| i16::from(s[k][x]);
+            out[x] = if HIZLI {
+                let cift = (p(0) + p(6))
+                    .wrapping_mul(fh[0])
+                    .wrapping_add((p(1) + p(5)).wrapping_mul(fh[1]))
+                    .wrapping_add((p(2) + p(4)).wrapping_mul(fh[2]));
+                let merkez = (p(3) as u16).wrapping_mul(f3 as u16);
+                let sum = taban + i32::from(cift) + i32::from(merkez);
+                // `sum >> 3`, `[−2^12, 2^14)` içindedir.
+                ((sum >> kayma) as i16).clamp(0, ust as i16)
+            } else {
+                let mut sum = taban + i32::from(p(3)) * 128;
+                for k in 0..7 {
+                    sum += i32::from(p(k)) * i32::from(fh[k]);
+                }
+                iclip(sum >> kayma, 0, ust) as i16
+            };
         }
     } else {
-        // `lpf` satırı: sol kenar aynı tamponda (looprestoration_tmpl.c:120-124).
-        start = 0;
-    }
-    let end = if have_right { wi } else { wi - 3 };
-
-    // Koşulsuz gövde (looprestoration_tmpl.c:130-142).
-    for x in start..end {
-        let mut sum = start_sum(x);
-        for (i, &fi) in f.iter().enumerate() {
-            sum += src.at::<BPC>(x + i as isize - 3) * fi;
-        }
-        out[x as usize] = finish(sum);
-    }
-
-    // Sağ kenar dolgusu (looprestoration_tmpl.c:144-160).
-    for x in end..wi {
-        let mut sum = start_sum(x);
-        for (i, &fi) in f.iter().enumerate() {
-            let idx = x + i as isize - 3;
-            let v = if idx >= wi {
-                src.at::<BPC>(wi - 1)
+        let s = s.as_chunks::<2>().0;
+        let s: [&[[u8; 2]]; 7] = core::array::from_fn(|k| &s[k..k + n]);
+        for x in 0..n {
+            // Piksel `[0, 4095]`: `i16`da işaretsiz değerin aynısı.
+            let p = |k: usize| i16::from_le_bytes(s[k][x]);
+            let mut sum = taban;
+            if HIZLI {
+                sum += i32::from(p(0).wrapping_add(p(6))) * i32::from(fh[0])
+                    + i32::from(p(1).wrapping_add(p(5))) * i32::from(fh[1])
+                    + i32::from(p(2).wrapping_add(p(4))) * i32::from(fh[2])
+                    + i32::from(p(3)) * i32::from(f3);
             } else {
-                src.at::<BPC>(idx)
-            };
-            sum += v * fi;
+                for k in 0..7 {
+                    sum += i32::from(p(k)) * i32::from(fh[k]);
+                }
+            }
+            // `ust = i16::MAX`: üst kırpma `i16`ya doyumlu daraltmadır.
+            let v = (sum >> kayma).clamp(i32::from(i16::MIN), ust) as i16;
+            out[x] = v.max(0) - ara_merkez(BPC) as i16;
         }
-        out[x as usize] = finish(sum);
     }
 }
 
@@ -582,15 +629,65 @@ const fn wiener_v_params(bpc: u32) -> (i32, i32, i32) {
 
 /// Wiener durum: `hor[6 * REST_UNIT_STRIDE]`, `ptrs[7]` (satır indeksleri).
 struct WienerState {
-    hor: [u16; 6 * REST_UNIT_STRIDE],
-    tmp: [u16; REST_UNIT_STRIDE],
+    hor: [i16; 6 * REST_UNIT_STRIDE],
+    tmp: [i16; REST_UNIT_STRIDE],
     ptrs: [usize; 7],
+    /// Süzgeç hızlı çekirdeklere uygun ([`wiener_hizli`]).
+    hizli: bool,
+}
+
+/// Wiener dikey çekirdeği: `dst` satırı `w` pikseldir, `r` satırlarının ilk `w` öğesi okunur.
+/// `HIZLI` ([`wiener_hizli`]): simetrik satırlar önce toplanır ([`ara_merkez`]: toplam `i16`ya sığar).
+#[inline(never)]
+fn wiener_v_cekirdek<const BPC: u32, const HIZLI: bool>(
+    dst: &mut [u8],
+    r: [&[i16]; 7],
+    fv: &[i16; 8],
+) {
+    let (round_bits_v, rounding_off_v, round_offset) = wiener_v_params(BPC);
+    let f_toplam: i32 = fv[..7].iter().map(|&c| i32::from(c)).sum();
+    let taban = rounding_off_v - round_offset + ara_merkez(BPC) * f_toplam;
+    let suz = |r: &[&[i16]; 7], x: usize| -> i32 {
+        let mut sum = taban;
+        if HIZLI {
+            sum += i32::from(r[0][x].wrapping_add(r[6][x])) * i32::from(fv[0])
+                + i32::from(r[1][x].wrapping_add(r[5][x])) * i32::from(fv[1])
+                + i32::from(r[2][x].wrapping_add(r[4][x])) * i32::from(fv[2])
+                + i32::from(r[3][x]) * i32::from(fv[3]);
+        } else {
+            for k in 0..7 {
+                sum += i32::from(r[k][x]) * i32::from(fv[k]);
+            }
+        }
+        iclip_pixel::<BPC>(sum >> round_bits_v)
+    };
+    if BPC == 8 {
+        let r = r.map(|s| &s[..dst.len()]);
+        for (x, o) in dst.iter_mut().enumerate() {
+            *o = suz(&r, x) as u8;
+        }
+    } else {
+        let dst = dst.as_chunks_mut::<2>().0;
+        let r = r.map(|s| &s[..dst.len()]);
+        for (x, o) in dst.iter_mut().enumerate() {
+            *o = (suz(&r, x) as u16).to_le_bytes();
+        }
+    }
 }
 
 impl WienerState {
     #[inline(always)]
-    fn row(&self, r: usize) -> &[u16] {
+    fn row(&self, r: usize) -> &[i16] {
         &self.hor[r * REST_UNIT_STRIDE..(r + 1) * REST_UNIT_STRIDE]
+    }
+
+    #[inline(always)]
+    fn v_cekirdek<const BPC: u32>(&self) -> fn(&mut [u8], [&[i16]; 7], &[i16; 8]) {
+        if self.hizli {
+            wiener_v_cekirdek::<BPC, true>
+        } else {
+            wiener_v_cekirdek::<BPC, false>
+        }
     }
 
     /// `wiener_filter_h(rows[r], left, src, fh, w, edges)`.
@@ -604,7 +701,7 @@ impl WienerState {
     ) {
         let (left, src) = c.row::<BPC>(dst, row);
         let out = &mut self.hor[r * REST_UNIT_STRIDE..(r + 1) * REST_UNIT_STRIDE];
-        wiener_filter_h::<BPC>(out, left, src, fh, c.w, c.edges);
+        wiener_filter_h::<BPC>(out, left, src, fh, self.hizli, c.w, c.edges);
     }
 
     /// `wiener_filter_v` — `looprestoration_tmpl.c:163-191`.
@@ -615,30 +712,10 @@ impl WienerState {
         p_row: usize,
         fv: &[i16; 8],
     ) {
-        let (round_bits_v, rounding_off_v, round_offset) = wiener_v_params(BPC);
-        let bpp = bpp_of(BPC);
+        // Yalnız 6 girdi satırı; 7. satır 6. ile aynı kabul edilir.
+        let rows = [0, 1, 2, 3, 4, 5, 5].map(|k| self.row(self.ptrs[k]));
         let p = p_row * c.stride;
-        let rows = [
-            self.row(self.ptrs[0]),
-            self.row(self.ptrs[1]),
-            self.row(self.ptrs[2]),
-            self.row(self.ptrs[3]),
-            self.row(self.ptrs[4]),
-            self.row(self.ptrs[5]),
-        ];
-        for i in 0..c.w {
-            let mut sum = -round_offset;
-            // Yalnız 6 girdi satırı; 7. satır 6. ile aynı kabul edilir.
-            for (k, row) in rows.iter().enumerate() {
-                sum += i32::from(row[i]) * i32::from(fv[k]);
-            }
-            sum += i32::from(rows[5][i]) * i32::from(fv[6]);
-            put::<BPC>(
-                dst,
-                p + i * bpp,
-                iclip_pixel::<BPC>((sum + rounding_off_v) >> round_bits_v),
-            );
-        }
+        self.v_cekirdek::<BPC>()(&mut dst[p..p + c.w * bpp_of(BPC)], rows, fv);
         // Yalnız ilk 5 işaretçi kayar (`ptrs[i] = ptrs[i + 1]`, i < 5); 6. olduğu gibi kalır.
         self.ptrs.copy_within(1..6, 0);
     }
@@ -652,26 +729,22 @@ impl WienerState {
         row: RowRef,
         filter: &[[i16; 8]; 2],
     ) {
-        let (round_bits_v, rounding_off_v, round_offset) = wiener_v_params(BPC);
-        let bpp = bpp_of(BPC);
-        let fv = &filter[1];
         {
             let (left, src) = c.row::<BPC>(dst, row);
-            wiener_filter_h::<BPC>(&mut self.tmp, left, src, &filter[0], c.w, c.edges);
-        }
-        let p = p_row * c.stride;
-        for i in 0..c.w {
-            let mut sum = -round_offset;
-            for k in 0..6 {
-                sum += i32::from(self.row(self.ptrs[k])[i]) * i32::from(fv[k]);
-            }
-            sum += i32::from(self.tmp[i]) * i32::from(fv[6]);
-            put::<BPC>(
-                dst,
-                p + i * bpp,
-                iclip_pixel::<BPC>((sum + rounding_off_v) >> round_bits_v),
+            wiener_filter_h::<BPC>(
+                &mut self.tmp,
+                left,
+                src,
+                &filter[0],
+                self.hizli,
+                c.w,
+                c.edges,
             );
         }
+        let r = |k: usize| self.row(self.ptrs[k]);
+        let rows = [r(0), r(1), r(2), r(3), r(4), r(5), &self.tmp[..]];
+        let p = p_row * c.stride;
+        self.v_cekirdek::<BPC>()(&mut dst[p..p + c.w * bpp_of(BPC)], rows, &filter[1]);
         // `memcpy(ptrs[6], tmp, ...)`: yalnız [0, w) sonradan okunur.
         let dst_row = self.ptrs[6];
         let w = c.w;
@@ -691,6 +764,7 @@ fn wiener<const BPC: u32>(dst: &mut [u8], c: &Ctx<'_>, h: usize, filter: &[[i16;
         hor: [0; 6 * REST_UNIT_STRIDE],
         tmp: [0; REST_UNIT_STRIDE],
         ptrs: [0; 7],
+        hizli: wiener_hizli::<BPC>(filter),
     };
     let mut h = h;
     let mut src_row = 0usize;
@@ -1774,7 +1848,10 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::{REACH_2, REACH_3};
+    use super::{
+        REACH_2, REACH_3, ara_merkez, wiener_h_cekirdek, wiener_hizli, wiener_v_cekirdek,
+        wiener_v_params,
+    };
     use crate::dsp::lr::{LrBitDepth, LrDsp, LrEdgeFlags, LrFilterFn, LrParams};
     use crate::dsp::lr_tables::SGR_PARAMS;
 
@@ -1804,6 +1881,162 @@ mod tests {
         } else {
             buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
         }
+    }
+
+    /// Simetrik süzgeç: dış katsayılar `t`, merkez `m`.
+    fn simetrik(t: [i16; 3], m: i16) -> [i16; 8] {
+        [t[0], t[1], t[2], m, t[2], t[1], t[0], 0]
+    }
+
+    /// Hızlı ve genel Wiener çekirdekleri, `i64` ile yazılmış tanımın aynısını üretir; katsayılar
+    /// ve pikseller sınır değerleri de alır.
+    fn wiener_cekirdek_tanimla_ayni<const BPC: u32>() {
+        let mut rng = Rng(0x5157_494E_4552_0000 + u64::from(BPC));
+        let bpp = if BPC == 8 { 1 } else { 2 };
+        let ust_piksel = (1i32 << BPC) - 1;
+        let dis = [
+            [64i16, 0, 0],
+            [0, 0, 64],
+            [-64, 0, 0],
+            [0, -64, 64],
+            [-5, -23, -17],
+            [10, 8, 46],
+            [-5, -23, 46],
+            [10, -23, -17],
+        ];
+        for tur in 0..600 {
+            let t = if tur < 200 {
+                dis[tur % dis.len()]
+            } else {
+                [
+                    rng.range(-5, 10) as i16,
+                    rng.range(-23, 8) as i16,
+                    rng.range(-17, 46) as i16,
+                ]
+            };
+            // Yatay merkez 8 bitte `+ 128` ayrı tutulur: `[−128, 128]`.
+            let ek = if BPC == 8 { 0 } else { 128 };
+            let merkez = match tur % 4 {
+                0 => ek - 128,
+                1 => ek + 128,
+                _ => (ek - 2 * (t[0] + t[1] + t[2])).clamp(-128, ek + 128),
+            };
+            let fh = simetrik(t, merkez);
+            let fv = simetrik(t, merkez + 128 - ek);
+            assert!(wiener_hizli::<BPC>(&[fh, fv]), "{fh:?} {fv:?}");
+
+            let w = 1 + rng.below(70) as usize;
+            let piksel: Vec<i32> = (0..w + 6)
+                .map(|_| match rng.below(4) {
+                    0 => 0,
+                    1 => ust_piksel,
+                    _ => rng.range(0, ust_piksel),
+                })
+                .collect();
+            let mut s = vec![0u8; (w + 6) * bpp];
+            for (x, &v) in piksel.iter().enumerate() {
+                put_px(&mut s, x * bpp, bpp, v as u16);
+            }
+            let kayma = if BPC == 12 { 5 } else { 3 };
+            let bekle: Vec<i32> = (0..w)
+                .map(|x| {
+                    let mut t = 1i64 << (BPC + 6);
+                    if BPC == 8 {
+                        t += i64::from(piksel[x + 3]) * 128;
+                    }
+                    for k in 0..7 {
+                        t += i64::from(piksel[x + k]) * i64::from(fh[k]);
+                    }
+                    let ust = (1i64 << (BPC + 8 - kayma)) - 1;
+                    ((t + (1 << (kayma - 1))) >> kayma).clamp(0, ust) as i32 - ara_merkez(BPC)
+                })
+                .collect();
+            let mut hizli = vec![0i16; w];
+            let mut genel = vec![0i16; w];
+            wiener_h_cekirdek::<BPC, true>(&mut hizli, &s, &fh);
+            wiener_h_cekirdek::<BPC, false>(&mut genel, &s, &fh);
+            for x in 0..w {
+                assert_eq!(i32::from(hizli[x]), bekle[x], "yatay hızlı {fh:?} x={x}");
+                assert_eq!(i32::from(genel[x]), bekle[x], "yatay genel {fh:?} x={x}");
+            }
+
+            let ara_ust = (1i32 << (BPC + 8 - kayma)) - 1;
+            let satirlar: [Vec<i16>; 7] = core::array::from_fn(|_| {
+                (0..w)
+                    .map(|_| {
+                        let v = match rng.below(4) {
+                            0 => 0,
+                            1 => ara_ust,
+                            _ => rng.range(0, ara_ust),
+                        };
+                        (v - ara_merkez(BPC)) as i16
+                    })
+                    .collect()
+            });
+            let r: [&[i16]; 7] = core::array::from_fn(|k| &satirlar[k][..]);
+            let (bit, yuvarla, ofset) = wiener_v_params(BPC);
+            let mut hizli = vec![0u8; w * bpp];
+            let mut genel = vec![0u8; w * bpp];
+            wiener_v_cekirdek::<BPC, true>(&mut hizli, r, &fv);
+            wiener_v_cekirdek::<BPC, false>(&mut genel, r, &fv);
+            let mut bekle = vec![0u8; w * bpp];
+            for x in 0..w {
+                let mut t = i64::from(yuvarla) - i64::from(ofset);
+                for k in 0..7 {
+                    t += i64::from(i32::from(r[k][x]) + ara_merkez(BPC)) * i64::from(fv[k]);
+                }
+                let v = (t >> bit).clamp(0, i64::from(ust_piksel));
+                put_px(&mut bekle, x * bpp, bpp, v as u16);
+            }
+            assert_eq!(hizli, bekle, "dikey hızlı {fv:?}");
+            assert_eq!(genel, bekle, "dikey genel {fv:?}");
+        }
+    }
+
+    #[test]
+    fn wiener_cekirdekleri_tanimla_ayni() {
+        wiener_cekirdek_tanimla_ayni::<8>();
+        wiener_cekirdek_tanimla_ayni::<10>();
+        wiener_cekirdek_tanimla_ayni::<12>();
+    }
+
+    /// Bit akışının üretebildiği uç süzgeçler hızlı yola uygundur; simetrik olmayan ya da sınırı
+    /// aşan süzgeç genel yola gider.
+    #[test]
+    fn wiener_hizli_yol_sinirlari() {
+        for f0 in [-5i16, 0, 10] {
+            for f1 in [-23i16, 0, 8] {
+                for f2 in [-17i16, 0, 46] {
+                    let m = -2 * (f0 + f1 + f2);
+                    let fv = simetrik([f0, f1, f2], 128 + m);
+                    assert!(wiener_hizli::<8>(&[simetrik([f0, f1, f2], m), fv]));
+                    assert!(wiener_hizli::<10>(&[fv, fv]));
+                    assert!(wiener_hizli::<12>(&[fv, fv]));
+                }
+            }
+        }
+        let iyi = simetrik([3, -7, 15], 106);
+        assert!(wiener_hizli::<8>(&[iyi, iyi]));
+        for k in [0, 1, 2, 4, 5, 6] {
+            let mut f = iyi;
+            f[k] += 1;
+            assert!(!wiener_hizli::<8>(&[f, iyi]), "yatay {k}");
+            assert!(!wiener_hizli::<10>(&[iyi, f]), "dikey {k}");
+        }
+        let kotu = [
+            simetrik([33, 0, 32], 0),
+            simetrik([0, -33, -32], 0),
+            simetrik([0, 0, 0], 257),
+            simetrik([0, 0, 0], -129),
+        ];
+        for f in kotu {
+            assert!(!wiener_hizli::<10>(&[f, iyi]), "{f:?}");
+            assert!(!wiener_hizli::<10>(&[iyi, f]), "{f:?}");
+        }
+        // 8 bitte yatay merkeze ayrıca 128 eklenir.
+        let ust = simetrik([0, 0, 0], 129);
+        assert!(!wiener_hizli::<8>(&[ust, iyi]));
+        assert!(wiener_hizli::<10>(&[ust, iyi]));
     }
 
     /// Beş çekirdek: (ad, işlev, uzanım, 5 dokunuş mu, SGR mi).
