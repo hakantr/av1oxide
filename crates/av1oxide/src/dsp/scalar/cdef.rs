@@ -562,6 +562,8 @@ fn satirlar16<const BPC: u32, const W: usize, const PRI: bool, const SEC: bool>(
             [merkez; 8]
         };
         let mut deger = [0i16; W];
+        let mut alt = [0i16; W];
+        let mut ust = [0i16; W];
         for x in 0..W {
             let c = merkez[x];
             // Dokunuşlar döngüsüz yazılır; toplam ağırlık gruplarıyla, kırpma sınırları ağaç
@@ -592,14 +594,22 @@ fn satirlar16<const BPC: u32, const W: usize, const PRI: bool, const SEC: bool>(
                     .wrapping_add(k(6).wrapping_add(k(7)));
                 t = t.wrapping_add(ilk.wrapping_mul(2)).wrapping_add(ikinci);
             }
-            let v = c + ((t - i16::from(t < 0) + 8) >> 4);
-            // Yalnız iki güç birlikte sıfırdan farklıyken komşuların [min, max] aralığına kırpılır.
-            deger[x] = if PRI && SEC {
-                let (alt, ust) = kirpma_siniri(c, &vp, &vs);
-                v.max(alt as i16).min(ust)
-            } else {
-                v
-            };
+            deger[x] = c + ((t - i16::from(t < 0) + 8) >> 4);
+            if PRI && SEC {
+                let (a, u) = kirpma_siniri(c, &vp, &vs);
+                (alt[x], ust[x]) = (a as i16, u);
+            }
+        }
+        // Yalnız iki güç birlikte sıfırdan farklıyken komşuların [min, max] aralığına kırpılır.
+        // Kırpma ayrı döngüdedir: değer sınırlardan çok daha derin bir bağımlılık zincirinin
+        // sonundadır; aynı döngüde x86 cmov dönüştürücüsü iki seçimi de dala çeviriyor, dallar
+        // gürültülü içerikte yanılıyordu (S0 test36876: süzgeçteki yanlış tahminlerin %95'i).
+        // Burada üç işlenen de bellekten gelir, derinlikleri eşittir. Vektörlü derlemede diziler
+        // yazmaçta kalır, iki döngü aynı koda iner.
+        if PRI && SEC {
+            for ((d, &a), &u) in deger.iter_mut().zip(&alt).zip(&ust) {
+                *d = (*d).max(a).min(u);
+            }
         }
         let satir = &mut dst[y * stride..][..W * bpp];
         if BPC == 8 {
