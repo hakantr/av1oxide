@@ -37,7 +37,7 @@ use core::arch::x86_64::{
 };
 use core::arch::x86_64::{
     _MM_HINT_T0, _mm_cvtsi32_si128, _mm_prefetch, _mm512_add_epi16, _mm512_castsi512_si256,
-    _mm512_dpbusd_epi32, _mm512_dpwssd_epi32, _mm512_max_epi16, _mm512_min_epi16,
+    _mm512_dpbusd_epi32, _mm512_dpwssds_epi32, _mm512_max_epi16, _mm512_min_epi16,
     _mm512_packus_epi16, _mm512_permutexvar_epi8,
 };
 
@@ -539,7 +539,7 @@ fn wiener_filter_v_row_avx512(
 
 /// Simetrik dikey süzgeç (AV1'de her zaman; dav1d `.hv` yöntemi): simetrik
 /// satır çiftleri önce toplanır (`r0 + r6`, `r1 + r5`, `r2 + r4`; ara değerler
-/// `[0, 8191]` olduğundan i16'ya sığar), her iki dokunuş tek `vpdpwssd`.
+/// `[0, 8191]` olduğundan i16'ya sığar), her iki dokunuş tek `vpdpwssds`.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vnni")]
 #[inline]
 fn wiener_filter_v_row_simetrik(
@@ -561,13 +561,13 @@ fn wiener_filter_v_row_simetrik(
         let s15 = _mm512_add_epi16(ld(1), ld(5));
         let s24 = _mm512_add_epi16(ld(2), ld(4));
         let v3 = ld(3);
-        let lo = _mm512_dpwssd_epi32(
-            _mm512_dpwssd_epi32(bias, _mm512_unpacklo_epi16(s06, s15), k01),
+        let lo = _mm512_dpwssds_epi32(
+            _mm512_dpwssds_epi32(bias, _mm512_unpacklo_epi16(s06, s15), k01),
             _mm512_unpacklo_epi16(s24, v3),
             k23,
         );
-        let hi = _mm512_dpwssd_epi32(
-            _mm512_dpwssd_epi32(bias, _mm512_unpackhi_epi16(s06, s15), k01),
+        let hi = _mm512_dpwssds_epi32(
+            _mm512_dpwssds_epi32(bias, _mm512_unpackhi_epi16(s06, s15), k01),
             _mm512_unpackhi_epi16(s24, v3),
             k23,
         );

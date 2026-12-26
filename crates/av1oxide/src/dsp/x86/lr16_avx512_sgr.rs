@@ -11,6 +11,9 @@
 //! Kaynak satır `pad` tamponuna kopyalanmaz: iç parçalar doğrudan satırdan
 //! (5 hizasız 64 baytlık yükleme), sol/sağ kenar parçaları maskeli yükleme ve
 //! `vpermt2w` ile kurulur.
+//!
+//! `vpdpwssds`: bölünmeyen çarpım-toplam (bkz. [`super::lr_avx512_wiener`]). En büyük
+//! toplam `25·4095²` < 2²⁹, doygunluğa ulaşılmaz.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
@@ -18,7 +21,7 @@
 use core::arch::x86_64::{
     __m512i, _mm512_add_epi16, _mm512_add_epi32, _mm512_adds_epu16, _mm512_andnot_si512,
     _mm512_avg_epu16, _mm512_castsi256_si512, _mm512_castsi512_si256, _mm512_cvtepu16_epi32,
-    _mm512_cvtsepi32_epi16, _mm512_dpwssd_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
+    _mm512_cvtsepi32_epi16, _mm512_dpwssds_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
     _mm512_madd_epi16, _mm512_mask_alignr_epi8, _mm512_mask_blend_epi8, _mm512_max_epi16,
     _mm512_min_epi16, _mm512_min_epi32, _mm512_movepi8_mask, _mm512_mulhrs_epi16,
     _mm512_mullo_epi32, _mm512_packs_epi32, _mm512_permutex2var_epi8, _mm512_permutex2var_epi16,
@@ -270,8 +273,8 @@ pub(crate) fn kare_cift(q: (__m512i, __m512i), a: __m512i, b: __m512i) -> (__m51
     let lo = _mm512_unpacklo_epi16(a, b);
     let hi = _mm512_unpackhi_epi16(a, b);
     (
-        _mm512_dpwssd_epi32(q.0, lo, lo),
-        _mm512_dpwssd_epi32(q.1, hi, hi),
+        _mm512_dpwssds_epi32(q.0, lo, lo),
+        _mm512_dpwssds_epi32(q.1, hi, hi),
     )
 }
 
@@ -397,11 +400,11 @@ pub(crate) fn ab_hesapla2<const N: i32, const OBX: i32>(
     let a_hi = _mm512_srli_epi32::<4>(_mm512_add_epi32(q_hi, r8));
     // −p = b² − a·n (p ≥ 0 için ≤ 0): p'nin sıfıra kırpılması −p'nin 0 ile en küçüğü.
     let np_lo = _mm512_min_epi32(
-        _mm512_dpwssd_epi32(_mm512_mullo_epi32(a_lo, nn), bs_lo, bs_lo),
+        _mm512_dpwssds_epi32(_mm512_mullo_epi32(a_lo, nn), bs_lo, bs_lo),
         z,
     );
     let np_hi = _mm512_min_epi32(
-        _mm512_dpwssd_epi32(_mm512_mullo_epi32(a_hi, nn), bs_hi, bs_hi),
+        _mm512_dpwssds_epi32(_mm512_mullo_epi32(a_hi, nn), bs_hi, bs_hi),
         z,
     );
     let ps_lo = _mm512_mullo_epi32(np_lo, nsv);
@@ -461,11 +464,11 @@ pub(crate) fn ab_hesapla12<const N: i32, const OBX: i32>(
     let a_lo = _mm512_srli_epi32::<8>(_mm512_add_epi32(q_lo, r128));
     let a_hi = _mm512_srli_epi32::<8>(_mm512_add_epi32(q_hi, r128));
     let np_lo = _mm512_min_epi32(
-        _mm512_dpwssd_epi32(_mm512_mullo_epi32(a_lo, nn), bs_lo, bs_lo),
+        _mm512_dpwssds_epi32(_mm512_mullo_epi32(a_lo, nn), bs_lo, bs_lo),
         z,
     );
     let np_hi = _mm512_min_epi32(
-        _mm512_dpwssd_epi32(_mm512_mullo_epi32(a_hi, nn), bs_hi, bs_hi),
+        _mm512_dpwssds_epi32(_mm512_mullo_epi32(a_hi, nn), bs_hi, bs_hi),
         z,
     );
     let ps_lo = _mm512_mullo_epi32(np_lo, nsv);

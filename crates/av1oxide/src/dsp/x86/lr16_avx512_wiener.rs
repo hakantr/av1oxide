@@ -6,12 +6,15 @@
 //! dikey süzgece girer), halka yuva dizinleri yazmaçta, kaynak satır `pad`
 //! tamponuna kopyalanmadan doğrudan (yedi hizasız yükleme), kenarlar maskeli
 //! yükleme + `vpermt2w` ile. 5 dokunuşlu süzgeç `f0 = f6 = 0` olan 7 dokunuşludur.
+//!
+//! `vpdpwssds`: bölünmeyen çarpım-toplam (bkz. [`super::lr_avx512_wiener`]). Ağırlıkların
+//! mutlak toplamı en çok 308, girdiler `i16`: `|toplam| < 2²⁴`, doygunluğa ulaşılmaz.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
 
 use core::arch::x86_64::{
-    __m512i, _mm512_add_epi16, _mm512_add_epi32, _mm512_dpwssd_epi32, _mm512_madd_epi16,
+    __m512i, _mm512_add_epi16, _mm512_add_epi32, _mm512_dpwssds_epi32, _mm512_madd_epi16,
     _mm512_max_epi16, _mm512_min_epi16, _mm512_packs_epi32, _mm512_set1_epi16, _mm512_set1_epi32,
     _mm512_setzero_si512, _mm512_srai_epi16, _mm512_srai_epi32, _mm512_unpackhi_epi16,
     _mm512_unpacklo_epi16,
@@ -122,34 +125,34 @@ fn yatay32<const SIM: bool>(t: &[__m512i; 7], c: &Sabit) -> __m512i {
         let s15 = _mm512_add_epi16(t[1], t[5]);
         let s24 = _mm512_add_epi16(t[2], t[4]);
         (
-            _mm512_dpwssd_epi32(
-                _mm512_dpwssd_epi32(c.hbase, _mm512_unpacklo_epi16(s06, s15), c.f01),
+            _mm512_dpwssds_epi32(
+                _mm512_dpwssds_epi32(c.hbase, _mm512_unpacklo_epi16(s06, s15), c.f01),
                 _mm512_unpacklo_epi16(s24, t[3]),
                 c.f23,
             ),
-            _mm512_dpwssd_epi32(
-                _mm512_dpwssd_epi32(c.hbase, _mm512_unpackhi_epi16(s06, s15), c.f01),
+            _mm512_dpwssds_epi32(
+                _mm512_dpwssds_epi32(c.hbase, _mm512_unpackhi_epi16(s06, s15), c.f01),
                 _mm512_unpackhi_epi16(s24, t[3]),
                 c.f23,
             ),
         )
     } else {
-        let a_lo = _mm512_dpwssd_epi32(
-            _mm512_dpwssd_epi32(c.hbase, _mm512_unpacklo_epi16(t[2], t[3]), c.f23),
+        let a_lo = _mm512_dpwssds_epi32(
+            _mm512_dpwssds_epi32(c.hbase, _mm512_unpacklo_epi16(t[2], t[3]), c.f23),
             _mm512_unpacklo_epi16(t[4], t[5]),
             c.f45,
         );
-        let b_lo = _mm512_dpwssd_epi32(
+        let b_lo = _mm512_dpwssds_epi32(
             _mm512_madd_epi16(_mm512_unpacklo_epi16(t[0], t[1]), c.f01),
             _mm512_unpacklo_epi16(t[6], z),
             c.f6z,
         );
-        let a_hi = _mm512_dpwssd_epi32(
-            _mm512_dpwssd_epi32(c.hbase, _mm512_unpackhi_epi16(t[2], t[3]), c.f23),
+        let a_hi = _mm512_dpwssds_epi32(
+            _mm512_dpwssds_epi32(c.hbase, _mm512_unpackhi_epi16(t[2], t[3]), c.f23),
             _mm512_unpackhi_epi16(t[4], t[5]),
             c.f45,
         );
-        let b_hi = _mm512_dpwssd_epi32(
+        let b_hi = _mm512_dpwssds_epi32(
             _mm512_madd_epi16(_mm512_unpackhi_epi16(t[0], t[1]), c.f01),
             _mm512_unpackhi_epi16(t[6], z),
             c.f6z,
@@ -177,34 +180,34 @@ fn dikey32<const SIM: bool>(r: [__m512i; 7], c: &Sabit) -> __m512i {
         let s15 = _mm512_add_epi16(r[1], r[5]);
         let s24 = _mm512_add_epi16(r[2], r[4]);
         (
-            _mm512_dpwssd_epi32(
-                _mm512_dpwssd_epi32(c.vbase, _mm512_unpacklo_epi16(s06, s15), c.g01),
+            _mm512_dpwssds_epi32(
+                _mm512_dpwssds_epi32(c.vbase, _mm512_unpacklo_epi16(s06, s15), c.g01),
                 _mm512_unpacklo_epi16(s24, r[3]),
                 c.g23,
             ),
-            _mm512_dpwssd_epi32(
-                _mm512_dpwssd_epi32(c.vbase, _mm512_unpackhi_epi16(s06, s15), c.g01),
+            _mm512_dpwssds_epi32(
+                _mm512_dpwssds_epi32(c.vbase, _mm512_unpackhi_epi16(s06, s15), c.g01),
                 _mm512_unpackhi_epi16(s24, r[3]),
                 c.g23,
             ),
         )
     } else {
-        let a_lo = _mm512_dpwssd_epi32(
-            _mm512_dpwssd_epi32(c.vbase, _mm512_unpacklo_epi16(r[2], r[3]), c.g23),
+        let a_lo = _mm512_dpwssds_epi32(
+            _mm512_dpwssds_epi32(c.vbase, _mm512_unpacklo_epi16(r[2], r[3]), c.g23),
             _mm512_unpacklo_epi16(r[4], r[5]),
             c.g45,
         );
-        let b_lo = _mm512_dpwssd_epi32(
+        let b_lo = _mm512_dpwssds_epi32(
             _mm512_madd_epi16(_mm512_unpacklo_epi16(r[0], r[1]), c.g01),
             _mm512_unpacklo_epi16(r[6], z),
             c.g6z,
         );
-        let a_hi = _mm512_dpwssd_epi32(
-            _mm512_dpwssd_epi32(c.vbase, _mm512_unpackhi_epi16(r[2], r[3]), c.g23),
+        let a_hi = _mm512_dpwssds_epi32(
+            _mm512_dpwssds_epi32(c.vbase, _mm512_unpackhi_epi16(r[2], r[3]), c.g23),
             _mm512_unpackhi_epi16(r[4], r[5]),
             c.g45,
         );
-        let b_hi = _mm512_dpwssd_epi32(
+        let b_hi = _mm512_dpwssds_epi32(
             _mm512_madd_epi16(_mm512_unpackhi_epi16(r[0], r[1]), c.g01),
             _mm512_unpackhi_epi16(r[6], z),
             c.g6z,

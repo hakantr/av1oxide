@@ -13,6 +13,9 @@
 //!   iç parçalar doğrudan satırdan okunur, yalnız sol/sağ kenar parçaları
 //!   maskeli yükleme ve `vpermb` ile kurulur.
 //!
+//! `vpdpwssds`: bölünmeyen çarpım-toplam (bkz. [`super::lr_avx512_wiener`]). En büyük
+//! toplam `25·25·255²` < 2²⁶, doygunluğa ulaşılmaz.
+//!
 //! Bellek güvenliği: tüm yükleme/saklamalar `mem` sarmalayıcılarıyla yapılır;
 //! `lr_sozlesmesi` dışındaki girdi bu çekirdeklere hiç ulaşmaz.
 
@@ -23,7 +26,7 @@ use core::arch::x86_64::{
     __m256i, __m512i, _mm256_extracti128_si256, _mm512_add_epi16, _mm512_add_epi32,
     _mm512_adds_epu16, _mm512_and_si512, _mm512_andnot_si512, _mm512_castsi256_si512,
     _mm512_castsi512_si256, _mm512_cvtepu8_epi16, _mm512_cvtepu8_epi32, _mm512_cvtsepi32_epi16,
-    _mm512_cvtusepi16_epi8, _mm512_dpwssd_epi32, _mm512_inserti64x4, _mm512_madd_epi16,
+    _mm512_cvtusepi16_epi8, _mm512_dpwssds_epi32, _mm512_inserti64x4, _mm512_madd_epi16,
     _mm512_mask_alignr_epi8, _mm512_mask_blend_epi8, _mm512_max_epi16, _mm512_movepi8_mask,
     _mm512_mullo_epi16, _mm512_mullo_epi32, _mm512_permutex2var_epi8, _mm512_permutex2var_epi32,
     _mm512_permutexvar_epi8, _mm512_set1_epi8, _mm512_set1_epi32, _mm512_setzero_si512,
@@ -256,8 +259,8 @@ pub(crate) fn box3_h(a: __m512i, b: __m512i, c: __m512i) -> (__m512i, __m512i, _
     let m = _mm512_mullo_epi16(b, b);
     let ac_lo = _mm512_unpacklo_epi16(a, c);
     let ac_hi = _mm512_unpackhi_epi16(a, c);
-    let q_lo = _mm512_dpwssd_epi32(_mm512_unpacklo_epi16(m, z), ac_lo, ac_lo);
-    let q_hi = _mm512_dpwssd_epi32(_mm512_unpackhi_epi16(m, z), ac_hi, ac_hi);
+    let q_lo = _mm512_dpwssds_epi32(_mm512_unpacklo_epi16(m, z), ac_lo, ac_lo);
+    let q_hi = _mm512_dpwssds_epi32(_mm512_unpackhi_epi16(m, z), ac_hi, ac_hi);
     (s, q_lo, q_hi)
 }
 
@@ -301,13 +304,13 @@ pub(crate) fn box5_h(t: &[__m512i; 5]) -> (__m512i, __m512i, __m512i) {
     let a_hi = _mm512_unpackhi_epi16(t[0], t[4]);
     let b_lo = _mm512_unpacklo_epi16(t[1], t[3]);
     let b_hi = _mm512_unpackhi_epi16(t[1], t[3]);
-    let q_lo = _mm512_dpwssd_epi32(
-        _mm512_dpwssd_epi32(_mm512_unpacklo_epi16(m, z), a_lo, a_lo),
+    let q_lo = _mm512_dpwssds_epi32(
+        _mm512_dpwssds_epi32(_mm512_unpacklo_epi16(m, z), a_lo, a_lo),
         b_lo,
         b_lo,
     );
-    let q_hi = _mm512_dpwssd_epi32(
-        _mm512_dpwssd_epi32(_mm512_unpackhi_epi16(m, z), a_hi, a_hi),
+    let q_hi = _mm512_dpwssds_epi32(
+        _mm512_dpwssds_epi32(_mm512_unpackhi_epi16(m, z), a_hi, a_hi),
         b_hi,
         b_hi,
     );
@@ -362,10 +365,10 @@ macro_rules! h35_satir_m {
             let a13_hi = _mm512_unpackhi_epi16(t[1], t[3]);
             let a04_lo = _mm512_unpacklo_epi16(t[0], t[4]);
             let a04_hi = _mm512_unpackhi_epi16(t[0], t[4]);
-            let q3_lo = _mm512_dpwssd_epi32(_mm512_unpacklo_epi16(m, z), a13_lo, a13_lo);
-            let q3_hi = _mm512_dpwssd_epi32(_mm512_unpackhi_epi16(m, z), a13_hi, a13_hi);
-            let q5_lo = _mm512_dpwssd_epi32(q3_lo, a04_lo, a04_lo);
-            let q5_hi = _mm512_dpwssd_epi32(q3_hi, a04_hi, a04_hi);
+            let q3_lo = _mm512_dpwssds_epi32(_mm512_unpacklo_epi16(m, z), a13_lo, a13_lo);
+            let q3_hi = _mm512_dpwssds_epi32(_mm512_unpackhi_epi16(m, z), a13_hi, a13_hi);
+            let q5_lo = _mm512_dpwssds_epi32(q3_lo, a04_lo, a04_lo);
+            let q5_hi = _mm512_dpwssds_epi32(q3_hi, a04_hi, a04_hi);
             mem::store_i16x32(mem::chunk_mut::<i16, 32>(&mut s3.s[r3].0, 32 * k), sum3);
             mem::store_i32x16(mem::chunk_mut::<i32, 16>(&mut s3.q[r3].0, 32 * k), q3_lo);
             mem::store_i32x16(
@@ -434,11 +437,11 @@ pub(crate) fn ab_paketle2<const N: i32, const BHI: bool>(
     };
     let nn = _mm512_set1_epi32(-N);
     let ps_lo = _mm512_mullo_epi32(
-        _mm512_dpwssd_epi32(_mm512_mullo_epi32(q_lo, nn), b_lo, b_lo),
+        _mm512_dpwssds_epi32(_mm512_mullo_epi32(q_lo, nn), b_lo, b_lo),
         nsv,
     );
     let ps_hi = _mm512_mullo_epi32(
-        _mm512_dpwssd_epi32(_mm512_mullo_epi32(q_hi, nn), b_hi, b_hi),
+        _mm512_dpwssds_epi32(_mm512_mullo_epi32(q_hi, nn), b_hi, b_hi),
         nsv,
     );
     let m = _mm512_mask_alignr_epi8::<2>(ps_hi, 0x3333_3333_3333_3333, ps_lo, ps_lo);

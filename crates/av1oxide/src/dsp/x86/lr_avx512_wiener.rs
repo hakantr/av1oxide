@@ -3,10 +3,14 @@
 //! **Şerit düzeni:** blok 32 sütunluk şeritlere bölünür; her şerit yukarıdan aşağıya
 //! yürür. Yeni kaynak satırın yatay süzgeci (`vpermb` + `vpdpbusd`) yazmaçta üretilir,
 //! yedi yazmaçlık pencere (adlar yedi adımda döner; bellek halkası yok) ile dikey
-//! süzgece girer (`vpdpwssd`, ağırlıklar 32 ile ölçekli: sonuç dword'ün üst sözcüğü,
+//! süzgece girer (`vpdpwssds`, ağırlıklar 32 ile ölçekli: sonuç dword'ün üst sözcüğü,
 //! `vpackuswb` + `vpsrlw` + `vpmovwb`). Çıktı yerinde yazıldığından şeridin son üç
 //! kaynak piksel sütunu (sonraki şeridin sol komşuları) yazılmadan önce `carry`ye saklanır.
 //! Sol/sağ kenar parçaları maskeli yükleme, `vpermt2b` ve `vpblendmb` ile kurulur.
+//!
+//! Çarpım-toplam doygunluklu biçimle (`vpdpwssds`) yazılır: genel x86-64 hedefinde LLVM
+//! doygunluksuz `vpdpwssd` zincirini `vpmaddwd` + `vpaddd` çiftine böler. Doygunluğa
+//! hiç ulaşılmaz: `WienerK::yeni`nin kabul ettiği her ağırlıkta `|toplam| < 2³⁰`.
 //!
 //! Yatay dokunuşlar `i8`'e sığmazsa, dikey süzgeç simetrik değilse ya da `h` şerit
 //! sınırını aşarsa çağıran eski genel yola düşer ([`WienerK::yeni`] `None`).
@@ -16,7 +20,7 @@
 
 use core::arch::x86_64::{
     __m256i, __m512i, _mm512_add_epi16, _mm512_cvtepi16_epi8, _mm512_dpbusd_epi32,
-    _mm512_dpwssd_epi32, _mm512_mask_blend_epi8, _mm512_packs_epi32, _mm512_packus_epi16,
+    _mm512_dpwssds_epi32, _mm512_mask_blend_epi8, _mm512_packs_epi32, _mm512_packus_epi16,
     _mm512_permutex2var_epi8, _mm512_permutexvar_epi8, _mm512_set1_epi8, _mm512_set1_epi32,
     _mm512_setzero_si512, _mm512_srai_epi16, _mm512_srli_epi16, _mm512_unpackhi_epi16,
     _mm512_unpacklo_epi16,
@@ -143,13 +147,13 @@ fn dikey32(r: [__m512i; 7], c: &Sabit) -> core::arch::x86_64::__m256i {
     let s06 = _mm512_add_epi16(r[0], r[6]);
     let s15 = _mm512_add_epi16(r[1], r[5]);
     let s24 = _mm512_add_epi16(r[2], r[4]);
-    let lo = _mm512_dpwssd_epi32(
-        _mm512_dpwssd_epi32(c.vbias, _mm512_unpacklo_epi16(s24, r[3]), c.k23),
+    let lo = _mm512_dpwssds_epi32(
+        _mm512_dpwssds_epi32(c.vbias, _mm512_unpacklo_epi16(s24, r[3]), c.k23),
         _mm512_unpacklo_epi16(s06, s15),
         c.k01,
     );
-    let hi = _mm512_dpwssd_epi32(
-        _mm512_dpwssd_epi32(c.vbias, _mm512_unpackhi_epi16(s24, r[3]), c.k23),
+    let hi = _mm512_dpwssds_epi32(
+        _mm512_dpwssds_epi32(c.vbias, _mm512_unpackhi_epi16(s24, r[3]), c.k23),
         _mm512_unpackhi_epi16(s06, s15),
         c.k01,
     );
