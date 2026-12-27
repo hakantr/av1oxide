@@ -1592,35 +1592,52 @@ fn kaydir<T: Copy, const K: usize>(a: [T; K], n: usize, yeni: T) -> [T; K] {
 // Yollar (`w ≥ 32`)
 // ---------------------------------------------------------------------------
 
-/// Kopya: `put` satır başına 32/64 baytlık kopya, `prep` `vpmovzxbw` +
-/// `vpsllw 4` (32 piksel).
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+/// Kesirsiz yol: genişliği derleme zamanında sabitlenmiş gövdeye ([`kopya_sabit`]) dağıtır.
+#[target_feature(enable = "avx512f,avx512bw")]
 fn kopya<const PREP: bool>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize) {
-    let mut so = 3 * ss + 3;
+    debug_assert!(matches!(w, 32 | 64 | 128));
+    match w {
+        32 => kopya_sabit::<PREP, 32>(hd, src, ss, h),
+        64 => kopya_sabit::<PREP, 64>(hd, src, ss, h),
+        _ => kopya_sabit::<PREP, 128>(hd, src, ss, h),
+    }
+}
+
+/// `h` satır × `W` piksel: `put` olduğu gibi kopyalar, `prep` `piksel << 4` yazar. Satır başına
+/// tek uzunluk denetimi yapılır; satır içi erişimler sabit boylu diziler üzerindedir.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+fn kopya_sabit<const PREP: bool, const W: usize>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+) {
+    if h == 0 {
+        return;
+    }
+    let bas = 3 * ss + 3;
+    let satirlar = src[bas..bas + (h - 1) * ss + W].chunks(ss);
     if PREP {
-        for y in 0..h {
-            for x in (0..w).step_by(32) {
-                let v = _mm512_cvtepu8_epi16(load_u8x32(chunk(src, so + x)));
-                store_i16x32(chunk_mut(hd.tmp, y * w + x), _mm512_slli_epi16::<4>(v));
+        for (d, s) in hd.tmp.as_chunks_mut::<W>().0[..h].iter_mut().zip(satirlar) {
+            let s: &[u8; W] = s.first_chunk().expect("kaynak satırı W piksel");
+            for x in (0..W).step_by(32) {
+                let v = _mm512_cvtepu8_epi16(load_u8x32(chunk(s, x)));
+                store_i16x32(chunk_mut(d, x), _mm512_slli_epi16::<4>(v));
             }
-            so += ss;
         }
     } else {
         let ds = hd.ds;
-        let mut d = 0;
-        if w == 32 {
-            for _ in 0..h {
-                store_u8x32(chunk_mut(hd.dst, d), load_u8x32(chunk(src, so)));
-                so += ss;
-                d += ds;
-            }
-        } else {
-            for _ in 0..h {
-                for x in (0..w).step_by(64) {
-                    store_u8x64(chunk_mut(hd.dst, d + x), load_u8x64(chunk(src, so + x)));
+        let hedef = hd.dst[..(h - 1) * ds + W].chunks_mut(ds);
+        for (d, s) in hedef.zip(satirlar) {
+            let s: &[u8; W] = s.first_chunk().expect("kaynak satırı W piksel");
+            let d: &mut [u8; W] = d.first_chunk_mut().expect("hedef satırı W piksel");
+            if W == 32 {
+                store_u8x32(chunk_mut(d, 0), load_u8x32(chunk(s, 0)));
+            } else {
+                for x in (0..W).step_by(64) {
+                    store_u8x64(chunk_mut(d, x), load_u8x64(chunk(s, x)));
                 }
-                so += ss;
-                d += ds;
             }
         }
     }
