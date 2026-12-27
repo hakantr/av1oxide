@@ -126,7 +126,7 @@ fn kur(bpc: u32, d: u8, w: usize, h: usize, reach: usize, edges: LrEdgeFlags, to
         let ly = if row < 2 {
             row as i32 - 2
         } else {
-            (h + row - 6) as i32
+            h as i32 + row as i32 - 6
         };
         for x in 0..lsp {
             let r = sm64(&mut s);
@@ -176,8 +176,9 @@ fn kosu(
 
 // 64 / 65: dar birim kapasite kopyasının (`w <= 64`, satır `64 + 16`) sınırı; 80: kopya daha
 // geniş birimde seçilirse yetmediği bir genişlik (73 ..).
-const GENISLIK: [usize; 21] = [
-    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 31, 63, 64, 65, 80, 255, 384,
+const GENISLIK: [usize; 27] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13, 15, 16, 17, 23, 24, 26, 27, 31, 40, 43, 63, 64, 65, 80, 255,
+    384,
 ];
 const YUKSEKLIK: [usize; 6] = [1, 2, 3, 4, 9, 64];
 
