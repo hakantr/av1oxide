@@ -193,6 +193,18 @@ impl Yuvalar {
         self.0 = yeni | ((yeni & 7) << 18);
     }
 
+    /// `copy_within(1..6, 0); ptrs[5] = yuva`.
+    #[inline(always)]
+    pub(crate) fn ekle(&mut self, yuva: usize) {
+        self.0 = ((self.0 >> 3) & 0x7fff) | ((yuva as u32 & 7) << 15);
+    }
+
+    /// İlk altı girdinin göstermediği en küçük yuva (7 yuvada her zaman vardır).
+    #[inline(always)]
+    pub(crate) fn bos(self) -> usize {
+        (!self.canli_maske()).trailing_zeros() as usize
+    }
+
     #[inline(always)]
     pub(crate) fn dizi(a: &[usize; 6]) -> Self {
         let mut y = Yuvalar(0);

@@ -41,6 +41,7 @@ use crate::dsp::lr::{
     wiener_skaler_devret, wiener_sozlesmesi,
 };
 use crate::dsp::x86::lr_avx2_sgr::x_by_x8;
+use crate::dsp::x86::lr_avx512_wiener::Yuvalar;
 use crate::dsp::x86::mem;
 
 /// dav1d `REST_UNIT_STRIDE` (`390`) + 16'lı AVX2 adımı hizalama payı (`400`, 16'nın katı).
@@ -814,10 +815,9 @@ fn wiener_filter_v_rows_avx2<const BPC: u32, const TAP_IDX: usize>(
 }
 
 struct WienerStateAvx2 {
-    hor: [[i16; REST_UNIT_STRIDE]; 6],
-    tmp: [i16; REST_UNIT_STRIDE],
+    hor: [[i16; REST_UNIT_STRIDE]; 7],
     pad: [i16; PAD_CAP],
-    ptrs: [usize; 7],
+    ptrs: Yuvalar,
 }
 
 impl WienerStateAvx2 {
@@ -842,21 +842,21 @@ impl WienerStateAvx2 {
         p_row: usize,
         fv: &[i16; 8],
     ) {
-        let [p0, p1, p2, p3, p4, p5, _] = self.ptrs;
+        let p = self.ptrs;
         wiener_filter_v_rows_avx2::<BPC, TAP_IDX>(
             dst,
             p_row * c.stride,
             c.w,
-            &self.hor[p0],
-            &self.hor[p1],
-            &self.hor[p2],
-            &self.hor[p3],
-            &self.hor[p4],
-            &self.hor[p5],
-            &self.hor[p5],
+            &self.hor[p.al(0)],
+            &self.hor[p.al(1)],
+            &self.hor[p.al(2)],
+            &self.hor[p.al(3)],
+            &self.hor[p.al(4)],
+            &self.hor[p.al(5)],
+            &self.hor[p.al(5)],
             fv,
         );
-        self.ptrs.copy_within(1..6, 0);
+        self.ptrs.v_kaydir();
     }
 
     #[target_feature(enable = "avx2")]
@@ -869,24 +869,24 @@ impl WienerStateAvx2 {
         filter: &[[i16; 8]; 2],
     ) {
         c.stage_row(dst, row, 3, &mut self.pad);
-        wiener_filter_h_avx2::<BPC, TAP_IDX>(&mut self.tmp, &self.pad, &filter[0], c.w);
-        let [p0, p1, p2, p3, p4, p5, p6] = self.ptrs;
+        // İlk 6 girdi en çok 6 yuva kullanır; 7 yuvanın biri her zaman boştur.
+        let p = self.ptrs;
+        let bos = p.bos();
+        wiener_filter_h_avx2::<BPC, TAP_IDX>(&mut self.hor[bos], &self.pad, &filter[0], c.w);
         wiener_filter_v_rows_avx2::<BPC, TAP_IDX>(
             dst,
             p_row * c.stride,
             c.w,
-            &self.hor[p0],
-            &self.hor[p1],
-            &self.hor[p2],
-            &self.hor[p3],
-            &self.hor[p4],
-            &self.hor[p5],
-            &self.tmp,
+            &self.hor[p.al(0)],
+            &self.hor[p.al(1)],
+            &self.hor[p.al(2)],
+            &self.hor[p.al(3)],
+            &self.hor[p.al(4)],
+            &self.hor[p.al(5)],
+            &self.hor[bos],
             &filter[1],
         );
-        self.hor[p6][..c.w].copy_from_slice(&self.tmp[..c.w]);
-        self.ptrs.copy_within(1..7, 0);
-        self.ptrs[6] = self.ptrs[0];
+        self.ptrs.ekle(bos);
     }
 }
 
@@ -900,10 +900,9 @@ fn wiener_16bpc_avx2_giris<const BPC: u32, const TAP_IDX: usize>(
     let fh = &filter[0];
     let fv = &filter[1];
     let mut st = WienerStateAvx2 {
-        hor: [[0; REST_UNIT_STRIDE]; 6],
-        tmp: [0; REST_UNIT_STRIDE],
+        hor: [[0; REST_UNIT_STRIDE]; 7],
         pad: [0; PAD_CAP],
-        ptrs: [0; 7],
+        ptrs: Yuvalar(0),
     };
     let mut h = h;
     let mut src_row = 0usize;
@@ -911,7 +910,7 @@ fn wiener_16bpc_avx2_giris<const BPC: u32, const TAP_IDX: usize>(
 
     let tail: usize = 'akis: {
         if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
-            st.ptrs[..6].copy_from_slice(&[0, 0, 1, 2, 2, 2]);
+            st.ptrs = Yuvalar::dizi(&[0, 0, 1, 2, 2, 2]);
             st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Lpf(0), 0, fh);
             st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Lpf(1), 1, fh);
             st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 2, fh);
@@ -920,15 +919,15 @@ fn wiener_16bpc_avx2_giris<const BPC: u32, const TAP_IDX: usize>(
             if h == 0 {
                 break 'akis 1;
             }
-            st.ptrs[4] = 3;
-            st.ptrs[5] = 3;
+            st.ptrs.koy(4, 3);
+            st.ptrs.koy(5, 3);
             st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 3, fh);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 2;
             }
-            st.ptrs[5] = 4;
+            st.ptrs.koy(5, 4);
             st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 4, fh);
             src_row += 1;
             h -= 1;
@@ -936,29 +935,28 @@ fn wiener_16bpc_avx2_giris<const BPC: u32, const TAP_IDX: usize>(
                 break 'akis 3;
             }
         } else {
-            st.ptrs[..6].copy_from_slice(&[0; 6]);
+            st.ptrs = Yuvalar::dizi(&[0; 6]);
             st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 0, fh);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 1;
             }
-            st.ptrs[4] = 1;
-            st.ptrs[5] = 1;
+            st.ptrs.koy(4, 1);
+            st.ptrs.koy(5, 1);
             st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 1, fh);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 2;
             }
-            st.ptrs[5] = 2;
+            st.ptrs.koy(5, 2);
             st.filter_h::<BPC, TAP_IDX>(c, dst, RowRef::Main(src_row), 2, fh);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 3;
             }
-            st.ptrs[6] = 3;
             st.filter_hv::<BPC, TAP_IDX>(dst, c, p_row, RowRef::Main(src_row), filter);
             src_row += 1;
             p_row += 1;
@@ -966,7 +964,6 @@ fn wiener_16bpc_avx2_giris<const BPC: u32, const TAP_IDX: usize>(
             if h == 0 {
                 break 'akis 3;
             }
-            st.ptrs[6] = 4;
             st.filter_hv::<BPC, TAP_IDX>(dst, c, p_row, RowRef::Main(src_row), filter);
             src_row += 1;
             p_row += 1;
@@ -976,7 +973,6 @@ fn wiener_16bpc_avx2_giris<const BPC: u32, const TAP_IDX: usize>(
             }
         }
 
-        st.ptrs[6] = st.ptrs[5] + 1;
         loop {
             st.filter_hv::<BPC, TAP_IDX>(dst, c, p_row, RowRef::Main(src_row), filter);
             src_row += 1;

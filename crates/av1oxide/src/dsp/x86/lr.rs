@@ -42,6 +42,7 @@ use crate::dsp::lr::{
     wiener_skaler_devret, wiener_sozlesmesi,
 };
 use crate::dsp::x86::lr_avx2_sgr;
+use crate::dsp::x86::lr_avx512_wiener::Yuvalar;
 use crate::dsp::x86::lr_sse2::{HOR_STRIDE, LrCtx, RowRef};
 use crate::dsp::x86::mem;
 
@@ -497,7 +498,7 @@ fn wiener_v8_avx2<const FIVE_TAP: bool>(
 
 struct WienerAvx2State {
     hor: [[i16; HOR_STRIDE]; 7],
-    ptrs: [usize; 7],
+    ptrs: Yuvalar,
 }
 
 impl WienerAvx2State {
@@ -530,11 +531,17 @@ impl WienerAvx2State {
             c,
             p_row,
             [
-                &h[p[0]], &h[p[1]], &h[p[2]], &h[p[3]], &h[p[4]], &h[p[5]], &h[p[5]],
+                &h[p.al(0)],
+                &h[p.al(1)],
+                &h[p.al(2)],
+                &h[p.al(3)],
+                &h[p.al(4)],
+                &h[p.al(5)],
+                &h[p.al(5)],
             ],
             fv,
         );
-        self.ptrs.copy_within(1..6, 0);
+        self.ptrs.v_kaydir();
     }
 
     #[target_feature(enable = "avx2")]
@@ -547,9 +554,9 @@ impl WienerAvx2State {
         row: RowRef,
         filter: &[[i16; 8]; 2],
     ) {
-        // `ptrs[0..6]` en çok 6 yuva kullanır; 7 yuvanın biri her zaman boştur.
+        // İlk 6 girdi en çok 6 yuva kullanır; 7 yuvanın biri her zaman boştur.
         let p = self.ptrs;
-        let bos = (0..7).find(|s| !p[..6].contains(s)).unwrap_or(6);
+        let bos = p.bos();
         wiener_h8_avx2::<FIVE_TAP>(&mut self.hor[bos], c, dst, row, &filter[0]);
         let h = &self.hor;
         wiener_v8_avx2::<FIVE_TAP>(
@@ -557,12 +564,17 @@ impl WienerAvx2State {
             c,
             p_row,
             [
-                &h[p[0]], &h[p[1]], &h[p[2]], &h[p[3]], &h[p[4]], &h[p[5]], &h[bos],
+                &h[p.al(0)],
+                &h[p.al(1)],
+                &h[p.al(2)],
+                &h[p.al(3)],
+                &h[p.al(4)],
+                &h[p.al(5)],
+                &h[bos],
             ],
             &filter[1],
         );
-        self.ptrs.copy_within(1..6, 0);
-        self.ptrs[5] = bos;
+        self.ptrs.ekle(bos);
     }
 }
 
@@ -577,7 +589,7 @@ fn wiener_avx2_giris<const FIVE_TAP: bool>(
     let fv = &filter[1];
     let mut st = WienerAvx2State {
         hor: [[0; HOR_STRIDE]; 7],
-        ptrs: [0; 7],
+        ptrs: Yuvalar(0),
     };
     let mut h = h;
     let mut src_row = 0usize;
@@ -585,7 +597,7 @@ fn wiener_avx2_giris<const FIVE_TAP: bool>(
 
     let tail: usize = 'akis: {
         if c.edges.contains(LrEdgeFlags::HAVE_TOP) {
-            st.ptrs[..6].copy_from_slice(&[0, 0, 1, 2, 2, 2]);
+            st.ptrs = Yuvalar::dizi(&[0, 0, 1, 2, 2, 2]);
             st.filter_h::<FIVE_TAP>(c, dst, RowRef::Lpf(0), 0, fh);
             st.filter_h::<FIVE_TAP>(c, dst, RowRef::Lpf(1), 1, fh);
             st.filter_h::<FIVE_TAP>(c, dst, RowRef::Main(src_row), 2, fh);
@@ -594,15 +606,15 @@ fn wiener_avx2_giris<const FIVE_TAP: bool>(
             if h == 0 {
                 break 'akis 1;
             }
-            st.ptrs[4] = 3;
-            st.ptrs[5] = 3;
+            st.ptrs.koy(4, 3);
+            st.ptrs.koy(5, 3);
             st.filter_h::<FIVE_TAP>(c, dst, RowRef::Main(src_row), 3, fh);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 2;
             }
-            st.ptrs[5] = 4;
+            st.ptrs.koy(5, 4);
             st.filter_h::<FIVE_TAP>(c, dst, RowRef::Main(src_row), 4, fh);
             src_row += 1;
             h -= 1;
@@ -610,29 +622,28 @@ fn wiener_avx2_giris<const FIVE_TAP: bool>(
                 break 'akis 3;
             }
         } else {
-            st.ptrs[..6].copy_from_slice(&[0; 6]);
+            st.ptrs = Yuvalar::dizi(&[0; 6]);
             st.filter_h::<FIVE_TAP>(c, dst, RowRef::Main(src_row), 0, fh);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 1;
             }
-            st.ptrs[4] = 1;
-            st.ptrs[5] = 1;
+            st.ptrs.koy(4, 1);
+            st.ptrs.koy(5, 1);
             st.filter_h::<FIVE_TAP>(c, dst, RowRef::Main(src_row), 1, fh);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 2;
             }
-            st.ptrs[5] = 2;
+            st.ptrs.koy(5, 2);
             st.filter_h::<FIVE_TAP>(c, dst, RowRef::Main(src_row), 2, fh);
             src_row += 1;
             h -= 1;
             if h == 0 {
                 break 'akis 3;
             }
-            st.ptrs[6] = 3;
             st.filter_hv::<FIVE_TAP>(dst, c, p_row, RowRef::Main(src_row), filter);
             src_row += 1;
             p_row += 1;
@@ -640,7 +651,6 @@ fn wiener_avx2_giris<const FIVE_TAP: bool>(
             if h == 0 {
                 break 'akis 3;
             }
-            st.ptrs[6] = 4;
             st.filter_hv::<FIVE_TAP>(dst, c, p_row, RowRef::Main(src_row), filter);
             src_row += 1;
             p_row += 1;
@@ -650,7 +660,6 @@ fn wiener_avx2_giris<const FIVE_TAP: bool>(
             }
         }
 
-        st.ptrs[6] = st.ptrs[5] + 1;
         loop {
             st.filter_hv::<FIVE_TAP>(dst, c, p_row, RowRef::Main(src_row), filter);
             src_row += 1;
