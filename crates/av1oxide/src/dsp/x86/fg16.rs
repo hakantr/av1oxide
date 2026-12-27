@@ -225,9 +225,56 @@ fn luma_ort_16<const SUBX: usize, const SUBY: usize>(
     }
 }
 
+/// AR süzgecinin satır içi bağımlı kısmı: `g[x] = kırp((hazir[x] + Σ k[i]·g[x − LAG + i]) >> shift)`.
+///
+/// `hazir[x]`; üst satır katkısı, piksel `<< shift` ve yuvarlama payının toplamıdır. Piksel tam sayı
+/// katı olarak eklendiğinden sonuç `piksel + round2(toplam, shift)` ile aynıdır. `hazir` satırdan bir
+/// uzundur (son değeri kullanılmaz).
+///
+/// Bağımlılık zinciri kısa tutulur: iki ve üç geriden gelen terimler bir önceki turda `yari`da
+/// toplanır, zincirde yalnız hemen soldaki pikselin çarpımı, bir toplama ve kaydırma kalır. Son
+/// çıktılar dizi değil ayrı yerel değişkendir (dizi yığında kalıp yazma→yükleme iletimini bozuyordu);
+/// kırpma seyrek olduğundan dal olarak kalır (koşullu taşıma zinciri uzatır).
+#[inline(always)]
+fn ar_sirali<const LAG: usize>(
+    satir: &mut [i16],
+    hazir: &[i32],
+    k: [i32; LAG],
+    onceki: [i32; LAG],
+    shift: u32,
+    gmin: i32,
+    gmax: i32,
+) {
+    // `i` geriden sayılır: 1 = hemen soldaki.
+    let geri = |d: &[i32; LAG], i: usize| if i <= LAG { d[LAG - i] } else { 0 };
+    let (k1, k2, k3) = (geri(&k, 1), geri(&k, 2), geri(&k, 3));
+    let (mut g1, mut g2) = (geri(&onceki, 1), geri(&onceki, 2));
+    let Some((&ilk, sonraki)) = hazir.split_first() else {
+        return;
+    };
+    let mut yari = ilk + k2 * g2 + k3 * geri(&onceki, 3);
+    let aralik = (gmax - gmin) as u32;
+    for (p, &h) in satir.iter_mut().zip(sonraki) {
+        let mut g = (yari + k1 * g1) >> shift;
+        if (g - gmin) as u32 > aralik {
+            core::hint::cold_path();
+            g = g.clamp(gmin, gmax);
+        }
+        *p = g as i16;
+        yari = h;
+        if LAG >= 2 {
+            yari += k2 * g1;
+        }
+        if LAG >= 3 {
+            yari += k3 * g2;
+        }
+        (g2, g1) = (g1, g);
+    }
+}
+
 /// `LAG ∈ {1, 2, 3}` için AR süzgeci: üst satırların (`yy < y`) katkısını 16'lı
 /// AVX2 `_mm256_madd_epi16` şeritleriyle `ust` dizisine biriktirir, aynı satırın
-/// (`yy == y`) ardışık bağımlı `LAG` sol komşusunu skaler tamamlar.
+/// (`yy == y`) ardışık bağımlı `LAG` sol komşusunu [`ar_sirali`] tamamlar.
 #[target_feature(enable = "avx2")]
 #[inline]
 pub(super) fn ar_suz_lag_16<
@@ -250,6 +297,9 @@ pub(super) fn ar_suz_lag_16<
     let ust_sayisi = LAG * satir_gen;
     let x_son = W - AR_PAD;
     let mut ust = [0i32; GRAIN_WIDTH];
+    let k: [i32; LAG] = core::array::from_fn(|i| i32::from(coeffs[ust_sayisi + i]));
+    let yuvarla = _mm256_set1_epi32((1 << ar_shift) >> 1);
+    let kaydir = _mm_cvtsi32_si128(ar_shift as i32);
 
     for y in AR_PAD..H {
         let mut x0 = AR_PAD;
@@ -280,19 +330,26 @@ pub(super) fn ar_suz_lag_16<
             }
             let u0 = _mm256_permute2x128_si256::<0x20>(lo, hi);
             let u1 = _mm256_permute2x128_si256::<0x31>(lo, hi);
-            store_i32x8(chunk_mut(&mut ust, xb), u0);
-            store_i32x8(chunk_mut(&mut ust, xb + 8), u1);
+            let p = load_i16x16(chunk(&buf[y], xb));
+            let p0 = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(p));
+            let p1 = _mm256_cvtepi16_epi32(_mm256_extracti128_si256::<1>(p));
+            let p0 = _mm256_add_epi32(_mm256_sll_epi32(p0, kaydir), yuvarla);
+            let p1 = _mm256_add_epi32(_mm256_sll_epi32(p1, kaydir), yuvarla);
+            store_i32x8(chunk_mut(&mut ust, xb), _mm256_add_epi32(u0, p0));
+            store_i32x8(chunk_mut(&mut ust, xb + 8), _mm256_add_epi32(u1, p1));
             x0 = xb + 16;
         }
         let row = &mut buf[y];
-        for xx in AR_PAD..x_son {
-            let mut toplam = ust[xx];
-            for dx in 0..LAG {
-                toplam += i32::from(coeffs[ust_sayisi + dx]) * i32::from(row[xx - LAG + dx]);
-            }
-            let g = i32::from(row[xx]) + round2(toplam, ar_shift);
-            row[xx] = g.clamp(gmin, gmax) as i16;
-        }
+        let onceki: [i32; LAG] = core::array::from_fn(|i| i32::from(row[AR_PAD - LAG + i]));
+        ar_sirali(
+            &mut row[AR_PAD..x_son],
+            &ust[AR_PAD..=x_son],
+            k,
+            onceki,
+            ar_shift,
+            gmin,
+            gmax,
+        );
     }
 }
 
