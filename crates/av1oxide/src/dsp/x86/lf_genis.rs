@@ -16,18 +16,19 @@
 
 use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi8, _mm_and_si128, _mm_andnot_si128, _mm_cmpeq_epi8,
-    _mm_cvtsi64_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setr_epi8,
-    _mm_setzero_si128, _mm_shuffle_epi8, _mm_srli_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi32,
-    _mm_xor_si128, _mm256_add_epi16, _mm256_adds_epi8, _mm256_adds_epu8, _mm256_and_si256,
-    _mm256_andnot_si256, _mm256_avg_epu8, _mm256_blendv_epi8, _mm256_broadcastsi128_si256,
-    _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_extracti128_si256,
-    _mm256_inserti128_si256, _mm256_maddubs_epi16, _mm256_max_epu8, _mm256_min_epu8,
-    _mm256_mulhrs_epi16, _mm256_or_si256, _mm256_packus_epi16, _mm256_set1_epi8, _mm256_set1_epi16,
-    _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16,
-    _mm256_srli_epi16, _mm256_sub_epi8, _mm256_sub_epi16, _mm256_subs_epi8, _mm256_subs_epu8,
-    _mm256_testz_si256, _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32,
-    _mm256_unpackhi_epi64, _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
-    _mm256_unpacklo_epi64, _mm256_xor_si256,
+    _mm_cvtsi64_si128, _mm_cvtsi128_si64, _mm_min_epu8, _mm_or_si128, _mm_set_epi64x,
+    _mm_set1_epi8, _mm_set1_epi64x, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8,
+    _mm_srli_epi16, _mm_unpackhi_epi64, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm256_add_epi16,
+    _mm256_adds_epi8, _mm256_adds_epu8, _mm256_and_si256, _mm256_andnot_si256, _mm256_avg_epu8,
+    _mm256_blendv_epi8, _mm256_broadcastsi128_si256, _mm256_castsi128_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_extracti128_si256, _mm256_inserti128_si256,
+    _mm256_maddubs_epi16, _mm256_max_epu8, _mm256_min_epu8, _mm256_mulhrs_epi16, _mm256_or_si256,
+    _mm256_packus_epi16, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_setr_epi8,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_slli_epi16, _mm256_srli_epi16,
+    _mm256_sub_epi8, _mm256_sub_epi16, _mm256_subs_epi8, _mm256_subs_epu8, _mm256_testz_si256,
+    _mm256_unpackhi_epi8, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32, _mm256_unpackhi_epi64,
+    _mm256_unpacklo_epi8, _mm256_unpacklo_epi16, _mm256_unpacklo_epi32, _mm256_unpacklo_epi64,
+    _mm256_xor_si256,
 };
 
 use crate::dsp::lf::LimLut;
@@ -86,12 +87,9 @@ pub(super) fn birim_kur<const PLANE: usize>(
     t: &SeviyeTablo,
 ) -> BirimVek {
     let z = _mm_setzero_si128();
-    let hepsi = _mm_cmpeq_epi8(z, z);
-    let sec = _mm_setr_epi8(1, 2, 4, 8, 16, 32, 64, -128, 0, 0, 0, 0, 0, 0, 0, 0);
-    let bit = |b: u32| {
-        let v = _mm_set1_epi8(b as u8 as i8);
-        _mm_xor_si128(_mm_cmpeq_epi8(_mm_and_si128(v, sec), z), hepsi)
-    };
+    // Üst sekiz bayt alt sekizin kopyasıdır (kullanılmaz).
+    let sec = _mm_set1_epi64x(0x8040_2010_0804_0201_u64 as i64);
+    let bit = |b: u32| _mm_cmpeq_epi8(_mm_and_si128(_mm_set1_epi8(b as u8 as i8), sec), sec);
     let k = _mm_or_si128(
         _mm_or_si128(
             _mm_and_si128(bit(w[0]), _mm_set1_epi8(1)),
@@ -114,33 +112,41 @@ pub(super) fn birim_kur<const PLANE: usize>(
     }
     let kod = _mm_and_si128(k, gecerli);
     let hi = _mm_and_si128(_mm_srli_epi16::<4>(l), _mm_set1_epi8(0x0F));
-    let ara = |tab: &[u8; 64]| {
-        let mut r = z;
-        for q in 0..4 {
-            let tq = _mm_shuffle_epi8(mem::load_u8x16(mem::chunk::<u8, 16>(tab, 16 * q)), l);
-            r = _mm_or_si128(
-                r,
-                _mm_and_si128(tq, _mm_cmpeq_epi8(hi, _mm_set1_epi8(q as i8))),
-            );
-        }
-        r
+    // 64 baytlık tabloda arama, dört 16 baytlık dilim iki ymm'de: `l ^ 16·q` yalnız `q`.
+    // dilimde `< 16`'dır; doymalı `+ 0x70` ötekilerde bit 7'yi kurar ve `vpshufb` sıfır verir.
+    let ll = _mm256_broadcastsi128_si256(l);
+    let dizin = |a: i8, b: i8| {
+        let q = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(_mm_set1_epi8(a)),
+            _mm_set1_epi8(b),
+        );
+        _mm256_adds_epu8(_mm256_xor_si256(ll, q), _mm256_set1_epi8(0x70))
     };
-    let m3 = _mm_movemask_epi8(_mm_cmpeq_epi8(kod, _mm_set1_epi8(3))) & 0xFF;
-    let m2 = _mm_movemask_epi8(_mm_cmpeq_epi8(kod, _mm_set1_epi8(2))) & 0xFF;
-    let m0 = _mm_movemask_epi8(_mm_cmpeq_epi8(kod, z)) & 0xFF;
-    let en = if m3 != 0 {
+    let (d01, d23) = (dizin(0, 16), dizin(32, 48));
+    let ara = |tab: &[u8; 64]| {
+        let t01 = mem::load_u8x32(mem::chunk::<u8, 32>(tab, 0));
+        let t23 = mem::load_u8x32(mem::chunk::<u8, 32>(tab, 32));
+        _mm256_or_si256(_mm256_shuffle_epi8(t01, d01), _mm256_shuffle_epi8(t23, d23))
+    };
+    // Şerit başına `[E, I]` (sekizer bayt); iki şeridin birleşimi sonuçtur.
+    let ei = _mm256_unpacklo_epi64(ara(&t.e), ara(&t.i));
+    let ei = _mm_or_si128(
+        _mm256_castsi256_si128(ei),
+        _mm256_extracti128_si256::<1>(ei),
+    );
+    // Kod baytları `0..=3`: bit 0 ve bit 1 → kod 3, bit 1 → kod 2.
+    let kb = _mm_cvtsi128_si64(kod) as u64;
+    let en = if kb & (kb >> 1) & 0x0101_0101_0101_0101 != 0 {
         3
-    } else if m2 != 0 {
+    } else if kb & 0x0202_0202_0202_0202 != 0 {
         2
-    } else if m0 != 0xFF {
-        1
     } else {
-        0
+        u8::from(kb != 0)
     };
     BirimVek {
         kod,
-        e: ara(&t.e),
-        i: ara(&t.i),
+        e: ei,
+        i: _mm_unpackhi_epi64(ei, ei),
         h: hi,
         en,
     }
@@ -177,16 +183,48 @@ pub(super) fn seviye8_satir(level: &[[u8; 4]], at: usize, idx: usize) -> __m128i
     }
 }
 
-/// Bir sütundaki `nu` (`≤ 8`) birimin seviyeleri (`level[at + u·adim][idx]`, alt 8 bayt).
+/// Bir sütundaki `nu` (`≤ 8`) birimin kendi (`level[at + u·adim][idx]`) ve sol komşu
+/// (`level[at − 1 + u·adim][idx]`) seviyeleri, `(lc, lp)`, alt 8 bayt; `at ≥ 1`. Sekiz satır
+/// sınır içindeyse iki hücre satır başına tek 8 baytlık yüklemeyle okunur (`nu`'dan sonraki
+/// birimlerin değeri anlamsızdır, kodları 0'dır), değilse skaler.
 #[target_feature(enable = "avx2")]
 #[inline]
-pub(super) fn seviye8_sutun(
+pub(super) fn seviye8_sutun_cift(
     level: &[[u8; 4]],
     at: usize,
     adim: usize,
     idx: usize,
     nu: usize,
-) -> __m128i {
+) -> (__m128i, __m128i) {
+    let Some(s) = mem::Satirlar::<8, 8>::yeni(level.as_flattened(), 4 * (at - 1), 4 * adim) else {
+        return (
+            seviye8_sutun(level, at, adim, idx, nu),
+            seviye8_sutun(level, at - 1, adim, idx, nu),
+        );
+    };
+    // İki satır `[sol, kendi | sol, kendi]` → bayt `[sol, sol, kendi, kendi, …]`.
+    let sec = _mm_add_epi8(
+        _mm_setr_epi8(0, 8, 4, 12, 0, 8, 4, 12, 0, 8, 4, 12, 0, 8, 4, 12),
+        _mm_set1_epi8((idx & 3) as i8),
+    );
+    let iki = |u: usize| {
+        let (a, b) = (s.satir::<8>(u), s.satir::<8>(u + 1));
+        _mm_shuffle_epi8(
+            _mm_set_epi64x(i64::from_le_bytes(*b), i64::from_le_bytes(*a)),
+            sec,
+        )
+    };
+    let a = _mm_unpacklo_epi16(iki(0), iki(2));
+    let b = _mm_unpacklo_epi16(iki(4), iki(6));
+    let lplc = _mm_unpacklo_epi32(a, b);
+    (_mm_unpackhi_epi64(lplc, lplc), lplc)
+}
+
+/// Bir sütundaki `nu` (`≤ 8`) birimin seviyeleri (`level[at + u·adim][idx]`, alt 8 bayt): düzlemin
+/// son satırlarında sekiz satırlık pencerenin sığmadığı parça.
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn seviye8_sutun(level: &[[u8; 4]], at: usize, adim: usize, idx: usize, nu: usize) -> __m128i {
     let idx = idx & 3;
     let mut t = [0u8; 8];
     for (u, v) in t.iter_mut().enumerate().take(nu) {

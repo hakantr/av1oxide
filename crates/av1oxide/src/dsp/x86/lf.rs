@@ -43,7 +43,7 @@ use crate::dsp::lf::{
     SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
 };
 use crate::dsp::x86::lf_genis::{
-    SeviyeTablo, birim_kur, lpf_h_genis_avx2, lpf_v_genis_avx2, seviye8_satir, seviye8_sutun,
+    SeviyeTablo, birim_kur, lpf_h_genis_avx2, lpf_v_genis_avx2, seviye8_satir, seviye8_sutun_cift,
 };
 use crate::dsp::x86::mem;
 
@@ -1282,8 +1282,7 @@ fn lpf_h_sb_avx2_giris<const PLANE: usize, K: MaskeKaynagi>(
                         (kd.0[2] >> s) & um,
                     ];
                     let at = (gy0 + s) * lvl_stride + gx;
-                    let lc = seviye8_sutun(level, at, lvl_stride, lvl_idx, nu);
-                    let lp = seviye8_sutun(level, at - 1, lvl_stride, lvl_idx, nu);
+                    let (lc, lp) = seviye8_sutun_cift(level, at, lvl_stride, lvl_idx, nu);
                     let b = birim_kur::<PLANE>(w, lc, lp, false, &tab);
                     if lpf_h_genis_avx2::<PLANE>(dst, stride, 4 * gx, 4 * (gy0 + s), &b, nu) {
                         bitler &= !(parca << s);

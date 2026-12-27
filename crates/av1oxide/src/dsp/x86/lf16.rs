@@ -39,7 +39,7 @@ use crate::dsp::lf::{
     BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
     SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
 };
-use crate::dsp::x86::lf_genis::{SeviyeTablo, birim_kur, seviye8_satir, seviye8_sutun};
+use crate::dsp::x86::lf_genis::{SeviyeTablo, birim_kur, seviye8_satir, seviye8_sutun_cift};
 use crate::dsp::x86::lf16_genis::{lpf_h_genis16_avx2, lpf_v_genis16_avx2};
 use crate::dsp::x86::mem;
 
@@ -1061,8 +1061,7 @@ fn lpf_h_sb_16bpc_avx2_giris<const BPC: u32, const PLANE: usize, K: MaskeKaynagi
                         (kd.0[2] >> s) & um,
                     ];
                     let at = (gy0 + s) * lvl_stride + gx;
-                    let lc = seviye8_sutun(level, at, lvl_stride, lvl_idx, nu);
-                    let lp = seviye8_sutun(level, at - 1, lvl_stride, lvl_idx, nu);
+                    let (lc, lp) = seviye8_sutun_cift(level, at, lvl_stride, lvl_idx, nu);
                     let b = birim_kur::<PLANE>(w, lc, lp, gx == 1, tab);
                     for yari in 0..nu.div_ceil(4) {
                         let pm = (parca >> (4 * yari)) & 0xF;
