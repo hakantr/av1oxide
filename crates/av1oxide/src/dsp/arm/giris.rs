@@ -1400,7 +1400,7 @@ pub(super) fn lr_wiener<const BPC: u32, const TAP: usize>(
     }
 }
 
-/// `sgr[SGR_IDX]` NEON girişi (`BPC` = 8 / 10; `SGR_IDX`: 0 = 5×5, 1 = 3×3, 2 = mix).
+/// `sgr[SGR_IDX]` NEON girişi (`BPC` = 8 / 10 / 12; `SGR_IDX`: 0 = 5×5, 1 = 3×3, 2 = mix).
 pub(super) fn lr_sgr<const BPC: u32, const SGR_IDX: usize>(
     dst: &mut [u8],
     stride: usize,
@@ -1427,7 +1427,8 @@ pub(super) fn lr_sgr<const BPC: u32, const SGR_IDX: usize>(
         params,
         edges,
         bd,
-    ) {
+    ) || !super::lr::sgr_agirlik_uygun(params)
+    {
         return sgr_skaler_devret::<BPC>(
             SGR_IDX, dst, stride, left, lpf, lpf_stride, lpf_x, w, h, params, edges, bd,
         );

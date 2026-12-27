@@ -3,9 +3,9 @@
 //! Referans: `dav1d` `src/arm/looprestoration.h` +
 //! `src/arm/64/{looprestoration.S,looprestoration16.S,looprestoration_common.S,looprestoration_tmpl.S}`
 //! (`99f3354`).
-//! Kapsam (`10` `dispatch-matrix.csv` kaydı = `12` yuva):
+//! Kapsam (`15` yuva):
 //! - `wiener[0..1]` (`7-tap` ve `5-tap`) @ `8 / 10 / 12` bpc (`6` yuva)
-//! - `sgr[0..2]` (`5×5`, `3×3`, `mix`) @ `8 / 10` bpc (`6` yuva; `dav1d` ARM64 12-bpc SGR tanımlamaz)
+//! - `sgr[0..2]` (`5×5`, `3×3`, `mix`) @ `8 / 10 / 12` bpc (`9` yuva; 12 bpc SGR `dav1d` ARM64'te yok)
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments, clippy::needless_range_loop)]
@@ -986,7 +986,7 @@ fn wiener_sec<const BPC: u32, const FIVE: bool, const H: usize>(
 }
 
 // ============================================================================
-// SGR (5×5, 3×3, mix — 8 ve 10 bpc)
+// SGR (5×5, 3×3, mix — 8, 10 ve 12 bpc)
 // ============================================================================
 
 /// Kutu süzgecinin `A` (`sq`, 32 bit) / `B` (`s`, `x_by_x` değeri `≤ 256`, u16) satırları.
@@ -1524,7 +1524,8 @@ fn ekle_kirp<const BPC: u32>(s: uint16x8_t, c: int16x8_t) -> uint16x8_t {
 
 /// Tek süzgeç çıkışı (dav1d `sgr_finish_weighted{1,2}`): `iclip_pixel(s + ((wt·t + 2^10) >> 11))`.
 /// `sqrdmulh(t, wt << 4)` = `(2·16·wt·t + 2^15) >> 16` (32 bit'te `wt << 20`): çarpma, yuvarlama ve
-/// kaydırma tek komutta, tam (`|wt| < 2^11`).
+/// kaydırma tek komutta; 8 / 10 bpc'de `|wt| < 2^11`, 12 bpc'de (i16'ya daraltma) `|wt| <= 2^10`
+/// iken tam. [`sgr_agirlik_uygun`] ikisini de sağlar.
 #[target_feature(enable = "neon")]
 #[inline]
 fn cik_tek<const BPC: u32, const SH: i32>(v: Ab8, s: uint16x8_t, wt: i32) -> uint16x8_t {
@@ -1539,7 +1540,8 @@ fn cik_tek<const BPC: u32, const SH: i32>(v: Ab8, s: uint16x8_t, wt: i32) -> uin
 }
 
 /// mix çıkışı (dav1d `sgr_weighted2`): `iclip_pixel(s + ((w0·t5 + w1·t3 + 2^10) >> 11))`. Sınır (12
-/// bpc): `|t| <= 2^16`, `|w0| + |w1| <= 96 + 256` → toplam `< 2^25`, `>> 11` i16'ya sığar.
+/// bpc): `|t| <= 65327`, `|w0| + |w1| <= 2^10` ([`sgr_agirlik_uygun`]) → `>> 11` sonrası en çok
+/// 32664, i16'ya sığar.
 #[target_feature(enable = "neon")]
 #[inline]
 fn cik_mix<const BPC: u32, const SH5: i32>(
@@ -1801,7 +1803,8 @@ fn gecis_mix_neon<const BPC: u32, const R: usize, const S: usize>(
 }
 
 /// SGR çalışma alanı: satır toplamları, ham `A` / `B` ve akan toplamlar. İçerik çağrılar arasında
-/// kirlidir: okunan her sütun aynı çağrıda yazılır (ilk geçiş `bir`'i okur, sonucu kullanmaz).
+/// kirlidir: çıktıya giren her hücre aynı çağrıda yazılır (kuyruk tam vektör okur, `w`'den sonraki
+/// şeritler atılır; ilk geçiş `bir`'i okur, sonucu kullanmaz).
 struct SgrAra<const S: usize> {
     t5: Toplam<5, S>,
     t3: Toplam<4, S>,
@@ -1824,6 +1827,17 @@ impl<const S: usize> SgrAra<S> {
             bir3: Rows::new(),
         }
     }
+}
+
+/// SGR ağırlık önkoşulu (çağrı başına bir kez; sağlanmazsa giriş skalere devreder). Çözücünün
+/// ağırlıkları `-96 ..= 256` aralığındadır; dışı yalnız genel DSP arayüzünden gelebilir. Sınırın
+/// nedeni i16'ya daraltma: 12 bpc'de [`cik_mix`] ve [`cik_tek`] sonucu, 8 / 10 bpc'de `wt << 4`.
+#[must_use]
+pub(super) fn sgr_agirlik_uygun(p: &LrParams) -> bool {
+    let LrParams::Sgr { w0, w1, .. } = *p else {
+        return false;
+    };
+    w0.unsigned_abs() <= 512 && w1.unsigned_abs() <= 512
 }
 
 /// Test: sıfırdan farklıysa her çağrıda çalışma alanı bu bayt desenine zehirlenir.
@@ -1856,6 +1870,12 @@ impl<const S: usize> SgrAra<S> {
 std::thread_local! {
     static SGR_ARA: core::cell::RefCell<SgrAra<BUF_STRIDE>> =
         const { core::cell::RefCell::new(SgrAra::new()) };
+}
+
+#[cfg(all(test, feature = "std"))]
+std::thread_local! {
+    /// Test: `w <= KUCUK_W`'de `std`siz derlemenin dar kopyası (`S = KUCUK_W + 16`) kullanılır.
+    static SGR_DAR: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 /// SGR'nin gördüğü satırlar: üstte iki (`HAVE_TOP`: lpf 0, 1), `h` satır, altta iki (`alt`: lpf 6, 7).
@@ -2085,6 +2105,10 @@ pub(super) fn sgr_neon<const BPC: u32, const SGR_IDX: usize>(
         SGR_ARA.with_borrow_mut(|ara| {
             #[cfg(test)]
             {
+                if w <= KUCUK_W && SGR_DAR.get() {
+                    let ara = &mut SgrAra::new();
+                    return sgr_sec::<BPC, SGR_IDX, { KUCUK_W + 16 }>(ara, dst, &c, h, wt);
+                }
                 let z = SGR_ARA_ZEHIR.load(core::sync::atomic::Ordering::Relaxed);
                 if z != 0 {
                     ara.zehirle(z);
@@ -2144,7 +2168,7 @@ mod xbyx_testi {
 
 #[cfg(all(test, feature = "std"))]
 mod sgr_ara_testi {
-    use super::SGR_ARA_ZEHIR;
+    use super::{SGR_ARA_ZEHIR, SGR_DAR, sgr_agirlik_uygun};
     use crate::cpu::CpuFlags;
     use crate::dsp::DspDispatch;
     use crate::dsp::lr::{LrBitDepth, LrDsp, LrEdgeFlags, LrParams};
@@ -2154,9 +2178,94 @@ mod sgr_ara_testi {
     use alloc::vec::Vec;
     use core::sync::atomic::Ordering;
 
+    const W0: [i32; 11] = [
+        -4096, -2049, -2048, -513, -512, 0, 512, 513, 2047, 2048, 4096,
+    ];
+    const W1: [i32; 9] = [-4096, -2048, -512, 256, 512, 513, 2047, 2048, 4096];
+
+    /// Ağırlık önkoşulunun iki yanı: sınırın içinde NEON, dışında skaler devir; ikisi de skalerle
+    /// aynı. Kaynağın yarısı 0 / en büyük, yarısı rastgele; `s = 0` (`z = 0`, `x = 255`): sapma
+    /// kutu ortalaması − piksel olur (büyük `s`'de bu veriyle `x` çoğunlukla 0, süzgeç etkisiz).
+    #[test]
+    fn sgr_agirlik_siniri_skalerle_ayni() {
+        for (w0, w1, uygun) in [
+            (-96, 256, true),
+            (512, -512, true),
+            (513, 0, false),
+            (0, -513, false),
+        ] {
+            let p = LrParams::Sgr {
+                s0: 0,
+                s1: 0,
+                w0,
+                w1,
+            };
+            assert_eq!(sgr_agirlik_uygun(&p), uygun, "w0 {w0} w1 {w1}");
+        }
+        let d = DspDispatch::select(CpuFlags::detect());
+        let (w, h, sp) = (37usize, 9usize, 64usize);
+        let derinlik = [
+            (8u32, BitDepth::Eight, LrBitDepth::B8),
+            (10, BitDepth::Ten, LrBitDepth::B10),
+            (12, BitDepth::Twelve, LrBitDepth::B12),
+        ];
+        for (bpc, bd, lbd) in derinlik {
+            let bpp = if bpc == 8 { 1 } else { 2 };
+            let (skaler, neon) = (LrDsp::scalar_for(lbd), *d.for_bit_depth(bd).lr());
+            let mut x: u64 = 0x5647_5231 + u64::from(bpc);
+            let mut satirlar = |n: usize, sutun: usize| -> Vec<u8> {
+                let mut b = Vec::with_capacity(n * sutun * bpp);
+                for _ in 0..n * sutun {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    let v = match x >> 62 {
+                        0 => 0u16,
+                        1 => (1 << bpc) - 1,
+                        _ => (x >> 16) as u16 & ((1 << bpc) - 1),
+                    };
+                    b.extend_from_slice(&v.to_le_bytes()[..bpp]);
+                }
+                b
+            };
+            let (dst, lpf, left) = (satirlar(h, sp), satirlar(8, sp), satirlar(h, 4));
+            for func in 0..3usize {
+                for w0 in W0 {
+                    for w1 in W1 {
+                        let p = LrParams::Sgr {
+                            s0: 0,
+                            s1: 0,
+                            w0,
+                            w1,
+                        };
+                        let kos = |f: crate::dsp::lr::LrFilterFn| {
+                            let mut a = dst.clone();
+                            let (st, e) = (sp * bpp, LrEdgeFlags::from_bits(15));
+                            f(&mut a, st, &left, &lpf, st, 4, w, h, &p, e, lbd);
+                            a
+                        };
+                        let a = kos(skaler.sgr[func]);
+                        let ag = [w0, w1, w0.abs().max(w1.abs())][func];
+                        assert!(
+                            ag.abs() < 256 || a != dst,
+                            "etkisiz girdi: bpc {bpc} func {func}"
+                        );
+                        assert!(
+                            a == kos(neon.sgr[func]),
+                            "bpc {bpc} func {func} w0 {w0} w1 {w1}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     /// Kirli çalışma alanı: her çağrıda üç farklı bayt desenine zehirlendiğinde 5×5 / 3×3 / mix
-    /// skalerle aynı kalır (okunan her sütun aynı çağrıda yazılır). Kaynak sözleşmesi dışındaki
-    /// pikseller bit derinliğini aşan `0xFFFF`'tir: sağda fazladan okunanlar da sonucu değiştirmez.
+    /// skalerle aynı kalır (çıktıya giren her hücre aynı çağrıda yazılır). Satır sonundaki
+    /// fazlalık `0xFF`'tir (16 bpc'de bit derinliğini aşan `0xFFFF`): sağda fazladan okunanlar
+    /// da sonucu değiştirmez. `w <= 64`'te `std`siz derlemenin dar kopyası da denenir.
+    /// Tam aralıklı gürültüde `x` çoğunlukla 0'dır ve bayat bir toplam çıktıda görünmeyebilir;
+    /// `duz` turu (düşük varyans) süzgeci etkin tutar.
     #[test]
     fn sgr_kirli_alan_ve_sozlesme_disi_piksel_sonucu_degistirmez() {
         let d = DspDispatch::select(CpuFlags::detect());
@@ -2175,7 +2284,15 @@ mod sgr_ara_testi {
         for (bpc, bd, lbd) in derinlik {
             let bpp = if bpc == 8 { 1 } else { 2 };
             let (skaler, neon) = (LrDsp::scalar_for(lbd), *d.for_bit_depth(bd).lr());
-            for zehir in [0xA5u8, 0x55, 0xFF] {
+            for (zehir, duz) in [
+                (0xA5u8, false),
+                (0x55, false),
+                (0xFF, false),
+                (0xA5, true),
+                (0x55, true),
+                (0xFF, true),
+            ] {
+                let (mut degisen, mut toplam) = (0usize, 0usize);
                 for (func, idx) in [(0usize, 14usize), (1, 10), (2, 0)] {
                     for w in [
                         1usize, 2, 7, 8, 9, 13, 15, 17, 23, 33, 64, 97, 256, 383, 384,
@@ -2193,7 +2310,11 @@ mod sgr_ara_testi {
                                 let mut b = vec![0xFFu8; n * sp * bpp];
                                 for y in 0..n {
                                     for x in 0..x0 + w + sag {
-                                        let v = (rnd() as u16) & ((1u16 << bpc) - 1);
+                                        let v = if duz {
+                                            (100 + (rnd() as u16 & 7)) << (bpc - 8)
+                                        } else {
+                                            (rnd() as u16) & ((1u16 << bpc) - 1)
+                                        };
                                         let o = (y * sp + x) * bpp;
                                         b[o..o + bpp].copy_from_slice(&v.to_le_bytes()[..bpp]);
                                     }
@@ -2226,6 +2347,8 @@ mod sgr_ara_testi {
                                 a
                             };
                             let a = kos(skaler.sgr[func]);
+                            toplam += 1;
+                            degisen += usize::from(a != dst);
                             SGR_ARA_ZEHIR.store(zehir, Ordering::Relaxed);
                             let b = kos(neon.sgr[func]);
                             SGR_ARA_ZEHIR.store(0, Ordering::Relaxed);
@@ -2233,9 +2356,19 @@ mod sgr_ara_testi {
                                 a == b,
                                 "bpc {bpc} func {func} w {w} h {h} kenar {edges:?} zehir {zehir:#x}"
                             );
+                            if w <= 64 {
+                                SGR_DAR.set(true);
+                                let b = kos(neon.sgr[func]);
+                                SGR_DAR.set(false);
+                                assert!(a == b, "dar kopya: bpc {bpc} func {func} w {w} h {h}");
+                            }
                         }
                     }
                 }
+                assert!(
+                    !duz || degisen * 2 > toplam,
+                    "süzgeç etkisiz: bpc {bpc}, {degisen} / {toplam}"
+                );
             }
         }
     }
