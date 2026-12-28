@@ -341,12 +341,12 @@ struct WienerSabit {
 }
 
 /// `512 · 16448 = 32 · 128 · 2056`: 5 dokunuşta ara değerden çıkarılmış ofsetin dikey karşılığı.
-const OFS_TERIM: i16 = 512;
-const OFS_KATSAYI: i16 = 16448;
+pub(super) const OFS_TERIM: i16 = 512;
+pub(super) const OFS_KATSAYI: i16 = 16448;
 
 /// 5 dokunuşta merkez katsayısı `128 + f3` `i8`'e sığmıyor.
 #[inline(always)]
-fn genis_merkez(filter: &[[i16; 8]; 2]) -> bool {
+pub(super) fn genis_merkez(filter: &[[i16; 8]; 2]) -> bool {
     filter[0][3] >= 0
 }
 

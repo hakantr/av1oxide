@@ -493,7 +493,7 @@ fn run_tight_8bpc(c: &Case, cb: &CBufs, kernel: LrFilterFn) -> Result<Vec<u8>, S
     Ok(out)
 }
 
-/// AVX512ICL Wiener şerit yolu: `1..=100` ve geniş genişlikler × 16 kenar bayrağı × yükseklikler
+/// SSSE3, AVX2 ve AVX512ICL Wiener şerit yolu: `1..=100` ve geniş genişlikler × 16 kenar bayrağı × yükseklikler
 /// (1..=9, 17, 64 ve genel yola düşen 65): skaler gövdeyle bit düzeyinde eşitlik. Sağ kuyruk,
 /// şeritler arası taşıma (`carry`), üst/alt destek satırları ve `h ≤ 5` sözleşme tuhaflıkları.
 #[test]
@@ -507,7 +507,6 @@ fn test_lr_8bpc_wiener_serit_tum_kenarlar() {
     let mut rng = Rng(0x2026_1204_0a11_ce55);
     for func in 0..2usize {
         let f_ref = kernel_of(&t.skaler, func);
-        let f_yeni = kernel_of(&t.avx512, func);
         for w in (1usize..=100).chain([127, 128, 129, 191, 192, 193, 255, 256, 257, 383, 384]) {
             for &h in &[1usize, 2, 3, 4, 5, 6, 7, 8, 9, 17, 64, 65] {
                 for e_bits in 0..16u8 {
@@ -564,24 +563,30 @@ fn test_lr_8bpc_wiener_serit_tum_kenarlar() {
                         edges,
                         LrBitDepth::B8,
                     );
-                    let mut out = orig.clone();
-                    f_yeni(
-                        &mut out,
-                        stride,
-                        &left,
-                        &lpf,
-                        lpf_stride,
-                        lpf_x,
-                        w,
-                        h,
-                        &params,
-                        edges,
-                        LrBitDepth::B8,
-                    );
-                    assert_eq!(
-                        out, ref_dst,
-                        "avx512icl Wiener şerit farkı (func={func} w={w} h={h} edges={e_bits:04b} desen={desen})"
-                    );
+                    for (isa_ad, dsp) in [
+                        ("ssse3", &t.ssse3),
+                        ("avx2", &t.avx2),
+                        ("avx512icl", &t.avx512),
+                    ] {
+                        let mut out = orig.clone();
+                        kernel_of(dsp, func)(
+                            &mut out,
+                            stride,
+                            &left,
+                            &lpf,
+                            lpf_stride,
+                            lpf_x,
+                            w,
+                            h,
+                            &params,
+                            edges,
+                            LrBitDepth::B8,
+                        );
+                        assert_eq!(
+                            out, ref_dst,
+                            "{isa_ad} Wiener şerit farkı (func={func} w={w} h={h} edges={e_bits:04b} desen={desen})"
+                        );
+                    }
                 }
             }
         }
