@@ -406,10 +406,10 @@ fn yuva_adaylari_select_ile_tutarli() {
 /// F3a: maskeyle kapatılan bir ISA'nın yuvası **hiçbir koşulda** atanmaz.
 #[test]
 fn maskeyle_kapatilan_isa_yuvasi_atanmaz() {
-    use crate::cpu::CpuLevel;
+    use crate::cpu::{CpuLevel, test_duzeyi};
     for subset in 0..64u32 {
-        let detected = CpuFlags::from_dav1d_x86_bits(subset);
-        for level in CpuLevel::ALL {
+        let detected = test_duzeyi::mimari_bayraklari(subset);
+        for &level in test_duzeyi::MIMARI_DUZEYLERI {
             let effective = detected.difference(level.cpu_mask());
             let dsp = DspDispatch::select(effective);
             for state in dsp.slot_states() {
@@ -437,9 +437,8 @@ fn maskeyle_kapatilan_isa_yuvasi_atanmaz() {
 /// kurulumun seçim kaydıyla denetlenir (P30, release profili).
 #[test]
 fn belirtecli_kurulum_tespit_ve_maskeye_baglidir() {
-    use crate::cpu::CpuLevel;
     let detected = CpuFlags::detect();
-    for level in CpuLevel::ALL {
+    for &level in crate::cpu::test_duzeyi::MIMARI_DUZEYLERI {
         let flags = detected.intersection(level.allowed());
         let dsp = DspDispatch::select(flags);
         let izin = |f: CpuFlags| detected.contains(f) && flags.contains(f);
@@ -464,6 +463,18 @@ fn belirtecli_kurulum_tespit_ve_maskeye_baglidir() {
         assert_eq!(
             dsp.avx512icl_token().is_some(),
             flags.contains(CpuFlags::AVX512ICL),
+            "{}",
+            level.name()
+        );
+        assert_eq!(
+            dsp.neon_token().is_some(),
+            izin(CpuFlags::NEON),
+            "{}",
+            level.name()
+        );
+        assert_eq!(
+            dsp.dotprod_token().is_some(),
+            izin(CpuFlags::NEON) && izin(CpuFlags::DOTPROD),
             "{}",
             level.name()
         );
@@ -512,18 +523,24 @@ fn belirtecli_kurulum_tespit_ve_maskeye_baglidir() {
                 state.key.id()
             );
         }
-        if dsp.sse2_token().is_none() && dsp.avx2_token().is_none() && dsp.ssse3_token().is_none() {
+        if dsp.sse2_token().is_none()
+            && dsp.avx2_token().is_none()
+            && dsp.ssse3_token().is_none()
+            && dsp.neon_token().is_none()
+        {
             assert_eq!(dsp.assigned_count(), 0, "{}", level.name());
         }
         // P34: MC 10/12 bit AVX2 belirteci varsa AVX2'dir; P35: yoksa SSSE3
         // belirteci varsa SSSE3, o da yoksa skaler; P36: AVX512ICL belirteci
-        // varsa AVX512ICL.
+        // varsa AVX512ICL. `aarch64`: NEON belirteci varsa NEON (DOTPROD adayı yalnız 8 bit).
         let mc16 = if dsp.avx512icl_token().is_some() {
             "avx512icl"
         } else if dsp.avx2_token().is_some() {
             "avx2"
         } else if dsp.ssse3_token().is_some() {
             "ssse3"
+        } else if dsp.neon_token().is_some() {
+            "neon"
         } else {
             "skaler"
         };

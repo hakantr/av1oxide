@@ -1,11 +1,11 @@
-//! X-T — akış düzeyinde dav1d MD5 doğrulaması (bütün x86 ISA düzeylerinde).
+//! X-T — akış düzeyinde dav1d MD5 doğrulaması (derlenen mimarinin bütün CPU düzeylerinde).
 //!
 //! Birim düzeyindeki MC/OBMC testleri çözücünün **çağıran** mantığını (OBMC komşu geometrisi,
 //! `obmc_ust` / `obmc_sol` döngüleri, hedef ofsetleri, kroma çifti ortak geometri) örtmez; bu
 //! mantık yalnız gerçek akışlarda çalışır. Bu test depodaki akışları her CPU düzeyinde
-//! (`Config::cpu_mask`) çözer ve dav1d `--muxer md5` özetiyle (`.cache/dav1d-test-data/**/
-//! meson.build` değerleri) karşılaştırır: ISA yolları ile skaler yol arasında ve dav1d ile
-//! bit düzeyinde fark yok.
+//! (`Config::cpu_mask`; x86'da `none` … `avx512icl`, `aarch64`'te `none`, `neon`, `dotprod`)
+//! çözer ve dav1d `--muxer md5` özetiyle (`.cache/dav1d-test-data/**/meson.build` değerleri)
+//! karşılaştırır: ISA yolları ile skaler yol arasında ve dav1d ile bit düzeyinde fark yok.
 
 #![forbid(unsafe_code)]
 #![cfg(feature = "std")]
@@ -16,6 +16,7 @@ mod common;
 use av1oxide::api::{Config, Decoder, Packet};
 use av1oxide::cpu::CpuLevel;
 use av1oxide::frame::PlaneType;
+use common::cpu_duzeyi::MIMARI_DUZEYLERI;
 use common::md5::Md5;
 use std::path::{Path, PathBuf};
 
@@ -117,7 +118,7 @@ fn depo_akislari_her_cpu_duzeyinde_dav1d_md5() {
     let dizin = kok().join("tests/fixtures/streams");
     for (ad, beklenen) in DEPO_AKISLARI {
         let yol = dizin.join(ad);
-        for seviye in CpuLevel::ALL {
+        for &seviye in MIMARI_DUZEYLERI {
             let (got, kare) = ozet(&yol, seviye);
             assert!(kare > 0, "{ad}: kare yok");
             assert_eq!(got, beklenen, "{ad} {seviye:?}: dav1d md5 ile fark");
@@ -143,7 +144,7 @@ fn onbellek_akislari_her_cpu_duzeyinde_dav1d_md5() {
         ) {
             continue;
         }
-        for seviye in CpuLevel::ALL {
+        for &seviye in MIMARI_DUZEYLERI {
             let (got, kare) = ozet(&yol, seviye);
             assert!(kare > 0, "{ad}: kare yok");
             assert_eq!(got, beklenen, "{ad} {seviye:?}: dav1d md5 ile fark");

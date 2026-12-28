@@ -16,11 +16,16 @@
 //!
 //! P29 ile [`on_kosul`] eklendi: ön koşulu (oracle verisi, AVX2 / x86) eksik
 //! test sessizce geçmez; tek yardımcı [`on_kosul::eksik`].
+//!
+//! [`cpu_duzeyi`]: derlenen mimarinin CPU düzeyleri (kütüphane içi testlerle ortak dosya).
 
 #![allow(dead_code)]
 #![forbid(unsafe_code)]
 
+use av1oxide::cpu::{CpuFlags, CpuLevel};
+
 pub mod cdef_fixture;
+pub mod cpu_duzeyi;
 pub mod ipred_slots;
 pub mod mc_fixture;
 pub mod mc_kapsam;

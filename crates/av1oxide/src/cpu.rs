@@ -558,6 +558,12 @@ impl CpuLevel {
     }
 }
 
+/// Derlenen mimarinin CPU düzeyleri: entegrasyon testleriyle aynı kaynak dosyası.
+#[cfg(test)]
+#[allow(dead_code)]
+#[path = "../tests/common/cpu_duzeyi.rs"]
+pub(crate) mod test_duzeyi;
+
 #[cfg(test)]
 mod tests {
     use alloc::format;

@@ -5393,9 +5393,9 @@ mod tests {
     /// gövdelerdir (zorlanmış skaler kip).
     #[test]
     fn cpu_duzeyi_kurulumda_uygulanir() {
-        use crate::cpu::CpuLevel;
+        use crate::cpu::{CpuLevel, test_duzeyi::MIMARI_DUZEYLERI};
         let detected = CpuFlags::detect();
-        for level in CpuLevel::ALL {
+        for &level in MIMARI_DUZEYLERI {
             let decoder = Decoder::new(Config {
                 cpu_mask: level.cpu_mask(),
                 ..Config::default()
