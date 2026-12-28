@@ -1,40 +1,38 @@
 //! `aarch64` NEON ölçekli hareket dengelemesi (`mc_scaled[0..=9]`, `mct_scaled[0..=9]`;
 //! 8 / 10 / 12 bpc — `60` yuva).
 //!
-//! `%100 #![forbid(unsafe_code)]`; giriş köprüleri `super::giris::mc_put_scaled` ve
-//! `super::giris::mc_prep_scaled` üzerindendir ([`NeonToken`] kapılı).
+//! `%100
 //!
-//! ## Aritmetik paritesi (`scalar/mc.rs`, `x86/mc_olcekli.rs`, `x86/mc16_olcekli.rs`)
+//! ## Blok başı yatay plan
 //!
-//! - `ib = if BPC == 12 { 2 } else { 4 }`, `prep_bias = if BPC == 8 { 0 } else { 8192 }`.
-//! - **8-tap (`FI < 9`):**
-//!   - Yatay: `s[ofs[x]..ofs[x]+8] · f_h`, `(sum + (1 << (6 - ib) >> 1)) >> (6 - ib)` → `i16`.
-//!   - Dikey (8 satırlık halka): `sum(halka[r] * f_v[r])`;
-//!     - `put`: `(sum + (1 << (6 + ib) >> 1)) >> (6 + ib)`, `[0, (1 << BPC) - 1]` kırpma.
-//!     - `prep`: `((sum + 32) >> 6) - prep_bias`, `i16` doyurma.
-//! - **Bilinear (`FI == 9`):**
-//!   - Yatay: `s[ofs[x] + 3] * (16 - m) + s[ofs[x] + 4] * m`; `BPC == 12` için `(sum + 2) >> 2`,
-//!     `8 / 10` bpc için kaydırmasız `i16`.
-//!   - Dikey (2 satırlık halka): `r0 * (16 - m) + r1 * m`;
-//!     - `put`: `(sum + (1 << (4 + ib) >> 1)) >> (4 + ib)`, `[0, (1 << BPC) - 1]` kırpma.
-//!     - `prep`: `((sum + 8) >> 4) - prep_bias`, `i16` doyurma.
+//! Süzgeç vektörleri ve yükleme konumları satırdan bağımsızdır; blok başında bir kez kurulur
+//! ([`Grup8`], [`Grup16`], [`IkiGrup`]). Satır döngüsü 8 sütunluk gruplarla ilerler.
+//!
+//! - **8-tap, 8 bpc:** pikseller `p - 128` ile `i8`e taşınır; `sum(|f|) <= 255` olduğundan
+//!   ([`FILTRE_I8`] derleme anında denetler) bütün ara toplamlar `i16`ya sığar. Kayma
+//!   `128 * 64 = 8192`, yuvarlamalı `>> 2`den sonra `2048` olarak geri eklenir.
+//! - **8-tap, 10 / 12 bpc:** `i32` toplam, tek adımda yuvarlamalı daraltma.
+//! - **Bilinear:** sözleşme `dx <= 2048` der; komşu dört sütunun piksel çiftleri en çok
+//!   `6 + 2 = 8` piksel tutar ve tek yüklemeden `tbl` ile ayrılır. Pencere satırda okunan
+//!   bölgenin sonunu (`son_x + 5`) geçmez. `16 * 4095 = 65520` `u16`ya sığar.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
 use core::arch::aarch64::{
-    int16x8_t, int32x4_t, vaddq_s32, vdupq_n_s16, vdupq_n_s32, vget_high_s16, vget_lane_u32,
-    vget_lane_u64, vget_low_s16, vmaxq_s32, vminq_s32, vmlal_high_laneq_s16, vmlal_high_s16,
-    vmlal_laneq_s16, vmlal_n_s16, vmovl_u8, vmovn_high_u32, vmovn_u16, vmovn_u32, vmull_high_s16,
-    vmull_s16, vpaddq_s32, vqmovn_high_s32, vqmovn_s32, vreinterpret_u32_s16, vreinterpret_u32_u8,
-    vreinterpret_u64_s16, vreinterpret_u64_u16, vreinterpretq_s16_u8, vreinterpretq_s16_u16,
-    vreinterpretq_u32_s32, vshrq_n_s32, vsubq_s32,
+    int8x8_t, int16x8_t, int32x4_t, uint8x8_t, uint8x16_t, uint16x8_t, vaddq_s16, vdup_n_s8,
+    vdup_n_u8, vdupq_n_s16, vdupq_n_s32, vdupq_n_u8, vdupq_n_u16, veor_u8, vget_lane_s16,
+    vget_lane_u32, vget_low_s16, vget_low_u8, vget_low_u16, vminq_u16, vmlal_high_laneq_s16,
+    vmlal_high_n_s16, vmlal_high_s16, vmlal_laneq_s16, vmlal_n_s16, vmlaq_n_u16, vmull_s8,
+    vmull_s16, vmull_u8, vmulq_n_u16, vmulq_u16, vpaddq_s16, vpaddq_s32, vpaddq_u16, vqmovn_u16,
+    vqrshrn_high_n_s32, vqrshrn_n_s32, vqrshrun_high_n_s32, vqrshrun_n_s32, vqtbl1q_u8,
+    vreinterpret_s8_u8, vreinterpret_u8_u16, vreinterpret_u32_u8, vreinterpret_u32_u16,
+    vreinterpretq_s16_u8, vreinterpretq_s16_u16, vreinterpretq_u8_u16, vreinterpretq_u16_s16,
+    vreinterpretq_u16_u8, vrshrn_n_u16, vrshrq_n_s16, vrshrq_n_u16, vtbl1_u8,
 };
 
 use super::giris::store_i16x8;
-use super::mem::{
-    chunk, chunk_mut, load_i16x8, load_u8x8, load_u8x16, store_u8x8, store_u16x4, store_u16x8,
-};
+use super::mem::{chunk, chunk_mut, load_i16x8, load_u8x8, load_u8x16, store_u8x8, store_u8x16};
 use crate::cpu::NeonToken;
 use crate::dsp::mc::{Filter2d, McPrepScaledFn, McPutScaledFn};
 use crate::dsp::mc_tables::MC_SUBPEL_FILTERS;
@@ -44,6 +42,9 @@ pub(super) const BILIN: usize = 9;
 
 /// Alt piksel filtreleri `i16` × 8 düzeninde: `[tablo][p]`, `p = 0` → birim `[0,0,0,64,0,0,0,0]`.
 static FILTRE_I16: [[[i16; 8]; 16]; 6] = filtre_tablosu();
+
+/// [`FILTRE_I16`]'nın `i8` hâli (ikiye tümleyen baytlar). `sum(|f|) <= 255` derleme anında denetlenir.
+static FILTRE_I8: [[[u8; 8]; 16]; 6] = filtre_tablosu_i8();
 
 const fn filtre_tablosu() -> [[[i16; 8]; 16]; 6] {
     let mut t = [[[0i16; 8]; 16]; 6];
@@ -57,6 +58,30 @@ const fn filtre_tablosu() -> [[[i16; 8]; 16]; 6] {
                 t[k][p][i] = MC_SUBPEL_FILTERS[k][p - 1][i] as i16;
                 i += 1;
             }
+            p += 1;
+        }
+        k += 1;
+    }
+    t
+}
+
+const fn filtre_tablosu_i8() -> [[[u8; 8]; 16]; 6] {
+    let f = filtre_tablosu();
+    let mut t = [[[0u8; 8]; 16]; 6];
+    let mut k = 0;
+    while k < 6 {
+        let mut p = 0;
+        while p < 16 {
+            let (mut i, mut toplam, mut mutlak) = (0, 0i16, 0i16);
+            while i < 8 {
+                let c = f[k][p][i];
+                assert!(c >= -128 && c <= 127);
+                t[k][p][i] = c as i8 as u8;
+                toplam += c;
+                mutlak += c.abs();
+                i += 1;
+            }
+            assert!(toplam == 64 && mutlak <= 255);
             p += 1;
         }
         k += 1;
@@ -107,176 +132,303 @@ const fn tablolar(f: Filter2d, w: usize, h: usize) -> (usize, usize) {
     )
 }
 
-#[target_feature(enable = "neon")]
-#[inline]
-fn yukle_8_kaynak<const BPC: u32>(src: &[u8], taban: usize, ofs_px: usize) -> int16x8_t {
-    if BPC == 8 {
-        vreinterpretq_s16_u16(vmovl_u8(load_u8x8(chunk::<u8, 8>(src, taban + ofs_px))))
-    } else {
-        vreinterpretq_s16_u8(load_u8x16(chunk::<u8, 16>(src, taban + 2 * ofs_px)))
-    }
+/// 8 bpc 8-tap: sekiz sütunun süzgeçleri ve pencere başları (satır başına göre piksel).
+#[derive(Clone, Copy)]
+struct Grup8 {
+    kat: [int8x8_t; 8],
+    yuk: [u16; 8],
 }
 
+/// 10 / 12 bpc 8-tap: sekiz sütunun süzgeçleri ve pencere başları (satır başına göre piksel).
+#[derive(Clone, Copy)]
+struct Grup16 {
+    kat: [int16x8_t; 8],
+    yuk: [u16; 8],
+}
+
+/// Bilinear: dört sütunun ortak yüklemesi.
+#[derive(Clone, Copy)]
+struct IkiGrup {
+    /// Piksel çiftlerini ayıran `tbl` dizini (8 bpc'de ilk 8 bayt).
+    diz: uint8x16_t,
+    /// Çift başına `[16 - m, m]` (8 bpc'de `u8`, aksi `u16`).
+    agr: uint8x16_t,
+    /// 8 piksellik yüklemenin sonu (dışta), satır başına göre piksel.
+    son: u16,
+}
+
+/// 8-tap planı. `BPC == 8` ise yalnız `p8`, aksi yalnız `p16` dolar; kullanılmayan sütunlar
+/// (`w < 8`) sıfır süzgeçle satır başını okur.
 #[target_feature(enable = "neon")]
-#[inline(always)]
-fn yatay8_satir<const BPC: u32, const N: usize>(
-    ara: &mut [i16; N],
-    src: &[u8],
-    taban: usize,
-    ofs: &[usize; N],
-    fil: &[u8; N],
+#[inline]
+fn kur8<const BPC: u32>(
+    p8: &mut [Grup8],
+    p16: &mut [Grup16],
     th: usize,
-    gw: usize,
-) {
-    let yuv = vdupq_n_s32(if BPC == 12 { 8 } else { 2 });
-    let mut g = 0usize;
-    while g < gw {
-        let mut s_v = [yuv; 2];
-        let mut half = 0usize;
-        // w <= 4: `gw = 4`, yalnız ilk yarı (4 sütun) hesaplanır.
-        while half < 2 && g + half * 4 < gw {
-            let b = g + half * 4;
-            let p0 = yukle_8_kaynak::<BPC>(src, taban, ofs[b]);
-            let f0 = load_i16x8(&FILTRE_I16[th][usize::from(fil[b])]);
-            let a0 = vmlal_high_s16(vmull_s16(vget_low_s16(p0), vget_low_s16(f0)), p0, f0);
-
-            let p1 = yukle_8_kaynak::<BPC>(src, taban, ofs[b + 1]);
-            let f1 = load_i16x8(&FILTRE_I16[th][usize::from(fil[b + 1])]);
-            let a1 = vmlal_high_s16(vmull_s16(vget_low_s16(p1), vget_low_s16(f1)), p1, f1);
-
-            let p2 = yukle_8_kaynak::<BPC>(src, taban, ofs[b + 2]);
-            let f2 = load_i16x8(&FILTRE_I16[th][usize::from(fil[b + 2])]);
-            let a2 = vmlal_high_s16(vmull_s16(vget_low_s16(p2), vget_low_s16(f2)), p2, f2);
-
-            let p3 = yukle_8_kaynak::<BPC>(src, taban, ofs[b + 3]);
-            let f3 = load_i16x8(&FILTRE_I16[th][usize::from(fil[b + 3])]);
-            let a3 = vmlal_high_s16(vmull_s16(vget_low_s16(p3), vget_low_s16(f3)), p3, f3);
-
-            let sum = vaddq_s32(vpaddq_s32(vpaddq_s32(a0, a1), vpaddq_s32(a2, a3)), yuv);
-            s_v[half] = if BPC == 12 {
-                vshrq_n_s32::<4>(sum)
-            } else {
-                vshrq_n_s32::<2>(sum)
-            };
-            half += 1;
-        }
-        let packed = vqmovn_high_s32(vqmovn_s32(s_v[0]), s_v[1]);
-        store_i16x8(chunk_mut::<i16, 8>(ara, g), packed);
-        g += 8;
-    }
-}
-
-#[target_feature(enable = "neon")]
-#[inline(always)]
-fn sakla_put<const BPC: u32>(
-    dst: &mut [u8],
-    ds: usize,
-    y: usize,
-    x: usize,
     w: usize,
-    lo: int32x4_t,
-    hi: int32x4_t,
+    mx: i32,
+    dx: i32,
 ) {
-    let v0 = vdupq_n_s32(0);
-    let vmax = vdupq_n_s32((1i32 << BPC) - 1);
-    let c_lo = vminq_s32(vmaxq_s32(lo, v0), vmax);
-    let c_hi = vminq_s32(vmaxq_s32(hi, v0), vmax);
-    let u16_8 = vmovn_high_u32(
-        vmovn_u32(vreinterpretq_u32_s32(c_lo)),
-        vreinterpretq_u32_s32(c_hi),
-    );
-    let n = (w - x).min(8);
-    if BPC == 8 {
-        let u8_8 = vmovn_u16(u16_8);
-        let o = y * ds + x;
-        match n {
-            8 => store_u8x8(chunk_mut::<u8, 8>(dst, o), u8_8),
-            4 => {
-                *chunk_mut::<u8, 4>(dst, o) =
-                    vget_lane_u32::<0>(vreinterpret_u32_u8(u8_8)).to_le_bytes();
-            }
-            _ => {
-                let b = vget_lane_u32::<0>(vreinterpret_u32_u8(u8_8)).to_le_bytes();
-                *chunk_mut::<u8, 2>(dst, o) = [b[0], b[1]];
-            }
-        }
-    } else {
-        let o = y * ds + 2 * x;
-        match n {
-            8 => {
-                let mut tmp = [0u16; 8];
-                store_u16x8(&mut tmp, u16_8);
-                let mut k = 0;
-                while k < 8 {
-                    let b = tmp[k].to_le_bytes();
-                    dst[o + 2 * k] = b[0];
-                    dst[o + 2 * k + 1] = b[1];
-                    k += 1;
-                }
-            }
-            4 => {
-                let mut tmp = [0u16; 4];
-                store_u16x4(&mut tmp, vmovn_u32(vreinterpretq_u32_s32(c_lo)));
-                let mut k = 0;
-                while k < 4 {
-                    let b = tmp[k].to_le_bytes();
-                    dst[o + 2 * k] = b[0];
-                    dst[o + 2 * k + 1] = b[1];
-                    k += 1;
-                }
-            }
-            _ => {
-                let b = vget_lane_u64::<0>(vreinterpret_u64_u16(vmovn_u32(vreinterpretq_u32_s32(
-                    c_lo,
-                ))))
-                .to_le_bytes();
-                *chunk_mut::<u8, 4>(dst, o) = [b[0], b[1], b[2], b[3]];
-            }
+    for x in 0..w {
+        let t = (mx + x as i32 * dx) as usize;
+        let (ofs, f) = ((t >> 10) as u16, (t >> 6) & 15);
+        if BPC == 8 {
+            let g = &mut p8[x >> 3];
+            g.kat[x & 7] = vreinterpret_s8_u8(load_u8x8(&FILTRE_I8[th][f]));
+            g.yuk[x & 7] = ofs;
+        } else {
+            let g = &mut p16[x >> 3];
+            g.kat[x & 7] = load_i16x8(&FILTRE_I16[th][f]);
+            g.yuk[x & 7] = ofs;
         }
     }
 }
 
+/// Bilinear planı; `w = 2`de son sütun yinelenir.
 #[target_feature(enable = "neon")]
 #[inline]
-fn sakla_prep<const BPC: u32>(
-    tmp: &mut [i16],
-    y: usize,
-    x: usize,
-    w: usize,
-    lo: int32x4_t,
-    hi: int32x4_t,
-) {
-    let (lo, hi) = if BPC == 8 {
-        (lo, hi)
-    } else {
-        let bias = vdupq_n_s32(8192);
-        (vsubq_s32(lo, bias), vsubq_s32(hi, bias))
+fn kur2<const BPC: u32>(p: &mut [IkiGrup], w: usize, mx: i32, dx: i32) {
+    let konum = |x: usize| {
+        let t = (mx + x as i32 * dx) as usize;
+        (t >> 10, ((t >> 6) & 15) as u8)
     };
-    let v = vqmovn_high_s32(vqmovn_s32(lo), hi);
-    let o = y * w + x;
-    match (w - x).min(8) {
-        8 => store_i16x8(chunk_mut::<i16, 8>(tmp, o), v),
-        4 => {
-            let b = vget_lane_u64::<0>(vreinterpret_u64_s16(vget_low_s16(v))).to_le_bytes();
-            let mut k = 0;
-            while k < 4 {
-                tmp[o + k] = i16::from_le_bytes([b[2 * k], b[2 * k + 1]]);
-                k += 1;
+    let sinir = konum(w - 1).0 + 5;
+    for (i, g) in p.iter_mut().enumerate() {
+        // Yükleme `[son - 8, son)`: ilk sütunun sol pikselinden (`ofs + 3`) başlar, bölge
+        // sonunda sola kayar. Dizinler iki durumda da `0..=7`.
+        let son = (konum(4 * i).0 + 11).min(sinir);
+        let (mut d, mut a) = ([0u8; 16], [0u8; 16]);
+        for c in 0..4 {
+            let (ofs, m) = konum((4 * i + c).min(w - 1));
+            let k = (ofs + 11 - son) as u8;
+            if BPC == 8 {
+                d[2 * c] = k;
+                d[2 * c + 1] = k + 1;
+                a[2 * c] = 16 - m;
+                a[2 * c + 1] = m;
+            } else {
+                for b in 0..4 {
+                    d[4 * c + b] = 2 * k + b as u8;
+                }
+                a[4 * c] = 16 - m;
+                a[4 * c + 2] = m;
             }
+        }
+        *g = IkiGrup {
+            diz: load_u8x16(&d),
+            agr: load_u8x16(&a),
+            son: son as u16,
+        };
+    }
+}
+
+/// 8 bpc 8-tap yatay geçiş: sekiz sütun (`YARIM`: ilk dördü, sonuç iki yarıda da aynı).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay8_8<const YARIM: bool>(satir: &[u8], g: &Grup8) -> int16x8_t {
+    let isaret = vdup_n_u8(0x80);
+    macro_rules! sutun {
+        ($i:literal) => {
+            vmull_s8(
+                vreinterpret_s8_u8(veor_u8(
+                    load_u8x8(chunk::<u8, 8>(satir, usize::from(g.yuk[$i]))),
+                    isaret,
+                )),
+                g.kat[$i],
+            )
+        };
+    }
+    let a = vpaddq_s16(
+        vpaddq_s16(sutun!(0), sutun!(1)),
+        vpaddq_s16(sutun!(2), sutun!(3)),
+    );
+    let b = if YARIM {
+        a
+    } else {
+        vpaddq_s16(
+            vpaddq_s16(sutun!(4), sutun!(5)),
+            vpaddq_s16(sutun!(6), sutun!(7)),
+        )
+    };
+    vaddq_s16(vrshrq_n_s16::<2>(vpaddq_s16(a, b)), vdupq_n_s16(2048))
+}
+
+/// 10 / 12 bpc 8-tap yatay geçiş: sekiz sütun (`YARIM`: ilk dördü, sonuç iki yarıda da aynı).
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay8_16<const BPC: u32, const YARIM: bool>(satir: &[u8], g: &Grup16) -> int16x8_t {
+    macro_rules! sutun {
+        ($i:literal) => {{
+            let p = vreinterpretq_s16_u8(load_u8x16(chunk::<u8, 16>(
+                satir,
+                2 * usize::from(g.yuk[$i]),
+            )));
+            let f = g.kat[$i];
+            vmlal_high_s16(vmull_s16(vget_low_s16(p), vget_low_s16(f)), p, f)
+        }};
+    }
+    let a = vpaddq_s32(
+        vpaddq_s32(sutun!(0), sutun!(1)),
+        vpaddq_s32(sutun!(2), sutun!(3)),
+    );
+    let b = if YARIM {
+        a
+    } else {
+        vpaddq_s32(
+            vpaddq_s32(sutun!(4), sutun!(5)),
+            vpaddq_s32(sutun!(6), sutun!(7)),
+        )
+    };
+    if BPC == 12 {
+        vqrshrn_high_n_s32::<4>(vqrshrn_n_s32::<4>(a), b)
+    } else {
+        vqrshrn_high_n_s32::<2>(vqrshrn_n_s32::<2>(a), b)
+    }
+}
+
+/// Bilinear yatay geçiş, dört sütun: `[p0 * (16 - m), p1 * m]` çarpım çiftleri.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay2_4<const BPC: u32>(src: &[u8], taban: usize, g: &IkiGrup) -> uint16x8_t {
+    let son = usize::from(g.son);
+    if BPC == 8 {
+        let p = load_u8x8(chunk::<u8, 8>(src, taban + son - 8));
+        vmull_u8(vtbl1_u8(p, vget_low_u8(g.diz)), vget_low_u8(g.agr))
+    } else {
+        let p = load_u8x16(chunk::<u8, 16>(src, taban + 2 * son - 16));
+        vmulq_u16(
+            vreinterpretq_u16_u8(vqtbl1q_u8(p, g.diz)),
+            vreinterpretq_u16_u8(g.agr),
+        )
+    }
+}
+
+/// İki dörtlünün çarpım çiftlerini toplar: sekiz sütunun ara değeri.
+#[target_feature(enable = "neon")]
+#[inline]
+fn yatay2_topla<const BPC: u32>(a: uint16x8_t, b: uint16x8_t) -> int16x8_t {
+    let t = vpaddq_u16(a, b);
+    vreinterpretq_s16_u16(if BPC == 12 { vrshrq_n_u16::<2>(t) } else { t })
+}
+
+/// 8 bpc `put` saklaması: `v`nin ilk `n` (8 / 4 / 2) pikseli, `x` sütunundan.
+#[target_feature(enable = "neon")]
+#[inline(always)]
+fn sakla_put8(satir: &mut [u8], x: usize, n: usize, v: uint8x8_t) {
+    match n {
+        8 => store_u8x8(chunk_mut::<u8, 8>(satir, x), v),
+        4 => {
+            *chunk_mut::<u8, 4>(satir, x) =
+                vget_lane_u32::<0>(vreinterpret_u32_u8(v)).to_le_bytes();
         }
         _ => {
-            let b = vget_lane_u32::<0>(vreinterpret_u32_s16(vget_low_s16(v))).to_le_bytes();
-            tmp[o] = i16::from_le_bytes([b[0], b[1]]);
-            tmp[o + 1] = i16::from_le_bytes([b[2], b[3]]);
+            let b = vget_lane_u32::<0>(vreinterpret_u32_u8(v)).to_le_bytes();
+            *chunk_mut::<u8, 2>(satir, x) = [b[0], b[1]];
         }
     }
 }
 
-/// 8-tap ölçekli NEON çekirdeği (`PREP = false` → `put`, `PREP = true` → `prep`).
-/// `N`: yerel tablo genişliği (`w <= 8` → 8, aksi 136); küçük bloklarda çağrı başı
-/// tablo sıfırlaması 3,4 KB yerine ~200 bayt.
+/// `put` saklaması: `v` (`[0, 65535]`e kırpılmış) `n` (8 / 4 / 2) pikseli, `x` sütunundan.
 #[target_feature(enable = "neon")]
-fn olcekli8_neon<const BPC: u32, const PREP: bool, const N: usize>(
+#[inline(always)]
+fn sakla_put<const BPC: u32>(satir: &mut [u8], x: usize, n: usize, v: uint16x8_t) {
+    if BPC == 8 {
+        sakla_put8(satir, x, n, vqmovn_u16(v));
+    } else {
+        let v = vminq_u16(v, vdupq_n_u16(((1u32 << BPC) - 1) as u16));
+        match n {
+            8 => store_u8x16(chunk_mut::<u8, 16>(satir, 2 * x), vreinterpretq_u8_u16(v)),
+            4 => store_u8x8(
+                chunk_mut::<u8, 8>(satir, 2 * x),
+                vreinterpret_u8_u16(vget_low_u16(v)),
+            ),
+            _ => {
+                *chunk_mut::<u8, 4>(satir, 2 * x) =
+                    vget_lane_u32::<0>(vreinterpret_u32_u16(vget_low_u16(v))).to_le_bytes();
+            }
+        }
+    }
+}
+
+/// `prep` saklaması: `v`nin ilk `n` (8 / 4 / 2) ara değeri, `x` sütunundan.
+#[target_feature(enable = "neon")]
+#[inline(always)]
+fn sakla_prep(satir: &mut [i16], x: usize, n: usize, v: int16x8_t) {
+    let d = vget_low_s16(v);
+    match n {
+        8 => store_i16x8(chunk_mut::<i16, 8>(satir, x), v),
+        4 => {
+            *chunk_mut::<i16, 4>(satir, x) = [
+                vget_lane_s16::<0>(d),
+                vget_lane_s16::<1>(d),
+                vget_lane_s16::<2>(d),
+                vget_lane_s16::<3>(d),
+            ];
+        }
+        _ => *chunk_mut::<i16, 2>(satir, x) = [vget_lane_s16::<0>(d), vget_lane_s16::<1>(d)],
+    }
+}
+
+/// 8-tap dikey toplamın başlangıcı: `prep` 10 / 12 bpc'de `-8192 << 6`, aksi 0.
+const fn bas8(bpc: u32, prep: bool) -> i32 {
+    if prep && bpc != 8 { -(8192 << 6) } else { 0 }
+}
+
+/// 8-tap dikey toplamı yuvarlar, daraltır ve `y` satırına saklar.
+#[target_feature(enable = "neon")]
+#[inline(always)]
+fn bitir8<const BPC: u32, const PREP: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    x: usize,
+    n: usize,
+    lo: int32x4_t,
+    hi: int32x4_t,
+) {
+    if PREP {
+        sakla_prep(
+            tmp,
+            x,
+            n,
+            vqrshrn_high_n_s32::<6>(vqrshrn_n_s32::<6>(lo), hi),
+        );
+    } else if BPC == 12 {
+        sakla_put::<BPC>(
+            dst,
+            x,
+            n,
+            vqrshrun_high_n_s32::<8>(vqrshrun_n_s32::<8>(lo), hi),
+        );
+    } else {
+        sakla_put::<BPC>(
+            dst,
+            x,
+            n,
+            vqrshrun_high_n_s32::<10>(vqrshrun_n_s32::<10>(lo), hi),
+        );
+    }
+}
+
+/// Sekiz satırın ağırlıklı toplamı (`$r[j]`: `j`. satırın sekiz ara değeri).
+macro_rules! dikey8 {
+    ($bas:ident, $fv:ident, $r:ident) => {{
+        let r0 = $r[0];
+        let mut lo = vmlal_laneq_s16::<0>($bas, vget_low_s16(r0), $fv);
+        let mut hi = vmlal_high_laneq_s16::<0>($bas, r0, $fv);
+        dikey8!(@ $fv, $r, lo, hi, 1 2 3 4 5 6 7);
+        (lo, hi)
+    }};
+    (@ $fv:ident, $r:ident, $lo:ident, $hi:ident, $($j:literal)*) => {$(
+        let rj = $r[$j];
+        $lo = vmlal_laneq_s16::<$j>($lo, vget_low_s16(rj), $fv);
+        $hi = vmlal_high_laneq_s16::<$j>($hi, rj, $fv);
+    )*};
+}
+
+/// 8-tap ölçekli NEON çekirdeği, `w >= 16` (`PREP = false` → `put`, `PREP = true` → `prep`).
+/// `N`: satır tablosunun genişliği (`w <= N`), `G = N / 8`: plan grubu sayısı.
+#[target_feature(enable = "neon")]
+fn olcekli8_neon<const BPC: u32, const PREP: bool, const N: usize, const G: usize>(
     dst: &mut [u8],
     ds: usize,
     tmp: &mut [i16],
@@ -291,90 +443,74 @@ fn olcekli8_neon<const BPC: u32, const PREP: bool, const N: usize>(
     f: Filter2d,
 ) {
     let (th, tv) = tablolar(f, w, h);
-    // Yatay geçiş genişliği: w <= 4'te 4 sütun (yarım grup), aksi 8'in katı.
-    let gw = if w <= 4 { 4 } else { w.max(8) };
-    let mut ofs = [0usize; N];
-    let mut fil = [0u8; N];
-    let mut x = 0usize;
-    while x < gw {
-        if x < w {
-            let t = mx + x as i32 * dx;
-            ofs[x] = (t >> 10) as usize;
-            fil[x] = ((t & 1023) >> 6) as u8;
-        } else {
-            ofs[x] = ofs[w - 1];
-            fil[x] = 0;
-        }
-        x += 1;
-    }
+    let mut p8 = [Grup8 {
+        kat: [vdup_n_s8(0); 8],
+        yuk: [0; 8],
+    }; G];
+    let mut p16 = [Grup16 {
+        kat: [vdupq_n_s16(0); 8],
+        yuk: [0; 8],
+    }; G];
+    kur8::<BPC>(&mut p8, &mut p16, th, w, mx, dx);
+    let gs = w / 8;
+    let (p8, p16) = (&p8[..gs], &p16[..gs]);
 
     let mut halka = [[0i16; N]; 8];
     let mut bas = 0usize;
     let mut in_y: i32 = -8;
     let mut my = my;
-    let yuv_v = vdupq_n_s32(if PREP {
-        32
-    } else if BPC == 12 {
-        128
-    } else {
-        512
-    });
-
-    let mut y = 0usize;
-    while y < h {
+    let bas_v = vdupq_n_s32(bas8(BPC, PREP));
+    for y in 0..h {
         let hedef_y = my >> 10;
         while in_y < hedef_y {
-            yatay8_satir::<BPC, N>(
-                &mut halka[bas],
-                src,
-                (in_y + 8) as usize * ss,
-                &ofs,
-                &fil,
-                th,
-                gw,
-            );
+            let satir = &src[(in_y + 8) as usize * ss..];
+            let ara = halka[bas].as_chunks_mut::<8>().0;
+            if BPC == 8 {
+                for (a, g) in ara.iter_mut().zip(p8) {
+                    store_i16x8(a, yatay8_8::<false>(satir, g));
+                }
+            } else {
+                for (a, g) in ara.iter_mut().zip(p16) {
+                    store_i16x8(a, yatay8_16::<BPC, false>(satir, g));
+                }
+            }
             bas = (bas + 1) & 7;
             in_y += 1;
         }
-        let fv = &FILTRE_I16[tv][((my & 1023) >> 6) as usize];
+        let fv = load_i16x8(&FILTRE_I16[tv][((my & 1023) >> 6) as usize]);
+        let (dst, tmp) = if PREP {
+            (&mut [][..], &mut tmp[y * w..])
+        } else {
+            (&mut dst[y * ds..], &mut [][..])
+        };
         let mut x = 0usize;
         while x < w {
-            let r0 = load_i16x8(chunk::<i16, 8>(&halka[bas], x));
-            let mut lo = vmlal_n_s16(yuv_v, vget_low_s16(r0), fv[0]);
-            let mut hi = vmlal_n_s16(yuv_v, vget_high_s16(r0), fv[0]);
-            let mut j = 1usize;
-            while j < 8 {
-                let rj = load_i16x8(chunk::<i16, 8>(&halka[(bas + j) & 7], x));
-                lo = vmlal_n_s16(lo, vget_low_s16(rj), fv[j]);
-                hi = vmlal_n_s16(hi, vget_high_s16(rj), fv[j]);
-                j += 1;
+            macro_rules! satir {
+                ($j:literal) => {
+                    load_i16x8(chunk::<i16, 8>(&halka[(bas + $j) & 7], x))
+                };
             }
-            if PREP {
-                sakla_prep::<BPC>(tmp, y, x, w, vshrq_n_s32::<6>(lo), vshrq_n_s32::<6>(hi));
-            } else if BPC == 12 {
-                sakla_put::<BPC>(dst, ds, y, x, w, vshrq_n_s32::<8>(lo), vshrq_n_s32::<8>(hi));
-            } else {
-                sakla_put::<BPC>(
-                    dst,
-                    ds,
-                    y,
-                    x,
-                    w,
-                    vshrq_n_s32::<10>(lo),
-                    vshrq_n_s32::<10>(hi),
-                );
-            }
+            let r = [
+                satir!(0),
+                satir!(1),
+                satir!(2),
+                satir!(3),
+                satir!(4),
+                satir!(5),
+                satir!(6),
+                satir!(7),
+            ];
+            let (lo, hi) = dikey8!(bas_v, fv, r);
+            bitir8::<BPC, PREP>(dst, tmp, x, 8, lo, hi);
             x += 8;
         }
         my += dy;
-        y += 1;
     }
 }
 
-/// 8-tap ölçekli NEON çekirdeği, w <= 8: tek 8 sütunluk grup; dikey pencere 8 yazmaçta
-/// (yeni satır girdikçe kaydırılır), yerel halka tablosu ve sıfırlaması yok; w <= 4
-/// için yatay geçiş yalnız 4 sütun. Dikey
-/// katsayılar şerit dizinli (`vmlal_laneq`). [`olcekli8_neon`] ile bit-birebir.
+/// 8-tap ölçekli NEON çekirdeği, `w <= 8`: dikey pencere 8 yazmaçta (yeni satır girdikçe
+/// kaydırılır), halka tablosu yok; `w <= 4` için yatay geçiş yalnız 4 sütun.
+/// [`olcekli8_neon`] ile bit-birebir.
 #[target_feature(enable = "neon")]
 fn olcekli8_dar_neon<const BPC: u32, const PREP: bool>(
     dst: &mut [u8],
@@ -391,72 +527,102 @@ fn olcekli8_dar_neon<const BPC: u32, const PREP: bool>(
     f: Filter2d,
 ) {
     let (th, tv) = tablolar(f, w, h);
-    let mut ofs = [0usize; 8];
-    let mut fil = [0u8; 8];
-    let mut x = 0usize;
-    while x < 8 {
-        if x < w {
-            let t = mx + x as i32 * dx;
-            ofs[x] = (t >> 10) as usize;
-            fil[x] = ((t & 1023) >> 6) as u8;
-        } else {
-            ofs[x] = ofs[w - 1];
-            fil[x] = 0;
-        }
-        x += 1;
-    }
-    let gw = if w <= 4 { 4 } else { 8 };
-    let mut ara = [0i16; 8];
+    let mut p8 = [Grup8 {
+        kat: [vdup_n_s8(0); 8],
+        yuk: [0; 8],
+    }];
+    let mut p16 = [Grup16 {
+        kat: [vdupq_n_s16(0); 8],
+        yuk: [0; 8],
+    }];
+    kur8::<BPC>(&mut p8, &mut p16, th, w, mx, dx);
     let mut p = [vdupq_n_s16(0); 8];
     let mut in_y: i32 = -8;
     let mut my = my;
-    let yuv_v = vdupq_n_s32(if PREP {
-        32
-    } else if BPC == 12 {
-        128
-    } else {
-        512
-    });
+    let bas_v = vdupq_n_s32(bas8(BPC, PREP));
     for y in 0..h {
         let hedef_y = my >> 10;
         while in_y < hedef_y {
-            yatay8_satir::<BPC, 8>(&mut ara, src, (in_y + 8) as usize * ss, &ofs, &fil, th, gw);
-            p = [p[1], p[2], p[3], p[4], p[5], p[6], p[7], load_i16x8(&ara)];
+            let satir = &src[(in_y + 8) as usize * ss..];
+            let yeni = match (BPC == 8, w <= 4) {
+                (true, true) => yatay8_8::<true>(satir, &p8[0]),
+                (true, false) => yatay8_8::<false>(satir, &p8[0]),
+                (false, true) => yatay8_16::<BPC, true>(satir, &p16[0]),
+                (false, false) => yatay8_16::<BPC, false>(satir, &p16[0]),
+            };
+            p = [p[1], p[2], p[3], p[4], p[5], p[6], p[7], yeni];
             in_y += 1;
         }
         let fv = load_i16x8(&FILTRE_I16[tv][((my & 1023) >> 6) as usize]);
-        let mut lo = vmlal_laneq_s16::<0>(yuv_v, vget_low_s16(p[0]), fv);
-        let mut hi = vmlal_high_laneq_s16::<0>(yuv_v, p[0], fv);
-        macro_rules! adim {
-            ($($j:literal)*) => {$(
-                lo = vmlal_laneq_s16::<$j>(lo, vget_low_s16(p[$j]), fv);
-                hi = vmlal_high_laneq_s16::<$j>(hi, p[$j], fv);
-            )*};
-        }
-        adim!(1 2 3 4 5 6 7);
-        if PREP {
-            sakla_prep::<BPC>(tmp, y, 0, w, vshrq_n_s32::<6>(lo), vshrq_n_s32::<6>(hi));
-        } else if BPC == 12 {
-            sakla_put::<BPC>(dst, ds, y, 0, w, vshrq_n_s32::<8>(lo), vshrq_n_s32::<8>(hi));
+        let (lo, hi) = dikey8!(bas_v, fv, p);
+        let (dst, tmp) = if PREP {
+            (&mut [][..], &mut tmp[y * w..])
         } else {
-            sakla_put::<BPC>(
-                dst,
-                ds,
-                y,
-                0,
-                w,
-                vshrq_n_s32::<10>(lo),
-                vshrq_n_s32::<10>(hi),
-            );
-        }
+            (&mut dst[y * ds..], &mut [][..])
+        };
+        bitir8::<BPC, PREP>(dst, tmp, 0, w, lo, hi);
         my += dy;
     }
 }
 
-/// Bilinear ölçekli NEON çekirdeği (`PREP = false` → `put`, `PREP = true` → `prep`).
-/// `N`: yerel tablo genişliği ([`olcekli8_neon`] gibi).
+/// Bilinear dikey geçiş ve saklama: `a * (16 - m) + b * m`, sekiz sütun.
 #[target_feature(enable = "neon")]
-fn olcekli2_neon<const BPC: u32, const PREP: bool, const N: usize>(
+#[inline(always)]
+fn dikey2<const BPC: u32, const PREP: bool>(
+    dst: &mut [u8],
+    tmp: &mut [i16],
+    x: usize,
+    n: usize,
+    a: int16x8_t,
+    b: int16x8_t,
+    m: i16,
+) {
+    if BPC == 8 {
+        // `16 * 4080 = 65280`: toplam ve yuvarlama `u16`ya sığar.
+        let (a, b) = (vreinterpretq_u16_s16(a), vreinterpretq_u16_s16(b));
+        let t = vmlaq_n_u16(vmulq_n_u16(a, (16 - m) as u16), b, m as u16);
+        if PREP {
+            sakla_prep(tmp, x, n, vreinterpretq_s16_u16(vrshrq_n_u16::<4>(t)));
+        } else {
+            sakla_put8(dst, x, n, vrshrn_n_u16::<8>(t));
+        }
+        return;
+    }
+    let bas_v = vdupq_n_s32(if PREP { -(8192 << 4) } else { 0 });
+    let lo = vmlal_n_s16(
+        vmlal_n_s16(bas_v, vget_low_s16(a), 16 - m),
+        vget_low_s16(b),
+        m,
+    );
+    let hi = vmlal_high_n_s16(vmlal_high_n_s16(bas_v, a, 16 - m), b, m);
+    if PREP {
+        sakla_prep(
+            tmp,
+            x,
+            n,
+            vqrshrn_high_n_s32::<4>(vqrshrn_n_s32::<4>(lo), hi),
+        );
+    } else if BPC == 12 {
+        sakla_put::<BPC>(
+            dst,
+            x,
+            n,
+            vqrshrun_high_n_s32::<6>(vqrshrun_n_s32::<6>(lo), hi),
+        );
+    } else {
+        sakla_put::<BPC>(
+            dst,
+            x,
+            n,
+            vqrshrun_high_n_s32::<8>(vqrshrun_n_s32::<8>(lo), hi),
+        );
+    }
+}
+
+/// Bilinear ölçekli NEON çekirdeği, `w >= 16`. `N`: satır tablosunun genişliği (`w <= N`),
+/// `G = N / 4`: plan grubu sayısı.
+#[target_feature(enable = "neon")]
+fn olcekli2_neon<const BPC: u32, const PREP: bool, const N: usize, const G: usize>(
     dst: &mut [u8],
     ds: usize,
     tmp: &mut [i16],
@@ -469,103 +635,100 @@ fn olcekli2_neon<const BPC: u32, const PREP: bool, const N: usize>(
     dx: i32,
     dy: i32,
 ) {
-    let gw = w.max(8);
-    let mut ofs = [0usize; N];
-    let mut agr_m = [0i16; N];
-    let mut x = 0usize;
-    while x < gw {
-        if x < w {
-            let t = mx + x as i32 * dx;
-            ofs[x] = (t >> 10) as usize;
-            agr_m[x] = ((t & 1023) >> 6) as i16;
-        } else {
-            ofs[x] = ofs[w - 1];
-            agr_m[x] = 0;
-        }
-        x += 1;
-    }
+    let mut plan = [IkiGrup {
+        diz: vdupq_n_u8(0),
+        agr: vdupq_n_u8(0),
+        son: 0,
+    }; G];
+    let plan = &mut plan[..w / 4];
+    kur2::<BPC>(plan, w, mx, dx);
+    let plan = plan.as_chunks::<2>().0;
 
     let mut halka = [[0i16; N]; 2];
     let mut in_y: i32 = -2;
     let mut my = my;
-    let yuv_h = vdupq_n_s32(2);
-    let yuv_v = vdupq_n_s32(if PREP {
-        8
-    } else if BPC == 12 {
-        32
-    } else {
-        128
-    });
-
-    let mut y = 0usize;
-    while y < h {
+    for y in 0..h {
         let src_y = my >> 10;
         while in_y < src_y {
-            let slot = (in_y & 1) as usize;
             let taban = (in_y + 5) as usize * ss;
-            let ara = &mut halka[slot];
-            let mut g = 0usize;
-            while g < gw {
-                let mut s0_a = [0i16; 8];
-                let mut s1_a = [0i16; 8];
-                let mut k = 0usize;
-                while k < 8 {
-                    let o = ofs[g + k] + 3;
-                    if BPC == 8 {
-                        s0_a[k] = i16::from(src[taban + o]);
-                        s1_a[k] = i16::from(src[taban + o + 1]);
-                    } else {
-                        let p = taban + 2 * o;
-                        s0_a[k] = u16::from_le_bytes([src[p], src[p + 1]]) as i16;
-                        s1_a[k] = u16::from_le_bytes([src[p + 2], src[p + 3]]) as i16;
-                    }
-                    k += 1;
-                }
-                let p0 = load_i16x8(&s0_a);
-                let p1 = load_i16x8(&s1_a);
-                let wm = load_i16x8(chunk::<i16, 8>(&agr_m, g));
-                let w16 = core::arch::aarch64::vsubq_s16(core::arch::aarch64::vdupq_n_s16(16), wm);
-                let mut lo = vmull_s16(vget_low_s16(p0), vget_low_s16(w16));
-                lo = core::arch::aarch64::vmlal_s16(lo, vget_low_s16(p1), vget_low_s16(wm));
-                let mut hi = vmull_high_s16(p0, w16);
-                hi = vmlal_high_s16(hi, p1, wm);
-                if BPC == 12 {
-                    lo = vshrq_n_s32::<2>(vaddq_s32(lo, yuv_h));
-                    hi = vshrq_n_s32::<2>(vaddq_s32(hi, yuv_h));
-                }
-                store_i16x8(
-                    chunk_mut::<i16, 8>(ara, g),
-                    vqmovn_high_s32(vqmovn_s32(lo), hi),
+            let ara = halka[(in_y & 1) as usize].as_chunks_mut::<8>().0;
+            for (a, [g0, g1]) in ara.iter_mut().zip(plan) {
+                let (c0, c1) = (
+                    yatay2_4::<BPC>(src, taban, g0),
+                    yatay2_4::<BPC>(src, taban, g1),
                 );
-                g += 8;
+                store_i16x8(a, yatay2_topla::<BPC>(c0, c1));
             }
             in_y += 1;
         }
         let m = ((my & 1023) >> 6) as i16;
-        let m_inv = 16 - m;
         let (ra, rb) = (
             &halka[(src_y & 1) as usize],
             &halka[((src_y + 1) & 1) as usize],
         );
+        let (dst, tmp) = if PREP {
+            (&mut [][..], &mut tmp[y * w..])
+        } else {
+            (&mut dst[y * ds..], &mut [][..])
+        };
         let mut x = 0usize;
         while x < w {
             let a = load_i16x8(chunk::<i16, 8>(ra, x));
             let b = load_i16x8(chunk::<i16, 8>(rb, x));
-            let mut lo = vmlal_n_s16(yuv_v, vget_low_s16(a), m_inv);
-            lo = vmlal_n_s16(lo, vget_low_s16(b), m);
-            let mut hi = vmlal_n_s16(yuv_v, vget_high_s16(a), m_inv);
-            hi = vmlal_n_s16(hi, vget_high_s16(b), m);
-            if PREP {
-                sakla_prep::<BPC>(tmp, y, x, w, vshrq_n_s32::<4>(lo), vshrq_n_s32::<4>(hi));
-            } else if BPC == 12 {
-                sakla_put::<BPC>(dst, ds, y, x, w, vshrq_n_s32::<6>(lo), vshrq_n_s32::<6>(hi));
-            } else {
-                sakla_put::<BPC>(dst, ds, y, x, w, vshrq_n_s32::<8>(lo), vshrq_n_s32::<8>(hi));
-            }
+            dikey2::<BPC, PREP>(dst, tmp, x, 8, a, b, m);
             x += 8;
         }
         my += dy;
-        y += 1;
+    }
+}
+
+/// Bilinear ölçekli NEON çekirdeği, `w <= 8`: iki satır yazmaçta, tablo yok.
+/// [`olcekli2_neon`] ile bit-birebir.
+#[target_feature(enable = "neon")]
+fn olcekli2_dar_neon<const BPC: u32, const PREP: bool>(
+    dst: &mut [u8],
+    ds: usize,
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    w: usize,
+    h: usize,
+    mx: i32,
+    my: i32,
+    dx: i32,
+    dy: i32,
+) {
+    let mut plan = [IkiGrup {
+        diz: vdupq_n_u8(0),
+        agr: vdupq_n_u8(0),
+        son: 0,
+    }; 2];
+    kur2::<BPC>(&mut plan[..w.div_ceil(4)], w, mx, dx);
+    let (mut ra, mut rb) = (vdupq_n_s16(0), vdupq_n_s16(0));
+    let mut in_y: i32 = -2;
+    let mut my = my;
+    for y in 0..h {
+        let src_y = my >> 10;
+        while in_y < src_y {
+            let taban = (in_y + 5) as usize * ss;
+            let c0 = yatay2_4::<BPC>(src, taban, &plan[0]);
+            let c1 = if w <= 4 {
+                c0
+            } else {
+                yatay2_4::<BPC>(src, taban, &plan[1])
+            };
+            ra = rb;
+            rb = yatay2_topla::<BPC>(c0, c1);
+            in_y += 1;
+        }
+        let m = ((my & 1023) >> 6) as i16;
+        let (dst, tmp) = if PREP {
+            (&mut [][..], &mut tmp[y * w..])
+        } else {
+            (&mut dst[y * ds..], &mut [][..])
+        };
+        dikey2::<BPC, PREP>(dst, tmp, 0, w, ra, rb, m);
+        my += dy;
     }
 }
 
@@ -583,19 +746,40 @@ pub(super) fn put_scaled_neon<const BPC: u32, const FI: usize>(
     dx: i32,
     dy: i32,
 ) {
+    if FI == BILIN {
+        match w {
+            0..=8 => {
+                olcekli2_dar_neon::<BPC, false>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy)
+            }
+            9..=16 => {
+                olcekli2_neon::<BPC, false, 16, 4>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy)
+            }
+            _ => olcekli2_neon::<BPC, false, 128, 32>(
+                dst,
+                ds,
+                &mut [],
+                src,
+                ss,
+                w,
+                h,
+                mx,
+                my,
+                dx,
+                dy,
+            ),
+        }
+        return;
+    }
     let f = Filter2d::from_index(FI).unwrap_or(Filter2d::Regular);
-    match (FI == BILIN, w <= 8) {
-        (true, true) => {
-            olcekli2_neon::<BPC, false, 8>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy)
-        }
-        (true, false) => {
-            olcekli2_neon::<BPC, false, 136>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy)
-        }
-        (false, true) => {
+    match w {
+        0..=8 => {
             olcekli8_dar_neon::<BPC, false>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f)
         }
-        (false, false) => {
-            olcekli8_neon::<BPC, false, 136>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f)
+        9..=16 => {
+            olcekli8_neon::<BPC, false, 16, 2>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f)
+        }
+        _ => {
+            olcekli8_neon::<BPC, false, 128, 16>(dst, ds, &mut [], src, ss, w, h, mx, my, dx, dy, f)
         }
     }
 }
@@ -613,19 +797,106 @@ pub(super) fn prep_scaled_neon<const BPC: u32, const FI: usize>(
     dx: i32,
     dy: i32,
 ) {
+    if FI == BILIN {
+        match w {
+            0..=8 => olcekli2_dar_neon::<BPC, true>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy),
+            9..=16 => {
+                olcekli2_neon::<BPC, true, 16, 4>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy)
+            }
+            _ => {
+                olcekli2_neon::<BPC, true, 128, 32>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy)
+            }
+        }
+        return;
+    }
     let f = Filter2d::from_index(FI).unwrap_or(Filter2d::Regular);
-    match (FI == BILIN, w <= 8) {
-        (true, true) => {
-            olcekli2_neon::<BPC, true, 8>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy)
+    match w {
+        0..=8 => olcekli8_dar_neon::<BPC, true>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f),
+        9..=16 => {
+            olcekli8_neon::<BPC, true, 16, 2>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f)
         }
-        (true, false) => {
-            olcekli2_neon::<BPC, true, 136>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy)
+        _ => olcekli8_neon::<BPC, true, 128, 16>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f),
+    }
+}
+
+#[cfg(test)]
+mod testler {
+    use alloc::vec;
+    use alloc::vec::Vec;
+
+    use super::{prep_scaled_fn, put_scaled_fn};
+    use crate::cpu::{CpuFlags, NeonToken};
+    use crate::dsp::mc::{McDsp, olcekli_sozlesmesi, olcekli16_sozlesmesi};
+    use crate::frame::BitDepth;
+
+    /// Uç pikseller (yalnız 0 ve en büyük değer: 16 bitlik ara toplamların en kötü hâli) ve
+    /// sözleşmenin en kısa kaynağı (8-tap `son_x + 8`, bilinear `son_x + 5` sütun ve satır).
+    fn uc_pikseller<const BPC: u32>(bd: BitDepth) {
+        let Some(neon) = NeonToken::new(CpuFlags::detect()) else {
+            return;
+        };
+        let bpp = if BPC == 8 { 1 } else { 2 };
+        let bm = ((1u32 << BPC) - 1) as u16;
+        let sk = McDsp::scalar_for(bd);
+        let mut s = 0x2026_1228u32;
+        let mut r = move || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            s
+        };
+        for fi in 0..10 {
+            let ek = if fi == super::BILIN { 5 } else { 8 };
+            for w in [2usize, 4, 8, 16, 32, 64, 128] {
+                for h in [1usize, 2, 3, 6, 8, 16] {
+                    for dx in [1i32, 64, 512, 1024, 1500, 2048] {
+                        let (mx, my) = ((r() & 1023) as i32, (r() & 1023) as i32);
+                        let dy = [1i32, 1024, 1500, 2048][(r() & 3) as usize];
+                        let en = ((mx + dx * (w as i32 - 1)) >> 10) as usize + ek;
+                        let boy = ((my + dy * (h as i32 - 1)) >> 10) as usize + ek;
+                        // Satır türü: gürültü, hep en büyük, hep 0.
+                        let src: Vec<u8> = (0..en * boy)
+                            .flat_map(|i| {
+                                let ust = match (i / en) % 5 {
+                                    0 => true,
+                                    1 => false,
+                                    _ => r() & 1 == 1,
+                                };
+                                let p = if ust { bm } else { 0 }.to_le_bytes();
+                                p.into_iter().take(bpp)
+                            })
+                            .collect();
+                        let ss = en * bpp;
+                        let ds = w * bpp;
+                        // Sözleşme sağlanmazsa giriş skalere devreder ve sınama boş geçerdi.
+                        let (bilin, n) = (fi == super::BILIN, src.len());
+                        assert!(if BPC == 8 {
+                            olcekli_sozlesmesi(bilin, n, ss, w, h, mx, my, dx, dy)
+                        } else {
+                            olcekli16_sozlesmesi(bilin, n, ss, w, h, mx, my, dx, dy, bd, bm)
+                        });
+                        let (mut a, mut b) = (vec![0u8; ds * h], vec![1u8; ds * h]);
+                        sk.mc_scaled[fi](&mut a, ds, &src, ss, w, h, mx, my, dx, dy, bd, bm);
+                        put_scaled_fn::<BPC>(neon, fi)(
+                            &mut b, ds, &src, ss, w, h, mx, my, dx, dy, bd, bm,
+                        );
+                        assert_eq!(a, b, "put {fi} {BPC} {w}x{h} {mx} {my} {dx} {dy}");
+                        let (mut a, mut b) = (vec![0i16; w * h], vec![1i16; w * h]);
+                        sk.mct_scaled[fi](&mut a, &src, ss, w, h, mx, my, dx, dy, bd, bm);
+                        prep_scaled_fn::<BPC>(neon, fi)(
+                            &mut b, &src, ss, w, h, mx, my, dx, dy, bd, bm,
+                        );
+                        assert_eq!(a, b, "prep {fi} {BPC} {w}x{h} {mx} {my} {dx} {dy}");
+                    }
+                }
+            }
         }
-        (false, true) => {
-            olcekli8_dar_neon::<BPC, true>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f)
-        }
-        (false, false) => {
-            olcekli8_neon::<BPC, true, 136>(&mut [], 0, tmp, src, ss, w, h, mx, my, dx, dy, f)
-        }
+    }
+
+    #[test]
+    fn olcekli_uc_pikseller_ve_en_kisa_kaynak() {
+        uc_pikseller::<8>(BitDepth::Eight);
+        uc_pikseller::<10>(BitDepth::Ten);
+        uc_pikseller::<12>(BitDepth::Twelve);
     }
 }
