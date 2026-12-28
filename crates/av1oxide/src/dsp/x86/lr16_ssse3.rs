@@ -49,8 +49,6 @@ use crate::dsp::x86::lr16::sgr_ara_ile;
 use crate::dsp::x86::lr16::{Ab3, Ab5, BUF_STRIDE, Ham, Komsu, Toplam};
 use crate::dsp::x86::mem;
 
-/// dav1d `REST_UNIT_STRIDE` (`390`) + SIMD hizalama payı (`392`, 8'in katı).
-const REST_UNIT_STRIDE: usize = 392;
 /// Dolgulu kaynak satır kapasitesi (`3 + 384 + 3 = 390`, 8'in katına yuvarlanmış `396`).
 const PAD_CAP: usize = 396;
 
@@ -412,21 +410,60 @@ struct Ctx<'a> {
     edges: LrEdgeFlags,
 }
 
-/// `pad[3 + x] = src[off + 2x ..][..2]` (`x < n`, küçük sonlu u16): 8'li gruplar 16 baytlık
-/// yükleme/saklamayla (u16 LE baytları i16 sözcükleriyle aynı bit düzenindedir), kalan skaler.
-#[target_feature(enable = "ssse3")]
-#[inline]
+/// `pad[3 + x] = src[off + 2x ..][..2]` (`x < n`, küçük sonlu u16).
+#[inline(always)]
 fn kopya_u16(pad: &mut [i16; PAD_CAP], src: &[u8], off: usize, n: usize) {
-    let mut x = 0usize;
-    while x + 8 <= n {
-        let v = mem::load_u8x16(mem::chunk::<u8, 16>(src, off + x * 2));
-        mem::store_i16x8(mem::chunk_mut::<i16, 8>(pad, 3 + x), v);
-        x += 8;
-    }
-    while x < n {
-        pad[3 + x] = read_u16_le(src, off + x * 2);
-        x += 1;
-    }
+    bytemuck::cast_slice_mut::<i16, u8>(&mut pad[3..3 + n]).copy_from_slice(&src[off..off + 2 * n]);
+}
+
+/// Wiener yatay geçişinin çıktı satırı, 8 sütunluk parçalar. Hizalı dizi türü, dikey geçişin
+/// yüklemelerinin toplama komutunun bellek işlenenine katılmasını sağlar (VEX'siz SSE hizasız
+/// yüklemeyi katamaz).
+type HorSatir = [__m128i; BUF_STRIDE / 8];
+
+/// SGR halka satırı, 8 sütunluk parçalar (16 bitlik değerler): parça sayısı türde olduğundan
+/// satırlar tek sınırla okunur.
+type Satir16 = [[i16; 8]; BUF_STRIDE / 8];
+/// 32 bitlik değerlerin halka satırı, parça başına iki yarı.
+type Satir32 = [[[i32; 4]; 2]; BUF_STRIDE / 8];
+
+#[inline(always)]
+fn satir16(s: &[i16; BUF_STRIDE]) -> &Satir16 {
+    s.as_chunks::<8>()
+        .0
+        .first_chunk()
+        .expect("satır BUF_STRIDE değerdir")
+}
+
+#[inline(always)]
+fn satir32(s: &[i32; BUF_STRIDE]) -> &Satir32 {
+    s.as_chunks::<4>()
+        .0
+        .as_chunks::<2>()
+        .0
+        .first_chunk()
+        .expect("satır BUF_STRIDE değerdir")
+}
+
+/// Bir çıktı satırı: ifade, `i`. 8 pikselin yeni değeridir (`px` eski değerleri). Satır sonundaki
+/// kısmi parça sıfırla doldurulur, yalnız satırın pikselleri yazılır. Makrodur: kapanış iki yerden
+/// çağrılınca derleyici onu ayrı işlev bırakıyor, 8 pikselde bir çağrı ve sabit yüklemesi kalıyor.
+macro_rules! satir_yaz {
+    ($cikti:expr, |$i:ident, $px:ident| $yeni:expr) => {{
+        let (tam, kalan) = $cikti.as_chunks_mut::<16>();
+        let n = tam.len().min(BUF_STRIDE / 8 - 1);
+        for ($i, p) in tam[..n].iter_mut().enumerate() {
+            let $px = mem::load_u8x16(p);
+            mem::store_u8x16(p, $yeni);
+        }
+        if !kalan.is_empty() {
+            let mut t = [0u8; 16];
+            t[..kalan.len()].copy_from_slice(kalan);
+            let ($i, $px) = (n, mem::load_u8x16(&t));
+            mem::store_u8x16(&mut t, $yeni);
+            kalan.copy_from_slice(&t[..kalan.len()]);
+        }
+    }};
 }
 
 #[inline(always)]
@@ -506,7 +543,7 @@ fn pack_f_pair(a: i16, b: i16) -> i32 {
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn wiener_filter_h_ssse3<const BPC: u32, const TAP_IDX: usize>(
-    out: &mut [i16; REST_UNIT_STRIDE],
+    out: &mut HorSatir,
     pad: &[i16; PAD_CAP],
     fh: &[i16; 8],
     w: usize,
@@ -524,8 +561,8 @@ fn wiener_filter_h_ssse3<const BPC: u32, const TAP_IDX: usize>(
     };
     let zero = _mm_setzero_si128();
 
-    let mut x = 0usize;
-    while x < w {
+    for (k, o) in out.iter_mut().enumerate().take(w.div_ceil(8)) {
+        let x = 8 * k;
         let p0 = mem::load_i16x8(mem::chunk::<i16, 8>(pad, x));
         let p1 = mem::load_i16x8(mem::chunk::<i16, 8>(pad, x + 1));
         let p2 = mem::load_i16x8(mem::chunk::<i16, 8>(pad, x + 2));
@@ -575,8 +612,7 @@ fn wiener_filter_h_ssse3<const BPC: u32, const TAP_IDX: usize>(
         };
         let packed = _mm_max_epi16(_mm_packs_epi32(s_lo, s_hi), zero);
 
-        mem::store_i16x8(mem::chunk_mut::<i16, 8>(out, x), packed);
-        x += 8;
+        *o = packed;
     }
 }
 
@@ -584,16 +620,8 @@ fn wiener_filter_h_ssse3<const BPC: u32, const TAP_IDX: usize>(
 #[target_feature(enable = "ssse3")]
 #[inline]
 fn wiener_filter_v_rows_ssse3<const BPC: u32, const TAP_IDX: usize>(
-    dst: &mut [u8],
-    row_off: usize,
-    w: usize,
-    r0: &[i16; REST_UNIT_STRIDE],
-    r1: &[i16; REST_UNIT_STRIDE],
-    r2: &[i16; REST_UNIT_STRIDE],
-    r3: &[i16; REST_UNIT_STRIDE],
-    r4: &[i16; REST_UNIT_STRIDE],
-    r5: &[i16; REST_UNIT_STRIDE],
-    r6: &[i16; REST_UNIT_STRIDE],
+    cikti: &mut [u8],
+    r: [&HorSatir; 7],
     fv: &[i16; 8],
 ) {
     let f01 = _mm_set1_epi32(pack_f_pair(fv[0], fv[1]));
@@ -611,13 +639,8 @@ fn wiener_filter_v_rows_ssse3<const BPC: u32, const TAP_IDX: usize>(
     let zero = _mm_setzero_si128();
     let max_px = _mm_set1_epi16(((1i32 << BPC) - 1) as i16);
 
-    let mut x = 0usize;
-    while x < w {
-        let h1 = mem::load_i16x8(mem::chunk::<i16, 8>(r1, x));
-        let h2 = mem::load_i16x8(mem::chunk::<i16, 8>(r2, x));
-        let h3 = mem::load_i16x8(mem::chunk::<i16, 8>(r3, x));
-        let h4 = mem::load_i16x8(mem::chunk::<i16, 8>(r4, x));
-        let h5 = mem::load_i16x8(mem::chunk::<i16, 8>(r5, x));
+    satir_yaz!(cikti, |k, _px| {
+        let (h1, h2, h3, h4, h5) = (r[1][k], r[2][k], r[3][k], r[4][k], r[5][k]);
 
         let h23_lo = _mm_unpacklo_epi16(h2, h3);
         let h23_hi = _mm_unpackhi_epi16(h2, h3);
@@ -634,8 +657,7 @@ fn wiener_filter_v_rows_ssse3<const BPC: u32, const TAP_IDX: usize>(
         );
 
         if TAP_IDX == 0 {
-            let h0 = mem::load_i16x8(mem::chunk::<i16, 8>(r0, x));
-            let h6 = mem::load_i16x8(mem::chunk::<i16, 8>(r6, x));
+            let (h0, h6) = (r[0][k], r[6][k]);
             let h01_lo = _mm_unpacklo_epi16(h0, h1);
             let h01_hi = _mm_unpackhi_epi16(h0, h1);
             let h6z_lo = _mm_unpacklo_epi16(h6, zero);
@@ -660,14 +682,12 @@ fn wiener_filter_v_rows_ssse3<const BPC: u32, const TAP_IDX: usize>(
         } else {
             (_mm_srai_epi32::<11>(acc_lo), _mm_srai_epi32::<11>(acc_hi))
         };
-        let p = _mm_min_epi16(_mm_max_epi16(_mm_packs_epi32(s_lo, s_hi), zero), max_px);
-        sakla_px(dst, row_off + 2 * x, p, w - x);
-        x += 8;
-    }
+        _mm_min_epi16(_mm_max_epi16(_mm_packs_epi32(s_lo, s_hi), zero), max_px)
+    });
 }
 
 struct WienerStateSsse3 {
-    hor: [[i16; REST_UNIT_STRIDE]; 7],
+    hor: [HorSatir; 7],
     pad: [i16; PAD_CAP],
     ptrs: Yuvalar,
 }
@@ -695,27 +715,9 @@ impl WienerStateSsse3 {
         fv: &[i16; 8],
     ) {
         let p = self.ptrs;
-        let (r0, r1, r2, r3, r4, r5) = (
-            &self.hor[p.al(0)],
-            &self.hor[p.al(1)],
-            &self.hor[p.al(2)],
-            &self.hor[p.al(3)],
-            &self.hor[p.al(4)],
-            &self.hor[p.al(5)],
-        );
-        wiener_filter_v_rows_ssse3::<BPC, TAP_IDX>(
-            dst,
-            p_row * c.stride,
-            c.w,
-            r0,
-            r1,
-            r2,
-            r3,
-            r4,
-            r5,
-            r5,
-            fv,
-        );
+        let r = core::array::from_fn(|j| &self.hor[p.al(j.min(5))]);
+        let at = p_row * c.stride;
+        wiener_filter_v_rows_ssse3::<BPC, TAP_IDX>(&mut dst[at..at + 2 * c.w], r, fv);
         self.ptrs.v_kaydir();
     }
 
@@ -733,19 +735,9 @@ impl WienerStateSsse3 {
         let p = self.ptrs;
         let bos = p.bos();
         wiener_filter_h_ssse3::<BPC, TAP_IDX>(&mut self.hor[bos], &self.pad, &filter[0], c.w);
-        wiener_filter_v_rows_ssse3::<BPC, TAP_IDX>(
-            dst,
-            p_row * c.stride,
-            c.w,
-            &self.hor[p.al(0)],
-            &self.hor[p.al(1)],
-            &self.hor[p.al(2)],
-            &self.hor[p.al(3)],
-            &self.hor[p.al(4)],
-            &self.hor[p.al(5)],
-            &self.hor[bos],
-            &filter[1],
-        );
+        let r = core::array::from_fn(|j| &self.hor[if j < 6 { p.al(j) } else { bos }]);
+        let at = p_row * c.stride;
+        wiener_filter_v_rows_ssse3::<BPC, TAP_IDX>(&mut dst[at..at + 2 * c.w], r, &filter[1]);
         self.ptrs.ekle(bos);
     }
 }
@@ -760,7 +752,7 @@ fn wiener_16bpc_ssse3_giris<const BPC: u32, const TAP_IDX: usize>(
     let fh = &filter[0];
     let fv = &filter[1];
     let mut st = WienerStateSsse3 {
-        hor: [[0; REST_UNIT_STRIDE]; 7],
+        hor: [[_mm_setzero_si128(); BUF_STRIDE / 8]; 7],
         pad: [0; PAD_CAP],
         ptrs: Yuvalar(0),
     };
@@ -924,9 +916,10 @@ fn yatay(mut uc: YatayCikti<'_>, mut bes: YatayCikti<'_>, pad: &[i16; PAD_CAP], 
 }
 
 /// `N` satırlık dikey toplam ve a/b satırı; değerler ve `2¹⁵` yuvarlama payı AVX2 `dikey` ile
-/// aynıdır. `vs`: `s` her sözcükte (`s < 2¹⁶`, girişte denetlenir).
+/// aynıdır. `vs`: `s` her sözcükte (`s < 2¹⁶`, girişte denetlenir). Ayrı işlevdir: satır akışının
+/// on küsur çağrı yerine kopyalanınca giriş işlevleri iki katına çıkıyor.
 #[target_feature(enable = "ssse3")]
-#[inline]
+#[inline(never)]
 fn dikey<const BPC: u32, const N: usize, const ALAN: i32>(
     t: &Toplam<N>,
     sp: &[usize; N],
@@ -940,13 +933,15 @@ fn dikey<const BPC: u32, const N: usize, const ALAN: i32>(
     let vs = _mm_set1_epi16(s as u16 as i16);
     let vob = _mm_set1_epi32(if N == 5 { 164 } else { 455 });
     let yuv = _mm_set1_epi32((1 << 11) + (1 << 15));
-    for j in (0..w + 2).step_by(8) {
-        let ss = |k: usize| mem::load_i16x8(mem::chunk::<i16, 8>(&t.s[sp[k]], j));
-        let qq = |k: usize, o: usize| load_i32x4(mem::chunk::<i32, 4>(&t.q[sp[k]], j + o));
-        let (mut q0, mut q1) = (qq(0, 0), qq(0, 4));
-        for k in 1..N {
-            q0 = _mm_add_epi32(q0, qq(k, 0));
-            q1 = _mm_add_epi32(q1, qq(k, 4));
+    let (st, qt) = (sp.map(|y| satir16(&t.s[y])), sp.map(|y| satir32(&t.q[y])));
+    for i in 0..(w + 2).div_ceil(8).min(BUF_STRIDE / 8) {
+        let j = 8 * i;
+        let ss = |k: usize| mem::load_i16x8(&st[k][i]);
+        let qq = |q: &Satir32, y: usize| load_i32x4(&q[i][y]);
+        let (mut q0, mut q1) = (qq(qt[0], 0), qq(qt[0], 1));
+        for q in &qt[1..] {
+            q0 = _mm_add_epi32(q0, qq(q, 0));
+            q1 = _mm_add_epi32(q1, qq(q, 1));
         }
         let (r0, r1, b0, b1) = if BPC == 12 && N == 5 {
             // Σ ≤ 25 · 4095 16 bite sığmaz: satır çiftleri `pmaddwd(·, 1)` ile toplanır.
@@ -1120,31 +1115,6 @@ fn box5_vert_ssse3<const BPC: u32>(
     sp.rotate_left(2);
 }
 
-/// `src[at..]`'ten ilk `min(n, 8)` piksel; `n < 8` ise kalanı sıfırdır ve okunmaz.
-#[target_feature(enable = "ssse3")]
-#[inline]
-fn yukle_px(src: &[u8], at: usize, n: usize) -> __m128i {
-    if n >= 8 {
-        return mem::load_u8x16(mem::chunk::<u8, 16>(src, at));
-    }
-    let mut t = [0u8; 16];
-    t[..2 * n].copy_from_slice(&src[at..at + 2 * n]);
-    mem::load_u8x16(&t)
-}
-
-/// `v`'nin ilk `min(n, 8)` pikselini `dst[at..]`'e yazar; fazlası yazılmaz.
-#[target_feature(enable = "ssse3")]
-#[inline]
-fn sakla_px(dst: &mut [u8], at: usize, v: __m128i, n: usize) {
-    if n >= 8 {
-        mem::store_u8x16(mem::chunk_mut::<u8, 16>(dst, at), v);
-        return;
-    }
-    let mut t = [0u8; 16];
-    mem::store_u8x16(&mut t, v);
-    dst[at..at + 2 * n].copy_from_slice(&t[..2 * n]);
-}
-
 /// `(b − x · px) >> SH`, doğal sırada iki yarı (`x ≤ 32 · 255`, `px ≤ 4095`).
 #[target_feature(enable = "ssse3")]
 #[inline]
@@ -1229,23 +1199,25 @@ fn kirp<const BPC: u32>(v: __m128i) -> __m128i {
     )
 }
 
-/// Halka satırlarından toplam: `x` ve `b` yarıları (`i` = 8 sütunluk parça).
-macro_rules! halka {
-    ($i:expr, $k0:expr, $y0:expr $(, $k:expr, $y:expr)*) => {{
-        let i: usize = $i;
-        #[allow(unused_mut)]
-        let mut x = mem::load_i16x8(mem::chunk::<i16, 8>(&$k0.x[$y0], i));
-        #[allow(unused_mut)]
-        let mut b0 = load_i32x4(mem::chunk::<i32, 4>(&$k0.b[$y0], i));
-        #[allow(unused_mut)]
-        let mut b1 = load_i32x4(mem::chunk::<i32, 4>(&$k0.b[$y0], i + 4));
-        $(
-            x = _mm_add_epi16(x, mem::load_i16x8(mem::chunk::<i16, 8>(&$k.x[$y], i)));
-            b0 = _mm_add_epi32(b0, load_i32x4(mem::chunk::<i32, 4>(&$k.b[$y], i)));
-            b1 = _mm_add_epi32(b1, load_i32x4(mem::chunk::<i32, 4>(&$k.b[$y], i + 4)));
-        )*
-        (x, (b0, b1))
-    }};
+/// Halkanın `y`. satırı: `x` ve `b`.
+#[inline(always)]
+fn komsu_satir<const N: usize>(k: &Komsu<N>, y: usize) -> (&Satir16, &Satir32) {
+    (satir16(&k.x[y]), satir32(&k.b[y]))
+}
+
+/// Halka satırlarının `i`. parçalarının toplamı: `x` ve `b` yarıları.
+#[target_feature(enable = "ssse3")]
+#[inline]
+fn halka<const M: usize>(s: &[(&Satir16, &Satir32); M], i: usize) -> (__m128i, (__m128i, __m128i)) {
+    let bb = |b: &Satir32, y: usize| load_i32x4(&b[i][y]);
+    let mut x = mem::load_i16x8(&s[0].0[i]);
+    let (mut b0, mut b1) = (bb(s[0].1, 0), bb(s[0].1, 1));
+    for (sx, sb) in &s[1..] {
+        x = _mm_add_epi16(x, mem::load_i16x8(&sx[i]));
+        b0 = _mm_add_epi32(b0, bb(sb, 0));
+        b1 = _mm_add_epi32(b1, bb(sb, 1));
+    }
+    (x, (b0, b1))
 }
 
 /// 3×3 çıktı satırı.
@@ -1259,13 +1231,16 @@ fn finish1_ssse3<const BPC: u32>(
     ap: &mut [usize; 3],
     w1: i32,
 ) {
-    let satir = *dst_row * c.stride;
-    for i in (0..c.w).step_by(8) {
-        let (at, n) = (satir + 2 * i, c.w - i);
-        let px = yukle_px(dst, at, n);
-        let (x, b) = halka!(i, ab.yan, ap[0], ab.orta, ap[1], ab.yan, ap[2]);
-        sakla_px(dst, at, ekle1::<BPC>(px, sapma::<9>(px, x, b), w1), n);
-    }
+    let at = *dst_row * c.stride;
+    let s = [
+        komsu_satir(&ab.yan, ap[0]),
+        komsu_satir(&ab.orta, ap[1]),
+        komsu_satir(&ab.yan, ap[2]),
+    ];
+    satir_yaz!(dst[at..at + 2 * c.w], |i, px| {
+        let (x, b) = halka(&s, i);
+        ekle1::<BPC>(px, sapma::<9>(px, x, b), w1)
+    });
     *dst_row += 1;
     ap.rotate_left(1);
 }
@@ -1282,18 +1257,18 @@ fn finish2_ssse3<const BPC: u32>(
     h: usize,
     w0: i32,
 ) {
-    let satir = *dst_row * c.stride;
-    for i in (0..c.w).step_by(8) {
-        let (at, n) = (satir + 2 * i, c.w - i);
-        let px = yukle_px(dst, at, n);
-        let (x, b) = halka!(i, ab.k, ap[0], ab.k, ap[1]);
-        sakla_px(dst, at, ekle1::<BPC>(px, sapma::<9>(px, x, b), w0), n);
-        if h > 1 {
-            let at = at + c.stride;
-            let px = yukle_px(dst, at, n);
-            let (x, b) = halka!(i, ab.k, ap[1]);
-            sakla_px(dst, at, ekle1::<BPC>(px, sapma::<8>(px, x, b), w0), n);
-        }
+    let at = *dst_row * c.stride;
+    let s = ap.map(|y| komsu_satir(&ab.k, y));
+    satir_yaz!(dst[at..at + 2 * c.w], |i, px| {
+        let (x, b) = halka(&s, i);
+        ekle1::<BPC>(px, sapma::<9>(px, x, b), w0)
+    });
+    if h > 1 {
+        let (at, s) = (at + c.stride, [s[1]]);
+        satir_yaz!(dst[at..at + 2 * c.w], |i, px| {
+            let (x, b) = halka(&s, i);
+            ekle1::<BPC>(px, sapma::<8>(px, x, b), w0)
+        });
     }
     *dst_row += h;
     ap.rotate_left(1);
@@ -1314,24 +1289,30 @@ fn finish_mix_ssse3<const BPC: u32>(
     w0: i32,
     w1: i32,
 ) {
-    let satir = *dst_row * c.stride;
-    for i in (0..c.w).step_by(8) {
-        let (at, n) = (satir + 2 * i, c.w - i);
-        let px = yukle_px(dst, at, n);
-        let (x, b) = halka!(i, ab5.k, ap5[0], ab5.k, ap5[1]);
+    let at = *dst_row * c.stride;
+    let s5 = ap5.map(|y| komsu_satir(&ab5.k, y));
+    let uc = |k: usize| {
+        [
+            komsu_satir(&ab3.yan, ap3[k]),
+            komsu_satir(&ab3.orta, ap3[k + 1]),
+            komsu_satir(&ab3.yan, ap3[k + 2]),
+        ]
+    };
+    let s3 = uc(0);
+    satir_yaz!(dst[at..at + 2 * c.w], |i, px| {
+        let (x, b) = halka(&s5, i);
         let t5 = sapma::<9>(px, x, b);
-        let (x, b) = halka!(i, ab3.yan, ap3[0], ab3.orta, ap3[1], ab3.yan, ap3[2]);
-        let t3 = sapma::<9>(px, x, b);
-        sakla_px(dst, at, ekle2::<BPC>(px, t5, t3, w0, w1), n);
-        if h > 1 {
-            let at = at + c.stride;
-            let px = yukle_px(dst, at, n);
-            let (x, b) = halka!(i, ab5.k, ap5[1]);
+        let (x, b) = halka(&s3, i);
+        ekle2::<BPC>(px, t5, sapma::<9>(px, x, b), w0, w1)
+    });
+    if h > 1 {
+        let (at, s5, s3) = (at + c.stride, [s5[1]], uc(1));
+        satir_yaz!(dst[at..at + 2 * c.w], |i, px| {
+            let (x, b) = halka(&s5, i);
             let t5 = sapma::<8>(px, x, b);
-            let (x, b) = halka!(i, ab3.yan, ap3[1], ab3.orta, ap3[2], ab3.yan, ap3[3]);
-            let t3 = sapma::<9>(px, x, b);
-            sakla_px(dst, at, ekle2::<BPC>(px, t5, t3, w0, w1), n);
-        }
+            let (x, b) = halka(&s3, i);
+            ekle2::<BPC>(px, t5, sapma::<9>(px, x, b), w0, w1)
+        });
     }
     *dst_row += h;
     ap5.rotate_left(1);
