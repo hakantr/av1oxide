@@ -76,9 +76,10 @@ const DEPO_AKISLARI: [(&str, &str); 2] = [
     ),
 ];
 
-/// (göreli yol, dav1d md5): `.cache/dav1d-test-data` altındaki 10/12 bpc akışlar. Üçüncü
+/// (göreli yol, dav1d md5): `.cache/dav1d-test-data` altındaki 10/12 bpc akışlar ve süzgeç
+/// penceresi kroma düzleminin sol kenarına bir sütun taşan üç küçük akış (son üçü). Üçüncü
 /// taraf test vektörleri depoya kopyalanmaz; önbellek yoksa test atlanır (ATLANDI iletisi).
-const ONBELLEK_AKISLARI: [(&str, &str); 6] = [
+const ONBELLEK_AKISLARI: [(&str, &str); 9] = [
     (
         "10-bit/data/00000671.ivf",
         "827a458a97061dfcdb8b05039ca1e531",
@@ -102,6 +103,18 @@ const ONBELLEK_AKISLARI: [(&str, &str); 6] = [
     (
         "12-bit/data/00000776.ivf",
         "8bae3bd0632dc1e0ec8289afc1991cd5",
+    ),
+    (
+        "8-bit/issues/309_odd_width.ivf",
+        "30d31f7c74575e58366898534a87841d",
+    ),
+    (
+        "10-bit/data/00000729.ivf",
+        "2893cc6059329cd01fe0e4bbbbd76d69",
+    ),
+    (
+        "12-bit/data/00000742.ivf",
+        "87eb4452241a401392fd9071cecd811e",
     ),
 ];
 
