@@ -1996,6 +1996,38 @@ struct McGeo<'a> {
 }
 
 impl McGeo<'_> {
+    /// Sınır bloğunda (süzgeç penceresi düzlemin dışına taşıyor) referansın doğrudan okunabildiği
+    /// durum: dav1d `mc()` koşulu (`recon_tmpl.c:966-990`; kesri sıfır eksende pay gerekmez) ve
+    /// çekirdek sözleşmesinin satır adımı ile `veri` baytlık dilim uzunluğu. Dolgu hücresinin
+    /// ofsetini döndürür; `None` ise `emu_edge` gerekir.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn kenar_dogrudan(
+        &self,
+        veri: usize,
+        dx: i32,
+        dy: i32,
+        pw: usize,
+        ph: usize,
+        mxn: i32,
+        myn: i32,
+    ) -> Option<usize> {
+        let (ss, bpp) = (self.stride, usize::from(self.bpp));
+        let dolgu_ofs = (i64::from(dy) - 3) * ss as i64 + (i64::from(dx) - 3) * bpp as i64;
+        let dogrudan = !((dx < 3 * mxn)
+            | (dy < 3 * myn)
+            | (dx + pw as i32 + 4 * mxn > self.w)
+            | (dy + ph as i32 + 4 * myn > self.h))
+            && dolgu_ofs >= 0
+            && ss >= (pw + 7) * bpp
+            && (ph + 6)
+                .checked_mul(ss)
+                .and_then(|v| v.checked_add((pw + 7) * bpp + crate::dsp::mc::MC_KUYRUK))
+                .and_then(|v| v.checked_add(dolgu_ofs as usize))
+                .is_some_and(|son| son <= veri);
+        dogrudan.then_some(dolgu_ofs as usize)
+    }
+
     /// Referans yok ([`Default`] ile aynı değer; sabit olduğundan kare kurulumunda ara kopya yok).
     const BOS: Self = Self {
         data: &[],
@@ -10594,7 +10626,11 @@ impl<'a> Dec<'a> {
                 }
             }
         }
-        self.mc_sik_yedek(f, out, src, ss, pw, ph, mx_put, my_put);
+        if ICL {
+            self.mc_sik_yedek(f, out, src, ss, pw, ph, mx_put, my_put);
+        } else {
+            self.mc_sik_yuva(f, out, src, ss, pw, ph, mx_put, my_put);
+        }
         true
     }
 
@@ -10806,7 +10842,7 @@ impl<'a> Dec<'a> {
     /// her bit derinliği): süzgeç penceresi referans düzleminin dışına taşıyorsa dav1d `mc()`
     /// koşuluyla (`recon_tmpl.c:966-990`; kesri sıfır eksende pay gerekmez) ya referansı doğrudan
     /// okur ya da `emu_edge` yuvasıyla dolgu tamponu kurar; çekirdek çağrısı
-    /// [`Self::mc_sik_yedek`] (denetimli yuvalar). Çağıran `g.ok`'u (ölçeksiz, iz kapalı,
+    /// [`Self::mc_sik_yuva`] (denetimli yuvalar). Çağıran `g.ok`'u (ölçeksiz, iz kapalı,
     /// tamamlanmış referans) ve pencerenin içeride olmadığını sağlamıştır; çıktı
     /// [`Self::mc_block_genel`]'in aynı dalıyla birebir aynıdır (blok başına iz değişkenleri ve
     /// referans / geometri yeniden türetmesi yok). Blok dolgu tamponuna sığmıyorsa yan etkisiz
@@ -10837,33 +10873,11 @@ impl<'a> Dec<'a> {
         let my_put = ((mvy & g.mmy) << g.shy) as u8;
         let dx = (bx * g.hm) as i32 + (mvx >> g.sx3);
         let dy = (by * g.vm) as i32 + (mvy >> g.sy3);
-        let (pwi, phi) = (pw as i32, ph as i32);
         let (mxn, myn) = (i32::from(mx_put != 0), i32::from(my_put != 0));
         let ss = g.stride;
-        let dolgu_ofs = (i64::from(dy) - 3) * ss as i64 + (i64::from(dx) - 3) * bpp as i64;
-        let dogrudan = !((dx < 3 * mxn)
-            | (dy < 3 * myn)
-            | (dx + pwi + 4 * mxn > g.w)
-            | (dy + phi + 4 * myn > g.h))
-            && dolgu_ofs >= 0
-            && ss >= (pw + 7) * bpp
-            && (ph + 6)
-                .checked_mul(ss)
-                .and_then(|v| v.checked_add((pw + 7) * bpp + crate::dsp::mc::MC_KUYRUK))
-                .and_then(|v| v.checked_add(dolgu_ofs as usize))
-                .is_some_and(|son| son <= g.data.len());
         let f = usize::from(filter2d);
-        if dogrudan {
-            self.mc_sik_yedek(
-                f,
-                out,
-                &g.data[dolgu_ofs as usize..],
-                ss,
-                pw,
-                ph,
-                mx_put,
-                my_put,
-            );
+        if let Some(dolgu_ofs) = g.kenar_dogrudan(g.data.len(), dx, dy, pw, ph, mxn, myn) {
+            self.mc_sik_yuva(f, out, &g.data[dolgu_ofs..], ss, pw, ph, mx_put, my_put);
             return true;
         }
         let mut buf = core::mem::take(&mut self.scratch.emu_edge);
@@ -10882,8 +10896,128 @@ impl<'a> Dec<'a> {
             self.bd,
             self.bd.max_sample() as u16,
         );
-        self.mc_sik_yedek(f, out, &buf, 192 * bpp, pw, ph, mx_put, my_put);
+        self.mc_sik_yuva(f, out, &buf, 192 * bpp, pw, ph, mx_put, my_put);
         self.scratch.emu_edge = buf;
+        true
+    }
+
+    /// Tek referanslı, OBMC'siz kroma çifti (U ve V), AVX512ICL dışı profiller: iki düzlemin
+    /// geometrisi aynıysa (`McGeo::uv_ayni`) vektör / ofset hesabı ve pencere denetimi bir kez
+    /// yapılır, çekirdek iki düzlem için art arda çağrılır. Tam piksel kopya, içerideki pencere
+    /// ve sınır bloğu ([`Self::mc_kenar_genel`] koşuluyla doğrudan okuma ya da `emu_edge`) burada
+    /// biter; çıktı düzlem düzlem [`Self::mc_block`] ile aynıdır. Uygun değilse yan etkisiz
+    /// `false`.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn mc_uv_genel(
+        &mut self,
+        ref_idx: usize,
+        bx: usize,
+        by: usize,
+        bw4: usize,
+        bh4: usize,
+        mv: Mv,
+        filter2d: u8,
+        x: usize,
+        y: usize,
+    ) -> bool {
+        let g = &self.mc_geo[ref_idx][1];
+        let ds = self.pic.stride[1];
+        let (pw, ph) = (bw4 * g.hm, bh4 * g.vm);
+        // Dolgu tamponu satır adımı 192 örnek: `pw + 7 <= 192`.
+        if !g.ok
+            | !g.uv_ayni
+            | (filter2d > 9)
+            | (self.pic.stride[2] != ds)
+            | (pw > 128)
+            | (ph > 128)
+        {
+            return false;
+        }
+        let bpp = usize::from(g.bpp);
+        let (mvx, mvy) = (i32::from(mv.x), i32::from(mv.y));
+        let mx_put = ((mvx & g.mmx) << g.shx) as u8;
+        let my_put = ((mvy & g.mmy) << g.shy) as u8;
+        let dx = (bx * g.hm) as i32 + (mvx >> g.sx3);
+        let dy = (by * g.vm) as i32 + (mvy >> g.sy3);
+        let (pwi, phi) = (pw as i32, ph as i32);
+        let ss = g.stride;
+        let v = self.mc_geo[ref_idx][2].data;
+        let cift = [
+            (1usize, self.pic.off(1, x, y), g.data),
+            (2usize, self.pic.off(2, x, y), v),
+        ];
+        if (mx_put | my_put) == 0 && ((dx >= 0) & (dy >= 0) & (dx + pwi <= g.w) & (dy + phi <= g.h))
+        {
+            let so = dy as usize * ss + dx as usize * bpp;
+            macro_rules! satirlar {
+                ($n:literal) => {
+                    for (pl, off, data) in cift {
+                        tam_kopya::<$n>(&mut self.pic.data[pl], off, ds, data, so, ss, ph);
+                    }
+                };
+            }
+            match pw * bpp {
+                2 => satirlar!(2),
+                4 => satirlar!(4),
+                8 => satirlar!(8),
+                16 => satirlar!(16),
+                32 => satirlar!(32),
+                64 => satirlar!(64),
+                128 => satirlar!(128),
+                256 => satirlar!(256),
+                _ => return false,
+            }
+            return true;
+        }
+        let put = self.bdsp.mc().mc[usize::from(filter2d)];
+        let (bd, bmax) = (self.bd, self.bd.max_sample() as u16);
+        let (mxn, myn) = (i32::from(mx_put != 0), i32::from(my_put != 0));
+        let icerde = (dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h);
+        let dolgu_ofs = if icerde {
+            Some((dy as usize - 3) * ss + (dx as usize - 3) * bpp)
+        } else {
+            g.kenar_dogrudan(g.data.len().min(v.len()), dx, dy, pw, ph, mxn, myn)
+        };
+        if let Some(dolgu_ofs) = dolgu_ofs {
+            for (pl, off, data) in cift {
+                let dst = &mut self.pic.data[pl][off..];
+                put(
+                    dst,
+                    ds,
+                    &data[dolgu_ofs..],
+                    ss,
+                    pw,
+                    ph,
+                    mx_put,
+                    my_put,
+                    bd,
+                    bmax,
+                );
+            }
+            return true;
+        }
+        let emu = self.bdsp.mc().emu_edge;
+        let p = EmuPencere::yeni(pw, ph, dx, dy, mxn, myn, bpp);
+        let buf = &mut self.scratch.emu_edge[..];
+        for (pl, off, data) in cift {
+            emu(
+                p.bw,
+                p.bh,
+                g.w as usize,
+                g.h as usize,
+                p.x,
+                p.y,
+                buf.get_mut(p.kayma..).unwrap_or_default(),
+                192 * bpp,
+                data,
+                ss,
+                bd,
+                bmax,
+            );
+            let dst = &mut self.pic.data[pl][off..];
+            put(dst, ds, buf, 192 * bpp, pw, ph, mx_put, my_put, bd, bmax);
+        }
         true
     }
 
@@ -11055,7 +11189,7 @@ impl<'a> Dec<'a> {
         false
     }
 
-    /// [`Self::mc_sik`]'in tam denetimli yedeği (onaysız doğrudan çağrı ya da
+    /// AVX512ICL'de [`Self::mc_sik`]'in tam denetimli yedeği (onaysız doğrudan çağrı ya da
     /// işlev işaretçisi yuvası): sık yolun yazmaç baskısını artırmaması için
     /// satır dışıdır.
     #[allow(clippy::too_many_arguments)]
@@ -11072,9 +11206,45 @@ impl<'a> Dec<'a> {
         mx_put: u8,
         my_put: u8,
     ) {
+        let mcd = self.bdsp.mc_paketli8();
+        self.mc_yuva_cagir(mcd, f, out, src, ss, pw, ph, mx_put, my_put);
+    }
+
+    /// AVX512ICL dışı profillerde [`Self::mc_sik`]'in çekirdek çağrısı (işlev işaretçisi yuvası).
+    /// Bu profillerde bütün içerideki bloklar buradan geçer, bu yüzden soğuk işaretli değildir.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    fn mc_sik_yuva(
+        &mut self,
+        f: usize,
+        out: &mut McOut<'_>,
+        src: &[u8],
+        ss: usize,
+        pw: usize,
+        ph: usize,
+        mx_put: u8,
+        my_put: u8,
+    ) {
+        self.mc_yuva_cagir(None, f, out, src, ss, pw, ph, mx_put, my_put);
+    }
+
+    /// [`Self::mc_sik_yedek`] ve [`Self::mc_sik_yuva`] ortak gövdesi.
+    #[allow(clippy::too_many_arguments)]
+    #[inline(always)]
+    fn mc_yuva_cagir(
+        &mut self,
+        mcd: Option<crate::cpu::Avx512IclToken>,
+        f: usize,
+        out: &mut McOut<'_>,
+        src: &[u8],
+        ss: usize,
+        pw: usize,
+        ph: usize,
+        mx_put: u8,
+        my_put: u8,
+    ) {
         let (bd, bmax) = (self.bd, self.bd.max_sample() as u16);
         let mc = self.bdsp.mc();
-        let mcd = self.bdsp.mc_paketli8();
         match out {
             McOut::Pic { plane, x, y } => {
                 let off = self.pic.off(*plane, *x, *y);
@@ -13543,20 +13713,19 @@ impl<'a> Dec<'a> {
                     || (b.motion_mode == MM_WARP && b.warp.is_some()));
             // U ve V aynı vektör/süzgeç/geometriyle: OBMC ve warp yoksa ortak
             // hesaplı çift çağrı; sağlanmazsa düzlem düzlem yol.
-            let uv_yapildi = !cwarp_ok
-                && b.motion_mode != MM_OBMC
-                && ICL
-                && self.mc_sik_uv(
-                    usize::from(b.ref0 as u8),
-                    self.bx & !ss_hor,
-                    self.by & !ss_ver,
-                    cbw4,
-                    cbh4,
-                    b.mv[0],
-                    b.filter2d,
-                    (self.bx >> ss_hor) * 4,
-                    (self.by >> ss_ver) * 4,
-                );
+            let uv_yapildi = if cwarp_ok || b.motion_mode == MM_OBMC {
+                false
+            } else {
+                let ref_idx = usize::from(b.ref0 as u8);
+                let (bx, by) = (self.bx & !ss_hor, self.by & !ss_ver);
+                let (x, y) = ((self.bx >> ss_hor) * 4, (self.by >> ss_ver) * 4);
+                let (mv, f) = (b.mv[0], b.filter2d);
+                if ICL {
+                    self.mc_sik_uv(ref_idx, bx, by, cbw4, cbh4, mv, f, x, y)
+                } else {
+                    self.mc_uv_genel(ref_idx, bx, by, cbw4, cbh4, mv, f, x, y)
+                }
+            };
             // 8 bpc AVX512ICL OBMC: U ve V tahminleri önce, karışım kroma çifti için
             // tek `obmc_icl8::<2>` çağrısıyla (komşu geometrisi ortak).
             let uv_tok = if !uv_yapildi
