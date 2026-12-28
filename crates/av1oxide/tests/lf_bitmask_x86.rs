@@ -167,7 +167,7 @@ fn bit_maskeli_giris_bayt_maskeli_skalerle_ayni() {
     let tablolar = tablolar();
     let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
     let (w4, h4) = (72usize, 70usize);
-    for deneme in 0..48u64 {
+    for deneme in 0..64u64 {
         // Kroma düzeni: 4:2:0, 4:2:2, 4:4:4, 4:4:0.
         let (ssx, ssy) = [(1u32, 1u32), (1, 0), (0, 0), (0, 1)][(deneme / 4 % 4) as usize];
         let (cw, ch) = (w4.div_ceil(1 << ssx), h4.div_ceil(1 << ssy));
@@ -176,12 +176,15 @@ fn bit_maskeli_giris_bayt_maskeli_skalerle_ayni() {
             let yogun = [1, 2, 3, 6][(deneme % 4) as usize];
             let m = maske_kur(&mut rng, w4, h4, yogun, ssx, ssy);
             // Seviye ızgarası: luma [y_dikey, y_yatay] baytları 0/1, kroma baytları 2/3
-            // (kroma konumları luma ızgarasının sol üst köşesinde).
+            // (kroma konumları luma ızgarasının sol üst köşesinde). Son on altı denemede aralık
+            // dışı seviyeler de vardır: `level ≥ 64` kenarı hiçbir yolda süzülmez.
             let mut level = vec![[0u8; 4]; w4 * (h4 + 1)];
             for e in level.iter_mut() {
                 for b in e.iter_mut() {
                     *b = if rng.aralik(5) == 0 {
                         0
+                    } else if deneme >= 48 && rng.aralik(8) == 0 {
+                        [64, 65, 80, 127, 128, 192, 255][rng.aralik(7) as usize]
                     } else {
                         1 + rng.aralik(63) as u8
                     };
