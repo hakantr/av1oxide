@@ -38,9 +38,9 @@ use crate::dsp::lf::{
     BaytMaske, LfMask, LimLut, LoopFilterBitsFn, LoopFilterSbFn, MaskeKaynagi, PencereGezgini,
     SutunGezgini, lpf_sb_skaler_devret, lpf_sb_skaler_devret_bit, lpf_sb_sozlesmesi,
 };
-use crate::dsp::x86::lf_genis::SeviyeTablo;
 use crate::dsp::x86::lf_genis_ssse3::{
-    birim_kur4, lpf_h_genis_ssse3, lpf_v_genis_ssse3, seviye4_satir, seviye4_sutun,
+    SeviyeTablo4, birim_kur4, lpf_h_genis_ssse3, lpf_v_genis_ssse3, seviye4_satir,
+    seviye4_sutun_cift,
 };
 use crate::dsp::x86::mem;
 
@@ -857,7 +857,7 @@ fn lpf_h_sb_ssse3_giris<const PLANE: usize, K: MaskeKaynagi>(
     count: usize,
 ) {
     let max_v = if PLANE == 0 { 3 } else { 2 };
-    let tab = SeviyeTablo::yeni(lut);
+    let tab = SeviyeTablo4::yeni(lut);
     let mut gezgin = SutunGezgini::yeni(mk, w4, y0, count);
     while let Some((gx, gy0, nrow, kd)) = gezgin.sonraki() {
         let mut batch = [EdgeSlot::default(); 2];
@@ -881,8 +881,7 @@ fn lpf_h_sb_ssse3_giris<const PLANE: usize, K: MaskeKaynagi>(
                         (kd.0[2] >> s) & um,
                     ];
                     let at = (gy0 + s) * lvl_stride + gx;
-                    let lc = seviye4_sutun(level, at, lvl_stride, lvl_idx, nu);
-                    let lp = seviye4_sutun(level, at - 1, lvl_stride, lvl_idx, nu);
+                    let (lc, lp) = seviye4_sutun_cift(level, at, lvl_stride, lvl_idx, nu);
                     let b = birim_kur4::<PLANE>(w, lc, lp, false, &tab);
                     if lpf_h_genis_ssse3::<PLANE>(dst, stride, 4 * gx, 4 * (gy0 + s), &b, nu) {
                         bitler &= !(parca << s);
@@ -950,7 +949,7 @@ fn lpf_v_sb_ssse3_giris<const PLANE: usize, K: MaskeKaynagi>(
     count: usize,
 ) {
     let max_v = if PLANE == 0 { 3 } else { 2 };
-    let tab = SeviyeTablo::yeni(lut);
+    let tab = SeviyeTablo4::yeni(lut);
     for gy in y0..y0 + count {
         if gy == 0 {
             continue;

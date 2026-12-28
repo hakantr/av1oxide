@@ -17,15 +17,15 @@
 use core::arch::x86_64::{
     __m128i, _mm_add_epi8, _mm_add_epi16, _mm_adds_epi8, _mm_adds_epu8, _mm_and_si128,
     _mm_andnot_si128, _mm_avg_epu8, _mm_cmpeq_epi8, _mm_cvtsi32_si128, _mm_cvtsi64_si128,
-    _mm_maddubs_epi16, _mm_max_epu8, _mm_min_epu8, _mm_movemask_epi8, _mm_mulhrs_epi16,
-    _mm_or_si128, _mm_packus_epi16, _mm_set1_epi8, _mm_set1_epi16, _mm_setr_epi8,
-    _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16, _mm_srli_epi16, _mm_sub_epi8,
-    _mm_sub_epi16, _mm_subs_epi8, _mm_subs_epu8, _mm_unpackhi_epi8, _mm_unpackhi_epi16,
-    _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi8, _mm_unpacklo_epi16,
-    _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
+    _mm_cvtsi128_si32, _mm_maddubs_epi16, _mm_max_epu8, _mm_min_epu8, _mm_movemask_epi8,
+    _mm_mulhrs_epi16, _mm_or_si128, _mm_packus_epi16, _mm_set_epi64x, _mm_set1_epi8,
+    _mm_set1_epi16, _mm_setr_epi8, _mm_setzero_si128, _mm_shuffle_epi8, _mm_slli_epi16,
+    _mm_srli_epi16, _mm_srli_si128, _mm_sub_epi8, _mm_sub_epi16, _mm_subs_epi8, _mm_subs_epu8,
+    _mm_unpackhi_epi8, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64,
+    _mm_unpacklo_epi8, _mm_unpacklo_epi16, _mm_unpacklo_epi32, _mm_unpacklo_epi64, _mm_xor_si128,
 };
 
-use crate::dsp::x86::lf_genis::SeviyeTablo;
+use crate::dsp::lf::LimLut;
 use crate::dsp::x86::mem;
 
 /// Birim değerleri yazmaçta (alt 4 bayt, birim başına bir bayt) ve en büyük kod.
@@ -38,11 +38,30 @@ pub(super) struct BirimVek4 {
     en: u8,
 }
 
+/// `[E, I]` seviye tablosu (seviye başına iki komşu bayt; değerler `0..=255`'e kırpılır).
+pub(super) struct SeviyeTablo4([[u8; 2]; 64]);
+
+impl SeviyeTablo4 {
+    pub(super) fn yeni(lut: &LimLut) -> Self {
+        let mut t = [[0u8; 2]; 64];
+        for (l, v) in t.iter_mut().enumerate() {
+            *v = [lut.e[l].clamp(0, 255) as u8, lut.i[l].clamp(0, 255) as u8];
+        }
+        Self(t)
+    }
+}
+
+/// Dört bitin her birini kendi baytının bit 0'ına yayar (bit `u` → bayt `u`, `b ≤ 15`).
+#[inline]
+const fn bit_yay4(b: u32) -> u32 {
+    b.wrapping_mul(0x0020_4081) & 0x0101_0101
+}
+
 /// SIMD birim kurulumu ([`super::lf_genis::birim_kur`]'un SSSE3 karşılığı, en çok 4 birim):
 /// `w` parçanın sınıf bitleri (bit `u` = birim `u < 4`), `lc`/`lp` birimlerin kendi ve komşu
-/// seviyeleri (alt 4 bayt; üst baytlar 0). Kenar başına yolla aynı süzme: kod `1..=max_v`,
-/// seviye `l = lc ≠ 0 ? lc : lp`, `0 < l < 64`; `wd16_yok` ise luma wd16 (kod 3) birimleri
-/// atlanır.
+/// seviyeleri (alt 4 bayt; üst baytlar anlamsız). Kenar başına yolla aynı süzme: kod
+/// `1..=max_v`, seviye `l = lc ≠ 0 ? lc : lp`, `0 < l < 64`; `wd16_yok` ise luma wd16 (kod 3)
+/// birimleri atlanır. Çıktıda `kod`'un üst baytları 0, ötekilerinki anlamsızdır.
 #[target_feature(enable = "ssse3")]
 #[inline]
 pub(super) fn birim_kur4<const PLANE: usize>(
@@ -50,65 +69,42 @@ pub(super) fn birim_kur4<const PLANE: usize>(
     lc: __m128i,
     lp: __m128i,
     wd16_yok: bool,
-    t: &SeviyeTablo,
+    t: &SeviyeTablo4,
 ) -> BirimVek4 {
     let z = _mm_setzero_si128();
-    let hepsi = _mm_cmpeq_epi8(z, z);
-    let sec = _mm_setr_epi8(1, 2, 4, 8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-    let bit = |b: u32| {
-        let v = _mm_set1_epi8(b as u8 as i8);
-        _mm_xor_si128(_mm_cmpeq_epi8(_mm_and_si128(v, sec), z), hepsi)
-    };
-    let k = _mm_or_si128(
-        _mm_or_si128(
-            _mm_and_si128(bit(w[0] & 15), _mm_set1_epi8(1)),
-            _mm_and_si128(bit(w[1] & 15), _mm_set1_epi8(2)),
-        ),
-        _mm_and_si128(bit(w[2] & 15), _mm_set1_epi8(3)),
-    );
-    let max_v: i8 = if PLANE == 0 { 3 } else { 2 };
-    let l = _mm_or_si128(lc, _mm_and_si128(lp, _mm_cmpeq_epi8(lc, z)));
-    let l_gecerli = _mm_andnot_si128(
-        _mm_cmpeq_epi8(l, z),
-        _mm_cmpeq_epi8(_mm_min_epu8(l, _mm_set1_epi8(63)), l),
-    );
-    let mut gecerli = _mm_and_si128(
-        l_gecerli,
-        _mm_cmpeq_epi8(_mm_min_epu8(k, _mm_set1_epi8(max_v)), k),
-    );
-    if PLANE == 0 && wd16_yok {
-        gecerli = _mm_andnot_si128(_mm_cmpeq_epi8(k, _mm_set1_epi8(3)), gecerli);
+    // Birim başına kod baytı: sınıf 0 → 1, sınıf 1 → 2, sınıf 2 → 3 (birleşimleri bit bit).
+    let mut k = bit_yay4((w[0] | w[2]) & 15) | (bit_yay4((w[1] | w[2]) & 15) << 1);
+    if PLANE != 0 || wd16_yok {
+        k &= !((k & (k >> 1) & 0x0101_0101) * 3);
     }
-    let kod = _mm_and_si128(k, gecerli);
-    let hi = _mm_and_si128(_mm_srli_epi16::<4>(l), _mm_set1_epi8(0x0F));
-    let ara = |tab: &[u8; 64]| {
-        let mut r = z;
-        for q in 0..4 {
-            let tq = _mm_shuffle_epi8(mem::load_u8x16(mem::chunk::<u8, 16>(tab, 16 * q)), l);
-            r = _mm_or_si128(
-                r,
-                _mm_and_si128(tq, _mm_cmpeq_epi8(hi, _mm_set1_epi8(q as i8))),
-            );
-        }
-        r
-    };
-    let m3 = _mm_movemask_epi8(_mm_cmpeq_epi8(kod, _mm_set1_epi8(3))) & 0xF;
-    let m2 = _mm_movemask_epi8(_mm_cmpeq_epi8(kod, _mm_set1_epi8(2))) & 0xF;
-    let m0 = _mm_movemask_epi8(_mm_cmpeq_epi8(kod, z)) & 0xF;
-    let en = if m3 != 0 {
+    let l = _mm_or_si128(lc, _mm_and_si128(lp, _mm_cmpeq_epi8(lc, z)));
+    // `1 ≤ l ≤ 63` ⇔ işaretsiz `l − 1 ≤ 62`.
+    let l1 = _mm_sub_epi8(l, _mm_set1_epi8(1));
+    let gecerli = _mm_cmpeq_epi8(_mm_min_epu8(l1, _mm_set1_epi8(62)), l1);
+    let kod = _mm_and_si128(_mm_cvtsi32_si128(k as i32), gecerli);
+    // Kod baytları `0..=3`: bit 0 ve bit 1 → kod 3, bit 1 → kod 2.
+    let kb = _mm_cvtsi128_si32(kod) as u32;
+    let en = if kb & (kb >> 1) & 0x0101_0101 != 0 {
         3
-    } else if m2 != 0 {
+    } else if kb & 0x0202_0202 != 0 {
         2
-    } else if m0 != 0xF {
-        1
     } else {
-        0
+        u8::from(kb != 0)
     };
+    let lb = _mm_cvtsi128_si32(l) as u32;
+    let ara =
+        |u: u32| u64::from(u16::from_le_bytes(t.0[(lb >> (8 * u)) as usize & 63])) << (16 * u);
+    let ei = ara(0) | ara(1) | ara(2) | ara(3);
+    // `[E0, I0, E1, …]` → `[E0..E3, I0..I3]`.
+    let ei = _mm_shuffle_epi8(
+        _mm_cvtsi64_si128(ei as i64),
+        _mm_setr_epi8(0, 2, 4, 6, 1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7),
+    );
     BirimVek4 {
         kod,
-        e: ara(t.e_tablo()),
-        i: ara(t.i_tablo()),
-        h: hi,
+        e: ei,
+        i: _mm_srli_si128::<4>(ei),
+        h: _mm_and_si128(_mm_srli_epi16::<4>(l), _mm_set1_epi8(0x0F)),
         en,
     }
 }
@@ -139,16 +135,46 @@ pub(super) fn seviye4_satir(level: &[[u8; 4]], at: usize, idx: usize) -> __m128i
     }
 }
 
-/// Bir sütundaki `nu` (`≤ 4`) birimin seviyeleri (`level[at + u·adim][idx]`, alt 4 bayt).
+/// Bir sütundaki `nu` (`≤ 4`) birimin kendi (`level[at + u·adim][idx]`) ve sol komşu
+/// (`level[at − 1 + u·adim][idx]`) seviyeleri, `(lc, lp)`, alt 4 bayt; `at ≥ 1`. Dört satır sınır
+/// içindeyse iki hücre satır başına tek 8 baytlık yüklemeyle okunur (`nu`'dan sonraki
+/// birimlerin değeri anlamsızdır, kodları 0'dır), değilse skaler.
 #[target_feature(enable = "ssse3")]
 #[inline]
-pub(super) fn seviye4_sutun(
+pub(super) fn seviye4_sutun_cift(
     level: &[[u8; 4]],
     at: usize,
     adim: usize,
     idx: usize,
     nu: usize,
-) -> __m128i {
+) -> (__m128i, __m128i) {
+    let Some(s) = mem::Satirlar::<4, 8>::yeni(level.as_flattened(), 4 * (at - 1), 4 * adim) else {
+        return (
+            seviye4_sutun(level, at, adim, idx, nu),
+            seviye4_sutun(level, at - 1, adim, idx, nu),
+        );
+    };
+    // İki satır `[sol, kendi | sol, kendi]` → bayt `[sol, sol, kendi, kendi]`.
+    let sec = _mm_add_epi8(
+        _mm_setr_epi8(0, 8, 4, 12, 0, 8, 4, 12, 0, 8, 4, 12, 0, 8, 4, 12),
+        _mm_set1_epi8((idx & 3) as i8),
+    );
+    let iki = |u: usize| {
+        let (a, b) = (s.satir::<8>(u), s.satir::<8>(u + 1));
+        _mm_shuffle_epi8(
+            _mm_set_epi64x(i64::from_le_bytes(*b), i64::from_le_bytes(*a)),
+            sec,
+        )
+    };
+    let lplc = _mm_unpacklo_epi16(iki(0), iki(2));
+    (_mm_srli_si128::<4>(lplc), lplc)
+}
+
+/// Bir sütundaki `nu` (`≤ 4`) birimin seviyeleri (`level[at + u·adim][idx]`, alt 4 bayt):
+/// düzlemin son satırlarında dört satırlık pencerenin sığmadığı parça.
+#[target_feature(enable = "ssse3")]
+#[inline(never)]
+fn seviye4_sutun(level: &[[u8; 4]], at: usize, adim: usize, idx: usize, nu: usize) -> __m128i {
     let idx = idx & 3;
     let mut t = [0u8; 4];
     for (u, v) in t.iter_mut().enumerate().take(nu) {
