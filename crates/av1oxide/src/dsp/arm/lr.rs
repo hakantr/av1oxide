@@ -18,17 +18,17 @@ use core::arch::aarch64::{
     vextq_u8, vextq_u16, vget_low_s16, vget_low_u8, vget_low_u16, vmaxq_s16, vminq_u8, vminq_u16,
     vmlal_high_laneq_s16, vmlal_high_n_s16, vmlal_high_u16, vmlal_laneq_s16, vmlal_n_s16,
     vmlal_u16, vmlaq_laneq_s16, vmlaq_n_s32, vmlaq_n_u16, vmlsl_high_u16, vmlsl_u16, vmovl_high_u8,
-    vmovl_high_u16, vmovl_u8, vmovl_u16, vmovn_u16, vmull_high_laneq_s16, vmull_high_n_s16,
-    vmull_high_u16, vmull_laneq_s16, vmull_n_s16, vmull_u16, vmulq_laneq_s16, vmulq_n_s32,
-    vmulq_n_u32, vmulq_u32, vqaddq_s16, vqmovun_high_s16, vqmovun_s16, vqrdmulhq_n_s16,
-    vqrdmulhq_n_s32, vqrshrun_high_n_s32, vqrshrun_n_s32, vqshrn_high_n_s32, vqshrn_n_s32,
-    vqshrun_high_n_s32, vqshrun_n_s32, vqtbl1q_u8, vqtbl2_u8, vqtbl2q_u8, vqtbx1_u8, vqtbx1q_u8,
-    vreinterpret_s8_u8, vreinterpretq_s8_u8, vreinterpretq_s16_s32, vreinterpretq_s16_u8,
-    vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16, vreinterpretq_u8_u32,
-    vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u64, vreinterpretq_u32_s32,
-    vrshrn_high_n_s32, vrshrn_high_n_u32, vrshrn_n_s32, vrshrn_n_u32, vrshrq_n_s32, vrshrq_n_u16,
-    vshl_u8, vshlq_n_s16, vshlq_u8, vshr_n_u8, vshrq_n_s16, vshrq_n_u8, vsqaddq_u16, vsubq_s16,
-    vuzp1q_s16, vzip1q_u8, vzip2q_u8,
+    vmovl_high_u16, vmovl_u8, vmovl_u16, vmovn_high_u16, vmovn_u16, vmull_high_laneq_s16,
+    vmull_high_n_s16, vmull_high_u16, vmull_laneq_s16, vmull_n_s16, vmull_u16, vmulq_laneq_s16,
+    vmulq_n_s32, vmulq_n_u32, vmulq_u32, vqaddq_s16, vqmovun_high_s16, vqmovun_s16,
+    vqrdmulhq_n_s16, vqrdmulhq_n_s32, vqrshrun_high_n_s32, vqrshrun_n_s32, vqshrn_high_n_s32,
+    vqshrn_n_s32, vqshrun_high_n_s32, vqshrun_n_s32, vqtbl1q_u8, vqtbl2_u8, vqtbl2q_u8, vqtbx1_u8,
+    vqtbx1q_u8, vreinterpret_s8_u8, vreinterpretq_s8_u8, vreinterpretq_s16_s32,
+    vreinterpretq_s16_u8, vreinterpretq_s16_u16, vreinterpretq_s32_u32, vreinterpretq_u8_u16,
+    vreinterpretq_u8_u32, vreinterpretq_u16_s16, vreinterpretq_u16_u8, vreinterpretq_u16_u64,
+    vreinterpretq_u32_s32, vrshrn_high_n_s32, vrshrn_high_n_u32, vrshrn_n_s32, vrshrn_n_u32,
+    vrshrq_n_s32, vrshrq_n_u16, vshl_u8, vshlq_n_s16, vshlq_u8, vshr_n_u8, vshrq_n_s16, vshrq_n_u8,
+    vsqaddq_u16, vsubq_s16, vuzp1q_s16, vzip1q_u8, vzip2q_u8,
 };
 use core::array::from_fn;
 
@@ -533,15 +533,7 @@ fn wiener_h8<const BPC: u32, const FIVE: bool>(
         vaddq_s16(p0, vextq_s16::<6>(p0, p1))
     };
     if BPC == 8 {
-        let mut s = vmulq_laneq_s16::<3>(w3, f);
-        s = vmlaq_laneq_s16::<2>(s, b2, f);
-        s = vmlaq_laneq_s16::<1>(s, b1, f);
-        if !FIVE {
-            s = vmlaq_laneq_s16::<0>(s, b0, f);
-        }
-        let t = vsubq_s16(vshlq_n_s16::<7>(w3), k.k16);
-        let r = vaddq_s16(vshrq_n_s16::<3>(vqaddq_s16(s, t)), k.e16);
-        return vreinterpretq_u16_s16(r);
+        return wiener_h8_topla::<FIVE>(w3, b2, b1, b0, k);
     }
     let mut lo = vmlal_laneq_s16::<3>(k.init, vget_low_s16(w3), f);
     lo = vmlal_laneq_s16::<2>(lo, vget_low_s16(b2), f);
@@ -561,6 +553,60 @@ fn wiener_h8<const BPC: u32, const FIVE: bool>(
         vqshrn_high_n_s32::<3>(vqshrn_n_s32::<3>(lo), hi)
     };
     vreinterpretq_u16_s16(vmaxq_s16(n, vdupq_n_s16(0)))
+}
+
+/// [`wiener_h8`]'in 8 bpc toplamı, katlanmış girdilerden: `a = p3`, `b_k = p[k] + p[6 - k]`
+/// (`FIVE`'ta `b0` okunmaz).
+#[target_feature(enable = "neon")]
+#[inline]
+fn wiener_h8_topla<const FIVE: bool>(
+    a: int16x8_t,
+    b2: int16x8_t,
+    b1: int16x8_t,
+    b0: int16x8_t,
+    k: &HKat,
+) -> uint16x8_t {
+    let f = k.f;
+    let mut s = vmulq_laneq_s16::<3>(a, f);
+    s = vmlaq_laneq_s16::<2>(s, b2, f);
+    s = vmlaq_laneq_s16::<1>(s, b1, f);
+    if !FIVE {
+        s = vmlaq_laneq_s16::<0>(s, b0, f);
+    }
+    let t = vsubq_s16(vshlq_n_s16::<7>(a), k.k16);
+    let r = vaddq_s16(vshrq_n_s16::<3>(vqaddq_s16(s, t)), k.e16);
+    vreinterpretq_u16_s16(r)
+}
+
+/// 8 bpc iç bölge yatayı (16 çıkış, `x .. x + 16`): `s` = `p(x - 3 .. x + 19)`. Kaydırılmış
+/// girdiler `ext` yerine kaynaktan doğrudan yüklenir (hizasız `ldr q`), katlama `uaddl` ile
+/// genişletirken yapılır. Sonuç [`wiener_h8`] ile aynı.
+#[target_feature(enable = "neon")]
+#[inline]
+fn wiener_h8_ic16<const FIVE: bool>(s: &[u8; 22], k: &HKat) -> (uint16x8_t, uint16x8_t) {
+    let p = |i: usize| load_u8x16(chunk::<u8, 16>(s, i));
+    let (p1, p2, p3, p4, p5) = (p(1), p(2), p(3), p(4), p(5));
+    // 5 dokunuşta `p0` / `p6` yüklenmez.
+    let (p0, p6) = if FIVE { (p1, p5) } else { (p(0), p(6)) };
+    let alt = |a: uint8x16_t, b: uint8x16_t| {
+        vreinterpretq_s16_u16(vaddl_u8(vget_low_u8(a), vget_low_u8(b)))
+    };
+    let ust = |a: uint8x16_t, b: uint8x16_t| vreinterpretq_s16_u16(vaddl_high_u8(a, b));
+    let lo = wiener_h8_topla::<FIVE>(
+        vreinterpretq_s16_u16(vmovl_u8(vget_low_u8(p3))),
+        alt(p2, p4),
+        alt(p1, p5),
+        if FIVE { alt(p1, p5) } else { alt(p0, p6) },
+        k,
+    );
+    let hi = wiener_h8_topla::<FIVE>(
+        vreinterpretq_s16_u16(vmovl_high_u8(p3)),
+        ust(p2, p4),
+        ust(p1, p5),
+        if FIVE { ust(p1, p5) } else { ust(p0, p6) },
+        k,
+    );
+    (lo, hi)
 }
 
 /// Dikey süzgeç (8 çıkış): `r[k]` = halkanın `k`. satırı (`r[6]` en yeni).
@@ -804,18 +850,56 @@ impl<const H: usize> WienerState<H> {
                 wiener_sakla::<BPC>(alt, out_off + x * bpp, v, w - x);
             }};
         }
-            // Pencere taşınır (dav1d `mov v2, v4` + tek yükleme): iç bölgede parça başına yalnız
-            // `p(x+5 .. x+13)` yüklenir. Kenar pencereleri ([`h_pencere`]) iç döngünün dışında:
-            // döngüde çağrı kalmaz, sabit vektörler yazmaçta tutulur. (16 piksel / tur açılımı
-            // ölçüldü: yazmaç taşması arttı, 8 piksel / turdan yavaş.)
+            // `parca!`'nın dikey yarısı: yatayı hazır 8 sütun; çıkışı saklamadan döndürür.
+            macro_rules! dikey {
+                ($x:expr, $hn:expr) => {{
+                    let x = ($x).min(H - 22);
+                    let hn = $hn;
+                    let r = |k: usize| load_u16x8(chunk::<u16, 8>(hor, o[k] + x));
+                    let v = wiener_v8::<BPC, FIVE>([r(0), r(1), r(2), r(3), r(4), r(5), hn], &vk);
+                    store_u16x8(chunk_mut::<u16, 8>(hor, o[6] + x), hn);
+                    v
+                }};
+            }
+            // Pencere taşınır (dav1d `mov v2, v4` + tek yükleme): 10 / 12 bpc iç bölgesinde parça
+            // başına yalnız `p(x+5 .. x+13)` yüklenir. Kenar pencereleri ([`h_pencere`]) iç
+            // döngünün dışında: döngüde çağrı kalmaz, sabit vektörler yazmaçta tutulur. (Taşınan
+            // pencereli 16 piksel / tur açılımı ölçüldü: yazmaç taşması arttı, 8 piksel / turdan
+            // yavaş.)
             let (mut a, mut b) = h_pencere::<BPC>(left, src, 0, avail, edges);
             parca!(0, a, b);
-            // İç parçalar `x = 8 + 8j`, `j < m`: iç pencere `x + 13 <= avail`. `avail <= w + 3`
-            // olduğundan bu tam 8 çıkışı da (`x + 8 <= w - 2`) gerektirir. Giriş / çıkış tam boyda
-            // dilimlenir; `chunks_exact` + `zip` tek sayaçlı döngü verir, sınır denetimi kalmaz
-            // (dav1d iç döngüsünün eşi).
-            let m = if avail >= 21 { (avail - 21) / 8 + 1 } else { 0 };
+            // 10 / 12 bpc iç parçaları `x = 8 + 8j`, `j < m`: iç pencere `x + 13 <= avail`.
+            // `avail <= w + 3` olduğundan bu tam 8 çıkışı da (`x + 8 <= w - 2`) gerektirir. Giriş /
+            // çıkış tam boyda dilimlenir; `chunks_exact` + `zip` tek sayaçlı döngü verir, sınır
+            // denetimi kalmaz (dav1d iç döngüsünün eşi).
+            // 8 bpc'de iç bölge 16'şar gider ve pencere taşınmaz ([`wiener_h8_ic16`]):
+            // `x = 8 + 16j`, `x + 19 <= avail` (bu `x + 16 <= w`'yi de gerektirir). Artan sütunlar
+            // alttaki `x < w` döngüsünde; örtüşen son vektör kullanılmaz (`o[6] = o[0]` iken
+            // yeniden hesap halkanın yeni yazılan satırını okurdu).
+            let m = if BPC != 8 && avail >= 21 {
+                (avail - 21) / 8 + 1
+            } else {
+                0
+            };
             let mut x = 8usize;
+            if BPC == 8 && avail >= 27 {
+                let m16 = (avail - 27) / 16 + 1;
+                let s0 = src.base + 5;
+                let d0 = out_off + 8;
+                // Parça `j` sütun `5 + 16j`'den 22 bayt okur; son parça `16 * m16 + 11 <= avail`.
+                let mut kalan = &src.buf[s0..s0 + m16 * 16 + 6];
+                for dc in alt[d0..d0 + m16 * 16].as_chunks_mut::<16>().0 {
+                    let Some(s) = kalan.first_chunk::<22>() else {
+                        break;
+                    };
+                    kalan = &kalan[16..];
+                    let (h0, h1) = wiener_h8_ic16::<FIVE>(s, &hk);
+                    let v0 = dikey!(x, h0);
+                    let v1 = dikey!(x + 8, h1);
+                    store_u8x16(dc, vmovn_high_u16(vmovn_u16(v0), v1));
+                    x += 16;
+                }
+            }
             if m > 0 {
                 let g = 8 * bpp;
                 let s0 = src.base + 13 * bpp;
@@ -824,11 +908,7 @@ impl<const H: usize> WienerState<H> {
                 let ic_dst = &mut alt[d0..d0 + m * g];
                 for (sc, dc) in ic_src.chunks_exact(g).zip(ic_dst.chunks_exact_mut(g)) {
                     a = b;
-                    b = if BPC == 8 {
-                        vreinterpretq_s16_u16(vmovl_u8(load_u8x8(chunk::<u8, 8>(sc, 0))))
-                    } else {
-                        vreinterpretq_s16_u16(load_px8_u16::<BPC>(sc, 0))
-                    };
+                    b = vreinterpretq_s16_u16(load_px8_u16::<BPC>(sc, 0));
                     let xx = x.min(H - 22);
                     let hn = wiener_h8::<BPC, FIVE>(a, b, &hk);
                     let r = |k: usize| load_u16x8(chunk::<u16, 8>(hor, o[k] + xx));
