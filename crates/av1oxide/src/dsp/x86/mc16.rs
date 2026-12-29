@@ -12,34 +12,33 @@
 //! girdi skalere devreder ve sayılır.
 //!
 //! **Okuma bölgesi:** satır `0..=h+6`, sütun `0..=w+6` (`(h+7)` × `(w+7)` piksel).
-//! `w ≥ 16` yolunun 16 piksellik yüklemeleri bölgenin içinde biter; `w ≤ 8`
-//! yolu 8 piksellik yüklemelerle 8 çıktı hesaplar ve satır bölgesini en çok 6
-//! piksel (12 bayt ≤ `K`) aşar (`w = 2`: yatay sütun 14'e kadar, bölge 8'e
-//! kadar). Aşan baytlar çıktıya karışmaz (yalnız yazılmayan sütunlara gider).
+//! `w ≥ 8` şeritleri satır başına 15 piksel okur ve bölgenin içinde biter; `w ≤ 4`
+//! yolu 8 piksellik yüklemelerle satır bölgesini en çok 2 piksel (4 bayt ≤ `K`) aşar
+//! (`w = 2`: sütun 10'a kadar, bölge 8'e kadar). Aşan baytlar çıktıya karışmaz (yalnız
+//! yazılmayan sütunlara gider).
 //! **Yazma** yalnız `h` satır × `w` piksel (`prep`: `w·h` öğe).
 //!
 //! ## Yöntem
 //!
 //! - **Tap ikilileri:** `N`-tap filtre `S = (8−N)/2`. sütundan başlayan `P = N/2`
-//!   ikiliyle (`pmaddwd`, katsayı ikilisi `(f[S+2i], f[S+2i+1])`). 8-tap tabloları
-//!   (6/4-tap tabloların dış katsayıları sıfır) `P = 4, S = 0`; bilinear
-//!   `(16−m, m)` `P = 1, S = 3`. Pikseller ≤ 4095 olduğundan `i16` olarak çarpılır.
-//! - **Yatay:** 16 çıktı için çift çıktılar `x + S + 2i`, tek çıktılar
-//!   `x + S + 2i + 1` piksel ofsetinden 32 baytlık yüklemelerle (`dword j` =
-//!   çıktı `x + 2j` / `x + 2j + 1`'in tap ikilisi); `punpck{l,h}dq` toplamları
-//!   şerit düzenine `[0..3 | 8..11]`, `[4..7 | 12..15]` getirir (dikey yolla aynı),
-//!   `packusdw`/`packssdw` sıralı 16 değer verir.
-//! - **Dikey:** satır ikilileri `punpck{l,h}wd` + `pmaddwd`.
-//! - **İki boyutlu:** yatay ara satır `i16` (dav1d `int16_t mid`; 64 ölçekli
-//!   filtrelerle ara değer `i16`'ya sığar), 8 satırlık halka (genişlik sınıfına
-//!   göre monomorf), dikey `pmaddwd`.
+//!   ikiliyle (`pmaddwd`, katsayı ikilisi `(f[S+2i], f[S+2i+1])`): boyut ≤ 4 dört tap,
+//!   regular / smooth altı, sharp sekiz, bilinear `(16−m, m)` iki tap (`P = 1, S = 3`).
+//!   Pikseller ≤ 4095 olduğundan `i16` olarak çarpılır.
+//! - **Şerit:** 8 sütun × 2 satır, satır başına bir ymm şeridi. Dikey geçişte satır ikilisi
+//!   (`punpck{l,h}wd`) bir kez açılır ve katıldığı `P` çıktı satır çiftinin toplamına
+//!   eklenir; ara satır halkası yoktur, şerit aşağı doğru yazmaçlarda yürür.
+//! - **Yatay:** çift çıktılar `x + S + 2i`, tek çıktılar `x + S + 2i + 1` piksel ofsetinden
+//!   (`dword j` = çıktı `2j` / `2j + 1`); 16 bitlik sıralı satır, çift toplamın sağa, tek
+//!   toplamın sola kaydırılıp harmanlanmasıyla çıkar. `w ≤ 4`te piksel ikilileri `pshufb` ile.
+//! - **Ölçek:** kaydırmalar derleme zamanı sabiti olsun diye katsayılar 10 / 12 bite göre
+//!   `·4` alınır (bilinear 64 ölçeğine getirilir): ara geçiş `>> 4`, iki boyutlu `put`
+//!   `>> 10`, `prep` `>> 6`, tek boyutlu `put` `>> 6`.
 //! - **Yuvarlama** (`ib` = 10 bitte 4, 12 bitte 2; dav1d `mc_tmpl.c`): 8-tap ara
 //!   `(Σ + r) >> (6−ib)`, `put` yalnız yatay `(Σ + 32 + r) >> 6`, yalnız dikey
 //!   `(Σ + 32) >> 6`, iki boyutlu `(Σ + r') >> (6+ib)`; `prep` yalnız yatay/dikey
 //!   `(Σ + r) >> (6−ib)`, iki boyutlu `(Σ + 32) >> 6`, sonra `− PREP_BIAS`
-//!   (8192); kopya `(p << ib) − 8192`. Bilinear aynı yapıda 4'lük kaydırmalarla.
-//!   Kaydırma sayıları çağrı başına bir kez yazmaca alınır (`psrad xmm`).
-//!   `put` kırpması `packusdw` + `pminuw(bitdepth_max)`.
+//!   (8192); kopya `(p << ib) − 8192`. Tap toplamı 64 olduğundan iki boyutlu `put`
+//!   yuvarlaması ve `prep` payı yatay geçişin yuvarlamasına katılır.
 //!
 //! `unsafe` yalnız belirteçli girişlerdeki `#[target_feature]` çağrısıdır
 //! (`put16_giris`/`prep16_giris`); dosya `audit::UNSAFE_EXEMPTIONS` defterinde
@@ -51,20 +50,22 @@
 use super::mc::{BILIN, filtre_satiri, prep_skaler, put_skaler};
 use super::mem::{
     chunk, chunk_mut, kopya_satirlar, load_u8x16, load_u8x32, store_i16x8, store_i16x16,
-    store_u8x4, store_u8x8, store_u8x16, store_u8x32,
+    store_u8x4, store_u8x8, store_u8x16,
 };
 use crate::cpu::Avx2Token;
 use crate::dsp::mc::{McPrepFn, McPutFn, simd16_sozlesmesi, skaler_devri_say};
 use crate::frame::BitDepth;
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_add_epi32, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_cvtsi128_si64,
-    _mm_madd_epi16, _mm_min_epu16, _mm_packs_epi32, _mm_packus_epi32, _mm_set1_epi16,
-    _mm_set1_epi32, _mm_setzero_si128, _mm_sll_epi16, _mm_sra_epi32, _mm_sub_epi16, _mm_sub_epi32,
-    _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpacklo_epi16, _mm_unpacklo_epi32,
-    _mm256_add_epi32, _mm256_madd_epi16, _mm256_min_epu16, _mm256_packs_epi32, _mm256_packus_epi32,
-    _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setzero_si256, _mm256_sll_epi16, _mm256_sra_epi32,
-    _mm256_sub_epi16, _mm256_sub_epi32, _mm256_unpackhi_epi16, _mm256_unpackhi_epi32,
-    _mm256_unpacklo_epi16, _mm256_unpacklo_epi32,
+    __m128i, __m256i, _mm_cvtepi8_epi16, _mm_cvtsi32_si128, _mm_cvtsi64_si128, _mm_cvtsi128_si32,
+    _mm_cvtsi128_si64, _mm_mullo_epi16, _mm_set1_epi16, _mm_set1_epi32, _mm_sll_epi16,
+    _mm_srli_si128, _mm_sub_epi16, _mm256_add_epi32, _mm256_blend_epi16,
+    _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128,
+    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_madd_epi16, _mm256_max_epi16,
+    _mm256_min_epi16, _mm256_min_epu16, _mm256_packs_epi32, _mm256_packus_epi32,
+    _mm256_permute2x128_si256, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_sll_epi16,
+    _mm256_slli_epi32, _mm256_srai_epi32, _mm256_srli_epi32, _mm256_sub_epi16,
+    _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
 };
 
 /// `prep` ara değerinden çıkarılan sabit (dav1d `PREP_BIAS`, 16 bpc).
@@ -77,44 +78,24 @@ pub(super) struct Hedef<'a> {
     pub(super) tmp: &'a mut [i16],
 }
 
-/// Bir geçişin yuvarlaması: `(Σ + r) >> sh` (kaydırma çağrı başına sabit).
+/// Bir çağrının çekirdek değerleri; katsayılar 64 ölçekli tabloya göre derinlik katsayısıyla
+/// çarpılmıştır (kaydırmalar böylece derleme zamanı sabiti).
 #[derive(Clone, Copy)]
-struct Yuv {
-    r: i32,
-    sh: i32,
-}
-
-impl Yuv {
-    const fn yeni(sh: i32) -> Self {
-        Yuv {
-            r: (1 << sh) >> 1,
-            sh,
-        }
-    }
-}
-
-/// Çıktıya özgü değerler: `bias` (`prep`), `max` (`put` kırpma sınırı).
-#[derive(Clone, Copy)]
-struct Cikti {
-    bias: i32,
-    max: i32,
-}
-
-/// Tap ikilisi katsayıları `(f[S+2i], f[S+2i+1])` → `pmaddwd` sözcükleri.
-fn ikililer<const P: usize, const S: usize>(f: &[i8; 8]) -> [i32; 4] {
-    let mut k = [0i32; 4];
-    for (i, ki) in k.iter_mut().enumerate().take(P) {
-        let a = i32::from(f[S + 2 * i]);
-        let b = i32::from(f[S + 2 * i + 1]);
-        *ki = (a & 0xffff) | (b << 16);
-    }
-    k
-}
-
-/// Bilinear katsayı ikilisi `(16−m, m)`.
-const fn bilin_ikili(m: u8) -> [i32; 4] {
-    let m = m as i32;
-    [((16 - m) & 0xffff) | (m << 16), 0, 0, 0]
+struct Is {
+    /// Kaynak satır adımı (bayt); `u32`: `adım + pencere` taşmaz, satır çifti tek denetimle
+    /// alınır ([`satir_cifti`]).
+    ss: u32,
+    w: usize,
+    h: usize,
+    /// Yatay ve dikey katsayılar (`i16`, ilk tap ikilisi başta, her şeritte aynı).
+    kh: __m256i,
+    kv: __m256i,
+    /// Yatay geçişin yuvarlaması (iki boyutluda ikinci geçişin yuvarlaması / `prep` payı içinde).
+    rh: i32,
+    /// Dikey geçişin yuvarlaması (`prep` yalnız dikeyde `− PREP_BIAS` içinde).
+    rv: i32,
+    /// `put` kırpma sınırı.
+    max: i16,
 }
 
 // ---------------------------------------------------------------------------
@@ -181,7 +162,7 @@ fn put16_giris<const FH: usize, const FV: usize>(
     // `simd16_sozlesmesi` kaynak bölgesini + `MC_KUYRUK`'u ve hedefte `h` satır ×
     // `2w` baytı kapsar; gövde erişimleri dilim/dizi denetimlidir. (3)
     // hizalama/takma ad: `dst` tek `&mut`, `src` `&`; ödünç kuralları çakışmayı dışlar.
-    unsafe { govde::<FH, FV, false>(&mut hd, src, src_stride, w, h, mx, my, bitdepth_max) }
+    unsafe { govde::<false>(&mut hd, src, src_stride, w, h, FH, FV, mx, my, bitdepth_max) }
 }
 
 /// `prep` girişi: sözleşme denetimi + AVX2 gövdesi ya da skaler devir.
@@ -225,104 +206,133 @@ fn prep16_giris<const FH: usize, const FV: usize>(
     // `simd16_sozlesmesi` kaynak bölgesini + `MC_KUYRUK`'u ve `tmp`'de `w·h` öğeyi
     // kapsar; erişimler denetimlidir. (3) hizalama/takma ad: `tmp` tek `&mut`,
     // `src` `&`.
-    unsafe { govde::<FH, FV, true>(&mut hd, src, src_stride, w, h, mx, my, bitdepth_max) }
+    unsafe { govde::<true>(&mut hd, src, src_stride, w, h, FH, FV, mx, my, bitdepth_max) }
 }
 
-/// Yol seçimi: kopya / yalnız yatay / yalnız dikey / iki boyutlu; filtre
-/// satırları ve yuvarlamalar bir kez.
+/// Tap sınıfı: tap ikilisi sayısı `P`, ilk tap `S`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tap {
+    /// Bilinear: `(1, 3)`.
+    Iki,
+    /// Boyut ≤ 4: `(2, 2)`.
+    Dort,
+    /// Regular / smooth: `(3, 1)`.
+    Alti,
+    /// Sharp: `(4, 0)`.
+    Sekiz,
+}
+
+/// Süzgeç türü `t`, boyut (`w` ya da `h`) ve alt piksel `m ≥ 1` için tap sınıfı ile `kat`
+/// (`i16`, bütün sözcüklerde aynı) ile çarpılmış katsayılar: ilk tap ikilisi 0. dword'de.
 #[target_feature(enable = "avx2")]
-fn govde<const FH: usize, const FV: usize, const PREP: bool>(
+#[inline]
+fn katsayi(t: usize, boyut: usize, m: u8, kat: __m128i) -> (Tap, __m256i) {
+    let (tap, v) = if t == BILIN {
+        // `(16−m, m)` 8-tap tabloların 64 ölçeğinde.
+        let m = i32::from(m) * 4;
+        (Tap::Iki, _mm_set1_epi32((64 - m) | (m << 16)))
+    } else {
+        let f = filtre_satiri(t, boyut, m).map(i8::cast_unsigned);
+        let v = _mm_cvtepi8_epi16(_mm_cvtsi64_si128(i64::from_le_bytes(f)));
+        if boyut <= 4 {
+            (Tap::Dort, _mm_srli_si128::<4>(v))
+        } else if t == 2 {
+            (Tap::Sekiz, v)
+        } else {
+            (Tap::Alti, _mm_srli_si128::<2>(v))
+        }
+    };
+    (tap, _mm256_broadcastsi128_si256(_mm_mullo_epi16(v, kat)))
+}
+
+/// Yol seçimi: kopya / yalnız yatay / yalnız dikey / iki boyutlu ve tap sınıfları. Süzgeç türleri
+/// (`fh`, `fv`) değerdir: her çekirdek ikilide `PREP` başına bir kez bulunur.
+#[target_feature(enable = "avx2")]
+fn govde<const PREP: bool>(
     hd: &mut Hedef<'_>,
     src: &[u8],
     ss: usize,
     w: usize,
     h: usize,
+    fh: usize,
+    fv: usize,
     mx: u8,
     my: u8,
     bitdepth_max: u16,
 ) {
-    let max = i32::from(bitdepth_max);
-    let ib = if max == 4095 { 2 } else { 4 };
-    let cikti = Cikti {
-        bias: PREP_BIAS,
-        max,
+    let on_iki = bitdepth_max == 4095;
+    let ib = if on_iki { 2 } else { 4 };
+    if mx == 0 && my == 0 {
+        return kopya::<PREP>(hd, src, ss, w, h, ib);
+    }
+    // Tek kaydırmalık ölçek: ara geçiş 10 bitte `>> 2` yerine `·4 >> 4`; iki boyutlu `put`
+    // dikey 12 bitte `>> 8` yerine `·4 >> 10`.
+    let (kat_ara, kat_son) = if on_iki { (1, 4) } else { (4, 1) };
+    let bias = PREP_BIAS << 4;
+    let mut d = Is {
+        ss: u32::try_from(ss).expect("satır adımı"),
+        w,
+        h,
+        kh: _mm256_setzero_si256(),
+        kv: _mm256_setzero_si256(),
+        rh: 0,
+        rv: 0,
+        max: bitdepth_max as i16,
     };
-    let bil = FH == BILIN;
-    // Ara/tek geçiş kaydırması: 8-tap 6 − ib, bilinear 4 − ib.
-    let sh_ara = if bil { 4 - ib } else { 6 - ib };
-    let tam = if bil { 4 } else { 6 };
-    match (mx != 0, my != 0) {
-        (false, false) => kopya::<PREP>(hd, src, ss, w, h, ib),
-        (true, false) => {
-            // `put`: (Σ + r_ara + (r_ib << sh_ara)) >> tam ; `prep`: (Σ + r_ara) >> sh_ara − bias.
-            let yuv = if PREP {
-                Yuv::yeni(sh_ara)
-            } else {
-                let ara = Yuv::yeni(sh_ara);
-                Yuv {
-                    r: ara.r + (((1 << ib) >> 1) << sh_ara),
-                    sh: tam,
-                }
-            };
-            if bil {
-                yol_h::<PREP, 1, 3>(hd, src, ss, w, h, bilin_ikili(mx), yuv, cikti);
-            } else {
-                let f = filtre_satiri(FH, w, mx);
-                yol_h::<PREP, 4, 0>(hd, src, ss, w, h, ikililer::<4, 0>(f), yuv, cikti);
-            }
-        }
-        (false, true) => {
-            // `put`: (Σ + r) >> tam ; `prep`: (Σ + r_ara) >> sh_ara − bias.
-            let yuv = if PREP {
-                Yuv::yeni(sh_ara)
-            } else {
-                Yuv::yeni(tam)
-            };
-            if bil {
-                yol_v::<PREP, 1, 3>(hd, src, ss, w, h, bilin_ikili(my), yuv, cikti);
-            } else {
-                let f = filtre_satiri(FV, h, my);
-                yol_v::<PREP, 4, 0>(hd, src, ss, w, h, ikililer::<4, 0>(f), yuv, cikti);
-            }
-        }
-        (true, true) => {
-            let ara = Yuv::yeni(sh_ara);
-            // `put`: (Σ + r) >> (tam + ib) ; `prep`: (Σ + r) >> tam − bias.
-            let son = if PREP {
-                Yuv::yeni(tam)
-            } else {
-                Yuv::yeni(tam + ib)
-            };
-            if bil {
-                yol_hv::<PREP, 1, 3>(
-                    hd,
-                    src,
-                    ss,
-                    w,
-                    h,
-                    bilin_ikili(mx),
-                    bilin_ikili(my),
-                    ara,
-                    son,
-                    cikti,
-                );
-            } else {
-                let fh = filtre_satiri(FH, w, mx);
-                let fv = filtre_satiri(FV, h, my);
-                yol_hv::<PREP, 4, 0>(
-                    hd,
-                    src,
-                    ss,
-                    w,
-                    h,
-                    ikililer::<4, 0>(fh),
-                    ikililer::<4, 0>(fv),
-                    ara,
-                    son,
-                    cikti,
-                );
-            }
-        }
+    if my == 0 {
+        // `put`: (Σ + r_ara + (r_ib << sh_ara)) >> 6 ; `prep`: (Σ + r_ara) >> sh_ara − bias.
+        let (kat, r) = match (PREP, on_iki) {
+            (true, _) => (kat_ara, 8 - bias),
+            (_, true) => (1, 40),
+            _ => (1, 34),
+        };
+        let tap;
+        (tap, d.kh) = katsayi(fh, w, mx, _mm_set1_epi16(kat));
+        d.rh = r;
+        return match (tap, w <= 4) {
+            (Tap::Iki, false) => yol_h::<PREP, 1, 3>(hd, src, &d),
+            (Tap::Iki, true) => yol_h4::<PREP, 1, 3>(hd, src, &d),
+            (Tap::Dort, _) => yol_h4::<PREP, 2, 2>(hd, src, &d),
+            (Tap::Alti, _) => yol_h::<PREP, 3, 1>(hd, src, &d),
+            (Tap::Sekiz, _) => yol_h::<PREP, 4, 0>(hd, src, &d),
+        };
+    }
+    if mx == 0 {
+        // `put`: (Σ + 32) >> 6 ; `prep`: (Σ + r_ara) >> sh_ara − bias.
+        let (kat, r) = if PREP { (kat_ara, 8 - bias) } else { (1, 32) };
+        let tap;
+        (tap, d.kv) = katsayi(fv, h, my, _mm_set1_epi16(kat));
+        d.rv = r;
+        return match tap {
+            Tap::Iki => yol_v::<PREP, 1, 3>(hd, src, &d),
+            Tap::Dort => yol_v::<PREP, 2, 2>(hd, src, &d),
+            Tap::Alti => yol_v::<PREP, 3, 1>(hd, src, &d),
+            Tap::Sekiz => yol_v::<PREP, 4, 0>(hd, src, &d),
+        };
+    }
+    // `put`: (Σ + r) >> (6 + ib), `prep`: (Σ + 32) >> 6 − bias. Tap toplamı 64 olduğundan
+    // `put` yuvarlaması (64 · 2^(ib−1)) ve `prep` payı ara değere `2^(ib−1)` / `− bias`
+    // eklenerek yatay geçişin yuvarlamasına katılır.
+    let (th, tv);
+    (th, d.kh) = katsayi(fh, w, mx, _mm_set1_epi16(kat_ara));
+    (tv, d.kv) = katsayi(fv, h, my, _mm_set1_epi16(if PREP { 1 } else { kat_son }));
+    if PREP {
+        (d.rh, d.rv) = (8 - bias, 32);
+    } else {
+        d.rh = 8 + ((1 << (ib - 1)) << 4);
+    }
+    match (th, tv, w <= 4) {
+        (Tap::Iki, _, false) => yol_hv::<PREP, 1, 3, 1, 3>(hd, src, &d),
+        (Tap::Iki, _, true) => yol_hv4::<PREP, 1, 3, 1, 3>(hd, src, &d),
+        (Tap::Dort, Tap::Dort, _) => yol_hv4::<PREP, 2, 2, 2, 2>(hd, src, &d),
+        (Tap::Dort, Tap::Sekiz, _) => yol_hv4::<PREP, 2, 2, 4, 0>(hd, src, &d),
+        (Tap::Dort, _, _) => yol_hv4::<PREP, 2, 2, 3, 1>(hd, src, &d),
+        (Tap::Alti, Tap::Dort, _) => yol_hv::<PREP, 3, 1, 2, 2>(hd, src, &d),
+        (Tap::Alti, Tap::Sekiz, _) => yol_hv::<PREP, 3, 1, 4, 0>(hd, src, &d),
+        (Tap::Alti, _, _) => yol_hv::<PREP, 3, 1, 3, 1>(hd, src, &d),
+        (Tap::Sekiz, Tap::Dort, _) => yol_hv::<PREP, 4, 0, 2, 2>(hd, src, &d),
+        (Tap::Sekiz, Tap::Sekiz, _) => yol_hv::<PREP, 4, 0, 4, 0>(hd, src, &d),
+        (Tap::Sekiz, _, _) => yol_hv::<PREP, 4, 0, 3, 1>(hd, src, &d),
     }
 }
 
@@ -330,140 +340,195 @@ fn govde<const FH: usize, const FV: usize, const PREP: bool>(
 // Ortak yardımcılar
 // ---------------------------------------------------------------------------
 
-/// 16 çıktının yatay tap toplamları (`i32`, şerit düzeni `[0..3 | 8..11]`,
-/// `[4..7 | 12..15]`); `o` dolgu satırı + sütun `x`'in bayt ofseti.
+/// Bir satırın `w ≥ 8` şeridinde okunan bölgesi: 8 çıktı × 8 tap = 15 piksel.
+const PENCERE8: usize = 30;
+/// Bir satırın `w ≤ 4` yolunda okunan bölgesi: 11 piksel.
+const PENCERE4: usize = 22;
+
+/// `o` ve `o + ss` ofsetlerinden `N`'er bayt; iki satır tek uzunluk denetimiyle.
+#[inline(always)]
+fn satir_cifti<const N: usize>(src: &[u8], o: usize, ss: usize) -> (&[u8; N], &[u8; N]) {
+    let p = &src[o..][..ss + N];
+    (chunk(p, 0), chunk(p, ss))
+}
+
+/// İki satırın aynı sütunundan 8'er piksel: `[a | b]`.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn yatay16<const P: usize, const S: usize>(
-    src: &[u8],
-    o: usize,
+fn yukle2(a: &[u8; 16], b: &[u8; 16]) -> __m256i {
+    _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(load_u8x16(a)), load_u8x16(b))
+}
+
+/// Tap ikilileri ayrı ayrı bütün dword'lere yayılmış.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn kat256(k: __m256i) -> [__m256i; 4] {
+    [
+        _mm256_shuffle_epi32::<0x00>(k),
+        _mm256_shuffle_epi32::<0x55>(k),
+        _mm256_shuffle_epi32::<0xAA>(k),
+        _mm256_shuffle_epi32::<0xFF>(k),
+    ]
+}
+
+/// İki satırın 8'er çıktısının yatay tap toplamları + `r`: çift çıktılar `x + S + 2i`, tek
+/// çıktılar `x + S + 2i + 1` piksel ofsetinden (`dword j` = çıktı `2j` / `2j + 1`).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yatay_toplam<const P: usize, const S: usize>(
+    a: &[u8; PENCERE8],
+    b: &[u8; PENCERE8],
     k: &[__m256i; 4],
+    r: __m256i,
 ) -> (__m256i, __m256i) {
-    let mut e = _mm256_setzero_si256();
-    let mut t = _mm256_setzero_si256();
+    let (mut cift, mut tek) = (r, r);
     for (i, ki) in k.iter().enumerate().take(P) {
-        let a = load_u8x32(chunk(src, o + 2 * (S + 2 * i)));
-        let b = load_u8x32(chunk(src, o + 2 * (S + 2 * i + 1)));
-        e = _mm256_add_epi32(e, _mm256_madd_epi16(a, *ki));
-        t = _mm256_add_epi32(t, _mm256_madd_epi16(b, *ki));
+        let o = 2 * (S + 2 * i);
+        cift = _mm256_add_epi32(
+            cift,
+            _mm256_madd_epi16(yukle2(chunk(a, o), chunk(b, o)), *ki),
+        );
+        let o = o + 2;
+        tek = _mm256_add_epi32(
+            tek,
+            _mm256_madd_epi16(yukle2(chunk(a, o), chunk(b, o)), *ki),
+        );
     }
-    (_mm256_unpacklo_epi32(e, t), _mm256_unpackhi_epi32(e, t))
+    (cift, tek)
 }
 
-/// 8 çıktının yatay tap toplamları (`lo` çıktı 0..3, `hi` 4..7).
+/// Yatay ara satır çifti (`i16`, sıralı 8'er değer): çift toplamların 4..20. bitleri düşük
+/// sözcüğe, tek toplamların aynı bitleri yüksek sözcüğe (paketleme ve şerit açma yok; ara
+/// değer `i16`'ya sığar).
 #[target_feature(enable = "avx2")]
 #[inline]
-fn yatay8<const P: usize, const S: usize>(
-    src: &[u8],
-    o: usize,
-    k: &[__m128i; 4],
-) -> (__m128i, __m128i) {
-    let mut e = _mm_setzero_si128();
-    let mut t = _mm_setzero_si128();
-    for (i, ki) in k.iter().enumerate().take(P) {
-        let a = load_u8x16(chunk(src, o + 2 * (S + 2 * i)));
-        let b = load_u8x16(chunk(src, o + 2 * (S + 2 * i + 1)));
-        e = _mm_add_epi32(e, _mm_madd_epi16(a, *ki));
-        t = _mm_add_epi32(t, _mm_madd_epi16(b, *ki));
+fn yatay_ara<const P: usize, const S: usize>(
+    a: &[u8; PENCERE8],
+    b: &[u8; PENCERE8],
+    k: &[__m256i; 4],
+    r: __m256i,
+) -> __m256i {
+    let (cift, tek) = yatay_toplam::<P, S>(a, b, k, r);
+    _mm256_blend_epi16::<0xAA>(_mm256_srli_epi32::<4>(cift), _mm256_slli_epi32::<12>(tek))
+}
+
+/// `w ≤ 4`: iki satırın 4'er çıktısının yatay tap toplamları + `r` (`i32`, `[a | b]`).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yatay4<const P: usize, const S: usize>(
+    a: &[u8; PENCERE4],
+    b: &[u8; PENCERE4],
+    k: &[__m256i; 4],
+    r: __m256i,
+) -> __m256i {
+    const {
+        assert!(P <= 2);
     }
-    (_mm_unpacklo_epi32(e, t), _mm_unpackhi_epi32(e, t))
+    // Piksel ikilileri (0,1) (1,2) (2,3) (3,4) ve (2,3) (3,4) (4,5) (5,6).
+    let ikili = [
+        _mm256_setr_epi8(
+            0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6, 7, 8, 9, 0, 1, 2, 3, 2, 3, 4, 5, 4, 5, 6, 7, 6,
+            7, 8, 9,
+        ),
+        _mm256_setr_epi8(
+            4, 5, 6, 7, 6, 7, 8, 9, 8, 9, 10, 11, 10, 11, 12, 13, 4, 5, 6, 7, 6, 7, 8, 9, 8, 9, 10,
+            11, 10, 11, 12, 13,
+        ),
+    ];
+    let v = yukle2(chunk(a, 2 * S), chunk(b, 2 * S));
+    let mut t = r;
+    for i in 0..P {
+        t = _mm256_add_epi32(t, _mm256_madd_epi16(_mm256_shuffle_epi8(v, ikili[i]), k[i]));
+    }
+    t
 }
 
-/// `(v + r) >> sh` (ymm).
+/// Dikey süzgecin birikimi: satır ikilisi `q` (çıktı satırı `y`'nin son tap ikilisi) `P` çıktı
+/// satır çiftine katılır; dönen değer `y` (ve üst şeritte `y + 1`) için tamamlanmış toplamdır.
+/// `b[i]`: `y + 2(i + 1)` çıktısının şimdiye kadarki toplamı.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn yuv256(v: __m256i, r: __m256i, sh: __m128i) -> __m256i {
-    _mm256_sra_epi32(_mm256_add_epi32(v, r), sh)
+fn biriktir<const P: usize>(b: &mut [__m256i; 3], q: __m256i, k: &[__m256i; 4]) -> __m256i {
+    if P == 1 {
+        return _mm256_madd_epi16(q, k[0]);
+    }
+    let cikti = _mm256_add_epi32(b[0], _mm256_madd_epi16(q, k[P - 1]));
+    for i in 0..P - 2 {
+        b[i] = _mm256_add_epi32(b[i + 1], _mm256_madd_epi16(q, k[P - 2 - i]));
+    }
+    b[P - 2] = _mm256_madd_epi16(q, k[0]);
+    cikti
 }
 
-/// `(v + r) >> sh` (xmm).
+/// `[önceki çiftin üst satırı | bu çiftin alt satırı]`: `v`'nin bir satır yukarısı.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn yuv128(v: __m128i, r: __m128i, sh: __m128i) -> __m128i {
-    _mm_sra_epi32(_mm_add_epi32(v, r), sh)
+fn bir_ust(onceki: __m256i, v: __m256i) -> __m256i {
+    _mm256_permute2x128_si256::<0x21>(onceki, v)
 }
 
-/// 16 çıktıyı yazar: `put` `packusdw` + `pminuw(max)`, `prep` `− bias` + `packssdw`.
+/// Son kaydırma ve paketleme: `put` `packusdw` + `pminuw(max)`, `prep` `packssdw`
+/// (`− PREP_BIAS` yuvarlamanın içindedir).
 #[target_feature(enable = "avx2")]
 #[inline]
-fn yaz16<const PREP: bool>(
-    hd: &mut Hedef<'_>,
-    w: usize,
-    y: usize,
-    x: usize,
-    lo: __m256i,
-    hi: __m256i,
-    c: (__m256i, __m256i),
-) {
+fn paketle<const PREP: bool, const KAY: i32>(lo: __m256i, hi: __m256i, max: __m256i) -> __m256i {
+    let (lo, hi) = (_mm256_srai_epi32::<KAY>(lo), _mm256_srai_epi32::<KAY>(hi));
     if PREP {
-        let v = _mm256_packs_epi32(_mm256_sub_epi32(lo, c.0), _mm256_sub_epi32(hi, c.0));
-        store_i16x16(chunk_mut(hd.tmp, y * w + x), v);
+        _mm256_packs_epi32(lo, hi)
     } else {
-        let v = _mm256_min_epu16(_mm256_packus_epi32(lo, hi), c.1);
-        store_u8x32(chunk_mut(hd.dst, y * hd.ds + 2 * x), v);
+        _mm256_min_epu16(_mm256_packus_epi32(lo, hi), max)
     }
 }
 
-/// 8 çıktıdan `w` (2/4/8) tanesini yazar.
+/// `v`'nin iki şeridini `y` ve `y + 1` satırlarının `x..x + 8` çıktılarına yazar.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn yaz8<const PREP: bool>(
-    hd: &mut Hedef<'_>,
-    w: usize,
-    y: usize,
-    lo: __m128i,
-    hi: __m128i,
-    c: (__m128i, __m128i),
-) {
+fn yaz8<const PREP: bool>(hd: &mut Hedef<'_>, w: usize, x: usize, y: usize, v: __m256i) {
+    let (a, b) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
     if PREP {
-        let v = _mm_packs_epi32(_mm_sub_epi32(lo, c.0), _mm_sub_epi32(hi, c.0));
-        let o = y * w;
-        match w {
-            8 => store_i16x8(chunk_mut(hd.tmp, o), v),
-            4 => {
-                let b = _mm_cvtsi128_si64(v).to_le_bytes();
-                for (k, t) in hd.tmp[o..o + 4].iter_mut().enumerate() {
-                    *t = i16::from_le_bytes([b[2 * k], b[2 * k + 1]]);
-                }
-            }
-            _ => {
-                let b = _mm_cvtsi128_si32(v).to_le_bytes();
-                hd.tmp[o] = i16::from_le_bytes([b[0], b[1]]);
-                hd.tmp[o + 1] = i16::from_le_bytes([b[2], b[3]]);
-            }
-        }
+        let t = &mut hd.tmp[y * w + x..][..w + 8];
+        store_i16x8(chunk_mut(t, 0), a);
+        store_i16x8(chunk_mut(t, w), b);
     } else {
-        let v = _mm_min_epu16(_mm_packus_epi32(lo, hi), c.1);
-        let o = y * hd.ds;
-        match w {
-            8 => store_u8x16(chunk_mut(hd.dst, o), v),
-            4 => store_u8x8(chunk_mut(hd.dst, o), v),
-            _ => store_u8x4(chunk_mut(hd.dst, o), v),
+        let t = &mut hd.dst[y * hd.ds + 2 * x..][..hd.ds + 16];
+        store_u8x16(chunk_mut(t, 0), a);
+        store_u8x16(chunk_mut(t, hd.ds), b);
+    }
+}
+
+/// `v`'nin iki şeridinin ilk `w` (2/4) değerini `y` ve `y + 1` satırlarına yazar.
+#[target_feature(enable = "avx2")]
+#[inline]
+fn yaz4<const PREP: bool>(hd: &mut Hedef<'_>, w: usize, y: usize, v: __m256i) {
+    let (a, b) = (_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+    if PREP {
+        yaz_tmp4(hd.tmp, y * w, w, a);
+        yaz_tmp4(hd.tmp, y * w + w, w, b);
+    } else {
+        let t = &mut hd.dst[y * hd.ds..][..hd.ds + 2 * w];
+        if w == 4 {
+            store_u8x8(chunk_mut(t, 0), a);
+            store_u8x8(chunk_mut(t, hd.ds), b);
+        } else {
+            store_u8x4(chunk_mut(t, 0), a);
+            store_u8x4(chunk_mut(t, hd.ds), b);
         }
     }
 }
 
-/// Katsayı ikilileri, yuvarlama ve çıktı değerleri vektörlerde (ymm, xmm).
+/// `v`'nin ilk `w` (2/4) değeri `tmp[o..]`'ya.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn kat256(k: [i32; 4]) -> [__m256i; 4] {
-    [
-        _mm256_set1_epi32(k[0]),
-        _mm256_set1_epi32(k[1]),
-        _mm256_set1_epi32(k[2]),
-        _mm256_set1_epi32(k[3]),
-    ]
-}
-
-#[target_feature(enable = "avx2")]
-#[inline]
-fn kat128(k: [i32; 4]) -> [__m128i; 4] {
-    [
-        _mm_set1_epi32(k[0]),
-        _mm_set1_epi32(k[1]),
-        _mm_set1_epi32(k[2]),
-        _mm_set1_epi32(k[3]),
-    ]
+fn yaz_tmp4(tmp: &mut [i16], o: usize, w: usize, v: __m128i) {
+    if w == 4 {
+        let b = _mm_cvtsi128_si64(v).to_le_bytes();
+        let t: &mut [i16; 4] = chunk_mut(tmp, o);
+        *t = core::array::from_fn(|k| i16::from_le_bytes([b[2 * k], b[2 * k + 1]]));
+    } else {
+        let b = _mm_cvtsi128_si32(v).to_le_bytes();
+        let t: &mut [i16; 2] = chunk_mut(tmp, o);
+        *t = core::array::from_fn(|k| i16::from_le_bytes([b[2 * k], b[2 * k + 1]]));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -532,208 +597,210 @@ fn kopya_put_b<const B: usize>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, h: usi
     kopya_satirlar::<B>(hd.dst, hd.ds, src, 3 * ss + 6, ss, h);
 }
 
-/// Yalnız yatay: dolgu satırı `y + 3`.
+/// Yalnız yatay, `w ≥ 8`: 8 sütunluk şerit × 2 satır; dolgu satırı `y + 3`.
 #[target_feature(enable = "avx2")]
-fn yol_h<const PREP: bool, const P: usize, const S: usize>(
+#[inline(never)]
+fn yol_h<const PREP: bool, const P: usize, const S: usize>(hd: &mut Hedef<'_>, src: &[u8], d: &Is) {
+    let (ss, w, h) = (d.ss as usize, d.w, d.h);
+    let k = kat256(d.kh);
+    let r = _mm256_set1_epi32(d.rh);
+    let (sifir, max) = (_mm256_setzero_si256(), _mm256_set1_epi16(d.max));
+    for y in (0..h).step_by(2) {
+        let o = (y + 3) * ss;
+        for x in (0..w).step_by(8) {
+            let (a, b) = satir_cifti(src, o + 2 * x, ss);
+            let v = if PREP {
+                yatay_ara::<P, S>(a, b, &k, r)
+            } else {
+                let (cift, tek) = yatay_toplam::<P, S>(a, b, &k, r);
+                let v = _mm256_blend_epi16::<0xAA>(
+                    _mm256_srli_epi32::<6>(cift),
+                    _mm256_slli_epi32::<10>(tek),
+                );
+                _mm256_min_epi16(_mm256_max_epi16(v, sifir), max)
+            };
+            yaz8::<PREP>(hd, w, x, y, v);
+        }
+    }
+}
+
+/// Yalnız yatay, `w ≤ 4`: satır çiftleri.
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn yol_h4<const PREP: bool, const P: usize, const S: usize>(
     hd: &mut Hedef<'_>,
     src: &[u8],
-    ss: usize,
-    w: usize,
-    h: usize,
-    k: [i32; 4],
-    yuv: Yuv,
-    c: Cikti,
+    d: &Is,
 ) {
-    let sh = _mm_cvtsi32_si128(yuv.sh);
-    if w >= 16 {
-        let k = kat256(k);
-        let r = _mm256_set1_epi32(yuv.r);
-        let cv = (_mm256_set1_epi32(c.bias), _mm256_set1_epi16(c.max as i16));
-        for y in 0..h {
-            let o = (y + 3) * ss;
-            let mut x = 0;
-            while x < w {
-                let (lo, hi) = yatay16::<P, S>(src, o + 2 * x, &k);
-                yaz16::<PREP>(hd, w, y, x, yuv256(lo, r, sh), yuv256(hi, r, sh), cv);
-                x += 16;
-            }
-        }
+    let (ss, w, h) = (d.ss as usize, d.w, d.h);
+    let k = kat256(d.kh);
+    let r = _mm256_set1_epi32(d.rh);
+    let max = _mm256_set1_epi16(d.max);
+    for y in (0..h).step_by(2) {
+        let o = (y + 3) * ss;
+        let (a, b) = satir_cifti(src, o, ss);
+        let t = yatay4::<P, S>(a, b, &k, r);
+        let v = if PREP {
+            paketle::<PREP, 4>(t, t, max)
+        } else {
+            paketle::<PREP, 6>(t, t, max)
+        };
+        yaz4::<PREP>(hd, w, y, v);
+    }
+}
+
+/// Yalnız dikey: dolgu sütunu `x + 3`; 8 sütunluk şeritler (`w ≤ 4` tek şerit) aşağı doğru
+/// ikişer satır yürür, satır ikilileri bir kez açılıp [`biriktir`] ile `P` çıktıya katılır.
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+fn yol_v<const PREP: bool, const P: usize, const S: usize>(hd: &mut Hedef<'_>, src: &[u8], d: &Is) {
+    if d.w <= 4 {
+        dikey_serit::<PREP, P, S, true>(hd, src, 0, d);
     } else {
-        let k = kat128(k);
-        let r = _mm_set1_epi32(yuv.r);
-        let cv = (_mm_set1_epi32(c.bias), _mm_set1_epi16(c.max as i16));
-        for y in 0..h {
-            let (lo, hi) = yatay8::<P, S>(src, (y + 3) * ss, &k);
-            yaz8::<PREP>(hd, w, y, yuv128(lo, r, sh), yuv128(hi, r, sh), cv);
+        for x in (0..d.w).step_by(8) {
+            dikey_serit::<PREP, P, S, false>(hd, src, x, d);
         }
     }
 }
 
-/// Yalnız dikey: dolgu sütunu `x + 3`, satırlar `y + S + 2i`, `+1`.
 #[target_feature(enable = "avx2")]
-fn yol_v<const PREP: bool, const P: usize, const S: usize>(
+#[inline]
+fn dikey_serit<const PREP: bool, const P: usize, const S: usize, const DAR: bool>(
     hd: &mut Hedef<'_>,
     src: &[u8],
-    ss: usize,
-    w: usize,
-    h: usize,
-    k: [i32; 4],
-    yuv: Yuv,
-    c: Cikti,
+    x: usize,
+    d: &Is,
 ) {
-    let sh = _mm_cvtsi32_si128(yuv.sh);
-    if w >= 16 {
-        let k = kat256(k);
-        let r = _mm256_set1_epi32(yuv.r);
-        let cv = (_mm256_set1_epi32(c.bias), _mm256_set1_epi16(c.max as i16));
-        for y in 0..h {
-            let mut x = 0;
-            while x < w {
-                let o = (y + S) * ss + 2 * (x + 3);
-                let mut lo = r;
-                let mut hi = r;
-                for (i, ki) in k.iter().enumerate().take(P) {
-                    let a = load_u8x32(chunk(src, o + 2 * i * ss));
-                    let b = load_u8x32(chunk(src, o + (2 * i + 1) * ss));
-                    lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), *ki));
-                    hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), *ki));
-                }
-                let (lo, hi) = (_mm256_sra_epi32(lo, sh), _mm256_sra_epi32(hi, sh));
-                yaz16::<PREP>(hd, w, y, x, lo, hi, cv);
-                x += 16;
-            }
+    let (ss, w, h) = (d.ss as usize, d.w, d.h);
+    let k = kat256(d.kv);
+    let (r, max) = (_mm256_set1_epi32(d.rv), _mm256_set1_epi16(d.max));
+    let mut o = S * ss + 2 * (x + 3);
+    let mut onceki = yukle2(chunk(src, o), chunk(src, o));
+    o += ss;
+    let (mut bl, mut bh) = ([_mm256_setzero_si256(); 3], [_mm256_setzero_si256(); 3]);
+    for _ in 1..P {
+        let (a, b) = satir_cifti(src, o, ss);
+        let v = yukle2(a, b);
+        o += 2 * ss;
+        let ust = bir_ust(onceki, v);
+        biriktir::<P>(&mut bl, _mm256_unpacklo_epi16(ust, v), &k);
+        if !DAR {
+            biriktir::<P>(&mut bh, _mm256_unpackhi_epi16(ust, v), &k);
         }
-    } else {
-        let k = kat128(k);
-        let r = _mm_set1_epi32(yuv.r);
-        let cv = (_mm_set1_epi32(c.bias), _mm_set1_epi16(c.max as i16));
-        for y in 0..h {
-            let o = (y + S) * ss + 6;
-            let mut lo = r;
-            let mut hi = r;
-            for (i, ki) in k.iter().enumerate().take(P) {
-                let a = load_u8x16(chunk(src, o + 2 * i * ss));
-                let b = load_u8x16(chunk(src, o + (2 * i + 1) * ss));
-                lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), *ki));
-                hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), *ki));
-            }
-            let (lo, hi) = (_mm_sra_epi32(lo, sh), _mm_sra_epi32(hi, sh));
-            yaz8::<PREP>(hd, w, y, lo, hi, cv);
+        onceki = v;
+    }
+    for y in (0..h).step_by(2) {
+        let (a, b) = satir_cifti(src, o, ss);
+        let v = yukle2(a, b);
+        o += 2 * ss;
+        let ust = bir_ust(onceki, v);
+        onceki = v;
+        let lo = biriktir::<P>(&mut bl, _mm256_unpacklo_epi16(ust, v), &k);
+        let lo = _mm256_add_epi32(lo, r);
+        let hi = if DAR {
+            lo
+        } else {
+            _mm256_add_epi32(biriktir::<P>(&mut bh, _mm256_unpackhi_epi16(ust, v), &k), r)
+        };
+        let v = if PREP {
+            paketle::<PREP, 4>(lo, hi, max)
+        } else {
+            paketle::<PREP, 6>(lo, hi, max)
+        };
+        if DAR {
+            yaz4::<PREP>(hd, w, y, v);
+        } else {
+            yaz8::<PREP>(hd, w, x, y, v);
         }
     }
 }
 
-/// İki boyutlu: genişlik sınıfı seçimi (halka boyu).
+/// İki boyutlu, `w ≥ 8`: 8 sütunluk şeritler aşağı doğru ikişer satır yürür. Yatay ara satır
+/// çifti belleğe yazılmadan dikey birikime girer (ara satır halkası yok).
 #[target_feature(enable = "avx2")]
-fn yol_hv<const PREP: bool, const P: usize, const S: usize>(
+#[inline(never)]
+fn yol_hv<const PREP: bool, const P: usize, const S: usize, const PV: usize, const SV: usize>(
     hd: &mut Hedef<'_>,
     src: &[u8],
-    ss: usize,
-    w: usize,
-    h: usize,
-    kh: [i32; 4],
-    kv: [i32; 4],
-    ara: Yuv,
-    son: Yuv,
-    c: Cikti,
+    d: &Is,
 ) {
-    match w {
-        ..=8 => hv_dar::<PREP, P, S>(hd, src, ss, w, h, kh, kv, ara, son, c),
-        16 => hv_genis::<PREP, P, S, 16>(hd, src, ss, w, h, kh, kv, ara, son, c),
-        32 => hv_genis::<PREP, P, S, 32>(hd, src, ss, w, h, kh, kv, ara, son, c),
-        64 => hv_genis::<PREP, P, S, 64>(hd, src, ss, w, h, kh, kv, ara, son, c),
-        _ => hv_genis::<PREP, P, S, 128>(hd, src, ss, w, h, kh, kv, ara, son, c),
-    }
-}
-
-/// İki boyutlu, `w ≥ 16`: 8 satırlık ara halka (`G` sütun), dolgu satırı `j`
-/// halka yuvası `j & 7`; çıktı satırı `y` ara satırları `y + S + 2i`, `+1`.
-#[target_feature(enable = "avx2")]
-fn hv_genis<const PREP: bool, const P: usize, const S: usize, const G: usize>(
-    hd: &mut Hedef<'_>,
-    src: &[u8],
-    ss: usize,
-    w: usize,
-    h: usize,
-    kh: [i32; 4],
-    kv: [i32; 4],
-    ara: Yuv,
-    son: Yuv,
-    c: Cikti,
-) {
-    let (kh, kv) = (kat256(kh), kat256(kv));
-    let (ra, sa) = (_mm256_set1_epi32(ara.r), _mm_cvtsi32_si128(ara.sh));
-    let (rs, ssh) = (_mm256_set1_epi32(son.r), _mm_cvtsi32_si128(son.sh));
-    let cv = (_mm256_set1_epi32(c.bias), _mm256_set1_epi16(c.max as i16));
-    let mut halka = [[0i16; G]; 8];
-    // Üretilen sonraki dolgu satırı.
-    let mut j = S;
-    for y in 0..h {
-        while j < y + S + 2 * P {
-            let o = j * ss;
-            let satir = &mut halka[j & 7];
-            let mut x = 0;
-            while x < w {
-                let (lo, hi) = yatay16::<P, S>(src, o + 2 * x, &kh);
-                let v = _mm256_packs_epi32(yuv256(lo, ra, sa), yuv256(hi, ra, sa));
-                store_i16x16(chunk_mut(satir, x), v);
-                x += 16;
-            }
-            j += 1;
+    let (ss, w, h) = (d.ss as usize, d.w, d.h);
+    let (kh, kv) = (kat256(d.kh), kat256(d.kv));
+    let rh = _mm256_set1_epi32(d.rh);
+    let (rv, max) = (_mm256_set1_epi32(d.rv), _mm256_set1_epi16(d.max));
+    for x in (0..w).step_by(8) {
+        let mut o = SV * ss + 2 * x;
+        let mut onceki = yatay_ara::<P, S>(chunk(src, o), chunk(src, o), &kh, rh);
+        o += ss;
+        let (mut bl, mut bh) = ([_mm256_setzero_si256(); 3], [_mm256_setzero_si256(); 3]);
+        for _ in 1..PV {
+            let (a, b) = satir_cifti(src, o, ss);
+            let v = yatay_ara::<P, S>(a, b, &kh, rh);
+            o += 2 * ss;
+            let ust = bir_ust(onceki, v);
+            biriktir::<PV>(&mut bl, _mm256_unpacklo_epi16(ust, v), &kv);
+            biriktir::<PV>(&mut bh, _mm256_unpackhi_epi16(ust, v), &kv);
+            onceki = v;
         }
-        let mut x = 0;
-        while x < w {
-            let mut lo = rs;
-            let mut hi = rs;
-            for (i, ki) in kv.iter().enumerate().take(P) {
-                let a = super::mem::load_i16x16(chunk(&halka[(y + S + 2 * i) & 7], x));
-                let b = super::mem::load_i16x16(chunk(&halka[(y + S + 2 * i + 1) & 7], x));
-                lo = _mm256_add_epi32(lo, _mm256_madd_epi16(_mm256_unpacklo_epi16(a, b), *ki));
-                hi = _mm256_add_epi32(hi, _mm256_madd_epi16(_mm256_unpackhi_epi16(a, b), *ki));
-            }
-            let (lo, hi) = (_mm256_sra_epi32(lo, ssh), _mm256_sra_epi32(hi, ssh));
-            yaz16::<PREP>(hd, w, y, x, lo, hi, cv);
-            x += 16;
+        for y in (0..h).step_by(2) {
+            let (a, b) = satir_cifti(src, o, ss);
+            let v = yatay_ara::<P, S>(a, b, &kh, rh);
+            o += 2 * ss;
+            let ust = bir_ust(onceki, v);
+            onceki = v;
+            let lo = biriktir::<PV>(&mut bl, _mm256_unpacklo_epi16(ust, v), &kv);
+            let hi = biriktir::<PV>(&mut bh, _mm256_unpackhi_epi16(ust, v), &kv);
+            let v = if PREP {
+                paketle::<PREP, 6>(_mm256_add_epi32(lo, rv), _mm256_add_epi32(hi, rv), max)
+            } else {
+                paketle::<PREP, 10>(lo, hi, max)
+            };
+            yaz8::<PREP>(hd, w, x, y, v);
         }
     }
 }
 
-/// İki boyutlu, `w ≤ 8`: 8 çıktılık xmm satırları (ara halka 8 × 8).
+/// İki boyutlu, `w ≤ 4`: satır başına 4 yatay toplam (`i32`); satır ikilisi üst satırın düşük
+/// sözcükleriyle alt satırın yüksek sözcüğe kaydırılmış toplamlarından harmanlanır.
 #[target_feature(enable = "avx2")]
-fn hv_dar<const PREP: bool, const P: usize, const S: usize>(
+#[inline(never)]
+fn yol_hv4<const PREP: bool, const P: usize, const S: usize, const PV: usize, const SV: usize>(
     hd: &mut Hedef<'_>,
     src: &[u8],
-    ss: usize,
-    w: usize,
-    h: usize,
-    kh: [i32; 4],
-    kv: [i32; 4],
-    ara: Yuv,
-    son: Yuv,
-    c: Cikti,
+    d: &Is,
 ) {
-    let (kh, kv) = (kat128(kh), kat128(kv));
-    let (ra, sa) = (_mm_set1_epi32(ara.r), _mm_cvtsi32_si128(ara.sh));
-    let (rs, ssh) = (_mm_set1_epi32(son.r), _mm_cvtsi32_si128(son.sh));
-    let cv = (_mm_set1_epi32(c.bias), _mm_set1_epi16(c.max as i16));
-    let mut halka = [_mm_setzero_si128(); 8];
-    let mut j = S;
-    for y in 0..h {
-        while j < y + S + 2 * P {
-            let (lo, hi) = yatay8::<P, S>(src, j * ss, &kh);
-            halka[j & 7] = _mm_packs_epi32(yuv128(lo, ra, sa), yuv128(hi, ra, sa));
-            j += 1;
-        }
-        let mut lo = rs;
-        let mut hi = rs;
-        for (i, ki) in kv.iter().enumerate().take(P) {
-            let a = halka[(y + S + 2 * i) & 7];
-            let b = halka[(y + S + 2 * i + 1) & 7];
-            lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), *ki));
-            hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), *ki));
-        }
-        let (lo, hi) = (_mm_sra_epi32(lo, ssh), _mm_sra_epi32(hi, ssh));
-        yaz8::<PREP>(hd, w, y, lo, hi, cv);
+    let (ss, w, h) = (d.ss as usize, d.w, d.h);
+    let (kh, kv) = (kat256(d.kh), kat256(d.kv));
+    let rh = _mm256_set1_epi32(d.rh);
+    let (rv, max) = (_mm256_set1_epi32(d.rv), _mm256_set1_epi16(d.max));
+    let mut o = SV * ss;
+    let mut onceki = _mm256_srli_epi32::<4>(yatay4::<P, S>(chunk(src, o), chunk(src, o), &kh, rh));
+    o += ss;
+    let mut bt = [_mm256_setzero_si256(); 3];
+    for _ in 1..PV {
+        let (a, b) = satir_cifti(src, o, ss);
+        let t = yatay4::<P, S>(a, b, &kh, rh);
+        o += 2 * ss;
+        let v = _mm256_srli_epi32::<4>(t);
+        let q = _mm256_blend_epi16::<0xAA>(bir_ust(onceki, v), _mm256_slli_epi32::<12>(t));
+        onceki = v;
+        biriktir::<PV>(&mut bt, q, &kv);
+    }
+    for y in (0..h).step_by(2) {
+        let (a, b) = satir_cifti(src, o, ss);
+        let t = yatay4::<P, S>(a, b, &kh, rh);
+        o += 2 * ss;
+        let v = _mm256_srli_epi32::<4>(t);
+        let q = _mm256_blend_epi16::<0xAA>(bir_ust(onceki, v), _mm256_slli_epi32::<12>(t));
+        onceki = v;
+        let t = biriktir::<PV>(&mut bt, q, &kv);
+        let v = if PREP {
+            let t = _mm256_add_epi32(t, rv);
+            paketle::<PREP, 6>(t, t, max)
+        } else {
+            paketle::<PREP, 10>(t, t, max)
+        };
+        yaz4::<PREP>(hd, w, y, v);
     }
 }
 
@@ -856,7 +923,7 @@ pub(super) fn put16_giris_icl<const FH: usize, const FV: usize>(
                 ds: dst_stride,
                 tmp: &mut [],
             };
-            govde::<FH, FV, false>(&mut hd, src, src_stride, w, h, mx, my, bitdepth_max);
+            govde::<false>(&mut hd, src, src_stride, w, h, FH, FV, mx, my, bitdepth_max);
         } else {
             let mut hd = Hedef {
                 dst,
@@ -931,7 +998,7 @@ pub(crate) fn put16_dogrudan_onayli(
                     tmp: &mut [],
                 };
                 if w < 32 || (mx == 0 && my == 0) {
-                    govde::<FH, FV, false>(&mut hd, src, src_stride, w, h, mx, my, bitdepth_max);
+                    govde::<false>(&mut hd, src, src_stride, w, h, FH, FV, mx, my, bitdepth_max);
                 } else {
                     super::mc16_avx512::govde::<FH, FV, false>(
                         &mut hd,
@@ -979,7 +1046,7 @@ pub(crate) fn prep16_dogrudan_onayli(
                     tmp,
                 };
                 if w < 32 {
-                    govde::<FH, FV, true>(&mut hd, src, src_stride, w, h, mx, my, bitdepth_max);
+                    govde::<true>(&mut hd, src, src_stride, w, h, FH, FV, mx, my, bitdepth_max);
                 } else {
                     super::mc16_avx512::govde::<FH, FV, true>(
                         &mut hd,
@@ -1043,7 +1110,7 @@ pub(super) fn prep16_giris_icl<const FH: usize, const FV: usize>(
                 ds: 0,
                 tmp,
             };
-            govde::<FH, FV, true>(&mut hd, src, src_stride, w, h, mx, my, bitdepth_max);
+            govde::<true>(&mut hd, src, src_stride, w, h, FH, FV, mx, my, bitdepth_max);
         } else {
             let mut hd = Hedef {
                 dst: &mut [],
