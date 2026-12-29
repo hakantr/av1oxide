@@ -16,17 +16,17 @@
 //!
 //! - **Yatay** (8-tap): sütun dörtlüsü başına sabit bayt karıştırma maskesi ve
 //!   dokunuş ikilisi başına sabit katsayılar ([`Dortlu`], AVX2 gövdesinin yöntemi;
-//!   filtre tablosu `i16` × 8, alt piksel 0'da birim): ikili başına yükleme +
+//!   filtre tablosu ortak, alt piksel 0'da birim): dolu ikili başına yükleme +
 //!   `pshufb` + `pmaddwd`, `phaddd` yok; `(Σ + r) >> (6−ib)` (kaydırma yazmaçta).
 //!   Bilinear: sütun başına piksel ikilisi `(p, p+1)` × `(16−m, m)` `pmaddwd`,
 //!   `(Σ + r) >> (4−ib)`; `w ≤ 8` dar yolu, halka yazmaçta.
-//! - **Dikey**: 8-tap 8 satırlık `i16` halka, satır ikilileri `punpck*wd` +
-//!   `pmaddwd` (katsayılar 8 bpc tablosundan), 8 sütunluk parçalar; bilinear 2
-//!   satırlık halka. `w` 2 / 4 dar gövdededir ([`olcekli16_8_dar`]): yalnız `w` sütun,
-//!   8 satırlık halka yazmaç genişliğinde. `put` kırpması `packssdw` + `pmaxsw(0)` +
-//!   `pminsw(bitdepth_max)` (`packusdw`/`pminuw` SSE4.1 yerine; `i32` sonuç
-//!   `> 32767` iken iki yol da `bitdepth_max`, `< 0` iken 0 verir); `prep`
-//!   `− 8192`, `packssdw`. `dy` 1024/2048 sabit dallar.
+//! - **Dikey**: 8-tap 8 yuvalık halka satır çiftlerini iç içe geçmiş tutar (yeni satır
+//!   başına bir kez `punpck*wd`), çıktı satırı dolu ikili başına `pmaddwd`, 8 sütunluk
+//!   parçalar; bilinear 2 satırlık halka. `w` 2 / 4 dar gövdededir
+//!   ([`olcekli16_8_dar`]): yalnız `w` sütun, yuva başına tek yazmaç. `put` kırpması
+//!   `packssdw` + `pmaxsw(0)` + `pminsw(bitdepth_max)` (`packusdw`/`pminuw` SSE4.1
+//!   yerine; `i32` sonuç `> 32767` iken iki yol da `bitdepth_max`, `< 0` iken 0
+//!   verir); `prep` `− 8192`, `packssdw`.
 //!
 //! Yatay ve dikey adım makroyla döngüye açılır (satır başına çağrı yok). SSE4.1
 //! ve üstü komut yoktur.
@@ -34,20 +34,19 @@
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mc_olcekli::{KAT_TAB, prep_skaler, put_skaler, tablolar};
-use super::mc16_olcekli::{PENCERE, dolgulu_satir};
+use super::mc_olcekli::{prep_skaler, put_skaler, tablolar};
+use super::mc16_olcekli::{CIFT, FILTRE16, dolgulu_satir, ikili};
 use super::mem::{chunk, chunk_mut, load_i16x8, load_u8x16, store_i16x8, store_u8x8, store_u8x16};
 use crate::cpu::Ssse3Token;
 use crate::dsp::mc::{
     Filter2d, McPrepScaledFn, McPutScaledFn, olcekli16_sozlesmesi, skaler_devri_say,
 };
-use crate::dsp::mc_tables::MC_SUBPEL_FILTERS;
 use crate::frame::BitDepth;
 use core::arch::x86_64::{
     __m128i, _mm_add_epi32, _mm_cvtsi32_si128, _mm_cvtsi128_si32, _mm_cvtsi128_si64,
-    _mm_hadd_epi32, _mm_madd_epi16, _mm_max_epi16, _mm_min_epi16, _mm_packs_epi32, _mm_set1_epi16,
-    _mm_set1_epi32, _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_sra_epi32,
-    _mm_sub_epi32, _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
+    _mm_madd_epi16, _mm_max_epi16, _mm_min_epi16, _mm_packs_epi32, _mm_set1_epi16, _mm_set1_epi32,
+    _mm_setr_epi32, _mm_setzero_si128, _mm_shuffle_epi8, _mm_sra_epi32, _mm_sub_epi32,
+    _mm_unpackhi_epi16, _mm_unpackhi_epi32, _mm_unpackhi_epi64, _mm_unpacklo_epi16,
     _mm_unpacklo_epi32, _mm_unpacklo_epi64,
 };
 
@@ -55,36 +54,6 @@ use core::arch::x86_64::{
 const BILIN: usize = 9;
 /// `prep` ara değerinden çıkarılan sabit (dav1d `PREP_BIAS`, 16 bpc).
 const PREP_BIAS: i32 = 8192;
-
-/// Bütün alt piksel filtreleri `i16` × 8 (küçük sonlu 16 bayt): `[tablo][p]`,
-/// `p` 0…15 (0 → birim filtre, tap 3 = 64); AVX2 gövdesinin tablosuyla aynı,
-/// kendi kopyası.
-static FILTRE16: [[[u8; 16]; 16]; 6] = filtre16_tablosu();
-
-const fn filtre16_tablosu() -> [[[u8; 16]; 16]; 6] {
-    let mut t = [[[0u8; 16]; 16]; 6];
-    let mut k = 0;
-    while k < 6 {
-        let mut p = 0;
-        while p < 16 {
-            let mut i = 0;
-            while i < 8 {
-                let c: i16 = if p == 0 {
-                    if i == 3 { 64 } else { 0 }
-                } else {
-                    MC_SUBPEL_FILTERS[k][p - 1][i] as i16
-                };
-                let b = c.to_le_bytes();
-                t[k][p][2 * i] = b[0];
-                t[k][p][2 * i + 1] = b[1];
-                i += 1;
-            }
-            p += 1;
-        }
-        k += 1;
-    }
-    t
-}
 
 /// Çıktı hedefi: `put` (`dst`, adım bayt) ya da `prep` (`tmp`, adım `w`).
 struct Hedef<'a> {
@@ -166,11 +135,11 @@ fn sakla8<const PREP: bool>(
 /// ofsetler en çok 6 piksel açılır, her dokunuş ikilisi 8 piksellik tek penceredir).
 #[derive(Clone, Copy)]
 struct Dortlu {
-    /// İlk sütunun kaynak ofseti (bayt).
+    /// İlk sütunun ilk dolu dokunuşunun kaynak ofseti (bayt).
     ofs: usize,
     /// Dört sütunun piksel ikilileri: ikili `k` için pencere `ofs + 4k`tan başlar.
     maske: __m128i,
-    /// İkili başına dört sütunun katsayı ikilileri.
+    /// İkili başına dört sütunun katsayı ikilileri (ilk [`CIFT`]`[th]` tanesi dolu).
     kat: [__m128i; 4],
 }
 
@@ -187,7 +156,7 @@ impl Dortlu {
         let (a, b) = (_mm_unpacklo_epi32(f0, f1), _mm_unpacklo_epi32(f2, f3));
         let (c, d) = (_mm_unpackhi_epi32(f0, f1), _mm_unpackhi_epi32(f2, f3));
         Self {
-            ofs: 2 * o0 as usize,
+            ofs: 2 * (o0 as usize + 4 - CIFT[th]),
             maske: _mm_setr_epi32(m(0), m(1), m(2), m(3)),
             kat: [
                 _mm_unpacklo_epi64(a, b),
@@ -199,14 +168,14 @@ impl Dortlu {
     }
 }
 
-/// Bir satırda dört sütunun 8-tap toplamı (yuvarlanmış, kaydırılmış `i32`). **Makro:** gövde
-/// çağıranın döngüsüne açılır (AVX2 gövdesi gibi).
+/// Bir satırda dört sütunun `$n` ikililik toplamı (yuvarlanmış, kaydırılmış `i32`). **Makro:**
+/// gövde çağıranın döngüsüne açılır (AVX2 gövdesi gibi).
 macro_rules! yatay4 {
-    ($src:expr, $taban:expr, $d:expr, $yuv:expr, $sh:expr) => {{
+    ($n:tt, $src:expr, $taban:expr, $d:expr, $yuv:expr, $sh:expr) => {{
         let d: &Dortlu = $d;
-        let p = chunk::<u8, PENCERE>($src, $taban + d.ofs);
+        let p = chunk::<u8, { 4 * $n + 12 }>($src, $taban + d.ofs);
         let mut t = $yuv;
-        for (k, kat) in d.kat.iter().enumerate() {
+        for (k, kat) in d.kat[..$n].iter().enumerate() {
             let v = _mm_shuffle_epi8(load_u8x16(chunk(p, 4 * k)), d.maske);
             t = _mm_add_epi32(t, _mm_madd_epi16(v, *kat));
         }
@@ -225,37 +194,25 @@ macro_rules! pencere_sigdir {
     };
 }
 
-/// 8-tap dikey çıktı satırı `y`: halkanın `bas`'tan başlayan 8 satırı (en eski
-/// önce), katsayı ikilileri `k`; 8 sütunluk parçalar. **Makro**.
-macro_rules! dikey16_satir {
-    ($prep:expr, $hd:expr, $y:expr, $w:expr, $halka:expr, $bas:expr, $k:expr, $s:expr) => {{
-        let (hd, y, w, halka, bas, k, s) = (&mut *$hd, $y, $w, $halka, $bas, $k, $s);
-        let mut x = 0;
-        while x < w {
-            let mut lo = s.yuv_v;
-            let mut hi = s.yuv_v;
-            for j in 0..4 {
-                let a = load_i16x8(chunk(&halka[(bas + 2 * j) & 7], x));
-                let b = load_i16x8(chunk(&halka[(bas + 2 * j + 1) & 7], x));
-                lo = _mm_add_epi32(lo, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), k[j]));
-                hi = _mm_add_epi32(hi, _mm_madd_epi16(_mm_unpackhi_epi16(a, b), k[j]));
-            }
-            let lo = _mm_sra_epi32(lo, s.sh_v);
-            let hi = _mm_sra_epi32(hi, s.sh_v);
-            sakla8::<$prep>(hd, y, x, w, lo, hi, s);
-            x += 8;
-        }
-    }};
+/// Çıktı satırının `$j`'nci dokunuş ikilisi: halkada `bas`'tan önceki yuva en yeni satır çiftidir
+/// (yuva: satır ile bir öncesi), `$n` ikili ikişer satır arayla geriye gider. **Makro**.
+macro_rules! cift {
+    ($halka:expr, $bas:expr, $n:expr, $j:expr) => {
+        &$halka[($bas + 9 - 2 * ($n - $j)) & 7]
+    };
 }
 
-/// 8-tap ölçekli gövde (`w ≥ 8`). `G`: sütun kapasitesi ve ara satır uzunluğu
-/// (`w`'yi kapsayan sınıf; yüklemeler 8'lik, `G`'yi aşmaz), `S = G / 4` dörtlü sayısı.
+/// 8-tap ölçekli gövde (`w = 8 · C ≥ 8`; `C` sekizli sütun sayısı).
+///
+/// Halka satır değil **satır çifti** tutar: yeni ara satır bir öncekiyle bir kez iç içe geçirilir
+/// (`punpck*wd`) ve iki yarısı saklanır. Çıktı satırı çiftleri bellekten doğrudan `pmaddwd` ile
+/// çarpar; aynı satırlar sonraki çıktı satırlarında yeniden yüklenip eşlenmez. İki yönde de yalnız
+/// süzgecin dolu ikilileri ([`CIFT`]) işlenir; dikeyde kullanılmayan baş ve son satırlar üretilmez.
 #[target_feature(enable = "ssse3")]
-fn olcekli16_8<const PREP: bool, const G: usize, const S: usize>(
+fn olcekli16_8<const PREP: bool, const C: usize>(
     hd: &mut Hedef<'_>,
     src: &[u8],
     ss: usize,
-    w: usize,
     h: usize,
     mx: i32,
     my: i32,
@@ -264,73 +221,86 @@ fn olcekli16_8<const PREP: bool, const G: usize, const S: usize>(
     f: Filter2d,
     bitdepth_max: u16,
 ) {
+    let w = 8 * C;
     let ib = if bitdepth_max == 4095 { 2 } else { 4 };
     let s = Sabit::yeni(6 - ib, if PREP { 6 } else { 6 + ib }, bitdepth_max);
     let (th, tv) = tablolar(f, w, h);
-    const { assert!(4 * S == G) };
+    let (nh, nv) = (CIFT[th], CIFT[tv]);
     let sifir = _mm_setzero_si128();
-    let mut grup = [Dortlu {
+    let bos = Dortlu {
         ofs: 0,
         maske: sifir,
         kat: [sifir; 4],
-    }; S];
-    for (g, x) in grup[..w / 4].iter_mut().zip((0..).step_by(4)) {
-        *g = Dortlu::yeni(th, mx, dx, x);
+    };
+    let mut grup = [[bos; 2]; C];
+    for (g, x) in grup.iter_mut().zip((0..).step_by(8)) {
+        *g = [Dortlu::yeni(th, mx, dx, x), Dortlu::yeni(th, mx, dx, x + 4)];
     }
     // Son dörtlünün pencere sonu (bayt): dilimi aşan satır dolgulu kopyadan okunur.
-    let kap = grup[w / 4 - 1].ofs + PENCERE;
-    let mut halka = [[0i16; G]; 8];
+    let kap = grup[C - 1][1].ofs + 4 * nh + 12;
+    let mut halka = [[[sifir; 2]; C]; 8];
+    let mut onceki = [sifir; C];
     let mut bas = 0usize;
-    let mut in_y: i32 = -8;
+    // Sıradaki ara satır (dolgu hücresinin satırı); süzgecin ilk dolu dokunuşundan başlar.
+    let mut satir = 4 - nv;
     let mut my = my;
-    let sabit = dy == 1024 || dy == 2048;
-    let adim = dy >> 10;
-    // Katsayı ikilileri derleme zamanı tablosundan: satır başına dört bellek işlenenli yayın
-    // (`kat_ikili` kaydırma / işaret genişletmesi her satırda yeniden hesaplanmaz).
-    let kt = &KAT_TAB[tv];
-    macro_rules! kat {
-        () => {{
-            let p = &kt[((my & 1023) >> 6) as usize];
-            [
-                _mm_set1_epi32(p[0]),
-                _mm_set1_epi32(p[1]),
-                _mm_set1_epi32(p[2]),
-                _mm_set1_epi32(p[3]),
-            ]
-        }};
-    }
-    let mut k = kat!();
     for y in 0..h {
-        let hedef_y = if sabit && y > 0 {
-            // `dy` 1024/2048: satır filtresi sabit (`my & 1023` değişmez).
-            in_y + adim
-        } else {
-            if !sabit {
-                k = kat!();
-            }
-            my >> 10
-        };
-        while in_y < hedef_y {
-            let (mut kay, mut at): (&[u8], usize) = (src, (in_y + 8) as usize * ss);
+        // Bu çıktı satırının son dolu dokunuşuna kadar olan ara satırlar, sonra satır filtresi.
+        let hedef = (my >> 10) as usize + 4 + nv;
+        let kat = &FILTRE16[tv][((my & 1023) >> 6) as usize];
+        while satir < hedef {
+            let (mut kay, mut at): (&[u8], usize) = (src, satir * ss);
             pencere_sigdir!(kay, at, kap, dolgulu);
-            let ciftler = grup[..w / 4].as_chunks::<2>().0;
-            for (g, ara) in ciftler.iter().zip(halka[bas].as_chunks_mut::<8>().0) {
-                let lo = yatay4!(kay, at, &g[0], s.yuv_h, s.sh_h);
-                let hi = yatay4!(kay, at, &g[1], s.yuv_h, s.sh_h);
-                store_i16x8(ara, _mm_packs_epi32(lo, hi));
+            macro_rules! yatay {
+                ($n:tt) => {
+                    for ((g, cift), once) in grup.iter().zip(&mut halka[bas]).zip(&mut onceki) {
+                        let lo = yatay4!($n, kay, at, &g[0], s.yuv_h, s.sh_h);
+                        let hi = yatay4!($n, kay, at, &g[1], s.yuv_h, s.sh_h);
+                        let t = _mm_packs_epi32(lo, hi);
+                        let a = core::mem::replace(once, t);
+                        *cift = [_mm_unpacklo_epi16(a, t), _mm_unpackhi_epi16(a, t)];
+                    }
+                };
+            }
+            if nh == 4 {
+                yatay!(4);
+            } else {
+                yatay!(3);
             }
             bas = (bas + 1) & 7;
-            in_y += 1;
+            satir += 1;
         }
-        dikey16_satir!(PREP, hd, y, w, &halka, bas, &k, &s);
+        macro_rules! dikey {
+            ($n:tt) => {{
+                let cift: [_; $n] = core::array::from_fn(|j| cift!(halka, bas, $n, j));
+                let mut k = [sifir; $n];
+                for (j, k) in k.iter_mut().enumerate() {
+                    *k = _mm_set1_epi32(ikili(kat, j));
+                }
+                for c in 0..C {
+                    let mut t = [s.yuv_v; 2];
+                    for (k, cift) in k.iter().zip(cift) {
+                        t[0] = _mm_add_epi32(t[0], _mm_madd_epi16(*k, cift[c][0]));
+                        t[1] = _mm_add_epi32(t[1], _mm_madd_epi16(*k, cift[c][1]));
+                    }
+                    let lo = _mm_sra_epi32(t[0], s.sh_v);
+                    let hi = _mm_sra_epi32(t[1], s.sh_v);
+                    sakla8::<PREP>(hd, y, 8 * c, w, lo, hi, &s);
+                }
+            }};
+        }
+        match nv {
+            2 => dikey!(2),
+            3 => dikey!(3),
+            _ => dikey!(4),
+        }
         my += dy;
     }
 }
 
-/// 8-tap dar gövde (`w = N` ∈ {2, 4}): yalnız `N` sütun. Yatay tek [`Dortlu`] (`N = 2`: sütun
-/// başına 16 bayt × filtre + `phaddd`), 8 satırlık halka xmm dizisinde (ilk `N` `i16` geçerli),
-/// dikey satır ikilileri `punpcklwd` + `pmaddwd`. Satır sırası, yuvarlama ve doyma geniş gövdeyle
-/// ([`olcekli16_8`]) aynı.
+/// 8-tap dar gövde (`w = N` ∈ {2, 4}): yalnız `N` sütun, yatay süzgeç dört dokunuşludur (tek
+/// [`Dortlu`], iki ikili). Halka geniş gövdedeki ([`olcekli16_8`]) gibi satır çifti tutar (yuva
+/// başına tek xmm, ilk `N` ikili geçerli). Satır sırası, yuvarlama ve doyma aynı.
 #[target_feature(enable = "ssse3")]
 fn olcekli16_8_dar<const PREP: bool, const N: usize>(
     hd: &mut Hedef<'_>,
@@ -348,65 +318,42 @@ fn olcekli16_8_dar<const PREP: bool, const N: usize>(
     let ib = if bitdepth_max == 4095 { 2 } else { 4 };
     let s = Sabit::yeni(6 - ib, if PREP { 6 } else { 6 + ib }, bitdepth_max);
     let (th, tv) = tablolar(f, N, h);
-    let mut ofs = [0usize; 2];
-    let mut fil = [_mm_setzero_si128(); 2];
-    for x in 0..2 {
-        let t = mx + x as i32 * dx;
-        ofs[x] = (t >> 10) as usize;
-        fil[x] = load_u8x16(&FILTRE16[th][((t & 1023) >> 6) as usize]);
-    }
+    let nv = CIFT[tv];
     let d = Dortlu::yeni(th, mx, dx, 0);
-    let kap = d.ofs + PENCERE;
+    let kap = d.ofs + 20;
     let mut halka = [_mm_setzero_si128(); 8];
+    let mut onceki = _mm_setzero_si128();
     let mut bas = 0usize;
-    let mut in_y: i32 = -8;
+    let mut satir = 4 - nv;
     let mut my = my;
-    let sabit = dy == 1024 || dy == 2048;
-    let adim = dy >> 10;
-    let kt = &KAT_TAB[tv];
-    macro_rules! kat {
-        () => {{
-            let p = &kt[((my & 1023) >> 6) as usize];
-            [
-                _mm_set1_epi32(p[0]),
-                _mm_set1_epi32(p[1]),
-                _mm_set1_epi32(p[2]),
-                _mm_set1_epi32(p[3]),
-            ]
-        }};
-    }
-    let mut k = kat!();
     for y in 0..h {
-        let hedef_y = if sabit && y > 0 {
-            in_y + adim
-        } else {
-            if !sabit {
-                k = kat!();
-            }
-            my >> 10
-        };
-        while in_y < hedef_y {
-            let (mut kay, mut at): (&[u8], usize) = (src, (in_y + 8) as usize * ss);
-            let t = if N == 4 {
-                pencere_sigdir!(kay, at, kap, dolgulu);
-                yatay4!(kay, at, &d, s.yuv_h, s.sh_h)
-            } else {
-                let m0 = _mm_madd_epi16(load_u8x16(chunk(src, at + 2 * ofs[0])), fil[0]);
-                let m1 = _mm_madd_epi16(load_u8x16(chunk(src, at + 2 * ofs[1])), fil[1]);
-                let t = _mm_hadd_epi32(m0, m1);
-                _mm_sra_epi32(_mm_add_epi32(_mm_hadd_epi32(t, t), s.yuv_h), s.sh_h)
-            };
-            halka[bas] = _mm_packs_epi32(t, t);
+        // Bu çıktı satırının son dolu dokunuşuna kadar olan ara satırlar, sonra satır filtresi.
+        let hedef = (my >> 10) as usize + 4 + nv;
+        let kat = &FILTRE16[tv][((my & 1023) >> 6) as usize];
+        while satir < hedef {
+            let (mut kay, mut at): (&[u8], usize) = (src, satir * ss);
+            pencere_sigdir!(kay, at, kap, dolgulu);
+            let t = yatay4!(2, kay, at, &d, s.yuv_h, s.sh_h);
+            let t = _mm_packs_epi32(t, t);
+            halka[bas] = _mm_unpacklo_epi16(core::mem::replace(&mut onceki, t), t);
             bas = (bas + 1) & 7;
-            in_y += 1;
+            satir += 1;
         }
-        let mut acc = s.yuv_v;
-        for (j, kj) in k.iter().enumerate() {
-            let a = halka[(bas + 2 * j) & 7];
-            let b = halka[(bas + 2 * j + 1) & 7];
-            acc = _mm_add_epi32(acc, _mm_madd_epi16(_mm_unpacklo_epi16(a, b), *kj));
+        macro_rules! dikey {
+            ($n:tt) => {{
+                let mut t = s.yuv_v;
+                for j in 0..$n {
+                    let k = _mm_set1_epi32(ikili(kat, j));
+                    t = _mm_add_epi32(t, _mm_madd_epi16(k, *cift!(halka, bas, $n, j)));
+                }
+                _mm_sra_epi32(t, s.sh_v)
+            }};
         }
-        let v = _mm_sra_epi32(acc, s.sh_v);
+        let v = match nv {
+            2 => dikey!(2),
+            3 => dikey!(3),
+            _ => dikey!(4),
+        };
         sakla8::<PREP>(hd, y, 0, N, v, v, &s);
         my += dy;
     }
@@ -590,11 +537,11 @@ fn olcekli16_w<const PREP: bool>(
         match w {
             ..=2 => olcekli16_8_dar::<PREP, 2>(hd, src, ss, h, mx, my, dx, dy, f, bm),
             4 => olcekli16_8_dar::<PREP, 4>(hd, src, ss, h, mx, my, dx, dy, f, bm),
-            8 => olcekli16_8::<PREP, 8, 2>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
-            16 => olcekli16_8::<PREP, 16, 4>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
-            32 => olcekli16_8::<PREP, 32, 8>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
-            64 => olcekli16_8::<PREP, 64, 16>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
-            _ => olcekli16_8::<PREP, 128, 32>(hd, src, ss, w, h, mx, my, dx, dy, f, bm),
+            8 => olcekli16_8::<PREP, 1>(hd, src, ss, h, mx, my, dx, dy, f, bm),
+            16 => olcekli16_8::<PREP, 2>(hd, src, ss, h, mx, my, dx, dy, f, bm),
+            32 => olcekli16_8::<PREP, 4>(hd, src, ss, h, mx, my, dx, dy, f, bm),
+            64 => olcekli16_8::<PREP, 8>(hd, src, ss, h, mx, my, dx, dy, f, bm),
+            _ => olcekli16_8::<PREP, 16>(hd, src, ss, h, mx, my, dx, dy, f, bm),
         }
     }
 }
