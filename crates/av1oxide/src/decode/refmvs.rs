@@ -161,6 +161,10 @@ pub(crate) struct TileBounds {
     pub col_end: usize,
 }
 
+/// Kayan ızgarada ([`RefMvs::izgara_kaydir`]) çözülen SB satırının üstünde tutulan 4×4 satır sayısı:
+/// en uzak aday satırı `by4 − 5`tir; `save_tmvs` 8×8 satırlarla adreslediği için çifttir.
+const IZGARA_UST: usize = 6;
+
 /// Kare genişliğinde uzamsal MV ızgarası + kare başına temporal durum.
 pub(crate) struct RefMvs {
     /// F3c: `Dav1dRefmvsDSPContext` yuvaları (kurulum tablosunun kopyası).
@@ -468,6 +472,31 @@ impl RefMvs {
             force_integer_mv: self.force_integer_mv,
             mfmv: self.mfmv,
         })
+    }
+
+    /// Kareyi SB satırı sırasıyla çözen tek iş parçacıklı düzen: `by` (4×4 birimi) satırında başlayan SB
+    /// satırı çözülmeden önce ızgarayı oraya kaydırır. Üstteki [`IZGARA_UST`] satır başa taşınır,
+    /// SB satırı onların altına yazılır: kare boyunca aynı 22 (SB128'de 38) satır kullanılır ve
+    /// önbellekte kalır (4K'da 6,2 MB yerine 0,25–0,45 MB). Hücre erişimleri `y_base`e göre olduğundan
+    /// değişmez.
+    ///
+    /// Çağıran, temporal MV'leri SB satırı biter bitmez kaydetmelidir ([`TmvsSatir::kaydet`]); kare sonu
+    /// kaydı ([`Self::save_temporal`]) kayan ızgarada geçersizdir. Ayırma tam kare boyunda kalır.
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn izgara_kaydir(&mut self, by: usize) {
+        let taban = by.saturating_sub(IZGARA_UST);
+        if taban <= self.y_base {
+            return;
+        }
+        let ilk = (taban - self.y_base) * self.stride;
+        let son = (by - self.y_base) * self.stride;
+        if son <= self.grid.len() {
+            self.grid.copy_within(ilk..son, 0);
+        }
+        self.y_base = taban;
     }
 
     /// Bir 4×4 hücrenin ızgara kaydı (`find_matching_ref` için).
@@ -891,6 +920,7 @@ impl RefMvs {
 
     /// `dav1d_refmvs_save_tmvs` (`refmvs.h:141-159`) — kare sonunda 8×8 ızgara.
     pub(crate) fn save_temporal(&self, out: &mut [TemporalBlock], stride: usize) {
+        debug_assert_eq!(self.y_base, 0, "kayan ızgarada kare sonu kaydı yok");
         self.save_temporal_region(out, stride, self.iw4 >> 1, (self.ih4 >> 1).max(1));
     }
 
@@ -925,6 +955,9 @@ impl RefMvs {
         if self.grid.is_empty() || self.stride == 0 || col0 >= cols || row0 >= hi {
             return;
         }
+        // Kayan ızgarada bölge çözülen SB satırıdır; tam ızgarada `ust == 0`.
+        let ust = self.y_base >> 1;
+        debug_assert!(row0 >= ust);
         crate::dsp::profil_olc!(
             RefmvsSaveTmvs,
             (self.dsp.save_tmvs)(
@@ -934,9 +967,9 @@ impl RefMvs {
                 self.stride,
                 &self.mfmv_sign,
                 cols,
-                hi,
+                hi - ust,
                 col0,
-                row0,
+                row0 - ust,
             )
         );
     }
@@ -3163,6 +3196,67 @@ mod tests {
             ts.kaydet(&rf, 0, 0, 16);
             ts.tamamla(&rf, 6);
             assert_eq!(out, beklenen, "eksik kayıt");
+        }
+    }
+
+    /// Kayan ızgara ([`RefMvs::izgara_kaydir`]) tam ızgarayla aynıdır: SB satırları sırayla
+    /// yazılıp kaydedilirken geçerli satırlar ve üstteki 5 satır aynı okunur, kayıt haritası aynıdır.
+    #[test]
+    fn kayan_izgara_tam_izgarayla_ayni() {
+        use crate::{cpu::CpuFlags, dsp::DspDispatch};
+        let algilanan = *DspDispatch::select(CpuFlags::detect()).refmvs();
+        for dsp in [crate::dsp::refmvs::RefmvsDsp::SCALAR, algilanan] {
+            for (sb4, yukseklik) in [(16, 392), (32, 392), (16, 120), (32, 520)] {
+                let kur = || {
+                    let b = crate::frame::butce::Butce::sinirsiz();
+                    let mut rf = RefMvs::new(168, yukseklik, dsp, &b).expect("rf");
+                    rf.mfmv_sign = [1, 0, 1, 1, 0, 1, 1];
+                    rf
+                };
+                let (mut tam, mut kayan) = (kur(), kur());
+                let stride = 32;
+                let satir = (tam.ih4 >> 1).max(1);
+                let bos = alloc::vec![TemporalBlock::default(); stride * satir];
+                let (mut out_t, mut out_k) = (bos.clone(), bos.clone());
+                let mut ts_t = TmvsSatir::new(None, Some((&mut out_t[..], stride)), sb4 >> 1);
+                let mut ts_k = TmvsSatir::new(None, Some((&mut out_k[..], stride)), sb4 >> 1);
+                let mut durum = 0x9e37_79b9_7f4a_7c15u64;
+                let mut sonraki = move || {
+                    durum ^= durum << 13;
+                    durum ^= durum >> 7;
+                    durum ^= durum << 17;
+                    durum
+                };
+                let n_sb = tam.ih4.div_ceil(sb4);
+                for sby in 0..n_sb {
+                    kayan.izgara_kaydir(sby * sb4);
+                    let (y0, y1) = (sby * sb4, ((sby + 1) * sb4).min(tam.ih4));
+                    for by in (y0..y1).step_by(4) {
+                        for bx in (0..tam.iw4).step_by(4) {
+                            let mv = Mv {
+                                y: (sonraki() % 9000) as i16 - 4500,
+                                x: (sonraki() % 9000) as i16 - 4500,
+                            };
+                            let r = (sonraki() % 8) as i8;
+                            for rf in [&mut tam, &mut kayan] {
+                                rf.splat_inter(bx, by, 4, 4, 14, mv, r, false, 3);
+                            }
+                        }
+                    }
+                    for y in y0.saturating_sub(5)..y1 {
+                        for x in 0..tam.iw4 {
+                            let b = tam.block_at(x, y);
+                            assert_eq!(kayan.block_at(x, y), b, "sb4 {sb4} ({x}, {y})");
+                            assert_eq!(kayan.block_in_tile(x, y), b);
+                        }
+                    }
+                    ts_t.kaydet(&tam, sby, 0, tam.iw4);
+                    ts_k.kaydet(&kayan, sby, 0, kayan.iw4);
+                }
+                ts_t.tamamla(&tam, n_sb);
+                assert!(out_t.iter().any(|t| !t.is_empty()), "test haritası boş");
+                assert_eq!(out_k, out_t, "sb4 {sb4} kayıt");
+            }
         }
     }
 

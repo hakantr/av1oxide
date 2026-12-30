@@ -736,6 +736,7 @@ pub(super) fn st_kare_coz<'s>(
             .first()
             .map_or((0, 0), |k| (k.row_start_sb, k.row_end_sb));
         for sby in s0..s1 {
+            dec.refmvs.izgara_kaydir(sby << dec.sb_shift);
             tmvs_satir.yukle(&mut dec.refmvs, sby);
             for kd in &mut karolar {
                 let idx = kd.tile_row * n_cols + kd.tile_col;
@@ -770,7 +771,6 @@ pub(super) fn st_kare_coz<'s>(
             kutular.push(kd.cdf);
         }
     }
-    tmvs_satir.tamamla(&dec.refmvs, sbh);
     if sbh > 0 && yer == Yerlesim::Gecikmeli {
         suz.adim(dec, sbh - 1)?;
     }
