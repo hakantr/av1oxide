@@ -211,6 +211,7 @@ fn m4e_graf_sinirli_kosu_belirlenimli() {
     let mut sorunlar: Vec<String> = Vec::new();
     let mut graf_kare = 0u64;
     let asim0 = av1oxide::kare_butce_asimlari();
+    let (_, _, gorev_asim0) = av1oxide::decode::sbpipe::m4d_rezervasyon_olcumu();
     let akislar = akislar();
     for (ad, p) in &akislar {
         let (ref_cikti, h, _) = coz(p, 1, 1, None, 0);
@@ -267,6 +268,15 @@ fn m4e_graf_sinirli_kosu_belirlenimli() {
     }
     if av1oxide::kare_butce_asimlari() != asim0 {
         sorunlar.push("kare rezervasyonu (U) aşıldı".to_string());
+    }
+    // Grafiğin kendi rezervasyonu: görevlerin ölçülen tepesi (askıya alınan karo zincirleri dahil)
+    // kare başında ayrılan üst sınırı aşmaz.
+    let (_, _, gorev_asim) = av1oxide::decode::sbpipe::m4d_rezervasyon_olcumu();
+    if gorev_asim != gorev_asim0 {
+        sorunlar.push(format!(
+            "görev tepesi rezervasyonu {} karede aştı",
+            gorev_asim - gorev_asim0
+        ));
     }
     // `msac-trace` özelliği açıkken izleme etkindir ve grafik hiç kullanılmaz (`trace_active`).
     // Hiç akış yoksa (taze klon) olumlu denetim yapılamaz; eksikliği `akislar` bildirdi.

@@ -18,7 +18,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::decode::progress::{Iptal, TmvsShared};
+use crate::decode::progress::{Dinleyen, Iptal, TmvsShared};
 use crate::decode::refmvs_tmvs::{MfmvPlan, TemporalBlock};
 use crate::dsp::refmvs::LoadTmvsFn;
 use crate::sync::OnceLock;
@@ -171,6 +171,44 @@ impl RpTembel {
                 Err(Iptal)
             }
         }
+    }
+
+    /// Pencere üretiminin beklediği (bitmemiş) referans ızgaraları.
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    fn beklenen(&self) -> impl Iterator<Item = &Arc<TmvsShared>> {
+        self.mfmv
+            .mfmv_ref
+            .iter()
+            .take(self.mfmv.n_mfmvs.min(3))
+            .filter_map(|&r| {
+                let r = usize::from(r);
+                self.kaynak[r].as_ref().filter(|_| self.ilerlemeli[r])
+            })
+    }
+
+    /// [`Self::hazirla`]`(_, b)` referans ilerlemesi beklemeden döner mi? `b`de tekdüzedir.
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn hazir(&self, b: usize) -> bool {
+        let son = b
+            .min(self.ih8)
+            .next_multiple_of(PENCERE_SATIR)
+            .min(self.ih8);
+        self.iptal.load(Ordering::Acquire) || self.beklenen().all(|t| t.satir_beklemez(son))
+    }
+
+    /// Beklenen referans ızgaralarının ilerlemesini izler; `false`: kayıt yapılamadı.
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn dinle(&self, d: &Arc<dyn Dinleyen>) -> bool {
+        self.beklenen().all(|t| t.dinle(d))
     }
 
     /// 8×8 satırlar `[a, b)` için gereken pencereleri yükler (karo satırı görevi başında).

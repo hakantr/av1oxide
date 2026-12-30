@@ -4,6 +4,9 @@
 //!   sırasıyla (`s`, tür, karo) tutulur. İşçi kilit altında ilk **hazır** görevi çıkarır; hazırlık
 //!   denetimi ([`Grafik::hazir`]) yalnız atomik yükleme yapar. Hazır olmayan görev yerinde kalır
 //!   (yeniden kuyruk), işçi bloklanmaz; görev gövdesinde bekleme yoktur.
+//! * **Kareler arası bağımlılık:** zamanlayıcı, beklenen karelerin ilerleme kapılarını izler
+//!   ([`crate::decode::progress::Dinleyen`]); kapı ilerleyince [`Zamanlayici::uyandir_gerekirse`]
+//!   çağrılır. Hazırlık denetimi aynı kapıları atomik okur; kayıp uyandırma yokluğu aşağıdakiyle aynıdır.
 //! * **Kilitsiz devam** (dav1d `goto found_unlocked`): [`Grafik::yurut`] aynı zincirin sıradaki
 //!   görevini döndürürse işçi kuyruğa dönmeden onu sürer.
 //! * **Tek uyandırma** (dav1d `cond_signaled`): bir anda en çok bir uyandırma yoldadır. Görevi alan
@@ -127,24 +130,12 @@ pub(crate) struct Zamanlayici {
     yeniden_atilan: AtomicUsize,
 }
 
-/// Yardımcı hazır görev yokken (bekleyenler varken) çıkmaz, parklar. `AV1OXIDE_PARK=0` kapatır,
-/// `=1` açar; ayarlanmamışsa varsayılan [`PARK_VARSAYILAN`].
-fn yardimci_park() -> bool {
-    use std::sync::OnceLock;
-    static P: OnceLock<bool> = OnceLock::new();
-    *P.get_or_init(|| match std::env::var("AV1OXIDE_PARK").as_deref() {
-        Ok("0") => false,
-        Ok("1") => true,
-        _ => PARK_VARSAYILAN,
-    })
+/// Başka karenin ilerlemesi: bekleyen görevler hazır olmuş olabilir.
+impl crate::decode::progress::Dinleyen for Zamanlayici {
+    fn ilerledi(&self) {
+        self.uyandir_gerekirse();
+    }
 }
-
-/// Park varsayılanı ölçüme göre platforma bağlı. Linux'ta (x86-64, 8K MT, 32 tohum) park kazandırır:
-/// sepe_t16 −%9,8, itec_t16 −%8,6, jellyfin_t8 −%2,4. macOS'ta (Apple ARM, t8) aynı park duvar
-/// süresini artırır: jellyfin 8K +%22, sepe 8K +%8; CPU zamanı eşit, gönülsüz bağlam geçişi ~4 kat.
-/// Parklı yardımcı başka karenin hazır işine geçemez, eşzamanlılık düşer. Ölçülmemiş platformlarda
-/// eski davranış (hazır iş yoksa çık) korunur.
-const PARK_VARSAYILAN: bool = cfg!(target_os = "linux");
 
 impl Zamanlayici {
     /// `gorevler` başlangıç kuyruğu (sıralanır), `kalan` toplam görev sayısı.
@@ -216,6 +207,42 @@ impl Zamanlayici {
         }
     }
 
+    /// Zincir sırası öne geçmişken: kuyrukta `n`den önce gelen hazır görev varsa onu alır, `n`yi kuyruğa
+    /// bırakır; yoksa `n`yi döndürür. Hazır görev sayısı değişmez, uyandırma gerekmez.
+    pub(crate) fn oncelikli<G: Grafik>(&self, graf: &G, n: Gorev) -> Gorev {
+        let mut k = self.kilit.lock();
+        let once = k.bekleyen.partition_point(|g| *g < n);
+        match k.bekleyen[..once].iter().position(|g| graf.hazir(g)) {
+            Some(i) => {
+                // `n`nin yeri `once`dir; `i < once` çıkınca bir sola kayar.
+                let g = k.bekleyen.remove(i);
+                k.bekleyen.insert(once - 1, n);
+                g
+            }
+            None => n,
+        }
+    }
+
+    /// Zincir sürerken, parkta işçi yokken gelmiş uyandırmayı karşılar: hazır görevler için yardımcı
+    /// atar. Aksi hâlde başka karenin yayınıyla hazır olan görevler zincirin bitmesini beklerdi.
+    fn cagriya_bak<G: Grafik>(&self, graf: &G, at: &dyn Fn()) {
+        if !self.uyandiriliyor.load(Ordering::Relaxed)
+            || self.bosta.load(Ordering::Relaxed) > 0
+            || self.yardimci_aktif.load(Ordering::Relaxed)
+                >= self.yardimci_tavan.load(Ordering::Relaxed)
+        {
+            return;
+        }
+        let k = self.kilit.lock();
+        self.uyandiriliyor.store(false, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let n = self.yardimci_gerek(&k, graf);
+        drop(k);
+        for _ in 0..n {
+            at();
+        }
+    }
+
     /// Kilit altında: kalan hazır görev sayısı kadar (tavana dek) yardımcı atılması gerekir; atılacak
     /// sayıyı döndürür ve etkin sayısını artırır.
     fn yardimci_gerek<G: Grafik>(&self, k: &Durum, graf: &G) -> usize {
@@ -233,13 +260,9 @@ impl Zamanlayici {
         n
     }
 
-    /// Elastik yardımcı (M4-E): hiç bekleyen görev kalmadıysa çıkar (iş parçacığı başka karenin işine
-    /// serbest kalır). Bekleyen ama hazır olmayan görev varsa (başka karenin tmvs/piksel/CDF
-    /// ilerlemesi ya da karedeki ayrıştırma bekleniyor) park eder: yeniden atmak ve başka kareye
-    /// geçmek parktan pahalıdır (Linux 8K MT ölçümü; [`PARK_VARSAYILAN`]). Kare bitince (`tamamla`
-    /// → `notify_all`) ve yeni hazır iş çıkınca (`uyandir_gerekirse`) uyanır; kare sahibi hiçbir
-    /// yardımcıya bağlı olmadığından park ilerlemeyi kilitleyemez. Park kapalıyken
-    /// ([`yardimci_park`]) eski davranış: hazır iş yoksa çık.
+    /// Elastik yardımcı (M4-E): hazır görev kalmayınca çıkar; iş parçacığı başka karenin hazır işine
+    /// geçer. Beklemek (park) eşzamanlılığı düşürür: karo satırları başka karenin ilerlemesini de
+    /// kuyrukta beklediğinden, beklenen kareyi ilerletecek işçi parkta kalırdı (8K, t = 16: −%5).
     /// Kare sahibinin [`Self::isci`] döngüsü yeni hazır iş çıkınca `at` ile yeni yardımcı atar. `at`
     /// atılmış yardımcı sayısını [`Self::yardimci_gerek`] ile artırmıştır.
     pub(crate) fn yardimci<G: Grafik>(&self, graf: &G, isci: &mut G::Isci, at: &dyn Fn()) {
@@ -249,21 +272,6 @@ impl Zamanlayici {
                 break;
             }
             let Some(i) = k.bekleyen.iter().position(|g| graf.hazir(g)) else {
-                if yardimci_park() && !k.bekleyen.is_empty() {
-                    // Bekleyen ama hazır olmayan görev var (ör. referans ilerlemesi ya da ayrıştırma):
-                    // çıkmadan park (yardımcıyı yeniden atmak ve başka kareye geçmekten ucuz; ölçüm).
-                    self.uyandiriliyor.store(false, Ordering::SeqCst);
-                    fence(Ordering::SeqCst);
-                    if k.bitti || k.bekleyen.iter().any(|g| graf.hazir(g)) {
-                        continue;
-                    }
-                    self.bosta.fetch_add(1, Ordering::Relaxed);
-                    k = self.cv.wait(k);
-                    self.bosta.fetch_sub(1, Ordering::Relaxed);
-                    self.uyandiriliyor.store(false, Ordering::SeqCst);
-                    fence(Ordering::SeqCst);
-                    continue;
-                }
                 break;
             };
             let g = k.bekleyen.remove(i);
@@ -275,6 +283,7 @@ impl Zamanlayici {
             let mut sira = Some(g);
             while let Some(g) = sira {
                 sira = graf.yurut(g, self, isci);
+                self.cagriya_bak(graf, at);
             }
             k = self.kilit.lock();
         }
@@ -317,6 +326,7 @@ impl Zamanlayici {
                 let mut sira = Some(g);
                 while let Some(g) = sira {
                     sira = graf.yurut(g, self, isci);
+                    self.cagriya_bak(graf, at);
                 }
                 k = self.kilit.lock();
                 continue;
@@ -536,6 +546,121 @@ mod testler {
         }
     }
 
+    /// Öncelik değişimi: `n`den önce gelen ilk **hazır** görev alınır, `n` sıradaki yerine konur.
+    #[test]
+    fn oncelikli_ilk_hazir_gorevi_alir() {
+        struct Secili(&'static [u32]);
+        impl Grafik for Secili {
+            type Isci = ();
+            fn hazir(&self, g: &Gorev) -> bool {
+                self.0.contains(&g.s)
+            }
+            fn yurut(&self, _: Gorev, _: &Zamanlayici, _: &mut ()) -> Option<Gorev> {
+                None
+            }
+        }
+        let g = |s| Gorev {
+            s,
+            tur: GorevTuru::Karo,
+            karo: 0,
+        };
+        let sira =
+            |z: &Zamanlayici| -> Vec<u32> { z.kilit.lock().bekleyen.iter().map(|g| g.s).collect() };
+        for (hazir, alinan, kalan) in [
+            (&[2u32, 3, 6][..], 2, [1, 3, 4, 6]),
+            (&[1, 2][..], 1, [2, 3, 4, 6]),
+            (&[3][..], 3, [1, 2, 4, 6]),
+        ] {
+            let z = Zamanlayici::new([6, 1, 3, 2].map(g).to_vec(), 5);
+            assert_eq!(z.oncelikli(&Secili(hazir), g(4)), g(alinan));
+            assert_eq!(sira(&z), kalan);
+        }
+        // Yalnız `n`den sonraki görev hazır: `n` sürer, kuyruk değişmez.
+        let z = Zamanlayici::new([6, 1, 3, 2].map(g).to_vec(), 5);
+        assert_eq!(z.oncelikli(&Secili(&[6]), g(4)), g(4));
+        assert_eq!(sira(&z), [1, 2, 3, 6]);
+    }
+
+    /// Başka karenin satır ilerlemesine bağlı karo zincirleri: ilerleme yetmeyince işçi bloklanmaz,
+    /// görev kuyruğa döner; kapının yayını park eden sahibi uyandırır.
+    struct DisBagimli {
+        kapi: crate::decode::progress::RowGate,
+        n_s: u32,
+        kosan: AtomicU32,
+    }
+
+    impl Grafik for DisBagimli {
+        type Isci = ();
+        fn hazir(&self, g: &Gorev) -> bool {
+            self.kapi.beklemez(g.s + 1)
+        }
+        fn yurut(&self, g: Gorev, z: &Zamanlayici, _: &mut ()) -> Option<Gorev> {
+            assert!(self.kapi.load() > g.s, "hazır olmayan görev koştu");
+            self.kosan.fetch_add(1, Ordering::Relaxed);
+            z.tamamla(1);
+            if g.s + 1 == self.n_s {
+                return None;
+            }
+            let n = Gorev { s: g.s + 1, ..g };
+            if self.hazir(&n) {
+                return Some(n);
+            }
+            z.ekle(n);
+            None
+        }
+    }
+
+    #[test]
+    fn dis_ilerleme_bekleyen_zincir_isci_bloklamaz() {
+        use crate::decode::progress::{Dinleyen, RowGate};
+        const N_KARO: u32 = 5;
+        for tavan in [0usize, 1, 7] {
+            for tur in 0..200u32 {
+                let n_s = 6;
+                let graf = DisBagimli {
+                    kapi: RowGate::new(0),
+                    n_s,
+                    kosan: AtomicU32::new(0),
+                };
+                let ilk: Vec<Gorev> = (0..N_KARO)
+                    .map(|k| Gorev {
+                        s: 0,
+                        tur: GorevTuru::Karo,
+                        karo: k,
+                    })
+                    .collect();
+                let z = Arc::new(Zamanlayici::new(ilk, (N_KARO * n_s) as usize));
+                z.yardimci_tavani_ayarla(tavan);
+                let d: Arc<dyn Dinleyen> = z.clone();
+                assert!(graf.kapi.dinle(&d));
+                fn at<'s, 'e>(
+                    sc: &'s std::thread::Scope<'s, 'e>,
+                    z: &'e Zamanlayici,
+                    g: &'e DisBagimli,
+                ) {
+                    sc.spawn(move || z.yardimci(g, &mut (), &|| at(sc, z, g)));
+                }
+                std::thread::scope(|sc| {
+                    let kapi = &graf.kapi;
+                    sc.spawn(move || {
+                        for s in 1..=n_s {
+                            if (tur + s) % 3 == 0 {
+                                std::thread::yield_now();
+                            }
+                            kapi.publish(s);
+                        }
+                        kapi.publish(crate::decode::progress::DONE);
+                    });
+                    z.isci_at(&graf, &mut (), &|| at(sc, &z, &graf));
+                });
+                assert!(z.bitti());
+                assert_eq!(graf.kosan.load(Ordering::Relaxed), N_KARO * n_s);
+                // Kapanan kapı izleyicileri bırakır: yalnız `z` ve `d` kalır.
+                assert_eq!(Arc::strong_count(&z), 2);
+            }
+        }
+    }
+
     #[test]
     fn bos_kare_hemen_biter() {
         let z = Zamanlayici::new(Vec::new(), 0);
@@ -579,7 +704,7 @@ mod loom_modeli {
         }
         fn yurut(&self, g: Gorev, z: &Zamanlayici, _: &mut ()) -> Option<Gorev> {
             match g.tur {
-                GorevTuru::Karo | GorevTuru::Ayr => {
+                GorevTuru::Karo | GorevTuru::Ayr | GorevTuru::OnCdf => {
                     self.ilerleme[g.karo as usize].store(g.s + 1, Ordering::Release);
                     z.tamamla(1);
                     z.uyandir_gerekirse();
@@ -600,6 +725,65 @@ mod loom_modeli {
                 }
             }
         }
+    }
+
+    /// Görevi başka karenin kapısını bekleyen grafik.
+    struct DisKapi {
+        kapi: crate::decode::progress::RowGate,
+    }
+
+    impl Grafik for DisKapi {
+        type Isci = ();
+        fn hazir(&self, g: &Gorev) -> bool {
+            self.kapi.beklemez(g.s + 1)
+        }
+        fn yurut(&self, g: Gorev, z: &Zamanlayici, _: &mut ()) -> Option<Gorev> {
+            assert!(self.kapi.beklemez(g.s + 1));
+            z.tamamla(1);
+            if g.s + 1 < N_S {
+                z.ekle(Gorev { s: g.s + 1, ..g });
+            }
+            None
+        }
+    }
+
+    /// Kapı yayını (ve hata) park eden işçiyi uyandırır; izleme kaydı yayınla yarışsa da kaybolmaz.
+    fn dis_kapi(hata: bool) {
+        loom::model(move || {
+            let graf = Arc::new(DisKapi {
+                kapi: crate::decode::progress::RowGate::new(0),
+            });
+            let ilk = alloc::vec![Gorev {
+                s: 0,
+                tur: GorevTuru::Karo,
+                karo: 0
+            }];
+            let z = alloc::sync::Arc::new(Zamanlayici::new(ilk, N_S as usize));
+            let g2 = Arc::clone(&graf);
+            let t = loom::thread::spawn(move || {
+                g2.kapi.publish(1);
+                if hata {
+                    g2.kapi.fail();
+                } else {
+                    g2.kapi.publish(crate::decode::progress::DONE);
+                }
+            });
+            let d: alloc::sync::Arc<dyn crate::decode::progress::Dinleyen> = z.clone();
+            assert!(graf.kapi.dinle(&d));
+            z.isci(&*graf, &mut ());
+            t.join().unwrap();
+            assert!(z.bitti());
+        });
+    }
+
+    #[test]
+    fn dis_kapi_yayini_isciyi_uyandirir() {
+        dis_kapi(false);
+    }
+
+    #[test]
+    fn dis_kapi_hatasi_isciyi_uyandirir() {
+        dis_kapi(true);
     }
 
     /// İki işçi, iki karo × iki satır, süzgeç zinciri: kilitlenme ve kayıp uyandırma yok.

@@ -638,6 +638,15 @@ impl RefMvs {
         }
     }
 
+    /// Tembel projeksiyon (kareler arası hat; bitmemiş referans varken).
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn tembel(&self) -> Option<&crate::decode::refmvs_tembel::RpTembel> {
+        self.rp_tembel.as_deref()
+    }
+
     /// Tembel pencere yükleme hatası oldu mu?
     #[cfg_attr(
         not(all(feature = "std", not(target_arch = "wasm32"))),

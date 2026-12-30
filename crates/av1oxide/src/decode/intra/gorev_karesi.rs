@@ -7,7 +7,9 @@
 //! * `Karo(t, s)` (dav1d `TILE_RECONSTRUCTION`): karo `t`nin SB satırı `s`. Pikseller karo yerel
 //!   şeritte çözülür ve satır biter bitmez [`ParcaYazar`] ile paylaşılan kare düzleminin karo sütunu
 //!   aralığına yazılır (kilitsiz; satır aralıklı birleştirme kopyası yok). Aynı karonun sıradaki
-//!   satırı kilitsiz sürdürülür (dav1d `found_unlocked`).
+//!   satırı kilitsiz sürdürülür (dav1d `found_unlocked`). Kareler arası hatta sıradaki satır referans
+//!   karelerin ilerlemesini bekliyorsa zincir askıya alınır: görev kuyruğa döner, işçi bloklanmaz
+//!   ([`KareGrafigi::surdur`]).
 //! * `Suzgec(s)` (dav1d `DEBLOCK_COLS/ROWS`, satırlar arası **sıralı**): satır `s`nin bırakılmış
 //!   metaveri parçalarını kareye birleştirir, deblocking satırı `s`yi koşar, satırın CDEF / LR
 //!   sınır yedeklerini (deblocking sonrası, CDEF öncesi; dav1d `copy_lpf`) ve süzgeç görevlerinin
@@ -57,7 +59,8 @@
 //! her koşuda aynıdır.
 //! Görevlerin gerçek ayırmaları ayrı, sınırsız bir ölçüm defterine yazılır; kare sonunda tepesi
 //! `U` ile karşılaştırılır ([`m4d_rezervasyon_olcumu`]). Üst sınırı belirlenimli kılan yapısal
-//! sınırlar: karo zinciri kesintisiz tek işçide koşar (eşzamanlı zincir ≤ `min(n_isci, n_karo)`),
+//! sınırlar: bir karo zincirini aynı anda tek işçi sürer (koşan zincir ≤ `min(n_isci, n_karo)`);
+//! kareler arası hatta askıya alınabilen açık zincir sayısı da sınırlıdır ([`acik_zincir_sayisi`]);
 //! ertelenen yazım ve bekleyen parça sayıları zincir başına sınırlıdır ([`YAZ_BEKLEME_SINIRI`],
 //! [`YATAN_SINIRI`]). Sınır verilmişken düzlem şeridi ve MV ızgarası havuzları kullanılmaz (eski
 //! yolun havuz kuralı).
@@ -83,7 +86,7 @@ use crate::decode::cdef::{CdefAkis, CdefKaynak, CdefState};
 use crate::decode::gorev::{Gorev, GorevTuru, Grafik, Zamanlayici};
 use crate::decode::lr::{LrCdefBackup, LrKernels, LrState, SinirYedegi};
 use crate::decode::progress::{
-    BirimPencereleri, ParcaGeo, ParcaKaynak, ParcaYazar, PixShared, PixWriter,
+    BirimPencereleri, Dinleyen, ParcaGeo, ParcaKaynak, ParcaYazar, PixShared, PixWriter,
 };
 use crate::decode::zaman;
 use crate::sync::Mutex;
@@ -207,6 +210,16 @@ pub(crate) fn d1_acik() -> bool {
             && super::iki_gecis::adres_siniri_var() != Some(true)
     })
 }
+
+/// Karo satırları referans ilerlemesini işçi bloklamadan beklesin mi (`AV1OXIDE_BEKLEMESIZ=0` kapatır)?
+fn beklemesiz() -> bool {
+    static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *K.get_or_init(|| std::env::var("AV1OXIDE_BEKLEMESIZ").as_deref() != Ok("0"))
+}
+
+/// Karo zinciri, süzgecin en çok bu kadar satır önünde öncelik aramadan sürer (8K ölçümünde 1–8 arası
+/// eş değer).
+const ILERI_SATIR: usize = 4;
 
 /// D1 eşiği: sıkıştırılmış kare baytı (karo verilerinin toplamı) x bölen >= kare pikseli (genişlik x
 /// yükseklik) ise D1 (`AV1OXIDE_D1_ESIK`, `0` = hep). Bölen 96 (8K karede yaklaşık 345 KB) ölçümle
@@ -601,6 +614,17 @@ struct KareGrafigi<'g, 'd> {
     yayin_sonraki: Mutex<usize>,
     /// D1: ayrıştırma ve yeniden yapılandırma ayrı görevler.
     d1: bool,
+    /// Bitmemiş referans kareler (karo görevlerinin beklediği piksel ilerlemeleri).
+    bekle_ref: [Option<&'g PixShared>; 7],
+    /// Referans ilerlemesi izleniyor: hazır olmayan karo satırı işçiyi bloklamaz, kuyruğa döner.
+    askida: AtomicBool,
+    /// Referans tmvs / piksel ilerlemesi yeten SB satırı sayısı (önbellek; tekdüze artar).
+    hazir_tmvs: AtomicUsize,
+    hazir_pix: AtomicUsize,
+    /// Başlamış, bitmemiş karo zinciri sayısı ve tavanı ([`acik_zincir_sayisi`]): kuyrukta askıda duran
+    /// zincirler de karo durumu tuttuğundan sayılır.
+    acik_zincir: AtomicUsize,
+    zincir_tavani: usize,
 }
 
 /// Kareler arası hat kancaları (M4-E): karo çözümü bitişlerinde tmvs / segmap / CDF yayını, kare düzlemi
@@ -620,6 +644,119 @@ pub(crate) trait Kancalar: Sync {
 const SUZGEC_HATA: usize = usize::MAX - 1;
 
 impl<'g> KareGrafigi<'g, '_> {
+    /// SB satırı `s` referans ilerlemesi beklemeden çözülebilir mi? tmvs koşulu kesindir (satır başında
+    /// beklenirdi). Piksel koşulu (`piksel`) kestirimdir: satırın en alt bloğu sıfır hareketle okunabilir;
+    /// daha aşağıya bakan blok yine [`Dec::ref_bekle`]de bekler.
+    fn satir_hazir(&self, s: usize, tmvs: bool, piksel: bool) -> bool {
+        if !self.askida.load(Ordering::Acquire) {
+            return true;
+        }
+        let alt = (s + 1) * self.sb_px;
+        if tmvs && self.hazir_tmvs.load(Ordering::Relaxed) <= s {
+            if self
+                .refmvs_meta
+                .tembel()
+                .is_some_and(|t| !t.hazir(alt >> 3))
+            {
+                return self.birakildi();
+            }
+            self.hazir_tmvs.fetch_max(s + 1, Ordering::Relaxed);
+        }
+        if piksel && self.hazir_pix.load(Ordering::Relaxed) <= s {
+            if !self
+                .bekle_ref
+                .iter()
+                .flatten()
+                .all(|r| r.satir_beklemez(alt))
+            {
+                return self.birakildi();
+            }
+            self.hazir_pix.fetch_max(s + 1, Ordering::Relaxed);
+        }
+        true
+    }
+
+    /// Kare hata verdi ya da iptal edildi: görevler beklemeden boşalır.
+    fn birakildi(&self) -> bool {
+        self.hata_var.load(Ordering::Acquire)
+            || self.kare.cancel.is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
+    /// Karo görevi `g`nin kareler arası koşulu.
+    fn dis_hazir(&self, g: &Gorev) -> bool {
+        match g.tur {
+            GorevTuru::Karo => self.satir_hazir(g.s as usize, !self.d1, true),
+            GorevTuru::OnCdf => self.satir_hazir(g.s as usize, true, false),
+            GorevTuru::Ayr => {
+                let s0 = self.karolar[g.karo as usize].bilgi.s0;
+                self.satir_hazir((g.s as usize).max(s0), true, false)
+            }
+            _ => true,
+        }
+    }
+
+    /// `g` karosunun zincirini başlatan görev mi?
+    fn zincir_basi(&self, g: &Gorev) -> bool {
+        matches!(g.tur, GorevTuru::Karo | GorevTuru::Ayr)
+            && g.s as usize <= self.karolar[g.karo as usize].bilgi.s0
+    }
+
+    /// Yeni zincir için yer ayırır; tavan doluysa `false`.
+    fn zincir_ac(&self) -> bool {
+        if self.acik_zincir.fetch_add(1, Ordering::AcqRel) < self.zincir_tavani {
+            return true;
+        }
+        self.acik_zincir.fetch_sub(1, Ordering::AcqRel);
+        false
+    }
+
+    fn zincir_kapat(&self) {
+        self.acik_zincir.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    /// Zincirin sıradaki görevi `n`: referans ilerlemesi yetiyorsa bu işçide sürer; yetmiyorsa kuyruğa
+    /// döner, işçi hazır başka işe geçer (dav1d `check_tile` + `add_pending`).
+    fn surdur(&self, n: Gorev, z: &Zamanlayici, isci: &mut Isci<'g>) -> Option<Gorev> {
+        if self.dis_hazir(&n) {
+            // Satır satır yayın: bağımlı kare bütün karo sütunları bitmiş satırı bekler. Zincir süzgecin
+            // çok önüne geçtiyse geride kalan sütun ya da süzgeç satırı önce koşar.
+            let ileride = n.s as usize
+                >= self
+                    .suz_ilerleme
+                    .load(Ordering::Relaxed)
+                    .saturating_add(ILERI_SATIR);
+            if !(ileride && self.askida.load(Ordering::Relaxed)) {
+                return Some(n);
+            }
+            let g = z.oncelikli(self, n);
+            if !matches!(g.tur, GorevTuru::Karo | GorevTuru::Ayr | GorevTuru::OnCdf) {
+                self.scratch_birak(isci);
+            }
+            return Some(g);
+        }
+        self.scratch_birak(isci);
+        z.ekle(n);
+        None
+    }
+
+    /// Çözüm tamponunu geri bırakır: tamponlar yalnız koşan zincirlerindir (rezervasyondaki `scratch`).
+    /// Ölçüm defterinden düşülür; yeniden alan ([`Self::scratch_al`]) yeniden yazar.
+    fn scratch_birak(&self, isci: &mut Isci<'g>) {
+        if let Some(x) = isci.scratch.take() {
+            self.olc_dus(Scratch::tile_byte_len(self.kare.sabit.bd));
+            self.scratchlar.lock().push(x);
+        }
+    }
+
+    /// D1 ayrıştırma zinciri durdu: askıya alınıyorsa tampon, bittiyse zincir yeri geri verilir.
+    fn askiya_al_ya_da_kapat(&self, askida: bool, isci: &mut Isci<'g>) {
+        if !askida {
+            self.zincir_kapat();
+        } else {
+            self.scratch_birak(isci);
+        }
+    }
+
     fn hata_kaydet(&self, t: usize, e: Error) {
         let mut h = self.hata.lock();
         if h.as_ref().is_none_or(|(i, _)| t < *i) {
@@ -1690,14 +1827,18 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
 
     fn hazir(&self, g: &Gorev) -> bool {
         match g.tur {
-            // n_fc = 1: karo kendi önceki satırına bağlıdır, o da zincirle sıralıdır.
-            GorevTuru::Ayr | GorevTuru::OnCdf | GorevTuru::Yaz | GorevTuru::Grain => true,
-            // D1: yeniden yapılandırma karonun ayrıştırması bitince başlar.
-            GorevTuru::Karo => {
-                !self.d1
+            GorevTuru::Yaz | GorevTuru::Grain => true,
+            // Karo kendi önceki satırına bağlıdır, o da zincirle sıralıdır; başka karelere bağımlılık
+            // `dis_hazir`dedir. D1: yeniden yapılandırma karonun ayrıştırması bitince başlar.
+            GorevTuru::Ayr | GorevTuru::OnCdf | GorevTuru::Karo => {
+                (!self.d1
+                    || g.tur == GorevTuru::Ayr
                     || self.karolar[g.karo as usize]
                         .ayr_bitti
-                        .load(Ordering::Acquire)
+                        .load(Ordering::Acquire))
+                    && (!self.zincir_basi(g)
+                        || self.acik_zincir.load(Ordering::Acquire) < self.zincir_tavani)
+                    && self.dis_hazir(g)
             }
             GorevTuru::Suzgec => {
                 let s = g.s as usize;
@@ -1712,17 +1853,23 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
 
     fn yurut(&self, g: Gorev, z: &Zamanlayici, isci: &mut Isci<'g>) -> Option<Gorev> {
         let s = g.s as usize;
+        if self.zincir_basi(&g) && !self.zincir_ac() {
+            z.ekle(g);
+            return None;
+        }
         match g.tur {
             GorevTuru::Karo => {
                 let t = g.karo as usize;
                 // Kalan satırların karo ve yazım görevleri.
                 let kalan = 2 * (self.karolar[t].bilgi.s1 - s);
                 if self.hata_ilk.load(Ordering::Acquire) < t {
+                    self.zincir_kapat();
                     z.tamamla(kalan);
                     return None;
                 }
                 if self.d1 && self.karolar[t].ayr_hata.load(Ordering::Acquire) {
                     // Ayrıştırma hatayı kaydetti; kalan görevler bitmiş sayılır.
+                    self.zincir_kapat();
                     z.tamamla(kalan);
                     z.uyandir_gerekirse();
                     return None;
@@ -1778,9 +1925,14 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                         if son && !self.d1 {
                             self.karo_bitti(t);
                         }
-                        (!son).then_some(Gorev { s: g.s + 1, ..g })
+                        if son {
+                            self.zincir_kapat();
+                            return None;
+                        }
+                        self.surdur(Gorev { s: g.s + 1, ..g }, z, isci)
                     }
                     Err(e) => {
+                        self.zincir_kapat();
                         self.hata_kaydet(t, e);
                         z.tamamla(kalan);
                         z.uyandir_gerekirse();
@@ -1792,6 +1944,7 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                 let t = g.karo as usize;
                 let yuva = &self.karolar[t];
                 if self.hata_ilk.load(Ordering::Acquire) < t {
+                    self.zincir_kapat();
                     yuva.ayr_hata.store(true, Ordering::Release);
                     yuva.ayr_bitti.store(true, Ordering::Release);
                     z.tamamla(1);
@@ -1801,8 +1954,13 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                 let bilgi = yuva.bilgi;
                 let t0 = zaman::simdi();
                 let sonuc =
-                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| -> Result<()> {
-                        for sr in bilgi.s0..bilgi.s1 {
+                    std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| -> Result<_> {
+                        let s0 = s.max(bilgi.s0);
+                        for sr in s0..bilgi.s1 {
+                            let g = Gorev { s: sr as u32, ..g };
+                            if sr > s0 && !self.dis_hazir(&g) {
+                                return Ok(Some(g));
+                            }
                             let mut kilit = yuva.is.lock();
                             if kilit.is_none() {
                                 *kilit = Some(self.karo_isi_kur(&bilgi)?);
@@ -1811,12 +1969,18 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                             self.ayr_satiri(t, sr, isi, &mut isci.scratch)?;
                             self.tmvs_satiri(t, sr, isi);
                         }
-                        self.ayr_bitir(t)
+                        self.ayr_bitir(t)?;
+                        Ok(None)
                     }))
                     .unwrap_or(Err(Error::InvalidState("paralel işçi görevi panikledi")));
                 zaman::bekleme("g_ayr", t as u64, 0, t0);
+                self.askiya_al_ya_da_kapat(matches!(sonuc, Ok(Some(_))), isci);
                 match sonuc {
-                    Ok(()) => {
+                    Ok(Some(n)) => {
+                        z.ekle(n);
+                        return None;
+                    }
+                    Ok(None) => {
                         yuva.ayr_bitti.store(true, Ordering::Release);
                         z.uyandir_gerekirse();
                         self.karo_bitti(t);
@@ -1870,7 +2034,10 @@ impl<'g> Grafik for KareGrafigi<'g, '_> {
                 match sonuc {
                     Ok(son) => {
                         z.tamamla(1);
-                        (!son).then_some(Gorev { s: g.s + 1, ..g })
+                        if son {
+                            return None;
+                        }
+                        self.surdur(Gorev { s: g.s + 1, ..g }, z, isci)
                     }
                     // Hata: yayın yok; normal karo zinciri aynı hatayı raporlar (ya da CDF'yi kendisi yayınlar).
                     Err(_) => {
@@ -2000,6 +2167,9 @@ struct Rezervasyon {
     grain: usize,
     /// Grafik yapıları (karo ve satır yuvaları, jetonlar, kuyruk).
     kurulum: usize,
+    /// Güncelleme karosunun ayrıştırma ön geçişi (`OnCdf`; kareler arası hat): kendi karo durumu,
+    /// şeridi, parçası ve çözüm tamponu.
+    on_gecis: usize,
 }
 
 impl Rezervasyon {
@@ -2016,15 +2186,26 @@ impl Rezervasyon {
             self.lr,
             self.grain,
             self.kurulum,
+            self.on_gecis,
         ]
         .iter()
         .fold(0usize, |a, &b| a.saturating_add(b))
     }
 }
 
-/// Eşzamanlı karo zinciri üst sınırı: her zincir kesintisiz tek işçide koşar.
+/// Aynı anda koşan karo zinciri üst sınırı: bir zinciri aynı anda en çok bir işçi sürer.
 fn zincir_sayisi(n_isci: usize, n_karo: usize) -> usize {
     n_isci.min(n_karo).max(1)
+}
+
+/// Aynı anda açık (başlamış, bitmemiş) karo zinciri üst sınırı. Kareler arası hatta zincirler askıya
+/// alınıp başka işçide sürebilir: koşanlara ek olarak bir karo satırının bütün sütunları açık kalabilir.
+fn acik_zincir_sayisi(zincir: usize, n_karo: usize, n_cols: usize, elastik: bool) -> usize {
+    if elastik {
+        (zincir + n_cols).min(n_karo).max(1)
+    } else {
+        zincir
+    }
 }
 
 /// Bütün karolarda ertelenmiş şerit tavanı: ertelenen yazım boştaki işçi içindir; her işçi bir
@@ -2115,7 +2296,7 @@ pub(crate) fn graf_ust_siniri(
         crate::decode::filmgrain::has_grain(&hdr.film_grain.data),
         (true, true),
     )?;
-    Ok(taban.rezervasyon(taban.isci_tam(n_threads)).toplam())
+    Ok(taban.rezervasyon(taban.isci_tam(n_threads), true).toplam())
 }
 
 /// Rezervasyonun işçi sayısından bağımsız ölçümleri (kare başında bir kez, tek iş parçacığında,
@@ -2138,9 +2319,12 @@ struct RezervasyonTabani {
     cdef_bolge: usize,
     lr_bolge: usize,
     grain: usize,
+    /// Ön geçiş (`OnCdf`) karosunun bütün tamponları; yoksa 0.
+    on_gecis: usize,
     /// Grafik yapılarının işçi sayısından bağımsız kısmı.
     kurulum_sabit: usize,
     n_karo: usize,
+    n_cols: usize,
     sbh: usize,
 }
 
@@ -2192,11 +2376,16 @@ impl RezervasyonTabani {
                 || hdr.cdef.uv_strength.iter().any(|&v| v != 0));
         let cdef_geo = CdefState::kare_geometrisi(bw, bh);
         let (iw4, ih4) = (bw, bh);
+        let guncel = (m4e_on_gecis() && hdr.refresh_context && hdr.refresh_frame_flags != 0)
+            .then(|| usize::from(hdr.tiling.update).min(n_karo.saturating_sub(1)));
+        let karo_zincir = Blocks::tile_byte_len(sb128w) + size_of::<CdfContext>();
+        let mut on_gecis = 0usize;
         let mut karo_sabit = size_of::<CdfContext>();
         let mut serit = Vec::with_capacity(n_karo);
         let mut ust = Vec::with_capacity(n_karo);
         let mut parca = Vec::with_capacity(n_karo);
-        for b in &karolar {
+        for (t, b) in karolar.iter().enumerate() {
+            let sabit0 = karo_sabit;
             if need_segmap {
                 karo_sabit +=
                     b.tile_segmap_stride * b.row_end_sb4.saturating_sub(b.row_start).max(32);
@@ -2241,6 +2430,14 @@ impl RezervasyonTabani {
                 p_max = p_max.max(lf + cdef + lr);
             }
             parca.push(p_max);
+            if guncel == Some(t) {
+                on_gecis = karo_zincir
+                    + (karo_sabit - sabit0)
+                    + serit.last().copied().unwrap_or(0)
+                    + ust.last().copied().unwrap_or(0)
+                    + p_max
+                    + Scratch::tile_byte_len(bd);
+            }
         }
         for v in [&mut serit, &mut ust, &mut parca] {
             v.sort_unstable_by(|a, b| b.cmp(a));
@@ -2273,11 +2470,8 @@ impl RezervasyonTabani {
         for b in &karolar {
             gorev_sayisi += 2 * (b.s1 - b.s0);
         }
-        if m4e_on_gecis() && hdr.refresh_context && hdr.refresh_frame_flags != 0 {
-            let u = usize::from(hdr.tiling.update).min(n_karo.saturating_sub(1));
-            if let Some(b) = karolar.get(u) {
-                gorev_sayisi += b.s1 - b.s0;
-            }
+        if let Some(b) = guncel.and_then(|t| karolar.get(t)) {
+            gorev_sayisi += b.s1 - b.s0;
         }
         let kurulum_sabit = n_karo
             * (size_of::<KaroYuvasi<'_>>()
@@ -2295,7 +2489,8 @@ impl RezervasyonTabani {
             + 1024;
         Ok(Self {
             scratch_zincir: Scratch::tile_byte_len(bd),
-            karo_zincir: Blocks::tile_byte_len(sb128w) + size_of::<CdfContext>(),
+            karo_zincir,
+            on_gecis,
             karo_sabit,
             serit,
             ust,
@@ -2319,23 +2514,25 @@ impl RezervasyonTabani {
             },
             kurulum_sabit,
             n_karo,
+            n_cols: usize::from(hdr.tiling.cols),
             sbh,
         })
     }
 
     /// `n_isci` işçili rezervasyon (yalnız toplamalar).
-    fn rezervasyon(&self, n_isci: usize) -> Rezervasyon {
+    fn rezervasyon(&self, n_isci: usize, elastik: bool) -> Rezervasyon {
         let zincir = zincir_sayisi(n_isci, self.n_karo);
+        let acik = acik_zincir_sayisi(zincir, self.n_karo, self.n_cols, elastik);
         let yaz_tavan = yaz_tavani(n_isci, zincir);
         let bolge = n_isci.min(self.sbh).max(1);
         // Zincir başına çözülen bir şerit ve parça, ertelenmiş en çok `yaz_tavan` şerit ve parça
         // (karo başına en çok `YAZ_BEKLEME_SINIRI`), bekleyen en çok `zincir · YATAN_SINIRI` parça.
         Rezervasyon {
             scratch: zincir * self.scratch_zincir,
-            karo: zincir * self.karo_zincir + self.karo_sabit,
+            karo: acik * self.karo_zincir + self.karo_sabit,
             serit: en_buyukler(&self.serit, 1, zincir)
                 + en_buyukler(&self.serit, YAZ_BEKLEME_SINIRI, yaz_tavan),
-            ust: en_buyukler(&self.ust, 1, zincir),
+            ust: en_buyukler(&self.ust, 1, acik),
             parca: en_buyukler(&self.parca, 1, zincir)
                 + en_buyukler(&self.parca, YAZ_BEKLEME_SINIRI, yaz_tavan)
                 + zincir * YATAN_SINIRI * self.parca.first().copied().unwrap_or(0),
@@ -2346,6 +2543,7 @@ impl RezervasyonTabani {
             grain: self.grain,
             kurulum: self.kurulum_sabit
                 + 2 * zincir * YATAN_SINIRI * core::mem::size_of::<(usize, SatirParcasi)>(),
+            on_gecis: if elastik { self.on_gecis } else { 0 },
         }
     }
 }
@@ -2368,6 +2566,31 @@ pub(super) struct GorevSonuc {
     pub(super) pre: Option<crate::decode::lr::LrCdefBackup>,
     /// Kare başında hazırlanan film grain şablonları (istenmediyse ya da hazırlanamadıysa `None`).
     pub(super) grain: Option<alloc::boxed::Box<crate::decode::filmgrain::GrainPrep>>,
+}
+
+/// Karenin kullandığı, henüz bitmemiş referans düzlemleri (yinelenmesiz). Boyutu farklı (ölçekli)
+/// referans atlanır: satır kestirimi ona uymaz, okuyucu bloklu bekler.
+fn bitmemis_referanslar<'g>(
+    hdr: &FrameHeader,
+    refs: &'g [Option<Arc<RefFrame>>; 8],
+) -> [Option<&'g PixShared>; 7] {
+    let mut v: [Option<&'g PixShared>; 7] = [None; 7];
+    let mut n = 0;
+    for &i in &hdr.refidx {
+        let Some(p) = refs
+            .get(usize::from(i as u8))
+            .and_then(|r| r.as_deref())
+            .map(|r| &*r.pic)
+        else {
+            continue;
+        };
+        let ayni_boy = p.height == hdr.height as usize && p.width == hdr.width[0] as usize;
+        if ayni_boy && !p.is_done() && !v[..n].iter().flatten().any(|q| core::ptr::eq(*q, p)) {
+            v[n] = Some(p);
+            n += 1;
+        }
+    }
+    v
 }
 
 /// Kareyi görev grafiğiyle çözer: karo × SB satırı görevleri ve süzgeç zinciri; deblocking,
@@ -2489,6 +2712,7 @@ pub(super) fn kare_coz<'g>(
     satirlar.extend((0..sbh).map(|_| SatirYuvasi {
         gelen: AtomicU32::new(0),
     }));
+    let kare_refs = dec.refs;
     let kare = KareBaglami {
         seq: dec.seq,
         hdr: dec.hdr,
@@ -2600,7 +2824,7 @@ pub(super) fn kare_coz<'g>(
     };
     let n_isci_tam = taban.isci_tam(pool.n_threads());
     let mut n_isci = n_isci_tam;
-    let mut rez = taban.rezervasyon(n_isci);
+    let mut rez = taban.rezervasyon(n_isci, elastik);
     if !elastik {
         // Bellek kısması (yalnız `n_fc = 1`): `U`, kare başındaki canlı defter (kalıcı taban + bu
         // karenin tamponları) ile tek işçili rezervasyonun toplamını aşıyorsa işçi sayısı buna
@@ -2614,10 +2838,10 @@ pub(super) fn kare_coz<'g>(
         // canlı defter eşzamanlı karelere bağlı olduğundan kısma yoktur (belirlenim).
         let esik = butce
             .ust_canli()
-            .saturating_add(taban.rezervasyon(1).toplam());
+            .saturating_add(taban.rezervasyon(1, false).toplam());
         while rez.toplam() > esik && n_isci > 1 {
             n_isci -= 1;
-            rez = taban.rezervasyon(n_isci);
+            rez = taban.rezervasyon(n_isci, false);
         }
     }
     drop(taban);
@@ -2746,6 +2970,16 @@ pub(super) fn kare_coz<'g>(
         satir_ok: (0..sbh).map(|_| AtomicBool::new(false)).collect(),
         yayin_sonraki: Mutex::new(0),
         d1,
+        bekle_ref: if elastik && !keyframe {
+            bitmemis_referanslar(hdr, kare_refs)
+        } else {
+            [None; 7]
+        },
+        askida: AtomicBool::new(false),
+        hazir_tmvs: AtomicUsize::new(0),
+        hazir_pix: AtomicUsize::new(0),
+        acik_zincir: AtomicUsize::new(0),
+        zincir_tavani: acik_zincir_sayisi(zincir, n_karo, n_cols, elastik),
     };
     // CDF'si kare başında bilinen kare (`refresh_context` kapalı: kare sonu CDF'si = girdi): bağımlı kare
     // hemen başlayabilir.
@@ -2759,7 +2993,15 @@ pub(super) fn kare_coz<'g>(
     if let Err(e) = graf.cdf_in.al() {
         graf.hata_kaydet(0, e);
     }
-    let z = Zamanlayici::new(ilk, toplam);
+    let z = Arc::new(Zamanlayici::new(ilk, toplam));
+    // Başka karelerin ilerlemesi: izleme kurulunca hazır olmayan karo satırları işçi bloklamaz.
+    // İzleme bir referansta bile kurulamazsa bütün satırlar eskisi gibi bloklu bekler.
+    if elastik && beklemesiz() {
+        let d: Arc<dyn Dinleyen> = z.clone();
+        let kuruldu = graf.refmvs_meta.tembel().is_none_or(|t| t.dinle(&d))
+            && graf.bekle_ref.iter().flatten().all(|r| r.dinle(&d));
+        graf.askida.store(kuruldu, Ordering::Release);
+    }
     let isci_kos = |at: Option<&dyn Fn()>, yardimci: bool| {
         let mut isci = Isci {
             scratch: None,
@@ -2772,9 +3014,7 @@ pub(super) fn kare_coz<'g>(
             _ => z.isci(&graf, &mut isci),
         }
         graf.araclar.lock().merge_from(&isci.tools);
-        if let Some(x) = isci.scratch.take() {
-            graf.scratchlar.lock().push(x);
-        }
+        graf.scratch_birak(&mut isci);
     };
     let panikledi = if elastik {
         // M4-E: elastik yardımcılar (kareler arası hat; iş parçacıkları kareler arası dinamik paylaşılır).

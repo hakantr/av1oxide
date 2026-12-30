@@ -68,6 +68,7 @@
     allow(dead_code)
 )]
 
+use alloc::boxed::Box;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::AtomicPtr;
@@ -75,7 +76,7 @@ use core::sync::atomic::AtomicPtr;
 use crate::decode::intra::PicBuf;
 use crate::decode::refmvs_tmvs::TemporalBlock;
 
-// İptal bayrağı ve `writer_taken` çözücünün geri kalanıyla paylaşılan gerçek atomiklerdir
+// İptal bayrağı ve `yazar` çözücünün geri kalanıyla paylaşılan gerçek atomiklerdir
 // (`loom` altında da); yalnız ilerleme sayacı ve kilit/koşul değişkeni `loom` ilkelleridir.
 use core::sync::atomic::AtomicBool;
 
@@ -180,8 +181,32 @@ pub(crate) struct Iptal;
 pub(crate) struct RowGate {
     rows: AtomicU32,
     err: AtomicBool,
-    m: Mutex<()>,
+    /// Kapının tek yazarı alındı mı ([`Self::yazar_al`])? Kapıyı taşıyan yapının bayrağıdır; burada
+    /// durması yapıyı büyütmez (bkz. `paylasilan_yapilar_boy_sinifini_asmaz`).
+    yazar: AtomicBool,
+    /// Bloklamadan izleyenler ([`Self::dinle`]); kapı kapanınca (`DONE` ya da hata) boşalır.
+    m: Mutex<Option<Box<Izleyenler>>>,
     cv: Condvar,
+}
+
+/// Kapı izleyicileri. Kapıda tek işaretçi tutulur: kapılar kare başına ayrılan küçük yapılardadır,
+/// listenin kendisi yalnız kareler arası hatta ayrılır. Tek öğeli dizi, kutunun yerini denenebilir
+/// ayırmak içindir ([`izleyen_kutusu`]).
+type Izleyenler = [Vec<Arc<dyn Dinleyen>>; 1];
+
+/// Boş izleyici listesi; yer ayrılamazsa `None` (`Box::new` süreci sonlandırırdı).
+fn izleyen_kutusu() -> Option<Box<Izleyenler>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(1).ok()?;
+    v.push(Vec::new());
+    v.into_boxed_slice().try_into().ok()
+}
+
+/// Bir kapının ilerlemesini bloklamadan izleyen (kareler arası görev zamanlayıcısı).
+pub(crate) trait Dinleyen: Send + Sync {
+    /// Kapı ilerledi, bitti, bozuldu ya da iptal edildi. Kapı kilidi altında çağrılır: bloklamamalı
+    /// ve kapıya geri dönmemelidir.
+    fn ilerledi(&self);
 }
 
 impl RowGate {
@@ -189,9 +214,42 @@ impl RowGate {
         Self {
             rows: AtomicU32::new(rows),
             err: AtomicBool::new(false),
-            m: Mutex::new(()),
+            yazar: AtomicBool::new(false),
+            m: Mutex::new(None),
             cv: Condvar::new(),
         }
+    }
+
+    /// `d`yi kapının sonraki her ilerlemesinden haberdar eder; kapı kapanmışsa kaydetmez. `false`: yer
+    /// ayrılamadı (çağıran bloklu beklemelidir). Kayıttan **sonra** [`Self::load`] eden, kayıttan
+    /// önceki bütün yayınları görür: yayın, sayacı kilitten önce ilerletir ve aynı kilitte bildirir.
+    pub(crate) fn dinle(&self, d: &Arc<dyn Dinleyen>) -> bool {
+        let mut g = self.m.lock();
+        if self.bitti_ya_da_hata() {
+            return true;
+        }
+        if g.is_none() {
+            *g = izleyen_kutusu();
+        }
+        let Some([l]) = g.as_deref_mut() else {
+            return false;
+        };
+        if l.try_reserve(1).is_err() {
+            return false;
+        }
+        l.push(Arc::clone(d));
+        true
+    }
+
+    /// Kapının yazarını alır; daha önce alınmışsa `false`.
+    fn yazar_al(&self) -> bool {
+        !self.yazar.swap(true, Ordering::AcqRel)
+    }
+
+    /// `need` satırı beklemeden okunabilir mi, ya da bekleme hemen hatayla mı döner? (Bloklamaz.)
+    #[inline]
+    pub(crate) fn beklemez(&self, need: u32) -> bool {
+        self.load() >= need || self.err.load(Ordering::Acquire)
     }
 
     /// Kare tamamlandı (`DONE`) ya da hata/iptal ile bozuldu mu? (Bloklamaz.)
@@ -236,8 +294,16 @@ impl RowGate {
     /// Bekleyenleri uyandırır (kilit altında bildirim: bekleyen kilit altında sayaç, hata ve iptali
     /// yeniden okuduğundan uyandırma kaybolmaz). İptal bayrağı kurulduktan sonra da çağrılır.
     pub(crate) fn uyandir(&self) {
-        let _g = self.m.lock();
+        let mut g = self.m.lock();
         self.cv.notify_all();
+        if let Some([l]) = g.as_deref() {
+            for d in l {
+                d.ilerledi();
+            }
+            if self.bitti_ya_da_hata() {
+                *g = None;
+            }
+        }
     }
 
     /// İlerleme `>= need` (ya da `DONE`) olana dek bekler. Hata ya da iptal: `Err`.
@@ -496,13 +562,12 @@ pub(crate) struct PixShared {
     pub(crate) stride: [usize; 3],
     pub(crate) bpp: usize,
     pub(crate) has_chroma: bool,
-    pub(crate) ss_hor: usize,
-    pub(crate) ss_ver: usize,
+    pub(crate) ss_hor: u8,
+    pub(crate) ss_ver: u8,
     alloc_w: usize,
     alloc_h: usize,
     planes: [ProgBuf<u8>; 3],
     gate: RowGate,
-    writer_taken: AtomicBool,
     /// Satır satır değil, yalnız tamamlanınca (`publish_adopt`) yayınlanan çok karolu kare.
     yalniz_done: bool,
     /// Son sahip bırakınca düzlem tamponlarının döneceği kareler arası havuz (M4-F2).
@@ -558,8 +623,9 @@ impl PixShared {
             stride,
             bpp,
             has_chroma,
-            ss_hor,
-            ss_ver,
+            // Alt örnekleme kaydırması (0 ya da 1).
+            ss_hor: ss_hor as u8,
+            ss_ver: ss_ver as u8,
             alloc_w,
             alloc_h,
             planes: match deferred {
@@ -571,7 +637,6 @@ impl PixShared {
                 ],
             },
             gate: RowGate::new(if done { DONE } else { 0 }),
-            writer_taken: AtomicBool::new(false),
             yalniz_done: false,
             havuz: Mutex::new(alloc::sync::Weak::new()),
         }
@@ -618,8 +683,8 @@ impl PixShared {
             ch: self.ch,
             bpp: self.bpp,
             has_chroma: self.has_chroma,
-            ss_hor: self.ss_hor,
-            ss_ver: self.ss_ver,
+            ss_hor: usize::from(self.ss_hor),
+            ss_ver: usize::from(self.ss_ver),
         }
     }
 
@@ -652,6 +717,21 @@ impl PixShared {
             u32::try_from(need_rows << ss).unwrap_or(DONE)
         };
         self.gate.wait(need, cancelled)
+    }
+
+    /// Luma satırları `[0, satir)` beklemeden okunabilir mi (yüksekliği aşan sınır: kare bitti mi)?
+    #[inline]
+    pub(crate) fn satir_beklemez(&self, satir: usize) -> bool {
+        self.gate.beklemez(if satir >= self.height {
+            DONE
+        } else {
+            u32::try_from(satir).unwrap_or(DONE)
+        })
+    }
+
+    /// Satır ilerlemesini izler ([`RowGate::dinle`]).
+    pub(crate) fn dinle(&self, d: &Arc<dyn Dinleyen>) -> bool {
+        self.gate.dinle(d)
     }
 
     /// Düzlem `p`nin şu anda **okunabilir ön eki** (bkz. SAFETY madde 4). Önek boşsa `&[]`.
@@ -702,7 +782,7 @@ impl PixShared {
 
     /// Benzersiz yazar jetonu (kare başına bir kez).
     pub(crate) fn writer(self: &Arc<Self>) -> Option<PixWriter> {
-        if self.writer_taken.swap(true, Ordering::AcqRel) {
+        if !self.gate.yazar_al() {
             return None;
         }
         Some(PixWriter {
@@ -1327,12 +1407,16 @@ impl BirimPencereleri {
 
 /// Paylaşılan 8×8 temporal MV ızgarası (ilerlemeli; sayaç 8×8 satır cinsindendir).
 pub(crate) struct TmvsShared {
-    stride: usize,
+    stride: u32,
     /// Toplam 8×8 satır (`len / stride`); ızgara yoksa 0.
-    rows: usize,
+    rows: u32,
     buf: ProgBuf<TemporalBlock>,
     gate: RowGate,
-    writer_taken: AtomicBool,
+}
+
+/// Izgara boyutunun (8×8 birim; AV1'de en çok 8192) dar saklanışı.
+fn boyut_u32(v: usize) -> u32 {
+    u32::try_from(v).unwrap_or(u32::MAX)
 }
 
 impl TmvsShared {
@@ -1340,11 +1424,10 @@ impl TmvsShared {
     pub(crate) fn new_done(v: Vec<TemporalBlock>, stride: usize) -> Self {
         let rows = v.len().checked_div(stride).unwrap_or(0);
         Self {
-            stride,
-            rows,
+            stride: boyut_u32(stride),
+            rows: boyut_u32(rows),
             buf: ProgBuf::new(v),
             gate: RowGate::new(DONE),
-            writer_taken: AtomicBool::new(false),
         }
     }
 
@@ -1352,22 +1435,20 @@ impl TmvsShared {
     /// Tahsissiz ızgara: `total_len` öğe, veri yalnız `publish_adopt` ile gelir.
     pub(crate) fn new_pending_deferred(total_len: usize, stride: usize) -> Self {
         Self {
-            stride,
-            rows: total_len.checked_div(stride).unwrap_or(0),
+            stride: boyut_u32(stride),
+            rows: boyut_u32(total_len.checked_div(stride).unwrap_or(0)),
             buf: ProgBuf::new_deferred(total_len),
             gate: RowGate::new(0),
-            writer_taken: AtomicBool::new(false),
         }
     }
 
     pub(crate) fn new_pending(v: Vec<TemporalBlock>, stride: usize) -> Self {
         let rows = v.len().checked_div(stride).unwrap_or(0);
         Self {
-            stride,
-            rows,
+            stride: boyut_u32(stride),
+            rows: boyut_u32(rows),
             buf: ProgBuf::new(v),
             gate: RowGate::new(0),
-            writer_taken: AtomicBool::new(false),
         }
     }
 
@@ -1390,19 +1471,32 @@ impl TmvsShared {
     #[cfg(test)]
     pub(crate) fn rows_ready(&self) -> usize {
         match self.gate.load() {
-            DONE => self.rows,
-            r => (r as usize).min(self.rows),
+            DONE => self.rows as usize,
+            r => (r as usize).min(self.rows as usize),
         }
     }
 
     /// En az `rows` 8×8 satır kesinleşene dek bekler (`rows` toplamı aşarsa tamamını bekler).
     pub(crate) fn wait_rows(&self, rows: usize, cancelled: &AtomicBool) -> Result<(), Iptal> {
-        let need = if rows >= self.rows {
+        self.gate.wait(self.sinir(rows), cancelled)
+    }
+
+    /// [`Self::wait_rows`] beklemeden döner mi?
+    pub(crate) fn satir_beklemez(&self, rows: usize) -> bool {
+        self.gate.beklemez(self.sinir(rows))
+    }
+
+    /// Satır ilerlemesini izler ([`RowGate::dinle`]).
+    pub(crate) fn dinle(&self, d: &Arc<dyn Dinleyen>) -> bool {
+        self.gate.dinle(d)
+    }
+
+    fn sinir(&self, rows: usize) -> u32 {
+        if rows >= self.rows as usize {
             DONE
         } else {
             u32::try_from(rows).unwrap_or(DONE)
-        };
-        self.gate.wait(need, cancelled)
+        }
     }
 
     /// Kesinleşmiş önek (`rows_ready() * stride` öğe). Tamamlanmışsa tüm ızgara.
@@ -1410,7 +1504,9 @@ impl TmvsShared {
         let r = self.gate.load();
         let n = match r {
             DONE => self.buf.len,
-            r => (r as usize).saturating_mul(self.stride).min(self.buf.len),
+            r => (r as usize)
+                .saturating_mul(self.stride as usize)
+                .min(self.buf.len),
         };
         self.buf.prefix(n)
     }
@@ -1427,7 +1523,7 @@ impl TmvsShared {
 
     /// Benzersiz yazar jetonu.
     pub(crate) fn writer(self: &Arc<Self>) -> Option<TmvsWriter> {
-        if self.writer_taken.swap(true, Ordering::AcqRel) {
+        if !self.gate.yazar_al() {
             return None;
         }
         Some(TmvsWriter {
@@ -1456,7 +1552,7 @@ impl TmvsWriter {
 
     /// Izgaranın toplam 8×8 satırı.
     pub(crate) fn total_rows(&self) -> usize {
-        self.t.rows
+        self.t.rows as usize
     }
 
     /// Hiç satır yayınlanmamışken tamamlanmış ızgarayı sıfır kopyayla benimser ve `DONE` yayınlar
@@ -1465,7 +1561,7 @@ impl TmvsWriter {
         let t = &*self.t;
         assert_eq!(self.next, 0, "benimseme yalnız hiç satır yayınlanmamışken");
         t.buf.adopt(v);
-        self.next = t.rows;
+        self.next = t.rows as usize;
         t.gate.publish(DONE);
     }
 
@@ -1473,16 +1569,17 @@ impl TmvsWriter {
     /// yazılınca ızgara `DONE` olur.
     pub(crate) fn publish_rows(&mut self, row0: usize, src: &[TemporalBlock]) {
         let t = &*self.t;
+        let (stride, rows) = (t.stride as usize, t.rows as usize);
         assert_eq!(row0, self.next, "tmvs satırları sırayla yayınlanmalı");
         assert!(
-            t.stride != 0 && src.len().is_multiple_of(t.stride),
+            stride != 0 && src.len().is_multiple_of(stride),
             "tmvs parçası tam satırlardan oluşmalı"
         );
-        let n = src.len() / t.stride;
-        assert!(row0 + n <= t.rows, "tmvs satır sınırı aşıldı");
-        t.buf.write(row0 * t.stride, src);
+        let n = src.len() / stride;
+        assert!(row0 + n <= rows, "tmvs satır sınırı aşıldı");
+        t.buf.write(row0 * stride, src);
         self.next = row0 + n;
-        t.gate.publish(if self.next >= t.rows {
+        t.gate.publish(if self.next >= rows {
             DONE
         } else {
             self.next as u32
@@ -1516,6 +1613,20 @@ mod tests {
                 *b = (i as u8).wrapping_mul(31).wrapping_add(p as u8);
             }
         }
+    }
+
+    /// Kare başına ayrılan paylaşılan yapılar glibc boy sınıflarının (112 / 304 bayt öbek) sınırındadır;
+    /// büyürlerse komşu sınıfın önbelleği taşar ve küçük karelerde her çözüm yavaş ayırma yoluna girer.
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "std"))]
+    #[test]
+    fn paylasilan_yapilar_boy_sinifini_asmaz() {
+        const ARC: usize = 16;
+        let (t, p) = (
+            core::mem::size_of::<TmvsShared>(),
+            core::mem::size_of::<PixShared>(),
+        );
+        assert!(ARC + t <= 104, "TmvsShared {t}");
+        assert!(ARC + p <= 296, "PixShared {p}");
     }
 
     #[test]
