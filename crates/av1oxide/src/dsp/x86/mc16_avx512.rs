@@ -16,7 +16,10 @@
 //! Süzgeç tap sınıfına göre 2, 4, 6 ya da 8 tap koşar; dikey geçişte satır ikilisi bir kez açılıp
 //! katıldığı bütün çıktı satır çiftlerine birikir, ara satır belleğe yazılmaz. Çarpma ve toplama
 //! `vpdpwssds` ile birleşiktir (toplamlar `i32`'den çok küçük, doygunluk oluşmaz; doygunluksuz biçimi
-//! LLVM genel hedefte çarpma ve toplamaya böler). Ölçek ve yuvarlama AVX2 gövdesiyle aynıdır.
+//! LLVM genel hedefte çarpma ve toplamaya böler). Yuvarlama AVX2 gövdesiyle aynıdır; katsayılar
+//! kaydırma 8 ya da 16 bit olacak biçimde ölçeklenir, böylece çift ve tek sütun toplamlarının
+//! kaydırılıp birleştirilmesi ve çıktı satırlarının paketlenmesi birer `vpermt2b`dir. Ara satırlar
+//! sütun başına `(a, b)` ikilisi olarak tutulur; bir satır yukarıdaki ikili `vpshrdd` ile çıkar.
 
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
@@ -32,11 +35,9 @@ use core::arch::x86_64::{
     __m256i, __m512i, _mm_cvtsi32_si128, _mm_set1_epi16, _mm256_castsi256_si128,
     _mm256_setzero_si256, _mm512_alignr_epi8, _mm512_broadcast_i32x4, _mm512_castsi256_si512,
     _mm512_castsi512_si256, _mm512_dpwssds_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
-    _mm512_mask_blend_epi16, _mm512_max_epi16, _mm512_min_epi16, _mm512_min_epu16,
-    _mm512_packs_epi32, _mm512_packus_epi32, _mm512_set1_epi16, _mm512_set1_epi32,
-    _mm512_setzero_si512, _mm512_shuffle_epi32, _mm512_shuffle_i64x2, _mm512_sll_epi16,
-    _mm512_slli_epi32, _mm512_srai_epi32, _mm512_srli_epi32, _mm512_sub_epi16,
-    _mm512_unpackhi_epi16, _mm512_unpacklo_epi16,
+    _mm512_max_epi16, _mm512_min_epi16, _mm512_permutex2var_epi8, _mm512_permutexvar_epi16,
+    _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512, _mm512_shrdi_epi32,
+    _mm512_shuffle_epi32, _mm512_sll_epi16, _mm512_sub_epi16,
 };
 
 /// `prep` ara değerinden çıkarılan sabit (dav1d `PREP_BIAS`, 16 bpc).
@@ -48,7 +49,7 @@ const PREP_BIAS: i32 = 8192;
 
 /// Yol seçimi (`w ≥ 16`; ölçek ve yuvarlama türetimi AVX2 gövdesiyle aynı). Süzgeç türleri (`fh`,
 /// `fv`) değerdir: her çekirdek ikilide `PREP` başına bir kez bulunur.
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni,avx512vbmi2")]
 #[inline(never)]
 pub(super) fn govde<const PREP: bool>(
     hd: &mut Hedef<'_>,
@@ -67,10 +68,10 @@ pub(super) fn govde<const PREP: bool>(
     if mx == 0 && my == 0 {
         return kopya::<PREP>(hd, src, ss, w, h, ib);
     }
-    // Ara geçiş 10 bitte `>> 2` yerine `·4 >> 4`; iki boyutlu `put` dikey 12 bitte `>> 8` yerine
-    // `·4 >> 10`.
-    let (kat_ara, kat_son) = if on_iki { (1, 4) } else { (4, 1) };
-    let bias = PREP_BIAS << 4;
+    // Katsayılar kaydırmayı bayt sınırına getirecek biçimde ölçeklenir: ara geçiş ve tek boyutlu yollar
+    // `>> 8`, iki boyutlu `put` `>> 16`. Kaydırma, birleştirme ve paketleme böylece tek `vpermt2b`dir.
+    let kat_ara = if on_iki { 16 } else { 64 };
+    let bias = PREP_BIAS << 8;
     let mut d = Is {
         ss: u32::try_from(ss).expect("satır adımı"),
         w,
@@ -84,9 +85,9 @@ pub(super) fn govde<const PREP: bool>(
     if my == 0 {
         // `put`: (Σ + r_ara + (r_ib << sh_ara)) >> 6 ; `prep`: (Σ + r_ara) >> sh_ara − bias.
         let (kat, r) = match (PREP, on_iki) {
-            (true, _) => (kat_ara, 8 - bias),
-            (_, true) => (1, 40),
-            _ => (1, 34),
+            (true, _) => (kat_ara, 128 - bias),
+            (_, true) => (4, 160),
+            _ => (4, 136),
         };
         let tap;
         (tap, d.kh) = katsayi(fh, w, mx, _mm_set1_epi16(kat));
@@ -99,7 +100,11 @@ pub(super) fn govde<const PREP: bool>(
     }
     if mx == 0 {
         // `put`: (Σ + 32) >> 6 ; `prep`: (Σ + r_ara) >> sh_ara − bias.
-        let (kat, r) = if PREP { (kat_ara, 8 - bias) } else { (1, 32) };
+        let (kat, r) = if PREP {
+            (kat_ara, 128 - bias)
+        } else {
+            (4, 128)
+        };
         let tap;
         (tap, d.kv) = katsayi(fv, h, my, _mm_set1_epi16(kat));
         d.rv = r;
@@ -114,11 +119,17 @@ pub(super) fn govde<const PREP: bool>(
     // yuvarlaması ve `prep` payı yatay geçişin yuvarlamasına katılır.
     let (th, tv);
     (th, d.kh) = katsayi(fh, w, mx, _mm_set1_epi16(kat_ara));
-    (tv, d.kv) = katsayi(fv, h, my, _mm_set1_epi16(if PREP { 1 } else { kat_son }));
+    // İkinci geçiş: `prep` `·4 >> 8`; `put` `>> (6 + ib)` yerine 10 bitte `·64`, 12 bitte `·256`, `>> 16`.
+    let kat_son = match (PREP, on_iki) {
+        (true, _) => 4,
+        (_, true) => 256,
+        _ => 64,
+    };
+    (tv, d.kv) = katsayi(fv, h, my, _mm_set1_epi16(kat_son));
     if PREP {
-        (d.rh, d.rv) = (8 - bias, 32);
+        (d.rh, d.rv) = (128 - bias, 128);
     } else {
-        d.rh = 8 + ((1 << (ib - 1)) << 4);
+        d.rh = 128 + ((1 << (ib - 1)) << 8);
     }
     match (th, tv) {
         (Tap::Iki, _) => yol_hv::<PREP, 1, 3, 1, 3>(hd, src, &d),
@@ -177,7 +188,7 @@ fn kayik(v0: __m512i, v1: __m512i, b: usize) -> __m512i {
 /// İki satırın 16'şar çıktısının yatay tap toplamları + `r`: çift çıktılar `x + S + 2i`, tek
 /// çıktılar `x + S + 2i + 1` piksel ofsetinden (`dword j` = çıktı `2j` / `2j + 1`). Pencereler satır
 /// başına iki yüklemeden kaydırılarak türetilir (her ofsetten yükleme önbellek satırını kesiyordu).
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni,avx512vbmi2")]
 #[inline]
 fn yatay_toplam<const P: usize, const S: usize>(
     a: &[u8; PENCERE16],
@@ -198,28 +209,10 @@ fn yatay_toplam<const P: usize, const S: usize>(
     (cift, tek)
 }
 
-/// Yatay ara satır çifti (`i16`, sıralı 16'şar değer): çift toplamların 4..20. bitleri düşük
-/// sözcüğe, tek toplamların aynı bitleri yüksek sözcüğe (ara değer `i16`'ya sığar).
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-#[inline]
-fn yatay_ara<const P: usize, const S: usize>(
-    a: &[u8; PENCERE16],
-    b: &[u8; PENCERE16],
-    k: &[__m512i; 4],
-    r: __m512i,
-) -> __m512i {
-    let (cift, tek) = yatay_toplam::<P, S>(a, b, k, r);
-    _mm512_mask_blend_epi16(
-        0xAAAA_AAAA,
-        _mm512_srli_epi32::<4>(cift),
-        _mm512_slli_epi32::<12>(tek),
-    )
-}
-
 /// Dikey süzgecin birikimi: satır ikilisi `q` (çıktı satırı `y`'nin son tap ikilisi) `P` çıktı satır
 /// çiftine katılır; dönen değer `y` (ve üst yarıda `y + 1`) için tamamlanmış toplamdır. `b[i]`:
 /// `y + 2(i + 1)` çıktısının şimdiye kadarki toplamı; `r` yuvarlaması toplamın başlangıcıdır.
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni,avx512vbmi2")]
 #[inline]
 fn biriktir<const P: usize>(
     b: &mut [__m512i; 3],
@@ -238,23 +231,76 @@ fn biriktir<const P: usize>(
     cikti
 }
 
-/// `[önceki çiftin üst satırı | bu çiftin alt satırı]`: `v`'nin bir satır yukarısı.
-#[target_feature(enable = "avx512f,avx512bw")]
-#[inline]
-fn bir_ust(onceki: __m512i, v: __m512i) -> __m512i {
-    _mm512_shuffle_i64x2::<0b01_00_11_10>(onceki, v)
+/// `vpermt2b` dizini: `(cift, tek)` toplamlarının 8..23. bitleri → `[a satırı | b satırı]`, sıralı.
+static SATIRLAR: [u8; 64] = dizin(false, 1);
+/// `vpermt2b` dizini: `(cift, tek)` toplamlarının 8..23. bitleri → `dword c = (a[c], b[c])`.
+static CIFTLER: [u8; 64] = dizin(true, 1);
+/// `vpermt2b` dizini: iki çıktı satırının toplamlarının 8..23. bitleri → `[y | y + 1]`.
+static CIKTI8: [u8; 64] = cikti(1);
+/// `vpermt2b` dizini: iki çıktı satırının toplamlarının 16..31. bitleri → `[y | y + 1]`.
+static CIKTI16: [u8; 64] = cikti(2);
+/// `vpermw` dizini: `[a | b]` satırları → `dword c = (a[c], b[c])`.
+static IKILE: [u8; 64] = {
+    let mut d = [0; 64];
+    let mut c = 0;
+    while c < 16 {
+        d[4 * c] = c as u8;
+        d[4 * c + 2] = 16 + c as u8;
+        c += 1;
+    }
+    d
+};
+
+/// Çift toplam yazmacının `dword j`si sütun `2j`, tek toplamınki `2j + 1`dir (satır `b` üst yarıda);
+/// her sonuç sözcüğü ilgili `dword`ün `bayt` ve `bayt + 1` baytlarıdır.
+const fn dizin(ciftle: bool, bayt: u8) -> [u8; 64] {
+    let mut d = [0; 64];
+    let mut c = 0;
+    while c < 16 {
+        let mut satir = 0;
+        while satir < 2 {
+            let kaynak = 64 * (c % 2) as u8 + 4 * (8 * satir + c / 2) as u8 + bayt;
+            let hedef = if ciftle {
+                4 * c + 2 * satir
+            } else {
+                32 * satir + 2 * c
+            };
+            d[hedef] = kaynak;
+            d[hedef + 1] = kaynak + 1;
+            satir += 1;
+        }
+        c += 1;
+    }
+    d
 }
 
-/// Son kaydırma ve paketleme: `put` `packusdw` + `pminuw(max)`, `prep` `packssdw` (`− PREP_BIAS`
-/// yuvarlamanın içindedir).
+/// Satır `y`nin 16 toplamı ilk, `y + 1`inki ikinci yazmaçta.
+const fn cikti(bayt: u8) -> [u8; 64] {
+    let mut d = [0; 64];
+    let mut c = 0;
+    while c < 32 {
+        d[2 * c] = 4 * c as u8 + bayt;
+        d[2 * c + 1] = 4 * c as u8 + bayt + 1;
+        c += 1;
+    }
+    d
+}
+
+/// `[önceki çiftin b satırı, bu çiftin a satırı]` ikilileri: `dword c = (onceki.b[c], v.a[c])`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi2")]
+#[inline]
+fn bir_ust(onceki: __m512i, v: __m512i) -> __m512i {
+    _mm512_shrdi_epi32::<16>(onceki, v)
+}
+
+/// `put` kırpması: `[0, max]` (toplamların kaydırılmış değeri `i16`'ya sığar).
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline]
-fn paketle<const PREP: bool, const KAY: u32>(lo: __m512i, hi: __m512i, max: __m512i) -> __m512i {
-    let (lo, hi) = (_mm512_srai_epi32::<KAY>(lo), _mm512_srai_epi32::<KAY>(hi));
+fn kirp<const PREP: bool>(v: __m512i, max: __m512i) -> __m512i {
     if PREP {
-        _mm512_packs_epi32(lo, hi)
+        v
     } else {
-        _mm512_min_epu16(_mm512_packus_epi32(lo, hi), max)
+        _mm512_min_epi16(_mm512_max_epi16(v, _mm512_setzero_si512()), max)
     }
 }
 
@@ -310,76 +356,63 @@ fn kopya<const PREP: bool>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, 
 }
 
 /// Yalnız yatay: 16 sütunluk şerit × 2 satır; dolgu satırı `y + 3`.
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni,avx512vbmi2")]
 #[inline(never)]
 fn yol_h<const PREP: bool, const P: usize, const S: usize>(hd: &mut Hedef<'_>, src: &[u8], d: &Is) {
     let (ss, w, h) = (d.ss as usize, d.w, d.h);
     let k = kat512(d.kh);
-    let r = _mm512_set1_epi32(d.rh);
-    let (sifir, max) = (_mm512_setzero_si512(), _mm512_set1_epi16(d.max));
+    let (r, max) = (_mm512_set1_epi32(d.rh), _mm512_set1_epi16(d.max));
+    let dizin = load_u8x64(&SATIRLAR);
     for y in (0..h).step_by(2) {
         let o = (y + 3) * ss;
         for x in (0..w).step_by(16) {
             let (a, b) = satir_cifti(src, o + 2 * x, ss);
-            let v = if PREP {
-                yatay_ara::<P, S>(a, b, &k, r)
-            } else {
-                let (cift, tek) = yatay_toplam::<P, S>(a, b, &k, r);
-                let v = _mm512_mask_blend_epi16(
-                    0xAAAA_AAAA,
-                    _mm512_srli_epi32::<6>(cift),
-                    _mm512_slli_epi32::<10>(tek),
-                );
-                _mm512_min_epi16(_mm512_max_epi16(v, sifir), max)
-            };
-            yaz16::<PREP>(hd, w, x, y, v);
+            let (cift, tek) = yatay_toplam::<P, S>(a, b, &k, r);
+            let v = _mm512_permutex2var_epi8(cift, dizin, tek);
+            yaz16::<PREP>(hd, w, x, y, kirp::<PREP>(v, max));
         }
     }
 }
 
 /// Yalnız dikey: dolgu sütunu `x + 3`; 16 sütunluk şeritler aşağı doğru ikişer satır yürür, satır
-/// ikilileri bir kez açılıp [`biriktir`] ile `P` çıktıya katılır.
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+/// ikilileri bir kez kurulup [`biriktir`] ile `P` çıktıya katılır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni,avx512vbmi2")]
 #[inline(never)]
 fn yol_v<const PREP: bool, const P: usize, const S: usize>(hd: &mut Hedef<'_>, src: &[u8], d: &Is) {
     let (ss, w, h) = (d.ss as usize, d.w, d.h);
     let k = kat512(d.kv);
     let (r, max) = (_mm512_set1_epi32(d.rv), _mm512_set1_epi16(d.max));
+    let (ikile, cikti) = (load_u8x64(&IKILE), load_u8x64(&CIKTI8));
     for x in (0..w).step_by(16) {
         let mut o = S * ss + 2 * (x + 3);
-        let mut onceki = yukle2(chunk(src, o), chunk(src, o));
+        let ilk = yukle2(chunk(src, o), chunk(src, o));
+        let mut onceki = _mm512_permutexvar_epi16(ikile, ilk);
         o += ss;
-        let (mut bl, mut bh) = ([r; 3], [r; 3]);
+        let (mut ba, mut bb) = ([r; 3], [r; 3]);
         for _ in 1..P {
             let (a, b) = satir_cifti(src, o, ss);
-            let v = yukle2(a, b);
+            let v = _mm512_permutexvar_epi16(ikile, yukle2(a, b));
             o += 2 * ss;
-            let ust = bir_ust(onceki, v);
+            biriktir::<P>(&mut ba, bir_ust(onceki, v), &k, r);
+            biriktir::<P>(&mut bb, v, &k, r);
             onceki = v;
-            biriktir::<P>(&mut bl, _mm512_unpacklo_epi16(ust, v), &k, r);
-            biriktir::<P>(&mut bh, _mm512_unpackhi_epi16(ust, v), &k, r);
         }
         for y in (0..h).step_by(2) {
             let (a, b) = satir_cifti(src, o, ss);
-            let v = yukle2(a, b);
+            let v = _mm512_permutexvar_epi16(ikile, yukle2(a, b));
             o += 2 * ss;
-            let ust = bir_ust(onceki, v);
+            let ya = biriktir::<P>(&mut ba, bir_ust(onceki, v), &k, r);
+            let yb = biriktir::<P>(&mut bb, v, &k, r);
             onceki = v;
-            let lo = biriktir::<P>(&mut bl, _mm512_unpacklo_epi16(ust, v), &k, r);
-            let hi = biriktir::<P>(&mut bh, _mm512_unpackhi_epi16(ust, v), &k, r);
-            let v = if PREP {
-                paketle::<PREP, 4>(lo, hi, max)
-            } else {
-                paketle::<PREP, 6>(lo, hi, max)
-            };
-            yaz16::<PREP>(hd, w, x, y, v);
+            let v = _mm512_permutex2var_epi8(ya, cikti, yb);
+            yaz16::<PREP>(hd, w, x, y, kirp::<PREP>(v, max));
         }
     }
 }
 
 /// İki boyutlu: 16 sütunluk şeritler aşağı doğru ikişer satır yürür. Yatay ara satır çifti belleğe
-/// yazılmadan dikey birikime girer (ara satır halkası yok).
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+/// yazılmadan, sütun başına `(a, b)` ikilisi olarak dikey birikime girer (ara satır halkası yok).
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni,avx512vbmi2")]
 #[inline(never)]
 fn yol_hv<const PREP: bool, const P: usize, const S: usize, const PV: usize, const SV: usize>(
     hd: &mut Hedef<'_>,
@@ -390,34 +423,33 @@ fn yol_hv<const PREP: bool, const P: usize, const S: usize, const PV: usize, con
     let (kh, kv) = (kat512(d.kh), kat512(d.kv));
     let rh = _mm512_set1_epi32(d.rh);
     let (rv, max) = (_mm512_set1_epi32(d.rv), _mm512_set1_epi16(d.max));
+    let ciftler = load_u8x64(&CIFTLER);
+    let cikti = load_u8x64(if PREP { &CIKTI8 } else { &CIKTI16 });
     for x in (0..w).step_by(16) {
         let mut o = SV * ss + 2 * x;
-        let mut onceki = yatay_ara::<P, S>(chunk(src, o), chunk(src, o), &kh, rh);
+        let (cift, tek) = yatay_toplam::<P, S>(chunk(src, o), chunk(src, o), &kh, rh);
+        let mut onceki = _mm512_permutex2var_epi8(cift, ciftler, tek);
         o += ss;
-        let (mut bl, mut bh) = ([rv; 3], [rv; 3]);
+        let (mut ba, mut bb) = ([rv; 3], [rv; 3]);
         for _ in 1..PV {
             let (a, b) = satir_cifti(src, o, ss);
-            let v = yatay_ara::<P, S>(a, b, &kh, rh);
+            let (cift, tek) = yatay_toplam::<P, S>(a, b, &kh, rh);
+            let v = _mm512_permutex2var_epi8(cift, ciftler, tek);
             o += 2 * ss;
-            let ust = bir_ust(onceki, v);
+            biriktir::<PV>(&mut ba, bir_ust(onceki, v), &kv, rv);
+            biriktir::<PV>(&mut bb, v, &kv, rv);
             onceki = v;
-            biriktir::<PV>(&mut bl, _mm512_unpacklo_epi16(ust, v), &kv, rv);
-            biriktir::<PV>(&mut bh, _mm512_unpackhi_epi16(ust, v), &kv, rv);
         }
         for y in (0..h).step_by(2) {
             let (a, b) = satir_cifti(src, o, ss);
-            let v = yatay_ara::<P, S>(a, b, &kh, rh);
+            let (cift, tek) = yatay_toplam::<P, S>(a, b, &kh, rh);
+            let v = _mm512_permutex2var_epi8(cift, ciftler, tek);
             o += 2 * ss;
-            let ust = bir_ust(onceki, v);
+            let ya = biriktir::<PV>(&mut ba, bir_ust(onceki, v), &kv, rv);
+            let yb = biriktir::<PV>(&mut bb, v, &kv, rv);
             onceki = v;
-            let lo = biriktir::<PV>(&mut bl, _mm512_unpacklo_epi16(ust, v), &kv, rv);
-            let hi = biriktir::<PV>(&mut bh, _mm512_unpackhi_epi16(ust, v), &kv, rv);
-            let v = if PREP {
-                paketle::<PREP, 6>(lo, hi, max)
-            } else {
-                paketle::<PREP, 10>(lo, hi, max)
-            };
-            yaz16::<PREP>(hd, w, x, y, v);
+            let v = _mm512_permutex2var_epi8(ya, cikti, yb);
+            yaz16::<PREP>(hd, w, x, y, kirp::<PREP>(v, max));
         }
     }
 }
