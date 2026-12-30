@@ -448,7 +448,7 @@ pub struct Decoder {
     golge_g: [u64; 8],
     /// Mantıksal yuva gölgesi, devir durumu (devredilen karelerin etkisi uygulanmış).
     golge_d: [u64; 8],
-    /// Emekliye ayrılan karelerin referans baytları (kimlik -> bayt).
+    /// Emekliye ayrılan karelerin referans baytları (kimlik -> bayt; hata veren kare 0).
     ref_bayt: alloc::collections::BTreeMap<u64, usize>,
     /// Emekliye ayrılan çıktı sayısı (`cikti_log` sırası).
     cikti_sayac: u64,
@@ -1320,6 +1320,9 @@ impl Decoder {
     /// Hata ayıklama derlemesinde değişmez: gerçek durumdaki (yuvalar, vaatler, uçuştaki girdiler)
     /// devredilmiş referansların kimliğe göre tekilleştirilmiş baytı, mantıksal gölgenin sayımını
     /// aşamaz (`gercek <= sayilan`). Bütçe gerçek belleği sınırlar.
+    ///
+    /// Hata veren karenin iskeletini, onu erken almış uçuştaki bağımlı kare bitene dek tutar; böyle bir
+    /// kare referans sayılmaz. İskelet yalnız sınırsız kipte yayınlandığından yalnız orada atlanır.
     #[cfg(debug_assertions)]
     fn golge_denetimi(&self) {
         if self.config.effective_frame_delay() <= 1 {
@@ -1328,8 +1331,12 @@ impl Decoder {
         let mut gorulen: Vec<*const RefFrame> = Vec::new();
         let mut gercek = 0usize;
         let sinir = self.devir_siniri;
+        let sinirsiz = self.config.allocation_limit.is_none();
         let mut say = |r: &Arc<RefFrame>| {
             if r.origin_task_id == 0 || r.origin_task_id > sinir {
+                return;
+            }
+            if sinirsiz && self.ref_bayt.get(&r.origin_task_id) == Some(&0) {
                 return;
             }
             let p = Arc::as_ptr(r);
@@ -3651,6 +3658,7 @@ impl Decoder {
                         }
                         self.unsupported_frames += 1;
                         let hata_sira = task.task_id;
+                        self.ref_bayt.insert(hata_sira, 0);
                         if let Some(k) = self.devir.iter_mut().find(|k| k.sira == hata_sira) {
                             k.basarisiz = true;
                         }
