@@ -668,8 +668,24 @@ fn ref_tmvs_tamam<'r>(
     Some(out)
 }
 
+/// Karenin kaydedilecek temporal MV haritası: önceki kareden kalan içeriğiyle verilir, SB satırları
+/// kaydedilirken temizlenir (kare başında bütün haritayı doldurmak gerekmez).
+#[inline(never)]
+pub(super) fn tmvs_ayir(
+    havuz: &DecodeBufPool,
+    butce: &Butce,
+    n: usize,
+    has_limit: bool,
+) -> Result<Vec<TemporalBlock>> {
+    butce.reuse_vec_kirli(
+        havuz.take_tmvs_vec(n, has_limit),
+        n,
+        TemporalBlock::default(),
+    )
+}
+
 /// Kareyi ST kare düzeniyle çözer (bkz. modül belgesi). `tmvs`, kaydedilecekse kare temporal
-/// ızgarası ve satır adımıdır (varsayılanla dolu). `kip`, [`kip_sec`] sonucudur (`1..=3`);
+/// ızgarası ve satır adımıdır ([`tmvs_ayir`]; içeriği önceki kareden kalmış olabilir). `kip`, [`kip_sec`] sonucudur (`1..=3`);
 /// deblocking, CDEF ve LR kip 3 dışında burada biter.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn st_kare_coz<'s>(
@@ -703,15 +719,15 @@ pub(super) fn st_kare_coz<'s>(
     // --- süzgeç zinciri kurulumu (kare sonu yollarıyla aynı koşullar) -------
     let mut suz = StSuzgec::kur(dec, hdr, butce, work_bufs, (run_deblock, run_cdef, run_lr))?;
     let refs = dec.refs;
-    let mut tmvs_satir = TmvsSatir::new(
-        if matches!(hdr.frame_type, FrameType::Inter | FrameType::Switch) {
-            ref_tmvs_tamam(refs, hdr, dec.bw, dec.bh)
-        } else {
-            None
-        },
-        tmvs,
-        sb_px >> 3,
-    );
+    let kaynak = if matches!(hdr.frame_type, FrameType::Inter | FrameType::Switch) {
+        ref_tmvs_tamam(refs, hdr, dec.bw, dec.bh)
+    } else {
+        None
+    };
+    if kaynak.is_some() {
+        dec.refmvs.rp_pencere_kur()?;
+    }
+    let mut tmvs_satir = TmvsSatir::new(kaynak, tmvs, sb_px >> 3);
 
     // --- karo satırı → SB satırı → karo sütunu ------------------------------
     let mut kenar = KenarSatiri {
@@ -743,6 +759,7 @@ pub(super) fn st_kare_coz<'s>(
                 dec.karo_sb_satiri(kd, tiles[idx])?;
             }
             // SB satırının bütün karo sütunları çözüldü: satır tek çağrıda kaydedilir.
+            tmvs_satir.temizle(&dec.refmvs, sby);
             tmvs_satir.kaydet(&dec.refmvs, sby, 0, dec.bw);
             match yer {
                 Yerlesim::Gecikmeli if sby > 0 => suz.adim(dec, sby - 1)?,
@@ -771,6 +788,7 @@ pub(super) fn st_kare_coz<'s>(
             kutular.push(kd.cdf);
         }
     }
+    tmvs_satir.kalani_temizle(sbh);
     if sbh > 0 && yer == Yerlesim::Gecikmeli {
         suz.adim(dec, sbh - 1)?;
     }

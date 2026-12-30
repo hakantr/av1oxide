@@ -4863,7 +4863,8 @@ impl<'a> Dec<'a> {
                 &refrefpoc,
                 &ref_tmvs,
                 core::mem::take(&mut work_bufs.refmvs_rp_proj),
-                tembel,
+                // ST kare düzeni tek pencere kullanır ve onu kendisi kurar (`rp_pencere_kur`).
+                tembel || (tmvs_satirli && !ilerlemeli_tmvs),
                 butce,
             )?;
             if let Some(iptal) = tmvs_tembel.filter(|_| tembel) {
@@ -14621,7 +14622,7 @@ pub(crate) fn decode_frame(
         #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
         {
             if save_tmvs {
-                tmvs = allocate_tmvs()?;
+                tmvs = sb_dongusu::tmvs_ayir(buf_pool, butce, tmvs_len, has_limit)?;
             }
             let sonuc = sb_dongusu::st_kare_coz(
                 dec,

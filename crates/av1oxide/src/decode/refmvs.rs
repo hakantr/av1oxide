@@ -161,6 +161,9 @@ pub(crate) struct TileBounds {
     pub col_end: usize,
 }
 
+/// `load_tmvs` penceresinin 8×8 satır sayısı.
+const RP_PENCERE: usize = 16;
+
 /// Kayan ızgarada ([`RefMvs::izgara_kaydir`]) çözülen SB satırının üstünde tutulan 4×4 satır sayısı:
 /// en uzak aday satırı `by4 − 5`tir; `save_tmvs` 8×8 satırlarla adreslediği için çifttir.
 const IZGARA_UST: usize = 6;
@@ -192,7 +195,11 @@ pub(crate) struct RefMvs {
     /// (`refmvs.c:400`); türetilmiş alandan **farklıdır**.
     hdr_use_ref_frame_mvs: bool,
     /// `rf->rp_proj` — geçerli karenin projeksiyonu (tam kare, 8×8; paralel tile'lar arasında sıfır-kopya paylaşılır).
+    /// ST kare düzeninde yalnız çözülen 16 satırlık penceredir ([`Self::rp_pencere_kur`]).
     pub(crate) rp_proj: alloc::sync::Arc<Vec<TemporalBlock>>,
+    /// `rp_proj`un ilk satırının kare içindeki 8×8 satır numarası (tam karede 0). En yüksek karede
+    /// 8192 satır vardır; `u16` yapının dolgusuna sığar, kare çözücünün yerleşimi değişmez.
+    rp_taban: u16,
     /// Tembel (pencere pencere) projeksiyon: doluysa `rp_proj` boştur ve okuyucular bunu kullanır.
     rp_tembel: Option<alloc::sync::Arc<crate::decode::refmvs_tembel::RpTembel>>,
     /// `rf->rp_stride`.
@@ -279,6 +286,45 @@ impl<'r, 'o> TmvsSatir<'r, 'o> {
         }
     }
 
+    /// `hedef` varsayılanla doldurulmamış, önceki kareden kalan haritaysa: SB satırı `sby`nin
+    /// [`Self::kaydet`]in yazmayacağı hücrelerini temizler (`save_tmvs` kare genişliğindeki hücrelerin
+    /// hepsini yazar, sağ dolguyu yazmaz).
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn temizle(&mut self, refmvs: &RefMvs, sby: usize) {
+        let Some((out, stride)) = self.hedef.as_mut() else {
+            return;
+        };
+        let yazilan = if refmvs.grid.is_empty() {
+            0
+        } else {
+            refmvs.iw4 >> 1
+        };
+        let satirlar = out.chunks_mut((*stride).max(1)).skip(sby * self.sb8);
+        for satir in satirlar.take(self.sb8) {
+            if let Some(dolgu) = satir.get_mut(yazilan..) {
+                dolgu.fill(TemporalBlock::default());
+            }
+        }
+    }
+
+    /// SB satırları sırayla kaydedilen, varsayılanla doldurulmamış haritayı bitirir: kaydedilmemiş
+    /// satır kaldıysa (kayıt sayısı `beklenen`den az) varsayılanla doldurur.
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    pub(crate) fn kalani_temizle(self, beklenen: usize) {
+        if let Some((out, stride)) = self.hedef
+            && self.kayit != beklenen
+            && let Some(kalan) = out.get_mut(self.kayit * self.sb8 * stride..)
+        {
+            kalan.fill(TemporalBlock::default());
+        }
+    }
+
     /// Kaydı bitirir: `beklenen` kadar (karo sütunu × SB satırı) kayıt yapılmadıysa (ör. karo
     /// verisi SB satırları bitmeden sonlandı) tüm kare kaydedilir.
     pub(crate) fn tamamla(self, refmvs: &RefMvs, beklenen: usize) {
@@ -323,6 +369,7 @@ impl RefMvs {
             use_ref_frame_mvs: false,
             hdr_use_ref_frame_mvs: false,
             rp_proj: alloc::sync::Arc::new(Vec::new()),
+            rp_taban: 0,
             rp_tembel: None,
             rp_stride: 0,
             gmv: [WarpedMotionParams::default(); 7],
@@ -387,6 +434,7 @@ impl RefMvs {
             use_ref_frame_mvs: false,
             hdr_use_ref_frame_mvs: false,
             rp_proj: alloc::sync::Arc::new(Vec::new()),
+            rp_taban: 0,
             rp_tembel: None,
             rp_stride: 0,
             gmv: [WarpedMotionParams::default(); 7],
@@ -465,6 +513,7 @@ impl RefMvs {
             use_ref_frame_mvs: self.use_ref_frame_mvs,
             hdr_use_ref_frame_mvs: self.hdr_use_ref_frame_mvs,
             rp_proj: alloc::sync::Arc::clone(&self.rp_proj),
+            rp_taban: self.rp_taban,
             rp_tembel: self.rp_tembel.clone(),
             rp_stride: self.rp_stride,
             gmv: self.gmv,
@@ -622,6 +671,30 @@ impl RefMvs {
         }
         self.mfmv = plan;
         self.use_ref_frame_mvs = plan.n_mfmvs > 0;
+        Ok(())
+    }
+
+    /// ST kare düzeni (`init_frame(.., rp_tembel = true, ..)`'den sonra; bütün projeksiyonun baytı orada
+    /// deftere yazılmıştır): `rp_proj` tam kare yerine tek 16 satırlık penceredir. Pencereler SB satırı
+    /// sırasıyla yüklenir ve birbirinin üstüne yazılır ([`Self::load_temporal_pencere`]).
+    #[cfg_attr(
+        not(all(feature = "std", not(target_arch = "wasm32"))),
+        allow(dead_code)
+    )]
+    #[inline(never)]
+    pub(crate) fn rp_pencere_kur(&mut self) -> crate::error::Result<()> {
+        if !self.use_ref_frame_mvs {
+            return Ok(());
+        }
+        let n = self.rp_stride * RP_PENCERE;
+        let mut pencere: Vec<TemporalBlock> = Vec::new();
+        pencere
+            .try_reserve_exact(n)
+            .map_err(|_| crate::error::Error::AllocationFailed {
+                requested: n.saturating_mul(core::mem::size_of::<TemporalBlock>()),
+            })?;
+        pencere.extend(core::iter::repeat_n(TemporalBlock::default(), n));
+        self.rp_proj = alloc::sync::Arc::new(pencere);
         Ok(())
     }
 
@@ -814,6 +887,11 @@ impl RefMvs {
     /// Pencere 16 satıra hizalıdır: `load_tmvs` sözleşmesi (`load_tmvs_sozlesmesi`) hizasız
     /// başlangıçta 16 satırlık pencere ister; kare sonundaki kısa pencerede 8'e hizalı başlangıç
     /// sözleşmeyi bozar ve yükleme **hiç yapılmaz** (skaler devir de sözleşmeye bakar).
+    ///
+    /// Tek pencerelik `rp_proj`da ([`Self::rp_pencere_kur`]) yeni pencere öncekinin üstüne yazılır; kısa
+    /// son pencerenin kare dışı satırları tam karedeki gibi varsayılan okunur. `load_tmvs` geçersiz
+    /// hücrenin yalnız vektörünü yazar: `ref_` önceki pencereden kalabilir ve okunmaz
+    /// ([`paketle_hucre`]).
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     pub(crate) fn load_temporal_pencere(
         &mut self,
@@ -835,14 +913,22 @@ impl RefMvs {
         let load = self.dsp.load_tmvs;
         let mfmv = self.mfmv;
         let rp_proj = alloc::sync::Arc::make_mut(&mut self.rp_proj);
-        let ih8 = rp_proj.len() / rp_stride.max(1);
+        let ih8 = (self.ih4 >> 1).max(1);
         let row1 = row1.min(ih8);
         if rp_stride == 0 || row0 >= row1 {
             return;
         }
         // `load_tmvs` 16 satırlık pencereye yazar: dilim pencere başından verilir (bkz.
         // `load_temporal`).
-        let base = row0 * rp_stride;
+        let base = if rp_proj.len() < rp_stride * ih8 {
+            self.rp_taban = row0 as u16;
+            if let Some(kare_disi) = rp_proj.get_mut((row1 - row0) * rp_stride..) {
+                kare_disi.fill(TemporalBlock::default());
+            }
+            0
+        } else {
+            row0 * rp_stride
+        };
         crate::dsp::profil_olc!(
             RefmvsLoadTmvs,
             load(
@@ -1518,7 +1604,8 @@ impl RefMvs {
         }
         if trace::enabled() {
             trace::maybe_dump_grid(self.frame, by4, bx4, &self.grid, self.iw4);
-            trace::maybe_dump_tmvs(self.frame, by4, bx4, &self.rp_proj, self.rp_stride);
+            let taban = usize::from(self.rp_taban);
+            trace::maybe_dump_tmvs(self.frame, by4, bx4, &self.rp_proj, self.rp_stride, taban);
         }
 
         let mut stack = [Candidate::default(); 8];
@@ -1606,6 +1693,7 @@ impl RefMvs {
             let stride = self.rp_stride;
             let by8 = by4 >> 1;
             let bx8 = bx4 >> 1;
+            let rp_by8 = by8 - usize::from(self.rp_taban);
             let step_h = if bw4 >= 16 { 2 } else { 1 };
             let step_v = if bh4 >= 16 { 2 } else { 1 };
             let w8 = ((w4 + 1) >> 1).min(8);
@@ -1659,7 +1747,7 @@ impl RefMvs {
             };
             let mut y = 0usize;
             while y < h8 {
-                let row = (by8 + y) * stride + bx8;
+                let row = (rp_by8 + y) * stride + bx8;
                 let mut x = 0usize;
                 // Satırın hücreleri tek sınır denetimiyle (kare içinde her zaman);
                 // dışına taşan satırda eksik hücre varsayılan sayılır.
@@ -1685,7 +1773,7 @@ impl RefMvs {
             if bw4.min(bh4) >= 2 && bw4.max(bh4) < 16 {
                 let bh8 = bh4 >> 1;
                 let bw8 = bw4 >> 1;
-                let row = (by8 + bh8) * stride;
+                let row = (rp_by8 + bh8) * stride;
                 let has_bottom = by8 + bh8 < (tile.row_end >> 1).min((by8 & !7) + 8);
                 if has_bottom && bx8 > (tile.col_start >> 1).max(bx8 & !7) {
                     let rb = $oku(row + bx8 - 1);
@@ -2402,6 +2490,7 @@ mod trace {
         bx4: usize,
         rp_proj: &[super::TemporalBlock],
         stride: usize,
+        taban: usize,
     ) {
         #[cfg(feature = "std")]
         {
@@ -2418,16 +2507,16 @@ mod trace {
                 return;
             }
             let rows = rp_proj.len() / stride.max(1);
-            for row in row0..=row1.min(rows.saturating_sub(1)) {
+            for row in row0.max(taban)..=row1.min((taban + rows).saturating_sub(1)) {
                 for x in 0..stride {
-                    let b = rp_proj[row * stride + x];
+                    let b = rp_proj[(row - taban) * stride + x];
                     crate::trace_eprintln!("T {row} {x} {} {} {}", b.mv.y, b.mv.x, b.ref_);
                 }
             }
         }
         #[cfg(not(feature = "std"))]
         {
-            let _ = (frame, by4, bx4, rp_proj, stride);
+            let _ = (frame, by4, bx4, rp_proj, stride, taban);
         }
     }
 
@@ -3258,6 +3347,150 @@ mod tests {
                 assert_eq!(out_k, out_t, "sb4 {sb4} kayıt");
             }
         }
+    }
+
+    /// ST kare düzeninin küçük tamponları (kayan ızgara, tek pencerelik `rp_proj`,
+    /// önceki kareden kalan içerikli MV haritası) tam kare tamponlarıyla aynı adayları, projeksiyonu ve
+    /// haritayı verir. Yükseklikler son pencereyi / SB satırını kısa bırakır; genişlik 128'in katı
+    /// değildir (haritanın sağ dolgusu).
+    #[cfg(all(feature = "std", not(target_arch = "wasm32"), not(miri)))]
+    #[test]
+    fn st_kare_tamponlari_tam_kareyle_ayni() {
+        use crate::{cpu::CpuFlags, dsp::DspDispatch};
+        use alloc::sync::Arc;
+        let algilanan = *DspDispatch::select(CpuFlags::detect()).refmvs();
+        let bayat = TemporalBlock {
+            mv: Mv { y: 77, x: -77 },
+            ref_: 5,
+        };
+        // Alt köşe adayları yalnız iki kenarı da en az 8 piksel olan blokta okunur: boylar o yolu,
+        // tek hücreli ince bloğu ve pencere altına dayanan büyük bloğu birlikte sınar.
+        let boylar = [[4u8, 4], [2, 4], [4, 1], [8, 8]].map(|b| {
+            (0..t::BLOCK_DIMENSIONS.len())
+                .find(|&k| t::BLOCK_DIMENSIONS[k][..2] == b)
+                .expect("blok boyu") as u8
+        });
+        let mut zamansal = 0u32;
+        for dsp in [crate::dsp::refmvs::RefmvsDsp::SCALAR, algilanan] {
+            for (sb4, yukseklik) in [(16usize, 392usize), (32, 392), (16, 200), (32, 520)] {
+                let genislik = 424usize;
+                let stride = ((genislik + 127) & !127) >> 3;
+                let ih8 = yukseklik.div_ceil(8);
+                let kur = |rp_satir: usize| {
+                    let b = crate::frame::butce::Butce::sinirsiz();
+                    let mut rf = RefMvs::new(genislik, yukseklik, dsp, &b).expect("rf");
+                    rf.mfmv_sign = [1, 0, 1, 1, 0, 1, 1];
+                    rf.pocdiff = [1, 2, 3, -1, -2, -3, 4];
+                    rf.use_ref_frame_mvs = true;
+                    rf.hdr_use_ref_frame_mvs = true;
+                    rf.rp_stride = stride;
+                    rf.rp_proj = Arc::new(alloc::vec![TemporalBlock::default(); stride * rp_satir]);
+                    rf.mfmv = MfmvPlan {
+                        n_mfmvs: 2,
+                        mfmv_ref: [4, 0, 0],
+                        mfmv_ref2cur: [1, -2, 0],
+                        mfmv_ref2ref: [[1; 7], [2; 7], [0; 7]],
+                    };
+                    rf
+                };
+                let (mut tam, mut dar) = (kur(ih8), kur(0));
+                dar.rp_pencere_kur().expect("pencere");
+                assert_eq!(dar.rp_proj.len(), stride * RP_PENCERE);
+                let mut durum = 0x9e37_79b9_7f4a_7c15u64;
+                let mut sonraki = move || {
+                    durum ^= durum << 13;
+                    durum ^= durum >> 7;
+                    durum ^= durum << 17;
+                    durum
+                };
+                let kaynak: Vec<TemporalBlock> = (0..stride * ih8)
+                    .map(|_| TemporalBlock {
+                        mv: Mv {
+                            y: (sonraki() % 200) as i16 - 100,
+                            x: (sonraki() % 200) as i16 - 100,
+                        },
+                        ref_: (sonraki() % 8) as u8,
+                    })
+                    .collect();
+                let mut refs: [Option<&[TemporalBlock]>; 7] = [None; 7];
+                refs[0] = Some(&kaynak[..]);
+                refs[4] = Some(&kaynak[..]);
+                let mut out_t = alloc::vec![TemporalBlock::default(); stride * ih8];
+                let mut out_d = alloc::vec![bayat; stride * ih8];
+                let mut ts_t = TmvsSatir::new(Some(refs), Some((&mut out_t[..], stride)), sb4 >> 1);
+                let mut ts_d = TmvsSatir::new(Some(refs), Some((&mut out_d[..], stride)), sb4 >> 1);
+                let tile = TileBounds {
+                    row_start: 0,
+                    row_end: tam.ih4,
+                    col_start: 0,
+                    col_end: tam.iw4,
+                };
+                let iw4 = tam.iw4;
+                let n_sb = tam.ih4.div_ceil(sb4);
+                for sby in 0..n_sb {
+                    dar.izgara_kaydir(sby * sb4);
+                    ts_t.yukle(&mut tam, sby);
+                    ts_d.yukle(&mut dar, sby);
+                    let pencere = (sby * (sb4 >> 1)) & !(RP_PENCERE - 1);
+                    for y8 in pencere..pencere + RP_PENCERE {
+                        for x8 in 0..stride {
+                            assert_eq!(
+                                paketle_hucre(
+                                    dar.rp_hucre((y8 - usize::from(dar.rp_taban)) * stride + x8)
+                                ),
+                                paketle_hucre(tam.rp_hucre(y8 * stride + x8)),
+                                "sb4 {sb4} {yukseklik} projeksiyon ({x8}, {y8})"
+                            );
+                        }
+                    }
+                    let (y0, y1) = (sby * sb4, ((sby + 1) * sb4).min(tam.ih4));
+                    // Çözüm sırası: 32 × 32'lik bölgeler satır satır, her biri dört 16 × 16. Bir blok
+                    // yalnız çözülmüş hücreye bakar; satır satır 16 × 16 gezilseydi 32 × 32 blok sol
+                    // sütunun henüz çözülmemiş alt yarısını okurdu.
+                    let sira = (y0..y1).step_by(8).flat_map(|by| {
+                        (0..iw4).step_by(8).flat_map(move |bx| {
+                            [(0, 0), (4, 0), (0, 4), (4, 4)].map(|(x, y)| (bx + x, by + y))
+                        })
+                    });
+                    for (bx, by) in sira.filter(|&(x, y)| x < iw4 && y < y1) {
+                        let r0 = (sonraki() % 7) as i8 + 1;
+                        let cift = [[r0, -1], [r0, r0 % 7 + 1]][(sonraki() & 1) as usize];
+                        // Sağ alt 16 × 16'nın sağ üstü henüz çözülmemiştir.
+                        let sag_alt = bx % 8 == 4 && by % 8 == 4;
+                        let kenar = if sag_alt { 0 } else { (sonraki() & 3) as u8 };
+                        // 32 × 32 blok yalnız kendi hizasında geçerlidir.
+                        let boy = if bx % 8 == 0 && by % 8 == 0 { 4 } else { 3 };
+                        let bs = boylar[(sonraki() % boy) as usize];
+                        let a = tam.find(cift, bs, kenar, by, bx, tile);
+                        let b = dar.find(cift, bs, kenar, by, bx, tile);
+                        zamansal += a.3;
+                        assert_eq!((a.1, a.2, a.3), (b.1, b.2, b.3), "sb4 {sb4} ({bx}, {by})");
+                        for (p, q) in a.0.iter().zip(&b.0).take(a.1) {
+                            assert_eq!((p.mv, p.weight), (q.mv, q.weight), "({bx}, {by})");
+                        }
+                        let mv = Mv {
+                            y: (sonraki() % 9000) as i16 - 4500,
+                            x: (sonraki() % 9000) as i16 - 4500,
+                        };
+                        // Referans −1 (intra) … 6.
+                        let r = (sonraki() % 8) as i8 - 1;
+                        for rf in [&mut tam, &mut dar] {
+                            rf.splat_inter(bx, by, 4, 4, boylar[0], mv, r, false, 3);
+                        }
+                    }
+                    // Son SB satırı kaydedilmez: yarıda kalan kayıtta bayat içerik görünmemeli.
+                    if sby + 1 < n_sb {
+                        ts_t.kaydet(&tam, sby, 0, tam.iw4);
+                        ts_d.temizle(&dar, sby);
+                        ts_d.kaydet(&dar, sby, 0, dar.iw4);
+                    }
+                }
+                ts_d.kalani_temizle(n_sb);
+                assert!(out_t.iter().any(|t| !t.is_empty()), "test haritası boş");
+                assert_eq!(out_d, out_t, "sb4 {sb4} {yukseklik} harita");
+            }
+        }
+        assert!(zamansal > 1000, "zamansal aday sınanmadı: {zamansal}");
     }
 
     /// M4-D ST kare düzeni: 16 satırlık pencerelerin sırayla yüklenmesi (`load_temporal_pencere`)
