@@ -81,21 +81,21 @@ pub(super) struct Hedef<'a> {
 /// Bir çağrının çekirdek değerleri; katsayılar 64 ölçekli tabloya göre derinlik katsayısıyla
 /// çarpılmıştır (kaydırmalar böylece derleme zamanı sabiti).
 #[derive(Clone, Copy)]
-struct Is {
+pub(super) struct Is {
     /// Kaynak satır adımı (bayt); `u32`: `adım + pencere` taşmaz, satır çifti tek denetimle
     /// alınır ([`satir_cifti`]).
-    ss: u32,
-    w: usize,
-    h: usize,
+    pub(super) ss: u32,
+    pub(super) w: usize,
+    pub(super) h: usize,
     /// Yatay ve dikey katsayılar (`i16`, ilk tap ikilisi başta, her şeritte aynı).
-    kh: __m256i,
-    kv: __m256i,
+    pub(super) kh: __m256i,
+    pub(super) kv: __m256i,
     /// Yatay geçişin yuvarlaması (iki boyutluda ikinci geçişin yuvarlaması / `prep` payı içinde).
-    rh: i32,
+    pub(super) rh: i32,
     /// Dikey geçişin yuvarlaması (`prep` yalnız dikeyde `− PREP_BIAS` içinde).
-    rv: i32,
+    pub(super) rv: i32,
     /// `put` kırpma sınırı.
-    max: i16,
+    pub(super) max: i16,
 }
 
 // ---------------------------------------------------------------------------
@@ -211,7 +211,7 @@ fn prep16_giris<const FH: usize, const FV: usize>(
 
 /// Tap sınıfı: tap ikilisi sayısı `P`, ilk tap `S`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tap {
+pub(super) enum Tap {
     /// Bilinear: `(1, 3)`.
     Iki,
     /// Boyut ≤ 4: `(2, 2)`.
@@ -226,7 +226,7 @@ enum Tap {
 /// (`i16`, bütün sözcüklerde aynı) ile çarpılmış katsayılar: ilk tap ikilisi 0. dword'de.
 #[target_feature(enable = "avx2")]
 #[inline]
-fn katsayi(t: usize, boyut: usize, m: u8, kat: __m128i) -> (Tap, __m256i) {
+pub(super) fn katsayi(t: usize, boyut: usize, m: u8, kat: __m128i) -> (Tap, __m256i) {
     let (tap, v) = if t == BILIN {
         // `(16−m, m)` 8-tap tabloların 64 ölçeğinde.
         let m = i32::from(m) * 4;
@@ -347,7 +347,7 @@ const PENCERE4: usize = 22;
 
 /// `o` ve `o + ss` ofsetlerinden `N`'er bayt; iki satır tek uzunluk denetimiyle.
 #[inline(always)]
-fn satir_cifti<const N: usize>(src: &[u8], o: usize, ss: usize) -> (&[u8; N], &[u8; N]) {
+pub(super) fn satir_cifti<const N: usize>(src: &[u8], o: usize, ss: usize) -> (&[u8; N], &[u8; N]) {
     let p = &src[o..][..ss + N];
     (chunk(p, 0), chunk(p, ss))
 }
@@ -855,7 +855,7 @@ pub fn prep16_fn(_avx2: Avx2Token, f: crate::dsp::mc::Filter2d) -> McPrepFn {
 // yitiriyordu: AVX2 hücrelerinde +%10–20, P36 hız bütçesi tanı koşusu).
 
 /// `put` girişi: AVX2 girişiyle aynı sözleşme denetimi (aksi hâlde skaler devir);
-/// `w < 32` ve kopya (`mx = my = 0`) AVX2 gövdesi, aksi hâlde AVX512ICL gövdesi.
+/// `w < 16` ve kopya (`mx = my = 0`) AVX2 gövdesi, aksi hâlde AVX512ICL gövdesi.
 /// Tek giriş, tek `#[target_feature]` çağrısı (P36 hücre ölçümü: AVX2 girişine
 /// devretmek çağrı başına sabit maliyet ekliyordu; bellek bağlı 16 bpc kopyada
 /// AVX-512 yolu AVX2'den yavaştı).
@@ -917,7 +917,7 @@ pub(super) fn put16_giris_icl<const FH: usize, const FV: usize>(
     unsafe {
         // Her dal `Hedef`'ini kendisi kurar: dar dalda yapı yazmaçlarda kalır
         // (AVX2 girişiyle aynı kod; ortak kurulum dar dalda yığına yazılıyordu).
-        if w < 32 || (mx == 0 && my == 0) {
+        if w < 16 || (mx == 0 && my == 0) {
             let mut hd = Hedef {
                 dst,
                 ds: dst_stride,
@@ -930,12 +930,14 @@ pub(super) fn put16_giris_icl<const FH: usize, const FV: usize>(
                 ds: dst_stride,
                 tmp: &mut [],
             };
-            super::mc16_avx512::govde::<FH, FV, false>(
+            super::mc16_avx512::govde::<false>(
                 &mut hd,
                 src,
                 src_stride,
                 w,
                 h,
+                FH,
+                FV,
                 mx,
                 my,
                 bitdepth_max,
@@ -997,15 +999,17 @@ pub(crate) fn put16_dogrudan_onayli(
                     ds: dst_stride,
                     tmp: &mut [],
                 };
-                if w < 32 || (mx == 0 && my == 0) {
+                if w < 16 || (mx == 0 && my == 0) {
                     govde::<false>(&mut hd, src, src_stride, w, h, FH, FV, mx, my, bitdepth_max);
                 } else {
-                    super::mc16_avx512::govde::<FH, FV, false>(
+                    super::mc16_avx512::govde::<false>(
                         &mut hd,
                         src,
                         src_stride,
                         w,
                         h,
+                        FH,
+                        FV,
                         mx,
                         my,
                         bitdepth_max,
@@ -1045,15 +1049,17 @@ pub(crate) fn prep16_dogrudan_onayli(
                     ds: 0,
                     tmp,
                 };
-                if w < 32 {
+                if w < 16 || (w < 32 && mx == 0 && my == 0) {
                     govde::<true>(&mut hd, src, src_stride, w, h, FH, FV, mx, my, bitdepth_max);
                 } else {
-                    super::mc16_avx512::govde::<FH, FV, true>(
+                    super::mc16_avx512::govde::<true>(
                         &mut hd,
                         src,
                         src_stride,
                         w,
                         h,
+                        FH,
+                        FV,
                         mx,
                         my,
                         bitdepth_max,
@@ -1065,7 +1071,7 @@ pub(crate) fn prep16_dogrudan_onayli(
     filtre_ac16!(f, yol)
 }
 
-/// `prep` girişi: [`put16_giris`] gibi (`w < 32` AVX2 gövdesi).
+/// `prep` girişi: [`put16_giris`] gibi (`w < 16` ve `w = 16` kopyası AVX2 gövdesi).
 pub(super) fn prep16_giris_icl<const FH: usize, const FV: usize>(
     tmp: &mut [i16],
     src: &[u8],
@@ -1104,7 +1110,7 @@ pub(super) fn prep16_giris_icl<const FH: usize, const FV: usize>(
     unsafe {
         // Her dal `Hedef`'ini kendisi kurar: dar dalda yapı yazmaçlarda kalır
         // (AVX2 girişiyle aynı kod; ortak kurulum dar dalda yığına yazılıyordu).
-        if w < 32 {
+        if w < 16 || (w < 32 && mx == 0 && my == 0) {
             let mut hd = Hedef {
                 dst: &mut [],
                 ds: 0,
@@ -1117,12 +1123,14 @@ pub(super) fn prep16_giris_icl<const FH: usize, const FV: usize>(
                 ds: 0,
                 tmp,
             };
-            super::mc16_avx512::govde::<FH, FV, true>(
+            super::mc16_avx512::govde::<true>(
                 &mut hd,
                 src,
                 src_stride,
                 w,
                 h,
+                FH,
+                FV,
                 mx,
                 my,
                 bitdepth_max,
