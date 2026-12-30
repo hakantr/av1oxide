@@ -1111,6 +1111,56 @@ fn t8_cekirdek<const PRI: bool, const SEC: bool>(
     }
 }
 
+/// Tam kenarlı u8 çekirdeklerinin güç paketi: güçler, kaydırmaları ve yön. Süper blok
+/// döngüsü sabit kısmı bir kez kurar, blok başına yalnız yönü (ve luma birincil gücünü)
+/// değiştirir. 6 bayt olduğundan çekirdeğe tek değer olarak geçer.
+#[derive(Clone, Copy)]
+pub(super) struct T8Guc {
+    pub(super) pri: u8,
+    pub(super) sec: u8,
+    pub(super) damping: u8,
+    pub(super) dir: u8,
+    pri_kay: u8,
+    sec_kay: u8,
+}
+
+impl T8Guc {
+    #[inline(always)]
+    pub(super) fn yeni(pri: u8, sec: u8, damping: u8) -> Self {
+        Self {
+            pri,
+            sec,
+            damping,
+            dir: 0,
+            pri_kay: Self::kaydirma(pri, damping),
+            sec_kay: Self::kaydirma(sec, damping),
+        }
+    }
+
+    /// Yalnız birincil gücü (ve kaydırmasını) değiştirir: luma gücü bloğun varyansına bağlı.
+    #[inline(always)]
+    pub(super) fn pri_ile(self, pri: u8) -> Self {
+        Self {
+            pri,
+            pri_kay: Self::kaydirma(pri, self.damping),
+            ..self
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn yonlu(self, dir: u8) -> Self {
+        Self { dir, ..self }
+    }
+
+    /// `damping − ulog2(güç)`, alttan 0'a kırpılmış (`damping ≤ 6` olduğundan üst sınır
+    /// gerekmez; `ulog2 = 31 − clz`, `g | 1` ile `ulog2(0) = 0`; kullanılmayan dalın
+    /// kaydırması).
+    #[inline(always)]
+    fn kaydirma(g: u8, damping: u8) -> u8 {
+        damping.saturating_sub((31 - (u32::from(g) | 1).leading_zeros()) as u8)
+    }
+}
+
 /// 8 bpc tam kenarlı 8×8 süzgeç (dav1d `cdef_padding8_edged` + `cdef_filter8_*_edged_8bpc`).
 ///
 /// - Ara tampon u8, satır çifti tek `u8x16`.
@@ -1118,7 +1168,6 @@ fn t8_cekirdek<const PRI: bool, const SEC: bool>(
 ///   `|Σ| ≤ 4·15 + 2·15 + 2·(4 + 4) + (4 + 4) = 114`, i8'e sığar.
 /// - `srhadd` / `shadd` + işaret seçimi `(sum − (sum < 0)) >> 1`, `srshr #3` ile
 ///   `(8 + sum − (sum < 0)) >> 4`; `usqadd` ile `px +` (sonuç [0, 255]).
-#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "neon")]
 fn tam8_w8<const PRI: bool, const SEC: bool>(
     dst: &mut [u8],
@@ -1126,12 +1175,9 @@ fn tam8_w8<const PRI: bool, const SEC: bool>(
     left: &[u8],
     top: &[u8],
     bottom: &[u8],
-    dir: usize,
-    pri: u8,
-    sec: u8,
-    pri_shift: u32,
-    sec_shift: u32,
+    guc: T8Guc,
 ) {
+    let (pri, sec, dir) = (guc.pri, guc.sec, usize::from(guc.dir & 7));
     // Sıfırlamasız yazım: 12 satırın her biri aşağıda 16 baytlık tek `store_u8x16` ile tam
     // üstüne yazılır (satır 0–1 üst, 2–9 sol + dst + sağ, 10–11 alt; sütun 12–15 okunmayan
     // sıfır). İlk değer ölü depo olarak elenir (derlenmiş kodda sıfır deposu yok).
@@ -1176,8 +1222,8 @@ fn tam8_w8<const PRI: bool, const SEC: bool>(
     let pri_taps = [vdupq_n_u8(pri_tap0), vdupq_n_u8((pri_tap0 & 3) | 2)];
     let pri_esik = vdupq_n_u8(pri);
     let sec_esik = vdupq_n_u8(sec);
-    let pri_kay = vdupq_n_s8(-(pri_shift as i8));
-    let sec_kay = vdupq_n_s8(-(sec_shift as i8));
+    let pri_kay = vdupq_n_s8(-(guc.pri_kay as i8));
+    let sec_kay = vdupq_n_s8(-(guc.sec_kay as i8));
 
     for c in 0..4usize {
         let y = 2 * c;
@@ -1230,7 +1276,6 @@ const T4_TABAN: [u8; 16] = [0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26
 
 /// 8 bpc tam kenarlı 4×4 süzgeç (dav1d `cdef_filter4_*_edged_8bpc` hesabı): 8 dolgu satırı
 /// (64 bayt) dört yazmaçta tutulur, her komşu tek `tbl` ile alınır; bellek tamponu yoktur.
-#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "neon")]
 fn tam8_w4x4<const PRI: bool, const SEC: bool>(
     dst: &mut [u8],
@@ -1238,13 +1283,10 @@ fn tam8_w4x4<const PRI: bool, const SEC: bool>(
     left: &[u8],
     top: &[u8],
     bottom: &[u8],
-    dir: usize,
-    pri: u8,
-    sec: u8,
-    pri_shift: u32,
-    sec_shift: u32,
+    guc: T8Guc,
 ) {
     const H: usize = 4;
+    let (pri, sec, dir) = (guc.pri, guc.sec, usize::from(guc.dir & 7));
     // Satırlar (`H + 4` adet, 8 bayt): 0–1 üst, 2..H+2 sol + dst + sağ, H+2.. alt. dst
     // satırı dav1d `padding4_edged` gibi 4 + 2 bayt okunur (önceki 4 baytlık `dst`
     // depolarıyla hizalı; depodan yüklemeye aktarım bozulmaz).
@@ -1284,8 +1326,8 @@ fn tam8_w4x4<const PRI: bool, const SEC: bool>(
     let pri_taps = [vdupq_n_u8(pri_tap0), vdupq_n_u8((pri_tap0 & 3) | 2)];
     let pri_esik = vdupq_n_u8(pri);
     let sec_esik = vdupq_n_u8(sec);
-    let pri_kay = vdupq_n_s8(-(pri_shift as i8));
-    let sec_kay = vdupq_n_s8(-(sec_shift as i8));
+    let pri_kay = vdupq_n_s8(-(guc.pri_kay as i8));
+    let sec_kay = vdupq_n_s8(-(guc.sec_kay as i8));
 
     let o = {
         let al = |i: uint8x16_t| vqtbl4q_u8(tablo, i);
@@ -1354,7 +1396,6 @@ fn t4_dortlu(w: &[u8; T4_PENCERE], i: usize) -> uint8x16_t {
 /// 8 bpc tam kenarlı 4×8 süzgeç (dav1d `cdef_padding4_edged` + `cdef_filter4_*_edged_8bpc`):
 /// vektör başına 4 satır, satırlar 8 baytlık bellek tamponunda (4×8\'de 12 satır `tbl` için
 /// yazmaç baskısı yaratır).
-#[allow(clippy::too_many_arguments)]
 #[target_feature(enable = "neon")]
 fn tam8_w4x8<const PRI: bool, const SEC: bool>(
     dst: &mut [u8],
@@ -1362,13 +1403,10 @@ fn tam8_w4x8<const PRI: bool, const SEC: bool>(
     left: &[u8],
     top: &[u8],
     bottom: &[u8],
-    dir: usize,
-    pri: u8,
-    sec: u8,
-    pri_shift: u32,
-    sec_shift: u32,
+    guc: T8Guc,
 ) {
     const H: usize = 8;
+    let (pri, sec, dir) = (guc.pri, guc.sec, usize::from(guc.dir & 7));
     // Satır 0–1 üst, 2..H+2 sol + dst + sağ, H+2..H+4 alt: her satır tek 8 baytlık yazımla
     // tam üstüne yazılır. Sıfır kalanlar: kuyruk satırı ve `H = 4`'te 9–11 (yalnız atılan
     // kulvarlara ya da kullanılmayan pencere sonuna düşer).
@@ -1409,8 +1447,8 @@ fn tam8_w4x8<const PRI: bool, const SEC: bool>(
     let pri_taps = [vdupq_n_u8(pri_tap0), vdupq_n_u8((pri_tap0 & 3) | 2)];
     let pri_esik = vdupq_n_u8(pri);
     let sec_esik = vdupq_n_u8(sec);
-    let pri_kay = vdupq_n_s8(-(pri_shift as i8));
-    let sec_kay = vdupq_n_s8(-(sec_shift as i8));
+    let pri_kay = vdupq_n_s8(-(guc.pri_kay as i8));
+    let sec_kay = vdupq_n_s8(-(guc.sec_kay as i8));
 
     for g in 0..H / 4 {
         let i = 4 * g * T4_ADIM;
@@ -1454,7 +1492,6 @@ fn tam8_w4x8<const PRI: bool, const SEC: bool>(
 }
 
 /// 4×H tam kenarlı yol seçimi: 4×4 `tbl`, 4×8 bellek tamponu.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 #[target_feature(enable = "neon")]
 fn tam8_w4_sec<const H: usize, const PRI: bool, const SEC: bool>(
@@ -1463,20 +1500,12 @@ fn tam8_w4_sec<const H: usize, const PRI: bool, const SEC: bool>(
     left: &[u8],
     top: &[u8],
     bottom: &[u8],
-    dir: usize,
-    pri: u8,
-    sec: u8,
-    pri_shift: u32,
-    sec_shift: u32,
+    guc: T8Guc,
 ) {
     if H == 4 {
-        tam8_w4x4::<PRI, SEC>(
-            dst, stride, left, top, bottom, dir, pri, sec, pri_shift, sec_shift,
-        );
+        tam8_w4x4::<PRI, SEC>(dst, stride, left, top, bottom, guc);
     } else {
-        tam8_w4x8::<PRI, SEC>(
-            dst, stride, left, top, bottom, dir, pri, sec, pri_shift, sec_shift,
-        );
+        tam8_w4x8::<PRI, SEC>(dst, stride, left, top, bottom, guc);
     }
 }
 
@@ -1492,23 +1521,32 @@ pub(super) fn tam8_dagit<const W: usize, const H: usize>(
     bottom: &[u8],
     params: CdefFilterParams,
 ) {
-    let (p, q) = (params.pri_strength, params.sec_strength);
-    let dir = usize::from(params.dir & 7);
-    let damping = u32::from(params.damping);
-    // `damping − ulog2(güç)`, alttan 0'a kırpılmış (`damping ≤ 6` olduğundan üst sınır gerekmez;
-    // `ulog2 = 31 − clz`, `g | 1` ile `ulog2(0) = 0`; kullanılmayan dalın kaydırması).
-    let kay = |g: u8| damping.saturating_sub(31 - (u32::from(g) | 1).leading_zeros());
-    let (ps, ss) = (kay(p), kay(q));
+    let guc = T8Guc::yeni(params.pri_strength, params.sec_strength, params.damping);
+    tam8_guc::<W, H>(dst, stride, left, top, bottom, guc.yonlu(params.dir));
+}
+
+/// [`tam8_dagit`]'in kurulumu hazır biçimi: yalnız pri / sec dalı. Süper blok döngüsü
+/// doğrudan buraya girer; koşullar aynıdır.
+#[inline]
+#[target_feature(enable = "neon")]
+pub(super) fn tam8_guc<const W: usize, const H: usize>(
+    dst: &mut [u8],
+    stride: usize,
+    left: &[u8],
+    top: &[u8],
+    bottom: &[u8],
+    guc: T8Guc,
+) {
     macro_rules! yol {
         ($pri:literal, $sec:literal) => {
             if W == 8 {
-                tam8_w8::<$pri, $sec>(dst, stride, left, top, bottom, dir, p, q, ps, ss)
+                tam8_w8::<$pri, $sec>(dst, stride, left, top, bottom, guc)
             } else {
-                tam8_w4_sec::<H, $pri, $sec>(dst, stride, left, top, bottom, dir, p, q, ps, ss)
+                tam8_w4_sec::<H, $pri, $sec>(dst, stride, left, top, bottom, guc)
             }
         };
     }
-    match (p != 0, q != 0) {
+    match (guc.pri != 0, guc.sec != 0) {
         (true, true) => yol!(true, true),
         (true, false) => yol!(true, false),
         (false, true) => yol!(false, true),
