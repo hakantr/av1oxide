@@ -3133,14 +3133,15 @@ impl Decoder {
                                 ));
                             };
                             let t0 = crate::decode::zaman::simdi();
-                            let Some(rf) = promise.wait_early_with_help(&cancel_worker, &pool_w)
+                            let Some((rf, kesin)) =
+                                promise.wait_early_with_help(&cancel_worker, &pool_w)
                             else {
                                 return Err(Error::Unsupported(
                                     "referans çözülmedi: inter referans",
                                 ));
                             };
                             crate::decode::zaman::bekleme("bekle_slot", rf.origin_task_id, 0, t0);
-                            if !promise.is_done_nonblocking() {
+                            if !kesin {
                                 bekleyen_yuvalar.push(Arc::clone(&promise));
                             }
                             let mut input_refs = task_worker.input_refs.lock();
@@ -3161,13 +3162,15 @@ impl Decoder {
                             ));
                         };
                         let t0 = crate::decode::zaman::simdi();
-                        let Some(rf) = promise.wait_early_with_help(&cancel_worker, &pool_w) else {
+                        let Some((rf, kesin)) =
+                            promise.wait_early_with_help(&cancel_worker, &pool_w)
+                        else {
                             return Err(Error::Unsupported(
                                 "referans çözülmedi: primary_ref_frame",
                             ));
                         };
                         crate::decode::zaman::bekleme("bekle_slot", rf.origin_task_id, 1, t0);
-                        if !promise.is_done_nonblocking() {
+                        if !kesin {
                             bekleyen_yuvalar.push(Arc::clone(&promise));
                         }
                         let mut input_refs = task_worker.input_refs.lock();
@@ -6277,6 +6280,35 @@ mod tests {
         assert!(dec.has_ref_slot_prealloc_id(7));
         slot.mark_failed();
         assert!(!dec.has_ref_slot_prealloc_id(7));
+    }
+
+    /// Erken iskeletin kesinleşmediği bilgisi referansla aynı kilitte gelir: kare, bütün hücreleri
+    /// tamamlandıktan sonra hata verse de bağımlısı yuvanın son durumuna bakmak zorundadır.
+    #[test]
+    fn erken_alinan_referans_kesinlesmemis_sayilir() {
+        use crate::thread::FrameSlot;
+        use alloc::sync::Arc;
+        use core::sync::atomic::AtomicBool;
+
+        let mut dec = Decoder::new(Config {
+            n_threads: 1,
+            max_frame_delay: 1,
+            ..Config::default()
+        })
+        .unwrap();
+        dec.send_packet(&Packet::new(T35_PKT_1X1)).unwrap();
+        let rf = dec.pixel_refs[0].clone().expect("anahtar kare referansı");
+        let iptal = AtomicBool::new(false);
+        let slot = FrameSlot::pending(rf.pic.width, rf.pic.height, rf.chroma, rf.bd, 0);
+        slot.publish_early(Arc::clone(&rf));
+        assert!(matches!(slot.wait_early(&iptal), Some((_, false))));
+        slot.mark_failed();
+        assert!(slot.wait(&iptal).is_none());
+        assert!(slot.wait_early(&iptal).is_none());
+        assert!(matches!(
+            FrameSlot::ready(rf).wait_early(&iptal),
+            Some((_, true))
+        ));
     }
 
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]

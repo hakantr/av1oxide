@@ -548,7 +548,11 @@ impl FrameSlot {
     /// Referans iskeleti (ya da tamamlanmış kare) yayınlanana dek bekler; `Early` ve `Ready`
     /// ikisi de döner. Dönen `RefFrame`in piksel/tmvs/CDF/segmap hücreleri ilerlemelidir;
     /// okuyucular onların kendi satır beklemelerini kullanır.
-    pub(crate) fn wait_early(&self, cancelled: &AtomicBool) -> Option<Arc<RefFrame>> {
+    ///
+    /// İkinci değer karenin kesinleşip kesinleşmediğidir (`Ready`). Referansla **aynı kilitte** okunur:
+    /// ayrı bir sorguda referans arada hata verip `Failed` olabilir ve `false` alan çağıran, sonucunu
+    /// bekleyeceği yuvayı bitmiş sanırdı. `false` ise çağıran kendi sonunda [`Self::wait`] ile bakar.
+    pub(crate) fn wait_early(&self, cancelled: &AtomicBool) -> Option<(Arc<RefFrame>, bool)> {
         let mut st = self.state.lock();
         loop {
             // ORDERING: İptal bayrağı (`Release`) gözlemi.
@@ -556,7 +560,8 @@ impl FrameSlot {
                 return None;
             }
             match &*st {
-                SlotState::Ready(rf) | SlotState::Early(rf) => return Some(Arc::clone(rf)),
+                SlotState::Ready(rf) => return Some((Arc::clone(rf), true)),
+                SlotState::Early(rf) => return Some((Arc::clone(rf), false)),
                 SlotState::Failed => return None,
                 SlotState::Pending => {
                     st = self.cv.wait(st);
@@ -570,7 +575,7 @@ impl FrameSlot {
         &self,
         cancelled: &AtomicBool,
         pool: &WorkerPool,
-    ) -> Option<Arc<RefFrame>> {
+    ) -> Option<(Arc<RefFrame>, bool)> {
         if self.chroma == ChromaFormat::C444 {
             let hazir = || {
                 matches!(
