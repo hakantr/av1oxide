@@ -139,6 +139,8 @@ pub mod mc_warp_avx512;
 pub mod mc_warp_sse41;
 pub mod mc_warp_ssse3;
 mod mem;
+#[cfg(feature = "std")]
+pub(crate) use mem::satirlari_getir;
 pub mod msac;
 pub mod msac_avx2;
 pub mod pal;

@@ -35,6 +35,33 @@ use core::arch::x86_64::{
     _mm256_srli_epi32, _mm256_srlv_epi32, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
     _mm512_and_si512, _mm512_i32gather_epi32, _mm512_set1_epi32, _mm512_srli_epi32,
 };
+#[cfg(feature = "std")]
+use core::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+
+/// `d[o..]`deki `h` satırın (adım `stride`) ilk `n` baytını L1'e önceden getirir. Yalnız ipucudur:
+/// bellek içeriği değişmez, `d` dışına düşen adresler atlanır. Tek kullanan süper blok döngüsü yalnız
+/// `std` ile derlenir.
+#[cfg(feature = "std")]
+#[inline]
+pub(crate) fn satirlari_getir(d: &[u8], o: usize, stride: usize, n: usize, h: usize) {
+    // SAFETY: (1) ISA: gövde yalnız SSE ister, SSE x86_64 temel özelliğidir.
+    // (2) sınır: gövde belleğe erişmez (`prefetcht0` ipucudur); adresler ayrıca `d` içinden alınır.
+    // (3) hizalama/takma ad: hizalama koşulu yoktur, `d` paylaşımlı ödünç alınmıştır.
+    unsafe { satirlari_getir_sse(d, o, stride, n, h) }
+}
+
+#[cfg(feature = "std")]
+#[target_feature(enable = "sse")]
+fn satirlari_getir_sse(d: &[u8], o: usize, stride: usize, n: usize, h: usize) {
+    for r in 0..h {
+        let Some(s) = d.get(o + r * stride..) else {
+            return;
+        };
+        for c in s[..n.min(s.len())].chunks(64) {
+            _mm_prefetch::<{ _MM_HINT_T0 }>(c.as_ptr().cast());
+        }
+    }
+}
 
 /// `s[at .. at + N]`'i sabit boyutlu diziye ayırır; aşımda panik.
 #[inline(always)]
@@ -989,6 +1016,25 @@ pub fn olcekleme16_dogrudan_256<const MASK: u32, const N: usize>(
 #[cfg(all(test, feature = "std"))]
 mod tests {
     use super::{chunk, chunk_mut};
+
+    /// Getirme yalnız ipucudur: tampon sonunu aşan satır, genişlik ve başlangıçlar panik vermez.
+    #[test]
+    fn satirlari_getir_sinir_disini_atlar() {
+        let d = [7u8; 1000];
+        for (o, stride, n, h) in [
+            (0, 100, 100, 10),
+            (0, 100, 100, 11),
+            (950, 100, 100, 4),
+            (1000, 64, 64, 1),
+            (5000, 64, 64, 2),
+            (0, 0, 64, 3),
+            (0, 100, 0, 3),
+            (0, 100, 64, 0),
+        ] {
+            super::satirlari_getir(&d, o, stride, n, h);
+        }
+        assert_eq!(d, [7u8; 1000]);
+    }
 
     /// Dizi ayırma sınırda döner, aşımda panik verir (bellek dışına erişim
     /// yok). Intrinsic yardımcıları güvenli `#[target_feature]` işlevleridir;

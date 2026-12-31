@@ -77,6 +77,11 @@ use core::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 /// −%22, 10 bit 4K −%1,1 / −%2,5; 8 bit 4K nötr ya da +%0,2, daha küçükte +%0,2..1,5.
 /// Eşik 8 bit 4:2:0 4K (12,4–13,4 MB) ile 10 bit 4:2:0 3840 × 2160 (24,9 MB) arasındadır.
 const IC_ICE_ESIK_BAYT: usize = 20_000_000;
+/// Hedef satırlarının önceden getirildiği en küçük luma düzlemi (bayt): 8 bit 4K (8,3 MB) son düzey
+/// önbellekte kaldığından getirme yalnız yüktür, 10 bit 4K (16,6 MB) ve 8K'da süreyi kısaltır.
+/// Karo şeridine çözülen (çok iş parçacıklı) düzende şerit bu boya ulaşmaz.
+#[cfg(target_arch = "x86_64")]
+const HEDEF_GETIR_LUMA_BAYT: usize = 12_000_000;
 /// Bundan az pikselli kare eşiğe hiçbir biçimde ulaşamaz: piksel başına en çok altı bayt vardır
 /// (iki baytlık üç düzlem, 4:4:4).
 const ON_ELEME_PIKSEL: usize = IC_ICE_ESIK_BAYT / 6;
@@ -333,6 +338,33 @@ impl<'a> Dec<'a> {
         r
     }
 
+    /// Sıradaki süper bloğun hedef satırlarını (üç düzlem) L1'e önceden getirir: kare önbellekten
+    /// büyükken yazılacak satırlar bellektedir ve kısa blokların ilk dokunuşları art arda beklenir.
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    fn hedefi_getir(&self, col_end: usize) {
+        let bx = self.bx + self.sb_step;
+        if bx >= col_end {
+            return;
+        }
+        let en = self.sb_step.min(col_end - bx) * 4;
+        let boy = (self.sb_step * 4).min(self.pic.height.saturating_sub(self.by * 4));
+        for p in 0..if self.pic.has_chroma { 3 } else { 1 } {
+            let (sh, sv) = if p == 0 {
+                (0, 0)
+            } else {
+                (self.pic.ss_hor, self.pic.ss_ver)
+            };
+            crate::dsp::x86::satirlari_getir(
+                &self.pic.data[p],
+                self.pic.off(p, (bx * 4) >> sh, (self.by * 4) >> sv),
+                self.pic.stride[p],
+                (en >> sh) * self.pic.bpp,
+                boy >> sv,
+            );
+        }
+    }
+
     fn karo_sb_satiri_ic(&mut self, kd: &mut KaroDurumu, msac: &mut MsacContext<'_>) -> Result<()> {
         let sby = kd.sby;
         let root_bl = if self.sb128 { BL_128X128 } else { BL_64X64 };
@@ -342,6 +374,8 @@ impl<'a> Dec<'a> {
         reset_context(&mut self.blocks.left, keyframe);
         self.blocks.left_pal = [[[0u16; 8]; 3]; 32];
         self.blocks.left_pal_uv_sz = [0u8; 32];
+        #[cfg(target_arch = "x86_64")]
+        let buyuk = self.pic.data[0].len() >= HEDEF_GETIR_LUMA_BAYT;
         let mut bx = kd.col_start;
         while bx < kd.col_end {
             self.bx = bx;
@@ -356,6 +390,10 @@ impl<'a> Dec<'a> {
                     self.sb_step,
                     &mut self.lr_counts,
                 );
+            }
+            #[cfg(target_arch = "x86_64")]
+            if buyuk {
+                self.hedefi_getir(kd.col_end);
             }
             let node = edge_trees()[usize::from(!self.sb128)].root();
             self.decode_sb(msac, &mut kd.cdf, root_bl, node)?;
