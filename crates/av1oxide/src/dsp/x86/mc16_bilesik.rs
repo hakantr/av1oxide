@@ -41,7 +41,9 @@
 #![allow(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mem::{chunk, chunk_mut, load_i16x16, load_u8x16, store_u8x8, store_u8x16, store_u8x32};
+use super::mem::{
+    PencereMut, chunk, chunk_mut, load_i16x16, load_u8x16, store_u8x8, store_u8x16, store_u8x32,
+};
 use crate::cpu::Avx2Token;
 use crate::dsp::mc::{AvgFn, MaskFn, WAvgFn, WMaskFn, bilesik16_sozlesmesi, skaler_devri_say};
 use crate::dsp::scalar::mc as scalar;
@@ -115,14 +117,14 @@ fn bitir(lo: __m256i, hi: __m256i, s: &Sabit<'_>) -> __m256i {
     _mm256_min_epu16(_mm256_packus_epi32(lo, hi), s.max)
 }
 
-/// Öğe ofseti `o`'dan 16 öğenin sonucu.
+/// 16 öğenin sonucu: `a`, `b` girdi öğeleri, `m` maske baytları (yalnız `MASK`).
 #[target_feature(enable = "avx2")]
 #[inline]
-fn hesap16<const OP: u8>(s: &Sabit<'_>, o: usize) -> __m256i {
-    let a = load_i16x16(chunk(s.t1, o));
-    let b = load_i16x16(chunk(s.t2, o));
+fn hesap16<const OP: u8>(s: &Sabit<'_>, a: &[i16; 16], b: &[i16; 16], m: &[u8; 16]) -> __m256i {
+    let a = load_i16x16(a);
+    let b = load_i16x16(b);
     let (klo, khi) = if OP == MASK {
-        let m = _mm256_cvtepu8_epi16(load_u8x16(chunk(s.mask, o)));
+        let m = _mm256_cvtepu8_epi16(load_u8x16(m));
         let n = _mm256_sub_epi16(_mm256_set1_epi16(64), m);
         (_mm256_unpacklo_epi16(m, n), _mm256_unpackhi_epi16(m, n))
     } else {
@@ -156,13 +158,49 @@ fn sakla16<const W: usize>(dst: &mut [u8], ds: usize, o: usize, p: __m256i) {
     }
 }
 
-/// `avg` / `w_avg` / `mask` gövdesi: `W` sütun, `n = W·h` öğe.
+/// `avg` / `w_avg` / `mask` gövdesi: `W ≤ 8` sütun, `n = W·h` öğe.
 #[target_feature(enable = "avx2")]
 fn bidir<const OP: u8, const W: usize>(dst: &mut [u8], ds: usize, n: usize, s: &Sabit<'_>) {
     let mut o = 0;
     while o < n {
-        sakla16::<W>(dst, ds, o, hesap16::<OP>(s, o));
+        let m = if OP == MASK {
+            chunk(s.mask, o)
+        } else {
+            &[0; 16]
+        };
+        let v = hesap16::<OP>(s, chunk(s.t1, o), chunk(s.t2, o), m);
+        sakla16::<W>(dst, ds, o, v);
         o += 16;
+    }
+}
+
+/// [`bidir`]'in `W ≥ 16` (`B = 2·W` bayt) gövdesi: girdi dilimleri ve hedef penceresi bir kez
+/// denetlenir (döngü belleğe bağlıdır; 16 öğede bir denetim aynı anda bekleyen ıska sayısını
+/// düşürüyordu).
+#[target_feature(enable = "avx2")]
+fn bidir_genis<const OP: u8, const W: usize, const B: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    n: usize,
+    s: &Sabit<'_>,
+) {
+    let t1 = s.t1[..n].as_chunks::<16>().0;
+    let t2 = s.t2[..n].as_chunks::<16>().0;
+    let mask: &[[u8; 16]] = if OP == MASK {
+        s.mask[..n].as_chunks::<16>().0
+    } else {
+        &[]
+    };
+    let mut dw = PencereMut::yeni(dst, 0, ds, n / W, B).expect("bidir: hedef dilim dışında");
+    let mut im = dw.imlec::<B>(0);
+    let mut i = 0;
+    for (a, b) in t1.chunks_exact(W / 16).zip(t2.chunks_exact(W / 16)) {
+        let [d] = im.satirlar_mut::<1, B>();
+        for x in 0..W / 16 {
+            let m = if OP == MASK { &mask[i + x] } else { &[0; 16] };
+            store_u8x32(chunk_mut(d, 32 * x), hesap16::<OP>(s, &a[x], &b[x], m));
+        }
+        i += W / 16;
     }
 }
 
@@ -173,10 +211,10 @@ fn bidir_w<const OP: u8>(dst: &mut [u8], ds: usize, w: usize, h: usize, s: &Sabi
     match w {
         4 => bidir::<OP, 4>(dst, ds, n, s),
         8 => bidir::<OP, 8>(dst, ds, n, s),
-        16 => bidir::<OP, 16>(dst, ds, n, s),
-        32 => bidir::<OP, 32>(dst, ds, n, s),
-        64 => bidir::<OP, 64>(dst, ds, n, s),
-        _ => bidir::<OP, 128>(dst, ds, n, s),
+        16 => bidir_genis::<OP, 16, 32>(dst, ds, n, s),
+        32 => bidir_genis::<OP, 32, 64>(dst, ds, n, s),
+        64 => bidir_genis::<OP, 64, 128>(dst, ds, n, s),
+        _ => bidir_genis::<OP, 128, 256>(dst, ds, n, s),
     }
 }
 

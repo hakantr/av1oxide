@@ -49,8 +49,8 @@
 
 use super::mc::{BILIN, filtre_satiri, prep_skaler, put_skaler};
 use super::mem::{
-    chunk, chunk_mut, kopya_satirlar, load_u8x16, load_u8x32, store_i16x8, store_i16x16,
-    store_u8x4, store_u8x8, store_u8x16,
+    PencereMut, chunk, chunk_mut, kopya_satirlar, load_u8x16, load_u8x32, store_i16x8,
+    store_i16x16, store_u8x4, store_u8x8, store_u8x16, store_u8x32,
 };
 use crate::cpu::Avx2Token;
 use crate::dsp::mc::{McPrepFn, McPutFn, simd16_sozlesmesi, skaler_devri_say};
@@ -61,9 +61,9 @@ use core::arch::x86_64::{
     _mm_srli_si128, _mm_sub_epi16, _mm256_add_epi32, _mm256_blend_epi16,
     _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128,
     _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_madd_epi16, _mm256_max_epi16,
-    _mm256_min_epi16, _mm256_min_epu16, _mm256_packs_epi32, _mm256_packus_epi32,
-    _mm256_permute2x128_si256, _mm256_set1_epi16, _mm256_set1_epi32, _mm256_setr_epi8,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32, _mm256_sll_epi16,
+    _mm256_min_epi16, _mm256_min_epu16, _mm256_mullo_epi16, _mm256_packs_epi32,
+    _mm256_packus_epi32, _mm256_permute2x128_si256, _mm256_set1_epi16, _mm256_set1_epi32,
+    _mm256_setr_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_shuffle_epi32,
     _mm256_slli_epi32, _mm256_srai_epi32, _mm256_srli_epi32, _mm256_sub_epi16,
     _mm256_unpackhi_epi16, _mm256_unpacklo_epi16,
 };
@@ -542,38 +542,60 @@ fn kopya<const PREP: bool>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, 
         // put: genişlik dalı satır döngüsünün dışında (`kopya_put`).
         return kopya_put(hd, src, ss, w, h);
     }
+    match w {
+        16 => return kopya_prep_w::<16, 32>(hd.tmp, src, ss, h, ib),
+        32 => return kopya_prep_w::<32, 64>(hd.tmp, src, ss, h, ib),
+        64 => return kopya_prep_w::<64, 128>(hd.tmp, src, ss, h, ib),
+        128 => return kopya_prep_w::<128, 256>(hd.tmp, src, ss, h, ib),
+        _ => {}
+    }
     let ibv = _mm_cvtsi32_si128(ib);
+    let b8 = _mm_set1_epi16(PREP_BIAS as i16);
     for y in 0..h {
         let s0 = (y + 3) * ss + 6;
-        {
-            let bias = _mm256_set1_epi16(PREP_BIAS as i16);
-            let o = y * w;
-            if w >= 16 {
-                let mut x = 0;
-                while x < w {
-                    let v = _mm256_sll_epi16(load_u8x32(chunk(src, s0 + 2 * x)), ibv);
-                    store_i16x16(chunk_mut(hd.tmp, o + x), _mm256_sub_epi16(v, bias));
-                    x += 16;
-                }
-            } else {
-                let b8 = _mm_set1_epi16(PREP_BIAS as i16);
-                let v = _mm_sub_epi16(_mm_sll_epi16(load_u8x16(chunk(src, s0)), ibv), b8);
-                match w {
-                    8 => store_i16x8(chunk_mut(hd.tmp, o), v),
-                    4 => {
-                        let b = _mm_cvtsi128_si64(v).to_le_bytes();
-                        for (k, t) in hd.tmp[o..o + 4].iter_mut().enumerate() {
-                            *t = i16::from_le_bytes([b[2 * k], b[2 * k + 1]]);
-                        }
-                    }
-                    _ => {
-                        let b = _mm_cvtsi128_si32(v).to_le_bytes();
-                        hd.tmp[o] = i16::from_le_bytes([b[0], b[1]]);
-                        hd.tmp[o + 1] = i16::from_le_bytes([b[2], b[3]]);
-                    }
+        let o = y * w;
+        let v = _mm_sub_epi16(_mm_sll_epi16(load_u8x16(chunk(src, s0)), ibv), b8);
+        match w {
+            8 => store_i16x8(chunk_mut(hd.tmp, o), v),
+            4 => {
+                let b = _mm_cvtsi128_si64(v).to_le_bytes();
+                for (k, t) in hd.tmp[o..o + 4].iter_mut().enumerate() {
+                    *t = i16::from_le_bytes([b[2 * k], b[2 * k + 1]]);
                 }
             }
+            _ => {
+                let b = _mm_cvtsi128_si32(v).to_le_bytes();
+                hd.tmp[o] = i16::from_le_bytes([b[0], b[1]]);
+                hd.tmp[o + 1] = i16::from_le_bytes([b[2], b[3]]);
+            }
         }
+    }
+}
+
+/// `prep` kopyası, `W ≥ 16` sütun (`B = 2·W` bayt) × 2 satır adımı; sınır denetimi satır çiftinde
+/// birdir (döngü belleğe bağlıdır, bkz. AVX-512 gövdesi).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn kopya_prep_w<const W: usize, const B: usize>(
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    ib: i32,
+) {
+    let kat = _mm256_set1_epi16(1 << ib);
+    let bias = _mm256_set1_epi16(PREP_BIAS as i16);
+    let mut o = 3 * ss + 6;
+    for t in tmp[..W * h].chunks_exact_mut(2 * W) {
+        let (a, b) = satir_cifti::<B>(src, o, ss);
+        let (ta, tb) = t.split_at_mut(W);
+        for (t, s) in [(ta, a), (tb, b)] {
+            for x in (0..W).step_by(16) {
+                let v = _mm256_mullo_epi16(load_u8x32(chunk(s, 2 * x)), kat);
+                store_i16x16(chunk_mut(t, x), _mm256_sub_epi16(v, bias));
+            }
+        }
+        o += 2 * ss;
     }
 }
 
@@ -584,10 +606,10 @@ fn kopya_put(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize) {
         2 => kopya_put_b::<4>(hd, src, ss, h),
         4 => kopya_put_b::<8>(hd, src, ss, h),
         8 => kopya_put_b::<16>(hd, src, ss, h),
-        16 => kopya_put_b::<32>(hd, src, ss, h),
-        32 => kopya_put_b::<64>(hd, src, ss, h),
-        64 => kopya_put_b::<128>(hd, src, ss, h),
-        _ => kopya_put_b::<256>(hd, src, ss, h),
+        16 => kopya_put_genis::<32>(hd, src, ss, h),
+        32 => kopya_put_genis::<64>(hd, src, ss, h),
+        64 => kopya_put_genis::<128>(hd, src, ss, h),
+        _ => kopya_put_genis::<256>(hd, src, ss, h),
     }
 }
 
@@ -595,6 +617,26 @@ fn kopya_put(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize) {
 #[inline]
 fn kopya_put_b<const B: usize>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, h: usize) {
     kopya_satirlar::<B>(hd.dst, hd.ds, src, 3 * ss + 6, ss, h);
+}
+
+/// `B ≥ 32` bayt × 2 satır adımı, 32 baytlık yazmaçlarla ([`kopya_satirlar`] satır dışı derlendiğinde
+/// temel hedefin 16 baytlık yazmaçlarını kullanır).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn kopya_put_genis<const B: usize>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, h: usize) {
+    let mut dw = PencereMut::yeni(hd.dst, 0, hd.ds, h, B).expect("kopya: hedef dışında");
+    let mut im = dw.imlec::<B>(0);
+    let mut o = 3 * ss + 6;
+    for _ in (0..h).step_by(2) {
+        let (a, b) = satir_cifti::<B>(src, o, ss);
+        let [da, db] = im.satirlar_mut::<2, B>();
+        for (d, s) in [(da, a), (db, b)] {
+            for x in (0..B).step_by(32) {
+                store_u8x32(chunk_mut(d, x), load_u8x32(chunk(s, x)));
+            }
+        }
+        o += 2 * ss;
+    }
 }
 
 /// Yalnız yatay, `w ≥ 8`: 8 sütunluk şerit × 2 satır; dolgu satırı `y + 3`.
@@ -917,7 +959,7 @@ pub(super) fn put16_giris_icl<const FH: usize, const FV: usize>(
     unsafe {
         // Her dal `Hedef`'ini kendisi kurar: dar dalda yapı yazmaçlarda kalır
         // (AVX2 girişiyle aynı kod; ortak kurulum dar dalda yığına yazılıyordu).
-        if w < 16 || (mx == 0 && my == 0) {
+        if w < 16 || (w < 32 && mx == 0 && my == 0) {
             let mut hd = Hedef {
                 dst,
                 ds: dst_stride,
@@ -999,7 +1041,7 @@ pub(crate) fn put16_dogrudan_onayli(
                     ds: dst_stride,
                     tmp: &mut [],
                 };
-                if w < 16 || (mx == 0 && my == 0) {
+                if w < 16 || (w < 32 && mx == 0 && my == 0) {
                     govde::<false>(&mut hd, src, src_stride, w, h, FH, FV, mx, my, bitdepth_max);
                 } else {
                     super::mc16_avx512::govde::<false>(

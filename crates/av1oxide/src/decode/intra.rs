@@ -10499,8 +10499,8 @@ impl<'a> Dec<'a> {
         // Geniş blokta kopyayı da aşağıdaki doğrudan AVX-512 çekirdeği yapar: buradaki kopya temel
         // hedefin 16 baytlık yazmaçlarıyla derlenir.
         let genis_cekirdek = ICL
-            && g.kaynak8
             && pw >= 32
+            && (g.kaynak8 | g.kaynak16)
             && ((dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h));
         if let McOut::Pic { plane: dp, x, y } = *out
             && !genis_cekirdek
@@ -11061,9 +11061,9 @@ impl<'a> Dec<'a> {
         let (d1, d2) = (g.data, self.mc_geo[ref_idx][2].data);
         let (off1, off2) = (self.pic.off(1, x, y), self.pic.off(2, x, y));
         // Geniş blokta kopyayı da doğrudan AVX-512 çekirdeği yapar (bkz. [`Self::mc_sik`]).
-        let genis_cekirdek = self.bdsp.mc_paketli8().is_some()
-            && g.kaynak8
-            && pw >= 32
+        let genis_cekirdek = pw >= 32
+            && ((self.bdsp.mc_paketli8().is_some() && g.kaynak8)
+                || (self.bdsp.mc_paketli16().is_some() && g.kaynak16))
             && ((dx >= 3) & (dy >= 3) & (dx + pwi + 4 <= g.w) & (dy + phi + 4 <= g.h));
         if !genis_cekirdek
             && (mx_put | my_put) == 0

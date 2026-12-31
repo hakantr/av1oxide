@@ -5,8 +5,8 @@
 //!
 //! AVX2 gövdesinin sözleşmesi ([`super::mc16`]): girişte O(1)
 //! [`crate::dsp::mc::simd16_sozlesmesi`]; sözleşme dışı girdi skalere devreder
-//! ve sayılır. Aynı giriş, aynı denetimden sonra `w < 16` bloklarını, `put` kopyasını ve
-//! `w = 16` `prep` kopyasını AVX2 gövdesine verir. `w ≥ 16` şeritleri satır başına 24 piksel okur
+//! ve sayılır. Aynı giriş, aynı denetimden sonra `w < 16` bloklarını ve `w = 16` kopyalarını
+//! AVX2 gövdesine verir. `w ≥ 16` şeritleri satır başına 24 piksel okur
 //! (bölgeden bir piksel fazla: 2 bayt ≤ `MC_KUYRUK`; çıktıya karışmaz); yazma yalnız `h` satır
 //! × `w` piksel.
 //!
@@ -27,7 +27,8 @@
 use super::mc::BILIN;
 use super::mc16::{self as avx2, Hedef, Is, Tap, katsayi, satir_cifti};
 use super::mem::{
-    chunk, chunk_mut, load_u8x32, load_u8x64, store_i16x16, store_i16x32, store_u8x32,
+    PencereMut, chunk, chunk_mut, load_u8x32, load_u8x64, store_i16x16, store_i16x32, store_u8x32,
+    store_u8x64,
 };
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Filter2d, McPrepFn, McPutFn};
@@ -66,8 +67,7 @@ pub(super) fn govde<const PREP: bool>(
     let on_iki = bitdepth_max == 4095;
     let ib = if on_iki { 2 } else { 4 };
     if mx == 0 && my == 0 {
-        debug_assert!(PREP, "`put` kopyası AVX2 gövdesindedir");
-        return kopya(hd, src, ss, w, h, ib);
+        return kopya::<PREP>(hd, src, ss, w, h, ib);
     }
     // Katsayılar kaydırmayı bayt sınırına getirecek biçimde ölçeklenir: ara geçiş ve tek boyutlu yollar
     // `>> 8`, iki boyutlu `put` `>> 16`. Kaydırma, birleştirme ve paketleme böylece tek `vpermt2b`dir.
@@ -325,14 +325,15 @@ fn yaz16<const PREP: bool>(hd: &mut Hedef<'_>, w: usize, x: usize, y: usize, v: 
 // Yollar (`w ≥ 16`)
 // ---------------------------------------------------------------------------
 
-/// `prep` kopyası (`(p << ib) − 8192`): genişlik dalı satır döngüsünün dışında.
+/// Kopya (`w ≥ 32`): `put` olduğu gibi, `prep` `(p << ib) − 8192`; genişlik dalı satır döngüsünün
+/// dışında.
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline(never)]
-fn kopya(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize, ib: u32) {
+fn kopya<const PREP: bool>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize, ib: u32) {
     match w {
-        32 => kopya_w::<32, 64>(hd.tmp, src, ss, h, ib),
-        64 => kopya_w::<64, 128>(hd.tmp, src, ss, h, ib),
-        _ => kopya_w::<128, 256>(hd.tmp, src, ss, h, ib),
+        32 => kopya_w::<PREP, 32, 64>(hd, src, ss, h, ib),
+        64 => kopya_w::<PREP, 64, 128>(hd, src, ss, h, ib),
+        _ => kopya_w::<PREP, 128, 256>(hd, src, ss, h, ib),
     }
 }
 
@@ -341,17 +342,32 @@ fn kopya(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize, ib: u32)
 /// aynı anda bekleyen önbellek ıskası sayısını düşürüyordu.
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline]
-fn kopya_w<const W: usize, const B: usize>(
-    tmp: &mut [i16],
+fn kopya_w<const PREP: bool, const W: usize, const B: usize>(
+    hd: &mut Hedef<'_>,
     src: &[u8],
     ss: usize,
     h: usize,
     ib: u32,
 ) {
+    let mut o = 3 * ss + 6;
+    if !PREP {
+        let mut dw = PencereMut::yeni(hd.dst, 0, hd.ds, h, B).expect("kopya: hedef dışında");
+        let mut im = dw.imlec::<B>(0);
+        for _ in (0..h).step_by(2) {
+            let (a, b) = satir_cifti::<B>(src, o, ss);
+            let [da, db] = im.satirlar_mut::<2, B>();
+            for (d, s) in [(da, a), (db, b)] {
+                for x in (0..B).step_by(64) {
+                    store_u8x64(chunk_mut(d, x), load_u8x64(chunk(s, x)));
+                }
+            }
+            o += 2 * ss;
+        }
+        return;
+    }
     let kat = _mm512_set1_epi16(1 << ib);
     let bias = _mm512_set1_epi16(PREP_BIAS as i16);
-    let mut o = 3 * ss + 6;
-    for t in tmp[..W * h].chunks_exact_mut(2 * W) {
+    for t in hd.tmp[..W * h].chunks_exact_mut(2 * W) {
         let (a, b) = satir_cifti::<B>(src, o, ss);
         let (ta, tb) = t.split_at_mut(W);
         for (t, s) in [(ta, a), (tb, b)] {

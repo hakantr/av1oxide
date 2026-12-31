@@ -58,7 +58,8 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::mem::{
-    chunk, chunk_mut, load_u8x16, store_i16x8, store_i16x16, store_u8x8, store_u8x16, store_u8x32,
+    Pencere, PencereMut, chunk, chunk_mut, load_u8x16, load_u8x32, store_i16x8, store_i16x16,
+    store_u8x8, store_u8x16, store_u8x32,
 };
 use crate::cpu::{Avx2Token, Avx512IclToken};
 use crate::dsp::mc::{
@@ -1459,35 +1460,50 @@ fn kopya_prep(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize) {
     }
 }
 
-/// Kopya yolu, `w ≥ 16` (AVX2): `put` satır başına 32 baytlık (`w = 16`'da
-/// 16) kopya, `prep` `vpmovzxbw` + `vpsllw 4` (16 piksel).
+/// Kopya yolu, `w ≥ 16` (AVX2): `put` satır başına 32 baytlık (`w = 16`'da 16) kopya, `prep`
+/// `vpmovzxbw` + `vpsllw 4` (16 piksel). Genişlik dalı satır döngüsünün dışında.
 #[target_feature(enable = "avx2")]
 fn kopya_genis<const PREP: bool>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize) {
-    let mut so = 3 * ss + 3;
+    match w {
+        16 => kopya_genis_w::<PREP, 16>(hd, src, ss, h),
+        32 => kopya_genis_w::<PREP, 32>(hd, src, ss, h),
+        64 => kopya_genis_w::<PREP, 64>(hd, src, ss, h),
+        _ => kopya_genis_w::<PREP, 128>(hd, src, ss, h),
+    }
+}
+
+/// [`kopya_genis`]'in `W` sütunluk gövdesi: pencereler bir kez denetlenir (döngü belleğe bağlıdır;
+/// araya giren denetim komutları aynı anda bekleyen önbellek ıskası sayısını düşürüyordu).
+#[target_feature(enable = "avx2")]
+#[inline]
+fn kopya_genis_w<const PREP: bool, const W: usize>(
+    hd: &mut Hedef<'_>,
+    src: &[u8],
+    ss: usize,
+    h: usize,
+) {
+    let kaynak = Pencere::yeni(src, 3 * ss + 3, ss, h, W).expect("kopya: kaynak dışında");
+    let mut im = kaynak.imlec::<W>(0);
     if PREP {
-        for y in 0..h {
-            for x in (0..w).step_by(16) {
-                let v = _mm256_cvtepu8_epi16(load_u8x16(chunk(src, so + x)));
-                store_i16x16(chunk_mut(hd.tmp, y * w + x), _mm256_slli_epi16::<4>(v));
+        for t in hd.tmp[..W * h].as_chunks_mut::<W>().0 {
+            let [s] = im.satirlar::<1, W>();
+            for x in (0..W).step_by(16) {
+                let v = _mm256_cvtepu8_epi16(load_u8x16(chunk(s, x)));
+                store_i16x16(chunk_mut(t, x), _mm256_slli_epi16::<4>(v));
             }
-            so += ss;
         }
-    } else {
-        let ds = hd.ds;
-        let mut d = 0;
-        if w == 16 {
-            for _ in 0..h {
-                *chunk_mut::<u8, 16>(hd.dst, d) = *chunk(src, so);
-                so += ss;
-                d += ds;
-            }
+        return;
+    }
+    let mut hedef = PencereMut::yeni(hd.dst, 0, hd.ds, h, W).expect("kopya: hedef dışında");
+    let mut dm = hedef.imlec::<W>(0);
+    for _ in 0..h {
+        let [s] = im.satirlar::<1, W>();
+        let [d] = dm.satirlar_mut::<1, W>();
+        if W == 16 {
+            *chunk_mut::<u8, 16>(d, 0) = *chunk(s, 0);
         } else {
-            for _ in 0..h {
-                for x in (0..w).step_by(32) {
-                    *chunk_mut::<u8, 32>(hd.dst, d + x) = *chunk(src, so + x);
-                }
-                so += ss;
-                d += ds;
+            for x in (0..W).step_by(32) {
+                store_u8x32(chunk_mut(d, x), load_u8x32(chunk(s, x)));
             }
         }
     }
