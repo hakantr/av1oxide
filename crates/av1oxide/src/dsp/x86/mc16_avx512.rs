@@ -32,12 +32,12 @@ use super::mem::{
 use crate::cpu::Avx512IclToken;
 use crate::dsp::mc::{Filter2d, McPrepFn, McPutFn};
 use core::arch::x86_64::{
-    __m256i, __m512i, _mm_cvtsi32_si128, _mm_set1_epi16, _mm256_castsi256_si128,
-    _mm256_setzero_si256, _mm512_alignr_epi8, _mm512_broadcast_i32x4, _mm512_castsi256_si512,
-    _mm512_castsi512_si256, _mm512_dpwssds_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
-    _mm512_max_epi16, _mm512_min_epi16, _mm512_permutex2var_epi8, _mm512_permutexvar_epi16,
+    __m256i, __m512i, _mm_set1_epi16, _mm256_castsi256_si128, _mm256_setzero_si256,
+    _mm512_alignr_epi8, _mm512_broadcast_i32x4, _mm512_castsi256_si512, _mm512_castsi512_si256,
+    _mm512_dpwssds_epi32, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_max_epi16,
+    _mm512_min_epi16, _mm512_mullo_epi16, _mm512_permutex2var_epi8, _mm512_permutexvar_epi16,
     _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setzero_si512, _mm512_shrdi_epi32,
-    _mm512_shuffle_epi32, _mm512_sll_epi16, _mm512_sub_epi16,
+    _mm512_shuffle_epi32, _mm512_sub_epi16,
 };
 
 /// `prep` ara değerinden çıkarılan sabit (dav1d `PREP_BIAS`, 16 bpc).
@@ -66,7 +66,8 @@ pub(super) fn govde<const PREP: bool>(
     let on_iki = bitdepth_max == 4095;
     let ib = if on_iki { 2 } else { 4 };
     if mx == 0 && my == 0 {
-        return kopya::<PREP>(hd, src, ss, w, h, ib);
+        debug_assert!(PREP, "`put` kopyası AVX2 gövdesindedir");
+        return kopya(hd, src, ss, w, h, ib);
     }
     // Katsayılar kaydırmayı bayt sınırına getirecek biçimde ölçeklenir: ara geçiş ve tek boyutlu yollar
     // `>> 8`, iki boyutlu `put` `>> 16`. Kaydırma, birleştirme ve paketleme böylece tek `vpermt2b`dir.
@@ -324,34 +325,42 @@ fn yaz16<const PREP: bool>(hd: &mut Hedef<'_>, w: usize, x: usize, y: usize, v: 
 // Yollar (`w ≥ 16`)
 // ---------------------------------------------------------------------------
 
-/// Kopya: `put` satır başına 32 baytlık parçalar, `prep` `(p << ib) − 8192` (64 bayt).
+/// `prep` kopyası (`(p << ib) − 8192`): genişlik dalı satır döngüsünün dışında.
 #[target_feature(enable = "avx512f,avx512bw")]
-fn kopya<const PREP: bool>(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize, ib: i32) {
-    let ibv = _mm_cvtsi32_si128(ib);
+#[inline(never)]
+fn kopya(hd: &mut Hedef<'_>, src: &[u8], ss: usize, w: usize, h: usize, ib: u32) {
+    match w {
+        32 => kopya_w::<32, 64>(hd.tmp, src, ss, h, ib),
+        64 => kopya_w::<64, 128>(hd.tmp, src, ss, h, ib),
+        _ => kopya_w::<128, 256>(hd.tmp, src, ss, h, ib),
+    }
+}
+
+/// `W` sütun (`B = 2·W` bayt) × 2 satır adımı. Döngü belleğe bağlıdır: sınır denetimi satır çiftinde
+/// birdir ve her yükleme komutunun adımı sabittir (`2·ss`); araya giren adres ve denetim komutları
+/// aynı anda bekleyen önbellek ıskası sayısını düşürüyordu.
+#[target_feature(enable = "avx512f,avx512bw")]
+#[inline]
+fn kopya_w<const W: usize, const B: usize>(
+    tmp: &mut [i16],
+    src: &[u8],
+    ss: usize,
+    h: usize,
+    ib: u32,
+) {
+    let kat = _mm512_set1_epi16(1 << ib);
     let bias = _mm512_set1_epi16(PREP_BIAS as i16);
-    for y in 0..h {
-        let s0 = (y + 3) * ss + 6;
-        let mut x = 0;
-        if PREP {
-            let o = y * w;
-            while x < w {
-                let v = _mm512_sll_epi16(load_u8x64(chunk(src, s0 + 2 * x)), ibv);
-                store_i16x32(chunk_mut(hd.tmp, o + x), _mm512_sub_epi16(v, bias));
-                x += 32;
-            }
-        } else {
-            // 32 baytlık parçalar (16 piksel): bellek bağlı kopyada 64 baytlık
-            // saklamalar satır başına daha çok önbellek satırı sınırı aşıyordu (P36
-            // hücre ölçümü: `w` 64/128'de AVX2'den %10 yavaş).
-            let d0 = y * hd.ds;
-            while x < w {
-                store_u8x32(
-                    chunk_mut(hd.dst, d0 + 2 * x),
-                    load_u8x32(chunk(src, s0 + 2 * x)),
-                );
-                x += 16;
+    let mut o = 3 * ss + 6;
+    for t in tmp[..W * h].chunks_exact_mut(2 * W) {
+        let (a, b) = satir_cifti::<B>(src, o, ss);
+        let (ta, tb) = t.split_at_mut(W);
+        for (t, s) in [(ta, a), (tb, b)] {
+            for x in (0..W).step_by(32) {
+                let v = _mm512_mullo_epi16(load_u8x64(chunk(s, 2 * x)), kat);
+                store_i16x32(chunk_mut(t, x), _mm512_sub_epi16(v, bias));
             }
         }
+        o += 2 * ss;
     }
 }
 

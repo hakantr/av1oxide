@@ -91,14 +91,14 @@ fn bitir(lo: __m512i, hi: __m512i, s: &Sabit<'_>) -> __m512i {
     _mm512_min_epu16(_mm512_packus_epi32(lo, hi), s.max)
 }
 
-/// Öğe ofseti `o`'dan 32 öğenin sonucu.
+/// `a`, `b` ve `m`'nin (`OP = MASK` dışında boş) `x`'ten başlayan 32 öğesinin sonucu.
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline]
-fn hesap32<const OP: u8>(s: &Sabit<'_>, o: usize) -> __m512i {
-    let a = load_i16x32(chunk(s.t1, o));
-    let b = load_i16x32(chunk(s.t2, o));
+fn hesap32<const OP: u8>(s: &Sabit<'_>, a: &[i16], b: &[i16], m: &[u8], x: usize) -> __m512i {
+    let a = load_i16x32(chunk(a, x));
+    let b = load_i16x32(chunk(b, x));
     let (klo, khi) = if OP == MASK {
-        let m = _mm512_cvtepu8_epi16(load_u8x32(chunk(s.mask, o)));
+        let m = _mm512_cvtepu8_epi16(load_u8x32(chunk(m, x)));
         let n = _mm512_sub_epi16(_mm512_set1_epi16(64), m);
         (_mm512_unpacklo_epi16(m, n), _mm512_unpackhi_epi16(m, n))
     } else {
@@ -109,30 +109,58 @@ fn hesap32<const OP: u8>(s: &Sabit<'_>, o: usize) -> __m512i {
     bitir(lo, hi, s)
 }
 
-/// Öğe ofseti `o`'dan başlayan 32 sıralı pikseli (`W` sütunlu bitişik
-/// satırlar) hedefe yazar; `W = 16`'da iki satır.
+/// `w_mask`: öğe ofseti `o`'dan başlayan 32 sıralı pikseli (`W ≥ 32` sütunlu bitişik satırlar)
+/// hedefe yazar.
 #[target_feature(enable = "avx512f,avx512bw")]
 #[inline]
 fn sakla32<const W: usize>(dst: &mut [u8], ds: usize, o: usize, p: __m512i) {
     let (y, x) = (o / W, o % W);
-    if W == 16 {
-        store_u8x32(chunk_mut(dst, y * ds), _mm512_castsi512_si256(p));
-        store_u8x32(
-            chunk_mut(dst, (y + 1) * ds),
-            _mm512_extracti64x4_epi64::<1>(p),
-        );
-    } else {
-        store_u8x64(chunk_mut(dst, y * ds + 2 * x), p);
-    }
+    store_u8x64(chunk_mut(dst, y * ds + 2 * x), p);
 }
 
-/// `avg` / `w_avg` / `mask` gövdesi: `W ≥ 16` sütun, `n = W·h` öğe.
+/// `avg` / `w_avg` / `mask` gövdesi: `W ≥ 16` sütun (`B = 2·W` bayt), `n = W·h` öğe. Adım iki satırdır:
+/// sınır denetimi satır başına birdir, her yükleme ve saklama komutunun adımı sabittir.
 #[target_feature(enable = "avx512f,avx512bw")]
-fn bidir<const OP: u8, const W: usize>(dst: &mut [u8], ds: usize, n: usize, s: &Sabit<'_>) {
-    let mut o = 0;
-    while o < n {
-        sakla32::<W>(dst, ds, o, hesap32::<OP>(s, o));
-        o += 32;
+#[inline]
+fn bidir<const OP: u8, const W: usize, const B: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    n: usize,
+    s: &Sabit<'_>,
+) {
+    let mut kalan = dst;
+    let mut mask = s.mask;
+    for (a, b) in s.t1[..n]
+        .chunks_exact(2 * W)
+        .zip(s.t2[..n].chunks_exact(2 * W))
+    {
+        let m = if OP == MASK {
+            let (m, son) = mask.split_at(2 * W);
+            mask = son;
+            m
+        } else {
+            &[]
+        };
+        let (ust, alt) = kalan.split_at_mut(ds);
+        let ust: &mut [u8; B] = chunk_mut(ust, 0);
+        let alt_satir: &mut [u8; B] = chunk_mut(alt, 0);
+        if W == 16 {
+            let v = hesap32::<OP>(s, a, b, m, 0);
+            store_u8x32(chunk_mut(ust, 0), _mm512_castsi512_si256(v));
+            store_u8x32(chunk_mut(alt_satir, 0), _mm512_extracti64x4_epi64::<1>(v));
+        } else {
+            for x in (0..W).step_by(32) {
+                store_u8x64(chunk_mut(ust, 2 * x), hesap32::<OP>(s, a, b, m, x));
+            }
+            for x in (0..W).step_by(32) {
+                store_u8x64(
+                    chunk_mut(alt_satir, 2 * x),
+                    hesap32::<OP>(s, a, b, m, W + x),
+                );
+            }
+        }
+        let atla = ds.min(alt.len());
+        kalan = &mut alt[atla..];
     }
 }
 
@@ -153,10 +181,10 @@ pub(super) fn bidir_giris<const OP: u8>(
     let s = Sabit::yeni(OP, t1, t2, mask, kat, bitdepth_max);
     let n = w * h;
     match w {
-        16 => bidir::<OP, 16>(dst, ds, n, &s),
-        32 => bidir::<OP, 32>(dst, ds, n, &s),
-        64 => bidir::<OP, 64>(dst, ds, n, &s),
-        _ => bidir::<OP, 128>(dst, ds, n, &s),
+        16 => bidir::<OP, 16, 32>(dst, ds, n, &s),
+        32 => bidir::<OP, 32, 64>(dst, ds, n, &s),
+        64 => bidir::<OP, 64, 128>(dst, ds, n, &s),
+        _ => bidir::<OP, 128, 256>(dst, ds, n, &s),
     }
 }
 
