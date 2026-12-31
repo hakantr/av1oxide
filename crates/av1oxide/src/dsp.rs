@@ -136,6 +136,7 @@ pub mod lr;
 pub mod lr_tables;
 pub mod mc;
 pub mod mc_tables;
+pub(crate) mod ortalama;
 pub mod pal;
 /// İşlev profili (yalnız `profil` özelliğiyle; F3d).
 #[cfg(feature = "profil")]

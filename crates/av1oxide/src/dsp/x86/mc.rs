@@ -626,6 +626,51 @@ pub(crate) fn put_dogrudan_onayli(
     mx: u8,
     my: u8,
 ) {
+    icl_dogrudan::<0>(
+        t,
+        f,
+        dst,
+        dst_stride,
+        (src, src_stride),
+        (&[], 0),
+        w,
+        h,
+        mx,
+        my,
+    );
+}
+
+/// İki tam piksel kaynağın ortalaması, AVX512ICL ([`crate::dsp::ortalama::ortala`] ile aynı
+/// sözleşme ve çıktı).
+#[inline(always)]
+pub(crate) fn ortala_dogrudan<const OGE: usize>(
+    t: Avx512IclToken,
+    dst: &mut [u8],
+    dst_stride: usize,
+    a: (&[u8], usize),
+    b: (&[u8], usize),
+    n: usize,
+    h: usize,
+) {
+    icl_dogrudan::<OGE>(t, 0, dst, dst_stride, a, b, n, h, 0, 0);
+}
+
+/// Belirteçli AVX512ICL çağrılarının ortak gövdesi: `ORT == 0` 8 bpc `put`
+/// ([`put_dogrudan_onayli`]), `ORT` 1 / 2 öğe boyu `ORT` olan iki kaynak ortalaması
+/// ([`ortala_dogrudan`]; `w` satır baytı, `f` / `mx` / `my` kullanılmaz).
+#[inline(always)]
+fn icl_dogrudan<const ORT: usize>(
+    t: Avx512IclToken,
+    f: usize,
+    dst: &mut [u8],
+    dst_stride: usize,
+    (src, src_stride): (&[u8], usize),
+    ikinci: (&[u8], usize),
+    w: usize,
+    h: usize,
+    mx: u8,
+    my: u8,
+) {
     let _ = t;
     let mut hd = Hedef {
         dst,
@@ -637,9 +682,12 @@ pub(crate) fn put_dogrudan_onayli(
     // AVX2'yi kapsar) tespiti + maske izninin kanıtıdır. (2) sınır:
     // `simd_sozlesmesi` kaynak bölgesini + `MC_KUYRUK`'u ve hedefte `h` satır ×
     // `w` baytı kapsar (`put_giris_icl` ile aynı denetim); erişimler dilim/dizi
-    // denetimlidir. (3) hizalama/takma ad: hizasız erişim; `dst` tek `&mut`,
-    // `src` `&`.
+    // denetimlidir (`ORT != 0`: bölgeleri çekirdek pencere kurarken denetler).
+    // (3) hizalama/takma ad: hizasız erişim; `dst` tek `&mut`, kaynaklar `&`.
     unsafe {
+        if ORT != 0 {
+            return super::mc_avx512::ortala::<ORT>(hd.dst, hd.ds, (src, ss), ikinci, w, h);
+        }
         if w < 32 && mx == 0 && my == 0 {
             return if w < 16 {
                 kopya_put(hd, src, ss, w, h)

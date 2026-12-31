@@ -12983,6 +12983,88 @@ impl<'a> Dec<'a> {
         self.recon_b_inter_coefs(msac, cdf, bs, b)
     }
 
+    /// Bileşik `avg`ın kısa yolu: iki referans da ölçeksiz, warp'sız, MV'leri bu düzlemde kesirsiz ve
+    /// blokları düzlemin içindeyse ara tampon kurulmadan doğrudan ortalama yazılır
+    /// ([`crate::dsp::ortalama`]). İşi yaptıysa `true`; aksi hâlde hedefe dokunulmamıştır.
+    #[inline(always)]
+    fn tam_ortalama(&mut self, pl: usize, b: &Av1Block, bw4: usize, bh4: usize) -> Result<bool> {
+        let r = [usize::from(b.ref0 as u8), usize::from(b.ref1 as u8)];
+        let (g0, g1) = (&self.mc_geo[r[0]][pl], &self.mc_geo[r[1]][pl]);
+        let kesir = (i32::from(b.mv[0].x | b.mv[1].x) & g0.mmx)
+            | (i32::from(b.mv[0].y | b.mv[1].y) & g0.mmy);
+        if kesir != 0
+            || !(g0.hizli & g1.hizli)
+            || (b.inter_mode == 6 && (self.gmv_warp_allowed[r[0]] | self.gmv_warp_allowed[r[1]]))
+        {
+            return Ok(false);
+        }
+        self.tam_ortalama_yaz(pl, r, b.mv, bw4, bh4)
+    }
+
+    /// [`Self::tam_ortalama`]'nın satır dışı gövdesi (kesir, ölçek ve warp koşulları sağlanmıştır).
+    #[inline(never)]
+    fn tam_ortalama_yaz(
+        &mut self,
+        pl: usize,
+        r: [usize; 2],
+        mv: [Mv; 2],
+        bw4: usize,
+        bh4: usize,
+    ) -> Result<bool> {
+        let (bx, by) = (self.bx, self.by);
+        if self.ilerlemeli_ref {
+            for i in 0..2 {
+                self.mc_bekle(pl, r[i], by, bh4, mv[i])?;
+            }
+        }
+        let (hm, vm) = (self.mc_geo[r[0]][pl].hm, self.mc_geo[r[0]][pl].vm);
+        let bpp = self.bd.bytes_per_sample();
+        let (n, ph) = (bw4 * hm * bpp, bh4 * vm);
+        let mut kaynak: [(&[u8], usize); 2] = [(&[], 0); 2];
+        for i in 0..2 {
+            let g = &self.mc_geo[r[i]][pl];
+            let dx = (bx * hm) as i32 + (i32::from(mv[i].x) >> g.sx3);
+            let dy = (by * vm) as i32 + (i32::from(mv[i].y) >> g.sy3);
+            if (dx < 0)
+                | (dy < 0)
+                | (dx + (bw4 * hm) as i32 > g.w)
+                | (dy + ph as i32 > g.h)
+                | (usize::from(g.bpp) != bpp)
+            {
+                return Ok(false);
+            }
+            let Some(d) = g.data.get(dy as usize * g.stride + dx as usize * bpp..) else {
+                return Ok(false);
+            };
+            if d.len() < (ph - 1) * g.stride + n {
+                return Ok(false);
+            }
+            kaynak[i] = (d, g.stride);
+        }
+        let off = self.pic.off(pl, bx * hm, by * vm);
+        let ds = self.pic.stride[pl];
+        let dst = &mut self.pic.data[pl][off..];
+        let [a, b] = kaynak;
+        #[cfg(target_arch = "x86_64")]
+        if bpp == 1
+            && let Some(t) = self.bdsp.mc_paketli8()
+        {
+            crate::dsp::x86::mc_avx512::ortala_dogrudan::<1>(t, dst, ds, a, b, n, ph);
+            return Ok(true);
+        } else if bpp == 2
+            && let Some(t) = self.bdsp.mc_paketli16()
+        {
+            crate::dsp::x86::mc_avx512::ortala_dogrudan::<2>(t, dst, ds, a, b, n, ph);
+            return Ok(true);
+        }
+        if bpp == 1 {
+            crate::dsp::ortalama::ortala::<1>(dst, ds, a, b, n, ph);
+        } else {
+            crate::dsp::ortalama::ortala::<2>(dst, ds, a, b, n, ph);
+        }
+        Ok(true)
+    }
+
     /// Compound `avg` / `w_avg`, 8 bpc AVX512ICL hızlı gövdesi: warp, iz ve profil
     /// kolu yok; çıktı [`Self::recon_b_inter_compound`] ile aynıdır. Koşullar
     /// sağlanmazsa yan etkisiz `Ok(false)`; çağıran genel gövdeye düşer.
@@ -13022,6 +13104,16 @@ impl<'a> Dec<'a> {
                 } else {
                     (lw >> self.ss_hor, lh >> self.ss_ver)
                 };
+                if !wavg {
+                    match self.tam_ortalama(pl, b, bw4, bh4) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.scratch.compinter = tmp;
+                            return Err(e);
+                        }
+                    }
+                }
                 let n = pw * ph;
                 if tmp.len() < 2 * n {
                     self.scratch.compinter = tmp;
@@ -13080,11 +13172,13 @@ impl<'a> Dec<'a> {
         let lw = bw4 * 4;
         let lh = bh4 * 4;
         let n = lw * lh;
+        let ort = b.comp_type == COMP_INTER_AVG;
+        let luma_bitti = ort && self.tam_ortalama(0, b, bw4, bh4)?;
         let mut tmp = core::mem::take(&mut self.scratch.compinter);
         let mc = self.bdsp.mc();
 
         // --- luma ---------------------------------------------------------
-        for i in 0..2 {
+        for i in 0..if luma_bitti { 0 } else { 2 } {
             let ref_idx = if i == 0 { b.ref0 } else { b.ref1 };
             let slot = usize::from(self.hdr.refidx[usize::from(ref_idx as u8)] as u8);
             let use_warp = b.inter_mode == 6 && self.gmv_warp_allowed[usize::from(ref_idx as u8)];
@@ -13143,6 +13237,7 @@ impl<'a> Dec<'a> {
         };
         let mut seg_mask_used = false;
         match b.comp_type {
+            COMP_INTER_AVG if luma_bitti => {}
             COMP_INTER_AVG => {
                 crate::dsp::profil_olc!(
                     McAvg,
@@ -13306,6 +13401,16 @@ impl<'a> Dec<'a> {
                 None
             };
             for pl in 1..3 {
+                if ort {
+                    match self.tam_ortalama(pl, b, bw4, bh4) {
+                        Ok(true) => continue,
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.scratch.compinter = tmp;
+                            return Err(e);
+                        }
+                    }
+                }
                 for i in 0..2 {
                     let ref_idx = if i == 0 { b.ref0 } else { b.ref1 };
                     let slot = usize::from(self.hdr.refidx[usize::from(ref_idx as u8)] as u8);

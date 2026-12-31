@@ -76,10 +76,11 @@ const DEPO_AKISLARI: [(&str, &str); 2] = [
     ),
 ];
 
-/// (göreli yol, dav1d md5): `.cache/dav1d-test-data` altındaki 10/12 bpc akışlar ve süzgeç
-/// penceresi kroma düzleminin sol kenarına bir sütun taşan üç küçük akış (son üçü). Üçüncü
-/// taraf test vektörleri depoya kopyalanmaz; önbellek yoksa test atlanır (ATLANDI iletisi).
-const ONBELLEK_AKISLARI: [(&str, &str); 9] = [
+/// (göreli yol, dav1d md5): `.cache/dav1d-test-data` altındaki 10/12 bpc akışlar, süzgeç
+/// penceresi kroma düzleminin sol kenarına bir sütun taşan üç küçük akış ve bileşik ortalamanın
+/// doğrudan yazılamadığı iki küçük akış (son ikisi). Üçüncü taraf test vektörleri depoya
+/// kopyalanmaz; önbellek yoksa test atlanır (ATLANDI iletisi).
+const ONBELLEK_AKISLARI: [(&str, &str); 11] = [
     (
         "10-bit/data/00000671.ivf",
         "827a458a97061dfcdb8b05039ca1e531",
@@ -115,6 +116,16 @@ const ONBELLEK_AKISLARI: [(&str, &str); 9] = [
     (
         "12-bit/data/00000742.ivf",
         "87eb4452241a401392fd9071cecd811e",
+    ),
+    // İki MV'si tam piksel bileşik blok, ölçekli referansla.
+    (
+        "8-bit/data/00001131.ivf",
+        "d4ac430b5d47793078bb8d7e7957380f",
+    ),
+    // İki MV'si tam piksel bileşik blok, küresel warp ile.
+    (
+        "8-bit/data/00000793.ivf",
+        "0b3c096328894978ca244eeece51fbcc",
     ),
 ];
 

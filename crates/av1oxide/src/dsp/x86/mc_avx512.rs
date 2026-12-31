@@ -34,8 +34,8 @@
 use super::mc as avx2;
 use super::mc::{BILIN, Hedef, filtre_satiri};
 pub(crate) use super::mc::{
-    prep_dogrudan_icl, prep_dogrudan_onayli, put_dogrudan_icl, put_dogrudan_onayli,
-    put_dogrudan_onayli_sd,
+    ortala_dogrudan, prep_dogrudan_icl, prep_dogrudan_onayli, put_dogrudan_icl,
+    put_dogrudan_onayli, put_dogrudan_onayli_sd,
 };
 /// Çözücünün doğrudan çağrıları (`decode::intra`): gövde AVX2 modülündedir.
 pub(crate) use super::mc_karisim::{blend_h_onayli, blend_v_onayli};
@@ -51,10 +51,11 @@ use core::arch::x86_64::{
     _mm512_shuffle_i64x2,
 };
 use core::arch::x86_64::{
-    __m256i, __m512i, _mm512_add_epi16, _mm512_add_epi32, _mm512_castsi256_si512,
-    _mm512_castsi512_si256, _mm512_cvtepu8_epi16, _mm512_extracti64x4_epi64, _mm512_inserti64x4,
-    _mm512_madd_epi16, _mm512_maddubs_epi16, _mm512_mulhrs_epi16, _mm512_mullo_epi16,
-    _mm512_packs_epi32, _mm512_packus_epi16, _mm512_permutex2var_epi64, _mm512_permutexvar_epi8,
+    __m256i, __m512i, _mm256_avg_epu8, _mm256_avg_epu16, _mm512_add_epi16, _mm512_add_epi32,
+    _mm512_avg_epu8, _mm512_avg_epu16, _mm512_castsi256_si512, _mm512_castsi512_si256,
+    _mm512_cvtepu8_epi16, _mm512_extracti64x4_epi64, _mm512_inserti64x4, _mm512_madd_epi16,
+    _mm512_maddubs_epi16, _mm512_mulhrs_epi16, _mm512_mullo_epi16, _mm512_packs_epi32,
+    _mm512_packus_epi16, _mm512_permutex2var_epi64, _mm512_permutexvar_epi8,
     _mm512_permutexvar_epi64, _mm512_set1_epi16, _mm512_set1_epi32, _mm512_setr_epi64,
     _mm512_setzero_si512, _mm512_slli_epi16, _mm512_srai_epi16, _mm512_srai_epi32,
     _mm512_srli_epi16, _mm512_unpackhi_epi8, _mm512_unpackhi_epi16, _mm512_unpacklo_epi8,
@@ -1774,6 +1775,67 @@ fn iki<const NH: usize, const NV: usize, const PREP: bool, const BIL: bool>(
             };
             sakla32::<PREP>(hd, w, y, x, r);
             m = kaydir(m, NV, m[NV - 1]);
+        }
+    }
+}
+
+/// İki tam piksel kaynağın ortalaması ([`crate::dsp::ortalama`]): `n` baytlık satır, `OGE` öğe
+/// boyu (1: 8 bpc, 2: 10/12 bpc). Pencereler bir kez denetlenir; 16 bayt ve altı ortak gövdenin bu
+/// komut kümesiyle derlenen kopyasıdır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline(never)]
+pub(super) fn ortala<const OGE: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    a: (&[u8], usize),
+    b: (&[u8], usize),
+    n: usize,
+    h: usize,
+) {
+    match n {
+        32 => ortala_genis::<OGE, 32>(dst, ds, a, b, h),
+        64 => ortala_genis::<OGE, 64>(dst, ds, a, b, h),
+        128 => ortala_genis::<OGE, 128>(dst, ds, a, b, h),
+        256 => ortala_genis::<OGE, 256>(dst, ds, a, b, h),
+        _ => crate::dsp::ortalama::ortala::<OGE>(dst, ds, a, b, n, h),
+    }
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[inline]
+fn ortala_genis<const OGE: usize, const N: usize>(
+    dst: &mut [u8],
+    ds: usize,
+    a: (&[u8], usize),
+    b: (&[u8], usize),
+    h: usize,
+) {
+    let pa = Pencere::yeni(a.0, 0, a.1, h, N).expect("ortala: kaynak dışında");
+    let pb = Pencere::yeni(b.0, 0, b.1, h, N).expect("ortala: kaynak dışında");
+    let mut pd = PencereMut::yeni(dst, 0, ds, h, N).expect("ortala: hedef dışında");
+    let (mut ia, mut ib, mut id) = (pa.imlec::<N>(0), pb.imlec::<N>(0), pd.imlec::<N>(0));
+    for _ in 0..h {
+        let [a] = ia.satirlar::<1, N>();
+        let [b] = ib.satirlar::<1, N>();
+        let [d] = id.satirlar_mut::<1, N>();
+        if N == 32 {
+            let (a, b) = (load_u8x32(chunk(a, 0)), load_u8x32(chunk(b, 0)));
+            let v = if OGE == 1 {
+                _mm256_avg_epu8(a, b)
+            } else {
+                _mm256_avg_epu16(a, b)
+            };
+            store_u8x32(chunk_mut(d, 0), v);
+            continue;
+        }
+        for x in (0..N).step_by(64) {
+            let (a, b) = (load_u8x64(chunk(a, x)), load_u8x64(chunk(b, x)));
+            let v = if OGE == 1 {
+                _mm512_avg_epu8(a, b)
+            } else {
+                _mm512_avg_epu16(a, b)
+            };
+            store_u8x64(chunk_mut(d, x), v);
         }
     }
 }
