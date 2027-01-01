@@ -471,8 +471,9 @@ pub fn emu_edge_fn(_avx2: Avx2Token) -> EmuEdgeFn {
 
 /// AVX512ICL 16 bpc `emu_edge` girişi: [`emu_edge16_giris`] ile aynı sözleşme
 /// (kenar geometrisi [`kenar_geo16`]); `bw ≤ 160` bloklar
-/// [`super::mc_kenar_avx512::emu_govde_icl16`] gövdesine (parça sayısı sabit),
-/// daha genişler AVX2 gövdesine gider.
+/// [`super::mc_kenar_avx512::emu_govde_icl16`] gövdesine (parça sayısı sabit; 64 pikselden
+/// geniş olanlar [`super::mc_kenar_avx512::emu_govde_icl16_genis`]), daha genişler AVX2 gövdesine
+/// gider.
 fn emu_edge16_icl_giris(
     bw: usize,
     bh: usize,
@@ -502,13 +503,11 @@ fn emu_edge16_icl_giris(
     // maskeli yükleme/saklama yardımcılarıyla ve dilim denetimlidir. (3)
     // hizalama/takma ad: hizasız erişim; `dst` tek `&mut`, `src` `&`.
     unsafe {
-        use super::mc_kenar_avx512::emu_govde_icl16;
+        use super::mc_kenar_avx512::{emu_govde_icl16, emu_govde_icl16_genis};
         match bw {
             0..=32 => emu_govde_icl16::<1>(bw, g, dst, ds, src, ss),
             33..=64 => emu_govde_icl16::<2>(bw, g, dst, ds, src, ss),
-            65..=96 => emu_govde_icl16::<3>(bw, g, dst, ds, src, ss),
-            97..=128 => emu_govde_icl16::<4>(bw, g, dst, ds, src, ss),
-            _ => emu_govde_icl16::<5>(bw, g, dst, ds, src, ss),
+            _ => emu_govde_icl16_genis(bw, g, dst, ds, src, ss),
         }
     }
 }

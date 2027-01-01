@@ -101,21 +101,27 @@ fn x_m1_emu_edge16_avx512_skalerle_bit_exact_ve_sentinel() {
             let bh = boylar[(bi + 5) % boylar.len()];
             for &(iw, ih) in &[(160usize, 160usize), (40, 160), (160, 40), (24, 24)] {
                 let ss = 2 * (iw + 3 + bi % 5);
-                let goruntu: Vec<u8> = (0..ss / 2 * ih)
+                let goruntu: Vec<u8> = (0..ss / 2 * ih + 32)
                     .flat_map(|_| ((rng.u64() >> 40) as u16 % (max + 1)).to_ne_bytes())
                     .collect();
                 for xk in 0..5 {
                     for yk in 0..5 {
                         let (x, y) = (konum(xk, bw, iw), konum(yk, bh, ih));
-                        // Kaynak dilimi pencerenin son baytında biter.
-                        let src = &goruntu[..pencere_sonu(bw, bh, iw, ih, x, y, ss)];
-                        for &ds in &[2 * bw, 2 * bw + 18] {
-                            let n = (bh - 1) * ds + 2 * bw + 32;
+                        // Kaynak dilimi pencerenin son baytında biter (satır başına denetimli yol) ya da
+                        // kaynakta ve hedefte 64 bayt pay vardır (şeridi bir kez denetleyen yol).
+                        for &(ds, pay) in &[
+                            (2 * bw, 0),
+                            (2 * bw + 18, 0),
+                            (2 * bw, 64),
+                            (2 * bw + 18, 64),
+                        ] {
+                            let src = &goruntu[..pencere_sonu(bw, bh, iw, ih, x, y, ss) + pay];
+                            let n = (bh - 1) * ds + 2 * bw + 32 + pay;
                             let (mut a, mut b) = (vec![NOBETCI; n], vec![NOBETCI; n]);
                             f(bw, bh, iw, ih, x, y, &mut a, ds, src, ss, bd, max);
                             (sk.emu_edge)(bw, bh, iw, ih, x, y, &mut b, ds, src, ss, bd, max);
                             let ctx = format!(
-                                "{bd:?} emu_edge {bw}x{bh} görüntü {iw}x{ih} konum ({x},{y}) ds={ds}"
+                                "{bd:?} emu_edge {bw}x{bh} görüntü {iw}x{ih} konum ({x},{y}) ds={ds} pay={pay}"
                             );
                             assert_eq!(a, b, "{ctx}");
                             for r in 0..bh {

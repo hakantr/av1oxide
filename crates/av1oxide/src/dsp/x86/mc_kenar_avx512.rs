@@ -19,10 +19,12 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::too_many_arguments)]
 
-use super::mem::{load_i16x32, load_u8_kn, load_u8x64, store_u8x64_kn};
+use super::mem::{
+    Pencere, PencereMut, load_i16x32, load_u8_kn, load_u8x64, store_u8x64, store_u8x64_kn,
+};
 use crate::dsp::mc::KenarGeo;
 use core::arch::x86_64::{
-    _mm512_add_epi16, _mm512_adds_epu8, _mm512_and_si512, _mm512_castsi256_si512,
+    __m512i, _mm512_add_epi16, _mm512_adds_epu8, _mm512_and_si512, _mm512_castsi256_si512,
     _mm512_cvtepi16_epi8, _mm512_inserti64x4, _mm512_max_epi16, _mm512_min_epi16, _mm512_min_epu8,
     _mm512_permutexvar_epi8, _mm512_set1_epi8, _mm512_set1_epi16, _mm512_setzero_si512,
     _mm512_sub_epi8, _mm512_sub_epi16, _mm512_subs_epu8,
@@ -202,13 +204,59 @@ const fn iota16(taban: i16) -> [i16; 32] {
 static IOTA16_ALT: [i16; 32] = iota16(0);
 static IOTA16_UST: [i16; 32] = iota16(32);
 
-/// 16 bpc (`u16` piksel) `NCH` (1–5) parçalık `emu_edge` gövdesi: 8 bpc
+/// 16 bpc `emu_edge` dizinlerinin blok başına bir kez kurulan kısmı (`mw` bayt).
+struct Dizin16 {
+    alt: __m512i,
+    ust: __m512i,
+    par_a: __m512i,
+    par_u: __m512i,
+    top_a: __m512i,
+    top_u: __m512i,
+}
+
+impl Dizin16 {
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[inline]
+    fn yeni(mw: i64) -> Self {
+        let alt = load_i16x32(&IOTA16_ALT);
+        let ust = load_i16x32(&IOTA16_UST);
+        let bir = _mm512_set1_epi16(1);
+        let (par_a, par_u) = (_mm512_and_si512(alt, bir), _mm512_and_si512(ust, bir));
+        let ust_sinir = _mm512_set1_epi16((mw - 2) as i16);
+        Self {
+            alt,
+            ust,
+            par_a,
+            par_u,
+            top_a: _mm512_add_epi16(ust_sinir, par_a),
+            top_u: _mm512_add_epi16(ust_sinir, par_u),
+        }
+    }
+
+    /// 64 baytlık parçanın `vpermb` dizini: çıkış baytı `i` (parça içi) → kaynak
+    /// `clamp(i + a, …) − b` (bayt eşliği korunur).
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+    #[inline]
+    fn parca(&self, a: i64, b: i64) -> __m512i {
+        let (kay, fark) = (_mm512_set1_epi16(a as i16), _mm512_set1_epi16(b as i16));
+        let kirp = |t: __m512i, par: __m512i, top: __m512i| {
+            let v = _mm512_min_epi16(_mm512_max_epi16(_mm512_add_epi16(t, kay), par), top);
+            _mm512_cvtepi16_epi8(_mm512_sub_epi16(v, fark))
+        };
+        _mm512_inserti64x4::<1>(
+            _mm512_castsi256_si512(kirp(self.alt, self.par_a, self.top_a)),
+            kirp(self.ust, self.par_u, self.top_u),
+        )
+    }
+}
+
+/// 16 bpc (`u16` piksel) `NCH` (1 ya da 2) parçalık `emu_edge` gövdesi: 8 bpc
 /// gövdesiyle ([`emu_govde_icl`]) aynı yöntem, bayt biriminde. Sol/sağ uzantı
 /// kenar **pikselinin** (2 bayt) yayınıdır: çıkış baytı `g` için kaynak bayt
 /// `t = g − sol` (bayt) `max(t, g & 1)` ile alttan, `min(t, (mw − 2) + (g & 1))`
 /// ile üstten kırpılır; bayt eşliği korunur. Bayt dizinleri 255'i aşabildiğinden
 /// `i16` kayarda hesaplanıp `vpmovwb` ile baytlara indirilir (blok başına bir
-/// kez). Çağıran `bw ≤ 160` ve [`crate::dsp::mc::kenar_geo16`] ile `g`
+/// kez). Çağıran `bw ≤ 64` ve [`crate::dsp::mc::kenar_geo16`] ile `g`
 /// geometrisini doğrulamıştır (`g.sol`, `g.mw` piksel; `g.ref_row` bayt).
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 pub(super) fn emu_govde_icl16<const NCH: usize>(
@@ -222,15 +270,7 @@ pub(super) fn emu_govde_icl16<const NCH: usize>(
     let (sol, mw) = (2 * g.sol as i64, 2 * g.mw as i64);
     let bw_b = 2 * bw;
     let z = _mm512_setzero_si512();
-    let alt = load_i16x32(&IOTA16_ALT);
-    let ust = load_i16x32(&IOTA16_UST);
-    let bir = _mm512_set1_epi16(1);
-    let (par_a, par_u) = (_mm512_and_si512(alt, bir), _mm512_and_si512(ust, bir));
-    let ust_sinir = _mm512_set1_epi16((mw - 2) as i16);
-    let (top_a, top_u) = (
-        _mm512_add_epi16(ust_sinir, par_a),
-        _mm512_add_epi16(ust_sinir, par_u),
-    );
+    let dizin = Dizin16::yeni(mw);
     let mut idx = [z; NCH];
     let mut taban = [0usize; NCH];
     let mut n_in = [0usize; NCH];
@@ -239,15 +279,7 @@ pub(super) fn emu_govde_icl16<const NCH: usize>(
         // Çıkış baytı `i` (parça içi) → kaynak `clamp(i + a, …)` (bayt eşliği korunur).
         let a = 64 * j as i64 - sol;
         let b = a.clamp(0, mw - 2);
-        let ta = _mm512_add_epi16(alt, _mm512_set1_epi16(a as i16));
-        let tu = _mm512_add_epi16(ust, _mm512_set1_epi16(a as i16));
-        let fark = _mm512_set1_epi16(b as i16);
-        let ra = _mm512_sub_epi16(_mm512_min_epi16(_mm512_max_epi16(ta, par_a), top_a), fark);
-        let ru = _mm512_sub_epi16(_mm512_min_epi16(_mm512_max_epi16(tu, par_u), top_u), fark);
-        idx[j] = _mm512_inserti64x4::<1>(
-            _mm512_castsi256_si512(_mm512_cvtepi16_epi8(ra)),
-            _mm512_cvtepi16_epi8(ru),
-        );
+        idx[j] = dizin.parca(a, b);
         taban[j] = b as usize;
         n_in[j] = (mw - b).min(64) as usize;
         n_out[j] = (bw_b - 64 * j).min(64);
@@ -293,5 +325,89 @@ pub(super) fn emu_govde_icl16<const NCH: usize>(
     for _ in 0..alt_n {
         yaz!(dof, son);
         dof += ds;
+    }
+}
+
+/// Geniş blok (`64 < bw ≤ 160`) için [`emu_govde_icl16`] ile aynı dönüşüm, 64 baytlık düşey
+/// şeritlerle. Referans satırları çoğu kez önbellekte değildir; şerit döngüsünde satır başına yalnız
+/// yükleme, `vpermb` ve saklama olması aynı anda bekleyen ıska sayısını artırır. Dar blokta bu kazanç
+/// yoktur, satır satır gövde kalır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+pub(super) fn emu_govde_icl16_genis(
+    bw: usize,
+    g: KenarGeo,
+    dst: &mut [u8],
+    ds: usize,
+    src: &[u8],
+    ss: usize,
+) {
+    let (sol, mw) = (2 * g.sol as i64, 2 * g.mw as i64);
+    let bh = g.ust + g.mh + g.alt;
+    let dizin = Dizin16::yeni(mw);
+    for o in (0..2 * bw).step_by(64) {
+        // Çıkış baytı `i` (şerit içi) → kaynak `clamp(i + a, …)` (bayt eşliği korunur).
+        let a = o as i64 - sol;
+        let b = a.clamp(0, mw - 2);
+        let idx = dizin.parca(a, b);
+        let so = g.ref_row + b as usize;
+        let n_in = (mw - b).min(64) as usize;
+        let n_out = (2 * bw - o).min(64);
+        let satir = [g.ust, g.mh, g.alt];
+        // Şeridin her satırında 64 bayt okunup yazılabiliyorsa denetim bir kez yapılır; dizin yalnız
+        // ilk `n_in` baytı seçer, saklama maskesi yalnız `n_out` baytı yazar.
+        if ds >= 64
+            && let Some(sw) = Pencere::yeni(src, so, ss, g.mh, 64)
+            && let Some(mut dw) = PencereMut::yeni(dst, o, ds, bh, 64)
+        {
+            let (mut si, mut di) = (sw.imlec::<64>(0), dw.imlec::<64>(0));
+            let oku = || {
+                let [s] = si.satirlar::<1, 64>();
+                _mm512_permutexvar_epi8(idx, load_u8x64(s))
+            };
+            if n_out == 64 {
+                serit16(satir, oku, |v| {
+                    let [d] = di.satirlar_mut::<1, 64>();
+                    store_u8x64(d, v);
+                });
+            } else {
+                serit16(satir, oku, |v| {
+                    let [d] = di.satirlar_mut::<1, 64>();
+                    store_u8x64_kn(d, v, n_out);
+                });
+            }
+        } else {
+            let (mut s, mut d) = (so, o);
+            let oku = || {
+                let v = load_u8_kn(&src[s..], n_in);
+                s += ss;
+                _mm512_permutexvar_epi8(idx, v)
+            };
+            serit16(satir, oku, |v| {
+                store_u8x64_kn(&mut dst[d..], v, n_out);
+                d += ds;
+            });
+        }
+    }
+}
+
+/// Bir şeridin satırları (`[üst, merkez, alt]` sayıları): üst uzantı ilk, alt uzantı son merkez
+/// satırın kopyasıdır.
+#[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
+#[inline]
+fn serit16(
+    [ust, mh, alt]: [usize; 3],
+    mut oku: impl FnMut() -> __m512i,
+    mut yaz: impl FnMut(__m512i),
+) {
+    let mut v = oku();
+    for _ in 0..=ust {
+        yaz(v);
+    }
+    for _ in 1..mh {
+        v = oku();
+        yaz(v);
+    }
+    for _ in 0..alt {
+        yaz(v);
     }
 }
